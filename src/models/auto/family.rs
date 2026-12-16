@@ -12,8 +12,14 @@
 //! # Adding a causal family
 //!
 //! 1. Add one entry to the `causal_registry!` invocation in `auto.rs`; it
-//!    generates the dispatch enums, `MODEL_TYPES`, and every `match`.
-//! 2. Implement [`CausalFamily`] for the family's model type below.
+//!    generates `MODEL_TYPES` and every dispatch `match`.
+//! 2. Add the family's variant to each of the four dispatch enums written out
+//!    in `auto.rs`: [`AutoCausalConfig`](super::AutoCausalConfig),
+//!    [`AutoCausalConfigRef`](super::AutoCausalConfigRef),
+//!    [`AutoCausalDecodeState`](super::AutoCausalDecodeState), and
+//!    [`AutoCausalLm`](super::AutoCausalLm). The compiler rejects an entry
+//!    without variants and a variant without an entry.
+//! 3. Implement [`CausalFamily`] for the family's model type below.
 //!
 //! The registry tests then check that the new `model_type` parses, loads, and
 //! dispatches like every other family.

@@ -27,8 +27,8 @@ Unit tests use sibling `*_tests.rs` files. Integration tests and fixtures live i
 - Keep dependencies small and centered on Burn. Reuse Burn primitives when their
   semantics match and established libraries for standard functionality, such as
   Serde for serialization. Do not reimplement major existing facilities without
-  a documented architectural need, and do not use `burn-transformers` as a
-  substitute for implementing this crate's architectures.
+  a documented architectural need, and do not substitute another transformer
+  library for implementing this crate's architectures.
 - Update architecture and support documentation, including
   `TRANSFORMER_INNOVATIONS.md`, as research and implementation progress. Correct
   discovered inaccuracies against pinned sources; distinguish implemented,
@@ -105,10 +105,9 @@ checks or old-source measurements as current validation.
 
 ## Commit & Pull Request Guidelines
 
-- Keep `codex/transformers` as the integration branch. Use sibling branches such
-  as `codex/tfm-core` or `codex/tfm-checkpoint` for parallel work. Do not create
-  `codex/transformers/...` descendants: the integration ref prevents that naming
-  hierarchy.
+- Keep `main` as the integration branch (renamed from `codex/transformers` on
+  September 12, 2026). Use sibling branches such as `codex/tfm-core` or
+  `codex/tfm-checkpoint` for parallel work.
 - Use subagents in separate Git worktrees for independent parallel components,
   with explicit, non-overlapping ownership. One integrator owns Cargo metadata,
   `src/lib.rs`, public traits, and the model registry; coordinate changes to

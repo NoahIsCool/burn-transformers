@@ -39,7 +39,7 @@ name: CI
 
 on:
   push:
-    branches: [main, codex/transformers]
+    branches: [main]
   pull_request:
   schedule:
     # Weekly, to surface new advisories and stable-toolchain lints early.
