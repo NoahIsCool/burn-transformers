@@ -27,8 +27,8 @@ Unit tests use sibling `*_tests.rs` files. Integration tests and fixtures live i
 - Keep dependencies small and centered on Burn. Reuse Burn primitives when their
   semantics match and established libraries for standard functionality, such as
   Serde for serialization. Do not reimplement major existing facilities without
-  a documented architectural need, and do not use `burn-transformers` as a
-  substitute for implementing this crate's architectures.
+  a documented architectural need, and do not substitute another transformer
+  library for implementing this crate's architectures.
 - Update architecture and support documentation, including
   `TRANSFORMER_INNOVATIONS.md`, as research and implementation progress. Correct
   discovered inaccuracies against pinned sources; distinguish implemented,
