@@ -143,8 +143,9 @@ need these changes too.
 On September 10, 2026, `crates/transformers` was extracted from the local
 `hmm_compression` repository into `/Users/nover/repos/transformers`. The parent
 checkout removes the crate entirely: no submodule, path dependency, or
-compatibility symlink remains. The integration branch stays `codex/transformers`.
-No remote, registry publication, or release tag is created by this migration.
+compatibility symlink remains. The integration branch stays `codex/transformers`
+(renamed `main` on September 12, 2026). No remote, registry publication, or
+release tag is created by this migration.
 
 ### Preserved history and artifacts
 

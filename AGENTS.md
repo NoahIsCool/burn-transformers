@@ -105,10 +105,9 @@ checks or old-source measurements as current validation.
 
 ## Commit & Pull Request Guidelines
 
-- Keep `codex/transformers` as the integration branch. Use sibling branches such
-  as `codex/tfm-core` or `codex/tfm-checkpoint` for parallel work. Do not create
-  `codex/transformers/...` descendants: the integration ref prevents that naming
-  hierarchy.
+- Keep `main` as the integration branch (renamed from `codex/transformers` on
+  September 12, 2026). Use sibling branches such as `codex/tfm-core` or
+  `codex/tfm-checkpoint` for parallel work.
 - Use subagents in separate Git worktrees for independent parallel components,
   with explicit, non-overlapping ownership. One integrator owns Cargo metadata,
   `src/lib.rs`, public traits, and the model registry; coordinate changes to
