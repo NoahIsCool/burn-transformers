@@ -12,7 +12,8 @@ use crate::{
     cache::CacheConfig,
     checkpoint::TensorSink,
     models::{
-        qwen3_moe::Qwen3MoeCheckpointOptions, shared::test_support::deterministic_parameters,
+        config::ModelConfig, qwen3_moe::Qwen3MoeCheckpointOptions,
+        shared::test_support::deterministic_parameters,
     },
 };
 
@@ -77,6 +78,49 @@ fn tiny_model() -> (
     let device = Default::default();
     let model = initialized_model(tiny_config(), &device);
     (model, device)
+}
+
+/// The RoPE base reaches the logits whether the file states it nested or at the top level.
+///
+/// The two JSON layouts are how Transformers 5.x and 4.x save the same model,
+/// so with equal weights their logits must be bit-identical. The model with
+/// the default base must give clearly different logits: otherwise the
+/// comparison could not notice a base that is read and then ignored. The
+/// weights come from [`deterministic_parameters`], whose unit norm weights
+/// give attention scores of order one; with the 0.02-sized weights of
+/// [`initialized_model`] the effect of the base is lost in F32 rounding.
+#[test]
+fn nested_and_top_level_rope_bases_build_the_same_graph() {
+    let device = Default::default();
+    let logits = |rope: serde_json::Value| {
+        let mut document = serde_json::to_value(tiny_config()).unwrap();
+        let keys = document.as_object_mut().unwrap();
+        keys.remove("rope_theta").unwrap();
+        keys.remove("rope_parameters").unwrap();
+        keys.extend(rope.as_object().unwrap().clone());
+        let config = Qwen3MoeConfig::from_json_str(&document.to_string()).unwrap();
+        let model = deterministic_parameters(
+            Qwen3MoeForCausalLm::<TestBackend>::init(config, &device).unwrap(),
+            211,
+        );
+        let input = CausalLmInput {
+            token_ids: Tensor::from_ints([[1, 2, 3, 4]], &device),
+            token_mask: None,
+            position_ids: None,
+        };
+        model
+            .forward(input, &ForwardOptions::default())
+            .unwrap()
+            .logits
+    };
+    let nested = logits(serde_json::json!({
+        "rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000.0},
+    }));
+    let top_level = logits(serde_json::json!({"rope_theta": 1_000_000, "rope_scaling": null}));
+    let default_base = logits(serde_json::json!({}));
+    assert_eq!(nested.to_data(), top_level.to_data());
+    let effect = (nested - default_base).abs().max().into_scalar();
+    assert!(effect > 1e-3, "the base changes logits by only {effect}");
 }
 
 /// Every Qwen3-MoE norm must round before scale, including per-head Q/K norms.

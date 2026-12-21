@@ -1,6 +1,12 @@
 //! Configuration checks for sparse-layer cadence, dense overrides, and router bounds.
 
+use serde_json::json;
+
 use super::*;
+use crate::{
+    models::config::{ConfigLoadError, RopeType},
+    position::RotaryFrequencies,
+};
 
 /// Sparse cadence selects every second block, while an explicit dense override takes precedence.
 #[test]
@@ -267,6 +273,174 @@ fn rope_config_rejects_partial_rotation() {
         "unexpected diagnostic: {error}"
     );
     assert_eq!(valid().rope_config().unwrap().head_dimension(), 4);
+}
+
+/// Transformers 5.2.0 `Qwen3MoeRotaryEmbedding.inv_freq` at `head_dim = 8`, theta `10^4`.
+///
+/// These are `theta^(-2i/8)` for `i` in `0..4`. The reference gives them for a
+/// config without any RoPE key and for a nested mapping without a theta.
+const INVERSE_FREQUENCIES_10_000: [f32; 4] = [1.0, 0.1, 0.01, 0.001];
+
+/// The same reference frequencies for theta `10^6`, the base of the released models.
+const INVERSE_FREQUENCIES_1_000_000: [f32; 4] = [1.0, 0.031_622_78, 0.001, 3.162_277_4e-5];
+
+/// Reads a tiny `config.json` whose only RoPE keys are the ones in `rope`.
+///
+/// The document has the topology of [`valid`] with eight-wide heads. Both
+/// serialized RoPE keys are removed before `rope` is added, because a key that
+/// is absent (not one holding a default) is what these tests are about.
+fn read_with_rope(rope: serde_json::Value) -> Result<Qwen3MoeConfig, ConfigLoadError> {
+    let mut document = serde_json::to_value(Qwen3MoeConfig {
+        head_dim: 8,
+        ..valid()
+    })
+    .expect("the tiny topology serializes");
+    let keys = document.as_object_mut().expect("a config is an object");
+    keys.remove("rope_theta").expect("a serialized RoPE key");
+    keys.remove("rope_parameters")
+        .expect("a serialized RoPE key");
+    keys.extend(rope.as_object().expect("RoPE keys are an object").clone());
+    Qwen3MoeConfig::from_json_str(&document.to_string())
+}
+
+/// Asserts the rotary frequencies the graph would use, to a relative `1e-6`.
+///
+/// This checks `theta^(-2i/d)` itself, so a base that was parsed but not used
+/// cannot pass.
+fn assert_frequencies(config: &Qwen3MoeConfig, expected: &[f32; 4], case: &str) {
+    let rope = config
+        .rope_config()
+        .unwrap_or_else(|error| panic!("{case}: {error}"));
+    let frequencies = RotaryFrequencies::new(rope, 1).expect("rotary frequencies");
+    assert_eq!(frequencies.inverse().len(), expected.len(), "{case}");
+    for (&actual, &expected) in frequencies.inverse().iter().zip(expected) {
+        assert!(
+            ((actual - expected) / expected).abs() <= 1e-6,
+            "{case}: {actual} instead of {expected}"
+        );
+    }
+    assert_eq!(frequencies.amplitude(), 1.0, "{case}");
+}
+
+/// Every way a file states its RoPE base gives the reference's frequencies, also when re-saved.
+///
+/// Transformers 4.x writes a top-level `rope_theta` beside `rope_scaling:
+/// null`; 5.x writes one nested `rope_parameters` mapping and no top-level key.
+/// Regression: the preset theta of 10,000 filled the absent top-level key and
+/// then contradicted the nested one, so a model re-saved by Transformers 5.x
+/// could not be built.
+#[test]
+fn every_rope_layout_gives_the_reference_frequencies() {
+    for (case, rope, expected) in [
+        ("no RoPE key", json!({}), &INVERSE_FREQUENCIES_10_000),
+        (
+            "nested mapping without a theta",
+            json!({"rope_parameters": {"rope_type": "default"}}),
+            &INVERSE_FREQUENCIES_10_000,
+        ),
+        (
+            "nested theta only",
+            json!({"rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000.0}}),
+            &INVERSE_FREQUENCIES_1_000_000,
+        ),
+        (
+            "top-level theta only",
+            json!({"rope_theta": 1_000_000, "rope_scaling": null}),
+            &INVERSE_FREQUENCIES_1_000_000,
+        ),
+        (
+            "equal nested and top-level thetas",
+            json!({
+                "rope_theta": 1_000_000.0,
+                "rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000.0},
+            }),
+            &INVERSE_FREQUENCIES_1_000_000,
+        ),
+    ] {
+        let config = read_with_rope(rope).unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_frequencies(&config, expected, case);
+
+        let saved = serde_json::to_string(&config).expect("a parsed config serializes");
+        let reread =
+            Qwen3MoeConfig::from_json_str(&saved).unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(reread, config, "{case}");
+        assert_frequencies(&reread, expected, case);
+    }
+}
+
+/// Two different RoPE bases in one file are refused when the file is read.
+///
+/// Transformers silently takes the nested value. One of the two statements is
+/// wrong and the file does not say which, so this crate asks for a correction.
+/// Regression: validation accepted such a file, and only building the graph
+/// reported the contradiction.
+#[test]
+fn contradicting_rope_bases_fail_validation() {
+    let error = read_with_rope(json!({
+        "rope_theta": 500_000.0,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000.0},
+    }))
+    .expect_err("the bases 500,000 and 1,000,000 contradict each other");
+    let ConfigLoadError::Validation(error) = error else {
+        panic!("the file parses, so this must be a validation error: {error}");
+    };
+    assert_eq!(
+        (error.architecture, error.field),
+        ("qwen3_moe", "rope_parameters")
+    );
+    for value in ["1000000", "500000"] {
+        assert!(error.reason.contains(value), "{}", error.reason);
+    }
+}
+
+proptest::proptest! {
+    /// Validation accepts exactly the RoPE settings that the graph constructor accepted.
+    ///
+    /// The constructor validates and then translates, so before validation also
+    /// translated, it accepted the settings that pass both the range check and
+    /// the strict translation. Validation must now give that verdict itself:
+    /// accepting more means a late failure, and accepting less would refuse a
+    /// file that used to load.
+    #[test]
+    fn rope_validation_matches_the_graph_constructor(
+        rope_type in proptest::sample::select(vec![
+            RopeType::Default,
+            RopeType::Linear,
+            RopeType::Dynamic,
+            RopeType::Yarn,
+            RopeType::Llama3,
+        ]),
+        nested in proptest::option::of(proptest::sample::select(vec![0.5, 1e4, 1e6])),
+        top_level in proptest::option::of(proptest::sample::select(vec![0.5, 1e4, 1e6])),
+        factor in proptest::option::of(proptest::sample::select(vec![0.5, 1.0, 4.0])),
+        original in proptest::option::of(proptest::sample::select(vec![16_usize, 64, 128])),
+        partial in proptest::option::of(proptest::sample::select(vec![0.5, 1.0])),
+    ) {
+        let parameters = RopeParameters {
+            rope_type,
+            rope_theta: nested,
+            factor,
+            original_max_position_embeddings: original,
+            partial_rotary_factor: partial,
+            ..RopeParameters::default()
+        };
+        let config = Qwen3MoeConfig {
+            rope_theta: top_level,
+            rope_parameters: Some(parameters.clone()),
+            ..valid()
+        };
+        let in_range = parameters
+            .validate_for("qwen3_moe", config.head_dim, config.max_position_embeddings, top_level)
+            .is_ok();
+        let translates = config.rope_config().is_ok();
+        let verdict = config.validate();
+        proptest::prop_assert_eq!(verdict.is_ok(), in_range && translates);
+        if let Err(error) = verdict
+            && in_range
+        {
+            proptest::prop_assert_eq!(error.field, "rope_parameters");
+        }
+    }
 }
 
 proptest::proptest! {
