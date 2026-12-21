@@ -479,17 +479,22 @@ jobs:
         run: cargo install --locked cargo-audit@0.22.2 cargo-deny@0.20.2
       # cargo-audit checks every lockfile entry, including optional Burn
       # backends that no feature here activates; yanked crates are judged by
-      # cargo-deny over the graph this crate builds. The first two ignored IDs
-      # are unmaintained-crate notices (MAINTENANCE_NOTICES in
-      # scripts/check_release.py and deny.toml). The last three are zip
-      # vulnerabilities reachable only through Burn's unactivated Candle and
-      # LibTorch backends (UNREACHABLE_ADVISORIES); cargo-deny does not waive
-      # them, so it fails if anything this crate builds ever needs zip.
+      # cargo-deny over the graph this crate builds. The first line of ignored
+      # IDs holds unmaintained-crate notices (MAINTENANCE_NOTICES in
+      # scripts/check_release.py and deny.toml). The others are advisories in
+      # zip (two lines) and zstd-safe (three lines), which only Burn's
+      # unactivated Candle and LibTorch backends need (UNREACHABLE_ADVISORIES);
+      # cargo-deny does not waive them, so it fails if anything this crate
+      # builds ever needs those versions.
       - name: Vulnerabilities in the whole lockfile
         run: >-
           cargo audit --file Cargo.lock --deny warnings --no-yanked
           --ignore RUSTSEC-2025-0141 --ignore RUSTSEC-2024-0436
-          --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369
+          --ignore RUSTSEC-2026-0367 --ignore RUSTSEC-2026-0368 --ignore RUSTSEC-2026-0369 --ignore RUSTSEC-2026-0429
+          --ignore RUSTSEC-2026-0545 --ignore RUSTSEC-2026-0546 --ignore RUSTSEC-2026-0547 --ignore RUSTSEC-2026-0548
+          --ignore RUSTSEC-2026-0395 --ignore RUSTSEC-2026-0397 --ignore RUSTSEC-2026-0399 --ignore RUSTSEC-2026-0400
+          --ignore RUSTSEC-2026-0401 --ignore RUSTSEC-2026-0402 --ignore RUSTSEC-2026-0403 --ignore RUSTSEC-2026-0404
+          --ignore RUSTSEC-2026-0406
       - name: Advisories, yanked crates, licenses, and sources of the built graph
         run: cargo deny --locked --config deny.toml check advisories licenses sources
 

@@ -611,6 +611,13 @@ code written against unreleased sources.
   fixtures as weights since they were added, so the gate failed before
   packaging; it now admits them (regular files of at most 1 MiB under
   `tests/fixtures/tiny_goldens/<case>/`) and still rejects any other weight.
+- Dependencies: the lockfiles take the fixes for ten RustSec advisories that
+  CI reported on December 21 (`serde_json`, `url`, `rustls-webpki`,
+  `webpki-roots`, `rustix`, `tokio`, `quinn-udp`, and `zstd-sys`) and replace
+  two yanked releases (`serde 1.0.229` and `pin-project-lite 0.2.17`). The
+  other 14 are in `zip` and `zstd-safe` versions that no feature of this crate
+  compiles; only the whole-lockfile scan waives them
+  ([policy](RELEASE_GATES.md#dependency-policy)).
 
 ### Performance
 
@@ -895,6 +902,11 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 - The configuration fuzz target covers all eleven family parsers without
   count filters, and the modular-spec generator draws clamped experts,
   embedding scales, and logit caps.
+- CI's tooling job checks out the whole history and installs the reference
+  environment's NumPy, so the Nemotron-H record tests and the envelope
+  derivation tests run there. The source also satisfies the Clippy and rustdoc
+  lints that Rust 1.100 added, which CI applies because it follows the stable
+  toolchain.
 
 ## [0.1.0] - 2026-09-10
 

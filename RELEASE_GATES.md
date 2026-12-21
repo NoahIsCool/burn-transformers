@@ -1884,7 +1884,7 @@ its own lockfile and [campaign evidence](fuzz/CAMPAIGNS.md).
 `deny.toml` rejects unknown registries and Git sources, and checks licenses of
 the resolved all-feature graph, including build and development dependencies.
 The small version-specific exceptions cover unchanged `colored 3.1.1` and
-`option-ext 0.2.0` under MPL-2.0 and `webpki-roots 1.0.9` under
+`option-ext 0.2.0` under MPL-2.0 and `webpki-roots 1.0.12` under
 CDLA-Permissive-2.0. These are not blanket exceptions for future packages or
 versions. Downstream binary distributions must retain the applicable dependency
 licenses and notices; the crate's own MIT/Apache license does not replace them.
@@ -1900,15 +1900,21 @@ Two maintenance notices remain explicitly tracked:
   tokenizers. This is a build-time macro dependency.
 
 The runner waives only these two unmaintained-package notices, not new warnings
-or vulnerabilities, with one narrow exception: on 2026-10-17 RustSec published
-`RUSTSEC-2026-0367`, `RUSTSEC-2026-0368`, and `RUSTSEC-2026-0369` (zip
-extraction through symlinks and SUID bits, fixed in `zip 9.0.0`) against the
-`zip 0.6.6` and `zip 7.2.0` entries described below. Those come only from Burn's
-optional Candle and LibTorch backends, are never compiled, and have no
-compatible fixed release, so the whole-lockfile `cargo audit` scan waives these
-three IDs (`UNREACHABLE_ADVISORIES` in `scripts/check_release.py`). `deny.toml`
+or vulnerabilities, with one narrow exception: advisories in crates that only
+Burn's optional Candle and LibTorch backends need. Those crates are in the
+lockfile but never compiled (`cargo tree --all-features --target all -e all -i
+<crate>` prints nothing for them), and they have no compatible fixed release:
+
+- `zip 0.6.6` and `zip 7.2.0`: `RUSTSEC-2026-0367`, `-0368`, `-0369`, `-0429`,
+  `-0545`, `-0546`, and `-0547`, fixed in `zip 9.0.0`, and `-0548`, fixed in
+  `zip 9.0.5`;
+- `zstd-safe 5.0.2`, needed by `zip 0.6.6`: `RUSTSEC-2026-0395`, `-0397`,
+  `-0399` through `-0404`, and `-0406`, fixed in `zstd-safe 7.4.0` and `8.2.0`.
+
+The whole-lockfile `cargo audit` scan waives exactly these IDs
+(`UNREACHABLE_ADVISORIES` in `scripts/check_release.py`). `deny.toml`
 deliberately does not, so the built-graph check still fails if anything this
-crate builds ever depends on a vulnerable `zip`.
+crate builds ever depends on one of those versions.
 
 The check runs in two parts. `cargo audit` checks every lockfile entry for
 vulnerabilities, including Burn's optional backends that no feature here
@@ -1918,8 +1924,19 @@ over the graph this crate actually builds with all of its own features
 CI reported seven advisories in `quinn-proto 0.11.17` and `rustls 0.23.43`,
 reached through `cubecl-cpu`'s LLVM bundler download (the `cpu` feature); the
 lockfile now pins `quinn-proto 0.11.19` and `rustls 0.23.46`, the newest
-versions compatible with Rust 1.92. Every `zip 0.6` and `zip 7.x` release is
-yanked, and those entries come only from Burn's optional Candle and LibTorch
+versions compatible with Rust 1.92. On 2026-12-21 it reported 24 more. Ten
+have compatible fixes, so the lockfile now pins `serde_json 1.0.157`,
+`url 2.5.9`, `rustls-webpki 0.103.17`, `webpki-roots 1.0.12`, `rustix 1.1.6`,
+`tokio 1.53.3`, `quinn-udp 0.5.16`, and `zstd-sys 2.1.2`; the other 14 are in
+the `zip` and `zstd-safe` list above. The registry had also yanked
+`serde 1.0.229` and `pin-project-lite 0.2.17`, which cargo-deny would have
+rejected had the failed audit not stopped the job first; they are now
+`serde 1.0.230` and `pin-project-lite 0.2.19`. `fuzz/Cargo.lock` and
+`scripts/coverage-layout/Cargo.lock` carry the same versions of these crates.
+
+The whole-lockfile scan does not judge yanked versions, because on 2026-10-16
+every `zip 0.6` and `zip 7.x` release was yanked (the two locked ones no
+longer are). Those entries come only from Burn's optional Candle and LibTorch
 backends (`candle-core 0.10.2`, `tch 0.22.0`), which no feature of this crate
 enables, so they are never compiled; cargo-deny's built-graph check keeps
 rejecting any yanked crate that is. Revisit them when upgrading Burn or tokenizers; do not fork
