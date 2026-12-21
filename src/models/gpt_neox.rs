@@ -335,13 +335,21 @@ impl GptNeoXConfig {
             .and_then(|rope| rope.rope_theta)
     }
 
+    /// Returns the pretraining context stated inside `rope_parameters`.
+    fn nested_original_context(&self) -> Option<usize> {
+        self.rope_parameters
+            .as_ref()
+            .and_then(|rope| rope.original_max_position_embeddings)
+    }
+
     /// Names the JSON key that supplied the value a rotary error is about.
     ///
     /// The shared translator names a value by its place in the nested mapping,
     /// and reports a width problem at `head_dim` when the whole head rotates. A
-    /// fraction or base that the mapping does not state came from the legacy
-    /// key, so its error belongs there. Every other error, including a
-    /// disagreement between the two, belongs to `rope_parameters`.
+    /// fraction, base, or pretraining context that the mapping does not state
+    /// came from its top-level key, so its error belongs there. Every other
+    /// error, including a disagreement between two places, belongs to
+    /// `rope_parameters`.
     fn rope_error_field(&self, error: &Error) -> &'static str {
         let Error::Configuration { field, .. } = error else {
             return "rope_parameters";
@@ -353,6 +361,11 @@ impl GptNeoXConfig {
                 "rotary_pct"
             }
             "gpt_neox.rope.rope_theta" if self.nested_rope_theta().is_none() => "rotary_emb_base",
+            "gpt_neox.rope.original_max_position_embeddings"
+                if self.nested_original_context().is_none() =>
+            {
+                "original_max_position_embeddings"
+            }
             _ => "rope_parameters",
         }
     }

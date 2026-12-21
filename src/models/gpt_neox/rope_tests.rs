@@ -402,6 +402,21 @@ fn rotary_errors_name_the_key_that_supplied_the_value() {
             "rotary_emb_base",
             "0.5",
         ),
+        // A pretraining context beside a mapping that does not state it: zero, and one
+        // longer than `max_position_embeddings`, which implies a LongRoPE factor below one.
+        (
+            r#""original_max_position_embeddings": 0,
+               "rope_scaling": {"type": "yarn", "factor": 2.0}"#,
+            "original_max_position_embeddings",
+            "nonzero",
+        ),
+        (
+            r#""original_max_position_embeddings": 128,
+               "rope_parameters": {"rope_type": "longrope", "short_factor": [1.0],
+                                   "long_factor": [2.0]}"#,
+            "original_max_position_embeddings",
+            "exceeds max_position_embeddings (64)",
+        ),
         // The nested mapping: invalid values, a missing field, and an unread one.
         (
             r#""rope_parameters": {"partial_rotary_factor": 0.3}"#,
@@ -422,6 +437,12 @@ fn rotary_errors_name_the_key_that_supplied_the_value() {
             r#""rope_parameters": {"rope_type": "default", "factor": 2.0}"#,
             "rope_parameters",
             "factor",
+        ),
+        (
+            r#""rope_parameters": {"rope_type": "yarn", "factor": 2.0,
+                                   "original_max_position_embeddings": 0}"#,
+            "rope_parameters",
+            "nonzero",
         ),
         // Two stated values that differ, here with the family default as the legacy one.
         (
