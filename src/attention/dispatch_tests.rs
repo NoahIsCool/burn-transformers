@@ -417,11 +417,11 @@ fn assert_within(actual: &[f32], expected: &[f32], tolerance: f32, context: &str
 /// [`f32_accumulated_matmul`]). Observed maxima on Flex: the folded and
 /// repeated graphs are equal in both dtypes (up to the sign of zero on fully
 /// padded rows); against F64, F16 `1.6e-3` eager and `7.9e-4` fused, BF16
-/// `9.8e-3` eager and `5.1e-3` fused. While Flex's F16 GEMM still formed the
-/// eager products with F16 partial sums, eager F16 differed between graphs
-/// by up to `2.0e-3` and from F64 by `7.6e-3`. The bounds below, unchanged by
-/// that fix, leave at least 1.6x headroom and match common F16/BF16 attention
-/// parity tolerances.
+/// `9.8e-3` eager and `5.1e-3` fused. While Flex's own F16 products still
+/// formed the eager graph's, with F16 partial sums on the Apple CPU of these
+/// measurements, eager F16 differed between graphs by up to `2.0e-3` and from
+/// F64 by `7.6e-3`. The bounds below, unchanged by that fix, leave at least
+/// 1.6x headroom and match common F16/BF16 attention parity tolerances.
 const REDUCED_PRECISION: [(DType, f32, f32); 2] =
     [(DType::F16, 4e-3, 1.25e-2), (DType::BF16, 1.6e-2, 1.6e-2)];
 
@@ -1570,8 +1570,10 @@ fn differing_bits(actual: &[f32], expected: &[f32]) -> usize {
 /// [`EagerVariant`] must differ from the emulation, so the grid detects dtype
 /// partial sums in either product, a bias added after widening, and a softmax
 /// in the dtype. On Flex the F16 products are formed in F32
-/// ([`f32_accumulated_matmul`]); Flex's own F16 GEMM, which keeps F16 partial
-/// sums, fails this test in either product.
+/// ([`f32_accumulated_matmul`]). Flex's own F16 products, used for either one,
+/// fail this test on a CPU where they add in F16 (AArch64 with FP16). On
+/// other CPUs they round these shapes once and pass; there,
+/// `inference_flex_f16_products_are_f32_sums_in_every_layout` detects them.
 #[test]
 fn half_precision_eager_attention_rounds_like_transformers_eager() {
     let problem = EagerGrid::new();
@@ -1650,6 +1652,47 @@ fn half_precision_eager_attention_rounds_like_transformers_eager() {
                 + differing_bits(&other_output, &output);
             eprintln!("{dtype:?} {variant:?}: {moved} probabilities and outputs move");
             assert!(moved > 0, "{dtype:?}: the grid does not detect {variant:?}");
+        }
+    }
+}
+
+/// On inference Flex, half-precision products are F32 sums rounded once for one row, one column, and several of both.
+///
+/// The 512 terms of every element are those of
+/// `flex_f16_matmul_keeps_f16_partial_sums` (`operations_tests.rs`): 64 ones,
+/// 384 times `2^-11`, and 64 minus ones, `3 / 16` as an F32 sum and zero with
+/// F16 partial sums. For one row times two row-major columns, the layout of
+/// `P V` for a single query, Flex's own F16 product is zero on every CPU. A
+/// product that [`f32_accumulated_matmul`] does not widen therefore fails
+/// here on x86-64 too, not only on AArch64 with FP16.
+#[test]
+fn inference_flex_f16_products_are_f32_sums_in_every_layout() {
+    let device = Default::default();
+    let terms: Vec<f32> = [(1.0, 64), (2.0_f32.powi(-11), 384), (-1.0, 64)]
+        .into_iter()
+        .flat_map(|(term, count)| std::iter::repeat_n(term, count))
+        .collect();
+    let widen = |product: Tensor<TestBackend, 4>| {
+        let product = product.cast(DType::F32).into_data();
+        product.to_vec::<f32>().unwrap()
+    };
+    for (rows, columns) in [(1, 1), (1, 2), (3, 3)] {
+        let lhs = TensorData::new(terms.repeat(rows), [1, 1, rows, 512]);
+        let rhs = TensorData::new(vec![1.0_f32; 512 * columns], [1, 1, 512, columns]);
+        let lhs = Tensor::<TestBackend, 4>::from_data(lhs, &device);
+        let rhs = Tensor::<TestBackend, 4>::from_data(rhs, &device);
+        for dtype in [DType::BF16, DType::F16] {
+            let (lhs, rhs) = (lhs.clone().cast(dtype), rhs.clone().cast(dtype));
+            let product = f32_accumulated_matmul(lhs.clone(), rhs.clone());
+            assert_eq!(product.dtype(), dtype);
+            assert_eq!(
+                widen(product),
+                vec![3.0 / 16.0; rows * columns],
+                "{dtype:?} [{rows}, 512] x [512, {columns}]"
+            );
+            if dtype == DType::F16 && (rows, columns) == (1, 2) {
+                assert_eq!(widen(lhs.matmul(rhs)), [0.0; 2], "Flex's own product");
+            }
         }
     }
 }
