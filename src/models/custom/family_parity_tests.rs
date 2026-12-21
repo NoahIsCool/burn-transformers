@@ -597,7 +597,7 @@ fn deepseek_v2_pair(
         max_position_embeddings: 32,
         rms_norm_eps: 1e-6,
         tie_word_embeddings: false,
-        rope_theta: 10_000.0,
+        rope_theta: Some(10_000.0),
         rope_scaling: rope.family,
         pad_token_id: None,
         bos_token_id: None,

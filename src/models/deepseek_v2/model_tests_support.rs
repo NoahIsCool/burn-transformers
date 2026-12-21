@@ -46,7 +46,7 @@ pub(crate) fn tiny_config() -> DeepseekV2Config {
         use_cache: true,
         pretraining_tp: 1,
         tie_word_embeddings: false,
-        rope_theta: 10_000.0,
+        rope_theta: Some(10_000.0),
         rope_scaling: None,
         attention_bias: false,
         attention_dropout: 0.0,

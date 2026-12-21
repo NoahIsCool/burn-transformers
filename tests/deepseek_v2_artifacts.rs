@@ -287,12 +287,24 @@ fn expected_shape_counts() -> BTreeMap<Vec<u64>, usize> {
     ])
 }
 
+/// The V2-Lite preset with the RoPE base written out, as the released file states it.
+///
+/// The preset leaves `rope_theta` unset, which means the same 10,000, so that
+/// it cannot contradict a base that a caller states inside `rope_scaling`.
+/// Every other field of the released file equals the preset.
+fn released_lite_config() -> DeepseekV2Config {
+    DeepseekV2Config {
+        rope_theta: Some(10_000.0),
+        ..DeepseekV2Config::default()
+    }
+}
+
 /// Proves the committed Lite fixture independently of any external artifact.
 #[test]
 fn committed_lite_fixture_has_exact_contract_topology() {
     let config = DeepseekV2Config::from_json_str(include_str!("fixtures/deepseek_v2_lite.json"))
         .expect("the committed Lite fixture must validate");
-    assert_eq!(config, DeepseekV2Config::default());
+    assert_eq!(config, released_lite_config());
     let contract = config
         .checkpoint_contract(DeepseekV2CheckpointOptions::default())
         .expect("the Lite fixture must produce a checkpoint contract");
@@ -372,7 +384,7 @@ fn validates_pinned_deepseek_v2_lite_config_headers_plan_memory_and_tokenizer() 
     let expected = DeepseekV2Config::from_json_str(include_str!("fixtures/deepseek_v2_lite.json"))
         .expect("the committed DeepSeek-V2-Lite fixture must validate");
     assert_eq!(observed, expected);
-    assert_eq!(observed, DeepseekV2Config::default());
+    assert_eq!(observed, released_lite_config());
     let raw: serde_json::Value =
         serde_json::from_str(&config_json).expect("the pinned config must be valid JSON");
     assert_eq!(

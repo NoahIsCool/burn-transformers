@@ -1934,7 +1934,10 @@ mod frozen {
     /// Frozen `deepseek_v2::model::deepseek_rope_config`.
     pub(super) fn deepseek_v2(config: &DeepseekV2Config) -> Result<RopeConfig> {
         let parameters = config.rope_scaling.clone().unwrap_or_default();
-        let theta = parameters.rope_theta.unwrap_or(config.rope_theta);
+        let theta = parameters
+            .rope_theta
+            .or(config.rope_theta)
+            .unwrap_or(10_000.0);
         let scaling = match parameters.rope_type {
             RopeType::Default => RopeScaling::None,
             RopeType::Linear => LinearRopeScaling::new(parameters.factor.unwrap_or(1.0))
@@ -2113,7 +2116,7 @@ fn deepseek_context(config: &DeepseekV2Config) -> RopeContext {
         config.qk_rope_head_dim,
         config.max_position_embeddings,
     )
-    .with_rope_theta(Some(config.rope_theta))
+    .with_rope_theta(config.rope_theta)
     .with_partial_rotary(PartialRotary::FullHeadOnly)
     .with_yarn_mscale_convention(YarnMscaleConvention::DeepSeekReference)
     .with_softmax_mscale(SoftmaxMscale::MscaleAllDimSquared)
@@ -2323,7 +2326,7 @@ fn shared_translator_reproduces_private_translators_on_family_test_configs() {
     let mut deepseek = DeepseekV2Config {
         qk_rope_head_dim: 2,
         max_position_embeddings: 32,
-        rope_theta: 10_000.0,
+        rope_theta: Some(10_000.0),
         rope_scaling: None,
         ..DeepseekV2Config::default()
     };
@@ -2724,7 +2727,7 @@ proptest! {
         let config = DeepseekV2Config {
             qk_rope_head_dim: 2 * head_pairs,
             max_position_embeddings: FAMILY_MAX,
-            rope_theta: theta,
+            rope_theta: Some(theta),
             rope_scaling: Some(parameters.clone()),
             ..DeepseekV2Config::default()
         };

@@ -131,10 +131,20 @@ pub struct DeepseekV2Config {
     pub pretraining_tp: usize,
     /// Whether input embedding and output projection are tied.
     pub tie_word_embeddings: bool,
-    /// Base RoPE theta before optional YaRN scaling.
-    pub rope_theta: f64,
-    /// Scaling parameters, serialized by DeepSeek-V2 as `rope_scaling`.
-    #[serde(alias = "rope_parameters")]
+    /// Top-level rotary base before optional scaling, as DeepSeek's own files write it.
+    ///
+    /// Transformers 5.x states the base only inside the RoPE mapping, so an
+    /// absent key stays `None` instead of being filled with a preset number: a
+    /// preset would look like a second, contradicting statement. With neither
+    /// key the base is 10,000, as in the reference.
+    pub rope_theta: Option<f64>,
+    /// RoPE mapping: `rope_scaling` in DeepSeek's files, `rope_parameters` in Transformers 5.x.
+    ///
+    /// The field-level default makes an absent key `None`, which is default
+    /// RoPE as in the reference. The container default would fill in the YaRN
+    /// setting of the V2-Lite preset, and a model that never asked for scaling
+    /// would silently run with it.
+    #[serde(default, alias = "rope_parameters")]
     pub rope_scaling: Option<RopeParameters>,
     /// Whether MLA projection matrices contain bias.
     pub attention_bias: bool,
@@ -152,6 +162,9 @@ pub struct DeepseekV2Config {
 
 impl Default for DeepseekV2Config {
     /// Supplies the pinned DeepSeek-V2-Lite topology used by the v1 acceptance target.
+    ///
+    /// This includes V2-Lite's YaRN setting, which a `config.json` without RoPE
+    /// keys does not get (see [`DeepseekV2Config::rope_scaling`]).
     fn default() -> Self {
         Self {
             model_type: "deepseek_v2".into(),
@@ -188,7 +201,7 @@ impl Default for DeepseekV2Config {
             use_cache: true,
             pretraining_tp: 1,
             tie_word_embeddings: false,
-            rope_theta: 10_000.0,
+            rope_theta: None,
             rope_scaling: Some(RopeParameters {
                 rope_type: super::config::RopeType::Yarn,
                 factor: Some(40.0),
@@ -231,6 +244,12 @@ impl DeepseekV2Config {
 
 impl Validate for DeepseekV2Config {
     /// Checks MLA ranks, head spaces, expert grouping/cadence, YaRN, and tokens.
+    ///
+    /// RoPE is checked twice. The range checks name the serialized field that
+    /// holds an impossible value. The same strict translation as in the graph
+    /// constructor then runs, reported at `rope_scaling`, so that a file whose
+    /// RoPE settings contradict each other is refused when it is read and not
+    /// when the model is built.
     fn validate(&self) -> Result<(), ConfigError> {
         /// Family identifier attached to configuration validation errors.
         const FAMILY: &str = "deepseek_v2";
@@ -363,7 +382,9 @@ impl Validate for DeepseekV2Config {
         positive_finite(FAMILY, "routed_scaling_factor", self.routed_scaling_factor)?;
         positive_finite(FAMILY, "initializer_range", self.initializer_range)?;
         positive_finite(FAMILY, "rms_norm_eps", self.rms_norm_eps)?;
-        positive_finite(FAMILY, "rope_theta", self.rope_theta)?;
+        if let Some(theta) = self.rope_theta {
+            positive_finite(FAMILY, "rope_theta", theta)?;
+        }
         probability(FAMILY, "attention_dropout", self.attention_dropout)?;
         if !self.aux_loss_alpha.is_finite() || self.aux_loss_alpha < 0.0 {
             return Err(ConfigError::new(
@@ -376,7 +397,7 @@ impl Validate for DeepseekV2Config {
             FAMILY,
             self.qk_rope_head_dim,
             self.max_position_embeddings,
-            Some(self.rope_theta),
+            self.rope_theta,
         )?;
         token_ids(
             FAMILY,
@@ -396,6 +417,8 @@ impl Validate for DeepseekV2Config {
             self.eos_token_id.as_ref(),
             self.vocab_size,
         )?;
+        model::rope_and_softmax_scale(self)
+            .map_err(|error| ConfigError::new(FAMILY, "rope_scaling", error.to_string()))?;
         Ok(())
     }
 }
