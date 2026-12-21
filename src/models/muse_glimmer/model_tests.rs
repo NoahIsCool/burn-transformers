@@ -2261,23 +2261,39 @@ fn global_rope_theta_has_one_resolver() {
     );
 }
 
-/// The graph built from a file without RoPE keys rotates with base 10,000.
+/// A file's RoPE keys decide the frequencies of the layers that are built from it.
 ///
 /// This follows a parsed file to the frequencies `theta^(-2i/d)` that its
-/// layers use, here with head width `d = 4`: `[1, 0.01]`. The released base of
-/// 500,000 would give `[1, 0.001414]`.
+/// layers use, here with head width `d = 4`: `[1, theta^(-1/2)]`. That is
+/// `[1, 0.01]` for the reference's default base of 10,000 and `[1, 0.001414]`
+/// for the released base of 500,000, wherever the file states it.
 #[test]
-fn a_file_without_rope_keys_builds_the_default_frequencies() {
-    let mut document = serde_json::to_value(tiny_config()).unwrap();
-    let keys = document.as_object_mut().unwrap();
-    keys.remove("rope_parameters").unwrap();
-    let config = MuseGlimmerTextConfig::from_json_str(&document.to_string()).unwrap();
-    let model = MuseGlimmerForCausalLm::<TestBackend>::init(config, &Default::default()).unwrap();
-    for layer in &model.model.layers[..3] {
-        let frequencies = RotaryFrequencies::new(layer.rope.unwrap(), 1).unwrap();
-        assert_eq!(frequencies.inverse(), [1.0, 0.01]);
+fn rope_keys_decide_the_frequencies_of_the_built_layers() {
+    for (rope, theta) in [
+        (serde_json::json!({}), 10_000_f64),
+        (serde_json::json!({"rope_theta": 500_000.0}), 500_000.0),
+        (
+            serde_json::json!({"rope_parameters": {"rope_type": "default", "rope_theta": 500_000.0}}),
+            500_000.0,
+        ),
+    ] {
+        let mut document = serde_json::to_value(tiny_config()).unwrap();
+        let keys = document.as_object_mut().unwrap();
+        keys.remove("rope_parameters").unwrap();
+        keys.extend(rope.as_object().unwrap().clone());
+        let config = MuseGlimmerTextConfig::from_json_str(&document.to_string()).unwrap();
+        let model =
+            MuseGlimmerForCausalLm::<TestBackend>::init(config, &Default::default()).unwrap();
+        for layer in &model.model.layers[..3] {
+            let frequencies = RotaryFrequencies::new(layer.rope.unwrap(), 1).unwrap();
+            assert_eq!(
+                frequencies.inverse(),
+                [1.0, theta.sqrt().recip() as f32],
+                "{rope}"
+            );
+        }
+        assert!(model.model.layers[3].rope.is_none(), "{rope}");
     }
-    assert!(model.model.layers[3].rope.is_none());
 }
 
 /// Deterministic `[2, 3, width]` hidden states with irregular F32 values.

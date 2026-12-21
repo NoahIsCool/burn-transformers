@@ -99,11 +99,18 @@ pub struct MuseGlimmerTextConfig {
     pub tie_word_embeddings: bool,
     /// Global RoPE parameters for layers whose per-layer theta is nonzero.
     ///
-    /// An absent key is `None`, like an explicit `null`, and means the
-    /// reference's base of 10,000 (see [`Self::global_rope_theta`]). It does
-    /// not take the preset's 500,000, which only the released file states.
+    /// An absent key is `None`, like an explicit `null`. It does not take the
+    /// preset's base of 500,000, which only the released file states;
+    /// [`Self::global_rope_theta`] resolves the global base instead.
     #[serde(default, alias = "rope_scaling")]
     pub rope_parameters: Option<RopeParameters>,
+    /// Top-level rotary base, as files in the Transformers 4.x layout state it.
+    ///
+    /// As in the reference, it applies when `rope_parameters` states no base.
+    /// A file that states both must state one number, which validation checks.
+    /// `None` is not serialized, because the reference cannot run a `null` base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rope_theta: Option<f64>,
     /// Whether attention projections include bias.
     pub attention_bias: bool,
     /// Attention probability dropout; inference rejects any nonzero value.
@@ -152,6 +159,7 @@ impl Default for MuseGlimmerTextConfig {
                 rope_theta: Some(500_000.0),
                 ..RopeParameters::default()
             }),
+            rope_theta: None,
             attention_bias: false,
             attention_dropout: 0.0,
             sliding_window: Some(2048),
@@ -190,18 +198,20 @@ impl MuseGlimmerTextConfig {
             .collect()
     }
 
-    /// Returns the global RoPE base: `rope_parameters.rope_theta`, else Transformers' default.
+    /// Returns the global RoPE base: nested, else top-level, else Transformers' default.
     ///
     /// The reference (`MuseGlimmerTextConfig.__post_init__` and its rotary
-    /// embedding) reads `rope_parameters["rope_theta"]`, which Transformers'
-    /// `RotaryEmbeddingConfigMixin` fills with its `default_theta` of
-    /// `10_000` when absent. Validation, the default per-layer schedule, and
-    /// the rotary translator all use this one resolver.
+    /// embedding) reads `rope_parameters["rope_theta"]`. When the mapping
+    /// lacks it, Transformers' `RotaryEmbeddingConfigMixin` first fills it
+    /// from the top-level `rope_theta`, else with its `default_theta` of
+    /// `10_000`. Validation, the default per-layer schedule, and the rotary
+    /// translator all use this one resolver.
     #[must_use]
     pub fn global_rope_theta(&self) -> f64 {
         self.rope_parameters
             .as_ref()
             .and_then(|rope| rope.rope_theta)
+            .or(self.rope_theta)
             .unwrap_or(super::config::DEFAULT_ROPE_THETA)
     }
 
@@ -329,15 +339,26 @@ impl Validate for MuseGlimmerTextConfig {
                 ));
             }
         }
-        self.rope_parameters
-            .clone()
-            .unwrap_or_default()
-            .validate_for(
+        let parameters = self.rope_parameters.clone().unwrap_or_default();
+        parameters.validate_for(
+            FAMILY,
+            self.head_dim,
+            self.max_position_embeddings,
+            Some(self.global_rope_theta()),
+        )?;
+        // Every layer translates `parameters` with its own theta, which skips
+        // the shared translator's check that the two global bases agree.
+        if let (Some(nested), Some(top_level)) = (parameters.rope_theta, self.rope_theta)
+            && nested != top_level
+        {
+            return Err(ConfigError::new(
                 FAMILY,
-                self.head_dim,
-                self.max_position_embeddings,
-                Some(self.global_rope_theta()),
-            )?;
+                "rope_theta",
+                format!(
+                    "rope_parameters value {nested} disagrees with top-level value {top_level}"
+                ),
+            ));
+        }
         token_ids(
             FAMILY,
             "pad_token_id",

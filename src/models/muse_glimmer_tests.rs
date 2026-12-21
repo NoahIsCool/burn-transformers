@@ -3,6 +3,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::models::config::ConfigLoadError;
 
 /// Default layers repeat three theta-500,000 local blocks followed by a zero-theta global block.
 #[test]
@@ -196,6 +197,14 @@ fn every_invalid_field_is_rejected_with_its_exact_diagnostic() {
             "values must be finite and non-negative; zero denotes NoPE",
         ),
         (
+            edited(|c| {
+                c.rope_parameters = None;
+                c.rope_theta = Some(0.5);
+            }),
+            "rope_theta",
+            "must be finite and at least one",
+        ),
+        (
             edited(|c| c.pad_token_id = Some(TokenIds::One(202_048))),
             "pad_token_id",
             "contains an ID outside the vocabulary",
@@ -241,7 +250,7 @@ fn every_invalid_field_is_rejected_with_its_exact_diagnostic() {
 ///
 /// The preset's own `rope_parameters` key is removed before `rope` is added, so
 /// a key missing from `rope` is missing from the file.
-fn read_with_rope(rope: serde_json::Value) -> MuseGlimmerTextConfig {
+fn read_with_rope(rope: serde_json::Value) -> Result<MuseGlimmerTextConfig, ConfigLoadError> {
     let mut document = serde_json::to_value(MuseGlimmerTextConfig {
         num_hidden_layers: 4,
         ..MuseGlimmerTextConfig::default()
@@ -250,18 +259,21 @@ fn read_with_rope(rope: serde_json::Value) -> MuseGlimmerTextConfig {
     let keys = document.as_object_mut().unwrap();
     keys.remove("rope_parameters").unwrap();
     keys.extend(rope.as_object().unwrap().clone());
-    MuseGlimmerTextConfig::from_json_str(&document.to_string()).unwrap()
+    MuseGlimmerTextConfig::from_json_str(&document.to_string())
 }
 
-/// A file that states no RoPE base uses 10,000, not the base of the 30B release.
+/// Every way a file states its RoPE base gives the reference's base, also when re-saved.
 ///
-/// The reference class declares `rope_parameters = None` and keeps the
-/// `default_theta = 10_000.0` of `RotaryEmbeddingConfigMixin`, which fills a
-/// missing `rope_theta` before the per-layer list is derived. Regression: an
-/// absent key took the preset's 500,000 without any message, while `null` and
-/// a mapping without a base already gave 10,000.
+/// The reference class declares `rope_parameters = None` and inherits
+/// `default_theta = 10_000.0` from `RotaryEmbeddingConfigMixin`. Before it
+/// derives the per-layer list, `convert_rope_params_to_dict` fills a base that
+/// the mapping lacks from the top-level `rope_theta`, else with that default.
+/// The bases below are what the pinned revision derives from the same keys.
+///
+/// Regressions: without a mapping the base was the preset's 500,000, and a
+/// top-level base was ignored. Both ran another model without any message.
 #[test]
-fn files_without_a_rope_base_use_the_transformers_default() {
+fn every_rope_layout_gives_the_reference_base() {
     for (rope, theta) in [
         (json!({}), 10_000.0),
         (json!({"rope_parameters": null}), 10_000.0),
@@ -277,8 +289,24 @@ fn files_without_a_rope_base_use_the_transformers_default() {
             json!({"rope_scaling": {"rope_type": "default", "rope_theta": 500_000.0}}),
             500_000.0,
         ),
+        (json!({"rope_theta": 500_000.0}), 500_000.0),
+        (
+            json!({"rope_theta": 1_000_000, "rope_scaling": null}),
+            1_000_000.0,
+        ),
+        (
+            json!({"rope_theta": 1_000_000, "rope_parameters": {"rope_type": "default"}}),
+            1_000_000.0,
+        ),
+        (
+            json!({
+                "rope_theta": 500_000,
+                "rope_parameters": {"rope_type": "default", "rope_theta": 500_000.0},
+            }),
+            500_000.0,
+        ),
     ] {
-        let config = read_with_rope(rope.clone());
+        let config = read_with_rope(rope.clone()).unwrap_or_else(|error| panic!("{rope}: {error}"));
         assert_eq!(config.global_rope_theta(), theta, "{rope}");
         assert_eq!(
             config.resolved_layer_rope_theta(),
@@ -290,6 +318,35 @@ fn files_without_a_rope_base_use_the_transformers_default() {
             MuseGlimmerTextConfig::from_json_str(&saved).unwrap(),
             config,
             "{rope}"
+        );
+    }
+}
+
+/// Two different RoPE bases in one file are refused when the file is read.
+///
+/// The reference silently takes the nested value. One of the two statements is
+/// wrong and the file does not say which, so this crate asks for a correction,
+/// as it does for its other families. A stated per-layer list decides which
+/// bases the layers use, but it does not settle the contradiction.
+#[test]
+fn contradicting_rope_bases_fail_validation() {
+    for layers in [json!([]), json!([500_000.0, 500_000.0, 500_000.0, 0.0])] {
+        let error = read_with_rope(json!({
+            "rope_theta": 500_000.0,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000.0},
+            "layer_rope_theta": layers,
+        }))
+        .expect_err("the bases 500,000 and 1,000,000 contradict each other");
+        let ConfigLoadError::Validation(error) = error else {
+            panic!("the file parses, so this must be a validation error: {error}");
+        };
+        assert_eq!(
+            (error.architecture, error.field, error.reason.as_str()),
+            (
+                "muse_glimmer",
+                "rope_theta",
+                "rope_parameters value 1000000 disagrees with top-level value 500000"
+            )
         );
     }
 }
