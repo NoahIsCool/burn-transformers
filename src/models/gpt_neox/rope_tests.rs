@@ -1,8 +1,9 @@
 //! GPT-NeoX rotary settings: where a file states them, how they combine, and what they compute.
 //!
 //! The JSON cases cover every place a Transformers 4.x or 5.x file can state the
-//! rotated fraction, the base, and the scaling. The forward passes check that
-//! the resolved settings, and the evaluated context, reach the rotary tables.
+//! rotated fraction, the base, and the scaling. The golden cases start from
+//! files that Transformers 5.2.0 saved and compare logits with its own model
+//! (`fixtures/rope_reference.py`).
 
 use burn::{
     backend::Flex,
@@ -10,7 +11,8 @@ use burn::{
     nn::{LayerNorm, Linear},
     tensor::{Int, Tensor, TensorData},
 };
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{Value, json};
 
 use super::{GptNeoXConfig, GptNeoXForCausalLm};
 use crate::{
@@ -44,7 +46,7 @@ const PYTHIA_SAVED_BY_5_2_0: &str = r#"{
 
 // Configuration sources.
 
-/// Parses a small topology (two heads of width 8) followed by the given rotary keys.
+/// Parses the golden topology (two heads of width 8) followed by the given rotary keys.
 fn parse(rotary: &str) -> Result<GptNeoXConfig, ConfigLoadError> {
     let separator = if rotary.is_empty() { "" } else { ", " };
     GptNeoXConfig::from_json_str(&format!(
@@ -422,7 +424,7 @@ fn serialization_omits_unstated_settings() {
 
 // Executed rotary settings.
 
-/// Fixed parameters, numbered in the order [`model`] installs them.
+/// Fixed parameters, numbered in the order `fixtures/rope_reference.py` installs them.
 ///
 /// Tensor `n` holds `0.3 sin(0.17 i + 0.013 i² + n)` at row-major index `i`.
 /// Random initialization would not do: the backend's seed is shared by the
@@ -459,7 +461,7 @@ impl Fixed {
     }
 }
 
-/// Builds the small topology under `config`'s rotary settings with the fixed parameters.
+/// Builds the golden topology under `config`'s rotary settings with the fixed parameters.
 fn model(config: GptNeoXConfig) -> GptNeoXForCausalLm<B> {
     let mut model = GptNeoXForCausalLm::init(config, &Default::default()).unwrap();
     let mut fixed = Fixed { count: 0 };
@@ -517,6 +519,57 @@ fn deviation(left: &[f32], right: &[f32]) -> f32 {
         .zip(right)
         .map(|(left, right)| (left - right).abs())
         .fold(0.0, f32::max)
+}
+
+/// One set of rotary settings recorded from Transformers.
+#[derive(Deserialize)]
+struct Case {
+    /// Short label for assertion messages.
+    name: String,
+    /// The complete `config.json` that `save_pretrained` wrote.
+    config: Value,
+    /// The recorded forward passes.
+    passes: Vec<Pass>,
+}
+
+/// One recorded forward pass.
+#[derive(Deserialize)]
+struct Pass {
+    /// Physical position of each token.
+    position_ids: [i64; 3],
+    /// Row-major `[token, vocabulary]` logits.
+    logits: Vec<f32>,
+}
+
+/// Reads the cases recorded by `fixtures/rope_reference.py`.
+fn recorded_cases() -> Vec<Case> {
+    let mut oracle: Value =
+        serde_json::from_str(include_str!("fixtures/rope_oracle.json")).unwrap();
+    serde_json::from_value(oracle["cases"].take()).unwrap()
+}
+
+/// Scaled files saved by Transformers 5.2.0 produce its logits, plain and staged.
+///
+/// The linear case uses base 500,000 and three quarters of each head. The
+/// LongRoPE case evaluates contexts of 32 and 33 around its original context of
+/// 32, so its two passes need different frequency tables. The bound is the one
+/// `RELEASE_GATES.md` sets for tiny F32 goldens: the largest error measured on
+/// Flex is 4.8e-7, and ignoring any one setting moves a logit by 3.4e-3 or more.
+#[test]
+fn scaled_files_match_the_logits_of_transformers() {
+    let mut passes = 0;
+    for case in recorded_cases() {
+        let model = model(GptNeoXConfig::from_json_str(&case.config.to_string()).unwrap());
+        for pass in case.passes {
+            let label = format!("{} at {:?}", case.name, pass.position_ids);
+            let plain = logits(&model, pass.position_ids);
+            let error = deviation(&plain, &pass.logits);
+            assert!(error <= 1e-5, "{label}: {error}");
+            assert_eq!(staged_logits(&model, pass.position_ids), plain, "{label}");
+            passes += 1;
+        }
+    }
+    assert_eq!(passes, 3);
 }
 
 /// LongRoPE uses the short table up to the original context and the long table beyond it.
