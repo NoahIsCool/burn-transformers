@@ -110,7 +110,8 @@ pub struct DeepseekV2Config {
     pub n_group: Option<usize>,
     /// Number of groups eligible for a token under group-limited routing.
     ///
-    /// Absent and `null` keys are `None`, as for [`Self::n_group`].
+    /// Absent and `null` keys are `None`, as for [`Self::n_group`]. It cannot
+    /// exceed that count when the file states one.
     #[serde(default)]
     pub topk_group: Option<usize>,
     /// Routed experts selected per token.
@@ -333,14 +334,17 @@ impl Validate for DeepseekV2Config {
                 self.num_key_value_heads,
             )?;
         }
-        // Greedy selection never reads the groups. Without them every expert is
-        // eligible, which the checks below express as one group of all experts;
-        // groups that are stated are checked under every method.
-        let (groups, top_groups) = if self.topk_method == DeepseekTopKMethod::Greedy {
-            let groups = self.n_group.unwrap_or(1);
-            (groups, self.topk_group.unwrap_or(groups))
-        } else {
-            self.routing_groups()?
+        // Greedy selection never reads the groups. Without a group count every
+        // expert is eligible, which the checks below express as one group of
+        // all experts. A `topk_group` stated alone has no count to exceed, so it
+        // is capped at that one group and only has to be nonzero. Groups that
+        // are stated together are checked under every method.
+        let (groups, top_groups) = match (self.topk_method, self.n_group) {
+            (DeepseekTopKMethod::Greedy, None) => (1, self.topk_group.unwrap_or(1).min(1)),
+            (DeepseekTopKMethod::Greedy, Some(groups)) => {
+                (groups, self.topk_group.unwrap_or(groups))
+            }
+            _ => self.routing_groups()?,
         };
         for (field, value) in [
             ("n_shared_experts", self.n_shared_experts),

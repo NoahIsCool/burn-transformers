@@ -127,8 +127,10 @@ fn read_with_routing(
 /// Transformers 5.2.0 defaults both keys to `None`, saves that as `null`, and
 /// reads them only in the `group_limited_greedy` branch of
 /// `DeepseekV2Moe.route_tokens_to_experts`. Its greedy logits are bit-identical
-/// for `None`, for one group, and for four groups. Regression: `null` was a
-/// parse error, so a model saved from that class could not be loaded.
+/// for `None`, for one group, for four groups, and for a `topk_group` without
+/// an `n_group`. Regressions: `null` was a parse error, so a model saved from
+/// that class could not be loaded, and a `topk_group` stated alone was refused
+/// for exceeding an `n_group` that the file does not state.
 #[test]
 fn greedy_routing_accepts_files_without_groups() {
     let one_group = read_with_routing(json!({
@@ -141,6 +143,8 @@ fn greedy_routing_accepts_files_without_groups() {
         json!({"topk_method": "greedy", "n_group": null, "topk_group": null}),
         json!({"topk_method": "greedy"}),
         json!({"topk_method": "greedy", "n_group": 4, "topk_group": null}),
+        json!({"topk_method": "greedy", "topk_group": 2}),
+        json!({"topk_method": "greedy", "n_group": null, "topk_group": 9}),
     ] {
         let config =
             read_with_routing(routing.clone()).unwrap_or_else(|error| panic!("{routing}: {error}"));
@@ -149,6 +153,36 @@ fn greedy_routing_accepts_files_without_groups() {
         assert_eq!(
             DeepseekV2Config::from_json_str(&saved).unwrap(),
             config,
+            "{routing}"
+        );
+    }
+}
+
+/// Groups that a greedy file does state must still make sense.
+///
+/// Greedy selection would run either way. But selecting zero groups, or more
+/// groups than the file says there are, is a mistake, and the same numbers
+/// would fail as soon as the file switched to a group-limited method.
+#[test]
+fn greedy_routing_still_checks_the_groups_it_is_given() {
+    for (routing, reason) in [
+        (
+            json!({"n_group": 2, "topk_group": 4}),
+            "cannot exceed n_group",
+        ),
+        (json!({"n_group": 2, "topk_group": 0}), "must be nonzero"),
+        (json!({"n_group": null, "topk_group": 0}), "must be nonzero"),
+        (json!({"topk_group": 0}), "must be nonzero"),
+    ] {
+        let mut keys = routing.clone();
+        keys["topk_method"] = json!("greedy");
+        let error = read_with_routing(keys).expect_err("the stated groups are invalid");
+        let ConfigLoadError::Validation(error) = error else {
+            panic!("{routing}: the file parses, so this must be a validation error: {error}");
+        };
+        assert_eq!(
+            (error.field, error.reason.as_str()),
+            ("topk_group", reason),
             "{routing}"
         );
     }
