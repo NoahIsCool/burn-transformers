@@ -10,10 +10,14 @@ use burn::{
     tensor::{Bool, Tensor, TensorData},
 };
 use proptest::prelude::*;
+use serde_json::json;
 
 use super::super::{goldens, tests_support};
 use super::*;
-use crate::models::deepseek_v2::{DeepseekScoringFunction, DeepseekTopKMethod};
+use crate::models::{
+    config::{ConfigLoadError, ModelConfig},
+    deepseek_v2::{DeepseekScoringFunction, DeepseekTopKMethod},
+};
 
 /// Deterministic F32 CPU backend with I32 indices.
 type TestBackend = Flex<f32, i32>;
@@ -101,6 +105,86 @@ fn routing_policies_follow_the_pinned_references() {
             ..
         })
     ));
+}
+
+/// Reads the tiny grouped topology of the V2 golden with other routing keys.
+///
+/// Both group keys are removed before `routing` is added, so a key missing from
+/// `routing` is missing from the file.
+fn read_with_routing(
+    routing: serde_json::Value,
+) -> std::result::Result<DeepseekV2Config, ConfigLoadError> {
+    let mut document = serde_json::to_value(tests_support::reference_v2_config()).unwrap();
+    let keys = document.as_object_mut().unwrap();
+    keys.remove("n_group").unwrap();
+    keys.remove("topk_group").unwrap();
+    keys.extend(routing.as_object().unwrap().clone());
+    DeepseekV2Config::from_json_str(&document.to_string())
+}
+
+/// Greedy routing reads no groups, so a file may write `null` for them or leave them out.
+///
+/// Transformers 5.2.0 defaults both keys to `None`, saves that as `null`, and
+/// reads them only in the `group_limited_greedy` branch of
+/// `DeepseekV2Moe.route_tokens_to_experts`. Its greedy logits are bit-identical
+/// for `None`, for one group, and for four groups. Regression: `null` was a
+/// parse error, so a model saved from that class could not be loaded.
+#[test]
+fn greedy_routing_accepts_files_without_groups() {
+    let one_group = read_with_routing(json!({
+        "topk_method": "greedy", "n_group": 1, "topk_group": 1,
+    }))
+    .unwrap();
+    let expected = router_config(&one_group).unwrap();
+    assert_eq!(expected.policy.selection, ExpertSelection::Greedy);
+    for routing in [
+        json!({"topk_method": "greedy", "n_group": null, "topk_group": null}),
+        json!({"topk_method": "greedy"}),
+        json!({"topk_method": "greedy", "n_group": 4, "topk_group": null}),
+    ] {
+        let config =
+            read_with_routing(routing.clone()).unwrap_or_else(|error| panic!("{routing}: {error}"));
+        assert_eq!(router_config(&config).unwrap(), expected, "{routing}");
+        let saved = serde_json::to_string(&config).unwrap();
+        assert_eq!(
+            DeepseekV2Config::from_json_str(&saved).unwrap(),
+            config,
+            "{routing}"
+        );
+    }
+}
+
+/// Group-limited routing without its groups is refused, naming the missing key.
+///
+/// The reference raises a `TypeError` for `None` here, so there is no result
+/// to reproduce. Regression: an absent key took the single group of the
+/// V2-Lite preset, which silently turned group-limited routing into plain
+/// greedy routing over all experts.
+#[test]
+fn group_limited_routing_requires_its_groups() {
+    for (routing, field) in [
+        (json!({}), "n_group"),
+        (json!({"n_group": null, "topk_group": null}), "n_group"),
+        (json!({"topk_group": 2}), "n_group"),
+        (json!({"n_group": 4}), "topk_group"),
+        (json!({"n_group": 4, "topk_group": null}), "topk_group"),
+    ] {
+        for (method, scoring) in [("group_limited_greedy", "softmax"), ("noaux_tc", "sigmoid")] {
+            let mut keys = routing.clone();
+            keys["topk_method"] = json!(method);
+            keys["scoring_func"] = json!(scoring);
+            let error = read_with_routing(keys.clone())
+                .expect_err("group-limited routing cannot select without groups");
+            let ConfigLoadError::Validation(error) = error else {
+                panic!("{keys}: the file parses, so this must be a validation error: {error}");
+            };
+            assert_eq!(error.field, field, "{keys}");
+            assert_eq!(
+                error.reason, "is required by group-limited expert selection",
+                "{keys}"
+            );
+        }
+    }
 }
 
 /// Scoring/selection pairs without a reference implementation fail at initialization.

@@ -41,8 +41,8 @@ fn lite_checkpoint_may_omit_query_lora() {
 fn routing_groups_must_offer_enough_experts() {
     let config = DeepseekV2Config {
         n_routed_experts: 8,
-        n_group: 4,
-        topk_group: 1,
+        n_group: Some(4),
+        topk_group: Some(1),
         num_experts_per_tok: 3,
         ..DeepseekV2Config::default()
     };
@@ -151,7 +151,7 @@ fn each_topology_rule_names_its_field_and_reason() {
         ),
         (
             DeepseekV2Config {
-                n_group: 5,
+                n_group: Some(5),
                 ..base()
             },
             "n_routed_experts",
@@ -167,7 +167,7 @@ fn each_topology_rule_names_its_field_and_reason() {
         ),
         (
             DeepseekV2Config {
-                topk_group: 2,
+                topk_group: Some(2),
                 ..base()
             },
             "topk_group",

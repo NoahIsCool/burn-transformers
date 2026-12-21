@@ -99,10 +99,20 @@ pub struct DeepseekV2Config {
     pub v_head_dim: usize,
     /// Router's top-k/group-selection method.
     pub topk_method: DeepseekTopKMethod,
-    /// Number of equally sized expert groups.
-    pub n_group: usize,
+    /// Number of equally sized expert groups, or `None` when the file states none.
+    ///
+    /// Only the group-limited methods read the groups. A greedy file may
+    /// therefore leave them out or write `null`, which is what Transformers
+    /// saves for its own default. An absent key does not take the V2-Lite
+    /// preset: a group-limited file that lacks its groups must be refused, not
+    /// run with a single group, which would be plain greedy selection.
+    #[serde(default)]
+    pub n_group: Option<usize>,
     /// Number of groups eligible for a token under group-limited routing.
-    pub topk_group: usize,
+    ///
+    /// Absent and `null` keys are `None`, as for [`Self::n_group`].
+    #[serde(default)]
+    pub topk_group: Option<usize>,
     /// Routed experts selected per token.
     pub num_experts_per_tok: usize,
     /// Frequency of MoE blocks after the initial dense prefix.
@@ -185,8 +195,8 @@ impl Default for DeepseekV2Config {
             qk_rope_head_dim: 64,
             v_head_dim: 128,
             topk_method: DeepseekTopKMethod::Greedy,
-            n_group: 1,
-            topk_group: 1,
+            n_group: Some(1),
+            topk_group: Some(1),
             num_experts_per_tok: 6,
             moe_layer_freq: 1,
             first_k_dense_replace: 1,
@@ -239,6 +249,27 @@ impl DeepseekV2Config {
     /// is verified in `verus/deepseek_muse.rs`.
     pub fn is_moe_layer(&self, layer_index: usize) -> bool {
         plan::sparse_layer(layer_index, self.first_k_dense_replace, self.moe_layer_freq)
+    }
+
+    /// Returns `(n_group, topk_group)`, which group-limited routing cannot do without.
+    ///
+    /// # Errors
+    ///
+    /// Names the first of the two fields that the configuration does not state.
+    pub(crate) fn routing_groups(&self) -> Result<(usize, usize), ConfigError> {
+        let required = |field, value: Option<usize>| {
+            value.ok_or_else(|| {
+                ConfigError::new(
+                    "deepseek_v2",
+                    field,
+                    "is required by group-limited expert selection",
+                )
+            })
+        };
+        Ok((
+            required("n_group", self.n_group)?,
+            required("topk_group", self.topk_group)?,
+        ))
     }
 }
 
@@ -302,12 +333,21 @@ impl Validate for DeepseekV2Config {
                 self.num_key_value_heads,
             )?;
         }
+        // Greedy selection never reads the groups. Without them every expert is
+        // eligible, which the checks below express as one group of all experts;
+        // groups that are stated are checked under every method.
+        let (groups, top_groups) = if self.topk_method == DeepseekTopKMethod::Greedy {
+            let groups = self.n_group.unwrap_or(1);
+            (groups, self.topk_group.unwrap_or(groups))
+        } else {
+            self.routing_groups()?
+        };
         for (field, value) in [
             ("n_shared_experts", self.n_shared_experts),
             ("n_routed_experts", self.n_routed_experts),
             ("num_experts_per_tok", self.num_experts_per_tok),
-            ("n_group", self.n_group),
-            ("topk_group", self.topk_group),
+            ("n_group", groups),
+            ("topk_group", top_groups),
             ("ep_size", self.ep_size),
         ] {
             nonzero(FAMILY, field, value)?;
@@ -318,7 +358,7 @@ impl Validate for DeepseekV2Config {
             "n_routed_experts",
             self.n_routed_experts,
             "n_group",
-            self.n_group,
+            groups,
         )?;
         if self.num_experts_per_tok > self.n_routed_experts {
             return Err(ConfigError::new(
@@ -327,7 +367,7 @@ impl Validate for DeepseekV2Config {
                 "cannot exceed n_routed_experts",
             ));
         }
-        if self.topk_group > self.n_group {
+        if top_groups > groups {
             return Err(ConfigError::new(
                 FAMILY,
                 "topk_group",
@@ -335,7 +375,7 @@ impl Validate for DeepseekV2Config {
             ));
         }
         // Verified: exactly `(n_routed_experts / n_group) * topk_group`.
-        let eligible = plan::eligible_experts(self.n_routed_experts, self.n_group, self.topk_group)
+        let eligible = plan::eligible_experts(self.n_routed_experts, groups, top_groups)
             .ok_or_else(|| {
                 ConfigError::new(
                     FAMILY,

@@ -22,6 +22,8 @@
 //! | `sigmoid` | `noaux_tc` | `sigmoid(z)` | best groups by the sum of their two largest `s + b`; others scored `0`; top-`K` of `s + b` | `s_S`, renormalized iff `norm_topk_prob`, then `* routed_scaling_factor` | Transformers 5.2 `DeepseekV3MoE` |
 //!
 //! `b` is the frozen F32 `e_score_correction_bias`, used for selection only.
+//! Greedy selection never reads `n_group` and `topk_group`, so a file may omit
+//! them or state `null`; the group-limited methods require both.
 //! Renormalization divides by `sum + 1e-20`, as both references do. Ties
 //! resolve to the smallest expert ID on every backend, and a token whose
 //! scores contain NaN (for example after an F16 overflow upstream) is
@@ -104,17 +106,19 @@ pub struct DeepseekV2Moe<B: Backend> {
 /// # Errors
 ///
 /// Returns [`Error::BackendCapability`] for scoring/selection combinations
-/// without a reference implementation and the validation errors of
+/// without a reference implementation, a configuration error when group-limited
+/// selection lacks its groups, and the validation errors of
 /// [`RouterConfig::validate`].
 pub(super) fn router_config(config: &DeepseekV2Config) -> Result<RouterConfig> {
     let experts_per_token = config.num_experts_per_tok;
-    let grouped = |group_score| {
-        ExpertSelection::GroupLimited(GroupLimitedSelection {
-            groups: config.n_group,
-            top_groups: config.topk_group,
+    let grouped = |group_score| -> Result<ExpertSelection> {
+        let (groups, top_groups) = config.routing_groups()?;
+        Ok(ExpertSelection::GroupLimited(GroupLimitedSelection {
+            groups,
+            top_groups,
             group_score,
             pruned_score: PrunedExpertScore::Zero,
-        })
+        }))
     };
     let (scoring, selection, correction_bias, renormalize_selected, routed_scale) =
         match (config.scoring_func, config.topk_method) {
@@ -129,7 +133,7 @@ pub(super) fn router_config(config: &DeepseekV2Config) -> Result<RouterConfig> {
                 let selection = if method == DeepseekTopKMethod::Greedy {
                     ExpertSelection::Greedy
                 } else {
-                    grouped(GroupScore::Max)
+                    grouped(GroupScore::Max)?
                 };
                 (
                     RouterScoring::Softmax,
@@ -145,7 +149,7 @@ pub(super) fn router_config(config: &DeepseekV2Config) -> Result<RouterConfig> {
             }
             (DeepseekScoringFunction::Sigmoid, DeepseekTopKMethod::NoAuxTc) => (
                 RouterScoring::Sigmoid,
-                grouped(GroupScore::TopTwoSum),
+                grouped(GroupScore::TopTwoSum)?,
                 true,
                 config.norm_topk_prob,
                 config.routed_scaling_factor,
