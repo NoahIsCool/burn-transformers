@@ -1,5 +1,7 @@
 //! Configuration tests for Muse schedules, rotary parameters, and local-window requirements.
 
+use serde_json::json;
+
 use super::*;
 
 /// Default layers repeat three theta-500,000 local blocks followed by a zero-theta global block.
@@ -233,6 +235,63 @@ fn every_invalid_field_is_rejected_with_its_exact_diagnostic() {
         <MuseGlimmerTextConfig as ModelConfig>::FAMILY,
         "muse_glimmer"
     );
+}
+
+/// Reads a four-layer `config.json` whose only RoPE keys are the ones in `rope`.
+///
+/// The preset's own `rope_parameters` key is removed before `rope` is added, so
+/// a key missing from `rope` is missing from the file.
+fn read_with_rope(rope: serde_json::Value) -> MuseGlimmerTextConfig {
+    let mut document = serde_json::to_value(MuseGlimmerTextConfig {
+        num_hidden_layers: 4,
+        ..MuseGlimmerTextConfig::default()
+    })
+    .unwrap();
+    let keys = document.as_object_mut().unwrap();
+    keys.remove("rope_parameters").unwrap();
+    keys.extend(rope.as_object().unwrap().clone());
+    MuseGlimmerTextConfig::from_json_str(&document.to_string()).unwrap()
+}
+
+/// A file that states no RoPE base uses 10,000, not the base of the 30B release.
+///
+/// The reference class declares `rope_parameters = None` and keeps the
+/// `default_theta = 10_000.0` of `RotaryEmbeddingConfigMixin`, which fills a
+/// missing `rope_theta` before the per-layer list is derived. Regression: an
+/// absent key took the preset's 500,000 without any message, while `null` and
+/// a mapping without a base already gave 10,000.
+#[test]
+fn files_without_a_rope_base_use_the_transformers_default() {
+    for (rope, theta) in [
+        (json!({}), 10_000.0),
+        (json!({"rope_parameters": null}), 10_000.0),
+        (
+            json!({"rope_parameters": {"rope_type": "default"}}),
+            10_000.0,
+        ),
+        (
+            json!({"rope_parameters": {"rope_type": "default", "rope_theta": 500_000.0}}),
+            500_000.0,
+        ),
+        (
+            json!({"rope_scaling": {"rope_type": "default", "rope_theta": 500_000.0}}),
+            500_000.0,
+        ),
+    ] {
+        let config = read_with_rope(rope.clone());
+        assert_eq!(config.global_rope_theta(), theta, "{rope}");
+        assert_eq!(
+            config.resolved_layer_rope_theta(),
+            [theta, theta, theta, 0.0],
+            "{rope}"
+        );
+        let saved = serde_json::to_string(&config).unwrap();
+        assert_eq!(
+            MuseGlimmerTextConfig::from_json_str(&saved).unwrap(),
+            config,
+            "{rope}"
+        );
+    }
 }
 
 /// Without `rope_parameters` the global theta falls back to Transformers' default.

@@ -28,8 +28,9 @@ use super::*;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use crate::cache::{CacheConfig, KvCacheStorage, NativeKvCache, NativeKvCacheSpec};
 use crate::{
-    CausalLmInput, ForwardOptions, LogitsSelection, checkpoint::TensorSink,
-    models::muse_glimmer::MuseGlimmerCheckpointOptions,
+    CausalLmInput, ForwardOptions, LogitsSelection,
+    checkpoint::TensorSink,
+    models::{config::ModelConfig, muse_glimmer::MuseGlimmerCheckpointOptions},
 };
 use burn::tensor::ElementConversion;
 
@@ -2258,6 +2259,25 @@ fn global_rope_theta_has_one_resolver() {
             .iter()
             .all(|&theta| theta == 0.0 || theta == 500_000.0)
     );
+}
+
+/// The graph built from a file without RoPE keys rotates with base 10,000.
+///
+/// This follows a parsed file to the frequencies `theta^(-2i/d)` that its
+/// layers use, here with head width `d = 4`: `[1, 0.01]`. The released base of
+/// 500,000 would give `[1, 0.001414]`.
+#[test]
+fn a_file_without_rope_keys_builds_the_default_frequencies() {
+    let mut document = serde_json::to_value(tiny_config()).unwrap();
+    let keys = document.as_object_mut().unwrap();
+    keys.remove("rope_parameters").unwrap();
+    let config = MuseGlimmerTextConfig::from_json_str(&document.to_string()).unwrap();
+    let model = MuseGlimmerForCausalLm::<TestBackend>::init(config, &Default::default()).unwrap();
+    for layer in &model.model.layers[..3] {
+        let frequencies = RotaryFrequencies::new(layer.rope.unwrap(), 1).unwrap();
+        assert_eq!(frequencies.inverse(), [1.0, 0.01]);
+    }
+    assert!(model.model.layers[3].rope.is_none());
 }
 
 /// Deterministic `[2, 3, width]` hidden states with irregular F32 values.

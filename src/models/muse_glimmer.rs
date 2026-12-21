@@ -98,7 +98,11 @@ pub struct MuseGlimmerTextConfig {
     /// Whether token embedding and LM head share parameters.
     pub tie_word_embeddings: bool,
     /// Global RoPE parameters for layers whose per-layer theta is nonzero.
-    #[serde(alias = "rope_scaling")]
+    ///
+    /// An absent key is `None`, like an explicit `null`, and means the
+    /// reference's base of 10,000 (see [`Self::global_rope_theta`]). It does
+    /// not take the preset's 500,000, which only the released file states.
+    #[serde(default, alias = "rope_scaling")]
     pub rope_parameters: Option<RopeParameters>,
     /// Whether attention projections include bias.
     pub attention_bias: bool,
