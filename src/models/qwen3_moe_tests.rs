@@ -286,9 +286,10 @@ const INVERSE_FREQUENCIES_1_000_000: [f32; 4] = [1.0, 0.031_622_78, 0.001, 3.162
 
 /// Reads a tiny `config.json` whose only RoPE keys are the ones in `rope`.
 ///
-/// The document has the topology of [`valid`] with eight-wide heads. Both
-/// serialized RoPE keys are removed before `rope` is added, because a key that
-/// is absent (not one holding a default) is what these tests are about.
+/// The document has the topology of [`valid`] with eight-wide heads, which
+/// leaves the top-level base unset and therefore unwritten. The other RoPE key
+/// is removed before `rope` is added, because a key that is absent (not one
+/// holding a default) is what these tests are about.
 fn read_with_rope(rope: serde_json::Value) -> Result<Qwen3MoeConfig, ConfigLoadError> {
     let mut document = serde_json::to_value(Qwen3MoeConfig {
         head_dim: 8,
@@ -296,7 +297,7 @@ fn read_with_rope(rope: serde_json::Value) -> Result<Qwen3MoeConfig, ConfigLoadE
     })
     .expect("the tiny topology serializes");
     let keys = document.as_object_mut().expect("a config is an object");
-    keys.remove("rope_theta").expect("a serialized RoPE key");
+    assert!(!keys.contains_key("rope_theta"), "an unset base is written");
     keys.remove("rope_parameters")
         .expect("a serialized RoPE key");
     keys.extend(rope.as_object().expect("RoPE keys are an object").clone());
@@ -365,6 +366,24 @@ fn every_rope_layout_gives_the_reference_frequencies() {
             Qwen3MoeConfig::from_json_str(&saved).unwrap_or_else(|error| panic!("{case}: {error}"));
         assert_eq!(reread, config, "{case}");
         assert_frequencies(&reread, expected, case);
+    }
+}
+
+/// A configuration without a top-level base is saved without that key, not with `null`.
+///
+/// Transformers 5.2.0 takes 10,000 for an absent key, but it keeps an explicit
+/// `null`. If the file has no nested base either, building the model then fails
+/// with a `TypeError`, because `None` cannot be raised to a power. The preset
+/// used to be saved with the number 10,000, so its file must stay readable.
+#[test]
+fn an_unset_rope_base_is_not_serialized() {
+    for (rope_theta, saved) in [(None, None), (Some(1_000_000.0), Some(json!(1_000_000.0)))] {
+        let config = Qwen3MoeConfig {
+            rope_theta,
+            ..Qwen3MoeConfig::default()
+        };
+        let document = serde_json::to_value(config).expect("the preset serializes");
+        assert_eq!(document.get("rope_theta"), saved.as_ref());
     }
 }
 

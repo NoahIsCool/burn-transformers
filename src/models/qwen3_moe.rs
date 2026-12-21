@@ -84,6 +84,8 @@ pub struct Qwen3MoeConfig {
     /// absent key stays `None` instead of being filled with a preset number: a
     /// preset would look like a second, contradicting statement. With neither
     /// key the base is 10,000, as in the reference (see [`Self::rope_config`]).
+    /// `None` is not serialized, because the reference cannot run a `null` base.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rope_theta: Option<f64>,
     /// Whether the attention projections contain bias vectors.
     pub attention_bias: bool,

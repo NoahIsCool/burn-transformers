@@ -321,9 +321,10 @@ fn yarn_keys(extra: Value) -> Value {
 
 /// Reads a V2-Lite `config.json` whose only RoPE keys are the ones in `rope`.
 ///
-/// The rotary sub-head is eight wide, which gives four frequencies. Both
-/// serialized RoPE keys are removed before `rope` is added, because a key that
-/// is absent (not one holding a default) is what these tests are about.
+/// The rotary sub-head is eight wide, which gives four frequencies. The preset
+/// leaves the top-level base unset and therefore unwritten. Its YaRN mapping is
+/// removed before `rope` is added, because a key that is absent (not one
+/// holding a default) is what these tests are about.
 fn read_with_rope(rope: Value) -> Result<DeepseekV2Config, ConfigLoadError> {
     let mut document = serde_json::to_value(DeepseekV2Config {
         qk_rope_head_dim: 8,
@@ -331,7 +332,7 @@ fn read_with_rope(rope: Value) -> Result<DeepseekV2Config, ConfigLoadError> {
     })
     .expect("the V2-Lite topology serializes");
     let keys = document.as_object_mut().expect("a config is an object");
-    keys.remove("rope_theta").expect("a serialized RoPE key");
+    assert!(!keys.contains_key("rope_theta"), "an unset base is written");
     keys.remove("rope_scaling").expect("a serialized RoPE key");
     keys.extend(rope.as_object().expect("RoPE keys are an object").clone());
     DeepseekV2Config::from_json_str(&document.to_string())
@@ -445,6 +446,25 @@ fn every_rope_layout_gives_the_reference_rope() {
             .unwrap_or_else(|error| panic!("{case}: {error}"));
         assert_eq!(reread, config, "{case}");
         assert_rope(&reread, expected, yarn, case);
+    }
+}
+
+/// A configuration without a top-level base is saved without that key, not with `null`.
+///
+/// Transformers 5.2.0 takes 10,000 for an absent key, but it keeps an explicit
+/// `null`. If the file has no nested base either, building the model then fails
+/// with a `TypeError`, because `None` cannot be raised to a power. A file
+/// without a base used to be saved again with the number 10,000, so its saved
+/// form must stay readable.
+#[test]
+fn an_unset_rope_base_is_not_serialized() {
+    for (rope_theta, saved) in [(None, None), (Some(1_000_000.0), Some(json!(1_000_000.0)))] {
+        let config = DeepseekV2Config {
+            rope_theta,
+            ..DeepseekV2Config::default()
+        };
+        let document = serde_json::to_value(config).expect("the preset serializes");
+        assert_eq!(document.get("rope_theta"), saved.as_ref());
     }
 }
 

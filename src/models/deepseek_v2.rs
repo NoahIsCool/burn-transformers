@@ -147,7 +147,9 @@ pub struct DeepseekV2Config {
     /// Transformers 5.x states the base only inside the RoPE mapping, so an
     /// absent key stays `None` instead of being filled with a preset number: a
     /// preset would look like a second, contradicting statement. With neither
-    /// key the base is 10,000, as in the reference.
+    /// key the base is 10,000, as in the reference. `None` is not serialized,
+    /// because the reference cannot run a `null` base.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rope_theta: Option<f64>,
     /// RoPE mapping: `rope_scaling` in DeepSeek's files, `rope_parameters` in Transformers 5.x.
     ///
