@@ -77,7 +77,10 @@ The Python tooling tests need Python 3.11 or newer and the maintainer's pinned
 reference environment: nine of them verify the installed PyTorch 2.10.0 and
 Transformers 5.2.0 wheels and their provenance, so they error on any other
 host. `.github/workflows/ci.yml` lists those nine by test ID and skips only
-them on its clean runner; the source and package gates run all of them.
+them on its clean runner; the source and package gates run all of them. The
+Nemotron-H record tests read files at the commits their evidence names, so
+they need the whole history (a shallow clone fails eight of them), and the
+envelope derivation tests are skipped without NumPy, which CI installs.
 
 **Tiny reference goldens** run inside `cargo test`:
 `tiny_goldens_llama` (seven Llama-family cases), `tiny_goldens_gemma`, and
