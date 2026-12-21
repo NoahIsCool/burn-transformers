@@ -351,6 +351,20 @@ fn contradicting_rope_bases_fail_validation() {
     }
 }
 
+/// A stated per-layer list keeps its own bases; only a derived list takes the global one.
+///
+/// This is the documented experiment extension, and it limits what the default
+/// base covers. The reference reads the list only as a RoPE/NoPE switch and
+/// would rotate this file's layers with the global 10,000. The published file
+/// states one value in both places, where the two readings agree.
+#[test]
+fn a_stated_layer_list_keeps_its_own_bases() {
+    let layers = [500_000.0, 500_000.0, 500_000.0, 0.0];
+    let config = read_with_rope(json!({"layer_rope_theta": layers})).unwrap();
+    assert_eq!(config.global_rope_theta(), 10_000.0);
+    assert_eq!(config.resolved_layer_rope_theta(), layers);
+}
+
 /// Without `rope_parameters` the global theta falls back to Transformers' default.
 #[test]
 fn absent_rope_parameters_use_the_transformers_default_theta() {

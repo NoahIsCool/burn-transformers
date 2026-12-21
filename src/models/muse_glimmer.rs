@@ -101,7 +101,8 @@ pub struct MuseGlimmerTextConfig {
     ///
     /// An absent key is `None`, like an explicit `null`. It does not take the
     /// preset's base of 500,000, which only the released file states;
-    /// [`Self::global_rope_theta`] resolves the global base instead.
+    /// [`Self::global_rope_theta`] resolves the global base instead. Entries
+    /// stated in [`Self::layer_rope_theta`] take precedence over that base.
     #[serde(default, alias = "rope_scaling")]
     pub rope_parameters: Option<RopeParameters>,
     /// Top-level rotary base, as files in the Transformers 4.x layout state it.
@@ -120,6 +121,9 @@ pub struct MuseGlimmerTextConfig {
     /// Explicit full/sliding layer schedule.
     pub layer_types: Vec<MuseGlimmerLayerType>,
     /// Theta per layer; zero disables rotary position encoding (NoPE).
+    ///
+    /// An empty list is derived from the global base; stated entries are used
+    /// as they are (see [`Self::resolved_layer_rope_theta`]).
     pub layer_rope_theta: Vec<f64>,
     /// Tanh soft-cap applied to final vocabulary logits.
     pub final_logit_softcapping: f64,
@@ -220,7 +224,10 @@ impl MuseGlimmerTextConfig {
     /// The reference uses each entry only as a RoPE/NoPE switch and rotates
     /// every RoPE layer with [`Self::global_rope_theta`]; the derived default
     /// schedule therefore repeats the global theta. Explicit nonzero entries
-    /// that differ from it are honored as an experiment extension.
+    /// that differ from it are honored as an experiment extension, so such a
+    /// file rotates with other frequencies here than in the reference. That
+    /// includes a file that states a list but no global base, for which the
+    /// reference uses its default of 10,000.
     pub fn resolved_layer_rope_theta(&self) -> Vec<f64> {
         if !self.layer_rope_theta.is_empty() {
             return self.layer_rope_theta.clone();
