@@ -1348,7 +1348,7 @@ fn gpt_neox() -> GptNeoXConfig {
         num_attention_heads: 4,
         vocab_size: 32,
         max_position_embeddings: 16,
-        rotary_pct: 0.5,
+        rotary_pct: Some(0.5),
         ..GptNeoXConfig::default()
     }
 }

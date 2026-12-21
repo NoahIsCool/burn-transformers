@@ -17,7 +17,7 @@ fn model() -> GptNeoXForCausalLm<B> {
             num_hidden_layers: 1,
             num_attention_heads: 2,
             intermediate_size: 12,
-            rotary_pct: 0.5,
+            rotary_pct: Some(0.5),
             max_position_embeddings: 16,
             ..Default::default()
         },
@@ -107,7 +107,7 @@ fn two_layer(parallel: bool) -> GptNeoXForCausalLm<B> {
             num_hidden_layers: 2,
             num_attention_heads: 2,
             intermediate_size: 12,
-            rotary_pct: 0.5,
+            rotary_pct: Some(0.5),
             max_position_embeddings: 16,
             use_parallel_residual: parallel,
             initializer_range: 0.5,

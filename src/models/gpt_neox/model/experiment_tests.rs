@@ -22,7 +22,7 @@ fn model() -> GptNeoXForCausalLm<TestBackend> {
             num_hidden_layers: 2,
             num_attention_heads: 2,
             intermediate_size: 12,
-            rotary_pct: 0.5,
+            rotary_pct: Some(0.5),
             max_position_embeddings: 16,
             initializer_range: 0.5,
             ..Default::default()
