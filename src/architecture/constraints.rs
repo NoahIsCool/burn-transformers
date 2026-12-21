@@ -131,6 +131,10 @@ pub(crate) fn delta_net_heads(
             && group_size > 0 && heads % group_size == 0),
         valid ==> heads_grouped(heads as int, (heads / group_size) as int),
 ))]
+// The guard stays a separate statement because Verus builds run the proof
+// block below between it and the final `true`; ordinary builds compile the
+// block out, so Clippy sees only a condition that could be returned directly.
+#[allow(clippy::needless_bool)]
 pub(crate) fn mamba2_dimensions(
     heads: usize,
     head_dim: usize,
