@@ -6,7 +6,7 @@ use burn::{
     backend::Flex,
     module::Param,
     nn::{Linear, LinearConfig},
-    tensor::{DType, Tensor, TensorData},
+    tensor::{DType, Tensor, TensorData, f16},
 };
 
 use super::{linear, matmul_transposed};
@@ -1582,43 +1582,120 @@ fn depthwise_column_timing() {
     }
 }
 
-/// Pins a Burn Flex 0.21 deviation: F16 matrix products accumulate in F16, while BF16 ones are F32 sums rounded once.
+/// Whether gemm, Flex's matrix-product crate, adds F16 products in F16 on this CPU in every layout.
 ///
-/// PyTorch's CPU and MPS matrix products accumulate F16 and BF16 operands in
-/// F32 and round the result once, and so does Burn on Metal and, for BF16
-/// (which it widens to F32 operands), on Flex. Flex's F16 GEMM reads the F16
-/// operands directly and keeps F16 partial sums: one plus 4096 terms of
-/// `2^-11`, exactly `3`, loses terms at half a unit of F16. This only
-/// concerns F16 on Flex, which no gate profile uses (Flex's half-precision
-/// profile is BF16); the test fails once Burn accumulates in F32 there.
-#[test]
-fn flex_f16_matmul_keeps_f16_partial_sums() {
-    let device = Default::default();
-    let count = 4097;
-    let mut left = vec![2.0_f32.powi(-11); count];
-    left[0] = 1.0;
-    let right = vec![1.0_f32; count];
-    for (dtype, expect_exact) in [(DType::BF16, true), (DType::F16, false), (DType::F32, true)] {
-        let product =
-            Tensor::<Flex, 2>::from_data(TensorData::new(left.clone(), [1, count]), &device)
-                .cast(dtype)
-                .matmul(
-                    Tensor::<Flex, 2>::from_data(
-                        TensorData::new(right.clone(), [count, 1]),
-                        &device,
-                    )
-                    .cast(dtype),
-                )
-                .cast(DType::F32)
-                .into_data()
-                .to_vec::<f32>()
-                .unwrap()[0];
-        // BF16 rounds 2^-11 terms to themselves too: 1 + 4096 * 2^-11 = 3 exactly.
-        assert_eq!(product == 3.0, expect_exact, "{dtype:?} product {product}");
+/// As Burn builds it, `gemm-f16` 0.19 has one kernel with F16 arithmetic, for
+/// AArch64 CPUs with the FP16 extension, and selects it by this run-time
+/// check. On every other CPU (x86-64, AArch64 without FP16) it widens the
+/// operands to F32.
+fn gemm_adds_in_f16() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("fp16")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
     }
 }
 
-/// Pins Burn Metal 0.21's F16 matrix products: an F32 sum rounded once, unlike Flex's F16 partial sums.
+/// Adds `terms` in `lanes` partial sums, then adds the partial sums, rounding to `dtype` (F16 or F32) after every addition.
+///
+/// Term `i` belongs to partial sum `i % lanes`, as in a kernel whose
+/// accumulators hold `lanes` numbers; one lane is a sum from left to right.
+/// Rounding the F32 sum of two F16 values to F16 is one correct F16 addition:
+/// F32's 24 significand bits are twice F16's 11 plus two, which is enough for
+/// the first rounding never to change the second.
+fn lane_sum(terms: &[f32], lanes: usize, dtype: DType) -> f32 {
+    let add = |sum: f32, term: f32| match dtype {
+        DType::F16 => f16::from_f32(sum + term).to_f32(),
+        _ => sum + term,
+    };
+    (0..lanes)
+        .map(|lane| {
+            let own = terms.iter().copied().skip(lane).step_by(lanes);
+            own.fold(0.0, add)
+        })
+        .fold(0.0, add)
+}
+
+/// Pins where Burn Flex 0.21 keeps F16 partial sums in a matrix product: everywhere on AArch64 with FP16, in one layout elsewhere.
+///
+/// PyTorch's CPU and MPS matrix products add F16 and BF16 terms in F32 and
+/// round the sum once, and so does Burn on Metal and, for BF16 (which it
+/// widens to F32 operands), on Flex. Flex hands F16 operands to gemm 0.19,
+/// which adds the `k` terms of an element in one of these ways:
+///
+/// - On AArch64 with FP16, every kernel adds in F16.
+/// - On every other CPU ([`gemm_adds_in_f16`]) the operands are widened. The
+///   packed kernel (`[3, k] x [k, 3]` here) adds in F32 and rounds once per
+///   block of terms, and up to 512 terms are one block. A row times a column
+///   (`[1, k] x [k, 1]`) adds in F32 and rounds once for any `k`.
+/// - One row times a row-major matrix (`[1, k] x [k, 2]`; attention
+///   probabilities times values for a single query) runs, on every CPU, as a
+///   matrix-vector product that adds one term to all output elements at a
+///   time and stores them in F16 in between.
+///
+/// The 512 terms are 64 ones, 384 times `2^-11`, and 64 minus ones. Their sum
+/// `3 / 16` is exact in all three dtypes. In F32 every partial sum is a
+/// multiple of `2^-11` below `65`, so it is exact in any order. In F16 every
+/// partial sum that holds at least a one drops the `2^-11` terms (next to one
+/// they are half a unit, a tie that returns to one), so the sum is zero from
+/// left to right and in any number of lanes that divides 64; the native
+/// kernel's row times column uses 64. [`lane_sum`] checks both statements.
+///
+/// This only concerns F16 on Flex, which no gate profile uses (Flex's
+/// half-precision profile is BF16). The eager attention graph therefore forms
+/// its F16 products from F32 operands there
+/// (`attention::dispatch::f32_accumulated_matmul`). This test fails once Burn
+/// or gemm adds in F32 in every layout.
+#[test]
+fn flex_f16_matmul_keeps_f16_partial_sums() {
+    let device = Default::default();
+    let terms: Vec<f32> = [(1.0, 64), (2.0_f32.powi(-11), 384), (-1.0, 64)]
+        .into_iter()
+        .flat_map(|(term, count)| std::iter::repeat_n(term, count))
+        .collect();
+    let depth = terms.len();
+    assert_eq!(depth, 512);
+    let (exact, lost) = (3.0 / 16.0, 0.0);
+    for lanes in [1, 2, 4, 8, 16, 32, 64] {
+        assert_eq!(lane_sum(&terms, lanes, DType::F32), exact, "{lanes} lanes");
+        assert_eq!(lane_sum(&terms, lanes, DType::F16), lost, "{lanes} lanes");
+    }
+    let widened = if gemm_adds_in_f16() { lost } else { exact };
+    for (rows, columns, f16_product) in [(1, 1, widened), (3, 3, widened), (1, 2, lost)] {
+        let left = Tensor::<Flex, 2>::from_data(
+            TensorData::new(terms.repeat(rows), [rows, depth]),
+            &device,
+        );
+        let right = Tensor::<Flex, 2>::from_data(
+            TensorData::new(vec![1.0_f32; depth * columns], [depth, columns]),
+            &device,
+        );
+        for (dtype, expected) in [
+            (DType::BF16, exact),
+            (DType::F16, f16_product),
+            (DType::F32, exact),
+        ] {
+            let product = left
+                .clone()
+                .cast(dtype)
+                .matmul(right.clone().cast(dtype))
+                .cast(DType::F32)
+                .into_data()
+                .to_vec::<f32>()
+                .unwrap();
+            assert_eq!(
+                product,
+                vec![expected; rows * columns],
+                "{dtype:?} [{rows}, {depth}] x [{depth}, {columns}]"
+            );
+        }
+    }
+}
+
+/// Pins Burn Metal 0.21's F16 matrix products: an F32 sum rounded once, where Flex can keep F16 partial sums.
 ///
 /// The counterpart of [`flex_f16_matmul_keeps_f16_partial_sums`]. One plus
 /// 4096 terms of `2^-11` is exactly `3` only if partial sums keep more than
@@ -1640,7 +1717,6 @@ fn flex_f16_matmul_keeps_f16_partial_sums() {
 #[ignore = "requires a Metal-capable macOS host"]
 fn metal_f16_matmul_is_an_f32_sum_rounded_once() {
     use burn::backend::Metal;
-    use burn::tensor::f16;
 
     let device = Default::default();
     let count = 4097;
