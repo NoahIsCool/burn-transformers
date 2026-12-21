@@ -46,14 +46,19 @@ const PYTHIA_SAVED_BY_5_2_0: &str = r#"{
 
 // Configuration sources.
 
-/// Parses the golden topology (two heads of width 8) followed by the given rotary keys.
-fn parse(rotary: &str) -> Result<GptNeoXConfig, ConfigLoadError> {
+/// Writes a file with the golden topology (two heads of width 8) and the given rotary keys.
+fn document(rotary: &str) -> String {
     let separator = if rotary.is_empty() { "" } else { ", " };
-    GptNeoXConfig::from_json_str(&format!(
+    format!(
         r#"{{"model_type": "gpt_neox", "vocab_size": 13, "hidden_size": 16,
              "num_hidden_layers": 2, "num_attention_heads": 2, "intermediate_size": 12,
              "max_position_embeddings": 64{separator}{rotary}}}"#
-    ))
+    )
+}
+
+/// Parses and validates the golden topology with the given rotary keys.
+fn parse(rotary: &str) -> Result<GptNeoXConfig, ConfigLoadError> {
+    GptNeoXConfig::from_json_str(&document(rotary))
 }
 
 /// Returns the field and reason of the validation error that `rotary` causes.
@@ -130,6 +135,121 @@ fn rope_scaling_applies_to_the_legacy_fraction_and_base() {
     )
     .unwrap();
     assert_eq!(config.rope_config().unwrap(), linear(0.5, 20_000.0, 2.0));
+}
+
+/// A file may hold the mapping under both names unless they state different settings.
+///
+/// Transformers evaluates `rope_scaling or rope_parameters`: a `null` or empty
+/// mapping gives way to the other one. When both state something it drops
+/// `rope_parameters` without a warning, which is an error here unless the two
+/// are equal. Regression: every file with both names failed as a duplicate field.
+#[test]
+fn both_mapping_names_are_accepted_unless_they_differ() {
+    let scaled = |factor| Some(LinearRopeScaling::new(factor).unwrap().into());
+    // A JSON value (absent when `None`) and the scaling it states, if any.
+    let mappings: [(Option<&str>, Option<RopeScaling>); 7] = [
+        (None, None),
+        (Some("null"), None),
+        (Some("{}"), None),
+        (Some(r#"{"rope_type": "default"}"#), Some(RopeScaling::None)),
+        (
+            Some(r#"{"rope_type": "linear", "factor": 2.0}"#),
+            scaled(2.0),
+        ),
+        (Some(r#"{"type": "linear", "factor": 2}"#), scaled(2.0)),
+        (
+            Some(r#"{"rope_type": "linear", "factor": 4.0}"#),
+            scaled(4.0),
+        ),
+    ];
+    let mut differing = 0;
+    for (current, current_scaling) in mappings {
+        for (legacy, legacy_scaling) in mappings {
+            let current = current.map(|json| format!(r#""rope_parameters": {json}"#));
+            let legacy = legacy.map(|json| format!(r#""rope_scaling": {json}"#));
+            for keys in [[&current, &legacy], [&legacy, &current]] {
+                let mut rotary = r#""rotary_pct": 0.5, "rotary_emb_base": 20000"#.to_owned();
+                for key in keys.into_iter().flatten() {
+                    rotary = format!("{rotary}, {key}");
+                }
+                let parsed = parse(&rotary);
+                match (current_scaling, legacy_scaling) {
+                    (Some(current), Some(legacy)) if current != legacy => {
+                        let Err(ConfigLoadError::Json(error)) = parsed else {
+                            panic!("expected a parse error for {rotary}, found {parsed:?}");
+                        };
+                        let error = error.to_string();
+                        assert!(error.contains("rope_parameters"), "{rotary}: {error}");
+                        assert!(error.contains("rope_scaling"), "{rotary}: {error}");
+                        differing += 1;
+                    }
+                    (current, legacy) => {
+                        let config = parsed.unwrap_or_else(|error| panic!("{rotary}: {error}"));
+                        let scaling = current.or(legacy).unwrap_or(RopeScaling::None);
+                        assert_eq!(
+                            config.rope_config().unwrap(),
+                            RopeConfig::from_partial_factor(8, 0.5, 20_000.0, scaling).unwrap(),
+                            "{rotary}"
+                        );
+                        // Plain deserialization, as in the mechanistic examples, reads the same.
+                        let plain: GptNeoXConfig =
+                            serde_json::from_str(&document(&rotary)).unwrap();
+                        assert_eq!(plain, config, "{rotary}");
+                        let saved = serde_json::to_string(&config).unwrap();
+                        assert_eq!(GptNeoXConfig::from_json_str(&saved).unwrap(), config);
+                    }
+                }
+            }
+        }
+    }
+    // Four mappings state something: default, linear 2 in two spellings, and linear 4.
+    assert_eq!(differing, 2 * (4 * 4 - (1 + 2 * 2 + 1)));
+}
+
+/// A value that is not an object is refused under either name, even beside a mapping.
+#[test]
+fn a_rotary_mapping_must_be_an_object() {
+    for (name, other) in [
+        ("rope_parameters", "rope_scaling"),
+        ("rope_scaling", "rope_parameters"),
+    ] {
+        for value in ["[]", r#""linear""#, "2.0", "false"] {
+            for beside in ["null", r#"{"rope_type": "linear", "factor": 2.0}"#] {
+                let rotary = format!(r#""{name}": {value}, "{other}": {beside}"#);
+                assert!(
+                    matches!(parse(&rotary), Err(ConfigLoadError::Json(_))),
+                    "{rotary}"
+                );
+            }
+        }
+    }
+}
+
+/// A 5.x file that Transformers 4.57 saved again loads while its values agree.
+///
+/// 4.57.1 does not know `rope_parameters` and keeps it unread. Beside it, it
+/// writes `"rope_scaling": null`, its own default fraction and base, and their
+/// copies. Those defaults are Pythia's. For a model with another fraction or
+/// base they contradict the nested values, and the file is refused.
+#[test]
+fn a_5_x_file_saved_again_by_4_57_loads_while_its_values_agree() {
+    let saved_again = |fraction: &str| {
+        format!(
+            r#""partial_rotary_factor": 0.25,
+               "rope_parameters": {{"partial_rotary_factor": {fraction}, "rope_theta": 10000,
+                                    "rope_type": "default"}},
+               "rope_scaling": null, "rope_theta": 10000,
+               "rotary_emb_base": 10000, "rotary_pct": 0.25"#
+        )
+    };
+    let pythia = parse(&saved_again("0.25")).unwrap();
+    assert_eq!(pythia.rope_config().unwrap(), unscaled(0.25, 10_000.0));
+    let (field, reason) = rejection(&saved_again("1.0"));
+    assert_eq!(field, "rope_parameters");
+    assert!(
+        reason.contains("value 1 disagrees with top-level value 0.25"),
+        "{reason}"
+    );
 }
 
 /// Absent, `null`, and empty settings all select the family defaults, 0.25 and 10,000.

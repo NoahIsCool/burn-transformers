@@ -37,6 +37,11 @@ const FAMILY_SEEDS: &[(&str, &str, &[&str])] = &[
         "gpt_neox",
         &["num_hidden_layers"],
     ),
+    (
+        "gpt-neox-every-rotary-key.json",
+        "gpt_neox",
+        &["num_hidden_layers"],
+    ),
     ("qwen.json", "qwen3_5", &["num_hidden_layers"]),
     (
         "qwen3-moe.json",

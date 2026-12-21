@@ -45,6 +45,13 @@
 //! `p = 1` model with `p = 0.25`, and saving once more writes the wrong fraction
 //! into the file. This crate uses the fraction the file states.
 //!
+//! A file can hold the mapping under both names: when Transformers 4.57 saves a
+//! 5.x file again, it keeps the `rope_parameters` that it does not read and adds
+//! `"rope_scaling": null`. A `null` or empty mapping gives way to the other name.
+//! Transformers 5.0.0 to 5.8.0 do the same with `rope_scaling or rope_parameters`,
+//! and if both state settings they use `rope_scaling` without a warning. This
+//! crate requires the two to be equal.
+//!
 //! Dynamic NTK scaling is accepted but has no effect, as in the Llama family:
 //! it changes the base only for a pass longer than `max_position_embeddings`,
 //! and such positions are refused.
@@ -57,7 +64,8 @@
 //! residual patching run on it unchanged. Random initialization follows
 //! Hugging Face ([`GptNeoXConfig::init_policy`]).
 
-use serde::{Deserialize, Serialize, Serializer, ser::Error as _};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _, ser::Error as _};
+use serde_json::{Map, Value};
 
 use crate::{
     Error, Result,
@@ -112,11 +120,14 @@ pub struct GptNeoXConfig {
     /// Nested rotary settings; `rope_scaling`, the Transformers 4.x name, is accepted too.
     ///
     /// `None` (absent or `null`) means unscaled RoPE from the two legacy keys.
-    /// See the module's "Rotary settings" section for how they combine.
+    /// A file that states different settings under the two names is an error.
+    /// See the module's "Rotary settings" section for how all sources combine.
+    // `flatten` hands the reader every key that no other field takes, so it sees both names.
     #[serde(
-        alias = "rope_scaling",
-        skip_serializing_if = "Option::is_none",
-        serialize_with = "serialize_stated_keys"
+        flatten,
+        deserialize_with = "read_rope_mapping",
+        serialize_with = "write_rope_mapping",
+        skip_serializing_if = "Option::is_none"
     )]
     pub rope_parameters: Option<RopeParameters>,
     /// Legacy fraction of each head rotated; the resulting dimension must be even.
@@ -383,13 +394,56 @@ impl GptNeoXConfig {
     }
 }
 
-/// Writes a rotary mapping with only the keys it states.
+// The rotary mapping in JSON.
+
+/// The rotary mapping under each name that a file can give it.
+///
+/// Serde's `alias` would read both names into one slot and refuse a file that
+/// holds both as a duplicate field, even when one of them is `null`.
+#[derive(Deserialize)]
+struct RopeMappingNames {
+    /// Keys under the Transformers 5.x name.
+    rope_parameters: Option<Map<String, Value>>,
+    /// Keys under the Transformers 4.x name.
+    rope_scaling: Option<Map<String, Value>>,
+}
+
+/// Reads the rotary mapping from whichever of its two names states it.
+///
+/// An absent, `null`, or empty mapping gives way to the other name. Two mappings
+/// that both state something must be equal, because Transformers would silently
+/// use only one of them. An empty mapping alone means default RoPE.
+fn read_rope_mapping<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<RopeParameters>, D::Error> {
+    let RopeMappingNames {
+        rope_parameters,
+        rope_scaling,
+    } = RopeMappingNames::deserialize(deserializer)?;
+    let present = rope_parameters.is_some() || rope_scaling.is_some();
+    let stated = |mapping: Option<Map<String, Value>>| {
+        mapping
+            .filter(|keys| !keys.is_empty())
+            .map(|keys| RopeParameters::deserialize(Value::Object(keys)))
+            .transpose()
+            .map_err(D::Error::custom)
+    };
+    match (stated(rope_parameters)?, stated(rope_scaling)?) {
+        (Some(current), Some(legacy)) if current != legacy => Err(D::Error::custom(
+            "rope_parameters and rope_scaling are two names for the same rotary settings, but they state different ones; remove the wrong one (Transformers would use rope_scaling)",
+        )),
+        (None, None) => Ok(present.then(RopeParameters::default)),
+        (current, legacy) => Ok(current.or(legacy)),
+    }
+}
+
+/// Writes the rotary mapping as `rope_parameters`, with only the keys it states.
 ///
 /// [`RopeParameters`] writes an absent value as `null`. Transformers fills
 /// missing keys with `dict.setdefault`, which keeps an existing `None`: a
 /// `"rope_theta": null` would discard `rotary_emb_base` and then fail when the
 /// model computes its frequencies.
-fn serialize_stated_keys<S: Serializer>(
+fn write_rope_mapping<S: Serializer>(
     parameters: &Option<RopeParameters>,
     serializer: S,
 ) -> std::result::Result<S::Ok, S::Error> {
@@ -397,7 +451,7 @@ fn serialize_stated_keys<S: Serializer>(
     if let Some(keys) = mapping.as_object_mut() {
         keys.retain(|_, value| !value.is_null());
     }
-    mapping.serialize(serializer)
+    serializer.collect_map([("rope_parameters", mapping)])
 }
 
 impl Validate for GptNeoXConfig {
