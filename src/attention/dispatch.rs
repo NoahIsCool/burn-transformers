@@ -59,13 +59,14 @@
 //! - `out = round(P V)`, summed in F32 and rounded once.
 //!
 //! Burn's BF16 products on Flex and its F16 products on Metal are F32 sums
-//! rounded once. Burn Flex 0.21's F16 products are not: on an AArch64 CPU with
-//! FP16 arithmetic (Apple silicon) they keep F16 partial sums, and on every
-//! other CPU the product of a single row of probabilities with the values
-//! does. On inference Flex the two F16 products are therefore widened to F32
-//! and rounded once ([`f32_accumulated_matmul`]). `dispatch_tests.rs`
-//! compares the probabilities and outputs with an emulation of these five
-//! points bit for bit.
+//! rounded once. Burn Flex 0.21's F16 products are not: they keep F16 partial
+//! sums in every layout on an AArch64 CPU with FP16 arithmetic (Apple
+//! silicon), and in some layouts on every other CPU, for example for a single
+//! row of probabilities times the values. On inference Flex the two F16
+//! products are therefore widened to F32 and rounded once
+//! ([`f32_accumulated_matmul`]). `dispatch_tests.rs` compares the
+//! probabilities and outputs with an emulation of these five points bit for
+//! bit.
 //!
 //! # Attention sinks
 //!
@@ -484,9 +485,10 @@ pub(crate) fn grouped_mix<B: Backend>(
 /// `metal_f16_matmul_is_an_f32_sum_rounded_once`), and are returned
 /// unchanged. Burn Flex 0.21's F16 products depend on the CPU and the layout.
 /// On AArch64 with FP16 arithmetic they add in F16. Elsewhere, x86-64
-/// included, they add in F32, but round once per cache block of terms, and a
-/// single row times a row-major matrix (`P V` for one query) is rounded to
-/// F16 after every term. So on inference Flex, whatever the CPU, an F16
+/// included, they add in F32 but still round partial sums to F16 in some
+/// layouts: for example after every term for a single row times a row-major
+/// matrix (`P V` for one query), and once per cache block of terms for
+/// several rows and columns. So on inference Flex, whatever the CPU, an F16
 /// product is formed from F32 copies of both operands and rounded once; an
 /// exact sum then rounds exactly as PyTorch's does, and other sums differ from
 /// it only by F32 summation order. The copies cost four bytes per operand

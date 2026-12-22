@@ -1619,22 +1619,61 @@ fn lane_sum(terms: &[f32], lanes: usize, dtype: DType) -> f32 {
         .fold(0.0, add)
 }
 
-/// Pins where Burn Flex 0.21 keeps F16 partial sums in a matrix product: everywhere on AArch64 with FP16, in one layout elsewhere.
+/// Multiplies a left operand of equal rows by a right operand of equal columns on Flex in `dtype` and widens the product to F32.
+///
+/// `row` and `column` hold the `k` pairs of factors that every element of the
+/// `[rows, columns]` product adds up. Operands are stored row by row. A
+/// `transposed` one is a view of its transpose instead, stored column by
+/// column; Flex's cast copies a view into row order, so views are taken after it.
+fn flex_product(
+    [row, column]: [&[f32]; 2],
+    [rows, columns]: [usize; 2],
+    transposed: [bool; 2],
+    dtype: DType,
+) -> Vec<f32> {
+    let tensor = |values: Vec<f32>, shape: [usize; 2]| {
+        let data = TensorData::new(values, shape);
+        Tensor::<Flex, 2>::from_data(data, &Default::default()).cast(dtype)
+    };
+    let equal_rows = |values: &[f32], count| tensor(values.repeat(count), [count, values.len()]);
+    let equal_columns = |values: &[f32], count| {
+        let repeated = values.iter().flat_map(|&x| std::iter::repeat_n(x, count));
+        tensor(repeated.collect(), [values.len(), count])
+    };
+    let left = if transposed[0] {
+        equal_columns(row, rows).transpose()
+    } else {
+        equal_rows(row, rows)
+    };
+    let right = if transposed[1] {
+        equal_rows(column, columns).transpose()
+    } else {
+        equal_columns(column, columns)
+    };
+    let product = left.matmul(right).cast(DType::F32);
+    product.into_data().to_vec().unwrap()
+}
+
+/// Pins where Burn Flex 0.21 keeps F16 partial sums in a matrix product: in every layout on AArch64 with FP16, in some layouts elsewhere.
 ///
 /// PyTorch's CPU and MPS matrix products add F16 and BF16 terms in F32 and
 /// round the sum once, and so does Burn on Metal and, for BF16 (which it
-/// widens to F32 operands), on Flex. Flex hands F16 operands to gemm 0.19,
-/// which adds the `k` terms of an element in one of these ways:
+/// widens to F32 operands), on Flex. Flex hands F16 operands to gemm 0.19. On
+/// AArch64 with FP16, all of gemm's kernels add in F16. On every other CPU
+/// ([`gemm_adds_in_f16`]) they add in F32 but still round some partial sums
+/// to F16. For an element with `k` terms:
 ///
-/// - On AArch64 with FP16, every kernel adds in F16.
-/// - On every other CPU ([`gemm_adds_in_f16`]) the operands are widened. The
-///   packed kernel (`[3, k] x [k, 3]` here) adds in F32 and rounds once per
-///   block of terms, and up to 512 terms are one block. A row times a column
-///   (`[1, k] x [k, 1]`) adds in F32 and rounds once for any `k`.
-/// - One row times a row-major matrix (`[1, k] x [k, 2]`; attention
-///   probabilities times values for a single query) runs, on every CPU, as a
-///   matrix-vector product that adds one term to all output elements at a
-///   time and stores them in F16 in between.
+/// - With `k = 2`, the first product is rounded before the second is added,
+///   in every layout.
+/// - With `k >= 3`, two layouts are rounded after every term, because gemm
+///   adds one term to all elements of the F16 output, then the next term: one
+///   row times a row-major matrix of several columns (attention probabilities
+///   times values for a single query), and a column-major matrix, such as a
+///   transposed view, times one column.
+/// - With `k >= 3`, a row-major matrix times one contiguous column, and one
+///   contiguous row times a column-major matrix, are rounded once.
+/// - With `k >= 3`, several rows times several columns are rounded once per
+///   cache block of terms, and up to 512 terms are one block.
 ///
 /// The 512 terms are 64 ones, 384 times `2^-11`, and 64 minus ones. Their sum
 /// `3 / 16` is exact in all three dtypes. In F32 every partial sum is a
@@ -1642,7 +1681,13 @@ fn lane_sum(terms: &[f32], lanes: usize, dtype: DType) -> f32 {
 /// partial sum that holds at least a one drops the `2^-11` terms (next to one
 /// they are half a unit, a tie that returns to one), so the sum is zero from
 /// left to right and in any number of lanes that divides 64; the native
-/// kernel's row times column uses 64. [`lane_sum`] checks both statements.
+/// kernel's row times column uses 64.
+///
+/// The two terms are `(1 + s)^2` and `s / 2`, where `s = 2^-10` is the
+/// distance from one to the next F16 value. Their sum is `s^2` above the
+/// midpoint of `1 + 2 s` and `1 + 3 s` and rounds to `1 + 3 s`. The first
+/// product alone rounds to `1 + 2 s`, and adding `s / 2` to that is a tie that
+/// returns to it. [`lane_sum`] checks the statements about both sums.
 ///
 /// This only concerns F16 on Flex, which no gate profile uses (Flex's
 /// half-precision profile is BF16). The eager attention graph therefore forms
@@ -1651,47 +1696,50 @@ fn lane_sum(terms: &[f32], lanes: usize, dtype: DType) -> f32 {
 /// or gemm adds in F32 in every layout.
 #[test]
 fn flex_f16_matmul_keeps_f16_partial_sums() {
-    let device = Default::default();
     let terms: Vec<f32> = [(1.0, 64), (2.0_f32.powi(-11), 384), (-1.0, 64)]
         .into_iter()
         .flat_map(|(term, count)| std::iter::repeat_n(term, count))
         .collect();
-    let depth = terms.len();
-    assert_eq!(depth, 512);
+    let ones = [1.0; 512];
     let (exact, lost) = (3.0 / 16.0, 0.0);
     for lanes in [1, 2, 4, 8, 16, 32, 64] {
         assert_eq!(lane_sum(&terms, lanes, DType::F32), exact, "{lanes} lanes");
         assert_eq!(lane_sum(&terms, lanes, DType::F16), lost, "{lanes} lanes");
     }
+    let step = 2.0_f32.powi(-10);
+    let pair = [&[1.0 + step, 1.0][..], &[1.0 + step, step / 2.0]];
+    let pair_terms = [(1.0 + step) * (1.0 + step), step / 2.0];
+    let once = f16::from_f32(lane_sum(&pair_terms, 1, DType::F32)).to_f32();
+    let twice = lane_sum(&pair_terms, 1, DType::F16);
+    assert_eq!([once, twice], [1.0 + 3.0 * step, 1.0 + 2.0 * step]);
+
     let widened = if gemm_adds_in_f16() { lost } else { exact };
-    for (rows, columns, f16_product) in [(1, 1, widened), (3, 3, widened), (1, 2, lost)] {
-        let left = Tensor::<Flex, 2>::from_data(
-            TensorData::new(terms.repeat(rows), [rows, depth]),
-            &device,
-        );
-        let right = Tensor::<Flex, 2>::from_data(
-            TensorData::new(vec![1.0_f32; depth * columns], [depth, columns]),
-            &device,
-        );
+    for (shape, transposed, f16_product) in [
+        ([1, 1], [false, false], widened),
+        ([3, 1], [false, false], widened),
+        ([1, 3], [false, true], widened),
+        ([3, 3], [false, false], widened),
+        ([1, 3], [false, false], lost),
+        ([3, 1], [true, false], lost),
+    ] {
+        let elements = shape[0] * shape[1];
+        let layout = format!("rows and columns {shape:?}, transposed operands {transposed:?}");
         for (dtype, expected) in [
             (DType::BF16, exact),
             (DType::F16, f16_product),
             (DType::F32, exact),
         ] {
-            let product = left
-                .clone()
-                .cast(dtype)
-                .matmul(right.clone().cast(dtype))
-                .cast(DType::F32)
-                .into_data()
-                .to_vec::<f32>()
-                .unwrap();
             assert_eq!(
-                product,
-                vec![expected; rows * columns],
-                "{dtype:?} [{rows}, {depth}] x [{depth}, {columns}]"
+                flex_product([&terms, &ones], shape, transposed, dtype),
+                vec![expected; elements],
+                "{dtype:?}, k = 512, {layout}"
             );
         }
+        assert_eq!(
+            flex_product(pair, shape, transposed, DType::F16),
+            vec![twice; elements],
+            "F16, k = 2, {layout}"
+        );
     }
 }
 
