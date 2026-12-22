@@ -15,7 +15,8 @@ mod checkpoint;
 mod load;
 /// DeepSeek-specific composition of the shared latent-attention primitives.
 pub mod mla;
-/// Executable DeepSeek decoder blocks, language-model graph, and compressed decode state.
+// Executable DeepSeek decoder blocks, language-model graph, and compressed decode state;
+// the module documents itself with `//!` so its intra-doc links resolve there.
 pub mod model;
 // Dependency-free schedule, routing, and latent-cache arithmetic (Verus-verified);
 // the module documents itself with `//!` so its intra-doc links resolve there.

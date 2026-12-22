@@ -810,7 +810,7 @@ fn metrics(p: &[f64], suffix: usize) -> Result<(f64, f64, f64)> {
 /// allow recovery outside [0, 1]. A negligible gap produces an absent value.
 fn recovery(patched: f64, clean: f64, corrupt: f64, threshold: f64) -> Option<f64> {
     let gap = clean - corrupt;
-    (gap.abs() > threshold).then(|| (patched - corrupt) / gap)
+    (gap.abs() > threshold).then_some((patched - corrupt) / gap)
 }
 /// Summarize count, arithmetic mean, and sample standard deviation in F64.
 ///
