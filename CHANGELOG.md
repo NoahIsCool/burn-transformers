@@ -496,11 +496,12 @@ code written against unreleased sources.
     have none, as Transformers does. They silently ran the V2-Lite preset's
     YaRN with factor 40, in the frequencies and in the softmax scale, even
     beside a stated `rope_theta`.
-  - Muse Glimmer files without `rope_parameters` silently ran the 30B preset's
-    base of 500,000, and a top-level `rope_theta` was ignored. As in the pinned
-    reference, the top-level base now applies when `rope_parameters` states
-    none, and a file without either uses 10,000. Bases in a stated
-    `layer_rope_theta` list are still used as they are.
+  - Muse Glimmer ignored a top-level `rope_theta`. Files with neither a
+    `rope_parameters` nor a `rope_scaling` key silently ran the 30B preset's
+    base of 500,000, and files whose mapping was `null` or stated no base ran
+    10,000. As in the pinned reference, the top-level base now applies when the
+    mapping states none, and a file without either uses 10,000. Bases in a
+    stated `layer_rope_theta` list are still used as they are.
 - DeltaNet: width-one convolutions, padding removed from convolution taps and
   history, PyTorch's thresholded softplus, and exact decay differences. The
   token-by-token recurrence read the wrong rows' decay and update strength

@@ -8,7 +8,7 @@
 | Upstream status, checked 2026-10-16 | **Open; no knob.** `gemm-common/src/gemm.rs` on `main` is byte-identical to 0.19.0 (blob `07626e2`; last push 2025-11-14), so the horizontal path is still gated only by `lhs_cs == 1 && rhs_rs == 1 && m * n <= 256`, and the gemv shortcuts only by shape and strides. File as a feature request with the patch, which applies to `main` unchanged. |
 | Repro | [`repros/gemm-layout-dependent-accumulation`](repros/gemm-layout-dependent-accumulation) |
 | Patch | [`patches/06-gemm-layout-dependent-accumulation.patch`](patches/06-gemm-layout-dependent-accumulation.patch) (against the gemm repository root, `gemm-common/src/gemm.rs`) |
-| Patch verified | Yes, on both architectures: x86-64 (BU SCC login node, Intel Xeon Gold 6242, AVX-512) 5 of 7 products layout-dependent unpatched and with the patch's default, 0 of 7 with the new setting (earlier round; not re-run since, as the patch and repro are unchanged); aarch64 (Apple M3 Max) 3 of 7 unpatched, 0 of 7 with the setting (re-run in this round) |
+| Patch verified | Yes, on both architectures: x86-64 (BU SCC login node, Intel Xeon Gold 6242, AVX-512) 5 of 7 products layout-dependent unpatched and with the patch's default, 0 of 7 with the new setting (earlier round; not re-run since, as the patch's code and the repro are unchanged); aarch64 (Apple M3 Max) 3 of 7 unpatched, 0 of 7 with the setting (re-run in this round) |
 | Workarounds an upstream fix removes | None needed for correctness; the crate's tests compare results across weight layouts to F32 rounding instead of bitwise (commit `fe9e795`, e.g. `src/models/gpt_oss/model_tests.rs`, `src/training_tests.rs`, `examples/burn_training.rs`), and `src/checkpoint/runtime/storage_order.rs` documents the reassociation |
 
 ## Issue draft
@@ -27,7 +27,8 @@ accumulates its `k` products, depends on the operands' strides:
 - all architectures: `n == 1` / `m == 1` products take `mixed_gemv_rowmajor` (lane-wise
   partial sums) or `mixed_gemv_colmajor` (one sequential pass over `k`) depending on the
   strides;
-- everything else runs the packed microkernel, which accumulates `k` in cache blocks.
+- everything else with `k > 2` runs the packed microkernel, which accumulates `k` in
+  cache blocks.
 
 So `A · B` and `A · B'`, where `B'` holds the same values as `B` in another layout, differ
 in the last bits. Frameworks that store weights either way (Burn keeps a checkpoint's

@@ -126,8 +126,9 @@ proptest::proptest! {
 ///
 /// Parsing a `Value` reads the marker's string as another JSON document. Before
 /// serde_json 1.0.157 each such document restarted the limit of 128 nested
-/// containers, so the 4,800 nested lists of this 27 kB file overflowed the
-/// stack and aborted the process (RUSTSEC-2026-0650).
+/// containers, so this 27 kB file nested 4,800 lists (RUSTSEC-2026-0650). In a
+/// debug build they overflowed a test thread's stack, which aborted the
+/// process; a release build accepted the file, so there the assertion fails.
 #[test]
 fn nested_raw_value_markers_are_refused() {
     let mut nested = String::from("1");
