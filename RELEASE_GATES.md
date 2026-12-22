@@ -79,7 +79,7 @@ Transformers 5.2.0 wheels and their provenance, so they error on any other
 host. `.github/workflows/ci.yml` lists those nine by test ID and skips only
 them on its clean runner; the source and package gates run all of them. The
 Nemotron-H record tests read files at the commits their evidence names, so
-they need the whole history (a shallow clone fails eight of them), and the
+they need the whole history (a shallow clone fails six of them), and the
 envelope derivation tests are skipped without NumPy, which CI installs.
 
 **Tiny reference goldens** run inside `cargo test`:
@@ -993,10 +993,10 @@ worktree, under the heavy-model lock except for the bundle-only tests.
   emulation and Transformers 5.2.0's own `eager_attention_forward` bit for
   bit. BF16 matched; F16 on Flex did not (10 of 120 probabilities and 45 of
   96 outputs on the Apple M3 Max of these runs), because Flex's F16 GEMM keeps
-  F16 partial sums: in every layout on a CPU with FP16 arithmetic, such as
-  this one, and in some layouts on every other CPU. So on inference Flex the
-  eager graph now forms its two F16 products from F32 operands (`90f6152`).
-  Metal's F16 products are F32 sums rounded once, and Metal's
+  F16 partial sums: in every layout on an AArch64 CPU with FP16 arithmetic,
+  such as this one, and in some layouts on every other CPU. So on inference
+  Flex the eager graph now forms its two F16 products from F32 operands
+  (`90f6152`). Metal's F16 products are F32 sums rounded once, and Metal's
   eager graph, Muse-Glimmer's half-precision default, equals Transformers'
   eager attention on the grid (ignored Metal tests); no gate profile changes.
   A torch 2.10.0 probe supplies the PyTorch evidence the eager-scale change
@@ -1007,7 +1007,7 @@ worktree, under the heavy-model lock except for the bundle-only tests.
   convolution sites (`f7b8d99`). Seven mutations, run in a scratch clone,
   each fail their test: either convolution call site reverted to
   `activation::silu`, either eager product formed by Flex's own F16 GEMM (on
-  a CPU with FP16 arithmetic; a test added later,
+  an AArch64 CPU with FP16 arithmetic; a test added later,
   `inference_flex_eager_products_are_f32_sums_in_every_layout`, detects both
   on every CPU), the softmax in the dtype, the dtype-rounded scale, and an
   F16 Gemma run reading the BF16 graphs.
@@ -1908,7 +1908,8 @@ The runner waives only these two unmaintained-package notices, not new warnings
 or vulnerabilities, with one narrow exception: advisories in crates that only
 Burn's optional Candle and LibTorch backends need. Those crates are in the
 lockfile but never compiled (`cargo tree --all-features --target all -e all -i
-<crate>` prints nothing for them), and they have no compatible fixed release:
+<crate>@<version>` finds nothing to print for them), and they have no compatible
+fixed release:
 
 - `zip 0.6.6` and `zip 7.2.0`: `RUSTSEC-2026-0367`, `-0368`, `-0369`, `-0429`,
   `-0545`, `-0546`, and `-0547`, fixed in `zip 9.0.0`, and `-0548`, fixed in
@@ -1928,7 +1929,7 @@ over the graph this crate actually builds with all of its own features
 (`deny.toml` lists the same two notices). On 2026-10-16 the connected audit in
 CI reported seven advisories in `quinn-proto 0.11.17` and `rustls 0.23.43`,
 reached through `cubecl-cpu`'s LLVM bundler download (the `cpu` feature); the
-lockfile now pins `quinn-proto 0.11.19` and `rustls 0.23.46`, the newest
+lockfile moved to `quinn-proto 0.11.19` and `rustls 0.23.46`, then the newest
 versions compatible with Rust 1.92. On 2026-12-21 it reported 24 more. Ten
 have compatible fixes, so the lockfile now pins `serde_json 1.0.157`,
 `url 2.5.9`, `rustls-webpki 0.103.17`, `webpki-roots 1.0.12`, `rustix 1.1.6`,

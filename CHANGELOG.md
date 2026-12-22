@@ -469,9 +469,12 @@ code written against unreleased sources.
 - RoPE: YaRN's wide correction ranges follow Transformers' `d - 1` clamp;
   configs carrying both `rope_type` and `type` are accepted when they agree;
   Gemma 3 RoPE mappings saved by Transformers 5.2 load.
-- RoPE settings are read wherever a `config.json` states them, and settings
-  that it leaves out are no longer filled in from a model preset. The released
-  checkpoints' own files state their settings and are unaffected.
+- GPT-NeoX, Qwen3-MoE, DeepSeek-V2, and Muse Glimmer read their RoPE base from
+  the nested mapping or from the top-level key, and RoPE settings that a file
+  leaves out are no longer filled in from a model preset. The files of the
+  checkpoints that this crate pins state their settings and are unaffected. The
+  `language_config` of DeepSeek-VL2 and VL2-small states none, so it now gets
+  default RoPE, as in DeepSeek's own code, instead of V2-Lite's YaRN.
   - GPT-NeoX ignored `rope_parameters`, where Transformers 5.x writes these
     settings (4.x: `rope_scaling`). Such files loaded without an error and ran
     with a quarter of each head rotated, base 10,000, and no scaling. Nested
@@ -488,9 +491,11 @@ code written against unreleased sources.
     translator, new since 0.1.0, refused them, because the parsers had filled
     the absent top-level `rope_theta` with 10,000, which contradicted the
     nested value.
-  - DeepSeek-V2 files without RoPE keys use default RoPE with base 10,000, as
-    Transformers does. They silently ran the V2-Lite preset's YaRN with factor
-    40, in the frequencies and in the softmax scale.
+  - DeepSeek-V2 files with neither a `rope_scaling` nor a `rope_parameters` key
+    use default RoPE with their top-level `rope_theta`, or base 10,000 if they
+    have none, as Transformers does. They silently ran the V2-Lite preset's
+    YaRN with factor 40, in the frequencies and in the softmax scale, even
+    beside a stated `rope_theta`.
   - Muse Glimmer files without `rope_parameters` silently ran the 30B preset's
     base of 500,000, and a top-level `rope_theta` was ignored. As in the pinned
     reference, the top-level base now applies when `rope_parameters` states
@@ -981,7 +986,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 - A new test runs both matrix products of the eager attention graph on Flex
   with operands whose F16 partial sums show on every CPU. It fails when either
   call site leaves its F16 product to Flex; the eager-attention grid detects
-  that only on a CPU with FP16 arithmetic.
+  that only on an AArch64 CPU with FP16 arithmetic.
 - CI's tooling job checks out the whole history and installs the reference
   environment's NumPy, so the Nemotron-H record tests and the envelope
   derivation tests run there. The source also satisfies the Clippy and rustdoc

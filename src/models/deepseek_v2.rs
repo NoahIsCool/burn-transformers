@@ -177,8 +177,8 @@ pub struct DeepseekV2Config {
 impl Default for DeepseekV2Config {
     /// Supplies the pinned DeepSeek-V2-Lite topology used by the v1 acceptance target.
     ///
-    /// This includes V2-Lite's YaRN setting, which a `config.json` without RoPE
-    /// keys does not get (see [`DeepseekV2Config::rope_scaling`]).
+    /// This includes V2-Lite's YaRN setting, which a `config.json` without a RoPE
+    /// mapping does not get (see [`DeepseekV2Config::rope_scaling`]).
     fn default() -> Self {
         Self {
             model_type: "deepseek_v2".into(),
