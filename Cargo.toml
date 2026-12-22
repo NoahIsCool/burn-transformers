@@ -96,7 +96,9 @@ burn = { version = "=0.21.0", default-features = false }
 burn-flex = { version = "=0.21.0", default-features = false, optional = true }
 burn-store = { version = "=0.21.0", default-features = false, features = ["burnpack", "memmap"] }
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.149", features = ["float_roundtrip", "raw_value"] }
+# With `raw_value`, releases before 1.0.157 let a crafted config.json overflow the
+# stack (RUSTSEC-2026-0650), and dependents do not use this crate's lockfile.
+serde_json = { version = "1.0.157", features = ["float_roundtrip", "raw_value"] }
 safetensors = { version = "=0.7.0", default-features = false, features = ["std"] }
 sha2 = "=0.10.9"
 thiserror = "2.0.18"

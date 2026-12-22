@@ -671,7 +671,10 @@ code written against unreleased sources.
   two yanked releases (`serde 1.0.229` and `pin-project-lite 0.2.17`). The
   other 14 are in `zip` and `zstd-safe` versions that no feature of this crate
   compiles; only the whole-lockfile scan waives them
-  ([policy](RELEASE_GATES.md#dependency-policy)).
+  ([policy](RELEASE_GATES.md#dependency-policy)). The minimum `serde_json` is
+  now 1.0.157 (was 1.0.149), because a crafted `config.json` could overflow the
+  stack with earlier releases (`RUSTSEC-2026-0650`), and projects that use this
+  crate resolve their own versions.
 
 ### Performance
 
