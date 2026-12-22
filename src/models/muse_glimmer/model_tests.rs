@@ -613,10 +613,14 @@ fn stress_muse_32k_attention_envelope_on_metal() {
     )
     .expect("audit all global chunks");
     assert_eq!(global_chunks.len(), 512);
-    assert!(
-        global_chunks
-            .iter()
-            .all(|chunk| chunk.plane_elements == MUSE_32K_STRESS_PLANE_LIMIT)
+    // Causal trimming: a chunk ending at row `end` scores only keys `0..end`, so
+    // only the last chunk reaches the ceiling.
+    assert!(global_chunks.iter().all(|chunk| {
+        chunk.plane_shape == [1, MUSE_32K_STRESS_HEADS, 64, chunk.query_range.end]
+    }));
+    assert_eq!(
+        global_chunks.last().unwrap().plane_elements,
+        MUSE_32K_STRESS_PLANE_LIMIT
     );
     assert_contiguous_query_coverage(&global_chunks, MUSE_32K_STRESS_SEQUENCE);
 
@@ -887,8 +891,9 @@ fn stress_muse_32k_attention_envelope_on_metal() {
             .map(|chunk| chunk.plane_shape)
             .collect::<Vec<_>>(),
         [
-            [1, MUSE_32K_STRESS_HEADS, 64, MUSE_32K_STRESS_SEQUENCE,],
-            [1, MUSE_32K_STRESS_HEADS, 1, MUSE_32K_STRESS_SEQUENCE,],
+            // The first 64 rows stop one short of the last key.
+            [1, MUSE_32K_STRESS_HEADS, 64, MUSE_32K_STRESS_SEQUENCE - 1],
+            [1, MUSE_32K_STRESS_HEADS, 1, MUSE_32K_STRESS_SEQUENCE],
         ]
     );
     let global_projection = metal_32k_global_projection(GLOBAL_QUERY_ROWS, &device);
@@ -972,7 +977,7 @@ fn stress_muse_32k_attention_envelope_on_metal() {
     }
     <Metal as Backend>::sync(&device).expect("synchronize sliding stress attention");
     eprintln!(
-        "synthetic Muse 32K Metal envelope passed: global={}x[1,32,64,32768], local={} chunks with peak {} elements; this is not full 30B 32K acceptance",
+        "synthetic Muse 32K Metal envelope passed: global={} chunks up to [1,32,64,32768], local={} chunks with peak {} elements; this is not full 30B 32K acceptance",
         global_chunks.len(),
         local_chunks.len(),
         local_chunks
@@ -1095,8 +1100,11 @@ fn pinned_eager_last_query(projection: &MuseAttentionProjection<Metal>) -> Tenso
         0..METAL_ATTENTION_SEQUENCE,
         0..METAL_ATTENTION_HEAD_DIM,
     ]);
-    let scores =
-        query.matmul(key.swap_dims(2, 3)) * (METAL_ATTENTION_HEAD_DIM as f64).sqrt().recip();
+    // PyTorch keeps the Python-float scale unrounded and rounds each F16 score
+    // once. Burn 0.21 would round the scalar to F16 first, so scale in F32.
+    let scores = (query.matmul(key.swap_dims(2, 3)).cast(DType::F32)
+        * (METAL_ATTENTION_HEAD_DIM as f64).sqrt().recip())
+    .cast(DType::F16);
     let probabilities =
         burn::tensor::activation::softmax(scores.cast(DType::F32), 3).cast(DType::F16);
     probabilities.matmul(value)

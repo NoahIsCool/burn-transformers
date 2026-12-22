@@ -987,6 +987,10 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   with operands whose F16 partial sums show on every CPU. It fails when either
   call site leaves its F16 product to Flex; the eager-attention grid detects
   that only on an AArch64 CPU with FP16 arithmetic.
+- Two ignored Metal tests of Muse Glimmer's attention pass again; the attention
+  code is unchanged. They still expected the graph from before two October
+  changes: every global chunk scoring all 32,768 keys, and a score scale
+  rounded to F16.
 - CI's tooling job checks out the whole history and installs the reference
   environment's NumPy, so the Nemotron-H record tests and the envelope
   derivation tests run there. The source also satisfies the Clippy and rustdoc
