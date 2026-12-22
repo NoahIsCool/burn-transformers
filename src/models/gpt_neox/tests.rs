@@ -25,7 +25,7 @@ fn config() -> GptNeoXConfig {
         num_hidden_layers: 2,
         num_attention_heads: 2,
         intermediate_size: 12,
-        rotary_pct: 0.5,
+        rotary_pct: Some(0.5),
         max_position_embeddings: 16,
         ..Default::default()
     }
@@ -286,7 +286,7 @@ fn invalid_inputs_and_unsupported_choices_return_contextual_errors() {
     );
     assert!(
         GptNeoXConfig {
-            rotary_pct: 0.25,
+            rotary_pct: Some(0.25),
             ..config()
         }
         .validate()
@@ -517,7 +517,7 @@ fn reinit_policy_resets_every_layer_norm() {
         num_hidden_layers: 2,
         num_attention_heads: 2,
         intermediate_size: 12,
-        rotary_pct: 0.5,
+        rotary_pct: Some(0.5),
         max_position_embeddings: 16,
         ..GptNeoXConfig::default()
     };

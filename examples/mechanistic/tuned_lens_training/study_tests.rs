@@ -11,7 +11,7 @@ fn tiny_lens() -> Lens<B> {
             intermediate_size: 8,
             num_attention_heads: 1,
             num_hidden_layers: 1,
-            rotary_pct: 1.0,
+            rotary_pct: Some(1.0),
             ..Default::default()
         },
         &device,
