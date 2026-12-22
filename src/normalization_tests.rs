@@ -574,14 +574,15 @@ proptest::proptest! {
 ///
 /// In the row `[3, 0.2, 1]` the last unit-RMS value lies next to the midpoint
 /// of the F16 values `0.54638672` and `0.546875`. Adding the squares from the
-/// left puts the F32 value below the midpoint, adding them from the right
-/// puts it above. The weight `1.5` turns the one unit between the two rounded
-/// values into one and a half, and rounding the products makes that two. (No
-/// weight makes it more: the factor `|w|`, counted in units of the product,
-/// stays below two.) The rounded F64 value agrees with the second order, so a
-/// tolerance of one unit around it rejects the first, which is Flex's order
-/// for fewer than four entries on every CPU. In CI a random row of 88 entries
-/// failed the same way.
+/// left puts the F32 value one F32 unit below the midpoint, so it rounds
+/// down. Adding them from the right puts it on the midpoint, a tie that rounds
+/// up to `0.546875`, the even one of the two. The weight `1.5` turns the one
+/// unit between the two rounded values into one and a half, and rounding the
+/// products makes that two. (No weight makes it more: the factor `|w|`,
+/// counted in units of the product, stays below two.) The F64 value, rounded
+/// to F32 and then to F16, agrees with the second order, so a tolerance of one
+/// unit around it rejects the first, which is Flex's order for fewer than four
+/// entries on every CPU. In CI a random row of 88 entries failed the same way.
 #[test]
 fn rms_norm_outputs_of_two_summation_orders_are_allowed_two_units_apart() {
     let dtype = DType::F16;
@@ -592,10 +593,11 @@ fn rms_norm_outputs_of_two_summation_orders_are_allowed_two_units_apart() {
         &[1.5; 3],
     );
     let [a, b, c] = [0, 1, 2].map(|index: usize| norm.row[index] * norm.row[index]);
-    let outputs = [(a + b) + c, (c + b) + a].map(|sum| {
-        let unit = norm.row[2] / (sum / 3.0 + HalfNorm::EPSILON as f32).sqrt();
-        round_half(dtype, round_half(dtype, unit) * norm.weight[2])
-    });
+    let units = [(a + b) + c, (c + b) + a]
+        .map(|sum| norm.row[2] / (sum / 3.0 + HalfNorm::EPSILON as f32).sqrt());
+    let midpoint = (0.546_386_7_f32 + 0.546_875) / 2.0;
+    assert_eq!(units, [midpoint.next_down(), midpoint]);
+    let outputs = units.map(|unit| round_half(dtype, round_half(dtype, unit) * norm.weight[2]));
     assert_eq!(outputs, [0.819_335_94, 0.820_312_5]);
     assert_eq!(units_apart(dtype, outputs[0], outputs[1]), 2);
     assert_eq!(norm.reference(0.0, round_half)[2], outputs[1]);
@@ -620,6 +622,8 @@ fn rms_norm_outputs_of_both_bf16_casts_are_allowed_two_units_apart() {
     let dtype = DType::BF16;
     let norm = HalfNorm::new(dtype, Convention::RoundThenScale, &[3.0, 111.0], &[1.5; 2]);
     let unit = 3.0 / ((9.0 + 12_321.0) / 2.0 + HalfNorm::EPSILON as f32).sqrt();
+    let midpoint = (0.038_085_938_f32 + 0.038_330_078) / 2.0;
+    assert_eq!(unit.to_bits() - midpoint.to_bits(), 7);
     let outputs = [round_half_truncated(dtype, unit), round_half(dtype, unit)]
         .map(|unit| round_half(dtype, unit * 1.5));
     assert_eq!(outputs, [0.057_128_906, 0.057_617_188]);
