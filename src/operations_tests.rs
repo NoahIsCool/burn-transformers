@@ -1665,13 +1665,15 @@ fn flex_product(
 ///
 /// - With `k = 2`, the first product is rounded before the second is added,
 ///   in every layout.
-/// - With `k >= 3`, two layouts are rounded after every term, because gemm
-///   adds one term to all elements of the F16 output, then the next term: one
-///   row times a row-major matrix of several columns (attention probabilities
-///   times values for a single query), and a column-major matrix, such as a
+/// - With `k >= 3`, some products with a single row or column are rounded
+///   after every term, because gemm adds one term to all elements of the F16
+///   output, then the next term. Two of them are tested here: one row times a
+///   row-major matrix of several columns (attention probabilities times
+///   values for a single query), and a column-major matrix, such as a
 ///   transposed view, times one column.
 /// - With `k >= 3`, a row-major matrix times one contiguous column, and one
-///   contiguous row times a column-major matrix, are rounded once.
+///   contiguous row times a column-major matrix of several columns, are
+///   rounded once.
 /// - With `k >= 3`, several rows times several columns are rounded once per
 ///   cache block of terms, and up to 512 terms are one block.
 ///
