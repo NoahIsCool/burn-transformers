@@ -991,6 +991,9 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   code is unchanged. They still expected the graph from before two October
   changes: every global chunk scoring all 32,768 keys, and a score scale
   rounded to F16.
+- The test of the chat-template guard's nesting limits runs on a 16 MiB stack.
+  In an unoptimized build it needed about 1.9 of the 2 MiB that a test thread
+  has, and the exact amount depends on the compiler.
 - CI's tooling job checks out the whole history and installs the reference
   environment's NumPy, so the Nemotron-H record tests and the envelope
   derivation tests run there. The source also satisfies the Clippy and rustdoc
