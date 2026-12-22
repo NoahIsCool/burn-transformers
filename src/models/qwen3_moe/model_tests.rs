@@ -1260,8 +1260,9 @@ fn activation_catalog_names_router_and_dense_points() {
         .collect::<Vec<_>>();
     assert_eq!(names.first().unwrap(), "decoder.embedding");
     assert_eq!(names.last().unwrap(), "decoder.final_norm");
-    assert!(names.contains(&"decoder.layers.0.mlp.pre_activation".to_string()));
-    assert!(!names.contains(&"decoder.layers.0.mlp.router_logits".to_string()));
+    let listed = |point: &str| names.iter().any(|name| name == point);
+    assert!(listed("decoder.layers.0.mlp.pre_activation"));
+    assert!(!listed("decoder.layers.0.mlp.router_logits"));
     for layer in [1, 2] {
         let router = format!("decoder.layers.{layer}.mlp.router_logits");
         let weights = format!("decoder.layers.{layer}.mlp.router_weights");
