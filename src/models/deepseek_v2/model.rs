@@ -94,7 +94,7 @@ fn rope_context(config: &DeepseekV2Config) -> RopeContext {
         config.qk_rope_head_dim,
         config.max_position_embeddings,
     )
-    .with_rope_theta(Some(config.rope_theta))
+    .with_rope_theta(config.rope_theta)
     .with_partial_rotary(PartialRotary::FullHeadOnly)
     .with_yarn_mscale_convention(YarnMscaleConvention::DeepSeekReference)
     .with_softmax_mscale(SoftmaxMscale::MscaleAllDimSquared)
@@ -104,6 +104,9 @@ fn rope_context(config: &DeepseekV2Config) -> RopeContext {
 ///
 /// Returns the executable [`RopeConfig`] and the softmax scale
 /// `m(f, mscale_all_dim)^2 / sqrt(qk_nope_head_dim + qk_rope_head_dim)`.
+/// Without RoPE metadata this is default RoPE with base 10,000 and
+/// `m = 1`. Configuration validation runs this translation too, so a
+/// validated configuration always translates.
 ///
 /// # Errors
 ///

@@ -99,10 +99,21 @@ pub struct DeepseekV2Config {
     pub v_head_dim: usize,
     /// Router's top-k/group-selection method.
     pub topk_method: DeepseekTopKMethod,
-    /// Number of equally sized expert groups.
-    pub n_group: usize,
+    /// Number of equally sized expert groups, or `None` when the file states none.
+    ///
+    /// Only the group-limited methods read the groups. A greedy file may
+    /// therefore leave them out or write `null`, which is what Transformers
+    /// saves for its own default. An absent key does not take the V2-Lite
+    /// preset: a group-limited file that lacks its groups must be refused, not
+    /// run with a single group, which would be plain greedy selection.
+    #[serde(default)]
+    pub n_group: Option<usize>,
     /// Number of groups eligible for a token under group-limited routing.
-    pub topk_group: usize,
+    ///
+    /// Absent and `null` keys are `None`, as for [`Self::n_group`]. It cannot
+    /// exceed that count when the file states one.
+    #[serde(default)]
+    pub topk_group: Option<usize>,
     /// Routed experts selected per token.
     pub num_experts_per_tok: usize,
     /// Frequency of MoE blocks after the initial dense prefix.
@@ -131,10 +142,22 @@ pub struct DeepseekV2Config {
     pub pretraining_tp: usize,
     /// Whether input embedding and output projection are tied.
     pub tie_word_embeddings: bool,
-    /// Base RoPE theta before optional YaRN scaling.
-    pub rope_theta: f64,
-    /// Scaling parameters, serialized by DeepSeek-V2 as `rope_scaling`.
-    #[serde(alias = "rope_parameters")]
+    /// Top-level rotary base before optional scaling, as DeepSeek's own files write it.
+    ///
+    /// Transformers 5.x states the base only inside the RoPE mapping, so an
+    /// absent key stays `None` instead of being filled with a preset number: a
+    /// preset would look like a second, contradicting statement. With neither
+    /// key the base is 10,000, as in the reference. `None` is not serialized,
+    /// because the reference cannot run a `null` base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rope_theta: Option<f64>,
+    /// RoPE mapping: `rope_scaling` in DeepSeek's files, `rope_parameters` in Transformers 5.x.
+    ///
+    /// The field-level default makes an absent key `None`, which is default
+    /// RoPE as in the reference. The container default would fill in the YaRN
+    /// setting of the V2-Lite preset, and a model that never asked for scaling
+    /// would silently run with it.
+    #[serde(default, alias = "rope_parameters")]
     pub rope_scaling: Option<RopeParameters>,
     /// Whether MLA projection matrices contain bias.
     pub attention_bias: bool,
@@ -152,6 +175,9 @@ pub struct DeepseekV2Config {
 
 impl Default for DeepseekV2Config {
     /// Supplies the pinned DeepSeek-V2-Lite topology used by the v1 acceptance target.
+    ///
+    /// This includes V2-Lite's YaRN setting, which a `config.json` without RoPE
+    /// keys does not get (see [`DeepseekV2Config::rope_scaling`]).
     fn default() -> Self {
         Self {
             model_type: "deepseek_v2".into(),
@@ -172,8 +198,8 @@ impl Default for DeepseekV2Config {
             qk_rope_head_dim: 64,
             v_head_dim: 128,
             topk_method: DeepseekTopKMethod::Greedy,
-            n_group: 1,
-            topk_group: 1,
+            n_group: Some(1),
+            topk_group: Some(1),
             num_experts_per_tok: 6,
             moe_layer_freq: 1,
             first_k_dense_replace: 1,
@@ -188,7 +214,7 @@ impl Default for DeepseekV2Config {
             use_cache: true,
             pretraining_tp: 1,
             tie_word_embeddings: false,
-            rope_theta: 10_000.0,
+            rope_theta: None,
             rope_scaling: Some(RopeParameters {
                 rope_type: super::config::RopeType::Yarn,
                 factor: Some(40.0),
@@ -227,10 +253,37 @@ impl DeepseekV2Config {
     pub fn is_moe_layer(&self, layer_index: usize) -> bool {
         plan::sparse_layer(layer_index, self.first_k_dense_replace, self.moe_layer_freq)
     }
+
+    /// Returns `(n_group, topk_group)`, which group-limited routing cannot do without.
+    ///
+    /// # Errors
+    ///
+    /// Names the first of the two fields that the configuration does not state.
+    pub(crate) fn routing_groups(&self) -> Result<(usize, usize), ConfigError> {
+        let required = |field, value: Option<usize>| {
+            value.ok_or_else(|| {
+                ConfigError::new(
+                    "deepseek_v2",
+                    field,
+                    "is required by group-limited expert selection",
+                )
+            })
+        };
+        Ok((
+            required("n_group", self.n_group)?,
+            required("topk_group", self.topk_group)?,
+        ))
+    }
 }
 
 impl Validate for DeepseekV2Config {
     /// Checks MLA ranks, head spaces, expert grouping/cadence, YaRN, and tokens.
+    ///
+    /// RoPE is checked twice. The range checks name the serialized field that
+    /// holds an impossible value. The same strict translation as in the graph
+    /// constructor then runs, reported at `rope_scaling`, so that a file whose
+    /// RoPE settings contradict each other is refused when it is read and not
+    /// when the model is built.
     fn validate(&self) -> Result<(), ConfigError> {
         /// Family identifier attached to configuration validation errors.
         const FAMILY: &str = "deepseek_v2";
@@ -283,12 +336,24 @@ impl Validate for DeepseekV2Config {
                 self.num_key_value_heads,
             )?;
         }
+        // Greedy selection never reads the groups. Without a group count every
+        // expert is eligible, which the checks below express as one group of
+        // all experts. A `topk_group` stated alone has no count to exceed, so it
+        // is capped at that one group and only has to be nonzero. Groups that
+        // are stated together are checked under every method.
+        let (groups, top_groups) = match (self.topk_method, self.n_group) {
+            (DeepseekTopKMethod::Greedy, None) => (1, self.topk_group.unwrap_or(1).min(1)),
+            (DeepseekTopKMethod::Greedy, Some(groups)) => {
+                (groups, self.topk_group.unwrap_or(groups))
+            }
+            _ => self.routing_groups()?,
+        };
         for (field, value) in [
             ("n_shared_experts", self.n_shared_experts),
             ("n_routed_experts", self.n_routed_experts),
             ("num_experts_per_tok", self.num_experts_per_tok),
-            ("n_group", self.n_group),
-            ("topk_group", self.topk_group),
+            ("n_group", groups),
+            ("topk_group", top_groups),
             ("ep_size", self.ep_size),
         ] {
             nonzero(FAMILY, field, value)?;
@@ -299,7 +364,7 @@ impl Validate for DeepseekV2Config {
             "n_routed_experts",
             self.n_routed_experts,
             "n_group",
-            self.n_group,
+            groups,
         )?;
         if self.num_experts_per_tok > self.n_routed_experts {
             return Err(ConfigError::new(
@@ -308,7 +373,7 @@ impl Validate for DeepseekV2Config {
                 "cannot exceed n_routed_experts",
             ));
         }
-        if self.topk_group > self.n_group {
+        if top_groups > groups {
             return Err(ConfigError::new(
                 FAMILY,
                 "topk_group",
@@ -316,7 +381,7 @@ impl Validate for DeepseekV2Config {
             ));
         }
         // Verified: exactly `(n_routed_experts / n_group) * topk_group`.
-        let eligible = plan::eligible_experts(self.n_routed_experts, self.n_group, self.topk_group)
+        let eligible = plan::eligible_experts(self.n_routed_experts, groups, top_groups)
             .ok_or_else(|| {
                 ConfigError::new(
                     FAMILY,
@@ -363,7 +428,9 @@ impl Validate for DeepseekV2Config {
         positive_finite(FAMILY, "routed_scaling_factor", self.routed_scaling_factor)?;
         positive_finite(FAMILY, "initializer_range", self.initializer_range)?;
         positive_finite(FAMILY, "rms_norm_eps", self.rms_norm_eps)?;
-        positive_finite(FAMILY, "rope_theta", self.rope_theta)?;
+        if let Some(theta) = self.rope_theta {
+            positive_finite(FAMILY, "rope_theta", theta)?;
+        }
         probability(FAMILY, "attention_dropout", self.attention_dropout)?;
         if !self.aux_loss_alpha.is_finite() || self.aux_loss_alpha < 0.0 {
             return Err(ConfigError::new(
@@ -376,7 +443,7 @@ impl Validate for DeepseekV2Config {
             FAMILY,
             self.qk_rope_head_dim,
             self.max_position_embeddings,
-            Some(self.rope_theta),
+            self.rope_theta,
         )?;
         token_ids(
             FAMILY,
@@ -396,6 +463,8 @@ impl Validate for DeepseekV2Config {
             self.eos_token_id.as_ref(),
             self.vocab_size,
         )?;
+        model::rope_and_softmax_scale(self)
+            .map_err(|error| ConfigError::new(FAMILY, "rope_scaling", error.to_string()))?;
         Ok(())
     }
 }

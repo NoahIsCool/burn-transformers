@@ -1,6 +1,12 @@
 //! DeepSeek-V2 configuration defaults, sparse routing constraints, and checked dimension boundaries.
 
-use super::*;
+use serde_json::{Value, json};
+
+use super::{model::rope_and_softmax_scale, *};
+use crate::{
+    models::config::{ConfigLoadError, RopeType, yarn_mscale},
+    position::{RopeConfig, RotaryFrequencies, YarnConfig},
+};
 
 /// The default V2-Lite dimensions, expert counts, direct queries, and YaRN policy validate together.
 #[test]
@@ -35,8 +41,8 @@ fn lite_checkpoint_may_omit_query_lora() {
 fn routing_groups_must_offer_enough_experts() {
     let config = DeepseekV2Config {
         n_routed_experts: 8,
-        n_group: 4,
-        topk_group: 1,
+        n_group: Some(4),
+        topk_group: Some(1),
         num_experts_per_tok: 3,
         ..DeepseekV2Config::default()
     };
@@ -145,7 +151,7 @@ fn each_topology_rule_names_its_field_and_reason() {
         ),
         (
             DeepseekV2Config {
-                n_group: 5,
+                n_group: Some(5),
                 ..base()
             },
             "n_routed_experts",
@@ -161,7 +167,7 @@ fn each_topology_rule_names_its_field_and_reason() {
         ),
         (
             DeepseekV2Config {
-                topk_group: 2,
+                topk_group: Some(2),
                 ..base()
             },
             "topk_group",
@@ -209,11 +215,19 @@ fn each_topology_rule_names_its_field_and_reason() {
         ),
         (
             DeepseekV2Config {
-                rope_theta: 0.5,
+                rope_theta: Some(0.5),
                 ..base()
             },
             "rope_theta",
             "must be finite and at least one",
+        ),
+        (
+            DeepseekV2Config {
+                rope_theta: Some(0.0),
+                ..base()
+            },
+            "rope_theta",
+            "must be finite and greater than zero",
         ),
         (
             DeepseekV2Config {
@@ -271,4 +285,309 @@ fn sparse_cadence_starts_after_the_dense_prefix() {
         .filter(|&layer| config.is_moe_layer(layer))
         .collect::<Vec<_>>();
     assert_eq!(sparse, [2, 4]);
+}
+
+/// Transformers 5.2.0 `DeepseekV2RotaryEmbedding.inv_freq` at `qk_rope_head_dim = 8`, theta `10^4`.
+///
+/// Default RoPE, `theta^(-2i/8)` for `i` in `0..4`. The reference gives these
+/// values for a config without any RoPE key, with `rope_scaling: null`, and
+/// with `rope_parameters: null`.
+const DEFAULT_FREQUENCIES_10_000: [f32; 4] = [1.0, 0.1, 0.01, 0.001];
+
+/// The same reference frequencies of default RoPE with theta `10^6`.
+const DEFAULT_FREQUENCIES_1_000_000: [f32; 4] = [1.0, 0.031_622_78, 0.001, 3.162_277_4e-5];
+
+/// The same reference frequencies under V2-Lite's YaRN (factor 40), theta `10^4`.
+const YARN_FREQUENCIES_10_000: [f32; 4] = [1.0, 0.1, 0.005_125, 2.5e-5];
+
+/// The same reference frequencies under V2-Lite's YaRN (factor 40), theta `10^6`.
+const YARN_FREQUENCIES_1_000_000: [f32; 4] = [1.0, 0.016_206_674, 2.5e-5, 7.905_694e-7];
+
+/// V2-Lite's YaRN settings with the given extra keys (the algorithm name and the base).
+fn yarn_keys(extra: Value) -> Value {
+    let mut keys = json!({
+        "factor": 40,
+        "original_max_position_embeddings": 4096,
+        "beta_fast": 32,
+        "beta_slow": 1,
+        "mscale": 0.707,
+        "mscale_all_dim": 0.707,
+    });
+    keys.as_object_mut()
+        .expect("YaRN keys are an object")
+        .extend(extra.as_object().expect("extra keys are an object").clone());
+    keys
+}
+
+/// Reads a V2-Lite `config.json` whose only RoPE keys are the ones in `rope`.
+///
+/// The rotary sub-head is eight wide, which gives four frequencies. The preset
+/// leaves the top-level base unset and therefore unwritten. Its YaRN mapping is
+/// removed before `rope` is added, because a key that is absent (not one
+/// holding a default) is what these tests are about.
+fn read_with_rope(rope: Value) -> Result<DeepseekV2Config, ConfigLoadError> {
+    let mut document = serde_json::to_value(DeepseekV2Config {
+        qk_rope_head_dim: 8,
+        ..DeepseekV2Config::default()
+    })
+    .expect("the V2-Lite topology serializes");
+    let keys = document.as_object_mut().expect("a config is an object");
+    assert!(!keys.contains_key("rope_theta"), "an unset base is written");
+    keys.remove("rope_scaling").expect("a serialized RoPE key");
+    keys.extend(rope.as_object().expect("RoPE keys are an object").clone());
+    DeepseekV2Config::from_json_str(&document.to_string())
+}
+
+/// Asserts the rotary frequencies and the softmax scale that the graph would use.
+///
+/// Frequencies agree with the reference to a relative `1e-6`. The softmax scale
+/// is `1/sqrt(d_qk)`, times `m(40, 0.707)^2` under YaRN, which is the second
+/// place where an unwanted YaRN preset changes the attention scores.
+fn assert_rope(config: &DeepseekV2Config, expected: &[f32; 4], yarn: bool, case: &str) {
+    let (rope, scale) =
+        rope_and_softmax_scale(config).unwrap_or_else(|error| panic!("{case}: {error}"));
+    let frequencies = RotaryFrequencies::new(rope, 1).expect("rotary frequencies");
+    assert_eq!(frequencies.inverse().len(), expected.len(), "{case}");
+    for (&actual, &expected) in frequencies.inverse().iter().zip(expected) {
+        assert!(
+            ((actual - expected) / expected).abs() <= 1e-6,
+            "{case}: {actual} instead of {expected}"
+        );
+    }
+    assert_eq!(frequencies.amplitude(), 1.0, "{case}");
+    let correction = if yarn {
+        yarn_mscale(40.0, 0.707).powi(2)
+    } else {
+        1.0
+    };
+    let expected = (config.qk_head_dim() as f64).sqrt().recip() * correction;
+    assert!(
+        (scale - expected).abs() <= 1e-15,
+        "{case}: softmax scale {scale} instead of {expected}"
+    );
+}
+
+/// Every way a file states its RoPE gives the reference's frequencies, also when re-saved.
+///
+/// Regressions, both from filling an absent key with the V2-Lite preset: a
+/// file without RoPE keys silently ran YaRN with factor 40, where the
+/// reference runs default RoPE; and the preset top-level base contradicted the
+/// nested one that Transformers 5.x writes, so such a model could not be built.
+#[test]
+fn every_rope_layout_gives_the_reference_rope() {
+    for (case, rope, expected, yarn) in [
+        ("no RoPE key", json!({}), &DEFAULT_FREQUENCIES_10_000, false),
+        (
+            "null rope_scaling",
+            json!({"rope_scaling": null}),
+            &DEFAULT_FREQUENCIES_10_000,
+            false,
+        ),
+        (
+            "null rope_parameters",
+            json!({"rope_parameters": null}),
+            &DEFAULT_FREQUENCIES_10_000,
+            false,
+        ),
+        (
+            "nested mapping without a theta",
+            json!({"rope_parameters": {"rope_type": "default"}}),
+            &DEFAULT_FREQUENCIES_10_000,
+            false,
+        ),
+        (
+            "nested theta only",
+            json!({"rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000.0}}),
+            &DEFAULT_FREQUENCIES_1_000_000,
+            false,
+        ),
+        (
+            "top-level theta only",
+            json!({"rope_theta": 1_000_000, "rope_scaling": null}),
+            &DEFAULT_FREQUENCIES_1_000_000,
+            false,
+        ),
+        (
+            "equal nested and top-level thetas",
+            json!({
+                "rope_theta": 1_000_000.0,
+                "rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000.0},
+            }),
+            &DEFAULT_FREQUENCIES_1_000_000,
+            false,
+        ),
+        (
+            "YaRN under its legacy type key",
+            json!({"rope_theta": 10_000, "rope_scaling": yarn_keys(json!({"type": "yarn"}))}),
+            &YARN_FREQUENCIES_10_000,
+            true,
+        ),
+        (
+            "YaRN without a theta",
+            json!({"rope_scaling": yarn_keys(json!({"rope_type": "yarn"}))}),
+            &YARN_FREQUENCIES_10_000,
+            true,
+        ),
+        (
+            "YaRN with a nested theta",
+            json!({
+                "rope_parameters":
+                    yarn_keys(json!({"rope_type": "yarn", "rope_theta": 1_000_000.0})),
+            }),
+            &YARN_FREQUENCIES_1_000_000,
+            true,
+        ),
+    ] {
+        let config = read_with_rope(rope).unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_rope(&config, expected, yarn, case);
+
+        let saved = serde_json::to_string(&config).expect("a parsed config serializes");
+        let reread = DeepseekV2Config::from_json_str(&saved)
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(reread, config, "{case}");
+        assert_rope(&reread, expected, yarn, case);
+    }
+}
+
+/// A configuration without a top-level base is saved without that key, not with `null`.
+///
+/// Transformers 5.2.0 takes 10,000 for an absent key, but it keeps an explicit
+/// `null`. If the file has no nested base either, building the model then fails
+/// with a `TypeError`, because `None` cannot be raised to a power. A file
+/// without a base used to be saved again with the number 10,000, so its saved
+/// form must stay readable.
+#[test]
+fn an_unset_rope_base_is_not_serialized() {
+    for (rope_theta, saved) in [(None, None), (Some(1_000_000.0), Some(json!(1_000_000.0)))] {
+        let config = DeepseekV2Config {
+            rope_theta,
+            ..DeepseekV2Config::default()
+        };
+        let document = serde_json::to_value(config).expect("the preset serializes");
+        assert_eq!(document.get("rope_theta"), saved.as_ref());
+    }
+}
+
+/// Two different RoPE bases in one file are refused when the file is read.
+///
+/// Transformers silently takes the nested value. One of the two statements is
+/// wrong and the file does not say which, so this crate asks for a correction.
+/// Regression: validation accepted such a file, and only building the graph
+/// reported the contradiction.
+#[test]
+fn contradicting_rope_bases_fail_validation() {
+    let error = read_with_rope(json!({
+        "rope_theta": 500_000.0,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000.0},
+    }))
+    .expect_err("the bases 500,000 and 1,000,000 contradict each other");
+    let ConfigLoadError::Validation(error) = error else {
+        panic!("the file parses, so this must be a validation error: {error}");
+    };
+    assert_eq!(
+        (error.architecture, error.field),
+        ("deepseek_v2", "rope_scaling")
+    );
+    for value in ["1000000", "500000"] {
+        assert!(error.reason.contains(value), "{}", error.reason);
+    }
+}
+
+/// The released V2-Lite file, its Transformers 5.x re-save, and the preset give one RoPE.
+///
+/// The re-save of Transformers 5.2.0 moves the base into the mapping, renames
+/// it to `rope_parameters`, and keeps the legacy `type` key beside `rope_type`.
+/// The expected value is written out here, so a change to the preset cannot
+/// hide behind a comparison of the three with each other.
+#[test]
+fn released_v2_lite_keeps_its_yarn_rope() {
+    let released: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/deepseek_v2_lite.json")).unwrap();
+    let mut resaved = released.clone();
+    let keys = resaved.as_object_mut().unwrap();
+    let theta = keys.remove("rope_theta").unwrap();
+    let mut rope = keys.remove("rope_scaling").unwrap();
+    assert_eq!(rope["type"], "yarn");
+    rope["rope_type"] = json!("yarn");
+    rope["rope_theta"] = theta;
+    keys.insert("rope_parameters".into(), rope);
+
+    let yarn = YarnConfig::new(40.0, 4096)
+        .and_then(|yarn| yarn.with_betas(32.0, 1.0))
+        .and_then(|yarn| yarn.with_attention_factor(1.0))
+        .unwrap();
+    let expected = (
+        RopeConfig::new(64, 64, 10_000.0, yarn.into()).unwrap(),
+        (192.0_f64).sqrt().recip() * yarn_mscale(40.0, 0.707).powi(2),
+    );
+    for (case, config) in [
+        (
+            "released",
+            DeepseekV2Config::from_json_str(&released.to_string()).unwrap(),
+        ),
+        (
+            "re-saved",
+            DeepseekV2Config::from_json_str(&resaved.to_string()).unwrap(),
+        ),
+        ("preset", DeepseekV2Config::default()),
+    ] {
+        assert_eq!(rope_and_softmax_scale(&config).unwrap(), expected, "{case}");
+    }
+}
+
+proptest::proptest! {
+    /// Validation accepts exactly the RoPE settings that the graph constructor accepted.
+    ///
+    /// The constructor validates and then translates, so before validation also
+    /// translated, it accepted the settings that pass both the range check and
+    /// the strict translation. Validation must now give that verdict itself:
+    /// accepting more means a late failure, and accepting less would refuse a
+    /// file that used to load.
+    #[test]
+    fn rope_validation_matches_the_graph_constructor(
+        rope_type in proptest::sample::select(vec![
+            RopeType::Default,
+            RopeType::Linear,
+            RopeType::Dynamic,
+            RopeType::Yarn,
+            RopeType::Llama3,
+        ]),
+        nested in proptest::option::of(proptest::sample::select(vec![0.5, 1e4, 1e6])),
+        top_level in proptest::option::of(proptest::sample::select(vec![0.5, 1e4, 1e6])),
+        factor in proptest::option::of(proptest::sample::select(vec![0.5, 1.0, 40.0])),
+        original in proptest::option::of(proptest::sample::select(vec![4096_usize, 163_840, 200_000])),
+        partial in proptest::option::of(proptest::sample::select(vec![0.5, 1.0])),
+        mscale_all_dim in proptest::option::of(proptest::sample::select(vec![0.0, 0.707])),
+    ) {
+        let parameters = RopeParameters {
+            rope_type,
+            rope_theta: nested,
+            factor,
+            original_max_position_embeddings: original,
+            partial_rotary_factor: partial,
+            mscale_all_dim,
+            ..RopeParameters::default()
+        };
+        let config = DeepseekV2Config {
+            rope_theta: top_level,
+            rope_scaling: Some(parameters.clone()),
+            ..DeepseekV2Config::default()
+        };
+        let in_range = parameters
+            .validate_for(
+                "deepseek_v2",
+                config.qk_rope_head_dim,
+                config.max_position_embeddings,
+                top_level,
+            )
+            .is_ok();
+        let translates = rope_and_softmax_scale(&config).is_ok();
+        let verdict = config.validate();
+        proptest::prop_assert_eq!(verdict.is_ok(), in_range && translates);
+        if let Err(error) = verdict
+            && in_range
+        {
+            proptest::prop_assert_eq!(error.field, "rope_scaling");
+        }
+    }
 }
