@@ -273,6 +273,25 @@ code written against unreleased sources.
   a deprecated accessor, and validation names the field
   `delta_net.rule.qk_l2_epsilon`. `T5BeamSearchOptions::early_stopping` is
   `EarlyStopping` (below). The pre-release alias `GptNeoXModel` is removed.
+- **Configuration values that a file leaves out.** `None` now means that the
+  file does not state the value; a number from the preset used to stand in for
+  it. `DeepseekV2Config::rope_theta` is `Option<f64>`, and its `n_group` and
+  `topk_group` are `Option<usize>`. `MuseGlimmerTextConfig` gained
+  `rope_theta: Option<f64>`. `Qwen3MoeConfig::default()` and
+  `DeepseekV2Config::default()` leave `rope_theta` unset, which means 10,000.
+  `GptNeoXConfig::rotary_pct` and `rotary_emb_base` are `Option<f64>`, with
+  `GPT_NEOX_DEFAULT_ROTARY_PCT` as the default fraction. The struct gained
+  `rope_parameters` (also read as `rope_scaling`),
+  `original_max_position_embeddings`, and `rope_theta` and
+  `partial_rotary_factor`, two copies that Transformers 4.45 to 4.57 write and
+  that must match the values in use; `GptNeoXConfig::rope_config()` returns
+  the resolved settings. A top-level base or fraction that is unset is not
+  serialized, because Transformers fails on a `null` there.
+- **RoPE validation.** Qwen3-MoE and DeepSeek-V2 validation runs the same
+  strict RoPE translation as the graph constructor, so contradicting or unread
+  RoPE settings fail when the file is read, at `qwen3_moe.rope_parameters` or
+  `deepseek_v2.rope_scaling`. Muse Glimmer files that state two different
+  global bases fail at `muse_glimmer.rope_theta`.
 - **Generation.** Presence and frequency penalties count generated tokens only
   by default (`PenaltyScope::PromptAndGenerated` restores prompt counting);
   `LogitsProcessor::process` treats its whole history as generated. Greedy
@@ -450,6 +469,33 @@ code written against unreleased sources.
 - RoPE: YaRN's wide correction ranges follow Transformers' `d - 1` clamp;
   configs carrying both `rope_type` and `type` are accepted when they agree;
   Gemma 3 RoPE mappings saved by Transformers 5.2 load.
+- RoPE settings are read wherever a `config.json` states them, and settings
+  that it leaves out are no longer filled in from a model preset. The released
+  checkpoints' own files state their settings and are unaffected.
+  - GPT-NeoX ignored `rope_parameters`, where Transformers 5.x writes these
+    settings (4.x: `rope_scaling`). Such files loaded without an error and ran
+    with a quarter of each head rotated, base 10,000, and no scaling. Nested
+    values now come first, then `rotary_pct` and `rotary_emb_base`, then the
+    defaults 0.25 and 10,000, as in Transformers 5.5 to 5.8; two stated values
+    that disagree are an error. A file may hold the mapping under both names:
+    a `null` or empty one gives way to the other, and two that state different
+    settings are an error. LongRoPE chooses its frequency table by the
+    evaluated context. Linear and LongRoPE logits match Transformers 5.2.0
+    within `4.8e-7` on a tiny fixed-weight model, and unscaled outputs are
+    bit-identical to before.
+  - Qwen3-MoE and DeepSeek-V2 files that state their base only in the nested
+    mapping, as Transformers 5.x saves them, load again. The strict RoPE
+    translator, new since 0.1.0, refused them, because the parsers had filled
+    the absent top-level `rope_theta` with 10,000, which contradicted the
+    nested value.
+  - DeepSeek-V2 files without RoPE keys use default RoPE with base 10,000, as
+    Transformers does. They silently ran the V2-Lite preset's YaRN with factor
+    40, in the frequencies and in the softmax scale.
+  - Muse Glimmer files without `rope_parameters` silently ran the 30B preset's
+    base of 500,000, and a top-level `rope_theta` was ignored. As in the pinned
+    reference, the top-level base now applies when `rope_parameters` states
+    none, and a file without either uses 10,000. Bases in a stated
+    `layer_rope_theta` list are still used as they are.
 - DeltaNet: width-one convolutions, padding removed from convolution taps and
   history, PyTorch's thresholded softplus, and exact decay differences. The
   token-by-token recurrence read the wrong rows' decay and update strength
@@ -464,6 +510,11 @@ code written against unreleased sources.
   inside their row's keys.
 - DeepSeek: F16/BF16 decoding with an inactive row no longer panics; inactive
   rows keep F32 router logits; the balance loss scale.
+- DeepSeek-V2 accepts `null` or absent `n_group` and `topk_group` with greedy
+  routing, which never reads them; Transformers saves `null` by default, and
+  that was a parse error. A `topk_group` without `n_group` is accepted too.
+  Group-limited routing without its groups is now refused; a missing key
+  silently became 1, which is plain greedy routing when both are missing.
 - Embedding lookups never see padding sentinels (Llama family, DeepSeek, Muse).
 - MoE routing on CubeCL backends (measured on Metal and the CubeCL CPU
   backend; CUDA and ROCm run the same cubek-reduce kernel but were not run): a
@@ -506,12 +557,15 @@ code written against unreleased sources.
 - Attention: on Flex, the eager graph's two F16 matrix products (`Q K^T` and
   probabilities times values) are summed in F32 and rounded once, as
   `torch.matmul` sums half-precision operands on the CPU and MPS. Burn Flex
-  0.21's F16 GEMM keeps F16 partial sums, so on the operation-level eager test
-  10 of 120 probabilities and 45 of 96 outputs differed from Transformers'
-  `eager_attention_forward`; the eager graph now matches it bit for bit there
-  in BF16 and F16 on every row with a visible key. Flex's BF16 products and
-  Metal's F16 products already were F32 sums rounded once (a new ignored
-  Metal test pins the latter) and are unchanged, so no gate profile changes.
+  0.21's own F16 products keep F16 partial sums: in every layout on an AArch64
+  CPU with FP16 arithmetic (Apple silicon), where 10 of 120 probabilities and
+  45 of 96 outputs of the operation-level eager test differed from
+  Transformers' `eager_attention_forward`, and in some layouts on every other
+  CPU, for example for a single row of probabilities times the values. The
+  eager graph now matches Transformers bit for bit in that test, in BF16 and
+  F16, on every row with a visible key. Flex's BF16 products and Metal's F16
+  products already were F32 sums rounded once (a new ignored Metal test pins
+  the latter) and are unchanged, so no gate profile changes.
 - Modular models: sinks with a soft cap are rejected at the spec field;
   sliding windows in encoder stacks are rejected; earlier block records still
   load; range contexts are validated once.
@@ -800,7 +854,9 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   both conventions, RoPE, and the eager and fused attention scores to the
   references, and pin three Burn deviations as findings: Flex's F32-to-BF16
   cast ignores the three lowest F32 bits, Flex's F16 matmul keeps F16 partial
-  sums, and tanh GELU overflows for BF16 inputs of at least `2^127`.
+  sums (in every layout on an AArch64 CPU with FP16 arithmetic, in some
+  layouts on every other CPU), and tanh GELU overflows for BF16 inputs of at
+  least `2^127`.
 - The once-rounded SiLU is pinned at the Mamba-2 and Gated DeltaNet
   convolution sites themselves, not only in the shared helper: each mixer is
   built so that its F32 recurrent state after one token holds the
@@ -902,6 +958,27 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 - The configuration fuzz target covers all eleven family parsers without
   count filters, and the modular-spec generator draws clamped experts,
   embedding scales, and logit caps.
+- Two tests rejected correct results on some hosts, and two more could do so
+  with a less accurate math library; the library is unchanged. The
+  half-precision RMSNorm property allowed one unit in the last place around
+  the rounded F64 value, but a correct output can lie two units away. It now
+  evaluates the reference graph at both ends of a derived F32 error interval
+  and requires the output to lie between them, for F16 and BF16, all three
+  scaling conventions, and all three root graphs. This is stricter: about
+  99.3% of F16 and 99.9% of BF16 entries have a single allowed value, and the
+  criterion tells the two rounding points apart.
+  `flex_f16_matmul_keeps_f16_partial_sums` expected F16 partial sums in a
+  product that Flex forms in F32 on x86-64. It now follows the CPU and the
+  layout: Flex keeps F16 partial sums in every layout on an AArch64 CPU with
+  FP16 arithmetic, and in some layouts on every other CPU, for example for one
+  row times a row-major matrix. As a precaution, the KL loss and
+  teacher-gradient tests allow `3e-7` instead of `2e-7` and `1e-7`. They held
+  wherever they ran; the new tolerance covers every math library that returns
+  one of the two F32 neighbors of each exact `exp` and `ln`.
+- A new test runs both matrix products of the eager attention graph on Flex
+  with operands whose F16 partial sums show on every CPU. It fails when either
+  call site leaves its F16 product to Flex; the eager-attention grid detects
+  that only on a CPU with FP16 arithmetic.
 - CI's tooling job checks out the whole history and installs the reference
   environment's NumPy, so the Nemotron-H record tests and the envelope
   derivation tests run there. The source also satisfies the Clippy and rustdoc

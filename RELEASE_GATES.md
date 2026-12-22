@@ -968,10 +968,11 @@ profile), and its integrated-head rerun:
   post-attention-add hook (the residual between a block's two additions);
 - three Burn Flex deviations pinned by tests, to report upstream: the
   F32-to-BF16 cast ignores the three lowest F32 bits, the F16 matmul keeps
-  F16 partial sums, and tanh GELU overflows for BF16 inputs of at least
-  `2^127`; and an audit of the other sites where Burn rounds a scalar to the
-  tensor dtype before multiplying, which PyTorch keeps in F32 (fixed here for
-  the eager attention scale);
+  F16 partial sums (in every layout on an AArch64 CPU with FP16 arithmetic,
+  in some layouts on every other CPU), and tanh GELU overflows for BF16
+  inputs of at least `2^127`; and an audit of the other sites where Burn
+  rounds a scalar to the tensor dtype before multiplying, which PyTorch keeps
+  in F32 (fixed here for the eager attention scale);
 - real Mistral and OLMo 2 checkpoints (tiny goldens only);
 - a first CUDA run of the real-checkpoint gates, F32 (with explicit
   tolerances on a TF32 device) and the Llama-family and Gemma half-precision
@@ -991,9 +992,11 @@ worktree, under the heavy-model lock except for the bundle-only tests.
   with a causal mask, a bias, and a fully masked row. It compares a host
   emulation and Transformers 5.2.0's own `eager_attention_forward` bit for
   bit. BF16 matched; F16 on Flex did not (10 of 120 probabilities and 45 of
-  96 outputs), because Flex's F16 GEMM keeps F16 partial sums, so on inference
-  Flex the eager graph now forms its two F16 products from F32 operands
-  (`90f6152`). Metal's F16 products are F32 sums rounded once, and Metal's
+  96 outputs on the Apple M3 Max of these runs), because Flex's F16 GEMM keeps
+  F16 partial sums: in every layout on a CPU with FP16 arithmetic, such as
+  this one, and in some layouts on every other CPU. So on inference Flex the
+  eager graph now forms its two F16 products from F32 operands (`90f6152`).
+  Metal's F16 products are F32 sums rounded once, and Metal's
   eager graph, Muse-Glimmer's half-precision default, equals Transformers'
   eager attention on the grid (ignored Metal tests); no gate profile changes.
   A torch 2.10.0 probe supplies the PyTorch evidence the eager-scale change
@@ -1003,9 +1006,11 @@ worktree, under the heavy-model lock except for the bundle-only tests.
 - The once-rounded SiLU is pinned at the Mamba-2 and Gated DeltaNet
   convolution sites (`f7b8d99`). Seven mutations, run in a scratch clone,
   each fail their test: either convolution call site reverted to
-  `activation::silu`, either eager product formed by Flex's own F16 GEMM, the
-  softmax in the dtype, the dtype-rounded scale, and an F16 Gemma run reading
-  the BF16 graphs.
+  `activation::silu`, either eager product formed by Flex's own F16 GEMM (on
+  a CPU with FP16 arithmetic; a test added later,
+  `inference_flex_eager_products_are_f32_sums_in_every_layout`, detects both
+  on every CPU), the softmax in the dtype, the dtype-rounded scale, and an
+  F16 Gemma run reading the BF16 graphs.
 - Gemma F16 is uncalibrated (all official F16 graphs overflow). The
   gate-level refusal of `f16` anticipated decision (d) and was withdrawn
   (`e2f7279`), so the five Metal/F16 gates fail as uncalibrated before

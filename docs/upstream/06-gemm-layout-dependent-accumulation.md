@@ -34,6 +34,20 @@ in the last bits. Frameworks that store weights either way (Burn keeps a checkpo
 `[out, in]` matrix as a transposed view, or copies it contiguous) see their tests and
 checkpoint round trips change bitwise with the storage order, and only on some CPUs.
 
+For `f16` operands even the precision of the partial sums depends on the CPU and the strides.
+On aarch64 with `fp16` every kernel accumulates in `f16`. On every other CPU `gemm-f16`
+widens the operands to `f32`, but how often it rounds to `f16` depends on the kernel:
+
+- `gevv`, which forms every product with `k <= 2`, rounds the first of two products before it
+  adds the second;
+- `mixed_gemv_colmajor` rounds after every term, because it writes each partial sum back to
+  the `f16` destination. With `k >= 3` it forms, for example, `[1, k] · [k, n]` with a
+  row-major right operand (`n >= 2`) and `[m, k] · [k, 1]` with a column-major left operand;
+- `mixed_gemv_rowmajor` rounds once, and the packed microkernel once per cache block (up to
+  512 terms are one block).
+
+`flex_f16_matmul_keeps_f16_partial_sums` in `src/operations_tests.rs` pins these cases.
+
 ### To reproduce
 
 Standalone project: `repros/gemm-layout-dependent-accumulation` (`gemm = "=0.19.0"`,
