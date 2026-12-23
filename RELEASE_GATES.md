@@ -171,8 +171,8 @@ With `e999943`'s Rust sources and a warm build, two runs of that selection,
 each sharing the Mac with other builds or a real-checkpoint job, passed 28
 tests in 490 and 479 s of wall time and 4380 and 3932 s of CPU time (user plus
 system; `/usr/bin/time -l`), eight to nine of the Mac's 14 cores on average.
-On the runner's 4 vCPUs the same work should take several times longer (an
-estimate, not yet measured), so the job has its own 90-minute limit.
+On the runner's 4 vCPUs the same work takes about three times as long (22 to
+28 min, below), so the job has its own 90-minute limit.
 
 The parity cases stay within the F32 bound: largest deviation `6.7e-6`
 (SmolLM3 and Gemma 3 text, logit scales `37.5` and `37.9`), `5.7e-6` for
@@ -193,15 +193,19 @@ On GitHub's x86-64 `ubuntu-latest` runner, at `76ae7ab` and again at
 `04d9881`, the router tests, the delta-rule kernels, Gemma, GPT-2, GPT-NeoX,
 gpt-oss, Qwen3.5, Qwen3-MoE, and the three golden modules (17 tests) passed
 with the Mac's deviations to within a few F32 units, and then the DeepSeek-V2
-case killed the test process with SIGFPE. The Llama family, Muse Glimmer, the
-modular encoder-decoder, and T5 therefore did not run there. SIGFPE from
-generated x86-64 code is an integer division by zero, which arm64 does not
-trap; the case matches Flex on the Mac
-([docs/upstream/17](docs/upstream/17-cubecl-cpu-x86-sigfpe.md) records what
-has been ruled out). Since then the job runs each test in its own process and
-DeepSeek-V2 as an expected failure, so the other families still report. That
-run took 4 min to build with warm caches and 13.6 min to test, and left 96 GB
-of the runner's 145 GB free.
+case killed the test process with SIGFPE. The run at `04d9881` took 4 min to
+build with warm caches and 13.6 min to test, and left 96 GB of the runner's
+145 GB free. Since then the job runs each test in its own process, and all the
+others, now with the Llama family, Muse Glimmer, the modular encoder-decoder,
+and T5, passed in each of the 16 runs completed by 2026-12-22 (31 tests; 22 to
+28 min of testing, DeepSeek-V2 included). DeepSeek-V2 has never passed there.
+It died of SIGFPE in all seven runs until 2026-10-19; in all twelve since
+2026-10-26, when the runner image became Ubuntu 26.04, it finished with wrong
+logits that differ between runs (by up to `3.2e-2`, against a bound of
+`3.5e-5`). Both come from the copy defect above, which spares this case on the
+Mac only by luck
+([docs/upstream/17](docs/upstream/17-cubecl-cpu-x86-sigfpe.md)). The job
+expects these two outcomes and fails on any other.
 
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:

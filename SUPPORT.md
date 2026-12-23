@@ -94,13 +94,14 @@ meet it, and those cases deviate from Flex by up to `0.58`; any other graph
 that reshapes such a view can return wrong values on this backend. The crate
 does not work around it.
 
-CI's `cpu-parity` job runs the passing cases on x86-64 `ubuntu-latest`. There
-17 of them have passed with the Mac's deviations, but the DeepSeek-V2 case
-dies of SIGFPE, an integer division by zero in generated code that arm64 does
-not trap (it passes on arm64 macOS); the cause is not yet isolated
-([docs/upstream/17](docs/upstream/17-cubecl-cpu-x86-sigfpe.md)). The Llama
-family, Muse Glimmer, the modular encoder-decoder, and T5 ran after it in the
-same process and have not yet completed on Linux.
+CI's `cpu-parity` job runs the passing cases on x86-64 `ubuntu-latest`, where
+all of them pass within the same bounds except DeepSeek-V2. That case meets
+the copy defect too: its result depends on a stray word of memory, and it
+passes on arm64 macOS by luck. On x86-64 it died of SIGFPE until 2026-10-19.
+Since 2026-10-26, when the runner image became Ubuntu 26.04, it returns wrong
+logits that differ between runs, by up to `3.2e-2` from Flex
+([docs/upstream/17](docs/upstream/17-cubecl-cpu-x86-sigfpe.md)). CI expects
+these two outcomes and fails on any other.
 
 ## Checkpoint support
 

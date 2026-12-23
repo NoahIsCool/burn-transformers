@@ -2661,7 +2661,9 @@ mod cpu {
     //! decoders ([`cpu_modular_causal_matches_flex`]: multi-head latent
     //! attention de-interleaves rotary pairs, and the masked gated DeltaNet
     //! with grouped key heads copies a strided view). With cubecl-std's fix
-    //! applied both pass the F32 bound.
+    //! applied both pass the F32 bound. DeepSeek-V2 meets it as well, but
+    //! passes on arm64 macOS by luck; it fails on x86-64
+    //! ([`cpu_deepseek_v2_matches_flex`]).
     //!
     //! # Running
     //!
@@ -2687,9 +2689,10 @@ mod cpu {
     //!
     //! CI runs the same selection on `ubuntu-latest` (`.github/workflows/ci.yml`),
     //! each test in its own process, with [`cpu_deepseek_v2_matches_flex`] as an
-    //! expected failure: on x86-64 it dies of SIGFPE
-    //! (`docs/upstream/17-cubecl-cpu-x86-sigfpe.md`). On an x86-64 host, add
-    //! `--skip cpu_deepseek_v2_matches_flex` to the command above.
+    //! expected failure: on x86-64 it returns wrong logits or dies of SIGFPE
+    //! (`docs/upstream/17-cubecl-cpu-x86-sigfpe.md`), and CI accepts no other
+    //! outcome. On an x86-64 host, add `--skip cpu_deepseek_v2_matches_flex`
+    //! to the command above.
 
     use burn::{
         backend::{Cpu, Flex},
@@ -2733,7 +2736,7 @@ mod cpu {
     /// Checks the one hybrid registry case called `name` on the CubeCL CPU backend.
     ///
     /// Each hybrid family has its own test, so a family that fails, or that
-    /// crashes the process as DeepSeek-V2 does on x86-64 (see
+    /// crashes the process as DeepSeek-V2 has done on x86-64 (see
     /// [`cpu_deepseek_v2_matches_flex`]), cannot hide the others' results.
     fn check_hybrid_case(name: &str) {
         super::check_registry::<Cpu>(
@@ -2757,14 +2760,17 @@ mod cpu {
         check_hybrid_case("Qwen3-MoE");
     }
 
-    /// CubeCL CPU: DeepSeek-V2; passes on arm64, but the process dies of SIGFPE on x86-64.
+    /// CubeCL CPU: DeepSeek-V2; passes on arm64 macOS, fails on x86-64 (the copy defect above).
     ///
-    /// On GitHub's `ubuntu-latest` runner this case killed the test process
-    /// with SIGFPE in two consecutive runs, right after Qwen3-MoE passed.
-    /// SIGFPE from generated code on x86-64 is an integer division by zero;
-    /// arm64 does not trap on one, and this case matches Flex there.
-    /// `docs/upstream/17-cubecl-cpu-x86-sigfpe.md` records the evidence and
-    /// what has been ruled out. CI runs it as an expected failure.
+    /// The rotary de-interleave ends in a reshape from rank 5 to rank 4. The
+    /// defective copy looks up the output's stride on the fifth axis, which
+    /// does not exist, and divides by the word of memory it finds there. On
+    /// arm64 macOS that word was zero, and dividing by it gives zero, which
+    /// happens to be right. On GitHub's x86-64 runner a zero killed the
+    /// process with SIGFPE (Ubuntu 24.04 image), and since 2026-10-26 (26.04
+    /// image) other words have given wrong logits that differ between runs.
+    /// `docs/upstream/17-cubecl-cpu-x86-sigfpe.md` records the evidence. CI
+    /// runs this case as an expected failure.
     #[test]
     #[ignore = "slow: the CubeCL CPU backend compiles every kernel at run time; run with --include-ignored (module documentation)"]
     fn cpu_deepseek_v2_matches_flex() {

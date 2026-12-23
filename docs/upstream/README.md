@@ -37,7 +37,8 @@ Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-bin
 [08](08-linear-col-layout-gradient.md), [09](09-param-mapper-valid.md),
 [11](11-softplus-overflow.md), [14](14-flex-quantized-layout-requantize.md),
 [15](15-cubecl-cpu-reshape-copy.md) (source reading: cubecl#1671),
-[16](16-cubecl-max-reduction-negative-infinity.md) (source reading: cubek#457).
+[16](16-cubecl-max-reduction-negative-infinity.md) (source reading: cubek#457),
+[17](17-cubecl-cpu-x86-sigfpe.md) (the defect of 15).
 
 ## Index
 
@@ -57,9 +58,9 @@ Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-bin
 | 12 | [Boolean `select`/`gather` tagged `U8`](12-flex-bool-select-dtype.md) | burn-flex | **Correctness** | 4 of 4 Boolean reads fail → 0, on 0.22.0 and 0.21.0 | **Open** | `architecture/types.rs::select_bool_tensor` integer round trip |
 | 13 | [`Flex32` tensors from `zeros`/`empty` on Flex](13-flex-flex32-dtype.md) | burn-flex | **Correctness** | 0.22.0: 9 of 18 operations panic → 0; 0.21.0: 9 of 9 → 0 | **Open** (narrower than 0.21.0) | Flex32 sort guard in `generation.rs` (and its test) |
 | 14 | [Block-quantized layout ops requantize on Flex](14-flex-quantized-layout-requantize.md) | burn-flex | **Correctness** | 0.21.0: transpose changes a small row by 39% (Q8) / 100% (Q4); no patch (design change) | **Fixed in 0.22.0** (exact, measured) | `packed_layout_is_exact` probe and `PackedLayoutPolicy` fallback in `checkpoint/runtime/packed_install.rs` |
-| 15 | [CubeCL CPU copies a reshaped strided view at the wrong coordinates](15-cubecl-cpu-reshape-copy.md) | cubecl-std (CPU runtime only) | **Correctness** | 0.21.0, CubeCL CPU: 5 of 7 reshapes wrong → 0; crate parity: Nemotron-H and modular causal decoders deviate by up to 5.8e-1 → ≤ 2.8e-7 | **Fixed in 0.22.0** (cubecl#1671, cubecl-std 0.11.0; source reading) | None (not worked around); re-enable the three ignored CubeCL CPU tests in `tests/backend_parity.rs` |
+| 15 | [CubeCL CPU copies a reshaped strided view at the wrong coordinates](15-cubecl-cpu-reshape-copy.md) | cubecl-std (CPU runtime only) | **Correctness** | 0.21.0, CubeCL CPU: 5 of 7 reshapes wrong → 0; crate parity: Nemotron-H and modular causal decoders deviate by up to 5.8e-1 → ≤ 2.8e-7 | **Fixed in 0.22.0** (cubecl#1671, cubecl-std 0.11.0; source reading) | None (not worked around); re-enable the three ignored CubeCL CPU tests in `tests/backend_parity.rs`, and see 17 |
 | 16 | [`max_dim` of a row of `-inf` is `f32::MIN` on CubeCL](16-cubecl-max-reduction-negative-infinity.md) | cubek-reduce | **Correctness** | 0.21.0: 2 wrong values per backend on CubeCL CPU and Metal (and `argmax` -1); no patch (fixed upstream) | **Fixed in 0.22.0** (cubek#457, cubek-reduce 0.3.0; source reading) | finite ranking keys of `deterministic_top_k` in `moe/router.rs` |
-| 17 | [The DeepSeek-V2 parity case dies of SIGFPE on x86-64](17-cubecl-cpu-x86-sigfpe.md) | cubecl-cpu (x86-64 only) | **Crash** | 0.21.0, CubeCL CPU on `ubuntu-latest`: process killed in 2 of 2 runs; passes on arm64; not isolated | **Not isolated** | None; CI runs the case as an expected failure |
+| 17 | [The DeepSeek-V2 parity case fails on x86-64](17-cubecl-cpu-x86-sigfpe.md) | cubecl-std (CPU runtime only) | **Correctness**, **Crash** | 0.21.0, CubeCL CPU on `ubuntu-latest`: SIGFPE in 7 of 7 runs on Ubuntu 24.04, logits off by up to 3.2e-2 in 12 of 12 on 26.04. Both reproduced on arm64 with a chosen stray word → 1.2e-7 | **Fixed in 0.22.0** (the defect of 15; source reading) | None; CI runs the case as an expected failure |
 
 Figures are single runs on a shared Apple M3 Max unless a range is given; small timings
 vary by about 20% between runs, and every before/after contrast held in every run.
