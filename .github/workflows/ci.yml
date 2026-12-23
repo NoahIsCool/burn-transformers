@@ -208,16 +208,20 @@ jobs:
             ~/.local/share/tracel
           key: ${{ steps.llvm.outputs.cache-primary-key }}
       # Every test whose name contains `cpu` in those targets runs in its own
-      # process, so a case that crashes the process (DeepSeek-V2 dies of
-      # SIGFPE on x86-64, docs/upstream/17-cubecl-cpu-x86-sigfpe.md) cannot
-      # hide the others' results. The family cases are #[ignore]d for their
-      # run time (the backend compiles every kernel shape with LLVM at first
-      # launch), so --include-ignored selects them. SKIPPED fail on Burn 0.21
-      # through a CubeCL CPU copy defect (docs/upstream/15-cubecl-cpu-reshape-copy.md)
-      # and are not run. EXPECTED_FAILURES run, but only report: the job
-      # fails on any other failure, and announces an expected failure that
-      # starts passing. --nocapture keeps each case's measured deviation in
-      # the log; each process uses every core, so tests run one at a time.
+      # process, so a case that crashes the process cannot hide the others'
+      # results. The family cases are #[ignore]d for their run time (the
+      # backend compiles every kernel shape with LLVM at first launch), so
+      # --include-ignored selects them. SKIPPED fail on Burn 0.21 through a
+      # CubeCL CPU copy defect (docs/upstream/15-cubecl-cpu-reshape-copy.md)
+      # and are not run. EXPECTED_FAILURES run, but only report, provided they
+      # end in a known way; the job fails on any other failure, and announces
+      # an expected failure that starts passing. DeepSeek-V2 meets the same
+      # defect, which makes it divide by a stray word of memory
+      # (docs/upstream/17-cubecl-cpu-x86-sigfpe.md): it died of SIGFPE on the
+      # Ubuntu 24.04 image, and on 26.04 (since 2026-10-26) it returns wrong
+      # logits that differ between runs. --nocapture keeps each case's
+      # measured deviation in the log; each process uses every core, so tests
+      # run one at a time.
       - name: CubeCL CPU against Flex and the tiny goldens
         env:
           SKIPPED: >-
@@ -225,7 +229,17 @@ jobs:
             cpu_reshaped_strided_views_match_flex
           EXPECTED_FAILURES: cpu_deepseek_v2_matches_flex
         run: |
-          set -u
+          set -uo pipefail
+          log="$RUNNER_TEMP/cpu-parity-test.log"
+          # Names the known failure behind exit status $1 and $log; fails for any other.
+          known_failure() {
+            case "$1" in
+              136) echo "killed by SIGFPE";;
+              101) grep -q '^DeepSeek-V2: .*: max .* = [0-9].* exceeds ' "$log" \
+                && echo "logits beyond the bound";;
+              *) return 1;;
+            esac
+          }
           binaries="$(cargo test --locked --no-run $CPU_TESTS --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')"
           test -n "$binaries" || { echo "no test binaries were built"; exit 1; }
@@ -237,19 +251,20 @@ jobs:
               name="${test##*::}"
               case " $SKIPPED " in *" $name "*) echo "skipped (known CubeCL CPU copy defect): $test"; continue;; esac
               echo "::group::$test"
-              if "$binary" --exact "$test" --include-ignored --nocapture --test-threads 1; then
-                status=0
-              else
-                status=$?
-              fi
+              status=0
+              "$binary" --exact "$test" --include-ignored --nocapture --test-threads 1 2>&1 \
+                | tee "$log" || status=$?
               echo "::endgroup::"
               case " $EXPECTED_FAILURES " in
                 *" $name "*)
                   if [ "$status" -eq 0 ]; then
                     echo "::notice::$test was expected to fail on this host but passed"
-                  else
-                    echo "expected failure: $test (exit status $status)"
+                  elif reason="$(known_failure "$status")"; then
+                    echo "expected failure: $test ($reason)"
                     expected="$expected $test"
+                  else
+                    echo "::error::$test failed in a new way (exit status $status)"
+                    failed="$failed $test"
                   fi;;
                 *)
                   if [ "$status" -eq 0 ]; then
