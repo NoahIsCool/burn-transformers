@@ -38,6 +38,36 @@ frozen Qwen adapters and native Burn Learner integration. The
 [paper examples](examples/README.md) include actual training and retained
 published-checkpoint measurements.
 
+## Load a model you already have
+
+`AutoCausalLm::load_local` reads a folder with `config.json`, SafeTensors
+weights, and `tokenizer.json`; it downloads nothing. A model that `hf download`,
+Transformers, or vLLM fetched needs no copy: find it by name in the Hugging Face
+cache and load it in place.
+
+```rust
+use burn::backend::Flex;
+use transformers::{
+    AutoCausalLm, AutoLoadOptions, LoadedModel, Result, checkpoint::HubCache,
+};
+
+fn load_from_cache() -> Result<LoadedModel<AutoCausalLm<Flex>>> {
+    // `None` means the `main` branch; a tag, `refs/pr/3`, or a commit also works.
+    let snapshot = HubCache::from_env()?.snapshot("google/gemma-2-2b-it", None)?;
+    let device = Default::default();
+    let loaded = AutoCausalLm::load_local(&snapshot, &AutoLoadOptions::default(), &device)?;
+    // Keep the exact commit with your results.
+    println!("{:?} at {:?}", loaded.source().repository(), loaded.source().revision());
+    Ok(loaded)
+}
+```
+
+`HubCache::from_env` honors `HF_HUB_CACHE`, `HF_HOME`, and `XDG_CACHE_HOME`
+like the Python tools; `HubCache::at(folder)` uses another cache. A cached
+model's files are links into the `blobs` folder of the same `models--…` folder.
+That is the only place outside the model folder to which links may lead: a link
+to anywhere else is an error that names its target.
+
 ## One experiment, any model
 
 Two traits make an experiment independent of the model family:
