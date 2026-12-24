@@ -290,6 +290,59 @@ fn every_registered_causal_family_dispatches_experiments_through_the_auto_enum()
     }
 }
 
+/// Hooks run in the cached passes and generations of every family that declares them.
+///
+/// A pending family must refuse the call by name and leave its state unchanged.
+#[test]
+fn every_registered_causal_family_dispatches_cached_hooks_through_the_auto_enum() {
+    use crate::{
+        architecture::{DecodeState, HookedCausalLanguageModel},
+        models::shared::hook_conformance::{
+            HookCase, assert_cached_hooks_conform, assert_generation_hooks_conform,
+        },
+    };
+    let device = Default::default();
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(3), Some(8), Some(5), Some(7), Some(4)],
+        &[Some(6), Some(2), Some(9), Some(1), Some(4), Some(8)],
+    ];
+    for &family in AutoCausalConfig::ALL {
+        let model = deterministic_parameters(tiny_family_model(family, &device), 11);
+        if family.supports_cached_hooks() {
+            let _untracked = assert_cached_hooks_conform(&model, &HookCase::new(&rows, 4));
+            let prompt = [&rows[0][..4], &rows[1][..4]];
+            let vocabulary = model.config().vocabulary_size();
+            assert_generation_hooks_conform(&model, &HookCase::new(&prompt, 4), 3, vocabulary);
+            continue;
+        }
+        let refused = |error: Error| {
+            assert!(
+                matches!(&error, Error::BackendCapability(reason)
+                    if reason.contains(family.model_type()) && reason.contains("cached passes")),
+                "{error}"
+            );
+        };
+        let options = ForwardOptions::default();
+        let cache = CacheConfig::new(2, 4).unwrap();
+        let mut state = model.new_decode_state(cache, 2, &device).unwrap();
+        let tokens = registry_tokens([[1, 2], [3, 4]], &device);
+        let step = DecodeInput::new(tokens.token_ids.clone());
+        let mut hooks = Hooks::new();
+        refused(model.cached_activation_points().unwrap_err());
+        refused(
+            model
+                .prefill_with_hooks(tokens, &mut state, &options, &mut hooks)
+                .unwrap_err(),
+        );
+        refused(
+            model
+                .decode_with_hooks(step, &mut state, &options, &mut hooks)
+                .unwrap_err(),
+        );
+        assert_eq!(state.lengths(), [0, 0]);
+    }
+}
+
 /// The families whose hook implementations have landed are registered as supported.
 #[test]
 fn registry_declares_the_families_with_hook_implementations() {

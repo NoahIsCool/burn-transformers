@@ -42,6 +42,11 @@
 //!   implementation yet; every experiment call fails with
 //!   [`Error::BackendCapability`] naming its `model_type`, before any
 //!   callback runs).
+//! - [`AutoCausalLm`] also implements [`HookedCausalLanguageModel`], so hooks
+//!   run in cached passes and in
+//!   [`generate_causal_with_hooks`](crate::generation::generate_causal_with_hooks).
+//!   `cached_hooks: supported` or `pending` declares it per family in the same
+//!   way; a pending family fails with [`Error::BackendCapability`].
 //! - [`AutoSeq2SeqLm`] implements [`HookedModel`] over the complete
 //!   encoder-decoder pass.
 //!
@@ -62,7 +67,7 @@ use crate::{
     ArchitectureConfig, CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput,
     DecodeState, EncoderOutput, Error, ForwardOptions, LoadedModel, Result, Seq2SeqInput,
     Seq2SeqLanguageModel, Seq2SeqOutput,
-    architecture::{HookedModel, StagedModel},
+    architecture::{HookedCausalLanguageModel, HookedModel, StagedModel},
     cache::CacheConfig,
     experiment::HiddenState,
     intervention::{Hooks, PointInfo, Stack},
@@ -93,14 +98,15 @@ pub use load::AutoLoadOptions;
 
 // The causal registry.
 
-/// Selects one of two expansions by a registry entry's `experiments` capability.
+/// Selects one of two expansions by a registry entry's capability word.
 ///
 /// `supported` keeps the first block and `pending` the second, so a generated
-/// `match` arm either delegates to the family's [`HookedModel`] or
-/// [`StagedModel`] implementation or reports the capability gap. The kept
-/// tokens expand as one block expression. Any other word is a compile-time
-/// error, which keeps the registry's vocabulary closed.
-macro_rules! by_experiments {
+/// `match` arm either delegates to the family's [`HookedModel`],
+/// [`StagedModel`], or [`HookedCausalLanguageModel`] implementation or reports
+/// the capability gap. The kept tokens expand as one block expression. Any
+/// other word is a compile-time error, which keeps the registry's vocabulary
+/// closed.
+macro_rules! by_capability {
     (supported { $($supported:tt)* } else { $($pending:tt)* }) => {{ $($supported)* }};
     (pending { $($supported:tt)* } else { $($pending:tt)* }) => {{ $($pending)* }};
 }
@@ -291,11 +297,11 @@ pub enum AutoCausalLm<B: Backend> {
 /// checkpoint `model_type`, optional `aliases` (further `model_type` values
 /// executed by the same family, such as `mistral` for the Llama family), the
 /// family's model, configuration, and decode-state types, and its
-/// `experiments` capability (`supported` or `pending`, see the module
-/// documentation). The expansion implements every method whose body is a
-/// per-family `match` on [`AutoCausalConfig`], [`AutoCausalConfigRef`],
+/// `experiments` and `cached_hooks` capabilities (`supported` or `pending`, see
+/// the module documentation). The expansion implements every method whose body
+/// is a per-family `match` on [`AutoCausalConfig`], [`AutoCausalConfigRef`],
 /// [`AutoCausalDecodeState`], and [`AutoCausalLm`], including the
-/// [`HookedModel`] and [`StagedModel`] dispatch.
+/// [`HookedModel`], [`StagedModel`], and [`HookedCausalLanguageModel`] dispatch.
 macro_rules! causal_registry {
     ($(
         $variant:ident {
@@ -304,7 +310,8 @@ macro_rules! causal_registry {
             model: $model:ident,
             config: $config:ident,
             state: $state:ident,
-            experiments: $experiments:ident $(,)?
+            experiments: $experiments:ident,
+            cached_hooks: $cached_hooks:ident $(,)?
         }
     ),+ $(,)?) => {
         impl AutoCausalConfig {
@@ -336,7 +343,19 @@ macro_rules! causal_registry {
             /// [`Error::BackendCapability`]; ordinary inference is unaffected.
             pub const fn supports_experiments(self) -> bool {
                 match self {
-                    $(Self::$variant => by_experiments!($experiments { true } else { false }),)+
+                    $(Self::$variant => by_capability!($experiments { true } else { false }),)+
+                }
+            }
+
+            /// Whether hooks run in the family's cached passes and in generation
+            /// ([`HookedCausalLanguageModel`]).
+            ///
+            /// Families without them fail those calls with
+            /// [`Error::BackendCapability`]; [`HookedModel::forward_with_hooks`]
+            /// over the complete text remains available.
+            pub const fn supports_cached_hooks(self) -> bool {
+                match self {
+                    $(Self::$variant => by_capability!($cached_hooks { true } else { false }),)+
                 }
             }
         }
@@ -576,7 +595,7 @@ macro_rules! causal_registry {
             /// expose this method through `loaded.model()`.
             pub fn activation_points(&self) -> Result<Vec<PointInfo>> {
                 match self {
-                    $(Self::$variant(model) => by_experiments!($experiments {
+                    $(Self::$variant(model) => by_capability!($experiments {
                         HookedModel::<B>::activation_points(model)
                     } else {
                         let _ = model;
@@ -600,7 +619,7 @@ macro_rules! causal_registry {
                 hooks: &mut Hooks<'_, B>,
             ) -> Result<CausalLmOutput<B>> {
                 match self {
-                    $(Self::$variant(model) => by_experiments!($experiments {
+                    $(Self::$variant(model) => by_capability!($experiments {
                         HookedModel::<B>::forward_with_hooks(model, input, options, hooks)
                     } else {
                         let _ = model;
@@ -614,7 +633,7 @@ macro_rules! causal_registry {
             /// Number of blocks the selected family can stage; zero without staged support.
             fn num_layers(&self) -> usize {
                 match self {
-                    $(Self::$variant(model) => by_experiments!($experiments {
+                    $(Self::$variant(model) => by_capability!($experiments {
                         StagedModel::<B>::num_layers(model)
                     } else {
                         let _ = model;
@@ -626,7 +645,7 @@ macro_rules! causal_registry {
             /// The family's staged stack; every registered causal family is a decoder.
             fn stack(&self) -> Stack {
                 match self {
-                    $(Self::$variant(model) => by_experiments!($experiments {
+                    $(Self::$variant(model) => by_capability!($experiments {
                         StagedModel::<B>::stack(model)
                     } else {
                         let _ = model;
@@ -642,7 +661,7 @@ macro_rules! causal_registry {
                 hooks: &mut Hooks<'_, B>,
             ) -> Result<HiddenState<B>> {
                 match self {
-                    $(Self::$variant(model) => by_experiments!($experiments {
+                    $(Self::$variant(model) => by_capability!($experiments {
                         StagedModel::<B>::embed_with_hooks(model, input, hooks)
                     } else {
                         let _ = model;
@@ -659,7 +678,7 @@ macro_rules! causal_registry {
                 hooks: &mut Hooks<'_, B>,
             ) -> Result<HiddenState<B>> {
                 match self {
-                    $(Self::$variant(model) => by_experiments!($experiments {
+                    $(Self::$variant(model) => by_capability!($experiments {
                         StagedModel::<B>::run_layers_with_hooks(model, state, range, hooks)
                     } else {
                         let _ = model;
@@ -675,12 +694,80 @@ macro_rules! causal_registry {
                 hooks: &mut Hooks<'_, B>,
             ) -> Result<HiddenState<B>> {
                 match self {
-                    $(Self::$variant(model) => by_experiments!($experiments {
+                    $(Self::$variant(model) => by_capability!($experiments {
                         StagedModel::<B>::normalize_with_hooks(model, state, hooks)
                     } else {
                         let _ = model;
                         reject_hooks(hooks, self.experiments_unavailable())
                     }),)+
+                }
+            }
+        }
+
+        impl<B: Backend> HookedCausalLanguageModel<B> for AutoCausalLm<B> {
+            /// The family's own [`HookedCausalLanguageModel::cached_activation_points`].
+            fn cached_activation_points(&self) -> Result<Vec<PointInfo>> {
+                match self {
+                    $(Self::$variant(model) => by_capability!($cached_hooks {
+                        HookedCausalLanguageModel::<B>::cached_activation_points(model)
+                    } else {
+                        let _ = model;
+                        Err(self.cached_hooks_unavailable())
+                    }),)+
+                }
+            }
+
+            /// Delegates to the family's [`HookedCausalLanguageModel::prefill_with_hooks`].
+            // With a single registered family the mismatch arm is unreachable.
+            #[allow(unreachable_patterns)]
+            fn prefill_with_hooks(
+                &self,
+                input: CausalLmInput<B>,
+                state: &mut Self::State,
+                options: &ForwardOptions,
+                hooks: &mut Hooks<'_, B>,
+            ) -> Result<CausalLmOutput<B>> {
+                match (self, state) {
+                    $(
+                        (Self::$variant(model), AutoCausalDecodeState::$variant(state)) => {
+                            by_capability!($cached_hooks {
+                                HookedCausalLanguageModel::<B>::prefill_with_hooks(
+                                    model, input, state.as_mut(), options, hooks,
+                                )
+                            } else {
+                                let _ = (model, state);
+                                Err(self.cached_hooks_unavailable())
+                            })
+                        }
+                    )+
+                    _ => Err(foreign_causal_state_error()),
+                }
+            }
+
+            /// Delegates to the family's [`HookedCausalLanguageModel::decode_with_hooks`].
+            // With a single registered family the mismatch arm is unreachable.
+            #[allow(unreachable_patterns)]
+            fn decode_with_hooks(
+                &self,
+                input: DecodeInput<B>,
+                state: &mut Self::State,
+                options: &ForwardOptions,
+                hooks: &mut Hooks<'_, B>,
+            ) -> Result<CausalLmOutput<B>> {
+                match (self, state) {
+                    $(
+                        (Self::$variant(model), AutoCausalDecodeState::$variant(state)) => {
+                            by_capability!($cached_hooks {
+                                HookedCausalLanguageModel::<B>::decode_with_hooks(
+                                    model, input, state.as_mut(), options, hooks,
+                                )
+                            } else {
+                                let _ = (model, state);
+                                Err(self.cached_hooks_unavailable())
+                            })
+                        }
+                    )+
+                    _ => Err(foreign_causal_state_error()),
                 }
             }
         }
@@ -697,8 +784,9 @@ macro_rules! causal_registry {
 }
 
 // `experiments: pending` marks a family whose `HookedModel`/`StagedModel`
-// implementation has not landed on this branch; switching it to `supported`
-// is the whole integration step once it has.
+// implementation has not landed, and `cached_hooks: pending` one without
+// `HookedCausalLanguageModel`; switching the word to `supported` is the whole
+// integration step once it has.
 causal_registry! {
     // DeepSeek-V2 decoder with multi-head latent attention and sparse experts.
     DeepseekV2 {
@@ -707,6 +795,7 @@ causal_registry! {
         config: DeepseekV2Config,
         state: DeepseekV2DecodeState,
         experiments: supported,
+        cached_hooks: pending,
     },
     // Muse Glimmer dense decoder with sliding/full hybrid attention.
     MuseGlimmer {
@@ -715,6 +804,7 @@ causal_registry! {
         config: MuseGlimmerTextConfig,
         state: MuseGlimmerDecodeState,
         experiments: supported,
+        cached_hooks: pending,
     },
     // NVIDIA Nemotron-H decoder with interleaved Mamba2, attention, dense, and MoE blocks.
     NemotronH {
@@ -723,6 +813,7 @@ causal_registry! {
         config: NemotronHConfig,
         state: NemotronHDecodeState,
         experiments: supported,
+        cached_hooks: pending,
     },
     // Qwen3.5/Qwen3.8 gated-DeltaNet and full-attention hybrid decoder.
     Qwen3_5 {
@@ -731,6 +822,7 @@ causal_registry! {
         config: Qwen3_5TextConfig,
         state: Qwen3_5DecodeState,
         experiments: supported,
+        cached_hooks: pending,
     },
     // Qwen3 decoder with token-routed sparse SwiGLU experts.
     Qwen3Moe {
@@ -739,6 +831,7 @@ causal_registry! {
         config: Qwen3MoeConfig,
         state: Qwen3MoeDecodeState,
         experiments: supported,
+        cached_hooks: pending,
     },
     // OpenAI gpt-oss sparse decoder with attention sinks and MXFP4 experts.
     GptOss {
@@ -747,6 +840,7 @@ causal_registry! {
         config: GptOssConfig,
         state: GptOssDecodeState,
         experiments: supported,
+        cached_hooks: pending,
     },
     // Llama-family dense decoder: Llama 2/3.x, Mistral, Qwen2/2.5, Qwen3, SmolLM3, and OLMo 2.
     Llama {
@@ -756,6 +850,7 @@ causal_registry! {
         config: LlamaFamilyConfig,
         state: LlamaDecodeState,
         experiments: supported,
+        cached_hooks: supported,
     },
     // Gemma 2 and Gemma 3 text decoders, including the text tower of multimodal Gemma 3.
     Gemma {
@@ -765,6 +860,7 @@ causal_registry! {
         config: GemmaConfig,
         state: GemmaDecodeState,
         experiments: supported,
+        cached_hooks: supported,
     },
 }
 
@@ -782,6 +878,24 @@ fn foreign_causal_state_error() -> Error {
 }
 
 impl<B: Backend> AutoCausalLm<B> {
+    /// Names the selected family when hooks are unavailable in its cached passes.
+    #[allow(
+        dead_code,
+        reason = "called only from `cached_hooks: pending` registry entries, which may be none"
+    )]
+    fn cached_hooks_unavailable(&self) -> Error {
+        let supported = AutoCausalConfig::ALL
+            .iter()
+            .filter(|family| family.supports_cached_hooks())
+            .map(|family| family.model_type())
+            .collect::<Vec<_>>();
+        Error::BackendCapability(format!(
+            "hooks in cached passes are not implemented for model_type `{}`; run forward_with_hooks over the complete text instead, or use one of: {}",
+            self.config().model_type(),
+            supported.join(", ")
+        ))
+    }
+
     /// Names the selected family when its hooks and staged execution are unavailable.
     #[allow(
         dead_code,
