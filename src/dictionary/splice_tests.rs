@@ -645,33 +645,37 @@ fn cross_layer_attachments_are_checked() {
 struct PositiveChannels;
 
 impl ActivationDictionary<Cpu> for PositiveChannels {
+    /// One per channel of the test activations.
     fn features(&self) -> usize {
         4
     }
 
+    /// `max(x, 0)`.
     fn encode_sparse(
         &self,
         input: Tensor<Cpu, 3>,
         mask: Option<&TokenMask<Cpu>>,
     ) -> Result<SparseFeatures> {
-        lossless(4).encode_sparse(input, mask)
+        SparseFeatures::from_dense(input.clamp_min(0.0), mask)
     }
 
+    /// The edited features themselves: every decoder direction is a channel.
     fn predict_edited(
         &self,
         input: Tensor<Cpu, 3>,
         edits: &[FeatureEdit],
     ) -> Result<Tensor<Cpu, 3>> {
-        assert!(edits.is_empty());
-        Ok(input.clamp_min(0.0))
+        FeatureEdit::apply_all(edits, input.clamp_min(0.0))
     }
 
-    fn edit_effect(&self, input: Tensor<Cpu, 3>, _: &[FeatureEdit]) -> Result<Tensor<Cpu, 3>> {
-        Ok(input.zeros_like())
+    /// The difference of the features.
+    fn edit_effect(&self, input: Tensor<Cpu, 3>, edits: &[FeatureEdit]) -> Result<Tensor<Cpu, 3>> {
+        let unedited = self.predict_edited(input.clone(), &[])?;
+        Ok(self.predict_edited(input, edits)? - unedited)
     }
 }
 
-/// Other architectures are spliced through the same trait, also behind a reference to a trait object.
+/// Other architectures are spliced through the same trait, also behind a reference to its object.
 #[test]
 fn custom_dictionaries_can_be_attached() {
     let dictionary: &dyn ActivationDictionary<Cpu> = &PositiveChannels;
@@ -686,7 +690,19 @@ fn custom_dictionaries_can_be_attached() {
     let mut statistics = ReconstructionStatistics::new();
     captured.record(&hooks, &mut statistics).unwrap();
     assert_eq!(statistics.tokens(), 6);
-    assert!(captured.features(&hooks).unwrap().active() > 0);
+    let features = captured.features(&hooks).unwrap();
+    assert_eq!(
+        values(features.to_dense::<Cpu>(&Default::default())),
+        expected
+    );
+
+    // Ablating feature 1 removes the positive part of channel 1, and keeps its negative part.
+    let mut hooks = Hooks::new();
+    attached.ablate(&mut hooks, 1).unwrap();
+    let written = values(emit(&mut hooks, batch(&rows, DType::F32)).unwrap());
+    let expected = rows.concat().into_iter().enumerate();
+    let expected = expected.map(|(at, x)| if at % 4 == 1 { x.min(0.0) } else { x });
+    assert_eq!(written, expected.collect::<Vec<_>>());
 }
 
 /// Gradients pass through replaced and edited activations to whatever produced them.
@@ -694,6 +710,7 @@ fn custom_dictionaries_can_be_attached() {
 #[test]
 fn spliced_dictionaries_are_differentiable() {
     use burn::backend::Autodiff;
+    /// The same backend with gradients.
     type Ad = Autodiff<Cpu>;
     let reference = Reference::new(
         570,

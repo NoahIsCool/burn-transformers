@@ -262,6 +262,7 @@ fn captures_need_their_own_completed_run() {
 #[test]
 fn reads_stay_connected_to_the_graph() {
     use burn::backend::Autodiff;
+    /// The same backend with gradients.
     type Ad = Autodiff<Cpu>;
     let site = ActivationSite::residual_mid(LAYER);
     let leaf =

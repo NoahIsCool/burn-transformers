@@ -63,18 +63,22 @@ pub(super) trait Rank: Copy + PartialOrd {
 }
 
 impl Rank for f32 {
+    /// Whether this is NaN.
     fn is_unordered(self) -> bool {
         self.is_nan()
     }
+    /// False for both zeros and NaN.
     fn is_positive_value(self) -> bool {
         self > 0.0
     }
 }
 
 impl Rank for f64 {
+    /// Whether this is NaN.
     fn is_unordered(self) -> bool {
         self.is_nan()
     }
+    /// False for both zeros and NaN.
     fn is_positive_value(self) -> bool {
         self > 0.0
     }
@@ -104,6 +108,7 @@ impl<T: Rank> Candidate<T> {
 }
 
 impl<T: Rank> PartialEq for Candidate<T> {
+    /// Equality of value and index, consistent with the order.
     fn eq(&self, other: &Self) -> bool {
         self.rank(other) == Ordering::Equal
     }
@@ -112,12 +117,14 @@ impl<T: Rank> PartialEq for Candidate<T> {
 impl<T: Rank> Eq for Candidate<T> {}
 
 impl<T: Rank> PartialOrd for Candidate<T> {
+    /// Always defined: candidates never hold NaN.
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
 impl<T: Rank> Ord for Candidate<T> {
+    /// The output order, whose greatest element is evicted first.
     fn cmp(&self, other: &Self) -> Ordering {
         self.rank(other)
     }

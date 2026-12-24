@@ -28,9 +28,12 @@ use std::collections::BTreeMap;
 
 use burn::tensor::{DType, Tensor, TensorData, backend::Backend};
 
-use crate::{Error, Result};
+use crate::{Error, Result, TokenMask};
 
-use super::activation::{indices_tensor, read};
+use super::{
+    activation::{indices_tensor, read},
+    input::{TokenGrid, read_included},
+};
 
 // Active features.
 
@@ -61,6 +64,33 @@ pub struct SparseFeatures {
 }
 
 impl SparseFeatures {
+    /// Collects the nonzero values of dense `[batch, token, feature]` activations.
+    ///
+    /// The built-in dictionaries never hold the dense tensor of a large
+    /// dictionary; this is for your own
+    /// [`ActivationDictionary`](super::ActivationDictionary). Tokens that
+    /// `mask` excludes get no entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a mask of another `[batch, token]` shape, and if
+    /// the values cannot be read from the device.
+    pub fn from_dense<B: Backend>(
+        activations: Tensor<B, 3>,
+        mask: Option<&TokenMask<B>>,
+    ) -> Result<Self> {
+        let shape = activations.dims();
+        let [batch, tokens, features] = shape;
+        let included = read_included(mask, TokenGrid { batch, tokens })?;
+        let data = read(activations)?;
+        let mut values = data.iter::<f64>();
+        let mut sparse = Self::with_capacity(shape, included);
+        for _ in 0..batch * tokens {
+            sparse.push_dense_row(values.by_ref().take(features));
+        }
+        Ok(sparse)
+    }
+
     /// Starts an empty collection for the given extents and token mask.
     ///
     /// `included` holds one flag per flattened token.
@@ -321,6 +351,66 @@ impl FeatureEdit {
             operation: FeatureOperation::Add(value),
         }
     }
+
+    /// Applies `edits` in order to dense `[batch, token, feature]` activations.
+    ///
+    /// Computes `f' = s ⊙ f + o` with the coefficients of the composed edits.
+    /// The built-in dictionaries touch only the edited features; this is for
+    /// your own [`ActivationDictionary`](super::ActivationDictionary).
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error for a feature outside the last axis or a
+    /// coefficient that is not finite.
+    pub fn apply_all<B: Backend>(
+        edits: &[Self],
+        activations: Tensor<B, 3>,
+    ) -> Result<Tensor<B, 3>> {
+        let [_, _, features] = activations.dims();
+        let maps = compose(edits, features)?;
+        if maps.is_empty() {
+            return Ok(activations);
+        }
+        let (mut scales, mut offsets) = (vec![1.0; features], vec![0.0; features]);
+        for (feature, (scale, offset)) in maps {
+            scales[feature] = scale;
+            offsets[feature] = offset;
+        }
+        let options = (&activations.device(), activations.dtype());
+        let row = |values| {
+            let data = TensorData::new::<f64, _>(values, [1, 1, features]);
+            Tensor::<B, 3>::from_data(data, options)
+        };
+        let (scales, offsets) = (row(scales), row(offsets));
+        Ok(activations * scales + offsets)
+    }
+}
+
+/// Checks edits and composes those of the same feature into coefficients `(s, o)`.
+///
+/// # Errors
+///
+/// Returns a configuration error for a feature outside the dictionary or a
+/// coefficient that is not finite, also after composition.
+fn compose(edits: &[FeatureEdit], features: usize) -> Result<BTreeMap<usize, (f64, f64)>> {
+    let mut maps = BTreeMap::new();
+    for edit in edits {
+        check_feature(edit.feature, features)?;
+        let (scale, offset) = edit.operation.coefficients();
+        let (old_scale, old_offset) = maps.get(&edit.feature).copied().unwrap_or((1.0, 0.0));
+        let composed: (f64, f64) = (scale * old_scale, scale * old_offset + offset);
+        if !composed.0.is_finite() || !composed.1.is_finite() {
+            return Err(Error::configuration(
+                "dictionary.edit",
+                format!(
+                    "the edit of feature {} needs finite values, found {:?}",
+                    edit.feature, edit.operation
+                ),
+            ));
+        }
+        maps.insert(edit.feature, composed);
+    }
+    Ok(maps)
 }
 
 /// Edits reduced to one affine map per distinct feature, in feature order.
@@ -339,28 +429,10 @@ impl ResolvedEdits {
     ///
     /// # Errors
     ///
-    /// Returns a configuration error for a feature outside the dictionary or a
-    /// coefficient that is not finite.
+    /// As [`compose`].
     pub(super) fn new(edits: &[FeatureEdit], features: usize) -> Result<Self> {
-        let mut maps = BTreeMap::<usize, (f64, f64)>::new();
-        for edit in edits {
-            check_feature(edit.feature, features)?;
-            let (scale, offset) = edit.operation.coefficients();
-            let (old_scale, old_offset) = maps.get(&edit.feature).copied().unwrap_or((1.0, 0.0));
-            let composed = (scale * old_scale, scale * old_offset + offset);
-            if !composed.0.is_finite() || !composed.1.is_finite() {
-                return Err(Error::configuration(
-                    "dictionary.edit",
-                    format!(
-                        "the edit of feature {} needs finite values, found {:?}",
-                        edit.feature, edit.operation
-                    ),
-                ));
-            }
-            maps.insert(edit.feature, composed);
-        }
         let mut resolved = Self::default();
-        for (feature, (scale, offset)) in maps {
+        for (feature, (scale, offset)) in compose(edits, features)? {
             resolved.features.push(feature);
             resolved.slopes.push(scale - 1.0);
             resolved.offsets.push(offset);

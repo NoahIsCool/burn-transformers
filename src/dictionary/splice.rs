@@ -59,6 +59,53 @@ use super::{
 /// Implement it to use your own architecture with [`AttachedDictionary`]. All
 /// activations are `[batch, token, channel]`, and tokens must not influence
 /// each other. Results may have any floating dtype.
+///
+/// ```
+/// use burn::{
+///     nn::Linear,
+///     tensor::{Tensor, backend::Backend},
+/// };
+/// use transformers::{
+///     Result, TokenMask,
+///     dictionary::{ActivationDictionary, FeatureEdit, SparseFeatures},
+/// };
+///
+/// /// An autoencoder with a rule of your own: `f = max(x W_enc + b_enc, 0)²`.
+/// struct Squared<B: Backend> {
+///     encoder: Linear<B>,
+///     decoder: Linear<B>,
+/// }
+///
+/// impl<B: Backend> Squared<B> {
+///     fn encode(&self, input: Tensor<B, 3>) -> Tensor<B, 3> {
+///         self.encoder.forward(input).clamp_min(0.0).square()
+///     }
+/// }
+///
+/// impl<B: Backend> ActivationDictionary<B> for Squared<B> {
+///     fn features(&self) -> usize {
+///         self.encoder.weight.dims()[1]
+///     }
+///
+///     fn encode_sparse(
+///         &self,
+///         input: Tensor<B, 3>,
+///         mask: Option<&TokenMask<B>>,
+///     ) -> Result<SparseFeatures> {
+///         SparseFeatures::from_dense(self.encode(input), mask)
+///     }
+///
+///     fn predict_edited(&self, input: Tensor<B, 3>, edits: &[FeatureEdit]) -> Result<Tensor<B, 3>> {
+///         let features = FeatureEdit::apply_all(edits, self.encode(input))?;
+///         Ok(self.decoder.forward(features))
+///     }
+///
+///     fn edit_effect(&self, input: Tensor<B, 3>, edits: &[FeatureEdit]) -> Result<Tensor<B, 3>> {
+///         let unedited = self.predict_edited(input.clone(), &[])?;
+///         Ok(self.predict_edited(input, edits)? - unedited)
+///     }
+/// }
+/// ```
 pub trait ActivationDictionary<B: Backend> {
     /// Number of features `F`.
     fn features(&self) -> usize;
@@ -91,10 +138,12 @@ pub trait ActivationDictionary<B: Backend> {
 }
 
 impl<B: Backend> ActivationDictionary<B> for SparseAutoencoder<B> {
+    /// Dictionary size.
     fn features(&self) -> usize {
         Self::features(self)
     }
 
+    /// Forwards to [`SparseAutoencoder::encode_sparse`].
     fn encode_sparse(
         &self,
         input: Tensor<B, 3>,
@@ -103,20 +152,24 @@ impl<B: Backend> ActivationDictionary<B> for SparseAutoencoder<B> {
         Self::encode_sparse(self, input, mask)
     }
 
+    /// Forwards to [`SparseAutoencoder::reconstruct_edited`].
     fn predict_edited(&self, input: Tensor<B, 3>, edits: &[FeatureEdit]) -> Result<Tensor<B, 3>> {
         self.reconstruct_edited(input, edits)
     }
 
+    /// Forwards to [`SparseAutoencoder::edit_effect`].
     fn edit_effect(&self, input: Tensor<B, 3>, edits: &[FeatureEdit]) -> Result<Tensor<B, 3>> {
         Self::edit_effect(self, input, edits)
     }
 }
 
 impl<B: Backend> ActivationDictionary<B> for Transcoder<B> {
+    /// Dictionary size.
     fn features(&self) -> usize {
         Self::features(self)
     }
 
+    /// Forwards to [`Transcoder::encode_sparse`].
     fn encode_sparse(
         &self,
         input: Tensor<B, 3>,
@@ -125,10 +178,12 @@ impl<B: Backend> ActivationDictionary<B> for Transcoder<B> {
         Self::encode_sparse(self, input, mask)
     }
 
+    /// Forwards to [`Transcoder::predict_edited`].
     fn predict_edited(&self, input: Tensor<B, 3>, edits: &[FeatureEdit]) -> Result<Tensor<B, 3>> {
         Self::predict_edited(self, input, edits)
     }
 
+    /// Forwards to [`Transcoder::edit_effect`].
     fn edit_effect(&self, input: Tensor<B, 3>, edits: &[FeatureEdit]) -> Result<Tensor<B, 3>> {
         Self::edit_effect(self, input, edits)
     }

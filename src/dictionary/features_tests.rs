@@ -1,6 +1,6 @@
 //! Host features, their statistics, and the composition of edits.
 
-use burn::tensor::DType;
+use burn::tensor::{DType, Int};
 
 use super::*;
 use crate::dictionary::test_support::{Cpu, tensor, values};
@@ -13,6 +13,17 @@ fn example() -> SparseFeatures {
     sparse.push_selected_row([(2, 4.0), (1, 0.0), (0, 4.0)].into_iter());
     sparse.push_selected_row([(1, 9.0)].into_iter());
     sparse
+}
+
+/// The dense tensor of [`example`], in which the excluded token has a value.
+fn dense() -> Tensor<Cpu, 3> {
+    let rows = [
+        [0.0, 2.0, 1.0],
+        [0.0, 0.0, 0.0],
+        [4.0, 0.0, 4.0],
+        [0.0, 9.0, 0.0],
+    ];
+    tensor(&rows.concat(), [2, 2, 3], DType::F32)
 }
 
 /// Shorthand for one entry.
@@ -30,6 +41,24 @@ fn tokens_hold_their_active_features() {
     assert_eq!(sparse.token(1, 0).unwrap(), [entry(0, 4.0), entry(2, 4.0)]);
     assert!(sparse.token(1, 1).unwrap().is_empty());
     assert!(sparse.token(0, 2).is_none() && sparse.token(2, 0).is_none());
+}
+
+/// Dense activations give the same features; masks and their shapes are respected.
+#[test]
+fn dense_activations_become_sparse() {
+    let mask = |flags: &[i64], shape: [usize; 2]| {
+        let flags = TensorData::new(flags.to_vec(), shape);
+        let flags = Tensor::<Cpu, 2, Int>::from_data(flags, &Default::default());
+        TokenMask::new(flags.equal_elem(1))
+    };
+    let included = mask(&[1, 1, 1, 0], [2, 2]);
+    let sparse = SparseFeatures::from_dense(dense(), Some(&included)).unwrap();
+    assert_eq!(sparse, example());
+    let all = SparseFeatures::from_dense(dense(), None).unwrap();
+    assert_eq!(all.token(1, 1).unwrap(), [entry(1, 9.0)]);
+    assert_eq!(all.included_tokens(), 4);
+    let wrong = mask(&[1; 4], [1, 4]);
+    assert!(SparseFeatures::from_dense(dense(), Some(&wrong)).is_err());
 }
 
 /// An excluded token still takes its values from an iterator that other tokens share.
@@ -134,6 +163,32 @@ fn repeated_edits_compose_in_order() {
     assert_eq!(change(&[double, add]), 7.0 - 3.0);
     assert_eq!(change(&[add, FeatureEdit::ablate(5)]), -3.0);
     assert_eq!(change(&[FeatureEdit::set(5, 2.0), double]), 1.0);
+}
+
+/// Dense activations receive the composed maps, and unedited features stay bit for bit.
+#[test]
+fn edits_apply_to_dense_activations() {
+    let edits = [
+        FeatureEdit::add(1, 1.0),
+        FeatureEdit::scale(1, 0.1),
+        FeatureEdit::set(2, 5.0),
+    ];
+    let edited = FeatureEdit::apply_all(&edits, dense()).unwrap();
+    assert_eq!(edited.dims(), [2, 2, 3]);
+    let tenth = |x: f32| f64::from(x * 0.1 + 0.1);
+    assert_eq!(
+        values(edited),
+        [
+            [0.0, tenth(2.0), 5.0],
+            [0.0, tenth(0.0), 5.0],
+            [4.0, tenth(0.0), 5.0],
+            [0.0, tenth(9.0), 5.0],
+        ]
+        .concat()
+    );
+    let unchanged = FeatureEdit::apply_all(&[], dense()).unwrap();
+    assert_eq!(values(unchanged), values(dense()));
+    assert!(FeatureEdit::apply_all(&[FeatureEdit::ablate(3)], dense()).is_err());
 }
 
 /// Unknown features and non-finite coefficients are refused, also when they only overflow combined.

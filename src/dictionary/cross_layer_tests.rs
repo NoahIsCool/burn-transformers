@@ -387,6 +387,7 @@ fn records_round_trip() {
 #[test]
 fn gradients_cross_layers() {
     use burn::backend::Autodiff;
+    /// The same backend with gradients.
     type Ad = Autodiff<Cpu>;
     let module = CrossLayerReference::new(FeatureActivation::jump_relu(), true).module::<Ad>();
     let inputs = activations(87)
