@@ -55,17 +55,17 @@ pub enum IndexAliasSizeAccounting {
 /// Hard resource bounds applied while parsing untrusted artifact metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ArtifactLimits {
-    /// Maximum bytes in one SafeTensors JSON header.
+    /// Maximum bytes in one SafeTensors JSON header or GGUF header.
     pub max_header_bytes: u64,
     /// Maximum bytes in a sharded checkpoint index.
     pub max_index_bytes: u64,
-    /// Maximum number of shards referenced by an index.
+    /// Maximum number of shards referenced by an index, or of parts of a GGUF model.
     pub max_shards: usize,
     /// Maximum total tensor count across all shards.
     pub max_tensors: usize,
     /// Maximum rank of one tensor.
     pub max_rank: usize,
-    /// Maximum entries in a SafeTensors `__metadata__` object.
+    /// Maximum entries in a SafeTensors `__metadata__` object or a GGUF header.
     pub max_metadata_entries: usize,
 }
 
@@ -83,7 +83,7 @@ impl Default for ArtifactLimits {
     }
 }
 
-/// Selects which local SafeTensors artifact discovery should inspect.
+/// Selects which local artifact discovery should inspect.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[non_exhaustive]
 pub enum ArtifactSelection {
@@ -95,6 +95,9 @@ pub enum ArtifactSelection {
     /// the same weights); otherwise it reports
     /// [`super::CheckpointError::AmbiguousArtifacts`] instead of guessing, and
     /// the caller selects one with [`Self::Index`] or [`Self::Single`].
+    ///
+    /// A root without SafeTensors files that contains exactly one GGUF model
+    /// selects that model.
     #[default]
     Auto,
     /// Load a specific checkpoint index, relative to the repository root.
@@ -108,6 +111,15 @@ pub enum ArtifactSelection {
     /// Load a specific unsharded SafeTensors file, relative to the repository root.
     Single(
         /// Root-relative SafeTensors path checked for containment during discovery.
+        String,
+    ),
+    /// Import a specific GGUF file, relative to the repository root.
+    ///
+    /// Any part of a split model selects the whole model. The tensors are
+    /// served under the names and in the layout of the original checkpoint
+    /// (see [`super::gguf`]).
+    Gguf(
+        /// Root-relative GGUF path checked for containment during discovery.
         String,
     ),
 }
@@ -131,6 +143,11 @@ pub enum DTypePolicy {
     /// checkpoint's precision: a BF16 checkpoint loaded into `Flex<f32, _>`
     /// holds BF16 parameters and runs its forward pass in BF16. Use
     /// [`Self::Cast`]`(`[`TensorDType::F32`]`)` for F32 execution.
+    ///
+    /// A GGUF file stores the tensors of one model in different types, so its
+    /// weights all get one dtype: F16 or BF16 if most of them are stored so,
+    /// and otherwise F32, which holds the values of quantized blocks exactly
+    /// ([`super::GgufRecord::weight_dtype`]).
     #[default]
     Auto,
     /// Never convert checkpoint dtypes.

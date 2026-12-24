@@ -108,16 +108,20 @@ fn any_part_opens_a_split_model() {
             [index as f32, 0.5]
         );
     }
-    let mut reader = PayloadReader::new(&model);
+    let mut reader = PayloadReader::default();
     let mut bytes = [0; 4];
-    for file in [2, 2, 0, 1] {
-        let offset = model.files()[file].header().tensors()[0].file_offset;
-        reader.read(file, offset, &mut bytes).unwrap();
-        assert_eq!(f32::from_le_bytes(bytes), file as f32);
-    }
+    let opened = [2, 2, 0, 1].map(|index| {
+        let file = &model.files()[index];
+        let offset = file.header().tensors()[0].file_offset;
+        let opened = reader
+            .read(model.root(), &file.identity, offset, &mut bytes)
+            .unwrap();
+        assert_eq!(f32::from_le_bytes(bytes), index as f32);
+        opened
+    });
     assert_eq!(
-        reader.open_order.len(),
-        3,
+        opened,
+        [true, false, true, true],
         "one file stays open between reads"
     );
 }

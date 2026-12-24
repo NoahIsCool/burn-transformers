@@ -60,6 +60,9 @@ pub struct ModelSourceMetadata {
     repository: Option<String>,
     /// Optional immutable upstream commit or content revision.
     revision: Option<String>,
+    /// File in the directory that alone contains the model, such as a GGUF file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
 }
 
 impl ModelSourceMetadata {
@@ -81,6 +84,7 @@ impl ModelSourceMetadata {
             model_type,
             repository: None,
             revision: None,
+            file: None,
         })
     }
 
@@ -93,6 +97,15 @@ impl ModelSourceMetadata {
     /// Attaches a non-empty immutable revision identifier.
     pub fn with_revision(mut self, revision: impl Into<String>) -> Result<Self> {
         self.revision = Some(validate_label("revision", revision.into())?);
+        Ok(self)
+    }
+
+    /// Records the one file in the directory that contains the model.
+    ///
+    /// A folder of GGUF files usually holds several variants of a model, so its
+    /// path does not say which one was loaded.
+    pub fn with_file(mut self, file: impl Into<String>) -> Result<Self> {
+        self.file = Some(validate_label("file", file.into())?);
         Ok(self)
     }
 
@@ -114,6 +127,14 @@ impl ModelSourceMetadata {
     /// Returns the immutable upstream revision when recorded.
     pub fn revision(&self) -> Option<&str> {
         self.revision.as_deref()
+    }
+
+    /// Returns the name of the GGUF file that the model was loaded from.
+    ///
+    /// It is relative to [`Self::root`], and names the selected part of a split
+    /// model. Models loaded from a SafeTensors folder return `None`.
+    pub fn file(&self) -> Option<&str> {
+        self.file.as_deref()
     }
 }
 

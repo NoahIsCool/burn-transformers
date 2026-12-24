@@ -2275,7 +2275,7 @@ fn unsupported_generation_settings_are_reported_not_dropped() {
     .unwrap();
     let resolved = resolve_generation_defaults(
         GenerationConsumer::Causal,
-        root.path(),
+        DefaultsSource::Folder(root.path()),
         None,
         None,
         64,
@@ -2301,7 +2301,7 @@ fn unsupported_generation_settings_are_reported_not_dropped() {
     .unwrap();
     let resolved = resolve_generation_defaults(
         GenerationConsumer::Causal,
-        root.path(),
+        DefaultsSource::Folder(root.path()),
         None,
         None,
         64,
@@ -2317,7 +2317,7 @@ fn unsupported_generation_settings_are_reported_not_dropped() {
     let explicit = GenerationConfig::default();
     let resolved = resolve_generation_defaults(
         GenerationConsumer::Causal,
-        root.path(),
+        DefaultsSource::Folder(root.path()),
         None,
         None,
         64,
@@ -2342,7 +2342,7 @@ fn generation_constraints_follow_hugging_face_processors() {
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         resolve_generation_defaults(
             GenerationConsumer::Causal,
-            root.path(),
+            DefaultsSource::Folder(root.path()),
             None,
             None,
             64,
@@ -2440,8 +2440,15 @@ fn seq2seq_defaults_report_processor_constraints_that_beam_search_ignores() {
     let path = root.path().join("generation_config.json");
     let resolve = |consumer, json: serde_json::Value| {
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-        resolve_generation_defaults(consumer, root.path(), None, None, 64, None)
-            .unwrap_or_else(|error| panic!("{json}: {error}"))
+        resolve_generation_defaults(
+            consumer,
+            DefaultsSource::Folder(root.path()),
+            None,
+            None,
+            64,
+            None,
+        )
+        .unwrap_or_else(|error| panic!("{json}: {error}"))
     };
     let declared = json!({
         "do_sample": true,
@@ -2518,7 +2525,15 @@ fn seq2seq_defaults_report_sampling_and_repetition_penalty() {
     });
     std::fs::write(&path, serde_json::to_vec(&declared).unwrap()).unwrap();
     let resolve = |consumer| {
-        resolve_generation_defaults(consumer, root.path(), None, None, 64, None).unwrap()
+        resolve_generation_defaults(
+            consumer,
+            DefaultsSource::Folder(root.path()),
+            None,
+            None,
+            64,
+            None,
+        )
+        .unwrap()
     };
     let seq2seq = resolve(GenerationConsumer::Seq2SeqBeamSearch);
     let neutral = GenerationConfig::default();

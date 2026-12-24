@@ -391,6 +391,22 @@ pub(super) fn parse_chat_templates(value: Option<&Value>) -> Result<BTreeMap<Str
     Ok(templates)
 }
 
+/// Collects chat templates that come with their names, as in GGUF files.
+///
+/// An empty text means that there is no template, which is how llama.cpp reads
+/// it.
+pub(super) fn named_templates<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<BTreeMap<String, String>> {
+    let mut templates = BTreeMap::new();
+    for (name, template) in entries {
+        if !template.is_empty() {
+            insert_template(&mut templates, name, template)?;
+        }
+    }
+    Ok(templates)
+}
+
 /// Inserts one named, non-empty chat template without silent replacement.
 fn insert_template(
     templates: &mut BTreeMap<String, String>,

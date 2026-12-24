@@ -4,7 +4,12 @@
 //! then padding and the payloads at their running aligned offsets. Tests change
 //! its fields or the finished bytes to build malformed files.
 
-use super::GgufTensorType;
+use std::fs;
+
+use tempfile::TempDir;
+
+use super::{GgufModel, GgufTensorType};
+use crate::checkpoint::ArtifactLimits;
 
 /// One tensor to be written.
 #[derive(Debug, Clone)]
@@ -148,6 +153,28 @@ impl GgufBuilder {
         self.tensor(name, shape, GgufTensorType::F32, payload)
     }
 
+    /// Removes the entry or tensor with this name, which must be present.
+    pub(crate) fn without(mut self, name: &str) -> Self {
+        let before = self.entries.len() + self.tensors.len();
+        self.entries.retain(|(key, _)| key != name);
+        self.tensors.retain(|tensor| tensor.name != name);
+        assert_eq!(
+            self.entries.len() + self.tensors.len() + 1,
+            before,
+            "{name}"
+        );
+        self
+    }
+
+    /// Writes the file to a new folder as `model.gguf` and reads its header.
+    pub(crate) fn open(&self) -> (TempDir, GgufModel) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("model.gguf");
+        fs::write(&path, self.build()).unwrap();
+        let model = GgufModel::open(&path, &ArtifactLimits::default()).unwrap();
+        (folder, model)
+    }
+
     /// Serializes the header and the payloads.
     pub(crate) fn build(&self) -> Vec<u8> {
         let mut bytes = b"GGUF".to_vec();
@@ -176,4 +203,94 @@ impl GgufBuilder {
         }
         bytes
     }
+}
+
+/// Returns multiples of 1/1024 that differ within a tensor and fit in F16.
+pub(crate) fn counting(first: usize, count: usize) -> Vec<f32> {
+    (first..first + count)
+        .map(|number| (number % 2048) as f32 / 1024.0 - 1.0)
+        .collect()
+}
+
+/// A complete Llama-like model with two blocks, as the converter writes it.
+///
+/// It has 16 tokens, a residual stream of 8 channels, two query heads of width
+/// four that share one key and value head, and a tied output layer. The tokens
+/// themselves are added by [`with_tokens`].
+pub(crate) fn tiny_decoder(architecture: &str) -> GgufBuilder {
+    let key = |name: &str| format!("{architecture}.{name}");
+    let mut builder = GgufBuilder::new()
+        .string("general.architecture", architecture)
+        .u32(&key("block_count"), 2)
+        .u32(&key("context_length"), 64)
+        .u32(&key("embedding_length"), 8)
+        .u32(&key("feed_forward_length"), 12)
+        .u32(&key("attention.head_count"), 2)
+        .u32(&key("attention.head_count_kv"), 1)
+        .f32(&key("attention.layer_norm_rms_epsilon"), 1e-5)
+        .f32(&key("rope.freq_base"), 20_000.0);
+    let block_tensors: [(&str, &[u64]); 9] = [
+        ("attn_norm", &[8]),
+        ("attn_q", &[8, 8]),
+        ("attn_k", &[4, 8]),
+        ("attn_v", &[4, 8]),
+        ("attn_output", &[8, 8]),
+        ("ffn_norm", &[8]),
+        ("ffn_gate", &[12, 8]),
+        ("ffn_up", &[12, 8]),
+        ("ffn_down", &[8, 12]),
+    ];
+    let mut tensors = vec![("token_embd.weight".to_owned(), &[16_u64, 8][..])];
+    for block in 0..2 {
+        let named = |(name, shape)| (format!("blk.{block}.{name}.weight"), shape);
+        tensors.extend(block_tensors.map(named));
+    }
+    tensors.push(("output_norm.weight".to_owned(), &[8]));
+    for (index, (name, shape)) in tensors.into_iter().enumerate() {
+        let elements = shape.iter().product::<u64>() as usize;
+        builder = builder.tensor_f32(&name, shape, &counting(97 * index, elements));
+    }
+    builder
+}
+
+/// Texts of the tokens that [`with_tokens`] adds, in the order of their numbers.
+pub(crate) const TOKENS: [&str; 16] = [
+    "<pad>",
+    "<s>",
+    "</s>",
+    "a",
+    "b",
+    "c",
+    "\u{120}",
+    "ab",
+    "abc",
+    "\u{120}a",
+    "\u{120}ab",
+    "d",
+    "e",
+    "f",
+    "g",
+    "<tool>",
+];
+
+/// Adds a byte-level vocabulary of 16 tokens with the rules of `SmolLM`.
+///
+/// `<pad>`, `<s>`, and `</s>` are control tokens, and `<tool>` is an added
+/// token that is not special.
+pub(crate) fn with_tokens(builder: GgufBuilder) -> GgufBuilder {
+    let mut kinds = [1; TOKENS.len()];
+    kinds[..3].fill(3);
+    kinds[15] = 4;
+    builder
+        .string("tokenizer.ggml.model", "gpt2")
+        .string("tokenizer.ggml.pre", "smollm")
+        .strings("tokenizer.ggml.tokens", &TOKENS)
+        .i32s("tokenizer.ggml.token_type", &kinds)
+        .strings(
+            "tokenizer.ggml.merges",
+            &["a b", "ab c", "\u{120} a", "\u{120} ab"],
+        )
+        .u32("tokenizer.ggml.padding_token_id", 0)
+        .u32("tokenizer.ggml.bos_token_id", 1)
+        .u32("tokenizer.ggml.eos_token_id", 2)
 }

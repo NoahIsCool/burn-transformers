@@ -17,6 +17,7 @@ use std::{
     fs::{self, File, Metadata},
     io::{ErrorKind, Read},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -27,6 +28,7 @@ use super::{
     Result, TensorDType,
     accounting::{IndexTotalSizeEvidence, PinnedControlFile, PinnedIndexTotalSizePolicy},
     containment::{ContainmentError, open_resolved, resolve_contained},
+    gguf::{self, GgufImport},
     layout::{
         DataSectionError, TilingError, data_section, element_count, tensor_file_offset,
         validate_contiguous_tiling,
@@ -54,6 +56,19 @@ pub enum ArtifactSource {
     Single {
         /// Root-relative tensor filename.
         relative_path: String,
+    },
+    /// A GGUF model is imported.
+    ///
+    /// The manifest then lists the tensors of the checkpoint that the model
+    /// was converted from. Each file is a shard; its data section, and the
+    /// offsets in it, are those that the decoded tensors would have in a
+    /// SafeTensors file, while [`ShardInventory::file_bytes`] and
+    /// [`ShardInventory::header_bytes`] describe the file itself.
+    Gguf {
+        /// Root-relative name of the selected file.
+        relative_path: String,
+        /// Configuration of the model and origin of its tensors.
+        import: Arc<GgufImport>,
     },
 }
 
@@ -192,10 +207,11 @@ impl CheckpointManifest {
     }
 }
 
-/// Discovers and fully validates local SafeTensors headers below `root`.
+/// Discovers and fully validates local checkpoint headers below `root`.
 ///
-/// This function performs pass one of loading. It never reads tensor payload bytes;
-/// each shard is held only while its bounded JSON header is decoded.
+/// This function performs pass one of loading. It never reads the payloads of
+/// weights; each shard is held only while its bounded header is decoded. (Some
+/// GGUF models keep a few settings in tensors, which are read here.)
 pub fn discover_checkpoint(
     root: impl AsRef<Path>,
     options: &LoadOptions,
@@ -238,6 +254,7 @@ fn discover_checkpoint_with_policy(
         ArtifactSelection::Auto => discover_auto(root, options, policy),
         ArtifactSelection::Index(path) => discover_index(root, path, options, policy),
         ArtifactSelection::Single(path) => discover_single(root, path, options),
+        ArtifactSelection::Gguf(path) => gguf::discover(&root, path, &options.limits),
     }
 }
 
@@ -256,7 +273,7 @@ fn discover_checkpoint_with_policy(
 /// explicitly (an explicit index selection reports the precise index error).
 /// The selected artifact still passes the same containment and metadata checks
 /// as an explicitly named file; directory enumeration does not authorize its
-/// paths.
+/// paths. GGUF models are considered only in a root without SafeTensors files.
 fn discover_auto(
     root: PathBuf,
     options: &LoadOptions,
@@ -280,28 +297,7 @@ fn discover_auto(
         (false, false) => {}
     }
 
-    let mut indexes = Vec::new();
-    let mut singles = Vec::new();
-    let entries = fs::read_dir(&root)
-        .map_err(|error| CheckpointError::io("list checkpoint root", &root, error))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            CheckpointError::io("read checkpoint directory entry", &root, error)
-        })?;
-        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-            continue;
-        };
-        if name.ends_with(".safetensors.index.json") {
-            indexes.push(name);
-        } else if name.ends_with(".safetensors") {
-            singles.push(name);
-        }
-    }
-    indexes.sort();
-    indexes.dedup();
-    singles.sort();
-    singles.dedup();
-
+    let (indexes, singles) = list_safetensors(&root)?;
     match indexes.as_slice() {
         [only] => return discover_index(root, only, options, policy),
         [] => {}
@@ -312,11 +308,47 @@ fn discover_auto(
         }
     }
     match singles.as_slice() {
-        [] => Err(CheckpointError::ArtifactNotFound { root }),
+        [] => match gguf::only_model(&root)? {
+            Some(name) => gguf::discover(&root, &name, &options.limits),
+            None => Err(CheckpointError::ArtifactNotFound { root }),
+        },
         [only] => discover_single(root, only, options),
         _ => Err(CheckpointError::AmbiguousArtifacts {
             candidates: singles,
         }),
+    }
+}
+
+/// Lists the SafeTensors indexes and files directly below `root`, sorted.
+fn list_safetensors(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    let mut indexes = Vec::new();
+    let mut singles = Vec::new();
+    let entries = fs::read_dir(root)
+        .map_err(|error| CheckpointError::io("list checkpoint root", root, error))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| CheckpointError::io("read checkpoint directory entry", root, error))?;
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if name.ends_with(".safetensors.index.json") {
+            indexes.push(name);
+        } else if name.ends_with(".safetensors") {
+            singles.push(name);
+        }
+    }
+    indexes.sort();
+    singles.sort();
+    Ok((indexes, singles))
+}
+
+/// Returns the GGUF model that automatic discovery would import from `root`.
+///
+/// There is one only if the folder has no SafeTensors files.
+pub(crate) fn automatic_gguf(root: &Path) -> Result<Option<String>> {
+    match list_safetensors(root)? {
+        (indexes, singles) if indexes.is_empty() && singles.is_empty() => gguf::only_model(root),
+        _ => Ok(None),
     }
 }
 
@@ -640,7 +672,7 @@ pub(super) fn validate_manifest_index_total_size_policy(
                 reason: "pinned accounting requires index metadata.total_size".into(),
             });
         }
-        ArtifactSource::Single { .. } => {
+        ArtifactSource::Single { .. } | ArtifactSource::Gguf { .. } => {
             return Err(CheckpointError::IndexTotalSizePolicyMismatch {
                 reason: "pinned index accounting cannot apply to an unsharded artifact".into(),
             });

@@ -1,5 +1,9 @@
 //! Local Hugging Face tokenizer artifacts and bounded chat-template rendering.
 //!
+//! [`LocalTokenizer::from_directory`] opens the `tokenizer.json` of a model
+//! folder, and [`LocalTokenizer::from_gguf`] rebuilds the same tokenizer from
+//! the entries of a GGUF file.
+//!
 //! Tokenization is intentionally an optional host-side concern. The runtime
 //! opens only files below a caller-selected model directory and never invokes
 //! Hub APIs. Encoded masks use the crate-wide semantic convention `true ==
@@ -118,7 +122,10 @@ use tokenizers::{
 use crate::{
     CausalLmInput, Error, Result,
     architecture::{TokenMask, bool_tensor_from_values},
-    checkpoint::containment::{ContainmentError, read_resolved, resolve_contained},
+    checkpoint::{
+        containment::{ContainmentError, read_resolved, resolve_contained},
+        gguf::GgufModel,
+    },
 };
 
 // Submodules document themselves with `//!`; an outer `///` here would make
@@ -128,6 +135,7 @@ mod calendar; // Proleptic-Gregorian civil time for `strftime_now` (Verus-verifi
 mod catalog; // Chat-template discovery and selection in Hugging Face's precedence.
 #[cfg(feature = "chat-templates")]
 mod chat_template; // Hugging Face-compatible template environment and `strftime`.
+mod gguf; // The tokenizer that a GGUF model contains.
 mod layout; // Truncation-budget and padding arithmetic (Verus-verified).
 #[cfg(feature = "chat-templates")]
 mod pycompat; // Python `str`/`dict` semantics, printing, and filters for templates.
@@ -142,6 +150,8 @@ use layout::{
 };
 use vocabulary::{declared_special_id, id_fits_vocabulary, reconcile_special_id};
 
+/// Name of the file that holds the pipeline and the vocabulary.
+const TOKENIZER_FILE: &str = "tokenizer.json";
 /// Maximum accepted tokenizer JSON size in bytes before parsing.
 const MAX_TOKENIZER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum accepted auxiliary metadata file size in bytes.
@@ -646,6 +656,8 @@ pub struct LocalTokenizer {
     metadata: TokenizerMetadata,
     /// Source model directory used for diagnostics and artifact resolution.
     root: PathBuf,
+    /// File below `root` that the pipeline and the vocabulary come from.
+    source: PathBuf,
 }
 
 impl fmt::Debug for LocalTokenizer {
@@ -654,6 +666,7 @@ impl fmt::Debug for LocalTokenizer {
         formatter
             .debug_struct("LocalTokenizer")
             .field("root", &self.root)
+            .field("source", &self.source)
             .field("metadata", &self.metadata)
             .finish_non_exhaustive()
     }
@@ -679,19 +692,11 @@ impl LocalTokenizer {
                 reason: "tokenizer root must be a directory".into(),
             });
         }
-        let tokenizer_path = contained_file(&root, "tokenizer.json", true, MAX_TOKENIZER_BYTES)?
-            .ok_or_else(|| Error::Artifact {
-                path: root.join("tokenizer.json"),
-                reason: "required tokenizer artifact is missing".into(),
-            })?;
-        let serialized = read_bounded(&tokenizer_path, MAX_TOKENIZER_BYTES)?;
-        let mut tokenizer = Tokenizer::from_bytes(&serialized).map_err(|error| {
-            Error::Tokenizer(format!(
-                "failed to decode {}: {error}",
-                tokenizer_path.display()
-            ))
+        let source = root.join(TOKENIZER_FILE);
+        let tokenizer = read_pipeline(&root, true)?.ok_or_else(|| Error::Artifact {
+            path: source.clone(),
+            reason: "required tokenizer artifact is missing".into(),
         })?;
-        clear_serialized_batch_policy(&mut tokenizer)?;
         let tokenizer_config = read_optional_json(&root, "tokenizer_config.json")?;
         let special_map = read_optional_json(&root, "special_tokens_map.json")?;
         let metadata = normalize_metadata(
@@ -704,12 +709,62 @@ impl LocalTokenizer {
             tokenizer,
             metadata,
             root,
+            source,
         })
+    }
+
+    /// Rebuilds the tokenizer that a GGUF model contains.
+    ///
+    /// A GGUF file holds the tokens of its model with their merges or scores,
+    /// the special tokens, and the chat templates. The rules that split a text
+    /// into words it only names (`tokenizer.ggml.pre`). For the names of the
+    /// supported models this crate has the rules of the original
+    /// `tokenizer.json`, so that a text gets the same token IDs as in Hugging
+    /// Face's `transformers`. Supported are the vocabularies `gpt2` (byte
+    /// tokens), `llama` (`SentencePiece`), and `gemma4`.
+    ///
+    /// If the folder of the file also contains a `tokenizer.json` that has the
+    /// same tokens, this original encodes and decodes instead. It is exact
+    /// where a GGUF file is not: converters mark all tokens that look like
+    /// `<|this|>` as special, so that decoding without special tokens leaves
+    /// out a few that the original keeps. The special tokens and the chat
+    /// templates always come from the GGUF file. [`Self::source`] tells which
+    /// file was used.
+    ///
+    /// ```no_run
+    /// use transformers::{
+    ///     EncodeOptions, LocalTokenizer,
+    ///     checkpoint::{ArtifactLimits, gguf::GgufModel},
+    /// };
+    ///
+    /// let model = GgufModel::open("model-Q4_K_M.gguf", &ArtifactLimits::default())?;
+    /// let tokenizer = LocalTokenizer::from_gguf(&model)?;
+    /// let encoded = tokenizer.encode("Hello, world!", &EncodeOptions::default())?;
+    /// println!("{:?}", encoded.token_ids());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file contains no tokenizer, contradicts
+    /// itself, or needs rules that are not known here. The way out of the last
+    /// case is to put the model's original `tokenizer.json` into the folder of
+    /// the file.
+    pub fn from_gguf(model: &GgufModel) -> Result<Self> {
+        gguf::open(model)
     }
 
     /// Returns the canonical model directory used for every artifact lookup.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Returns the file that the vocabulary and the splitting rules come from.
+    ///
+    /// This is the `tokenizer.json` in [`Self::root`] or a GGUF file; see
+    /// [`Self::from_gguf`].
+    pub fn source(&self) -> &Path {
+        &self.source
     }
 
     /// Returns normalized tokenizer metadata and special-token IDs.
@@ -1058,6 +1113,21 @@ fn clear_serialized_batch_policy(tokenizer: &mut Tokenizer) -> Result<()> {
     })?;
     tokenizer.with_padding(None);
     Ok(())
+}
+
+/// Reads the pipeline and the vocabulary of `tokenizer.json` below a canonical root.
+///
+/// Returns `None` only if the file is absent and not `required`.
+fn read_pipeline(root: &Path, required: bool) -> Result<Option<Tokenizer>> {
+    let Some(path) = contained_file(root, TOKENIZER_FILE, required, MAX_TOKENIZER_BYTES)? else {
+        return Ok(None);
+    };
+    let serialized = read_bounded(&path, MAX_TOKENIZER_BYTES)?;
+    let mut tokenizer = Tokenizer::from_bytes(&serialized).map_err(|error| {
+        Error::Tokenizer(format!("failed to decode {}: {error}", path.display()))
+    })?;
+    clear_serialized_batch_policy(&mut tokenizer)?;
+    Ok(Some(tokenizer))
 }
 
 /// Whether nothing, not even a dangling symlink, exists at `path`.

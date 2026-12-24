@@ -100,11 +100,11 @@ pub mod quantization;
 mod report;
 mod runtime;
 
-pub(crate) use artifact::discover_checkpoint_with_index_total_size_policy;
 pub use artifact::{
     ArtifactSource, CheckpointManifest, ResolvedIndexTensorAlias, ShardInventory, TensorInventory,
     discover_checkpoint,
 };
+pub(crate) use artifact::{automatic_gguf, discover_checkpoint_with_index_total_size_policy};
 pub(crate) use budget::require_source_tensors;
 pub use dtype::TensorDType;
 pub use error::{CheckpointError, Result};
@@ -122,8 +122,8 @@ pub use options::{
     LoadOptions,
 };
 pub use report::{
-    AliasRecord, CheckpointEquivalenceRecord, DTypeConversion, LoadReport, MemoryEstimate,
-    QuantizationRecord, TransformRecord,
+    AliasRecord, CheckpointEquivalenceRecord, DTypeConversion, GgufRecord, GgufStorageRecord,
+    LoadReport, MemoryEstimate, QuantizationRecord, TransformRecord,
 };
 #[cfg(test)]
 pub(crate) use runtime::packed_sink_support;

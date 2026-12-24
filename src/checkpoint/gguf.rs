@@ -23,18 +23,29 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
+mod architecture;
 mod decode;
 mod error;
 mod header;
+mod import;
 mod layout;
 mod model;
+mod placement;
+mod source;
 mod tensor_type;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod value;
+mod vocabulary;
 
 pub use error::GgufError;
 pub use header::{GgufHeader, GgufMetadata, GgufTensor};
+pub use import::GgufImport;
+pub(crate) use import::discover;
 pub use model::{GgufFile, GgufModel};
+pub(crate) use model::{is_gguf_name, locate, only_model};
+pub(crate) use source::GgufReader;
 pub use tensor_type::GgufTensorType;
 pub use value::{GgufArray, GgufString, GgufValue, GgufValueType};
+#[cfg(feature = "tokenizers")]
+pub(crate) use vocabulary::{SENTENCE_PIECE, TokenKind, Vocabulary};

@@ -37,7 +37,9 @@ pub enum CheckpointError {
         root: PathBuf,
     },
     /// Auto-discovery found multiple equally plausible artifacts.
-    #[error("ambiguous checkpoint artifacts: {candidates:?}")]
+    #[error(
+        "ambiguous checkpoint artifacts, one of which must be selected by name: {candidates:?}"
+    )]
     AmbiguousArtifacts {
         /// Candidate filenames, sorted for deterministic diagnostics.
         candidates: Vec<String>,

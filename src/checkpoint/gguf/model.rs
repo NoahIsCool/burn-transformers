@@ -45,13 +45,78 @@ const SPLIT_COUNT_KEY: &str = "split.count";
 /// Number of tensors in all parts of a split model.
 const SPLIT_TENSORS_KEY: &str = "split.tensors.count";
 
+/// Bytes from the start of a file that [`FileIdentity`] remembers: the magic,
+/// the version, and the numbers of tensors and metadata entries.
+const PREFIX_BYTES: usize = 24;
+
+/// What identifies a file whose header was read when its payloads are read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct FileIdentity {
+    /// Name relative to the model's folder.
+    pub(super) relative_path: String,
+    /// Canonical path of the file.
+    pub(super) path: PathBuf,
+    /// Length of the file.
+    pub(super) bytes: u64,
+    /// First bytes of the file.
+    prefix: [u8; PREFIX_BYTES],
+}
+
+impl FileIdentity {
+    /// Describes the file at `path` whose validated header is `header`.
+    fn new(relative_path: &str, path: PathBuf, header: &GgufHeader) -> Self {
+        let mut prefix = [0; PREFIX_BYTES];
+        let fields = [
+            &MAGIC[..],
+            &header.version().to_le_bytes(),
+            &(header.tensors().len() as u64).to_le_bytes(),
+            &(header.metadata().len() as u64).to_le_bytes(),
+        ];
+        for (byte, value) in prefix.iter_mut().zip(fields.into_iter().flatten()) {
+            *byte = *value;
+        }
+        Self {
+            relative_path: relative_path.to_owned(),
+            path,
+            bytes: header.file_bytes(),
+            prefix,
+        }
+    }
+
+    /// Opens the file again and checks that it is still the same one.
+    ///
+    /// The name must still lead to the same canonical path, and the length and
+    /// the first bytes must be those that were read before.
+    fn reopen(&self, root: &Path) -> Result<File> {
+        let (mut handle, metadata) = reopen_contained(root, &self.relative_path, &self.path)
+            .map_err(|fault| reopen_error(&self.path, fault))?;
+        let changed = |reason: String| CheckpointError::ArtifactChanged {
+            path: self.path.clone(),
+            reason,
+        };
+        if metadata.len() != self.bytes {
+            return Err(changed(format!(
+                "file length is now {}, discovered {}",
+                metadata.len(),
+                self.bytes
+            )));
+        }
+        let mut current = [0; PREFIX_BYTES];
+        handle
+            .read_exact(&mut current)
+            .map_err(|error| CheckpointError::io("re-read GGUF header", &self.path, error))?;
+        if current != self.prefix {
+            return Err(changed("the header's version or counts differ".into()));
+        }
+        Ok(handle)
+    }
+}
+
 /// One file of a GGUF model with its validated header.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GgufFile {
-    /// Name relative to the model's folder.
-    relative_path: String,
-    /// Canonical path of the file that was read.
-    path: PathBuf,
+    /// Names, length, and first bytes.
+    pub(super) identity: FileIdentity,
     /// Validated header.
     header: GgufHeader,
 }
@@ -60,13 +125,13 @@ impl GgufFile {
     /// Returns the file name relative to the model's folder.
     #[must_use]
     pub fn relative_path(&self) -> &str {
-        &self.relative_path
+        &self.identity.relative_path
     }
 
     /// Returns the canonical path of the file that was read.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.identity.path
     }
 
     /// Returns the validated header.
@@ -149,8 +214,8 @@ impl GgufModel {
                 if let Some((first, _)) = positions.insert(tensor.name.clone(), position) {
                     return Err(CheckpointError::DuplicateTensor {
                         tensor: tensor.name.clone(),
-                        first_shard: files[first].relative_path.clone(),
-                        second_shard: file.relative_path.clone(),
+                        first_shard: files[first].relative_path().to_owned(),
+                        second_shard: file.relative_path().to_owned(),
                     });
                 }
             }
@@ -238,7 +303,8 @@ impl GgufModel {
                 context: "reading one GGUF tensor",
             })?;
         bytes.resize(tensor.byte_len as usize, 0);
-        PayloadReader::new(self).read(file, tensor.file_offset, &mut bytes)?;
+        let file = &self.files[file].identity;
+        PayloadReader::default().read(&self.root, file, tensor.file_offset, &mut bytes)?;
         Ok(bytes)
     }
 
@@ -272,83 +338,44 @@ impl GgufModel {
 
     /// Adds the path of the model's first file to an error.
     pub(crate) fn error(&self, source: GgufError) -> CheckpointError {
-        gguf_error(&self.files[0].path, source)
+        gguf_error(self.files[0].path(), source)
     }
 }
 
 /// Reads payload bytes by position, keeping at most one file open.
-pub(super) struct PayloadReader<'a> {
-    /// Model whose headers describe the files.
-    model: &'a GgufModel,
-    /// Index and handle of the open file.
-    open: Option<(usize, File)>,
-    /// Names of the files opened so far, in order.
-    pub(super) open_order: Vec<String>,
+#[derive(Default)]
+pub(super) struct PayloadReader {
+    /// Name and handle of the open file.
+    open: Option<(String, File)>,
 }
 
-impl<'a> PayloadReader<'a> {
-    /// Creates a reader without opening a file.
-    pub(super) const fn new(model: &'a GgufModel) -> Self {
-        Self {
-            model,
-            open: None,
-            open_order: Vec::new(),
-        }
-    }
-
-    /// Fills `target` from `offset` in the file with the given index.
-    pub(super) fn read(&mut self, file: usize, offset: u64, target: &mut [u8]) -> Result<()> {
-        let path = &self.model.files[file].path;
-        let handle = match &mut self.open {
-            Some((index, handle)) if *index == file => handle,
+impl PayloadReader {
+    /// Fills `target` from `offset` in a file below the canonical folder `root`.
+    ///
+    /// Returns whether the file had to be opened for that.
+    pub(super) fn read(
+        &mut self,
+        root: &Path,
+        file: &FileIdentity,
+        offset: u64,
+        target: &mut [u8],
+    ) -> Result<bool> {
+        let (handle, opened) = match &mut self.open {
+            Some((name, handle)) if *name == file.relative_path => (handle, false),
             open => {
                 // Drop the previous handle before opening the next one.
                 *open = None;
-                let handle = reopen(&self.model.root, &self.model.files[file])?;
-                self.open_order
-                    .push(self.model.files[file].relative_path.clone());
-                &mut open.insert((file, handle)).1
+                let handle = file.reopen(root)?;
+                let (_, handle) = open.insert((file.relative_path.clone(), handle));
+                (handle, true)
             }
         };
         handle
             .seek(SeekFrom::Start(offset))
             .and_then(|_| handle.read_exact(target))
-            .map_err(|error| CheckpointError::io("read GGUF tensor", path, error))
+            .map_err(|error| CheckpointError::io("read GGUF tensor", &file.path, error))?;
+        Ok(opened)
     }
-}
-
-/// Opens an inspected file again and checks that it is still the same one.
-///
-/// The name must still lead to the same canonical path, and the length,
-/// version, and counts must be those of the header that was read.
-fn reopen(root: &Path, file: &GgufFile) -> Result<File> {
-    let (mut handle, metadata) = reopen_contained(root, &file.relative_path, &file.path)
-        .map_err(|fault| reopen_error(&file.path, fault))?;
-    let changed = |reason: String| CheckpointError::ArtifactChanged {
-        path: file.path.clone(),
-        reason,
-    };
-    let header = &file.header;
-    if metadata.len() != header.file_bytes() {
-        return Err(changed(format!(
-            "file length is now {}, discovered {}",
-            metadata.len(),
-            header.file_bytes()
-        )));
-    }
-    let mut prefix = Vec::with_capacity(24);
-    prefix.extend_from_slice(&MAGIC);
-    prefix.extend_from_slice(&header.version().to_le_bytes());
-    prefix.extend_from_slice(&(header.tensors().len() as u64).to_le_bytes());
-    prefix.extend_from_slice(&(header.metadata().len() as u64).to_le_bytes());
-    let mut current = [0; 24];
-    handle
-        .read_exact(&mut current)
-        .map_err(|error| CheckpointError::io("re-read GGUF header", &file.path, error))?;
-    if current != prefix[..] {
-        return Err(changed("the header's version or counts differ".into()));
-    }
-    Ok(handle)
 }
 
 /// Whether a file name has the extension of GGUF files.
@@ -455,8 +482,7 @@ fn open_file(root: &Path, relative_path: &str, limits: &ArtifactLimits) -> Resul
     let header =
         GgufHeader::read(file, metadata.len(), limits).map_err(|error| gguf_error(&path, error))?;
     Ok(GgufFile {
-        relative_path: relative_path.to_owned(),
-        path,
+        identity: FileIdentity::new(relative_path, path, &header),
         header,
     })
 }
@@ -530,7 +556,7 @@ fn split_number(file: &GgufFile, key: &str) -> Result<Option<u64>> {
     match value.as_u64() {
         Some(number) => Ok(Some(number)),
         None => Err(gguf_error(
-            &file.path,
+            file.path(),
             GgufError::MetadataType {
                 key: key.to_owned(),
                 expected: "a non-negative integer",
@@ -542,11 +568,11 @@ fn split_number(file: &GgufFile, key: &str) -> Result<Option<u64>> {
 
 /// Reports inconsistent parts of a split model.
 fn split_error(file: &GgufFile, reason: String) -> CheckpointError {
-    gguf_error(&file.path, GgufError::InvalidSplit { reason })
+    gguf_error(file.path(), GgufError::InvalidSplit { reason })
 }
 
 /// Adds a file's path to a GGUF error.
-fn gguf_error(path: &Path, source: GgufError) -> CheckpointError {
+pub(super) fn gguf_error(path: &Path, source: GgufError) -> CheckpointError {
     CheckpointError::Gguf {
         path: path.to_path_buf(),
         source: Box::new(source),

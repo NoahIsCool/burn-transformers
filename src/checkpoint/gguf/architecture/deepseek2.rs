@@ -1,0 +1,302 @@
+//! DeepSeek-V2 and models with its latent attention and experts.
+//!
+//! The converter writes latent attention as attention with one key and value
+//! head of the latent width, so `attention.key_length` and `value_length` then
+//! describe the cache; the entries ending in `_mla` hold the real head widths.
+//! Files from before that change have only the former, with the real widths,
+//! and keep the expansion of the latent in one tensor.
+//!
+//! Of `YaRN`'s two magnitude parameters the converter stores only
+//! `mscale_all_dim`. Like llama.cpp, the import takes `mscale` to be equal,
+//! as it is in every released model.
+
+use serde_json::{Value, json};
+
+use super::{
+    Architecture, Configured, Fields, Pieces, Rule, Stored,
+    decoder::{Decoder, Gating, expert_scale, experts, gating, object, rope_parameters},
+    fields::shortest_decimal,
+    llama::{ENDS, FEED_FORWARD, NORMS},
+    qwen3_moe::EXPERTS,
+    rule, same,
+};
+use crate::checkpoint::{Result, gguf::placement::Axis};
+
+/// `deepseek2`: DeepSeek-V2, V2.5, V3 and R1, with latent attention.
+pub(super) const DEEPSEEK2: Architecture = Architecture {
+    name: "deepseek2",
+    configure,
+    rules: &[
+        ENDS,
+        NORMS,
+        ATTENTION,
+        FEED_FORWARD,
+        EXPERTS,
+        SHARED_EXPERTS,
+    ],
+    draft_rules: &[],
+};
+
+/// Latent attention.
+const ATTENTION: &[Rule] = &[
+    rule(
+        "blk.#.attn_q.*",
+        &["model.layers.#.self_attn.q_proj.*"],
+        same,
+    ),
+    rule(
+        "blk.#.attn_q_a.*",
+        &["model.layers.#.self_attn.q_a_proj.*"],
+        same,
+    ),
+    rule(
+        "blk.#.attn_q_a_norm.weight",
+        &["model.layers.#.self_attn.q_a_layernorm.weight"],
+        same,
+    ),
+    rule(
+        "blk.#.attn_q_b.*",
+        &["model.layers.#.self_attn.q_b_proj.*"],
+        same,
+    ),
+    rule(
+        "blk.#.attn_kv_a_mqa.*",
+        &["model.layers.#.self_attn.kv_a_proj_with_mqa.*"],
+        same,
+    ),
+    rule(
+        "blk.#.attn_kv_a_norm.weight",
+        &["model.layers.#.self_attn.kv_a_layernorm.weight"],
+        same,
+    ),
+    rule(
+        "blk.#.attn_kv_b.weight",
+        &["model.layers.#.self_attn.kv_b_proj.weight"],
+        same,
+    ),
+    rule(
+        "blk.#.attn_k_b.weight",
+        &["model.layers.#.self_attn.kv_b_proj.weight"],
+        key_expansion,
+    ),
+    rule(
+        "blk.#.attn_v_b.weight",
+        &["model.layers.#.self_attn.kv_b_proj.weight"],
+        value_expansion,
+    ),
+    rule(
+        "blk.#.attn_output.*",
+        &["model.layers.#.self_attn.o_proj.*"],
+        same,
+    ),
+];
+
+/// The router's selection bias and the shared experts, which form one network.
+const SHARED_EXPERTS: &[Rule] = &[
+    rule(
+        "blk.#.exp_probs_b.bias",
+        &["model.layers.#.mlp.gate.e_score_correction_bias"],
+        same,
+    ),
+    rule(
+        "blk.#.ffn_gate_shexp.weight",
+        &["model.layers.#.mlp.shared_experts.gate_proj.weight"],
+        same,
+    ),
+    rule(
+        "blk.#.ffn_up_shexp.weight",
+        &["model.layers.#.mlp.shared_experts.up_proj.weight"],
+        same,
+    ),
+    rule(
+        "blk.#.ffn_down_shexp.weight",
+        &["model.layers.#.mlp.shared_experts.down_proj.weight"],
+        same,
+    ),
+];
+
+/// Translates the metadata.
+fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
+    /// Width of a value head.
+    const VALUE_WIDTH: &str = "attention.value_length";
+    /// Multiplier of the logarithm in YaRN's magnitude.
+    const MAGNITUDE: &str = "rope.scaling.yarn_log_multiplier";
+    let mut decoder = Decoder::read(fields)?;
+    let mut value_width = fields.optional_count(VALUE_WIDTH)?;
+    let latent_keys = fields.optional_count("attention.key_length_mla")?;
+    let latent_values = fields.optional_count("attention.value_length_mla")?;
+    if let (Some(key), Some(value)) = (latent_keys, latent_values) {
+        decoder.head_width = key;
+        value_width = Some(value);
+    }
+    let value_width = fields.required(VALUE_WIDTH, value_width)?;
+    let key_value_heads = decoder.key_value_heads(fields)?;
+    if key_value_heads != 1 && key_value_heads != decoder.heads {
+        return Err(fields.unsupported(format!(
+            "latent attention with {key_value_heads} key and value heads"
+        )));
+    }
+
+    let rotary = fields.optional_count("rope.dimension_count")?;
+    let rotary = rotary.unwrap_or(decoder.head_width);
+    let Some(unrotated) = decoder
+        .head_width
+        .checked_sub(rotary)
+        .filter(|&width| width > 0)
+    else {
+        return Err(fields.invalid(
+            "rope.dimension_count",
+            format!("{rotary} of {} dimensions are rotated", decoder.head_width),
+        ));
+    };
+    let mut rope = rope_parameters(fields, rotary, decoder.context)?;
+    match rope.get("rope_type").and_then(Value::as_str) {
+        Some("yarn") => {
+            // The file holds a tenth of the original setting in F32.
+            let magnitude = fields.number(MAGNITUDE)? * 10.0;
+            let magnitude = json!(shortest_decimal(magnitude as f32));
+            rope.insert("mscale".into(), magnitude.clone());
+            rope.insert("mscale_all_dim".into(), magnitude);
+        }
+        // The logarithm of a factor of one is zero.
+        Some("default") => fields.without_effect(MAGNITUDE),
+        _ => fields.only_number(MAGNITUDE, 0.0, "a magnitude for linearly scaled positions")?,
+    }
+
+    let experts = experts(fields)?;
+    let used = fields.count("expert_used_count")?;
+    let expert_width = fields.uniform_count("expert_feed_forward_length", decoder.blocks())?;
+    let groups = fields.optional_count("expert_group_count")?.unwrap_or(0);
+    let used_groups = fields
+        .optional_count("expert_group_used_count")?
+        .unwrap_or(0);
+    let gating = gating(fields)?.unwrap_or({
+        // llama.cpp's rule for files of GLM-4.7-Flash without this entry.
+        if matches!(decoder.layers, 47 | 48) && decoder.vocabulary == 154_880 {
+            Gating::Sigmoid
+        } else {
+            Gating::Softmax
+        }
+    });
+    let normalized = fields
+        .optional_flag("expert_weights_norm")?
+        .unwrap_or(false);
+    let scale = expert_scale(fields)?;
+    let dense_blocks = fields
+        .optional_count("leading_dense_block_count")?
+        .unwrap_or(0);
+    let biased = fields.has(&format!("blk.{dense_blocks}.exp_probs_b.bias"));
+    let (scoring, selection) = match (gating, biased) {
+        (Gating::Sigmoid, true) => ("sigmoid", "noaux_tc"),
+        (Gating::Softmax, false) if groups > 1 => ("softmax", "group_limited_greedy"),
+        (Gating::Softmax, false) => ("softmax", "greedy"),
+        (Gating::Sigmoid, false) => {
+            return Err(fields.unsupported("sigmoid router scores without a selection bias"));
+        }
+        (Gating::Softmax, true) => {
+            return Err(fields.unsupported("softmax router scores with a selection bias"));
+        }
+    };
+    if gating == Gating::Softmax && normalized && used > 1 && scale != 1.0 {
+        // The original code either normalizes or scales; llama.cpp does both.
+        return Err(fields.unsupported(format!(
+            "normalized softmax weights of experts that are also scaled by {scale}"
+        )));
+    }
+
+    let query_rank = fields.optional_count("attention.q_lora_rank")?;
+    let mut config = decoder.config("deepseek_v2");
+    config.extend(object(json!({
+        "intermediate_size": decoder.feed_forward(fields)?,
+        "num_key_value_heads": decoder.heads,
+        "use_mla": true,
+        "q_lora_rank": query_rank.filter(|&rank| rank > 0),
+        "kv_lora_rank": fields.count("attention.kv_lora_rank")?,
+        "qk_nope_head_dim": unrotated,
+        "qk_rope_head_dim": rotary,
+        "v_head_dim": value_width,
+        "attention_bias": fields.has("blk.0.attn_output.bias"),
+        "hidden_act": "silu",
+        "rms_norm_eps": fields.number("attention.layer_norm_rms_epsilon")?,
+        "rope_parameters": rope,
+        "first_k_dense_replace": dense_blocks,
+        "moe_layer_freq": 1,
+        "moe_intermediate_size": fields.required("expert_feed_forward_length", expert_width)?,
+        "n_routed_experts": experts,
+        "n_shared_experts": fields.count("expert_shared_count")?,
+        "num_experts_per_tok": used,
+        "n_group": groups.max(1),
+        "topk_group": used_groups.max(1),
+        "scoring_func": scoring,
+        "topk_method": selection,
+        "norm_topk_prob": normalized,
+        "routed_scaling_factor": scale,
+    })));
+    let mut geometry = decoder.geometry(key_value_heads);
+    geometry.value_width = value_width;
+    geometry.unrotated_width = unrotated;
+    geometry.experts = experts;
+    Ok(Configured { config, geometry })
+}
+
+/// Puts the key expansion `[H, r, n]` in the leading rows of every head.
+///
+/// The original matrix `[H (n + v), r]` holds, for every head, `n` rows that
+/// expand the latent of width `r` to a key and `v` rows for a value. The
+/// converter separated the two and transposed the former.
+fn key_expansion(stored: &Stored<'_>) -> Pieces {
+    let [heads, rank, keys] = stored.dimensions()?;
+    let head = latent_head(stored, [heads, keys, stored.geometry.value_width], rank)?;
+    stored.piece(
+        0,
+        vec![heads * (keys + stored.geometry.value_width), rank],
+        0,
+        &[
+            Axis::new(heads, head),
+            Axis::new(rank, 1),
+            Axis::new(keys, rank),
+        ],
+    )
+}
+
+/// Puts the value expansion `[H, v, r]` behind the key rows of every head.
+fn value_expansion(stored: &Stored<'_>) -> Pieces {
+    let [heads, values, rank] = stored.dimensions()?;
+    let keys = stored.geometry.unrotated_width;
+    let head = latent_head(stored, [heads, keys, values], rank)?;
+    let piece = stored.piece_at(
+        stored.name(0, 0),
+        vec![heads * (keys + values), rank],
+        0,
+        keys * rank,
+        &[Axis::new(heads, head), Axis::new(values * rank, 1)],
+    )?;
+    Ok(vec![piece])
+}
+
+/// Checks the head count and widths and returns the elements of one head.
+fn latent_head(
+    stored: &Stored<'_>,
+    found: [u64; 3],
+    rank: u64,
+) -> std::result::Result<u64, String> {
+    let geometry = stored.geometry;
+    let expected = [
+        geometry.heads,
+        geometry.unrotated_width,
+        geometry.value_width,
+    ];
+    let [_, keys, values] = expected;
+    if found != expected {
+        return Err(format!(
+            "it belongs to {found:?} heads, key, and value rows, but {expected:?} were declared"
+        ));
+    }
+    (keys + values)
+        .checked_mul(rank)
+        .ok_or_else(|| format!("rank {rank} is too large"))
+}
+
+#[cfg(test)]
+#[path = "deepseek2_tests.rs"]
+mod tests;
