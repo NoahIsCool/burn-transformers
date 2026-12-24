@@ -7,11 +7,19 @@
 
 use burn::{
     backend::Flex,
-    module::Param,
+    module::{Module, ModuleMapper, Param},
     tensor::{DType, Tensor, TensorData, backend::Backend},
 };
 
-use crate::SplitMix64;
+use crate::{
+    CausalLmInput, SplitMix64, TokenMask,
+    architecture::{
+        Activation, AttentionSpec, DecoderLayerSpec, DecoderSpec, DenseFeedForwardSpec,
+        FeedForwardSpec, MixerSpec, NormPlacement, NormalizationSpec, PositionEncodingSpec,
+        ResidualTopology,
+    },
+    models::custom::ModularCausalLm,
+};
 
 use super::{
     FeatureActivation, FeatureDecoder, InputNormalization, InputPolicy, LAYER_NORM_EPSILON,
@@ -407,4 +415,95 @@ pub(super) fn every_policy() -> Vec<InputPolicy> {
         }
     }
     policies
+}
+
+// A small model in which dictionaries are spliced.
+
+/// Residual width of [`tiny_model`].
+pub(super) const MODEL_WIDTH: usize = 8;
+
+/// Gives every parameter of a module seeded values, whatever its initializer drew.
+struct Seeded {
+    /// Seed of the next parameter.
+    seed: u64,
+}
+
+impl<B: Backend> ModuleMapper<B> for Seeded {
+    /// Replaces matrices by uniform values in `-0.5..0.5` and vectors by ones.
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+        self.seed += 1;
+        let seed = self.seed;
+        param.map(|value| {
+            if D == 1 {
+                return value.ones_like();
+            }
+            let values = uniform(seed, value.dims().iter().product())
+                .into_iter()
+                .map(|value| value * 0.5)
+                .collect::<Vec<_>>();
+            tensor(&values, value.dims(), value.dtype())
+        })
+    }
+}
+
+/// Specification of a pre-normalized decoder with two heads and a gated MLP.
+pub(super) fn tiny_spec(layers: usize) -> DecoderSpec {
+    let norm = NormalizationSpec::Rms {
+        epsilon: 1e-6,
+        zero_centered: false,
+    };
+    let block = DecoderLayerSpec {
+        mixer: MixerSpec::Attention(AttentionSpec {
+            query_heads: 2,
+            key_value_heads: 1,
+            head_dim: 4,
+            query_key_norm: false,
+            output_gate: false,
+            position: PositionEncodingSpec::None,
+        }),
+        feed_forward: FeedForwardSpec::Dense(DenseFeedForwardSpec {
+            intermediate_size: 12,
+            activation: Activation::Silu,
+            bias: false,
+        }),
+        mixer_norm: norm,
+        feed_forward_norm: norm,
+        norm_placement: NormPlacement::Pre,
+        residual: ResidualTopology::Add,
+    };
+    DecoderSpec {
+        vocabulary_size: 16,
+        hidden_size: MODEL_WIDTH,
+        layers: vec![block; layers],
+        final_norm: norm,
+        tie_word_embeddings: false,
+        max_position_embeddings: 16,
+        embedding_scale: None,
+        final_logit_softcap: None,
+    }
+}
+
+/// A seeded model of [`tiny_spec`], identical in every test run.
+pub(super) fn tiny_model<B: Backend>(layers: usize) -> ModularCausalLm<B> {
+    ModularCausalLm::init(tiny_spec(layers), &B::Device::default())
+        .unwrap()
+        .map(&mut Seeded { seed: 100 })
+}
+
+/// Two sequences of four tokens; the first two of the second one are padding.
+pub(super) fn padded_input<B: Backend>() -> CausalLmInput<B> {
+    let device = B::Device::default();
+    CausalLmInput {
+        token_ids: Tensor::from_data([[3, 1, 4, 1], [0, 0, 5, 9]], &device),
+        token_mask: Some(padding_mask()),
+        position_ids: None,
+    }
+}
+
+/// Mask of [`padded_input`]: `true` for real tokens.
+pub(super) fn padding_mask<B: Backend>() -> TokenMask<B> {
+    TokenMask::new(Tensor::from_data(
+        [[true, true, true, true], [false, false, true, true]],
+        &B::Device::default(),
+    ))
 }

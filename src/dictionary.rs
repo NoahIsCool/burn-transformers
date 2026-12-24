@@ -73,7 +73,7 @@
 //!
 //! The `edit`, `steer`, and `ablate` methods evaluate the right-hand side.
 //! They touch only the edited features, keep what the dictionary fails to
-//! explain, and return an activation that no edit changes bit for bit.
+//! explain, and return exactly the activation where no edit changes a feature.
 //! `reconstruct_edited` and `predict_edited` return `decode(f')` without the
 //! error.
 //!
@@ -101,6 +101,39 @@
 //! | the effect of an edit | `edit`, `edit_effect` | as `read_features` |
 //! | gradients through features | `forward`, `encode` | all features of the batch |
 //!
+//! # Inside a running model
+//!
+//! [`AttachedDictionary`] connects a dictionary to the hooks of any model. It
+//! captures features, replaces an activation by its reconstruction, edits
+//! features while keeping the error term, and measures the loss recovered.
+//! [`AttachedCrossLayerTranscoder`] does the same for all layers at once.
+//!
+//! Published dictionaries name their activation in another library's terms.
+//! [`PublishedSite`] parses those names, and [`BlockLayout`] finds the equal
+//! [`ActivationSite`] of this library, or explains why there is none:
+//!
+//! ```
+//! use transformers::{
+//!     architecture::NormalizationSpec,
+//!     dictionary::{BlockLayout, PublishedSite},
+//! };
+//!
+//! # fn main() -> transformers::Result<()> {
+//! // A Llama-type block: normalized inputs, sequential sublayers, a gated MLP.
+//! let layout = BlockLayout::pre_norm(NormalizationSpec::Rms {
+//!     epsilon: 1e-5,
+//!     zero_centered: false,
+//! });
+//! let published: PublishedSite = "blocks.8.hook_resid_mid".parse()?;
+//! let site = layout.site(published)?;
+//! assert_eq!(site.points().len(), 2); // residual_pre + attention_output
+//!
+//! // The hidden values of a gated MLP are a product that this library never emits.
+//! assert!(layout.site("blocks.8.mlp.hook_post".parse()?).is_err());
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Padding
 //!
 //! Methods with a [`TokenMask`](crate::TokenMask) treat excluded tokens as
@@ -127,7 +160,10 @@ mod features;
 mod initialization;
 mod input;
 mod objective;
+mod published;
 mod select;
+mod site;
+mod splice;
 #[cfg(test)]
 mod test_support;
 mod transcoder;
@@ -145,4 +181,13 @@ pub use encoder::FeatureEncoder;
 pub use features::{ActiveFeature, FeatureEdit, FeatureOperation, SparseFeatures};
 pub use input::TokenScale;
 pub use objective::{DictionaryLoss, ReconstructionStatistics, SplicedLoss};
+pub use published::{
+    BlockLayout, EmbeddingForm, HeadForm, MlpForm, ModuleSide, OutputNorm, PublishedSite,
+    ResidualOrder,
+};
+pub use site::{ActivationSite, SiteCapture};
+pub use splice::{
+    ActivationDictionary, AttachedCrossLayerTranscoder, AttachedDictionary, CrossLayerCapture,
+    DictionaryCapture,
+};
 pub use transcoder::Transcoder;

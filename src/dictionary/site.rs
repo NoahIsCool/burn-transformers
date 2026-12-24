@@ -1,0 +1,516 @@
+//! Places in a model that a dictionary reads or writes.
+//!
+//! An [`ActivationSite`] presents one `[batch, token, channel]` activation,
+//! whatever hook points it is made of:
+//!
+//! | site | points | activation |
+//! | --- | --- | --- |
+//! | point | `p: [b, t, c]` | `p` |
+//! | sum | `p_1, …, p_n: [b, t, c]`, in emission order | `Σ_i p_i` |
+//! | all heads | `z: [b, h, t, c]` | the heads of a token side by side, `[b, t, h·c]` |
+//! | one head | `z: [b, h, t, c]` | `z[:, i]`, `[b, t, c]` |
+//!
+//! Sums exist because the residual stream between a block's two sublayers has
+//! no point of its own, although dictionaries are trained on it: it is the sum
+//! of the block's input and its attention output. Writing `x'` to a sum changes
+//! its last term, `p_n ← p_n + (x' − x)`. Everything after `p_n` then sees a
+//! residual stream that contains `x'`, up to the rounding of the two additions.
+//!
+//! Some activations can only be read. A *normalized* site is a function of the
+//! residual stream, not something the model stores; and a value that only one
+//! sublayer reads cannot be replaced by changing the stream that every later
+//! sublayer reads, too.
+
+use std::{cell::RefCell, rc::Rc};
+
+use burn::tensor::{DType, Tensor, backend::Backend};
+
+use crate::{
+    Error, Result,
+    architecture::NormalizationSpec,
+    intervention::{Capture, Hooks, Layer, Point, PointInfo},
+    normalization::{RmsNormRootMode, scale_free_rms_norm},
+};
+
+/// One activation that a dictionary reads or writes, as `[batch, token, channel]`.
+///
+/// Create it from a point, with one of the constructors, or by resolving a
+/// published hook name with [`BlockLayout::site`](super::BlockLayout::site).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActivationSite {
+    /// Points and how they combine.
+    form: SiteForm,
+    /// Weightless normalization applied to the combined value.
+    normalization: Option<Normalization>,
+    /// Whether replacing the points' values replaces exactly this activation.
+    writable: bool,
+}
+
+/// How hook points combine into one activation.
+#[derive(Clone, Debug, PartialEq)]
+enum SiteForm {
+    /// Sum of residual-width points in emission order; never empty.
+    Sum(Vec<Point<3>>),
+    /// Attention heads stored as `[batch, head, token, channel]`.
+    Heads {
+        /// Point with a head axis.
+        point: Point<4>,
+        /// The one selected head, or all heads side by side.
+        head: Option<usize>,
+    },
+}
+
+/// What to do with an activation that the model just computed.
+pub(super) enum Change<B: Backend> {
+    /// Leave it as it is.
+    Keep,
+    /// Use this activation instead.
+    Replace(Tensor<B, 3>),
+    /// Add this to it. In a sum, this is exact where replacing the total
+    /// would first round the total.
+    Add(Tensor<B, 3>),
+}
+
+/// Normalization over channels without learned parameters.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Normalization {
+    /// Whether the channel mean is subtracted first, as in LayerNorm.
+    center: bool,
+    /// Stabilizer `ε` below the root.
+    epsilon: f64,
+}
+
+impl From<Point<3>> for ActivationSite {
+    /// The activation at one point, unchanged.
+    fn from(point: Point<3>) -> Self {
+        Self::new(SiteForm::Sum(vec![point]))
+    }
+}
+
+impl ActivationSite {
+    // Construction.
+
+    /// A writable site without normalization.
+    const fn new(form: SiteForm) -> Self {
+        Self {
+            form,
+            normalization: None,
+            writable: true,
+        }
+    }
+
+    /// The sum of several points, which the model must emit in the given order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error for an empty list.
+    pub fn sum(points: Vec<Point<3>>) -> Result<Self> {
+        if points.is_empty() {
+            return Err(Error::configuration(
+                "dictionary.site",
+                "a sum needs at least one point",
+            ));
+        }
+        Ok(Self::new(SiteForm::Sum(points)))
+    }
+
+    /// The residual stream after a block's first sublayer: `residual_pre + attention_output`.
+    ///
+    /// Valid for blocks that add their attention output to the residual before
+    /// the MLP reads it, when `attention_output` is what is added.
+    #[must_use]
+    pub fn residual_mid(layer: Layer) -> Self {
+        Self::new(SiteForm::Sum(vec![
+            layer.residual_pre(),
+            layer.attention_output(),
+        ]))
+    }
+
+    /// All heads of a `[batch, head, token, channel]` point side by side, `[batch, token, head · channel]`.
+    ///
+    /// Channel `h · c + i` is channel `i` of head `h`, the order of
+    /// `rearrange(z, "... head channel -> ... (head channel)")`.
+    #[must_use]
+    pub const fn heads(point: Point<4>) -> Self {
+        Self::new(SiteForm::Heads { point, head: None })
+    }
+
+    /// One head of a `[batch, head, token, channel]` point, `[batch, token, channel]`.
+    #[must_use]
+    pub const fn head(point: Point<4>, head: usize) -> Self {
+        Self::new(SiteForm::Heads {
+            point,
+            head: Some(head),
+        })
+    }
+
+    /// The same activation normalized over channels *without* a learned scale or bias.
+    ///
+    /// ```text
+    /// Rms     x / √(mean(x²) + ε)
+    /// Layer   (x − mean(x)) / √(mean((x − mean(x))²) + ε)
+    /// ```
+    ///
+    /// Computed in F32, like the model's own normalization, and returned in
+    /// the activation's dtype. The result is read-only.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error for a stabilizer that is not finite and
+    /// positive.
+    pub fn normalized(mut self, normalization: NormalizationSpec) -> Result<Self> {
+        normalization.validate("dictionary.site.normalization")?;
+        self.normalization = Some(Normalization {
+            center: matches!(normalization, NormalizationSpec::Layer { .. }),
+            epsilon: normalization.epsilon(),
+        });
+        Ok(self.read_only())
+    }
+
+    /// The same activation, refusing edits.
+    ///
+    /// Use it when the points carry more than this activation, so that
+    /// changing them would change the model elsewhere.
+    #[must_use]
+    pub const fn read_only(mut self) -> Self {
+        self.writable = false;
+        self
+    }
+
+    // Description.
+
+    /// The points this activation is computed from, in emission order.
+    ///
+    /// Compare them with a model's `activation_points()` to see whether the
+    /// site exists there.
+    #[must_use]
+    pub fn points(&self) -> Vec<PointInfo> {
+        match &self.form {
+            SiteForm::Sum(points) => points.iter().map(Point::info).collect(),
+            SiteForm::Heads { point, .. } => vec![point.info()],
+        }
+    }
+
+    /// Whether the activation can be replaced; see [`Self::read_only`].
+    #[must_use]
+    pub const fn is_writable(&self) -> bool {
+        self.writable
+    }
+
+    /// Point names for messages.
+    fn names(&self) -> String {
+        self.points()
+            .into_iter()
+            .map(|point| format!("`{}`", point.name))
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }
+
+    /// Applies the site's normalization, if any.
+    fn normalize<B: Backend>(&self, activation: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+        let Some(Normalization { center, epsilon }) = self.normalization else {
+            return Ok(activation);
+        };
+        let dtype = activation.dtype();
+        let mut wide = activation.cast(DType::F32);
+        if center {
+            wide = wide.clone() - wide.mean_dim(2);
+        }
+        Ok(scale_free_rms_norm(wide, epsilon, RmsNormRootMode::DivideBySqrt)?.cast(dtype))
+    }
+
+    // Reading.
+
+    /// Retains the activation of the next run, detached from the gradient graph.
+    ///
+    /// Actions run in registration order: a capture registered before an edit
+    /// of the same points returns the original values. Read it with
+    /// [`SiteCapture::get`].
+    pub fn capture<B: Backend>(&self, hooks: &mut Hooks<'_, B>) -> SiteCapture {
+        self.capture_impl(hooks, false)
+    }
+
+    /// Retains the activation of the next run together with its gradient graph.
+    pub fn capture_with_grad<B: Backend>(&self, hooks: &mut Hooks<'_, B>) -> SiteCapture {
+        self.capture_impl(hooks, true)
+    }
+
+    /// Registers one capture per point.
+    fn capture_impl<B: Backend>(&self, hooks: &mut Hooks<'_, B>, with_grad: bool) -> SiteCapture {
+        let handles = match &self.form {
+            SiteForm::Sum(points) => PointCaptures::Sum(
+                points
+                    .iter()
+                    .map(|point| {
+                        if with_grad {
+                            hooks.capture_with_grad(point.clone())
+                        } else {
+                            hooks.capture(point.clone())
+                        }
+                    })
+                    .collect(),
+            ),
+            SiteForm::Heads { point, head } => {
+                let handle = match (head, with_grad) {
+                    (Some(head), true) => hooks.capture_with_grad(point.head(*head)),
+                    (Some(head), false) => hooks.capture(point.head(*head)),
+                    (None, true) => hooks.capture_with_grad(point.clone()),
+                    (None, false) => hooks.capture(point.clone()),
+                };
+                PointCaptures::Heads(handle)
+            }
+        };
+        SiteCapture {
+            site: self.clone(),
+            handles,
+        }
+    }
+
+    /// Passes the activation to `read` while the model runs, without changing it.
+    ///
+    /// Unlike an observer, `read` receives the activation with its gradient
+    /// graph and can fail. It sees the effect of edits registered earlier.
+    pub fn try_read<'a, B: Backend>(
+        &self,
+        hooks: &mut Hooks<'a, B>,
+        mut read: impl FnMut(Tensor<B, 3>) -> Result<()> + 'a,
+    ) {
+        let site = self.clone();
+        self.register(hooks, move |activation| {
+            read(site.normalize(activation)?)?;
+            Ok(Change::Keep)
+        });
+    }
+
+    // Writing.
+
+    /// Replaces the activation by the result of `edit` while the model runs.
+    ///
+    /// `edit` must return the shape, dtype, and device it received.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error for a read-only site. Errors of `edit`
+    /// and changed shapes or dtypes are reported by the run, naming the point.
+    pub fn try_edit<'a, B: Backend>(
+        &self,
+        hooks: &mut Hooks<'a, B>,
+        mut edit: impl FnMut(Tensor<B, 3>) -> Result<Tensor<B, 3>> + 'a,
+    ) -> Result<()> {
+        self.try_change(hooks, move |activation| {
+            edit(activation).map(Change::Replace)
+        })
+    }
+
+    /// Changes the activation as `change` decides.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_edit`].
+    pub(super) fn try_change<'a, B: Backend>(
+        &self,
+        hooks: &mut Hooks<'a, B>,
+        change: impl FnMut(Tensor<B, 3>) -> Result<Change<B>> + 'a,
+    ) -> Result<()> {
+        self.require_writable()?;
+        self.register(hooks, change);
+        Ok(())
+    }
+
+    /// Refuses edits of a read-only site, before anything is registered.
+    pub(super) fn require_writable(&self) -> Result<()> {
+        if self.is_writable() {
+            return Ok(());
+        }
+        Err(Error::configuration(
+            "dictionary.site",
+            format!(
+                "the activation read from {} cannot be replaced there without changing the model elsewhere",
+                self.names()
+            ),
+        ))
+    }
+
+    /// Registers `step` on the combined, not yet normalized activation.
+    fn register<'a, B: Backend>(
+        &self,
+        hooks: &mut Hooks<'a, B>,
+        step: impl FnMut(Tensor<B, 3>) -> Result<Change<B>> + 'a,
+    ) {
+        match &self.form {
+            SiteForm::Sum(points) => register_sum(points, hooks, step),
+            SiteForm::Heads { point, head } => register_heads(point, *head, hooks, step),
+        }
+    }
+}
+
+/// Registers `step` on a sum: earlier points accumulate, the last one runs it.
+///
+/// The partial sum lives in a cell shared by the points' callbacks. The first
+/// point always overwrites it, so a failed run leaves nothing for the next.
+fn register_sum<'a, B: Backend>(
+    points: &[Point<3>],
+    hooks: &mut Hooks<'a, B>,
+    mut step: impl FnMut(Tensor<B, 3>) -> Result<Change<B>> + 'a,
+) {
+    let Some((last, earlier)) = points.split_last() else {
+        return;
+    };
+    let partial = Rc::new(RefCell::new(None::<Tensor<B, 3>>));
+    for (index, point) in earlier.iter().enumerate() {
+        let partial = Rc::clone(&partial);
+        hooks.try_edit(point.clone(), move |value: Tensor<B, 3>| {
+            let sum = if index == 0 {
+                value.clone()
+            } else {
+                partial.borrow_mut().take().ok_or_else(out_of_order)? + value.clone()
+            };
+            *partial.borrow_mut() = Some(sum);
+            Ok(value)
+        });
+    }
+    let single = earlier.is_empty();
+    hooks.try_edit(last.clone(), move |value: Tensor<B, 3>| {
+        let total = if single {
+            value.clone()
+        } else {
+            partial.borrow_mut().take().ok_or_else(out_of_order)? + value.clone()
+        };
+        Ok(match step(total.clone())? {
+            Change::Keep => value,
+            Change::Add(change) => {
+                check_same_form(&value, &change)?;
+                value + change
+            }
+            Change::Replace(replacement) => {
+                check_same_form(&value, &replacement)?;
+                if single {
+                    replacement
+                } else {
+                    value + (replacement - total)
+                }
+            }
+        })
+    });
+}
+
+/// Checks that a new or added activation has the shape and dtype of the original.
+///
+/// Tensor arithmetic would otherwise broadcast an extent of one or panic.
+fn check_same_form<B: Backend>(original: &Tensor<B, 3>, change: &Tensor<B, 3>) -> Result<()> {
+    if original.dims() != change.dims() || original.dtype() != change.dtype() {
+        return Err(Error::shape(
+            "dictionary.site",
+            format!("{:?} {:?}", original.dims(), original.dtype()),
+            format!("{:?} {:?}", change.dims(), change.dtype()),
+        ));
+    }
+    Ok(())
+}
+
+/// Error for a sum whose points were emitted in another order than declared.
+fn out_of_order() -> Error {
+    Error::configuration(
+        "dictionary.site",
+        "the points of a summed activation were not emitted in the declared order",
+    )
+}
+
+/// Registers `step` on one or all heads of a `[batch, head, token, channel]` point.
+fn register_heads<'a, B: Backend>(
+    point: &Point<4>,
+    head: Option<usize>,
+    hooks: &mut Hooks<'a, B>,
+    mut step: impl FnMut(Tensor<B, 3>) -> Result<Change<B>> + 'a,
+) {
+    let edit = move |heads: Tensor<B, 4>| {
+        let shape = heads.dims();
+        let joined = join_heads(heads.clone());
+        Ok(match step(joined.clone())? {
+            Change::Keep => heads,
+            Change::Add(change) => {
+                check_same_form(&joined, &change)?;
+                heads + split_heads(change, shape)
+            }
+            Change::Replace(replacement) => {
+                check_same_form(&joined, &replacement)?;
+                split_heads(replacement, shape)
+            }
+        })
+    };
+    match head {
+        Some(head) => hooks.try_edit(point.head(head), edit),
+        None => hooks.try_edit(point.clone(), edit),
+    }
+}
+
+/// `[batch, head, token, channel]` to `[batch, token, head · channel]`.
+fn join_heads<B: Backend>(heads: Tensor<B, 4>) -> Tensor<B, 3> {
+    let [batch, count, tokens, channels] = heads.dims();
+    if count == 1 {
+        return heads.reshape([batch, tokens, channels]);
+    }
+    heads
+        .swap_dims(1, 2)
+        .reshape([batch, tokens, count * channels])
+}
+
+/// Inverse of [`join_heads`] for the original `[batch, head, token, channel]` shape.
+fn split_heads<B: Backend>(
+    joined: Tensor<B, 3>,
+    [batch, count, tokens, channels]: [usize; 4],
+) -> Tensor<B, 4> {
+    joined
+        .reshape([batch, tokens, count, channels])
+        .swap_dims(1, 2)
+}
+
+/// Handle to a site's activation, retained by [`ActivationSite::capture`].
+#[derive(Clone, Debug)]
+pub struct SiteCapture {
+    /// Site whose points were captured.
+    site: ActivationSite,
+    /// One handle per point.
+    handles: PointCaptures,
+}
+
+/// Capture handles in the form of the site they belong to.
+#[derive(Clone, Debug)]
+enum PointCaptures {
+    /// Terms of a sum.
+    Sum(Vec<Capture<3>>),
+    /// All heads, or one selected head.
+    Heads(Capture<4>),
+}
+
+impl SiteCapture {
+    /// The activation of the last successful run, `[batch, token, channel]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error before a successful run or for another
+    /// [`Hooks`] collection.
+    pub fn get<B: Backend>(&self, hooks: &Hooks<'_, B>) -> Result<Tensor<B, 3>> {
+        let combined = match &self.handles {
+            PointCaptures::Sum(handles) => {
+                let mut sum = None::<Tensor<B, 3>>;
+                for handle in handles {
+                    let value = hooks.get(handle)?;
+                    sum = Some(match sum {
+                        Some(sum) => sum + value,
+                        None => value,
+                    });
+                }
+                sum.ok_or_else(|| {
+                    Error::configuration("dictionary.site", "a sum needs at least one point")
+                })?
+            }
+            PointCaptures::Heads(handle) => join_heads(hooks.get(handle)?),
+        };
+        self.site.normalize(combined)
+    }
+}
+
+#[cfg(test)]
+#[path = "site_tests.rs"]
+mod tests;

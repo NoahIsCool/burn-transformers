@@ -21,7 +21,7 @@
 //! [`SparseAutoencoder::ablate`]: they replace an activation, so they add the
 //! change to the original in the activation's own dtype. An F16 activation
 //! with an F32 dictionary is therefore only rounded once, and an activation
-//! that no edit changes stays bit-identical.
+//! that no edit changes stays exactly equal.
 
 use burn::{
     module::{Module, Param},

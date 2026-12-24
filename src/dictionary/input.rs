@@ -4,7 +4,7 @@
 //! acts on rows `[n, channel]` with `n = batch · token`, because no step mixes
 //! tokens. Reshaping contiguous activations does not copy them.
 
-use burn::tensor::{DType, Tensor, backend::Backend};
+use burn::tensor::{Bool, DType, Tensor, backend::Backend};
 
 use crate::{Error, Result, TokenMask, architecture::tensor_bool_values};
 
@@ -278,6 +278,67 @@ pub(super) fn zero_excluded_rows<B: Backend>(
         .reshape([grid.rows(), 1])
         .expand(rows.dims());
     Ok(rows.mask_fill(excluded, 0.0))
+}
+
+/// `activation` with every excluded token set to zero, `[batch, token, channel]`.
+///
+/// # Errors
+///
+/// As [`zero_excluded_rows`].
+pub(super) fn zero_excluded_tokens<B: Backend>(
+    activation: Tensor<B, 3>,
+    mask: Option<&TokenMask<B>>,
+) -> Result<Tensor<B, 3>> {
+    Ok(match excluded_tokens(&activation, mask)? {
+        Some(excluded) => activation.mask_fill(excluded, 0.0),
+        None => activation,
+    })
+}
+
+/// `changed` for tokens in scope and `original` for excluded ones, both `[batch, token, channel]`.
+///
+/// # Errors
+///
+/// As [`zero_excluded_rows`], and a shape error when the two activations
+/// have different extents.
+pub(super) fn keep_excluded_tokens<B: Backend>(
+    original: Tensor<B, 3>,
+    changed: Tensor<B, 3>,
+    mask: Option<&TokenMask<B>>,
+) -> Result<Tensor<B, 3>> {
+    let Some(excluded) = excluded_tokens(&original, mask)? else {
+        return Ok(changed);
+    };
+    if original.dims() != changed.dims() {
+        return Err(Error::shape(
+            "dictionary.output",
+            format!("{:?}", original.dims()),
+            format!("{:?}", changed.dims()),
+        ));
+    }
+    Ok(changed.mask_where(excluded, original))
+}
+
+/// Checked mask of excluded tokens, expanded over the channels of `activation`.
+fn excluded_tokens<B: Backend>(
+    activation: &Tensor<B, 3>,
+    mask: Option<&TokenMask<B>>,
+) -> Result<Option<Tensor<B, 3, Bool>>> {
+    let Some(mask) = mask else {
+        return Ok(None);
+    };
+    let [batch, tokens, _] = activation.dims();
+    check_mask(
+        mask,
+        TokenGrid { batch, tokens },
+        Some(&activation.device()),
+    )?;
+    let excluded = mask.as_tensor().clone().bool_not();
+    Ok(Some(
+        excluded
+            .reshape([batch, tokens, 1])
+            .expand(activation.dims()),
+    ))
 }
 
 /// Host copy of a mask as one flag per flattened token; all true without a mask.
