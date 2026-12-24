@@ -16,6 +16,7 @@ synthetic integration checks, not pretrained-model quality benchmarks.
 | [Custom composition](custom_composition.rs) | Replace attention with a sequence mixer and connect different widths. | `--features autodiff --example custom_composition -- --train` |
 | [MLA encoder-decoder](mla_encoder_decoder.rs) | Edit compressed cross-attention activations and use bidirectional inputs. | `--features autodiff --example mla_encoder_decoder -- --train` |
 | [Frozen Qwen adapter](train_qwen_adapter.rs) | Train inserted processing through later frozen blocks; add an intermediate loss. | `--features autodiff --example train_qwen_adapter` |
+| [Low-rank adapter](lora_train.rs) | Choose the modules and the rank of a LoRA adapter, train it in a frozen model, and save it for PEFT. | `--features autodiff,tokenizers --example lora_train` |
 | [Native Burn Learner](burn_training.rs) | Use Burn's own training framework, dropout, metrics, and checkpointer. | `--features train --example burn_training` |
 
 Prefix each row's arguments with `cargo run --release --locked`, for example:
@@ -187,10 +188,11 @@ These programs read a local checkpoint directory; none downloads anything.
 | --- | --- | --- |
 | [llama_generate.rs](llama_generate.rs) | Any `llama`, `mistral`, `qwen2`, `qwen3`, `smollm3`, or `olmo2` directory | `--features tokenizers --example llama_generate -- MODEL_DIR ["PROMPT"] [MAX_NEW_TOKENS]` |
 | [gemma_generate.rs](gemma_generate.rs) | Gemma 2, Gemma 3 text, or the text tower of multimodal Gemma 3 | `--features tokenizers --example gemma_generate -- MODEL_DIR ["PROMPT"] [MAX_NEW_TOKENS]` |
+| [lora.rs](lora.rs) | The same directories with a PEFT adapter; compares the adapter off, on, merged, and for one row of a batch | `--features tokenizers --example lora -- MODEL_DIR ADAPTER_DIR ["PROMPT"] [MAX_NEW_TOKENS]` |
 | [flan_t5_small.rs](flan_t5_small.rs) | The pinned FLAN-T5-small revision; cache-aware four-beam translation | `--no-default-features --features std,flex,tokenizers --example flan_t5_small -- MODEL_DIR "PROMPT"` |
 | [qwen35_chat.rs](qwen35_chat.rs) | The pinned Qwen3.5-0.8B revision on Metal; chat-template rendering | see [the Qwen profile](../QWEN3_5_0_8B_RELEASE.md) |
 
-Prefix each row with `cargo run --release --locked`. The Llama and Gemma
+Prefix each row with `cargo run --release --locked`. The Llama, Gemma, and adapter
 examples require the `tokenizers` feature, cast weights to F32, and run on the
 Flex CPU backend; an F32 Gemma 3 4B needs about 16 GiB of memory. Follow each
 example's feature and artifact requirements. Training compatibility does not extend checkpoint

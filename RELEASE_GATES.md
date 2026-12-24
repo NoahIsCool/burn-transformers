@@ -118,6 +118,29 @@ deliberately, with those exact package versions:
 python3 -I scripts/generate_tiny_goldens.py --output tests/fixtures/tiny_goldens [--case NAME ...]
 ```
 
+**Low-rank adapter goldens** (`lora_goldens`, also part of `cargo test`)
+compare eleven tiny models with two adapters each, written by PEFT 0.18.1 on
+the same Transformers and PyTorch: without adapters, attached, both at once,
+by batch row, and merged. The F32 tolerance is `1e-5`; the largest measured
+deviation is `4.9e-6` (`qwen3-5` with both adapters, x86-64). BF16 and F16 runs
+follow the half-precision rule [below](#experimental-real-checkpoint-gates),
+with the deviations of the official graphs stored in the fixtures. An x86-64
+CPU (Intel Core i9-10900KF, 2026-12-24) meets both, with an F16 ratio of up to
+1.68 where 1.7 is allowed (`gpt-oss`). On AArch64 CPUs with FP16 arithmetic the
+F16 runs are held to the BF16 rule instead: Flex keeps F16 partial sums there
+([report 6](docs/upstream/06-gemm-layout-dependent-accumulation.md)), and the
+models without adapters already leave the F16 envelope. No accelerator has run
+these tests.
+
+Regenerate the fixtures only deliberately, on a Mac with those exact package
+versions. PEFT must also accept the adapters that this library writes:
+
+```sh
+python3 -I scripts/generate_lora_goldens.py --output tests/fixtures/lora_goldens [--case NAME ...]
+TRANSFORMERS_LORA_EXPORT=FOLDER cargo test --locked --test lora_goldens export -- --ignored
+python3 -I scripts/generate_lora_goldens.py --verify FOLDER
+```
+
 **Accelerator parity.** `tests/backend_parity.rs` installs the seeded
 parameters of a tiny model of every executable family (T5, GPT-2, GPT-NeoX,
 the seven Llama-family configurations, Gemma 2 and 3, gpt-oss, Qwen3.5,
@@ -293,6 +316,24 @@ greedy token of the pinned F32 bundles through the shared helper: SmolLM-135M
 on Flex and Metal (32 of 32), gemma-3-4b-it on Metal (32 of 32, and 8 of 8
 for the long-context bundle), and the one-block gpt-oss F32 bundle on Flex
 (32 of 32), each with no ties.
+
+Low-rank adapters have a gate of their own. PEFT 0.18.1 trains an adapter on a
+local checkpoint for a few steps, and the bundle records its F32 logits and
+greedy tokens, attached and merged:
+
+```sh
+python3 -I scripts/generate_lora_reference.py --model-dir MODEL_DIR --output BUNDLE_DIR \
+  --repository OWNER/NAME --revision COMMIT
+TRANSFORMERS_LORA_DIR=MODEL_DIR TRANSFORMERS_LORA_REFERENCE_DIR=BUNDLE_DIR cargo test --release \
+  --test lora_artifacts -- --ignored --nocapture --test-threads 1
+```
+
+Logits may differ by `1e-3`, as for the Llama family. On SmolLM-135M (weights
+SHA-256 `c7a387d6fe81ca6d...`), with rank 8 on `q_proj`, `v_proj`, and
+`down_proj` of all 30 layers, Flex deviates by at most `2.0e-4` on three
+prompts, and all 32 greedy tokens match without, with, and with the merged
+adapter (2026-12-24, Apple M3 Max, a debug build whose numeric crates were
+optimized). There is no half-precision or accelerator run of this gate yet.
 
 The Gemma long-context bundle and the gpt-oss truncated bundles are described
 in each test's module documentation, which also records the measured results.
