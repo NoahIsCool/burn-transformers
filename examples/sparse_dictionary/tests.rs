@@ -1,0 +1,167 @@
+//! Tests of the example's two routes and of its helpers.
+
+use super::*;
+use safetensors::{Dtype, serialize, tensor::TensorView};
+
+/// Arguments as they arrive from the command line.
+fn parse(line: &str) -> Result<BTreeMap<String, String>, Failure> {
+    arguments(line.split_whitespace().map(str::to_owned))
+}
+
+/// Folder of a committed checkpoint with 32 residual channels and 96 tokens.
+fn tiny_llama() -> String {
+    format!(
+        "{}/tests/fixtures/tiny_goldens/llama3",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+/// Writes a SAELens dictionary with 64 features for the tiny checkpoint.
+fn write_dictionary(folder: &Path) {
+    let values = |count: usize, seed: usize| -> Vec<u8> {
+        (0..count)
+            .map(|index| ((index * 37 + seed) % 101) as f32 / 505.0 - 0.1)
+            .flat_map(f32::to_le_bytes)
+            .collect()
+    };
+    let shapes = [
+        ("W_enc", vec![32, 64]),
+        ("W_dec", vec![64, 32]),
+        ("b_enc", vec![64]),
+        ("b_dec", vec![32]),
+    ];
+    let tensors: Vec<_> = shapes
+        .into_iter()
+        .enumerate()
+        .map(|(seed, (name, shape))| (name, values(shape.iter().product(), seed), shape))
+        .collect();
+    let views = tensors.iter().map(|(name, bytes, shape)| {
+        let view = TensorView::new(Dtype::F32, shape.clone(), bytes).unwrap();
+        (*name, view)
+    });
+    std::fs::write(
+        folder.join("sae_weights.safetensors"),
+        serialize(views, None).unwrap(),
+    )
+    .unwrap();
+    let config = serde_json::json!({
+        "architecture": "standard",
+        "d_in": 32,
+        "d_sae": 64,
+        "dtype": "float32",
+        "device": "cpu",
+        "apply_b_dec_to_input": true,
+        "normalize_activations": "none",
+        "reshape_activations": "none",
+        "metadata": {
+            "sae_lens_version": "6.59.1",
+            "hook_name": "blocks.1.hook_resid_post",
+            "model_name": "tiny"
+        }
+    });
+    std::fs::write(folder.join("cfg.json"), config.to_string()).unwrap();
+}
+
+/// The demonstration requires that its dictionary preserves its model.
+#[test]
+fn the_demonstration_meets_its_own_requirements() {
+    demonstration().unwrap();
+}
+
+/// A checkpoint and a dictionary on disk go through the same report.
+#[test]
+fn local_files_are_loaded_and_reported() {
+    let folder = tempfile::tempdir().unwrap();
+    write_dictionary(folder.path());
+    let line = format!(
+        "--model {} --dictionary {} --tokens 5,9,13,17,21",
+        tiny_llama(),
+        folder.path().display()
+    );
+    published(&parse(&line).unwrap()).unwrap();
+
+    // A model without the dictionary's activation is refused.
+    let config = folder.path().join("cfg.json");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, text.replace("blocks.1.", "blocks.9.")).unwrap();
+    let error = published(&parse(&line).unwrap()).unwrap_err().to_string();
+    assert!(error.contains("layer 9 does not exist"), "{error}");
+}
+
+/// Unknown names, missing values, and missing folders are explained.
+#[test]
+fn arguments_are_checked() {
+    assert!(parse("").unwrap().is_empty());
+    let message = |line| match parse(line).and_then(|arguments| published(&arguments)) {
+        Ok(()) => panic!("{line:?} must be refused"),
+        Err(error) => error.to_string(),
+    };
+    assert!(message("--modle x").contains("--input-scale"));
+    assert!(message("model x").contains("unknown argument"));
+    assert!(message("--model").contains("--model needs a value"));
+    assert!(message("--dictionary x").contains("--model is missing"));
+    assert!(message("--model x").contains("--dictionary is missing"));
+}
+
+/// Token IDs are read as given and need no tokenizer; text and IDs exclude each other.
+#[test]
+fn token_ids_are_parsed() {
+    let root = Path::new(".");
+    let (ids, name) = tokens(root, Some("5, 9,13"), None).unwrap();
+    assert_eq!(ids, [5, 9, 13]);
+    assert_eq!(name(9), "9");
+    assert!(tokens(root, Some("5,x"), None).is_err());
+    assert!(tokens(root, Some("5"), Some("five")).is_err());
+    assert!(tokens(root, None, None).is_err());
+}
+
+/// The two sets of sentences are disjoint and complete, and every sentence counts by its steps.
+#[test]
+fn sentences_are_split_and_consistent() {
+    let set = |held_out| {
+        let tokens = sentences::<Cpu>(held_out).into_data();
+        let tokens: Vec<usize> = tokens.iter::<i64>().map(|token| token as usize).collect();
+        tokens
+            .chunks(LENGTH)
+            .map(<[usize]>::to_vec)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (train, test) = (set(false), set(true));
+    assert!(train.is_disjoint(&test));
+    assert_eq!(train.len() + test.len(), DIGITS * STEPS.pow(3));
+    assert!(test.len() * 5 > train.len(), "{} held out", test.len());
+    for sentence in train.union(&test) {
+        let mut before = None;
+        for group in sentence.chunks(GROUP) {
+            let step = group[0] - DIGITS + 1;
+            assert!((1..=STEPS).contains(&step));
+            for digit in &group[1..] {
+                assert!(before.is_none_or(|before| (before + step) % DIGITS == *digit));
+                before = Some(*digit);
+            }
+        }
+    }
+}
+
+/// Batches consist of valid row numbers and depend on the state of the generator.
+#[test]
+fn batches_are_drawn_from_all_rows() {
+    let mut random = SplitMix64::new(SEED);
+    let mut draw = || -> Vec<i64> {
+        let batch = super::draw::<Cpu>(&mut random, 7).into_data();
+        batch.iter::<i64>().collect()
+    };
+    let (first, second) = (draw(), draw());
+    assert_ne!(first, second);
+    let seen: std::collections::BTreeSet<_> = first.into_iter().chain(second).collect();
+    assert_eq!(seen, (0..7).collect());
+}
+
+/// Uniform logits cost the logarithm of the vocabulary, whatever the tokens are.
+#[test]
+fn uniform_predictions_cost_the_logarithm_of_the_vocabulary() {
+    let logits = Tensor::<Cpu, 3>::zeros([2, 5, 7], &Default::default());
+    let tokens = Tensor::<Cpu, 2, Int>::ones([2, 5], &Default::default());
+    let loss = next_token_loss(logits, tokens, 2).unwrap().into_scalar();
+    assert!((loss - 7_f32.ln()).abs() < 1e-6, "{loss}");
+}
