@@ -53,6 +53,26 @@ fn construction_validates_metadata_and_keeps_factors_lazy() {
     }
 }
 
+/// A multiplier beyond the range of the activations is an error instead of infinity.
+#[test]
+fn multipliers_must_fit_the_activation_dtype() {
+    for (value, dtype, fits) in [
+        (65504.0, DType::F16, true),
+        (65520.0, DType::F16, false),
+        (1e38, DType::BF16, true),
+        (3.5e38, DType::BF16, false),
+        (3.5e38, DType::F32, false),
+        (3.5e38, DType::F64, true),
+    ] {
+        assert_eq!(stays_finite(value, dtype), fits, "{value} in {dtype:?}");
+    }
+    let mut style = adapter::<B>("style", [6, 2, 5], 1e300, 1.0);
+    let error = style.validate_dtype(DType::F32).unwrap_err().to_string();
+    assert!(error.contains("adapter.style.scale"), "{error}");
+    style.strength = 1e-300;
+    assert!(style.validate_dtype(DType::F32).is_ok());
+}
+
 /// The two-product term and the product with the dense update agree; a unit scale adds no step.
 #[test]
 fn term_equals_the_dense_update() {

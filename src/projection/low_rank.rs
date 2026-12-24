@@ -43,6 +43,7 @@ use burn::{
     tensor::{
         DType, Tensor,
         backend::{AutodiffBackend, Backend},
+        bf16, f16,
     },
 };
 use core::fmt;
@@ -53,6 +54,16 @@ use super::{
     visit_field,
 };
 use crate::{Error, Result};
+
+/// Returns whether `value` is finite after rounding to the floating `dtype`.
+pub(super) fn stays_finite(value: f64, dtype: DType) -> bool {
+    match dtype {
+        DType::F64 => value.is_finite(),
+        DType::F16 => f16::from_f64(value).is_finite(),
+        DType::BF16 => bf16::from_f64(value).is_finite(),
+        _ => (value as f32).is_finite(),
+    }
+}
 
 /// Container name under which Burn's visitors see the two factors.
 const CONTAINER: &str = "Struct:LowRank";
@@ -193,7 +204,7 @@ impl<B: Backend> LowRank<B> {
     ///
     /// Reads host metadata only. The fields are public, so evaluation repeats
     /// this check instead of trusting the constructor.
-    pub(super) fn validate(&self, [input, output]: [usize; 2], device: &B::Device) -> Result<()> {
+    pub(crate) fn validate(&self, [input, output]: [usize; 2], device: &B::Device) -> Result<()> {
         for (field, value) in [("scale", self.scale), ("strength", self.strength)] {
             if !value.is_finite() {
                 return Err(Error::configuration(
@@ -232,11 +243,19 @@ impl<B: Backend> LowRank<B> {
         Ok(())
     }
 
-    /// Requires both factors to be stored in the activation `dtype`.
+    /// Requires both factors to be stored in the activation `dtype`, and `s · g` to
+    /// lie within its range.
     ///
     /// Evaluation never converts factors: a silent cast on every call would hide
     /// both its cost and its rounding. Whatever loads an adapter converts it once.
     pub(super) fn validate_dtype(&self, dtype: DType) -> Result<()> {
+        let multiplier = self.multiplier();
+        if !stays_finite(multiplier, dtype) {
+            return Err(Error::configuration(
+                self.field("scale"),
+                format!("the product {multiplier} with the strength overflows {dtype:?}"),
+            ));
+        }
         for (factor, parameter) in self.factors() {
             let found = parameter.val().dtype();
             if found != dtype {

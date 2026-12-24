@@ -8,14 +8,11 @@ use burn::{
 };
 
 use super::{
-    test_support::{Cast, Trace, adapter, matrix, plain},
+    test_support::{Cast, Trace, adapter, matrix, packed, plain},
     *,
 };
 use crate::{
-    checkpoint::quantization::{
-        QuantizationGroupSize, SymmetricQuantization, WeightQuantizationConfig,
-        quantize_tensor_data,
-    },
+    checkpoint::quantization::SymmetricQuantization,
     experiment::{ExecutionContext, HiddenTransform},
     initialization::{InitPolicy, ParameterRole},
     intervention::{Hooks, Layer},
@@ -24,24 +21,6 @@ use crate::{
 
 /// Deterministic F32 CPU backend.
 type B = Flex<f32, i32>;
-
-/// Packed `[input, output]` weight, stored through the checkpoint's `[output, input]` layout.
-fn packed(input: usize, output: usize, scheme: SymmetricQuantization) -> Tensor<B, 2> {
-    let values = matrix::<B>(output, input, 0.3).into_data();
-    let quantized = quantize_tensor_data(
-        &values,
-        WeightQuantizationConfig {
-            scheme,
-            group_size: QuantizationGroupSize::new(32).expect("supported group"),
-        },
-    )
-    .expect("reference quantization");
-    Tensor::from_data(
-        quantized.into_burn_qfloat_data().expect("Burn matrix"),
-        &Default::default(),
-    )
-    .transpose()
-}
 
 /// Without adapters the result is one matrix product plus the bias, bit for bit as for `Linear`.
 #[test]

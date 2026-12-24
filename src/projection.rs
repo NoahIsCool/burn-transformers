@@ -114,6 +114,15 @@ impl<B: Backend> Projection<B> {
         }
     }
 
+    /// Returns the `[input, output]` shape of the matrix.
+    ///
+    /// Initializes a weight that is still lazy. Until then Burn reports the shape of
+    /// its record, which is `[output, input]` for the column layout of checkpoints.
+    #[must_use]
+    pub fn dims(&self) -> [usize; 2] {
+        self.weight.val().dims()
+    }
+
     /// Returns whether any attached adapter contributes to the output.
     ///
     /// `false` means that `weight` and `bias` alone define the map, so a fast path

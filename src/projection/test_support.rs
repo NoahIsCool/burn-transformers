@@ -6,6 +6,9 @@ use burn::{
 };
 
 use super::{LowRank, Projection};
+use crate::checkpoint::quantization::{
+    QuantizationGroupSize, SymmetricQuantization, WeightQuantizationConfig, quantize_tensor_data,
+};
 
 /// Dense `[rows, columns]` matrix whose row-major entries are `sin(0.731 i + salt)`.
 pub(crate) fn matrix<B: Backend>(rows: usize, columns: usize, salt: f32) -> Tensor<B, 2> {
@@ -16,6 +19,28 @@ pub(crate) fn matrix<B: Backend>(rows: usize, columns: usize, salt: f32) -> Tens
         TensorData::new(values, [rows, columns]),
         &Default::default(),
     )
+}
+
+/// Packed `[input, output]` weight, stored through the checkpoint's `[output, input]` layout.
+pub(crate) fn packed<B: Backend>(
+    input: usize,
+    output: usize,
+    scheme: SymmetricQuantization,
+) -> Tensor<B, 2> {
+    let values = matrix::<B>(output, input, 0.3).into_data();
+    let quantized = quantize_tensor_data(
+        &values,
+        WeightQuantizationConfig {
+            scheme,
+            group_size: QuantizationGroupSize::new(32).expect("supported group"),
+        },
+    )
+    .expect("reference quantization");
+    Tensor::from_data(
+        quantized.into_burn_qfloat_data().expect("Burn matrix"),
+        &Default::default(),
+    )
+    .transpose()
 }
 
 /// Projection `input -> output` with reproducible parameters and no adapter.

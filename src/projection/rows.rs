@@ -15,7 +15,16 @@
 //!
 //! The weights are kept twice: rounded to the activation dtype for ordinary
 //! products, and in F32 for expert routers, which run in F32 whatever the model's
-//! dtype. Both are uploaded once per change, not per call.
+//! dtype. Both are uploaded once per change, not per call, and not at all for an
+//! adapter that no row uses.
+//!
+//! # Rows do not affect each other
+//!
+//! The down-projection `x D` runs for every row, also for rows of weight zero. In
+//! F16 it can overflow for a row that has very large activations, and infinity times
+//! zero is not a number, which would spoil a request that does not even use the
+//! adapter. Entries of unused rows are therefore set to zero after the product in
+//! F16. The other dtypes reach 3.4e38 and need no such step.
 //!
 //! # Which row is which
 //!
@@ -34,12 +43,12 @@ use std::{borrow::Cow, sync::Arc};
 use burn::{
     module::{Module, ModuleVisitor, Param},
     tensor::{
-        DType, Int, Tensor, TensorData,
+        Bool, DType, Int, Tensor, TensorData,
         backend::{AutodiffBackend, Backend},
     },
 };
 
-use super::Projection;
+use super::{Projection, low_rank::stays_finite};
 use crate::{
     Error, Result,
     feed_forward::{DenseFeedForward, GatedFeedForward},
@@ -155,12 +164,84 @@ pub(crate) struct RowWeights<B: Backend> {
     weights: Arc<[f64]>,
     /// The product `s · g` that the uploaded values include.
     multiplier: f64,
-    /// `s · g · w_b` of every batch row in the activation dtype, `[batch]`.
+    /// Uploaded products with the weights; `None` if every weight is zero.
+    products: Option<Products<B>>,
+    /// Batch row of every entry of a regrouped input; `None` for the batch itself.
+    map: Option<RowMap<B>>,
+}
+
+/// Device copies of `s · g · w_b` for every batch row `b`.
+#[derive(Clone, Debug)]
+struct Products<B: Backend> {
+    /// The products in the activation dtype, `[batch]`.
     rounded: Tensor<B, 1>,
     /// The same products in F32, for projections evaluated in F32.
     exact: Tensor<B, 1>,
-    /// Batch row of every entry of a regrouped input; `None` for the batch itself.
-    map: Option<RowMap<B>>,
+    /// Marks rows of weight zero, `[batch]`; only for F16 batches that have some.
+    unused: Option<Tensor<B, 1, Bool>>,
+}
+
+impl<B: Backend> Products<B> {
+    /// Uploads `multiplier · weights`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] for a product beyond the range of a dtype.
+    fn new(weights: &[f64], multiplier: f64, dtype: DType, device: &B::Device) -> Result<Self> {
+        let rows = weights.len();
+        let products: Vec<f64> = weights.iter().map(|weight| weight * multiplier).collect();
+        let overflow = products.iter().position(|&product| {
+            !stays_finite(product, dtype) || !stays_finite(product, DType::F32)
+        });
+        if let Some(row) = overflow {
+            return Err(Error::configuration(
+                "adapter.rows",
+                format!(
+                    "the weight {} of row {row} times the scale {multiplier} overflows {dtype:?}",
+                    weights[row]
+                ),
+            ));
+        }
+        let upload = |dtype| {
+            Tensor::from_data(
+                TensorData::new(products.clone(), [rows]).convert_dtype(dtype),
+                (device, dtype),
+            )
+        };
+        let exact = upload(DType::F32);
+        let unused: Vec<bool> = weights.iter().map(|&weight| weight == 0.0).collect();
+        Ok(Self {
+            rounded: if dtype == DType::F32 {
+                exact.clone()
+            } else {
+                upload(dtype)
+            },
+            exact,
+            unused: (dtype == DType::F16 && unused.contains(&true))
+                .then(|| Tensor::from_data(TensorData::new(unused, [rows]), device)),
+        })
+    }
+
+    /// Returns the products in `dtype`.
+    fn in_dtype(&self, dtype: DType) -> Tensor<B, 1> {
+        if dtype == self.rounded.dtype() {
+            self.rounded.clone()
+        } else {
+            self.exact.clone().cast(dtype)
+        }
+    }
+
+    /// Copies the products to `device`.
+    fn to_device(&self, device: &B::Device) -> Self {
+        Self {
+            rounded: self.rounded.clone().to_device(device),
+            exact: self.exact.clone().to_device(device),
+            unused: self
+                .unused
+                .as_ref()
+                .map(|unused| unused.clone().to_device(device)),
+        }
+    }
 }
 
 impl<B: Backend> RowWeights<B> {
@@ -169,7 +250,7 @@ impl<B: Backend> RowWeights<B> {
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] for an empty list and for a weight that is
-    /// not finite.
+    /// not finite, by itself or after its product with `multiplier` is rounded.
     pub(crate) fn new(
         weights: impl Into<Arc<[f64]>>,
         multiplier: f64,
@@ -192,21 +273,11 @@ impl<B: Backend> RowWeights<B> {
                 ),
             ));
         }
-        let products: Vec<f64> = weights.iter().map(|weight| weight * multiplier).collect();
-        let upload = |dtype| {
-            Tensor::from_data(
-                TensorData::new(products.clone(), [weights.len()]).convert_dtype(dtype),
-                (device, dtype),
-            )
-        };
-        let exact = upload(DType::F32);
+        let active = weights.iter().any(|&weight| weight != 0.0);
         Ok(Self {
-            rounded: if dtype == DType::F32 {
-                exact.clone()
-            } else {
-                upload(dtype)
-            },
-            exact,
+            products: active
+                .then(|| Products::new(&weights, multiplier, dtype, device))
+                .transpose()?,
             map: None,
             weights,
             multiplier,
@@ -219,8 +290,8 @@ impl<B: Backend> RowWeights<B> {
     }
 
     /// Returns whether some row uses the adapter.
-    pub(crate) fn is_active(&self) -> bool {
-        self.weights.iter().any(|&weight| weight != 0.0)
+    pub(crate) const fn is_active(&self) -> bool {
+        self.products.is_some()
     }
 
     /// Requires the weights to describe exactly the entries of a projection's input.
@@ -271,22 +342,27 @@ impl<B: Backend> RowWeights<B> {
     /// [`Self::check`], or a multiple of it when each entry spans several
     /// consecutive rows of `inner`.
     pub(crate) fn scale<const D: usize>(&self, inner: Tensor<B, D>) -> Tensor<B, D> {
-        let shape = inner.dims();
-        let values = if inner.dtype() == self.rounded.dtype() {
-            self.rounded.clone()
-        } else {
-            self.exact.clone().cast(inner.dtype())
+        let Some(products) = &self.products else {
+            return inner.zeros_like();
         };
-        let values = match &self.map {
-            None => values,
-            Some(map) => values.select(0, map.rows.clone()),
-        };
+        let (shape, dtype) = (inner.dims(), inner.dtype());
+        let mut values = products.in_dtype(dtype);
+        let mut unused = products.unused.clone().filter(|_| dtype == DType::F16);
+        if let Some(map) = &self.map {
+            values = values.select(0, map.rows.clone());
+            unused = unused.map(|unused| unused.select(0, map.rows.clone()));
+        }
         let entries = values.dims()[0];
         if entries == 0 {
             return inner;
         }
         let width = shape.iter().product::<usize>() / entries;
-        (inner.reshape([entries, width]) * values.reshape([entries, 1])).reshape(shape)
+        let mut scaled = inner.reshape([entries, width]) * values.reshape([entries, 1]);
+        if let Some(unused) = unused {
+            let unused = unused.reshape([entries, 1]).expand([entries, width]);
+            scaled = scaled.mask_fill(unused, 0.0);
+        }
+        scaled.reshape(shape)
     }
 
     /// Returns the weights for an input regrouped according to `map`.
@@ -314,8 +390,10 @@ impl<B: Backend> RowWeights<B> {
         Self {
             weights: Arc::clone(&self.weights),
             multiplier: self.multiplier,
-            rounded: self.rounded.clone().to_device(device),
-            exact: self.exact.clone().to_device(device),
+            products: self
+                .products
+                .as_ref()
+                .map(|products| products.to_device(device)),
             map: self.map.as_ref().map(|map| RowMap {
                 rows: map.rows.clone().to_device(device),
                 ..*map
@@ -330,8 +408,11 @@ impl<B: AutodiffBackend> RowWeights<B> {
         RowWeights {
             weights: Arc::clone(&self.weights),
             multiplier: self.multiplier,
-            rounded: self.rounded.clone().inner(),
-            exact: self.exact.clone().inner(),
+            products: self.products.as_ref().map(|products| Products {
+                rounded: products.rounded.clone().inner(),
+                exact: products.exact.clone().inner(),
+                unused: products.unused.clone().map(Tensor::inner),
+            }),
             map: self.map.as_ref().map(|map| RowMap {
                 rows: map.rows.clone().inner(),
                 batch: map.batch,
@@ -345,8 +426,11 @@ impl<B: AutodiffBackend> RowWeights<B> {
         Self {
             weights: weights.weights,
             multiplier: weights.multiplier,
-            rounded: Tensor::from_inner(weights.rounded),
-            exact: Tensor::from_inner(weights.exact),
+            products: weights.products.map(|products| Products {
+                rounded: Tensor::from_inner(products.rounded),
+                exact: Tensor::from_inner(products.exact),
+                unused: products.unused.map(Tensor::from_inner),
+            }),
             map: weights.map.map(|map| RowMap {
                 rows: Tensor::from_inner(map.rows),
                 batch: map.batch,

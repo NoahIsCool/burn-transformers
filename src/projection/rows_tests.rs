@@ -12,11 +12,26 @@ use super::*;
 use crate::{
     architecture::Activation,
     operations,
-    projection::test_support::{adapter, matrix, plain},
+    projection::{
+        LowRank,
+        test_support::{Cast, adapter, matrix, plain},
+    },
 };
 
 /// Deterministic F32 CPU backend.
 type B = Flex<f32, i32>;
+
+/// Scaling with all weights zero needs no uploaded values and gives zeros.
+#[test]
+fn zero_weights_upload_nothing() {
+    let weights = RowWeights::<B>::new([0.0, 0.0], 3.0, DType::F16, &Default::default()).unwrap();
+    assert!(weights.products.is_none());
+    let scaled = weights.scale(matrix::<B>(2, 3, 1.0));
+    assert_eq!(
+        scaled.into_data(),
+        Tensor::<B, 2>::zeros([2, 3], &Default::default()).into_data()
+    );
+}
 
 /// Attaches two adapters and weighs them per row.
 fn weighted(weights: [&[f64]; 2], dims: [usize; 2]) -> Projection<B> {
@@ -160,6 +175,14 @@ fn weights_are_validated_when_they_are_set() {
     );
     let error = new(&[1.0, f64::NAN]).unwrap_err().to_string();
     assert!(error.contains("row 1") && error.contains("NaN"), "{error}");
+    // Finite as F64 only, or outside the narrower dtype of the activations.
+    for (weight, multiplier, dtype) in [(1e30, 1e30, DType::F32), (2.0, 4e4, DType::F16)] {
+        let error = RowWeights::<B>::new([0.0, weight], multiplier, dtype, &device)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("row 1"), "{error}");
+        assert!(error.contains(&format!("overflows {dtype:?}")), "{error}");
+    }
     assert_eq!(**new(&[1.0, 2.0, 3.0]).unwrap().weights(), [1.0, 2.0, 3.0]);
 
     // A refused list leaves the earlier one in force.
@@ -185,6 +208,41 @@ fn weights_keep_full_precision_for_f32_projections() {
     let rounded: f32 = rounded.into_scalar();
     assert_eq!(rounded, burn::tensor::f16::from_f32(0.1).to_f32());
     assert_ne!(rounded, 0.1);
+}
+
+/// In F16, an overflow in a row that does not use the adapter leaves no trace.
+#[test]
+fn unused_rows_stay_finite_when_the_adapter_overflows() {
+    let device = Default::default();
+    let mut projection = plain::<B>([2, 3], false);
+    let mut attached = LowRank::new(
+        "large",
+        Param::from_tensor(Tensor::from_floats([[4.0], [4.0]], &device)),
+        Param::from_tensor(matrix(1, 3, 0.1)),
+        1.0,
+    )
+    .unwrap();
+    attached.set_row_weights(&[1.0, 0.0]).unwrap();
+    projection.adapters.push(attached);
+    let mut projection = projection.map(&mut Cast(DType::F16));
+    projection.adapters[0].set_row_weights(&[1.0, 0.0]).unwrap();
+    // The second row's activations are representable, but their product with D is not.
+    let input = Tensor::<B, 2>::from_floats([[1.0, 2.0], [3.0e4, 3.0e4]], &device)
+        .cast(DType::F16)
+        .reshape([2, 1, 2]);
+    let mut base = projection.clone();
+    base.adapters.clear();
+    let expected = operations::linear(input.clone().narrow(0, 1, 1), &base).unwrap();
+    let output = operations::linear(input.clone(), &projection).unwrap();
+    assert_eq!(
+        output.clone().narrow(0, 1, 1).into_data(),
+        expected.clone().into_data()
+    );
+    // The same holds for a list of tokens.
+    let rows = RowMap::flattened([2, 1], &device);
+    let view = projection.for_rows(&rows).unwrap();
+    let tokens = operations::linear(input.reshape([2, 2]), &view).unwrap();
+    assert_eq!(tokens.into_data(), output.reshape([2, 3]).into_data());
 }
 
 /// Views share lazily drawn parameters with the module they came from.
