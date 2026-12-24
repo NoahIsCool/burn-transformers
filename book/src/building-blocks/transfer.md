@@ -19,17 +19,22 @@ let (variant, report) = TransferPlan::new()
 # }
 ```
 
-To copy only one part, name its path in both models, as in
-`.copy_prefix("layers.0.mixer", "layers.0.mixer")`. For T5,
-`.copy_prefix("encoder", "encoder")` copies the encoder.
+To copy only one part, name its path in the trained model and then in the variant, as
+in `.copy_prefix("layers.0.mixer", "layers.0.mixer")`. T5's encoder needs two such
+lines: `.copy_prefix("shared", "shared")` for the token embeddings and
+`.copy_prefix("encoder", "encoder")` for everything else.
 
 - **Paths are module paths**, such as `layers.0.mixer`. List a model's paths with
   `transfer::parameters(&model)`.
 - **A changed shape is an error by default.** With `Reinitialize`, such a parameter
   keeps the variant's own starting weights. A changed dtype is always an error.
-- **Only shapes are compared.** Another head count with the same total width changes no
-  shape, so everything is copied, and each new head gets a part of an old one. Add
-  `.keep_initialized("layers.0.mixer")` to start that block's mixer fresh.
+- **Blocks are matched by their number.** `copy_matching` is right when the variant
+  gains or loses blocks at the end. If you insert or remove a block elsewhere, use one
+  `copy_prefix` for each part instead: `.copy_prefix("layers.1", "layers.2")` copies
+  trained block 1 into block 2 of the variant.
+- **Only shapes are compared.** Another head count with the same total width usually
+  changes no shape, so everything is copied, but the new heads split or join the old
+  ones. Add `.keep_initialized("layers.0.mixer")` to start that block's mixer fresh.
 - **Nothing is changed in place.** You get a new model; the plan is checked
   completely before any copying starts.
 - **The report** lists what was reused, what was new, and what was left behind.

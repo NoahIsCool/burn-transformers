@@ -43,17 +43,17 @@ fn sample<B: Backend, M: CausalLanguageModel<B>>(
 - **`vocabulary_size`** is `model.spec().vocabulary_size` for a model you built and
   `loaded.model().config().vocabulary_size()` for a checkpoint.
 - **The default strategy is greedy**, which does not use `temperature` and `top_p`. Set
-  `SamplingStrategy::Sample` to sample. A `temperature` of zero is an error, even for
-  greedy.
+  `SamplingStrategy::Sample` to sample. The same `seed` gives the same text. A
+  `temperature` of zero is an error, even for greedy.
 - **A loaded checkpoint has its own defaults.** Start from
   `loaded.generation_defaults().clone()` to respect them, including the tokens that
   end a reply. [Working with checkpoints](../checkpoints/index.md#generating) has a
   complete program.
 - **`generate_causal_streaming`** calls your closure for every token as it appears.
 - **`prefill_chunk_size: Some(256)`** processes a long prompt in pieces. This saves
-  memory when a loaded checkpoint stores full attention scores, as with
-  `EagerFp32Softmax`. Leave it at `None` for a model built from a spec: each piece
-  recomputes the prompt so far, which takes more time and more memory.
+  memory when a loaded checkpoint stores full attention scores, as on Metal and CUDA,
+  or with `EagerFp32Softmax`. Leave it at `None` for a model built from a spec: each
+  piece recomputes the prompt so far, which takes more time and saves no memory.
 
 `GenerationConfig` also has top-k, min-p, repetition penalties, stop sequences, and
 logit biases. For T5, `models::t5::generate_t5_beam_search` adds beam search.
@@ -99,7 +99,7 @@ model can serve several states, and you can manipulate a state directly:
 
 | Method | Effect |
 | --- | --- |
-| `lengths()` | Tokens stored for each row |
+| `lengths()` | Real tokens processed for each row, including any that a sliding window has dropped |
 | `truncate(...)` | Rolls rows back to an earlier length, to try another continuation. Qwen3.5, Nemotron-H, and sliding windows that have already dropped tokens can only go back to 0 |
 | `reorder(...)` | Rearranges or duplicates rows, as beam search needs |
 | `reset()` | Empties the state for reuse |

@@ -2,7 +2,8 @@
 
 `DecoderSpec` describes a causal model and `Seq2SeqSpec` an encoder-decoder. Both
 are plain data. You write them as Rust values, store them as JSON, and turn them
-into a model on any backend.
+into a model on any backend: the first into a `ModularCausalLm`, the second into a
+`ModularSeq2SeqLm`. Both types are in `models::custom`.
 
 ```rust
 # use burn::tensor::backend::Backend;
@@ -94,6 +95,19 @@ What goes into a mixer and what comes out is visible for all of them.
 **Normalization**: `Rms` or `Layer`, placed before (`Pre`), after (`Post`), or on
 both sides (`Sandwich`) of each sublayer.
 
+These fields switch smaller features on. `false` and `None` leave them off:
+
+| Field | Part of | Effect |
+| --- | --- | --- |
+| `query_key_norm` | `AttentionSpec` | Normalizes queries and keys before they are compared |
+| `output_gate` | `AttentionSpec` | Multiplies each head's result by a gate computed from the input |
+| `zero_centered` | `NormalizationSpec::Rms` | Stores the norm's scale as its difference from one, as Gemma does |
+| `embedding_scale` | `DecoderSpec` | Multiplies the token embeddings |
+| `final_logit_softcap` | `DecoderSpec` | `Some(c)` keeps every logit between `-c` and `c` |
+
+`residual` must be `ResidualTopology::Add`. `Gated` is reserved, and building a model
+with it is an error.
+
 The [API reference](https://noahiscool.github.io/burn-transformers/api/transformers/architecture/index.html)
 describes every field.
 
@@ -134,14 +148,21 @@ fn balanced_loss<B: Backend>(
 
 ## Save and load
 
-A spec implements Serde's traits, so a self-describing format such as JSON, TOML, or
-MessagePack can store it. `bincode` cannot: it writes a spec but fails to read it
-back. With `serde_json` among your dependencies, saving a model and rebuilding it
-takes a few lines:
+A spec implements Serde's traits. Store it as JSON or TOML. Binary formats need care:
+`bincode` cannot read a spec back, and MessagePack must keep the field names
+(`rmp_serde::to_vec_named`), because without them some specs load with wrong values.
+
+With `serde_json` among your dependencies, saving a model and rebuilding it takes a
+few lines:
 
 ```rust,ignore
 {{#include ../../../examples/guide/model.rs:records}}
 ```
+
+The full file, with `init` and the imports, is
+[`model.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/model.rs).
+Save the training model, not the result of `valid()`
+([why](../basic-workflow/generate.md#save-the-architecture-with-the-weights)).
 
 Keep the spec next to the weights. A record without its architecture cannot be
 loaded.

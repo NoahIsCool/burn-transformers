@@ -37,14 +37,17 @@ count every column instead, padding included. Left padding therefore changes GPT
 result: pad on the right, or pass `position_ids`.
 
 > **Masks have different polarities.** In a `TokenMask`, `true` means a *real
-> token*. In an `AttentionPolicy`, `true` means an *allowed* pair. In low-level
-> exclusion masks, `true` means *blocked*. Check which one you have before you
-> invert anything.
+> token*. In an [`AttentionPolicy`](./attention.md#changing-who-may-attend), `true`
+> means an *allowed* pair. The mask that you pass to an `attend` method, such as that
+> of [`MultiLatentAttention`](./custom-modules.md#ready-made-parts), is the other way
+> round: there, `true` means *blocked*.
 
 ## Prompts of different lengths
 
-With a tokenizer, `encode_batch` followed by `to_causal_input` builds a batch. All
-rows must have the same length and the default options do not pad, so ask for it:
+The tokenizer of a [loaded checkpoint](../checkpoints/index.md#loading) needs the
+[`tokenizers` feature](./backends.md#choosing-features). With it, `encode_batch`
+followed by `to_causal_input` builds a batch. All rows must have the same length and
+the default options do not pad, so ask for it:
 
 ```rust
 # use burn::tensor::backend::Backend;
@@ -96,7 +99,8 @@ fn pad_left<B: Backend>(rows: &[Vec<u32>], device: &B::Device) -> CausalLmInput<
 
 Hooks count the padded columns too. With left padding, the last token of every
 prompt sits in the last column, so one selection reaches them all. Leave padded
-columns out when you average, because some families keep values there.
+columns out when you average. Some families keep values there and others hold zeros,
+and both change the average.
 
 ## Choosing the output
 

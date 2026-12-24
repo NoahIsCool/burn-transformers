@@ -33,8 +33,9 @@ always provides patterns. `DifferentialAttention`, `DeltaNet`, and `Mamba2` neve
 
 ### Patterns of a loaded checkpoint
 
-`load_local` returns a bundle of model, tokenizer, and generation defaults. Take it
-apart, then switch the model. That is an `AutoCausalLm`, an enum over the families:
+[`load_local`](../checkpoints/index.md#loading) returns a bundle of model, tokenizer,
+and generation defaults. Take it apart, then switch the model. That is an
+`AutoCausalLm`, an enum over the families:
 
 ```rust
 # use burn::tensor::backend::Backend;
@@ -69,7 +70,7 @@ fn readable<B: Backend>(
 
 | Family | Patterns |
 | --- | --- |
-| Llama, Gemma, gpt-oss | After `with_attention_precision` on the model |
+| Llama (also Mistral, Qwen2, Qwen3, SmolLM3, OLMo 2), Gemma, gpt-oss | After `with_attention_precision` on the model |
 | Qwen3.5, Qwen3-MoE, Nemotron-H, T5 | After setting `precision_mode` on each attention layer |
 | DeepSeek-V2 | Always |
 | GPT-2, GPT-NeoX | Always, unless you switch them to `BackendDefault` |
@@ -80,7 +81,8 @@ fn readable<B: Backend>(
 ## Editing a pattern
 
 A pattern is an activation like any other, and so are the scores before the softmax.
-Equal scores make head 1 attend evenly to everything it may see:
+Equal scores make head 1 attend evenly to everything it may see, except in T5 and in
+blocks with `T5RelativeBias`, which add a position bias afterwards:
 
 ```rust
 # use burn::tensor::backend::Backend;
@@ -120,8 +122,9 @@ let state = model.run_layers(state, 0..model.num_layers())?;
 ```
 
 - A policy for one block wins over the policy for the whole pass.
-- A policy replaces the block's own rule. A sliding-window block with any policy, even
-  `causal()`, sees the whole past.
+- A policy replaces the block's own rule: with `causal()`, a sliding-window block sees
+  the whole past. Two kinds of model keep their window under every policy: Qwen3-MoE
+  with `use_sliding_window`, and Nemotron-H with `attention_window`.
 - Padding stays blocked whatever the policy says.
 - `AttentionPolicy::causal().with_bias(bias)` adds a tensor to the scores instead
   of blocking entries. Differential attention, DeltaNet, and Mamba-2 do not accept a
@@ -130,4 +133,5 @@ let state = model.run_layers(state, 0..model.num_layers())?;
   bidirectionally and return an error.
 - GPT-2 and GPT-NeoX accept no policy and return an error.
 
-For a custom model, `forward_bidirectional` is a shortcut for the first case.
+To let every token of a model built from a spec see the whole sequence, you need no
+staged run: call `model.forward_bidirectional(input, &options)`.

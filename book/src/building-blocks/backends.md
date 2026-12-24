@@ -60,19 +60,24 @@ model and its inputs. For repeatable random weights, seed the backend before
 creating the model:
 
 ```rust
-# use burn::tensor::backend::Backend;
+use burn::tensor::backend::Backend; // the trait that provides `seed`
+
 # fn seed<B: Backend>() {
-let device: B::Device = Default::default();
+let device = Default::default();
 B::seed(&device, 1);
 # }
 ```
 
 The same seed gives different numbers on different backends.
 
-Burn draws most weights when they are first used, not when the model is created. Run
-the model once before you seed again, create another model, or draw other random
-numbers. A model built with [`init_with`](./initialization.md) draws all its weights
-at once.
+Burn draws most weights when they are first used, not when the model is created.
+Anything random in between changes them. To draw them all at once, call
+`model.num_params()` right after you create the model: counting the weights reads
+every one of them. The method comes from the trait `burn::module::Module`.
+
+Running the model once is not enough, because a layer of experts uses only the
+experts that it picks. [`init_with`](./initialization.md) leaves a few weights for
+later too, such as the convolutions of DeltaNet and Mamba-2.
 
 ## GPU habits
 

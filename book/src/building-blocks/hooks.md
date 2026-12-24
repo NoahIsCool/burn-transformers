@@ -41,8 +41,27 @@ capture sees the original and the second sees the edit.
 | `replace(point, tensor)` | Replaces it with a tensor of the same shape that you already have |
 
 `f` receives only the selected slice, and the rest of the activation stays as it
-was. Its result must have the same shape, dtype, and device. Many checkpoints run in
-16 bits, so convert tensors of your own first, with `direction.cast(x.dtype())`.
+was. Its result must have the same shape, dtype, and device.
+
+Many checkpoints run in 16 bits, while your own tensors and modules usually use 32.
+Convert inside `f`:
+
+```rust
+# use burn::{nn::Linear, tensor::{Tensor, backend::Backend}};
+# use transformers::intervention::{Hooks, Layer};
+use burn::tensor::DType;
+
+# fn convert<'a, B: Backend>(
+#     hooks: &mut Hooks<'a, B>, direction: Tensor<B, 3>, adapter: &'a Linear<B>,
+# ) {
+# let block = Layer::decoder(2);
+hooks.edit(block.residual_post(), move |x| direction.clone().cast(x.dtype()) + x);
+hooks.edit(block.mlp_output(), |x| {
+    let change = adapter.forward(x.clone().cast(DType::F32));
+    change.cast(x.dtype()) + x
+});
+# }
+```
 
 ## Recipes
 
@@ -68,7 +87,7 @@ hooks.edit(block.self_attention().head_context().head(1), move |x| {
 // Clamp one neuron at every token.
 hooks.edit(block.mlp_activation().channels(17..18), |x| x.clamp_max(1.0));
 
-// Steer: add a direction to the residual stream.
+// Steer: add a direction, [1, 1, channel], to the residual stream.
 hooks.edit(block.residual_post(), move |x| x + direction.clone());
 
 // Patch in an activation captured from another run.

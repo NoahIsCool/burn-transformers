@@ -78,7 +78,7 @@ correct for unpadded input.
 | `GroupedQueryAttention` | Attention without positions |
 | `RotaryAttention` | The same with rotary positions |
 | `MultiLatentAttention` | Latent attention, for self- or cross-attention. It is not a `HiddenTransform`: call its `project` and `attend` from your own `forward` |
-| `GatedFeedForward`, `DenseFeedForward` | Feed-forward layers with and without a gate |
+| `GatedFeedForward`, `DenseFeedForward` | Feed-forward layers with and without a gate. A spec calls them `Dense` and `Ungated` |
 | `WidthAdapter` | Projections around a block whose width differs from its neighbors |
 
 ## Your own activation points
@@ -155,7 +155,7 @@ It needs a list of the points and one pass that opens the scope:
 #     tensor::backend::Backend,
 # };
 # use transformers::{
-#     CausalLmInput, CausalLmOutput, ForwardOptions, Result,
+#     CausalLmInput, CausalLmOutput, ForwardOptions, LogitsSelection, Result,
 #     architecture::HookedModel,
 #     experiment::{ExecutionContext, HiddenTransform, ResidualBlock},
 #     feed_forward::DenseFeedForward,
@@ -183,11 +183,11 @@ impl<B: Backend> HookedModel<B> for RunningMeanLm<B> {
         Ok(points)
     }
 
-    /// Returns logits for every position, whatever the options say.
+    /// Returns logits for the last token by default, and otherwise for every token.
     fn forward_with_hooks(
         &self,
         input: CausalLmInput<B>,
-        _options: &ForwardOptions,
+        options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<CausalLmOutput<B>> {
         let [batch, tokens] = input.token_ids.dims();
@@ -198,17 +198,22 @@ impl<B: Backend> HookedModel<B> for RunningMeanLm<B> {
             for (index, block) in self.blocks.iter().enumerate() {
                 hidden = block.forward(hidden, &context, Layer::decoder(index), hooks)?;
             }
+            if options.logits == LogitsSelection::Last {
+                hidden = hidden.narrow(1, tokens - 1, 1);
+            }
             Ok(CausalLmOutput::from_logits(self.head.forward(hidden)))
         })
     }
 }
 ```
 
-The loop from [Cache everything](./hooks.md#cache-everything) now runs on this model,
-and so does every other function that asks only for a `HookedModel`. The
-[logit lens](../checkpoints/logit-lens.md) and the
-[patching sweep](../checkpoints/patching.md) also need `StagedModel`, which cuts the
-same pass into its stages.
+The loop from [Cache everything](./hooks.md#cache-everything) now runs on this model.
+So does every other function that asks only for a `HookedModel`, if the model has the
+points that it uses; this one has no attention heads. The
+[logit lens](../checkpoints/logit-lens.md), the
+[patching sweep](../checkpoints/patching.md), and
+[steering](../checkpoints/steering.md) also need `StagedModel`, which cuts the same
+pass into its stages.
 
 [custom_composition](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/custom_composition.rs)
 is a runnable program of this kind. It trains a classifier whose blocks have

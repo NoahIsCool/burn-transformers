@@ -41,7 +41,7 @@ order is an error.
 
 The stages end at `normalize`; the head is yours to add. For the model's own logits,
 hand the state back to a full pass and let the model do its last steps. This works
-for every family:
+for every causal model:
 
 ```rust
 # use burn::tensor::{Tensor, backend::Backend};
@@ -67,9 +67,15 @@ where
 ```
 
 `input` is the prompt that the state belongs to. The extra pass costs as much as a
-normal one, so it saves nothing when many runs share a prefix. If you know the
-model's type, you can apply its output matrix to the normalized state instead. That is
-`lm_head`, or the transposed embedding when `lm_head` is `None`.
+normal one, so it saves nothing when many runs share their first blocks. If you know
+the model's type, you can apply its output matrix to the normalized state instead:
+
+- For most models that is `lm_head`, or the transposed embedding when `lm_head` is
+  `None`.
+- GPT-2 has `model.project(state.hidden)` for it, and GPT-NeoX has
+  `model.readout(state.hidden)`.
+- Gemma 2, Muse Glimmer, and models with a `final_logit_softcap` change the result once
+  more. Use the function above for them.
 
 ## When to use which
 
@@ -80,7 +86,7 @@ model's type, you can apply its output matrix to the normalized state instead. T
 | Use only the first few blocks | Stages |
 | Put your own head on the model | Stages |
 | Change attention for some blocks | Stages, through the context (not in GPT-2 or GPT-NeoX) |
-| Reuse one prefix for many continuations | Stages; run the prefix once |
+| Try many changes after the same first blocks | Stages; run those blocks once |
 
 Both can be combined: every stage has a `_with_hooks` variant. Each call is its own
 hook scope, so give each one its own `Hooks`.
