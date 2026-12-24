@@ -64,7 +64,12 @@ fn engine_config(vocabulary_size: usize) -> impl Strategy<Value = EngineConfig> 
         (1..=5_usize, 0..=2_usize, 0..=3_usize),
         3..=16_usize,
         prop_oneof![3 => 1..=6_usize, 1 => Just(usize::MAX)],
-        prop_oneof![Just(0), 1..=20_usize, Just(1000)],
+        prop_oneof![
+            Just(None),
+            Just(Some(0)),
+            (1..=20_usize).prop_map(Some),
+            Just(Some(1000))
+        ],
     )
         .prop_map(
             move |((slots, spare_rows, queue), prompt_tokens, minimum_reuse, call_overhead)| {
@@ -456,7 +461,7 @@ fn faulty_engine(
 ) -> Engine<TestBackend, &FaultyModel<TestBackend>> {
     let config = EngineConfig {
         slots: 2,
-        call_overhead: 0,
+        call_overhead: Some(0),
         ..EngineConfig::new(FAULTY_VOCABULARY, CONTEXT)
     };
     Engine::new(model, config, &Default::default()).unwrap()
@@ -784,6 +789,37 @@ fn canceling_frees_the_slot() {
     let statistics = engine.statistics();
     assert_eq!(statistics.canceled_requests, 2);
     assert_eq!(statistics.finished_requests, 1);
+}
+
+/// The CPU backend leaves out a row without work, where another would compute it.
+#[test]
+fn the_cost_of_a_call_depends_on_the_backend() {
+    set_faults(Faults::default());
+    let model = FaultyModel::new();
+    let calls = |call_overhead| {
+        let config = EngineConfig {
+            slots: 3,
+            call_overhead,
+            ..EngineConfig::new(FAULTY_VOCABULARY, CONTEXT)
+        };
+        let mut engine = Engine::new(&model, config, &Default::default()).unwrap();
+        // The request in the middle ends with the first step of four.
+        for (token, tokens) in [(1, 4), (3, 1), (5, 4)] {
+            engine
+                .submit(Request::new(vec![token, token + 1], greedy(tokens)))
+                .unwrap();
+        }
+        engine.run(|_| {});
+        engine.statistics().model_calls
+    };
+    assert_eq!(calls(None), 1 + 3 * 2);
+    assert_eq!(calls(Some(0)), 1 + 3 * 2);
+    assert_eq!(calls(Some(64)), 4);
+    #[cfg(feature = "autodiff")]
+    assert_eq!(
+        usual_call_overhead::<burn::backend::Autodiff<TestBackend>>(&Default::default()),
+        64
+    );
 }
 
 /// Sizes that make no sense, or that the model does not support, are refused.

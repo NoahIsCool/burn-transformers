@@ -37,7 +37,7 @@ use crate::{
     GenerationConfig, LogitsSelection, Result, TokenMask,
     architecture::bool_tensor_from_values,
     cache::{CacheConfig, RowCopy},
-    upcast_half_precision,
+    operations, upcast_half_precision,
 };
 
 use super::{
@@ -83,15 +83,17 @@ pub struct EngineConfig {
     /// Cost of launching one model call, in units of one computed token.
     ///
     /// The engine uses it to decide between one call over several rows, which
-    /// pads short rows, and several calls. It affects speed only.
-    pub call_overhead: usize,
+    /// pads short rows and computes idle rows in between, and several calls.
+    /// It affects speed only. `None` takes a value that suits the backend:
+    /// 0 on the Flex CPU backend and 64 on all others.
+    pub call_overhead: Option<usize>,
 }
 
 impl EngineConfig {
     /// Creates a configuration with default policies.
     ///
     /// Four slots, no spare rows, a queue of 64 requests, 512 prompt tokens
-    /// per step, reuse from 16 tokens on, and a call overhead of 16 tokens.
+    /// per step, reuse from 16 tokens on, and the backend's cost of a call.
     #[must_use]
     pub const fn new(vocabulary_size: usize, context: usize) -> Self {
         Self {
@@ -102,7 +104,7 @@ impl EngineConfig {
             queue: 64,
             prompt_tokens: 512,
             minimum_reuse: 16,
-            call_overhead: 16,
+            call_overhead: None,
         }
     }
 
@@ -124,6 +126,26 @@ impl EngineConfig {
         self.slots.checked_add(self.spare_rows).ok_or_else(|| {
             Error::configuration("serving.spare_rows", "the number of rows overflows usize")
         })
+    }
+}
+
+/// Returns what launching a model call costs, in units of one computed token.
+///
+/// A CPU spends its time on the tokens, not on launching. A row without work
+/// costs the Flex backend as much as one with work, so it is best left out:
+/// for SmolLM-135M, two calls with one row each take half as long as one call
+/// over both and an idle row in between.
+///
+/// On an accelerator a call has a large fixed cost, mostly for launching
+/// kernels and reading all weights. For Qwen3.5-0.8B in F16 on Metal,
+/// `BENCHMARKS.md` has 27.8 ms for a call with one token and 0.23 ms for each
+/// further prompt token, a ratio of 120. The value here is lower, because
+/// faster kernels reduce the fixed part.
+fn usual_call_overhead<B: Backend>(device: &B::Device) -> usize {
+    if operations::is_inference_flex::<B>(device) {
+        0
+    } else {
+        64
     }
 }
 
@@ -315,7 +337,9 @@ where
             queue: config.queue,
             prompt_tokens: config.prompt_tokens,
             minimum_reuse: config.minimum_reuse,
-            call_overhead: config.call_overhead,
+            call_overhead: config
+                .call_overhead
+                .unwrap_or_else(|| usual_call_overhead::<B>(device)),
             reuse_generated: state.decode_matches_prefill(),
         };
         Ok(Self {
