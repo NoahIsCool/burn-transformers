@@ -9,7 +9,9 @@
 //! the shared `MAX_LAYERS` and `MAX_EXPERTS` bounds on every configuration a family accepts.
 //! Tensor tests use at
 //! most four sequences and sixteen tokens on the host-only Flex backend. Artifact and
-//! tokenizer discovery see only tiny, disposable local files and strict metadata limits.
+//! tokenizer discovery see only tiny, disposable local files and strict metadata limits;
+//! the GGUF import loads damaged copies of the runtime crate's own fixtures, models of at
+//! most a few layers.
 //!
 //! Every harness decodes its input with [`Bytes`], a total decoder: exhausted input reads as
 //! zero, so every byte string is a valid test case and libFuzzer never wastes executions on
@@ -22,6 +24,9 @@ pub mod chat_templates;
 pub mod configuration;
 pub mod experiment_interfaces;
 pub mod generation;
+mod gguf;
+pub mod gguf_headers;
+pub mod gguf_imports;
 pub mod logits_processing;
 pub mod masks;
 pub mod modular_specs;
