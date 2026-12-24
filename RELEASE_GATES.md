@@ -1336,8 +1336,11 @@ VERUS=/path/to/verus python3 scripts/check_release.py --gate verus
 ```
 
 The `guides` gate compiles every Rust block of `README.md`, `EXPERIMENTS.md`,
-`TRAINING.md`, and `V0_2_INTERFACE.md` as a doctest of a scratch crate that
-depends on this one by path, as a downstream user would. A fragment that
+`TRAINING.md`, `V0_2_INTERFACE.md`, and the chapters in `book/src` as a doctest
+of a scratch crate that depends on this one by path, as a downstream user would.
+It also fails when the book includes missing code, contains a broken link, or has
+a chapter that `SUMMARY.md` does not list. The book's `rust,ignore` blocks hold
+only includes of example code, which the example builds compile. A fragment that
 assumes a model or an input is compiled inside the context named by a hidden
 `doctest NAME` comment above it, defined by a `doctest-context NAME` comment in
 the same guide; an unknown or unused context fails the gate. CI runs it in the

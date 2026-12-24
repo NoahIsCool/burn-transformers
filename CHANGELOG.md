@@ -12,6 +12,15 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
 
 ### Added
 
+#### Documentation
+
+- [The burn-transformers Book](book/src/SUMMARY.md): a guided study that trains a
+  small model and finds its induction circuit, one page per building block,
+  checkpoint studies, fine-tuning, performance, and troubleshooting. The `guides`
+  gate compiles its Rust blocks and checks its links, and `book.yml` publishes it
+  with the API reference through GitHub Pages.
+- Examples `guide`, `compare_mixers`, `logit_lens`, and `steering`.
+
 #### Model families
 
 - The Llama family (`models::llama`), one dense decoder for six Hugging Face

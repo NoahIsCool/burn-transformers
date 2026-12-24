@@ -1028,8 +1028,10 @@ class ReleaseGateTests(unittest.TestCase):
                     self.assertGreater(compiled, 0)
 
     def test_repository_book_is_consistent(self):
-        """Every include, link, and chapter of the book resolves."""
+        """Every include, link, and chapter of the book resolves; an extracted archive omits ``book/``."""
 
+        if GATES.package_contents.is_packaged_archive(GATES.CRATE):
+            return
         checked = GATES.check_book(GATES.CRATE)
         self.assertGreater(checked["chapters"], 20)
         self.assertGreater(checked["includes"], 10)

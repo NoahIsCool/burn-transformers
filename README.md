@@ -8,6 +8,10 @@ runs batched cached inference, and its numerics are checked against pinned
 reference implementations, from tiny Transformers-generated goldens to opt-in
 real-checkpoint gates.
 
+**New here? Read [the book](https://noahiscool.github.io/burn-transformers/)**
+([source](book/src/SUMMARY.md)). It trains a small transformer, finds the circuit
+it learned, and then covers each part of the library.
+
 - **One experiment interface for every model.** The `HookedModel` trait
   captures, ablates, patches, and steers activations on every built-in family,
   on a model loaded from disk, and on your own compositions; `StagedModel`
@@ -549,6 +553,8 @@ packed MXFP4 execution yet.
 
 | Read | For |
 | --- | --- |
+| [The burn-transformers Book](https://noahiscool.github.io/burn-transformers/) ([source](book/src/SUMMARY.md)) | The place to start: a guided first study, one page per building block, checkpoint studies, and troubleshooting. |
+| [API reference](https://noahiscool.github.io/burn-transformers/api/transformers/index.html) | Every public item, built from `main`. |
 | [EXPERIMENTS.md](EXPERIMENTS.md) | Capturing, editing, and patching activations; staged execution; attention policies; custom modules and specs. |
 | [TRAINING.md](TRAINING.md) | Native Burn training, initialization policies, freezing, losses, and records. |
 | [examples/README.md](examples/README.md) | Runnable examples and the paper reproductions with their measured results. |
