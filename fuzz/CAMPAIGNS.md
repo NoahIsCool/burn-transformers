@@ -560,6 +560,32 @@ rates are lower:
 
 Both exited with status 0 and wrote no artifact.
 
+## 2026-12-24: decode-state files
+
+The new `decode_state_files` target damages saved decode states and offers them
+to a receiving state that already holds tokens. One bounded campaign on the
+sources that introduce it (tree `83e5ab4679eb` of `src/cache`, tree
+`b7d43fd4cff0` of `fuzz/src`), on Linux x86-64 with stable Rust
+1.95.0. `cargo-fuzz` is not installed there, so the target was built directly
+with the coverage flags `cargo fuzz -s none` uses
+(`-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4
+-Cllvm-args=-sanitizer-coverage-inline-8bit-counters
+-Cllvm-args=-sanitizer-coverage-pc-table
+-Cllvm-args=-sanitizer-coverage-trace-compares`), release profile with debug
+assertions, and run with `RAYON_NUM_THREADS=1 decode_state_files <fresh corpus>
+fuzz/seeds/decode_state_files -max_total_time=300 -seed=20261224 -max_len=512
+-len_control=0 -timeout=10 -rss_limit_mb=2048`.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Largest input | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `decode_state_files` | 301 | 1,082,324 | 3,595 | 3679 | 11552 | 973 files | 274 bytes | 36 MB |
+
+It exited with status 0 and wrote no crash, timeout, or out-of-memory artifact.
+Coverage was read afterwards by replaying the corpus with `-runs=0`. An earlier
+campaign of the same length on a draft of these sources executed 1,331,004
+inputs, also without a finding. No sanitizer ran, so the sanitizer requirement
+of `RELEASE_GATES.md` stays open for this target too.
+
 ## 2026-12-24: `peft_adapters`, a new target, with AddressSanitizer
 
 The target came with the loader for PEFT adapter folders. Its first campaign ran

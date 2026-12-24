@@ -772,8 +772,8 @@ impl Harness {
     /// Outside a transaction both full groups write ahead; inside one only
     /// the in-place latent group may (the separate-staging full group is
     /// pushed instead). Before finishing, every layer written ahead is read
-    /// through the step and must equal the working history plus the step's
-    /// tokens.
+    /// through the step. A row with new tokens must show its working history
+    /// plus those tokens; an idle row, which asks for nothing, shows no key.
     fn write_ahead(&mut self, counts: &[usize], finish: Finish) -> bool {
         let rows = self.setup.rows;
         let Ok(mut step) = self.state.step(counts) else {
@@ -816,8 +816,11 @@ impl Harness {
                     .read_kv_through(&step, group, layer, plan)
                     .expect("read through");
                 for (row, new) in tokens.iter().enumerate() {
-                    let mut expected = self.oracle.working(row);
-                    expected.extend(new);
+                    let mut expected = Vec::new();
+                    if !new.is_empty() {
+                        expected.extend(self.oracle.working(row));
+                        expected.extend(new);
+                    }
                     let label = format!("through group {group} layer {layer} row {row}");
                     check_batched_row(&read, row, &expected, 0, shape, layer, group, &label);
                 }

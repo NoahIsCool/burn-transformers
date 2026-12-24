@@ -894,7 +894,10 @@ fn cached_attention<B: Backend>(
         .retained_positions()
         .iter()
         .zip(context.baselines.iter().zip(context.batch.counts()))
-        .all(|(retained, (&baseline, &count))| *retained == (0..baseline + count));
+        .all(|(retained, (&baseline, &count))| {
+            // An idle row has no query, so the read leaves its history out.
+            count == 0 || *retained == (0..baseline + count)
+        });
     if !complete {
         return Err(Error::Cache(
             "Nemotron-H full attention cache unexpectedly evicted history".into(),

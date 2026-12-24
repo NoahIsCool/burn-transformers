@@ -856,8 +856,11 @@ impl<B: Backend> TensorDecodeState<B> {
     /// Plans a batched read of one group through a step written ahead.
     ///
     /// The plan covers `[0, W_b + n_b)` for working length `W_b`, i.e. the
-    /// history plus this step's tokens, as one segment of full storage. Read
-    /// each layer with [`read_kv_through`](Self::read_kv_through) after
+    /// history plus this step's tokens, as one segment of full storage. A row
+    /// without new tokens (`n_b = 0`) has no query, so its history is not
+    /// read: its interval is empty, and a long idle row does not widen the
+    /// key axis `max_b (W_b + n_b)` of the others. Read each layer with
+    /// [`read_kv_through`](Self::read_kv_through) after
     /// [`write_kv_ahead`](Self::write_kv_ahead).
     ///
     /// # Errors
@@ -879,12 +882,17 @@ impl<B: Backend> TensorDecodeState<B> {
             lengths.has_active_transaction(),
         )?;
         let working = lengths.working_lengths();
-        let ends = checked_ends(working, &step.counts).map_err(|row| {
+        let mut ends = checked_ends(working, &step.counts).map_err(|row| {
             TensorCacheError::WritePositionOverflow {
                 start: working[row],
                 tokens: step.counts[row],
             }
         })?;
+        for (end, &count) in ends.iter_mut().zip(&step.counts) {
+            if count == 0 {
+                *end = 0;
+            }
+        }
         cache.plan_batch_read(&ends)
     }
 

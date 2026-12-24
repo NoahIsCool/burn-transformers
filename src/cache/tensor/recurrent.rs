@@ -234,7 +234,7 @@ struct RecurrentLayer<B: Backend> {
 pub(crate) struct PreparedRecurrentStateWrite<B: Backend> {
     /// Validated destination layer index.
     layer: usize,
-    /// Validated destination batch-row index.
+    /// Validated destination among the allocated rows, whatever the focus.
     sequence: usize,
     /// Validated single-row replacement matrix state.
     matrix: Tensor<B, 4>,
