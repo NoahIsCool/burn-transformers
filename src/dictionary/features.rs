@@ -77,28 +77,22 @@ impl SparseFeatures {
 
     /// Appends the next token's nonzero values from a dense row.
     pub(super) fn push_dense_row(&mut self, values: impl Iterator<Item = f64>) {
-        if self.next_row_is_included() {
-            self.entries.extend(
-                values
-                    .enumerate()
-                    .filter(|(_, value)| *value != 0.0)
-                    .map(|(feature, value)| ActiveFeature { feature, value }),
-            );
-        }
-        self.offsets.push(self.entries.len());
+        self.push_selected_row(values.enumerate());
     }
 
     /// Appends the next token's nonzero values from (feature, value) pairs in any order.
+    ///
+    /// Always takes every pair, also those of an excluded token, because
+    /// callers pass consecutive rows of one iterator.
     pub(super) fn push_selected_row(&mut self, pairs: impl Iterator<Item = (usize, f64)>) {
-        if self.next_row_is_included() {
-            let start = self.entries.len();
-            self.entries.extend(
-                pairs
-                    .filter(|(_, value)| *value != 0.0)
-                    .map(|(feature, value)| ActiveFeature { feature, value }),
-            );
-            self.entries[start..].sort_unstable_by_key(|entry| entry.feature);
-        }
+        let included = self.next_row_is_included();
+        let start = self.entries.len();
+        self.entries.extend(
+            pairs
+                .filter(|(_, value)| included && *value != 0.0)
+                .map(|(feature, value)| ActiveFeature { feature, value }),
+        );
+        self.entries[start..].sort_unstable_by_key(|entry| entry.feature);
         self.offsets.push(self.entries.len());
     }
 

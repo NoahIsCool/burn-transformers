@@ -531,6 +531,34 @@ proptest! {
         }
     }
 
+    /// Host features under any mask are the dense ones, for rules read as rows and as selections.
+    #[test]
+    fn sparse_features_match_dense_ones(
+        flags in prop::collection::vec(any::<bool>(), 10),
+        rule in 0_usize..6,
+    ) {
+        let module = reference(every_rule()[rule], InputPolicy::default())
+            .autoencoder::<Cpu>(DType::F32);
+        let input = activation(&tokens(), DType::F32);
+        let mask = TokenMask::new(
+            Tensor::<Cpu, 1, burn::tensor::Bool>::from_data(
+                TensorData::from(flags.as_slice()),
+                &Default::default(),
+            )
+            .reshape([2, 5]),
+        );
+        let sparse = module.encode_sparse(input.clone(), Some(&mask)).unwrap();
+        let dense = module.forward_masked(input, Some(&mask)).unwrap().features;
+        prop_assert_eq!(
+            values(sparse.to_dense::<Cpu>(&Default::default())),
+            values(dense)
+        );
+        prop_assert_eq!(
+            sparse.included_tokens(),
+            flags.iter().filter(|flag| **flag).count()
+        );
+    }
+
     /// Any mask zeroes exactly the excluded tokens and changes no other.
     #[test]
     fn masks_select_tokens(flags in prop::collection::vec(any::<bool>(), 10)) {

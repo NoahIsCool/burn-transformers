@@ -32,6 +32,23 @@ fn tokens_hold_their_active_features() {
     assert!(sparse.token(0, 2).is_none() && sparse.token(2, 0).is_none());
 }
 
+/// An excluded token still takes its values from an iterator that other tokens share.
+#[test]
+fn excluded_rows_consume_their_values() {
+    let included = vec![true, false, true];
+    let mut dense = SparseFeatures::with_capacity([1, 3, 2], included.clone());
+    let mut values = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0].into_iter();
+    let mut selected = SparseFeatures::with_capacity([1, 3, 2], included);
+    let mut pairs = [(1, 2.0), (0, 1.0), (0, 3.0), (1, 4.0), (1, 6.0), (0, 5.0)].into_iter();
+    for _ in 0..3 {
+        dense.push_dense_row(values.by_ref().take(2));
+        selected.push_selected_row(pairs.by_ref().take(2));
+    }
+    assert_eq!(dense, selected);
+    assert!(dense.token(0, 1).unwrap().is_empty());
+    assert_eq!(dense.token(0, 2).unwrap(), [entry(0, 5.0), entry(1, 6.0)]);
+}
+
 /// The most active features come first, equal values by index.
 #[test]
 fn top_features_are_ranked() {
