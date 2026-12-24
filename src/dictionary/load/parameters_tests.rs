@@ -13,7 +13,10 @@ use crate::dictionary::{
 
 /// Collects the shape of every parameter of a module.
 #[derive(Default)]
-struct Shapes(Vec<Vec<usize>>);
+struct Shapes(
+    /// Shapes in visiting order.
+    Vec<Vec<usize>>,
+);
 
 impl ModuleVisitor<Cpu> for Shapes {
     /// Records the declared shape without initializing the parameter.
@@ -63,7 +66,10 @@ where
 }
 
 /// Collects the first element of every parameter.
-struct Numbers(Vec<usize>);
+struct Numbers(
+    /// First elements in visiting order, as integers.
+    Vec<usize>,
+);
 
 impl ModuleVisitor<Cpu> for Numbers {
     /// Records the first element after checking that all elements are equal.

@@ -282,7 +282,10 @@ pub(super) fn read_text(path: &Path) -> Result<String> {
 }
 
 /// A JSON value without duplicate object keys at any depth.
-struct UniqueValue(Value);
+struct UniqueValue(
+    /// The parsed value.
+    Value,
+);
 
 impl<'de> Deserialize<'de> for UniqueValue {
     /// Accepts any value, and objects only with distinct keys.

@@ -244,7 +244,10 @@ impl Assignment {
 
 /// Values of the tensors that were read to the host, by stored name.
 #[derive(Debug, Default)]
-pub(super) struct HostTensors(BTreeMap<String, Vec<f64>>);
+pub(super) struct HostTensors(
+    /// Elements in row-major order.
+    BTreeMap<String, Vec<f64>>,
+);
 
 impl HostTensors {
     /// Takes a tensor, if the assignment asked for it.

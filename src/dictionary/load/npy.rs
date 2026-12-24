@@ -114,7 +114,10 @@ fn parse_dictionary(text: &str) -> Option<(&str, bool, Vec<u64>)> {
 }
 
 /// Unread rest of a Python literal.
-struct Literal<'a>(&'a str);
+struct Literal<'a>(
+    /// Text after the last accepted character.
+    &'a str,
+);
 
 impl<'a> Literal<'a> {
     /// Consumes `token` after optional spaces.
