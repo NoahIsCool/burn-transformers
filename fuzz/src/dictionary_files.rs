@@ -75,9 +75,15 @@ struct Facts {
 #[serde(rename_all = "snake_case")]
 enum Contents {
     /// UTF-8 text.
-    Text(String),
-    /// Hexadecimal digits of binary data.
-    Hex(String),
+    Text(
+        /// The text.
+        String,
+    ),
+    /// Binary data.
+    Hex(
+        /// Two hexadecimal digits per byte.
+        String,
+    ),
 }
 
 impl Contents {

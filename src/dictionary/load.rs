@@ -163,9 +163,15 @@ pub struct DictionaryLoadOptions {
 #[derive(Clone, Debug)]
 pub enum LoadedDictionary<B: Backend> {
     /// Reconstructs the activation that it encodes.
-    Autoencoder(SparseAutoencoder<B>),
+    Autoencoder(
+        /// The module.
+        SparseAutoencoder<B>,
+    ),
     /// Predicts another activation.
-    Transcoder(Transcoder<B>),
+    Transcoder(
+        /// The module.
+        Transcoder<B>,
+    ),
 }
 
 impl<B: Backend> LoadedDictionary<B> {
@@ -626,9 +632,15 @@ pub fn circuit_tracer_cross_layer<B: Backend>(
 /// Configuration of the module that a loader fills.
 enum Shape {
     /// One activation.
-    Autoencoder(SparseAutoencoderConfig),
+    Autoencoder(
+        /// Extents, rule, and input processing.
+        SparseAutoencoderConfig,
+    ),
     /// Two activations.
-    Transcoder(TranscoderConfig),
+    Transcoder(
+        /// Extents, rule, input processing, and skip connection.
+        TranscoderConfig,
+    ),
 }
 
 /// Creates a module and installs the tensors of `files`.

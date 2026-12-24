@@ -64,10 +64,16 @@ pub struct FeatureEncoder<B: Backend> {
 /// Features of a set of rows in the cheapest faithful form.
 #[derive(Clone, Debug)]
 pub(super) enum RowFeatures<B: Backend> {
-    /// Every feature of every row, `[n, F]`.
-    Dense(Tensor<B, 2>),
+    /// Every feature of every row.
+    Dense(
+        /// Activations, `[n, F]`.
+        Tensor<B, 2>,
+    ),
     /// The features a ranking rule kept.
-    Selected(Selection<B>),
+    Selected(
+        /// Their positions and activations.
+        Selection<B>,
+    ),
 }
 
 impl<B: Backend> RowFeatures<B> {

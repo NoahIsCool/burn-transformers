@@ -38,9 +38,15 @@ const UNUSED: &str = "unused.";
 #[derive(Debug)]
 pub(super) enum TensorFile {
     /// SafeTensors.
-    SafeTensors(CheckpointManifest),
+    SafeTensors(
+        /// Inventory from the header.
+        CheckpointManifest,
+    ),
     /// NumPy archive.
-    Npz(NpzArchive),
+    Npz(
+        /// Inventory and the open file.
+        NpzArchive,
+    ),
 }
 
 impl TensorFile {

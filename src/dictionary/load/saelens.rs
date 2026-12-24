@@ -192,10 +192,16 @@ const INERT: &[&str] = &[
 enum Rule {
     /// `W_enc`, `b_enc`.
     Relu,
-    /// The same, with `k`.
-    TopK(usize),
-    /// The same, with `k` and the scalar `topk_threshold` of a training checkpoint.
-    BatchTopK(usize),
+    /// The same.
+    TopK(
+        /// Features per token, `k`.
+        usize,
+    ),
+    /// The same, with the scalar `topk_threshold` of a training checkpoint.
+    BatchTopK(
+        /// Mean number of features per token during training, `k`.
+        usize,
+    ),
     /// Adds `threshold`, or `log_threshold` in older checkpoints.
     JumpRelu,
     /// `W_enc`, `b_gate`, `r_mag`, `b_mag`.
@@ -206,7 +212,10 @@ enum Rule {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rescaling {
     /// Computed from each token.
-    PerToken(InputNormalization),
+    PerToken(
+        /// The rule, which may leave the token as it is.
+        InputNormalization,
+    ),
     /// One factor for the whole dataset, which the file does not contain.
     Dataset,
 }

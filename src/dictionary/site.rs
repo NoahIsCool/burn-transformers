@@ -49,8 +49,11 @@ pub struct ActivationSite {
 /// How hook points combine into one activation.
 #[derive(Clone, Debug, PartialEq)]
 enum SiteForm {
-    /// Sum of residual-width points in emission order; never empty.
-    Sum(Vec<Point<3>>),
+    /// Sum of residual-width points.
+    Sum(
+        /// Terms in emission order; never empty.
+        Vec<Point<3>>,
+    ),
     /// Attention heads stored as `[batch, head, token, channel]`.
     Heads {
         /// Point with a head axis.
@@ -64,11 +67,17 @@ enum SiteForm {
 pub(super) enum Change<B: Backend> {
     /// Leave it as it is.
     Keep,
-    /// Use this activation instead.
-    Replace(Tensor<B, 3>),
-    /// Add this to it. In a sum, this is exact where replacing the total
+    /// Use another activation instead.
+    Replace(
+        /// New value, `[batch, token, channel]`.
+        Tensor<B, 3>,
+    ),
+    /// Add something to it. In a sum, this is exact where replacing the total
     /// would first round the total.
-    Add(Tensor<B, 3>),
+    Add(
+        /// Change, `[batch, token, channel]`.
+        Tensor<B, 3>,
+    ),
 }
 
 /// Normalization over channels without learned parameters.
@@ -478,9 +487,15 @@ pub struct SiteCapture {
 #[derive(Clone, Debug)]
 enum PointCaptures {
     /// Terms of a sum.
-    Sum(Vec<Capture<3>>),
+    Sum(
+        /// One handle per term, in emission order.
+        Vec<Capture<3>>,
+    ),
     /// All heads, or one selected head.
-    Heads(Capture<4>),
+    Heads(
+        /// Handle of the point with a head axis.
+        Capture<4>,
+    ),
 }
 
 impl SiteCapture {

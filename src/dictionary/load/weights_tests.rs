@@ -255,9 +255,10 @@ fn missing_files_are_refused() {
     assert!(message.contains("weights.safetensors"), "{message}");
 }
 
-/// Links that a folder may contain.
 #[cfg(unix)]
 mod links {
+    //! Links that a folder may contain.
+
     use std::os::unix::fs::symlink;
 
     use super::*;

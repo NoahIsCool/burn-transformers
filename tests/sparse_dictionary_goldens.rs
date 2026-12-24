@@ -94,9 +94,15 @@ struct Facts {
 #[serde(rename_all = "snake_case")]
 enum Contents {
     /// UTF-8 text.
-    Text(String),
-    /// Hexadecimal digits of binary data.
-    Hex(String),
+    Text(
+        /// The text.
+        String,
+    ),
+    /// Binary data.
+    Hex(
+        /// Two hexadecimal digits per byte.
+        String,
+    ),
 }
 
 impl Contents {
@@ -196,9 +202,15 @@ impl Case {
 /// Module that a case loads.
 enum Loaded {
     /// An autoencoder or transcoder.
-    Single(Box<LoadedDictionary<Cpu>>),
+    Single(
+        /// The module, boxed because it is much larger than the other variant.
+        Box<LoadedDictionary<Cpu>>,
+    ),
     /// A cross-layer transcoder.
-    Layers(CrossLayerTranscoder<Cpu>),
+    Layers(
+        /// The module with all its layers.
+        CrossLayerTranscoder<Cpu>,
+    ),
 }
 
 /// Row-major features and outputs, one list per layer.
