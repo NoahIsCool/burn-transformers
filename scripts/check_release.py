@@ -400,10 +400,13 @@ def link_targets(markdown: str) -> list[str]:
     """List every link and image target outside code, in Markdown and HTML syntax."""
 
     # Inline code ends at the next run of as many backticks in its paragraph, also on a later line.
-    prose = re.sub(r"(?<!`)(`+)(?!`)(?:.|\n(?!\s*\n))*?(?<!`)\1(?!`)", "", without_code_blocks(markdown))
+    # A blank line, a list item, or a table row ends the paragraph. An escaped backtick opens no code.
+    end = r"\s*(?:\n|[-*+] |\d+\. |\| .*\|)"
+    code = rf"(?<![`\\])(`+)(?!`)(?:.|\n(?!{end}))*?(?<!`)\1(?!`)"
+    prose = re.sub(code, "", without_code_blocks(markdown))
     return [
         *re.findall(r"""\]\(<?([^)\s>]+)>?(?:\s+["'][^)]*)?\)""", prose),  # [text](target "title")
-        *re.findall(r"^ {0,3}\[(?!\^)[^\]]+\]: *<?([^\s>]+)", prose, re.MULTILINE),  # [label]: target, not [^note]
+        *re.findall(r"^ {0,3}\[(?!\^)[^\]]*\]: *<?([^\s>]+)", prose, re.MULTILINE),  # [label]: target, not [^note]
         *re.findall(r"""<(?:a|img)\s[^>]*?(?:href|src)=["']([^"']+)""", prose),
     ]
 

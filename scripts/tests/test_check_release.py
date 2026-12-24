@@ -1067,10 +1067,13 @@ class ReleaseGateTests(unittest.TestCase):
             '[a](a.md) [b](b.md "Title") ![c](c.svg \'caption\') [d](<d.md>) [e][ref]\n\n[ref]: e.md\n\n'
             "<a href=\"f.md\">f</a> <img alt='g' src='g.svg'>\n\n`[x](code.md)`\n\n"
             "`wrapped\ncode` [i](i.md) ``a`b`` [j](j.md) `c`[^1]\n\n[^1]: A footnote.\n\n"
+            "- unclosed ` here\n- [k](k.md) `code`\n\n| \\` | [l](l.md) |\n| `x` | y | \n\n"
+            "`max(1,\n2) * x` [m](m.md) `c`\n\n[`T`]\n\n[`T`]: t.md\n\n"
             "```rust,ignore\n[x](block.md)\n``` \n\n[h](h.md) stands between two blocks\n\n```\nplain\n```\n"
         )
         self.assertEqual(sorted(GATES.link_targets(markdown)),
-                         ["a.md", "b.md", "c.svg", "d.md", "e.md", "f.md", "g.svg", "h.md", "i.md", "j.md"])
+                         ["a.md", "b.md", "c.svg", "d.md", "e.md", "f.md", "g.svg", "h.md", "i.md", "j.md", "k.md", "l.md", "m.md",
+                          "t.md"])
 
     def test_book_check_reports_what_mdbook_ignores(self):
         """Missing anchors, files, headings, and unlisted chapters all fail."""
