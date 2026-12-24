@@ -59,7 +59,8 @@ in a local directory containing `model.safetensors`, `config.json`, and
 three SHA-256 hashes and verifies every prompt's tokenization; it does not
 download anything or execute a model.
 
-An isolated Python environment can use the tested reference dependencies:
+With Python 3.11 to 3.14, an isolated environment can use the tested reference
+dependencies:
 
 ```sh
 python3 -m venv target/greater-than-python

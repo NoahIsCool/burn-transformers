@@ -8,20 +8,20 @@ experiment remains an independent reference for their released translators.
 
 ## Run the experiment
 
-The preparation command verifies the same pinned Pythia-160M artifacts used by
-the inference example. It needs Python with PyTorch, SafeTensors, and tokenizers;
-its initial downloads total approximately 781 MB. Existing prepared artifacts
-can be reused without downloading anything.
+The preparation command downloads about 781 MB once and verifies the same pinned
+Pythia-160M artifacts that the inference example uses. The Python steps need PyTorch,
+SafeTensors, tokenizers, and NumPy; the
+[inference guide](../tuned_lens/README.md#run-on-a-cpu) has the install command.
 
 ```sh
-python3 examples/mechanistic/tuned_lens/prepare.py --offline
-cargo run --release --locked --offline --features autodiff,tokenizers \
+python3 examples/mechanistic/tuned_lens/prepare.py
+cargo run --release --locked --features autodiff,tokenizers \
   --example tuned_lens_train
 python3 examples/mechanistic/tuned_lens_training/reference.py
 python3 examples/mechanistic/tuned_lens_training/plot.py  # optional: matplotlib
 ```
 
-Omit `--offline` on the preparation command when downloading for the first time.
+To reuse the verified downloads later, add `--offline` to the preparation command.
 Generated caches, translator and optimizer records, and measurements go into
 `target/mechanistic/tuned_lens_training/`. The Rust example accepts an optional
 prepared backbone directory followed by an output directory.
@@ -93,7 +93,8 @@ It does not access validation inputs or choose hyperparameters.
 ## Measured learning result
 
 The first fixed run improved both held-out metrics at every selected stage.
-An unchanged replay reproduced every training loss and held-out metric exactly.
+An unchanged replay reproduced every training loss and held-out metric exactly. A rerun
+with a later version of the library [prints slightly other numbers](../../README.md#when-a-rerun-prints-other-numbers).
 Each translator has 590,592 learned parameters; all 300 optimizer updates
 completed with finite gradients. Identity and resumed-update errors were zero,
 and both whole-backbone and frozen-decoder parameter hashes stayed unchanged.
@@ -105,7 +106,7 @@ and both whole-backbone and frozen-decoder parameter hashes stayed unchanged.
 | 11: after block 10 | 0.916634 | 0.436519 | 3.774799 | 3.340742 |
 
 Values are nats per token. The independent PyTorch check passed for all three
-first updates: maximum loss error was `7.49e-7`, clipped-gradient error `6.15e-5`,
+first updates: maximum loss error was `7.48e-7`, clipped-gradient error `6.15e-5`,
 and updated-parameter error `2.34e-6`, within the preregistered tolerances.
 The [result record](result.json) preserves provenance, curves, numerical controls,
 and measured runtime. The recorded native replay took 62.27 seconds and peaked

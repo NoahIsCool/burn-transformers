@@ -24,7 +24,7 @@ No weight file is tracked. Regenerate the reference with:
 
 ```sh
 python3 src/models/gpt2/prepare_reference.py
-cargo test --release --offline --locked --features autodiff models::gpt2 --lib
+cargo test --release --locked --features autodiff models::gpt2 --lib
 ```
 
 Tests cover both GELUs, checkpoint-native Conv1D orientation and fused QKV
@@ -47,7 +47,7 @@ The local preparation helper never downloads files. With that checkpoint ready:
 python3 src/models/gpt2/prepare_reference.py \
   --checkpoint /local/gpt2 --activation gelu_new --output /tmp/gpt2-reference.json
 GPT2_CHECKPOINT=/local/gpt2 GPT2_REFERENCE=/tmp/gpt2-reference.json \
-  cargo test --release --offline --locked --features autodiff \
+  cargo test --release --locked --features autodiff \
   models::gpt2::model::tests::pretrained_gpt2_matches_pytorch_last_logits_and_late_mlp_outputs \
   --lib -- --ignored --nocapture
 ```

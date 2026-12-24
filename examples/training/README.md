@@ -2,17 +2,17 @@
 
 These small CPU tasks turn the v0.2 composition demonstrations into actual learning
 experiments. Each starts from random weights, uses a plain Burn optimizer loop, and
-needs no downloads. Running the parent example without `--train` still runs its
-original architecture and intervention demonstration.
+needs no model or dataset download. Running the parent example without `--train` still
+runs its original architecture and intervention demonstration.
 
 ```sh
-cargo run --release --locked --offline --features autodiff --example t5_classifier -- --train
-cargo run --release --locked --offline --features autodiff --example custom_composition -- --train
-cargo run --release --locked --offline --features autodiff --example mla_encoder_decoder -- --train
+cargo run --release --locked --features autodiff --example t5_classifier -- --train
+cargo run --release --locked --features autodiff --example custom_composition -- --train
+cargo run --release --locked --features autodiff --example mla_encoder_decoder -- --train
 ```
 
 Default features supply `std` and `flex`; with `--no-default-features`, enable
-`std,flex,autodiff`. Dependencies must already be cached when using `--offline`.
+`std,flex,autodiff`.
 
 | Example | What learns | Held-out task |
 | --- | --- | --- |
@@ -78,6 +78,6 @@ The record also does not define architecture or the callback; recreate both in
 Rust, as each reload does here.
 
 ```sh
-cargo test --release --locked --offline --features autodiff \
+cargo test --release --locked --features autodiff \
   --example t5_classifier --example custom_composition --example mla_encoder_decoder
 ```

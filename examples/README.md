@@ -137,7 +137,9 @@ cargo run --release --locked --features autodiff,tokenizers --example tuned_lens
 
 All three newly trained translators improved held-out KL and next-token loss
 under the fixed small protocol; training took about a minute on the recorded
-CPU host. Preparation downloads roughly 781 MB once. Read the
+CPU host. Preparation downloads roughly 781 MB once and needs the
+[Python packages of the inference guide](mechanistic/tuned_lens/README.md#run-on-a-cpu).
+Read the
 [training guide and results](mechanistic/tuned_lens_training/README.md) for its
 short-context/data-budget adaptations and independent gradient/update checks.
 [tuned_lens.rs](tuned_lens.rs) remains an analysis of the released translators.
@@ -153,11 +155,13 @@ intermediate features explicitly supply the year information removed from the
 corrupted prompt. This is not GPT-2 pretraining or the paper's own training method.
 
 ```sh
-python3 examples/mechanistic/greater_than/prepare.py --checkpoint /local/gpt2
+python3 examples/mechanistic/greater_than/prepare.py --checkpoint models/gpt2
 cargo run --release --locked --features autodiff --example greater_than_train
 ```
 
-The [training protocol and results](mechanistic/greater_than_training/README.md)
+The [preparation guide](mechanistic/greater_than/README.md#prepare-and-run-locally) shows
+how to install the Python packages and download the pinned GPT-2 files. The
+[training protocol and results](mechanistic/greater_than_training/README.md)
 define the development/held-out split, teacher, optimizer budget, controls, and
 recovery metrics. The [original activation-patching study](mechanistic/greater_than/README.md)
 remains available as the published-mechanism comparison on 194 fixed prompt pairs.
@@ -197,6 +201,42 @@ captured `evidence/` and `results/` runs) or the measurement campaign
 directories linked above: those exist only in the Git repository, where every
 link here resolves. From the crate, rerun a study and point its plot script at
 the new output (see [`scripts/package_contents.py`](../scripts/package_contents.py)).
+
+### When a rerun prints other numbers
+
+The analyses of released models repeat the results in their guides, except that the
+Tuned Lens values move by up to 0.000005. The small errors that the Tuned Lens and
+Greater-Than analyses report against their reference programs can change as well.
+
+A training is more sensitive: each update starts from the result of the one before, so
+a small change of rounding can grow. The four trainings were recorded on 2026-09-10, and
+two speed-ups of 2026-10-15 round differently:
+
+- Commit `a83750e` adds up the terms inside each loss of `transformers::training` in
+  another order. It changes the Clock and Pizza runs.
+- Commit `a1f29ff` turned on the SIMD and parallel kernels of the Flex CPU backend. It
+  changes the Tuned Lens and Greater-Than runs.
+
+Neither touches the Grokking run, which uses Burn's own loss on the GPU. Reruns of commit
+`38dce55` on 2026-12-24, on an Apple M3 Max:
+
+| Training | Recorded | Rerun |
+| --- | --- | --- |
+| Grokking: held-out accuracy | 100% | 100%, and identical losses and accuracies at all 89 recorded steps |
+| Clock and Pizza, `alpha` 0 and 1: held-out accuracy | 100%, 100% | 100%, 99.86% |
+| Clock and Pizza: held-out cross entropy | 0.00006, 0.00038 | 0.00011, 0.00497 |
+| Clock and Pizza: distance irrelevance `q` | 0.863, 0.982 | 0.916, 0.965 |
+| Clock and Pizza: input-gradient symmetricity | 0.993, 0.242 | 0.993, 0.115 |
+| Clock and Pizza: circularity of the first four principal components | 0.439, 0.924 | 0.688, 0.728 |
+| Tuned Lens: held-out KL at stages 0, 6, and 11 | 6.2389, 2.3840, 0.4365 | 6.2391, 2.3839, 0.4366 |
+| Greater-Than: held-out KL of the trained student | 0.0500 | 0.0486 |
+
+The built-in checks of all reruns passed. With only the first change undone, the `alpha` 1
+run repeats all 201 recorded measurements exactly. With both undone, the held-out KL of
+the Tuned Lens and Greater-Than runs is within 0.0001 of the record. (September's own
+source, built today, leaves the same small difference for Tuned Lens, so that part does
+not come from the library.) Rounding alone moves the circularity this much, so one run
+says little about it.
 
 ## Load a checkpoint and generate
 

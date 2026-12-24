@@ -19,7 +19,8 @@ The [first fixed-run result](result.json) contains every prompt, condition, and
 training loss. On the 97 held-out clean prompts, mean oracle-to-student KL fell
 from **0.5622 to 0.0500 nats**, a 91.1% reduction. Development KL fell from 0.5341
 to 0.0467 nats. These are measurements from one fixed seed and this bounded
-fixture; there was no validation-based model or hyperparameter selection.
+fixture; there was no validation-based model or hyperparameter selection. A rerun with
+a later version of the library [prints slightly other numbers](../../README.md#when-a-rerun-prints-other-numbers).
 
 | Held-out condition | Oracle KL, mean ± SD | Probability difference, mean ± SD | Cutoff sharpness | Mean gap recovery |
 | --- | ---: | ---: | ---: | ---: |
@@ -70,11 +71,11 @@ Then run from the repository root:
 
 ```sh
 # Eight development prompts, two updates, no held-out evaluation.
-cargo run --release --locked --offline --features autodiff \
+cargo run --release --locked --features autodiff \
   --example greater_than_train -- --smoke
 
 # The fixed 256-update study, including endpoint held-out evaluation.
-cargo run --release --locked --offline --features autodiff \
+cargo run --release --locked --features autodiff \
   --example greater_than_train
 ```
 
