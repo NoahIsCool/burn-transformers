@@ -39,7 +39,7 @@ fn all_entries_are_reachable_and_valid() {
                 assert_eq!(Splitting::find(name, Some(architecture)), Some(entry));
             }
         }
-        // The last step always turns the text into the symbols of its bytes.
+        // Exactly one step turns the text into the symbols of its bytes.
         let bytes = |step: &Step| matches!(step, Step::Words | Step::Bytes);
         assert_eq!(entry.steps.iter().filter(|step| bytes(step)).count(), 1);
     }

@@ -77,22 +77,22 @@ fn a_vocabulary_needs_a_model_and_tokens() {
 #[test]
 fn roles_name_existing_tokens() {
     let builder = with_tokens(GgufBuilder::new());
-    assert_eq!(read(&builder, Vocabulary::beginning), Ok(Some(1)));
-    assert_eq!(read(&builder, Vocabulary::ending), Ok(Some(2)));
-    assert_eq!(read(&builder, Vocabulary::padding), Ok(Some(0)));
+    assert_eq!(read(&builder, |found| found.beginning()), Ok(Some(1)));
+    assert_eq!(read(&builder, |found| found.ending()), Ok(Some(2)));
+    assert_eq!(read(&builder, |found| found.padding()), Ok(Some(0)));
     let key = "tokenizer.ggml.padding_token_id";
     let bare = builder.clone().without(key);
-    assert_eq!(read(&bare, Vocabulary::padding), Ok(None));
+    assert_eq!(read(&bare, |found| found.padding()), Ok(None));
     let negative = none(bare.clone(), "padding_token_id");
-    assert_eq!(read(&negative, Vocabulary::padding), Ok(None));
+    assert_eq!(read(&negative, |found| found.padding()), Ok(None));
     let largest = bare.clone().u32(key, u32::MAX);
-    assert_eq!(read(&largest, Vocabulary::padding), Ok(None));
-    let beyond = read(&bare.clone().u32(key, 16), Vocabulary::padding).unwrap_err();
+    assert_eq!(read(&largest, |found| found.padding()), Ok(None));
+    let beyond = read(&bare.clone().u32(key, 16), |found| found.padding()).unwrap_err();
     assert!(
         beyond.contains("there is no token 16; the vocabulary has 16"),
         "{beyond}"
     );
-    let text = read(&bare.string(key, "0"), Vocabulary::padding).unwrap_err();
+    let text = read(&bare.string(key, "0"), |found| found.padding()).unwrap_err();
     assert!(text.contains("a token number"), "{text}");
 }
 
@@ -123,7 +123,7 @@ fn sentence_piece_roles_have_defaults() {
 /// Generation ends at the named tokens and at those with a known text.
 #[test]
 fn known_texts_end_a_generation() {
-    let ends = |builder: &GgufBuilder| read(builder, Vocabulary::end_of_generation).unwrap();
+    let ends = |builder: &GgufBuilder| read(builder, |found| found.end_of_generation()).unwrap();
     let chat = [
         "a",
         "<|im_end|>",
@@ -148,7 +148,7 @@ fn known_texts_end_a_generation() {
 #[test]
 fn some_ends_belong_to_the_answer() {
     let ends =
-        |tokens: &[&str]| read(&listed("gpt2", tokens), Vocabulary::end_of_generation).unwrap();
+        |tokens: &[&str]| read(&listed("gpt2", tokens), |found| found.end_of_generation()).unwrap();
     // gpt-oss ends a message with `<|end|>` and an answer with the other two.
     assert_eq!(ends(&["<|return|>", "<|call|>", "<|end|>"]), [0, 1]);
     assert_eq!(ends(&["<|flush|>", "<|calls|>", "<|end|>"]), [0, 1]);
@@ -170,7 +170,7 @@ mod tokenizer {
     fn kinds_are_complete_and_known() {
         let kinds = |values: &[i32]| {
             let builder = listed("gpt2", &["a", "b"]).i32s("tokenizer.ggml.token_type", values);
-            read(&builder, Vocabulary::kinds)
+            read(&builder, |found| found.kinds())
         };
         assert_eq!(
             kinds(&[1, 2]),
@@ -186,7 +186,7 @@ mod tokenizer {
             let reason = kinds(&[1, unknown]).unwrap_err();
             assert!(reason.contains("token 1 is of an unknown type"), "{reason}");
         }
-        let missing = read(&listed("gpt2", &["a"]), Vocabulary::kinds).unwrap_err();
+        let missing = read(&listed("gpt2", &["a"]), |found| found.kinds()).unwrap_err();
         assert!(
             missing.contains("`tokenizer.ggml.token_type` is missing"),
             "{missing}"
@@ -198,7 +198,7 @@ mod tokenizer {
     fn scores_are_complete_and_finite() {
         let scores = |values: &[f32]| {
             let builder = listed("llama", &["a", "b"]).f32s("tokenizer.ggml.scores", values);
-            read(&builder, Vocabulary::scores)
+            read(&builder, |found| found.scores())
         };
         assert_eq!(scores(&[0.5, -1000.0]), Ok(vec![0.5, -1000.0]));
         assert!(
@@ -214,7 +214,7 @@ mod tokenizer {
             );
         }
         let integers = listed("llama", &["a"]).i32s("tokenizer.ggml.scores", &[1]);
-        assert!(read(&integers, Vocabulary::scores).is_err());
+        assert!(read(&integers, |found| found.scores()).is_err());
     }
 
     /// A merge is two texts with exactly one space between them.
@@ -222,7 +222,7 @@ mod tokenizer {
     fn merges_are_pairs() {
         let merges = |values: &[&[u8]]| {
             let builder = listed("gpt2", &["a"]).strings("tokenizer.ggml.merges", values);
-            read(&builder, Vocabulary::merges)
+            read(&builder, |found| found.merges())
         };
         let pair = |left: &str, right: &str| (left.to_owned(), right.to_owned());
         assert_eq!(

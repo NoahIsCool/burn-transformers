@@ -69,7 +69,7 @@ pub(super) struct Splitting {
     architectures: &'static [&'static str],
     /// Whether accents are first joined to their letters (Unicode NFC).
     pub(super) composes: bool,
-    /// Steps that split the text; the last one yields the bytes.
+    /// Steps that split the text, one of which replaces the bytes.
     steps: &'static [Step],
     /// Whether a word that is a token stays whole even if no merges lead there.
     pub(super) whole_words: bool,

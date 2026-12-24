@@ -8,7 +8,6 @@ use super::*;
 use crate::checkpoint::{
     ArtifactLimits,
     gguf::{
-        GgufModel,
         placement::Axis,
         test_support::{GgufBuilder, counting, tiny_decoder},
     },
@@ -255,10 +254,16 @@ fn scratch_memory_is_bounded() {
         steps(&[Axis::new(many, 1)], GgufTensorType::Q4_K),
         (true, CHUNK_ELEMENTS)
     );
-    // Whole experts of three million elements, one at a time.
-    let expert = 3 << 20;
-    let experts = [Axis::new(8, expert * 2), Axis::new(expert, 2)];
-    assert_eq!(steps(&experts, GgufTensorType::Q4_0), (true, expert));
+    // Whole experts of three million elements, one at a time: the transposed
+    // gate matrices of eight experts in every second column of the joint ones.
+    let (width, inputs) = (1 << 10, 3 << 10);
+    let expert = width * inputs;
+    let gates = [
+        Axis::new(8, 2 * expert),
+        Axis::new(width, 2),
+        Axis::new(inputs, 2 * width),
+    ];
+    assert_eq!(steps(&gates, GgufTensorType::Q4_0), (true, expert));
 }
 
 /// Impossible allocations are errors.

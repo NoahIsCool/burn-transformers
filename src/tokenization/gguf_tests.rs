@@ -93,8 +93,9 @@ fn byte_tokens_are_merged_in_order() {
     let tokenizer = open(&bytes()).unwrap();
     assert_eq!(ids(&tokenizer, "abc ab a"), [8, 10, 9]);
     assert_eq!(ids(&tokenizer, "ab<tool> c</s>"), [7, 15, 6, 5, 2]);
-    // The vocabulary has no token for `x`, which GPT-2 skips.
-    assert_eq!(ids(&tokenizer, "axb"), [3, 4]);
+    // The vocabulary has no token for `x`. It is skipped before its neighbors
+    // are merged, as in Hugging Face's tokenizers.
+    assert_eq!(ids(&tokenizer, "axb"), [7]);
     let decoded = tokenizer.decode(&[8, 10, 15, 2], false).unwrap();
     assert_eq!(decoded, "abc ab<tool></s>");
     // `<tool>` is added but not special.
@@ -192,10 +193,12 @@ fn scored_pieces_are_merged() {
     assert_eq!(ids(&tokenizer, "é"), [1, 259, accent, FIRST_BYTE + 0xa9]);
     // Runs of spaces are joined before anything else.
     assert_eq!(ids(&tokenizer, " ab"), [1, 269, 263]);
-    for text in ["ab a", "é\n", "  xb<tool> a", ""] {
-        let encoded = ids(&tokenizer, text);
-        assert_eq!(tokenizer.decode(&encoded, true).unwrap(), text);
+    let back = |text| tokenizer.decode(&ids(&tokenizer, text), true).unwrap();
+    for text in ["ab a", "é\n", "  xb<tool>", ""] {
+        assert_eq!(back(text), text);
     }
+    // Decoding only removes the space in front of the whole text.
+    assert_eq!(back("ab<tool>ab"), "ab<tool> ab");
     let special = &tokenizer.metadata().special_tokens;
     assert_eq!(special.unk.as_ref().unwrap().content, "<unk>");
 }
@@ -232,7 +235,8 @@ fn the_first_space_follows_the_scheme() {
 #[test]
 fn listed_pieces_are_merged() {
     let merges = "tokenizer.ggml.merges";
-    let listed = spelled("gemma4").strings(merges, &["a b", "\u{2581} ab", "\u{2581} \u{2581}"]);
+    // As in the original, runs of spaces come first.
+    let listed = spelled("gemma4").strings(merges, &["\u{2581} \u{2581}", "a b", "\u{2581} ab"]);
     let tokenizer = open(&listed).unwrap();
     assert_eq!(ids(&tokenizer, "ab ab"), [1, 263, 264]);
     assert_eq!(ids(&tokenizer, "ab  ab"), [1, 263, 269, 263]);

@@ -113,12 +113,13 @@ fn numbers_have_their_original_decimals() {
     let mut fields = Fields::new(&model, "x");
     assert_eq!(fields.number("epsilon").unwrap(), 1e-5);
     assert_eq!(fields.number("double").unwrap(), 1e-5);
-    assert_eq!(fields.number("integer").unwrap(), 3.0);
     assert_eq!(fields.optional_number("absent").unwrap(), None);
     assert!(message(fields.number("absent")).contains("`x.absent`"));
     assert!(message(fields.number("infinite")).contains("not finite"));
     assert!(message(fields.number("nan")).contains("not finite"));
-    assert!(message(fields.number("flag")).contains("a number"));
+    for key in ["flag", "integer"] {
+        assert!(message(fields.number(key)).contains("a floating-point number"));
+    }
 }
 
 /// Texts must be strings.

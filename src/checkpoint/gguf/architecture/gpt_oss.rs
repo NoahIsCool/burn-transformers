@@ -80,8 +80,12 @@ const OWN: &[Rule] = &[
 
 /// Translates the metadata.
 ///
-/// llama.cpp does not round YaRN's correction range for this model, which
-/// Transformers states as `truncate: false`.
+/// Both published checkpoints and the reference's defaults state
+/// `truncate: false`: YaRN's correction range is not rounded. Files that were
+/// converted before the key `rope.scaling.yarn_truncate` existed do not say so,
+/// hence a missing key means `false` here. (At the pinned commit llama.cpp
+/// writes the key but does not read it. It always rounds the range, so its
+/// frequencies differ from those of the original.)
 fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
     /// Width of one expert, which the original calls `intermediate_size`.
     const WIDTH: &str = "expert_feed_forward_length";

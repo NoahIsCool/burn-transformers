@@ -227,8 +227,9 @@ CASES: dict[str, Case] = {
         "gemma3_text",
     ),
     "gpt-oss": Case(
-        "Interleaved and transposed experts, attention sinks, and YaRN.",
+        "Interleaved and transposed experts, attention sinks, and YaRN without rounding.",
         {
+            "max_position_embeddings": 131072,
             "num_local_experts": 3,
             "num_experts_per_tok": 2,
             "intermediate_size": 12,
@@ -241,7 +242,8 @@ CASES: dict[str, Case] = {
                 "factor": 32.0,
                 "beta_fast": 32.0,
                 "beta_slow": 1.0,
-                "original_max_position_embeddings": 16,
+                "original_max_position_embeddings": 4096,
+                "truncate": False,
             },
         },
         "gpt_oss",

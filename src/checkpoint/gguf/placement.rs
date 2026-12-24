@@ -56,8 +56,8 @@ pub(super) struct Placement {
 impl Placement {
     /// Creates the map with the given digits, slowest first.
     ///
-    /// Returns `None` when a position or the element count exceeds `u64`, or
-    /// when two elements would share a position.
+    /// Returns `None` when the element count or the end of the run exceeds
+    /// `u64`, or when two elements would share a position.
     pub(super) fn new(offset: u64, axes: &[Axis]) -> Option<Self> {
         let elements = axes
             .iter()
@@ -85,7 +85,8 @@ impl Placement {
             axes: merged,
             elements,
         };
-        placement.offset.checked_add(span(&placement.axes)?)?;
+        let last = placement.offset.checked_add(span(&placement.axes)?)?;
+        last.checked_add(1)?;
         placement.is_injective().then_some(placement)
     }
 

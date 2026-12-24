@@ -246,7 +246,8 @@ impl<'a> Fields<'a> {
     /// Reads a finite number that may be absent.
     ///
     /// F32 entries become the shortest decimal that denotes them, which is the
-    /// number that the original configuration states.
+    /// number that the original configuration states. As in llama.cpp, integers
+    /// are errors.
     pub(super) fn optional_number(&mut self, key: &str) -> Result<Option<f64>> {
         let Some(value) = self.value(key) else {
             return Ok(None);
@@ -255,7 +256,7 @@ impl<'a> Fields<'a> {
             GgufValue::F32(value) => shortest_decimal(*value),
             value => value
                 .as_f64()
-                .ok_or_else(|| self.mismatch(key, "a number", value))?,
+                .ok_or_else(|| self.mismatch(key, "a floating-point number", value))?,
         };
         if !number.is_finite() {
             return Err(self.invalid(key, "the number is not finite"));

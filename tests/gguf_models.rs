@@ -76,6 +76,47 @@ const REFERENCE_TOLERANCE: f32 = 1e-5;
 /// result adds half a unit in the last place of a number below four.
 const LOGARITHM_TOLERANCE: f32 = f32::EPSILON;
 
+/// Settings that an import states in another form with the same meaning: the
+/// case, the setting, the imported value, and the original one.
+///
+/// Files name Mistral models `llama`, round numbers to F32, and leave out what
+/// has no effect: a list of equal layer types, the interval beside a list of
+/// the layers with RoPE, a second statement of the rotated share, an epsilon
+/// that the family does not read, and the width of feed-forward layers in a
+/// model without any. The import writes out the rotary bases of Muse Glimmer,
+/// which the original derives.
+const EQUIVALENT: [(&str, &str, &str, &str); 13] = [
+    ("mistral-split", "model_type", r#""llama""#, r#""mistral""#),
+    ("mistral-split", "attention_bias", "false", "null"),
+    ("mistral-split", "mlp_bias", "false", "null"),
+    ("qwen2", "layer_types", "null", TWO_FULL_LAYERS),
+    ("qwen3", "layer_types", "null", TWO_FULL_LAYERS),
+    ("smollm3", "layer_types", "null", THREE_FULL_LAYERS),
+    ("smollm3", "no_rope_layer_interval", "4", "2"),
+    ("qwen35", "partial_rotary_factor", "null", "0.5"),
+    ("nemotron-h", "rms_norm_eps", "null", "0.003"),
+    ("nemotron-h-moe", "rms_norm_eps", "null", "0.003"),
+    ("nemotron-h-moe", "intermediate_size", "21504", "24"),
+    (
+        "muse-glimmer",
+        "layer_rope_theta",
+        "[5000.0,5000.0,5000.0,0.0]",
+        "[]",
+    ),
+    (
+        "muse-glimmer",
+        "output_multiplier",
+        "0.19611613",
+        "0.19611613513818404",
+    ),
+];
+
+/// The types of two layers without a sliding window.
+const TWO_FULL_LAYERS: &str = r#"["full_attention","full_attention"]"#;
+
+/// The types of three layers without a sliding window.
+const THREE_FULL_LAYERS: &str = r#"["full_attention","full_attention","full_attention"]"#;
+
 /// One fixture.
 struct Golden {
     /// Original configuration.
@@ -278,13 +319,21 @@ fn logits(model: &LoadedModel<AutoCausalLm<Cpu>>, token_ids: &[i32]) -> Vec<f32>
     output.logits.into_data().to_vec().unwrap()
 }
 
-/// Returns the largest absolute difference.
+/// Returns the largest absolute difference, or infinity if a value is NaN.
 fn largest_difference(first: &[f32], second: &[f32]) -> f32 {
     assert_eq!(first.len(), second.len());
     first
         .iter()
         .zip(second)
         .map(|(first, second)| (first - second).abs())
+        // `f32::max` would skip a NaN.
+        .map(|difference| {
+            if difference.is_nan() {
+                f32::INFINITY
+            } else {
+                difference
+            }
+        })
         .fold(0.0, f32::max)
 }
 
@@ -333,35 +382,57 @@ fn settings(model: &LoadedModel<AutoCausalLm<Cpu>>) -> Value {
     settings.unwrap()
 }
 
+/// Compares an imported model with its original and returns every deviation.
+fn deviations(case: &str, mut golden: Golden) -> Vec<String> {
+    if golden.config["model_type"] == "deepseek_v3" {
+        golden.config["model_type"] = "deepseek_v2".into();
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let file = golden.write_gguf(folder.path()).to_owned();
+    let manifest = discover(folder.path(), &file);
+    let original = tempfile::tempdir().unwrap();
+    write_original(&golden, &manifest, original.path());
+
+    let imported = load(&folder.path().join(&file));
+    let original = load(original.path());
+    let mut deviations = Vec::new();
+    let found = logits(&imported, &golden.token_ids);
+    let rounded = |tensor: &Original| matches!(tensor.content, Content::Rounded(_));
+    let bound = if golden.tensors.values().any(rounded) {
+        REFERENCE_TOLERANCE
+    } else {
+        0.0
+    };
+    let difference = largest_difference(&found, &logits(&original, &golden.token_ids));
+    if difference > bound {
+        deviations.push(format!("{case}: {difference:e} from the original"));
+    }
+    if let Some(reference) = &golden.logits {
+        let difference = largest_difference(&found, reference);
+        if difference > REFERENCE_TOLERANCE {
+            deviations.push(format!("{case}: {difference:e} from Transformers"));
+        }
+    }
+    let (found, expected) = (settings(&imported), settings(&original));
+    for (setting, original) in expected.as_object().unwrap() {
+        let pair = (found[setting].to_string(), original.to_string());
+        let equivalent = EQUIVALENT
+            .iter()
+            .any(|entry| *entry == (case, setting.as_str(), &*pair.0, &*pair.1));
+        if pair.0 != pair.1 && !equivalent {
+            let (found, original) = pair;
+            deviations.push(format!("{case}: {setting}: {found} instead of {original}"));
+        }
+    }
+    deviations
+}
+
 /// An imported model computes what the original checkpoint computes.
 #[test]
 fn imported_models_reproduce_the_original_logits() {
-    for (case, _) in CASES {
-        let mut golden = Golden::read(case);
-        if golden.config["model_type"] == "deepseek_v3" {
-            golden.config["model_type"] = "deepseek_v2".into();
-        }
-        let folder = tempfile::tempdir().unwrap();
-        let file = golden.write_gguf(folder.path()).to_owned();
-        let manifest = discover(folder.path(), &file);
-        let original = tempfile::tempdir().unwrap();
-        write_original(&golden, &manifest, original.path());
-
-        let imported = load(&folder.path().join(&file));
-        let original = load(original.path());
-        let found = logits(&imported, &golden.token_ids);
-        let expected = logits(&original, &golden.token_ids);
-        let difference = largest_difference(&found, &expected);
-        let reference = golden
-            .logits
-            .as_ref()
-            .map(|reference| largest_difference(&found, reference));
-        println!("{case}: original {difference:e}, reference {reference:?}");
-        let (found, expected) = (settings(&imported), settings(&original));
-        for (key, value) in expected.as_object().unwrap() {
-            if found[key] != *value {
-                println!("  {key}: {} instead of {value}", found[key]);
-            }
-        }
-    }
+    let deviations: Vec<_> = CASES
+        .iter()
+        .flat_map(|(case, _)| deviations(case, Golden::read(case)))
+        .collect();
+    assert!(deviations.is_empty(), "{deviations:#?}");
 }

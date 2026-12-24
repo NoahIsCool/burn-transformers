@@ -64,11 +64,9 @@ fn llama3_factors_become_llama3_parameters() {
 fn other_factors_are_stated_one_by_one() {
     let mut changed = stored_factors(500_000.0, 8.0, 64);
     changed[20] *= 1.001;
-    let other_context: Vec<f32> = stored_factors(500_000.0, 8.0, 64)
-        .into_iter()
-        .rev()
-        .collect();
-    for factors in [changed, other_context, vec![1.0; 32], vec![0.5; 32]] {
+    let mut reversed = stored_factors(500_000.0, 8.0, 64);
+    reversed.reverse();
+    for factors in [changed, reversed, vec![1.0; 32], vec![0.5; 32]] {
         assert_eq!(
             Value::Object(frequency_factors(&unscaled(500_000.0), &factors, 4096)),
             json!({

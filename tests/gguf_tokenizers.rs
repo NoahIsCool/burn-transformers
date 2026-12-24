@@ -9,12 +9,15 @@
 //! The original, read by the ordinary loader, is the reference. The digests in
 //! the fixture make sure that it is the tokenizer that Hugging Face's Python
 //! package had.
+//!
+//! An ignored test does the same with a complete vocabulary. It needs a file and
+//! the folder of the model that it was converted from.
 
 #![cfg(feature = "tokenizers")]
 
 use std::{fs, path::Path, sync::LazyLock};
 
-use proptest::prelude::*;
+use proptest::{prelude::*, strategy::ValueTree, test_runner::TestRunner};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use transformers::{
@@ -30,6 +33,9 @@ mod base64;
 /// The chat template of Gemma 4 writes this token itself. The converter always
 /// switches it on, and so does llama.cpp.
 const BEGINS_IN_GGUF: &str = "gemma-4";
+
+/// Random texts for a complete vocabulary.
+const RANDOM_TEXTS: usize = 10_000;
 
 /// A tokenizer in both forms.
 struct Case {
@@ -157,13 +163,17 @@ fn renumber(value: &mut Value, numbers: &Map<String, Value>) {
     }
 }
 
-/// Encodes a text.
+/// Encodes a text, which the library refuses if it has no tokens.
 fn ids(tokenizer: &LocalTokenizer, text: &str, add_special_tokens: bool) -> Vec<u32> {
     let options = EncodeOptions {
         add_special_tokens,
         ..EncodeOptions::default()
     };
-    tokenizer.encode(text, &options).unwrap().token_ids()[0].clone()
+    match tokenizer.encode(text, &options) {
+        Ok(batch) => batch.token_ids()[0].clone(),
+        Err(error) if error.to_string().contains("encoded to no tokens") => Vec::new(),
+        Err(error) => panic!("{text:?}: {error}"),
+    }
 }
 
 /// Checks that both forms of a tokenizer treat a text alike.
@@ -197,15 +207,16 @@ fn compare(case: &Case, text: &str) -> std::result::Result<(), TestCaseError> {
     Ok(())
 }
 
+/// Texts whose token IDs are in the fixture.
+fn samples() -> Vec<&'static str> {
+    let texts = GOLDENS["texts"].as_array().unwrap().iter();
+    texts.map(|text| text.as_str().unwrap()).collect()
+}
+
 /// The sample texts get the token IDs that Hugging Face's package assigns.
 #[test]
 fn imported_tokenizers_reproduce_the_samples() {
-    let texts: Vec<_> = GOLDENS["texts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|text| text.as_str().unwrap())
-        .collect();
+    let texts = samples();
     for case in CASES.iter() {
         let rows: Vec<_> = texts
             .iter()
@@ -243,7 +254,7 @@ fn imported_tokenizers_keep_the_special_tokens() {
 }
 
 /// Texts that mix scripts, digits, punctuation, whitespace, and special tokens.
-fn texts() -> impl Strategy<Value = String> {
+fn texts_of_all_kinds() -> impl Strategy<Value = String> {
     let special = prop::sample::select(vec![
         "<s>",
         "</s>",
@@ -286,9 +297,41 @@ fn texts() -> impl Strategy<Value = String> {
 proptest! {
     /// Any text gets the same token IDs from both forms of every tokenizer.
     #[test]
-    fn imported_tokenizers_agree_on_random_texts(text in texts()) {
+    fn imported_tokenizers_agree_on_random_texts(text in texts_of_all_kinds()) {
         for case in CASES.iter() {
             compare(case, &text)?;
         }
     }
+}
+
+/// A complete vocabulary behaves like the `tokenizer.json` that it came from.
+#[test]
+#[ignore = "requires TRANSFORMERS_GGUF_FILE and TRANSFORMERS_GGUF_ORIGINAL_DIR"]
+fn a_real_tokenizer_agrees_with_its_original() {
+    let path = |name: &str| std::env::var_os(name).unwrap_or_else(|| panic!("set {name}"));
+    let file = path("TRANSFORMERS_GGUF_FILE");
+    let model = GgufModel::open(&file, &ArtifactLimits::default()).unwrap();
+    let original = LocalTokenizer::from_directory(path("TRANSFORMERS_GGUF_ORIGINAL_DIR")).unwrap();
+    let imported = LocalTokenizer::from_gguf(&model).unwrap();
+    // Otherwise the test would compare a `tokenizer.json` with itself.
+    assert_eq!(imported.source().extension().unwrap(), "gguf");
+    let case = Case {
+        name: Path::new(&file).display().to_string(),
+        original,
+        imported,
+        roles: Map::new(),
+        digest: String::new(),
+    };
+    let mut texts: Vec<_> = samples().into_iter().map(str::to_owned).collect();
+    let mut runner = TestRunner::deterministic();
+    let random = texts_of_all_kinds();
+    texts.extend((0..RANDOM_TEXTS).map(|_| random.new_tree(&mut runner).unwrap().current()));
+    let tokens: usize = texts
+        .iter()
+        .map(|text| {
+            compare(&case, text).unwrap();
+            ids(&case.imported, text, false).len()
+        })
+        .sum();
+    println!("{} texts, {tokens} tokens", texts.len());
 }

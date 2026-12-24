@@ -9,8 +9,23 @@ use super::*;
 use crate::{
     AutoCausalLm, AutoSeq2SeqLm, CausalLmInput, ForwardOptions, LoadedModel, SamplingStrategy,
     checkpoint::{
-        ArtifactLimits, CheckpointError, DTypePolicy, TensorDType,
-        gguf::test_support::{GgufBuilder, tiny_decoder, with_tokens},
+        ArtifactLimits, CheckpointError, DTypePolicy, LoadPlan, LoadReport, TensorDType,
+        gguf::{
+            GgufError,
+            test_support::{GgufBuilder, tiny_decoder, with_tokens},
+        },
+    },
+    models::{
+        auto::{AutoCausalConfig, detect_model_type, family::CausalFamily},
+        config::ModelConfig,
+        deepseek_v2::DeepseekV2ForCausalLm,
+        gemma::GemmaForCausalLm,
+        gpt_oss::GptOssForCausalLm,
+        llama::LlamaForCausalLm,
+        muse_glimmer::MuseGlimmerForCausalLm,
+        nemotron_h::NemotronHForCausalLm,
+        qwen3_5::Qwen3_5ForCausalLm,
+        qwen3_moe::Qwen3MoeForCausalLm,
     },
 };
 
@@ -44,6 +59,15 @@ fn refusal(path: &Path, options: &AutoLoadOptions) -> String {
     match load(path, options) {
         Ok(_) => panic!("{} must be refused", path.display()),
         Err(error) => error.to_string(),
+    }
+}
+
+/// Returns the report of a model whose tensors do not fit its configuration.
+fn unexplained(path: &Path, options: &AutoLoadOptions) -> LoadReport {
+    match load(path, options) {
+        Err(Error::CheckpointPlan(CheckpointError::StrictValidation { report, .. })) => *report,
+        Err(error) => panic!("{}: {error}", path.display()),
+        Ok(_) => panic!("{} must be refused", path.display()),
     }
 }
 
@@ -167,19 +191,16 @@ fn folders_with_several_models_are_not_guessed() {
 #[test]
 fn unsuitable_files_are_refused() {
     let options = AutoLoadOptions::default();
-    let extra = folder(&[(
-        "extra.gguf",
-        &tiny().tensor_f32("blk.0.new.weight", &[2], &[1.0, 2.0]),
-    )]);
-    let reason = refusal(extra.path(), &options);
-    assert!(reason.contains("blk.0.new.weight"), "{reason}");
+    let new = "blk.0.new.weight";
+    let extra = folder(&[("extra.gguf", &tiny().tensor_f32(new, &[2], &[1.0, 2.0]))]);
+    let report = unexplained(extra.path(), &options);
+    assert_eq!(report.unexpected, [new]);
+    assert!(report.missing.is_empty());
 
     let missing = folder(&[("missing.gguf", &tiny().without("blk.1.ffn_up.weight"))]);
     let reason = refusal(missing.path(), &options);
-    assert!(
-        reason.contains("model.layers.1.mlp.up_proj.weight"),
-        "{reason}"
-    );
+    let original = "`model.layers.1.mlp.up_proj.weight` does not exist";
+    assert!(reason.contains(original), "{reason}");
 
     let file = missing.path().join("missing.gguf");
     let error = AutoSeq2SeqLm::<Cpu>::load_local(&file, &options, &Default::default())
@@ -345,4 +366,86 @@ fn limits_apply_to_the_header() {
         matches!(&error, Error::CheckpointPlan(CheckpointError::Gguf { .. })),
         "{error}"
     );
+}
+
+/// Plans the load of a model without reading its weights.
+fn plan<F: CausalFamily<Cpu>>(model: &GgufSelection) -> Result<LoadPlan> {
+    let config = F::Config::from_json_str(&model.config)?;
+    Ok(F::plan_checkpoint(&config, &model.root, &model.options)?.plan)
+}
+
+/// Imports everything except the weights, and returns the strict load plan.
+fn import(path: &Path) -> Result<LoadPlan> {
+    let options = AutoLoadOptions::default();
+    let selection = GgufSelection::find(path, &options)?.expect("a GGUF file");
+    let model = selected_model(&selection.root, &selection.options)?.expect("the same file");
+    generation_defaults(&model)?;
+    load_tokenizer(&model, true)?;
+    let model_type = detect_model_type(&selection.config)?;
+    match AutoCausalConfig::from_model_type(&model_type).expect("a registered family") {
+        AutoCausalConfig::DeepseekV2 => plan::<DeepseekV2ForCausalLm<Cpu>>(&selection),
+        AutoCausalConfig::Gemma => plan::<GemmaForCausalLm<Cpu>>(&selection),
+        AutoCausalConfig::GptOss => plan::<GptOssForCausalLm<Cpu>>(&selection),
+        AutoCausalConfig::Llama => plan::<LlamaForCausalLm<Cpu>>(&selection),
+        AutoCausalConfig::MuseGlimmer => plan::<MuseGlimmerForCausalLm<Cpu>>(&selection),
+        AutoCausalConfig::NemotronH => plan::<NemotronHForCausalLm<Cpu>>(&selection),
+        AutoCausalConfig::Qwen3Moe => plan::<Qwen3MoeForCausalLm<Cpu>>(&selection),
+        AutoCausalConfig::Qwen3_5 => plan::<Qwen3_5ForCausalLm<Cpu>>(&selection),
+    }
+}
+
+/// Lists the GGUF files in a folder and its subfolders.
+fn gguf_files(folder: PathBuf) -> Vec<PathBuf> {
+    let mut folders = vec![folder];
+    let mut files = Vec::new();
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if is_gguf_file(&path) {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Real files are imported completely, up to their weights.
+///
+/// A file may be cut off behind its header if `truncate` restores its length,
+/// so that a few megabytes of a published file suffice. Files of architectures
+/// that cannot be imported only have to say so.
+#[test]
+#[ignore = "requires TRANSFORMERS_GGUF_FOLDER"]
+fn real_files_are_accounted_for() {
+    let folder = std::env::var_os("TRANSFORMERS_GGUF_FOLDER").expect("TRANSFORMERS_GGUF_FOLDER");
+    let files = gguf_files(folder.into());
+    let mut failures = 0;
+    for path in &files {
+        println!("{}", path.display());
+        match import(path) {
+            Ok(plan) => {
+                let parameters = plan.parameter_count();
+                let record = plan.report.gguf.expect("GGUF record");
+                let tensors: u64 = record.storage.iter().map(|kind| kind.tensors).sum();
+                println!(
+                    "  {}: {tensors} tensors, {parameters} parameters, unused {:?}",
+                    record.architecture, record.unused_metadata
+                );
+            }
+            Err(error) => {
+                println!("  {error}");
+                let foreign = matches!(
+                    &error,
+                    Error::CheckpointPlan(CheckpointError::Gguf { source, .. })
+                        if matches!(**source, GgufError::UnsupportedArchitecture { .. })
+                );
+                failures += usize::from(!foreign);
+            }
+        }
+    }
+    assert!(!files.is_empty(), "no GGUF files");
+    assert_eq!(failures, 0, "files with errors");
 }

@@ -69,6 +69,10 @@ fn overlapping_and_overflowing_maps_are_refused() {
     assert_eq!(Placement::new(0, &overlapping), None);
     assert_eq!(Placement::new(0, &[Axis::new(2, 0)]), None);
     assert_eq!(Placement::new(u64::MAX, &[Axis::new(2, 1)]), None);
+    // The position fits, but not the end of the run behind it.
+    assert_eq!(Placement::contiguous(u64::MAX, 1), None);
+    let last = Placement::contiguous(u64::MAX - 1, 1).unwrap();
+    assert_eq!(last.end(), u64::MAX);
     assert_eq!(Placement::new(0, &[Axis::new(3, u64::MAX)]), None);
     let many = [Axis::new(1 << 40, 1 << 40), Axis::new(1 << 40, 1)];
     assert_eq!(Placement::new(0, &many), None);
