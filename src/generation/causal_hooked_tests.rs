@@ -104,7 +104,14 @@ fn hooks_without_effect_change_no_generation() {
         let mut request = request(padded_text(), 8);
         setting(&mut request);
         let plain = generate_causal(&model, request.clone()).unwrap();
-        assert_eq!(changes_output, plain != greedy, "{name}: no contrast");
+        // Prompt chunks may round log probabilities differently, but choose the same tokens.
+        let same_tokens = (0..2).all(|row| tokens(&plain, row) == tokens(&greedy, row));
+        let expected = if changes_output {
+            plain != greedy
+        } else {
+            same_tokens
+        };
+        assert!(expected, "{name}: no contrast");
         let mut hooks = Hooks::new();
         hooks.edit(Layer::decoder(0).residual_post(), |hidden| hidden);
         let _states = hooks.capture(Stack::Decoder.final_norm());
