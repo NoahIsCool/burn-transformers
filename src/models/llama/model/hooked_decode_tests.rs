@@ -7,10 +7,10 @@
 //! can make: steps outside a sequence, sequences over a cache that already holds
 //! tokens, and calls that a sequence must refuse.
 
-use proptest::prelude::*;
+use proptest::{prelude::*, sample::Index};
 
 use super::super::test_support::{
-    B, VOCABULARY, assert_close, host, input, ints, mask, max_gap, tiny_model,
+    B, VOCABULARY, assert_close, host, input, ints, mask, tiny_model,
 };
 use super::*;
 use crate::{
@@ -20,9 +20,12 @@ use crate::{
     models::{
         llama::LlamaVariant,
         shared::hook_conformance::{
-            HookCase, assert_cached_attentions_conform, assert_cached_hooks_conform,
+            HookCase, assert_abandoned_passes_leave_the_cache, assert_cached_attentions_conform,
+            assert_cached_hooks_conform, assert_explicit_positions_conform,
             assert_generation_hooks_conform, assert_half_precision_hooks_conform,
-            assert_padding_links_conform, assert_random_actions_conform, random_cases,
+            assert_mixing_edits_conform, assert_padding_links_conform,
+            assert_random_actions_conform, assert_refused_calls_conform,
+            assert_unrequested_matrices_stay_fused, random_cases,
         },
     },
 };
@@ -159,6 +162,48 @@ proptest! {
     ) {
         assert_random_actions_conform(&tiny_model(variant, 40), &case, &actions);
     }
+
+    /// Edits may combine rows, heads, and channels.
+    #[test]
+    fn mixing_edits_conform(
+        variant in prop::sample::select(LlamaVariant::ALL.to_vec()),
+        case in random_cases(VOCABULARY),
+        point in any::<Index>(),
+        axis in any::<Index>(),
+    ) {
+        assert_mixing_edits_conform(&tiny_model(variant, 50), &case, point, axis);
+    }
+
+    /// Nothing that a failed pass wrote reaches a later one.
+    #[test]
+    fn abandoned_passes_leave_the_cache(
+        variant in prop::sample::select(LlamaVariant::ALL.to_vec()),
+        case in random_cases(VOCABULARY),
+        failing in any::<Index>(),
+    ) {
+        assert_abandoned_passes_leave_the_cache(&tiny_model(variant, 51), &case, failing);
+    }
+}
+
+/// Refused calls leave no captures of an earlier one, and fail as they do without hooks.
+#[test]
+fn refused_calls_conform() {
+    for variant in LlamaVariant::ALL {
+        assert_refused_calls_conform(&tiny_model(variant, 52));
+    }
+}
+
+/// Attention materializes its matrix only in the passes in which an action needs it.
+#[test]
+fn unrequested_matrices_stay_fused() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), Some(11), Some(4), Some(29)],
+        &[12, 5, 30, 9, 21, 7].map(Some),
+    ];
+    for variant in LlamaVariant::ALL {
+        let case = HookCase::new(&rows, 3);
+        assert_unrequested_matrices_stay_fused(&tiny_model(variant, 53), &case);
+    }
 }
 
 /// Interior padding is compacted into a gathered block, yet hooks address the caller's columns.
@@ -251,6 +296,59 @@ fn a_single_decode_step_sees_the_whole_history() {
         &expected.into_data(),
         burn::tensor::Tolerance::absolute(2e-5),
     );
+}
+
+/// Rows of unequal length: a pass on its own names every row's keys by cache position.
+#[test]
+fn a_single_decode_step_names_keys_by_cache_position() {
+    let tokens = [[0, 3, 17, 8], [12, 5, 30, 9]];
+    let prompt = || {
+        let valid = mask([[false, true, true], [true, true, true]]);
+        input(ints(tokens).narrow(1, 0, 3), Some(valid), None)
+    };
+    let pattern = Layer::decoder(1).self_attention().pattern();
+    let options = ForwardOptions::default();
+    for variant in [LlamaVariant::Mistral, LlamaVariant::Llama] {
+        let model = tiny_model(variant, 61);
+        let mut reference = Hooks::new();
+        let complete = reference.capture(pattern.query_token(3));
+        let valid = mask([[false, true, true, true], [true; 4]]);
+        let text = input(ints(tokens), Some(valid), None);
+        HookedModel::forward_with_hooks(&model, text, &options, &mut reference).unwrap();
+        let expected = host(reference.get(&complete).unwrap());
+
+        let mut state = state_for(&model, 2, 6);
+        model.prefill(prompt(), &mut state, &options).unwrap();
+        let mut hooks = Hooks::new();
+        let links = hooks.capture(&pattern);
+        let step = DecodeInput::new(ints([[8], [9]]));
+        model
+            .decode_with_hooks(step, &mut state, &options, &mut hooks)
+            .unwrap();
+        let links = hooks.get(&links).unwrap();
+        assert_eq!(links.dims(), [2, 4, 1, 4], "{variant:?}");
+        for (index, link) in host(links).into_iter().enumerate() {
+            // The first row starts at column 1: its position p is column p + 1, and p = 3 is empty.
+            let expected = match (index / 16, index % 4) {
+                (0, 3) => 0.0,
+                (0, _) => expected[index + 1],
+                _ => expected[index],
+            };
+            assert!((link - expected).abs() < 2e-5, "{variant:?}, link {index}");
+        }
+
+        // A finished row keeps its keys, also when it is the longest.
+        let mut state = state_for(&model, 2, 6);
+        model.prefill(prompt(), &mut state, &options).unwrap();
+        let step = DecodeInput::new(ints([[8], [0]])).with_mask(mask([[true], [false]]));
+        let mut hooks = Hooks::new();
+        let links = hooks.capture(&pattern);
+        model
+            .decode_with_hooks(step, &mut state, &options, &mut hooks)
+            .unwrap();
+        assert_eq!(state.lengths(), [3, 3]);
+        assert_eq!(hooks.get(&links).unwrap().dims(), [2, 4, 1, 3]);
+    }
 }
 
 /// Inside a sequence, a call without any token still counts its columns.
@@ -380,27 +478,8 @@ fn failed_steps_leave_no_trace_in_later_ones() {
 /// Explicit positions of a cached call reach the rotary tables, with and without hooks.
 #[test]
 fn cached_calls_use_explicit_positions() {
-    let model = tiny_model(LlamaVariant::Llama, 44);
-    let options = ForwardOptions::default();
-    let logits = |position: Option<i64>, hooked: bool| {
-        let mut state = state_for(&model, 1, 6);
-        let prompt = input(ints([[3, 17, 8]]), None, None);
-        model.prefill(prompt, &mut state, &options).unwrap();
-        let mut step = DecodeInput::new(ints([[25]]));
-        step.position_ids = position.map(|position| ints([[position]]));
-        let output = if hooked {
-            let mut hooks = Hooks::new();
-            hooks.edit(Layer::decoder(0).residual_post(), |hidden| hidden);
-            model.decode_with_hooks(step, &mut state, &options, &mut hooks)
-        } else {
-            model.decode(step, &mut state, &options)
-        };
-        host(output.unwrap().logits)
-    };
-    for hooked in [false, true] {
-        assert_eq!(logits(None, hooked), logits(Some(3), hooked));
-        let moved = max_gap(&logits(None, hooked), &logits(Some(11), hooked));
-        assert!(moved > 1e-3, "hooked: {hooked}, {moved:e}");
+    for variant in LlamaVariant::ALL {
+        assert_explicit_positions_conform(&tiny_model(variant, 44));
     }
 }
 

@@ -18,7 +18,13 @@
 //! Further functions check the same contract for
 //!
 //! - random actions on random texts ([`assert_random_actions_conform`]),
+//! - edits that combine rows, heads, or channels ([`assert_mixing_edits_conform`]),
+//! - passes that fail after they wrote to the cache
+//!   ([`assert_abandoned_passes_leave_the_cache`]) and calls that are refused
+//!   ([`assert_refused_calls_conform`]),
 //! - half-precision copies of a model ([`assert_half_precision_hooks_conform`]),
+//!   which also show that attention keeps its fused kernel wherever nobody asks
+//!   for its matrix ([`assert_unrequested_matrices_stay_fused`]),
 //! - complete greedy generations, whose text the stateless pass reads afterwards
 //!   ([`assert_generation_hooks_conform`]),
 //! - [`ForwardOptions::attentions`] ([`assert_cached_attentions_conform`]), and
@@ -38,7 +44,7 @@ use burn::{
 };
 use proptest::{prelude::*, sample::Index};
 
-use super::test_support::{TestBackend, register_failing_edit};
+use super::test_support::{TestBackend, max_gap, register_failing_edit};
 use crate::{
     CausalGenerationRequest, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions,
     GenerationConfig, LogitsSelection, Result,
@@ -727,6 +733,11 @@ pub(crate) fn assert_random_actions_conform<M: HookedCausalLanguageModel<TestBac
     let complete = stateless(model, case, &mut reference).unwrap();
     let mut hooks = Hooks::new();
     let actual = register(&mut hooks, false);
+    // A collection may serve any number of sequences, and one that failed.
+    let _earlier = in_passes(model, case, &mut hooks).unwrap();
+    let plan = SequencePlan::new(case.columns());
+    let failed = hooks.run_passes(catalog, plan, |_| -> Result<()> { Err(deliberate()) });
+    assert!(matches!(failed, Err(Error::Generation(_))));
     let outputs = in_passes(model, case, &mut hooks).unwrap();
     // Edits may enlarge what later layers compute, and rounding with it.
     let tolerance = 10.0 * case.tolerance;
@@ -739,6 +750,134 @@ pub(crate) fn assert_random_actions_conform<M: HookedCausalLanguageModel<TestBac
         assert_agrees(name, &values, &expected, tolerance, |_| true);
     }
     assert!(hooks.unreached().is_empty(), "every column was processed");
+}
+
+/// Asserts that edits may combine all but tokens: the rows, heads, or channels of an activation.
+///
+/// The edit is `x / 2 + mean(x)` at one point, over one of these axes. Scores are
+/// left out: a mean over rows or heads would mix in entries without a defined value.
+pub(crate) fn assert_mixing_edits_conform<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    case: &HookCase,
+    point: Index,
+    axis: Index,
+) {
+    /// Registers the edit at a point of known rank.
+    fn typed<const D: usize>(hooks: &mut TestHooks<'_>, point: &PointInfo, axis: usize) {
+        let point = Point::<D>::try_from(point.clone()).expect("catalog point has this rank");
+        hooks.edit(point, move |x| x.clone() * 0.5 + x.mean_dim(axis));
+    }
+    let points = model.cached_activation_points().unwrap().into_iter();
+    let points = points
+        .filter(|point| {
+            let derived = [".scores", ".sink_probability"];
+            follows_tokens(point) && !derived.iter().any(|name| point.name.ends_with(name))
+        })
+        .collect::<Vec<_>>();
+    let point = point.get(&points);
+    let mixed = (0..point.rank())
+        .filter(|&axis| !point.axes[axis].follows_tokens() && point.axes[axis] != Axis::Key)
+        .collect::<Vec<_>>();
+    let axis = *axis.get(&mixed);
+    let mut case = case.clone().with_tolerance(10.0 * case.tolerance);
+    case.plain = 0;
+    let context = format!("{} mixed over {:?}", point.name, point.axes[axis]);
+    let _states = assert_actions_agree(&context, model, &case, |hooks| match point.rank() {
+        2 => typed::<2>(hooks, point, axis),
+        3 => typed::<3>(hooks, point, axis),
+        4 => typed::<4>(hooks, point, axis),
+        5 => typed::<5>(hooks, point, axis),
+        rank => panic!("no token point has rank {rank}: {}", point.name),
+    });
+}
+
+/// The error of a callback that fails on purpose.
+fn deliberate() -> Error {
+    Error::Generation("deliberate".into())
+}
+
+/// Asserts that nothing a failed pass wrote reaches a later one.
+///
+/// Before the pass that `failing` picks, another one reads all remaining columns
+/// with infinite keys and values and then fails. The passes after it are shorter,
+/// so they read slots that it has written.
+pub(crate) fn assert_abandoned_passes_leave_the_cache<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    case: &HookCase,
+    failing: Index,
+) {
+    let config = CacheConfig::new(case.rows.len(), case.capacity).unwrap();
+    let mut state = model
+        .new_decode_state_for(config, &Default::default())
+        .unwrap();
+    let catalog = model.cached_activation_points().unwrap();
+    let mut passes = case.passes();
+    passes.retain(|columns| case.active(columns).contains(&true));
+    let failing = failing.index(passes.len());
+    let mut outputs = Vec::new();
+    for (index, columns) in passes.into_iter().enumerate() {
+        if index == failing {
+            let mut hooks = Hooks::new();
+            for point in &catalog {
+                if [".key", ".value"]
+                    .iter()
+                    .any(|end| point.name.ends_with(end))
+                {
+                    let point = Point::<4>::try_from(point.clone()).unwrap();
+                    hooks.edit(point, |stored| stored * f32::INFINITY);
+                }
+            }
+            hooks.try_edit(Stack::Decoder.final_norm(), |_| Err(deliberate()));
+            let rest = columns.start..case.columns();
+            let error = run_pass(model, case, rest, &mut state, &mut hooks).unwrap_err();
+            assert!(matches!(error, Error::Intervention { .. }), "{error}");
+        }
+        let output = run_pass(model, case, columns.clone(), &mut state, &mut Hooks::new());
+        outputs.push((columns, output.unwrap()));
+    }
+    let complete = stateless(model, case, &mut Hooks::new()).unwrap();
+    assert_outputs_agree("after an abandoned pass", case, outputs, &complete);
+}
+
+/// Asserts that a refused cached call releases earlier captures and names the plain call's reason.
+pub(crate) fn assert_refused_calls_conform<M: HookedCausalLanguageModel<TestBackend>>(model: &M) {
+    let options = ForwardOptions::default();
+    let new_state = |rows: usize| {
+        let config = CacheConfig::new(rows, 4).unwrap();
+        model.new_decode_state_for(config, &Default::default())
+    };
+    let hidden = Layer::decoder(0).residual_post();
+
+    // Three more tokens do not fit behind two in a cache of four.
+    let long = HookCase::new(&[&[3, 17, 8, 25, 11].map(Some)], 2);
+    let mut state = new_state(1).unwrap();
+    let mut hooks = Hooks::new();
+    let captured = hooks.capture(&hidden);
+    model
+        .prefill_with_hooks(long.input(0..2), &mut state, &options, &mut hooks)
+        .unwrap();
+    assert_eq!(hooks.get(&captured).unwrap().dims()[1], 2);
+    let rest = continuation(long.input(2..5));
+    model
+        .decode_with_hooks(rest, &mut state, &options, &mut hooks)
+        .unwrap_err();
+    assert!(hooks.get(&captured).is_err(), "captures of another call");
+    assert_eq!(state.lengths(), [2]);
+
+    // A prompt needs a token in every row, with and without actions.
+    let empty = HookCase::new(&[&[Some(3), Some(17)], &[None, None]], 2);
+    let mut state = new_state(2).unwrap();
+    let plain = model.prefill(empty.input(0..2), &mut state, &options);
+    let plain = plain.unwrap_err().to_string();
+    for registered in [false, true] {
+        let mut hooks = Hooks::new();
+        if registered {
+            let _captured = hooks.capture(&hidden);
+        }
+        let hooked = model.prefill_with_hooks(empty.input(0..2), &mut state, &options, &mut hooks);
+        assert_eq!(hooked.unwrap_err().to_string(), plain);
+    }
+    assert_eq!(state.lengths(), [0, 0]);
 }
 
 /// Casts every floating parameter to one dtype.
@@ -780,6 +919,56 @@ pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<T
             }
         }
     }
+}
+
+/// Asserts that attention keeps its fused kernel in every pass that needs no attention matrix.
+///
+/// In F16 that kernel rounds once and the eager graph after every product, so the
+/// bits of the outputs tell which of them ran. Compared are plain passes, passes
+/// with captures elsewhere, and passes before the first selected key exists. The
+/// text needs a row with padding, for which stateless passes declare validity.
+pub(crate) fn assert_unrequested_matrices_stay_fused<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    case: &HookCase,
+) {
+    let model = model.clone().map(&mut Cast(DType::F16));
+    let catalog = model.cached_activation_points().unwrap();
+    let elsewhere = catalog
+        .iter()
+        .filter(|point| !point.axes.contains(&Axis::Key) && !point.name.ends_with("probability"));
+    let elsewhere = elsewhere.cloned().collect::<Vec<_>>();
+    let pattern = Layer::decoder(0).self_attention().pattern();
+    let last = case.columns() - 1;
+    // Logits of all tokens, one entry per pass, in the stateless pass and in cached passes.
+    let logits = |register: &dyn Fn(&mut TestHooks<'_>)| {
+        let tokens = |columns: Range<usize>, output: CausalLmOutput<TestBackend>| {
+            let valid = case.valid(columns).concat();
+            let width = output.logits.dims()[2];
+            let logits = host(output.logits).into_iter().enumerate();
+            let logits = logits.filter(|(index, _)| valid[index / width]);
+            logits.map(|(_, logit)| logit).collect::<Vec<_>>()
+        };
+        let mut hooks = Hooks::new();
+        register(&mut hooks);
+        let complete = stateless(&model, case, &mut hooks).unwrap();
+        let passes = in_passes(&model, case, &mut hooks).unwrap().into_iter();
+        let passes = passes.map(|(columns, output)| tokens(columns, output));
+        (tokens(0..last + 1, complete), passes.collect::<Vec<_>>())
+    };
+    let plain = logits(&|_| {});
+    let captured = logits(&|hooks| drop(capture_all(hooks, &elsewhere)));
+    assert_eq!(captured, plain, "captures away from the matrices");
+    let (_, late) = logits(&|hooks| {
+        let _links = hooks.capture(pattern.keys(last..));
+    });
+    let before = plain.1.len() - 1;
+    assert_eq!(late[..before], plain.1[..before], "before the first key");
+
+    let (complete, passes) = logits(&|hooks| {
+        let _links = hooks.capture(&pattern);
+    });
+    assert_ne!(complete, plain.0, "the kernels agree bit for bit");
+    assert_ne!(passes, plain.1, "the kernels agree bit for bit");
 }
 
 /// Asserts that hooked greedy generations equal stateless passes over the texts they produce.
@@ -1000,12 +1189,45 @@ pub(crate) fn assert_cached_attentions_conform<M: HookedCausalLanguageModel<Test
     }
 }
 
+/// Asserts that explicit positions of a cached call reach the model, with and without hooks.
+///
+/// The step after three cached tokens has position 3 by default.
+pub(crate) fn assert_explicit_positions_conform<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+) {
+    let options = ForwardOptions::default();
+    let case = HookCase::new(&[&[3, 17, 8, 25].map(Some)], 3);
+    let logits = |position: Option<i64>, hooked: bool| {
+        let config = CacheConfig::new(1, 4).unwrap();
+        let mut state = model
+            .new_decode_state_for(config, &Default::default())
+            .unwrap();
+        model
+            .prefill(case.input(0..3), &mut state, &options)
+            .unwrap();
+        let mut step = continuation(case.input(3..4));
+        step.position_ids =
+            position.map(|position| Tensor::from_data([[position]], &Default::default()));
+        let mut hooks = Hooks::new();
+        if hooked {
+            hooks.edit(Layer::decoder(0).residual_post(), |hidden| hidden);
+        }
+        let output = model.decode_with_hooks(step, &mut state, &options, &mut hooks);
+        host(output.unwrap().logits)
+    };
+    for hooked in [false, true] {
+        assert_eq!(logits(None, hooked), logits(Some(3), hooked));
+        let moved = max_gap(&logits(None, hooked), &logits(Some(11), hooked));
+        assert!(moved > 1e-3, "hooked: {hooked}, {moved:e}");
+    }
+}
+
 /// Asserts that gradients at captured activations are the same through a cache and without one.
 ///
 /// The loss is the sum of the squared logits of the last column, in which every
 /// row must hold a token. Its gradient at activations of *earlier* passes flows
 /// through the cached keys and values. The stateless gradient is itself checked
-/// against a central finite difference along the gradient's own direction.
+/// against a central finite difference of an edit along its own direction.
 #[cfg(feature = "autodiff")]
 pub(crate) fn assert_cached_gradients_conform<M>(model: &M, case: &HookCase)
 where
@@ -1052,35 +1274,49 @@ where
         10.0 * case.tolerance,
         |_| true,
     );
-    for ((cached_capture, capture), point) in cached_attended.iter().zip(&attended).zip(&places) {
-        let values = |hooks: &Hooks<'_, Ad>, capture, gradients| {
-            host::<4>(hooks.gradient(capture, gradients).unwrap())
-        };
-        // A link a mask hides has a gradient of its own only in the stateless pass.
-        let hidden_links = *point == attention.pattern();
-        let activation = host(reference.get(capture).unwrap().inner());
+    assert_gradient_is_the_effect_of_an_edit(model, case, layer.residual_post(), direction);
+    for ((cached_capture, capture), point) in cached_attended.iter().zip(&attended).zip(places) {
+        let actual = hooks.gradient(cached_capture, &cached).unwrap();
+        let expected = reference.gradient(capture, &gradients).unwrap();
         assert_agrees(
             &format!("gradient at {}", point.info().name),
-            &values(&hooks, cached_capture, &cached),
-            &values(&reference, capture, &gradients),
+            &host(actual),
+            &host(expected.clone()),
             10.0 * case.tolerance,
-            |index| !hidden_links || activation[index] > 0.0,
+            |_| true,
         );
+        assert_gradient_is_the_effect_of_an_edit(model, case, point, expected);
     }
+}
 
-    // d/dε L(a + ε·g) at 0 is ‖g‖².
-    let step = 1e-3 / direction.clone().abs().max().into_scalar();
+/// Compares a gradient `g` with the effect of edits: the slope of `L(a + ε·g)` at 0 is `‖g‖²`.
+///
+/// `L` is the loss of [`assert_cached_gradients_conform`] in a stateless pass. The
+/// check fails when `g` has an entry where an edit changes nothing, such as an
+/// attention link that a mask hides.
+#[cfg(feature = "autodiff")]
+fn assert_gradient_is_the_effect_of_an_edit<M, const D: usize>(
+    model: &M,
+    case: &HookCase,
+    point: Point<D>,
+    gradient: Tensor<TestBackend, D>,
+) where
+    M: HookedCausalLanguageModel<burn::backend::Autodiff<TestBackend>>,
+{
+    let step = 1e-3 / gradient.clone().abs().max().into_scalar();
     let shifted = |sign: f32| {
-        let shift = Tensor::<Ad, 3>::from_inner(direction.clone() * (sign * step));
+        let shift = Tensor::from_inner(gradient.clone() * (sign * step));
         let mut hooks = Hooks::new();
-        hooks.edit(layer.residual_post(), move |a| a + shift.clone());
+        hooks.edit(&point, move |a| a + shift.clone());
         let output = stateless(model, case, &mut hooks).unwrap();
-        f64::from(loss(output.logits.narrow(1, last, 1)).into_scalar())
+        let logits = output.logits.narrow(1, case.columns() - 1, 1);
+        f64::from(logits.powi_scalar(2).sum().into_scalar())
     };
     let slope = (shifted(1.0) - shifted(-1.0)) / (2.0 * f64::from(step));
-    let norm = f64::from(direction.powi_scalar(2).sum().into_scalar());
+    let norm = f64::from(gradient.powi_scalar(2).sum().into_scalar());
     assert!(
         (slope / norm - 1.0).abs() < 0.02,
-        "slope {slope}, squared norm {norm}"
+        "{}: slope {slope}, squared norm {norm}",
+        point.info().name
     );
 }

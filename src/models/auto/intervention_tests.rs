@@ -353,17 +353,30 @@ fn every_registered_causal_family_dispatches_cached_hooks_through_the_auto_enum(
         let tokens = registry_tokens([[1, 2], [3, 4]], &device);
         let step = DecodeInput::new(tokens.token_ids.clone());
         let mut hooks = Hooks::new();
+        let hidden = Layer::decoder(0).residual_post();
+        let earlier = hooks.capture(&hidden);
+        let refill = |hooks: &mut Hooks<'_, TestBackend>| {
+            let emit = |hooks: &mut Hooks<'_, TestBackend>| {
+                hooks.apply(hidden.clone(), Tensor::ones([1, 1, 1], &device))
+            };
+            hooks.run(vec![hidden.info()], emit).unwrap();
+            assert!(hooks.get(&earlier).is_ok());
+        };
         refused(model.cached_activation_points().unwrap_err());
+        refill(&mut hooks);
         refused(
             model
                 .prefill_with_hooks(tokens, &mut state, &options, &mut hooks)
                 .unwrap_err(),
         );
+        assert!(hooks.get(&earlier).is_err(), "captures of another call");
+        refill(&mut hooks);
         refused(
             model
                 .decode_with_hooks(step, &mut state, &options, &mut hooks)
                 .unwrap_err(),
         );
+        assert!(hooks.get(&earlier).is_err(), "captures of another call");
         assert_eq!(state.lengths(), [0, 0]);
     }
 }
@@ -379,6 +392,13 @@ fn registry_declares_the_families_with_hook_implementations() {
     for model_type in ["nemotron_h", "qwen3_5_text", "qwen3_moe", "llama"] {
         assert!(supported.contains(&model_type), "{model_type}");
     }
+    // Hooks in cached passes. Extend this list and the guides' with every family.
+    let cached = AutoCausalConfig::ALL
+        .iter()
+        .filter(|family| family.supports_cached_hooks())
+        .map(|family| family.model_type())
+        .collect::<Vec<_>>();
+    assert_eq!(cached, ["llama", "gemma2"]);
 }
 
 /// A loaded bundle is itself a hooked and staged model, delegating to its model.
