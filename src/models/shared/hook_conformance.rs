@@ -519,7 +519,7 @@ pub(crate) fn assert_cached_hooks_conform<M: HookedCausalLanguageModel<TestBacke
 }
 
 /// Every pass emits every point of the catalog once, in the catalog's order.
-fn assert_catalog_order<M: HookedCausalLanguageModel<TestBackend>>(
+pub(crate) fn assert_catalog_order<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
     catalog: &[PointInfo],

@@ -268,7 +268,7 @@ impl<B: Backend> ExecutionContext<B> {
     }
 
     /// Assembles a context without validation; callers establish the position invariant.
-    fn unchecked(
+    pub(crate) fn unchecked(
         positions: Tensor<B, 2, Int>,
         token_mask: Option<TokenMask<B>>,
         evaluated_context: usize,

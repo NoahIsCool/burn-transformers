@@ -46,7 +46,7 @@ use crate::{
     Error, Result,
     attention::{AttentionConnectivity, AttentionProjection, GroupedQueryAttention},
     feed_forward::mlp_hook_points,
-    intervention::{AttentionPoints, Hooks, Layer, Point, PointInfo},
+    intervention::{AttentionPoints, Component, Hooks, Layer, Point, PointInfo},
     models::shared::{InputContract, InputNames, ensure_same_device},
     operations,
     position::{
@@ -250,7 +250,8 @@ pub(crate) trait DecoderBlock<B: Backend> {
     /// Runs block `index` on `[batch, token, d]` states, emitting its hook points.
     ///
     /// Points are emitted in [`Self::block_points`] order; with empty
-    /// hooks every emission is a no-op.
+    /// hooks every emission is a no-op. The block and its two branches run
+    /// through [`Hooks::around`], as [`decoder_components`] promises.
     fn forward<K: LayerKeys<B>>(
         &self,
         hidden: Tensor<B, 3>,
@@ -287,6 +288,16 @@ pub(crate) fn decoder_block_points(index: usize) -> Vec<PointInfo> {
     points.extend(mlp_hook_points(layer));
     points.extend([layer.mlp_output().info(), layer.residual_post().info()]);
     points
+}
+
+/// Lists the computations of `layers` decoder blocks that an added layer can replace.
+///
+/// Every block runs itself and its two branches through [`Hooks::around`].
+pub(crate) fn decoder_components(layers: usize) -> Vec<Component> {
+    (0..layers)
+        .map(Layer::decoder)
+        .flat_map(|layer| [layer.block(), layer.attention(), layer.mlp()])
+        .collect()
 }
 
 /// Returns the attention pattern point of every decoder layer, in order.

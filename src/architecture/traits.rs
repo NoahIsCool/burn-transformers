@@ -11,6 +11,10 @@
 //! - [`StagedModel`]: run a stack in explicit stages, embedding, block ranges,
 //!   and final normalization, exchanging [`HiddenState`] values between them.
 //!
+//! [`ExtendedModel`](crate::extension::ExtendedModel) builds on the same traits:
+//! it adds layers of your own to any model with hooks, and implements every
+//! trait that the model implements.
+//!
 //! Families implement them by delegating to their inherent methods of the same
 //! names, which keep working unchanged. Inherent methods take precedence in
 //! method-call syntax, so `model.activation_points()` on a concrete type still
@@ -37,7 +41,7 @@ use crate::{
     architecture::types::*,
     cache::CacheConfig,
     experiment::HiddenState,
-    intervention::{Hooks, Layer, PointInfo, Stack},
+    intervention::{AddedLayer, Component, Hooks, Layer, PointInfo, Stack},
 };
 
 /// Configuration behavior shared by every supported architecture family.
@@ -264,6 +268,29 @@ pub trait HookedModel<B: Backend> {
     /// automatic loader, does not support hooks.
     fn activation_points(&self) -> Result<Vec<PointInfo>>;
 
+    /// Every computation that a layer of your own can replace or wrap, in execution order.
+    ///
+    /// Give one to [`ExtendedModel::replace`](crate::extension::ExtendedModel::replace)
+    /// or [`ExtendedModel::wrap`](crate::extension::ExtendedModel::wrap). The
+    /// forward pass runs each of them through [`Hooks::around`]. Empty for a
+    /// model that offers none; layers can still be inserted after its points.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::activation_points`].
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(Vec::new())
+    }
+
+    /// Every layer that consumers added to the model, in the order of their numbers.
+    ///
+    /// Empty for a model as its authors built it. An
+    /// [`ExtendedModel`](crate::extension::ExtendedModel) lists its own layers after
+    /// those of the model it extends, so that all of them have different addresses.
+    fn added_layers(&self) -> Vec<AddedLayer> {
+        Vec::new()
+    }
+
     /// Runs the complete stateless forward pass in its own hook scope.
     ///
     /// Registered actions must name points from [`Self::activation_points`];
@@ -274,6 +301,33 @@ pub trait HookedModel<B: Backend> {
         options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Self::Output>;
+}
+
+/// A model input that says which of its tokens are padding.
+///
+/// Implemented by the crate's inputs. Implement it for the input type of your own
+/// [`HookedModel`] to let consumers add layers to that model: a layer that
+/// combines tokens has to skip the padding.
+pub trait MaskedInput<B: Backend> {
+    /// Returns the validity of the tokens that `stack` reads, or `None` when all are valid.
+    fn token_mask(&self, stack: Stack) -> Option<&TokenMask<B>>;
+}
+
+impl<B: Backend> MaskedInput<B> for CausalLmInput<B> {
+    /// Returns the mask of the only token sequence, whichever stack reads it.
+    fn token_mask(&self, _stack: Stack) -> Option<&TokenMask<B>> {
+        self.token_mask.as_ref()
+    }
+}
+
+impl<B: Backend> MaskedInput<B> for Seq2SeqInput<B> {
+    /// Returns the mask of the source or of the target tokens.
+    fn token_mask(&self, stack: Stack) -> Option<&TokenMask<B>> {
+        match stack {
+            Stack::Encoder => self.encoder.token_mask.as_ref(),
+            Stack::Decoder => self.decoder.token_mask.as_ref(),
+        }
+    }
 }
 
 /// A causal model whose cached passes run hooks.

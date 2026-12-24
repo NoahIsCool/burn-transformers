@@ -16,8 +16,10 @@
 //!    addresses above, and an edit is converted back (see `pass.rs`).
 //! 3. An edit re-applies validity and the point's own constraint
 //!    (see `emission.rs`).
+//! 4. Layers that an extended model added at the point run on the result
+//!    (see `layers.rs`).
 //!
-//! Nothing happens for points that no action requests.
+//! Nothing happens for points that no action or layer requests.
 
 use std::{
     borrow::Cow,
@@ -36,6 +38,7 @@ use super::{
     capture::{Finished, JoinPlan, Placement, Saved},
     emission::{AxisConversion, Emission, Frame},
     entry::{Action, CaptureState, Entry, range_text},
+    layers::LayerGroup,
     sequence::Sequence,
     window::{OPEN_END, is_due},
 };
@@ -153,6 +156,8 @@ pub struct Hooks<'a, B: Backend> {
     scope: Option<Scope<B>>,
     /// Actions of the latest sequence whose selected columns were not all processed.
     unreached: Vec<Unreached>,
+    /// Layers added to the model that is running, outermost extended model first.
+    pub(super) layers: Vec<LayerGroup<B>>,
 }
 
 impl<B: Backend> Default for Hooks<'_, B> {
@@ -172,6 +177,7 @@ impl<'a, B: Backend> Hooks<'a, B> {
             validity: Vec::new(),
             scope: None,
             unreached: Vec::new(),
+            layers: Vec::new(),
         }
     }
 
@@ -195,19 +201,26 @@ impl<'a, B: Backend> Hooks<'a, B> {
         self.scope.as_ref().is_none_or(|scope| scope.holds(entry))
     }
 
-    /// Whether execution must visit a point for an action or scoped validity.
+    /// Whether execution must visit a point for an action, scoped validity, or an added layer.
     ///
     /// Model and kernel dispatch should use this predicate when skipping an
     /// intermediate would also skip a declared validity invariant. A kernel that
     /// skips one calls [`Self::skip_point`] instead of [`Self::apply`].
     pub fn needs_point(&self, point: PointInfo) -> bool {
-        self.validity.iter().any(|mask| mask.point == point) || self.is_requested(point)
+        self.validity.iter().any(|mask| mask.point == point)
+            || self.holds_layer(&point)
+            || self.is_requested(point)
     }
 
-    /// Whether this scope has registered actions or active validity invariants.
-    /// Unlike [`Self::is_empty`], this includes execution-only validity masks.
+    /// Whether this scope has registered actions, active validity invariants, or added layers.
+    /// Unlike [`Self::is_empty`], this includes work that no experiment registered.
     pub fn has_work(&self) -> bool {
-        !self.entries.is_empty() || !self.validity.is_empty()
+        !self.entries.is_empty() || !self.validity.is_empty() || !self.layers.is_empty()
+    }
+
+    /// Returns the layout of the executing cached pass.
+    pub(super) fn executing_layout(&self) -> Option<&PassLayout<B>> {
+        self.scope.as_ref()?.layout.as_ref()
     }
 
     /// Capture the selected tensor on its device, detached from the gradient graph.
@@ -705,13 +718,19 @@ impl<B: Backend> Hooks<'_, B> {
         layout: impl FnOnce() -> Result<PassLayout<B>>,
         forward: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && self.layers.is_empty() {
             return forward(self);
         }
         if self.scope.is_some() {
             return self.next_pass(layout, forward);
         }
-        self.open(&points(), Vec::new(), None)?;
+        // The catalog only serves to check registered actions.
+        let points = if self.entries.is_empty() {
+            Vec::new()
+        } else {
+            points()
+        };
+        self.open(&points, Vec::new(), None)?;
         let layout = match layout() {
             Ok(layout) => layout,
             Err(error) => {
@@ -833,7 +852,8 @@ impl<B: Backend> Hooks<'_, B> {
     /// registered actions would have nothing to act on, during a pass, after a
     /// failed one, or for columns beyond the plan.
     pub fn skip_columns(&mut self, columns: usize) -> Result<()> {
-        if self.entries.is_empty() {
+        self.mark_layers_served();
+        if self.entries.is_empty() && (self.layers.is_empty() || self.scope.is_none()) {
             return Ok(());
         }
         self.between_passes()?.advance(columns)
@@ -856,12 +876,13 @@ impl<B: Backend> Hooks<'_, B> {
             return attend(self);
         }
         let keys = keys()?;
-        if let Some(scope) = &mut self.scope {
-            scope.keys = Some(keys);
-        }
+        let outer = self
+            .scope
+            .as_mut()
+            .and_then(|scope| scope.keys.replace(keys));
         let result = attend(self);
         if let Some(scope) = &mut self.scope {
-            scope.keys = None;
+            scope.keys = outer;
         }
         result
     }
@@ -908,13 +929,16 @@ impl<B: Backend> Hooks<'_, B> {
                 ));
             }
         }
-        for entry in &mut self.entries {
-            if !points.contains(&entry.point) {
+        for entry in &self.entries {
+            self.check_not_replaced(&entry.point)?;
+            if !points.contains(&entry.point) && !self.emitted_by_layer(&entry.point) {
                 return Err(Error::configuration(
                     &entry.point.name,
                     "activation point is unavailable on this execution path; inspect activation_points()",
                 ));
             }
+        }
+        for entry in &mut self.entries {
             if entry.point.axes.is_empty() {
                 return Err(Error::configuration(
                     &entry.point.name,
@@ -960,11 +984,13 @@ impl<B: Backend> Hooks<'_, B> {
         let result = forward(self).and_then(|output| {
             self.check_registration_count()?;
             let missed = |entry: &&Entry<'_, B>| entry.expected && !entry.visited;
-            match self.entries.iter().find(missed) {
-                Some(entry) => Err(unvisited(&entry.point)),
-                None => Ok(output),
+            if let Some(entry) = self.entries.iter().find(missed) {
+                return Err(unvisited(&entry.point));
             }
+            self.check_layers_ran()?;
+            Ok(output)
         });
+        self.mark_layers_served();
         if let Some(scope) = &mut self.scope {
             scope.executing = false;
             scope.layout = None;
@@ -1136,7 +1162,7 @@ impl<B: Backend> Hooks<'_, B> {
         self.emit(point, tensor, None, constraint)
     }
 
-    /// Applies validity and then every matching action to one activation.
+    /// Applies validity, every matching action, and the layers added at the point to one activation.
     ///
     /// Conversions to addresses are computed at most once between two edits.
     /// `read_only` is the reason why the point takes no edits, if it does not.
@@ -1147,7 +1173,7 @@ impl<B: Backend> Hooks<'_, B> {
         read_only: Option<&'static str>,
         mut constraint: impl FnMut(Tensor<B, D>) -> Result<Tensor<B, D>>,
     ) -> Result<Tensor<B, D>> {
-        if self.entries.is_empty() && self.validity.is_empty() {
+        if !self.has_work() {
             return Ok(tensor);
         }
         self.check_registration_count()?;
@@ -1158,7 +1184,7 @@ impl<B: Backend> Hooks<'_, B> {
             None => tensor,
         };
         if !self.entries.iter().any(|entry| entry.point == point.info) {
-            return Ok(stored);
+            return self.run_layers_after(&point.info, stored, constraint);
         }
         let frame = scope.frame(&point.info, stored.dims(), &stored.device())?;
         let mut emission = Emission {
@@ -1175,7 +1201,8 @@ impl<B: Backend> Hooks<'_, B> {
                 entry.seen = true;
             }
         }
-        Ok(emission.stored)
+        let stored = emission.stored;
+        self.run_layers_after(&point.info, stored, constraint)
     }
 
     /// Tell the shape of a point that this pass leaves out.

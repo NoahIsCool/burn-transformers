@@ -41,13 +41,13 @@ use crate::{
     CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
     architecture::{HookedModel, StagedModel},
     experiment::{ExecutionContext, HiddenState},
-    intervention::{Hooks, Layer, PointInfo, PointValidity, Stack},
-    models::shared::validate_input,
+    intervention::{Component, Hooks, Layer, PointInfo, PointValidity, Stack},
+    models::shared::{patterns::with_attention_patterns, validate_input},
 };
 
 use super::{
     LlamaForCausalLm,
-    graph::{DecoderBlock, DecoderGraph, HIDDEN_POINTS, attention_patterns},
+    graph::{DecoderBlock, DecoderGraph, HIDDEN_POINTS, attention_patterns, decoder_components},
     sequence::{SequenceKeys, backbone, finish},
 };
 
@@ -134,7 +134,8 @@ pub(crate) fn forward<B: Backend, G: DecoderGraph<B>>(
     options: &ForwardOptions,
 ) -> Result<CausalLmOutput<B>> {
     if options.attentions {
-        return with_attention_patterns::<B, G>(graph, options, |options, hooks| {
+        let patterns = attention_patterns(graph.blocks().len());
+        return with_attention_patterns(patterns, options, |options, hooks| {
             forward_with_hooks(graph, input, options, hooks)
         });
     }
@@ -186,37 +187,6 @@ pub(crate) fn reject_nested_attentions(options: &ForwardOptions) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Runs `pass` with captures of every layer's pattern and returns them in the output.
-///
-/// `pass` receives the options without `attentions` and the collection that
-/// holds the captures. A stateless pass returns `[batch, H, token, token]`
-/// probabilities, a cached one `[batch, H, token, position]` over the cache
-/// positions of the longest row, oldest first.
-///
-/// # Errors
-///
-/// Returns the errors of `pass`.
-pub(crate) fn with_attention_patterns<B: Backend, G: DecoderGraph<B>>(
-    graph: &G,
-    options: &ForwardOptions,
-    pass: impl FnOnce(&ForwardOptions, &mut Hooks<'_, B>) -> Result<CausalLmOutput<B>>,
-) -> Result<CausalLmOutput<B>> {
-    let mut hooks = Hooks::new();
-    let captures = attention_patterns(graph.blocks().len())
-        .map(|point| hooks.capture(point))
-        .collect::<Vec<_>>();
-    let options = ForwardOptions {
-        attentions: false,
-        ..options.clone()
-    };
-    let mut output = pass(&options, &mut hooks)?;
-    output.attentions = captures
-        .iter()
-        .map(|capture| hooks.get(capture))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(output)
 }
 
 /// Builds zeroing validity masks for the points of a padded batch.
@@ -444,6 +414,11 @@ impl<B: Backend> HookedModel<B> for LlamaForCausalLm<B> {
     /// Delegates to [`LlamaForCausalLm::activation_points`].
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         Ok(LlamaForCausalLm::activation_points(self))
+    }
+
+    /// Lists every block and its attention and MLP branches.
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(decoder_components(self.model.layers.len()))
     }
 
     /// Delegates to [`LlamaForCausalLm::forward_with_hooks`].
