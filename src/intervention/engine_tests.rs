@@ -5,7 +5,7 @@
 //! the hook engine's. Its cache deliberately stores padding-free tokens, reversed
 //! keys, and stale values in unused slots.
 
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, ops::Range};
 
 use burn::{
     backend::Flex,
@@ -366,22 +366,39 @@ fn edits_over_passes_equal_edits_of_one_stateless_pass() {
 /// Callbacks learn which pass and which columns of the sequence they see.
 #[test]
 fn callbacks_receive_their_place_in_the_sequence() {
-    let seen = Rc::new(RefCell::new(Vec::new()));
-    let log = Rc::clone(&seen);
+    let seen = RefCell::new(Vec::new());
+    let note = |action: &'static str, states: &Tensor<Cpu, 3>, site: &Site| {
+        let place = (site.pass, site.columns.clone(), states.dims()[1]);
+        seen.borrow_mut().push((action, place));
+    };
     let mut hooks = Hooks::<Cpu>::new();
-    hooks.observe_at(hidden().tokens(3..), move |states, site| {
-        log.borrow_mut()
-            .push((site.pass, site.columns.clone(), states.dims()[1]));
+    let later = hidden().tokens(3..);
+    hooks.observe_at(later.clone(), |states, site| {
+        note("observe", &states, site);
     });
+    hooks.edit_at(later.clone(), |states, site| {
+        note("edit", &states, site);
+        states
+    });
+    hooks.try_edit_at(later, |states, site| {
+        note("try", &states, site);
+        Ok(states)
+    });
+    let expected = |places: &[(usize, Range<usize>, usize)]| {
+        let actions = ["observe", "edit", "try"];
+        let seen = places
+            .iter()
+            .flat_map(|place| actions.map(|action| (action, place.clone())));
+        seen.collect::<Vec<_>>()
+    };
     let _output = in_passes(&fixture(), &[2, 2, 1, 1], &mut hooks).unwrap();
     assert_eq!(
-        *seen.borrow(),
-        [(1, 3..4, 1), (2, 4..5, 1), (3, 5..6, 1)],
+        seen.take(),
+        expected(&[(1, 3..4, 1), (2, 4..5, 1), (3, 5..6, 1)]),
         "the first pass holds no selected token"
     );
-    seen.borrow_mut().clear();
     let _output = stateless(&fixture(), &mut hooks).unwrap();
-    assert_eq!(*seen.borrow(), [(0, 3..6, 3)]);
+    assert_eq!(seen.take(), expected(&[(0, 3..6, 3)]));
 }
 
 /// One cached pass on its own addresses its input columns and all cache positions.

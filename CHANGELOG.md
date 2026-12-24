@@ -71,7 +71,9 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `AttentionProjection::with_hooks`, and `attend_cached_with_hooks` give custom
   cached attention the same points. A kernel of your own that leaves a costly
   activation out where `Hooks::needs_point` does not ask for it tells its shape
-  with `Hooks::skip_point`.
+  with `Hooks::skip_point`. The new method takes `AttentionPoints`; as a block
+  mixer, the same module lists its points with
+  `HiddenTransform::activation_points(&attention, layer)`.
 - `CausalLmInput::new`, `DecodeInput::new`, and `with_mask` build inputs.
 - `architecture::HookedModel` and `StagedModel`, both implemented by every
   causal family; T5 and modular seq2seq models implement `HookedModel`, with

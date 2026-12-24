@@ -142,8 +142,15 @@ pub(crate) fn max_gap(left: &[f32], right: &[f32]) -> f32 {
     assert_eq!(left.len(), right.len(), "compared tensors differ in size");
     left.iter()
         .zip(right)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0, f32::max)
+        .map(|(a, b)| if a == b { 0.0 } else { (a - b).abs() })
+        .fold(0.0, |largest: f32, gap| {
+            // `f32::max` would skip NaN and call it agreement.
+            if largest.is_nan() || gap <= largest {
+                largest
+            } else {
+                gap
+            }
+        })
 }
 
 /// Asserts two tensors agree within `tolerance` and returns the gap.

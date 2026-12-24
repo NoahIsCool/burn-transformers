@@ -329,6 +329,8 @@ pub trait HookedCausalLanguageModel<B: Backend>:
     ///
     /// Returns the errors of the plain call, hook registration errors before
     /// computation, and [`crate::Error::Intervention`] for failing actions.
+    /// [`ForwardOptions::attentions`] is refused with
+    /// [`crate::Error::BackendCapability`]: capture the attention pattern instead.
     fn prefill_with_hooks(
         &self,
         input: CausalLmInput<B>,

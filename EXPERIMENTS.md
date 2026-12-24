@@ -450,13 +450,14 @@ short sequences. The Llama family, Gemma, standalone attention, and attention in
 composed blocks do this by themselves.
 
 `AttentionPrecisionMode::EagerFp32Softmax` runs the eager graph always, with and
-without hooks. Custom models, gpt-oss, GPT-2, GPT-NeoX, and the Qwen families
-list scores, patterns, and sink probabilities only in that mode so far. Custom models, the Llama
-family, Gemma, gpt-oss, GPT-2, and GPT-NeoX expose `with_attention_precision`
-(GPT-2 and GPT-NeoX also `set_attention_precision`); standalone attention uses
-`GroupedQueryAttentionConfig::with_precision_mode`, and Qwen attention modules
-have a public `precision_mode` field. For a loaded `AutoCausalLm`, take the
-concrete variant from `loaded.into_model()` first. Check the resulting catalog.
+without hooks. Custom models, gpt-oss, GPT-2, GPT-NeoX, T5, Nemotron-H, and the
+Qwen families list scores and patterns only in that mode so far. Custom models,
+the Llama family, Gemma, gpt-oss, GPT-2, and GPT-NeoX expose
+`with_attention_precision` (GPT-2 and GPT-NeoX also `set_attention_precision`);
+standalone attention uses `GroupedQueryAttentionConfig::with_precision_mode`, and
+the attention modules of the other three have a public `precision_mode` field. For
+a loaded `AutoCausalLm`, take the concrete variant from `loaded.into_model()`
+first. Check the resulting catalog.
 
 <!-- doctest-context modular-model
 use burn::tensor::backend::Backend;
@@ -482,9 +483,10 @@ With learned attention sinks (gpt-oss), each softmax row includes one sink
 logit that is dropped afterwards, so an emitted pattern row sums to
 `1 - p_sink`. The derived, read-only point `AttentionPoints::sink_probability`
 (`[batch, head, query]`) exposes `p_sink = 1 - sum_k pattern`. Grouped-query
-attention with sinks emits it; your own attention does so with
-`Hooks::apply_sink_probability`. Edit the pattern, not the sink probability, to
-change the computation.
+attention with sinks emits it when you call it yourself, and your own attention
+does so with `Hooks::apply_sink_probability`; the catalogs of gpt-oss and custom
+models do not list it yet, so capture their pattern and subtract. Edit the
+pattern, not the sink probability, to change the computation.
 
 ## Run in stages
 
