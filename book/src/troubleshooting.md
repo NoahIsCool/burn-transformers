@@ -116,6 +116,12 @@ The targets are not shifted by one, so the model only repeats the token it sees.
 You probably saved the result of `valid()`. Save the training model and call
 `valid()` after loading ([why](./basic-workflow/generate.md#save-the-architecture-with-the-weights)).
 
+**A copy of a new model gives different results**
+
+Burn draws weights when they are first used, and a copy made before that draws its own.
+Call `model.num_params()` before `model.clone()`
+([Devices and seeds](./building-blocks/backends.md#devices-and-seeds)).
+
 **An adapter does not learn**
 
 Make sure that a `#[derive(Module)]` struct owns it, and that you froze the backbone

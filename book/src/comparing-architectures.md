@@ -30,7 +30,8 @@ Each candidate also gets the same initialization policy, seed, data, and optimiz
 
 ## The result
 
-Loss on repeated tokens, in nats. Guessing costs 4.16.
+Loss on repeated tokens, in nats. Guessing costs 4.16. On a Linux computer with an Intel
+processor, single values differed by up to 0.1, and the conclusions were the same.
 
 ```text
 loss at step     parameters    150    300    450    600    750    900

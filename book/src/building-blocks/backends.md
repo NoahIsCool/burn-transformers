@@ -75,6 +75,9 @@ Anything random in between changes them. To draw them all at once, call
 `model.num_params()` right after you create the model: counting the weights reads
 every one of them. The method comes from the trait `burn::module::Module`.
 
+A copy made before that draws its own weights. To give two variants the same start, call
+`num_params()` first and `clone()` after it.
+
 Running the model once is not enough, because a layer of experts uses only the
 experts that it picks. [`init_with`](./initialization.md) leaves a few weights for
 later too, such as the convolutions of DeltaNet and Mamba-2.
