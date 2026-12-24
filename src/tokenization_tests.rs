@@ -2472,6 +2472,45 @@ fn unnamed_renders_select_tool_use_when_tools_are_given() {
     assert_eq!(render_selected(&tokenizer, None, None).unwrap(), "T");
 }
 
+/// A caller's template joins or replaces the checkpoint's, and blank ones change nothing.
+#[cfg(feature = "chat-templates")]
+#[test]
+fn callers_set_chat_templates() {
+    let directory = fixture(base_config());
+    let mut tokenizer = LocalTokenizer::from_directory(directory.path()).unwrap();
+    assert!(render_selected(&tokenizer, None, None).is_err());
+    let source = "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}{{ eos_token }}";
+    assert_eq!(
+        tokenizer.set_chat_template("default", source).unwrap(),
+        None
+    );
+    assert_eq!(
+        render_selected(&tokenizer, None, None).unwrap(),
+        "[user]hello<eos>"
+    );
+    for (name, source) in [(" ", "x"), ("default", ""), ("default", " \n")] {
+        let error = tokenizer.set_chat_template(name, source).unwrap_err();
+        assert!(error.to_string().contains("must not be empty"), "{error}");
+    }
+    assert_eq!(
+        tokenizer.metadata().chat_templates,
+        template_map(&[("default", source)])
+    );
+    assert_eq!(
+        tokenizer.set_chat_template("default", "D").unwrap(),
+        Some(source.to_owned())
+    );
+    assert_eq!(tokenizer.set_chat_template("other", "O").unwrap(), None);
+    assert_eq!(render_selected(&tokenizer, None, None).unwrap(), "D");
+    assert_eq!(
+        render_selected(&tokenizer, Some("other"), None).unwrap(),
+        "O"
+    );
+    // Jinja errors are the render's.
+    tokenizer.set_chat_template("default", "{% if %}").unwrap();
+    assert!(render_selected(&tokenizer, None, None).is_err());
+}
+
 /// Template files and tools select the prompt Hugging Face 5.2 renders.
 ///
 /// Goldens from transformers 5.2.0 `AutoTokenizer.from_pretrained` plus
