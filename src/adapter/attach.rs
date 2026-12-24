@@ -89,7 +89,8 @@ struct Sites<B: Backend> {
 impl<B: Backend> Sites<B> {
     /// Reads the projections of `model`, which must not already have an adapter `name`.
     ///
-    /// The adapter `replaced` counts as absent.
+    /// The adapter `replaced` counts as absent, but its weights per row still tell that
+    /// the model serves a batch with several adapters.
     fn read(
         model: &(impl AdapterTargets<B> + ?Sized),
         name: &str,
@@ -100,6 +101,7 @@ impl<B: Backend> Sites<B> {
         let mut rows = None;
         model.visit_projections(&ModulePath::root(), &mut |path, projection| {
             for adapter in &projection.adapters {
+                rows = rows.or(adapter.row_weights().map(<[f64]>::len));
                 if replaced == Some(adapter.name.as_str()) {
                     continue;
                 }
@@ -109,7 +111,6 @@ impl<B: Backend> Sites<B> {
                         format!("{name} is already attached to {path}; detach it, swap it, or rename the new set"),
                     ));
                 }
-                rows = rows.or(adapter.row_weights().map(<[f64]>::len));
             }
             projections.insert(
                 path.to_string(),

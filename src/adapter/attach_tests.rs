@@ -531,6 +531,20 @@ fn a_new_adapter_is_off_while_rows_have_scales() {
         .set_row_scales(&RowScales::one_each(&[Some("a"), Some("b")]))
         .unwrap();
     assert!(gap(run(&model), before) > 1e-3);
+
+    // The same holds for one that takes the place of the only adapter.
+    model.detach("b").unwrap();
+    model
+        .swap("a", &full_set("a", &layout, 1, 0.5, 3.0))
+        .unwrap();
+    assert_eq!(
+        model.layers[0].adapters[0].row_weights(),
+        Some(&[0.0; 2][..])
+    );
+    // Without any adapter there is no batch to remember.
+    model.detach("a").unwrap();
+    model.attach(&full_set("a", &layout, 1, 0.5, 3.0)).unwrap();
+    assert_eq!(model.layers[0].adapters[0].row_weights(), None);
 }
 
 /// The batched check names the first tensor that fails and accepts an empty list.

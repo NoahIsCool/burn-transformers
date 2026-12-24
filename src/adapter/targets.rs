@@ -108,7 +108,9 @@ pub trait AdapterTargets<B: Backend>: ProjectionTree<B> {
 
     /// Replaces the adapter `old` by another set.
     ///
-    /// The new set may have the same name. If it cannot be attached, `old` stays.
+    /// The new set may have the same name. It starts like any [attached](Self::attach)
+    /// one: with strength one, or off in every row of a model with row scales, even if
+    /// `old` was in use there. If it cannot be attached, `old` stays.
     ///
     /// # Errors
     ///
@@ -175,10 +177,11 @@ pub trait AdapterTargets<B: Backend>: ProjectionTree<B> {
     ///
     /// Row `b` then uses adapter `a` with the weight `scales.weight(b, a)` on top of
     /// its scale and strength. Attached adapters that the table does not mention are
-    /// off in all rows. The scales stay in force until they are set again or
-    /// [cleared](Self::clear_row_scales), so a server calls this only when the batch
-    /// changes; it uploads at most two short vectors per adapter in use and scale,
-    /// whatever the size of the model, and nothing for adapters without a row.
+    /// off in all rows. The scales stay in force until they are set again,
+    /// [cleared](Self::clear_row_scales), or lost with the last attached adapter, so a
+    /// server calls this only when the batch changes; it uploads at most two short
+    /// vectors per adapter in use and scale, whatever the size of the model, and nothing
+    /// for adapters without a row.
     ///
     /// The following forward passes must have exactly `scales.rows()` rows. A pass
     /// over another number of rows is an error, never a guess.
