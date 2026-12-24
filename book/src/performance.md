@@ -29,7 +29,7 @@
 | F16 | Half the memory; numbers above 65,504 overflow |
 
 The dtype comes from the checkpoint unless you cast it while loading
-([Loading](./checkpoints/README.md#loading)). Losses need F32 or F64 logits.
+([Loading](./checkpoints/index.md#loading)). Losses need F32 or F64 logits.
 
 Gemma 3 overflows in F16, in the original implementation too. The library refuses to
 load it that way and tells you so.

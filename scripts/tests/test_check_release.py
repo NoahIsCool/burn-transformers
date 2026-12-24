@@ -1062,6 +1062,7 @@ class ReleaseGateTests(unittest.TestCase):
                 ("{{#include ../../code.rs:open}}", "no complete anchor 'open'"),
                 ("{{#include ../../gone.rs}}", "gone.rs does not exist"),
                 ("[x](two.md)", "two.md does not exist"),
+                ("[x](../../code.rs)", "code.rs is outside the book"),
                 ("[x](#missing)", "names no heading"),
                 ("[x](" + GATES.REPOSITORY_FILES + "gone.md)", "gone.md does not exist"),
                 ('<img src="gone.svg">', "gone.svg does not exist"),
@@ -1073,6 +1074,9 @@ class ReleaseGateTests(unittest.TestCase):
             (root / "one.md").write_text(good)
             (root / "two.md").write_text("# Two\n")
             with self.assertRaisesRegex(ValueError, "does not list two.md"):
+                GATES.check_book(crate)
+            (root / "two.md").rename(root / "README.md")
+            with self.assertRaisesRegex(ValueError, "rename this chapter to index.md"):
                 GATES.check_book(crate)
 
     def test_guide_doctest_crate_depends_on_this_crate_by_path(self):

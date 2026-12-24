@@ -9,7 +9,7 @@
 //! sequences as the `guide` example. Only `MixerSpec` changes. The table reports
 //! the held-out loss on repeated tokens in nats as training proceeds: guessing
 //! costs `ln 64 = 4.16`, and a model that copies approaches zero. The whole table
-//! takes about two minutes; name mixers after `--` to run only those.
+//! takes two to three minutes; name mixers after `--` to run only those.
 //!
 //! This is a small, single-seed demonstration of how to vary an architecture. It
 //! does not rank the mechanisms: a different width, budget, or learning rate can

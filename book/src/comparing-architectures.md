@@ -3,7 +3,7 @@
 Which kinds of attention can learn to copy? The
 [compare_mixers](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/compare_mixers.rs)
 example trains five models on the task from the
-[basic workflow](./basic-workflow/README.md). They differ in one field.
+[basic workflow](./basic-workflow/index.md). They differ in one field.
 
 ```sh
 cargo run --release --locked --features autodiff --example compare_mixers

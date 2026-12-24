@@ -11,7 +11,7 @@ These need no download and run on a CPU in seconds to a few minutes.
 
 | Example | What it shows | Arguments |
 | --- | --- | --- |
-| [guide](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/main.rs) | The project behind the [Basic workflow](./basic-workflow/README.md): train, inspect, ablate, patch, probe, generate | `--features autodiff --example guide` |
+| [guide](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/main.rs) | The project behind the [Basic workflow](./basic-workflow/index.md): train, inspect, ablate, patch, probe, generate | `--features autodiff --example guide` |
 | [compare_mixers](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/compare_mixers.rs) | [The same task with five kinds of attention](./comparing-architectures.md) | `--features autodiff --example compare_mixers` |
 | [activation_workbench](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/activation_workbench.rs) | Every kind of capture and edit, and one experiment on three model families | `--example activation_workbench` |
 | [custom_composition](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/custom_composition.rs) | [Your own sequence mixer](./building-blocks/custom-modules.md) and blocks of different widths | `--features autodiff --example custom_composition -- --train` |
@@ -21,7 +21,7 @@ These need no download and run on a CPU in seconds to a few minutes.
 
 ## Use a checkpoint
 
-These take a local model directory ([Working with checkpoints](./checkpoints/README.md)).
+These take a local model directory ([Working with checkpoints](./checkpoints/index.md)).
 
 | Example | What it shows | Arguments |
 | --- | --- | --- |

@@ -41,7 +41,7 @@ The two blocks look different at a glance:
   each token reads the position *after* its own previous occurrence, which holds
   exactly the token to predict.
 
-That is the induction circuit from [the introduction](./README.md#what-it-will-learn).
+That is the induction circuit from [the introduction](./index.md#what-it-will-learn).
 
 ## Scoring instead of squinting
 

@@ -40,12 +40,12 @@ where
 ## How to read this book
 
 - **New here?** Go through [Getting started](./getting-started.md), then the
-  [Basic workflow](./basic-workflow/README.md). In about an hour you will train
+  [Basic workflow](./basic-workflow/index.md). In about an hour you will train
   a small transformer, find the circuit it learned, and prove that the circuit
   does the work.
-- **Here for one feature?** Every page of [Building blocks](./building-blocks/README.md)
+- **Here for one feature?** Every page of [Building blocks](./building-blocks/index.md)
   stands on its own.
-- **Have a checkpoint?** Start at [Working with checkpoints](./checkpoints/README.md).
+- **Have a checkpoint?** Start at [Working with checkpoints](./checkpoints/index.md).
 - **Something failed?** [Troubleshooting](./troubleshooting.md) lists the errors
   people meet first.
 

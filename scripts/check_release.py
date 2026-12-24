@@ -387,8 +387,10 @@ def check_book(crate: Path) -> dict:
 
     - ``{{#include PATH:ANCHOR}}`` names an existing file that opens and closes
       that anchor;
-    - a relative link names an existing file, and a fragment one of its
-      headings;
+    - a relative link names an existing file of the book, and a fragment one of
+      its headings;
+    - no chapter is named ``README.md``: mdBook publishes it as ``index.html``
+      but points links at ``README.html``;
     - a link to a file of this repository on GitHub names a file that exists;
     - ``SUMMARY.md`` lists every chapter, because mdBook skips the others.
 
@@ -399,6 +401,8 @@ def check_book(crate: Path) -> dict:
     chapters = sorted(root.rglob("*.md"))
     for chapter in chapters:
         text, name = chapter.read_text(), chapter.relative_to(crate).as_posix()
+        if chapter.name == "README.md":
+            problems.append(f"{name}: rename this chapter to index.md; links to it would break")
         for path, anchor in re.findall(r"\{\{#include ([^:}\s]+)(?::([\w-]+))?\}\}", text):
             includes += 1
             source = chapter.parent / path
@@ -420,6 +424,8 @@ def check_book(crate: Path) -> dict:
             file = base / path if path else chapter
             if not file.exists():
                 problems.append(f"{name}: link target {target} does not exist")
+            elif base != crate and not file.resolve().is_relative_to(root.resolve()):
+                problems.append(f"{name}: {target} is outside the book; link to it on GitHub")
             elif fragment and file.suffix == ".md" and fragment not in heading_ids(file.read_text()):
                 problems.append(f"{name}: {target} names no heading")
     if chapters:

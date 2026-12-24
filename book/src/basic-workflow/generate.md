@@ -59,8 +59,8 @@ The project is meant to be changed. Some ideas, from easy to open-ended:
 2. Give the blocks **four heads**. Does every head get a job, or do some idle?
 3. Replace zero ablation with **mean ablation**. Does the ranking of heads change?
 4. Fix the period to 12. Find the **shortcut** the model learns instead.
-5. Load a [real checkpoint](../checkpoints/README.md) and look for induction
+5. Load a [real checkpoint](../checkpoints/index.md) and look for induction
    heads there. The scoring code needs no change; the prompt does.
 
 When you want the details of a tool, turn to
-[Building blocks](../building-blocks/README.md).
+[Building blocks](../building-blocks/index.md).

@@ -130,6 +130,6 @@ place to look at what the model knows so far.
 
 ## Where to go next
 
-- [Basic workflow](./basic-workflow/README.md): the same tools on a trained model.
+- [Basic workflow](./basic-workflow/index.md): the same tools on a trained model.
 - [Examples](./examples.md): programs to copy from.
 - [Backends and features](./building-blocks/backends.md): run on a GPU.

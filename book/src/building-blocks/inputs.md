@@ -32,7 +32,7 @@ fn padded_batch<B: Backend>(device: &B::Device) -> CausalLmInput<B> {
 ```
 
 With a tokenizer, `encode_batch(...)` followed by `to_causal_input(&device)` builds
-the same thing ([Working with checkpoints](../checkpoints/README.md)).
+the same thing ([Working with checkpoints](../checkpoints/index.md)).
 
 Padding may be on either side. Padded tokens take no part in attention, and
 positions count only real tokens unless you pass `position_ids`.

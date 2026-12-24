@@ -31,7 +31,8 @@ python3 scripts/check_release.py --gate guides
 ```
 
 It also finds broken links, missing anchors, and chapters that `SUMMARY.md` does not
-list.
+list. Name a section's first page `index.md`; mdBook breaks links to a chapter
+called `README.md`.
 
 ## Output and figures
 
@@ -40,9 +41,9 @@ update every place that quotes it:
 
 | Example | Quoted in |
 | --- | --- |
-| `guide` | All [Basic workflow](./basic-workflow/README.md) chapters |
+| `guide` | All [Basic workflow](./basic-workflow/index.md) chapters |
 | `compare_mixers` | [Comparing architectures](./comparing-architectures.md) |
-| `llama_generate`, `logit_lens`, `steering` | [Working with checkpoints](./checkpoints/README.md) |
+| `llama_generate`, `logit_lens`, `steering` | [Working with checkpoints](./checkpoints/index.md) |
 
 `guide` writes its two figures to `target/guide/`; copy them to `book/src/images/`.
 
