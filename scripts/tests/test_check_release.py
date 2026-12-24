@@ -4,6 +4,7 @@ import importlib.util
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -1017,13 +1018,60 @@ class ReleaseGateTests(unittest.TestCase):
     def test_repository_guides_mark_every_fragment_consistently(self):
         """Every Rust block of every gated guide is compiled; markers and contexts match."""
 
-        for guide in GATES.GUIDES:
+        for guide in GATES.gated_guides(GATES.CRATE):
             with self.subTest(guide=guide):
                 text = (GATES.CRATE / guide).read_text()
                 _, compiled = GATES.guide_doctests(text)
                 blocks = [line for line in text.split("\n") if line.strip().startswith("```rust")]
                 self.assertEqual(compiled, len([block for block in blocks if "ignore" not in block]))
-                self.assertGreater(compiled, 0)
+                if guide in GATES.GUIDES:
+                    self.assertGreater(compiled, 0)
+
+    def test_repository_book_is_consistent(self):
+        """Every include, link, and chapter of the book resolves."""
+
+        checked = GATES.check_book(GATES.CRATE)
+        self.assertGreater(checked["chapters"], 20)
+        self.assertGreater(checked["includes"], 10)
+        self.assertGreater(checked["links"], 50)
+
+    def test_book_uncompiled_blocks_only_include_example_code(self):
+        """A chapter's ``rust,ignore`` block holds nothing but an include, whose file CI compiles."""
+
+        for path in (GATES.CRATE / GATES.BOOK).rglob("*.md"):
+            for body in re.findall(r"^```rust,ignore\n(.*?)^```$", path.read_text(), re.MULTILINE | re.DOTALL):
+                with self.subTest(chapter=path.name, body=body):
+                    self.assertRegex(body, r"\A\{\{#include (\.\./)+examples/[\w/]+\.rs(:[\w-]+)?\}\}\n\Z")
+
+    def test_book_check_reports_what_mdbook_ignores(self):
+        """Missing anchors, files, headings, and unlisted chapters all fail."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory)
+            root = crate / GATES.BOOK
+            root.mkdir(parents=True)
+            (crate / "code.rs").write_text("// ANCHOR: whole\nfn f() {}\n// ANCHOR_END: whole\n// ANCHOR: open\n")
+            (root / "SUMMARY.md").write_text("# Summary\n\n- [One](./one.md)\n")
+            good = ("# One\n\n## A `b` c?\n\n[self](#a-b-c) [code](" + GATES.REPOSITORY_FILES + "code.rs) "
+                    "[web](https://example.com/x)\n\n```rust,ignore\n{{#include ../../code.rs:whole}}\n```\n")
+            (root / "one.md").write_text(good)
+            self.assertEqual(GATES.check_book(crate), {"chapters": 1, "includes": 1, "links": 3})
+            for addition, message in (
+                ("{{#include ../../code.rs:open}}", "no complete anchor 'open'"),
+                ("{{#include ../../gone.rs}}", "gone.rs does not exist"),
+                ("[x](two.md)", "two.md does not exist"),
+                ("[x](#missing)", "names no heading"),
+                ("[x](" + GATES.REPOSITORY_FILES + "gone.md)", "gone.md does not exist"),
+                ('<img src="gone.svg">', "gone.svg does not exist"),
+            ):
+                with self.subTest(message=message):
+                    (root / "one.md").write_text(good + addition + "\n")
+                    with self.assertRaisesRegex(ValueError, message):
+                        GATES.check_book(crate)
+            (root / "one.md").write_text(good)
+            (root / "two.md").write_text("# Two\n")
+            with self.assertRaisesRegex(ValueError, "does not list two.md"):
+                GATES.check_book(crate)
 
     def test_guide_doctest_crate_depends_on_this_crate_by_path(self):
         """The scratch crate uses the source gate's features and this crate's lockfile."""
@@ -1050,9 +1098,12 @@ class ReleaseGateTests(unittest.TestCase):
             (crate / "Cargo.lock").write_text("version = 4\n")
             for guide in GATES.GUIDES:
                 (crate / guide).write_text("```rust\nfn complete() {}\n```\n")
+            (crate / "book/src/part").mkdir(parents=True)
+            (crate / "book/src/SUMMARY.md").write_text("- [One](part/one.md)\n")
+            (crate / "book/src/part/one.md").write_text("```rust\nfn complete() {}\n```\n")
             with mock.patch.object(GATES.subprocess, "run") as run:
                 summary = GATES.write_guide_doctests(crate, scratch, True)
-            self.assertEqual(summary["compiled_blocks"], len(GATES.GUIDES))
+            self.assertEqual(summary["compiled_blocks"], len(GATES.GUIDES) + 1)
             manifest = tomllib.loads((scratch / "Cargo.toml").read_text())
             dependency = manifest["dependencies"]["transformers"]
             self.assertEqual(dependency["package"], package_name)
@@ -1063,7 +1114,7 @@ class ReleaseGateTests(unittest.TestCase):
             self.assertIn("workspace", manifest)
             self.assertEqual((scratch / "Cargo.lock").read_text(), "version = 4\n")
             library = (scratch / "lib.rs").read_text()
-            for guide in GATES.GUIDES:
+            for guide in (*GATES.GUIDES, "book/src/SUMMARY.md", "book/src/part/one.md"):
                 self.assertIn(f'include_str!("guides/{guide}")', library)
                 self.assertTrue((scratch / "guides" / guide).is_file())
             command = run.call_args.args[0]

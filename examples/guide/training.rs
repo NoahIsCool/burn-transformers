@@ -2,8 +2,8 @@
 //!
 //! The objective is the mean cross entropy of every next token, in nats. It
 //! cannot reach zero, because the first copy of each sequence is random:
-//! guessing among 64 tokens costs at least `ln 64 = 4.16`. Reporting the first
-//! copy and the repeats separately shows when the model learns to copy.
+//! guessing among 64 tokens costs `ln 64 = 4.16`. Reporting the first copy and
+//! the repeats separately shows when the model learns to copy.
 
 use std::{fs, path::Path, time::Instant};
 

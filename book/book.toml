@@ -1,0 +1,24 @@
+[book]
+title = "The burn-transformers Book"
+description = "Train, inspect, and change transformers in Rust with Burn"
+language = "en"
+src = "src"
+
+[build]
+build-dir = "../target/book"
+
+[output.html]
+additional-css = ["custom.css"]
+default-theme = "light"
+preferred-dark-theme = "navy"
+mathjax-support = true
+site-url = "/burn-transformers/"
+git-repository-url = "https://github.com/NoahIsCool/burn-transformers"
+edit-url-template = "https://github.com/NoahIsCool/burn-transformers/edit/main/book/{path}"
+
+[output.html.playground]
+runnable = false # the playground has neither this crate nor Burn
+
+[output.html.fold]
+enable = true
+level = 1

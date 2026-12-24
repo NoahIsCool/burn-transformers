@@ -361,10 +361,80 @@ def guide_doctests(markdown: str) -> tuple[str, int]:
 
 
 GUIDES = ("README.md", "EXPERIMENTS.md", "TRAINING.md", "V0_2_INTERFACE.md")
+BOOK = "book/src"
+REPOSITORY_FILES = "https://github.com/NoahIsCool/burn-transformers/blob/main/"
+
+
+def gated_guides(crate: Path) -> list[str]:
+    """Name every Markdown file whose Rust blocks compile: the guides, then the book's chapters."""
+
+    return [*GUIDES, *sorted(path.relative_to(crate).as_posix() for path in (crate / BOOK).rglob("*.md"))]
+
+
+def heading_ids(markdown: str) -> set[str]:
+    """Return the fragment that mdBook and GitHub give each heading outside code fences."""
+
+    prose = re.sub(r"^(\s*)```.*?^\1```$", "", markdown, flags=re.MULTILINE | re.DOTALL)
+    titles = re.findall(r"^#{1,6} +(.+?) *$", prose, re.MULTILINE)
+    return {re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-") for title in titles}
+
+
+def check_book(crate: Path) -> dict:
+    """Check what mdBook renders wrongly without failing its build.
+
+    mdBook turns an include of a missing anchor into an empty code block and
+    keeps a broken link as it is. This check therefore requires that
+
+    - ``{{#include PATH:ANCHOR}}`` names an existing file that opens and closes
+      that anchor;
+    - a relative link names an existing file, and a fragment one of its
+      headings;
+    - a link to a file of this repository on GitHub names a file that exists;
+    - ``SUMMARY.md`` lists every chapter, because mdBook skips the others.
+
+    Returns the number of checked includes, links, and chapters.
+    """
+
+    root, problems, includes, links = crate / BOOK, [], 0, 0
+    chapters = sorted(root.rglob("*.md"))
+    for chapter in chapters:
+        text, name = chapter.read_text(), chapter.relative_to(crate).as_posix()
+        for path, anchor in re.findall(r"\{\{#include ([^:}\s]+)(?::([\w-]+))?\}\}", text):
+            includes += 1
+            source = chapter.parent / path
+            if not source.is_file():
+                problems.append(f"{name}: included file {path} does not exist")
+            elif anchor and any(not re.search(rf"\b{marker}: {re.escape(anchor)}\b(?!-)", source.read_text())
+                                for marker in ("ANCHOR", "ANCHOR_END")):
+                problems.append(f"{name}: {path} has no complete anchor {anchor!r}")
+        prose = re.sub(r"^(\s*)```.*?^\1```$", "", text, flags=re.MULTILINE | re.DOTALL)
+        for target in re.findall(r"\]\(([^)\s]+)\)", prose) + re.findall(r'<img [^>]*src="([^"]+)"', prose):
+            if target.startswith(REPOSITORY_FILES):
+                path, base = target.removeprefix(REPOSITORY_FILES), crate
+            elif re.match(r"[a-z]+:", target):
+                continue
+            else:
+                path, base = target, chapter.parent
+            links += 1
+            path, _, fragment = path.partition("#")
+            file = base / path if path else chapter
+            if not file.exists():
+                problems.append(f"{name}: link target {target} does not exist")
+            elif fragment and file.suffix == ".md" and fragment not in heading_ids(file.read_text()):
+                problems.append(f"{name}: {target} names no heading")
+    if chapters:
+        summary = (root / "SUMMARY.md").read_text()
+        for chapter in chapters:
+            path = chapter.relative_to(root).as_posix()
+            if path != "SUMMARY.md" and not re.search(rf"\]\((?:\./)?{re.escape(path)}\)", summary):
+                problems.append(f"SUMMARY.md does not list {path}")
+    if problems:
+        raise ValueError("the book is inconsistent:\n" + "\n".join(problems))
+    return {"chapters": max(len(chapters) - 1, 0), "includes": includes, "links": links}
 
 
 def write_guide_doctests(crate: Path, directory: Path, offline: bool) -> dict:
-    """Write a scratch crate whose doctests are the Rust blocks of the guides.
+    """Write a scratch crate whose doctests are the Rust blocks of the guides and the book.
 
     The crate depends on this one by path with the source gate's features, as
     a downstream user would, and starts from a copy of this crate's lockfile.
@@ -377,7 +447,6 @@ def write_guide_doctests(crate: Path, directory: Path, offline: bool) -> dict:
     """
 
     directory.mkdir(parents=True)
-    (directory / "guides").mkdir()
     features = ", ".join(f'"{feature}"' for feature in f"{FEATURES},train".split(","))
     manifest = tomllib.loads((crate / "Cargo.toml").read_text())
     burn = manifest["dependencies"]["burn"]["version"]
@@ -390,8 +459,9 @@ def write_guide_doctests(crate: Path, directory: Path, offline: bool) -> dict:
         f"features = [{features}] }}\n\n[workspace]\n"
     )
     items, counts = [], {}
-    for guide in GUIDES:
+    for guide in gated_guides(crate):
         rewritten, counts[guide] = guide_doctests((crate / guide).read_text())
+        (directory / "guides" / guide).parent.mkdir(parents=True, exist_ok=True)
         (directory / "guides" / guide).write_text(rewritten)
         name = "".join(part.capitalize() for part in re.split(r"[^A-Za-z0-9]+", guide.removesuffix(".md")) if part)
         items.append(f"/// Doctests generated from `{guide}`.\n#[doc = include_str!(\"guides/{guide}\")]\npub struct {name};\n")
@@ -403,7 +473,7 @@ def write_guide_doctests(crate: Path, directory: Path, offline: bool) -> dict:
     subprocess.run(["cargo", "metadata", "--format-version", "1", "--manifest-path", str(directory / "Cargo.toml")]
                    + (["--offline"] if offline else []), check=True, stdout=subprocess.DEVNULL,
                    stderr=subprocess.PIPE, text=True)
-    return {"guides": counts, "compiled_blocks": sum(counts.values())}
+    return {"guides": counts, "compiled_blocks": sum(counts.values()), "book": check_book(crate)}
 
 
 def verus_harnesses(crate: Path) -> list[Path]:

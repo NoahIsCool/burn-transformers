@@ -81,8 +81,10 @@ impl RepeatedBatch {
             .collect::<Vec<_>>();
         Tensor::from_data(TensorData::new(mask, [self.rows.len(), TOKENS]), device)
     }
-    // ANCHOR_END: tensors
+}
+// ANCHOR_END: tensors
 
+impl RepeatedBatch {
     /// All token IDs as `[batch, TOKENS + 1]`.
     fn ids<B: Backend>(&self, device: &B::Device) -> Tensor<B, 2, Int> {
         let shape = [self.rows.len(), TOKENS + 1];

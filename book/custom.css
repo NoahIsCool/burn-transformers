@@ -1,0 +1,4 @@
+/* Wide enough for rustfmt's 100-column lines without horizontal scrolling. */
+:root {
+    --content-max-width: 900px;
+}
