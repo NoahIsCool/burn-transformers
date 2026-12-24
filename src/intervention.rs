@@ -111,12 +111,14 @@ mod engine;
 mod entry;
 mod pass;
 mod selection;
+mod sequence;
 mod validity;
 mod window;
 
-pub use engine::{Capture, DynamicActivation, DynamicCapture, Hooks};
-pub use pass::{KeyAxis, PassLayout, SequencePlan, Site};
+pub use engine::{Capture, DynamicActivation, DynamicCapture, Hooks, Unreached};
+pub use pass::{KeyAxis, PassLayout, Site};
 use selection::unit_range;
+pub use sequence::SequencePlan;
 pub use validity::PointValidity;
 use window::OPEN_END;
 
@@ -160,6 +162,25 @@ impl Axis {
     pub const EXPERT_SLOT: Self = Self::Other("expert_slot");
 }
 
+/// Which positions of a point index a fixed source instead of the processed sequence.
+///
+/// An encoder-decoder model works on two texts. The *source* is complete before
+/// the decoder starts; the decoder's *sequence* grows with every generated token.
+/// Token 3 of an encoder state is a source token, and token 3 of a decoder state
+/// is a token of the sequence. In a decoder-only model everything belongs to the
+/// sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SourceAxes {
+    /// Tokens, queries, and keys all belong to the processed sequence.
+    #[default]
+    None,
+    /// Queries belong to the sequence and keys to the source, as in cross-attention patterns.
+    Keys,
+    /// Every position belongs to the source, as in encoder states and in the
+    /// keys and values that cross attention projects from them.
+    All,
+}
+
 /// Discoverable description of a computation point, independent of tensor rank.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PointInfo {
@@ -167,6 +188,8 @@ pub struct PointInfo {
     pub name: String,
     /// Dimension meanings in their actual tensor order.
     pub axes: Vec<Axis>,
+    /// Which of these positions belong to a fixed source, such as an encoder's text.
+    pub source: SourceAxes,
 }
 
 impl PointInfo {
@@ -222,8 +245,27 @@ impl<const D: usize> Point<D> {
             info: PointInfo {
                 name: name.into(),
                 axes: axes.into(),
+                source: SourceAxes::None,
             },
         }
+    }
+
+    /// Declares which positions of this point belong to a fixed source.
+    ///
+    /// Custom models need it only for activations over a second text (or image)
+    /// that is complete before generation starts:
+    ///
+    /// ```
+    /// use transformers::intervention::{Axis, Point, SourceAxes};
+    ///
+    /// let axes = [Axis::Batch, Axis::Token, Axis::Channel];
+    /// let patches = Point::custom("vision.hidden", axes).with_source(SourceAxes::All);
+    /// assert_eq!(patches.info().source, SourceAxes::All);
+    /// ```
+    #[must_use]
+    pub fn with_source(mut self, source: SourceAxes) -> Self {
+        self.info.source = source;
+        self
     }
 
     /// Return the point's semantic name and axis layout for discovery.
@@ -231,7 +273,7 @@ impl<const D: usize> Point<D> {
         self.info.clone()
     }
 
-    /// Select one token while preserving its length-one dimension.
+    /// Select one token (one query token of an attention matrix), preserving its length-one dimension.
     pub fn token(&self, index: usize) -> Selection<D> {
         Selection::from(self).token(index)
     }
@@ -319,18 +361,23 @@ impl<const D: usize> Selection<D> {
         self.slices.push((axis, half_open(&range)));
         self
     }
-    /// Select one token.
+    /// Select one token (one query token of an attention matrix).
     pub fn token(self, index: usize) -> Self {
-        self.one(Axis::Token, index)
+        let axis = self.token_axis();
+        self.one(axis, index)
     }
     /// Select a contiguous range of tokens (query tokens of an attention matrix); it may be open.
     pub fn tokens(self, range: impl RangeBounds<usize>) -> Self {
-        let axis = if self.point.info.axes.contains(&Axis::Query) {
+        let axis = self.token_axis();
+        self.slice(axis, range)
+    }
+    /// Returns the axis that lists the tokens this point computes: queries of an attention matrix.
+    fn token_axis(&self) -> Axis {
+        if self.point.info.axes.contains(&Axis::Query) {
             Axis::Query
         } else {
             Axis::Token
-        };
-        self.slice(axis, range)
+        }
     }
     /// Select a contiguous range of attended keys; it may be open.
     pub fn keys(self, range: impl RangeBounds<usize>) -> Self {
@@ -401,13 +448,21 @@ impl Stack {
             Self::Decoder => "decoder",
         }
     }
+    /// Builds a point of this stack; all tokens of an encoder belong to the source.
+    fn point<const D: usize>(self, name: &str, axes: [Axis; D]) -> Point<D> {
+        let source = match self {
+            Self::Encoder => SourceAxes::All,
+            Self::Decoder => SourceAxes::None,
+        };
+        Point::custom(format!("{}.{name}", self.name()), axes).with_source(source)
+    }
     /// Embedded tokens entering the stack, `[batch, token, channel]`.
     pub fn embedding(self) -> Point<3> {
-        hidden_point(format!("{}.embedding", self.name()))
+        self.point("embedding", HIDDEN)
     }
     /// Final normalized states, before any task head, `[batch, token, channel]`.
     pub fn final_norm(self) -> Point<3> {
-        hidden_point(format!("{}.final_norm", self.name()))
+        self.point("final_norm", HIDDEN)
     }
 
     /// Address layer `index` of this stack; `Stack::Decoder.layer(i) == Layer::decoder(i)`.
@@ -417,6 +472,13 @@ impl Stack {
 }
 
 // Built-in layer and attention point catalogs.
+
+/// Axes of a hidden state.
+const HIDDEN: [Axis; 3] = [Axis::Batch, Axis::Token, Axis::Channel];
+/// Axes of a projection split into attention heads.
+const PER_HEAD: [Axis; 4] = [Axis::Batch, Axis::Head, Axis::Token, Axis::Channel];
+/// Axes of attention scores and probabilities.
+const LINKS: [Axis; 4] = [Axis::Batch, Axis::Head, Axis::Query, Axis::Key];
 
 /// Address a zero-based layer without knowing its checkpoint parameter names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,11 +494,17 @@ macro_rules! hidden_points {
     ($($method:ident => ($suffix:literal, $doc:literal)),* $(,)?) => {$ (
         /// The returned axes are `[batch, token, channel]`; token and channel selections preserve rank.
         #[doc = $doc]
-        pub fn $method(self) -> Point<3> { hidden_point(format!("{}.layers.{}.{}", self.stack.name(), self.index, $suffix)) }
+        pub fn $method(self) -> Point<3> { self.point($suffix, HIDDEN) }
     )*};
 }
 
 impl Layer {
+    /// Builds the point `<stack>.layers.<index>.<suffix>`.
+    fn point<const D: usize>(self, suffix: &str, axes: [Axis; D]) -> Point<D> {
+        self.stack
+            .point(&format!("layers.{}.{suffix}", self.index), axes)
+    }
+
     /// Return the stack containing this layer.
     pub const fn stack(self) -> Stack {
         self.stack
@@ -506,8 +574,8 @@ impl Layer {
     /// experts run and their mixture weights. The last axis is [`Axis::EXPERT`].
     /// Dense layers do not emit this point.
     pub fn router_logits(self) -> Point<3> {
-        Point::custom(
-            self.mlp_point_name("router_logits"),
+        self.point(
+            "mlp.router_logits",
             [Axis::Batch, Axis::Token, Axis::EXPERT],
         )
     }
@@ -519,8 +587,8 @@ impl Layer {
     /// decreasing router-score order ([`Axis::EXPERT_SLOT`]). Edits rescale each
     /// selected expert's contribution without changing which experts run.
     pub fn router_weights(self) -> Point<3> {
-        Point::custom(
-            self.mlp_point_name("router_weights"),
+        self.point(
+            "mlp.router_weights",
             [Axis::Batch, Axis::Token, Axis::EXPERT_SLOT],
         )
     }
@@ -530,19 +598,14 @@ impl Layer {
     /// Emitted by DeepSeek-V2/V3 before the always-active shared experts are
     /// added, so edits reach only the routed branch.
     pub fn routed_output(self) -> Point<3> {
-        hidden_point(self.mlp_point_name("routed_output"))
+        self.point("mlp.routed_output", HIDDEN)
     }
 
     /// Output of the always-active shared experts, `[batch, token, channel]`.
     ///
     /// Emitted by DeepSeek-V2/V3 before it is added to [`Self::routed_output`].
     pub fn shared_output(self) -> Point<3> {
-        hidden_point(self.mlp_point_name("shared_output"))
-    }
-
-    /// Names a point beside this layer's built-in MLP points: `<stack>.layers.<index>.mlp.<suffix>`.
-    fn mlp_point_name(self, suffix: &str) -> String {
-        format!("{}.layers.{}.mlp.{suffix}", self.stack.name(), self.index)
+        self.point("mlp.shared_output", HIDDEN)
     }
 
     /// Address projected self-attention tensors in this layer.
@@ -561,11 +624,6 @@ impl Layer {
     }
 }
 
-/// Constructs a hidden-state point with `[batch, token, channel]` axis semantics.
-fn hidden_point(name: String) -> Point<3> {
-    Point::custom(name, [Axis::Batch, Axis::Token, Axis::Channel])
-}
-
 /// Typed attention points; only advertise points the executing model can expose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionPoints {
@@ -576,66 +634,47 @@ pub struct AttentionPoints {
 }
 
 impl AttentionPoints {
+    /// Builds a point of this attention; `cross` tells which positions cross attention takes from the source.
+    fn point<const D: usize>(self, suffix: &str, axes: [Axis; D], cross: SourceAxes) -> Point<D> {
+        if self.cross {
+            let point = self.layer.point(&format!("cross_attention.{suffix}"), axes);
+            point.with_source(cross)
+        } else {
+            self.layer.point(&format!("attention.{suffix}"), axes)
+        }
+    }
+
     /// Normalized compressed key/value states before MLA expansion, `[batch, token, latent]`.
     pub fn kv_latent(self) -> Point<3> {
-        hidden_point(format!(
-            "{}.kv_latent",
-            self.query().info().name.trim_end_matches(".query")
-        ))
+        self.point("kv_latent", HIDDEN, SourceAxes::All)
     }
 
     /// Normalized optional query bottleneck before MLA query expansion, `[batch, token, latent]`.
     pub fn query_latent(self) -> Point<3> {
-        hidden_point(format!(
-            "{}.query_latent",
-            self.query().info().name.trim_end_matches(".query")
-        ))
+        self.point("query_latent", HIDDEN, SourceAxes::None)
     }
 
-    /// Builds a self/cross-attention point with explicit rank-four axis semantics.
-    fn point(self, suffix: &str, axes: [Axis; 4]) -> Point<4> {
-        Point::custom(
-            format!(
-                "{}.layers.{}.{}.{}",
-                self.layer.stack.name(),
-                self.layer.index,
-                if self.cross {
-                    "cross_attention"
-                } else {
-                    "attention"
-                },
-                suffix
-            ),
-            axes,
-        )
-    }
     /// Queries entering attention, after caller-applied normalization and position transforms.
     pub fn query(self) -> Point<4> {
-        self.point(
-            "query",
-            [Axis::Batch, Axis::Head, Axis::Token, Axis::Channel],
-        )
+        self.point("query", PER_HEAD, SourceAxes::None)
     }
     /// Keys entering attention after caller-applied transforms: native KV heads
     /// for grouped-query attention, expanded heads for multi-head latent attention.
     pub fn key(self) -> Point<4> {
-        self.point("key", [Axis::Batch, Axis::Head, Axis::Token, Axis::Channel])
+        self.point("key", PER_HEAD, SourceAxes::All)
     }
     /// Values entering attention: native KV heads for grouped-query attention,
     /// expanded heads for multi-head latent attention.
     pub fn value(self) -> Point<4> {
-        self.point(
-            "value",
-            [Axis::Batch, Axis::Head, Axis::Token, Axis::Channel],
-        )
+        self.point("value", PER_HEAD, SourceAxes::All)
     }
     /// Scaled/softcapped scores, before additive bias and exclusion masks.
     pub fn scores(self) -> Point<4> {
-        self.point("scores", [Axis::Batch, Axis::Head, Axis::Query, Axis::Key])
+        self.point("scores", LINKS, SourceAxes::Keys)
     }
     /// Attention probabilities after softmax and exclusions; see the executing method's edit constraints.
     pub fn pattern(self) -> Point<4> {
-        self.point("pattern", [Axis::Batch, Axis::Head, Axis::Query, Axis::Key])
+        self.point("pattern", LINKS, SourceAxes::Keys)
     }
     /// Probability mass each query row assigns to a learned attention sink, `[batch, head, query]`.
     ///
@@ -646,21 +685,16 @@ impl AttentionPoints {
     /// it with [`Hooks::apply_sink_probability`] only where sinks exist and
     /// list it in their catalogs only then.
     pub fn sink_probability(self) -> Point<3> {
-        Point::custom(
-            format!(
-                "{}.sink_probability",
-                self.query().info().name.trim_end_matches(".query")
-            ),
+        self.point(
+            "sink_probability",
             [Axis::Batch, Axis::Head, Axis::Query],
+            SourceAxes::None,
         )
     }
 
     /// Per-query-head context before output gating and output projection.
     pub fn head_context(self) -> Point<4> {
-        self.point(
-            "head_context",
-            [Axis::Batch, Axis::Head, Axis::Token, Axis::Channel],
-        )
+        self.point("head_context", PER_HEAD, SourceAxes::None)
     }
     /// Catalog the six attention points, without claiming a model supports them.
     ///

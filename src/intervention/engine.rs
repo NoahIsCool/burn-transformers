@@ -21,7 +21,7 @@
 
 use std::{
     borrow::Cow,
-    ops::Range,
+    fmt,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -32,11 +32,12 @@ use burn::tensor::{
 
 use super::{
     AttentionPoints, Axis, KeyAxis, PassLayout, Point, PointInfo, PointValidity, Selection,
-    SequencePlan, Site,
-    capture::{Finished, Saved},
+    SequencePlan, Site, SourceAxes,
+    capture::{Finished, JoinPlan, Saved},
     emission::{AxisConversion, Emission, Frame},
-    entry::{Action, CaptureState, Entry},
-    window::{OPEN_END, window_part, within_limit},
+    entry::{Action, CaptureState, Entry, range_text},
+    sequence::Sequence,
+    window::{OPEN_END, is_due},
 };
 use crate::{Error, Result};
 
@@ -93,6 +94,31 @@ impl<B: Backend> DynamicActivation<B> {
     }
 }
 
+/// An action whose selected tokens or keys a sequence did not reach; see [`Hooks::unreached`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unreached {
+    /// Point at which the action was registered.
+    pub point: PointInfo,
+    /// Axis on which the sequence ended too early: tokens, queries, or keys.
+    pub axis: Axis,
+    /// First selected column.
+    pub start: usize,
+    /// End of the selection, or `None` when it is open, as in `7..`.
+    pub end: Option<usize>,
+}
+
+impl fmt::Display for Unreached {
+    /// Names the point, the axis, and the selection as it was written.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let selection = range_text(&(self.start..self.end.unwrap_or(OPEN_END)));
+        write!(
+            formatter,
+            "{}: {:?} selection {selection}",
+            self.point.name, self.axis
+        )
+    }
+}
+
 /// Next hook-collection identity used to reject captures belonging to another owner.
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
@@ -101,13 +127,11 @@ struct Scope<B: Backend> {
     /// Registration count fixed by preflight to detect mid-run additions.
     registered: usize,
     /// The sequence that several passes process, or `None` for a single pass.
-    sequence: Option<SequencePlan<B>>,
+    sequence: Option<Sequence<B>>,
     /// Whether a model pass is executing.
     executing: bool,
     /// Zero-based number of the executing pass, or of the next one.
     pass: usize,
-    /// Columns of the sequence processed or skipped before the executing pass.
-    offset: usize,
     /// Token layout of the executing pass; `None` when tensors have the input's own layout.
     layout: Option<PassLayout<B>>,
     /// Keys read by the executing attention of a cached pass.
@@ -128,7 +152,7 @@ pub struct Hooks<'a, B: Backend> {
     /// The active execution scope, if any.
     scope: Option<Scope<B>>,
     /// Actions of the latest sequence whose selected columns were not all processed.
-    unreached: Vec<usize>,
+    unreached: Vec<Unreached>,
 }
 
 impl<B: Backend> Default for Hooks<'_, B> {
@@ -368,8 +392,8 @@ impl<'a, B: Backend> Hooks<'a, B> {
     ///
     /// `tensor` covers the whole selection. In a generation every pass takes the
     /// tokens (and attention keys) it holds, so a capture of one generation
-    /// can be replayed into another. A donor for an unbounded selection may end
-    /// earlier than the sequence; reaching a token beyond it is an error.
+    /// can be replayed into another. A donor for an open selection may be longer
+    /// than the sequence turns out to be; reaching a token beyond it is an error.
     pub fn replace<const D: usize>(
         &mut self,
         selection: impl Into<Selection<D>>,
@@ -402,19 +426,15 @@ impl<B: Backend> Hooks<'_, B> {
         })
     }
 
-    /// Actions of the latest generation whose selected tokens were not all processed.
+    /// Actions of the latest generation whose selected tokens or keys were not all processed.
     ///
     /// A generation can stop before it reaches a token that an experiment
     /// selected. Its other results stay valid; this lists the actions that saw
-    /// only part of their selection, or none of it, with the selected columns.
-    /// Reading such a capture is an error. The last generated token is never fed
-    /// back to the model, so its column is never processed.
-    pub fn unreached(&self) -> Vec<(PointInfo, Range<usize>)> {
-        self.unreached
-            .iter()
-            .filter_map(|&index| self.entries.get(index))
-            .map(|entry| (entry.point.clone(), entry.selected_columns()))
-            .collect()
+    /// only part of their selection, or none of it. Reading such a capture is an
+    /// error. The last generated token is never fed back to the model, so its
+    /// column is never processed.
+    pub fn unreached(&self) -> &[Unreached] {
+        &self.unreached
     }
 
     /// Looks up a finished capture by owner and entry, rejecting foreign or unrun handles.
@@ -483,27 +503,21 @@ impl<B: AutodiffBackend> Hooks<'_, B> {
         gradients: &B::Gradients,
     ) -> Result<Tensor<B::InnerBackend, D>> {
         let (point, finished) = self.finished(capture.owner, capture.entry)?;
-        if finished.probes.is_empty() {
+        if let Action::Capture { detach: true, .. } = &self.entries[capture.entry].action {
             return Err(Error::configuration(
                 &point.name,
                 "no gradient was recorded; register the point with capture_with_grad",
             ));
         }
-        let reached = core::cell::Cell::new(false);
-        let plan = self.entries[capture.entry].join_plan();
-        let joined = finished.join_probes(&point.name, &plan, |part| {
-            let gradient = part.probe.as_ref().and_then(|probe| probe.grad(gradients));
-            reached.set(reached.get() || gradient.is_some());
-            Ok(gradient)
-        })?;
-        if !reached.get() {
-            return Err(Error::configuration(
-                &point.name,
-                "no gradient reached the activation; these gradients belong to a loss that does not depend on it",
-            ));
-        }
-        joined
-            .and_then(|saved| saved.to_tensor())
+        finished
+            .gradient(&point.name, |probe| probe.grad(gradients))?
+            .ok_or_else(|| {
+                Error::configuration(
+                    &point.name,
+                    "no gradient reached the activation; these gradients belong to a loss that does not depend on it",
+                )
+            })?
+            .to_tensor()
             .ok_or_else(|| Error::configuration(&point.name, "capture rank mismatch"))
     }
 }
@@ -589,13 +603,13 @@ impl<B: Backend> Hooks<'_, B> {
         layout: impl FnOnce() -> Result<PassLayout<B>>,
         forward: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        self.check_between_passes()?;
+        let sequence = self.between_passes()?;
         let layout = layout()?;
         let columns = layout.columns();
-        self.check_reach(columns)?;
+        sequence.begin(&layout)?;
         let output = self.execute(Some(layout), forward)?;
+        self.between_passes()?.advance(columns)?;
         if let Some(scope) = &mut self.scope {
-            scope.offset += columns;
             scope.pass += 1;
         }
         Ok(output)
@@ -614,6 +628,11 @@ impl<B: Backend> Hooks<'_, B> {
     /// later keys, evicted keys of a sliding window, or padding; those entries
     /// read zero, although the *scores* of a stateless pass are nonzero there,
     /// before its causal mask.
+    ///
+    /// Every pass must use these hooks, and rows must keep their place: a pass
+    /// after a model call without hooks is refused, and so is one after a
+    /// truncated cache. Do not reorder the rows of the cache inside `body`. A
+    /// cache that already holds tokens is declared with [`SequencePlan::after`].
     ///
     /// Generation functions such as
     /// [`generate_causal_with_hooks`](crate::generation::generate_causal_with_hooks)
@@ -650,18 +669,18 @@ impl<B: Backend> Hooks<'_, B> {
     ///
     /// # Errors
     ///
-    /// Reports unknown points and malformed selections before `body` runs, and a
-    /// selection beyond the planned columns when its point is first emitted.
-    /// Returns the error of `body` or of a failed pass, and an error for a
-    /// requested point that no pass emitted. A selection the sequence did not
-    /// reach is not an error; see [`Self::unreached`].
+    /// Reports unknown points, malformed selections, and selections beyond the
+    /// planned columns before `body` runs. Returns the error of `body` or of a
+    /// failed pass, and an error for a pass that did not emit a requested point.
+    /// A selection the sequence did not reach is not an error; see
+    /// [`Self::unreached`].
     pub fn run_passes<T>(
         &mut self,
         points: Vec<PointInfo>,
-        plan: SequencePlan<B>,
+        plan: SequencePlan,
         body: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        self.open(&points, Vec::new(), Some(plan))?;
+        self.open(&points, Vec::new(), Some(&plan))?;
         match body(self) {
             Ok(output) => {
                 self.close()?;
@@ -688,12 +707,7 @@ impl<B: Backend> Hooks<'_, B> {
         if self.entries.is_empty() {
             return Ok(());
         }
-        self.check_between_passes()?;
-        self.check_reach(columns)?;
-        if let Some(scope) = &mut self.scope {
-            scope.offset += columns;
-        }
-        Ok(())
+        self.between_passes()?.advance(columns)
     }
 
     /// Declares the keys that attention reads while `attend` runs in a cached pass.
@@ -723,12 +737,22 @@ impl<B: Backend> Hooks<'_, B> {
         result
     }
 
+    /// Releases the results of an earlier scope, unless a scope is open.
+    ///
+    /// Entry points that validate their input before they open a scope call this
+    /// first, so that a failed call never leaves the captures of an earlier one.
+    pub(crate) fn discard_results(&mut self) {
+        if self.scope.is_none() {
+            self.release();
+        }
+    }
+
     /// Validates every registration and opens a scope; earlier results are released.
     fn open(
         &mut self,
         points: &[PointInfo],
         validity: Vec<PointValidity<B>>,
-        sequence: Option<SequencePlan<B>>,
+        plan: Option<&SequencePlan>,
     ) -> Result<()> {
         if self.scope.is_some() {
             return Err(Error::configuration(
@@ -737,6 +761,7 @@ impl<B: Backend> Hooks<'_, B> {
             ));
         }
         self.release();
+        let sequence = plan.map(Sequence::open).transpose()?;
         for (index, mask) in validity.iter().enumerate() {
             if !points.contains(&mask.point) {
                 return Err(Error::configuration(
@@ -754,7 +779,7 @@ impl<B: Backend> Hooks<'_, B> {
                 ));
             }
         }
-        for entry in &self.entries {
+        for entry in &mut self.entries {
             if !points.contains(&entry.point) {
                 return Err(Error::configuration(
                     &entry.point.name,
@@ -768,6 +793,7 @@ impl<B: Backend> Hooks<'_, B> {
                 ));
             }
             entry.validate_selection()?;
+            entry.enter(sequence.as_ref())?;
         }
         self.validity = validity;
         self.scope = Some(Scope {
@@ -775,7 +801,6 @@ impl<B: Backend> Hooks<'_, B> {
             sequence,
             executing: false,
             pass: 0,
-            offset: 0,
             layout: None,
             keys: None,
             failed: false,
@@ -784,25 +809,32 @@ impl<B: Backend> Hooks<'_, B> {
     }
 
     /// Runs one model pass of the open scope; a failure releases partial captures.
+    ///
+    /// The pass must emit every point of which it computes selected elements.
+    /// Points outside the sequence, such as the encoder's, may belong to another
+    /// pass; [`Self::finish`] looks for them at the end.
     fn execute<T>(
         &mut self,
         layout: Option<PassLayout<B>>,
         forward: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        let single = self
-            .scope
-            .as_ref()
-            .is_some_and(|scope| scope.sequence.is_none());
+        let mut single = true;
         if let Some(scope) = &mut self.scope {
+            single = scope.sequence.is_none();
             scope.executing = true;
             scope.layout = layout;
             for entry in &mut self.entries {
-                entry.expected |= scope.holds(entry);
+                entry.visited = false;
+                entry.expected = scope.holds(entry) && (single || entry.token.is_some());
             }
         }
         let result = forward(self).and_then(|output| {
             self.check_registration_count()?;
-            Ok(output)
+            let missed = |entry: &&Entry<'_, B>| entry.expected && !entry.visited;
+            match self.entries.iter().find(missed) {
+                Some(entry) => Err(unvisited(&entry.point)),
+                None => Ok(output),
+            }
         });
         if let Some(scope) = &mut self.scope {
             scope.executing = false;
@@ -828,7 +860,7 @@ impl<B: Backend> Hooks<'_, B> {
         finished
     }
 
-    /// Checks that every action was served, and turns recorded parts into captures.
+    /// Turns recorded parts into captures and lists the actions a sequence did not reach.
     fn finish(&mut self) -> Result<()> {
         self.check_registration_count()?;
         let Some(scope) = &self.scope else {
@@ -840,43 +872,40 @@ impl<B: Backend> Hooks<'_, B> {
                 "a pass of this sequence failed; its results are incomplete",
             ));
         }
-        let sequence = scope.sequence.is_some();
-        let total = scope.offset;
-        for (index, entry) in self.entries.iter_mut().enumerate() {
-            let selected = entry.selected_columns();
-            if entry.visits == 0 && entry.expected {
-                return Err(Error::configuration(
-                    &entry.point.name,
-                    "requested activation was not visited during this forward pass",
-                ));
-            }
-            // Only a token axis that belongs to the sequence can end too early.
-            let reached = !sequence
-                || entry.visits > 0 && (entry.token.is_none() || entry.source)
-                || within_limit(&selected, total);
-            if !reached {
-                self.unreached.push(index);
-            }
-            let plan = entry.join_plan();
-            let Action::Capture { state, .. } = &mut entry.action else {
+        let total = scope.sequence.as_ref().map(Sequence::offset);
+        for entry in &mut self.entries {
+            let missed = total.and_then(|total| Some((total, entry.unreached(total)?)));
+            if let Some((total, (axis, range))) = missed {
+                self.unreached.push(Unreached {
+                    point: entry.point.clone(),
+                    axis,
+                    start: range.start,
+                    end: (range.end != OPEN_END).then_some(range.end),
+                });
+                if let Action::Capture { state, .. } = &mut entry.action {
+                    *state = CaptureState::Unavailable(format!(
+                        "capture is unavailable; the sequence ended after {total} processed columns, before the end of its {axis:?} selection {}",
+                        range_text(&range)
+                    ));
+                }
                 continue;
-            };
-            let mut parts = state.take_parts();
-            let finished = if sequence {
-                Finished::from_parts(&entry.point.name, parts, &plan, total)?
-            } else {
-                parts.pop().and_then(Finished::from_part)
-            };
-            *state = match finished {
-                Some(finished) => CaptureState::Finished(finished),
-                None if reached => CaptureState::Unavailable(
-                    "capture is unavailable; the selected columns hold only padding that no pass processed"
-                        .into(),
-                ),
-                None => CaptureState::Unavailable(format!(
-                    "capture is unavailable; the sequence ended after {total} processed columns, before the selected {selected:?}"
-                )),
-            };
+            }
+            // Every pass has checked the tokens of the sequence. A point of the
+            // source needs only one pass that emits it.
+            if entry.token.is_none() && !entry.seen && scope.pass > 0 {
+                return Err(unvisited(&entry.point));
+            }
+            let plan = total.map_or_else(JoinPlan::default, |total| entry.join_plan(total));
+            if let Action::Capture { detach, state } = &mut entry.action {
+                let recording = state.take_recording();
+                *state = match recording.finish(&entry.point.name, plan, !*detach)? {
+                    Some(finished) => CaptureState::Finished(finished),
+                    None => CaptureState::Unavailable(
+                        "capture is unavailable; no pass processed a token, so the shape of its activation is unknown"
+                            .into(),
+                    ),
+                };
+            }
         }
         Ok(())
     }
@@ -888,7 +917,7 @@ impl<B: Backend> Hooks<'_, B> {
         self.release();
     }
 
-    /// Releases captured tensors and resets visit counts before a run or after failure.
+    /// Releases captured tensors and resets the accounting before a run or after failure.
     fn release(&mut self) {
         self.unreached.clear();
         for entry in &mut self.entries {
@@ -912,47 +941,33 @@ impl<B: Backend> Hooks<'_, B> {
         }
     }
 
-    /// Requires an open sequence whose previous pass ended without failure.
-    fn check_between_passes(&self) -> Result<()> {
-        let reason = match &self.scope {
+    /// Returns the open sequence, whose previous pass must have ended without failure.
+    fn between_passes(&mut self) -> Result<&mut Sequence<B>> {
+        let reason = match &mut self.scope {
+            Some(Scope {
+                sequence: Some(sequence),
+                executing: false,
+                failed: false,
+                ..
+            }) => return Ok(sequence),
             Some(scope) if scope.sequence.is_none() || scope.executing => {
                 "nested hook scopes are unsupported"
             }
-            Some(scope) if scope.failed => {
-                "an earlier pass of this sequence failed; start a new sequence"
-            }
-            Some(_) => return Ok(()),
+            Some(_) => "an earlier pass of this sequence failed; start a new sequence",
             None => {
                 "without a token there is no activation to act on; only a sequence processed inside Hooks::run_passes may contain such a pass"
             }
         };
         Err(Error::configuration("hooks.scope", reason))
     }
+}
 
-    /// Requires that `columns` more columns stay inside the planned sequence.
-    fn check_reach(&self, columns: usize) -> Result<()> {
-        let Some(scope) = &self.scope else {
-            return Ok(());
-        };
-        let limit = scope
-            .sequence
-            .as_ref()
-            .map_or(OPEN_END, |plan| plan.columns);
-        if scope
-            .offset
-            .checked_add(columns)
-            .is_none_or(|end| end > limit)
-        {
-            return Err(Error::configuration(
-                "hooks.sequence.columns",
-                format!(
-                    "a pass of {columns} columns after {} exceeds the planned {limit}",
-                    scope.offset
-                ),
-            ));
-        }
-        Ok(())
-    }
+/// Reports a point that a pass should have emitted.
+fn unvisited(point: &PointInfo) -> Error {
+    Error::configuration(
+        &point.name,
+        "requested activation was not visited during this forward pass",
+    )
 }
 
 // Emission: what model code calls at every computation point.
@@ -981,31 +996,16 @@ impl<B: Backend> Hooks<'_, B> {
         tensor: Tensor<B, D>,
         constraint: impl FnMut(Tensor<B, D>) -> Result<Tensor<B, D>>,
     ) -> Result<Tensor<B, D>> {
-        self.emit(point, tensor, false, constraint)
-    }
-
-    /// Emit a point whose tokens belong to a fixed source instead of the processed sequence.
-    ///
-    /// Cross attention projects its keys and values from the encoder once. Their
-    /// token index is a source column in every scope, and a generation captures
-    /// them whole.
-    pub fn apply_source<const D: usize>(
-        &mut self,
-        point: Point<D>,
-        tensor: Tensor<B, D>,
-    ) -> Result<Tensor<B, D>> {
-        self.emit(point, tensor, true, Ok)
+        self.emit(point, tensor, constraint)
     }
 
     /// Applies validity and then every matching action to one activation.
     ///
-    /// `source` says that the token axis is a fixed source. Conversions to
-    /// addresses are computed at most once between two edits.
+    /// Conversions to addresses are computed at most once between two edits.
     fn emit<const D: usize>(
         &mut self,
         point: Point<D>,
         tensor: Tensor<B, D>,
-        source: bool,
         mut constraint: impl FnMut(Tensor<B, D>) -> Result<Tensor<B, D>>,
     ) -> Result<Tensor<B, D>> {
         if self.entries.is_empty() && self.validity.is_empty() {
@@ -1026,7 +1026,7 @@ impl<B: Backend> Hooks<'_, B> {
         if !self.entries.iter().any(|entry| entry.point == point.info) {
             return Ok(stored);
         }
-        let frame = scope.frame(&point.info, stored.dims(), source)?;
+        let frame = scope.frame(&point.info, stored.dims(), &stored.device())?;
         let mut emission = Emission {
             frame: &frame,
             validity,
@@ -1036,7 +1036,8 @@ impl<B: Backend> Hooks<'_, B> {
         for entry in &mut self.entries {
             if entry.point == point.info {
                 emission.apply(entry, &mut constraint)?;
-                entry.visits += 1;
+                entry.visited = true;
+                entry.seen = true;
             }
         }
         Ok(emission.stored)
@@ -1099,16 +1100,22 @@ impl<B: Backend> Hooks<'_, B> {
 }
 
 impl<B: Backend> Scope<B> {
-    /// Whether the executing pass holds any of the entry's selected columns.
+    /// Whether the executing pass computes elements that the entry selects.
     ///
-    /// Outside a sequence, and over a fixed source, every action applies.
+    /// A single pass serves every action. A pass of a sequence serves those whose
+    /// tokens it holds; see [`is_due`].
     fn holds(&self, entry: &Entry<'_, B>) -> bool {
-        match (&self.sequence, &self.layout) {
-            (Some(_), Some(layout)) if !layout.is_source() => {
-                window_part(&entry.selected_columns(), self.offset, layout.columns()).is_some()
-            }
-            _ => true,
-        }
+        let (Some(sequence), Some(layout)) = (&self.sequence, &self.layout) else {
+            return true;
+        };
+        let (offset, columns) = (sequence.offset(), layout.columns());
+        is_due(
+            &entry.columns,
+            &entry.keys,
+            offset,
+            columns,
+            entry.is_unseen(),
+        )
     }
 
     /// Relates an activation of the executing pass to the addresses that actions use.
@@ -1116,61 +1123,72 @@ impl<B: Backend> Scope<B> {
     /// # Errors
     ///
     /// Returns [`Error::Intervention`] when a cached pass emits an attention
-    /// matrix without declaring its keys, or when an axis needs a conversion
-    /// but the point has no batch axis.
+    /// matrix without declaring its keys or an activation of another number of
+    /// tokens, or when an axis needs a conversion but the point has no batch axis.
     fn frame<const D: usize>(
         &self,
         point: &PointInfo,
         shape: [usize; D],
-        source: bool,
+        device: &B::Device,
     ) -> Result<Frame<'_, B>> {
-        let token = point.axes.iter().position(Axis::follows_tokens);
-        let key = point.axes.iter().position(|axis| *axis == Axis::Key);
-        let batch = || {
-            let batch = point.axes.iter().position(|axis| *axis == Axis::Batch);
-            batch.ok_or_else(|| {
-                Error::intervention(
-                    &point.name,
-                    "a pass with padded rows needs a batch axis to address this point",
-                )
-            })
-        };
-        let layout = self.layout.as_ref();
-        let source = source || layout.is_some_and(PassLayout::is_source);
+        let offset = self.sequence.as_ref().map_or(0, Sequence::offset);
         let mut frame = Frame {
             sequence: self.sequence.is_some(),
-            offset: self.offset,
-            limit: self.sequence.as_ref().map_or(OPEN_END, |plan| plan.columns),
-            source_tokens: source,
-            source_keys: source,
+            offset,
             pass: self.pass,
-            columns: layout.map_or(0, PassLayout::columns),
+            columns: self.layout.as_ref().map_or(0, PassLayout::columns),
             tokens: None,
             keys: None,
         };
-        let Some(layout) = layout.filter(|layout| !layout.is_source()) else {
+        let Some(layout) = &self.layout else {
             return Ok(frame);
         };
-        if let (Some(dimension), Some(view), false) = (token, &layout.tokens, source) {
-            frame.tokens = Some(AxisConversion {
-                view: Cow::Borrowed(view),
-                batch: batch()?,
-                dimension,
-            });
+        let axis = |wanted: &dyn Fn(&Axis) -> bool| {
+            let dimension = point.axes.iter().position(wanted)?;
+            Some((dimension, shape.get(dimension).copied().unwrap_or(0)))
+        };
+        let batch = || {
+            axis(&|axis| *axis == Axis::Batch)
+                .map(|(batch, _)| batch)
+                .ok_or_else(|| {
+                    Error::intervention(
+                        &point.name,
+                        "a pass with padded rows needs a batch axis to address this point",
+                    )
+                })
+        };
+        if let Some((dimension, tokens)) = axis(&Axis::follows_tokens)
+            && point.source != SourceAxes::All
+        {
+            if let Some(view) = layout.tokens() {
+                frame.tokens = Some(AxisConversion {
+                    view: Cow::Borrowed(view),
+                    batch: batch()?,
+                    dimension,
+                });
+            } else if tokens != layout.columns() {
+                return Err(Error::intervention(
+                    &point.name,
+                    format!(
+                        "a pass of {} columns emitted {tokens} tokens of this activation",
+                        layout.columns()
+                    ),
+                ));
+            }
         }
-        if let Some(dimension) = key {
+        if let Some((dimension, slots)) = axis(&|axis| *axis == Axis::Key)
+            && point.source == SourceAxes::None
+        {
             let Some(keys) = &self.keys else {
                 return Err(Error::intervention(
                     &point.name,
                     "the model did not declare which cached keys this attention reads",
                 ));
             };
-            frame.source_keys = keys.is_source();
             let (extent, columns) = match &self.sequence {
-                Some(plan) => (self.offset + layout.columns, plan.key_columns.as_ref()),
-                None => (layout.context, None),
+                Some(sequence) => (offset + layout.columns(), sequence.key_columns(device)),
+                None => (layout.context(), None),
             };
-            let slots = shape.get(dimension).copied().unwrap_or(0);
             if let Some(view) = keys.view(slots, extent, columns)? {
                 frame.keys = Some(AxisConversion {
                     view: Cow::Owned(view),

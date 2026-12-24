@@ -727,6 +727,8 @@ macro_rules! causal_registry {
                 options: &ForwardOptions,
                 hooks: &mut Hooks<'_, B>,
             ) -> Result<CausalLmOutput<B>> {
+                // Not every arm below reaches a model that would do this.
+                hooks.discard_results();
                 match (self, state) {
                     $(
                         (Self::$variant(model), AutoCausalDecodeState::$variant(state)) => {
@@ -754,6 +756,7 @@ macro_rules! causal_registry {
                 options: &ForwardOptions,
                 hooks: &mut Hooks<'_, B>,
             ) -> Result<CausalLmOutput<B>> {
+                hooks.discard_results();
                 match (self, state) {
                     $(
                         (Self::$variant(model), AutoCausalDecodeState::$variant(state)) => {
@@ -884,10 +887,13 @@ impl<B: Backend> AutoCausalLm<B> {
         reason = "called only from `cached_hooks: pending` registry entries, which may be none"
     )]
     fn cached_hooks_unavailable(&self) -> Error {
-        let supported = AutoCausalConfig::ALL
+        let supported = AutoCausalConfig::MODEL_TYPES
             .iter()
-            .filter(|family| family.supports_cached_hooks())
-            .map(|family| family.model_type())
+            .copied()
+            .filter(|model_type| {
+                AutoCausalConfig::from_model_type(model_type)
+                    .is_some_and(AutoCausalConfig::supports_cached_hooks)
+            })
             .collect::<Vec<_>>();
         Error::BackendCapability(format!(
             "hooks in cached passes are not implemented for model_type `{}`; run forward_with_hooks over the complete text instead, or use one of: {}",

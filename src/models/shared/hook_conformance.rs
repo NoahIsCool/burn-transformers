@@ -165,13 +165,7 @@ fn in_passes<B: Backend, M: HookedCausalLanguageModel<B>>(
     let batch = case.rows.len();
     let config = CacheConfig::new(batch, case.capacity)?;
     let mut state = model.new_decode_state_for(config, &device)?;
-    let plan = SequencePlan::with_prompt(
-        case.columns(),
-        &case.valid(0..case.prompt).concat(),
-        batch,
-        case.prompt,
-        &device,
-    )?;
+    let plan = SequencePlan::new(case.columns());
     hooks.run_passes(model.cached_activation_points()?, plan, |hooks| {
         let mut outputs = Vec::new();
         for columns in case.passes() {

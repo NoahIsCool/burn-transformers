@@ -192,33 +192,28 @@ impl StepLayout {
     /// Describes the block to the hook engine, which addresses input columns.
     ///
     /// Slot `t` of row `b` holds column `offset + t` of a sliced block and
-    /// column `sources[b, t]` of a gathered one. `context` is the number of
-    /// cache positions `max_b (L_b + n_b)` after the step.
+    /// column `sources[b, t]` of a gathered one, if it holds a token at all.
+    /// `lengths` are the committed lengths `L_b` before the step.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Configuration`] for indices beyond `i64`.
+    /// Returns the errors of [`PassLayout::compacted`], which a planned block
+    /// never causes: its columns increase within every row.
     pub(super) fn pass_layout<B: Backend>(
         &self,
-        context: usize,
+        lengths: &[usize],
         device: &B::Device,
     ) -> Result<PassLayout<B>> {
-        let dense = self.is_dense();
-        if dense && self.block == self.sequence {
-            return Ok(PassLayout::dense(self.sequence, context));
+        if self.is_dense() && self.block == self.sequence {
+            return Ok(PassLayout::dense(self.sequence, lengths));
         }
-        let columns = match &self.source {
-            BlockSource::Slice { offset } => (0..self.batch)
-                .flat_map(|_| *offset..*offset + self.block)
-                .collect(),
-            BlockSource::Gather { sources } => sources.clone(),
+        let column = |slot: usize| match &self.source {
+            BlockSource::Slice { offset } => offset + slot % self.block,
+            BlockSource::Gather { sources } => sources[slot],
         };
-        PassLayout::compacted(
-            self.sequence,
-            context,
-            int_tensor(&columns, [self.batch, self.block], device)?,
-            (!dense).then(|| self.slot_validity(device)),
-        )
+        let slots = self.valid.iter().enumerate();
+        let slots = slots.map(|(slot, valid)| valid.then(|| column(slot)));
+        PassLayout::compacted(self.sequence, slots.collect(), lengths, device)
     }
 
     /// Cuts the `[batch, Q]` token block, with token 0 in every padding slot.

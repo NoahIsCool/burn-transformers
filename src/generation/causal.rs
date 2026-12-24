@@ -217,19 +217,14 @@ where
     M: HookedCausalLanguageModel<B>,
     F: FnMut(GenerationToken) -> Result<()>,
 {
+    hooks.discard_results();
     let prepared = prepare_request(&request)?;
     if hooks.is_empty() {
         return generate(model, &mut Plain, request, prepared, on_token);
     }
-    let columns = request.prompt.token_ids.dims()[1];
-    let plan = SequencePlan::with_prompt(
-        // The last generated token is never fed back.
-        columns.saturating_add(request.generation.max_new_tokens.saturating_sub(1)),
-        &prepared.prompt_valid,
-        prepared.batch,
-        columns,
-        &request.prompt.token_ids.device(),
-    )?;
+    let prompt = request.prompt.token_ids.dims()[1];
+    let columns = prompt.saturating_add(request.generation.max_new_tokens);
+    let plan = SequencePlan::new(columns);
     hooks.run_passes(model.cached_activation_points()?, plan, |hooks| {
         generate(model, &mut Hooked(hooks), request, prepared, on_token)
     })

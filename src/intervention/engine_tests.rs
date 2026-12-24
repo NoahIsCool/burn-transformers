@@ -9,7 +9,7 @@ use std::{cell::RefCell, rc::Rc};
 
 use burn::{
     backend::Flex,
-    tensor::{Bool, Int, Tensor, TensorData},
+    tensor::{Bool, Tensor, TensorData},
 };
 use proptest::prelude::*;
 
@@ -169,26 +169,9 @@ impl Cache {
             .max()
             .unwrap_or(0);
         let layout = || {
-            let mut coordinates = Vec::new();
-            let mut flags = Vec::new();
-            for row in &slots {
-                for slot in 0..width {
-                    coordinates.push(row.get(slot).copied().unwrap_or(7) as i64);
-                    flags.push(slot < row.len());
-                }
-            }
-            PassLayout::compacted(
-                columns,
-                context,
-                Tensor::<Cpu, 2, Int>::from_data(
-                    TensorData::new(coordinates, [batch, width]),
-                    &Default::default(),
-                ),
-                Some(Tensor::<Cpu, 2, Bool>::from_data(
-                    TensorData::new(flags, [batch, width]),
-                    &Default::default(),
-                )),
-            )
+            let grid = slots.iter();
+            let grid = grid.flat_map(|row| (0..width).map(|slot| row.get(slot).copied()));
+            PassLayout::compacted(columns, grid.collect(), &past, &Default::default())
         };
         hooks.run_pass(catalog, layout, |hooks| {
             let mut values = Vec::new();
@@ -260,18 +243,9 @@ impl Cache {
 }
 
 /// Runs `rows` in passes of the given widths and returns outputs in stateless order.
-fn in_passes(
-    rows: &Rows,
-    prompt: usize,
-    widths: &[usize],
-    hooks: &mut Hooks<'_, Cpu>,
-) -> Result<Vec<f32>> {
+fn in_passes(rows: &Rows, widths: &[usize], hooks: &mut Hooks<'_, Cpu>) -> Result<Vec<f32>> {
     let (batch, columns) = (rows.len(), rows[0].len());
-    let valid: Vec<bool> = rows
-        .iter()
-        .flat_map(|row| row[..prompt].iter().map(Option::is_some))
-        .collect();
-    let plan = SequencePlan::with_prompt(columns, &valid, batch, prompt, &Default::default())?;
+    let plan = SequencePlan::new(columns);
     let mut cache = Cache::default();
     let mut output = vec![0.0; batch * columns];
     hooks.run_passes(catalog(), plan, |hooks| {
@@ -329,7 +303,7 @@ fn captures_over_passes_equal_one_stateless_pass() {
         read(hooks.get(&some_links).unwrap()),
     );
     for widths in [vec![6], vec![4, 1, 1], vec![1; 6], vec![2, 3, 1]] {
-        assert_eq!(in_passes(&rows, 4, &widths, &mut hooks).unwrap(), expected);
+        assert_eq!(in_passes(&rows, &widths, &mut hooks).unwrap(), expected);
         assert_eq!(hooks.get(&every_state).unwrap().dims(), [2, 6, 2]);
         assert_eq!(hooks.get(&some_links).unwrap().dims(), [2, 1, 4, 3]);
         let captured = (
@@ -360,7 +334,7 @@ fn edits_over_passes_equal_edits_of_one_stateless_pass() {
     let states = read(hooks.get(&after).unwrap());
     let links = read(hooks.get(&edited).unwrap());
     for widths in [vec![6], vec![4, 1, 1], vec![1; 6], vec![3, 3]] {
-        assert_eq!(in_passes(&rows, 4, &widths, &mut hooks).unwrap(), expected);
+        assert_eq!(in_passes(&rows, &widths, &mut hooks).unwrap(), expected);
         assert_eq!(read(hooks.get(&after).unwrap()), states);
         assert_eq!(read(hooks.get(&edited).unwrap()), links);
     }
@@ -376,7 +350,7 @@ fn callbacks_receive_their_place_in_the_sequence() {
         log.borrow_mut()
             .push((site.pass, site.columns.clone(), states.dims()[1]));
     });
-    let _output = in_passes(&fixture(), 4, &[2, 2, 1, 1], &mut hooks).unwrap();
+    let _output = in_passes(&fixture(), &[2, 2, 1, 1], &mut hooks).unwrap();
     assert_eq!(
         *seen.borrow(),
         [(1, 3..4, 1), (2, 4..5, 1), (3, 5..6, 1)],
@@ -414,7 +388,7 @@ fn a_single_cached_pass_addresses_inputs_and_cache_positions() {
     assert!(error.contains("outside extent 1"), "{error}");
 }
 
-/// Selections the sequence never reached are listed, and only they are unavailable.
+/// Token and key selections that the sequence never reached are listed, and only they are unavailable.
 #[test]
 fn a_sequence_may_end_before_a_selection() {
     let rows: Rows = fixture().iter().map(|row| row[..5].to_vec()).collect();
@@ -423,44 +397,73 @@ fn a_sequence_may_end_before_a_selection() {
     let partly = hooks.capture(hidden().tokens(4..6));
     let open = hooks.capture(hidden().tokens(5..));
     hooks.edit(hidden().token(5), |states| states * 0.0);
-    let valid = [false, false, true, true, true, true, true, true];
-    let plan = SequencePlan::with_prompt(7, &valid, 2, 4, &Default::default()).unwrap();
+    let late_key = hooks.capture(pattern().keys(5..));
+    let every_link = hooks.capture(pattern());
     let mut cache = Cache::default();
-    hooks
-        .run_passes(catalog(), plan, |hooks| cache.pass(&rows, hooks))
+    let _output = hooks
+        .run_passes(catalog(), SequencePlan::new(7), |hooks| {
+            cache.pass(&rows, hooks)
+        })
         .unwrap();
     assert_eq!(read(hooks.get(&reached).unwrap()), [1.0, 1.0, 5.0, 1.0]);
+    assert_eq!(hooks.get(&every_link).unwrap().dims(), [2, 1, 5, 5]);
     let error = hooks.get(&partly).unwrap_err().to_string();
     assert!(error.contains("ended after 5 processed columns"), "{error}");
+    assert!(error.contains("Token selection 4..6"), "{error}");
     assert!(hooks.get(&open).is_err());
-    let columns: Vec<_> = hooks
-        .unreached()
-        .into_iter()
-        .map(|(_, range)| range)
-        .collect();
-    assert_eq!(columns, [4..6, 5..OPEN_END, 5..6]);
+    let error = hooks.get(&late_key).unwrap_err().to_string();
+    assert!(error.contains("Key selection 5.."), "{error}");
+    let missed = |unreached: &Unreached| (unreached.axis, unreached.start, unreached.end);
+    assert_eq!(
+        hooks.unreached().iter().map(missed).collect::<Vec<_>>(),
+        [
+            (Axis::Token, 4, Some(6)),
+            (Axis::Token, 5, None),
+            (Axis::Token, 5, Some(6)),
+            (Axis::Key, 5, None),
+        ]
+    );
+    assert_eq!(
+        hooks.unreached()[1].to_string(),
+        format!("{}: Token selection 5..", hidden().info().name)
+    );
+    // A new scope starts a new list.
+    let _output = stateless(&fixture(), &mut hooks).unwrap();
+    assert!(hooks.unreached().is_empty());
 }
 
-/// A selection beyond the planned columns fails in the first pass that emits its point.
+/// A selection that no pass of the plan can hold is refused before any computation.
 #[test]
 fn selections_beyond_the_plan_are_rejected() {
-    for beyond in [
-        hidden().token(6),
-        hidden().tokens(5..7),
-        hidden().tokens(6..),
-    ] {
+    let refused = |register: &dyn Fn(&mut Hooks<'_, Cpu>)| {
         let mut hooks = Hooks::<Cpu>::new();
-        hooks.capture(beyond);
-        let error = in_passes(&fixture(), 4, &[4, 1, 1], &mut hooks).unwrap_err();
-        assert!(matches!(error, Error::Intervention { .. }), "{error}");
-        assert!(
-            error.to_string().contains("beyond the 6 columns"),
-            "{error}"
-        );
-    }
+        register(&mut hooks);
+        let error = hooks
+            .run_passes(catalog(), SequencePlan::new(6), |_| -> Result<()> {
+                panic!("the plan is checked before the first pass")
+            })
+            .unwrap_err();
+        assert!(matches!(error, Error::Configuration { .. }), "{error}");
+        let error = error.to_string();
+        assert!(error.contains("beyond the 6 columns"), "{error}");
+    };
+    refused(&|hooks| drop(hooks.capture(hidden().token(6))));
+    refused(&|hooks| drop(hooks.capture(hidden().tokens(5..7))));
+    refused(&|hooks| drop(hooks.capture(hidden().tokens(7..))));
+    refused(&|hooks| drop(hooks.capture(pattern().key_token(6))));
+    refused(&|hooks| hooks.edit(pattern().tokens(..2).keys(3..9), |links| links));
+}
+
+/// "Everything after column T" is empty in a sequence of at most T columns, not a mistake.
+#[test]
+fn an_open_selection_may_start_where_the_plan_ends() {
     let mut hooks = Hooks::<Cpu>::new();
-    hooks.capture(pattern().key_token(6));
-    assert!(in_passes(&fixture(), 4, &[4, 1, 1], &mut hooks).is_err());
+    let after = hooks.capture(hidden().tokens(6..));
+    hooks.edit(hidden().tokens(6..), |_| panic!("no token is selected"));
+    let steered = in_passes(&fixture(), &[4, 1, 1], &mut hooks).unwrap();
+    assert_eq!(steered, stateless(&fixture(), &mut Hooks::new()).unwrap());
+    assert!(hooks.get(&after).is_err());
+    assert_eq!(hooks.unreached().len(), 2);
 }
 
 /// Points without a token axis keep the value of the latest pass.
@@ -468,53 +471,69 @@ fn selections_beyond_the_plan_are_rejected() {
 fn points_without_tokens_keep_their_latest_value() {
     let mut hooks = Hooks::<Cpu>::new();
     let totals = hooks.capture(summary());
-    let _output = in_passes(&fixture(), 4, &[4, 1, 1], &mut hooks).unwrap();
+    let _output = in_passes(&fixture(), &[4, 1, 1], &mut hooks).unwrap();
     // The toy reports row 0's length: two padded columns never entered its cache.
     assert_eq!(read(hooks.get(&totals).unwrap()), [4.0, 4.0]);
 }
 
-/// Encoder passes and cross-attention projections keep their own columns in a sequence.
+/// Runs three passes of one column over a source of five, whose keys only the first pass projects.
+fn cross_attention(hooks: &mut Hooks<'_, Cpu>) -> Result<Vec<f32>> {
+    let points = Layer::decoder(0).cross_attention();
+    let catalog = vec![points.key().info(), points.pattern().info()];
+    hooks.run_passes(catalog, SequencePlan::new(3), |hooks| {
+        let mut keys = tensor(vec![1.0, 2.0, 3.0, 4.0, 5.0], [1, 1, 5, 1]);
+        let mut output = Vec::new();
+        for pass in 0..3 {
+            let weights = hooks.run_pass(
+                Vec::new,
+                || Ok(PassLayout::dense(1, &[pass])),
+                |hooks| {
+                    if pass == 0 {
+                        keys = hooks.apply(points.key(), keys.clone())?;
+                    }
+                    let links = (0..5).map(|key| (10 * pass + key) as f32).collect();
+                    hooks.apply(points.pattern(), tensor(links, [1, 1, 1, 5]))
+                },
+            )?;
+            output.push(read(weights * keys.clone().swap_dims(2, 3)).iter().sum());
+        }
+        Ok(output)
+    })
+}
+
+/// Keys of a fixed source keep the source's columns, although it is longer than the sequence.
 #[test]
 fn source_axes_are_not_part_of_the_sequence() {
     let points = Layer::decoder(0).cross_attention();
-    let encoder = Layer::encoder(0).residual_post();
-    let catalog = vec![encoder.info(), points.key().info(), points.pattern().info()];
     let mut hooks = Hooks::<Cpu>::new();
-    let encoded = hooks.capture(encoder.token(2));
-    let source_key = hooks.capture(points.key().token(1));
-    let links = hooks.capture(points.pattern().tokens(1..).key_token(2));
-    hooks
-        .run_passes(catalog, SequencePlan::new(3), |hooks| {
-            let source = tensor(vec![1.0, 2.0, 3.0], [1, 3, 1]);
-            hooks.run_pass(
-                Vec::new,
-                || Ok(PassLayout::source()),
-                |hooks| hooks.apply(encoder.clone(), source),
-            )?;
-            for pass in 0..3 {
-                hooks.run_pass(
-                    Vec::new,
-                    || Ok(PassLayout::dense(1, pass + 1)),
-                    |hooks| {
-                        if pass == 0 {
-                            let keys = tensor(vec![4.0, 5.0, 6.0], [1, 1, 3, 1]);
-                            let _keys = hooks.apply_source(points.key(), keys)?;
-                        }
-                        let row = (0..3).map(|key| (10 * pass + key) as f32).collect();
-                        hooks.with_keys(
-                            || Ok(KeyAxis::source()),
-                            |hooks| hooks.apply(points.pattern(), tensor(row, [1, 1, 1, 3])),
-                        )
-                    },
-                )?;
-            }
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(read(hooks.get(&encoded).unwrap()), [3.0]);
+    let source_key = hooks.capture(points.key().token(4));
+    let links = hooks.capture(points.pattern().tokens(1..).key_token(4));
+    let plain = cross_attention(&mut hooks).unwrap();
     assert_eq!(read(hooks.get(&source_key).unwrap()), [5.0]);
-    assert_eq!(read(hooks.get(&links).unwrap()), [12.0, 22.0]);
+    assert_eq!(read(hooks.get(&links).unwrap()), [14.0, 24.0]);
     assert!(hooks.unreached().is_empty());
+    // Hiding one source token from every query changes every output.
+    hooks.edit(points.pattern().key_token(4), |links| links * 0.0);
+    let hidden = cross_attention(&mut hooks).unwrap();
+    let expected = [4.0, 14.0, 24.0].map(|link| 5.0 * link);
+    for ((plain, hidden), removed) in plain.iter().zip(&hidden).zip(expected) {
+        assert_eq!(plain - hidden, removed);
+    }
+}
+
+/// A source point that no pass of the sequence emits is an error, not an empty capture.
+#[test]
+fn unvisited_source_points_are_an_error() {
+    let points = Layer::decoder(0).cross_attention();
+    let mut hooks = Hooks::<Cpu>::new();
+    hooks.capture(points.value());
+    let error = hooks
+        .run_passes(vec![points.value().info()], SequencePlan::new(2), |hooks| {
+            hooks.run_pass(Vec::new, || Ok(PassLayout::dense(1, &[0])), |_| Ok(()))
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("was not visited"), "{error}");
 }
 
 /// Scopes nest only as passes of a sequence, and a failed pass ends the sequence.
@@ -553,7 +572,7 @@ fn scopes_reject_misuse_and_failed_sequences() {
     let swallowed = hooks.run_passes(catalog(), SequencePlan::new(12), |hooks| {
         let failed = hooks.run_pass(
             Vec::new,
-            || Ok(PassLayout::dense(1, 1)),
+            || Ok(PassLayout::dense(1, &[0])),
             |_| Err::<(), _>(Error::configuration("toy", "broken")),
         );
         assert!(failed.is_err());
@@ -564,7 +583,7 @@ fn scopes_reject_misuse_and_failed_sequences() {
     assert!(swallowed.unwrap_err().to_string().contains("failed"));
     assert!(hooks.get(&saved).is_err(), "failed scopes keep no captures");
     // The collection is reusable afterwards.
-    assert!(in_passes(&rows, 4, &[4, 2], &mut hooks).is_ok());
+    assert!(in_passes(&rows, &[4, 2], &mut hooks).is_ok());
     assert_eq!(hooks.get(&saved).unwrap().dims(), [2, 6, 2]);
 }
 
@@ -576,7 +595,7 @@ fn undeclared_keys_are_an_error() {
     let error = hooks
         .run_pass(
             catalog,
-            || Ok(PassLayout::dense(1, 1)),
+            || Ok(PassLayout::dense(1, &[0])),
             |hooks| hooks.apply(pattern(), tensor(vec![1.0], [1, 1, 1, 1])),
         )
         .unwrap_err()
@@ -593,10 +612,10 @@ fn points_are_requested_only_where_an_action_applies() {
     let requested = RefCell::new(Vec::new());
     hooks
         .run_passes(catalog(), SequencePlan::new(4), |hooks| {
-            for context in 1..=4 {
+            for cached in 0..4 {
                 hooks.run_pass(
                     Vec::new,
-                    || Ok(PassLayout::dense(1, context)),
+                    || Ok(PassLayout::dense(1, &[cached])),
                     |hooks| {
                         requested
                             .borrow_mut()
@@ -617,7 +636,7 @@ fn replacements_must_cover_the_selection() {
     let rows = fixture();
     let mut hooks = Hooks::<Cpu>::new();
     hooks.replace(hidden(), tensor(vec![0.0; 2 * 5 * 2], [2, 5, 2]));
-    let error = in_passes(&rows, 4, &[4, 1, 1], &mut hooks)
+    let error = in_passes(&rows, &[4, 1, 1], &mut hooks)
         .unwrap_err()
         .to_string();
     assert!(error.contains("extent 5"), "{error}");
@@ -626,24 +645,28 @@ fn replacements_must_cover_the_selection() {
         hidden().tokens(1..3),
         tensor(vec![0.0; 2 * 3 * 2], [2, 3, 2]),
     );
-    assert!(in_passes(&rows, 4, &[4, 1, 1], &mut hooks).is_err());
+    assert!(in_passes(&rows, &[4, 1, 1], &mut hooks).is_err());
 }
 
-/// Skipped columns that hold a capture's whole selection leave it unavailable, with a reason.
+/// Columns of nothing but padding read zero, whether a pass held them or they were skipped.
 #[test]
-fn captures_of_skipped_padding_say_so() {
+fn captures_of_padding_read_zero_in_every_split() {
     let mut rows = fixture();
     rows[1][0] = None;
     let mut hooks = Hooks::<Cpu>::new();
     let padding = hooks.capture(hidden().token(0));
     let mixed = hooks.capture(hidden().tokens(..3));
-    let _output = in_passes(&rows, 4, &[1, 3, 2], &mut hooks).unwrap();
-    let error = hooks.get(&padding).unwrap_err().to_string();
-    assert!(error.contains("only padding"), "{error}");
-    assert_eq!(
-        read(hooks.get(&mixed).unwrap()),
-        [0.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 2.0, 1.0, 3.0, 1.0]
-    );
+    let links = hooks.capture(pattern().token(0));
+    for widths in [vec![1, 3, 2], vec![4, 1, 1], vec![1; 6]] {
+        let _output = in_passes(&rows, &widths, &mut hooks).unwrap();
+        assert_eq!(read(hooks.get(&padding).unwrap()), [0.0; 4], "{widths:?}");
+        assert_eq!(
+            read(hooks.get(&mixed).unwrap()),
+            [0.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 2.0, 1.0, 3.0, 1.0]
+        );
+        assert_eq!(read(hooks.get(&links).unwrap()), [0.0; 12], "{widths:?}");
+        assert!(hooks.unreached().is_empty());
+    }
 }
 
 proptest! {
@@ -690,20 +713,15 @@ proptest! {
         hooks.edit(pattern().keys(first..last), |links| links + 1.0);
         let window = hooks.capture(pattern().tokens(first..).keys(..last));
         let expected = stateless(&rows, &mut hooks).unwrap();
-        // A capture of padding that no pass processed is unavailable; anything else must agree.
         let states = read(hooks.get(&after).unwrap());
         let reference = (
             read(hooks.get(&before).unwrap()),
             read(hooks.get(&links).unwrap()),
             read(hooks.get(&window).unwrap()),
         );
-        prop_assert_eq!(in_passes(&rows, prompt, &widths, &mut hooks).unwrap(), expected);
+        prop_assert_eq!(in_passes(&rows, &widths, &mut hooks).unwrap(), expected);
         prop_assert_eq!(read(hooks.get(&after).unwrap()), states);
-        if let Ok(before) = hooks.get(&before) {
-            prop_assert_eq!(read(before), reference.0);
-        } else {
-            prop_assert!(reference.0.iter().all(|&value| value == 0.0));
-        }
+        prop_assert_eq!(read(hooks.get(&before).unwrap()), reference.0);
         prop_assert_eq!(read(hooks.get(&links).unwrap()), reference.1);
         prop_assert_eq!(read(hooks.get(&window).unwrap()), reference.2);
     }

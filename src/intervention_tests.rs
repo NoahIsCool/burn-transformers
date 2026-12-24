@@ -811,12 +811,13 @@ fn batch_and_axis_helpers_select_by_semantic_axis() {
 /// equal the Qwen3-MoE constructors that gpt-oss also emits.
 #[test]
 fn moe_layer_points_have_documented_names_and_axes() {
-    use super::PointInfo;
+    use super::{PointInfo, SourceAxes};
 
     let layer = Layer::decoder(3);
     let info = |name: &str, last: Axis| PointInfo {
         name: name.into(),
         axes: vec![Axis::Batch, Axis::Token, last],
+        source: SourceAxes::None,
     };
     assert_eq!(Axis::EXPERT, Axis::Other("expert"));
     assert_eq!(Axis::EXPERT_SLOT, Axis::Other("expert_slot"));

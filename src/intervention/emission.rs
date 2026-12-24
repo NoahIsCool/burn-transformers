@@ -12,25 +12,28 @@
 //! a' = a with a[ranges] := f(s)
 //! x' = constraint(validity(restore(a', x)))
 //! ```
+//!
+//! A capture also notes the extents of every emission, even of one that holds
+//! none of the columns it wants: they give the shape of the columns no pass holds.
 
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
-use burn::tensor::{DType, Tensor, backend::Backend};
+use burn::tensor::{Tensor, backend::Backend};
 
 use super::{
     PointValidity, Site,
-    capture::{Part, Saved},
-    entry::{Action, Entry},
+    capture::{Geometry, Part, Placement, Saved, Span},
+    entry::{Action, Entry, range_text},
     pass::AxisView,
     selection::{ResolvedSlice, selection_ranges},
-    window::{OPEN_END, close_range, split_axis, window_part, within_limit},
+    window::{OPEN_END, close_range, split_axis, window_part},
 };
 use crate::{Error, Result};
 
 /// A conversion of one stored axis to its addresses.
 pub(super) struct AxisConversion<'s, B: Backend> {
     /// Address of every slot.
-    pub(super) view: std::borrow::Cow<'s, AxisView<B>>,
+    pub(super) view: Cow<'s, AxisView<B>>,
     /// Dimension that indexes rows.
     pub(super) batch: usize,
     /// Converted dimension.
@@ -60,12 +63,6 @@ pub(super) struct Frame<'s, B: Backend> {
     pub(super) sequence: bool,
     /// Sequence columns before the pass; zero for a single pass.
     pub(super) offset: usize,
-    /// Columns the sequence may reach.
-    pub(super) limit: usize,
-    /// Whether the token axis belongs to a fixed source.
-    pub(super) source_tokens: bool,
-    /// Whether the key axis belongs to a fixed source.
-    pub(super) source_keys: bool,
     /// Number of the pass within its scope.
     pub(super) pass: usize,
     /// Input columns of the pass, reported for points without a token axis.
@@ -77,21 +74,11 @@ pub(super) struct Frame<'s, B: Backend> {
 }
 
 /// What one action selects of one emitted activation.
-enum Selected<const D: usize> {
-    /// The pass holds none of the selected columns.
-    Nothing,
-    /// The pass holds selected queries, but none of the selected keys exists yet.
-    NoKeys {
-        /// Selected shape, with a key extent of zero.
-        shape: Vec<usize>,
-        /// Place of the selection.
-        site: Site,
-    },
-    /// A nonempty block of the addressed activation.
-    Block(
-        /// Ranges and place of the block.
-        Block<D>,
-    ),
+struct Selected<const D: usize> {
+    /// Selected extent of every axis; zero on axes that grow with the sequence.
+    extents: Vec<usize>,
+    /// The selected elements, or `None` when the pass holds none of them.
+    block: Option<Block<D>>,
 }
 
 /// A nonempty block of an addressed activation.
@@ -120,6 +107,19 @@ impl<const D: usize> Block<D> {
             values
         } else {
             activation.slice_assign(self.ranges.clone(), values)
+        }
+    }
+
+    /// Reads the block into a buffer of its own, detached from the gradient graph.
+    ///
+    /// Backends may return a slice as a view of the complete activation. A
+    /// capture that kept such a view would keep the whole activation in memory.
+    fn detached_copy<B: Backend>(&self, selected: Tensor<B, D>) -> Tensor<B, D> {
+        let selected = selected.detach();
+        if self.whole {
+            selected
+        } else {
+            selected.mul_scalar(1.0)
         }
     }
 }
@@ -165,133 +165,132 @@ impl<B: Backend> Frame<'_, B> {
         }
     }
 
-    /// Restricts an entry's selection to what this pass holds of an activation shaped `shape`.
+    /// Returns the axes of a selection that grow with the sequence.
     ///
-    /// A selection of a single pass must lie inside the activation. A selection
-    /// of a sequence is cut to the pass's columns and to the keys that exist.
+    /// Each comes with the selected columns and the column of the activation's
+    /// first index there. A single pass holds complete axes, so none grows.
+    fn growing<'e>(&self, entry: &'e Entry<'_, B>) -> Vec<(usize, &'e Range<usize>, usize)> {
+        if !self.sequence {
+            return Vec::new();
+        }
+        let tokens = entry
+            .token
+            .map(|token| (token, &entry.columns, self.offset));
+        let keys = entry.key.map(|key| (key, &entry.keys, 0));
+        tokens.into_iter().chain(keys).collect()
+    }
+
+    /// Finds what this pass holds of an entry's selection in an activation shaped `shape`.
+    ///
+    /// Axes that do not grow must contain their complete selection, in every
+    /// pass. Of the others the pass holds some part, or nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Intervention`] for a selection outside the activation.
     fn select<const D: usize>(
         &self,
         entry: &Entry<'_, B>,
         shape: [usize; D],
     ) -> Result<Selected<D>> {
         let extent = |dimension: usize| shape.get(dimension).copied().unwrap_or(0);
-        let first = if self.source_tokens { 0 } else { self.offset };
-        let mut columns = first..first + entry.token.map_or(self.columns, extent);
-        let mut slices = Vec::with_capacity(entry.resolved.len());
-        let mut missing_keys = None;
-        for (index, slice) in entry.resolved.iter().enumerate() {
-            let dimension = slice.dimension;
-            let is_token = entry.token == Some(dimension);
-            let moves = if is_token {
-                !self.source_tokens
-            } else {
-                entry.key == Some(dimension) && !self.source_keys
-            };
-            let range = if self.sequence && moves {
-                if !within_limit(&slice.range, self.limit) {
-                    return Err(self.beyond_limit(entry, index));
-                }
-                let start = if is_token { self.offset } else { 0 };
-                match window_part(&slice.range, start, extent(dimension)) {
-                    Some(part) => part,
-                    None if is_token => return Ok(Selected::Nothing),
-                    None => {
-                        missing_keys = Some(dimension);
+        let growing = self.growing(entry);
+        let slices = entry
+            .resolved
+            .iter()
+            .map(|slice| {
+                let dimension = slice.dimension;
+                let grows = growing.iter().any(|(growing, ..)| *growing == dimension);
+                ResolvedSlice {
+                    dimension,
+                    occurrences: slice.occurrences,
+                    range: if grows {
                         0..extent(dimension)
-                    }
+                    } else {
+                        close_range(&slice.range, extent(dimension))
+                    },
                 }
-            } else {
-                close_range(&slice.range, extent(dimension))
-            };
-            if is_token {
-                columns = first + range.start..first + range.end;
-            }
-            slices.push(ResolvedSlice {
-                dimension,
-                occurrences: slice.occurrences,
-                range,
-            });
-        }
+            })
+            .collect::<Vec<_>>();
         let ranges = selection_ranges(&shape, &slices)
             .map_err(|index| outside_activation(entry, index, &shape))?;
-        let ranges: [Range<usize>; D] = ranges.try_into().map_err(|_| {
+        let mut ranges: [Range<usize>; D] = ranges.try_into().map_err(|_| {
             Error::intervention(
                 &entry.point.name,
                 "selection rank differs from the activation",
             )
         })?;
+        let mut extents = ranges
+            .iter()
+            .map(ExactSizeIterator::len)
+            .collect::<Vec<_>>();
+        let mut present = true;
+        for (dimension, selected, first) in growing {
+            extents[dimension] = 0;
+            match window_part(selected, first, extent(dimension)) {
+                Some(part) => ranges[dimension] = part,
+                None => present = false,
+            }
+        }
+        let first = if entry.token.is_some() {
+            self.offset
+        } else {
+            0
+        };
+        let columns = match entry.positions {
+            Some(positions) => first + ranges[positions].start..first + ranges[positions].end,
+            None => self.offset..self.offset + self.columns,
+        };
         let site = Site {
             pass: self.pass,
             columns,
         };
-        Ok(match missing_keys {
-            Some(dimension) => {
-                let mut shape: Vec<usize> =
-                    ranges.iter().map(|range| range.end - range.start).collect();
-                shape[dimension] = 0;
-                Selected::NoKeys { shape, site }
-            }
-            None => Selected::Block(Block {
-                whole: slices.is_empty(),
+        Ok(Selected {
+            extents,
+            block: present.then(|| Block {
+                whole: ranges
+                    .iter()
+                    .zip(&shape)
+                    .all(|(range, extent)| *range == (0..*extent)),
                 ranges,
                 site,
             }),
         })
     }
 
-    /// Reports a selection that no pass of the planned sequence can hold.
-    fn beyond_limit(&self, entry: &Entry<'_, B>, index: usize) -> Error {
-        let (axis, range) = &entry.slices[index];
-        Error::intervention(
-            &entry.point.name,
-            format!(
-                "{axis:?} selection {range:?} lies beyond the {} columns this sequence can reach",
-                self.limit
-            ),
-        )
-    }
-
     /// Takes the tokens and keys that one pass holds from a donor covering the whole selection.
-    fn donor_part(
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Intervention`] when the donor does not cover them.
+    fn donor_part<const D: usize>(
         &self,
         entry: &Entry<'_, B>,
         donor: &Saved<B>,
-        site: &Site,
-        shape: &[usize],
+        block: &Block<D>,
     ) -> Result<Saved<B>> {
         let mut part = donor.clone();
-        if !self.sequence || donor.shape.len() != shape.len() {
+        if donor.shape.len() != D {
             return Ok(part);
         }
-        let selected = entry.selected_columns();
-        let columns = site.columns.start.saturating_sub(selected.start)
-            ..site.columns.end.saturating_sub(selected.start);
-        let axes = [
-            (
-                entry.token.filter(|_| !self.source_tokens),
-                selected,
-                columns,
-            ),
-            (
-                entry.key.filter(|_| !self.source_keys),
-                entry.selected(entry.key),
-                0..entry.key.map_or(0, |key| shape[key]),
-            ),
-        ];
-        for (dimension, selected, wanted) in axes {
-            let Some(dimension) = dimension else {
-                continue;
-            };
+        for (dimension, selected, first) in self.growing(entry) {
+            let held = &block.ranges[dimension];
+            let wanted = first + held.start - selected.start..first + held.end - selected.start;
             let [outer, extent, inner] = split_axis(&part.shape, dimension)
                 .ok_or_else(|| Error::intervention(&entry.point.name, "donor shape overflows"))?;
             let complete = selected.end == OPEN_END || extent == selected.end - selected.start;
             if !complete || wanted.end > extent {
+                let axis = entry.point.axes[dimension];
                 return Err(Error::intervention(
                     &entry.point.name,
                     format!(
-                        "the replacement has extent {extent} on axis {dimension}, but this pass needs its {wanted:?} and the whole selection is {selected:?}"
+                        "the replacement has extent {extent} on its {axis:?} axis, but this pass needs its {wanted:?}, and the whole selection is {}",
+                        range_text(selected)
                     ),
                 ));
+            }
+            if wanted == (0..extent) {
+                continue;
             }
             part.shape[dimension] = wanted.end - wanted.start;
             part.tensor = part
@@ -307,27 +306,19 @@ impl<B: Backend> Frame<'_, B> {
 /// Reports a slice that exceeds the emitted activation.
 fn outside_activation<B: Backend>(entry: &Entry<'_, B>, index: usize, shape: &[usize]) -> Error {
     let (axis, range) = &entry.slices[index];
+    let range = range_text(range);
     let dimension = entry.resolved[index].dimension;
     // Preflight resolves every axis to a declared dimension, so the
     // missing-dimension arm only guards a point emitted at the wrong rank.
     let reason = match shape.get(dimension) {
         Some(extent) => format!(
-            "{axis:?} selection {range:?} is outside extent {extent} of the emitted {shape:?} activation"
+            "{axis:?} selection {range} is outside extent {extent} of the emitted {shape:?} activation"
         ),
         None => format!(
             "{axis:?} selection resolves to dimension {dimension}, which the emitted {shape:?} activation lacks"
         ),
     };
     Error::intervention(&entry.point.name, reason)
-}
-
-/// Dtype and device that a replacement must share with the activation.
-#[derive(Clone)]
-struct Placement<B: Backend> {
-    /// Element type of the activation.
-    dtype: DType,
-    /// Device of the activation.
-    device: B::Device,
 }
 
 /// One activation while a model's point runs its registered actions.
@@ -353,44 +344,23 @@ impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
         entry: &mut Entry<'_, B>,
         constraint: &mut impl FnMut(Tensor<B, D>) -> Result<Tensor<B, D>>,
     ) -> Result<()> {
-        entry.source = self.frame.source_tokens;
-        let place = Placement::<B> {
-            dtype: self.stored.dtype(),
-            device: self.stored.device(),
-        };
+        let place = Placement::of(&self.stored);
         let shape = self.frame.addressed_shape(self.stored.dims());
-        let part = |values, probe, shape, site: &Site, entry: &Entry<'_, B>| Part {
-            values,
-            probe,
-            shape,
-            columns: entry
-                .token
-                .filter(|_| !self.frame.source_tokens)
-                .map(|_| site.columns.clone()),
-            growing_keys: !self.frame.source_keys,
-            dtype: place.dtype,
-            device: place.device.clone(),
+        let Selected { extents, block } = self.frame.select(entry, shape)?;
+        let joins = self.frame.sequence && entry.token.is_some();
+        if let Action::Capture { state, .. } = &mut entry.action {
+            let place = place.clone();
+            let geometry = Geometry { extents, place };
+            state
+                .recording()
+                .describe(&entry.point.name, geometry, joins)?;
+        }
+        let Some(block) = block else {
+            return Ok(());
         };
-        let block = match self.frame.select(entry, shape)? {
-            Selected::Nothing => return Ok(()),
-            Selected::NoKeys { shape, site } => {
-                let part = part(None, None, shape, &site, entry);
-                if let Action::Capture { state, .. } = &mut entry.action {
-                    state.record(part);
-                }
-                return Ok(());
-            }
-            Selected::Block(block) => block,
-        };
-        let activation = match &self.addressed {
-            Some(activation) => activation.clone(),
-            None if self.frame.converts() => {
-                let activation = self.frame.expose(self.stored.clone())?;
-                self.addressed = Some(activation.clone());
-                activation
-            }
-            None => self.stored.clone(),
-        };
+        let activation = self
+            .addressed()
+            .map_err(|error| misfit(&entry.point.name, error))?;
         let selected = block.read(activation.clone());
         let extents = selected.dims();
         let changed = match &mut entry.action {
@@ -404,13 +374,20 @@ impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
                     Error::intervention_caused_by(&entry.point.name, "observer failed", error)
                 });
             }
-            Action::Capture { detach, .. } => {
+            Action::Capture { detach, state } => {
+                let span = Span {
+                    shape: extents.to_vec(),
+                    columns: joins.then(|| block.site.columns.clone()),
+                };
                 if *detach || !B::ad_enabled(&place.device) {
-                    let values = selected.detach().flatten(0, D - 1);
-                    let part = part(Some(values), None, extents.to_vec(), &block.site, entry);
-                    if let Action::Capture { state, .. } = &mut entry.action {
-                        state.record(part);
-                    }
+                    let values = block.detached_copy(selected).flatten(0, D - 1);
+                    let probe = None;
+                    let part = Part {
+                        span,
+                        values,
+                        probe,
+                    };
+                    state.recording().push(part);
                     return Ok(());
                 }
                 // The model continues with `a + p` for a zero leaf `p`, whose
@@ -419,19 +396,15 @@ impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
                 let probe =
                     Tensor::<B, 1>::zeros([elements], (&place.device, place.dtype)).require_grad();
                 let probed = selected + probe.clone().reshape(extents);
-                let values = probed.clone().flatten(0, D - 1);
-                let part = part(
-                    Some(values),
-                    Some(probe),
-                    extents.to_vec(),
-                    &block.site,
-                    entry,
-                );
-                if let Action::Capture { state, .. } = &mut entry.action {
-                    state.record(part);
-                }
+                state.recording().push(Part {
+                    span,
+                    values: probed.clone().flatten(0, D - 1),
+                    probe: Some(probe),
+                });
                 // Adding zero cannot violate validity or the point's invariant.
-                return self.replace(block.write(activation, probed));
+                return self
+                    .replace(block.write(activation, probed))
+                    .map_err(|error| misfit(&entry.point.name, error));
             }
             Action::Edit(edit) => edit(selected.flatten(0, D - 1), extents.to_vec(), &block.site)
                 .map_err(|error| {
@@ -443,14 +416,10 @@ impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
             })?,
             Action::Replace(donor) => {
                 let donor = donor.clone();
-                self.frame
-                    .donor_part(entry, &donor, &block.site, &extents)?
+                self.frame.donor_part(entry, &donor, &block)?
             }
         };
-        if changed.shape != extents
-            || changed.tensor.dtype() != place.dtype
-            || changed.tensor.device() != place.device
-        {
+        if changed.shape != extents || !Placement::of(&changed.tensor).matches(&place) {
             return Err(Error::intervention(
                 &entry.point.name,
                 format!(
@@ -461,8 +430,22 @@ impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
                 ),
             ));
         }
-        self.replace(block.write(activation, changed.tensor.reshape(extents)))?;
+        self.replace(block.write(activation, changed.tensor.reshape(extents)))
+            .map_err(|error| misfit(&entry.point.name, error))?;
         self.constrain(entry, &place, constraint)
+    }
+
+    /// Returns the activation by address.
+    fn addressed(&mut self) -> Result<Tensor<B, D>> {
+        if !self.frame.converts() {
+            return Ok(self.stored.clone());
+        }
+        if let Some(activation) = &self.addressed {
+            return Ok(activation.clone());
+        }
+        let activation = self.frame.expose(self.stored.clone())?;
+        self.addressed = Some(activation.clone());
+        Ok(activation)
     }
 
     /// Continues with a changed addressed activation.
@@ -491,10 +474,7 @@ impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
         tensor = constraint(tensor).map_err(|error| {
             Error::intervention_caused_by(&entry.point.name, "activation constraint failed", error)
         })?;
-        if tensor.dims() != shape
-            || tensor.dtype() != place.dtype
-            || tensor.device() != place.device
-        {
+        if tensor.dims() != shape || !Placement::of(&tensor).matches(place) {
             return Err(Error::intervention(
                 &entry.point.name,
                 "activation constraint must preserve full shape, dtype, and device",
@@ -506,4 +486,13 @@ impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
         };
         Ok(())
     }
+}
+
+/// Reports an activation whose shape contradicts the layout that the model declared for its pass.
+fn misfit(point: &str, error: Error) -> Error {
+    Error::intervention_caused_by(
+        point,
+        "the activation does not fit the pass's layout",
+        error,
+    )
 }

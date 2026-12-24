@@ -27,14 +27,12 @@ fn read<const D: usize>(tensor: Tensor<Cpu, D>) -> Vec<f32> {
 #[test]
 fn compacted_slots_are_read_by_column_and_written_back() {
     // Row 0 holds columns 1 and 3; row 1 holds column 2 and one stale slot.
-    let layout = PassLayout::<Cpu>::compacted(
-        4,
-        4,
-        grid(&[1, 3, 2, 0], [2, 2]),
-        Some(mask(&[true, true, true, false], [2, 2])),
-    )
-    .unwrap();
-    let view = layout.tokens.unwrap();
+    let slots = vec![Some(1), Some(3), Some(2), None];
+    let layout = PassLayout::<Cpu>::compacted(4, slots, &[5, 0], &Default::default()).unwrap();
+    assert_eq!((layout.columns(), layout.context()), (4, 7));
+    assert_eq!(layout.lengths(), [5, 0]);
+    assert_eq!(layout.row_slots(1), Some(&[Some(2), None][..]));
+    let view = layout.tokens().unwrap();
     let stored =
         Tensor::<Cpu, 3>::from_floats([[[1.0], [2.0]], [[3.0], [99.0]]], &Default::default());
     let exposed = view.expose(stored.clone(), 0, 1).unwrap();
@@ -51,8 +49,9 @@ fn compacted_slots_are_read_by_column_and_written_back() {
 /// A masked layout keeps its columns, zeroes skipped ones, and ignores edits there.
 #[test]
 fn masked_layouts_zero_skipped_columns_without_moving_any() {
-    let layout = PassLayout::<Cpu>::masked(2, 2, mask(&[true, false], [1, 2])).unwrap();
-    let view = layout.tokens.unwrap();
+    let layout = PassLayout::<Cpu>::masked(&[true, false], &[3], &Default::default()).unwrap();
+    assert_eq!((layout.columns(), layout.context()), (2, 4));
+    let view = layout.tokens().unwrap();
     let stored = Tensor::<Cpu, 3>::from_floats([[[4.0], [5.0]]], &Default::default());
     assert_eq!(read(view.expose(stored.clone(), 0, 1).unwrap()), [4.0, 0.0]);
     let edited = Tensor::<Cpu, 3>::from_floats([[[6.0], [7.0]]], &Default::default());
@@ -62,30 +61,86 @@ fn masked_layouts_zero_skipped_columns_without_moving_any() {
     );
 }
 
-/// Layouts reject grids that disagree with each other, with the pass, or with an activation.
+/// A pass whose slots are its columns needs no conversion, however it was described.
 #[test]
-fn inconsistent_layouts_are_shape_errors() {
-    let valid = mask(&[true, true], [1, 2]);
-    assert!(PassLayout::<Cpu>::masked(3, 3, valid.clone()).is_err());
-    assert!(PassLayout::<Cpu>::compacted(3, 3, grid(&[0], [1, 1]), Some(valid)).is_err());
-    assert!(PassLayout::<Cpu>::compacted(0, 0, grid(&[0], [1, 1]), None).is_err());
-    let layout = PassLayout::<Cpu>::compacted(3, 3, grid(&[0, 2], [1, 2]), None).unwrap();
-    let view = layout.tokens.unwrap();
+fn full_passes_need_no_conversion() {
+    let device = Default::default();
+    let every = vec![Some(0), Some(1), Some(0), Some(1)];
+    for layout in [
+        PassLayout::<Cpu>::dense(2, &[4, 1]),
+        PassLayout::masked(&[true; 4], &[4, 1], &device).unwrap(),
+        PassLayout::compacted(2, every, &[4, 1], &device).unwrap(),
+    ] {
+        assert!(layout.tokens().is_none());
+        assert_eq!(layout.row_slots(1), None);
+        assert_eq!((layout.columns(), layout.context()), (2, 6));
+    }
+    // A stateful model may run a pass in which one row has nothing to add.
+    let idle = PassLayout::<Cpu>::masked(&[true, false], &[4, 9], &device).unwrap();
+    assert_eq!((idle.columns(), idle.context()), (1, 9));
+}
+
+/// Layouts reject grids that are empty, ragged, out of order, or beyond the pass.
+#[test]
+fn inconsistent_layouts_are_errors() {
+    let device = Default::default();
+    let build = |columns, slots: &[Option<usize>], lengths: &[usize]| {
+        PassLayout::<Cpu>::compacted(columns, slots.to_vec(), lengths, &device)
+    };
+    for shape in [
+        build(3, &[], &[0]),
+        build(3, &[Some(0)], &[]),
+        build(3, &[Some(0); 3], &[0, 0]),
+        build(0, &[None], &[0]),
+        PassLayout::masked(&[], &[0], &device),
+        PassLayout::masked(&[true; 3], &[0, 0], &device),
+        PassLayout::masked(&[true], &[], &device),
+    ] {
+        assert!(matches!(shape, Err(Error::Shape { .. })), "{shape:?}");
+    }
+    for (slots, fault) in [
+        ([Some(2), Some(1)], "out of order"),
+        ([Some(1), Some(1)], "one column twice"),
+        ([Some(1), Some(3)], "beyond the pass"),
+    ] {
+        let error = build(3, &slots, &[0]).unwrap_err();
+        assert!(
+            error.to_string().contains("slot 1 of row 0"),
+            "{fault}: {error}"
+        );
+    }
+    let layout = build(3, &[Some(0), Some(2)], &[0]).unwrap();
+    let view = layout.tokens().unwrap();
     let wrong_slots = Tensor::<Cpu, 3>::zeros([1, 3, 1], &Default::default());
     assert!(view.expose(wrong_slots, 0, 1).is_err());
     let wrong_rows = Tensor::<Cpu, 3>::zeros([2, 2, 1], &Default::default());
     assert!(view.expose(wrong_rows, 0, 1).is_err());
 }
 
-/// Dense keys need no conversion and must fill the addressed axis; a source is never converted.
+/// Dense keys in address order need no conversion and must fill the addressed axis.
 #[test]
-fn dense_and_source_keys_are_not_converted() {
+fn dense_keys_are_not_converted() {
     assert!(KeyAxis::<Cpu>::dense().view(4, 4, None).unwrap().is_none());
     assert!(KeyAxis::<Cpu>::dense().view(3, 4, None).is_err());
-    assert!(KeyAxis::<Cpu>::source().view(3, 9, None).unwrap().is_none());
+    assert!(KeyAxis::<Cpu>::dense().view(5, 4, None).is_err());
     let positions = grid(&[0, 1, 2], [1, 3]);
     let chronological = KeyAxis::<Cpu>::chronological(positions, None);
     assert!(chronological.view(3, 3, None).unwrap().is_none());
+}
+
+/// Dense keys of a padded sequence are read by the column that holds their token.
+#[test]
+fn dense_keys_follow_the_column_table() {
+    // Row 0 was `[pad, a, b]` and row 1 `[c, d]` with one more column to come.
+    let columns = grid(&[1, 2, 0, 1], [2, 2]);
+    let stored = Tensor::<Cpu, 3>::from_floats([[[1.0, 2.0]], [[3.0, 4.0]]], &Default::default());
+    let view = KeyAxis::<Cpu>::dense().view(2, 3, Some(&columns)).unwrap();
+    assert_eq!(
+        read(view.unwrap().expose(stored, 0, 2).unwrap()),
+        [0.0, 1.0, 2.0, 3.0, 4.0, 0.0]
+    );
+    // More keys than the table describes cannot be addressed.
+    assert!(KeyAxis::<Cpu>::dense().view(3, 3, Some(&columns)).is_err());
 }
 
 /// Ring slots are read by position, and by prompt column when the prompt was padded.
@@ -112,28 +167,6 @@ fn stored_keys_are_read_by_position_or_prompt_column() {
         read(by_column.expose(stored, 0, 3).unwrap()),
         [0.0, 10.0, 20.0, 30.0, 0.0, 0.0, 0.0, 5.0]
     );
-}
-
-/// Sequence plans build a column table only for padded prompts and check their geometry.
-#[test]
-fn sequence_plans_describe_padded_prompts() {
-    let device = Default::default();
-    let dense = SequencePlan::<Cpu>::with_prompt(4, &[true; 4], 2, 2, &device).unwrap();
-    assert!(dense.key_columns.is_none());
-    let padded =
-        SequencePlan::<Cpu>::with_prompt(3, &[false, true, true, true], 2, 2, &device).unwrap();
-    assert_eq!(
-        padded
-            .key_columns
-            .unwrap()
-            .into_data()
-            .to_vec::<i32>()
-            .unwrap(),
-        [1, 2, 2, 0, 1, 2]
-    );
-    assert!(SequencePlan::<Cpu>::with_prompt(1, &[true; 4], 2, 2, &device).is_err());
-    assert!(SequencePlan::<Cpu>::with_prompt(4, &[true; 3], 2, 2, &device).is_err());
-    assert!(SequencePlan::<Cpu>::with_prompt(4, &[], 2, 0, &device).is_err());
 }
 
 proptest! {

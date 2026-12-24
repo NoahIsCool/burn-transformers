@@ -669,12 +669,19 @@ pub(crate) fn forward_cached<B: Backend, G: DecoderGraph<B>>(
     options: &ForwardOptions,
     phase: Phase,
 ) -> Result<CausalLmOutput<B>> {
-    if options.attentions {
-        return with_attention_patterns::<B, G>(graph, options, |options, hooks| {
-            forward_cached_with_hooks(graph, input, state, options, phase, hooks)
-        });
+    let rows = check_call(graph, &input, state, options, phase)?;
+    if !options.attentions {
+        return append_rows(graph, input, &rows, state, options, &mut Hooks::new());
     }
-    forward_cached_with_hooks(graph, input, state, options, phase, &mut Hooks::new())
+    if rows.is_inactive() {
+        let positions = state.tensors.lengths().iter().copied().max().unwrap_or(0);
+        let mut output = inactive_output(graph, &rows, options)?;
+        output.attentions = inactive_attentions(graph, &rows, positions);
+        return Ok(output);
+    }
+    with_attention_patterns::<B, G>(graph, options, |options, hooks| {
+        append_rows(graph, input, &rows, state, options, hooks)
+    })
 }
 
 /// Runs one batched step inside a hook pass; see [`forward_cached`].
@@ -696,32 +703,47 @@ pub(crate) fn forward_cached_with_hooks<B: Backend, G: DecoderGraph<B>>(
     phase: Phase,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<CausalLmOutput<B>> {
+    hooks.discard_results();
     reject_nested_attentions(options)?;
+    let rows = check_call(graph, &input, state, options, phase)?;
+    append_rows(graph, input, &rows, state, options, hooks)
+}
+
+/// Validates one call against the model, the state, and the options.
+fn check_call<B: Backend, G: DecoderGraph<B>>(
+    graph: &G,
+    input: &CausalLmInput<B>,
+    state: &LlamaDecodeState<B>,
+    options: &ForwardOptions,
+    phase: Phase,
+) -> Result<StatefulRows> {
     state.validate_for(graph)?;
-    let rows = prepare_rows(graph, &input, state, phase)?;
+    let rows = prepare_rows(graph, input, state, phase)?;
     validate_logits_selection(&options.logits, rows.sequence)?;
-    let context = cached_rotary_context(graph, &rows)?;
-    if rows.token_counts.iter().all(|&count| count == 0) {
+    Ok(rows)
+}
+
+/// Appends validated rows to the cache in one hook pass and publishes the step.
+fn append_rows<B: Backend, G: DecoderGraph<B>>(
+    graph: &G,
+    input: CausalLmInput<B>,
+    rows: &StatefulRows,
+    state: &mut LlamaDecodeState<B>,
+    options: &ForwardOptions,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<CausalLmOutput<B>> {
+    let context = cached_rotary_context(graph, rows)?;
+    if rows.is_inactive() {
         hooks.skip_columns(rows.sequence)?;
-        return inactive_output(graph, &rows, options);
+        return inactive_output(graph, rows, options);
     }
-    let lengths = state.tensors.lengths();
-    let layout = StepLayout::plan(&rows, lengths)?;
-    let positions = lengths
-        .iter()
-        .zip(&rows.token_counts)
-        .map(|(length, count)| length + count)
-        .max()
-        .unwrap_or(0);
+    let lengths = state.tensors.lengths().to_vec();
+    let layout = StepLayout::plan(rows, &lengths)?;
     let device = input.token_ids.device();
     let (output, step, clean_tail) = hooks.run_pass(
         || activation_points(graph),
-        || layout.pass_layout(positions, &device),
-        |hooks| {
-            run_step(
-                graph, &input, state, options, &rows, &layout, context, hooks,
-            )
-        },
+        || layout.pass_layout(&lengths, &device),
+        |hooks| run_step(graph, &input, state, options, rows, &layout, context, hooks),
     )?;
     state.tensors.publish_step(step)?;
     state.clean_tail = clean_tail;
@@ -839,6 +861,25 @@ fn inactive_output<B: Backend, G: DecoderGraph<B>>(
         output.hidden_states = vec![states; graph.blocks().len() + 2];
     }
     Ok(output)
+}
+
+/// Returns zero attention probabilities of a call in which no row appends a token.
+///
+/// Every layer gets `[batch, H, token, position]`, as in any other call;
+/// `positions` is the number of tokens the longest row has in the cache.
+fn inactive_attentions<B: Backend, G: DecoderGraph<B>>(
+    graph: &G,
+    rows: &StatefulRows,
+    positions: usize,
+) -> Vec<Tensor<B, 4>> {
+    let shape = [
+        rows.batch,
+        graph.geometry().query_heads,
+        rows.sequence,
+        positions,
+    ];
+    let place = (&graph.parameter_device(), graph.activation_dtype());
+    vec![Tensor::zeros(shape, place); graph.blocks().len()]
 }
 
 /// Restores requested states to the caller's columns and projects logits.

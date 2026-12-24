@@ -81,28 +81,27 @@ fn gradients_join_over_the_passes_of_a_sequence() {
     let device = Default::default();
     // Row 0 has padding in column 0; columns 0..3 are the prompt, 3 and 4 decoded.
     let prompt = [false, true, true, true, true, true];
-    let plan = SequencePlan::with_prompt(5, &prompt, 2, 3, &device).unwrap();
+    let plan = SequencePlan::new(5);
     let mut hooks = Hooks::<Ad>::new();
     let all = hooks.capture_with_grad(hidden());
     let some = hooks.capture_with_grad(hidden().tokens(2..4));
     let points = || vec![hidden().info()];
     let outputs = hooks
         .run_passes(vec![hidden().info()], plan, |hooks| {
-            let valid = Tensor::from_data([[false, true, true], [true, true, true]], &device);
             let first = hooks.run_pass(
                 points,
-                || PassLayout::masked(3, 3, valid),
+                || PassLayout::masked(&prompt, &[0, 0], &device),
                 |hooks| hooks.apply(hidden(), activation(&[[9.0, 1.0, 2.0], [3.0, 4.0, 5.0]])),
             )?;
-            let step = |hooks: &mut Hooks<'_, Ad>, context, rows| {
+            let step = |hooks: &mut Hooks<'_, Ad>, cached: [usize; 2], rows| {
                 hooks.run_pass(
                     points,
-                    || Ok(PassLayout::dense(1, context)),
+                    || Ok(PassLayout::dense(1, &cached)),
                     |hooks| hooks.apply(hidden(), activation(rows)),
                 )
             };
-            let second = step(hooks, 4, &[[6.0], [7.0]])?;
-            let _unused = step(hooks, 5, &[[8.0], [9.0]])?;
+            let second = step(hooks, [2, 3], &[[6.0], [7.0]])?;
+            let _unused = step(hooks, [3, 4], &[[8.0], [9.0]])?;
             Ok([first, second])
         })
         .unwrap();

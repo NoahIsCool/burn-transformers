@@ -5,10 +5,15 @@
 //! are joined along the token axis into the tensor one stateless pass over the
 //! whole sequence would have captured:
 //!
-//! - columns no pass processed (padding a coordinator skipped) read zero;
+//! - columns without a part read zero: padding that no pass processed, and
+//!   attention rows computed before any selected key existed;
 //! - an attention row computed when only `K_i` keys existed is extended with
 //!   zeros to the final key axis, because a causal query never attends to later
 //!   keys, so their entries in the stateless pattern are zero as well.
+//!
+//! The extents of the other axes come from the point's emissions. Every pass that
+//! emits the point reports them ([`Geometry`]), even one that holds none of the
+//! selected columns, so a capture of nothing but padding is still a tensor.
 //!
 //! # Gradients at an activation
 //!
@@ -28,7 +33,7 @@ use core::ops::Range;
 
 use burn::tensor::{DType, Tensor, backend::Backend};
 
-use super::window::{JoinStep, OPEN_END, join_steps, joined_columns, split_axis};
+use super::window::{JoinStep, join_steps, split_axis};
 use crate::{Error, Result};
 
 /// Rank-independent activation retained with its original shape.
@@ -56,253 +61,328 @@ impl<B: Backend> Saved<B> {
     }
 }
 
-/// What one pass recorded for a capture.
-pub(super) struct Part<B: Backend> {
-    /// Flattened selected values, or `None` when no selected key existed yet.
-    pub(super) values: Option<Tensor<B, 1>>,
-    /// Zero leaf added to the activation when the capture retains gradients.
-    pub(super) probe: Option<Tensor<B, 1>>,
-    /// Dimensions of the part; the key axis is zero when `values` is `None`.
-    pub(super) shape: Vec<usize>,
-    /// Sequence columns the part covers along its token (or query) axis.
-    ///
-    /// `None` when that axis does not belong to the sequence, as for encoder
-    /// states and cross-attention keys, or does not exist: such a part is the
-    /// whole capture, and a later pass replaces it.
-    pub(super) columns: Option<Range<usize>>,
-    /// Whether the key axis grows from pass to pass, as cached self-attention does.
-    pub(super) growing_keys: bool,
+/// Element type and device of an activation, which edits and later passes must preserve.
+#[derive(Clone, Debug)]
+pub(super) struct Placement<B: Backend> {
     /// Element type of the activation.
     pub(super) dtype: DType,
     /// Device of the activation.
     pub(super) device: B::Device,
 }
 
-/// How the parts of one selection join into a tensor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl<B: Backend> Placement<B> {
+    /// Returns the placement of a tensor.
+    pub(super) fn of<const D: usize>(tensor: &Tensor<B, D>) -> Self {
+        Self {
+            dtype: tensor.dtype(),
+            device: tensor.device(),
+        }
+    }
+
+    /// Whether two activations have the same element type and device.
+    pub(super) fn matches(&self, other: &Self) -> bool {
+        self.dtype == other.dtype && self.device == other.device
+    }
+
+    /// Builds `elements` zeros here, on any backend `O` that shares the device.
+    fn zeros<O: Backend<Device = B::Device>>(&self, elements: usize) -> Tensor<O, 1> {
+        Tensor::zeros([elements], (&self.device, self.dtype))
+    }
+}
+
+/// What all parts of one capture have in common.
+#[derive(Clone, Debug)]
+pub(super) struct Geometry<B: Backend> {
+    /// Selected extent of every axis; zero on axes that grow with the sequence.
+    pub(super) extents: Vec<usize>,
+    /// Element type and device.
+    pub(super) place: Placement<B>,
+}
+
+/// Place of one part within the finished capture.
+#[derive(Clone, Debug)]
+pub(super) struct Span {
+    /// Dimensions of the part.
+    pub(super) shape: Vec<usize>,
+    /// Sequence columns the part covers along its token (or query) axis.
+    ///
+    /// `None` when that axis does not belong to the sequence, as in encoder
+    /// states, or does not exist: such a part is the whole capture, and a later
+    /// pass replaces it.
+    pub(super) columns: Option<Range<usize>>,
+}
+
+/// What one pass recorded for a capture.
+pub(super) struct Part<B: Backend> {
+    /// Shape and columns.
+    pub(super) span: Span,
+    /// Flattened selected values.
+    pub(super) values: Tensor<B, 1>,
+    /// Zero leaf added to the activation when the capture retains gradients.
+    pub(super) probe: Option<Tensor<B, 1>>,
+}
+
+/// Which part of the sequence a finished capture covers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct JoinPlan {
-    /// Dimension along which parts follow each other, if the point has one.
-    pub(super) token: Option<usize>,
-    /// Dimension of attended keys, if the point has one.
-    pub(super) key: Option<usize>,
-    /// Selected columns; `0..OPEN_END` when the token axis is not sliced.
-    pub(super) columns: Range<usize>,
-    /// Selected keys; `0..OPEN_END` when the key axis is not sliced.
-    pub(super) keys: Range<usize>,
+    /// Dimension of tokens (or queries) and the columns covered there.
+    ///
+    /// `None` when the capture has no axis that follows the sequence.
+    pub(super) tokens: Option<(usize, Range<usize>)>,
+    /// Dimension of attended keys and the number of keys covered there.
+    pub(super) keys: Option<(usize, usize)>,
+}
+
+/// What a running scope has recorded for one capture.
+pub(super) struct Recording<B: Backend> {
+    /// Known once a pass has emitted the captured point.
+    geometry: Option<Geometry<B>>,
+    /// Parts in the order of their columns.
+    parts: Vec<Part<B>>,
+}
+
+impl<B: Backend> Default for Recording<B> {
+    /// Starts a recording that knows nothing about its point.
+    fn default() -> Self {
+        Self {
+            geometry: None,
+            parts: Vec::new(),
+        }
+    }
+}
+
+impl<B: Backend> Recording<B> {
+    /// Whether some pass has already emitted the captured point.
+    pub(super) const fn is_described(&self) -> bool {
+        self.geometry.is_some()
+    }
+
+    /// Notes the extents, element type, and device of an emission.
+    ///
+    /// `joins` says that the parts of several passes will form one tensor, so
+    /// that they must agree. Otherwise the latest emission counts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Intervention`] naming `point` when a later pass disagrees.
+    pub(super) fn describe(
+        &mut self,
+        point: &str,
+        geometry: Geometry<B>,
+        joins: bool,
+    ) -> Result<()> {
+        if let Some(known) = self.geometry.as_ref().filter(|_| joins) {
+            if known.extents != geometry.extents || !known.place.matches(&geometry.place) {
+                return Err(Error::intervention(
+                    point,
+                    format!(
+                        "passes of one sequence disagree about this activation: extents {:?} in {:?}, then {:?} in {:?} (0 marks an axis that grows)",
+                        known.extents, known.place.dtype, geometry.extents, geometry.place.dtype
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        self.geometry = Some(geometry);
+        Ok(())
+    }
+
+    /// Adds one pass's part; a point emitted twice in one pass keeps its latest value.
+    ///
+    /// A part that belongs to no particular columns replaces the previous one,
+    /// so a generation keeps the latest value of such points.
+    pub(super) fn push(&mut self, part: Part<B>) {
+        let last = self.parts.last().map(|last| &last.span.columns);
+        let continues = match (last, &part.span.columns) {
+            (Some(Some(last)), Some(next)) => last.end <= next.start,
+            _ => false,
+        };
+        if !continues {
+            let _replaced = self.parts.pop();
+        }
+        self.parts.push(part);
+    }
+
+    /// Joins everything recorded; `retain` keeps the gradient probes.
+    ///
+    /// Returns `None` when no pass emitted the point.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`join`], which name `point`.
+    pub(super) fn finish(
+        self,
+        point: &str,
+        plan: JoinPlan,
+        retain: bool,
+    ) -> Result<Option<Finished<B>>> {
+        let Some(geometry) = self.geometry else {
+            return Ok(None);
+        };
+        let mut spans = Vec::with_capacity(self.parts.len());
+        let mut values = Vec::with_capacity(self.parts.len());
+        let mut probes = Vec::new();
+        for part in self.parts {
+            spans.push(part.span);
+            values.push(part.values);
+            if retain {
+                probes.push(part.probe);
+            }
+        }
+        let saved = join(point, &geometry, &spans, &plan, |index| {
+            Some(values[index].clone())
+        })?;
+        Ok(saved.map(|saved| Finished {
+            saved,
+            probes,
+            spans,
+            geometry,
+            plan,
+        }))
+    }
 }
 
 /// Everything a finished capture holds.
 pub(super) struct Finished<B: Backend> {
     /// The captured activation.
     pub(super) saved: Saved<B>,
-    /// Parts with their probes, kept only when the capture retains gradients.
-    pub(super) probes: Vec<Part<B>>,
-    /// Number of sequence columns the capture was joined over.
-    total: usize,
+    /// Gradient probe of every part, kept only when the capture retains gradients.
+    probes: Vec<Option<Tensor<B, 1>>>,
+    /// Place of every part.
+    spans: Vec<Span>,
+    /// What the parts have in common.
+    geometry: Geometry<B>,
+    /// Which part of the sequence the capture covers.
+    plan: JoinPlan,
 }
 
 impl<B: Backend> Finished<B> {
-    /// Finishes a capture that one stateless or cached pass recorded.
+    /// Joins the gradients at all parts like the capture itself.
     ///
-    /// Returns `None` for a part without values, which a single pass never records.
-    pub(super) fn from_part(part: Part<B>) -> Option<Self> {
-        let saved = Saved {
-            tensor: part.values.clone()?,
-            shape: part.shape.clone(),
-        };
-        let total = part.columns.as_ref().map_or(0, |columns| columns.end);
-        let probes = if part.probe.is_some() {
-            vec![part]
-        } else {
-            Vec::new()
-        };
-        Some(Self {
-            saved,
-            probes,
-            total,
-        })
-    }
-
-    /// Joins the parts of a sequence of `total` columns.
-    ///
-    /// Returns `None` when the sequence ended before the selection did, or when
-    /// no pass recorded anything.
+    /// `read` returns the gradient of a probe on any backend `O`, or `None` for
+    /// zero. The result is `None` when parts exist but no gradient reached any.
+    /// Columns without a part have a zero gradient, because no computed value
+    /// depends on them.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Intervention`] when parts disagree in the axes that must
-    /// be equal, naming `point`.
-    pub(super) fn from_parts(
-        point: &str,
-        parts: Vec<Part<B>>,
-        plan: &JoinPlan,
-        total: usize,
-    ) -> Result<Option<Self>> {
-        let saved = join(point, &parts, plan, total, |part| Ok(part.values.clone()))?;
-        Ok(saved.map(|saved| Self {
-            saved,
-            probes: if parts.iter().any(|part| part.probe.is_some()) {
-                parts
-            } else {
-                Vec::new()
-            },
-            total,
-        }))
-    }
-
-    /// Joins one tensor per recorded part, such as its gradient, like the capture itself.
-    ///
-    /// `read` returns the values of a part on any backend `O`, or `None` for zero.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of `read` and of joining.
-    pub(super) fn join_probes<O: Backend<Device = B::Device>>(
+    /// Returns the errors of [`join`], which name `point`.
+    pub(super) fn gradient<O: Backend<Device = B::Device>>(
         &self,
         point: &str,
-        plan: &JoinPlan,
-        read: impl Fn(&Part<B>) -> Result<Option<Tensor<O, 1>>>,
+        read: impl Fn(&Tensor<B, 1>) -> Option<Tensor<O, 1>>,
     ) -> Result<Option<Saved<O>>> {
-        if let [part] = self.probes.as_slice()
-            && part.shape == self.saved.shape
-        {
-            let values = read(part)?;
-            return Ok(Some(Saved {
-                tensor: values.unwrap_or_else(|| zeros(part, part.shape.iter().product())),
-                shape: part.shape.clone(),
-            }));
+        let gradients = self
+            .probes
+            .iter()
+            .map(|probe| probe.as_ref().and_then(&read))
+            .collect::<Vec<_>>();
+        if !gradients.is_empty() && gradients.iter().all(Option::is_none) {
+            return Ok(None);
         }
-        join(point, &self.probes, plan, self.total, read)
+        join(point, &self.geometry, &self.spans, &self.plan, |index| {
+            gradients[index].clone()
+        })
     }
 }
 
-/// Zeros in the dtype and on the device of `part`.
-fn zeros<B: Backend, O: Backend<Device = B::Device>>(
-    part: &Part<B>,
-    elements: usize,
-) -> Tensor<O, 1> {
-    Tensor::zeros([elements], (&part.device, part.dtype))
-}
-
-/// Joins `read(part)` over all parts into the capture's final layout.
+/// Joins one tensor per part into the final layout of a capture.
 ///
-/// Each part is first extended with zeros to the final key axis and then placed
-/// along the token axis, with zeros for columns that no part holds. Tensors are
-/// handled as `[outer, extent, inner]` around the axis at hand, so no static rank
-/// is needed.
+/// `read(i)` returns the flattened tensor of part `i`, or `None` for zeros. Each
+/// part is first extended with zeros to the final key axis and then placed along
+/// the token axis, with zeros for columns that no part holds. Tensors are handled
+/// as `[outer, extent, inner]` around the axis at hand, so no static rank is
+/// needed. Without a token axis the only part is the capture; without any part
+/// such a capture has no value and the result is `None`.
+///
+/// # Errors
+///
+/// Returns [`Error::Intervention`] naming `point` when parts overlap or a part
+/// holds more keys than the capture covers.
 fn join<B: Backend, O: Backend<Device = B::Device>>(
     point: &str,
-    parts: &[Part<B>],
+    geometry: &Geometry<B>,
+    spans: &[Span],
     plan: &JoinPlan,
-    total: usize,
-    read: impl Fn(&Part<B>) -> Result<Option<Tensor<O, 1>>>,
+    read: impl Fn(usize) -> Option<Tensor<O, 1>>,
 ) -> Result<Option<Saved<O>>> {
-    let ranges: Option<Vec<Range<usize>>> = parts.iter().map(|part| part.columns.clone()).collect();
-    let (Some(token), Some(ranges)) = (plan.token, ranges) else {
-        // No part belongs to particular columns, so the latest one stands for all.
-        return parts
-            .last()
-            .map(|part| extend_keys(point, part, plan, total, read(part)?))
-            .transpose();
-    };
-    let Some(joined) = joined_columns(&plan.columns, total) else {
-        return Ok(None);
-    };
-    let Some(first) = parts.first() else {
-        return Ok(None);
-    };
-    let steps = join_steps(&joined, &ranges)
-        .ok_or_else(|| Error::intervention(point, "recorded passes overlap or are out of order"))?;
-    let mut shape: Option<Vec<usize>> = None;
-    let mut extended = Vec::with_capacity(parts.len());
-    for part in parts {
-        let values = extend_keys(point, part, plan, total, read(part)?)?;
-        let mut expected = values.shape.clone();
-        expected[token] = joined.end - joined.start;
-        if shape.get_or_insert_with(|| expected.clone()) != &expected {
-            return Err(Error::intervention(
-                point,
-                format!("passes captured incompatible shapes {shape:?} and {expected:?}"),
-            ));
-        }
-        extended.push(values);
-    }
-    let shape = shape.unwrap_or_default();
-    if let ([JoinStep::Part { .. }], Some(only)) = (steps.as_slice(), extended.first()) {
+    let place = &geometry.place;
+    let Some((token, columns)) = &plan.tokens else {
+        let Some(span) = spans.last() else {
+            return Ok(None);
+        };
+        let elements = span.shape.iter().product();
         return Ok(Some(Saved {
-            tensor: only.tensor.clone(),
-            shape,
+            tensor: read(spans.len() - 1).unwrap_or_else(|| place.zeros(elements)),
+            shape: span.shape.clone(),
         }));
-    }
-    let around = |shape: &[usize]| {
-        split_axis(shape, token)
-            .ok_or_else(|| Error::intervention(point, "the captured shape has no token axis"))
     };
-    let [outer, _, inner] = around(&shape)?;
+    let mut shape = geometry.extents.clone();
+    shape[*token] = columns.end - columns.start;
+    if let Some((key, keys)) = plan.keys {
+        shape[key] = keys;
+    }
+    let ranges = spans
+        .iter()
+        .map(|span| span.columns.clone().unwrap_or(0..0))
+        .collect::<Vec<_>>();
+    let steps = join_steps(columns, &ranges)
+        .ok_or_else(|| Error::intervention(point, "recorded passes overlap or are out of order"))?;
+    let [outer, _, inner] = split_axis(&shape, *token)
+        .ok_or_else(|| Error::intervention(point, "the captured shape is not representable"))?;
     let mut blocks = Vec::with_capacity(steps.len());
     for step in steps {
-        blocks.push(match step {
-            JoinStep::Gap { columns } => {
-                zeros::<B, O>(first, outer * columns * inner).reshape([outer, columns, inner])
-            }
-            JoinStep::Part { index } => {
-                let values = &extended[index];
-                values.tensor.clone().reshape(around(&values.shape)?)
-            }
-        });
+        let (columns, values) = match step {
+            JoinStep::Gap { columns } => (columns, None),
+            JoinStep::Part { index } => (
+                ranges[index].end - ranges[index].start,
+                read(index)
+                    .map(|values| extend_keys(point, place, &spans[index], plan, values))
+                    .transpose()?,
+            ),
+        };
+        let values = values.unwrap_or_else(|| place.zeros(outer * columns * inner));
+        blocks.push(values.reshape([outer, columns, inner]));
     }
+    let joined = if blocks.len() == 1 {
+        blocks.remove(0)
+    } else {
+        Tensor::cat(blocks, 1)
+    };
     Ok(Some(Saved {
-        tensor: Tensor::cat(blocks, 1).flatten(0, 2),
+        tensor: joined.flatten(0, 2),
         shape,
     }))
 }
 
-/// Extends a part's key axis with zeros to the keys its selection finally covers.
+/// Extends a part's key axis with zeros to the keys the capture finally covers.
 ///
-/// Keys that did not exist when the part was computed come later than its
-/// queries. An attention over a fixed source keeps its key axis.
+/// Keys that did not exist when the part was computed come later than its queries.
 fn extend_keys<B: Backend, O: Backend<Device = B::Device>>(
     point: &str,
-    part: &Part<B>,
+    place: &Placement<B>,
+    span: &Span,
     plan: &JoinPlan,
-    total: usize,
-    values: Option<Tensor<O, 1>>,
-) -> Result<Saved<O>> {
-    let mut shape = part.shape.clone();
-    let Some(key) = plan.key.filter(|_| part.growing_keys) else {
-        let elements = shape.iter().product();
-        return Ok(Saved {
-            tensor: values.unwrap_or_else(|| zeros(part, elements)),
-            shape,
-        });
+    values: Tensor<O, 1>,
+) -> Result<Tensor<O, 1>> {
+    let Some((key, wanted)) = plan.keys else {
+        return Ok(values);
     };
-    let end = if plan.keys.end == OPEN_END {
-        total
-    } else {
-        plan.keys.end
-    };
-    let wanted = end.saturating_sub(plan.keys.start);
-    let [outer, present, inner] = split_axis(&shape, key)
+    let [outer, present, inner] = split_axis(&span.shape, key)
         .ok_or_else(|| Error::intervention(point, "the captured shape has no key axis"))?;
-    if present > wanted || wanted == 0 {
+    if present == wanted {
+        return Ok(values);
+    }
+    let Some(missing) = wanted.checked_sub(present) else {
         return Err(Error::intervention(
             point,
             format!("a pass captured {present} keys of a selection that covers {wanted}"),
         ));
-    }
-    shape[key] = wanted;
-    let missing = zeros::<B, O>(part, outer * (wanted - present) * inner);
-    let tensor = match values {
-        Some(values) if present == wanted => values,
-        Some(values) => Tensor::cat(
-            vec![
-                values.reshape([outer, present, inner]),
-                missing.reshape([outer, wanted - present, inner]),
-            ],
-            1,
-        )
-        .flatten(0, 2),
-        None => zeros(part, outer * wanted * inner),
     };
-    Ok(Saved { tensor, shape })
+    let later = place.zeros::<O>(outer * missing * inner);
+    let blocks = vec![
+        values.reshape([outer, present, inner]),
+        later.reshape([outer, missing, inner]),
+    ];
+    Ok(Tensor::cat(blocks, 1).flatten(0, 2))
 }

@@ -5,10 +5,11 @@ use std::ops::Range;
 use burn::tensor::{Tensor, backend::Backend};
 
 use super::{
-    Axis, PointInfo, Site,
-    capture::{Finished, JoinPlan, Part, Saved},
+    Axis, PointInfo, Site, SourceAxes,
+    capture::{Finished, JoinPlan, Recording, Saved},
     selection::{ResolvedSlice, first_ill_formed_slice, resolve_slice},
-    window::OPEN_END,
+    sequence::Sequence,
+    window::{OPEN_END, is_plannable, joined_columns},
 };
 use crate::{Error, Result};
 
@@ -49,10 +50,10 @@ pub(super) enum Action<'a, B: Backend> {
 pub(super) enum CaptureState<B: Backend> {
     /// No scope has run, or the latest one failed.
     Empty,
-    /// Parts recorded so far by the running scope.
+    /// The running scope has reached the point.
     Recording(
-        /// Parts in the order of their columns.
-        Vec<Part<B>>,
+        /// Parts recorded so far.
+        Recording<B>,
     ),
     /// The latest scope succeeded.
     Finished(
@@ -67,33 +68,32 @@ pub(super) enum CaptureState<B: Backend> {
 }
 
 impl<B: Backend> CaptureState<B> {
-    /// Records one pass's part; a point emitted twice in one pass keeps its latest value.
-    ///
-    /// A part that belongs to no particular columns replaces the previous one,
-    /// so a generation keeps the latest value of such points.
-    pub(super) fn record(&mut self, part: Part<B>) {
-        let mut parts = self.take_parts();
-        let continues = match (parts.last().map(|last| &last.columns), &part.columns) {
-            (Some(Some(last)), Some(next)) => last.end <= next.start,
-            _ => false,
-        };
-        if !continues {
-            let _replaced = parts.pop();
+    /// Returns the running recording, starting one at the first use of a scope.
+    pub(super) fn recording(&mut self) -> &mut Recording<B> {
+        if !matches!(self, Self::Recording(_)) {
+            *self = Self::Recording(Recording::default());
         }
-        parts.push(part);
-        *self = Self::Recording(parts);
+        match self {
+            Self::Recording(recording) => recording,
+            _ => unreachable!("the state was just set to a recording"),
+        }
     }
 
-    /// Takes the recorded parts and leaves the capture empty.
-    pub(super) fn take_parts(&mut self) -> Vec<Part<B>> {
+    /// Takes the recording and leaves the capture empty.
+    pub(super) fn take_recording(&mut self) -> Recording<B> {
         match core::mem::replace(self, Self::Empty) {
-            Self::Recording(parts) => parts,
-            _ => Vec::new(),
+            Self::Recording(recording) => recording,
+            _ => Recording::default(),
         }
+    }
+
+    /// Whether a pass of the running scope has already emitted the captured point.
+    pub(super) const fn is_described(&self) -> bool {
+        matches!(self, Self::Recording(recording) if recording.is_described())
     }
 }
 
-/// Registered point selection and action together with scope-local visit accounting.
+/// Registered point selection and action together with scope-local accounting.
 pub(super) struct Entry<'a, B: Backend> {
     /// Point name and semantic axes used during preflight and execution.
     pub(super) point: PointInfo,
@@ -102,17 +102,23 @@ pub(super) struct Entry<'a, B: Backend> {
     /// The same ranges resolved to tensor dimensions for the verified selection core.
     pub(super) resolved: Vec<ResolvedSlice>,
     /// First dimension holding tokens or attention queries, if any.
+    pub(super) positions: Option<usize>,
+    /// The same dimension when its tokens belong to the processed sequence.
     pub(super) token: Option<usize>,
-    /// First dimension holding attention keys, if any.
+    /// First dimension holding attention keys of the processed sequence, if any.
     pub(super) key: Option<usize>,
+    /// Columns of `token` that the action covers in the current scope.
+    pub(super) columns: Range<usize>,
+    /// Columns of `key` that the action covers in the current scope.
+    pub(super) keys: Range<usize>,
     /// Capture, observer, or edit to perform when the selected point is reached.
     pub(super) action: Action<'a, B>,
-    /// Number of emissions seen during the current scoped execution.
-    pub(super) visits: usize,
-    /// Whether an executed pass held selected columns, so its point must have been emitted.
+    /// Whether the executing pass computes selected elements, so that it must emit the point.
     pub(super) expected: bool,
-    /// Whether the emitted token axis belongs to a fixed source instead of the sequence.
-    pub(super) source: bool,
+    /// Whether the executing pass has emitted the point.
+    pub(super) visited: bool,
+    /// Whether any pass of the current scope has emitted the point.
+    pub(super) seen: bool,
 }
 
 impl<'a, B: Backend> Entry<'a, B> {
@@ -138,18 +144,21 @@ impl<'a, B: Backend> Entry<'a, B> {
                 resolve_slice(&matches, range.clone())
             })
             .collect();
-        let token = point.axes.iter().position(Axis::follows_tokens);
+        let positions = point.axes.iter().position(Axis::follows_tokens);
         let key = point.axes.iter().position(|axis| *axis == Axis::Key);
         Self {
+            token: positions.filter(|_| point.source != SourceAxes::All),
+            key: key.filter(|_| point.source == SourceAxes::None),
+            positions,
             point,
             slices,
             resolved,
-            token,
-            key,
+            columns: 0..OPEN_END,
+            keys: 0..OPEN_END,
             action,
-            visits: 0,
             expected: false,
-            source: false,
+            visited: false,
+            seen: false,
         }
     }
 
@@ -159,49 +168,128 @@ impl<'a, B: Backend> Entry<'a, B> {
             return Ok(());
         };
         let (axis, range) = &self.slices[index];
+        let range_text = range_text(range);
         let reason = if self.resolved[index].occurrences != 1 {
             format!(
                 "selection needs exactly one {axis:?} axis; found {:?}",
                 self.point.axes
             )
         } else if range.start >= range.end {
-            format!("empty {axis:?} selection {range:?}")
+            format!("empty {axis:?} selection {range_text}")
         } else {
             format!("duplicate {axis:?} selection; select each axis at most once")
         };
         Err(Error::configuration(&self.point.name, reason))
     }
 
-    /// Returns the range selected on `dimension`, or everything when it is not sliced.
-    pub(super) fn selected(&self, dimension: Option<usize>) -> Range<usize> {
+    /// Returns the range selected on `dimension`, or `None` when it is not sliced.
+    fn sliced(&self, dimension: Option<usize>) -> Option<Range<usize>> {
         self.resolved
             .iter()
             .find(|slice| Some(slice.dimension) == dimension)
-            .map_or(0..OPEN_END, |slice| slice.range.clone())
+            .map(|slice| slice.range.clone())
     }
 
-    /// Returns the selected columns of the token or query axis.
-    pub(super) fn selected_columns(&self) -> Range<usize> {
-        self.selected(self.token)
-    }
-
-    /// Describes how parts of this selection join after several passes.
-    pub(super) fn join_plan(&self) -> JoinPlan {
-        JoinPlan {
-            token: self.token,
-            key: self.key,
-            columns: self.selected(self.token),
-            keys: self.selected(self.key),
+    /// Works out which columns the action covers in the scope that is about to start.
+    ///
+    /// In a sequence that continues a filled cache, an action without a token
+    /// selection covers the columns that hooked passes compute.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] for a selection that no pass of the
+    /// planned sequence can hold.
+    pub(super) fn enter(&mut self, sequence: Option<&Sequence<B>>) -> Result<()> {
+        let (tokens, keys) = (self.sliced(self.token), self.sliced(self.key));
+        self.columns = tokens.clone().unwrap_or(0..OPEN_END);
+        self.keys = keys.unwrap_or(0..OPEN_END);
+        let Some(sequence) = sequence else {
+            return Ok(());
+        };
+        let axes = [(self.token, &self.columns), (self.key, &self.keys)];
+        for (dimension, range) in axes {
+            if let Some(dimension) = dimension
+                && !is_plannable(range, sequence.limit())
+            {
+                return Err(self.misplaced(
+                    dimension,
+                    range,
+                    format!(
+                        "lies beyond the {} columns this sequence can reach",
+                        sequence.limit()
+                    ),
+                ));
+            }
         }
+        let start = sequence.start();
+        if let Some(dimension) = self.token
+            && self.columns.start < start
+        {
+            if tokens.is_some() {
+                return Err(self.misplaced(
+                    dimension,
+                    &self.columns,
+                    format!(
+                        "starts among the {start} columns that were cached before the first hooked pass; their activations are not computed again"
+                    ),
+                ));
+            }
+            self.columns.start = start;
+        }
+        Ok(())
+    }
+
+    /// Reports a selection that the planned sequence cannot serve.
+    fn misplaced(&self, dimension: usize, range: &Range<usize>, reason: String) -> Error {
+        let (axis, range) = (self.point.axes[dimension], range_text(range));
+        Error::configuration(
+            &self.point.name,
+            format!("{axis:?} selection {range} {reason}"),
+        )
+    }
+
+    /// Returns the first axis on which a sequence of `total` columns ended before the selection did.
+    pub(super) fn unreached(&self, total: usize) -> Option<(Axis, Range<usize>)> {
+        [(self.token, &self.columns), (self.key, &self.keys)]
+            .into_iter()
+            .find_map(|(dimension, range)| {
+                let axis = self.point.axes[dimension?];
+                let missed = joined_columns(range, total).is_none();
+                missed.then(|| (axis, range.clone()))
+            })
+    }
+
+    /// Describes what a capture covers after a sequence of `total` columns that reached it.
+    pub(super) fn join_plan(&self, total: usize) -> JoinPlan {
+        let covered = |range| joined_columns(range, total).unwrap_or(0..0);
+        let keys = covered(&self.keys);
+        JoinPlan {
+            tokens: self.token.map(|token| (token, covered(&self.columns))),
+            keys: self.key.map(|key| (key, keys.end - keys.start)),
+        }
+    }
+
+    /// Whether this is a capture whose point no pass of the running scope has emitted yet.
+    pub(super) const fn is_unseen(&self) -> bool {
+        matches!(&self.action, Action::Capture { state, .. } if !state.is_described())
     }
 
     /// Releases captured tensors and resets the accounting of the previous scope.
     pub(super) fn release(&mut self) {
-        self.visits = 0;
         self.expected = false;
-        self.source = false;
+        self.visited = false;
+        self.seen = false;
         if let Action::Capture { state, .. } = &mut self.action {
             *state = CaptureState::Empty;
         }
+    }
+}
+
+/// Prints a selected range the way it was written; an open one has no end.
+pub(super) fn range_text(range: &Range<usize>) -> String {
+    if range.end == OPEN_END {
+        format!("{}..", range.start)
+    } else {
+        format!("{}..{}", range.start, range.end)
     }
 }

@@ -31,20 +31,15 @@
 //! edit there has nowhere to go: `restore` cannot revive padding. When slots and
 //! columns coincide no conversion happens at all.
 //!
-//! # Several passes over one sequence
-//!
-//! [`SequencePlan`] describes a generation: a prompt, processed in one or more
-//! passes, and then one pass per generated token. Its columns are the prompt's
-//! columns followed by the generated tokens, the same for every row. Within
-//! [`Hooks::run_passes`](super::Hooks::run_passes) each pass applies the part of
-//! every selection it holds, and a capture finally holds what one stateless pass
-//! over the whole text would have captured.
+//! The layout is host data. It also says how many tokens every row had in the
+//! cache before the pass, which lets a [`SequencePlan`](super::SequencePlan)
+//! check that its passes follow each other.
 
-use core::ops::Range;
+use core::{cell::OnceCell, ops::Range};
 
 use burn::tensor::{Bool, IndexingUpdateOp, Int, Tensor, TensorData, backend::Backend};
 
-use super::window::key_column_table;
+use super::window::{misplaced_slot, occupied_slots};
 use crate::{Error, Result};
 
 /// Where a callback's activation lies in the sequence it belongs to.
@@ -67,97 +62,186 @@ pub struct Site {
 /// How execution stores the token axis of one cached pass.
 ///
 /// Models build one per pass and hand it to
-/// [`Hooks::run_pass`](super::Hooks::run_pass). `columns` is the pass's input
-/// width `S`; `context` is the largest number of cache positions any row has
-/// after the pass, the extent of the addressed key axis.
+/// [`Hooks::run_pass`](super::Hooks::run_pass). Every constructor takes
+/// `lengths`, the number of tokens each row has in the cache *before* the pass.
+///
+/// ```
+/// use burn::backend::Flex;
+/// use transformers::intervention::PassLayout;
+///
+/// // Row 0 reads `[pad, a]` and row 1 reads `[b, c]` after four cached tokens each;
+/// // the model compacted row 0's token into the first slot.
+/// let slots = vec![Some(1), None, Some(0), Some(1)];
+/// let layout = PassLayout::<Flex>::compacted(2, slots, &[4, 4], &Default::default())?;
+/// assert_eq!(layout.columns(), 2);
+/// # Ok::<(), transformers::Error>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct PassLayout<B: Backend> {
     /// Input columns `S` of the pass.
-    pub(super) columns: usize,
-    /// Cache positions `max_b (L_b + n_b)` after the pass.
-    pub(super) context: usize,
-    /// Column of every execution slot, or `None` when slot `i` is column `i`.
-    pub(super) tokens: Option<AxisView<B>>,
-    /// Whether the pass reads a fixed source instead of the sequence.
-    source: bool,
+    columns: usize,
+    /// Tokens `L_b` that every row has in the cache before the pass.
+    lengths: Vec<usize>,
+    /// Execution slots, or `None` when slot `i` holds the token of column `i` in every row.
+    slots: Option<Slots<B>>,
+}
+
+/// Execution slots of a pass that skips or moves input columns.
+#[derive(Clone, Debug)]
+struct Slots<B: Backend> {
+    /// Row-major `[batch, per_row]` input column of every slot; `None` holds no token.
+    columns: Vec<Option<usize>>,
+    /// Slots of each row.
+    per_row: usize,
+    /// Whether every occupied slot `i` holds column `i`, so that nothing moves.
+    in_place: bool,
+    /// Device of the activations.
+    device: B::Device,
+    /// The same slots as tensors, uploaded when an action first needs them.
+    view: OnceCell<AxisView<B>>,
 }
 
 impl<B: Backend> PassLayout<B> {
-    /// Describes a pass whose slot `i` is input column `i` in every row.
+    /// Describes a pass whose slot `i` holds a token of input column `i` in every row.
     #[must_use]
-    pub const fn dense(columns: usize, context: usize) -> Self {
+    pub fn dense(columns: usize, lengths: &[usize]) -> Self {
         Self {
             columns,
-            context,
-            tokens: None,
-            source: false,
+            lengths: lengths.to_vec(),
+            slots: None,
         }
     }
 
     /// Describes a pass that keeps every input column but skips some of its tokens.
     ///
-    /// `valid` is `[batch, columns]` with `true` for a token. Skipped tokens
-    /// read zero and ignore edits.
+    /// `valid` is the row-major `[batch, columns]` mask with `true` for a token.
+    /// Skipped tokens read zero and ignore edits.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Shape`] when `valid` does not have `columns` columns.
-    pub fn masked(columns: usize, context: usize, valid: Tensor<B, 2, Bool>) -> Result<Self> {
-        Ok(Self {
-            columns,
-            context,
-            tokens: Some(AxisView::masked(valid, columns)?),
-            source: false,
-        })
+    /// Returns [`Error::Shape`] when `valid` is empty or not rectangular.
+    pub fn masked(valid: &[bool], lengths: &[usize], device: &B::Device) -> Result<Self> {
+        let columns = valid.len() / lengths.len().max(1);
+        let slots = valid
+            .iter()
+            .enumerate()
+            .map(|(slot, &valid)| valid.then(|| slot % columns.max(1)))
+            .collect();
+        Self::compacted(columns, slots, lengths, device)
     }
 
     /// Describes a pass that compacted its input columns into fewer slots.
     ///
-    /// `slot_columns` is `[batch, slots]` and names each slot's input column;
-    /// `slot_valid` marks the slots that hold a token (`true`), with `None` for
-    /// all of them. Every valid slot of a row must name another column below
-    /// `columns`; entries of invalid slots are ignored.
+    /// `slots` is row-major `[batch, slots]` and names each slot's input column,
+    /// or `None` for a slot without a token. The tokens of a row keep their
+    /// order: they enter the cache in slot order.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Shape`] when the two tensors differ in shape or are empty.
+    /// Returns [`Error::Shape`] when `slots` is empty or not rectangular, and
+    /// [`Error::Configuration`] when a row's columns are not strictly
+    /// increasing or reach beyond `columns`.
     pub fn compacted(
         columns: usize,
-        context: usize,
-        slot_columns: Tensor<B, 2, Int>,
-        slot_valid: Option<Tensor<B, 2, Bool>>,
+        slots: Vec<Option<usize>>,
+        lengths: &[usize],
+        device: &B::Device,
     ) -> Result<Self> {
+        let batch = lengths.len();
+        if batch == 0 || slots.is_empty() || !slots.len().is_multiple_of(batch) || columns == 0 {
+            return Err(Error::shape(
+                "hooks.pass.layout",
+                format!("a non-empty [{batch}, slots] grid over at least one column"),
+                format!("{} slots over {columns} columns", slots.len()),
+            ));
+        }
+        let per_row = slots.len() / batch;
+        for (row, slots) in slots.chunks(per_row).enumerate() {
+            if let Some(slot) = misplaced_slot(slots, columns) {
+                return Err(Error::configuration(
+                    "hooks.pass.layout",
+                    format!(
+                        "slot {slot} of row {row} names column {:?}; the tokens of a row need strictly increasing columns below {columns}",
+                        slots[slot]
+                    ),
+                ));
+            }
+        }
+        let in_place = per_row == columns
+            && slots
+                .iter()
+                .enumerate()
+                .all(|(slot, column)| column.is_none_or(|column| column == slot % per_row));
+        let dense = in_place && slots.iter().all(Option::is_some);
         Ok(Self {
             columns,
-            context,
-            tokens: Some(AxisView::new(slot_columns, slot_valid, columns)?),
-            source: false,
+            lengths: lengths.to_vec(),
+            slots: (!dense).then(|| Slots {
+                columns: slots,
+                per_row,
+                in_place,
+                device: device.clone(),
+                view: OnceCell::new(),
+            }),
         })
     }
 
-    /// Describes a pass over a fixed source, such as an encoder's input.
-    ///
-    /// Its tokens are source columns in every scope: they do not count as
-    /// columns of a generated sequence, and every action sees all of them.
-    #[must_use]
-    pub const fn source() -> Self {
-        Self {
-            columns: 0,
-            context: 0,
-            tokens: None,
-            source: true,
-        }
-    }
-
-    /// Returns the number of sequence columns the pass processes.
+    /// Returns the number of input columns the pass processes.
     #[must_use]
     pub const fn columns(&self) -> usize {
         self.columns
     }
 
-    /// Whether the pass reads a fixed source instead of the sequence.
-    pub(super) const fn is_source(&self) -> bool {
-        self.source
+    /// Returns the number of tokens every row has in the cache before the pass.
+    pub(super) fn lengths(&self) -> &[usize] {
+        &self.lengths
+    }
+
+    /// Returns the slots of one row, or `None` when they are its columns.
+    pub(super) fn row_slots(&self, row: usize) -> Option<&[Option<usize>]> {
+        self.slots
+            .as_ref()
+            .map(|slots| &slots.columns[row * slots.per_row..(row + 1) * slots.per_row])
+    }
+
+    /// Returns the largest number of tokens any row has in the cache after the pass.
+    ///
+    /// It is the extent of the key axis that actions address in a single pass.
+    pub(super) fn context(&self) -> usize {
+        let after = |(row, length): (usize, &usize)| {
+            length + self.row_slots(row).map_or(self.columns, occupied_slots)
+        };
+        self.lengths
+            .iter()
+            .enumerate()
+            .map(after)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Returns the conversion of slots to columns, or `None` when they agree.
+    pub(super) fn tokens(&self) -> Option<&AxisView<B>> {
+        self.slots.as_ref().map(|slots| {
+            slots.view.get_or_init(|| {
+                let grid = [self.lengths.len(), slots.per_row];
+                let coordinates = (!slots.in_place).then(|| {
+                    let columns = slots.columns.iter();
+                    let columns = columns.map(|column| column.unwrap_or(0) as i64);
+                    let columns = columns.collect::<Vec<_>>();
+                    Tensor::from_data(TensorData::new(columns, grid), &slots.device)
+                });
+                let occupied = slots.columns.iter().map(Option::is_some);
+                let occupied = occupied.collect::<Vec<_>>();
+                let valid = occupied
+                    .contains(&false)
+                    .then(|| Tensor::from_data(TensorData::new(occupied, grid), &slots.device));
+                AxisView {
+                    coordinates,
+                    valid,
+                    extent: self.columns,
+                }
+            })
+        })
     }
 }
 
@@ -174,8 +258,6 @@ pub struct KeyAxis<B: Backend>(Keys<B>);
 enum Keys<B: Backend> {
     /// Slot `k` holds cache position `k` in every row, for every position.
     Dense,
-    /// The keys belong to a fixed source, as in cross attention.
-    Source,
     /// Every slot names its cache position.
     Stored {
         /// `[batch, keys]` cache position of every key slot; arbitrary where invalid.
@@ -192,12 +274,6 @@ impl<B: Backend> KeyAxis<B> {
     #[must_use]
     pub const fn dense() -> Self {
         Self(Keys::Dense)
-    }
-
-    /// The keys belong to a fixed source instead of the processed sequence, as in cross attention.
-    #[must_use]
-    pub const fn source() -> Self {
-        Self(Keys::Source)
     }
 
     /// Keys in arbitrary storage order, such as a sliding ring.
@@ -226,20 +302,15 @@ impl<B: Backend> KeyAxis<B> {
         })
     }
 
-    /// Whether the keys belong to a fixed source.
-    pub(super) const fn is_source(&self) -> bool {
-        matches!(self.0, Keys::Source)
-    }
-
     /// Returns the conversion of `slots` key slots to addressed keys, or `None` when they agree.
     ///
     /// `extent` is the addressed key axis. `columns` maps cache positions to
-    /// sequence columns (`[batch, positions]`) for a padded prompt; without it a
+    /// sequence columns (`[batch, positions]`) where they differ; without it a
     /// key's address is its cache position.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Shape`] when dense keys do not fill the addressed axis,
+    /// Returns [`Error::Shape`] for more dense keys than the addressed axis has,
     /// or when positions and validity disagree in shape.
     pub(super) fn view(
         &self,
@@ -248,15 +319,7 @@ impl<B: Backend> KeyAxis<B> {
         columns: Option<&Tensor<B, 2, Int>>,
     ) -> Result<Option<AxisView<B>>> {
         let (positions, valid, chronological) = match &self.0 {
-            Keys::Source => return Ok(None),
-            Keys::Dense if slots == extent && columns.is_none() => return Ok(None),
-            Keys::Dense => {
-                return Err(Error::shape(
-                    "hooks.pass.keys",
-                    format!("{extent} dense keys of an unpadded sequence"),
-                    format!("{slots} keys"),
-                ));
-            }
+            Keys::Dense => return Self::dense_view(slots, extent, columns),
             Keys::Stored {
                 positions,
                 valid,
@@ -280,75 +343,33 @@ impl<B: Backend> KeyAxis<B> {
         };
         AxisView::new(coordinates, valid.clone(), extent).map(Some)
     }
-}
 
-/// One sequence that several passes process from left to right.
-///
-/// The first pass starts at column zero with an empty cache, and every pass
-/// continues where the previous one ended.
-#[derive(Clone, Debug)]
-pub struct SequencePlan<B: Backend> {
-    /// Largest number of columns the passes may process together.
-    pub(super) columns: usize,
-    /// `[batch, columns]` column of every cache position, or `None` when they coincide.
-    pub(super) key_columns: Option<Tensor<B, 2, Int>>,
-}
-
-impl<B: Backend> SequencePlan<B> {
-    /// Plans at most `columns` columns whose rows contain no padding.
-    #[must_use]
-    pub const fn new(columns: usize) -> Self {
-        Self {
-            columns,
-            key_columns: None,
+    /// Returns the conversion of dense keys, whose slot `k` is cache position `k` in every row.
+    fn dense_view(
+        slots: usize,
+        extent: usize,
+        columns: Option<&Tensor<B, 2, Int>>,
+    ) -> Result<Option<AxisView<B>>> {
+        if slots == extent && columns.is_none() {
+            return Ok(None);
         }
-    }
-
-    /// Plans at most `columns` columns that start with a padded prompt.
-    ///
-    /// `valid` is the prompt's row-major `[batch, prompt]` mask (`true` is a
-    /// token). Attention points then address the keys by column although the
-    /// cache omits the padding. Every later column holds one token of each row
-    /// that is still active.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Shape`] when the mask does not have `batch * prompt`
-    /// entries or the plan is shorter than the prompt, and
-    /// [`Error::Configuration`] for columns beyond Burn's signed index range.
-    pub fn with_prompt(
-        columns: usize,
-        valid: &[bool],
-        batch: usize,
-        prompt: usize,
-        device: &B::Device,
-    ) -> Result<Self> {
-        if batch.checked_mul(prompt) != Some(valid.len()) || columns < prompt || prompt == 0 {
+        let known = columns.map_or([1, extent], Tensor::dims);
+        if slots == 0 || slots > known[1] || slots > extent {
             return Err(Error::shape(
-                "hooks.sequence.prompt",
-                format!("a [{batch}, {prompt}] mask and at least {prompt} columns"),
-                format!("{} mask entries and {columns} columns", valid.len()),
+                "hooks.pass.keys",
+                format!("at most {extent} dense keys"),
+                format!("{slots} keys"),
             ));
         }
-        let key_columns = key_column_table(valid, batch, prompt, columns)
-            .map(|table| {
-                let table = table
-                    .into_iter()
-                    .map(i64::try_from)
-                    .collect::<core::result::Result<Vec<_>, _>>()
-                    .map_err(|_| {
-                        Error::configuration("hooks.sequence.columns", "a column exceeds i64")
-                    })?;
-                Ok::<_, Error>(Tensor::from_data(
-                    TensorData::new(table, [batch, columns]),
-                    device,
-                ))
-            })
-            .transpose()?;
-        Ok(Self {
-            columns,
-            key_columns,
-        })
+        let Some(columns) = columns else {
+            return Err(Error::shape(
+                "hooks.pass.keys",
+                format!("{extent} dense keys, one for every column"),
+                format!("{slots} keys"),
+            ));
+        };
+        let coordinates = columns.clone().slice([0..known[0], 0..slots]);
+        AxisView::new(coordinates, None, extent).map(Some)
     }
 }
 
