@@ -251,7 +251,10 @@ impl<B: Backend> PassLayout<B> {
 /// [`Hooks::with_keys`](super::Hooks::with_keys), so that hooks can address the
 /// key axis of scores and patterns by position instead of by cache slot.
 #[derive(Clone, Debug)]
-pub struct KeyAxis<B: Backend>(Keys<B>);
+pub struct KeyAxis<B: Backend>(
+    /// How the keys are stored.
+    Keys<B>,
+);
 
 /// Storage of the keys behind a [`KeyAxis`].
 #[derive(Clone, Debug)]

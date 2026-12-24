@@ -470,10 +470,18 @@ fn selections_beyond_the_plan_are_rejected() {
         let error = error.to_string();
         assert!(error.contains("beyond the 6 columns"), "{error}");
     };
-    refused(&|hooks| drop(hooks.capture(hidden().token(6))));
-    refused(&|hooks| drop(hooks.capture(hidden().tokens(5..7))));
-    refused(&|hooks| drop(hooks.capture(hidden().tokens(7..))));
-    refused(&|hooks| drop(hooks.capture(pattern().key_token(6))));
+    for tokens in [
+        hidden().token(6),
+        hidden().tokens(5..7),
+        hidden().tokens(7..),
+    ] {
+        refused(&|hooks| {
+            let _capture = hooks.capture(tokens.clone());
+        });
+    }
+    refused(&|hooks| {
+        let _capture = hooks.capture(pattern().key_token(6));
+    });
     refused(&|hooks| hooks.edit(pattern().tokens(..2).keys(3..9), |links| links));
 }
 

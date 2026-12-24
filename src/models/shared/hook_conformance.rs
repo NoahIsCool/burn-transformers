@@ -742,7 +742,10 @@ pub(crate) fn assert_random_actions_conform<M: HookedCausalLanguageModel<TestBac
 }
 
 /// Casts every floating parameter to one dtype.
-struct Cast(DType);
+struct Cast(
+    /// The requested dtype.
+    DType,
+);
 
 impl ModuleMapper<TestBackend> for Cast {
     /// Converts one parameter and keeps its identity.

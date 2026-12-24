@@ -279,8 +279,12 @@ fn calls_without_a_token_keep_the_address_of_later_ones() {
 /// Whatever changes the cache behind a sequence's back is refused instead of misread.
 #[test]
 fn sequences_refuse_a_cache_they_cannot_account_for() {
+    /// The tested model.
     type Model = LlamaForCausalLm<B>;
+    /// Its cache.
     type State = LlamaDecodeState<B>;
+    /// Something that happens to the cache between two hooked passes.
+    type Change<'a> = &'a dyn Fn(&Model, &mut State) -> crate::Result<()>;
     let model = tiny_model(LlamaVariant::Llama, 42);
     let options = ForwardOptions::default();
     let prompt = || {
@@ -292,7 +296,7 @@ fn sequences_refuse_a_cache_they_cannot_account_for() {
         let output = model.decode(step(), state, &ForwardOptions::default());
         output.map(|_| ())
     };
-    let changes: [(&str, &dyn Fn(&Model, &mut State) -> crate::Result<()>); 4] = [
+    let changes: [(&str, Change<'_>); 4] = [
         ("a plain call", &decode),
         ("truncation", &|_, state| state.truncate(&[1, 3])),
         ("reordering", &|_, state| state.reorder(&[1, 1])),
