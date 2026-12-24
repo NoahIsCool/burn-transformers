@@ -59,6 +59,7 @@ pub mod moe;
 pub mod normalization;
 pub mod operations;
 pub mod position;
+pub mod projection;
 #[cfg(feature = "tokenizers")]
 pub mod tokenization;
 pub mod training;

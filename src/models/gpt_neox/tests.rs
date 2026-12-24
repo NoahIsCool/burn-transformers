@@ -6,11 +6,12 @@ use crate::{
     CausalLmInput, Error, ForwardOptions, LogitsSelection,
     architecture::TokenMask,
     intervention::{Hooks, Layer, Stack},
+    projection::Projection,
 };
 use burn::{
     backend::Flex,
     module::Param,
-    nn::{EmbeddingConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig},
+    nn::{EmbeddingConfig, LayerNorm, LayerNormConfig, LinearConfig},
     tensor::{Tensor, TensorData},
 };
 
@@ -40,7 +41,7 @@ fn tensor<const D: usize>(shape: [usize; D], offset: f64, scale: f64) -> Tensor<
 }
 
 /// Installs deterministic weight and bias tensors using Burn's linear orientation.
-fn linear(module: &mut Linear<B>, input: usize, output: usize, offset: f64) {
+fn linear(module: &mut Projection<B>, input: usize, output: usize, offset: f64) {
     module.weight = Param::from_tensor(tensor([output, input], offset, 0.15).transpose());
     module.bias = Some(Param::from_tensor(tensor([output], offset + 0.4, 0.03)));
 }
@@ -421,7 +422,7 @@ fn invalid_public_module_replacements_fail_before_backend_operations() {
             .contains("final_layer_norm")
     );
     let mut changed = model();
-    changed.layers[0].mlp.down_proj = LinearConfig::new(12, 7).init(&Default::default());
+    changed.layers[0].mlp.down_proj = LinearConfig::new(12, 7).init(&Default::default()).into();
     assert!(
         changed
             .forward(input(), &options())

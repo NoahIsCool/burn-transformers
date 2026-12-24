@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use burn::{
     module::{Module, Param},
-    nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{Bool, DType, Int, Tensor, backend::Backend},
 };
 
@@ -34,6 +34,7 @@ use crate::{
     position::{
         RopeConfig, RotaryAngles, RotaryFrequencies, apply_rotary, rotary_angles_from_frequencies,
     },
+    projection::Projection,
 };
 
 use super::{Qwen3_5LayerType, Qwen3_5TextConfig};
@@ -640,13 +641,13 @@ impl<B: Backend> Qwen3_5TextModel<B> {
     /// once into contiguous storage, so the head never shares the table's
     /// buffer and its readout avoids a strided right-hand side; elsewhere it is
     /// the zero-copy transposed view. Values are identical either way.
-    pub fn independent_vocabulary_head(&self) -> Linear<B> {
-        Linear {
-            weight: Param::from_tensor(operations::contiguous_where_preferred(
+    pub fn independent_vocabulary_head(&self) -> Projection<B> {
+        Projection::new(
+            Param::from_tensor(operations::contiguous_where_preferred(
                 self.embed_tokens.weight.val().transpose().detach(),
             )),
-            bias: None,
-        }
+            None,
+        )
     }
 
     /// Evaluates the text backbone without projecting into the vocabulary.
@@ -788,7 +789,7 @@ pub struct Qwen3_5ForCausalLm<B: Backend> {
     /// Tied checkpoints reuse `model.embed_tokens.weight` directly during the
     /// forward pass. Keeping that case parameter-free guarantees one physical
     /// allocation instead of relying on two differently mapped Burn parameters.
-    pub lm_head: Option<Linear<B>>,
+    pub lm_head: Option<Projection<B>>,
     /// Optional official multi-token-prediction auxiliary graph.
     pub mtp: Option<Qwen3_5Mtp<B>>,
 }

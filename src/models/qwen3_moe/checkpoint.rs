@@ -1,9 +1,9 @@
 //! Exact Qwen3 MoE SafeTensors contract.
 //!
 //! Official checkpoints use direct Hugging Face names. Every projection is
-//! stored row-major as `[out_features, in_features]`; Burn's column-layout
-//! [`burn::nn::Linear`] consumes that layout through its record mapper. Routed
-//! experts remain independent tensors named
+//! stored row-major as `[out_features, in_features]`; a column-layout
+//! [`Projection`](crate::projection::Projection) consumes that layout through its record
+//! mapper. Routed experts remain independent tensors named
 //! `model.layers.L.mlp.experts.E.{gate,up,down}_proj.weight`; the loader never
 //! concatenates all experts into a dense matrix.
 

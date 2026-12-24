@@ -5,9 +5,9 @@
 //! separate `mtp.layers` body. Routed experts remain individual two-dimensional
 //! tensors; no loader step stacks all 128 experts or evaluates them densely.
 //!
-//! Linear checkpoint tensors use `[out_features, in_features]`. Burn's column
-//! [`burn::nn::Linear`] record mapper installs that data into runtime `[in, out]`
-//! layout. The depthwise convolution remains
+//! Linear checkpoint tensors use `[out_features, in_features]`. The record mapper
+//! of a column-layout [`Projection`](crate::projection::Projection) installs that data into
+//! runtime `[in, out]` layout. The depthwise convolution remains
 //! `[convolution_channels, 1, kernel]`. The pinned artifact stores router
 //! correction buffers in FP32. Their explicit contract dtype keeps that storage
 //! in FP32 even when dtype-generic projection tensors are cast to F16.

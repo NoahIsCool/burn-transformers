@@ -55,7 +55,7 @@ use core::ops::Range;
 
 use burn::{
     module::Module,
-    nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{
         Bool, DType, Int, Tensor, activation::sigmoid, backend::Backend,
         ops::AttentionModuleOptions,
@@ -77,6 +77,7 @@ use crate::{
     position::{
         RopeConfig, RotaryAngles, RotaryFrequencies, apply_rotary, rotary_angles_from_frequencies,
     },
+    projection::Projection,
 };
 
 use super::{
@@ -124,15 +125,15 @@ struct MuseAttentionProjection<B: Backend> {
 #[derive(Module, Debug)]
 pub struct MuseGlimmerAttention<B: Backend> {
     /// Query projection without a fused gate payload.
-    pub q_proj: Linear<B>,
+    pub q_proj: Projection<B>,
     /// Native key-head projection.
-    pub k_proj: Linear<B>,
+    pub k_proj: Projection<B>,
     /// Native value-head projection.
-    pub v_proj: Linear<B>,
+    pub v_proj: Projection<B>,
     /// Independent attention-output gate projection.
-    pub gate_proj: Linear<B>,
+    pub gate_proj: Projection<B>,
     /// Projection from concatenated query heads to the residual width.
-    pub o_proj: Linear<B>,
+    pub o_proj: Projection<B>,
     /// Residual-stream width accepted by every input projection.
     pub hidden_size: usize,
     /// Number of independently projected query heads.
@@ -1187,7 +1188,7 @@ pub struct MuseGlimmerForCausalLm<B: Backend> {
     /// Dense hybrid text backbone.
     pub model: MuseGlimmerModel<B>,
     /// Independent vocabulary projection, absent only for experimental tied configs.
-    pub lm_head: Option<Linear<B>>,
+    pub lm_head: Option<Projection<B>>,
 }
 
 impl<B: Backend> MuseGlimmerForCausalLm<B> {

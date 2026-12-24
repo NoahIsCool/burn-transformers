@@ -755,7 +755,11 @@ fn every_variant_propagates_edit_failures() {
 #[test]
 fn replaced_heads_are_checked_at_projection() {
     let mut model = tiny_model(GemmaVariant::Gemma2, 32);
-    model.lm_head = Some(burn::nn::LinearConfig::new(15, VOCABULARY).init(&Default::default()));
+    model.lm_head = Some(
+        burn::nn::LinearConfig::new(15, VOCABULARY)
+            .init(&Default::default())
+            .into(),
+    );
     let error = model
         .forward(
             input(ints([[1, 2]]), None, None),

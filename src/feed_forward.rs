@@ -31,12 +31,12 @@ mod widths;
 
 use burn::{
     module::Module,
-    nn::{Linear, LinearConfig, LinearLayout},
+    nn::{LinearConfig, LinearLayout},
     tensor::{DType, Tensor, activation, backend::Backend},
 };
 
 use crate::intervention::{Hooks, Layer, PointInfo};
-use crate::{Error, Result, architecture::Activation, operations};
+use crate::{Error, Result, architecture::Activation, operations, projection::Projection};
 
 /// Configuration for an ordinary two-projection transformer feed-forward block.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -104,9 +104,9 @@ impl DenseFeedForwardConfig {
 #[derive(Module, Debug)]
 pub struct DenseFeedForward<B: Backend> {
     /// Projection from the residual stream into intermediate channels.
-    pub up_proj: Linear<B>,
+    pub up_proj: Projection<B>,
     /// Projection from intermediate channels back into the residual stream.
-    pub down_proj: Linear<B>,
+    pub down_proj: Projection<B>,
     /// Nonlinearity applied to the intermediate tensor.
     pub activation: Activation,
 }
@@ -204,11 +204,11 @@ impl GatedFeedForwardConfig {
 #[derive(Module, Debug)]
 pub struct GatedFeedForward<B: Backend> {
     /// Projection controlling the multiplicative gate.
-    pub gate_proj: Linear<B>,
+    pub gate_proj: Projection<B>,
     /// Projection carrying intermediate content.
-    pub up_proj: Linear<B>,
+    pub up_proj: Projection<B>,
     /// Projection returning intermediate channels to the residual width.
-    pub down_proj: Linear<B>,
+    pub down_proj: Projection<B>,
     /// Gate nonlinearity selected by the architecture.
     pub activation: Activation,
 }

@@ -26,7 +26,7 @@
 
 use burn::{
     module::{Module, Param},
-    nn::{Linear, LinearConfig, LinearLayout},
+    nn::{LinearConfig, LinearLayout},
     tensor::{
         Bool, DType, ElementConversion, FloatDType, IndexingUpdateOp, Int, Tensor, TensorData,
         activation, backend::Backend,
@@ -38,6 +38,7 @@ use crate::{
     architecture::{Activation, TokenMask},
     feed_forward::{ClampedSwiGlu, GatedFeedForward, GatedFeedForwardConfig},
     operations,
+    projection::Projection,
 };
 
 mod assignment;
@@ -700,7 +701,7 @@ fn expert_id_range<B: Backend>(selected_experts: Tensor<B, 3, Int>) -> Result<(i
 pub struct SparseMoe<B: Backend> {
     /// Token-to-expert router projection `[hidden, experts]`, biased only when
     /// the routing policy enables `router_bias`.
-    pub router: Linear<B>,
+    pub router: Projection<B>,
     /// Experts invoked only when selected by top-k routing.
     pub routed: Vec<GatedFeedForward<B>>,
     /// Experts evaluated and added for every token.
@@ -722,7 +723,7 @@ pub struct SparseMoe<B: Backend> {
     /// Frozen FP32 `[experts]` bias added to scores for selection only.
     pub correction_bias: Option<Param<Tensor<B, 1>>>,
     /// Optional `[hidden, 1]` projection whose sigmoid scales the shared-expert sum.
-    pub shared_expert_gate: Option<Linear<B>>,
+    pub shared_expert_gate: Option<Projection<B>>,
 }
 
 impl<B: Backend> SparseMoe<B> {

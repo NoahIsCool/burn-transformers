@@ -193,11 +193,13 @@ fn source_positions_are_independent_of_target_extent_but_never_negative() {
 }
 
 /// Fixed logical [input, output] matrices make composition expectations independent of initialization.
-fn matrix(input: usize, output: usize, values: &[f32]) -> burn::nn::Linear<B> {
+fn matrix(input: usize, output: usize, values: &[f32]) -> crate::projection::Projection<B> {
     let device = Default::default();
-    let mut linear = burn::nn::LinearConfig::new(input, output)
-        .with_bias(false)
-        .init(&device);
+    let mut linear = crate::projection::Projection::from(
+        burn::nn::LinearConfig::new(input, output)
+            .with_bias(false)
+            .init(&device),
+    );
     linear.weight = burn::module::Param::from_tensor(Tensor::from_data(
         TensorData::new(values.to_vec(), [input, output]),
         &device,
@@ -462,7 +464,7 @@ fn composition_gqa_obeys_causality_bias_padding_and_fully_masked_rows() {
 #[derive(burn::module::Module, Debug)]
 struct BadComposition<B: burn::tensor::backend::Backend> {
     /// Registered parameter module retained so the fixture obeys Burn's module contract.
-    parameter: burn::nn::Linear<B>,
+    parameter: crate::projection::Projection<B>,
     /// Choose a dtype violation instead of truncating the token axis.
     #[module(skip)]
     wrong_dtype: bool,

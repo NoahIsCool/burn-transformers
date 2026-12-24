@@ -8,7 +8,7 @@
 use burn::{
     backend::Flex,
     module::Param,
-    nn::{LayerNorm, Linear},
+    nn::LayerNorm,
     tensor::{Int, Tensor, TensorData},
 };
 use serde::Deserialize;
@@ -21,6 +21,7 @@ use crate::{
     attention::GroupedQueryAttentionConfig,
     models::config::{ConfigLoadError, ModelConfig, Validate},
     position::{LinearRopeScaling, RopeConfig, RopeScaling},
+    projection::Projection,
 };
 
 /// CPU backend whose equal computations agree bit for bit.
@@ -596,7 +597,7 @@ impl Fixed {
     }
 
     /// Fills a linear layer: its `[output, input]` checkpoint weight, then its bias.
-    fn linear(&mut self, linear: &mut Linear<B>, input: usize, output: usize) {
+    fn linear(&mut self, linear: &mut Projection<B>, input: usize, output: usize) {
         linear.weight = Param::from_tensor(self.tensor([output, input]).transpose());
         linear.bias = Some(Param::from_tensor(self.tensor([output])));
     }

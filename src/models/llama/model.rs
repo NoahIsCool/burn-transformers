@@ -56,7 +56,7 @@
 
 use burn::{
     module::Module,
-    nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{Int, Tensor, backend::Backend},
 };
 
@@ -68,6 +68,7 @@ use crate::{
     models::shared::InputNames,
     normalization::RmsNorm,
     operations,
+    projection::Projection,
 };
 
 use super::architecture::{LlamaArchitecture, LlamaLayerSchedule, SublayerNorm};
@@ -313,7 +314,7 @@ pub struct LlamaForCausalLm<B: Backend> {
     /// Embedding, blocks, and final norm.
     pub model: LlamaModel<B>,
     /// Independent vocabulary projection `[V, d]`; `None` when tied to the embedding.
-    pub lm_head: Option<Linear<B>>,
+    pub lm_head: Option<Projection<B>>,
 }
 
 impl<B: Backend> LlamaForCausalLm<B> {

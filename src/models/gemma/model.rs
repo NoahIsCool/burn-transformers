@@ -58,7 +58,7 @@
 
 use burn::{
     module::Module,
-    nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{Int, Tensor, backend::Backend},
 };
 
@@ -79,6 +79,7 @@ use crate::{
     },
     normalization::RmsNorm,
     operations,
+    projection::Projection,
 };
 
 use super::architecture::{GemmaArchitecture, GemmaLayerSchedule};
@@ -292,7 +293,7 @@ pub struct GemmaForCausalLm<B: Backend> {
     /// Embedding, blocks, and final norm.
     pub model: GemmaModel<B>,
     /// Independent vocabulary projection `[V, d]`; `None` when tied to the embedding.
-    pub lm_head: Option<Linear<B>>,
+    pub lm_head: Option<Projection<B>>,
 }
 
 impl<B: Backend> GemmaForCausalLm<B> {

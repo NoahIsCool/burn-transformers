@@ -56,7 +56,7 @@ mod widths;
 
 use burn::{
     module::{Initializer, Module, Param},
-    nn::{Linear, LinearConfig, LinearLayout},
+    nn::{LinearConfig, LinearLayout},
     tensor::{
         Bool, DType, Tensor, activation::sigmoid, backend::Backend, ops::AttentionModuleOptions,
     },
@@ -78,7 +78,10 @@ use widths::{ProjectionWidths, WidthError, projection_widths};
 
 use crate::intervention::{AttentionPoints, Hooks};
 use crate::normalization::RmsNorm;
-use crate::{Error, Result, architecture::TokenMask, normalization::RmsNormConfig, operations};
+use crate::{
+    Error, Result, architecture::TokenMask, normalization::RmsNormConfig, operations,
+    projection::Projection,
+};
 
 /// Borrowed structural edit applied to materialized attention probabilities.
 type PatternTransform<'a, B> = dyn FnMut(Tensor<B, 4>) -> Result<Tensor<B, 4>> + 'a;
@@ -413,13 +416,13 @@ pub struct AttentionProjection<B: Backend> {
 #[derive(Module, Debug)]
 pub struct GroupedQueryAttention<B: Backend> {
     /// Query projection, optionally concatenated with an output gate.
-    pub q_proj: Linear<B>,
+    pub q_proj: Projection<B>,
     /// Native key-head projection.
-    pub k_proj: Linear<B>,
+    pub k_proj: Projection<B>,
     /// Native value-head projection.
-    pub v_proj: Linear<B>,
+    pub v_proj: Projection<B>,
     /// Projection from concatenated query-head outputs to the residual stream.
-    pub o_proj: Linear<B>,
+    pub o_proj: Projection<B>,
     /// Optional query normalization (per head or full width, see `query_key_norm_scope`).
     pub query_norm: Option<RmsNorm<B>>,
     /// Optional key normalization (per head or full width, see `query_key_norm_scope`).

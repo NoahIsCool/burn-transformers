@@ -31,6 +31,7 @@ use crate::{
     intervention::{Hooks, Layer},
     models::custom::NormLayout,
     operations,
+    projection::Projection,
 };
 
 use super::{ExecutionContext, HiddenTransform};
@@ -192,11 +193,11 @@ impl<B: Backend, M: HiddenTransform<B> + ModuleDisplay, F: HiddenTransform<B> + 
 #[derive(Module, Debug)]
 pub struct WidthAdapter<B: Backend, T: Module<B>> {
     /// Projection into the wrapped module's channel width, absent when widths match.
-    pub input_projection: Option<Linear<B>>,
+    pub input_projection: Option<Projection<B>>,
     /// Ordinary module that computes at `inner_size` channels.
     pub transform: T,
     /// Projection into the next stage's channel width, absent when widths match.
-    pub output_projection: Option<Linear<B>>,
+    pub output_projection: Option<Projection<B>>,
     /// Accepted residual width.
     #[module(skip)]
     pub input_size: usize,
@@ -356,6 +357,19 @@ fn validate_same_shape<B: Backend>(
 
 impl<B: Backend> HiddenTransform<B> for Linear<B> {
     /// Applies a tokenwise affine projection while leaving sequence-context semantics to its caller.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        _context: &ExecutionContext<B>,
+        _layer: Layer,
+        _hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        operations::linear(hidden, self)
+    }
+}
+
+impl<B: Backend> HiddenTransform<B> for Projection<B> {
+    /// Applies a tokenwise affine projection, including any attached adapters.
     fn forward(
         &self,
         hidden: Tensor<B, 3>,

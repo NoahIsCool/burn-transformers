@@ -38,7 +38,7 @@
 //! a family-private one would.
 
 use burn::{
-    nn::{Embedding, Linear},
+    nn::Embedding,
     tensor::{DType, Int, Tensor, backend::Backend},
 };
 
@@ -55,6 +55,7 @@ use crate::{
         RopeConfig, RopeScaling, RotaryAngles, RotaryFrequencies, apply_rotary,
         rotary_angles_from_frequencies,
     },
+    projection::Projection,
 };
 
 use super::super::{
@@ -412,7 +413,7 @@ pub(crate) trait DecoderGraph<B: Backend> {
 pub(crate) fn vocabulary_projection<B: Backend>(
     labels: &GraphLabels,
     hidden: Tensor<B, 3>,
-    lm_head: Option<&Linear<B>>,
+    lm_head: Option<&Projection<B>>,
     embedding: &Embedding<B>,
 ) -> Result<Tensor<B, 3>> {
     let device = hidden.device();

@@ -28,7 +28,7 @@ use std::ops::Range;
 
 use burn::{
     module::{Module, Param},
-    nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{Bool, DType, Int, Tensor, activation::softmax, backend::Backend},
 };
 
@@ -51,6 +51,7 @@ use crate::{
     position::{
         RopeConfig, RotaryAngles, RotaryFrequencies, apply_rotary, rotary_angles_from_frequencies,
     },
+    projection::Projection,
 };
 
 use super::Qwen3MoeConfig;
@@ -846,7 +847,7 @@ pub struct Qwen3MoeForCausalLm<B: Backend> {
     /// Qwen3 transformer backbone.
     pub model: Qwen3MoeModel<B>,
     /// Independent vocabulary projection, omitted for tied checkpoints.
-    pub lm_head: Option<Linear<B>>,
+    pub lm_head: Option<Projection<B>>,
 }
 
 impl<B: Backend> Qwen3MoeForCausalLm<B> {
