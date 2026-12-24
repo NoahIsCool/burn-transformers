@@ -162,7 +162,7 @@ every patched Burn file passes `rustfmt --edition 2024` with Burn's `max_width =
   AVX-512F), Linux, Rust 1.95.0, in the earlier round. The repro and its vendored
   dependencies were built offline in node-local scratch (`/scratch/nover/tfm-upstream-gemm`),
   not in the home quota. Not re-run in this round: SSH to the SCC needs an interactive Duo
-  login, and the gemm patch and repro did not change.
+  login, and the gemm patch's code and the repro did not change.
 - Reports 15 and 16 (2026-10-17): the same Mac, Rust 1.94.0-nightly, burn 0.21.0 with the
   `cpu` feature (tracel-llvm 20.1.4-7); report 16 also on Metal. Their 0.22.0 status was
   checked by reading the cubecl-std 0.11.0 and cubek-reduce 0.3.0 sources: Burn 0.22's

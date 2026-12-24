@@ -1,5 +1,5 @@
 diff --git a/gemm-common/src/gemm.rs b/gemm-common/src/gemm.rs
-index 07626e2..1951c5e 100644
+index 07626e2..9cd62b7 100644
 --- a/gemm-common/src/gemm.rs
 +++ b/gemm-common/src/gemm.rs
 @@ -6,7 +6,7 @@ use crate::{
