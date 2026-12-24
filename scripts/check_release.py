@@ -1011,7 +1011,10 @@ def main() -> int:
         results["passed"] = index + 1 == len(plan) and all(item["exit_code"] == 0 for item in results["gates"])
         write_evidence(output / "results.json", results)
         if row["exit_code"] != 0:
-            print(f"FAILED: {gate}; see {log} and {output / 'results.json'}", flush=True)
+            # A gate that was refused before it ran, for example for lack of storage, has no log.
+            reason = f"{row['validation_error']}; " if "validation_error" in row else ""
+            evidence = " and ".join(str(path) for path in (log, output / "results.json") if path.exists())
+            print(f"FAILED: {gate}; {reason}see {evidence}", flush=True)
             return 1
     print(f"Requested gates passed; no release promotion performed. Evidence: {output}")
     return 0

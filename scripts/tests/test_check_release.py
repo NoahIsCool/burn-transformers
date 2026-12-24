@@ -137,9 +137,14 @@ class ReleaseGateTests(unittest.TestCase):
                 mock.patch.object(GATES, "prepare_capture") as prepare,
                 mock.patch.object(GATES, "capture_coverage_context") as capture,
                 mock.patch.object(GATES.subprocess, "run") as process,
-                mock.patch("builtins.print"),
+                mock.patch("builtins.print") as printed,
             ):
                 self.assertEqual(GATES.main(), 1)
+            # The console gives the reason and names no log, because none was written.
+            message = printed.call_args.args[0]
+            self.assertIn("at least 21474836480 bytes (20 GiB) required", message)
+            self.assertIn("results.json", message)
+            self.assertNotIn(".log", message)
             prepare.assert_not_called()
             capture.assert_not_called()
             process.assert_not_called()
