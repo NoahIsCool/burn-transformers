@@ -20,7 +20,7 @@
 #   the tiny Transformers goldens on Linux, under the same glibc requirement.
 #   It is a job of its own, not a step of `test`, because it builds a third
 #   feature set (Burn recompiled with `burn/cpu`) and the prebuilt LLVM, and
-#   its run time on GitHub's runners is unmeasured: a slow or failing run then
+#   takes about half an hour on GitHub's runners: a slow or failing run then
 #   cannot time out or fill the disk of the ordinary Linux tests.
 #
 # The documentation audit requires a literal doc comment on every authored
@@ -151,10 +151,10 @@ jobs:
   # Burn's CubeCL CPU backend (the `cpu` feature) against Flex and the tiny
   # Transformers goldens, separate from `test` (see the header). Its
   # rust-cache entry is its own, since rust-cache keys on the job ID. Building
-  # and running are separate steps, so each reports its own time. On the
-  # development Mac the tests alone took up to 490 s and 4380 s of CPU time
-  # (RELEASE_GATES.md); on this runner's 4 vCPUs at half the Mac's per-core
-  # speed that is about 37 minutes, before a cold build, hence the limit.
+  # and running are separate steps, so each reports its own time. In the 16
+  # runs completed by 2026-12-22 the build took 2 to 4 minutes, the tests 22
+  # to 28 (RELEASE_GATES.md), and the whole job 26 to 33, about a third of
+  # the limit.
   cpu-parity:
     name: CubeCL CPU backend parity
     runs-on: ubuntu-latest
@@ -208,16 +208,20 @@ jobs:
             ~/.local/share/tracel
           key: ${{ steps.llvm.outputs.cache-primary-key }}
       # Every test whose name contains `cpu` in those targets runs in its own
-      # process, so a case that crashes the process (DeepSeek-V2 dies of
-      # SIGFPE on x86-64, docs/upstream/17-cubecl-cpu-x86-sigfpe.md) cannot
-      # hide the others' results. The family cases are #[ignore]d for their
-      # run time (the backend compiles every kernel shape with LLVM at first
-      # launch), so --include-ignored selects them. SKIPPED fail on Burn 0.21
-      # through a CubeCL CPU copy defect (docs/upstream/15-cubecl-cpu-reshape-copy.md)
-      # and are not run. EXPECTED_FAILURES run, but only report: the job
-      # fails on any other failure, and announces an expected failure that
-      # starts passing. --nocapture keeps each case's measured deviation in
-      # the log; each process uses every core, so tests run one at a time.
+      # process, so a case that crashes the process cannot hide the others'
+      # results. The family cases are #[ignore]d for their run time (the
+      # backend compiles every kernel shape with LLVM at first launch), so
+      # --include-ignored selects them. SKIPPED fail on Burn 0.21 through a
+      # CubeCL CPU copy defect (docs/upstream/15-cubecl-cpu-reshape-copy.md)
+      # and are not run. EXPECTED_FAILURES run, but only report, provided they
+      # end in a known way; the job fails on any other failure, and announces
+      # an expected failure that starts passing. DeepSeek-V2 meets the same
+      # defect, which makes it divide by a stray word of memory
+      # (docs/upstream/17-cubecl-cpu-x86-sigfpe.md): it died of SIGFPE on the
+      # Ubuntu 24.04 image, and on 26.04 (since 2026-10-26) it returns wrong
+      # logits that differ between runs. --nocapture keeps each case's
+      # measured deviation in the log; each process uses every core, so tests
+      # run one at a time.
       - name: CubeCL CPU against Flex and the tiny goldens
         env:
           SKIPPED: >-
@@ -225,7 +229,21 @@ jobs:
             cpu_reshaped_strided_views_match_flex
           EXPECTED_FAILURES: cpu_deepseek_v2_matches_flex
         run: |
-          set -u
+          set -uo pipefail
+          log="$RUNNER_TEMP/cpu-parity-test.log"
+          # Names the known failure behind exit status $1 and $log; fails for any other.
+          # The panic names only the first comparison beyond the bound, so the
+          # report line must also show that the largest relative deviation of all
+          # four is finite and below 1 (CI has shown 3.2e-2 at most).
+          known_failure() {
+            case "$1" in
+              136) echo "killed by SIGFPE";;
+              101) grep -q '^DeepSeek-V2: .*: max .* = [0-9].* exceeds ' "$log" \
+                && grep -q 'DeepSeek-V2: stateless .* (largest relative [0-9.]*e-' "$log" \
+                && echo "logits beyond the bound";;
+              *) return 1;;
+            esac
+          }
           binaries="$(cargo test --locked --no-run $CPU_TESTS --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable')"
           test -n "$binaries" || { echo "no test binaries were built"; exit 1; }
@@ -233,23 +251,30 @@ jobs:
           # One path per line on descriptor 3, so a path may hold spaces and a
           # test binary cannot read the list from standard input.
           while IFS= read -r binary <&3; do
-            for test in $("$binary" --list --include-ignored | sed -n 's/: test$//p' | grep cpu); do
+            # An assignment reports a failed or empty listing; a `for` list would drop it.
+            tests="$("$binary" --list --include-ignored | sed -n 's/: test$//p' | grep cpu)" || {
+              echo "::error::could not list the CubeCL CPU tests of ${binary##*/}"
+              failed="$failed ${binary##*/}"
+              continue
+            }
+            for test in $tests; do
               name="${test##*::}"
               case " $SKIPPED " in *" $name "*) echo "skipped (known CubeCL CPU copy defect): $test"; continue;; esac
               echo "::group::$test"
-              if "$binary" --exact "$test" --include-ignored --nocapture --test-threads 1; then
-                status=0
-              else
-                status=$?
-              fi
+              status=0
+              "$binary" --exact "$test" --include-ignored --nocapture --test-threads 1 2>&1 \
+                | tee "$log" || status=$?
               echo "::endgroup::"
               case " $EXPECTED_FAILURES " in
                 *" $name "*)
                   if [ "$status" -eq 0 ]; then
                     echo "::notice::$test was expected to fail on this host but passed"
-                  else
-                    echo "expected failure: $test (exit status $status)"
+                  elif reason="$(known_failure "$status")"; then
+                    echo "expected failure: $test ($reason)"
                     expected="$expected $test"
+                  else
+                    echo "::error::$test failed in a new way (exit status $status)"
+                    failed="$failed $test"
                   fi;;
                 *)
                   if [ "$status" -eq 0 ]; then

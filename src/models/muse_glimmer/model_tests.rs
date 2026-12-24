@@ -1166,8 +1166,7 @@ fn first_four_f16_bits(tensor: Tensor<Metal, 4>) -> Vec<u16> {
 /// Muse F16 bypasses flash when its strict-F32 score graph changes results.
 ///
 /// Run this opt-in gate alone because it enables process-local autotuning:
-/// `cargo test --manifest-path crates/transformers/Cargo.toml
-/// --no-default-features --features std,flex,attention-kernel-tracing
+/// `cargo test --no-default-features --features std,flex,attention-kernel-tracing
 /// --lib
 /// models::muse_glimmer::model::tests::metal_f16_attention_matches_pinned_eager_score_rounding
 /// -- --ignored --exact --nocapture --test-threads=1`.

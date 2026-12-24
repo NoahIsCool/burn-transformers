@@ -775,8 +775,10 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   run time, and CI runs them on `ubuntu-latest`. Every case passes except
   Nemotron-H and the modular causal decoders, which meet a Burn 0.21 CubeCL
   CPU copy defect (fixed in Burn 0.22) and stay ignored with an upstream
-  report and a reproducer; this backend is validated for testing, not
-  supported for inference ([SUPPORT.md](SUPPORT.md#cubecl-cpu-backend-validation)).
+  report and a reproducer, and DeepSeek-V2 on x86-64, which meets the same
+  defect and is an expected failure in CI; this backend is validated for
+  testing, not supported for inference
+  ([SUPPORT.md](SUPPORT.md#cubecl-cpu-backend-validation)).
 - Twelve fuzz targets (new: logits processing, chat templates, RoPE
   parameters, SafeTensors headers, attention connectivity, modular specs, and
   the MTP bank of cache transactions) and property suites for generation,

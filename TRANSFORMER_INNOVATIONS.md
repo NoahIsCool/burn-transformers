@@ -523,7 +523,7 @@ ordinary `metal` feature does not enable its attention autotuner, and the
 opt-in CubeCL flash candidate uses the numerically different strict-FP32 QK
 graph. The opt-in Metal trace gate observes `cubek_attention` for that control,
 observes no flash launch for Muse's explicit path, and distinguishes eager F16
-bits `[1a3b, 3268, 157f, 3a5d]` from flash bits
+bits `[1a38, 3265, 157d, 3a5e]` from flash bits
 `[1a38, 3266, 157e, 3a5e]`. The 4,097-token discriminator executes Muse as
 nine chunks of at most 512 queries. Instead, a validated
 [`AttentionExecutionPolicy`](src/attention.rs)
@@ -536,8 +536,8 @@ at $2^{26}$ elements and at 512 queries. At Muse's 32 heads and 32K global
 context that produces 512 chunks of 64 queries, each with at most $2^{26}$
 score elements, instead of one 34-billion-element plane. Unmasked or explicitly
 all-valid sliding layers also slice each chunk's union of visible keys, at most
-$W+C-1$ keys for window $W$; genuinely padded inputs retain all physical key
-columns because semantic valid-token
+$W+C-1$ keys for window $W$; genuinely padded inputs read each chunk's whole
+causal prefix because semantic valid-token
 ordinals can span holes, but remain score-bounded by reducing $C$. Parameters,
 Q/K/V, output activations, and autodiff tapes are outside this bound; on
 autodiff backends, whose tape retains every chunk, the policy evaluates as one
@@ -560,8 +560,10 @@ that all-at-once allocation without changing the row-wise attention equation.
 The ignored `stress_muse_32k_attention_envelope_on_metal` gate separates
 allocation/path evidence from full-checkpoint acceptance. It exhaustively
 expands the same schedule consumed by production: 512 global planes of
-`[1, 32, 64, 32768]` (exactly $2^{26}$ elements each) and 64 local planes whose
-largest shape is `[1, 32, 512, 2559]` (41,926,656 elements). It then actually
+`[1, 32, 64, end]`, where a chunk whose last row is `end - 1` scores only the
+keys `0..end`, so only the last plane reaches the $2^{26}$-element ceiling, and
+64 local planes whose largest shape is `[1, 32, 512, 2559]` (41,926,656
+elements). It then actually
 executes two 32K-key Metal suffixes. The global suffix crosses the chunk
 boundary and reproduces the pinned eager-F16/FP32-softmax discriminator; the
 local suffix crosses the 2048-window boundary while slicing absolute key
@@ -575,12 +577,13 @@ dense decoder blocks.
 That distinction matters: the synthetic gate proves the per-plane allocation
 ceiling, mask/window arithmetic, cache indexing, and real Metal execution. It
 does **not** prove that the 55.7 GB language graph plus its linear activations
-fits at 32K, execute all 34,359,738,368 global score evaluations for each of 13
+fits at 32K, execute all 17,213,423,616 global score evaluations for each of 13
 NoPE layers, measure full-model throughput, or establish 30B logits parity at
 that length. Muse therefore still needs a real-weight 32K run before 32K
 checkpoint support can be advertised; this gate cannot upgrade the acceptance
-status by itself. Run it on macOS with `cargo test --features metal
-stress_muse_32k_attention_envelope_on_metal -- --ignored --exact --nocapture`.
+status by itself. Run it on macOS with `cargo test --features metal --lib
+models::muse_glimmer::model::tests::stress_muse_32k_attention_envelope_on_metal
+-- --ignored --exact --nocapture`.
 
 **Implementation:** [`MuseGlimmerAttention`](src/models/muse_glimmer/model.rs).
 **Reference:** the [pinned Muse-Glimmer reference](https://github.com/huggingface/transformers/blob/cfa309cfa34b5497a32fd50af49aa97aac94c054/src/transformers/models/muse_glimmer/modular_muse_glimmer.py).
