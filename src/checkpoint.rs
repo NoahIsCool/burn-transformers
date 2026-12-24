@@ -87,6 +87,7 @@ mod budget;
 pub(crate) mod containment;
 mod dtype;
 mod error;
+pub mod gguf;
 mod hazard;
 mod hub;
 mod layout;

@@ -524,6 +524,14 @@ python3 -I scripts/generate_tokenization_goldens.py --check src/tokenization_tes
 python3 -I scripts/generate_diffllama_reference.py --check src/attention/differential_tests.rs
 ```
 
+The GGUF block goldens come from the numpy decoder of llama.cpp at commit
+`f863e4313525bee97d44bd79749cb347f129d511` and are checked with a local checkout:
+
+```sh
+python3 -I scripts/generate_gguf_block_goldens.py --gguf-py LLAMA_CPP/gguf-py \
+    --output tests/fixtures/gguf_blocks.json --check
+```
+
 ### Replays required after the polish cycle
 
 The batched-execution, attention, position, DeltaNet, Mamba-2, and loader

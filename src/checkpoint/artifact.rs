@@ -736,7 +736,11 @@ pub(super) fn validated_index_alias_policy(
 /// ([`resolve_contained`]) follows links: they may lead only below the root or,
 /// in a Hugging Face cache snapshot, into the `blobs` folder of the same
 /// repository. The runtime source repeats the rule when opening payloads.
-fn resolve_local_file(root: &Path, untrusted: &str, kind: &'static str) -> Result<PathBuf> {
+pub(super) fn resolve_local_file(
+    root: &Path,
+    untrusted: &str,
+    kind: &'static str,
+) -> Result<PathBuf> {
     validate_relative_path(untrusted)?;
     let canonical = resolve_contained(root, untrusted).map_err(|error| match error {
         ContainmentError::Unresolved { path, source } => {
@@ -763,7 +767,7 @@ fn resolve_local_file(root: &Path, untrusted: &str, kind: &'static str) -> Resul
 }
 
 /// Opens a resolved artifact, refusing a path that was replaced since its resolution.
-fn open_artifact(path: &Path, operation: &'static str) -> Result<(File, Metadata)> {
+pub(super) fn open_artifact(path: &Path, operation: &'static str) -> Result<(File, Metadata)> {
     open_resolved(path).map_err(|fault| CheckpointError::io(operation, path, fault.into_io()))
 }
 

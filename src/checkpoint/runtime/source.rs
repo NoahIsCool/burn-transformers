@@ -414,7 +414,7 @@ struct OpenShard {
 }
 
 /// Explains why an inventoried file could not be opened again.
-fn reopen_error(path: &Path, fault: ReopenFault) -> CheckpointError {
+pub(in crate::checkpoint) fn reopen_error(path: &Path, fault: ReopenFault) -> CheckpointError {
     let changed = |reason: String| CheckpointError::ArtifactChanged {
         path: path.to_path_buf(),
         reason,

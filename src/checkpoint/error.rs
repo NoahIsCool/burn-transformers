@@ -4,7 +4,7 @@ use std::{io, path::PathBuf};
 
 use thiserror::Error;
 
-use super::{LoadReport, RangeHazard, TensorDType};
+use super::{LoadReport, RangeHazard, TensorDType, gguf::GgufError};
 
 /// Result type used by the checkpoint subsystem.
 pub type Result<T> = std::result::Result<T, CheckpointError>;
@@ -30,14 +30,14 @@ pub enum CheckpointError {
         /// Invalid root path.
         path: PathBuf,
     },
-    /// No supported SafeTensors artifact was found.
-    #[error("no SafeTensors checkpoint found below `{root}`")]
+    /// No supported weight file was found.
+    #[error("no SafeTensors or GGUF checkpoint found below `{root}`")]
     ArtifactNotFound {
         /// Canonical repository root.
         root: PathBuf,
     },
     /// Auto-discovery found multiple equally plausible artifacts.
-    #[error("ambiguous SafeTensors artifacts: {candidates:?}")]
+    #[error("ambiguous checkpoint artifacts: {candidates:?}")]
     AmbiguousArtifacts {
         /// Candidate filenames, sorted for deterministic diagnostics.
         candidates: Vec<String>,
@@ -147,6 +147,15 @@ pub enum CheckpointError {
         header_bytes: u64,
         /// Complete file length.
         file_bytes: u64,
+    },
+    /// A GGUF file was malformed, or its model cannot be represented.
+    #[error("GGUF file `{path}`: {source}")]
+    Gguf {
+        /// Canonical path of the file.
+        path: PathBuf,
+        /// Violated rule.
+        #[source]
+        source: Box<GgufError>,
     },
     /// JSON metadata could not be decoded.
     #[error("invalid {kind} JSON in `{path}`: {message}")]
