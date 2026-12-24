@@ -26,6 +26,7 @@
   - [Generation and caches](./building-blocks/generation.md)
 - [Working with checkpoints](./checkpoints/index.md)
   - [The logit lens](./checkpoints/logit-lens.md)
+  - [Activation patching](./checkpoints/patching.md)
   - [Steering](./checkpoints/steering.md)
 - [Comparing architectures](./comparing-architectures.md)
 - [Fine-tuning and adapters](./fine-tuning.md)

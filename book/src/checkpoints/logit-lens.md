@@ -42,7 +42,7 @@ SmolLM-135M's 30 blocks:
 ```
 
 For most of the network the lens reads "also", a word that often follows "is". Then
-one block, 25, brings in Paris. Blocks 27 and 28 lower it again in favor of general
+one block, 25, brings in Paris. Block 27 pushes it down again in favor of general
 words, and the last block restores it.
 
 ## How far to trust it
@@ -50,15 +50,17 @@ words, and the last block restores it.
 The lens assumes that every block writes in the same "language" as the last one.
 Early blocks have no reason to, so a confident 99% at block 0 says more about the
 lens than about the model. Read it as a hint about *where* something changes, then
-test that place with a [hook](../building-blocks/hooks.md).
+test that place with [activation patching](./patching.md) or another
+[hook](../building-blocks/hooks.md).
 
 The *tuned lens* repairs this by training a small translator for each block. The
 [Tuned Lens study](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/mechanistic/tuned_lens_training/README.md)
-in this repository does that.
+in this repository trains them at three depths of Pythia-160M.
 
 ## Try it yourself
 
-- Replace the point: `residual.token(i)` for an earlier token shows predictions in
-  the middle of the prompt.
+- Look at an earlier token. In `ForwardOptions`, set
+  `logits: LogitsSelection::Positions(vec![2])`. The table then shows what the model
+  predicts after the third token.
 - Ablate block 25's attention or feed-forward output. Which of them brings in
   Paris?

@@ -8,7 +8,7 @@ the mood of the text.
 cargo run --release --locked --features tokenizers --example steering -- models/smollm-135m
 ```
 
-```text
+```text,wrap
  -1.0  "When I opened the letter, I felt like I was in a nightmare. I was so scared that I couldn’t breathe. I was so scared that I"
  +0.0  "When I opened the letter, I felt a sense of relief. I had been through so much, and I knew that I could do anything I wanted.\n"
  +1.0  "When I opened the letter, I felt a sense of excitement and anticipation. I knew I had something special to share with the world.\n\nAs I read"
@@ -28,7 +28,7 @@ the method of [Rimsky et al. (2023)](https://arxiv.org/abs/2312.06681).
 ```
 
 Differences cancel what the two prompts share, such as grammar and topic. Averaging
-over pairs cancels what is peculiar to one of them.
+over pairs weakens what is peculiar to one of them.
 
 ## Generating with it
 
@@ -43,8 +43,8 @@ slower than cached generation, but fine for a paragraph.
 ## Reading the result honestly
 
 - **The layer and strength were chosen by trying a few.** Block 20 of 30 with a
-  strength of one worked well here. At twice that strength the text begins to repeat
-  itself.
+  strength of one worked well here, although the negative text already starts to repeat
+  itself. At twice that strength it repeats a single phrase.
 - **Three sentences are a demonstration.** To claim that a direction controls
   sentiment, score many continuations and compare with random directions of the same
   length.

@@ -57,7 +57,7 @@ The runtime reads local files only. Download an immutable revision with any
 external tool, then point an example at the directory:
 
 ```sh
-hf download HuggingFaceTB/SmolLM-135M \
+hf download HuggingFaceTB/SmolLM-135M --exclude "onnx/*" \
   --revision 1d461723eec654e65efdc40cf49301c89c0c92f4 --local-dir /models/smollm-135m
 cargo run --release --locked --features tokenizers --example llama_generate -- \
   /models/smollm-135m "The capital of France is" 24

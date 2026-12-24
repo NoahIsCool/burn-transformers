@@ -2,3 +2,8 @@
 :root {
     --content-max-width: 900px;
 }
+
+/* Sentences written by a model (```text,wrap) wrap instead of scrolling sideways. */
+code.wrap {
+    white-space: pre-wrap;
+}
