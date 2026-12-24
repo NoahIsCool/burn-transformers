@@ -58,7 +58,9 @@
 //!   prefixes of rows, into other rows;
 //! * [`TensorDecodeState::clear_rows`] empties single rows;
 //! * [`TensorDecodeState::focus_rows`] lets the next model calls see only a
-//!   contiguous range of rows, as if the state had no others.
+//!   contiguous range of rows, as if the state had no others;
+//! * [`TensorDecodeState::save`] and [`TensorDecodeState::load`] keep a state
+//!   in a file, for a later process.
 //!
 //! Their index logic is in `row_copy.rs` and `focus.rs`, which contain no
 //! tensor code.

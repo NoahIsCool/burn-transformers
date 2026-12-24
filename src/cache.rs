@@ -27,6 +27,8 @@
 //! * [`tensor`] owns the Burn tensors: key/value and latent groups
 //!   ([`NativeKvCache`]), recurrent state ([`RecurrentStateCache`]), banks,
 //!   and the decode state with its step write sets ([`TensorStepWrites`]).
+//! * `state_file.rs` is the SafeTensors container in which decode states are
+//!   saved ([`TensorDecodeState::save`]) and loaded ([`TensorDecodeState::load`]).
 //! * `identity.rs` gives caches and decode states allocation-backed
 //!   identities, so read plans and step write sets are only accepted by the
 //!   object (and lifecycle version) that produced them.
@@ -38,6 +40,7 @@ mod retention;
 mod ring;
 mod rows;
 mod state;
+pub(crate) mod state_file;
 pub mod tensor;
 mod transaction;
 
@@ -49,6 +52,7 @@ pub use ring::{
     sliding_window_range,
 };
 pub use state::{DecodeState, DecodeStateError, LengthTransition, SequenceLengths};
+pub use state_file::{STATE_FILE_VERSION, StateFileError};
 pub use tensor::{
     KvBatchAppend, KvBatchRead, KvBatchReadPlan, KvBatchSegment, KvCacheRead, KvCacheReadSegment,
     KvCacheStorage, NativeKvCache, NativeKvCacheSpec, RecurrentBatchStateRead, RecurrentStateCache,

@@ -1370,6 +1370,41 @@ proptest! {
         to.check();
         assert_same_bytes(&to, &replayed(&to));
     }
+
+    /// A saved state loads into any state of its geometry, and both continue alike.
+    #[test]
+    fn saved_states_load_exactly(
+        (setup, saved, replaced, after) in setup().prop_flat_map(|setup| {
+            let operations = || prop::collection::vec(operation(setup), 0..20);
+            (Just(setup), operations(), operations(), row_vector(setup.rows, 3))
+        }),
+    ) {
+        let harness = |operations: &[Operation]| {
+            let mut harness = Harness::new(setup);
+            for operation in operations {
+                harness.apply(operation);
+            }
+            harness.rollback();
+            harness
+        };
+        let mut original = harness(&saved);
+        let mut restored = harness(&replaced);
+        let mut bytes = Vec::new();
+        original.state.write_to(&mut bytes, "model").expect("save");
+        restored
+            .state
+            .read_from(std::io::Cursor::new(&bytes), "model")
+            .expect("load");
+        restored.oracle = original.oracle.clone();
+        restored.next_value = original.next_value;
+        restored.check();
+        assert_same_bytes(&restored, &replayed(&restored));
+        for harness in [&mut original, &mut restored] {
+            harness.step(&after, true);
+            harness.check();
+        }
+        prop_assert_eq!(original.oracle, restored.oracle);
+    }
 }
 
 /// Feeds a harness's committed histories to a new state of the same geometry, one row each.

@@ -12,7 +12,8 @@
 //! model parameters, and storage dtype is explicit in each group's specification.
 //!
 //! Rows are independent sessions. The `rows` submodule forks states, copies and
-//! clears single rows, and narrows model steps to a contiguous range of rows.
+//! clears single rows, and narrows model steps to a contiguous range of rows;
+//! the `file` submodule saves states and loads them back.
 
 use burn::tensor::{Int, Tensor, backend::Backend};
 
@@ -29,6 +30,7 @@ use super::{
     TensorCacheError, TensorCacheResult,
 };
 
+mod file;
 mod rows;
 mod step;
 

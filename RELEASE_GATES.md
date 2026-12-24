@@ -358,15 +358,15 @@ CI runs the same gate on every push and pull request that changes `src/`,
 `verus/`, the gate, or the workflow. A proof change that alters a count must
 update the table in the same commit.
 
-**Fuzzing.** Run bounded campaigns for all seventeen targets listed in
+**Fuzzing.** Run bounded campaigns for all eighteen targets listed in
 [fuzz/README.md](fuzz/README.md): `configuration`, `index_artifacts`,
 `dictionary_files`, `masks_positions`, `cache_transactions`, `generation`,
 `experiment_interfaces`, `logits_processing`, `chat_templates`,
 `rope_parameters`, `safetensors_headers`, `fp8_matrices`, `gguf_headers`,
-`gguf_imports`, `attention_connectivity`, `modular_specs`, and `peft_adapters`.
-[fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) records them. `dictionary_files`,
-`fp8_matrices`, `peft_adapters`, and the two GGUF targets ran with
-AddressSanitizer on Linux. The other seven targets added or extended after v0.1
+`gguf_imports`, `attention_connectivity`, `modular_specs`, `decode_state_files`,
+and `peft_adapters`. [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) records them.
+`dictionary_files`, `fp8_matrices`, `peft_adapters`, and the two GGUF targets ran
+with AddressSanitizer on Linux. The other eight targets added or extended after v0.1
 ran without a sanitizer, because the nightly AddressSanitizer runtime deadlocks
 on macOS 27; their sanitizer requirement stays open until they run on a host
 where it works. Open findings are kept as ignored reproducers
@@ -2453,8 +2453,9 @@ it is useful locally but is not a substitute for that final connected audit.
   shard indexes, sparse-dictionary files, masks/positions, cache transactions,
   generation, experiment interfaces, logits processing, chat templates, RoPE
   parameters, SafeTensors headers, FP8 matrices, GGUF headers and imports,
-  attention connectivity, modular specs, and PEFT adapters. Preserve minimized
-  bugs as ordinary regression tests; finite campaigns are not exhaustive proofs.
+  attention connectivity, modular specs, decode-state files, and PEFT adapters.
+  Preserve minimized bugs as ordinary regression tests; finite campaigns are not
+  exhaustive proofs.
 - Replay authenticated Qwen and FLAN official full-vector references on their
   declared backend/precision, 32 exact stable greedy decisions, cached versus
   uncached top-1, tokenization/templates, padding, and context boundaries.
