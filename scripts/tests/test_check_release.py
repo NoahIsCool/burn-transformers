@@ -1038,12 +1038,38 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertGreater(checked["links"], 50)
 
     def test_book_uncompiled_blocks_only_include_example_code(self):
-        """A chapter's ``rust,ignore`` block holds nothing but an include, whose file CI compiles."""
+        """Chapters use known fence labels, and a ``rust,ignore`` block holds nothing but an include.
 
+        Rust under any other label would look checked to a reader but be
+        compiled by nothing. CI compiles the included example files.
+        """
+
+        labels = {"rust", "rust,no_run", "rust,ignore", "sh", "text", "text,wrap", "toml"}
+        fence = re.compile(r"^[ \t]*```(\S.*)\n([\s\S]*?)^[ \t]*```$", re.MULTILINE)
         for path in (GATES.CRATE / GATES.BOOK).rglob("*.md"):
-            for body in re.findall(r"^```rust,ignore\n(.*?)^```$", path.read_text(), re.MULTILINE | re.DOTALL):
-                with self.subTest(chapter=path.name, body=body):
-                    self.assertRegex(body, r"\A\{\{#include (\.\./)+examples/[\w/]+\.rs(:[\w-]+)?\}\}\n\Z")
+            for label, body in fence.findall(path.read_text()):
+                with self.subTest(chapter=path.name, label=label, body=body):
+                    self.assertIn(label, labels)
+                    if label == "rust,ignore":
+                        self.assertRegex(
+                            body, r"\A\s*\{\{#include (\.\./)+examples/[\w/]+\.rs(:[\w-]+)?\}\}\n\Z")
+
+    def test_book_headings_are_numbered_like_mdbook(self):
+        """Punctuation is dropped, repeats are numbered, and code holds no headings."""
+
+        markdown = "# One\n\n## A `b` c?\n\n```sh\n# comment\n```\n\n## Same\n\n## Same\n\n## Same\n"
+        self.assertEqual(GATES.heading_ids(markdown), {"one", "a-b-c", "same", "same-1", "same-2"})
+
+    def test_book_links_are_found_in_every_syntax_but_not_in_code(self):
+        """Titles, references, and HTML count as links; inline code and code blocks do not."""
+
+        markdown = (
+            '[a](a.md) [b](b.md "Title") ![c](c.svg \'caption\') [d](<d.md>) [e][ref]\n\n[ref]: e.md\n\n'
+            "<a href=\"f.md\">f</a> <img alt='g' src='g.svg'>\n\n`[x](code.md)`\n\n"
+            "```rust,ignore\n[x](block.md)\n```\n\n[h](h.md) stands between two blocks\n\n```\nplain\n```\n"
+        )
+        self.assertEqual(sorted(GATES.link_targets(markdown)),
+                         ["a.md", "b.md", "c.svg", "d.md", "e.md", "f.md", "g.svg", "h.md"])
 
     def test_book_check_reports_what_mdbook_ignores(self):
         """Missing anchors, files, headings, and unlisted chapters all fail."""
@@ -1066,6 +1092,8 @@ class ReleaseGateTests(unittest.TestCase):
                 ("[x](#missing)", "names no heading"),
                 ("[x](" + GATES.REPOSITORY_FILES + "gone.md)", "gone.md does not exist"),
                 ('<img src="gone.svg">', "gone.svg does not exist"),
+                ('[x](gone.md "Title")', "gone.md does not exist"),
+                ("[x](SUMMARY.md)", "SUMMARY.md is not published"),
             ):
                 with self.subTest(message=message):
                     (root / "one.md").write_text(good + addition + "\n")

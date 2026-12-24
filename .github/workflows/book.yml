@@ -7,8 +7,9 @@
 # Pull requests only build; `main` also deploys. Deployment needs one repository
 # setting: Settings > Pages > Source > "GitHub Actions".
 #
-# This workflow does not compile the book's Rust blocks. The `docs` job of
-# ci.yml does, with `scripts/check_release.py --gate guides`.
+# This workflow does not compile the book's Rust blocks. In ci.yml, the `docs` job
+# compiles the complete snippets with `scripts/check_release.py --gate guides`,
+# and the `examples` job compiles and tests the code included from examples/.
 
 name: Book
 

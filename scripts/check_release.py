@@ -371,12 +371,40 @@ def gated_guides(crate: Path) -> list[str]:
     return [*GUIDES, *sorted(path.relative_to(crate).as_posix() for path in (crate / BOOK).rglob("*.md"))]
 
 
-def heading_ids(markdown: str) -> set[str]:
-    """Return the fragment that mdBook and GitHub give each heading outside code fences."""
+def without_code_blocks(markdown: str) -> str:
+    """Remove fenced code blocks, whose text holds neither headings nor links."""
 
-    prose = re.sub(r"^(\s*)```.*?^\1```$", "", markdown, flags=re.MULTILINE | re.DOTALL)
-    titles = re.findall(r"^#{1,6} +(.+?) *$", prose, re.MULTILINE)
-    return {re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-") for title in titles}
+    # `[ \t]*` and not `\s*`: a blank line before a fence is not its indentation.
+    return re.sub(r"^([ \t]*)```.*?^\1```$", "", markdown, flags=re.MULTILINE | re.DOTALL)
+
+
+def heading_ids(markdown: str) -> set[str]:
+    """Return the fragments that mdBook and GitHub give plain ``#`` headings.
+
+    A repeated heading gets ``-1``, ``-2``, and so on. Headings that contain
+    links, emphasis, a custom id, or a closing ``#`` are not handled.
+    """
+
+    ids: set[str] = set()
+    for title in re.findall(r"^#{1,6} +(.+?) *$", without_code_blocks(markdown), re.MULTILINE):
+        base = fragment = re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+        repeat = 0
+        while fragment in ids:
+            repeat += 1
+            fragment = f"{base}-{repeat}"
+        ids.add(fragment)
+    return ids
+
+
+def link_targets(markdown: str) -> list[str]:
+    """List every link and image target outside code, in Markdown and HTML syntax."""
+
+    prose = re.sub(r"`[^`\n]*`", "", without_code_blocks(markdown))
+    return [
+        *re.findall(r"""\]\(<?([^)\s>]+)>?(?:\s+["'][^)]*)?\)""", prose),  # [text](target "title")
+        *re.findall(r"^ {0,3}\[[^\]]+\]: *<?([^\s>]+)", prose, re.MULTILINE),  # [label]: target
+        *re.findall(r"""<(?:a|img)\s[^>]*?(?:href|src)=["']([^"']+)""", prose),
+    ]
 
 
 def check_book(crate: Path) -> dict:
@@ -392,9 +420,11 @@ def check_book(crate: Path) -> dict:
     - no chapter is named ``README.md``: mdBook publishes it as ``index.html``
       but points links at ``README.html``;
     - a link to a file of this repository on GitHub names a file that exists;
-    - ``SUMMARY.md`` lists every chapter, because mdBook skips the others.
+    - ``SUMMARY.md`` lists every chapter, because mdBook skips the others, and
+      no chapter links to it, because mdBook does not publish it.
 
-    Returns the number of checked includes, links, and chapters.
+    Links to other sites, including the published API reference, are not
+    checked. Returns the number of checked includes, links, and chapters.
     """
 
     root, problems, includes, links = crate / BOOK, [], 0, 0
@@ -411,8 +441,7 @@ def check_book(crate: Path) -> dict:
             elif anchor and any(not re.search(rf"\b{marker}: {re.escape(anchor)}\b(?!-)", source.read_text())
                                 for marker in ("ANCHOR", "ANCHOR_END")):
                 problems.append(f"{name}: {path} has no complete anchor {anchor!r}")
-        prose = re.sub(r"^(\s*)```.*?^\1```$", "", text, flags=re.MULTILINE | re.DOTALL)
-        for target in re.findall(r"\]\(([^)\s]+)\)", prose) + re.findall(r'<img [^>]*src="([^"]+)"', prose):
+        for target in link_targets(text):
             if target.startswith(REPOSITORY_FILES):
                 path, base = target.removeprefix(REPOSITORY_FILES), crate
             elif re.match(r"[a-z]+:", target):
@@ -426,6 +455,8 @@ def check_book(crate: Path) -> dict:
                 problems.append(f"{name}: link target {target} does not exist")
             elif base != crate and not file.resolve().is_relative_to(root.resolve()):
                 problems.append(f"{name}: {target} is outside the book; link to it on GitHub")
+            elif file.resolve() == (root / "SUMMARY.md").resolve():
+                problems.append(f"{name}: {target} is not published; mdBook only reads it")
             elif fragment and file.suffix == ".md" and fragment not in heading_ids(file.read_text()):
                 problems.append(f"{name}: {target} names no heading")
     if chapters:
