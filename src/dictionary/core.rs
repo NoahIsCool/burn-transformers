@@ -95,29 +95,31 @@ impl<B: Backend> DictionaryCore<'_, B> {
     }
 
     /// Applies `evaluate` to bounded chunks of rows and joins the results.
+    ///
+    /// `evaluate` receives the position of the chunk's first row and the chunk.
     fn chunked(
         &self,
         rows: Tensor<B, 2>,
-        mut evaluate: impl FnMut(Tensor<B, 2>) -> Result<Tensor<B, 2>>,
+        mut evaluate: impl FnMut(usize, Tensor<B, 2>) -> Result<Tensor<B, 2>>,
     ) -> Result<Tensor<B, 2>> {
         let [count, width] = rows.dims();
         let chunks = chunk_ranges(count, rows_per_chunk(self.features(), CHUNK_ELEMENTS));
         if chunks.len() == 1 {
-            return evaluate(rows);
+            return evaluate(0, rows);
         }
         chunks
             .into_iter()
-            .map(|range| evaluate(rows.clone().slice([range, 0..width])))
+            .map(|range| evaluate(range.start, rows.clone().slice([range, 0..width])))
             .collect::<Result<Vec<_>>>()
             .map(concatenate)
     }
 
     /// Dense features of rows, `[n, F]`.
     pub(super) fn encode(&self, rows: Tensor<B, 2>) -> Result<Tensor<B, 2>> {
-        self.chunked(rows, |rows| {
+        self.chunked(rows, |first, rows| {
             Ok(self
                 .encoder
-                .encode(self.prepare(rows).0)?
+                .encode(self.prepare(rows).0, first)?
                 .into_dense(self.features()))
         })
     }
@@ -128,8 +130,8 @@ impl<B: Backend> DictionaryCore<'_, B> {
         rows: Tensor<B, 2>,
         edits: &ResolvedEdits,
     ) -> Result<Tensor<B, 2>> {
-        self.chunked(rows, |rows| {
-            let (_, output) = self.evaluate(rows, edits)?;
+        self.chunked(rows, |first, rows| {
+            let (_, output) = self.evaluate(first, rows, edits)?;
             Ok(output)
         })
     }
@@ -140,23 +142,24 @@ impl<B: Backend> DictionaryCore<'_, B> {
         rows: Tensor<B, 2>,
     ) -> Result<(Tensor<B, 2>, Tensor<B, 2>)> {
         let mut features = Vec::new();
-        let output = self.chunked(rows, |rows| {
-            let (selected, output) = self.evaluate(rows, &ResolvedEdits::default())?;
+        let output = self.chunked(rows, |first, rows| {
+            let (selected, output) = self.evaluate(first, rows, &ResolvedEdits::default())?;
             features.push(selected.into_dense(self.features()));
             Ok(output)
         })?;
         Ok((concatenate(features), output))
     }
 
-    /// Features and output of one chunk of rows.
+    /// Features and output of one chunk of rows, of which `first` is the position of the first.
     fn evaluate(
         &self,
+        first: usize,
         rows: Tensor<B, 2>,
         edits: &ResolvedEdits,
     ) -> Result<(RowFeatures<B>, Tensor<B, 2>)> {
         let raw = self.skip.map(|_| rows.clone());
         let (prepared, scale) = self.prepare(rows);
-        let features = self.encoder.encode(prepared)?;
+        let features = self.encoder.encode(prepared, first)?;
         let mut combined = combine(&features, self.decoder.weight.val());
         if !edits.is_empty() {
             combined =
@@ -251,12 +254,14 @@ impl<B: Backend> DictionaryCore<'_, B> {
     /// Features `wanted` of rows, `[n, wanted]`.
     pub(super) fn read(&self, rows: Tensor<B, 2>, wanted: &[usize]) -> Result<Tensor<B, 2>> {
         check_features(wanted, self.features())?;
-        let evaluate =
-            |rows: Tensor<B, 2>| self.encoder.encode_columns(self.prepare(rows).0, wanted);
+        let evaluate = |first, rows| {
+            self.encoder
+                .encode_columns(self.prepare(rows).0, wanted, first)
+        };
         if self.encoder.activation().ranks_features() {
             self.chunked(rows, evaluate)
         } else {
-            evaluate(rows)
+            evaluate(0, rows)
         }
     }
 
@@ -300,8 +305,9 @@ impl<B: Backend> DictionaryCore<'_, B> {
         let mut sparse =
             SparseFeatures::with_capacity([grid.batch, grid.tokens, features], included);
         for range in chunk_ranges(count, rows_per_chunk(features, CHUNK_ELEMENTS)) {
+            let first = range.start;
             let chunk = rows.clone().slice([range, 0..width]).detach();
-            match self.encoder.encode(self.prepare(chunk).0)? {
+            match self.encoder.encode(self.prepare(chunk).0, first)? {
                 RowFeatures::Dense(values) => {
                     let data = read(values)?;
                     let mut values = data.iter::<f64>();

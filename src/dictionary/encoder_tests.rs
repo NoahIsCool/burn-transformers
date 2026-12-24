@@ -22,12 +22,12 @@ fn column_reads_equal_the_full_encoding() {
     let wanted = [6, 0, 6, 3];
     for activation in every_rule() {
         let encoder = encoder(activation);
-        let full = encoder.encode(rows.clone()).unwrap();
+        let full = encoder.encode(rows.clone(), 0).unwrap();
         let expected = values(full.clone().into_dense(8))
             .chunks(8)
             .flat_map(|row| wanted.map(|feature| row[feature]))
             .collect::<Vec<_>>();
-        let direct = encoder.encode_columns(rows.clone(), &wanted).unwrap();
+        let direct = encoder.encode_columns(rows.clone(), &wanted, 0).unwrap();
         assert_eq!(direct.dims(), [5, 4]);
         assert_close(&values(direct), &expected, F32_TOLERANCE);
         assert_eq!(values(full.columns(&wanted).unwrap()), expected);
@@ -46,7 +46,7 @@ fn scaled_features_are_multiples() {
     ] {
         let encoder = encoder(activation);
         let encode = |encoder: &FeatureEncoder<Cpu>| {
-            values(encoder.encode(rows.clone()).unwrap().into_dense(8))
+            values(encoder.encode(rows.clone(), 0).unwrap().into_dense(8))
         };
         let expected = encode(&encoder)
             .chunks(8)
@@ -76,13 +76,13 @@ fn missing_rule_parameters_are_reported() {
     let rows = upload::<Cpu>(&matrix(24, 2, 4), DType::F32);
     let mut jump = encoder(FeatureActivation::jump_relu());
     jump.threshold = None;
-    let error = jump.encode(rows.clone()).unwrap_err().to_string();
+    let error = jump.encode(rows.clone(), 0).unwrap_err().to_string();
     assert!(error.contains("encoder.threshold"), "{error}");
     let mut gated = encoder(FeatureActivation::Gated);
     gated.magnitude_bias = None;
     for error in [
-        gated.encode(rows.clone()).unwrap_err(),
-        gated.encode_columns(rows, &[1]).unwrap_err(),
+        gated.encode(rows.clone(), 0).unwrap_err(),
+        gated.encode_columns(rows, &[1], 0).unwrap_err(),
     ] {
         assert!(error.to_string().contains("encoder.magnitude"), "{error}");
     }

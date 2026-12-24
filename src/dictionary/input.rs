@@ -65,9 +65,7 @@ impl TokenGrid {
         let [_, channels] = rows.dims();
         rows.reshape([self.batch, self.tokens, channels])
     }
-}
 
-impl TokenGrid {
     /// [`Self::restore`] after setting the rows of excluded tokens to zero.
     ///
     /// # Errors

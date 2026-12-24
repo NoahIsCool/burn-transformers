@@ -32,12 +32,12 @@
 //! [`SplicedLoss`] what matters to the model: how much of the damage done by
 //! deleting an activation is undone by its reconstruction.
 
-use burn::tensor::{Tensor, activation, backend::Backend};
+use burn::tensor::{Tensor, backend::Backend};
 
 use crate::{Error, Result, TokenMask};
 
 use super::{
-    activation::jump_relu_count,
+    activation::{jump_relu_count, rectify},
     autoencoder::SparseAutoencoder,
     config::FeatureActivation,
     core::DictionaryCore,
@@ -156,7 +156,7 @@ fn dictionary_loss<B: Backend>(
     let sparsity = match activation {
         FeatureActivation::Relu => Some(weighted(features)?),
         FeatureActivation::Gated => {
-            let gate = activation::relu(core.pre_activations(rows.clone()));
+            let gate = rectify(core.pre_activations(rows.clone()));
             let decoded = core.decode_frozen(gate.clone(), &scale, rows);
             auxiliary = Some(mean((target - decoded).square())?);
             Some(weighted(gate)?)

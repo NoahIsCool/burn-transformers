@@ -306,7 +306,10 @@ impl<B: Backend> CrossLayerSource<B> {
         let mut contributions = Vec::new();
         let mut kept = Vec::new();
         for range in chunk_ranges(count, rows_per_chunk(features, CHUNK_ELEMENTS)) {
-            let encoded = self.encoder.encode(rows.clone().slice([range, 0..width]))?;
+            let first = range.start;
+            let encoded = self
+                .encoder
+                .encode(rows.clone().slice([range, 0..width]), first)?;
             let mut combined = combine(&encoded, weight.clone());
             if !edits.is_empty() {
                 let changes = edits.changes(encoded.columns(&edits.features)?);

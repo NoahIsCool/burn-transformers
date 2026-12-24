@@ -62,7 +62,20 @@ impl<B: Backend> Selection<B> {
     }
 }
 
+/// `max(h, 0)` of every element, with NaN kept.
+///
+/// Burn's CPU backend evaluates its own ReLU of NaN as zero. A dictionary that
+/// replaces an invalid activation would then turn it into an ordinary-looking
+/// reconstruction and hide the fault from everything downstream. Gradients are
+/// those of ReLU, with zero at zero.
+pub(super) fn rectify<B: Backend>(values: Tensor<B, 2>) -> Tensor<B, 2> {
+    let closed = values.clone().lower_equal_elem(0.0);
+    values.mask_fill(closed, 0.0)
+}
+
 /// JumpReLU `max(h, 0) · [h > θ]` for `h: [token, feature]` and `θ: [feature]` or `[1]`.
+///
+/// NaN pre-activations stay NaN, as in [`rectify`].
 ///
 /// `bandwidth` selects the straight-through threshold gradient of the module
 /// documentation; `None` treats the threshold as a constant. The gradient
@@ -73,10 +86,12 @@ pub(super) fn jump_relu<B: Backend>(
     bandwidth: Option<f64>,
 ) -> Tensor<B, 2> {
     let row = threshold.clone().unsqueeze::<2>();
-    let active = pre_activations
+    // One comparison covers both factors: a feature is closed where h ≤ max(θ, 0).
+    let bound = row.clone().detach().clamp_min(0.0);
+    let closed = pre_activations
         .clone()
-        .greater(row.clone().expand(pre_activations.dims()));
-    let features = activation::relu(pre_activations.clone()).mask_fill(active.bool_not(), 0.0);
+        .lower_equal(bound.expand(pre_activations.dims()));
+    let features = pre_activations.clone().mask_fill(closed, 0.0);
     match bandwidth {
         Some(bandwidth) if threshold.is_require_grad() => {
             let kernel = rectangle(pre_activations.detach(), row.clone().detach(), bandwidth);
@@ -148,14 +163,21 @@ impl Ranking {
     }
 
     /// Ranks every row of a host copy and returns `rows × kept` feature positions.
-    fn select<T: Rank>(self, values: &[T], features: usize) -> Result<Vec<usize>> {
+    ///
+    /// `first_token` is the position of the first row, with which a NaN is reported.
+    fn select<T: Rank>(
+        self,
+        values: &[T],
+        features: usize,
+        first_token: usize,
+    ) -> Result<Vec<usize>> {
         let mut selected = Vec::with_capacity(values.len() / features.max(1) * self.kept());
         for (token, row) in values.chunks_exact(features).enumerate() {
             match self {
                 Self::Largest(k) => select::top_k(row, k, &mut selected),
                 Self::PerGroup(groups) => select::group_max(row, groups, &mut selected),
             }
-            .map_err(|Unordered(feature)| unordered(token, feature))?;
+            .map_err(|Unordered(feature)| unordered(first_token + token, feature))?;
         }
         Ok(selected)
     }
@@ -164,7 +186,8 @@ impl Ranking {
 /// Applies a ranking rule to `[token, feature]` pre-activations, then ReLU.
 ///
 /// Reads the pre-activations to the host once. The caller bounds the number
-/// of tokens. F16 and BF16 values are ranked after exact conversion to F32.
+/// of tokens and says which token is the first of these. F16 and BF16 values
+/// are ranked after exact conversion to F32.
 ///
 /// # Errors
 ///
@@ -174,9 +197,15 @@ impl Ranking {
 pub(super) fn rank_features<B: Backend>(
     pre_activations: Tensor<B, 2>,
     ranking: Ranking,
+    first_token: usize,
 ) -> Result<Selection<B>> {
     let [tokens, features] = pre_activations.dims();
-    let indices = with_host_values(&pre_activations, HostRead { ranking, features })?;
+    let operation = HostRead {
+        ranking,
+        features,
+        first_token,
+    };
+    let indices = with_host_values(&pre_activations, operation)?;
     let device = pre_activations.device();
     let indices = indices_tensor(indices, [tokens, ranking.kept()], &device)?;
     let values = activation::relu(pre_activations.gather(1, indices.clone()));
@@ -189,6 +218,8 @@ struct HostRead {
     ranking: Ranking,
     /// Row length.
     features: usize,
+    /// Position of the first row among all tokens.
+    first_token: usize,
 }
 
 /// Runs a host operation on the values of a tensor in their exact ordering type.
@@ -198,8 +229,9 @@ trait HostOperation {
 }
 
 impl HostOperation for HostRead {
+    /// Ranks every row.
     fn run<T: Rank>(self, values: &[T]) -> Result<Vec<usize>> {
-        self.ranking.select(values, self.features)
+        self.ranking.select(values, self.features, self.first_token)
     }
 }
 
@@ -212,6 +244,7 @@ struct BatchRead {
 }
 
 impl HostOperation for BatchRead {
+    /// Ranks the whole batch, and reports a NaN with its row and feature.
     fn run<T: Rank>(self, values: &[T]) -> Result<Vec<usize>> {
         select::batch_top_k(values, self.count).map_err(|Unordered(position)| {
             unordered(position / self.features, position % self.features)

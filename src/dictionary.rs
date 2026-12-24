@@ -86,6 +86,10 @@
 //! overflows F16. Ranking rules compare exact values and resolve ties by the
 //! smallest feature index, on every backend.
 //!
+//! An invalid activation is never turned into a plausible one. A token that
+//! contains NaN has NaN features and a NaN reconstruction under the threshold
+//! rules, and is an error under the ranking rules, which cannot order NaN.
+//!
 //! # Memory
 //!
 //! Published dictionaries have 16 thousand to a million features, so dense

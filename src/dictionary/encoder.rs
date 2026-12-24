@@ -19,7 +19,7 @@
 
 use burn::{
     module::{Module, Param},
-    tensor::{DType, Tensor, activation as nonlinearity, backend::Backend},
+    tensor::{DType, Tensor, backend::Backend},
 };
 
 use crate::{Error, Result};
@@ -172,22 +172,24 @@ impl<B: Backend> FeatureEncoder<B> {
 
     /// Features of rows `[n, input]` under the inference rule.
     ///
+    /// `first_token` is the position of the first row among all tokens of the
+    /// activation, with which a NaN is reported.
+    ///
     /// # Errors
     ///
     /// Returns a configuration error when a ranking rule meets a NaN, and a
     /// capability error when its device read fails.
-    pub(super) fn encode(&self, rows: Tensor<B, 2>) -> Result<RowFeatures<B>> {
+    pub(super) fn encode(&self, rows: Tensor<B, 2>, first_token: usize) -> Result<RowFeatures<B>> {
+        let rank = |rows, ranking| {
+            activation::rank_features(self.pre_activations(rows), ranking, first_token)
+                .map(RowFeatures::Selected)
+        };
         Ok(match self.activation {
             FeatureActivation::Relu => {
-                RowFeatures::Dense(nonlinearity::relu(self.pre_activations(rows)))
+                RowFeatures::Dense(activation::rectify(self.pre_activations(rows)))
             }
-            FeatureActivation::TopK { k } => RowFeatures::Selected(activation::rank_features(
-                self.pre_activations(rows),
-                Ranking::Largest(k),
-            )?),
-            FeatureActivation::GroupMax { groups } => RowFeatures::Selected(
-                activation::rank_features(self.pre_activations(rows), Ranking::PerGroup(groups))?,
-            ),
+            FeatureActivation::TopK { k } => rank(rows, Ranking::Largest(k))?,
+            FeatureActivation::GroupMax { groups } => rank(rows, Ranking::PerGroup(groups))?,
             FeatureActivation::BatchTopK { .. } => RowFeatures::Dense(activation::jump_relu(
                 self.pre_activations(rows),
                 self.require_threshold()?,
@@ -208,14 +210,16 @@ impl<B: Backend> FeatureEncoder<B> {
     /// Features `wanted` of rows `[n, input]`, in the given order, `[n, wanted]`.
     ///
     /// Evaluates only the wanted encoder columns, except for ranking rules,
-    /// which need every pre-activation. The caller checks the indices.
+    /// which need every pre-activation. The caller checks the indices;
+    /// `first_token` is as in [`Self::encode`].
     pub(super) fn encode_columns(
         &self,
         rows: Tensor<B, 2>,
         wanted: &[usize],
+        first_token: usize,
     ) -> Result<Tensor<B, 2>> {
         if self.activation.ranks_features() {
-            return self.encode(rows)?.columns(wanted);
+            return self.encode(rows, first_token)?.columns(wanted);
         }
         let device = rows.device();
         let indices = activation::indices_tensor(wanted.to_vec(), [wanted.len()], &device)?;
@@ -228,7 +232,7 @@ impl<B: Backend> FeatureEncoder<B> {
         }
         let pre_activations = projected + bias.unsqueeze::<2>();
         let Some(threshold) = &self.threshold else {
-            return Ok(nonlinearity::relu(pre_activations));
+            return Ok(activation::rectify(pre_activations));
         };
         let threshold = threshold.val();
         let shared = threshold.dims()[0] == 1;
@@ -309,7 +313,7 @@ fn gated<B: Backend>(
     let closed = (projected.clone() + gate_bias.unsqueeze::<2>()).lower_equal_elem(0.0);
     let magnitude =
         projected * magnitude_scale.exp().unsqueeze::<2>() + magnitude_bias.unsqueeze::<2>();
-    nonlinearity::relu(magnitude).mask_fill(closed, 0.0)
+    activation::rectify(magnitude).mask_fill(closed, 0.0)
 }
 
 #[cfg(test)]

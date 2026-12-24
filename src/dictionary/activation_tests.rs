@@ -20,6 +20,26 @@ fn jump_relu_is_strict_at_its_threshold() {
     assert_eq!(values(jump_relu_count(h, threshold, 0.1)), [2.0]);
 }
 
+/// Rectification and thresholds pass NaN and infinity on instead of hiding them as zero.
+#[test]
+fn invalid_values_stay_visible() {
+    for dtype in [DType::F64, DType::F32, DType::F16, DType::BF16] {
+        let h = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.0, 2.0];
+        let h = tensor::<Cpu, 2>(&h, [1, 5], dtype);
+        let threshold = |value| tensor::<Cpu, 1>(&[value], [1], dtype);
+        for features in [
+            rectify(h.clone()),
+            jump_relu(h.clone(), threshold(0.5), None),
+            jump_relu(h.clone(), threshold(-0.5), Some(0.1)),
+        ] {
+            assert_eq!(features.dtype(), dtype);
+            let features = values(features);
+            assert!(features[0].is_nan(), "{dtype:?}: {features:?}");
+            assert_eq!(features[1..], [f64::INFINITY, 0.0, 0.0, 2.0], "{dtype:?}");
+        }
+    }
+}
+
 /// One threshold per feature applies to its own column.
 #[test]
 fn jump_relu_thresholds_are_per_feature() {
@@ -38,7 +58,7 @@ fn ranking_matches_a_sort_in_every_float_dtype() {
         let h = upload::<Cpu>(&matrix(11, 7, 12), dtype);
         // Compare in the rounded values the implementation sees.
         let rounded = values(h.clone());
-        let selection = rank_features(h, Ranking::Largest(4)).unwrap();
+        let selection = rank_features(h, Ranking::Largest(4), 0).unwrap();
         assert_eq!(selection.values.dtype(), dtype);
         let indices = selection
             .indices
@@ -70,8 +90,11 @@ fn ranking_reports_nan_positions() {
     h[6] = f64::NAN;
     let h = tensor::<Cpu, 2>(&h, [2, 4], DType::F32);
     for ranking in [Ranking::Largest(2), Ranking::PerGroup(2)] {
-        let error = rank_features(h.clone(), ranking).unwrap_err().to_string();
-        assert!(error.contains("feature 2 of flattened token 1"), "{error}");
+        // These rows are a chunk that starts at token 40.
+        let error = rank_features(h.clone(), ranking, 40)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("feature 2 of flattened token 41"), "{error}");
     }
     let error = batch_top_k(h, 3).unwrap_err().to_string();
     assert!(error.contains("feature 2 of flattened token 1"), "{error}");
@@ -177,7 +200,7 @@ mod gradients {
     fn ranking_passes_gradients_to_kept_values() {
         let h =
             tensor::<Ad, 2>(&[3.0, 1.0, 2.0, -1.0, -3.0, -2.0], [2, 3], DType::F32).require_grad();
-        let selection = rank_features(h.clone(), Ranking::Largest(2)).unwrap();
+        let selection = rank_features(h.clone(), Ranking::Largest(2), 0).unwrap();
         let cotangent = tensor(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3], DType::F32);
         let gradients = (selection.to_dense(3) * cotangent).sum().backward();
         assert_eq!(

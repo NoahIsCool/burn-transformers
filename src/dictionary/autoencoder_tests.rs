@@ -220,6 +220,50 @@ fn excluded_tokens_are_zero_everywhere() {
     }
 }
 
+/// A token with a NaN yields NaN or an error, never a plausible reconstruction, and no other token changes.
+#[test]
+fn invalid_activations_are_not_hidden() {
+    // The last token, which is in the second chunk.
+    const INVALID: usize = 9;
+    let clean = tokens();
+    let mut poisoned = clean.clone();
+    poisoned[INVALID][1] = f64::NAN;
+    for rule in every_rule() {
+        for policy in every_policy() {
+            let module = reference(rule, policy).autoencoder::<Cpu>(DType::F32);
+            let input = activation(&poisoned, DType::F32);
+            if rule.ranks_features() {
+                let error = module.reconstruct(input.clone()).unwrap_err().to_string();
+                assert!(error.contains("of flattened token 9 is NaN"), "{error}");
+                assert!(module.encode_sparse(input, None).is_err());
+                continue;
+            }
+            let output = module.forward(input.clone()).unwrap();
+            let expected = module.forward(activation(&clean, DType::F32)).unwrap();
+            for (actual, expected, width) in [
+                (output.features, expected.features, FEATURES),
+                (output.reconstruction, expected.reconstruction, WIDTH),
+            ] {
+                for (token, (actual, expected)) in values(actual)
+                    .chunks(width)
+                    .zip(values(expected).chunks(width))
+                    .enumerate()
+                {
+                    if token == INVALID {
+                        assert!(actual.iter().all(|value| value.is_nan()), "{rule:?}");
+                    } else {
+                        assert_eq!(actual, expected, "{rule:?}");
+                    }
+                }
+            }
+            let sparse = module.encode_sparse(input, None).unwrap();
+            let entries = sparse.token(1, 4).unwrap();
+            assert_eq!(entries.len(), FEATURES);
+            assert!(entries.iter().all(|entry| entry.value.is_nan()));
+        }
+    }
+}
+
 /// Edits change the activation by the documented sum, whatever the rule and normalization.
 #[test]
 fn edits_match_the_documented_change() {
