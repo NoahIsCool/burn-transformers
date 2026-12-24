@@ -375,7 +375,7 @@ def without_code_blocks(markdown: str) -> str:
     """Remove fenced code blocks, whose text holds neither headings nor links."""
 
     # `[ \t]*` and not `\s*`: a blank line before a fence is not its indentation.
-    return re.sub(r"^([ \t]*)```.*?^\1```$", "", markdown, flags=re.MULTILINE | re.DOTALL)
+    return re.sub(r"^([ \t]*)```.*?^\1```[ \t]*$", "", markdown, flags=re.MULTILINE | re.DOTALL)
 
 
 def heading_ids(markdown: str) -> set[str]:
@@ -399,10 +399,11 @@ def heading_ids(markdown: str) -> set[str]:
 def link_targets(markdown: str) -> list[str]:
     """List every link and image target outside code, in Markdown and HTML syntax."""
 
-    prose = re.sub(r"`[^`\n]*`", "", without_code_blocks(markdown))
+    # Inline code ends at the next run of as many backticks in its paragraph, also on a later line.
+    prose = re.sub(r"(?<!`)(`+)(?!`)(?:.|\n(?!\s*\n))*?(?<!`)\1(?!`)", "", without_code_blocks(markdown))
     return [
         *re.findall(r"""\]\(<?([^)\s>]+)>?(?:\s+["'][^)]*)?\)""", prose),  # [text](target "title")
-        *re.findall(r"^ {0,3}\[[^\]]+\]: *<?([^\s>]+)", prose, re.MULTILINE),  # [label]: target
+        *re.findall(r"^ {0,3}\[(?!\^)[^\]]+\]: *<?([^\s>]+)", prose, re.MULTILINE),  # [label]: target, not [^note]
         *re.findall(r"""<(?:a|img)\s[^>]*?(?:href|src)=["']([^"']+)""", prose),
     ]
 

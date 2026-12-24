@@ -1040,12 +1040,12 @@ class ReleaseGateTests(unittest.TestCase):
     def test_book_uncompiled_blocks_only_include_example_code(self):
         """Chapters use known fence labels, and a ``rust,ignore`` block holds nothing but an include.
 
-        Rust under any other label would look checked to a reader but be
-        compiled by nothing. CI compiles the included example files.
+        Rust under any other label, or under none, would look checked to a
+        reader but be compiled by nothing. CI compiles the included example files.
         """
 
         labels = {"rust", "rust,no_run", "rust,ignore", "sh", "text", "text,wrap", "toml"}
-        fence = re.compile(r"^[ \t]*```(\S.*)\n([\s\S]*?)^[ \t]*```$", re.MULTILINE)
+        fence = re.compile(r"^[ \t]*```(.*)\n([\s\S]*?)^[ \t]*```[ \t]*$", re.MULTILINE)
         for path in (GATES.CRATE / GATES.BOOK).rglob("*.md"):
             for label, body in fence.findall(path.read_text()):
                 with self.subTest(chapter=path.name, label=label, body=body):
@@ -1061,15 +1061,16 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(GATES.heading_ids(markdown), {"one", "a-b-c", "same", "same-1", "same-2"})
 
     def test_book_links_are_found_in_every_syntax_but_not_in_code(self):
-        """Titles, references, and HTML count as links; inline code and code blocks do not."""
+        """Titles, references, and HTML count as links; code and footnote labels do not."""
 
         markdown = (
             '[a](a.md) [b](b.md "Title") ![c](c.svg \'caption\') [d](<d.md>) [e][ref]\n\n[ref]: e.md\n\n'
             "<a href=\"f.md\">f</a> <img alt='g' src='g.svg'>\n\n`[x](code.md)`\n\n"
-            "```rust,ignore\n[x](block.md)\n```\n\n[h](h.md) stands between two blocks\n\n```\nplain\n```\n"
+            "`wrapped\ncode` [i](i.md) ``a`b`` [j](j.md) `c`[^1]\n\n[^1]: A footnote.\n\n"
+            "```rust,ignore\n[x](block.md)\n``` \n\n[h](h.md) stands between two blocks\n\n```\nplain\n```\n"
         )
         self.assertEqual(sorted(GATES.link_targets(markdown)),
-                         ["a.md", "b.md", "c.svg", "d.md", "e.md", "f.md", "g.svg", "h.md"])
+                         ["a.md", "b.md", "c.svg", "d.md", "e.md", "f.md", "g.svg", "h.md", "i.md", "j.md"])
 
     def test_book_check_reports_what_mdbook_ignores(self):
         """Missing anchors, files, headings, and unlisted chapters all fail."""
