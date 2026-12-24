@@ -786,10 +786,11 @@ fn lens_projection_validates_states_and_the_final_norm() {
 #[test]
 fn edited_parameter_shapes_are_reported_by_label() {
     let device = Default::default();
-    let wrong_linear =
-        |input: usize, output: usize| LinearConfig::new(input, output).init::<B>(&device);
+    let wrong_linear = |input: usize, output: usize| {
+        Projection::from(LinearConfig::new(input, output).init::<B>(&device))
+    };
     /// Installs a replacement projection at one parameter slot of the model.
-    type Edit = fn(&mut GptNeoXForCausalLm<B>, Linear<B>);
+    type Edit = fn(&mut GptNeoXForCausalLm<B>, Projection<B>);
     let cases: [(&str, usize, usize, Edit, &str); 6] = [
         (
             "attention.q_proj",
@@ -891,7 +892,7 @@ fn edited_norm_widths_and_dtypes_are_enforced() {
     );
 
     let mut model = two_layer(true);
-    model.layers[0].mlp.up_proj = LinearConfig::new(8, 0).init(&device);
+    model.layers[0].mlp.up_proj = LinearConfig::new(8, 0).init(&device).into();
     assert_eq!(
         configuration_parts(model.validate_parameters().unwrap_err()),
         (

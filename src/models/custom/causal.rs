@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use burn::{
     module::Module,
-    nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{Int, Tensor, backend::Backend},
 };
 
@@ -23,6 +23,7 @@ use crate::{
     experiment::{AttentionPolicy, HiddenState},
     initialization::InitPolicy,
     intervention::{Hooks, Layer, PointInfo, Stack},
+    projection::Projection,
 };
 
 use crate::models::shared::scaling::soft_cap;
@@ -58,7 +59,7 @@ pub struct ModularCausalLm<B: Backend> {
     /// Final normalization before vocabulary projection.
     final_norm: ModularNorm<B>,
     /// Independent vocabulary projection, absent when embeddings are tied.
-    pub lm_head: Option<Linear<B>>,
+    pub lm_head: Option<Projection<B>>,
     /// Validated topology excluded from parameter records.
     #[module(skip)]
     spec: DecoderSpec,

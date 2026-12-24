@@ -272,6 +272,11 @@ Items about APIs added during this cycle (GPT-2, GPT-NeoX, hooks, staged
 execution, `ModularLayer`, `InitPolicy`, transfer, and cache steps) affect only
 code written against unreleased sources.
 
+- `projection::Projection` replaces Burn's `Linear` as the matrix type of every
+  model and shared layer. It has the same parameters, names, initialization, and
+  stored records, and it can carry low-rank adapters (`projection::LowRank`),
+  which `operations::linear` adds beside the dense or packed product
+  ([migration](MIGRATION.md#upgrading-from-010)).
 - **Package name.** The Cargo package is `burn-transformers` (was
   `transformers`, a crates.io name that belongs to another publisher), after
   the GitHub repository. `[lib] name = "transformers"` keeps every

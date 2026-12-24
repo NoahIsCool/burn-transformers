@@ -106,7 +106,6 @@ use transformers::{
 #[cfg(feature = "metal")]
 use burn::{
     backend::Metal,
-    nn::Linear,
     tensor::{DType, Int, Tensor, TensorData, backend::Backend},
 };
 #[cfg(all(
@@ -122,6 +121,7 @@ use kernel_trace::{
 use transformers::{
     AutoCausalLm, AutoLoadOptions, CausalLmInput, DecodeInput, DecodeState, ForwardOptions,
     LogitsSelection, cache::CacheConfig, models::qwen3_moe::Qwen3MoeForCausalLm,
+    projection::Projection,
 };
 #[cfg(all(
     feature = "metal",
@@ -913,7 +913,7 @@ fn fnv1a64_f32(values: &[f32]) -> u64 {
 
 /// Verifies one installed Metal linear and returns its physical parameter count.
 #[cfg(feature = "metal")]
-fn assert_linear_f16(label: &str, linear: &Linear<Metal>) -> usize {
+fn assert_linear_f16(label: &str, linear: &Projection<Metal>) -> usize {
     assert_eq!(
         linear.weight.val().dtype(),
         DType::F16,
@@ -2113,7 +2113,7 @@ fn assert_qwen3_moe_mixed_parameter_dtypes(model: &Qwen3MoeForCausalLm<Metal>) {
     feature = "metal",
     not(any(feature = "rocm", feature = "attention-kernel-tracing"))
 ))]
-fn assert_linear_qfloat(label: &str, linear: &Linear<Metal>) {
+fn assert_linear_qfloat(label: &str, linear: &Projection<Metal>) {
     assert!(
         matches!(linear.weight.val().dtype(), DType::QFloat(_)),
         "{label}.weight must retain QFloat storage"

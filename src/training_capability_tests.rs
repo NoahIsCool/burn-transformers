@@ -22,6 +22,7 @@ use crate::{
     },
     intervention::{Hooks, Layer},
     operations::linear,
+    projection::Projection,
 };
 
 /// Differentiable CPU backend used to exercise packed-weight training boundaries.
@@ -166,10 +167,10 @@ fn packed_autodiff_attention_projections_return_capability_errors() {
         ] {
             for projection_index in 0..4 {
                 let packed = Tensor::<Flex, 2>::from_data(packed_identity(scheme), &device);
-                let packed = Linear {
-                    weight: Param::from_tensor(Tensor::<Ad, 2>::from_inner(packed)),
-                    bias: None,
-                }
+                let packed = Projection::new(
+                    Param::from_tensor(Tensor::<Ad, 2>::from_inner(packed)),
+                    None,
+                )
                 .no_grad();
                 let mut attention = GroupedQueryAttentionConfig::new(32, 1, 1, 32)
                     .with_precision_mode(precision)

@@ -12,7 +12,7 @@ use crate::{LogitsSelection, models::shared::test_support::deterministic_paramet
 type TestBackend = Flex<f32, i32>;
 
 /// Converts one test projection to F16 without changing its logical shape.
-fn cast_linear_to_f16(linear: &mut Linear<TestBackend>) {
+fn cast_linear_to_f16(linear: &mut Projection<TestBackend>) {
     linear.weight = Param::from_tensor(linear.weight.val().cast(DType::F16));
     if let Some(bias) = linear.bias.take() {
         linear.bias = Some(Param::from_tensor(bias.val().cast(DType::F16)));
@@ -398,7 +398,7 @@ fn autodiff_smoke_reaches_embedding() {
 ///
 /// `salt` decorrelates projections so routing is non-degenerate: distinct
 /// experts produce distinct outputs and router scores rarely tie.
-fn fill_linear(linear: &mut Linear<TestBackend>, salt: usize) {
+fn fill_linear(linear: &mut Projection<TestBackend>, salt: usize) {
     let device = linear.weight.val().device();
     let dtype = linear.weight.val().dtype();
     let dims = linear.weight.val().dims();

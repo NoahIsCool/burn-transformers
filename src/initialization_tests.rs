@@ -76,7 +76,9 @@ fn model<B: Backend>(device: &B::Device) -> Model<B> {
                 .with_bias(false)
                 .with_layout(LinearLayout::Col),
             device,
-        ),
+        )
+        .into_linear()
+        .unwrap(),
     }
     .map(&mut Materialize)
 }
@@ -634,7 +636,9 @@ fn lazy_model<B: Backend>(device: &B::Device) -> Model<B> {
                 .with_bias(false)
                 .with_layout(LinearLayout::Col),
             device,
-        ),
+        )
+        .into_linear()
+        .unwrap(),
     }
 }
 

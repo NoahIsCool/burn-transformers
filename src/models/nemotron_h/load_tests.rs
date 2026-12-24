@@ -5,7 +5,6 @@ use std::{fs::File, io::Write, path::Path};
 use burn::{
     backend::Flex,
     module::{Module, ModuleVisitor, Param},
-    nn::Linear,
     tensor::{Int, Tensor, TensorData},
 };
 use serde_json::{Map, Value, json};
@@ -386,7 +385,12 @@ impl ModuleVisitor<TestBackend> for OptionalParameterAudit {
 }
 
 /// Checks checkpoint `[out, in]` values against Burn's installed column layout and bias.
-fn assert_optional_linear(linear: &Linear<TestBackend>, target: &str, input: usize, output: usize) {
+fn assert_optional_linear(
+    linear: &Projection<TestBackend>,
+    target: &str,
+    input: usize,
+    output: usize,
+) {
     let weight = linear.weight.val();
     assert_eq!(weight.dims(), [input, output]);
     assert_eq!(

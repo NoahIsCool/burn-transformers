@@ -16,7 +16,7 @@ use std::ops::Range;
 
 use burn::{
     module::Module,
-    nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{Tensor, backend::Backend},
 };
 
@@ -29,6 +29,7 @@ use crate::{
     experiment::{EncoderContext, HiddenState},
     initialization::InitPolicy,
     intervention::{Hooks, Layer, PointInfo, Stack},
+    projection::Projection,
 };
 
 use crate::models::shared::{
@@ -64,7 +65,7 @@ pub struct ModularSeq2SeqLm<B: Backend> {
     /// Final target normalization.
     decoder_final_norm: ModularNorm<B>,
     /// Independent target vocabulary head, absent when tied to target embeddings.
-    pub lm_head: Option<Linear<B>>,
+    pub lm_head: Option<Projection<B>>,
     /// Validated topology excluded from parameter records.
     #[module(skip)]
     spec: Seq2SeqSpec,

@@ -99,7 +99,7 @@
 use burn::{
     module::{Module, Param},
     nn::{
-        Initializer, Linear, LinearConfig, LinearLayout, PaddingConfig1d,
+        Initializer, LinearConfig, LinearLayout, PaddingConfig1d,
         conv::{Conv1d, Conv1dConfig},
     },
     tensor::{Bool, DType, Int, Tensor, TensorData, activation, backend::Backend},
@@ -108,7 +108,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result, architecture::TokenMask, delta_net::softplus, division::ceil_div_usize,
-    operations,
+    operations, projection::Projection,
 };
 
 mod plan;
@@ -550,7 +550,7 @@ impl<B: Backend> GatedGroupRmsNorm<B> {
 #[derive(Module, Debug)]
 pub struct Mamba2<B: Backend> {
     /// Fused `[z, x, B, C, dt]` input projection.
-    pub in_proj: Linear<B>,
+    pub in_proj: Projection<B>,
     /// Depthwise causal convolution over the `x/B/C` channels.
     pub conv1d: Conv1d<B>,
     /// Learned inverse-softplus offset of the discretization step, `[num_heads]`.
@@ -562,7 +562,7 @@ pub struct Mamba2<B: Backend> {
     /// Gated grouped RMS normalization before the output projection.
     pub norm: GatedGroupRmsNorm<B>,
     /// Projection from expanded head channels back to the residual stream.
-    pub out_proj: Linear<B>,
+    pub out_proj: Projection<B>,
     /// Residual-stream width.
     pub hidden_size: usize,
     /// State-space head count.
