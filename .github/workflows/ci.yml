@@ -75,6 +75,7 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo fmt --manifest-path scripts/coverage-layout/Cargo.toml --check
       - run: cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - run: cargo fmt --manifest-path server/Cargo.toml --check
 
   clippy:
     name: Clippy (${{ matrix.os }})
@@ -333,10 +334,11 @@ jobs:
       # The docs.rs feature set from Cargo.toml's package.metadata.
       - run: cargo doc --locked --no-deps --no-default-features --features std,flex,tokenizers,chat-templates
       # Compiles the Rust blocks of README.md, EXPERIMENTS.md, DICTIONARIES.md,
-      # TRAINING.md, V0_2_INTERFACE.md, and the book as doctests against this
-      # crate, and checks the book's includes and its links within the book and
-      # into this repository. The code that the book includes from examples/ is
-      # compiled and tested by the `examples` job. book.yml publishes the book.
+      # TRAINING.md, SERVING.md, V0_2_INTERFACE.md, and the book as doctests
+      # against this crate, and checks the book's includes and its links within the
+      # book and into this repository. The code that the book includes from
+      # examples/ is compiled and tested by the `examples` job. book.yml publishes
+      # the book.
       - name: Guide snippets
         run: python3 scripts/check_release.py --gate guides
       # nullglob: when an earlier step failed, the gate wrote no log to show.
@@ -499,6 +501,25 @@ jobs:
       - name: Harness tests
         run: cargo test --manifest-path fuzz/Cargo.toml --locked --lib --tests
 
+  server:
+    name: HTTP server
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+      - name: Clippy
+        run: cargo clippy --manifest-path server/Cargo.toml --locked --all-targets -- -D warnings
+      # The tests start the server on free ports of the loopback interface.
+      - name: Tests
+        run: cargo test --manifest-path server/Cargo.toml --locked
+
   dependencies:
     name: Dependency advisories and licenses
     runs-on: ubuntu-latest
@@ -535,6 +556,9 @@ jobs:
           --ignore RUSTSEC-2026-0406
       - name: Advisories, yanked crates, licenses, and sources of the built graph
         run: cargo deny --locked --config deny.toml check advisories licenses sources
+      # The server's lockfile holds the same versions and a command-line parser.
+      - name: The same for the graph of the HTTP server
+        run: cargo deny --manifest-path server/Cargo.toml --locked --config deny.toml check advisories licenses sources
 
   proof-changes:
     name: Detect proof-relevant changes

@@ -586,5 +586,5 @@ This is evidence for the import. It adds no supported checkpoint.
   take 1.34 TB in BF16. No matrix is executed in FP8, and activations are not
   rounded to eight bits. No published FP8 weights have been run.
 - Multimodal execution, tensor/expert parallelism, external AWQ and GPTQ
-  formats, server/distributed execution, and a separate training framework
-  remain out of scope; training uses native Burn (see [TRAINING.md](TRAINING.md)).
+  formats, distributed execution, and a separate training framework remain out
+  of scope; training uses native Burn (see [TRAINING.md](TRAINING.md)).

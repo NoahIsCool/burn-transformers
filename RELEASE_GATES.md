@@ -1814,17 +1814,17 @@ VERUS=/path/to/verus python3 scripts/check_release.py --gate verus
 ```
 
 The `guides` gate compiles every Rust block of `README.md`, `EXPERIMENTS.md`,
-`DICTIONARIES.md`, `TRAINING.md`, `V0_2_INTERFACE.md`, and the chapters in
-`book/src` as a doctest of a scratch crate that depends on this one by path, as a
-downstream user would. It skips the book's `rust,ignore` blocks, which hold only
-includes of example code, because the example builds compile that. The gate also
-fails when the book includes missing code, has a broken link within the book or
-into this repository, or has a chapter that `SUMMARY.md` does not list. It does
-not check links to other sites or to the published API reference. A fragment that
-assumes a model or an input is compiled inside the context named by a hidden
-`doctest NAME` comment above it, defined by a `doctest-context NAME` comment in
-the same guide; an unknown or unused context fails the gate. CI runs it in the
-documentation job.
+`DICTIONARIES.md`, `TRAINING.md`, `SERVING.md`, `V0_2_INTERFACE.md`, and the
+chapters in `book/src` as a doctest of a scratch crate that depends on this one
+by path, as a downstream user would. It skips the book's `rust,ignore` blocks,
+which hold only includes of example code, because the example builds compile
+that. The gate also fails when the book includes missing code, has a broken link
+within the book or into this repository, or has a chapter that `SUMMARY.md` does
+not list. It does not check links to other sites or to the published API
+reference. A fragment that assumes a model or an input is compiled inside the
+context named by a hidden `doctest NAME` comment above it, defined by a
+`doctest-context NAME` comment in the same guide; an unknown or unused context
+fails the gate. CI runs it in the documentation job.
 
 Run from this crate or use its full script path from the repository root. Install
 tools separately; the runner does not install or update them. The reviewed tool

@@ -1,0 +1,168 @@
+//! The program itself: its options, its log, and how it reacts to signals.
+#![cfg(unix)]
+
+use std::{
+    io::{BufRead, BufReader, Read},
+    net::{SocketAddr, TcpListener},
+    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
+    time::{Duration, Instant},
+};
+
+use serde_json::json;
+
+#[path = "support/client.rs"]
+mod client;
+#[path = "support/fixture.rs"]
+mod fixture;
+
+use client::{PATIENCE, Reply, send};
+
+/// The variable that may hold the key.
+const KEY_VARIABLE: &str = "TRANSFORMERS_SERVER_API_KEY";
+
+/// A running program that is killed when a test ends early.
+struct Program {
+    /// The process.
+    process: Child,
+    /// Its log.
+    log: BufReader<ChildStderr>,
+    /// The part of the log that was read.
+    seen: String,
+}
+
+impl Drop for Program {
+    /// Ends the process if it still runs.
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Program {
+    /// Starts the program.
+    fn start(arguments: &[&str], key: Option<&str>) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_transformers-server"));
+        command.args(arguments).env_remove(KEY_VARIABLE);
+        if let Some(key) = key {
+            command.env(KEY_VARIABLE, key);
+        }
+        let mut process = command.stderr(Stdio::piped()).spawn().unwrap();
+        let log = BufReader::new(process.stderr.take().unwrap());
+        Self {
+            process,
+            log,
+            seen: String::new(),
+        }
+    }
+
+    /// Reads the log until the program listens, and returns its address.
+    fn address(&mut self) -> SocketAddr {
+        loop {
+            let start = self.seen.len();
+            let read = self.log.read_line(&mut self.seen).unwrap();
+            assert!(read > 0, "the program ended: {}", self.seen);
+            if let Some((_, address)) = self.seen[start..].split_once("listening on http://") {
+                return address.trim().parse().unwrap();
+            }
+        }
+    }
+
+    /// Sends a signal.
+    fn signal(&self, name: &str) {
+        let process = self.process.id().to_string();
+        let status = Command::new("kill").args([name, &process]).status();
+        assert!(status.unwrap().success());
+    }
+
+    /// Waits for the end and returns the whole log.
+    fn end(mut self) -> (ExitStatus, String) {
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                break status;
+            }
+            assert!(start.elapsed() < PATIENCE, "the program does not end");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let mut rest = String::new();
+        self.log.read_to_string(&mut rest).unwrap();
+        (status, core::mem::take(&mut self.seen) + &rest)
+    }
+}
+
+/// The program answers, stops at a signal, and keeps secrets out of its log.
+#[tokio::test]
+async fn the_program_serves_and_stops() {
+    let directory = fixture::model_directory();
+    let path = directory.path().to_str().unwrap();
+    let arguments = [path, "--address=127.0.0.1:0", "--log=debug"];
+    let mut program = Program::start(&arguments, Some("open-sesame"));
+    let address = program.address();
+    let body = json!({"prompt": "PRIVATE WORDS", "max_tokens": 40, "ignore_eos": true});
+    let headers = [
+        ("Content-Type", "application/json"),
+        ("Authorization", "Bearer open-sesame"),
+    ];
+    let line = "POST /v1/completions?token=in-the-query";
+    let connection = send(address, line, &headers, body.to_string().as_bytes()).await;
+    let reply = Reply::read(connection).await;
+    assert_eq!(reply.status, 200);
+    let answer = reply.json().await;
+    let text = answer["choices"][0]["text"].as_str().unwrap().to_owned();
+    program.signal("-TERM");
+    let (status, log) = program.end();
+    assert!(status.success(), "{log}");
+    assert!(log.contains("outcome=\"finished\""), "{log}");
+    assert!(log.contains("generated_tokens=40"), "{log}");
+    for secret in ["PRIVATE", "open-sesame", "in-the-query", &text] {
+        assert!(!log.contains(secret), "{secret} in {log}");
+    }
+}
+
+/// Whoever cannot wait for running answers sends a second signal.
+#[tokio::test]
+async fn a_second_signal_ends_the_program_at_once() {
+    let directory = fixture::model_directory();
+    let path = directory.path().to_str().unwrap();
+    let mut program = Program::start(&[path, "--address=127.0.0.1:0", "--grace=3600"], None);
+    let address = program.address();
+    let body = json!({
+        "prompt": "x", "max_tokens": fixture::POSITIONS / 3, "ignore_eos": true, "stream": true,
+    });
+    let mut reply = client::post(address, "/v1/completions", &body).await;
+    assert!(reply.event().await.unwrap().is_some());
+    program.signal("-INT");
+    // The first signal must have arrived before the second one counts.
+    while !program.seen.contains("stopping") {
+        let read = program.log.read_line(&mut program.seen).unwrap();
+        assert!(read > 0, "{}", program.seen);
+    }
+    program.signal("-INT");
+    let (status, log) = program.end();
+    assert_eq!(status.code(), Some(1), "{log}");
+}
+
+/// Unusable options end the program with an explanation.
+#[test]
+fn unusable_options_are_explained() {
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = format!("--address={}", taken.local_addr().unwrap());
+    let free = "--address=127.0.0.1:0";
+    for (arguments, key, code, explanation) in [
+        (&["/no/such/model", free][..], None, 1, "/no/such/model"),
+        (&["/no/such/model", &taken], None, 1, "cannot listen on"),
+        (&["/no/such/model", free], Some("a b"), 1, "API key"),
+        (
+            &["/no/such/model", free, "--api-key-file=/no/such/key"],
+            Some("key"),
+            1,
+            "both",
+        ),
+        (&["/no/such/model", "--slots=many"], None, 2, "--slots"),
+        (&[], None, 2, "DIRECTORY"),
+    ] {
+        let (status, log) = Program::start(arguments, key).end();
+        assert_eq!(status.code(), Some(code), "{arguments:?}: {log}");
+        assert!(log.contains(explanation), "{arguments:?}: {log}");
+    }
+}

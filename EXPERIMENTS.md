@@ -1415,6 +1415,10 @@ Ring groups (sliding windows), single-plane latent groups (MLA), recurrent
 groups, and speculative transactions use the same steps. The `cache` module
 documentation states the invariants in full.
 
+Between steps, a state can be forked, its rows can be copied and emptied, and
+it can be saved to a file: see
+[decode states that can be copied and saved](SERVING.md#decode-states-that-can-be-copied-and-saved).
+
 ### Custom generation loops
 
 `generate_causal` covers ordinary sampling. For your own decode loop,

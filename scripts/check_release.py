@@ -365,7 +365,14 @@ def guide_doctests(markdown: str) -> tuple[str, int]:
     return "\n".join(output), compiled
 
 
-GUIDES = ("README.md", "EXPERIMENTS.md", "DICTIONARIES.md", "TRAINING.md", "V0_2_INTERFACE.md")
+GUIDES = (
+    "README.md",
+    "EXPERIMENTS.md",
+    "DICTIONARIES.md",
+    "TRAINING.md",
+    "SERVING.md",
+    "V0_2_INTERFACE.md",
+)
 BOOK = "book/src"
 REPOSITORY_FILES = "https://github.com/NoahIsCool/burn-transformers/blob/main/"
 
