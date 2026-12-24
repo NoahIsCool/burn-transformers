@@ -423,9 +423,9 @@ impl<B: Backend> HiddenTransform<B> for crate::feed_forward::GatedFeedForward<B>
 }
 
 impl<B: Backend> HiddenTransform<B> for crate::attention::GroupedQueryAttention<B> {
-    /// Advertises score/pattern points only when eager attention can materialize their tensor graph.
+    /// Lists every self-attention point, in emission order; every precision mode supports them.
     fn activation_points(&self, layer: Layer) -> Vec<crate::intervention::PointInfo> {
-        self_attention_points(self, layer)
+        self.activation_points(layer.self_attention())
     }
 
     /// Projects position-free (NoPE) self-attention under the layer policy and padding.
@@ -444,27 +444,6 @@ impl<B: Backend> HiddenTransform<B> for crate::attention::GroupedQueryAttention<
         let plan = SelfAttentionPlan::resolve(self, &hidden, context, layer)?;
         let projection = self.project_self(hidden)?;
         plan.attend(self, projection, layer, hooks)
-    }
-}
-
-/// Lists the attention points a grouped-query module can expose at `layer`.
-///
-/// Score and pattern planes exist only in the eager FP32-softmax graph; fused
-/// backend kernels never materialize them.
-pub(super) fn self_attention_points<B: Backend>(
-    attention: &crate::attention::GroupedQueryAttention<B>,
-    layer: Layer,
-) -> Vec<crate::intervention::PointInfo> {
-    let points = layer.self_attention();
-    if attention.precision_mode == crate::attention::AttentionPrecisionMode::EagerFp32Softmax {
-        points.all()
-    } else {
-        vec![
-            points.query().info(),
-            points.key().info(),
-            points.value().info(),
-            points.head_context().info(),
-        ]
     }
 }
 
