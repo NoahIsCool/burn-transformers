@@ -55,7 +55,7 @@ pub struct ModularCausalLm<B: Backend> {
     /// Token lookup table `E`; lookups are multiplied by the spec's optional `embedding_scale`.
     pub embed_tokens: Embedding<B>,
     /// Ordered heterogeneous residual blocks.
-    layers: Vec<ModularLayer<B>>,
+    pub(super) layers: Vec<ModularLayer<B>>,
     /// Final normalization before vocabulary projection.
     final_norm: ModularNorm<B>,
     /// Independent vocabulary projection, absent when embeddings are tied.

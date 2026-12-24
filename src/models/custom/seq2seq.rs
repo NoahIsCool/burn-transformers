@@ -57,9 +57,9 @@ pub struct ModularSeq2SeqLm<B: Backend> {
     /// Target token embedding table; lookups use the decoder spec's optional `embedding_scale`.
     pub decoder_embed_tokens: Embedding<B>,
     /// Bidirectional source layers.
-    encoder_layers: Vec<ModularLayer<B>>,
+    pub(super) encoder_layers: Vec<ModularLayer<B>>,
     /// Causal target layers with cross-attention branches.
-    decoder_layers: Vec<ModularLayer<B>>,
+    pub(super) decoder_layers: Vec<ModularLayer<B>>,
     /// Final source normalization.
     encoder_final_norm: ModularNorm<B>,
     /// Final target normalization.

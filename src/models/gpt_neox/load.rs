@@ -635,7 +635,7 @@ fn unknown(target: &str) -> GptNeoXLoadError {
 // Logical parameter reporting for packed staging targets.
 
 /// Expands a packed QKV weight or bias target into ordered Q, K, and V parameter names.
-fn component_targets(target: &str) -> Option<[String; 3]> {
+pub(super) fn component_targets(target: &str) -> Option<[String; 3]> {
     for suffix in ["weight", "bias"] {
         if let Some(prefix) = target.strip_suffix(&format!(".query_key_value.{suffix}")) {
             return Some(
