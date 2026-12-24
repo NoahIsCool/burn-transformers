@@ -23,13 +23,12 @@ use transformers::{CausalLmInput, TokenMask};
 fn padded_batch<B: Backend>(device: &B::Device) -> CausalLmInput<B> {
     let ids = TensorData::from([[5_i32, 6, 7, 8], [0, 0, 5, 6]]);
     let valid = TensorData::from([[true, true, true, true], [false, false, true, true]]);
-    CausalLmInput {
-        token_ids: Tensor::from_data(ids, device),
-        token_mask: Some(TokenMask::new(Tensor::<B, 2, Bool>::from_data(valid, device))),
-        position_ids: None,
-    }
+    let mask = TokenMask::new(Tensor::<B, 2, Bool>::from_data(valid, device));
+    CausalLmInput::new(Tensor::from_data(ids, device)).with_mask(mask)
 }
 ```
+
+Without padding, `CausalLmInput::new(token_ids)` is enough.
 
 Padding may be on either side. Padded tokens take no part in attention, and
 positions count only real tokens unless you pass `position_ids`. GPT-2 and GPT-NeoX

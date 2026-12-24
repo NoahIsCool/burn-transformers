@@ -33,7 +33,7 @@ capture sees the original and the second sees the edit.
 | Method | Effect |
 | --- | --- |
 | `capture(point)` | Stores the activation, detached from gradients |
-| `capture_with_grad(point)` | Stores it connected, so a loss can use it |
+| `capture_with_grad(point)` | Stores it connected, so a loss can use it and you can read [its gradient](#gradients-at-an-activation) |
 | `capture_dynamic(info)` | Stores any point from the catalog, whatever its number of axes |
 | `observe(point, f)` | Shows it to `f` without storing or changing it |
 | `edit(point, f)` | Replaces it with `f(activation)` |
@@ -160,6 +160,41 @@ where
 Every batch counts the same here, and padded tokens are included. Use batches of one
 size without padding, or weight them yourself.
 
+## Gradients at an activation
+
+On an `Autodiff` backend, `gradient` returns the gradient of a loss at an activation
+that you captured with `capture_with_grad`. This is what *attribution patching* needs:
+one backward pass estimates the effect of patching every token.
+
+```rust
+# use burn::tensor::{Tensor, backend::AutodiffBackend};
+# use transformers::{
+#     CausalLmInput, CausalLmOutput, ForwardOptions, Result, architecture::HookedModel,
+#     intervention::{Hooks, Layer},
+# };
+/// Estimated change of one logit if each token's state moved by `change`, `[batch, token, 1]`.
+fn attribute<B: AutodiffBackend, M>(
+    model: &M,
+    input: CausalLmInput<B>,
+    change: Tensor<B::InnerBackend, 3>, // [batch, token, channel]
+    answer: usize,
+) -> Result<Tensor<B::InnerBackend, 3>>
+where
+    M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>>,
+{
+    let mut hooks = Hooks::new();
+    let state = hooks.capture_with_grad(Layer::decoder(0).residual_post());
+    let output = model.forward_with_hooks(input, &ForwardOptions::default(), &mut hooks)?;
+    let gradients = output.logits.narrow(2, answer, 1).sum().backward();
+    let gradient = hooks.gradient(&state, &gradients)?;
+    Ok((gradient * change).sum_dim(2))
+}
+```
+
+The model's own weights do not have to track gradients. If an edit is registered at
+the same point, the capture's place in the order decides whether you get the gradient
+before or after the edit.
+
 ## Cache everything
 
 To explore a model, capture its whole catalog in one run:
@@ -194,9 +229,9 @@ This keeps every activation in memory. For a large model, capture less, or use
   overwrites its captures.
 - **Mistakes are errors.** An unknown point fails before the model runs, and a
   selection outside the tensor fails during the run with the point's name.
-- **Hooks act on complete forward passes.** They do not act on cached generation.
-  To generate with an edit in place, rerun the sequence for every token, as the
-  [steering example](../checkpoints/steering.md) does.
+- **Hooks work while text is generated, too.** Use
+  [`generate_causal_with_hooks`](./generation.md#generate-with-hooks) instead of
+  `forward_with_hooks`.
 - **Causality is preserved.** After you edit a pattern, blocked entries are
   cleared again. To show a token its future, change the
   [attention policy](./attention.md#changing-who-may-attend).

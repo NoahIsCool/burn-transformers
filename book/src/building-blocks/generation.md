@@ -58,6 +58,49 @@ fn sample<B: Backend, M: CausalLanguageModel<B>>(
 `GenerationConfig` also has top-k, min-p, repetition penalties, stop sequences, and
 logit biases. For T5, `models::t5::generate_t5_beam_search` adds beam search.
 
+## Generate with hooks
+
+`generate_causal_with_hooks` takes the same request and a [`Hooks`](./hooks.md) value,
+and still uses the cache at every step. Tokens are numbered over the whole text: first
+the prompt with its padding, then the new tokens.
+
+```rust
+# use burn::tensor::{Tensor, backend::Backend};
+use transformers::{
+    CausalGenerationRequest, Result,
+    architecture::HookedCausalLanguageModel,
+    generate_causal_with_hooks,
+    intervention::{Hooks, Layer},
+};
+
+/// Adds `direction`, `[1, 1, channel]`, to every new token after block 1.
+/// Returns the new tokens of the first row, and the changed states of all rows.
+fn steer<B: Backend, M: HookedCausalLanguageModel<B>>(
+    model: &M,
+    request: CausalGenerationRequest<B>,
+    direction: Tensor<B, 3>,
+) -> Result<(Vec<u32>, Tensor<B, 3>)> {
+    let prompt_tokens = request.prompt.token_ids.dims()[1];
+    let new_tokens = Layer::decoder(1).residual_post().tokens(prompt_tokens..);
+
+    let mut hooks = Hooks::new();
+    hooks.edit(&new_tokens, move |x| x + direction.clone());
+    let states = hooks.capture(&new_tokens);
+    let output = generate_causal_with_hooks(model, request, &mut hooks)?;
+    Ok((output.sequences[0].token_ids.clone(), hooks.get(&states)?))
+}
+```
+
+- **Nothing is approximated.** Captures and edits give what one run over the complete
+  text would give. An edited key or value stays in the cache, so later tokens see it.
+- **The model never reads the last new token.** A capture ends one token before it, so
+  this function needs a `max_new_tokens` of two or more.
+- **Text can end before it reaches your selection.** Generation still succeeds, and
+  `hooks.unreached()` lists the actions that missed tokens. Reading such a capture is
+  an error. An open range such as `prompt_tokens..` misses nothing once the model has
+  read one of its tokens.
+- **`edit_at` and `observe_at`** also tell your closure which tokens it is looking at.
+
 ## Your own loop
 
 Three calls are enough: create a state, `prefill` the prompt, and `decode` each new
@@ -92,6 +135,10 @@ fn greedy<B: Backend, M: CausalLanguageModel<B>>(
 }
 ```
 
+To use hooks in such a loop, call `prefill_with_hooks` and `decode_with_hooks` inside
+[`hooks.run_passes`](https://noahiscool.github.io/burn-transformers/api/transformers/intervention/struct.Hooks.html#method.run_passes),
+which numbers the tokens over the whole text.
+
 ## The decode state
 
 The state holds the cached keys and values. It is separate from the model, so one
@@ -106,9 +153,6 @@ model can serve several states, and you can manipulate a state directly:
 
 These come from the `DecodeState` trait. A call that fails leaves the state as it
 was.
-
-> Hooks do not act on cached decoding. To generate with an intervention, rerun the
-> full sequence for every token, as in [Steering](../checkpoints/steering.md).
 
 Custom models built from a spec favor correctness over speed when decoding: they
 store the token history and recompute from it. The checkpoint families use

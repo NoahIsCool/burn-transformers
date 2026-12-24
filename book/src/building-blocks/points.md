@@ -25,7 +25,9 @@ let one_vector = residual.token(4);                  // [batch, 1, channel]
 let one_head = pattern.head(2);                      // [batch, 1, query, key]
 let one_row = block.self_attention().pattern().query_token(9);
 let some_neurons = neurons.token(4).channels(10..20);
-let a_range = embedding.slice(Axis::Token, 2..6);
+let from_the_third = embedding.tokens(2..);          // open ranges work everywhere
+let to_the_start = pattern.keys(..1);                // what every query reads from token 0
+let any_axis = residual.slice(Axis::Channel, 0..8);
 ```
 
 Indices start at zero. Encoder blocks use `Layer::encoder(i)`, and decoder blocks

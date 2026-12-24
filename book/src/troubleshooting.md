@@ -46,8 +46,8 @@ A selection such as `.token(9)` is larger than the tensor. Indices start at zero
 
 **An edit has no effect on generated text**
 
-Hooks do not act on cached generation. Rerun the full sequence for each token, as in
-[Steering](./checkpoints/steering.md#generating-with-it).
+`generate_causal` takes no hooks. Pass them to
+[`generate_causal_with_hooks`](./building-blocks/generation.md#generate-with-hooks).
 
 ## Loading
 
