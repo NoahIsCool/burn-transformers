@@ -92,7 +92,9 @@ fn steer<B: Backend, M: HookedCausalLanguageModel<B>>(
 ```
 
 - **Nothing is approximated.** Captures and edits give what one run over the complete
-  text would give. An edited key or value stays in the cache, so later tokens see it.
+  text would give, as long as an edit treats each token on its own. A mean over tokens,
+  for example, would be a different mean at every step: compute it beforehand. An edited
+  key or value stays in the cache, so later tokens see it.
 - **The model never reads the last new token.** A capture ends one token before it, so
   this function needs a `max_new_tokens` of two or more.
 - **Text can end before it reaches your selection.** Generation still succeeds, and
