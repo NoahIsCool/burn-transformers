@@ -165,10 +165,11 @@ how to install the Python packages and download the pinned GPT-2 files. The
 define the development/held-out split, teacher, optimizer budget, controls, and
 recovery metrics. The [original activation-patching study](mechanistic/greater_than/README.md)
 remains available as the published-mechanism comparison on 194 fixed prompt pairs.
-The new fixed run reduced held-out teacher-to-student KL from 0.5622 to 0.0500
-nats, about 91%, with unchanged backbone weights and an exact resumed update.
-It recovered much of the teacher patch's effect, without matching the clean
-model's full greater-than behavior.
+In the recorded run, held-out teacher-to-student KL was 0.5622 nats for an untrained
+student and 0.0500 nats for the trained one, about 91% less, with unchanged backbone
+weights and an exact resumed update. The student recovered much of the teacher patch's
+effect, without matching the clean model's full greater-than behavior. How much it
+recovers [depends on the random start](mechanistic/greater_than_training/README.md#the-random-start-matters).
 
 ## An exact attention identity
 
@@ -237,6 +238,15 @@ the Tuned Lens and Greater-Than runs is within 0.0001 of the record. (September'
 source, built today, leaves the same small difference for Tuned Lens, so that part does
 not come from the library.) Rounding alone moves the circularity this much, so one run
 says little about it.
+
+The Greater-Than program has changed since that commit. Its training now starts from other
+random weights and ends at 0.0503
+([why](mechanistic/greater_than_training/README.md#the-random-start-matters)).
+
+Other processors round differently too. On an Intel Core i9-10900KF with Linux, the held-out
+KL values of the Tuned Lens and Greater-Than trainings are within 0.0005 of those on the M3
+Max. The analyses of released models print the same values there to within 0.000003, apart
+from the small errors against their reference programs.
 
 ## Load a checkpoint and generate
 
