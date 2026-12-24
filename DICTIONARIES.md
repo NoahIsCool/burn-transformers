@@ -442,3 +442,20 @@ active features.
 `edit`, `steer`, `ablate`, and `read_features` evaluate only the features that
 you name, whatever the size of the dictionary, unless the rule has to compare
 all of them (`TopK`, `GroupMax`).
+
+The table shows the peak memory of a process that loads a dictionary of the
+first size (JumpReLU, random weights) and then does one thing with 8,192
+tokens, measured in F32 with Flex on Linux (x86-64):
+
+| what the process does after loading | peak memory |
+| --- | --- |
+| nothing | 459 MB |
+| ablate one feature | 459 MB |
+| list the active features (`encode_sparse`) | 1,015 MB |
+| reconstruct the activation | 1,034 MB |
+| keep all dense features (`encode`) | 1,467 MB |
+
+Parameters are never copied after loading, which itself needs a second copy of
+one matrix at a time. The third and the fourth row hold one piece of 268 MB
+about 2¼ times: before the activation rule, after it, and as a mask.
+`tests/sparse_dictionary_memory.rs` repeats the measurement.
