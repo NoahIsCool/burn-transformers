@@ -1,4 +1,4 @@
-//! Trains the guide's model once and checks every claim that the book makes about it.
+//! Trains the guide's model once and checks the book's main claims about it.
 
 use transformers::{SplitMix64, intervention::Hooks};
 
@@ -8,6 +8,7 @@ use crate::{
     generate::continuations,
     inspect::{attention_patterns, head_scores},
     intervene::{ablated_loss, patch_copied_token},
+    probe::accuracies,
     training::{TrainingConfig, evaluate, held_out, train},
 };
 
@@ -84,6 +85,10 @@ fn trained_model_shows_the_induction_circuit_the_book_describes() {
     assert!(losses.repeats < 0.5, "{losses:?}");
     assert!(losses.first_copy > chance - 0.1, "{losses:?}");
 
+    // Copying appears suddenly: little progress until step 150, most of it by step 250.
+    let (before, after) = (curve[3].repeats, curve[5].repeats);
+    assert!(before > 3.0 && after < 1.0, "{before} then {after}");
+
     // Block 0 looks one token back; block 1 looks at the token to copy.
     let batch = held_out();
     let patterns = attention_patterns(&model, &batch, &device).unwrap();
@@ -96,16 +101,29 @@ fn trained_model_shows_the_induction_circuit_the_book_describes() {
         }
     }
 
-    // Removing either half of the circuit destroys copying.
+    // Every head matters, and removing either half of the circuit is worse than guessing.
     for block in 0..2 {
+        for head in 0..2 {
+            let loss = ablated_loss(&model, &[(block, head)], &device).unwrap();
+            assert!(loss > 0.8, "L{block}H{head}: {loss}");
+        }
         let loss = ablated_loss(&model, &[(block, 0), (block, 1)], &device).unwrap();
-        assert!(loss > 3.0, "block {block}: {loss}");
+        assert!(loss > chance, "block {block}: {loss}");
     }
     let patching = patch_copied_token(&model, &device).unwrap();
     assert_eq!(
         (patching.clean, patching.corrupted, patching.patched),
         (14, 50, 14)
     );
+
+    // Block 0 adds the previous token to each position, and block 1 the next one.
+    let table = accuracies::<Autodiff<Cpu>>(&model, &device).unwrap();
+    let [embedding, first, second] = &table[..] else {
+        panic!("one row per probed point: {table:?}")
+    };
+    assert!(embedding[0] < 0.1 && embedding[1] > 0.9 && embedding[2] < 0.1);
+    assert!(first[0] > 0.8 && first[1] > 0.9 && first[2] < 0.1);
+    assert!(second[0] > 0.7 && second[1] > 0.7 && second[2] > 0.9);
 
     let batch = RepeatedBatch::sample(16, &mut SplitMix64::new(5));
     let pairs = continuations(&model, &batch, &device).unwrap();
@@ -119,4 +137,12 @@ fn trained_model_shows_the_induction_circuit_the_book_describes() {
         "{correct} of {} tokens",
         pairs.len() * 16
     );
+
+    // `save` stores the architecture of the model it is given, not always the guide's.
+    let mut spec = model::architecture();
+    spec.layers.truncate(1);
+    let smaller = model::init::<Cpu>(spec.clone(), &device).unwrap();
+    model::save(&smaller, directory.path()).unwrap();
+    let reloaded = model::load::<Cpu>(directory.path(), &device).unwrap();
+    assert_eq!(*reloaded.spec(), spec);
 }

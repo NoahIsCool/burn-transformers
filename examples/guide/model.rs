@@ -1,9 +1,9 @@
 //! The two-block attention-only transformer that the guide trains and dissects.
 //!
 //! Each block adds the output of its attention heads to the residual stream,
-//! `h <- h + attention(rms_norm(h))`, and has no feed-forward branch, so whatever
-//! the model learns is stored in attention heads. An induction circuit needs two
-//! blocks, because its second head reads what the first one wrote.
+//! `h <- h + attention(rms_norm(h))`, and has no feed-forward branch, so attention
+//! heads do all the work between the embedding and the output matrix. An induction
+//! circuit needs two blocks, because its second head reads what the first one wrote.
 
 use std::{fs, path::Path};
 
@@ -81,9 +81,9 @@ pub fn init<B: Backend>(spec: DecoderSpec, device: &B::Device) -> Result<Modular
 // ANCHOR_END: init
 
 // ANCHOR: records
-/// Saves the architecture as JSON and the parameters as a native Burn record.
+/// Saves a model's own architecture as JSON and its parameters as a native Burn record.
 pub fn save<B: Backend>(model: &ModularCausalLm<B>, root: &Path) -> Result<()> {
-    let spec = serde_json::to_string_pretty(&architecture())?;
+    let spec = serde_json::to_string_pretty(model.spec())?;
     fs::write(root.join("architecture.json"), spec)?;
     let recorder = BinFileRecorder::<FullPrecisionSettings>::new();
     model.clone().save_file(root.join("model"), &recorder)?;

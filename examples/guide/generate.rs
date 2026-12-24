@@ -1,8 +1,9 @@
 //! Cached generation: the trained model continues sequences it has never seen.
 //!
 //! `generate_causal` prefills an external decode state with the prompt, then
-//! feeds back one token at a time. It drives every causal model of the crate,
-//! this custom one and a loaded checkpoint alike.
+//! feeds back one token at a time. It drives this custom model and every
+//! checkpoint that `AutoCausalLm` loads, but not the GPT-2 and GPT-NeoX study
+//! models, which have no decode state.
 
 use burn::tensor::{Tensor, TensorData, backend::Backend};
 use transformers::{

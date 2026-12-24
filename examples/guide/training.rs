@@ -89,6 +89,7 @@ pub fn evaluate<B: Backend>(
 }
 // ANCHOR_END: evaluate
 
+// ANCHOR: helpers
 /// Requests logits at every position; the default returns only the last one.
 pub fn every_position() -> ForwardOptions {
     ForwardOptions {
@@ -101,6 +102,7 @@ pub fn every_position() -> ForwardOptions {
 pub fn held_out() -> RepeatedBatch {
     RepeatedBatch::sample(64, &mut SplitMix64::new(HELD_OUT_SEED))
 }
+// ANCHOR_END: helpers
 
 // ANCHOR: train
 /// Trains a fresh model, calling `report` with held-out losses every 50 steps.

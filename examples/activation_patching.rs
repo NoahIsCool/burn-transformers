@@ -134,6 +134,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     Ok(())
 }
 
+// ANCHOR: sweep
 /// Logit differences of both runs and the recovered fraction of every patch.
 struct Sweep {
     /// Final-token `logit(answer) - logit(distractor)` of the clean run.
@@ -206,6 +207,7 @@ where
         recovered,
     })
 }
+// ANCHOR_END: sweep
 
 /// Returns the ID of `text`, which must encode to exactly one token without special tokens.
 fn single_token(tokenizer: &LocalTokenizer, text: &str) -> Result<usize, Box<dyn StdError>> {
