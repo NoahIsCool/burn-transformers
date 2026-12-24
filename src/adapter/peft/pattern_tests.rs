@@ -1,4 +1,6 @@
-//! Python patterns over module names, and the constructs that are refused.
+//! Python patterns over module names, the constructs that are refused, and their cost.
+
+use proptest::prelude::*;
 
 use super::*;
 
@@ -34,7 +36,11 @@ fn target_patterns_match_whole_names() {
         (r".*layers\.(?P<index>1)\.\w+\..+", vec![1]),
         ("nothing", vec![]),
     ] {
-        assert_eq!(matched(Pattern::whole(python)), expected, "{python}");
+        assert_eq!(
+            matched(Compiler::default().whole(python)),
+            expected,
+            "{python}"
+        );
     }
 }
 
@@ -53,7 +59,11 @@ fn exception_patterns_match_endings() {
         ("q_proj|head", vec![0, 3]),
         (r"^model\.layers\.0\.self_attn\.q_proj", vec![0]),
     ] {
-        assert_eq!(matched(Pattern::ending(python)), expected, "{python}");
+        assert_eq!(
+            matched(Compiler::default().ending(python)),
+            expected,
+            "{python}"
+        );
     }
 }
 
@@ -72,13 +82,21 @@ fn different_constructs_are_refused() {
         ("a{2}+", "possessive"),
         (r"\<layers\>", "angle bracket"),
         (r"\b{start}", "word boundary"),
+        ("(?<kind>q|v)_proj", "without P"),
+        ("(?x)q_proj # the queries", "verbose"),
+        ("(?i-x:q)_proj", "verbose"),
         // These do not compile at all.
         ("(?!lm_head).*", "look-around"),
         ("(?<=q)_proj", "look-around"),
         (r"(q)\1", "backreferences"),
         ("(", "unclosed group"),
+        ("(?P<kind", "group"),
+        (r"a\", "unclosed group"),
+        ("a)|(b", "closing parenthesis"),
+        ("(a))", "closing parenthesis"),
     ] {
-        for compiled in [Pattern::whole(python), Pattern::ending(python)] {
+        let mut compiler = Compiler::default();
+        for compiled in [compiler.whole(python), compiler.ending(python)] {
             let error = compiled.unwrap_err();
             assert!(error.contains(reason), "{python}: {error}");
         }
@@ -99,7 +117,103 @@ fn similar_constructs_are_accepted() {
         ("x&&y", "x&&y"),
         (r"a\\+", r"a\\"),
         (r"\bq\b", "q"),
+        ("(?i:Q)", "q"),
+        ("(?P<x>q)", "q"),
+        ("[(?x)]+", "(x)"),
+        ("[)]", ")"),
+        (r"\)", ")"),
     ] {
-        assert!(Pattern::whole(python).unwrap().matches(name), "{python}");
+        let pattern = Compiler::default().whole(python).unwrap();
+        assert!(pattern.matches(name), "{python}");
+    }
+}
+
+/// Groups lose their numbers and names, and nothing else changes.
+#[test]
+fn groups_do_not_capture() {
+    for (python, engine) in [
+        ("(q|v)_proj", "(?:q|v)_proj"),
+        ("((a)(b))", "(?:(?:a)(?:b))"),
+        ("(?P<kind>q|v)_(proj)", "(?:q|v)_(?:proj)"),
+        ("(?i:a)(b)", "(?i:a)(?:b)"),
+        (r"\(a\)", r"\(a\)"),
+        ("[(]a[^](]", "[(]a[^](]"),
+        ("é(é)é", "é(?:é)é"),
+        ("", ""),
+    ] {
+        assert_eq!(translated(python).as_deref(), Ok(engine), "{python}");
+    }
+}
+
+/// The number of a layer is the only group, so the name of its list cannot have one.
+#[test]
+fn layer_numbers_are_read_behind_the_list() {
+    let mut compiler = Compiler::default();
+    let layer = compiler.layer("(?:layers|h)").unwrap();
+    assert_eq!(layer.number("model.layers.12.mlp"), Some(12));
+    assert_eq!(layer.number("model.layers.mlp"), None);
+    // The alternatives are `.*\.h` and `layers\.(\d+)\.`, both at the start of the name.
+    let layer = compiler.layer("h|layers").unwrap();
+    for (name, expected) in [
+        ("layers.3.mlp", Some(3)),
+        ("model.h.3.mlp", None),
+        ("model.layers.3.mlp", None),
+    ] {
+        assert_eq!(layer.number(name), expected, "{name}");
+    }
+    assert_eq!(compiler.ending("layers").unwrap().number("layers"), None);
+    let error = compiler.layer("(layers|h)").unwrap_err();
+    assert!(error.contains("first group"), "{error}");
+}
+
+/// The written-out length multiplies all counts, which is never too small.
+#[test]
+fn repetitions_are_written_out() {
+    for (python, length) in [
+        ("abc", 3),
+        ("a{3}", 12),
+        ("a{2,5}", 60),
+        ("a{0,}", 5),
+        ("(a{10}){20}", 2_200),
+        (r"\d{ 7 }", 49),
+        // Neither of these is a repetition that the engine accepts.
+        ("a{b}", 4),
+        ("a{99999999999999999999}", 23),
+        ("a{4294967296}{4294967296}", usize::MAX),
+    ] {
+        assert_eq!(written_out(python), length, "{python}");
+    }
+}
+
+/// Expressions share one allowance, however short they are written, and paths need none.
+#[test]
+fn expensive_expressions_are_refused() {
+    let mut compiler = Compiler::default();
+    let hostile = r"\w{180}";
+    let accepted = (0..100)
+        .take_while(|_| compiler.ending(hostile).is_ok())
+        .count();
+    assert_eq!(accepted, MAX_WRITTEN_OUT / written_out(hostile));
+    let error = compiler.whole(hostile).unwrap_err();
+    assert!(error.contains("8192 characters"), "{error}");
+    for layer in 0..10_000 {
+        let path = format!(r"^model\.layers\.{layer}\.mlp\.up_proj");
+        assert!(matches!(compiler.ending(&path), Ok(Pattern::Plain(_))));
+    }
+}
+
+proptest! {
+    /// Paths compared character by character select what the engine selects.
+    #[test]
+    fn plain_endings_match_like_the_engine(
+        path in r"\^?([ab.]|\\\.){0,6}",
+        name in "[ab.\n]{0,8}",
+    ) {
+        let mut compiler = Compiler::default();
+        let plain = compiler.ending(&path).unwrap();
+        prop_assert!(matches!(plain, Pattern::Plain(_)));
+        let engine = compiler.ending(&format!("({path})")).unwrap();
+        prop_assert!(matches!(engine, Pattern::Expression(_)));
+        prop_assert_eq!(plain.matches(&name), engine.matches(&name));
     }
 }

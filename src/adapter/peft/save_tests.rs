@@ -7,7 +7,7 @@ use super::*;
 use crate::{
     adapter::{
         PeftAdapter,
-        peft::pattern::Pattern,
+        peft::pattern::Compiler,
         test_support::{factors, family},
     },
     projection::test_support::matrix,
@@ -370,7 +370,7 @@ proptest! {
         path in "[a-z0-9_]{1,6}(\\.[a-z0-9_]{1,6}){0,3}",
         other in "[a-z0-9_.]{1,16}",
     ) {
-        let pattern = Pattern::ending(&exactly(&path)).unwrap();
+        let pattern = Compiler::default().ending(&exactly(&path)).unwrap();
         prop_assert!(pattern.matches(&path));
         let longer = format!("{other}.{path}");
         prop_assert!(!pattern.matches(&longer));
@@ -380,7 +380,7 @@ proptest! {
     /// Characters with a meaning in expressions stand for themselves.
     #[test]
     fn escaping_neutralizes_every_character(text in "[ -~]{1,12}") {
-        let pattern = Pattern::ending(&exactly(&text));
+        let pattern = Compiler::default().ending(&exactly(&text));
         prop_assert!(pattern.unwrap().matches(&text), "{}", text);
     }
 }

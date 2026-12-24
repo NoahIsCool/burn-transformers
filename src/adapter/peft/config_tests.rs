@@ -99,6 +99,34 @@ fn repeated_pattern_keys_are_refused() {
     assert!(error.to_string().contains("occurs twice"), "{error}");
 }
 
+/// A model with many experts may have an exception for every matrix.
+#[test]
+fn thousands_of_exceptions_are_accepted() {
+    let module = |index: usize| format!("model.layers.3.mlp.experts.{index}.up_proj");
+    let rank = |index: usize| index % 7 + 1;
+    let ranks: serde_json::Map<String, Value> = (0..20_000)
+        .map(|index| (module(index), json!(rank(index))))
+        .collect();
+    let config = parsed(json!({"rank_pattern": ranks})).unwrap();
+    for index in [0, 5, 19_998] {
+        assert_eq!(config.rank_and_scale(&module(index)).0, rank(index));
+    }
+}
+
+/// A small file cannot make the reader allocate gigabytes for its expressions.
+#[test]
+fn hostile_expressions_are_refused() {
+    let ranks: serde_json::Map<String, Value> = (0..1_000)
+        .map(|index| (format!(r"{index}\w{{180}}"), json!(8)))
+        .collect();
+    let error = parsed(json!({"rank_pattern": ranks})).unwrap_err();
+    assert!(error.to_string().contains("rank_pattern"), "{error}");
+    assert!(error.to_string().contains("8192 characters"), "{error}");
+    // Selections only describe the file, so it can be read without them.
+    let config = parsed(json!({"target_modules": r"(\w{90}){90}"})).unwrap();
+    assert!(config.remarks()[0].contains("8192 characters"));
+}
+
 /// Malformed files, zero ranks and unreadable patterns are errors with a location.
 #[test]
 fn unusable_values_are_refused() {
@@ -316,7 +344,8 @@ fn target_modules_select_as_in_peft() {
 
 /// The layer number is the last one behind the name of a list.
 ///
-/// The expected layers come from the expression in PEFT, evaluated by Python.
+/// The expected layers come from the expression in PEFT, evaluated by Python. The last
+/// one has a group in front of the number, which PEFT fails to read as an integer.
 #[test]
 fn layers_are_found_as_in_peft() {
     for (lists, layer, expected) in [

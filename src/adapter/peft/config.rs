@@ -27,7 +27,7 @@
 //! first one in the file counts, so the order of the keys is kept.
 
 use core::{fmt, marker::PhantomData};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{
     Deserialize, Deserializer,
@@ -35,7 +35,7 @@ use serde::{
 };
 use serde_json::Value;
 
-use super::pattern::Pattern;
+use super::pattern::{Compiler, Pattern};
 use crate::{
     Error, Result,
     adapter::set::{lora_scale, names_module},
@@ -203,8 +203,9 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for InOrder<V> {
                 mut map: A,
             ) -> core::result::Result<Self::Value, A::Error> {
                 let mut entries: Vec<(String, V)> = Vec::new();
+                let mut known = BTreeSet::new();
                 while let Some((key, value)) = map.next_entry::<String, V>()? {
-                    if entries.iter().any(|(known, _)| *known == key) {
+                    if !known.insert(key.clone()) {
                         return Err(serde::de::Error::custom(format!("{key:?} occurs twice")));
                     }
                     entries.push((key, value));
@@ -254,17 +255,20 @@ impl PeftConfig {
 
         let rank = options.r.unwrap_or(DEFAULT_RANK);
         let alpha = options.lora_alpha.unwrap_or(DEFAULT_RANK as f64);
-        let ranks = compiled("rank_pattern", options.rank_pattern)?;
-        let alphas = compiled("alpha_pattern", options.alpha_pattern)?;
+        let mut compiler = Compiler::default();
+        let ranks = compiled(&mut compiler, "rank_pattern", options.rank_pattern)?;
+        let alphas = compiled(&mut compiler, "alpha_pattern", options.alpha_pattern)?;
         if rank == 0 || ranks.iter().any(|(_, rank)| *rank == 0) {
             return Err(refusal("r", "a rank must not be zero"));
         }
 
         let parameters = options.target_parameters.unwrap_or_default();
+        let mut select = |option, rule| Selection::new(&mut compiler, option, rule, &mut remarks);
         let modules = ModuleRules {
-            selected: Selection::new("target_modules", options.target_modules, &mut remarks),
-            excluded: Selection::new("exclude_modules", options.exclude_modules, &mut remarks),
+            selected: select("target_modules", options.target_modules),
+            excluded: select("exclude_modules", options.exclude_modules),
             layers: LayerRule::new(
+                &mut compiler,
                 options.layers_to_transform,
                 options.layers_pattern,
                 &mut remarks,
@@ -425,6 +429,7 @@ impl LayerRule {
     ///
     /// Without `layers_pattern`, a layer is a position in any list.
     fn new(
+        compiler: &mut Compiler,
         numbers: Option<OneOrMany<i64>>,
         lists: Option<OneOrMany<String>>,
         remarks: &mut Vec<String>,
@@ -442,7 +447,7 @@ impl LayerRule {
         }
         let mut finders = Vec::with_capacity(lists.len());
         for list in lists {
-            match Pattern::layer(&list) {
+            match compiler.layer(&list) {
                 Ok(finder) => finders.push(finder),
                 Err(reason) => remarks.push(format!(
                     "layers_pattern {list:?} cannot be evaluated: {reason}"
@@ -475,7 +480,12 @@ impl Selection {
     ///
     /// Files are read without knowing the rule, so one that cannot be evaluated only
     /// adds a remark.
-    fn new(option: &str, value: Option<OneOrMany<String>>, remarks: &mut Vec<String>) -> Self {
+    fn new(
+        compiler: &mut Compiler,
+        option: &str,
+        value: Option<OneOrMany<String>>,
+        remarks: &mut Vec<String>,
+    ) -> Self {
         let python = match value {
             None => return Self::Names(Vec::new()),
             Some(OneOrMany::Many(names)) => return Self::Names(names),
@@ -490,7 +500,7 @@ impl Selection {
             ));
             return Self::Unknown;
         }
-        match Pattern::whole(&python) {
+        match compiler.whole(&python) {
             Ok(pattern) => Self::Pattern(python, pattern),
             Err(reason) => {
                 remarks.push(format!("{option} {python:?} cannot be evaluated: {reason}"));
@@ -576,12 +586,17 @@ fn refusal(option: &str, reason: impl Into<String>) -> Error {
 }
 
 /// Compiles the keys of `rank_pattern` or `alpha_pattern`.
-fn compiled<V>(option: &str, entries: Option<InOrder<V>>) -> Result<Vec<(Pattern, V)>> {
+fn compiled<V>(
+    compiler: &mut Compiler,
+    option: &str,
+    entries: Option<InOrder<V>>,
+) -> Result<Vec<(Pattern, V)>> {
     let entries = entries.map(|entries| entries.0).unwrap_or_default();
     entries
         .into_iter()
         .map(|(key, value)| {
-            Pattern::ending(&key)
+            compiler
+                .ending(&key)
                 .map(|pattern| (pattern, value))
                 .map_err(|reason| {
                     refusal(
