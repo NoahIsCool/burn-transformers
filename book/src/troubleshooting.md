@@ -9,11 +9,15 @@ The package is called `burn-transformers`. Use that as the dependency key, or wr
 
 **Type errors that mention two versions of Burn**
 
-Your crate and this one use different Burn versions. Pin `burn = "=0.21.0"`.
+Your crate and this one use different Burn versions. Pin Burn exactly as in
+[Getting started](./getting-started.md#start-your-own-project): version `=0.21.0`,
+without its default features.
 
 **An example is skipped or cargo asks for features**
 
-Most examples need `--features`. The [Examples](./examples.md) page lists them.
+Most examples need `--features`. Cargo's message names the missing ones, for example
+`--features="std flex autodiff"`. The [Examples](./examples.md) page shows complete
+commands.
 
 **`tokenizer()` returns something without an `encode` method**
 
@@ -26,13 +30,15 @@ Enable the `tokenizers` feature. Chat functions also need `chat-templates`.
 The model does not compute that tensor. For `.scores()` and `.pattern()`, switch the
 model to [`EagerFp32Softmax`](./building-blocks/attention.md#reading-scores-and-patterns).
 For anything else, print
-[the model's catalog](./building-blocks/points.md#asking-the-model).
+[the model's catalog](./building-blocks/points.md#asking-the-model). In a
+[staged run](./building-blocks/stages.md), a hook works only in the call that runs its
+block.
 
 **"requested activation was not visited during this forward pass"**
 
-The point exists, but this run never reached it. In a
-[staged run](./building-blocks/stages.md), a hook works only in the call that runs
-its block.
+The list of points names this one, but no code emitted it. In
+[your own module](./building-blocks/custom-modules.md#your-own-activation-points), call
+`hooks.apply` for every point that you list.
 
 **"outside extent"**
 
@@ -45,32 +51,58 @@ Hooks do not act on cached generation. Rerun the full sequence for each token, a
 
 ## Loading
 
-**A checkpoint error lists missing or unexpected tensors**
+**"resolves outside the model source root"**
 
-Loading is strict. Check that all files are complete and that `config.json` belongs
-to these weights. A fine-tune that added or renamed tensors does not load.
+The folder holds links to files elsewhere, as the Hugging Face cache does. Download the
+files into a plain folder with `--local-dir`
+([Working with checkpoints](./checkpoints/index.md)).
+
+**"mapping source tensor … does not exist"** or **"strict checkpoint validation failed"**
+
+Loading is strict. The first error (`MissingMappingSource`) names a tensor that the files
+lack. The second (`StrictValidation`) counts the tensors that do not fit, and its
+`report` lists them. Check that all files are complete and that `config.json` belongs to
+these weights. A fine-tune that renamed tensors does not load. If it only added tensors
+that you do not need, list them in `LoadOptions::allow_unexpected`.
+
+**"backend cannot store checkpoint dtype"**
+
+The checkpoint is stored in BF16, which Burn 0.21 cannot use on Metal. Load it with
+`DTypePolicy::Cast(TensorDType::F16)`, or with `F32` where small differences matter.
 
 **`CheckpointError::RangeHazard`**
 
-Gemma 3 overflows in F16. Load it with `DTypePolicy::Cast(TensorDType::F32)`.
+The library does not load Gemma 3 in F16, because its activations can overflow. Load it
+with `DTypePolicy::Cast(TensorDType::F32)`.
 
 **`loaded.tokenizer()` is `None`**
 
-The directory has no `tokenizer.json`.
+The directory has no `tokenizer.json`, the `tokenizers` feature is off (the default), or
+you set `load_tokenizer: false`.
+
+**"is not rectangular"** or **"no pad token is declared"**
+
+The prompts in a batch have different lengths. Pad them as in
+[Prompts of different lengths](./building-blocks/inputs.md#prompts-of-different-lengths).
 
 ## Training
 
 **The loss starts in the hundreds**
 
-The model uses Burn's default initialization. Build it with
+The model reuses its embedding as the output layer (`tie_word_embeddings: true`) and
+starts from Burn's default initialization. Build it with
 [`init_with`](./building-blocks/initialization.md).
 
 **The loss barely moves**
 
-Check that you train on every position (`LogitsSelection::All`) and that the targets
-are shifted by one.
+Check that you train on every position (`LogitsSelection::All`). The default keeps only
+the last one, which teaches the model very little per step.
 
-**A reloaded model gives different results**
+**The loss falls to almost zero at once**
+
+The targets are not shifted by one, so the model only repeats the token it sees.
+
+**A reloaded model gives different results, or fails with "shape mismatch for linear.weight"**
 
 You probably saved the result of `valid()`. Save the training model and call
 `valid()` after loading ([why](./basic-workflow/generate.md#save-the-architecture-with-the-weights)).

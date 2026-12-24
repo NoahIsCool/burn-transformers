@@ -8,6 +8,8 @@ that a single matrix can read.
 For every token in the repeated part, we ask for three things: the *previous*
 token, the *current* token, and the *next* token.
 
+Full file, with imports: [`probe.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/probe.rs).
+
 ## Collecting activations
 
 ```rust,ignore

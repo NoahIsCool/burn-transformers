@@ -1,7 +1,8 @@
 # Looking inside
 
 An *activation* is any intermediate tensor of the forward pass. The library gives
-each one an address, called a *point*, and the model can list the points it has:
+the important ones an address, called a *point*, and the model can list the points
+it has:
 
 ```rust,ignore
 {{#include ../../../examples/guide/inspect.rs:catalog}}
@@ -19,11 +20,13 @@ each one an address, called a *point*, and the model can list the points it has:
   …
 ```
 
+Full file, with imports: [`inspect.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/inspect.rs).
+
 ## Capturing the patterns
 
-The attention pattern says how much each token (the *query*) reads from each
-earlier token (the *key*). Each row sums to one. To read it, register a capture
-before the run and fetch the tensor afterwards:
+The attention pattern says how much each token (the *query*) reads from itself and
+from each earlier token (the *key*). Each row sums to one. To read it, register a
+capture before the run and fetch the tensor afterwards:
 
 ```rust,ignore
 {{#include ../../../examples/guide/inspect.rs:capture}}
@@ -31,13 +34,13 @@ before the run and fetch the tensor afterwards:
 
 Here is one sequence with a period of 13. Gray lines mark where each copy starts.
 
-<img src="../images/attention_patterns.svg" alt="Four attention heatmaps. Both block-0 heads attend mostly to the token just before the current one. Both block-1 heads attend along a diagonal one period back.">
+<img src="../images/attention_patterns.svg" alt="Four attention heatmaps. Both block-0 heads show a line on the token just before the current one, with the rest of their attention spread over other tokens. Both block-1 heads show a line on the token after the current token's previous occurrence, 12 positions back.">
 
 The two blocks look different at a glance:
 
 - **Block 0** has a dark line just below the diagonal. Many tokens read the token
   immediately before them.
-- **Block 1** has a dark line one full copy further back. From the second copy on,
+- **Block 1** has a dark line almost a full copy back. From the second copy on,
   each token reads the position *after* its own previous occurrence, which holds
   exactly the token to predict.
 
@@ -46,8 +49,8 @@ That is the induction circuit from [the introduction](./index.md#what-it-will-le
 ## Scoring instead of squinting
 
 One picture shows one sequence. To check all 64 held-out sequences, mark the key
-that each hypothesis predicts for every query, and average the attention that
-lands there:
+that each hypothesis predicts for every query after the first copy, and average
+the attention that lands there:
 
 ```rust,ignore
 {{#include ../../../examples/guide/inspect.rs:scores}}
@@ -65,9 +68,9 @@ L1H1               0.00       0.62
 previous-token heads, and both block-1 heads are induction heads. A head that
 spread its attention evenly would score about 0.04 on either test.
 
-The tensors stay on the device until `into_data()` copies the final four numbers
-to the host. On a GPU, that is the difference between a fast analysis and a slow
-one.
+The tensors stay on the device until `into_data()` copies the scores, eight numbers
+in all, to the host. On a GPU, that is the difference between a fast analysis and a
+slow one.
 
 ## What this does not show
 

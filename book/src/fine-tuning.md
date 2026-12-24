@@ -66,7 +66,7 @@ let backbone = backbone.no_grad();
 
 `no_grad` stops updates to these parameters. Gradients still flow *through* the
 frozen blocks, and they must: the adapter sits after block 0, so its gradient passes
-through all later ones. Detaching the hidden state instead would cut it off.
+through all later ones. Detaching the backbone's output instead would cut it off.
 
 Then train as [before](./basic-workflow/training.md). The optimizer updates the
 adapter and head and leaves the backbone alone.

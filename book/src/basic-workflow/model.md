@@ -3,6 +3,8 @@
 An architecture is a value. `DecoderSpec` lists the blocks, and each block names
 its mixer, feed-forward layer, normalization, and positions.
 
+Full file, with imports: [`model.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/model.rs).
+
 ```rust,ignore
 {{#include ../../../examples/guide/model.rs:architecture}}
 ```
@@ -12,8 +14,8 @@ computes
 
 \\[ h \leftarrow h + \mathrm{attention}(\mathrm{norm}(h)) \\]
 
-and there is no feed-forward layer, so anything the model learns is stored in
-attention heads. That is what makes it easy to take apart.
+and there is no feed-forward layer, so attention heads do all the work between the
+embedding and the output matrix. That is what makes it easy to take apart.
 
 | Choice | Why |
 | --- | --- |

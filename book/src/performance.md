@@ -15,30 +15,30 @@
 
 | Situation | What helps |
 | --- | --- |
-| Long prompt | `prefill_chunk_size: Some(256)` when generating |
+| Long prompt, loaded checkpoint with `EagerFp32Softmax` | `prefill_chunk_size: Some(256)` when generating |
 | Capturing many activations | Select tokens or heads; use `observe` for statistics |
 | Evaluating while training | `model.valid()`, so that no gradients are recorded |
-| Large checkpoint | 16-bit weights, or a quantized sidecar |
+| Large checkpoint | 16-bit weights, or on Metal [quantized weights](#quantized-weights); the CPU backend expands those to F32 |
 
 ## Choosing a number format
 
 | Format | Use |
 | --- | --- |
 | F32 | Training, and any comparison where small differences matter |
-| BF16 | Half the memory, with the range of F32 |
+| BF16 | Half the memory, with the range of F32; not available on Metal with Burn 0.21 |
 | F16 | Half the memory; numbers above 65,504 overflow |
 
 The dtype comes from the checkpoint unless you cast it while loading
 ([Loading](./checkpoints/index.md#loading)). Losses need F32 or F64 logits.
 
-Gemma 3 overflows in F16, in the original implementation too. The library refuses to
-load it that way and tells you so.
+The Gemma 3 checkpoints measured so far (4B, 12B, and 27B) overflow in F16, in the
+original implementation too. The library therefore refuses to load any Gemma 3 model in
+F16, unless you set `LoadOptions::range_hazards` to `RangeHazardPolicy::Accept`.
 
 ## Quantized weights
 
-Q8 and Q4 weights are supported for inference with Qwen3.5, Qwen3-MoE, and Muse
-Glimmer. You convert a local checkpoint once and load the result next to the
-original. Read the
+Qwen3.5, Qwen3-MoE, and Muse Glimmer can run inference with Q8 or Q4 weights. You
+convert a local checkpoint once and load the result next to the original. Read the
 [quantization section](https://github.com/NoahIsCool/burn-transformers/blob/main/README.md#quantization)
 first: only one Metal build configuration is certified, and no quantized profile is
 advertised as supported.

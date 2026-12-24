@@ -9,6 +9,12 @@ burn-transformers is a Rust library for transformer experiments, built on the
   mixer, and train it with Burn's optimizers;
 - **use real checkpoints**: load local Hugging Face files and generate text.
 
+*Ablating* an activation switches it off, *patching* copies it from another run, and
+*steering* adds a direction to it. A *hook* is a function that the model calls on an
+activation. A *circuit* is a group of parts that carry out one behavior together. A
+block's *mixer* is the layer that moves information between tokens, usually
+attention.
+
 One experiment, written once, runs on a two-block model you trained this morning
 and on a downloaded checkpoint. This is the whole of a head ablation:
 
@@ -20,12 +26,17 @@ and on a downloaded checkpoint. This is the whole of a head ablation:
 #     intervention::{Hooks, Layer},
 # };
 #
-/// Logits after silencing head 3 of block 5, on any causal model.
-fn without_head<B: Backend, M>(model: &M, input: CausalLmInput<B>) -> Result<Tensor<B, 3>>
+/// Logits after silencing one attention head, on any causal model that has it.
+fn without_head<B: Backend, M>(
+    model: &M,
+    input: CausalLmInput<B>,
+    block: usize,
+    head: usize,
+) -> Result<Tensor<B, 3>>
 where
     M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>>,
 {
-    let head = Layer::decoder(5).self_attention().head_context().head(3);
+    let head = Layer::decoder(block).self_attention().head_context().head(head);
     let mut hooks = Hooks::new();
     hooks.edit(head, |context| context.zeros_like());
     let output = model.forward_with_hooks(input, &ForwardOptions::default(), &mut hooks)?;
@@ -41,7 +52,7 @@ where
 
 - **New here?** Go through [Getting started](./getting-started.md), then the
   [Basic workflow](./basic-workflow/index.md). In about an hour you will train
-  a small transformer, find the circuit it learned, and prove that the circuit
+  a small transformer, find the circuit it learned, and test whether that circuit
   does the work.
 - **Here for one feature?** Every page of [Building blocks](./building-blocks/index.md)
   stands on its own.
@@ -49,10 +60,14 @@ where
 - **Something failed?** [Troubleshooting](./troubleshooting.md) lists the errors
   people meet first.
 
-You should know basic Rust and roughly what a transformer is. Terms from
-interpretability research are explained where they first appear. For tensors,
-modules, and optimizers, the [Burn Book](https://burn.dev/books/burn/) is the
-reference.
+You should know basic Rust and roughly what a transformer is. Other terms from
+interpretability research are explained in the chapter that uses them.
+
+For the ideas behind tensors, modules, and optimizers, read the
+[Burn Book](https://burn.dev/books/burn/). It describes Burn 0.22, while this library
+uses Burn 0.21, whose types also name a backend. A
+[small table](./getting-started.md#what-b-means) translates between the two, and the
+[Burn 0.21 reference](https://docs.rs/burn/0.21.0/burn/) has the exact signatures.
 
 Every Rust block in this book is compiled by the project's checks, so the code
 matches the library version it was published with. Every type and function is

@@ -43,19 +43,24 @@ differential          41408   3.58   3.43   3.37   2.83   2.52   2.15
 
 - **Plain attention** has its sudden drop before step 300.
 - **A six-token window** never improves. Each block sees five tokens back, and the
-  token to copy stands at least seven back.
+  token to copy stands at least seven back, so no single block can reach it.
 - **Without positions**, attention sees earlier tokens as an unordered set. It still
   improves slowly, because each position sees one more token than the one before,
   and that gives away some order.
 - **Latent attention** learns the same thing with fewer parameters and more steps.
-- **Differential attention** was still improving when training stopped.
+- **Differential attention** was still improving when training stopped. Hooks see
+  only its input and output, so you cannot look at its pattern as you did before
+  ([what hooks can see](./building-blocks/specs.md#sequence-mixers)).
 
 ## What you may conclude
 
-The window result follows from the mechanism: the information is out of reach. The
-others do not. This is one seed, one size, one learning rate, and one task, chosen
-to suit plain attention. A fair ranking would tune each candidate and repeat it over
-several seeds.
+The window result follows from the mechanism only in part. For periods of 12 and
+more, the token to copy is out of reach. For periods of 8 to 10, the two blocks could
+pass it along in two steps, but the model did not learn to. The other results do not
+follow from the mechanism at all.
+
+This is one seed, one size, one learning rate, and one task, chosen to suit plain
+attention. A fair ranking would tune each candidate and repeat it over several seeds.
 
 That is the practical lesson. Changing the architecture is one line; most of the
 work in a comparison is keeping everything else equal and running enough of it.

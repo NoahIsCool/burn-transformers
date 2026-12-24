@@ -3,6 +3,8 @@
 If the circuit really does the copying, breaking it should break the prediction,
 and moving its information should move the prediction. Both are one hook away.
 
+Full file, with imports: [`intervene.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/intervene.rs).
+
 ## Ablation: remove a part
 
 *Ablating* a head means replacing its output, here with zeros, and measuring what
@@ -33,13 +35,15 @@ all of block 1        5.08
 - **Block 0 matters although it never sees the answer.** Its heads look one token
   back, not at the token to copy. Removing them still ruins copying, because the
   induction heads can no longer find the right position.
-- **Without a whole block, the model does worse than guessing** (4.16). It still
-  makes confident predictions, now from broken information.
+- **Without a whole block, the model does worse than guessing** (4.16). Without
+  block 0 it still makes confident predictions, now from broken information.
+  Without block 1 it spreads its bets over many tokens, mostly wrong ones.
 
 > Zero is an unusual value that the model never saw in training, so zero ablation
 > can overstate a part's importance. Replacing an activation with its average, or
 > with its value on another input, is gentler. The hook is the same; only the
-> closure changes.
+> closure changes. [Averages over many runs](../building-blocks/hooks.md#averages-over-many-runs)
+> has the code.
 
 ## Patching: move a part
 
@@ -64,6 +68,10 @@ One vector at one position, moved between blocks 0 and 1, restores the original
 answer. The rest of the corrupted run still contains 50. So the induction head
 copies whatever that position holds, and it reads it from the residual stream
 between the blocks.
+
+Here you knew which vector to move. When you do not, try every block and every
+token: [Activation patching](../checkpoints/patching.md) does that on a real
+language model.
 
 ## What you have shown
 

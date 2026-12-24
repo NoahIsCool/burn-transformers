@@ -16,11 +16,12 @@ Every page has an edit button that opens its source on GitHub.
 
 ## Code
 
-No code is typed into a chapter without a check:
+Every Rust block in a chapter is checked. Shell commands and `Cargo.toml` blocks are
+not, so run those yourself.
 
 | Code | How to write it | What checks it |
 | --- | --- | --- |
-| Longer code from a running program | Include it from `examples/` between `ANCHOR` comments, in a `rust,ignore` block | CI builds, tests, and runs the examples |
+| Longer code from a running program | Include it from `examples/` between `ANCHOR` comments, in a `rust,ignore` block | CI builds and tests the examples, and runs those that need no checkpoint |
 | A short snippet | Write it in a `rust` block that compiles by itself | The `guides` gate compiles it |
 
 Lines that start with `# ` are compiled but hidden, and the reader can reveal them.
@@ -30,9 +31,13 @@ Use them for imports and function headers. Run the gate before you commit:
 python3 scripts/check_release.py --gate guides
 ```
 
-It also finds broken links, missing anchors, and chapters that `SUMMARY.md` does not
-list. Name a section's first page `index.md`; mdBook breaks links to a chapter
-called `README.md`.
+The script needs Python 3.11 or newer, the `stable` toolchain from rustup, and 20 GiB
+of free disk space.
+
+It also finds missing anchors, chapters that `SUMMARY.md` does not list, and broken
+links within the book and into this repository. It does not check links to other
+websites or to the API reference. Name a section's first page `index.md`; mdBook
+breaks links to a chapter called `README.md`.
 
 ## Output and figures
 
@@ -43,7 +48,7 @@ update every place that quotes it:
 | --- | --- |
 | `guide` | All [Basic workflow](./basic-workflow/index.md) chapters |
 | `compare_mixers` | [Comparing architectures](./comparing-architectures.md) |
-| `llama_generate`, `logit_lens`, `steering` | [Working with checkpoints](./checkpoints/index.md) |
+| `llama_generate`, `logit_lens`, `activation_patching`, `steering` | [Working with checkpoints](./checkpoints/index.md) |
 
 `guide` writes its two figures to `target/guide/`; copy them to `book/src/images/`.
 

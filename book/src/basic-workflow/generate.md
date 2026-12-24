@@ -20,16 +20,20 @@ is read on `Cpu`.
 
 ## Generate
 
-Predicting tokens one at a time would repeat almost all work at every step.
-`generate_causal` keeps earlier keys and values in a cache, so each new token
-costs one short pass:
+Predicting tokens one at a time repeats almost all work at every step.
+`generate_causal` gives the model a state that it keeps between steps. Checkpoint
+families store earlier keys and values there, so each new token costs one short
+pass. A custom model like this one stores only the tokens and recomputes the rest,
+which is slower but fine at this size:
 
 ```rust,ignore
 {{#include ../../../examples/guide/generate.rs:generate}}
 ```
 
-You choose the cache size, and it lives outside the model. `CacheConfig` needs
-one row per sequence and room for the prompt and the new tokens.
+You choose the size of that state, and it lives outside the model. `CacheConfig`
+needs one row per sequence and room for the prompt and the new tokens. The full
+files are [`model.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/model.rs)
+and [`generate.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/generate.rs).
 
 The model has never seen these sequences:
 
@@ -48,19 +52,25 @@ sequence 3, period 11
   model     50 43 39  0  4 61 30 41 63 16 18 50 43 39  0  4   16/16 correct
 ```
 
-Four sequences with different periods run as one batch, and all of them continue
-correctly.
+Four sequences with periods from 11 to 14 run as one batch, and all of them
+continue correctly.
 
 ## Try it yourself
 
 The project is meant to be changed. Some ideas, from easy to open-ended:
 
-1. Train with **one block** (`vec![block; 1]`). Can it still copy?
+1. Train with **one block** (`vec![block; 1]`) and run `-- train inspect`. Can it
+   still copy? `intervene` and `probe` expect two blocks.
 2. Give the blocks **four heads**. Does every head get a job, or do some idle?
-3. Replace zero ablation with **mean ablation**. Does the ranking of heads change?
+3. Replace zero ablation with
+   [mean ablation](../building-blocks/hooks.md#averages-over-many-runs). Does the
+   ranking of heads change?
 4. Fix the period to 12. Find the **shortcut** the model learns instead.
-5. Load a [real checkpoint](../checkpoints/index.md) and look for induction
-   heads there. The scoring code needs no change; the prompt does.
+5. Load a [real checkpoint](../checkpoints/index.md) and look for **induction
+   heads** there. `head_scores` needs no change. Make `evaluate` and
+   `attention_patterns` generic over the model, make the checkpoint's
+   [patterns readable](../building-blocks/attention.md#patterns-of-a-loaded-checkpoint),
+   and draw the prompt from its own vocabulary.
 
 When you want the details of a tool, turn to
 [Building blocks](../building-blocks/index.md).

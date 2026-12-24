@@ -3,6 +3,8 @@
 There is no trainer to configure. The model is a Burn module, so training is a
 loop you write.
 
+Full file, with imports: [`training.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/training.rs).
+
 ```rust,ignore
 {{#include ../../../examples/guide/training.rs:config}}
 ```
@@ -14,9 +16,10 @@ loop you write.
 Each step samples new sequences, computes the loss, and updates the weights.
 Three lines deserve attention:
 
-- **`every_position()`** sets `LogitsSelection::All`. The default returns logits
-  for the last position only, which suits generation but would train on one token
-  per sequence.
+- **`every_position()`**, shown below, asks for logits at every position. The
+  default returns only the last one. That suits generation, but here
+  `cross_entropy` would stop with a shape error, because there is a target for
+  every position.
 - **`cross_entropy`** comes from the library's `training` module. It takes
   `[example, class]` logits, so batch and token axes are flattened together.
 - **`model.valid()`** returns the model on the plain backend. Evaluation then
@@ -32,8 +35,15 @@ repeats:
 ```
 
 It takes a `Hooks` value and passes it on. During training that value is empty.
-Later chapters reuse the same function with captures and edits inside, so every
-experiment is measured exactly like the training run.
+Later chapters pass captures and edits to the same function, so the ablation
+losses are measured exactly like the training run.
+
+Two small helpers complete the picture. Every evaluation uses the same 64
+sequences, drawn from a seed that training never uses:
+
+```rust,ignore
+{{#include ../../../examples/guide/training.rs:helpers}}
+```
 
 ## The result
 
@@ -62,7 +72,8 @@ of them exist.
 The loss on the first copy ends *above* guessing. The model has learned to expect
 repeats, so it also bets on them before any have happened, and loses.
 
-> Your numbers may differ in the last digits, because floating-point results vary
-> between processors. The sudden drop should appear in the same region.
+> Your numbers may differ slightly, because floating-point results vary between
+> processors. The ablation losses in a later chapter can move by a few tenths. The
+> sudden drop should appear in the same region.
 
 The model copies. Next, find out [how](./inspect.md).
