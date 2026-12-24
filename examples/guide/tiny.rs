@@ -1,6 +1,6 @@
 //! A tiny random decoder on which the checkpoint examples are tested.
 
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::backend::Backend;
 use transformers::{
     architecture::{
         AttentionSpec, DecoderLayerSpec, DecoderSpec, FeedForwardSpec, MixerSpec, NormPlacement,
