@@ -17,6 +17,8 @@ use crate::{
     models::llama::{LlamaFamilyConfig, LlamaForCausalLm, LlamaVariant},
 };
 
+pub(crate) use crate::models::shared::test_support::max_gap;
+
 /// Deterministic F32 CPU backend.
 pub(crate) type B = Flex<f32, i32>;
 
@@ -155,22 +157,6 @@ pub(crate) fn input(
 /// Reads an F32 tensor to the host.
 pub(crate) fn host<const D: usize>(tensor: Tensor<B, D>) -> Vec<f32> {
     tensor.into_data().to_vec::<f32>().expect("F32 tensor")
-}
-
-/// Returns the largest absolute elementwise difference.
-pub(crate) fn max_gap(left: &[f32], right: &[f32]) -> f32 {
-    assert_eq!(left.len(), right.len(), "compared tensors differ in size");
-    left.iter()
-        .zip(right)
-        .map(|(a, b)| if a == b { 0.0 } else { (a - b).abs() })
-        .fold(0.0, |largest: f32, gap| {
-            // `f32::max` would skip NaN and call it agreement.
-            if largest.is_nan() || gap <= largest {
-                largest
-            } else {
-                gap
-            }
-        })
 }
 
 /// Asserts two tensors agree within `tolerance` and returns the gap.

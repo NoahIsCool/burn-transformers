@@ -119,7 +119,8 @@ fn tiny_family_model(
 
 /// Largest absolute elementwise difference between two equally shaped tensors.
 fn max_difference(left: Tensor<TestBackend, 3>, right: Tensor<TestBackend, 3>) -> f32 {
-    (left - right).abs().max().into_scalar()
+    let host = |tensor: Tensor<TestBackend, 3>| tensor.into_data().to_vec::<f32>().unwrap();
+    crate::models::shared::test_support::max_gap(&host(left), &host(right))
 }
 
 /// Captures every advertised point through a generic [`HookedModel`] bound.

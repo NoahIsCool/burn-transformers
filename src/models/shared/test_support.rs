@@ -41,6 +41,39 @@ pub(super) fn assert_same_error(actual: Error, expected: Error) {
     assert_eq!(actual.to_string(), expected.to_string());
 }
 
+/// Returns the largest absolute elementwise difference, or NaN when an output is NaN.
+///
+/// Folding with [`f32::max`] would skip NaN, so that a broken output passed as an
+/// exact one. Every comparison with NaN is false, so a test fails either way it
+/// uses the gap.
+pub(crate) fn max_gap(left: &[f32], right: &[f32]) -> f32 {
+    assert_eq!(left.len(), right.len(), "compared tensors differ in size");
+    let mut largest = 0.0_f32;
+    for (left, right) in left.iter().zip(right) {
+        // The difference of two equal infinities is NaN.
+        let gap = if left == right {
+            0.0
+        } else {
+            (left - right).abs()
+        };
+        if gap.is_nan() {
+            return gap;
+        }
+        largest = largest.max(gap);
+    }
+    largest
+}
+
+/// A NaN output is a difference, and equal infinities are not.
+#[test]
+fn gaps_do_not_skip_nan() {
+    let infinity = f32::INFINITY;
+    assert_eq!(max_gap(&[1.0, -2.0, infinity], &[1.5, -2.0, infinity]), 0.5);
+    assert_eq!(max_gap(&[1.0], &[infinity]), infinity);
+    assert!(max_gap(&[0.0, f32::NAN, 3.0], &[0.0; 3]).is_nan());
+    assert!(max_gap(&[f32::NAN], &[f32::NAN]).is_nan());
+}
+
 /// Builds a `[rows, columns]` integer tensor on the default device.
 pub(super) fn ints<const R: usize, const C: usize>(
     values: [[i64; C]; R],

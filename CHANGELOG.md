@@ -226,7 +226,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   shape/dtype/device validation, and explicit capture gradient policy.
 - Stateless activation hooks and discoverable catalogs for Qwen3.5/3.8, T5,
   custom causal/seq2seq models, and shared grouped-query attention. Score and
-  pattern access requires explicit eager attention; pattern edits preserve
+  pattern access required explicit eager attention at first; the hooks in cached
+  generation above lifted that for several families. Pattern edits preserve
   causal and padding exclusions.
 - Explicit hidden-state embed/run/normalize stages for custom, T5 encoder, and
   Qwen backbones; separate self/cross-attention policies with per-layer overrides,
