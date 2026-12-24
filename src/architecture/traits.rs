@@ -11,18 +11,21 @@
 //! - [`StagedModel`]: run a stack in explicit stages, embedding, block ranges,
 //!   and final normalization, exchanging [`HiddenState`] values between them.
 //!
-//! Families implement both by delegating to their inherent methods of the same
+//! Families implement them by delegating to their inherent methods of the same
 //! names, which keep working unchanged. Inherent methods take precedence in
 //! method-call syntax, so `model.activation_points()` on a concrete type still
 //! returns that family's own type, while generic code bounded by these traits
 //! sees the uniform signatures below.
 //!
 //! The automatic enums dispatch to the selected family:
-//! [`crate::models::AutoCausalLm`] implements both traits and
+//! [`crate::models::AutoCausalLm`] implements all three traits and
 //! [`crate::models::AutoSeq2SeqLm`] implements [`HookedModel`]. A
-//! [`crate::LoadedModel`] forwards both to its model, so one generic
-//! experiment function runs unchanged on a concrete family, an automatic
-//! enum, or a checkpoint loaded from disk.
+//! [`crate::LoadedModel`] forwards [`HookedModel`] and [`StagedModel`] to its
+//! model, so one generic experiment function runs unchanged on a concrete
+//! family, an automatic enum, or a checkpoint loaded from disk. Cached passes
+//! need the model itself, [`crate::LoadedModel::model`], and a family whose
+//! cached passes support hooks; see
+//! [`crate::models::AutoCausalConfig::supports_cached_hooks`].
 
 use core::ops::Range;
 

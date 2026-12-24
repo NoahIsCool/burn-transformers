@@ -61,7 +61,9 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
 - `PointInfo::source` (`SourceAxes`) says which axes of a point belong to a
   fixed source, such as an encoder's tokens, instead of the generated text.
 - `Hooks::gradient` returns the gradient of a loss at an activation captured
-  with `capture_with_grad`; no parameter needs to require gradients.
+  with `capture_with_grad`; no parameter needs to require gradients. It is the
+  first-order effect of an edit there, so it is zero at padding and at attention
+  links that a query may not use.
 - Grouped-query attention evaluates its eager graph whenever a hook requests
   scores, the pattern, or the sink probability, so the Llama family, Gemma, and
   composed attention blocks list these points in every precision mode, and the

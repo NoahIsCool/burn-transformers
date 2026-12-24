@@ -126,6 +126,8 @@ need these changes too.
 | --- | --- |
 | `ParameterInit` gained `Ones` and `Constant { value }` | Add arms to exhaustive matches. |
 | `intervention::PointInfo` gained `source` | Add `source: SourceAxes::None` to literals, or `SourceAxes::All` or `Keys` for a point over a fixed source, such as encoder tokens. `Point::custom` and `Point::with_source` set it for custom points. |
+| `activation_points()` of the Llama family and Gemma always lists attention scores and patterns (before, only with eager attention), and their `ForwardOptions::attentions` no longer fails without it | A tool that captures every listed point now keeps two `[batch, head, query, key]` tensors per layer. For long texts, skip the points whose axes contain `Axis::Key`. |
+| `GroupedQueryAttention` has a method `activation_points(AttentionPoints)`, which hides the trait method of that name | Call `HiddenTransform::activation_points(&attention, layer)` where you list the points of a block mixer. |
 | `ModularLayer::init` takes `Option<&CrossAttentionSpec>` | Pass `Some(&CrossAttentionSpec::new(heads, head_dim))` instead of `Some((heads, head_dim))`. |
 | `MaskGeometry` gained a key-start field | Build it with `MaskGeometry::new(…)` and `with_key_start`. |
 | GPT-NeoX `hidden_states` holds `L + 2` entries | Crate index `L + 1` is Transformers' index `L`. |

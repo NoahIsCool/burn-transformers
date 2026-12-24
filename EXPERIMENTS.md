@@ -53,10 +53,11 @@ Three traits make an experiment independent of the model family:
 Every causal family implements the first two. T5 implements `HookedModel` for the full
 model and both traits for `T5Encoder`; a modular seq2seq model implements
 `HookedModel` and stages through `encoder_stages()` and `decoder_stages(…)`.
-`AutoCausalLm` implements both for every registered family, `AutoSeq2SeqLm`
+`AutoCausalLm` implements these two for every registered family, `AutoSeq2SeqLm`
 implements `HookedModel`, and a `LoadedModel` forwards both to its model, so
 the same function runs on a concrete family, on an automatically selected
-model, or directly on a checkpoint loaded with `load_local`:
+model, or directly on a checkpoint loaded with `load_local`. (Cached passes need
+the model inside, `loaded.model()`.)
 
 ```rust
 use burn::tensor::backend::Backend;
@@ -75,6 +76,8 @@ where
     M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>> + StagedModel<B>,
 {
     // Activation cache: capture every point the model lists, whatever its rank.
+    // Attention scores and patterns grow with the square of the text. For a long
+    // one, skip them: `.filter(|point| !point.axes.contains(&Axis::Key))`.
     let mut cache = Hooks::new();
     let handles = model
         .activation_points()?
@@ -278,9 +281,10 @@ token on its own.
   error: `hooks.unreached()` lists such actions, and reading a capture that
   names a column beyond the end is an error of `hooks.get`.
 - Padding reads zero, and so do attention patterns wherever a query may not
-  attend. *Scores* have a defined value only where it may: a stateless pass
-  also scores the keys that its mask then hides, while a cached pass never sees
-  later ones. An edit of scores that compares keys must leave those out.
+  attend. *Scores* have a defined value only where it may: a pass also scores
+  those of its keys that its mask then hides, and reads zero for keys that only
+  a later pass holds. An edit of scores that compares keys, or that combines
+  rows of unequal padding, must leave both out.
 - A failing action aborts the pass before the cache changes.
 
 For your own decoding loop, call `prefill_with_hooks` and `decode_with_hooks`.
@@ -373,10 +377,9 @@ println!("{effect}");
 The gradient belongs to the capture's place in the order of actions: before or
 after an edit makes a difference. It also works over the passes of a
 generation, where it flows through the cached keys and values to earlier
-tokens. The one difference concerns attention links from a query to later keys:
-a stateless pass has a gradient there although its mask hides them, and in a
-cached pass they do not exist. Burn frees a graph after its first `backward()`;
-use one loss per run.
+tokens. Where an edit has no effect the gradient is zero: at padding, and at
+attention links from a query to keys that it may not attend to. Burn frees a
+graph after its first `backward()`; use one loss per run.
 Packed quantized weights are not differentiable in Burn 0.21.
 
 ## Find the right point
@@ -843,6 +846,12 @@ and Burn tensor operations, as in the grokking model. Hooks do not require a
 graph language or checkpoint naming convention.
 
 ### Cached decoding for your own modules
+
+A model of your own keeps its cache as it likes, and takes hooks in cached passes
+by four rules: run every call inside `Hooks::run_pass`, emit keys and values
+before storing them, surround each attention with `Hooks::with_keys`, and keep the
+new cache only when the call has succeeded. The Rust documentation of
+`Hooks::run_pass` shows them in one complete example with a padded batch.
 
 Family runtimes share one cache protocol, available to your own models through
 `cache::TensorDecodeState`. One cached forward step:

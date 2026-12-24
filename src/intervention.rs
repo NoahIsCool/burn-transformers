@@ -101,6 +101,21 @@
 //! parameters in its `Module` tree. Hooks themselves are temporary execution state.
 //! Custom models declare [`Point::custom`] and emit tensors with [`Hooks::apply`]
 //! inside one [`Hooks::run`] scope. Built-in model wrappers create that scope for you.
+//!
+//! A custom model with a cache of its own serves cached passes, and therefore whole
+//! generations in [`Hooks::run_passes`], if it follows four rules:
+//!
+//! 1. Every call runs inside [`Hooks::run_pass`]. Its [`PassLayout`] says which
+//!    columns hold a token, and how many tokens each row had in the cache before.
+//! 2. Keys and values are emitted *before* they are stored, so that the cache keeps
+//!    what an edit made of them.
+//! 3. [`Hooks::with_keys`] surrounds every attention. Its [`KeyAxis`] names the
+//!    cache position of each key: the number of tokens before it in its row, where
+//!    padding does not count.
+//! 4. The new cache replaces the old one only when `run_pass` has returned without
+//!    an error.
+//!
+//! [`Hooks::run_pass`] has a complete example.
 
 use std::ops::{Bound, Range, RangeBounds};
 
