@@ -72,7 +72,7 @@ use crate::{
     normalization::RmsNorm,
     operations,
     position::{RotaryAngles, RotaryFrequencies, apply_rotary, rotary_angles_from_frequencies},
-    projection::Projection,
+    projection::{Projection, rows::flattened_rows},
 };
 
 use super::architecture::GptOssArchitecture;
@@ -198,6 +198,7 @@ impl<B: Backend> GptOssSparseMlp<B> {
         let [batch, tokens, hidden] = input.dims();
         let rows = batch * tokens;
         let dtype = input.dtype();
+        let token_rows = flattened_rows(&self.experts, [batch, tokens], &input.device());
         let flat = input.clone().reshape([rows, hidden]);
         let logits = hooks.apply(
             layer.router_logits(),
@@ -222,7 +223,11 @@ impl<B: Backend> GptOssSparseMlp<B> {
             Some(decision.non_finite_tokens),
             experts,
             RoutedExpertPrecision::uniform(dtype),
-            |expert, rows| self.experts[expert].forward_clamped(rows, &self.glu),
+            |expert, input, tokens| {
+                tokens
+                    .view(&self.experts[expert], token_rows.as_ref())?
+                    .forward_clamped(input, &self.glu)
+            },
         )?;
         Ok((
             dispatch.hidden_state.reshape([batch, tokens, hidden]),

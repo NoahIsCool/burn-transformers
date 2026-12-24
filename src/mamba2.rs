@@ -107,8 +107,15 @@ use burn::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, Result, architecture::TokenMask, delta_net::softplus, division::ceil_div_usize,
-    operations, projection::Projection,
+    Error, Result,
+    architecture::TokenMask,
+    delta_net::softplus,
+    division::ceil_div_usize,
+    operations,
+    projection::{
+        Projection,
+        rows::{RowMap, row_view},
+    },
 };
 
 mod plan;
@@ -731,7 +738,8 @@ impl<B: Backend> Mamba2<B> {
                 recurrent: state.recurrent.clone().select(0, selector.clone()),
                 convolution: state.convolution.clone().select(0, selector.clone()),
             };
-            let run = self.run(
+            let mixer = row_view(self, Some(&RowMap::sequences(selector.clone(), batch)))?;
+            let run = mixer.run(
                 hidden.clone().select(0, selector),
                 right_padded_validity::<B>(&group_counts, sequence, &device),
                 &group_state,

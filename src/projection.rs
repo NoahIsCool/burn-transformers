@@ -2,12 +2,14 @@
 //!
 //! A [`Projection`] maps activation rows `x: [.., I]` to
 //!
-//! `y = x W + b + Σ_a s_a (x D_a) U_a`,
+//! `y = x W + b + Σ_a s_a g_a (x D_a) U_a`,
 //!
 //! with weight `W: [I, O]`, optional bias `b: [O]`, and one low-rank term per
-//! attached adapter `a` ([`LowRank`], `D_a: [I, r_a]`, `U_a: [r_a, O]`), added in
-//! attachment order. [`operations::linear`](crate::operations::linear) evaluates
-//! it.
+//! attached adapter `a` ([`LowRank`], `D_a: [I, r_a]`, `U_a: [r_a, O]`, scale
+//! `s_a`, strength `g_a`), added in attachment order.
+//! [`operations::linear`](crate::operations::linear) evaluates it. A batch may
+//! give each of its rows its own weight for every adapter; the module `rows`
+//! explains how.
 //!
 //! # Without adapters
 //!
@@ -36,9 +38,10 @@
 //!
 //! A few kernels use `W` itself rather than a product with it, for example the
 //! absorbed decode of multi-head latent attention, which splits it by head. They
-//! must call [`Projection::effective_weight`], which includes the adapters, and
-//! never read [`Projection::weight`] for its values. Reading that field for its
-//! shape, dtype or device is fine: adapters change none of them.
+//! must never read [`Projection::weight`] for its values and ignore the adapters:
+//! either they add each adapter's products themselves, or they call
+//! [`Projection::effective_weight`], which includes them. Reading that field for
+//! its shape, dtype or device is fine: adapters change none of them.
 //!
 //! # Burn integration
 //!
@@ -50,6 +53,7 @@
 
 mod low_rank;
 mod record;
+pub(crate) mod rows;
 #[cfg(test)]
 pub(crate) mod test_support;
 
@@ -68,8 +72,9 @@ use burn::{
 };
 
 use crate::{Error, Result};
+use rows::InputRows;
 
-pub use low_rank::{LowRank, LowRankItem};
+pub use low_rank::{LowRank, LowRankRecord, LowRankRecordItem};
 pub use record::{ProjectionRecord, ProjectionRecordItem};
 
 /// Container name under which Burn's visitors see a projection's fields.
@@ -78,7 +83,7 @@ pub use record::{ProjectionRecord, ProjectionRecordItem};
 /// the name of Burn's own module, so a projection reports that name.
 const CONTAINER: &str = "Struct:Linear";
 
-/// A linear map `y = x W + b + Σ_a s_a (x D_a) U_a` with optional adapters.
+/// A linear map `y = x W + b + Σ_a s_a g_a (x D_a) U_a` with optional adapters.
 ///
 /// Evaluate it with [`operations::linear`](crate::operations::linear). Convert
 /// Burn's module with [`From`] and back with [`Projection::into_linear`]. See the
@@ -112,13 +117,13 @@ impl<B: Backend> Projection<B> {
     /// Returns whether any attached adapter contributes to the output.
     ///
     /// `false` means that `weight` and `bias` alone define the map, so a fast path
-    /// may read just those. Adapters disabled by a zero scale do not count.
+    /// may read just those. Disabled adapters do not count.
     #[must_use]
     pub fn is_adapted(&self) -> bool {
         ProjectionRef::from(self).is_adapted()
     }
 
-    /// Returns the matrix this projection applies, `W + Σ_a s_a D_a U_a`.
+    /// Returns the matrix this projection applies, `W + Σ_a s_a g_a D_a U_a`.
     ///
     /// Without an active adapter this is the stored weight itself, whether dense
     /// or packed, with no tensor operation. Otherwise every call forms one dense
@@ -130,7 +135,8 @@ impl<B: Backend> Projection<B> {
     /// # Errors
     ///
     /// Returns [`Error::BackendCapability`] when an adapter is active on a packed
-    /// weight, which has no dense form to add to, and the shape, device and scale
+    /// weight, which has no dense form to add to, [`Error::Configuration`] when an
+    /// active adapter has a scale per batch row, and the shape, device and scale
     /// errors of [`LowRank::new`] for an adapter that does not fit the weight.
     pub fn effective_weight(&self) -> Result<Tensor<B, 2>> {
         ProjectionRef::from(self).merge_into(self.weight.val())
@@ -215,32 +221,58 @@ impl<B: Backend> ProjectionRef<'_, B> {
         self.active_adapters().next().is_some()
     }
 
-    /// Checks every active adapter against `[rows, input]` activations.
+    /// Checks every active adapter against flattened `[rows, input]` activations.
     ///
-    /// `output` is the weight's output width. Reads nothing without an active
-    /// adapter; runs before the base product so that a bad adapter fails early.
+    /// `shape` is the activations' shape before flattening, whose leading axis tells
+    /// the batch rows, and `output` the weight's output width. Reads nothing without
+    /// an active adapter; runs before the base product so that a bad adapter fails
+    /// early.
     ///
     /// # Errors
     ///
-    /// Returns an error naming the adapter and factor for a non-finite scale, a
-    /// shape that does not fit `[input, output]`, another device, or a dtype
-    /// other than the activations'.
+    /// Returns the errors of [`Self::fit_adapters`], and an error naming the
+    /// adapter and factor for a dtype other than the activations'.
     pub(crate) fn validate_adapters(
         &self,
         activations: &Tensor<B, 2>,
+        shape: &[usize],
         output: usize,
     ) -> Result<()> {
+        self.fit_adapters(&activations.device(), shape, output)?;
         for adapter in self.active_adapters() {
-            let [_, input] = activations.dims();
-            adapter.validate([input, output], &activations.device())?;
             adapter.validate_dtype(activations.dtype())?;
         }
         Ok(())
     }
 
-    /// Adds `Σ_a s_a (x D_a) U_a` to the base `output`, `[rows, output]`.
+    /// Checks every active adapter against activations of `shape` on `device`.
     ///
-    /// `activations` is `x`, `[rows, input]`, accepted by [`Self::validate_adapters`].
+    /// Unlike [`Self::validate_adapters`] this accepts factors of any float dtype,
+    /// for callers that convert them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the adapter for a non-finite multiplier, a shape
+    /// that does not fit `[input, output]`, another device, or scales per row that
+    /// do not describe the rows of these activations.
+    pub(crate) fn fit_adapters(
+        &self,
+        device: &B::Device,
+        shape: &[usize],
+        output: usize,
+    ) -> Result<()> {
+        for adapter in self.active_adapters() {
+            let input = shape.last().copied().unwrap_or_default();
+            adapter.validate([input, output], device)?;
+            adapter.validate_rows(InputRows::of(shape))?;
+        }
+        Ok(())
+    }
+
+    /// Adds `Σ_a s_a g_a (x D_a) U_a` to the base `output`, `[rows, output]`.
+    ///
+    /// `activations` is `x`, `[rows, input]`, accepted by [`Self::fit_adapters`].
+    /// Everything is evaluated in its dtype.
     pub(crate) fn add_adapters(
         &self,
         output: Tensor<B, 2>,
@@ -249,19 +281,6 @@ impl<B: Backend> ProjectionRef<'_, B> {
         self.active_adapters().fold(output, |output, adapter| {
             output + adapter.term(activations.clone())
         })
-    }
-
-    /// Returns [`Projection::effective_weight`] evaluated in `dtype`.
-    ///
-    /// The weight and the factors are converted before they are combined, so no
-    /// precision is lost to a narrower stored dtype. A packed weight is
-    /// dequantized by that conversion.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Projection::effective_weight`].
-    pub(crate) fn effective_weight_in(&self, dtype: DType) -> Result<Tensor<B, 2>> {
-        self.merge_into(self.weight.val().cast(dtype))
     }
 
     /// Adds every active adapter's dense update to `weight`, in `weight`'s dtype.
@@ -276,14 +295,15 @@ impl<B: Backend> ProjectionRef<'_, B> {
                 )));
             }
             adapter.validate(merged.dims(), &merged.device())?;
+            adapter.require_uniform()?;
             let delta = adapter.delta(merged.dtype());
             merged = merged + delta;
         }
         Ok(merged)
     }
 
-    /// Iterates over the adapters whose scale is not zero, in attachment order.
-    fn active_adapters(&self) -> impl Iterator<Item = &LowRank<B>> {
+    /// Iterates over the adapters that contribute to some row, in attachment order.
+    pub(crate) fn active_adapters(&self) -> impl Iterator<Item = &LowRank<B>> {
         self.adapters.iter().filter(|adapter| adapter.is_active())
     }
 }
@@ -395,7 +415,7 @@ impl<B: Backend> Module<B> for Projection<B> {
                     .position(|adapter| adapter.name == saved.name)
                 {
                     Some(index) => attached.remove(index).load_record(saved),
-                    None => saved.fork(&device),
+                    None => LowRank::from_record(saved, &device),
                 }
             })
             .collect();
@@ -406,7 +426,7 @@ impl<B: Backend> Module<B> for Projection<B> {
         }
     }
 
-    /// Moves every parameter, with the adapters' scales and names, into a record.
+    /// Moves every parameter, with the adapters' multipliers and names, into a record.
     fn into_record(self) -> Self::Record {
         ProjectionRecord {
             weight: self.weight.into_record(),

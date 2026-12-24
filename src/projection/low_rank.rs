@@ -21,11 +21,18 @@
 //! # Scale
 //!
 //! `s` is a host scalar, usually `alpha / r`, or `alpha / sqrt(r)` for
-//! rank-stabilized LoRA. It is configuration rather than a trained parameter,
-//! but it changes the learned function, so records store it (exactly, as `f64`)
-//! together with the adapter's name. A scale of zero disables the adapter
-//! without detaching it: neither product runs, and under autodiff its factors
-//! then receive no gradient.
+//! rank-stabilized LoRA. It belongs to the adapter and may differ between the
+//! projections of one model. The *strength* `g` multiplies it at run time and is
+//! one by default, so that a strength of `0.5` halves the effect of a whole
+//! adapter whatever its scales are. Both are configuration rather than trained
+//! parameters, but they change the function, so records store them (exactly, as
+//! `f64`) together with the adapter's name. A strength of zero disables the
+//! adapter without detaching it: neither product runs, and under autodiff its
+//! factors then receive no gradient.
+//!
+//! A batch may also weigh its rows differently, `s g w_b` for row `b`; the module
+//! `rows` beside this one explains how. Such weights belong to the calls that
+//! follow, not to the adapter, so records omit them.
 
 use burn::{
     module::{
@@ -40,26 +47,51 @@ use burn::{
 };
 use core::fmt;
 
-use super::{map_field, visit_field};
+use super::{
+    map_field,
+    rows::{InputRows, RowWeights},
+    visit_field,
+};
 use crate::{Error, Result};
 
 /// Container name under which Burn's visitors see the two factors.
 const CONTAINER: &str = "Struct:LowRank";
 
-/// A named low-rank update `s · D U` of an `[input, output]` projection matrix.
+/// A named low-rank update `s · g · D U` of an `[input, output]` projection matrix.
 ///
 /// Attach it by pushing it onto [`Projection::adapters`](super::Projection::adapters).
-/// As a Burn module its parameters are `down` and `up`. Its record is the
-/// adapter itself, so saving a module keeps the scale and the name.
-#[derive(Clone, Debug, Record)]
+/// As a Burn module its parameters are `down` and `up`; its record also holds the
+/// scale, the strength and the name.
+#[derive(Clone, Debug)]
 pub struct LowRank<B: Backend> {
     /// Down-projection `D`, `[input, rank]` (the transpose of PEFT's `lora_A`).
     pub down: Param<Tensor<B, 2>>,
     /// Up-projection `U`, `[rank, output]` (the transpose of PEFT's `lora_B`).
     pub up: Param<Tensor<B, 2>>,
-    /// Finite multiplier `s` of the product; zero disables the adapter.
+    /// Finite multiplier `s` that belongs to the adapter, usually `alpha / rank`.
     pub scale: f64,
+    /// Finite multiplier `g` chosen at run time; one is "as trained", zero "off".
+    pub strength: f64,
     /// Name that identifies the adapter in errors, displays and records.
+    pub name: String,
+    /// Weights of the batch rows of the next calls; `None` treats all rows alike.
+    pub(crate) rows: Option<RowWeights<B>>,
+}
+
+/// Saved form of a [`LowRank`]: its factors, scale, strength and name.
+///
+/// Weights per batch row describe calls rather than the adapter and are not saved.
+#[derive(Clone, Debug, Record)]
+pub struct LowRankRecord<B: Backend> {
+    /// Down-projection `[input, rank]`.
+    pub down: Param<Tensor<B, 2>>,
+    /// Up-projection `[rank, output]`.
+    pub up: Param<Tensor<B, 2>>,
+    /// Multiplier that belongs to the adapter.
+    pub scale: f64,
+    /// Multiplier chosen at run time.
+    pub strength: f64,
+    /// The adapter's name.
     pub name: String,
 }
 
@@ -88,7 +120,9 @@ impl<B: Backend> LowRank<B> {
             down,
             up,
             scale,
+            strength: 1.0,
             name: name.into(),
+            rows: None,
         };
         if adapter.name.is_empty() {
             return Err(Error::configuration(
@@ -107,22 +141,66 @@ impl<B: Backend> LowRank<B> {
         rank
     }
 
-    /// Returns whether the adapter contributes to the output, that is `s != 0`.
+    /// Returns the multiplier `s · g` of the product `D U`.
     #[must_use]
-    pub fn is_active(&self) -> bool {
-        self.scale != 0.0
+    pub fn multiplier(&self) -> f64 {
+        self.scale * self.strength
     }
 
-    /// Checks scale, factor shapes and devices against an `[input, output]` matrix.
+    /// Returns whether the adapter contributes to the output of some row.
+    ///
+    /// That is the case when `s · g` is not zero and, if the batch rows have their
+    /// own weights, some weight is not zero.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.multiplier() != 0.0 && self.rows.as_ref().is_none_or(RowWeights::is_active)
+    }
+
+    /// Gives every batch row of the following calls its own weight for this adapter.
+    ///
+    /// Row `b` then uses the multiplier `s · g · weights[b]`. The weights stay in
+    /// force until they are replaced, [cleared](Self::clear_row_weights), or `s` or
+    /// `g` changes, which calls report. Calls must have exactly `weights.len()` rows
+    /// and a batch axis, `[batch, .., width]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] for an empty list and for a weight that is
+    /// not finite; earlier weights then stay in force.
+    pub fn set_row_weights(&mut self, weights: &[f64]) -> Result<()> {
+        let factor = self.down.val();
+        self.rows = Some(RowWeights::new(
+            weights,
+            self.multiplier(),
+            factor.dtype(),
+            &factor.device(),
+        )?);
+        Ok(())
+    }
+
+    /// Treats all batch rows alike again.
+    pub fn clear_row_weights(&mut self) {
+        self.rows = None;
+    }
+
+    /// Returns the weights set by [`Self::set_row_weights`], one per batch row.
+    #[must_use]
+    pub fn row_weights(&self) -> Option<&[f64]> {
+        self.rows.as_ref().map(|rows| &**rows.weights())
+    }
+
+    /// Checks multipliers, factor shapes and devices against an `[input, output]` matrix.
     ///
     /// Reads host metadata only. The fields are public, so evaluation repeats
     /// this check instead of trusting the constructor.
     pub(super) fn validate(&self, [input, output]: [usize; 2], device: &B::Device) -> Result<()> {
-        if !self.scale.is_finite() {
-            return Err(Error::configuration(
-                self.field("scale"),
-                format!("must be finite, found {}", self.scale),
-            ));
+        for (field, value) in [("scale", self.scale), ("strength", self.strength)] {
+            if !value.is_finite() {
+                return Err(Error::configuration(
+                    self.field(field),
+                    format!("must be finite, found {value}"),
+                ));
+            }
         }
         let [down_input, rank] = self.down.lazy_shape().dims();
         if down_input != input || rank == 0 {
@@ -171,24 +249,70 @@ impl<B: Backend> LowRank<B> {
         Ok(())
     }
 
-    /// Evaluates `((x D) · s) U` for validated `[rows, input]` activations.
-    pub(super) fn term(&self, input: Tensor<B, 2>) -> Tensor<B, 2> {
-        self.scaled(input.matmul(self.down.val()))
-            .matmul(self.up.val())
+    /// Requires the weights per row, if any, to describe the rows of the input.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the adapter when they describe another number of
+    /// rows, or when the input does not say which row its entries belong to.
+    pub(crate) fn validate_rows(&self, input: InputRows) -> Result<()> {
+        match &self.rows {
+            Some(rows) => rows.check(&self.name, self.multiplier(), input),
+            None => Ok(()),
+        }
     }
 
-    /// Forms the dense update `(D · s) U`, `[input, output]`, evaluated in `dtype`.
-    pub(super) fn delta(&self, dtype: DType) -> Tensor<B, 2> {
-        self.scaled(self.down.val().cast(dtype))
+    /// Requires one multiplier for the whole batch, as a dense update does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] naming the adapter when its rows have
+    /// their own weights: one matrix cannot represent those.
+    pub(crate) fn require_uniform(&self) -> Result<()> {
+        if self.rows.is_some() {
+            return Err(Error::configuration(
+                self.field("rows"),
+                "the adapter has a scale per batch row, which one dense matrix cannot represent; clear the row scales first",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Evaluates `((x D) · s g) U` for validated `[rows, input]` activations.
+    ///
+    /// Computes in the dtype of `input` and converts factors of another one.
+    pub(super) fn term(&self, input: Tensor<B, 2>) -> Tensor<B, 2> {
+        let dtype = input.dtype();
+        self.scaled(input.matmul(self.down.val().cast(dtype)))
             .matmul(self.up.val().cast(dtype))
     }
 
-    /// Multiplies a `[.., rank]` intermediate by the scale, skipping the identity `s = 1`.
-    fn scaled(&self, inner: Tensor<B, 2>) -> Tensor<B, 2> {
-        if self.scale == 1.0 {
+    /// Forms the dense update `(D · s g) U`, `[input, output]`, evaluated in `dtype`.
+    ///
+    /// The adapter must satisfy [`Self::require_uniform`].
+    pub(crate) fn delta(&self, dtype: DType) -> Tensor<B, 2> {
+        self.scaled_uniformly(self.down.val().cast(dtype))
+            .matmul(self.up.val().cast(dtype))
+    }
+
+    /// Multiplies the leading axis of an intermediate by the adapter's multipliers.
+    ///
+    /// The leading axis is the batch, or the entries accepted by
+    /// [`Self::validate_rows`].
+    pub(crate) fn scaled<const D: usize>(&self, inner: Tensor<B, D>) -> Tensor<B, D> {
+        match &self.rows {
+            Some(rows) => rows.scale(inner),
+            None => self.scaled_uniformly(inner),
+        }
+    }
+
+    /// Multiplies an intermediate by `s · g`, skipping the identity.
+    fn scaled_uniformly<const D: usize>(&self, inner: Tensor<B, D>) -> Tensor<B, D> {
+        let multiplier = self.multiplier();
+        if multiplier == 1.0 {
             inner
         } else {
-            inner * self.scale
+            inner * multiplier
         }
     }
 
@@ -203,9 +327,23 @@ impl<B: Backend> LowRank<B> {
     }
 }
 
+impl<B: Backend> LowRank<B> {
+    /// Rebuilds a saved adapter on `device`, with new autodiff leaves.
+    pub(super) fn from_record(record: LowRankRecord<B>, device: &B::Device) -> Self {
+        Self {
+            down: record.down.fork(device),
+            up: record.up.fork(device),
+            scale: record.scale,
+            strength: record.strength,
+            name: record.name,
+            rows: None,
+        }
+    }
+}
+
 impl<B: Backend> Module<B> for LowRank<B> {
-    /// The adapter itself, so that the scale and the name travel with the factors.
-    type Record = Self;
+    /// Keeps the scale, the strength and the name with the factors.
+    type Record = LowRankRecord<B>;
 
     /// Appends the devices of both factors, drawing lazy ones as Burn's modules do.
     fn collect_devices(&self, devices: Devices<B>) -> Devices<B> {
@@ -218,6 +356,7 @@ impl<B: Backend> Module<B> for LowRank<B> {
         Self {
             down: self.down.fork(device),
             up: self.up.fork(device),
+            rows: self.rows.as_ref().map(|rows| rows.to_device(device)),
             ..self
         }
     }
@@ -227,6 +366,7 @@ impl<B: Backend> Module<B> for LowRank<B> {
         Self {
             down: self.down.to_device(device),
             up: self.up.to_device(device),
+            rows: self.rows.as_ref().map(|rows| rows.to_device(device)),
             ..self
         }
     }
@@ -246,23 +386,28 @@ impl<B: Backend> Module<B> for LowRank<B> {
         }
     }
 
-    /// Takes over the record's factors, scale and name; the target's devices and
-    /// gradient policy stay, as for every Burn parameter.
+    /// Takes over the record's factors, multipliers and name; the target's devices
+    /// and gradient policy stay, as for every Burn parameter. Weights per row are
+    /// cleared, since they were set for the replaced adapter.
     fn load_record(self, record: Self::Record) -> Self {
         Self {
             down: self.down.load_record(record.down),
             up: self.up.load_record(record.up),
             scale: record.scale,
+            strength: record.strength,
             name: record.name,
+            rows: None,
         }
     }
 
-    /// Converts the factors to their save layout and keeps the scale and the name.
+    /// Converts the factors to their save layout and keeps everything but the row weights.
     fn into_record(self) -> Self::Record {
-        Self {
+        LowRankRecord {
             down: self.down.into_record(),
             up: self.up.into_record(),
-            ..self
+            scale: self.scale,
+            strength: self.strength,
+            name: self.name,
         }
     }
 }
@@ -277,7 +422,9 @@ impl<B: AutodiffBackend> AutodiffModule<B> for LowRank<B> {
             down: self.down.valid(),
             up: self.up.valid(),
             scale: self.scale,
+            strength: self.strength,
             name: self.name.clone(),
+            rows: self.rows.as_ref().map(RowWeights::valid),
         }
     }
 
@@ -287,7 +434,9 @@ impl<B: AutodiffBackend> AutodiffModule<B> for LowRank<B> {
             down: Param::from_inner(module.down),
             up: Param::from_inner(module.up),
             scale: module.scale,
+            strength: module.strength,
             name: module.name,
+            rows: module.rows.map(RowWeights::from_inner),
         }
     }
 }
@@ -312,6 +461,7 @@ impl<B: Backend> ModuleDisplayDefault for LowRank<B> {
             .add("down", &self.down)
             .add("up", &self.up)
             .add("scale", &self.scale)
+            .add("strength", &self.strength)
             .add("name", &self.name)
             .optional()
     }
@@ -330,12 +480,13 @@ impl<B: Backend> ModuleDisplay for LowRank<B> {
             .optional()
     }
 
-    /// Shows the name, the rank and the scale instead of both factors.
+    /// Shows the name, the rank and the multipliers instead of both factors.
     fn custom_content(&self, content: Content) -> Option<Content> {
         content
             .add("name", &self.name)
             .add("rank", &self.rank())
             .add("scale", &self.scale)
+            .add("strength", &self.strength)
             .optional()
     }
 }

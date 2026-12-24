@@ -24,6 +24,8 @@
 //! are never evaluated. Expert inputs and mixture weights remain
 //! differentiable tensors; only the discrete IDs leave the device.
 
+use std::borrow::Cow;
+
 use burn::{
     module::{Module, Param},
     nn::{LinearConfig, LinearLayout},
@@ -38,7 +40,10 @@ use crate::{
     architecture::{Activation, TokenMask},
     feed_forward::{ClampedSwiGlu, GatedFeedForward, GatedFeedForwardConfig},
     operations,
-    projection::Projection,
+    projection::{
+        Projection,
+        rows::{RowMap, RowScaled, flattened_rows, row_view},
+    },
 };
 
 mod assignment;
@@ -416,11 +421,47 @@ fn read_assignment_plan<B: Backend>(
 /// round for decode-sized inputs.
 pub(crate) const MIN_DISPATCH_BLOCK_ASSIGNMENTS: usize = 16_384;
 
+/// Tokens whose states one expert evaluates.
+///
+/// Almost no expert needs them, and listing them takes a device operation, so
+/// they stay a range of the block's gather index until [`Self::view`] needs them.
+pub(crate) struct ExpertTokens<'a, B: Backend> {
+    /// Flattened token of every gathered row of the block, `[block_rows]`.
+    block: &'a Tensor<B, 1, Int>,
+    /// The expert's first gathered row.
+    start: usize,
+    /// Number of gathered rows of the expert.
+    count: usize,
+}
+
+impl<B: Backend> ExpertTokens<'_, B> {
+    /// Returns `expert` for these tokens, borrowed unless its adapters weigh rows differently.
+    ///
+    /// `rows` names the batch row of every flattened token; see
+    /// [`SparseMoe::token_rows`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming an adapter whose weights describe a batch of
+    /// another size.
+    pub(crate) fn view<'m, M: RowScaled<B>>(
+        &self,
+        expert: &'m M,
+        rows: Option<&RowMap<B>>,
+    ) -> Result<Cow<'m, M>> {
+        let rows = rows
+            .filter(|_| expert.has_row_weights())
+            .map(|rows| rows.select(self.block.clone().narrow(0, self.start, self.count)));
+        row_view(expert, rows.as_ref())
+    }
+}
+
 /// Evaluates selected experts with one ID transfer and a few gathers and scatter-adds.
 ///
 /// `flat_input` is `[tokens, width]`, `flat_weights` and `selected_experts`
-/// are `[tokens, K]`, and `run_expert(e, rows)` evaluates expert `e` on its
-/// gathered `[assignments_e, width]` rows, returning `[assignments_e, out]`.
+/// are `[tokens, K]`, and `run_expert(e, rows, tokens)` evaluates expert `e` on
+/// its gathered `[assignments_e, width]` rows, which are the states of `tokens`,
+/// returning `[assignments_e, out]`.
 /// Contributions `run_expert(e, x) * w` are formed with `precision` and
 /// accumulated in expert-major, token-major order, which matches a per-expert
 /// loop of `select_assign` calls bit for bit. Experts are processed in blocks
@@ -439,7 +480,7 @@ pub(crate) fn dispatch_routed_experts<B, F>(
 ) -> Result<RoutedExpertDispatch<B>>
 where
     B: Backend,
-    F: FnMut(usize, Tensor<B, 2>) -> Result<Tensor<B, 2>>,
+    F: FnMut(usize, Tensor<B, 2>, ExpertTokens<'_, B>) -> Result<Tensor<B, 2>>,
 {
     let budget = flat_input.dims()[0].max(MIN_DISPATCH_BLOCK_ASSIGNMENTS);
     dispatch_routed_experts_in_blocks(
@@ -476,7 +517,7 @@ fn dispatch_routed_experts_in_blocks<B, F>(
 ) -> Result<RoutedExpertDispatch<B>>
 where
     B: Backend,
-    F: FnMut(usize, Tensor<B, 2>) -> Result<Tensor<B, 2>>,
+    F: FnMut(usize, Tensor<B, 2>, ExpertTokens<'_, B>) -> Result<Tensor<B, 2>>,
 {
     precision.validate()?;
     let tokens = flat_input.dims()[0];
@@ -529,7 +570,12 @@ where
             if count == 0 {
                 continue;
             }
-            let output = run_expert(expert, inputs.clone().narrow(0, local, count))?;
+            let tokens = ExpertTokens {
+                block: &token_rows,
+                start: local,
+                count,
+            };
+            let output = run_expert(expert, inputs.clone().narrow(0, local, count), tokens)?;
             let weights = weights.clone().narrow(0, local, count);
             contributions.push(weighted_expert_contribution(output, weights, precision));
         }
@@ -765,7 +811,18 @@ impl<B: Backend> SparseMoe<B> {
             non_finite_tokens,
             precision,
             None,
+            None,
         )
+    }
+
+    /// Returns the batch row of every token of a flattened `[batch, sequence]` input,
+    /// if some adapter of an expert or of the shared branch weighs rows differently.
+    fn token_rows(&self, shape: [usize; 2], device: &B::Device) -> Option<RowMap<B>> {
+        flattened_rows(self.routed.iter().chain(&self.shared), shape, device).or_else(|| {
+            self.shared_expert_gate
+                .has_row_weights()
+                .then(|| RowMap::flattened(shape, device))
+        })
     }
 
     /// Validates dispatch shapes, then evaluates only the experts named by
@@ -779,9 +836,9 @@ impl<B: Backend> SparseMoe<B> {
     /// gradients still flow through expert parameters, selected router
     /// probabilities, and the residual input. `precision` fixes the
     /// multiplication and accumulation dtypes independently of expert
-    /// execution. [`Self::forward_with_unit`] is the production caller; the
-    /// test-only `dispatch_selected_experts_with_precision` calls it without
-    /// a unit.
+    /// execution. `rows` is the result of [`Self::token_rows`].
+    /// [`Self::forward_with_unit`] is the production caller; the test-only
+    /// `dispatch_selected_experts_with_precision` calls it without a unit.
     ///
     /// # Errors
     ///
@@ -789,6 +846,7 @@ impl<B: Backend> SparseMoe<B> {
     /// tensors, a configuration error for an invalid expert cardinality or
     /// precision, a backend-capability error for operands on different
     /// devices, and the expert-ID errors of [`dispatch_routed_experts`].
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_with_unit(
         &self,
         flat_input: Tensor<B, 2>,
@@ -797,6 +855,7 @@ impl<B: Backend> SparseMoe<B> {
         non_finite_tokens: Option<Tensor<B, 1, Bool>>,
         precision: RoutedExpertPrecision,
         unit: Option<&ClampedSwiGlu>,
+        rows: Option<&RowMap<B>>,
     ) -> Result<RoutedExpertDispatch<B>> {
         let [tokens, hidden] = flat_input.dims();
         let [weight_tokens, weight_slots] = flat_weights.dims();
@@ -849,9 +908,12 @@ impl<B: Backend> SparseMoe<B> {
             non_finite_tokens,
             self.routed.len(),
             precision,
-            |expert, rows| match unit {
-                Some(glu) => self.routed[expert].forward_clamped(rows, glu),
-                None => self.routed[expert].forward(rows),
+            |expert, input, tokens| {
+                let expert = tokens.view(&self.routed[expert], rows)?;
+                match unit {
+                    Some(glu) => expert.forward_clamped(input, glu),
+                    None => expert.forward(input),
+                }
             },
         )
     }
@@ -909,6 +971,7 @@ impl<B: Backend> SparseMoe<B> {
             )
         })?;
         let residual_dtype = input.dtype();
+        let rows = self.token_rows([batch, sequence], &input.device());
         let flat_input = input.clone().reshape([tokens, hidden]);
         let router_logits = router_logits(input, &self.router, self.routing.projection)?;
         // Routing ranks and normalizes in FP32: casting before top-k could
@@ -935,8 +998,9 @@ impl<B: Backend> SparseMoe<B> {
             Some(decision.non_finite_tokens),
             precision,
             unit,
+            rows.as_ref(),
         )?;
-        let hidden_state = match self.shared_output(flat_input, unit)? {
+        let hidden_state = match self.shared_output(flat_input, unit, rows.as_ref())? {
             Some(shared) => dispatch.hidden_state + shared,
             None => dispatch.hidden_state,
         };
@@ -954,16 +1018,20 @@ impl<B: Backend> SparseMoe<B> {
     /// Sums the always-active shared experts and applies the optional sigmoid gate.
     ///
     /// Each shared expert evaluates `unit` when it is given, as the routed
-    /// experts do. Returns `None` without allocating when there are no shared
-    /// experts.
+    /// experts do. `rows` is the result of [`Self::token_rows`]. Returns `None`
+    /// without allocating when there are no shared experts.
     pub(crate) fn shared_output(
         &self,
         flat_input: Tensor<B, 2>,
         unit: Option<&ClampedSwiGlu>,
+        rows: Option<&RowMap<B>>,
     ) -> Result<Option<Tensor<B, 2>>> {
-        let evaluate = |expert: &GatedFeedForward<B>| match unit {
-            Some(glu) => expert.forward_clamped(flat_input.clone(), glu),
-            None => expert.forward(flat_input.clone()),
+        let evaluate = |expert: &GatedFeedForward<B>| {
+            let expert = row_view(expert, rows)?;
+            match unit {
+                Some(glu) => expert.forward_clamped(flat_input.clone(), glu),
+                None => expert.forward(flat_input.clone()),
+            }
         };
         let mut experts = self.shared.iter();
         let Some(first) = experts.next() else {
@@ -974,7 +1042,10 @@ impl<B: Backend> SparseMoe<B> {
             sum = sum + evaluate(expert)?;
         }
         Ok(Some(match &self.shared_expert_gate {
-            Some(gate) => sum * activation::sigmoid(operations::linear(flat_input, gate)?),
+            Some(gate) => {
+                let gate = row_view(gate, rows)?;
+                sum * activation::sigmoid(operations::linear(flat_input, gate.as_ref())?)
+            }
             None => sum,
         }))
     }

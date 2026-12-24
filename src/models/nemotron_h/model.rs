@@ -48,7 +48,10 @@ use crate::{
     },
     normalization::{RmsNorm, RmsNormConfig, RmsNormRootMode},
     operations,
-    projection::Projection,
+    projection::{
+        Projection,
+        rows::{RowMap, RowScaled, row_view},
+    },
 };
 
 use super::{NemotronHBlockType, NemotronHConfig};
@@ -394,7 +397,10 @@ impl<B: Backend> NemotronHMoe<B> {
         let tokens = batch.checked_mul(sequence).ok_or_else(|| {
             Error::configuration("nemotron_h.moe", "batch * sequence overflows usize")
         })?;
-        let output = self.forward_tokens(input.reshape([tokens, hidden]))?;
+        let rows = self
+            .has_row_weights()
+            .then(|| RowMap::flattened([batch, sequence], &input.device()));
+        let output = self.forward_tokens(input.reshape([tokens, hidden]), rows.as_ref())?;
         let k = self.experts_per_token;
         Ok(NemotronHMoeOutput {
             hidden_state: output.hidden_state.reshape([batch, sequence, hidden]),
@@ -408,11 +414,25 @@ impl<B: Backend> NemotronHMoe<B> {
         })
     }
 
+    /// Returns whether some adapter of this block weighs batch rows differently.
+    pub(crate) fn has_row_weights(&self) -> bool {
+        self.router.has_row_weights()
+            || self.routed.iter().any(RowScaled::has_row_weights)
+            || self.shared.has_row_weights()
+            || self.fc1_latent_proj.has_row_weights()
+            || self.fc2_latent_proj.has_row_weights()
+    }
+
     /// Routes flattened `[tokens, hidden]` states; the core of [`Self::forward`].
     ///
     /// Stateful execution uses this directly on packed valid tokens so padded
-    /// batch slots never reach the router or an expert.
-    pub(crate) fn forward_tokens(&self, flat: Tensor<B, 2>) -> Result<NemotronHFlatMoeOutput<B>> {
+    /// batch slots never reach the router or an expert. `rows` names the batch
+    /// row of every token; it is needed only if [`Self::has_row_weights`].
+    pub(crate) fn forward_tokens(
+        &self,
+        flat: Tensor<B, 2>,
+        rows: Option<&RowMap<B>>,
+    ) -> Result<NemotronHFlatMoeOutput<B>> {
         let [tokens, hidden] = flat.dims();
         if tokens == 0 || hidden != self.hidden_size {
             return Err(Error::shape(
@@ -422,10 +442,13 @@ impl<B: Backend> NemotronHMoe<B> {
             ));
         }
         let config = self.router_config();
-        let router_logits = router_logits(flat.clone(), &self.router, config.policy.projection)?;
+        let router = row_view(&self.router, rows)?;
+        let router_logits = router_logits(flat.clone(), router.as_ref(), config.policy.projection)?;
         let decision = config.route(router_logits.clone(), Some(self.correction_bias.val()))?;
         let routed_input = match &self.fc1_latent_proj {
-            Some(projection) => operations::linear(flat.clone(), projection)?,
+            Some(projection) => {
+                operations::linear(flat.clone(), row_view(projection, rows)?.as_ref())?
+            }
             None => flat.clone(),
         };
         let routed_dtype = routed_input.dtype();
@@ -436,14 +459,16 @@ impl<B: Backend> NemotronHMoe<B> {
             Some(decision.non_finite_tokens),
             self.routed.len(),
             RoutedExpertPrecision::uniform(DType::F32),
-            |expert, rows| self.routed[expert].forward(rows),
+            |expert, input, tokens| tokens.view(&self.routed[expert], rows)?.forward(input),
         )?;
         let routed_output = dispatch.hidden_state.cast(routed_dtype);
         let routed_output = match &self.fc2_latent_proj {
-            Some(projection) => operations::linear(routed_output, projection)?,
+            Some(projection) => {
+                operations::linear(routed_output, row_view(projection, rows)?.as_ref())?
+            }
             None => routed_output,
         };
-        let shared = self.shared.forward(flat)?;
+        let shared = row_view(&self.shared, rows)?.forward(flat)?;
         Ok(NemotronHFlatMoeOutput {
             hidden_state: routed_output + shared,
             router_logits,

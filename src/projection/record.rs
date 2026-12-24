@@ -26,7 +26,7 @@ use serde::{
     de::{Error, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer},
 };
 
-use super::{LowRank, LowRankItem};
+use super::{LowRankRecord, LowRankRecordItem};
 
 /// Suffix of the stored weight id when an adapter list follows the bias.
 ///
@@ -44,8 +44,8 @@ pub struct ProjectionRecord<B: Backend> {
     pub weight: Param<Tensor<B, 2>>,
     /// Saved bias, if the projection has one.
     pub bias: Option<Param<Tensor<B, 1>>>,
-    /// Saved adapters, with their scales and names, in attachment order.
-    pub adapters: Vec<LowRank<B>>,
+    /// Saved adapters, with their multipliers and names, in attachment order.
+    pub adapters: Vec<LowRankRecord<B>>,
 }
 
 /// Stored bias of a projection record.
@@ -76,7 +76,7 @@ pub struct ProjectionRecordItem<B: Backend, S: PrecisionSettings> {
     bias: BiasItem<B, S>,
     /// Adapters; absent from the stored form when empty.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    adapters: Vec<LowRankItem<B, S>>,
+    adapters: Vec<LowRankRecordItem<B, S>>,
 }
 
 impl<B: Backend, S: PrecisionSettings> ProjectionRecordItem<B, S> {
@@ -101,7 +101,7 @@ struct NamedFields<B: Backend, S: PrecisionSettings> {
     bias: BiasItem<B, S>,
     /// Adapters, empty when the field is absent.
     #[serde(default = "Vec::new")]
-    adapters: Vec<LowRankItem<B, S>>,
+    adapters: Vec<LowRankRecordItem<B, S>>,
 }
 
 impl<'de, B: Backend, S: PrecisionSettings> Deserialize<'de> for ProjectionRecordItem<B, S> {

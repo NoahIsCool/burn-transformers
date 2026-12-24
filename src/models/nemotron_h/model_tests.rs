@@ -1085,7 +1085,7 @@ fn moe_rejects_empty_and_mis_sized_inputs() {
     );
     for dims in [[0, 8], [3, 7]] {
         let error = moe
-            .forward_tokens(Tensor::zeros(dims, &device))
+            .forward_tokens(Tensor::zeros(dims, &device), None)
             .err()
             .expect("the flattened input must be rejected");
         assert!(

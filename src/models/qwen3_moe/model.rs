@@ -51,7 +51,7 @@ use crate::{
     position::{
         RopeConfig, RotaryAngles, RotaryFrequencies, apply_rotary, rotary_angles_from_frequencies,
     },
-    projection::Projection,
+    projection::{Projection, rows::flattened_rows},
 };
 
 use super::Qwen3MoeConfig;
@@ -334,6 +334,7 @@ fn routed_with_hooks<B: Backend>(
     let experts = moe.routed.len();
     let slots = moe.experts_per_token;
     let residual_dtype = input.dtype();
+    let token_rows = flattened_rows(&moe.routed, [batch, sequence], &input.device());
     let flat_input = input.clone().reshape([tokens, hidden]);
     let logits = hooks.apply(
         layer.router_logits(),
@@ -366,7 +367,11 @@ fn routed_with_hooks<B: Backend>(
         Some(decision.non_finite_tokens),
         experts,
         precision,
-        |expert, rows| moe.routed[expert].forward(rows),
+        |expert, input, tokens| {
+            tokens
+                .view(&moe.routed[expert], token_rows.as_ref())?
+                .forward(input)
+        },
     )?;
     Ok((
         dispatch.hidden_state.reshape([batch, sequence, hidden]),

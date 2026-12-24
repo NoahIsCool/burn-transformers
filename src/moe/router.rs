@@ -507,9 +507,9 @@ fn prune_groups<B: Backend>(
 /// Projects `[.., hidden]` activations to `[.., E]` router logits at a chosen precision.
 ///
 /// `ModelDtype` evaluates the module in the activation dtype; `Fp32` casts the
-/// activations, weight, and optional bias to F32 first, and adds the F32 update
-/// of any active adapter to that weight. The result keeps the projection dtype;
-/// [`RouterConfig::route`] casts to F32 itself.
+/// activations, weight, optional bias, and the factors of any active adapter to
+/// F32 first. The result keeps the projection dtype; [`RouterConfig::route`]
+/// casts to F32 itself.
 ///
 /// The F32 projection is the same rank-2 product as
 /// [`crate::operations::linear`]: `reshape(x, [-1, I]) · W + b`, restored to
@@ -529,9 +529,8 @@ fn prune_groups<B: Backend>(
 ///
 /// Returns the shape and dtype errors of [`crate::operations::linear`] for
 /// model-dtype projection. The F32 projection returns a shape error for a
-/// rank-zero input or when its weight does not match the activation width, and the
-/// errors of [`crate::projection::Projection::effective_weight`] for an adapter
-/// that does not fit.
+/// rank-zero input or when its weight does not match the activation width, and an
+/// error naming the adapter for one that does not fit the weight or the batch.
 pub fn router_logits<'a, B: Backend, const D: usize>(
     input: Tensor<B, D>,
     router: impl Into<ProjectionRef<'a, B>>,
@@ -559,13 +558,13 @@ pub fn router_logits<'a, B: Backend, const D: usize>(
                 ));
             }
             let rows = crate::operations::leading_rows("moe.router.input", &shape)?;
-            let mut logits = input
-                .cast(DType::F32)
-                .reshape([rows, width])
-                .matmul(router.effective_weight_in(DType::F32)?);
+            router.fit_adapters(&input.device(), &shape, experts)?;
+            let states = input.cast(DType::F32).reshape([rows, width]);
+            let mut logits = states.clone().matmul(weight.cast(DType::F32));
             if let Some(bias) = &router.bias {
                 logits = logits + bias.val().cast(DType::F32).unsqueeze();
             }
+            let logits = router.add_adapters(logits, states);
             shape[D - 1] = experts;
             Ok(logits.reshape(shape))
         }

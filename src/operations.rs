@@ -500,9 +500,10 @@ pub(crate) fn depthwise_conv1d<B: Backend>(
 /// Applies a projection without dequantizing a packed weight up front.
 ///
 /// Accepts a [`Projection`] or Burn's [`burn::nn::Linear`] by reference. Every
-/// active adapter of a [`Projection`] adds `((x D) · s) U` to `x W + b`, in
+/// active adapter of a [`Projection`] adds `((x D) · s g) U` to `x W + b`, in
 /// attachment order and in the activation dtype; without one, the matrix product
-/// and the bias are the only tensor arithmetic.
+/// and the bias are the only tensor arithmetic. Adapters with a scale per batch
+/// row need the batch as the leading axis of a `[batch, .., width]` input.
 ///
 /// Full-precision weights take the ordinary backend matmul path. A `QFloat`
 /// weight reaches the backend's quantized matmul dispatch, which CubeCL can
@@ -528,8 +529,8 @@ pub(crate) fn depthwise_conv1d<B: Backend>(
 /// on CubeCL backends, and (on Metal builds with CubeCL autotuning compiled in)
 /// any packed weight; and [`Error::Configuration`] when the operands live on
 /// different devices. An active adapter that has a non-finite scale, does not fit
-/// the weight, or differs from the activations in dtype or device is reported in
-/// the same way, by adapter name.
+/// the weight or the batch rows, or differs from the activations in dtype or
+/// device is reported in the same way, by adapter name.
 ///
 /// Packed weights are inference-only in Burn 0.21: its autodiff backend cannot
 /// differentiate even the activation input of a frozen packed projection. This
@@ -634,10 +635,9 @@ pub fn linear<'a, B: Backend, const D: usize>(
         }
     }
     let rows = leading_rows("linear.input", &output_shape)?;
-    output_shape[D - 1] = weight_output;
-
     let flattened = input.reshape([rows, input_width]);
-    projection.validate_adapters(&flattened, weight_output)?;
+    projection.validate_adapters(&flattened, &output_shape, weight_output)?;
+    output_shape[D - 1] = weight_output;
     let adapter_input = projection.is_adapted().then(|| flattened.clone());
     let single_rows = packed_rows_need_single_row_products(
         weight.dtype(),

@@ -98,21 +98,23 @@ fn factors_are_the_only_parameters() {
     assert_eq!(Module::<B>::num_params(&style), 2 * (6 + 5));
     assert_eq!(
         style.to_string(),
-        "LowRank {name: style, rank: 2, scale: 0.25, params: 22}"
+        "LowRank {name: style, rank: 2, scale: 0.25, strength: 1, params: 22}"
     );
 }
 
-/// A record restores factors, identities, the exact scale and the name into any adapter.
+/// A record restores factors, identities, the exact multipliers and the name into any adapter.
 #[test]
-fn records_keep_the_scale_and_the_name() {
+fn records_keep_the_multipliers_and_the_name() {
     let device = Default::default();
-    let saved = adapter::<B>("Stil \u{e4}ndern", [6, 2, 5], 1.0 / 3.0, 1.0);
+    let mut saved = adapter::<B>("Stil \u{e4}ndern", [6, 2, 5], 1.0 / 3.0, 1.0);
+    saved.strength = 0.7;
     let recorder = BinBytesRecorder::<FullPrecisionSettings>::default();
     let bytes = recorder.record(saved.clone().into_record(), ()).unwrap();
     let restored = adapter::<B>("other", [6, 2, 5], 1.0, 9.0)
         .load_record(recorder.load(bytes, &device).unwrap());
     assert_eq!(restored.name, saved.name);
     assert_eq!(restored.scale.to_bits(), saved.scale.to_bits());
+    assert_eq!(restored.strength.to_bits(), saved.strength.to_bits());
     assert_eq!(
         (restored.down.id, restored.up.id),
         (saved.down.id, saved.up.id)
@@ -126,7 +128,7 @@ fn records_keep_the_scale_and_the_name() {
     // Half precision rounds the factors but not the scale.
     let recorder = BinBytesRecorder::<HalfPrecisionSettings>::default();
     let bytes = recorder.record(saved.clone().into_record(), ()).unwrap();
-    let rounded: LowRank<B> = recorder.load(bytes, &device).unwrap();
+    let rounded: LowRankRecord<B> = recorder.load(bytes, &device).unwrap();
     assert_ne!(rounded.down.val().into_data(), saved.down.val().into_data());
     assert_eq!(rounded.scale.to_bits(), saved.scale.to_bits());
 }

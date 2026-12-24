@@ -1081,11 +1081,11 @@ fn router_projections_apply_adapters_at_either_precision() {
             .expect("projection")
             .into_data()
     );
-    let wide = |tensor: Tensor<TestBackend, 2>| tensor.cast(DType::F32);
-    let style = &router.adapters[0];
-    let update = (wide(style.down.val()) * 0.5).matmul(wide(style.up.val()));
-    let merged = wide(router.weight.val()) + update;
-    let expected = wide(input.clone()).matmul(merged).into_data();
+    // F32 routing converts everything first; nothing is rounded to F16 in between.
+    let wide = router.clone().map(&mut Cast(DType::F32));
+    let expected = crate::operations::linear(input.clone().cast(DType::F32), &wide)
+        .expect("F32 projection")
+        .into_data();
     let fp32 = router_logits(input.clone(), &router, RouterProjectionPrecision::Fp32);
     assert_eq!(fp32.expect("fp32").into_data(), expected);
 
@@ -1096,6 +1096,44 @@ fn router_projections_apply_adapters_at_either_precision() {
     ] {
         let error = router_logits(input.clone(), &router, precision).expect_err("NaN scale");
         assert!(error.to_string().contains("adapter.style.scale"), "{error}");
+    }
+}
+
+/// Batch rows route with their own adapter weights, unrounded in the F32 projection.
+#[test]
+fn router_projections_weigh_adapters_per_row() {
+    use crate::projection::test_support::{Cast, adapter, matrix, plain};
+    use burn::module::Module;
+    let weights = [0.1, 0.0, -1.7];
+    let mut router = plain::<TestBackend>([6, 4], false);
+    router.adapters.push(adapter("style", [6, 2, 4], 0.7, 1.0));
+    let mut router = router.map(&mut Cast(DType::F16));
+    let single = router.clone();
+    router.adapters[0]
+        .set_row_weights(&weights)
+        .expect("weights");
+    let input = matrix::<TestBackend>(6, 6, 0.4)
+        .cast(DType::F16)
+        .reshape([3, 2, 6]);
+    for precision in [
+        RouterProjectionPrecision::ModelDtype,
+        RouterProjectionPrecision::Fp32,
+    ] {
+        let logits = router_logits(input.clone(), &router, precision).expect("batch");
+        for (row, weight) in weights.into_iter().enumerate() {
+            let mut alone = single.clone();
+            alone.adapters[0].strength = weight;
+            let expected =
+                router_logits(input.clone().narrow(0, row, 1), &alone, precision).expect("row");
+            assert_eq!(
+                logits.clone().narrow(0, row, 1).into_data(),
+                expected.into_data(),
+                "{precision:?}, row {row}"
+            );
+        }
+        // A token list does not say which rows its tokens belong to.
+        let flat = input.clone().reshape([6, 6]);
+        assert!(router_logits(flat, &router, precision).is_err());
     }
 }
 

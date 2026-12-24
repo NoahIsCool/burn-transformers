@@ -69,6 +69,7 @@ use crate::{
         RouterScoring, RoutingPolicy, ScoringOrder, SparseMoe, SparseMoeConfig, SparseMoeOutput,
         dispatch_routed_experts, router_logits,
     },
+    projection::rows::flattened_rows,
 };
 
 use super::super::{DeepseekScoringFunction, DeepseekTopKMethod, DeepseekV2Config};
@@ -274,6 +275,7 @@ impl<B: Backend> DeepseekV2Moe<B> {
             )
         })?;
         let input_dtype = input.dtype();
+        let token_rows = flattened_rows(&self.routed.routed, [batch, sequence], &input.device());
         let flat_input = input.clone().reshape([tokens, hidden]);
         let mut logits = router_logits(
             input.clone(),
@@ -297,7 +299,11 @@ impl<B: Backend> DeepseekV2Moe<B> {
             Some(decision.non_finite_tokens),
             experts,
             RoutedExpertPrecision::uniform(ROUTER_DTYPE),
-            |expert, rows| self.routed.routed[expert].forward(rows),
+            |expert, input, tokens| {
+                tokens
+                    .view(&self.routed.routed[expert], token_rows.as_ref())?
+                    .forward(input)
+            },
         )?;
         let mut routed_hidden = dispatch
             .hidden_state

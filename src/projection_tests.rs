@@ -247,16 +247,11 @@ fn effective_weight_is_the_stored_matrix_or_the_dense_sum() {
     // Conversion happens before the sum, so F16 storage does not round it.
     let half = projection.map(&mut Cast(DType::F16));
     assert_eq!(half.effective_weight().unwrap().dtype(), DType::F16);
-    let widened = ProjectionRef::from(&half)
-        .effective_weight_in(DType::F32)
-        .unwrap();
-    assert_eq!(widened.dtype(), DType::F32);
-    let mut expected = half.weight.val().cast(DType::F32);
     for adapter in &half.adapters {
         let down = adapter.down.val().cast(DType::F32) * adapter.scale;
-        expected = expected + down.matmul(adapter.up.val().cast(DType::F32));
+        let expected = down.matmul(adapter.up.val().cast(DType::F32));
+        assert_eq!(adapter.delta(DType::F32).into_data(), expected.into_data());
     }
-    assert_eq!(widened.into_data(), expected.into_data());
 }
 
 /// Conversions move lazy parameters, identities and layout mappers without touching them.
