@@ -1,0 +1,324 @@
+//! What a layer has to provide to become part of a model.
+
+use core::fmt::Debug;
+
+use burn::{
+    module::{Module, ModuleDisplay},
+    tensor::{
+        Tensor,
+        backend::{Backend, BackendTypes},
+    },
+};
+
+use crate::{
+    Error, Result,
+    cache::CacheConfig,
+    intervention::{Layer, LayerStep, PointInfo},
+};
+
+/// A layer that treats every token on its own.
+///
+/// Sparse autoencoders, transcoders, steering vectors, low-rank edits, and
+/// adapters are such layers. Because no token depends on another, the same code
+/// serves the stateless pass and cached generation.
+///
+/// Derive `Module` for the type, implement [`Self::forward`], and add it with
+/// [`ExtendedModel`](super::ExtendedModel); its [module](super) shows a complete
+/// one. Every token layer also is a [`SequenceLayer`] without a state.
+pub trait TokenLayer: Module<<Self as TokenLayer>::Backend> + ModuleDisplay + 'static {
+    /// The backend of the layer and of the model that takes it, `B` for a `Layer<B>`.
+    type Backend: Backend;
+
+    /// Points that [`Self::forward`] emits with [`LayerStep::apply`], in emission order.
+    ///
+    /// Name them with [`Layer::point`] or an accessor of `layer`, the address the
+    /// layer gets in the model. The library adds [`Layer::output`] itself.
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        let _ = layer;
+        Vec::new()
+    }
+
+    /// Maps the `[batch, token, channel]` states at the layer's place to their replacement.
+    ///
+    /// The result has the same shape. Entries of padding (see [`LayerStep::valid`])
+    /// may hold anything; the library zeroes them afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Any error stops the pass, reaches the caller as an
+    /// [`Error::Intervention`](crate::Error::Intervention) that names the layer, and
+    /// leaves a decode state unchanged.
+    fn forward(
+        &self,
+        hidden: Tensor<Self::Backend, 3>,
+        step: &mut LayerStep<'_, '_, Self::Backend>,
+    ) -> Result<Tensor<Self::Backend, 3>>;
+}
+
+/// A layer that may look at earlier tokens, such as attention or a recurrence.
+///
+/// Without a decode cache the layer receives complete sequences and no state. In a
+/// cached pass it receives only the new tokens, and `state` holds what it needs of
+/// the earlier ones. Both ways must give a token the same result:
+///
+/// ```
+/// use burn::{module::{Module, Param}, tensor::{Tensor, backend::Backend}};
+/// use transformers::{
+///     Result, cache::CacheConfig,
+///     extension::{LayerState, LayerStep, SequenceLayer},
+/// };
+///
+/// /// Adds an exponential average `a_t = r a_{t-1} + (1 - r) h_t` of the row's states.
+/// #[derive(Module, Debug)]
+/// struct Trace<B: Backend> {
+///     /// Weight of the average in the residual stream, `[channel]`.
+///     gain: Param<Tensor<B, 1>>,
+///     /// Decay `r` per token.
+///     #[module(skip)]
+///     decay: f64,
+/// }
+///
+/// /// The average after the latest token of every row, `[batch, 1, channel]`.
+/// #[derive(Clone, Debug)]
+/// struct Average<B: Backend>(Tensor<B, 3>);
+///
+/// impl<B: Backend> LayerState for Average<B> {
+///     fn reset(&mut self) -> Result<()> {
+///         self.0 = self.0.zeros_like();
+///         Ok(())
+///     }
+///
+///     fn reorder(&mut self, rows: &[usize]) -> Result<()> {
+///         let rows = Tensor::from_data(
+///             rows.iter().map(|&row| row as i64).collect::<Vec<_>>().as_slice(),
+///             &self.0.device(),
+///         );
+///         self.0 = self.0.clone().select(0, rows);
+///         Ok(())
+///     }
+/// }
+///
+/// impl<B: Backend> SequenceLayer for Trace<B> {
+///     type Backend = B;
+///     type State = Average<B>;
+///
+///     fn new_state(&self, cache: &CacheConfig, device: &B::Device) -> Result<Average<B>> {
+///         let shape = [cache.sequence_count(), 1, self.gain.dims()[0]];
+///         Ok(Average(Tensor::zeros(shape, device)))
+///     }
+///
+///     fn forward(
+///         &self,
+///         hidden: Tensor<B, 3>,
+///         state: Option<&mut Average<B>>,
+///         step: &mut LayerStep<'_, '_, B>,
+///     ) -> Result<Tensor<B, 3>> {
+///         let [batch, tokens, width] = hidden.dims();
+///         let mut average = match &state {
+///             Some(state) => state.0.clone(),
+///             None => Tensor::zeros([batch, 1, width], &hidden.device()),
+///         };
+///         let mut trace = Vec::with_capacity(tokens);
+///         for token in 0..tokens {
+///             let current = hidden.clone().narrow(1, token, 1);
+///             let next = average.clone() * self.decay + current * (1.0 - self.decay);
+///             // Padding leaves the average of its row alone.
+///             average = match step.valid() {
+///                 Some(valid) => {
+///                     let real = valid.clone().narrow(1, token, 1).unsqueeze_dim::<3>(2);
+///                     average.mask_where(real.expand([batch, 1, width]), next)
+///                 }
+///                 None => next,
+///             };
+///             trace.push(average.clone());
+///         }
+///         if let Some(state) = state {
+///             state.0 = average;
+///         }
+///         let gain = self.gain.val().reshape([1, 1, width]);
+///         Ok(hidden + Tensor::cat(trace, 1) * gain)
+///     }
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be added to a model",
+    note = "implement `TokenLayer` for a layer that treats every token on its own, or `SequenceLayer` for one that looks at earlier tokens"
+)]
+pub trait SequenceLayer:
+    Module<<Self as SequenceLayer>::Backend> + ModuleDisplay + 'static
+{
+    /// The backend of the layer and of the model that takes it, `B` for a `Layer<B>`.
+    type Backend: Backend;
+    /// What the layer remembers of earlier tokens during cached generation.
+    type State: LayerState;
+
+    /// Creates the state of `cache.sequence_count()` rows that hold no token yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns the layer's own errors.
+    fn new_state(
+        &self,
+        cache: &CacheConfig,
+        device: &<Self::Backend as BackendTypes>::Device,
+    ) -> Result<Self::State>;
+
+    /// Points that [`Self::forward`] emits, as in [`TokenLayer::activation_points`].
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        let _ = layer;
+        Vec::new()
+    }
+
+    /// Maps the `[batch, token, channel]` states at the layer's place to their replacement.
+    ///
+    /// `state` is `None` when `hidden` holds complete sequences. Otherwise `hidden`
+    /// holds the tokens after those in the state, and the layer adds them to it.
+    /// Rows may hold different numbers of tokens: [`LayerStep::valid`] says which
+    /// entries are real, and a finished row has none, which must not change its
+    /// state. When the pass fails, the library drops the changed state.
+    ///
+    /// # Errors
+    ///
+    /// As for [`TokenLayer::forward`].
+    fn forward(
+        &self,
+        hidden: Tensor<Self::Backend, 3>,
+        state: Option<&mut Self::State>,
+        step: &mut LayerStep<'_, '_, Self::Backend>,
+    ) -> Result<Tensor<Self::Backend, 3>>;
+}
+
+impl<L: TokenLayer> SequenceLayer for L {
+    /// The token layer's backend.
+    type Backend = <L as TokenLayer>::Backend;
+    /// Nothing to remember.
+    type State = ();
+
+    /// Needs no memory for any cache.
+    fn new_state(
+        &self,
+        _cache: &CacheConfig,
+        _device: &<<L as TokenLayer>::Backend as BackendTypes>::Device,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Lists the token layer's points.
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        TokenLayer::activation_points(self, layer)
+    }
+
+    /// Runs the token layer, which has no use for earlier tokens.
+    fn forward(
+        &self,
+        hidden: Tensor<<L as TokenLayer>::Backend, 3>,
+        _state: Option<&mut ()>,
+        step: &mut LayerStep<'_, '_, <L as TokenLayer>::Backend>,
+    ) -> Result<Tensor<<L as TokenLayer>::Backend, 3>> {
+        TokenLayer::forward(self, hidden, step)
+    }
+}
+
+/// What a [`SequenceLayer`] remembers of the earlier tokens of every row.
+///
+/// A copy must be independent of the original and cheap: the library copies the
+/// state before each cached pass, so that a failed pass changes nothing. Burn
+/// tensors qualify, because copies share their data until one of them changes.
+///
+/// `()`, options, vectors, and pairs of states are states too, for layers that need
+/// none, several, or a different one per variant of an enum.
+pub trait LayerState: Clone + Debug + Send + 'static {
+    /// Forgets the tokens of every row.
+    ///
+    /// # Errors
+    ///
+    /// Returns the state's own errors.
+    fn reset(&mut self) -> Result<()>;
+
+    /// Gives every row `i` the memory of row `rows[i]`; rows may repeat.
+    ///
+    /// The library has checked that `rows` names one existing row per row.
+    ///
+    /// # Errors
+    ///
+    /// Returns the state's own errors.
+    fn reorder(&mut self, rows: &[usize]) -> Result<()>;
+
+    /// Forgets all but the first `lengths[i]` tokens of every row `i`.
+    ///
+    /// Speculative decoding and rewinding need it. A recurrence cannot run
+    /// backwards, so the default refuses.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cache`] when the state cannot go back.
+    fn truncate(&mut self, lengths: &[usize]) -> Result<()> {
+        let _ = lengths;
+        Err(Error::Cache(
+            "the state of an added layer cannot forget its latest tokens".into(),
+        ))
+    }
+}
+
+impl LayerState for () {
+    /// Nothing to forget.
+    fn reset(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Nothing to move.
+    fn reorder(&mut self, _rows: &[usize]) -> Result<()> {
+        Ok(())
+    }
+
+    /// Nothing to forget.
+    fn truncate(&mut self, _lengths: &[usize]) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Implements [`LayerState`] for a collection by visiting every state in it.
+macro_rules! each_state {
+    ($(#[$doc:meta])* $collection:ident) => {
+        $(#[$doc])*
+        impl<S: LayerState> LayerState for $collection<S> {
+            /// Resets every contained state.
+            fn reset(&mut self) -> Result<()> {
+                self.iter_mut().try_for_each(LayerState::reset)
+            }
+
+            /// Reorders every contained state.
+            fn reorder(&mut self, rows: &[usize]) -> Result<()> {
+                self.iter_mut().try_for_each(|state| state.reorder(rows))
+            }
+
+            /// Truncates every contained state.
+            fn truncate(&mut self, lengths: &[usize]) -> Result<()> {
+                self.iter_mut().try_for_each(|state| state.truncate(lengths))
+            }
+        }
+    };
+}
+
+each_state!(Option);
+each_state!(Vec);
+
+impl<S: LayerState, T: LayerState> LayerState for (S, T) {
+    /// Resets both states.
+    fn reset(&mut self) -> Result<()> {
+        self.0.reset()?;
+        self.1.reset()
+    }
+
+    /// Reorders both states.
+    fn reorder(&mut self, rows: &[usize]) -> Result<()> {
+        self.0.reorder(rows)?;
+        self.1.reorder(rows)
+    }
+
+    /// Truncates both states.
+    fn truncate(&mut self, lengths: &[usize]) -> Result<()> {
+        self.0.truncate(lengths)?;
+        self.1.truncate(lengths)
+    }
+}

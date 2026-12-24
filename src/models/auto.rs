@@ -70,7 +70,7 @@ use crate::{
     architecture::{HookedCausalLanguageModel, HookedModel, StagedModel},
     cache::CacheConfig,
     experiment::HiddenState,
-    intervention::{Hooks, PointInfo, Stack},
+    intervention::{Component, Hooks, PointInfo, Stack},
 };
 
 use super::{
@@ -604,6 +604,22 @@ macro_rules! causal_registry {
                 }
             }
 
+            /// Lists the computations of the selected model that an added layer can replace.
+            ///
+            /// This is the family's own [`HookedModel::components`], which is
+            /// empty for a family that offers none. A family without hooks
+            /// returns the error of [`Self::activation_points`].
+            pub fn components(&self) -> Result<Vec<Component>> {
+                match self {
+                    $(Self::$variant(model) => by_capability!($experiments {
+                        HookedModel::<B>::components(model)
+                    } else {
+                        let _ = model;
+                        Err(self.experiments_unavailable())
+                    }),)+
+                }
+            }
+
             /// Observes or changes activations during the selected model's stateless forward.
             ///
             /// Delegates to the family's [`HookedModel::forward_with_hooks`], so
@@ -945,6 +961,11 @@ impl<B: Backend> HookedModel<B> for AutoCausalLm<B> {
     /// Runs [`AutoCausalLm::activation_points`].
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         AutoCausalLm::activation_points(self)
+    }
+
+    /// Runs [`AutoCausalLm::components`].
+    fn components(&self) -> Result<Vec<Component>> {
+        AutoCausalLm::components(self)
     }
 
     /// Runs [`AutoCausalLm::forward_with_hooks`].
@@ -1337,6 +1358,13 @@ impl<B: Backend> HookedModel<B> for AutoSeq2SeqLm<B> {
     /// Runs [`AutoSeq2SeqLm::activation_points`].
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         AutoSeq2SeqLm::activation_points(self)
+    }
+
+    /// The family's own [`HookedModel::components`].
+    fn components(&self) -> Result<Vec<Component>> {
+        match self {
+            Self::T5(model) => HookedModel::<B>::components(model),
+        }
     }
 
     /// Runs [`AutoSeq2SeqLm::forward_with_hooks`].

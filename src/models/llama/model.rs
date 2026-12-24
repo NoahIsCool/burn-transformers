@@ -181,21 +181,23 @@ impl<B: Backend> LlamaDecoderLayer<B> {
         let layer = Layer::decoder(index);
         let input = self.input_norm(&self.attention_norm, residual);
         let input = hooks.apply(layer.attention_input(), input)?;
-        let mut projection = self.self_attn.project_self(input)?;
-        if self.schedule.rotary {
-            let angles = keys
-                .angles(index)
-                .ok_or_else(|| missing_rotary_tables(&LABELS))?;
-            rotate(&mut projection, angles)?;
-        }
-        let output = keys.attend(
-            index,
-            &self.self_attn,
-            projection,
-            layer.self_attention(),
-            hooks,
-        )?;
-        let output = self.output_norm(&self.attention_norm, output);
+        let output = hooks.around(layer.attention(), input, |input, hooks| {
+            let mut projection = self.self_attn.project_self(input)?;
+            if self.schedule.rotary {
+                let angles = keys
+                    .angles(index)
+                    .ok_or_else(|| missing_rotary_tables(&LABELS))?;
+                rotate(&mut projection, angles)?;
+            }
+            let output = keys.attend(
+                index,
+                &self.self_attn,
+                projection,
+                layer.self_attention(),
+                hooks,
+            )?;
+            Ok(self.output_norm(&self.attention_norm, output))
+        })?;
         hooks.apply(layer.attention_output(), output)
     }
 
@@ -208,8 +210,10 @@ impl<B: Backend> LlamaDecoderLayer<B> {
     ) -> Result<Tensor<B, 3>> {
         let input = self.input_norm(&self.mlp_norm, hidden);
         let input = hooks.apply(layer.mlp_input(), input)?;
-        let output = self.mlp.forward_with_hooks(input, layer, hooks)?;
-        let output = self.output_norm(&self.mlp_norm, output);
+        let output = hooks.around(layer.mlp(), input, |input, hooks| {
+            let output = self.mlp.forward_with_hooks(input, layer, hooks)?;
+            Ok(self.output_norm(&self.mlp_norm, output))
+        })?;
         hooks.apply(layer.mlp_output(), output)
     }
 
@@ -250,10 +254,13 @@ impl<B: Backend> DecoderBlock<B> for LlamaDecoderLayer<B> {
     ) -> Result<Tensor<B, 3>> {
         let layer = Layer::decoder(index);
         let residual = hooks.apply(layer.residual_pre(), hidden)?;
-        let attention = self.attention_branch(residual.clone(), index, keys, hooks)?;
-        let hidden = residual + attention;
-        let mlp = self.mlp_branch(hidden.clone(), layer, hooks)?;
-        hooks.apply(layer.residual_post(), hidden + mlp)
+        let hidden = hooks.around(layer.block(), residual, |residual, hooks| {
+            let attention = self.attention_branch(residual.clone(), index, keys, hooks)?;
+            let hidden = residual + attention;
+            let mlp = self.mlp_branch(hidden.clone(), layer, hooks)?;
+            Ok(hidden + mlp)
+        })?;
+        hooks.apply(layer.residual_post(), hidden)
     }
 
     /// Returns the layer's global or sliding-window rule.

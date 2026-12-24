@@ -23,7 +23,7 @@ pub use spec::{
 };
 pub use traits::{
     ArchitectureConfig, CausalLanguageModel, DecodeState, HookedCausalLanguageModel, HookedModel,
-    Seq2SeqLanguageModel, StagedModel,
+    MaskedInput, Seq2SeqLanguageModel, StagedModel,
 };
 pub use types::{
     CausalLmInput, CausalLmOutput, DecodeInput, EncoderOutput, ForwardOptions, LogitsSelection,

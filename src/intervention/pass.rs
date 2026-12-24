@@ -209,11 +209,15 @@ impl<B: Backend> PassLayout<B> {
         self.lengths.len()
     }
 
+    /// Returns the number of tokens that the pass adds to every row.
+    pub(super) fn new_tokens(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.rows()).map(|row| self.row_slots(row).map_or(self.columns, occupied_slots))
+    }
+
     /// Returns the number of tokens every row has in the cache after the pass.
     fn lengths_after(&self) -> impl Iterator<Item = usize> + '_ {
-        let lengths = self.lengths.iter().enumerate();
-        lengths
-            .map(|(row, length)| length + self.row_slots(row).map_or(self.columns, occupied_slots))
+        let after = self.lengths.iter().zip(self.new_tokens());
+        after.map(|(cached, new)| cached + new)
     }
 
     /// Returns the largest number of tokens any row has in the cache after the pass.
@@ -221,6 +225,11 @@ impl<B: Backend> PassLayout<B> {
     /// It is the extent of the key axis that actions address in a single pass.
     pub(super) fn context(&self) -> usize {
         self.lengths_after().max().unwrap_or(0)
+    }
+
+    /// Returns which `[batch, slot]` entries hold a token, or `None` when all do.
+    pub(super) fn occupied(&self) -> Option<Tensor<B, 2, Bool>> {
+        self.tokens()?.valid.clone()
     }
 
     /// Returns the conversion of slots to columns, or `None` when they agree.

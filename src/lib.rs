@@ -47,6 +47,7 @@ pub mod delta_net;
 pub(crate) mod division;
 pub mod error;
 pub mod experiment;
+pub mod extension;
 pub mod feed_forward;
 pub mod generation;
 pub mod initialization;
