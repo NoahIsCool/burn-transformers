@@ -1,11 +1,13 @@
 //! Traits implemented by concrete causal and encoder-decoder architectures.
 //!
 //! [`CausalLanguageModel`] and [`Seq2SeqLanguageModel`] cover inference:
-//! stateless forward passes and external decode state. Two further traits
+//! stateless forward passes and external decode state. Further traits
 //! cover experiments, so generic code can inspect and edit any family:
 //!
 //! - [`HookedModel`]: discover activation points and run a complete forward
 //!   pass inside one [`Hooks`] scope.
+//! - [`HookedCausalLanguageModel`]: the same for cached prefill and decode
+//!   passes, which is what generation with hooks runs.
 //! - [`StagedModel`]: run a stack in explicit stages, embedding, block ranges,
 //!   and final normalization, exchanging [`HiddenState`] values between them.
 //!
@@ -269,6 +271,86 @@ pub trait HookedModel<B: Backend> {
         options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Self::Output>;
+}
+
+/// A causal model whose cached passes run hooks.
+///
+/// [`generate_causal_with_hooks`](crate::generation::generate_causal_with_hooks)
+/// drives these methods for a complete generation. Call them directly to run one
+/// pass, or inside [`Hooks::run_passes`] for your own decoding loop.
+///
+/// A cached pass emits the points of [`Self::cached_activation_points`]. Tokens
+/// are addressed by the pass's input columns and attention keys by cache
+/// position, whatever the cache layout (see [`Hooks::run_pass`]). Queries, keys,
+/// and values hold the pass's own tokens and are emitted before the cache is
+/// written: an edited key or value stays in the cache, so every later token
+/// attends to it. Hooks finish before the state is published, and a failing
+/// action leaves the state as it was.
+///
+/// ```
+/// use burn::tensor::{Int, Tensor, backend::Backend};
+/// use transformers::{
+///     CausalLmInput, ForwardOptions, Result, architecture::HookedCausalLanguageModel,
+///     cache::CacheConfig, intervention::{Hooks, Layer},
+/// };
+///
+/// /// Fills a cache with `prompt` whose residual stream after layer `layer` is ablated.
+/// fn ablated_prompt<B: Backend, M: HookedCausalLanguageModel<B>>(
+///     model: &M,
+///     prompt: Tensor<B, 2, Int>,
+///     cache: CacheConfig,
+///     layer: usize,
+/// ) -> Result<M::State> {
+///     let mut state = model.new_decode_state_for(cache, &prompt.device())?;
+///     let mut hooks = Hooks::new();
+///     hooks.edit(Layer::decoder(layer).residual_post(), |hidden| hidden.zeros_like());
+///     let input = CausalLmInput::new(prompt);
+///     model.prefill_with_hooks(input, &mut state, &ForwardOptions::default(), &mut hooks)?;
+///     Ok(state)
+/// }
+/// ```
+pub trait HookedCausalLanguageModel<B: Backend>:
+    CausalLanguageModel<B> + HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>>
+{
+    /// Every activation point a cached pass emits, in emission order.
+    ///
+    /// The points of the stateless pass unless a family documents a difference.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`HookedModel::activation_points`].
+    fn cached_activation_points(&self) -> Result<Vec<PointInfo>> {
+        HookedModel::activation_points(self)
+    }
+
+    /// Runs [`CausalLanguageModel::prefill`] as one pass of `hooks`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the plain call, hook registration errors before
+    /// computation, and [`crate::Error::Intervention`] for failing actions.
+    fn prefill_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>>;
+
+    /// Runs [`CausalLanguageModel::decode`] as one pass of `hooks`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::prefill_with_hooks`], and an error when
+    /// actions are registered but no row has a token, unless the pass belongs
+    /// to a sequence, where its columns count as skipped.
+    fn decode_with_hooks(
+        &self,
+        input: DecodeInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>>;
 }
 
 /// A transformer stack that can be executed in explicit, resumable stages.

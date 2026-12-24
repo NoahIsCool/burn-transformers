@@ -20,13 +20,18 @@
 //! Results return to the caller's `[batch, S]` columns by one gather from the
 //! block extended with a zero slot: column `j = v_k` (the row's `k`-th valid
 //! column) reads slot `c_b + k`, every padded column reads the zero slot, so
-//! padding gets exact zeros. The integer plan is the Verus-verified
+//! padding gets exact zeros. Hooks address the caller's columns too:
+//! [`StepLayout::pass_layout`] tells the hook engine which column each slot
+//! holds. The integer plan is the Verus-verified
 //! `plan_step` in `plan.rs`, which also proves that every row fits the
 //! block, so the per-row plans it composes are called within their contracts.
 
 use burn::tensor::{Bool, Int, Tensor, TensorData, backend::Backend};
 
-use crate::{Error, Result, architecture::bool_tensor_from_values, models::shared::StatefulRows};
+use crate::{
+    Error, Result, architecture::bool_tensor_from_values, intervention::PassLayout,
+    models::shared::StatefulRows,
+};
 
 use super::super::plan::{StepPlanError, plan_step};
 use crate::models::shared::plan::signed_indices;
@@ -182,6 +187,38 @@ impl StepLayout {
     /// Uploads `[batch, Q]` slot flags: `true` where a slot holds a new token.
     pub(super) fn slot_validity<B: Backend>(&self, device: &B::Device) -> Tensor<B, 2, Bool> {
         bool_tensor_from_values(self.valid.clone(), [self.batch, self.block], device)
+    }
+
+    /// Describes the block to the hook engine, which addresses input columns.
+    ///
+    /// Slot `t` of row `b` holds column `offset + t` of a sliced block and
+    /// column `sources[b, t]` of a gathered one. `context` is the number of
+    /// cache positions `max_b (L_b + n_b)` after the step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] for indices beyond `i64`.
+    pub(super) fn pass_layout<B: Backend>(
+        &self,
+        context: usize,
+        device: &B::Device,
+    ) -> Result<PassLayout<B>> {
+        let dense = self.is_dense();
+        if dense && self.block == self.sequence {
+            return Ok(PassLayout::dense(self.sequence, context));
+        }
+        let columns = match &self.source {
+            BlockSource::Slice { offset } => (0..self.batch)
+                .flat_map(|_| *offset..*offset + self.block)
+                .collect(),
+            BlockSource::Gather { sources } => sources.clone(),
+        };
+        PassLayout::compacted(
+            self.sequence,
+            context,
+            int_tensor(&columns, [self.batch, self.block], device)?,
+            (!dense).then(|| self.slot_validity(device)),
+        )
     }
 
     /// Cuts the `[batch, Q]` token block, with token 0 in every padding slot.

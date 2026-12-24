@@ -435,26 +435,100 @@ fn entirely_negative_infinity_scores_have_finite_zero_pattern() {
     }
 }
 
-/// Requesting unavailable native scores fails before any action can observe or edit tensors.
+/// A score or pattern request evaluates the eager graph for that call, whatever kernel is configured.
 #[test]
-fn native_score_requests_fail_before_any_callback() {
+fn score_requests_evaluate_the_eager_graph_for_that_call() {
     let device = Default::default();
-    let module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
+    let native = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
         .init::<Flex>(&device)
         .unwrap();
+    // Burn draws a parameter on its first read; both modules must share the drawn weight.
+    let _drawn = native.o_proj.weight.val();
+    let mut eager = native.clone();
+    eager.precision_mode = AttentionPrecisionMode::EagerFp32Softmax;
     let points = Layer::decoder(0).self_attention();
+    let run = |module: &GroupedQueryAttention<Flex>, edit: bool| {
+        let mut hooks = Hooks::new();
+        if edit {
+            hooks.edit(points.scores(), |scores| scores * 3.0);
+        }
+        let scores = hooks.capture(points.scores());
+        let pattern = hooks.capture(points.pattern());
+        let output = hooks
+            .run(module.activation_points(points), |hooks| {
+                module.attend_with_hooks(projection(), None, None, true, points, hooks)
+            })
+            .unwrap();
+        [
+            values(output),
+            values(hooks.get(&scores).unwrap()),
+            values(hooks.get(&pattern).unwrap()),
+        ]
+    };
+    assert_eq!(run(&native, false), run(&eager, false));
+    let edited = run(&native, true);
+    assert_eq!(edited, run(&eager, true));
+    assert_ne!(edited, run(&native, false));
+    assert_eq!(
+        native.precision_mode,
+        AttentionPrecisionMode::BackendDefault
+    );
+}
+
+/// Attention with learned sinks lists and emits the probability each query gives its sink.
+#[test]
+fn sink_probability_is_the_mass_missing_from_the_pattern() {
+    use burn::module::Param;
+    let device = Default::default();
+    let mut module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
+        .with_attention_sinks(true)
+        .init::<Flex>(&device)
+        .unwrap();
+    // One learned sink logit per head.
+    module.sinks = Some(Param::from_tensor(Tensor::from_floats(
+        [0.5, -0.25],
+        &device,
+    )));
+    let points = Layer::decoder(0).self_attention();
+    let catalog = module.activation_points(points);
+    assert_eq!(catalog.len(), 7);
+    assert_eq!(catalog[5], points.sink_probability().info());
+    assert_eq!(catalog[6], points.head_context().info());
+
     let mut hooks = Hooks::new();
-    let query = hooks.capture(points.query());
-    hooks.edit(points.scores(), |_| {
-        panic!("unsupported graph must fail first")
-    });
+    let probability = hooks.capture(points.sink_probability());
+    let pattern = hooks.capture(points.pattern());
+    hooks
+        .run(catalog.clone(), |hooks| {
+            module.attend_with_hooks(projection(), None, None, false, points, hooks)
+        })
+        .unwrap();
+    let probability = values(hooks.get(&probability).unwrap());
+    // Query [1, 0] scores keys [1, 0] and [0, 1] with [1, 0] / sqrt(2); the sink's logit is 0.5.
+    let [first, second, sink] = [0.5_f32.sqrt(), 0.0, 0.5].map(f32::exp);
+    assert!((probability[0] - sink / (first + second + sink)).abs() < 1e-6);
+    let pattern = values(hooks.get(&pattern).unwrap());
+    for (row, probability) in pattern.chunks(2).zip(probability) {
+        assert!((row.iter().sum::<f32>() + probability - 1.0).abs() < 1e-6);
+    }
+
+    // The point alone is enough to materialize the graph, and it can only be observed.
+    let mut hooks = Hooks::new();
+    let alone = hooks.capture(points.sink_probability());
+    hooks
+        .run(catalog.clone(), |hooks| {
+            module.attend_with_hooks(projection(), None, None, false, points, hooks)
+        })
+        .unwrap();
+    assert_eq!(hooks.get(&alone).unwrap().dims(), [1, 2, 2]);
+    let mut hooks = Hooks::new();
+    hooks.edit(points.sink_probability(), |probability| probability * 0.0);
     let error = hooks
-        .run(points.all(), |hooks| {
-            module.attend_with_hooks(projection(), None, None, true, points, hooks)
+        .run(catalog, |hooks| {
+            module.attend_with_hooks(projection(), None, None, false, points, hooks)
         })
         .unwrap_err();
-    assert!(error.to_string().contains("EagerFp32Softmax"));
-    assert!(hooks.get(&query).is_err());
+    assert!(matches!(error, Error::Intervention { .. }), "{error}");
 }
 
 /// Structural pattern transforms run with empty hooks and appear unchanged in subsequent captures.
@@ -544,9 +618,9 @@ fn structural_pattern_preserves_masks_and_checks_shape() {
     assert_eq!(values(actual), values(expected));
 }
 
-/// Execution validity affects native queries without observers but materialized patterns require eager attention.
+/// Execution validity acts without observers, and a declared pattern mask materializes the pattern.
 #[test]
-fn point_validity_runs_without_observers_and_keeps_precision_explicit() {
+fn point_validity_runs_without_observers_and_materializes_declared_patterns() {
     use crate::intervention::PointValidity;
     let device = Default::default();
     let module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
@@ -577,20 +651,19 @@ fn point_validity_runs_without_observers_and_keeps_precision_explicit() {
         )
         .unwrap()
     };
-    let error = Hooks::new()
-        .run_with_validity(points.all(), vec![validity()], |hooks| {
-            module.attend_with_hooks(projection(), None, None, false, points, hooks)
-        })
-        .unwrap_err();
-    assert!(error.to_string().contains("EagerFp32Softmax"));
-    let mut module = module;
-    module.precision_mode = AttentionPrecisionMode::EagerFp32Softmax;
-    let output = Hooks::new()
-        .run_with_validity(points.all(), vec![validity()], |hooks| {
-            module.attend_with_hooks(projection(), None, None, false, points, hooks)
-        })
-        .unwrap();
-    assert_eq!(values(output), vec![0.; 8]);
+    for precision in [
+        AttentionPrecisionMode::BackendDefault,
+        AttentionPrecisionMode::EagerFp32Softmax,
+    ] {
+        let mut module = module.clone();
+        module.precision_mode = precision;
+        let output = Hooks::new()
+            .run_with_validity(points.all(), vec![validity()], |hooks| {
+                module.attend_with_hooks(projection(), None, None, false, points, hooks)
+            })
+            .unwrap();
+        assert_eq!(values(output), vec![0.; 8]);
+    }
 }
 
 #[cfg(feature = "autodiff")]

@@ -537,11 +537,7 @@ fn rejected_calls_leave_the_state_unchanged() {
             &options,
         )
         .unwrap();
-    let attentions = ForwardOptions {
-        attentions: true,
-        ..ForwardOptions::default()
-    };
-    let calls: [(CausalLmInput<B>, &ForwardOptions, &str); 4] = [
+    let calls: [(CausalLmInput<B>, &ForwardOptions, &str); 3] = [
         (
             input(ints([[1], [2]]), Some(mask([[true], [false]])), None),
             &options,
@@ -557,20 +553,12 @@ fn rejected_calls_leave_the_state_unchanged() {
             &options,
             "token range",
         ),
-        (
-            input(ints([[1], [2]]), None, None),
-            &attentions,
-            "attention capture",
-        ),
     ];
     for (call, options, context) in calls {
         let error = model.prefill(call, &mut cache, options).unwrap_err();
         assert_eq!(cache.lengths(), [2, 2], "{context} changed the state");
         if context == "token range" {
             assert!(error.to_string().contains("gemma.input_ids"), "{error}");
-        }
-        if context == "attention capture" {
-            assert!(error.to_string().contains("Gemma"), "{error}");
         }
     }
     let next = decode_step(&model, &mut cache, ints([[5], [6]]));

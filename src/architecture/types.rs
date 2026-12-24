@@ -107,6 +107,55 @@ pub struct DecodeInput<B: Backend> {
     pub token_mask: Option<TokenMask<B>>,
 }
 
+impl<B: Backend> CausalLmInput<B> {
+    /// Wraps `[batch, sequence]` tokens without padding, numbered consecutively.
+    #[must_use]
+    pub fn new(token_ids: Tensor<B, 2, Int>) -> Self {
+        Self {
+            token_ids,
+            token_mask: None,
+            position_ids: None,
+        }
+    }
+
+    /// Marks which tokens are valid; the others are padding.
+    #[must_use]
+    pub fn with_mask(mut self, token_mask: TokenMask<B>) -> Self {
+        self.token_mask = Some(token_mask);
+        self
+    }
+}
+
+impl<B: Backend> DecodeInput<B> {
+    /// Wraps `[batch, step]` tokens without padding that continue every row's positions.
+    #[must_use]
+    pub fn new(token_ids: Tensor<B, 2, Int>) -> Self {
+        Self {
+            token_ids,
+            position_ids: None,
+            token_mask: None,
+        }
+    }
+
+    /// Marks which tokens are valid; a row without a valid token keeps its cache unchanged.
+    #[must_use]
+    pub fn with_mask(mut self, token_mask: TokenMask<B>) -> Self {
+        self.token_mask = Some(token_mask);
+        self
+    }
+}
+
+impl<B: Backend> From<DecodeInput<B>> for CausalLmInput<B> {
+    /// Keeps the tensors: a continuation differs from a prompt only in what state it extends.
+    fn from(input: DecodeInput<B>) -> Self {
+        Self {
+            token_ids: input.token_ids,
+            token_mask: input.token_mask,
+            position_ids: input.position_ids,
+        }
+    }
+}
+
 /// Selects which sequence positions are projected to vocabulary logits.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

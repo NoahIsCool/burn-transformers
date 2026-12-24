@@ -76,7 +76,7 @@ pub(crate) use geometry::causal_mask_needed;
 use geometry::{HeadLayout, ProjectionFault, projection_fault};
 use widths::{ProjectionWidths, WidthError, projection_widths};
 
-use crate::intervention::{AttentionPoints, Hooks};
+use crate::intervention::{AttentionPoints, Hooks, PointInfo};
 use crate::normalization::RmsNorm;
 use crate::{Error, Result, architecture::TokenMask, normalization::RmsNormConfig, operations};
 
@@ -153,6 +153,12 @@ pub enum QueryKeyNormScope {
 #[serde(rename_all = "snake_case")]
 pub enum AttentionPrecisionMode {
     /// Delegate arithmetic and kernel selection to the active Burn backend.
+    ///
+    /// Fused kernels never materialize scores or probabilities. A call that
+    /// must expose them, because a hook requests either point or a structural
+    /// pattern transform runs, evaluates the graph of [`Self::EagerFp32Softmax`]
+    /// instead; its results agree with the fused kernel's up to rounding.
+    /// Select [`Self::EagerFp32Softmax`] to run one graph with and without hooks.
     #[default]
     BackendDefault,
     /// Materialize scores in the query dtype, run softmax in F32, then cast back.
@@ -407,6 +413,27 @@ pub struct AttentionProjection<B: Backend> {
     pub value: Tensor<B, 4>,
     /// Optional gate shaped like the flattened query-head output.
     pub gate: Option<Tensor<B, 3>>,
+}
+
+impl<B: Backend> AttentionProjection<B> {
+    /// Emits the query, key, and value points and returns the possibly edited projection.
+    ///
+    /// Every tensor holds the executing pass's own tokens. A cached model calls
+    /// this *before* it stores keys and values, so that an edit is what later
+    /// tokens attend to, then reads its cache and continues with
+    /// [`GroupedQueryAttention::attend_cached_with_hooks`]. A stateless model
+    /// calls [`GroupedQueryAttention::attend_with_hooks`], which does both.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the registered actions, and
+    /// [`Error::Configuration`] outside a hook scope.
+    pub fn with_hooks(mut self, points: AttentionPoints, hooks: &mut Hooks<'_, B>) -> Result<Self> {
+        self.query = hooks.apply(points.query(), self.query)?;
+        self.key = hooks.apply(points.key(), self.key)?;
+        self.value = hooks.apply(points.value(), self.value)?;
+        Ok(self)
+    }
 }
 
 /// Checkpoint-compatible grouped-query attention projections.
@@ -693,6 +720,21 @@ impl<B: Backend> GroupedQueryAttention<B> {
         self.project_heads(Tensor::cat(contexts, 2), gate)
     }
 
+    /// Lists the points this attention emits at `points`, in emission order.
+    ///
+    /// The six of [`AttentionPoints::all`], and
+    /// [`AttentionPoints::sink_probability`] after the pattern when the module
+    /// has learned sinks. Every precision mode supports all of them.
+    #[must_use]
+    pub fn activation_points(&self, points: AttentionPoints) -> Vec<PointInfo> {
+        let mut catalog = points.all();
+        if self.sinks.is_some() {
+            let context = catalog.len() - 1;
+            catalog.insert(context, points.sink_probability().info());
+        }
+        catalog
+    }
+
     /// Evaluates attention with selected Q/K/V, score, pattern, or head edits.
     ///
     /// Q/K/V points observe the supplied projection: after any normalization
@@ -701,14 +743,15 @@ impl<B: Backend> GroupedQueryAttention<B> {
     /// `[batch, query_head, query_token, head_dim]` before the output gate and
     /// projection. These points preserve the configured attention dispatch.
     ///
-    /// Scores and patterns require [`AttentionPrecisionMode::EagerFp32Softmax`]
-    /// because backend-native kernels do not expose a portable intermediate
-    /// arithmetic graph. Scores are scaled and softcapped, before exclusion
-    /// masks and additive bias, as `[batch, query_head, query_token, key_token]`.
-    /// Patterns follow softmax and the cast back to the query dtype. With
-    /// attention sinks the pattern excludes the dropped sink column, so its rows
-    /// sum to `1 - p_sink`. Selecting either point materializes the full
-    /// quadratic score plane; callers must provision memory for it.
+    /// Scores are scaled and softcapped, before exclusion masks and additive
+    /// bias, as `[batch, query_head, query_token, key_token]`. Patterns follow
+    /// softmax and the cast back to the query dtype. With attention sinks the
+    /// pattern excludes the dropped sink column, so its rows sum to
+    /// `1 - p_sink`. Requesting either point evaluates this call with the graph
+    /// of [`AttentionPrecisionMode::EagerFp32Softmax`], whatever mode is
+    /// configured, because fused kernels do not expose these intermediates. It
+    /// materializes the full quadratic score plane; callers must provision
+    /// memory for it.
     ///
     /// Pattern edits need not remain normalized or positive, allowing direct
     /// ablation and other experiments. Excluded links are zeroed again after
@@ -719,7 +762,74 @@ impl<B: Backend> GroupedQueryAttention<B> {
     /// a new context. Without requested points, this calls [`Self::attend`].
     /// Model wrappers supply the surrounding [`Hooks::run`] scope; direct
     /// callers should do the same using their supported point catalog.
+    ///
+    /// Keys and values come from the same tokens as the points describe. When
+    /// they come from a cache, use [`AttentionProjection::with_hooks`] on the
+    /// step's own projection and then [`Self::attend_cached_with_hooks`].
     pub fn attend_with_hooks(
+        &self,
+        projection: AttentionProjection<B>,
+        mask: Option<Tensor<B, 4, Bool>>,
+        bias: Option<Tensor<B, 4>>,
+        causal: bool,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        if !hooks.has_work() {
+            return self.attend(projection, mask, bias, causal);
+        }
+        validate_projection(self, &projection, mask.as_ref(), bias.as_ref())?;
+        let projection = projection.with_hooks(points, hooks)?;
+        self.attend_with_transform(projection, mask, bias, causal, points, hooks, None)
+    }
+
+    /// Evaluates attention over assembled keys, emitting scores, pattern, and head context.
+    ///
+    /// The second half of [`Self::attend_with_hooks`] for models with a decode
+    /// cache: the query, key, and value points were already emitted by
+    /// [`AttentionProjection::with_hooks`], and `projection` now holds the
+    /// step's queries with every key and value read back from the cache. Inside
+    /// a cached pass, wrap the call in [`Hooks::with_keys`] so that key
+    /// selections address cache positions instead of storage slots.
+    ///
+    /// ```
+    /// use burn::tensor::{Tensor, backend::Backend};
+    /// use transformers::{
+    ///     Result, attention::{AttentionProjection, GroupedQueryAttention},
+    ///     intervention::{AttentionPoints, Hooks, KeyAxis},
+    /// };
+    ///
+    /// /// One cached step that appends to dense `[batch, kv_heads, time, head_dim]` tensors.
+    /// fn step<B: Backend>(
+    ///     attention: &GroupedQueryAttention<B>,
+    ///     hidden: Tensor<B, 3>,
+    ///     (keys, values): (Tensor<B, 4>, Tensor<B, 4>),
+    ///     points: AttentionPoints,
+    ///     hooks: &mut Hooks<'_, B>,
+    /// ) -> Result<(Tensor<B, 3>, (Tensor<B, 4>, Tensor<B, 4>))> {
+    ///     let step = attention.project_self(hidden)?.with_hooks(points, hooks)?;
+    ///     let keys = Tensor::cat(vec![keys, step.key], 2);
+    ///     let values = Tensor::cat(vec![values, step.value], 2);
+    ///     let projection = AttentionProjection {
+    ///         key: keys.clone(),
+    ///         value: values.clone(),
+    ///         ..step
+    ///     };
+    ///     let output = hooks.with_keys(
+    ///         || Ok(KeyAxis::dense()),
+    ///         |hooks| {
+    ///             attention.attend_cached_with_hooks(projection, None, None, true, points, hooks)
+    ///         },
+    ///     )?;
+    ///     Ok((output, (keys, values)))
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns projection, mask, and bias shape errors and the errors of the
+    /// registered actions.
+    pub fn attend_cached_with_hooks(
         &self,
         projection: AttentionProjection<B>,
         mask: Option<Tensor<B, 4, Bool>>,
@@ -739,9 +849,10 @@ impl<B: Backend> GroupedQueryAttention<B> {
     /// Exclusions are restored before user pattern captures and edits, so those
     /// actions observe the transformed weights actually used by this model.
     ///
-    /// This operation requires [`AttentionPrecisionMode::EagerFp32Softmax`] and
-    /// materializes a full score plane. Use it to implement altered attention
-    /// mathematics in a module, while retaining independent experimental hooks.
+    /// The transform needs the weights, so every call evaluates the graph of
+    /// [`AttentionPrecisionMode::EagerFp32Softmax`] and materializes a full
+    /// score plane. Use it to implement altered attention mathematics in a
+    /// module, while retaining independent experimental hooks.
     #[allow(clippy::too_many_arguments)]
     pub fn attend_with_pattern(
         &self,
@@ -753,6 +864,8 @@ impl<B: Backend> GroupedQueryAttention<B> {
         hooks: &mut Hooks<'_, B>,
         mut transform: impl FnMut(Tensor<B, 4>) -> Result<Tensor<B, 4>>,
     ) -> Result<Tensor<B, 3>> {
+        validate_projection(self, &projection, mask.as_ref(), bias.as_ref())?;
+        let projection = projection.with_hooks(points, hooks)?;
         self.attend_with_transform(
             projection,
             mask,
@@ -764,16 +877,17 @@ impl<B: Backend> GroupedQueryAttention<B> {
         )
     }
 
-    /// Dispatches projected attention while preserving hook order and exclusion masks.
+    /// Evaluates attention after the projection points, preserving hook order and exclusions.
     ///
-    /// Native kernels retain Q/K/V and head-context access without allocating scores.
-    /// Score hooks or a structural pattern transform require eager F32 softmax and
-    /// materialize `[batch, query_head, query_token, key_token]` planes. Edits cannot
+    /// Without a request for scores, patterns, or head contexts the configured
+    /// kernel runs unchanged. Scores, patterns, and a structural transform
+    /// evaluate the eager graph and materialize
+    /// `[batch, query_head, query_token, key_token]` planes. Edits cannot
     /// restore excluded links; excluded pattern entries remain zero.
     #[allow(clippy::too_many_arguments)]
     fn attend_with_transform(
         &self,
-        mut projection: AttentionProjection<B>,
+        projection: AttentionProjection<B>,
         mask: Option<Tensor<B, 4, Bool>>,
         bias: Option<Tensor<B, 4>>,
         causal: bool,
@@ -781,32 +895,15 @@ impl<B: Backend> GroupedQueryAttention<B> {
         hooks: &mut Hooks<'_, B>,
         transform: Option<&mut PatternTransform<'_, B>>,
     ) -> Result<Tensor<B, 3>> {
-        if !hooks.has_work() && transform.is_none() {
+        let needs = |point: PointInfo| hooks.has_work() && hooks.needs_point(point);
+        let materialize = transform.is_some()
+            || needs(points.scores().info())
+            || needs(points.pattern().info())
+            || self.sinks.is_some() && needs(points.sink_probability().info());
+        if !materialize && !needs(points.head_context().info()) {
             return self.attend(projection, mask, bias, causal);
-        }
-        let inspect_scores = hooks.needs_point(points.scores().info());
-        let inspect_pattern = hooks.needs_point(points.pattern().info());
-        let materialize = inspect_scores || inspect_pattern || transform.is_some();
-        let inspect_projection = [points.query(), points.key(), points.value()]
-            .into_iter()
-            .any(|point| hooks.needs_point(point.info()));
-        let inspect_context = hooks.needs_point(points.head_context().info());
-        if !inspect_projection && !materialize && !inspect_context {
-            return self.attend(projection, mask, bias, causal);
-        }
-        if materialize && self.precision_mode != AttentionPrecisionMode::EagerFp32Softmax {
-            return Err(Error::BackendCapability(
-                "attention score/pattern access and structural pattern transforms require AttentionPrecisionMode::EagerFp32Softmax; backend-native kernels have no portable intermediate score graph"
-                    .into(),
-            ));
         }
         validate_projection(self, &projection, mask.as_ref(), bias.as_ref())?;
-        projection.query = hooks.apply(points.query(), projection.query)?;
-        projection.key = hooks.apply(points.key(), projection.key)?;
-        projection.value = hooks.apply(points.value(), projection.value)?;
-        if !materialize && !inspect_context {
-            return self.attend(projection, mask, bias, causal);
-        }
         let AttentionProjection {
             query,
             key,
@@ -864,6 +961,7 @@ impl<B: Backend> GroupedQueryAttention<B> {
             scaled_scores(query, key, scale, self.softcap),
         )?;
         let exclusion = union_exclusions(mask, causal_exclusion(causal, geometry, &device)?);
+        let has_sinks = sinks.is_some();
         let pattern = eager_probabilities(scores, exclusion.as_ref(), bias, sinks);
         let pattern = match transform {
             Some(transform) => apply_pattern_transform(transform, pattern, exclusion.as_ref())?,
@@ -872,6 +970,9 @@ impl<B: Backend> GroupedQueryAttention<B> {
         let pattern = hooks.apply_constrained(points.pattern(), pattern, |pattern| {
             Ok(zero_excluded(pattern, exclusion.as_ref()))
         })?;
+        if has_sinks {
+            hooks.apply_sink_probability(points, &pattern)?;
+        }
         Ok(grouped_mix(pattern, value))
     }
 

@@ -782,6 +782,7 @@ fn chunked_prefill_rejects_invalid_compact_metadata() {
     ] {
         let error = super::prefill_prompt(
             &model,
+            &mut super::Plain,
             request.prompt.clone(),
             &mut state,
             &ForwardOptions::default(),

@@ -128,7 +128,8 @@ pub mod speculative;
 
 pub use causal::{
     CausalGenerationOutput, CausalGenerationRequest, GeneratedSequence, GenerationToken,
-    generate_causal, generate_causal_streaming,
+    generate_causal, generate_causal_streaming, generate_causal_streaming_with_hooks,
+    generate_causal_with_hooks,
 };
 pub use history::TokenHistory;
 pub use random::SplitMix64;
