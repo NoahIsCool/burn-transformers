@@ -226,10 +226,10 @@ impl<'a, B: Backend> Hooks<'a, B> {
     /// the gradient of the loss with respect to the activation at this place in
     /// the order of actions; no model parameter needs to require gradients.
     ///
-    /// In a generation the gradient equals that of one stateless pass, except at
-    /// attention links from a query to later keys. A stateless pass has a gradient
-    /// there although its mask hides the link; a cached pass has no such link, so
-    /// its gradient reads zero.
+    /// The gradient is the first-order effect of an edit at the same place. It is
+    /// zero where an edit has no effect: at padding, and at attention links from a
+    /// query to keys that it may not attend to. In a generation it equals that of
+    /// one stateless pass.
     ///
     /// On a backend without gradients this is [`Self::capture`].
     pub fn capture_with_grad<const D: usize>(
@@ -268,7 +268,9 @@ impl<'a, B: Backend> Hooks<'a, B> {
     /// Capture a complete point of any rank, detached, for catalog-driven tools.
     ///
     /// Read the result with [`Self::get_dynamic`]. For example, capturing every
-    /// point a model lists reproduces a full activation cache:
+    /// point a model lists reproduces a full activation cache. Attention scores
+    /// and patterns grow with the square of the text; for a long one, leave out
+    /// the points whose axes contain [`Axis::Key`].
     ///
     /// ```
     /// use burn::{backend::Flex, tensor::Tensor};
@@ -316,8 +318,8 @@ impl<'a, B: Backend> Hooks<'a, B> {
     ///
     /// Attention scores need the same care on their key axis. They have a defined
     /// value only for keys to which the query may attend; the other entries depend
-    /// on how the text was split into passes, so an edit that compares keys must
-    /// leave them out.
+    /// on how the text was split into passes, so an edit that compares keys, or
+    /// that combines rows of unequal padding, must leave them out.
     pub fn edit<const D: usize>(
         &mut self,
         selection: impl Into<Selection<D>>,
@@ -410,6 +412,10 @@ impl<'a, B: Backend> Hooks<'a, B> {
     /// tokens (and attention keys) it holds, so a capture of one generation
     /// can be replayed into another. A donor for an open selection may be longer
     /// than the sequence turns out to be; reaching a token beyond it is an error.
+    ///
+    /// The donor's first token belongs to the first selected column. A sequence
+    /// that continues a filled cache ([`SequencePlan::after`]) therefore requires
+    /// an explicit token selection.
     pub fn replace<const D: usize>(
         &mut self,
         selection: impl Into<Selection<D>>,
@@ -511,8 +517,10 @@ impl<B: AutodiffBackend> Hooks<'_, B> {
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] for a capture without gradients, a
-    /// handle of another collection, an unavailable capture, or when no gradient
-    /// reached the activation because the loss does not depend on it.
+    /// handle of another collection, or an unavailable capture. A loss that does
+    /// not depend on the activation has a zero gradient there. But if it depends
+    /// on no activation captured with gradients in this run, `gradients` most
+    /// likely belong to another computation, which is an error, too.
     pub fn gradient<const D: usize>(
         &self,
         capture: &Capture<D>,
@@ -525,15 +533,22 @@ impl<B: AutodiffBackend> Hooks<'_, B> {
                 "no gradient was recorded; register the point with capture_with_grad",
             ));
         }
+        let is_reached = |entry: &Entry<'_, B>| match &entry.action {
+            Action::Capture {
+                state: CaptureState::Finished(finished),
+                ..
+            } => finished.any_probe(|probe| probe.grad(gradients).is_some()),
+            _ => false,
+        };
+        if finished.has_parts() && !self.entries.iter().any(is_reached) {
+            return Err(Error::configuration(
+                &point.name,
+                "these gradients reach no activation that this run captured with gradients: either they belong to another computation, or the loss depends on none of these activations and every gradient is zero",
+            ));
+        }
         finished
             .gradient(&point.name, |probe| probe.grad(gradients))?
-            .ok_or_else(|| {
-                Error::configuration(
-                    &point.name,
-                    "no gradient reached the activation; these gradients belong to a loss that does not depend on it",
-                )
-            })?
-            .to_tensor()
+            .and_then(|gradient| gradient.to_tensor())
             .ok_or_else(|| Error::configuration(&point.name, "capture rank mismatch"))
     }
 }
@@ -580,6 +595,103 @@ impl<B: Backend> Hooks<'_, B> {
     /// is the next pass of the sequence. `points` lists the pass's catalog and
     /// `layout` describes how it stores tokens; both are evaluated only when an
     /// action is registered, so passes without hooks pay nothing.
+    ///
+    /// This attention of a custom model gives every token the mean of its row so
+    /// far. Its cache keeps one slot per column, padding included:
+    ///
+    /// ```
+    /// use burn::{backend::Flex, tensor::{Int, Tensor, TensorData}};
+    /// use transformers::{
+    ///     Result,
+    ///     intervention::{Hooks, KeyAxis, Layer, PassLayout, SequencePlan},
+    /// };
+    ///
+    /// type B = Flex;
+    ///
+    /// struct Cache {
+    ///     /// One `[batch, 1, columns, channels]` tensor per call.
+    ///     values: Vec<Tensor<B, 4>>,
+    ///     /// One `[batch, columns]` tensor per call: cache positions, or -1 for padding.
+    ///     positions: Vec<Tensor<B, 2, Int>>,
+    ///     /// Tokens of every row, without padding.
+    ///     lengths: Vec<usize>,
+    /// }
+    ///
+    /// fn attend(
+    ///     hidden: Tensor<B, 3>,
+    ///     valid: &[bool],
+    ///     cache: &mut Cache,
+    ///     hooks: &mut Hooks<'_, B>,
+    /// ) -> Result<Tensor<B, 3>> {
+    ///     let [batch, columns, channels] = hidden.dims();
+    ///     let device = hidden.device();
+    ///     let points = Layer::decoder(0).self_attention();
+    ///
+    ///     // The cache position of every new token.
+    ///     let mut lengths = cache.lengths.clone();
+    ///     let positions = valid.iter().enumerate().map(|(index, &valid)| {
+    ///         let length = &mut lengths[index / columns];
+    ///         *length += usize::from(valid);
+    ///         if valid { *length as i64 - 1 } else { -1 }
+    ///     });
+    ///     let positions = TensorData::new(positions.collect::<Vec<_>>(), [batch, columns]);
+    ///     let new = Tensor::<B, 2, Int>::from_data(positions, &device);
+    ///     let stored = Tensor::cat([&cache.positions[..], &[new.clone()]].concat(), 1);
+    ///
+    ///     let (output, value) = hooks.run_pass(
+    ///         || vec![points.value().info(), points.pattern().info()],
+    ///         || PassLayout::masked(valid, &cache.lengths, &device),
+    ///         |hooks| {
+    ///             // Emit the values before anything stores or reads them.
+    ///             let value = hidden.reshape([batch, 1, columns, channels]);
+    ///             let value = hooks.apply(points.value(), value)?;
+    ///             let values = Tensor::cat([&cache.values[..], &[value.clone()]].concat(), 2);
+    ///             let holds_token = stored.clone().greater_equal_elem(0);
+    ///             let keys = || Ok(KeyAxis::stored(stored.clone(), Some(holds_token.clone())));
+    ///             let output = hooks.with_keys(keys, |hooks| {
+    ///                 // A query reads the keys up to its own position.
+    ///                 let allowed = stored.clone().unsqueeze_dim::<3>(1).float()
+    ///                     - new.clone().unsqueeze_dim::<3>(2).float();
+    ///                 let allowed = allowed.lower_equal_elem(0.0).float()
+    ///                     * holds_token.clone().unsqueeze_dim::<3>(1).float();
+    ///                 let count = allowed.clone().sum_dim(2).clamp_min(1.0);
+    ///                 let pattern = (allowed / count).unsqueeze_dim::<4>(1);
+    ///                 let pattern = hooks.apply(points.pattern(), pattern)?;
+    ///                 Ok(pattern.matmul(values).reshape([batch, columns, channels]))
+    ///             })?;
+    ///             Ok((output, value))
+    ///         },
+    ///     )?;
+    ///
+    ///     // Nothing has failed, so the new tokens may enter the cache.
+    ///     cache.values.push(value);
+    ///     cache.positions.push(new);
+    ///     cache.lengths = lengths;
+    ///     Ok(output)
+    /// }
+    ///
+    /// // Row 0 reads `[pad, 4, 2]` and row 1 reads `[1, 3, 8]`: a prompt, then one token.
+    /// let prompt = Tensor::<B, 3>::from_floats([[[0.0], [4.0]], [[1.0], [3.0]]], &Default::default());
+    /// let token = Tensor::<B, 3>::from_floats([[[2.0]], [[8.0]]], &Default::default());
+    /// let mut cache = Cache { values: Vec::new(), positions: Vec::new(), lengths: vec![0; 2] };
+    ///
+    /// let points = Layer::decoder(0).self_attention();
+    /// let mut hooks = Hooks::<B>::new();
+    /// // The token in column 1 counts double, also for the token that is read later.
+    /// hooks.edit(points.value().tokens(1..2), |value| value * 2.0);
+    /// let links = hooks.capture(points.pattern().query_token(2));
+    /// let catalog = vec![points.value().info(), points.pattern().info()];
+    /// let output = hooks.run_passes(catalog, SequencePlan::new(3), |hooks| {
+    ///     attend(prompt, &[false, true, true, true], &mut cache, hooks)?;
+    ///     attend(token, &[true, true], &mut cache, hooks)
+    /// })?;
+    /// // (2·4 + 2) / 2 and (1 + 2·3 + 8) / 3
+    /// assert_eq!(output.into_data().to_vec::<f32>().unwrap(), [5.0, 5.0]);
+    /// // Keys have the columns of the text, although row 0 stores its token `4` at position 0.
+    /// let links = hooks.get(&links)?.into_data().to_vec::<f32>().unwrap();
+    /// assert_eq!(links[..3], [0.0, 0.5, 0.5]);
+    /// # Ok::<(), transformers::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -642,9 +754,9 @@ impl<B: Backend> Hooks<'_, B> {
     ///
     /// Attention keys are addressed by column too. The pattern is zero wherever a
     /// query may not attend: at later keys, at padding, and at keys that a sliding
-    /// window has evicted. The *scores* there have no defined value. A stateless
-    /// pass computes them before its mask hides them, while a cached pass never
-    /// sees later keys and reads zero.
+    /// window has evicted. The *scores* there have no defined value. A pass
+    /// computes them for all of its keys before its mask hides some, and reads
+    /// zero for keys that it does not hold, such as those of later passes.
     ///
     /// Every pass must use these hooks, and rows must keep their place: a pass
     /// after a model call without hooks is refused, and so is one after a
@@ -1011,7 +1123,8 @@ impl<B: Backend> Hooks<'_, B> {
     /// reapply excluded links after a pattern edit. The constraint receives the
     /// full tensor after any selected slice has been assigned back; it must
     /// preserve shape, dtype, and device. The incoming tensor must already obey
-    /// the invariant. Captures alone do not invoke the constraint.
+    /// the invariant. Detached captures alone do not invoke the constraint; those of
+    /// [`Self::capture_with_grad`] do.
     ///
     /// In a cached pass the constraint sees the tensor as execution stores it.
     pub fn apply_constrained<const D: usize>(
@@ -1020,16 +1133,18 @@ impl<B: Backend> Hooks<'_, B> {
         tensor: Tensor<B, D>,
         constraint: impl FnMut(Tensor<B, D>) -> Result<Tensor<B, D>>,
     ) -> Result<Tensor<B, D>> {
-        self.emit(point, tensor, constraint)
+        self.emit(point, tensor, None, constraint)
     }
 
     /// Applies validity and then every matching action to one activation.
     ///
     /// Conversions to addresses are computed at most once between two edits.
+    /// `read_only` is the reason why the point takes no edits, if it does not.
     fn emit<const D: usize>(
         &mut self,
         point: Point<D>,
         tensor: Tensor<B, D>,
+        read_only: Option<&'static str>,
         mut constraint: impl FnMut(Tensor<B, D>) -> Result<Tensor<B, D>>,
     ) -> Result<Tensor<B, D>> {
         if self.entries.is_empty() && self.validity.is_empty() {
@@ -1051,6 +1166,7 @@ impl<B: Backend> Hooks<'_, B> {
             validity,
             stored,
             addressed: None,
+            read_only,
         };
         for entry in &mut self.entries {
             if entry.point == point.info {
@@ -1068,12 +1184,14 @@ impl<B: Backend> Hooks<'_, B> {
     /// asks for it calls this in every other pass. `shape` and `dtype` are those
     /// that the activation would have had. A capture reads zero in columns that no
     /// pass computes, such as the padding behind the last token, and learns from
-    /// this what else its tensor looks like. The model's own attention does it.
+    /// this what else its tensor looks like. And a selection that `shape` cannot
+    /// hold, such as a head that does not exist, is reported in the first pass
+    /// instead of when its tokens come. The models' own attention does it.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] outside a pass and [`Error::Intervention`]
-    /// for a captured selection outside `shape`.
+    /// for a selection outside `shape`.
     pub fn skip_point<const D: usize>(
         &mut self,
         point: Point<D>,
@@ -1081,8 +1199,8 @@ impl<B: Backend> Hooks<'_, B> {
         dtype: DType,
         device: &B::Device,
     ) -> Result<()> {
-        let unseen = |entry: &Entry<'_, B>| entry.is_unseen() && entry.point == point.info;
-        if !self.entries.iter().any(unseen) {
+        let is_news = |entry: &Entry<'_, B>| !entry.described && entry.point == point.info;
+        if !self.entries.iter().any(is_news) {
             return Ok(());
         }
         let frame = executing(self.scope.as_ref())?.plain_frame();
@@ -1091,7 +1209,7 @@ impl<B: Backend> Hooks<'_, B> {
             device: device.clone(),
         };
         for entry in &mut self.entries {
-            if unseen(entry) {
+            if is_news(entry) {
                 frame.skip(entry, shape, &place)?;
             }
         }
@@ -1143,14 +1261,8 @@ impl<B: Backend> Hooks<'_, B> {
             .sum_dim(3)
             .reshape([batch, heads, queries]);
         let sink = mass.neg().add_scalar(1.0);
-        let name = point.info().name;
-        self.apply_constrained(point, sink, |_| {
-            Err(Error::intervention(
-                &name,
-                "the sink probability is derived from the attention pattern and read-only; edit the pattern or the sink logits instead",
-            ))
-        })
-        .map(|_| ())
+        let reason = "the sink probability is derived from the attention pattern and read-only; edit the pattern or the sink logits instead";
+        self.emit(point, sink, Some(reason), Ok).map(|_| ())
     }
 }
 
@@ -1158,13 +1270,14 @@ impl<B: Backend> Scope<B> {
     /// Whether the executing pass computes elements that the entry selects.
     ///
     /// A single pass serves every action. A pass of a sequence serves those whose
-    /// tokens it holds; see [`is_due`].
+    /// tokens it holds, and those of points without such tokens; see [`is_due`].
     fn holds(&self, entry: &Entry<'_, B>) -> bool {
         let (Some(sequence), Some(layout)) = (&self.sequence, &self.layout) else {
             return true;
         };
-        let (offset, columns) = (sequence.offset(), layout.columns());
-        is_due(&entry.columns, &entry.keys, offset, columns)
+        let tokens = entry.token.map(|_| &entry.columns);
+        let keys = entry.key.map(|_| &entry.keys);
+        is_due(tokens, keys, sequence.offset(), layout.columns())
     }
 
     /// Describes the executing pass for an activation that it stores by address.
@@ -1185,7 +1298,8 @@ impl<B: Backend> Scope<B> {
     ///
     /// Returns [`Error::Intervention`] when a cached pass emits an attention
     /// matrix without declaring its keys or an activation of another number of
-    /// tokens, or when an axis needs a conversion but the point has no batch axis.
+    /// tokens, or when an axis needs a conversion but the point has no batch
+    /// axis, and the errors of [`KeyAxis::check`] and [`KeyAxis::view`].
     fn frame<const D: usize>(
         &self,
         point: &PointInfo,
@@ -1235,9 +1349,10 @@ impl<B: Backend> Scope<B> {
             let Some(keys) = &self.keys else {
                 return Err(Error::intervention(
                     &point.name,
-                    "the model did not declare which cached keys this attention reads",
+                    "the model did not declare which cached keys this attention reads; it must run inside Hooks::with_keys",
                 ));
             };
+            keys.check(slots, layout)?;
             let (extent, columns) = match &self.sequence {
                 Some(sequence) => (
                     frame.offset + layout.columns(),
@@ -1245,7 +1360,7 @@ impl<B: Backend> Scope<B> {
                 ),
                 None => (layout.context(), None),
             };
-            if let Some(view) = keys.view(slots, extent, columns)? {
+            if let Some(view) = keys.view([layout.rows(), slots], extent, columns, device)? {
                 frame.keys = Some(AxisConversion {
                     view: Cow::Owned(view),
                     batch: batch()?,

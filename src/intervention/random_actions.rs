@@ -80,7 +80,8 @@ impl RandomAction {
     ///
     /// In a sequence that continues a cache, an action without a token selection
     /// covers the columns that hooked passes compute. One pass over the `whole`
-    /// text computes them all, so there the same columns are named explicitly.
+    /// text computes them all, so there the same columns are named explicitly. A
+    /// replacement behind a cache must always name them.
     pub(crate) fn register<B: Backend>(
         &self,
         hooks: &mut Hooks<'_, B>,
@@ -106,6 +107,7 @@ impl RandomAction {
         let (point, shape) = self.point.get(text.points);
         let tokens = point.axes.iter().position(Axis::follows_tokens);
         let tokens = tokens.expect("random actions act at token points");
+        let names_tokens = matches!(self.change, Change::Replace) && text.cached > 0;
         let mut slices = Vec::new();
         let mut selected = [0; D];
         for (dimension, (&axis, &extent)) in point.axes.iter().zip(shape).enumerate() {
@@ -116,7 +118,7 @@ impl RandomAction {
                     let end = start + 1 + length.index(extent - start);
                     (start, (!open).then_some(end))
                 }
-                None if whole => (first, None),
+                None if whole || dimension == tokens && names_tokens => (first, None),
                 None => {
                     selected[dimension] = extent - first;
                     continue;

@@ -86,11 +86,6 @@ impl<B: Backend> CaptureState<B> {
             _ => Recording::default(),
         }
     }
-
-    /// Whether a pass of the running scope has already told the shape of the captured point.
-    pub(super) const fn is_described(&self) -> bool {
-        matches!(self, Self::Recording(recording) if recording.is_described())
-    }
 }
 
 /// Registered point selection and action together with scope-local accounting.
@@ -119,6 +114,8 @@ pub(super) struct Entry<'a, B: Backend> {
     pub(super) visited: bool,
     /// Whether any pass of the current scope has emitted the point.
     pub(super) seen: bool,
+    /// Whether any pass of the current scope has told the point's shape, which must hold the selection.
+    pub(super) described: bool,
 }
 
 impl<'a, B: Backend> Entry<'a, B> {
@@ -159,6 +156,7 @@ impl<'a, B: Backend> Entry<'a, B> {
             expected: false,
             visited: false,
             seen: false,
+            described: false,
         }
     }
 
@@ -198,7 +196,9 @@ impl<'a, B: Backend> Entry<'a, B> {
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] for a selection that no pass of the
-    /// planned sequence can hold.
+    /// planned sequence can hold, and there for a replacement without a token
+    /// selection: its first token could be meant for the first column of the
+    /// text or for the first one after the cache.
     pub(super) fn enter(&mut self, sequence: Option<&Sequence<B>>) -> Result<()> {
         let (tokens, keys) = (self.sliced(self.token), self.sliced(self.key));
         self.columns = tokens.clone().unwrap_or(0..OPEN_END);
@@ -231,6 +231,14 @@ impl<'a, B: Backend> Entry<'a, B> {
                     &self.columns,
                     format!(
                         "starts among the {start} columns that were cached before the first hooked pass; their activations are not computed again"
+                    ),
+                ));
+            }
+            if matches!(self.action, Action::Replace(_)) {
+                return Err(Error::configuration(
+                    &self.point.name,
+                    format!(
+                        "{start} columns were cached before the first hooked pass, so the replacement must say which tokens it covers; select them, as in tokens({start}..)"
                     ),
                 ));
             }
@@ -269,16 +277,12 @@ impl<'a, B: Backend> Entry<'a, B> {
         }
     }
 
-    /// Whether this is a capture of a point whose shape no pass of the running scope has told yet.
-    pub(super) const fn is_unseen(&self) -> bool {
-        matches!(&self.action, Action::Capture { state, .. } if !state.is_described())
-    }
-
     /// Releases captured tensors and resets the accounting of the previous scope.
     pub(super) fn release(&mut self) {
         self.expected = false;
         self.visited = false;
         self.seen = false;
+        self.described = false;
         if let Action::Capture { state, .. } = &mut self.action {
             *state = CaptureState::Empty;
         }

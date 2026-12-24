@@ -265,6 +265,60 @@ fn finished_rows_read_zero() {
     }
 }
 
+/// A capture of nothing but padding does not depend on how the prompt is split.
+///
+/// The prompt ends in two columns of padding, and no decode pass follows it. In
+/// chunks of two columns, none of the passes holds any of the selected columns.
+#[test]
+fn padding_reads_zero_whatever_the_chunk_size() {
+    let model = tiny_model(LlamaVariant::Llama, 51);
+    let attention = Layer::decoder(0).self_attention();
+    for chunk in [None, Some(3), Some(2), Some(1)] {
+        let valid = mask([[true, true, true, true, false, false]]);
+        let mut request = request(input(ints([[3, 17, 8, 25, 0, 0]]), Some(valid), None), 1);
+        request.prefill_chunk_size = chunk;
+        let mut hooks = Hooks::new();
+        let residual = hooks.capture(Layer::decoder(0).residual_post().tokens(4..6));
+        let queries = hooks.capture(attention.pattern().tokens(4..6));
+        let keys = hooks.capture(attention.pattern().keys(4..6));
+        let open = hooks.capture(attention.head_context().tokens(4..));
+        generate_causal_with_hooks(&model, request, &mut hooks).unwrap();
+        assert!(hooks.unreached().is_empty(), "chunks of {chunk:?}");
+        let residual = hooks.get(&residual).unwrap();
+        assert_eq!(residual.dims(), [1, 2, 16], "chunks of {chunk:?}");
+        let [queries, keys, open] = [queries, keys, open].map(|read| hooks.get(&read).unwrap());
+        assert_eq!(queries.dims(), [1, 4, 2, 6], "chunks of {chunk:?}");
+        assert_eq!(keys.dims(), [1, 4, 6, 2], "chunks of {chunk:?}");
+        assert_eq!(open.dims(), [1, 4, 2, 4], "chunks of {chunk:?}");
+        let values = [host(residual), host(queries), host(keys), host(open)].concat();
+        assert!(values.iter().all(|&value| value == 0.0));
+    }
+}
+
+/// A selection that no activation can hold fails in the first pass, however late its tokens come.
+#[test]
+fn impossible_heads_are_reported_before_their_tokens_come() {
+    let model = tiny_model(LlamaVariant::Llama, 52);
+    let attention = Layer::decoder(1).self_attention();
+    for point in [
+        attention.query(),
+        attention.scores(),
+        attention.pattern(),
+        attention.head_context(),
+    ] {
+        let mut hooks = Hooks::new();
+        let steps = RefCell::new(0);
+        hooks.observe(Layer::decoder(2).residual_post(), |_| {
+            *steps.borrow_mut() += 1;
+        });
+        hooks.edit(point.tokens(7..).head(4), |heads| heads);
+        let error = generate_causal_with_hooks(&model, request(text(), 4), &mut hooks).unwrap_err();
+        assert!(error.to_string().contains("outside extent 4"), "{error}");
+        drop(hooks);
+        assert_eq!(*steps.borrow(), 0, "the first pass must fail");
+    }
+}
+
 /// Generated tokens continue the explicit positions of the prompt, with and without hooks.
 #[test]
 fn hooked_generations_continue_explicit_positions() {

@@ -61,7 +61,7 @@ fn limits_bound_closed_ends_and_open_starts() {
 fn passes_are_due_for_tokens_whose_keys_exist() {
     let all = 0..OPEN_END;
     // The pass holds columns 4 and 5.
-    let due = |tokens: Range<usize>, keys: Range<usize>| is_due(&tokens, &keys, 4, 2);
+    let due = |tokens: Range<usize>, keys: Range<usize>| is_due(Some(&tokens), Some(&keys), 4, 2);
     assert!(due(all.clone(), all.clone()));
     assert!(due(5..6, all.clone()));
     assert!(!due(0..4, all.clone()));
@@ -70,7 +70,12 @@ fn passes_are_due_for_tokens_whose_keys_exist() {
     assert!(!due(all.clone(), 6..7), "no query can see a later key");
     assert!(!due(6..OPEN_END, 0..1));
     // The addition that finds the end of the pass must not overflow.
-    assert!(is_due(&all, &all, OPEN_END - 1, 5));
+    assert!(is_due(Some(&all), Some(&all), OPEN_END - 1, 5));
+    // A pass without columns, such as an encoder's, holds no token of the sequence.
+    assert!(!is_due(Some(&all), None, 4, 0));
+    assert!(!is_due(None, Some(&all), 0, 0));
+    assert!(is_due(None, None, 4, 0));
+    assert!(is_due(None, Some(&(3..4)), 4, 0));
 }
 
 /// A finished capture is all of a closed selection, or an open one up to the last column.

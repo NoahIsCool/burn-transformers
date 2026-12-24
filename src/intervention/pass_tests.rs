@@ -117,15 +117,43 @@ fn inconsistent_layouts_are_errors() {
     assert!(view.expose(wrong_rows, 0, 1).is_err());
 }
 
-/// Dense keys in address order need no conversion and must fill the addressed axis.
+/// Keys in address order need no conversion; behind them, columns without a key read zero.
 #[test]
-fn dense_keys_are_not_converted() {
-    assert!(KeyAxis::<Cpu>::dense().view(4, 4, None).unwrap().is_none());
-    assert!(KeyAxis::<Cpu>::dense().view(3, 4, None).is_err());
-    assert!(KeyAxis::<Cpu>::dense().view(5, 4, None).is_err());
+fn dense_keys_are_converted_only_before_padding() {
+    let device = Default::default();
+    let dense = KeyAxis::<Cpu>::dense();
+    assert!(dense.view([1, 4], 4, None, &device).unwrap().is_none());
+    let view = dense.view([2, 2], 4, None, &device).unwrap().unwrap();
+    let stored = Tensor::<Cpu, 3>::from_floats([[[1.0, 2.0]], [[3.0, 4.0]]], &device);
+    assert_eq!(
+        read(view.expose(stored, 0, 2).unwrap()),
+        [1.0, 2.0, 0.0, 0.0, 3.0, 4.0, 0.0, 0.0]
+    );
     let positions = grid(&[0, 1, 2], [1, 3]);
     let chronological = KeyAxis::<Cpu>::chronological(positions, None);
-    assert!(chronological.view(3, 3, None).unwrap().is_none());
+    let view = chronological.view([1, 3], 3, None, &device);
+    assert!(view.unwrap().is_none());
+}
+
+/// Dense keys need exactly one slot per cached token in every row; other keys say it themselves.
+#[test]
+fn dense_keys_must_match_the_cached_tokens_of_every_row() {
+    let device = Default::default();
+    let dense = KeyAxis::<Cpu>::dense();
+    // Two rows of three cached tokens each, and two more columns.
+    let layout = PassLayout::dense(2, &[3, 3]);
+    dense.check(5, &layout).unwrap();
+    for slots in [0, 4, 6] {
+        let error = dense.check(slots, &layout).unwrap_err();
+        assert!(matches!(error, Error::Shape { .. }), "{error}");
+    }
+    // Row 1 has one token fewer, so its last slot would be empty.
+    let valid = [true, true, true, false];
+    let ragged = PassLayout::masked(&valid, &[3, 3], &device).unwrap();
+    let error = dense.check(5, &ragged).unwrap_err().to_string();
+    assert!(error.contains("row 1"), "{error}");
+    let stored = KeyAxis::<Cpu>::stored(grid(&[0; 10], [2, 5]), None);
+    stored.check(5, &ragged).unwrap();
 }
 
 /// Dense keys of a padded sequence are read by the column that holds their token.
@@ -134,13 +162,12 @@ fn dense_keys_follow_the_column_table() {
     // Row 0 was `[pad, a, b]` and row 1 `[c, d]` with one more column to come.
     let columns = grid(&[1, 2, 0, 1], [2, 2]);
     let stored = Tensor::<Cpu, 3>::from_floats([[[1.0, 2.0]], [[3.0, 4.0]]], &Default::default());
-    let view = KeyAxis::<Cpu>::dense().view(2, 3, Some(&columns)).unwrap();
+    let device = Default::default();
+    let view = KeyAxis::<Cpu>::dense().view([2, 2], 3, Some(&columns), &device);
     assert_eq!(
-        read(view.unwrap().expose(stored, 0, 2).unwrap()),
+        read(view.unwrap().unwrap().expose(stored, 0, 2).unwrap()),
         [0.0, 1.0, 2.0, 3.0, 4.0, 0.0]
     );
-    // More keys than the table describes cannot be addressed.
-    assert!(KeyAxis::<Cpu>::dense().view(3, 3, Some(&columns)).is_err());
 }
 
 /// Ring slots are read by position, and by prompt column when the prompt was padded.
@@ -155,14 +182,16 @@ fn stored_keys_are_read_by_position_or_prompt_column() {
         [[[[30.0, 10.0, 20.0]]], [[[5.0, 99.0, 99.0]]]],
         &Default::default(),
     );
-    let by_position = keys.view(3, 4, None).unwrap().unwrap();
+    let device = Default::default();
+    let by_position = keys.view([2, 3], 4, None, &device).unwrap().unwrap();
     assert_eq!(
         read(by_position.expose(stored.clone(), 0, 3).unwrap()),
         [0.0, 10.0, 20.0, 30.0, 5.0, 0.0, 0.0, 0.0]
     );
     // Row 1's prompt was `[pad, pad, pad, token]`: its position 0 is column 3.
     let columns = grid(&[0, 1, 2, 3, 3, 3, 3, 3], [2, 4]);
-    let by_column = keys.view(3, 4, Some(&columns)).unwrap().unwrap();
+    let by_column = keys.view([2, 3], 4, Some(&columns), &device);
+    let by_column = by_column.unwrap().unwrap();
     assert_eq!(
         read(by_column.expose(stored, 0, 3).unwrap()),
         [0.0, 10.0, 20.0, 30.0, 0.0, 0.0, 0.0, 5.0]

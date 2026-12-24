@@ -204,19 +204,23 @@ impl<B: Backend> PassLayout<B> {
             .map(|slots| &slots.columns[row * slots.per_row..(row + 1) * slots.per_row])
     }
 
+    /// Returns the number of rows.
+    pub(super) fn rows(&self) -> usize {
+        self.lengths.len()
+    }
+
+    /// Returns the number of tokens every row has in the cache after the pass.
+    fn lengths_after(&self) -> impl Iterator<Item = usize> + '_ {
+        let lengths = self.lengths.iter().enumerate();
+        lengths
+            .map(|(row, length)| length + self.row_slots(row).map_or(self.columns, occupied_slots))
+    }
+
     /// Returns the largest number of tokens any row has in the cache after the pass.
     ///
     /// It is the extent of the key axis that actions address in a single pass.
     pub(super) fn context(&self) -> usize {
-        let after = |(row, length): (usize, &usize)| {
-            length + self.row_slots(row).map_or(self.columns, occupied_slots)
-        };
-        self.lengths
-            .iter()
-            .enumerate()
-            .map(after)
-            .max()
-            .unwrap_or(0)
+        self.lengths_after().max().unwrap_or(0)
     }
 
     /// Returns the conversion of slots to columns, or `None` when they agree.
@@ -249,7 +253,9 @@ impl<B: Backend> PassLayout<B> {
 ///
 /// Models declare it around every attention of a cached pass with
 /// [`Hooks::with_keys`](super::Hooks::with_keys), so that hooks can address the
-/// key axis of scores and patterns by position instead of by cache slot.
+/// key axis of scores and patterns by position instead of by cache slot. The
+/// *cache position* of a token is the number of tokens before it in its row,
+/// without padding: what most models use as position IDs.
 #[derive(Clone, Debug)]
 pub struct KeyAxis<B: Backend>(
     /// How the keys are stored.
@@ -274,6 +280,9 @@ enum Keys<B: Backend> {
 
 impl<B: Backend> KeyAxis<B> {
     /// Slot `k` holds cache position `k` of every row and no slot is empty.
+    ///
+    /// Every row must then have as many cached tokens as there are slots, which
+    /// is checked. A cache that keeps the slots of padding is [`Self::stored`].
     #[must_use]
     pub const fn dense() -> Self {
         Self(Keys::Dense)
@@ -282,7 +291,8 @@ impl<B: Backend> KeyAxis<B> {
     /// Keys in arbitrary storage order, such as a sliding ring.
     ///
     /// `positions` and `valid` are `[batch, keys]`; positions of invalid slots
-    /// are ignored.
+    /// are ignored. A valid slot must name a position that its row has cached.
+    /// The engine relies on it, because checking would read the device back.
     #[must_use]
     pub const fn stored(positions: Tensor<B, 2, Int>, valid: Option<Tensor<B, 2, Bool>>) -> Self {
         Self(Keys::Stored {
@@ -305,7 +315,28 @@ impl<B: Backend> KeyAxis<B> {
         })
     }
 
-    /// Returns the conversion of `slots` key slots to addressed keys, or `None` when they agree.
+    /// Checks dense keys against the tokens that every row has cached after the pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Shape`] when a row has more or fewer tokens than `slots`,
+    /// so that some slot would be empty or hold another position.
+    pub(super) fn check(&self, slots: usize, layout: &PassLayout<B>) -> Result<()> {
+        if !matches!(self.0, Keys::Dense) {
+            return Ok(());
+        }
+        let mut lengths = layout.lengths_after().enumerate();
+        match lengths.find(|(_, length)| *length != slots) {
+            Some((row, length)) => Err(Error::shape(
+                "hooks.pass.keys",
+                format!("{length} dense keys, one per cached token of row {row}"),
+                format!("{slots} keys"),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Returns the conversion of key slots to addressed keys, or `None` when they agree.
     ///
     /// `extent` is the addressed key axis. `columns` maps cache positions to
     /// sequence columns (`[batch, positions]`) where they differ; without it a
@@ -313,16 +344,26 @@ impl<B: Backend> KeyAxis<B> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Shape`] for more dense keys than the addressed axis has,
-    /// or when positions and validity disagree in shape.
+    /// Returns [`Error::Shape`] when positions and validity disagree in shape.
     pub(super) fn view(
         &self,
-        slots: usize,
+        [rows, slots]: [usize; 2],
         extent: usize,
         columns: Option<&Tensor<B, 2, Int>>,
+        device: &B::Device,
     ) -> Result<Option<AxisView<B>>> {
         let (positions, valid, chronological) = match &self.0 {
-            Keys::Dense => return Self::dense_view(slots, extent, columns),
+            Keys::Dense => {
+                // Slot `k` is position `k`, which `check` has confirmed for every row.
+                let coordinates = match columns {
+                    Some(columns) => columns.clone().slice([0..rows, 0..slots]),
+                    None if slots == extent => return Ok(None),
+                    None => Tensor::arange(0..slots as i64, device)
+                        .unsqueeze::<2>()
+                        .expand([rows, slots]),
+                };
+                return AxisView::new(coordinates, None, extent).map(Some);
+            }
             Keys::Stored {
                 positions,
                 valid,
@@ -345,34 +386,6 @@ impl<B: Backend> KeyAxis<B> {
             None => positions,
         };
         AxisView::new(coordinates, valid.clone(), extent).map(Some)
-    }
-
-    /// Returns the conversion of dense keys, whose slot `k` is cache position `k` in every row.
-    fn dense_view(
-        slots: usize,
-        extent: usize,
-        columns: Option<&Tensor<B, 2, Int>>,
-    ) -> Result<Option<AxisView<B>>> {
-        if slots == extent && columns.is_none() {
-            return Ok(None);
-        }
-        let known = columns.map_or([1, extent], Tensor::dims);
-        if slots == 0 || slots > known[1] || slots > extent {
-            return Err(Error::shape(
-                "hooks.pass.keys",
-                format!("at most {extent} dense keys"),
-                format!("{slots} keys"),
-            ));
-        }
-        let Some(columns) = columns else {
-            return Err(Error::shape(
-                "hooks.pass.keys",
-                format!("{extent} dense keys, one for every column"),
-                format!("{slots} keys"),
-            ));
-        };
-        let coordinates = columns.clone().slice([0..known[0], 0..slots]);
-        AxisView::new(coordinates, None, extent).map(Some)
     }
 }
 

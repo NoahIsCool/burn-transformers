@@ -85,14 +85,23 @@ pub(crate) fn is_plannable(range: &Range<usize>, limit: usize) -> bool {
 ///
 /// It must when it holds a selected token and the first selected key exists by
 /// its end: a query cannot attend to a key of a later column, so an earlier pass
-/// has only zeros to offer.
+/// has only zeros to offer. `None` stands for a point without that axis, which
+/// every pass may compute, also one without columns, such as an encoder's.
 pub(crate) fn is_due(
-    tokens: &Range<usize>,
-    keys: &Range<usize>,
+    tokens: Option<&Range<usize>>,
+    keys: Option<&Range<usize>>,
     offset: usize,
     columns: usize,
 ) -> bool {
-    keys.start < offset.saturating_add(columns) && window_part(tokens, offset, columns).is_some()
+    let holds_token = match tokens {
+        Some(tokens) => window_part(tokens, offset, columns).is_some(),
+        None => true,
+    };
+    let key_exists = match keys {
+        Some(keys) => keys.start < offset.saturating_add(columns),
+        None => true,
+    };
+    holds_token && key_exists
 }
 
 /// Returns the columns a finished capture holds, or `None` if the sequence ended before them.

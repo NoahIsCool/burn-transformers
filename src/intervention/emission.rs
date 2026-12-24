@@ -261,6 +261,9 @@ impl<B: Backend> Frame<'_, B> {
 
     /// Notes the shape of an activation that this pass does not compute.
     ///
+    /// Any action thus learns in the first pass that its selection is impossible,
+    /// although its tokens may come much later.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Intervention`] for a selection outside the activation.
@@ -286,6 +289,7 @@ impl<B: Backend> Frame<'_, B> {
         place: &Placement<B>,
     ) -> Result<Option<Block<D>>> {
         let Selected { extents, block } = self.select(entry, shape)?;
+        entry.described = true;
         let joins = self.joins(entry);
         if let Action::Capture { state, .. } = &mut entry.action {
             let place = place.clone();
@@ -375,14 +379,17 @@ pub(super) struct Emission<'f, 's, B: Backend, const D: usize> {
     pub(super) stored: Tensor<B, D>,
     /// The same activation by address, computed at most once between two edits.
     pub(super) addressed: Option<Tensor<B, D>>,
+    /// Why edits are refused, for a point that the model derives from another one.
+    pub(super) read_only: Option<&'static str>,
 }
 
 impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
     /// Applies one registered action to the activation.
     ///
     /// Captures and observers read their selection. Edits replace it, then
-    /// re-apply validity and the point's `constraint`; every failure names the
-    /// point as an intervention error.
+    /// re-apply validity and the point's `constraint`. So do captures with a
+    /// gradient, which is therefore zero wherever an edit has no effect. Every
+    /// failure names the point as an intervention error.
     pub(super) fn apply(
         &mut self,
         entry: &mut Entry<'_, B>,
@@ -393,6 +400,11 @@ impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
         let Some(block) = self.frame.note(entry, shape, &place)? else {
             return Ok(());
         };
+        if let (Some(reason), Action::Edit(_) | Action::Replace(_)) =
+            (self.read_only, &entry.action)
+        {
+            return Err(Error::intervention(&entry.point.name, reason));
+        }
         let joins = self.frame.joins(entry);
         let activation = self
             .addressed()
@@ -437,10 +449,11 @@ impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
                     values: probed.clone().flatten(0, D - 1),
                     probe: Some(probe),
                 });
-                // Adding zero cannot violate validity or the point's invariant.
-                return self
-                    .replace(block.write(activation, probed))
-                    .map_err(|error| misfit(&entry.point.name, error));
+                self.replace(block.write(activation, probed))
+                    .map_err(|error| misfit(&entry.point.name, error))?;
+                // Adding zero changes no value, but an entry that the invariant
+                // sets to zero must not pass a gradient to the probe.
+                return self.constrain(entry, &place, constraint);
             }
             Action::Edit(edit) => edit(selected.flatten(0, D - 1), extents.to_vec(), &block.site)
                 .map_err(|error| {
@@ -495,7 +508,7 @@ impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
         Ok(())
     }
 
-    /// Restores validity and the point's own invariant after an edit.
+    /// Restores validity and the point's own invariant after a change.
     fn constrain(
         &mut self,
         entry: &Entry<'_, B>,

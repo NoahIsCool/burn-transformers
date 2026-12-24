@@ -83,10 +83,7 @@ fn stateless(rows: &Rows, hooks: &mut Hooks<'_, Cpu>) -> Result<Vec<f32>> {
             states[2 * (row * columns + query)] * states[2 * (row * columns + key)] + 1.0
         });
         let excluded = exclusions(batch, columns, columns, &link);
-        let pattern = hooks.apply_constrained(pattern(), scores, |tensor| {
-            Ok(tensor.mask_fill(excluded.clone(), 0.0))
-        })?;
-        let weights = read(pattern);
+        let weights = read(emit_pattern(scores, &excluded, hooks)?);
         let output = (0..batch * columns)
             .map(|index| {
                 let (row, query) = (index / columns, index % columns);
@@ -102,6 +99,27 @@ fn stateless(rows: &Rows, hooks: &mut Hooks<'_, Cpu>) -> Result<Vec<f32>> {
         let _summary = hooks.apply(summary(), totals)?;
         Ok(output)
     })
+}
+
+/// Emits the attention pattern, but only if an action asks for it, as the models' kernels do.
+fn emit_pattern(
+    weights: Tensor<Cpu, 4>,
+    excluded: &Tensor<Cpu, 4, Bool>,
+    hooks: &mut Hooks<'_, Cpu>,
+) -> Result<Tensor<Cpu, 4>> {
+    if hooks.needs_point(pattern().info()) {
+        hooks.apply_constrained(pattern(), weights, |tensor| {
+            Ok(tensor.mask_fill(excluded.clone(), 0.0))
+        })
+    } else {
+        hooks.skip_point(
+            pattern(),
+            weights.dims(),
+            weights.dtype(),
+            &weights.device(),
+        )?;
+        Ok(weights)
+    }
 }
 
 /// Builds `[batch, 1, queries, keys]` weights, zero where `link` is false.
@@ -221,11 +239,8 @@ impl Cache {
                     )),
                 ))
             };
-            let weights = read(hooks.with_keys(keys, |hooks| {
-                hooks.apply_constrained(pattern(), scores, |tensor| {
-                    Ok(tensor.mask_fill(excluded.clone(), 0.0))
-                })
-            })?);
+            let weights =
+                read(hooks.with_keys(keys, |hooks| emit_pattern(scores, &excluded, hooks))?);
             let mut output = vec![0.0; batch * columns];
             for (row, columns_of_row) in slots.iter().enumerate() {
                 for (slot, &column) in columns_of_row.iter().enumerate() {
@@ -399,6 +414,67 @@ fn callbacks_receive_their_place_in_the_sequence() {
     );
     let _output = stateless(&fixture(), &mut hooks).unwrap();
     assert_eq!(seen.take(), expected(&[(0, 3..6, 3)]));
+}
+
+/// Without a token axis a callback gets the columns of its pass, at a source point those of the source.
+#[test]
+fn callbacks_at_other_points_receive_columns_too() {
+    let cross = Layer::decoder(0).cross_attention();
+    let seen = RefCell::new(Vec::new());
+    let mut hooks = Hooks::<Cpu>::new();
+    hooks.observe_at(summary(), |_, site| {
+        seen.borrow_mut()
+            .push(("summary", site.pass, site.columns.clone()));
+    });
+    hooks.observe_at(cross.key().tokens(1..), |_, site| {
+        seen.borrow_mut()
+            .push(("source", site.pass, site.columns.clone()));
+    });
+    let points = || vec![summary().info(), cross.key().info()];
+    let emit = |hooks: &mut Hooks<'_, Cpu>| {
+        hooks.apply(summary(), tensor(vec![1.0; 2], [1, 2]))?;
+        // Three source tokens, whatever the pass decodes.
+        hooks
+            .apply(cross.key(), tensor(vec![1.0; 3], [1, 1, 3, 1]))
+            .map(drop)
+    };
+    hooks
+        .run_passes(points(), SequencePlan::new(3), |hooks| {
+            hooks.run_pass(Vec::new, || Ok(PassLayout::dense(2, &[0])), emit)?;
+            hooks.run_pass(Vec::new, || Ok(PassLayout::dense(1, &[2])), emit)
+        })
+        .unwrap();
+    hooks.run(points(), emit).unwrap();
+    drop(hooks);
+    assert_eq!(
+        seen.into_inner(),
+        [
+            ("summary", 0, 0..2),
+            ("source", 0, 1..3),
+            ("summary", 1, 2..3),
+            ("source", 1, 1..3),
+            ("summary", 0, 0..0),
+            ("source", 0, 1..3),
+        ]
+    );
+}
+
+/// A capture of a few tokens has a buffer of its own: a view would keep the complete activation.
+#[test]
+fn partial_captures_do_not_keep_the_activation_in_memory() {
+    let states = tensor(vec![1.0; 2 * 64 * 8], [2, 64, 8]);
+    let mut hooks = Hooks::<Cpu>::new();
+    let part = hooks.capture(hidden().tokens(..1));
+    let whole = hooks.capture(hidden());
+    hooks
+        .run(vec![hidden().info()], |hooks| hooks.apply(hidden(), states))
+        .unwrap();
+    let bytes = |capture| {
+        let captured = hooks.get(capture).unwrap();
+        captured.into_primitive().tensor().bytes().len()
+    };
+    assert_eq!(bytes(&whole), 4 * 2 * 64 * 8);
+    assert_eq!(bytes(&part), 4 * 2 * 8);
 }
 
 /// One cached pass on its own addresses its input columns and all cache positions.
@@ -636,6 +712,107 @@ fn scopes_reject_misuse_and_failed_sequences() {
     assert_eq!(hooks.get(&saved).unwrap().dims(), [2, 6, 2]);
 }
 
+/// A model that cannot describe its pass leaves the collection usable.
+#[test]
+fn a_failing_layout_closes_its_scope() {
+    let failing = || Err(Error::Generation("deliberate".into()));
+    let mut hooks = Hooks::<Cpu>::new();
+    let states = hooks.capture(hidden());
+    let refused = hooks.run_pass(catalog, failing, |_| Ok(()));
+    assert!(matches!(refused, Err(Error::Generation(_))));
+    let refused = hooks.run_passes(catalog(), SequencePlan::new(6), |hooks| {
+        hooks.run_pass(Vec::new, failing, |_| Ok(()))
+    });
+    assert!(matches!(refused, Err(Error::Generation(_))));
+    let _output = in_passes(&fixture(), &[6], &mut hooks).unwrap();
+    assert_eq!(hooks.get(&states).unwrap().dims(), [2, 6, 2]);
+}
+
+/// Rows with padding can be told apart only at a point that has rows.
+#[test]
+fn padded_passes_need_a_batch_axis() {
+    let point = Point::<2>::custom("toy.tokens", [Axis::Token, Axis::Channel]);
+    let run = |valid: &[bool]| {
+        let mut hooks = Hooks::<Cpu>::new();
+        let captured = hooks.capture(&point);
+        hooks.run_pass(
+            || vec![point.info()],
+            || PassLayout::masked(valid, &[0], &Default::default()),
+            |hooks| hooks.apply(point.clone(), tensor(vec![1.0; 4], [2, 2])),
+        )?;
+        hooks.get(&captured)
+    };
+    assert_eq!(read(run(&[true, true]).unwrap()), [1.0; 4]);
+    let error = run(&[false, true]).unwrap_err().to_string();
+    assert!(error.contains("needs a batch axis"), "{error}");
+}
+
+/// An encoder's pass adds no column, and its kernel learns that its attention is wanted.
+#[test]
+fn encoders_run_as_passes_without_columns() {
+    let points = Layer::encoder(0).self_attention();
+    let mut hooks = Hooks::<Cpu>::new();
+    let links = hooks.capture(points.pattern());
+    let states = hooks.capture(hidden());
+    let catalog = vec![points.pattern().info(), hidden().info()];
+    hooks
+        .run_passes(catalog, SequencePlan::new(1), |hooks| {
+            hooks.run_pass(
+                Vec::new,
+                || Ok(PassLayout::dense(0, &[0])),
+                |hooks| {
+                    assert!(hooks.needs_point(points.pattern().info()));
+                    assert!(!hooks.needs_point(hidden().info()));
+                    let links = tensor(vec![1.0; 9], [1, 1, 3, 3]);
+                    hooks.apply(points.pattern(), links).map(drop)
+                },
+            )?;
+            hooks.run_pass(
+                Vec::new,
+                || Ok(PassLayout::dense(1, &[0])),
+                |hooks| {
+                    let state = tensor(vec![0.0; 2], [1, 1, 2]);
+                    hooks.apply(hidden(), state).map(drop)
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(hooks.get(&links).unwrap().dims(), [1, 1, 3, 3]);
+    assert_eq!(hooks.get(&states).unwrap().dims(), [1, 1, 2]);
+}
+
+/// Dense keys are accepted when every row has a token for each slot, and refused otherwise.
+#[test]
+fn dense_keys_are_checked_against_the_layout() {
+    let run = |layout: PassLayout<Cpu>, links: Tensor<Cpu, 4>, columns: usize| {
+        let mut hooks = Hooks::<Cpu>::new();
+        let captured = hooks.capture(pattern());
+        hooks.run_passes(catalog(), SequencePlan::new(columns), |hooks| {
+            hooks.run_pass(
+                Vec::new,
+                || Ok(layout),
+                |hooks| {
+                    let emit = |hooks: &mut Hooks<'_, Cpu>| hooks.apply(pattern(), links);
+                    hooks.with_keys(|| Ok(KeyAxis::dense()), emit).map(drop)
+                },
+            )
+        })?;
+        hooks.get(&captured)
+    };
+    let device = Default::default();
+    // `[a, b, pad, pad]` leaves two keys, at the columns of their tokens.
+    let layout = PassLayout::compacted(4, vec![Some(0), Some(1)], &[0], &device).unwrap();
+    let links = tensor(vec![0.5, 0.0, 0.25, 0.75], [1, 1, 2, 2]);
+    let captured = read(run(layout, links, 4).unwrap());
+    assert_eq!(captured[..8], [0.5, 0.0, 0.0, 0.0, 0.25, 0.75, 0.0, 0.0]);
+    assert_eq!(captured[8..], [0.0; 8]);
+    // Row 0 is `[pad, a]` and keeps the slot of its padding, so slot 0 holds no position.
+    let valid = [false, true, true, true];
+    let layout = PassLayout::masked(&valid, &[0, 0], &device).unwrap();
+    let error = run(layout, tensor(vec![0.5; 8], [2, 1, 2, 2]), 2).unwrap_err();
+    assert!(error.to_string().contains("hooks.pass.keys"), "{error}");
+}
+
 /// A cached pass that emits an attention matrix must say which keys that attention reads.
 #[test]
 fn undeclared_keys_are_an_error() {
@@ -870,10 +1047,24 @@ fn skipped_points_tell_captures_their_shape() {
     });
     let error = error.unwrap_err().to_string();
     assert!(error.contains("disagree about this activation"), "{error}");
+    // No action needs its token to come before it learns that its head does not exist.
+    let heads = pattern().slice(Axis::Head, 1..2).tokens(1..);
+    let refused = |mut hooks: Hooks<'_, Cpu>| {
+        let error = one_column_passes(1, &mut hooks, |_, hooks| skip([1; 4], hooks));
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("outside extent 1"), "{error}");
+    };
+    let mut hooks = Hooks::new();
+    let _links = hooks.capture(heads.clone());
+    refused(hooks);
+    let mut hooks = Hooks::new();
+    hooks.edit(heads.clone(), |links| links);
+    refused(hooks);
+    let mut hooks = Hooks::new();
+    hooks.observe(heads, drop);
+    refused(hooks);
     let mut hooks = Hooks::<Cpu>::new();
-    hooks.capture(pattern().slice(Axis::Head, 1..2).tokens(1..));
-    let error = one_column_passes(1, &mut hooks, |_, hooks| skip([1; 4], hooks));
-    assert!(error.unwrap_err().to_string().contains("outside extent 1"));
+    let _links = hooks.capture(pattern());
     let error = skip([1; 4], &mut hooks).unwrap_err().to_string();
     assert!(error.contains("inside Hooks::run"), "{error}");
 }
@@ -923,9 +1114,55 @@ fn replacements_must_cover_the_selection() {
     assert!(in_passes(&rows, &[4, 1, 1], &mut hooks).is_err());
 }
 
+/// Behind a filled cache, a replacement must say which columns it covers.
+#[test]
+fn replacements_behind_a_cache_name_their_columns() {
+    let rows = fixture();
+    let donor = tensor((0..24).map(|value| value as f32).collect(), [2, 6, 2]);
+    let mut hooks = Hooks::<Cpu>::new();
+    hooks.replace(hidden(), donor.clone());
+    let error = after_plain_passes(&rows, 1, &[4, 1, 1], &mut hooks).unwrap_err();
+    assert!(matches!(error, Error::Configuration { .. }), "{error}");
+    assert!(error.to_string().contains("tokens(4..)"), "{error}");
+
+    let mut hooks = Hooks::<Cpu>::new();
+    hooks.replace(
+        hidden().tokens(4..),
+        donor.clone().slice([0..2, 4..6, 0..2]),
+    );
+    let states = hooks.capture(hidden());
+    let _output = after_plain_passes(&rows, 1, &[4, 1, 1], &mut hooks).unwrap();
+    let expected = donor.slice([0..2, 4..6, 0..2]);
+    assert_eq!(read(hooks.get(&states).unwrap()), read(expected));
+}
+
 /// Columns of nothing but padding read zero, whether a pass held them or they were skipped.
 #[test]
 fn captures_of_padding_read_zero_in_every_split() {
+    // The text ends in two columns of padding, which some splits never process.
+    let tail: Rows = fixture()
+        .iter()
+        .map(|row| [&row[..4], &[None; 2]].concat())
+        .collect();
+    for selection in [
+        pattern().tokens(4..6),
+        pattern().tokens(4..),
+        pattern().keys(4..6),
+        pattern().keys(4..),
+    ] {
+        let mut hooks = Hooks::<Cpu>::new();
+        let links = hooks.capture(selection);
+        let _output = stateless(&tail, &mut hooks).unwrap();
+        let expected = hooks.get(&links).unwrap();
+        assert!(read(expected.clone()).iter().all(|&link| link == 0.0));
+        for widths in [vec![6], vec![4, 2], vec![5, 1], vec![1; 6]] {
+            let _output = in_passes(&tail, &widths, &mut hooks).unwrap();
+            let actual = hooks.get(&links).unwrap();
+            assert_eq!(actual.dims(), expected.dims(), "{widths:?}");
+            assert_eq!(read(actual), read(expected.clone()), "{widths:?}");
+        }
+    }
+
     let mut rows = fixture();
     rows[1][0] = None;
     let mut hooks = Hooks::<Cpu>::new();

@@ -57,6 +57,90 @@ fn gradients_follow_the_order_of_actions_and_the_selection() {
     );
 }
 
+/// Where the model undoes every edit, the gradient is zero, as an edit's effect is.
+#[test]
+fn gradients_are_zero_where_edits_have_no_effect() {
+    let mut hooks = Hooks::<Ad>::new();
+    let saved = hooks.capture_with_grad(hidden());
+    let valid = Tensor::from_data([[[true], [true], [false]]], &Default::default());
+    let validity = PointValidity::new(hidden(), valid).unwrap();
+    let output = hooks
+        .run_with_validity(vec![hidden().info()], vec![validity], |hooks| {
+            // The model keeps the first token at zero, and the last one is padding.
+            let rows = activation(&[[0.0, 2.0, 0.0]]);
+            hooks.apply_constrained(hidden(), rows, |x| Ok(x * activation(&[[0.0, 1.0, 1.0]])))
+        })
+        .unwrap();
+    let gradients = (output * activation(&[[5.0, 7.0, 9.0]])).sum().backward();
+    let gradient = read(hooks.gradient(&saved, &gradients).unwrap());
+    assert_eq!(gradient, [0.0, 7.0, 0.0]);
+}
+
+/// A derived point takes no edits, but a loss may use its capture.
+#[test]
+fn a_read_only_point_can_be_captured_with_its_graph() {
+    let points = Layer::decoder(0).self_attention();
+    let pattern = Tensor::<Ad, 4>::from_floats([[[[0.5, 0.25]]]], &Default::default());
+    let pattern = pattern.require_grad();
+    let run = |hooks: &mut Hooks<'_, Ad>| {
+        let catalog = vec![points.sink_probability().info()];
+        hooks.run(catalog, |hooks| {
+            hooks.apply_sink_probability(points, &pattern)
+        })
+    };
+    let mut hooks = Hooks::<Ad>::new();
+    let sink = hooks.capture_with_grad(points.sink_probability());
+    run(&mut hooks).unwrap();
+    let gradients = (hooks.get(&sink).unwrap() * 3.0).sum().backward();
+    assert_eq!(read(pattern.grad(&gradients).unwrap()), [-3.0, -3.0]);
+
+    let mut hooks = Hooks::<Ad>::new();
+    hooks.edit(points.sink_probability(), |_| panic!("no edit may run"));
+    let error = run(&mut hooks).unwrap_err().to_string();
+    assert!(error.contains("read-only"), "{error}");
+}
+
+/// A loss need not depend on every pass; where it does not, the gradient is zero.
+#[test]
+fn gradients_are_zero_in_passes_that_the_loss_ignores() {
+    // Returns the output of the second pass, which reads column 2.
+    let last_pass = |hooks: &mut Hooks<'_, Ad>| {
+        hooks.run_passes(vec![hidden().info()], SequencePlan::new(3), |hooks| {
+            let _prompt = hooks.run_pass(
+                Vec::new,
+                || Ok(PassLayout::dense(2, &[0])),
+                |hooks| hooks.apply(hidden(), activation(&[[1.0, 2.0]])),
+            )?;
+            hooks.run_pass(
+                Vec::new,
+                || Ok(PassLayout::dense(1, &[2])),
+                |hooks| hooks.apply(hidden(), activation(&[[3.0]])),
+            )
+        })
+    };
+    let mut hooks = Hooks::<Ad>::new();
+    let prompt = hooks.capture_with_grad(hidden().tokens(..2));
+    let all = hooks.capture_with_grad(hidden());
+    let gradients = last_pass(&mut hooks)
+        .unwrap()
+        .powi_scalar(2)
+        .sum()
+        .backward();
+    assert_eq!(read(hooks.gradient(&prompt, &gradients).unwrap()), [0.0; 2]);
+    assert_eq!(
+        read(hooks.gradient(&all, &gradients).unwrap()),
+        [0.0, 0.0, 6.0]
+    );
+
+    // Alone, the first capture cannot tell such a loss from one of another computation.
+    let mut hooks = Hooks::<Ad>::new();
+    let prompt = hooks.capture_with_grad(hidden().tokens(..2));
+    let output = last_pass(&mut hooks).unwrap() * activation(&[[2.0]]).require_grad();
+    let gradients = output.sum().backward();
+    let error = hooks.gradient(&prompt, &gradients).unwrap_err().to_string();
+    assert!(error.contains("every gradient is zero"), "{error}");
+}
+
 /// Your own use of the captured tensor counts, as does the model's.
 #[test]
 fn a_loss_may_use_the_captured_tensor() {
@@ -140,7 +224,7 @@ fn missing_gradients_are_explained() {
     let detached = message(hooks.gradient(&plain, &other));
     assert!(detached.contains("capture_with_grad"), "{detached}");
     let foreign = message(hooks.gradient(&probed, &other));
-    assert!(foreign.contains("does not depend on it"), "{foreign}");
+    assert!(foreign.contains("another computation"), "{foreign}");
     let elsewhere = message(Hooks::<Ad>::new().gradient(&probed, &other));
     assert!(elsewhere.contains("another"), "{elsewhere}");
 }

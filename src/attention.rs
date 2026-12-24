@@ -900,11 +900,11 @@ impl<B: Backend> GroupedQueryAttention<B> {
             || needs(points.scores().info())
             || needs(points.pattern().info())
             || self.sinks.is_some() && needs(points.sink_probability().info());
-        let needs_context = needs(points.head_context().info());
+        let needs_context = materialize || needs(points.head_context().info());
         if !materialize && hooks.has_work() {
-            self.skip_matrices(&projection, points, hooks)?;
+            self.skip_points(&projection, points, needs_context, hooks)?;
         }
-        if !materialize && !needs_context {
+        if !needs_context {
             return self.attend(projection, mask, bias, causal);
         }
         validate_projection(self, &projection, mask.as_ref(), bias.as_ref())?;
@@ -931,14 +931,16 @@ impl<B: Backend> GroupedQueryAttention<B> {
         self.project_heads(context, gate)
     }
 
-    /// Tells hooks the shapes of the attention matrices that this call leaves out.
+    /// Tells hooks the shapes of the activations that this call leaves out.
     ///
     /// They are those that [`Self::materialized_context`] would emit: scores and
-    /// pattern in the dtype of the query, the sink probability in F32.
-    fn skip_matrices(
+    /// pattern in the dtype of the query, the sink probability in F32. The head
+    /// context is left out as well unless `emits_context`.
+    fn skip_points(
         &self,
         projection: &AttentionProjection<B>,
         points: AttentionPoints,
+        emits_context: bool,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<()> {
         let [batch, heads, queries, _] = projection.query.dims();
@@ -949,6 +951,10 @@ impl<B: Backend> GroupedQueryAttention<B> {
         if self.sinks.is_some() {
             let sink = [batch, heads, queries];
             hooks.skip_point(points.sink_probability(), sink, DType::F32, &device)?;
+        }
+        if !emits_context {
+            let context = [batch, heads, queries, projection.value.dims()[3]];
+            hooks.skip_point(points.head_context(), context, dtype, &device)?;
         }
         Ok(())
     }

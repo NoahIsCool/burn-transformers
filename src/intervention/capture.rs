@@ -153,11 +153,6 @@ impl<B: Backend> Default for Recording<B> {
 }
 
 impl<B: Backend> Recording<B> {
-    /// Whether some pass has already told the shape of the captured point.
-    pub(super) const fn is_described(&self) -> bool {
-        self.geometry.is_some()
-    }
-
     /// Notes the extents, element type, and device of the point in one pass.
     ///
     /// `joins` says that the parts of several passes will form one tensor, so
@@ -258,12 +253,21 @@ pub(super) struct Finished<B: Backend> {
 }
 
 impl<B: Backend> Finished<B> {
+    /// Whether any pass computed a captured value; otherwise the capture is all padding.
+    pub(super) const fn has_parts(&self) -> bool {
+        !self.spans.is_empty()
+    }
+
+    /// Whether `has_gradient` holds for the probe of any part.
+    pub(super) fn any_probe(&self, has_gradient: impl Fn(&Tensor<B, 1>) -> bool) -> bool {
+        self.probes.iter().flatten().any(has_gradient)
+    }
+
     /// Joins the gradients at all parts like the capture itself.
     ///
     /// `read` returns the gradient of a probe on any backend `O`, or `None` for
-    /// zero. The result is `None` when parts exist but no gradient reached any.
-    /// Columns without a part have a zero gradient, because no computed value
-    /// depends on them.
+    /// zero. Columns without a part have a zero gradient, because no computed
+    /// value depends on them.
     ///
     /// # Errors
     ///
@@ -273,16 +277,8 @@ impl<B: Backend> Finished<B> {
         point: &str,
         read: impl Fn(&Tensor<B, 1>) -> Option<Tensor<O, 1>>,
     ) -> Result<Option<Saved<O>>> {
-        let gradients = self
-            .probes
-            .iter()
-            .map(|probe| probe.as_ref().and_then(&read))
-            .collect::<Vec<_>>();
-        if !gradients.is_empty() && gradients.iter().all(Option::is_none) {
-            return Ok(None);
-        }
         join(point, &self.geometry, &self.spans, &self.plan, |index| {
-            gradients[index].clone()
+            self.probes.get(index)?.as_ref().and_then(&read)
         })
     }
 }
