@@ -197,18 +197,19 @@ On GitHub's x86-64 `ubuntu-latest` runner, at `76ae7ab` and again at
 gpt-oss, Qwen3.5, Qwen3-MoE, and the three golden modules (17 tests) passed
 with the Mac's deviations to within a few F32 units, and then the DeepSeek-V2
 case killed the test process with SIGFPE. The run at `04d9881` took 4 min to
-build with warm caches and 13.6 min to test, and left 96 GB of the runner's
+build without a Rust cache and 13.6 min to test, and left 96 GB of the runner's
 145 GB free. Since then the job runs each test in its own process, and all the
 others, now with the Llama family, Muse Glimmer, the modular encoder-decoder,
 and T5, passed in each of the 16 runs completed by 2026-12-22 (31 tests; 22 to
 28 min of testing, DeepSeek-V2 included). DeepSeek-V2 has never passed there.
 It died of SIGFPE in all seven runs until 2026-10-19; in all twelve since
 2026-10-26, when the runner image became Ubuntu 26.04, it finished with wrong
-logits that differ between runs (by up to `3.2e-2`, against a bound of
+logits, which differ between runs and miss Flex by up to `3.2e-2` (bound
 `3.5e-5`). Both come from the copy defect above, which spares this case on the
 Mac only by luck
 ([docs/upstream/17](docs/upstream/17-cubecl-cpu-x86-sigfpe.md)). The job
-expects these two outcomes and fails on any other.
+expects these two failures and fails on any other; if the case passes, it only
+prints a notice.
 
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:

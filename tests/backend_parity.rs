@@ -2691,7 +2691,7 @@ mod cpu {
     //! each test in its own process, with [`cpu_deepseek_v2_matches_flex`] as an
     //! expected failure: on x86-64 it returns wrong logits or dies of SIGFPE
     //! (`docs/upstream/17-cubecl-cpu-x86-sigfpe.md`), and CI accepts no other
-    //! outcome. On an x86-64 host, add `--skip cpu_deepseek_v2_matches_flex`
+    //! failure. On an x86-64 host, add `--skip cpu_deepseek_v2_matches_flex`
     //! to the command above.
 
     use burn::{

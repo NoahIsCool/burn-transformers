@@ -101,7 +101,7 @@ passes on arm64 macOS by luck. On x86-64 it died of SIGFPE until 2026-10-19.
 Since 2026-10-26, when the runner image became Ubuntu 26.04, it returns wrong
 logits that differ between runs, by up to `3.2e-2` from Flex
 ([docs/upstream/17](docs/upstream/17-cubecl-cpu-x86-sigfpe.md)). CI expects
-these two outcomes and fails on any other.
+these two failures and fails on any other; a pass only prints a notice.
 
 ## Checkpoint support
 

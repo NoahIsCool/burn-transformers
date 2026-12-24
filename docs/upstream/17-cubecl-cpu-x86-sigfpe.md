@@ -9,7 +9,7 @@
 | Repro | `cpu_deepseek_v2_matches_flex` in `tests/backend_parity.rs`, on an x86-64 Linux host: `cargo test --locked --no-default-features --features std,flex,cpu --test backend_parity cpu_deepseek_v2_matches_flex -- --include-ignored --nocapture` |
 | Patch | [Report 15's](patches/15-cubecl-cpu-reshape-copy.patch) |
 | Patch verified | On the M3 Max only: the case matches Flex to `1.2e-7` with each stray word tried, including the one that crashes x86-64 |
-| Workarounds an upstream fix removes | None in the crate. CI's `cpu-parity` job runs this case as an expected failure and accepts only the two outcomes below |
+| Workarounds an upstream fix removes | None in the crate. CI's `cpu-parity` job runs this case as an expected failure and accepts no failure but the two below |
 
 ## Observation
 
@@ -28,9 +28,10 @@ process didn't exit successfully: `.../backend_parity-315dddfa45552c3b cpu --inc
 --nocapture --test-threads 1 --skip ...` (signal: 8, SIGFPE: erroneous arithmetic operation)
 ```
 
-The first two runs shared one process between all tests, so the crash also hid the Llama
-family, Muse Glimmer, the modular encoder-decoder, and T5. Each test has had its own process
-since then, and those four passed in all 16 runs that completed.
+The first two runs gave each test binary one process, so the crash also hid the cases after
+it in `backend_parity`: the Llama family, Muse Glimmer, the modular encoder-decoder, and T5.
+Each test has had its own process since then, and those four passed in all 16 runs that
+completed.
 
 **Ubuntu 26.04, since 2026-10-26: wrong logits.** All twelve runs finish and miss the F32
 bound (`3.5e-5` here) with exit status 101:
@@ -106,8 +107,8 @@ launch's metadata:
 
 CI also prints the `stateless` figure in full: `3.184271e-2` in eleven runs (here
 `3.1842723e-2`, from 37 after the first layer's queries) and `3.044039e-3` in one (here
-`3.0440092e-3`, from 37 after both layers' keys). Both differences are below the F32
-resolution of the logits.
+`3.0440092e-3`, from 37 after both layers' keys). Both differences are one unit in the last
+place of the logits compared.
 
 ## Corrections to the first version of this report
 

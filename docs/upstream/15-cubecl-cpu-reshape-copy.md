@@ -141,5 +141,6 @@ burn 0.21.0 (feature `cpu`; tracel-llvm 20.1.4-7), cubecl-std 0.10.0, Rust 1.94 
   That one is fixed in the crate.
 - After moving the pin to Burn 0.22, run the three ignored tests
   (`cargo test --features cpu --test backend_parity cpu:: -- --ignored`) and make them
-  ordinary, and take the DeepSeek-V2 case out of `EXPECTED_FAILURES` in
-  `.github/workflows/ci.yml`.
+  ordinary. In `.github/workflows/ci.yml`, take them out of `SKIPPED` and the DeepSeek-V2
+  case out of `EXPECTED_FAILURES`, and drop the `--skip` options that name these tests
+  from RELEASE_GATES.md and the module documentation of `tests/backend_parity.rs`.
