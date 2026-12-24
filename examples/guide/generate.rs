@@ -1,4 +1,4 @@
-//! Cached generation: the trained model continues sequences it has never seen.
+//! Generation: the trained model continues sequences it has never seen.
 //!
 //! `generate_causal` prefills an external decode state with the prompt, then
 //! feeds back one token at a time. It drives this custom model and every

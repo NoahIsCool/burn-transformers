@@ -35,6 +35,8 @@ clean answer this brings back, where \\( d \\) is the logit difference:
 A value of 1 means that this one vector carries everything the answer needs. A value of
 0 means that it makes no difference.
 
+Full file, with imports: [`activation_patching.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/activation_patching.rs).
+
 ```rust,ignore
 {{#include ../../../examples/activation_patching.rs:sweep}}
 ```

@@ -15,7 +15,7 @@
 
 | Situation | What helps |
 | --- | --- |
-| Long prompt, loaded checkpoint with `EagerFp32Softmax` | `prefill_chunk_size: Some(256)` when generating |
+| Long prompt, loaded checkpoint, on Metal or CUDA, or with `EagerFp32Softmax` | `prefill_chunk_size: Some(256)` when generating |
 | Capturing many activations | Select tokens or heads; use `observe` for statistics |
 | Evaluating while training | `model.valid()`, so that no gradients are recorded |
 | Large checkpoint | 16-bit weights, or on Metal [quantized weights](#quantized-weights); the CPU backend expands those to F32 |

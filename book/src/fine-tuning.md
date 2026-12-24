@@ -50,6 +50,11 @@ The hook only *borrows* the adapter. Because the struct owns it, optimizers and
 records can find its parameters. An adapter created inside the closure would be new
 in every pass and never learn.
 
+To start from a checkpoint instead, make the field `backbone: AutoCausalLm<B>`. Load the
+model as in [Loading](./checkpoints/index.md#loading), in F32 but on the training backend
+`Autodiff<Flex<f32, i32>>`, and fill the field with `loaded.into_model()`. The rest of the
+struct stays the same.
+
 > Name the backend parameter `B`. Burn 0.21's `#[derive(Module)]` does not recognize
 > another name.
 

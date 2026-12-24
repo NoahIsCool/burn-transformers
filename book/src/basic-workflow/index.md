@@ -76,5 +76,6 @@ things in its `Cargo.toml`:
 
 The chapters leave out the `use` lines and a few small helpers, so each one links
 to its complete file. Every file is a module: `mod data;` in `main.rs` belongs to
-`src/data.rs`. You can skip `plot.rs`, which only draws the figures. Then leave out
-its `mod` line, its two imports, and its two calls as well.
+`src/data.rs`. Leave out the last three lines of `main.rs`, which load this
+repository's tests. You can also skip `plot.rs`, which only draws the figures. Then
+leave out its `mod` line, its two imports, and its two calls as well.

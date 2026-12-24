@@ -16,6 +16,8 @@ apply them yourself. That code would differ for every family. Instead, run the
 model again and replace the residual stream leaving the *last* block with the one
 from block \\( L \\). The model then does its own final steps on it.
 
+Full file, with imports: [`logit_lens.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/logit_lens.rs).
+
 ```rust,ignore
 {{#include ../../../examples/logit_lens.rs:lens}}
 ```
@@ -62,5 +64,15 @@ in this repository trains them at three depths of Pythia-160M.
 - Look at an earlier token. In `ForwardOptions`, set
   `logits: LogitsSelection::Positions(vec![2])`. The table then shows what the model
   predicts after the third token.
-- Ablate block 25's attention or feed-forward output. Which of them brings in
-  Paris?
+- Ablate block 25's attention or feed-forward output. Put the edit into `cache`, the
+  hooks of the first run. The later runs replace the final residual stream, so an edit
+  there changes nothing. Which of the two brings in Paris?
+
+<details>
+<summary>What you should find</summary>
+
+The attention. Without it, Paris falls from 64% to 1% after block 25. Without the
+feed-forward layer it keeps 45%. The last block says Paris in both cases, so later
+blocks bring it in too.
+
+</details>

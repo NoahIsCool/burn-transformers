@@ -81,7 +81,7 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Two attention-only blocks of width 16 over 32 tokens.
+/// Two attention-only blocks of width 16 for a vocabulary of 32 tokens.
 fn two_blocks() -> DecoderSpec {
     let norm = NormalizationSpec::Rms { epsilon: 1e-6, zero_centered: false };
     let block = DecoderLayerSpec {

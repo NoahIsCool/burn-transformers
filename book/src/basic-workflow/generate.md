@@ -63,14 +63,19 @@ The project is meant to be changed. Some ideas, from easy to open-ended:
    still copy? `intervene` and `probe` expect two blocks.
 2. Give the blocks **four heads**. Does every head get a job, or do some idle?
 3. Replace zero ablation with
-   [mean ablation](../building-blocks/hooks.md#averages-over-many-runs). Does the
-   ranking of heads change?
-4. Fix the period to 12. Find the **shortcut** the model learns instead.
+   [mean ablation](../building-blocks/hooks.md#averages-over-many-runs). In this model
+   the losses hardly change. To see why, compare the length of a head's average output
+   with the length of a typical one.
+4. Fix the period to 12 (`MIN_PERIOD` and `MAX_PERIOD` in `data.rs`) and train again. The
+   induction scores now look perfect, but the model has learned a **shortcut**. To expose
+   it, set both constants back and run `-- inspect generate` without `train`. What does
+   the model really copy?
 5. Load a [real checkpoint](../checkpoints/index.md) and look for **induction
    heads** there. `head_scores` needs no change. Make `evaluate` and
    `attention_patterns` generic over the model, make the checkpoint's
    [patterns readable](../building-blocks/attention.md#patterns-of-a-loaded-checkpoint),
-   and draw the prompt from its own vocabulary.
+   and draw the prompt from its own vocabulary. In Qwen3.5 and Nemotron-H only some
+   blocks have attention. Capture those alone; `head_scores` then numbers them from zero.
 
 When you want the details of a tool, turn to
 [Building blocks](../building-blocks/index.md).

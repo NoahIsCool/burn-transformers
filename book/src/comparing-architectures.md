@@ -54,10 +54,12 @@ differential          41408   3.58   3.43   3.37   2.83   2.52   2.15
 
 ## What you may conclude
 
-The window result follows from the mechanism only in part. For periods of 12 and
-more, the token to copy is out of reach. For periods of 8 to 10, the two blocks could
-pass it along in two steps, but the model did not learn to. The other results do not
-follow from the mechanism at all.
+The window result follows from the mechanism only in part. Together, the two blocks see
+ten tokens back. For periods of 11 and more, the earlier copy of the current token is out
+of reach, so the model cannot look up what followed it. For periods of 8 to 10, the two
+blocks could pass the token along in two steps, but the model did not learn to. How far
+the other models get in 900 steps does not follow from the mechanism; only the experiment
+shows it.
 
 This is one seed, one size, one learning rate, and one task, chosen to suit plain
 attention. A fair ranking would tune each candidate and repeat it over several seeds.
@@ -68,6 +70,10 @@ work in a comparison is keeping everything else equal and running enough of it.
 ## Try it yourself
 
 - Widen the window to 24. When does copying return?
-- Add `MixerSpec::DeltaNet` or `MixerSpec::Mamba2` to the list. They need more time
-  and probably another learning rate.
+- Add `MixerSpec::DeltaNet` or `MixerSpec::Mamba2` to the list. The
+  [API reference](https://noahiscool.github.io/burn-transformers/api/transformers/architecture/index.html)
+  describes their fields. With the training settings used here, both can stay at the
+  level of guessing for all 900 steps, so try another learning rate and more steps. Be
+  patient with Mamba-2: 900 steps took ten minutes on an Apple M3 Max, against half a
+  minute for attention.
 - Use different mixers in the two blocks. Which block needs full attention?

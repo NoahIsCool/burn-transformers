@@ -21,7 +21,7 @@
 //!
 //! Token IDs are `[batch, token]`, hidden states `[batch, token, channel]`, and
 //! attention patterns `[batch, head, query, key]`. Everything runs in F32 on the
-//! Flex CPU backend, without padding or dropout; only `generate` uses a cache.
+//! Flex CPU backend, without padding or dropout; only `generate` keeps a decode state.
 
 mod data;
 mod generate;

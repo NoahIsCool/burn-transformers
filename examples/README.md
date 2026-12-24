@@ -18,7 +18,7 @@ cargo run --release --locked --features autodiff --example guide
 
 | Example | What it shows | Run with |
 | --- | --- | --- |
-| [Guide](guide/main.rs) | Data, model, training loop, attention patterns, ablation, patching, probes, records, and cached generation. | `--features autodiff --example guide` |
+| [Guide](guide/main.rs) | Data, model, training loop, attention patterns, ablation, patching, probes, records, and generation. | `--features autodiff --example guide` |
 | [Compare mixers](compare_mixers.rs) | Swap one `MixerSpec` and train each variant on the same task (two to three minutes). | `--features autodiff --example compare_mixers` |
 | [Logit lens](logit_lens.rs) | Read a prediction after every block of any local checkpoint that `AutoCausalLm` loads (not GPT-2 or Pythia). | `--features tokenizers --example logit_lens -- MODEL_DIR` |
 | [Activation patching](activation_patching.rs) | Find the block and token that decide an answer, on the same checkpoints. | `--features tokenizers --example activation_patching -- MODEL_DIR` |

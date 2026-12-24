@@ -63,12 +63,21 @@ Loading is strict. The first error (`MissingMappingSource`) names a tensor that 
 lack. The second (`StrictValidation`) counts the tensors that do not fit, and its
 `report` lists them. Check that all files are complete and that `config.json` belongs to
 these weights. A fine-tune that renamed tensors does not load. If it only added tensors
-that you do not need, list them in `LoadOptions::allow_unexpected`.
+that you do not need, list them in `LoadOptions::allow_unexpected`, for example
+`vec![KeyMatcher::exact("value_head.weight")]`. `KeyMatcher` is in
+`transformers::checkpoint`.
+
+**"checkpoint tensor `lm_head.weight` is not equivalent to owner `shared.weight`"**
+
+Version 5 of Python's Transformers saved this FLAN-T5 or T5 v1.1 model. It writes
+`"tie_word_embeddings": true`, although the model has an output matrix of its own. Set the
+value to `false` in `config.json`.
 
 **"backend cannot store checkpoint dtype"**
 
 The checkpoint is stored in BF16, which Burn 0.21 cannot use on Metal. Load it with
-`DTypePolicy::Cast(TensorDType::F16)`, or with `F32` where small differences matter.
+`DTypePolicy::Cast(TensorDType::F16)`, or with `F32` for Gemma 3 and where small
+differences matter.
 
 **`CheckpointError::RangeHazard`**
 

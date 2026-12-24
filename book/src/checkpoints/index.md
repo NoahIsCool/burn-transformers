@@ -112,10 +112,13 @@ fn complete<B: Backend>(
 }
 ```
 
-Some checkpoints sample by default. For the same text on every run, set
-`generation.strategy = SamplingStrategy::Greedy`. To print text while it is written,
-use `generate_causal_streaming` together with `tokenizer.decode_stream(true)`.
-[Generation and caches](../building-blocks/generation.md) explains the settings.
+Some checkpoints sample by default. The random seed is fixed, so every run still
+writes the same text; change `generation.seed` to get another one. To always take the
+most likely token, set `generation.strategy = SamplingStrategy::Greedy`.
+
+To print text while it is written, use `generate_causal_streaming` together with
+`tokenizer.decode_stream(true)`. [Generation and caches](../building-blocks/generation.md)
+explains the settings.
 
 ## Chat models
 

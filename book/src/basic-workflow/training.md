@@ -38,8 +38,8 @@ It takes a `Hooks` value and passes it on. During training that value is empty.
 Later chapters pass captures and edits to the same function, so the ablation
 losses are measured exactly like the training run.
 
-Two small helpers complete the picture. Every evaluation uses the same 64
-sequences, drawn from a seed that training never uses:
+Two small helpers complete the picture. Every loss that these chapters report is
+measured on the same 64 sequences, drawn from a seed that training never uses:
 
 ```rust,ignore
 {{#include ../../../examples/guide/training.rs:helpers}}

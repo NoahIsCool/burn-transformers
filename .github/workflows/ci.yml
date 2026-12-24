@@ -366,9 +366,9 @@ jobs:
       - name: Tests embedded in examples
         run: cargo test --release --locked --no-fail-fast --examples --no-default-features --features "$CPU_FEATURES"
       # Download-free examples. Most check their own results. `guide` and
-      # `compare_mixers` do not, and they train in full; the embedded tests
-      # above cover them. The other training examples run their short modes;
-      # full studies are documented separately.
+      # `compare_mixers` do not; the embedded tests above cover them. Training
+      # runs in full, except in `grokking_train` and `clock_and_pizza_train`,
+      # whose full studies are documented separately.
       - name: Run download-free examples
         run: |
           run() { cargo run --release --locked --no-default-features --features "$CPU_FEATURES" --example "$@"; }

@@ -23,6 +23,8 @@ Write pairs of prompts that differ in the property you want, here happy against 
 Take the hidden state at the last token of each and average the differences. This is
 the method of [Rimsky et al. (2023)](https://arxiv.org/abs/2312.06681).
 
+Full file, with imports: [`steering.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/steering.rs).
+
 ```rust,ignore
 {{#include ../../../examples/steering.rs:vector}}
 ```

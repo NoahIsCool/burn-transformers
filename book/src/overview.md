@@ -70,5 +70,9 @@ uses Burn 0.21, whose types also name a backend. A
 [Burn 0.21 reference](https://docs.rs/burn/0.21.0/burn/) has the exact signatures.
 
 Every Rust block in this book is compiled by the project's checks, so the code
-matches the library version it was published with. Every type and function is
-described in the [API reference](https://noahiscool.github.io/burn-transformers/api/transformers/index.html).
+matches the library version it was published with. Many blocks hide their `use` lines
+and function header. To see and copy the whole block, point at it and first press the
+eye button in its corner.
+
+Every type and function is described in the
+[API reference](https://noahiscool.github.io/burn-transformers/api/transformers/index.html).

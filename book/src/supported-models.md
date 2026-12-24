@@ -24,7 +24,7 @@ Both were qualified on an Apple M3 Max at fixed revisions listed in
 | --- | --- |
 | Llama, Mistral, Qwen2, Qwen3, SmolLM3, OLMo 2 | `llama`, `mistral`, `qwen2`, `qwen3`, `smollm3`, `olmo2` |
 | Gemma 2 and 3 (text) | `gemma2`, `gemma3_text`, `gemma3` |
-| Other Qwen3.5 and Qwen3.8 checkpoints | `qwen3_5` (with `qwen3_5_text` inside `text_config`) |
+| Other Qwen3.5 and Qwen3.8 checkpoints, except mixture-of-experts ones | `qwen3_5` (with `qwen3_5_text` inside `text_config`) |
 | Qwen3-MoE | `qwen3_moe` |
 | gpt-oss | `gpt_oss` |
 | DeepSeek-V2 | `deepseek_v2` |

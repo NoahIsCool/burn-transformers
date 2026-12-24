@@ -98,7 +98,7 @@ pub fn every_position() -> ForwardOptions {
     }
 }
 
-/// The fixed batch of 64 sequences on which every step of the guide is measured.
+/// The fixed batch of 64 sequences behind every loss and head score that the guide reports.
 pub fn held_out() -> RepeatedBatch {
     RepeatedBatch::sample(64, &mut SplitMix64::new(HELD_OUT_SEED))
 }
