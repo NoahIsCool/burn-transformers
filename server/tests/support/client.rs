@@ -72,8 +72,11 @@ pub async fn get(address: SocketAddr, path: &str) -> Reply {
 /// How the end of a body is recognized.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Remaining {
-    /// This many bytes are still to come.
-    Bytes(usize),
+    /// A known number of bytes is still to come.
+    Bytes(
+        /// That number.
+        usize,
+    ),
     /// Chunks follow until an empty one.
     Chunks,
 }

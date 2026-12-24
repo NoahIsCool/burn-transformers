@@ -1517,15 +1517,6 @@ fn write_ahead_endings_match_the_model_in_a_fixed_sequence() {
     assert_eq!(harness.state.lengths(), &[2, 2]);
 }
 
-/// The same random histories on Burn's CubeCL backends.
-///
-/// ```text
-/// cargo test --locked --features metal --lib model_tests::accelerators -- --ignored --test-threads 1
-/// cargo test --locked --features cuda --lib model_tests::accelerators -- --ignored --test-threads 1
-/// ```
-///
-/// Every comparison reads the device, so there are fewer cases than on Flex;
-/// `PROPTEST_CASES` raises their number.
 #[cfg(any(
     feature = "cpu",
     feature = "cuda",
@@ -1533,6 +1524,16 @@ fn write_ahead_endings_match_the_model_in_a_fixed_sequence() {
     all(feature = "metal", target_os = "macos")
 ))]
 mod accelerators {
+    //! The same random histories on Burn's CubeCL backends.
+    //!
+    //! ```text
+    //! cargo test --locked --features metal --lib model_tests::accelerators -- --ignored --test-threads 1
+    //! cargo test --locked --features cuda --lib model_tests::accelerators -- --ignored --test-threads 1
+    //! ```
+    //!
+    //! Every comparison reads the device, so there are fewer cases than on
+    //! Flex; `PROPTEST_CASES` raises their number.
+
     use proptest::test_runner::TestRunner;
 
     use super::*;

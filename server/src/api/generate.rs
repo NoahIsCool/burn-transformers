@@ -455,7 +455,10 @@ enum Interruption {
     /// Nobody reads it any more.
     ClientLeft,
     /// The answer failed; the client learns why.
-    Failed(ApiError),
+    Failed(
+        /// What the client is told.
+        ApiError,
+    ),
 }
 
 impl From<ApiError> for Interruption {

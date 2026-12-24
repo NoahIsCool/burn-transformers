@@ -605,6 +605,7 @@ fn described_state(
 
 /// Shortens text from an untrusted file for an error message.
 fn shortened(text: &str) -> String {
+    /// Most characters that a message shows.
     const LIMIT: usize = 200;
     match text.char_indices().nth(LIMIT) {
         Some((end, _)) => format!("{}...", &text[..end]),

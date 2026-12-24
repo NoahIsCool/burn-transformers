@@ -20,9 +20,12 @@ enum Memory {
     Full,
     /// Only the latest contents, like a recurrent layer.
     Latest,
-    /// Every prefix up to this many tokens, then only the latest contents,
-    /// like a sliding-window ring.
-    Window(usize),
+    /// Every prefix of a short row, and only the latest contents of a longer
+    /// one, like a sliding-window ring.
+    Window(
+        /// Tokens up to which a row is short.
+        usize,
+    ),
 }
 
 impl Memory {
@@ -368,16 +371,41 @@ impl Simulation {
 /// Something that happens to the simulated engine.
 #[derive(Debug, Clone)]
 enum Happening {
-    /// A request arrives: variant, prompt, tokens to generate.
-    Arrival(u8, Vec<u32>, usize),
-    /// A copy of the beginning of an earlier prompt arrives with a new end.
-    Related(usize, usize, Vec<u32>, usize),
+    /// A request arrives.
+    Arrival(
+        /// 0 for another form of the model, else the loaded one.
+        u8,
+        /// Its prompt.
+        Vec<u32>,
+        /// Tokens to generate.
+        usize,
+    ),
+    /// A request arrives that begins like an earlier prompt with its answer.
+    Related(
+        /// Selects the earlier request.
+        usize,
+        /// Most tokens to take over from its prompt and answer.
+        usize,
+        /// Tokens that follow them.
+        Vec<u32>,
+        /// Tokens to generate.
+        usize,
+    ),
     /// A known request is canceled.
-    Cancel(usize),
+    Cancel(
+        /// Selects the request.
+        usize,
+    ),
     /// The model call of a row fails.
-    Failure(usize),
-    /// The engine steps this often.
-    Steps(usize),
+    Failure(
+        /// Selects the row.
+        usize,
+    ),
+    /// The engine steps.
+    Steps(
+        /// Number of steps.
+        usize,
+    ),
 }
 
 /// Generates happenings; steps and arrivals are the most frequent.

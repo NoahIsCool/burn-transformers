@@ -76,6 +76,7 @@ fn cost(tokens: &[usize], calls: &[Range<usize>], overhead: usize) -> usize {
 /// Planned calls are valid, of least cost, and as documented among equals.
 #[test]
 fn planned_calls_are_optimal() {
+    /// Tokens that a row may have to compute.
     const LENGTHS: [usize; 5] = [0, 1, 2, 5, 9];
     let mut checked = 0;
     for rows in 0..=5_u32 {
@@ -271,7 +272,7 @@ fn the_least_valuable_row_is_empty_or_oldest() {
 /// A pause is the largest one that creates no single-token piece.
 #[test]
 fn cut_points_never_create_single_token_pieces() {
-    // Cuts below are drawn from the subsets of 0..=TOTAL as bit masks.
+    /// Longest prompt. Its cuts are all subsets of `0..=total`, as bit masks.
     const LONGEST: usize = 9;
     for total in 1..=LONGEST {
         for start in 0..total {

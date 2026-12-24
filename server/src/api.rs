@@ -2,7 +2,7 @@
 //!
 //! Requests without the key, or under a foreign host name, are refused before
 //! anything of their body is read. The routes that generate text are in
-//! [`generate`].
+//! `generate`.
 
 mod generate;
 

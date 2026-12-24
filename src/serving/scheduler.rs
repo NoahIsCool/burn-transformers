@@ -115,7 +115,10 @@ enum Phase {
     /// It serves no request.
     Free,
     /// It computes a prompt; the row holds the prompt's first tokens.
-    Prompt(PromptPhase),
+    Prompt(
+        /// How far it has come.
+        PromptPhase,
+    ),
     /// It generates.
     Decoding {
         /// The request served.
@@ -155,9 +158,17 @@ struct Follow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Start {
     /// From the state another row holds now, or from an empty row.
-    Now(Placement),
-    /// From what the followed request will have computed, in the given row.
-    Later(usize, Follow),
+    Now(
+        /// Row to take and tokens to start from.
+        Placement,
+    ),
+    /// From what another request will have computed.
+    Later(
+        /// Row to take.
+        usize,
+        /// What it waits for.
+        Follow,
+    ),
 }
 
 /// A change of row contents that the engine must apply before computing.

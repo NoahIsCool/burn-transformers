@@ -284,6 +284,7 @@ trait MapBits {
 }
 
 impl MapBits for Vec<burn::tensor::f16> {
+    /// Returns the bits in order.
     fn map_bits(&self) -> Vec<u16> {
         self.iter().map(|value| value.to_bits()).collect()
     }
@@ -436,6 +437,7 @@ fn a_failing_reader_changes_nothing() {
         end: u64,
     }
     impl Read for Failing<'_> {
+        /// Reads, or fails if that would reach the unreadable position.
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
             if self.bytes.position() + buffer.len() as u64 > self.end {
                 return Err(std::io::Error::other("the disk is gone"));
@@ -444,6 +446,7 @@ fn a_failing_reader_changes_nothing() {
         }
     }
     impl Seek for Failing<'_> {
+        /// Seeks in the complete file.
         fn seek(&mut self, position: std::io::SeekFrom) -> std::io::Result<u64> {
             self.bytes.seek(position)
         }

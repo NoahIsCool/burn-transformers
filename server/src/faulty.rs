@@ -70,7 +70,9 @@ impl Faulty<TestBackend> {
 }
 
 impl CausalLanguageModel<TestBackend> for Faulty<TestBackend> {
+    /// Configuration of the working model.
     type Config = AutoCausalConfig;
+    /// State of the working model.
     type State = AutoCausalDecodeState<TestBackend>;
 
     /// Forwards to the working model.

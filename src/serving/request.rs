@@ -14,7 +14,10 @@ use crate::{Error, FinishReason, GenerationConfig};
 /// Numbers are given in the order of submission and never repeat within an
 /// engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RequestId(pub(crate) u64);
+pub struct RequestId(
+    /// Requests that the engine accepted before this one.
+    pub(crate) u64,
+);
 
 impl RequestId {
     /// Returns the number, for logs and maps outside the engine.
@@ -40,7 +43,10 @@ pub enum ModelVariant {
     Base,
     /// Stands for any other form; only the tests have one.
     #[cfg(test)]
-    Test(u8),
+    Test(
+        /// Tells the forms apart.
+        u8,
+    ),
 }
 
 /// One prompt to continue, with its own settings.
@@ -97,7 +103,11 @@ pub enum SubmitError {
     },
     /// The prompt or a setting is invalid.
     #[error(transparent)]
-    Invalid(#[from] Error),
+    Invalid(
+        /// What is wrong with it.
+        #[from]
+        Error,
+    ),
     /// The engine takes no more requests; see
     /// [`Engine::failure`](super::Engine::failure).
     #[error("the serving engine stopped after its decode state failed: {0}")]

@@ -103,8 +103,11 @@ pub struct Client {
 /// Why the worker did not accept a submission.
 #[derive(Debug)]
 pub enum Refusal {
-    /// The engine's reason.
-    Engine(SubmitError),
+    /// The engine refused a request.
+    Engine(
+        /// The engine's reason.
+        SubmitError,
+    ),
     /// The worker has stopped.
     Stopped,
 }

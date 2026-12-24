@@ -113,6 +113,7 @@ impl ApiKey {
 
     /// Returns whether an `Authorization` header offers this key.
     pub fn allows(&self, authorization: Option<&[u8]>) -> bool {
+        /// Name of the scheme in lower case, with the space after it.
         const SCHEME: &[u8] = b"bearer ";
         authorization
             .and_then(|value| value.split_at_checked(SCHEME.len()))

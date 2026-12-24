@@ -5,7 +5,7 @@
 //! computing an answer as if a field had not been there would be a silent
 //! change of its meaning. Three kinds of remaining fields are accepted: `null`,
 //! which the API treats as absent, fields that say nothing about the answer
-//! ([`NOT_USED`]), and fields with their neutral value ([`is_neutral`]).
+//! (`NOT_USED`), and fields with their neutral value (`is_neutral`).
 //!
 //! # Settings
 //!
@@ -145,18 +145,30 @@ fn is_neutral(name: &str, value: &Value) -> bool {
 #[serde(untagged)]
 enum OneOrMany<T> {
     /// One value.
-    One(T),
+    One(
+        /// The value.
+        T,
+    ),
     /// A list.
-    Many(Vec<T>),
+    Many(
+        /// The values in the client's order.
+        Vec<T>,
+    ),
 }
 
 /// The prompts of a plain completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prompts {
     /// Texts to tokenize.
-    Texts(Vec<String>),
+    Texts(
+        /// One text per prompt.
+        Vec<String>,
+    ),
     /// Token IDs.
-    Tokens(Vec<Vec<u32>>),
+    Tokens(
+        /// One list of token IDs per prompt.
+        Vec<Vec<u32>>,
+    ),
 }
 
 impl Prompts {
@@ -230,9 +242,15 @@ pub struct Settings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaxTokens {
     /// The request's own limit; an error if it cannot be kept.
-    Requested(usize),
+    Requested(
+        /// Most new tokens; at least 1.
+        usize,
+    ),
     /// A default limit, which gives way to smaller limits of the server.
-    Default(usize),
+    Default(
+        /// Most new tokens if nothing else limits them.
+        usize,
+    ),
 }
 
 /// The options of a stream.
