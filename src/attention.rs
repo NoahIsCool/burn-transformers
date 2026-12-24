@@ -900,7 +900,11 @@ impl<B: Backend> GroupedQueryAttention<B> {
             || needs(points.scores().info())
             || needs(points.pattern().info())
             || self.sinks.is_some() && needs(points.sink_probability().info());
-        if !materialize && !needs(points.head_context().info()) {
+        let needs_context = needs(points.head_context().info());
+        if !materialize && hooks.has_work() {
+            self.skip_matrices(&projection, points, hooks)?;
+        }
+        if !materialize && !needs_context {
             return self.attend(projection, mask, bias, causal);
         }
         validate_projection(self, &projection, mask.as_ref(), bias.as_ref())?;
@@ -925,6 +929,28 @@ impl<B: Backend> GroupedQueryAttention<B> {
         };
         let context = hooks.apply(points.head_context(), context)?;
         self.project_heads(context, gate)
+    }
+
+    /// Tells hooks the shapes of the attention matrices that this call leaves out.
+    ///
+    /// They are those that [`Self::materialized_context`] would emit: scores and
+    /// pattern in the dtype of the query, the sink probability in F32.
+    fn skip_matrices(
+        &self,
+        projection: &AttentionProjection<B>,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<()> {
+        let [batch, heads, queries, _] = projection.query.dims();
+        let matrix = [batch, heads, queries, projection.key.dims()[2]];
+        let (dtype, device) = (projection.query.dtype(), projection.query.device());
+        hooks.skip_point(points.scores(), matrix, dtype, &device)?;
+        hooks.skip_point(points.pattern(), matrix, dtype, &device)?;
+        if self.sinks.is_some() {
+            let sink = [batch, heads, queries];
+            hooks.skip_point(points.sink_probability(), sink, DType::F32, &device)?;
+        }
+        Ok(())
     }
 
     /// Evaluates per-head context `[batch, query_head, query, head_dim]` with the configured graph.

@@ -22,7 +22,7 @@ use crate::{
         shared::hook_conformance::{
             HookCase, assert_cached_attentions_conform, assert_cached_hooks_conform,
             assert_generation_hooks_conform, assert_half_precision_hooks_conform,
-            assert_random_actions_conform, random_cases,
+            assert_padding_links_conform, assert_random_actions_conform, random_cases,
         },
     },
 };
@@ -121,6 +121,14 @@ fn attentions_of_calls_without_a_token_conform() {
     for variant in [LlamaVariant::Mistral, LlamaVariant::Llama] {
         let model = tiny_model(variant, 38);
         assert_cached_attentions_conform(&model, &HookCase::new(&rows, 4).chunked(2));
+    }
+}
+
+/// Attention captures of nothing but padding are zeros of the usual shape.
+#[test]
+fn attention_to_padding_conforms() {
+    for variant in LlamaVariant::ALL {
+        assert_padding_links_conform(&tiny_model(variant, 39));
     }
 }
 

@@ -9,7 +9,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc};
 
 use burn::{
     backend::Flex,
-    tensor::{Bool, Tensor, TensorData},
+    tensor::{Bool, DType, Tensor, TensorData},
 };
 use proptest::{prelude::*, sample::Index};
 
@@ -802,7 +802,63 @@ fn sequences_without_a_token_explain_missing_captures() {
     skipped.unwrap();
     assert!(hooks.unreached().is_empty());
     let error = hooks.get(&states).unwrap_err().to_string();
-    assert!(error.contains("no pass processed a token"), "{error}");
+    assert!(error.contains("no pass emitted or skipped"), "{error}");
+}
+
+/// A kernel that leaves its matrix out tells captures the shape of what no pass computes.
+#[test]
+fn skipped_points_tell_captures_their_shape() {
+    let skip = |shape: [usize; 4], hooks: &mut Hooks<'_, Cpu>| {
+        hooks.skip_point(pattern(), shape, DType::F32, &Default::default())
+    };
+    let mut hooks = Hooks::<Cpu>::new();
+    let captures = [
+        (hooks.capture(pattern().tokens(2..)), [1, 1, 2, 4]),
+        (hooks.capture(pattern().tokens(2..4)), [1, 1, 2, 4]),
+        (hooks.capture(pattern().keys(3..)), [1, 1, 4, 1]),
+        (
+            hooks.capture(pattern().tokens(1..2).keys(2..3)),
+            [1, 1, 1, 1],
+        ),
+    ];
+    // Two columns hold a token, the other two are padding.
+    hooks
+        .run_passes(catalog(), SequencePlan::new(4), |hooks| {
+            for cached in 0..2 {
+                let layout = || Ok(PassLayout::dense(1, &[cached]));
+                hooks.run_pass(Vec::new, layout, |hooks| {
+                    assert!(!hooks.needs_point(pattern().info()));
+                    skip([1, 1, 1, cached + 1], hooks)
+                })?;
+            }
+            hooks.skip_columns(2)
+        })
+        .unwrap();
+    for (capture, shape) in captures {
+        let links = hooks.get(&capture).unwrap();
+        assert_eq!(links.dims(), shape);
+        assert_eq!(read(links), vec![0.0; shape.iter().product()]);
+    }
+
+    // The shape must be the one that a later pass computes, and hold the selection.
+    let mut hooks = Hooks::<Cpu>::new();
+    hooks.capture(pattern().tokens(1..));
+    let error = one_column_passes(2, &mut hooks, |column, hooks| {
+        if column == 0 {
+            return skip([1, 2, 1, 1], hooks);
+        }
+        let links = tensor(vec![0.5; 2], [1, 1, 1, 2]);
+        let keys = || Ok(KeyAxis::dense());
+        hooks.with_keys(keys, |hooks| hooks.apply(pattern(), links).map(drop))
+    });
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("disagree about this activation"), "{error}");
+    let mut hooks = Hooks::<Cpu>::new();
+    hooks.capture(pattern().slice(Axis::Head, 1..2).tokens(1..));
+    let error = one_column_passes(1, &mut hooks, |_, hooks| skip([1; 4], hooks));
+    assert!(error.unwrap_err().to_string().contains("outside extent 1"));
+    let error = skip([1; 4], &mut hooks).unwrap_err().to_string();
+    assert!(error.contains("inside Hooks::run"), "{error}");
 }
 
 /// Kernels need not materialize a point in passes that hold none of its selected tokens.

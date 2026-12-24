@@ -11,9 +11,10 @@
 //!   zeros to the final key axis, because a causal query never attends to later
 //!   keys, so their entries in the stateless pattern are zero as well.
 //!
-//! The extents of the other axes come from the point's emissions. Every pass that
-//! emits the point reports them ([`Geometry`]), even one that holds none of the
-//! selected columns, so a capture of nothing but padding is still a tensor.
+//! The extents of the other axes come from the model. Every pass that emits the
+//! point, or says that it leaves it out, reports them ([`Geometry`]), even one that
+//! holds none of the selected columns, so a capture of nothing but padding is
+//! still a tensor.
 //!
 //! # Gradients at an activation
 //!
@@ -135,7 +136,7 @@ pub(super) struct JoinPlan {
 
 /// What a running scope has recorded for one capture.
 pub(super) struct Recording<B: Backend> {
-    /// Known once a pass has emitted the captured point.
+    /// Known once a pass has emitted the captured point, or said that it leaves it out.
     geometry: Option<Geometry<B>>,
     /// Parts in the order of their columns.
     parts: Vec<Part<B>>,
@@ -152,12 +153,12 @@ impl<B: Backend> Default for Recording<B> {
 }
 
 impl<B: Backend> Recording<B> {
-    /// Whether some pass has already emitted the captured point.
+    /// Whether some pass has already told the shape of the captured point.
     pub(super) const fn is_described(&self) -> bool {
         self.geometry.is_some()
     }
 
-    /// Notes the extents, element type, and device of an emission.
+    /// Notes the extents, element type, and device of the point in one pass.
     ///
     /// `joins` says that the parts of several passes will form one tensor, so
     /// that they must agree. Otherwise the latest emission counts.
@@ -205,7 +206,7 @@ impl<B: Backend> Recording<B> {
 
     /// Joins everything recorded; `retain` keeps the gradient probes.
     ///
-    /// Returns `None` when no pass emitted the point.
+    /// Returns `None` when no pass told the shape of the point.
     ///
     /// # Errors
     ///

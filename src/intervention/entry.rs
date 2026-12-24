@@ -87,7 +87,7 @@ impl<B: Backend> CaptureState<B> {
         }
     }
 
-    /// Whether a pass of the running scope has already emitted the captured point.
+    /// Whether a pass of the running scope has already told the shape of the captured point.
     pub(super) const fn is_described(&self) -> bool {
         matches!(self, Self::Recording(recording) if recording.is_described())
     }
@@ -269,7 +269,7 @@ impl<'a, B: Backend> Entry<'a, B> {
         }
     }
 
-    /// Whether this is a capture whose point no pass of the running scope has emitted yet.
+    /// Whether this is a capture of a point whose shape no pass of the running scope has told yet.
     pub(super) const fn is_unseen(&self) -> bool {
         matches!(&self.action, Action::Capture { state, .. } if !state.is_described())
     }

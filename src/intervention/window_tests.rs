@@ -61,7 +61,7 @@ fn limits_bound_closed_ends_and_open_starts() {
 fn passes_are_due_for_tokens_whose_keys_exist() {
     let all = 0..OPEN_END;
     // The pass holds columns 4 and 5.
-    let due = |tokens: Range<usize>, keys: Range<usize>| is_due(&tokens, &keys, 4, 2, false);
+    let due = |tokens: Range<usize>, keys: Range<usize>| is_due(&tokens, &keys, 4, 2);
     assert!(due(all.clone(), all.clone()));
     assert!(due(5..6, all.clone()));
     assert!(!due(0..4, all.clone()));
@@ -70,18 +70,7 @@ fn passes_are_due_for_tokens_whose_keys_exist() {
     assert!(!due(all.clone(), 6..7), "no query can see a later key");
     assert!(!due(6..OPEN_END, 0..1));
     // The addition that finds the end of the pass must not overflow.
-    assert!(is_due(&all, &all, OPEN_END - 1, 5, false));
-}
-
-/// The pass that ends a selection computes it for its shape when no earlier pass could.
-#[test]
-fn unseen_selections_are_due_once_their_last_column_has_passed() {
-    let all = 0..OPEN_END;
-    let due = |tokens: Range<usize>, unseen| is_due(&tokens, &all, 4, 2, unseen);
-    assert!(due(0..4, true), "columns 0..4 were padding");
-    assert!(!due(0..4, false), "an earlier pass has emitted the point");
-    assert!(!due(6..8, true), "a later pass holds these tokens");
-    assert!(!due(9..OPEN_END, true));
+    assert!(is_due(&all, &all, OPEN_END - 1, 5));
 }
 
 /// A finished capture is all of a closed selection, or an open one up to the last column.

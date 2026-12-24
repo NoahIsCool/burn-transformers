@@ -14,7 +14,8 @@
 //! ```
 //!
 //! A capture also notes the extents of every emission, even of one that holds
-//! none of the columns it wants: they give the shape of the columns no pass holds.
+//! none of the columns it wants: they give the shape of the columns no pass
+//! holds. A kernel that leaves an activation out only tells them ([`Frame::skip`]).
 
 use std::{borrow::Cow, ops::Range};
 
@@ -258,6 +259,49 @@ impl<B: Backend> Frame<'_, B> {
         })
     }
 
+    /// Notes the shape of an activation that this pass does not compute.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Intervention`] for a selection outside the activation.
+    pub(super) fn skip<const D: usize>(
+        &self,
+        entry: &mut Entry<'_, B>,
+        shape: [usize; D],
+        place: &Placement<B>,
+    ) -> Result<()> {
+        self.note(entry, shape, place).map(drop)
+    }
+
+    /// Notes an activation's shape for a capture and returns what this pass holds of the selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Intervention`] for a selection outside the activation, and
+    /// for a shape, dtype, or device that differs from an earlier pass.
+    fn note<const D: usize>(
+        &self,
+        entry: &mut Entry<'_, B>,
+        shape: [usize; D],
+        place: &Placement<B>,
+    ) -> Result<Option<Block<D>>> {
+        let Selected { extents, block } = self.select(entry, shape)?;
+        let joins = self.joins(entry);
+        if let Action::Capture { state, .. } = &mut entry.action {
+            let place = place.clone();
+            let geometry = Geometry { extents, place };
+            state
+                .recording()
+                .describe(&entry.point.name, geometry, joins)?;
+        }
+        Ok(block)
+    }
+
+    /// Whether the parts that several passes hold of a selection form one tensor.
+    const fn joins(&self, entry: &Entry<'_, B>) -> bool {
+        self.sequence && entry.token.is_some()
+    }
+
     /// Takes the tokens and keys that one pass holds from a donor covering the whole selection.
     ///
     /// # Errors
@@ -346,18 +390,10 @@ impl<B: Backend, const D: usize> Emission<'_, '_, B, D> {
     ) -> Result<()> {
         let place = Placement::of(&self.stored);
         let shape = self.frame.addressed_shape(self.stored.dims());
-        let Selected { extents, block } = self.frame.select(entry, shape)?;
-        let joins = self.frame.sequence && entry.token.is_some();
-        if let Action::Capture { state, .. } = &mut entry.action {
-            let place = place.clone();
-            let geometry = Geometry { extents, place };
-            state
-                .recording()
-                .describe(&entry.point.name, geometry, joins)?;
-        }
-        let Some(block) = block else {
+        let Some(block) = self.frame.note(entry, shape, &place)? else {
             return Ok(());
         };
+        let joins = self.frame.joins(entry);
         let activation = self
             .addressed()
             .map_err(|error| misfit(&entry.point.name, error))?;

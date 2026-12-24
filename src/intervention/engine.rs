@@ -26,14 +26,14 @@ use std::{
 };
 
 use burn::tensor::{
-    Tensor,
+    DType, Tensor,
     backend::{AutodiffBackend, Backend},
 };
 
 use super::{
     AttentionPoints, Axis, KeyAxis, PassLayout, Point, PointInfo, PointValidity, Selection,
     SequencePlan, Site, SourceAxes,
-    capture::{Finished, JoinPlan, Saved},
+    capture::{Finished, JoinPlan, Placement, Saved},
     emission::{AxisConversion, Emission, Frame},
     entry::{Action, CaptureState, Entry, range_text},
     sequence::Sequence,
@@ -198,7 +198,8 @@ impl<'a, B: Backend> Hooks<'a, B> {
     /// Whether execution must visit a point for an action or scoped validity.
     ///
     /// Model and kernel dispatch should use this predicate when skipping an
-    /// intermediate would also skip a declared validity invariant.
+    /// intermediate would also skip a declared validity invariant. A kernel that
+    /// skips one calls [`Self::skip_point`] instead of [`Self::apply`].
     pub fn needs_point(&self, point: PointInfo) -> bool {
         self.validity.iter().any(|mask| mask.point == point) || self.is_requested(point)
     }
@@ -917,7 +918,7 @@ impl<B: Backend> Hooks<'_, B> {
                 *state = match recording.finish(&entry.point.name, plan, !*detach)? {
                     Some(finished) => CaptureState::Finished(finished),
                     None => CaptureState::Unavailable(
-                        "capture is unavailable; no pass processed a token, so the shape of its activation is unknown"
+                        "capture is unavailable; no pass emitted or skipped its point, so its shape is unknown"
                             .into(),
                     ),
                 };
@@ -978,6 +979,13 @@ impl<B: Backend> Hooks<'_, B> {
     }
 }
 
+/// Returns the scope whose pass is running, the only place that may emit activations.
+fn executing<B: Backend>(scope: Option<&Scope<B>>) -> Result<&Scope<B>> {
+    scope
+        .filter(|scope| scope.executing)
+        .ok_or_else(|| Error::configuration("hooks.scope", "emit activations inside Hooks::run"))
+}
+
 /// Reports a point that a pass should have emitted.
 fn unvisited(point: &PointInfo) -> Error {
     Error::configuration(
@@ -1028,12 +1036,7 @@ impl<B: Backend> Hooks<'_, B> {
             return Ok(tensor);
         }
         self.check_registration_count()?;
-        let Some(scope) = self.scope.as_ref().filter(|scope| scope.executing) else {
-            return Err(Error::configuration(
-                "hooks.scope",
-                "emit activations inside Hooks::run",
-            ));
-        };
+        let scope = executing(self.scope.as_ref())?;
         let validity = self.validity.iter().find(|mask| mask.point == point.info);
         let stored = match validity {
             Some(validity) => validity.apply(tensor)?,
@@ -1057,6 +1060,42 @@ impl<B: Backend> Hooks<'_, B> {
             }
         }
         Ok(emission.stored)
+    }
+
+    /// Tell the shape of a point that this pass leaves out.
+    ///
+    /// A kernel that computes a costly activation only where [`Self::needs_point`]
+    /// asks for it calls this in every other pass. `shape` and `dtype` are those
+    /// that the activation would have had. A capture reads zero in columns that no
+    /// pass computes, such as the padding behind the last token, and learns from
+    /// this what else its tensor looks like. The model's own attention does it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] outside a pass and [`Error::Intervention`]
+    /// for a captured selection outside `shape`.
+    pub fn skip_point<const D: usize>(
+        &mut self,
+        point: Point<D>,
+        shape: [usize; D],
+        dtype: DType,
+        device: &B::Device,
+    ) -> Result<()> {
+        let unseen = |entry: &Entry<'_, B>| entry.is_unseen() && entry.point == point.info;
+        if !self.entries.iter().any(unseen) {
+            return Ok(());
+        }
+        let frame = executing(self.scope.as_ref())?.plain_frame();
+        let place = Placement {
+            dtype,
+            device: device.clone(),
+        };
+        for entry in &mut self.entries {
+            if unseen(entry) {
+                frame.skip(entry, shape, &place)?;
+            }
+        }
+        Ok(())
     }
 
     /// Emits the derived sink-probability point of an attention pattern that has just been emitted.
@@ -1100,7 +1139,7 @@ impl<B: Backend> Hooks<'_, B> {
         let [batch, heads, queries, _] = pattern.dims();
         let mass = pattern
             .clone()
-            .cast(burn::tensor::DType::F32)
+            .cast(DType::F32)
             .sum_dim(3)
             .reshape([batch, heads, queries]);
         let sink = mass.neg().add_scalar(1.0);
@@ -1125,13 +1164,19 @@ impl<B: Backend> Scope<B> {
             return true;
         };
         let (offset, columns) = (sequence.offset(), layout.columns());
-        is_due(
-            &entry.columns,
-            &entry.keys,
-            offset,
-            columns,
-            entry.is_unseen(),
-        )
+        is_due(&entry.columns, &entry.keys, offset, columns)
+    }
+
+    /// Describes the executing pass for an activation that it stores by address.
+    fn plain_frame(&self) -> Frame<'_, B> {
+        Frame {
+            sequence: self.sequence.is_some(),
+            offset: self.sequence.as_ref().map_or(0, Sequence::offset),
+            pass: self.pass,
+            columns: self.layout.as_ref().map_or(0, PassLayout::columns),
+            tokens: None,
+            keys: None,
+        }
     }
 
     /// Relates an activation of the executing pass to the addresses that actions use.
@@ -1147,15 +1192,7 @@ impl<B: Backend> Scope<B> {
         shape: [usize; D],
         device: &B::Device,
     ) -> Result<Frame<'_, B>> {
-        let offset = self.sequence.as_ref().map_or(0, Sequence::offset);
-        let mut frame = Frame {
-            sequence: self.sequence.is_some(),
-            offset,
-            pass: self.pass,
-            columns: self.layout.as_ref().map_or(0, PassLayout::columns),
-            tokens: None,
-            keys: None,
-        };
+        let mut frame = self.plain_frame();
         let Some(layout) = &self.layout else {
             return Ok(frame);
         };
@@ -1202,7 +1239,10 @@ impl<B: Backend> Scope<B> {
                 ));
             };
             let (extent, columns) = match &self.sequence {
-                Some(sequence) => (offset + layout.columns(), sequence.key_columns(device)),
+                Some(sequence) => (
+                    frame.offset + layout.columns(),
+                    sequence.key_columns(device),
+                ),
                 None => (layout.context(), None),
             };
             if let Some(view) = keys.view(slots, extent, columns)? {

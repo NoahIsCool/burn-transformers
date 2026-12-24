@@ -14,7 +14,7 @@ use crate::{
         shared::hook_conformance::{
             HookCase, assert_cached_attentions_conform, assert_cached_hooks_conform,
             assert_generation_hooks_conform, assert_half_precision_hooks_conform,
-            assert_random_actions_conform, random_cases,
+            assert_padding_links_conform, assert_random_actions_conform, random_cases,
         },
     },
 };
@@ -55,6 +55,14 @@ fn cached_hooks_conform_in_every_variant() {
             );
             assert_cached_attentions_conform(&model, &case);
         }
+    }
+}
+
+/// Attention captures of nothing but padding are zeros of the usual shape.
+#[test]
+fn attention_to_padding_conforms() {
+    for variant in GemmaVariant::ALL {
+        assert_padding_links_conform(&tiny_model(variant, 47));
     }
 }
 

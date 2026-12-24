@@ -86,21 +86,13 @@ pub(crate) fn is_plannable(range: &Range<usize>, limit: usize) -> bool {
 /// It must when it holds a selected token and the first selected key exists by
 /// its end: a query cannot attend to a key of a later column, so an earlier pass
 /// has only zeros to offer.
-///
-/// With `unseen`, no pass has shown the shape of the selected activation yet.
-/// The pass that holds the last column of a closed token selection must then
-/// compute it for its shape alone, and so must every later pass, in case that
-/// column was padding that no pass processed.
 pub(crate) fn is_due(
     tokens: &Range<usize>,
     keys: &Range<usize>,
     offset: usize,
     columns: usize,
-    unseen: bool,
 ) -> bool {
-    let end = offset.saturating_add(columns);
-    (keys.start < end && window_part(tokens, offset, columns).is_some())
-        || (unseen && tokens.end <= end && tokens.end != OPEN_END)
+    keys.start < offset.saturating_add(columns) && window_part(tokens, offset, columns).is_some()
 }
 
 /// Returns the columns a finished capture holds, or `None` if the sequence ended before them.

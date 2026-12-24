@@ -898,6 +898,39 @@ fn assert_generation_conforms<M: HookedCausalLanguageModel<TestBackend>>(
     rows
 }
 
+/// Asserts that attention captures of nothing but padding read zero, as in one stateless pass.
+///
+/// No pass computes these links: the cache holds no such key, and no query of
+/// theirs is processed.
+pub(crate) fn assert_padding_links_conform<M: HookedCausalLanguageModel<TestBackend>>(model: &M) {
+    let rows: [&[Option<i64>]; 2] = [
+        &[Some(3), Some(8), None, None],
+        &[Some(5), None, None, None],
+    ];
+    let case = HookCase::new(&rows, 1);
+    let pattern = Layer::decoder(1).self_attention().pattern();
+    let register = |hooks: &mut TestHooks<'_>| {
+        [
+            hooks.capture(pattern.tokens(2..)),
+            hooks.capture(pattern.tokens(2..3)),
+            hooks.capture(pattern.keys(3..)),
+            hooks.capture(pattern.keys(2..4)),
+        ]
+    };
+    let mut reference = Hooks::new();
+    let expected = register(&mut reference);
+    let _output = stateless(model, &case, &mut reference).unwrap();
+    let mut hooks = Hooks::new();
+    let actual = register(&mut hooks);
+    let _outputs = in_passes(model, &case, &mut hooks).unwrap();
+    for (actual, expected) in actual.iter().zip(&expected) {
+        let (actual, expected) = (hooks.get(actual), reference.get(expected));
+        let (actual, expected) = (actual.unwrap(), expected.unwrap());
+        assert_eq!(actual.dims(), expected.dims());
+        assert_eq!(host(actual), host(expected));
+    }
+}
+
 /// Asserts that cached passes return the stateless attention probabilities on request.
 ///
 /// A cached pass numbers its keys by cache position: key `p` is the row's
