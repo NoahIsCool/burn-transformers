@@ -1,7 +1,17 @@
 //! Name parsing and structural resolution of published activations.
 
 use super::*;
-use crate::architecture::{Activation, DenseFeedForwardSpec, ResidualTopology};
+use crate::{
+    architecture::{
+        Activation, AttentionOptions, ClampedSwiGluSpec, DenseFeedForwardSpec,
+        DifferentialAttentionSpec, Mamba2Spec, MixtureOfExpertsSpec, MlaSpec, PositionEncodingSpec,
+        ResidualTopology, ScoreScale, SlidingWindowSpec,
+    },
+    attention::AttentionConnectivity,
+    dictionary::test_support::Cpu,
+    models::custom::ModularCausalLm,
+    moe::RoutingPolicy,
+};
 
 /// RMS normalization of the test layouts.
 const RMS: NormalizationSpec = NormalizationSpec::Rms {
@@ -405,6 +415,180 @@ fn structural_gaps_are_explained() {
     }
 }
 
+/// Every kind of mixer that a composed block can have, with the form of its heads.
+fn mixers() -> Vec<(MixerSpec, HeadForm)> {
+    let attention = |output_gate| AttentionSpec {
+        query_heads: 2,
+        key_value_heads: 1,
+        head_dim: 4,
+        position: PositionEncodingSpec::None,
+        query_key_norm: false,
+        output_gate,
+    };
+    let sliding = |output_gate| {
+        MixerSpec::SlidingAttention(SlidingWindowSpec {
+            attention: attention(output_gate),
+            window: 2,
+        })
+    };
+    let with_options = |output_gate| MixerSpec::AttentionWithOptions {
+        attention: attention(output_gate),
+        options: AttentionOptions::default(),
+    };
+    vec![
+        (MixerSpec::Attention(attention(false)), HeadForm::Direct),
+        (MixerSpec::Attention(attention(true)), HeadForm::Gated),
+        (sliding(false), HeadForm::Direct),
+        (sliding(true), HeadForm::Gated),
+        (with_options(false), HeadForm::Direct),
+        (with_options(true), HeadForm::Gated),
+        (
+            MixerSpec::Mla(MlaSpec {
+                query_heads: 2,
+                content_head_dim: 4,
+                rotary_head_dim: 4,
+                value_head_dim: 4,
+                key_value_lora_rank: 4,
+                query_lora_rank: None,
+                position: PositionEncodingSpec::None,
+                score_scale: ScoreScale::Auto,
+                connectivity: AttentionConnectivity::Global,
+            }),
+            HeadForm::Direct,
+        ),
+        (
+            MixerSpec::DifferentialAttention(DifferentialAttentionSpec {
+                query_heads: 4,
+                key_value_heads: 2,
+                head_dim: 2,
+                lambda_init: 0.5,
+                position: PositionEncodingSpec::None,
+                connectivity: AttentionConnectivity::Global,
+                bias: false,
+            }),
+            HeadForm::Absent,
+        ),
+        (
+            MixerSpec::DeltaNet {
+                key_heads: 1,
+                value_heads: 2,
+                key_head_dim: 4,
+                value_head_dim: 4,
+                convolution_kernel: 2,
+            },
+            HeadForm::Absent,
+        ),
+        (
+            MixerSpec::Mamba2(Mamba2Spec {
+                heads: 2,
+                head_dim: 4,
+                state_dim: 8,
+                convolution_kernel: 2,
+                group_size: 1,
+            }),
+            HeadForm::Absent,
+        ),
+    ]
+}
+
+/// Every kind of feed-forward sublayer that a composed block can have, with its form.
+fn feed_forwards() -> Vec<(FeedForwardSpec, MlpForm)> {
+    let dense = DenseFeedForwardSpec {
+        intermediate_size: 6,
+        activation: Activation::Silu,
+        bias: false,
+    };
+    let experts = MixtureOfExpertsSpec {
+        routed_experts: 3,
+        experts_per_token: 2,
+        shared_experts: 0,
+        expert_intermediate_size: 4,
+        activation: Activation::Silu,
+        renormalize_selected: true,
+        routed_scale: 1.0,
+        routing: RoutingPolicy::default(),
+        shared_expert_gate: false,
+        expert_bias: false,
+    };
+    let (limit, alpha, up_offset) = (7.0, 1.702, 1.0);
+    vec![
+        (FeedForwardSpec::Dense(dense.clone()), MlpForm::Gated),
+        (FeedForwardSpec::Ungated(dense), MlpForm::Plain),
+        (
+            FeedForwardSpec::ClampedSwiGlu(ClampedSwiGluSpec {
+                intermediate_size: 6,
+                bias: false,
+                limit,
+                alpha,
+                up_offset,
+            }),
+            MlpForm::Gated,
+        ),
+        (
+            FeedForwardSpec::MixtureOfExperts(experts.clone()),
+            MlpForm::Experts,
+        ),
+        (
+            FeedForwardSpec::ClampedMixtureOfExperts {
+                experts,
+                limit,
+                alpha,
+                up_offset,
+            },
+            MlpForm::Experts,
+        ),
+        (FeedForwardSpec::None, MlpForm::Absent),
+    ]
+}
+
+/// Whatever a composed block is made of, its layout promises only activations that the model emits.
+#[test]
+fn composed_layouts_agree_with_the_emitted_points() {
+    let (mixers, feed_forwards) = (mixers(), feed_forwards());
+    let layers = (0..mixers.len().max(feed_forwards.len()))
+        .map(|layer| DecoderLayerSpec {
+            mixer: mixers[layer % mixers.len()].0.clone(),
+            feed_forward: feed_forwards[layer % feed_forwards.len()].0.clone(),
+            mixer_norm: RMS,
+            feed_forward_norm: RMS,
+            norm_placement: NormPlacement::Pre,
+            residual: ResidualTopology::Add,
+        })
+        .collect::<Vec<_>>();
+    let spec = DecoderSpec {
+        vocabulary_size: 8,
+        hidden_size: 8,
+        layers,
+        final_norm: RMS,
+        tie_word_embeddings: false,
+        max_position_embeddings: 16,
+        embedding_scale: None,
+        final_logit_softcap: None,
+    };
+    let model = ModularCausalLm::<Cpu>::init(spec.clone(), &Default::default()).unwrap();
+    let emitted = model.activation_points();
+    for layer in 0..spec.layers.len() {
+        let layout = spec.block_layout(layer).unwrap();
+        assert_eq!(layout.heads, mixers[layer % mixers.len()].1);
+        assert_eq!(layout.mlp, feed_forwards[layer % feed_forwards.len()].1);
+        let point = Layer::decoder(layer);
+        let heads = point.self_attention().head_context().info();
+        assert_eq!(layout.heads != HeadForm::Absent, emitted.contains(&heads));
+        assert_eq!(
+            layout.mlp != MlpForm::Absent,
+            emitted.contains(&point.mlp_output().info())
+        );
+        for published in layer_sites(layer) {
+            let Ok(site) = layout.site(published) else {
+                continue;
+            };
+            for point in site.points() {
+                assert!(emitted.contains(&point), "{published} needs {point:?}");
+            }
+        }
+    }
+}
+
 /// Composed specifications determine their own layouts.
 #[test]
 fn layouts_follow_composed_specifications() {
@@ -417,7 +601,7 @@ fn layouts_follow_composed_specifications() {
         query_heads: 2,
         key_value_heads: 1,
         head_dim: 4,
-        position: crate::architecture::PositionEncodingSpec::None,
+        position: PositionEncodingSpec::None,
         query_key_norm: false,
         output_gate: false,
     };

@@ -178,6 +178,57 @@ fn steering_and_ablation_move_along_one_direction() {
     }
 }
 
+/// A dictionary of all head outputs changes every head in its own channels.
+#[test]
+fn head_dictionaries_change_the_heads_in_place() {
+    let reference = Reference::new(
+        580,
+        [4, 8, 4],
+        FeatureActivation::Relu,
+        InputPolicy::subtracting_decoder_bias(),
+    );
+    let dictionary = reference.autoencoder::<Cpu>(DType::F32);
+    let point = LAYER.self_attention().head_context();
+    let attached = AttachedDictionary::new(&dictionary, ActivationSite::heads(point.clone()));
+    // Rows of the dictionary: the two channels of head 0, then those of head 1.
+    let rows = matrix(581, 6, 4);
+    // Element `[batch, head, token, channel]` of the model's activation.
+    let layout = |rows: &Matrix| {
+        let mut heads = Vec::new();
+        for sequence in rows.chunks(3) {
+            for head in 0..2 {
+                heads.extend(sequence.iter().flat_map(|row| &row[2 * head..2 * head + 2]));
+            }
+        }
+        heads
+    };
+    // Ablation must change some tokens and leave others alone.
+    let active = |feature: usize| {
+        let features = rows.iter().map(|row| reference.token(row).features);
+        features.filter(|values| values[feature] > 0.0).count()
+    };
+    let feature = (0..8).find(|feature| (1..rows.len()).contains(&active(*feature)));
+    let feature = feature.expect("a feature of some tokens");
+    for (edit, value) in [
+        (FeatureEdit::ablate(feature), 0.0),
+        (FeatureEdit::set(feature, 1.25), 1.25),
+    ] {
+        let mut hooks = Hooks::new();
+        attached.edit(&mut hooks, &[edit]).unwrap();
+        let heads = tensor::<Cpu, 4>(&layout(&rows), [2, 2, 3, 2], DType::F32);
+        let points = vec![point.info()];
+        let written = hooks.run(points, |hooks| hooks.apply(point.clone(), heads));
+        let expected = rows
+            .iter()
+            .map(|row| {
+                let change = change(&reference, row, feature, value);
+                row.iter().zip(change).map(|(a, b)| a + b).collect()
+            })
+            .collect::<Matrix>();
+        assert_close(&values(written.unwrap()), &layout(&expected), F32_TOLERANCE);
+    }
+}
+
 /// A transcoder reads one activation and changes another, on every run of the same hooks.
 #[test]
 fn transcoders_connect_two_activations() {
@@ -703,6 +754,73 @@ fn custom_dictionaries_can_be_attached() {
     let expected = rows.concat().into_iter().enumerate();
     let expected = expected.map(|(at, x)| if at % 4 == 1 { x.min(0.0) } else { x });
     assert_eq!(written, expected.collect::<Vec<_>>());
+}
+
+/// A faulty dictionary with one output channel, which tensor arithmetic would broadcast.
+struct OneChannel;
+
+impl ActivationDictionary<Cpu> for OneChannel {
+    /// As many as [`PositiveChannels`] has.
+    fn features(&self) -> usize {
+        4
+    }
+
+    /// The features of [`PositiveChannels`].
+    fn encode_sparse(
+        &self,
+        input: Tensor<Cpu, 3>,
+        mask: Option<&TokenMask<Cpu>>,
+    ) -> Result<SparseFeatures> {
+        PositiveChannels.encode_sparse(input, mask)
+    }
+
+    /// The first of the four output channels.
+    fn predict_edited(
+        &self,
+        input: Tensor<Cpu, 3>,
+        edits: &[FeatureEdit],
+    ) -> Result<Tensor<Cpu, 3>> {
+        Ok(PositiveChannels
+            .predict_edited(input, edits)?
+            .narrow(2, 0, 1))
+    }
+
+    /// The change of the first channel.
+    fn edit_effect(&self, input: Tensor<Cpu, 3>, edits: &[FeatureEdit]) -> Result<Tensor<Cpu, 3>> {
+        Ok(PositiveChannels.edit_effect(input, edits)?.narrow(2, 0, 1))
+    }
+}
+
+/// An output of another width is an error with and without a mask, and is never broadcast.
+#[test]
+fn outputs_of_another_width_are_refused() {
+    let bare = AttachedDictionary::new(&OneChannel, LAYER.residual_post());
+    let run = |hooks: &mut Hooks<'_, Cpu>| emit(hooks, batch(&matrix(710, 6, 4), DType::F32));
+    let failure = |hooks: &mut Hooks<'_, Cpu>| {
+        let error = run(hooks).unwrap_err();
+        format!("{error}: {:?}", std::error::Error::source(&error))
+    };
+    for (attached, replacing) in [
+        (bare.clone(), "dictionary.site"),
+        (bare.with_mask(mask()), "dictionary.output"),
+    ] {
+        let mut hooks = Hooks::new();
+        attached.replace(&mut hooks, &[]).unwrap();
+        let error = failure(&mut hooks);
+        assert!(error.contains(replacing), "{error}");
+        let mut hooks = Hooks::new();
+        attached.steer(&mut hooks, 0, 1.0).unwrap();
+        let error = failure(&mut hooks);
+        assert!(error.contains("dictionary.site"), "{error}");
+
+        let mut hooks = Hooks::new();
+        let captured = attached.capture(&mut hooks);
+        run(&mut hooks).unwrap();
+        let mut statistics = ReconstructionStatistics::new();
+        let error = captured.record(&hooks, &mut statistics).unwrap_err();
+        assert!(error.to_string().contains("dictionary.output"), "{error}");
+        assert_eq!(statistics.tokens(), 0);
+    }
 }
 
 /// Gradients pass through replaced and edited activations to whatever produced them.

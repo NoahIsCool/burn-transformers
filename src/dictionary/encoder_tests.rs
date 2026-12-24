@@ -1,4 +1,6 @@
-//! Column reads, feature rescaling, and missing rule parameters.
+//! Column reads, feature rescaling, and unusable or missing parameters.
+
+use burn::tensor::quantization::QuantScheme;
 
 use super::*;
 use crate::dictionary::{
@@ -86,6 +88,20 @@ fn missing_rule_parameters_are_reported() {
     ] {
         assert!(error.to_string().contains("encoder.magnitude"), "{error}");
     }
+}
+
+/// A packed matrix is refused with its dtype before a kernel that cannot use it runs.
+#[test]
+fn packed_matrices_are_refused() {
+    let mut encoder = encoder(FeatureActivation::Relu);
+    let packed = encoder
+        .weight
+        .val()
+        .quantize_dynamic(&QuantScheme::default());
+    encoder.weight = Param::from_tensor(packed);
+    let error = encoder.dtype().unwrap_err();
+    assert!(matches!(error, Error::BackendCapability(_)), "{error}");
+    assert!(error.to_string().contains("QFloat"), "{error}");
 }
 
 /// Encoder directions are matrix columns, returned as rows.

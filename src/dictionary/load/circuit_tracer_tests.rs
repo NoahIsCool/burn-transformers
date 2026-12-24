@@ -12,10 +12,20 @@ use super::{
     },
     *,
 };
-use crate::dictionary::test_support::{Cpu, Reference, assert_close, matrix, tensor, values};
+use crate::{
+    ForwardOptions,
+    dictionary::{
+        ActivationSite,
+        test_support::{
+            Cpu, F32_TOLERANCE, MODEL_WIDTH, Reference, assert_close, matrix, padded_input,
+            padding_mask, tensor, tiny_model, tiny_spec, values,
+        },
+    },
+    intervention::{Hooks, Layer},
+};
 
-/// Channels of the tests.
-const WIDTH: usize = 6;
+/// Channels of the tests, which fit the small model.
+const WIDTH: usize = MODEL_WIDTH;
 /// Features of the tests.
 const FEATURES: usize = 12;
 /// Layers of the cross-layer tests.
@@ -182,6 +192,50 @@ fn an_unknown_hook_is_an_error_only_when_it_is_needed() {
     assert!(loaded.target().is_ok());
 }
 
+/// The activations that every configuration of these tests names.
+fn sites(layer: usize) -> (ActivationSite, ActivationSite) {
+    let layer = Layer::decoder(layer);
+    (
+        ActivationSite::residual_mid(layer),
+        layer.mlp_output().into(),
+    )
+}
+
+/// A loaded transcoder takes the place of the MLP that its files name, for real tokens only.
+#[test]
+fn a_transcoder_set_replaces_the_named_mlp() {
+    let reference = reference(690, FeatureActivation::jump_relu(), true);
+    let loaded = load_layer(&config("transcoder_set", ""), &tensors(&reference)).unwrap();
+    let attached = loaded.attach(&tiny_spec(5)).unwrap();
+    let (source, target) = sites(4);
+    assert_eq!((attached.source(), attached.target()), (&source, &target));
+    let attached = attached.with_mask(padding_mask());
+    let mut hooks = Hooks::new();
+    let before = attached.capture(&mut hooks);
+    attached.replace(&mut hooks, &[]).unwrap();
+    let after = attached.capture(&mut hooks);
+    tiny_model::<Cpu>(5)
+        .forward_with_hooks(padded_input(), &ForwardOptions::default(), &mut hooks)
+        .unwrap();
+    let input = values(after.input(&hooks).unwrap());
+    let computed = values(before.target(&hooks).unwrap());
+    let written = values(after.target(&hooks).unwrap());
+    for (token, row) in input.chunks(WIDTH).enumerate() {
+        let range = token * WIDTH..(token + 1) * WIDTH;
+        if token == 4 || token == 5 {
+            assert_eq!(written[range.clone()], computed[range], "padding");
+            continue;
+        }
+        let output = reference.token(row).reconstruction;
+        let expected = output.iter().zip(reference.skip_term(row));
+        let expected = expected.map(|(x, skip)| x + skip).collect::<Vec<_>>();
+        assert_close(&written[range], &expected, F32_TOLERANCE);
+    }
+    // The set's file names layer 4, which a shorter model does not have.
+    let error = loaded.attach(&tiny_spec(4)).unwrap_err().to_string();
+    assert!(error.contains("layer 4 does not exist"), "{error}");
+}
+
 // Cross-layer transcoders.
 
 /// One layer: encoder, bias, and skip, and decoder vectors toward the remaining layers.
@@ -279,6 +333,28 @@ fn a_cross_layer_transcoder_has_two_files_per_layer() {
             )
         );
     }
+}
+
+/// A loaded cross-layer transcoder attaches to one pair of activations in every layer.
+#[test]
+fn a_cross_layer_transcoder_replaces_every_named_mlp() {
+    let folder = cross_layer(FeatureActivation::Relu, true);
+    let loaded = load_cross_layer::<Cpu>(folder.path(), &defaults(), &device()).unwrap();
+    let attached = loaded.attach(&tiny_spec(LAYERS)).unwrap();
+    assert_eq!(attached.sites(), (0..LAYERS).map(sites).collect::<Vec<_>>());
+    let mut hooks = Hooks::new();
+    attached.replace(&mut hooks, &[]).unwrap();
+    let captured = attached.capture(&mut hooks);
+    tiny_model::<Cpu>(LAYERS)
+        .forward_with_hooks(padded_input(), &ForwardOptions::default(), &mut hooks)
+        .unwrap();
+    // The activations are predicted from what the replaced earlier layers produced.
+    for statistics in captured.statistics(&hooks).unwrap() {
+        assert!(statistics.mean_squared_error().unwrap() < 1e-8);
+    }
+    let shorter = tiny_spec(LAYERS - 1);
+    let error = loaded.attach(&shorter).unwrap_err().to_string();
+    assert!(error.contains("layer 2 does not exist"), "{error}");
 }
 
 /// Missing files, and layers with another rule or their own skip connection, are errors.

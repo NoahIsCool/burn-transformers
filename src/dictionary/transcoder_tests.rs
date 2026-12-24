@@ -40,10 +40,12 @@ fn predictions_match_the_documented_equations() {
                 }
                 let module = reference.transcoder::<Cpu>(DType::F32);
                 assert_eq!(module.config().skip, skip);
+                let mut pre_activations = Vec::new();
                 let mut features = Vec::new();
                 let mut predictions = Vec::new();
                 for token in &inputs {
                     let expected = reference.token(token);
+                    pre_activations.extend(expected.pre_activations);
                     features.extend(expected.features);
                     let skip = reference.skip_term(token);
                     predictions.extend(expected.reconstruction.iter().zip(skip).map(
@@ -52,6 +54,11 @@ fn predictions_match_the_documented_equations() {
                         |(output, skip)| (output - expected.offset) / expected.scale + skip,
                     ));
                 }
+                assert_close(
+                    &values(module.pre_activations(upload(&inputs)).unwrap()),
+                    &pre_activations,
+                    F32_TOLERANCE,
+                );
                 let output = module.forward(upload(&inputs), upload(&targets)).unwrap();
                 assert_close(&values(output.features), &features, F32_TOLERANCE);
                 assert_close(&values(output.reconstruction), &predictions, F32_TOLERANCE);

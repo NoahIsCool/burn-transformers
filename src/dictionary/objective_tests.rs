@@ -198,6 +198,45 @@ fn transcoder_loss_uses_the_target() {
     assert!(module.loss(input, wrong, None, LAMBDA).is_err());
 }
 
+/// The gate of a gated transcoder alone must predict the target, together with the skip term.
+#[test]
+fn gated_transcoder_loss_scores_the_gate_on_the_target() {
+    let widths = [WIDTH, FEATURES, 3];
+    let (inputs, targets) = (matrix(216, 5, WIDTH), matrix(217, 5, 3));
+    let input = tensor::<Cpu, 3>(&inputs.concat(), [1, 5, WIDTH], DType::F32);
+    let target = tensor::<Cpu, 3>(&targets.concat(), [1, 5, 3], DType::F32);
+    let plain = Reference::new(
+        218,
+        widths,
+        FeatureActivation::Gated,
+        InputPolicy::default(),
+    );
+    for reference in [plain.clone(), plain.with_skip(219)] {
+        let module = reference.transcoder::<Cpu>(DType::F32);
+        let loss = module
+            .loss(input.clone(), target.clone(), None, LAMBDA)
+            .unwrap();
+        let mut expected = 0.0;
+        for (token, target) in inputs.iter().zip(&targets) {
+            let gate = reference.token(token).pre_activations;
+            let skip = reference.skip_term(token);
+            for (channel, target) in target.iter().enumerate() {
+                let decoded = gate
+                    .iter()
+                    .zip(&reference.decoder)
+                    .map(|(h, row)| h.max(0.0) * row[channel])
+                    .sum::<f64>();
+                let output = decoded + reference.decoder_bias[channel] + skip[channel];
+                expected += (target - output).powi(2) / 5.0;
+            }
+        }
+        let auxiliary = scalar(loss.auxiliary.unwrap());
+        assert!((auxiliary - expected).abs() < 1e-4, "{auxiliary}");
+        let terms = scalar(loss.reconstruction) + LAMBDA * scalar(loss.sparsity.unwrap());
+        assert!((scalar(loss.total) - terms - expected).abs() < 1e-4);
+    }
+}
+
 /// Weights that cannot be used and batches without tokens are refused.
 #[test]
 fn unusable_losses_are_refused() {

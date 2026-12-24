@@ -26,7 +26,7 @@ fn emit(
 }
 
 /// Emits `[batch, head, token, channel]` head outputs.
-fn emit_heads(hooks: &mut Hooks<'_, Cpu>, heads: Tensor<Cpu, 4>) -> Result<Tensor<Cpu, 4>> {
+fn emit_heads<B: Backend>(hooks: &mut Hooks<'_, B>, heads: Tensor<B, 4>) -> Result<Tensor<B, 4>> {
     let point = LAYER.self_attention().head_context();
     hooks.run(vec![point.info()], |hooks| hooks.apply(point, heads))
 }
@@ -155,6 +155,80 @@ fn one_head_is_isolated() {
     assert_eq!(written[8..], source[8..]);
 }
 
+/// Reading heads leaves them as they are, and an addition reaches the site's heads only.
+#[test]
+fn heads_are_read_and_added_to_in_place() {
+    let point = LAYER.self_attention().head_context();
+    for (site, covered) in [
+        (ActivationSite::heads(point.clone()), 0..3),
+        (ActivationSite::head(point, 2), 2..3),
+    ] {
+        let heads = tensor::<Cpu, 4>(&matrix(15, 6, 2).concat(), [1, 3, 2, 2], DType::F32);
+        let mut hooks = Hooks::new();
+        let captured = site.capture(&mut hooks);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&seen);
+        site.try_read(&mut hooks, move |activation| {
+            *sink.borrow_mut() = values(activation);
+            Ok(())
+        });
+        let unchanged = emit_heads(&mut hooks, heads.clone()).unwrap();
+        let source = values(heads.clone());
+        assert_eq!(values(unchanged), source);
+        assert_eq!(*seen.borrow(), values(captured.get(&hooks).unwrap()));
+
+        // One row per token, with the channels of the covered heads side by side.
+        let added = matrix(16, 2, 2 * covered.len());
+        let change = tensor(&added.concat(), [1, 2, 2 * covered.len()], DType::F32);
+        let mut hooks = Hooks::new();
+        site.try_change(&mut hooks, move |_| Ok(Change::Add(change.clone())))
+            .unwrap();
+        let written = values(emit_heads(&mut hooks, heads).unwrap());
+        for (index, (written, source)) in written.into_iter().zip(source).enumerate() {
+            let (head, token, channel) = (index / 4, index / 2 % 2, index % 2);
+            let expected = if covered.contains(&head) {
+                source + added[token][2 * (head - covered.start) + channel]
+            } else {
+                source
+            };
+            assert_close(&[written], &[expected], 1e-6);
+        }
+    }
+}
+
+/// A capture with gradients connects a loss on the joined heads to the heads that it covers.
+#[cfg(feature = "autodiff")]
+#[test]
+fn captured_heads_are_differentiable() {
+    let point = LAYER.self_attention().head_context();
+    for (site, covered) in [
+        (ActivationSite::heads(point.clone()), 0..3),
+        (ActivationSite::head(point, 1), 1..2),
+    ] {
+        let source = matrix(17, 6, 2).concat();
+        let heads = tensor::<burn::backend::Autodiff<Cpu>, 4>(&source, [1, 3, 2, 2], DType::F32)
+            .require_grad();
+        let mut hooks = Hooks::new();
+        let captured = site.capture_with_grad(&mut hooks);
+        emit_heads(&mut hooks, heads.clone()).unwrap();
+        let joined = captured.get(&hooks).unwrap();
+        let gradients = joined.square().sum().backward();
+        // The derivative of a sum of squares is twice the value.
+        let expected = source.iter().enumerate().map(|(index, value)| {
+            if covered.contains(&(index / 4)) {
+                2.0 * value
+            } else {
+                0.0
+            }
+        });
+        assert_close(
+            &values(heads.grad(&gradients).unwrap()),
+            &expected.collect::<Vec<_>>(),
+            1e-6,
+        );
+    }
+}
+
 /// Weightless normalizations follow their formulas and cannot be written.
 #[test]
 fn normalized_sites_are_read_only() {
@@ -241,7 +315,7 @@ fn failed_edits_name_their_point() {
     heads
         .try_edit(&mut hooks, |x| Ok(x.slice([0..1, 0..1, 0..2])))
         .unwrap();
-    let source = Tensor::ones([1, 2, 3, 2], &Default::default());
+    let source = Tensor::<Cpu, 4>::ones([1, 2, 3, 2], &Default::default());
     assert!(emit_heads(&mut hooks, source).is_err());
 }
 

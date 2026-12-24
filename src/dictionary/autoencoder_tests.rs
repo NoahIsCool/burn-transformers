@@ -363,6 +363,21 @@ fn steering_and_ablation_move_along_one_direction() {
     );
 }
 
+/// Directions are rows of the decoder and columns of the encoder, in the requested order.
+#[test]
+fn directions_belong_to_their_features() {
+    let reference = reference(FeatureActivation::Relu, InputPolicy::default());
+    let module = reference.autoencoder::<Cpu>(DType::F32);
+    let features = [5, 0, 5];
+    let written = module.decoder_directions(&features).unwrap();
+    let read = module.encoder_directions(&features).unwrap();
+    let row = |feature: usize| reference.decoder[feature].clone();
+    assert_eq!(values(written), features.map(row).concat());
+    let column =
+        |feature: usize| -> Vec<f64> { reference.encoder.iter().map(|row| row[feature]).collect() };
+    assert_eq!(values(read), features.map(column).concat());
+}
+
 /// Results use the parameter dtype; edited activations keep their own.
 #[test]
 fn dtypes_follow_the_documented_rule() {

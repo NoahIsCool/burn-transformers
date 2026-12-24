@@ -8,15 +8,16 @@ use super::{
     *,
 };
 use crate::{
-    ForwardOptions,
+    ForwardOptions, GenerationConfig, LoadedModel, ModelSourceMetadata,
+    checkpoint::LoadReport,
     dictionary::{
-        FeatureActivation, InputPolicy, SparseFeatures,
+        ActivationSite, FeatureActivation, InputPolicy, SparseFeatures,
         test_support::{
             Cpu, MODEL_WIDTH, Reference, assert_close, padded_input, padding_mask, tiny_model,
             tiny_spec, values,
         },
     },
-    intervention::Hooks,
+    intervention::{Hooks, Layer},
 };
 
 /// Features of the test dictionaries.
@@ -355,6 +356,20 @@ fn a_loaded_dictionary_attaches_to_the_named_activation() {
         Ok(values(output.logits).iter().map(|x| x * x).sum())
     });
     assert!(recovered.unwrap().clean.is_finite());
+}
+
+/// The bundle that model loaders return can be given where a model is expected.
+#[test]
+fn a_loaded_model_describes_its_blocks() {
+    let folder = saelens_folder("dictionary", "blocks.1.hook_resid_mid");
+    let source = ModelSourceMetadata::local(folder.path(), "llama").unwrap();
+    let defaults = GenerationConfig::default();
+    let report = LoadReport::new();
+    let bundle = LoadedModel::new(tiny_spec(2), None, defaults, source, report, 16).unwrap();
+    let loaded = recognized(folder.path());
+    let attached = loaded.attach(&bundle).unwrap();
+    let expected = ActivationSite::residual_mid(Layer::decoder(1));
+    assert_eq!(attached.source(), &expected);
 }
 
 /// Attaching fails for an activation that the model's blocks do not have, and for a missing layer.

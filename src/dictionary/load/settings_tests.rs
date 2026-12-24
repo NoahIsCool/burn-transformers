@@ -55,6 +55,8 @@ fn wrong_types_are_named_with_their_position() {
     );
     assert!(message(outer.flag("flag")).contains("must be a Boolean, found `1`"));
     assert!(message(outer.text("list")).contains("must be a string, found a list"));
+    let mut outer = settings(json!({"k": {"value": 32}}));
+    assert!(message(outer.count("k")).contains("must be a nonnegative integer, found an object"));
 }
 
 /// Integers written as floats count, up to the largest one that a float represents exactly.

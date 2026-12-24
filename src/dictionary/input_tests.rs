@@ -1,6 +1,6 @@
 //! Row flattening, normalization, and mask application against scalar formulas.
 
-use burn::tensor::TensorData;
+use burn::tensor::{TensorData, quantization::QuantScheme};
 
 use super::*;
 use crate::dictionary::FeatureActivation;
@@ -53,6 +53,18 @@ fn unsuitable_activations_are_refused() {
             "{error}"
         );
     }
+}
+
+/// A quantized activation is refused with its dtype instead of being expanded silently.
+#[test]
+fn quantized_activations_are_refused() {
+    let packed = tensor::<Cpu, 3>(&matrix(2, 6, 4).concat(), [2, 3, 4], DType::F32)
+        .quantize_dynamic(&QuantScheme::default());
+    let error = TokenGrid::flatten("dictionary.input", packed, 4, DType::F32).unwrap_err();
+    assert!(matches!(error, Error::BackendCapability(_)), "{error}");
+    let error = error.to_string();
+    assert!(error.contains("dictionary.input must be a floating activation"));
+    assert!(error.contains("QFloat"), "{error}");
 }
 
 /// Normalized rows and their statistics match the scalar formulas for every policy.
