@@ -308,6 +308,21 @@ impl SequenceLengths {
             .map_err(|violation| length_error(violation, "reset"))
     }
 
+    /// Plans replacing every committed length, as row copies, clears, and loads do.
+    ///
+    /// Unlike a truncation, the new lengths may be longer than the old ones,
+    /// because the caller replaces the contents of those rows as well.
+    pub(crate) fn plan_replace(
+        &self,
+        lengths: &[usize],
+        operation: &'static str,
+    ) -> Result<LengthLedger, DecodeStateError> {
+        self.ensure_topology_mutation_allowed(operation)?;
+        validate_length_count(self.config.sequence_count(), lengths.len())?;
+        LengthLedger::from_lengths(self.config.capacity(), lengths)
+            .map_err(|violation| length_error(violation, operation))
+    }
+
     /// Plans advancing the working cursor (committed outside a transaction).
     pub(crate) fn plan_advance(&self, counts: &[usize]) -> Result<LengthLedger, DecodeStateError> {
         self.ledger

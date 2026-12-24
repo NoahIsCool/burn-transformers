@@ -52,7 +52,7 @@ pub use state::{DecodeState, DecodeStateError, LengthTransition, SequenceLengths
 pub use tensor::{
     KvBatchAppend, KvBatchRead, KvBatchReadPlan, KvBatchSegment, KvCacheRead, KvCacheReadSegment,
     KvCacheStorage, NativeKvCache, NativeKvCacheSpec, RecurrentBatchStateRead, RecurrentStateCache,
-    RecurrentStateRead, RecurrentStateSpec, StepBank, TensorCacheBank, TensorCacheError,
+    RecurrentStateRead, RecurrentStateSpec, RowCopy, StepBank, TensorCacheBank, TensorCacheError,
     TensorCacheMark, TensorCacheResult, TensorDecodeState, TensorStepWrites, TokenAlignment,
 };
 pub use transaction::{CacheMark, TransactionError, TransactionalCache};

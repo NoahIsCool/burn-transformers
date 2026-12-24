@@ -440,6 +440,132 @@ pub enum TensorCacheError {
     #[error("MTP staged tokens require an explicit independent accepted prefix")]
     MtpAcceptedPrefixRequired,
 
+    /// A row copy names a row that its state does not have.
+    #[error("row copy {copy} names {state} row {row}, but that state has {rows} rows")]
+    RowCopyOutOfBounds {
+        /// Position of the copy in the requested list.
+        copy: usize,
+        /// Which state lacks the row: `source` or `destination`.
+        state: &'static str,
+        /// Invalid row index.
+        row: usize,
+        /// Rows of that state.
+        rows: usize,
+    },
+
+    /// Two copies of one request replace the same destination row.
+    #[error("row copy {copy} replaces row {row}, which an earlier copy already replaces")]
+    DuplicateRowCopy {
+        /// Position of the later copy in the requested list.
+        copy: usize,
+        /// Destination row named twice.
+        row: usize,
+    },
+
+    /// A row copy asks for more tokens than its source row holds.
+    #[error("row copy {copy} asks for {requested} tokens of a source row that holds {length}")]
+    RowCopyExceedsSource {
+        /// Position of the copy in the requested list.
+        copy: usize,
+        /// Requested prefix length.
+        requested: usize,
+        /// Tokens the source row holds.
+        length: usize,
+    },
+
+    /// The copied tokens do not fit the destination state.
+    #[error("row copy {copy} brings {tokens} tokens into a state of logical capacity {capacity}")]
+    RowCopyExceedsCapacity {
+        /// Position of the copy in the requested list.
+        copy: usize,
+        /// Tokens the copy would bring.
+        tokens: usize,
+        /// Logical capacity of the destination state.
+        capacity: usize,
+    },
+
+    /// A sliding ring has overwritten positions that a row prefix needs.
+    #[error(
+        "the first {requested} of {length} tokens of source row {row} need position {needed}, but the sliding window only holds positions from {stored}; copy the whole row or start empty"
+    )]
+    RowPrefixEvicted {
+        /// Source row.
+        row: usize,
+        /// Requested prefix length.
+        requested: usize,
+        /// Tokens the source row processed.
+        length: usize,
+        /// Oldest position the destination has to store.
+        needed: usize,
+        /// Oldest position the source still stores.
+        stored: usize,
+    },
+
+    /// A recurrent terminal state was asked for the state after a prefix.
+    #[error(
+        "the first {requested} of {length} tokens of source row {row} cannot be copied: a recurrent state only exists after all of them"
+    )]
+    RecurrentRowPrefix {
+        /// Source row.
+        row: usize,
+        /// Requested prefix length.
+        requested: usize,
+        /// Tokens the source row processed.
+        length: usize,
+    },
+
+    /// A partial main-model row was copied although its MTP row holds tokens.
+    #[error(
+        "the first {requested} of {length} tokens of source row {row} cannot be copied: its MTP cache follows a stream of its own; copy the whole row or start empty"
+    )]
+    MtpRowPrefix {
+        /// Source row.
+        row: usize,
+        /// Requested prefix length.
+        requested: usize,
+        /// Tokens the source row processed.
+        length: usize,
+    },
+
+    /// Two states do not describe the same model, so rows cannot move between them.
+    #[error("cannot copy rows between these states: {bank} bank, {kind} group {group}: {reason}")]
+    IncompatibleRowSource {
+        /// Cache bank being compared.
+        bank: &'static str,
+        /// Kind of cache group.
+        kind: &'static str,
+        /// Destination group index, or the first missing one.
+        group: usize,
+        /// Specific incompatibility.
+        reason: &'static str,
+    },
+
+    /// Rows to focus are empty or outside the state.
+    #[error("cannot focus rows {start}..{end} of a state with {rows} rows")]
+    InvalidFocus {
+        /// First requested row.
+        start: usize,
+        /// Exclusive end of the requested rows.
+        end: usize,
+        /// Allocated rows.
+        rows: usize,
+    },
+
+    /// An operation on the whole state was requested while only some rows are focused.
+    #[error(
+        "cannot {operation} while only rows {start}..{end} of {rows} are focused; focus every row first"
+    )]
+    RowsFocused {
+        /// Name of the rejected operation.
+        operation: &'static str,
+        /// First focused row.
+        start: usize,
+        /// Exclusive end of the focused rows.
+        end: usize,
+        /// Allocated rows.
+        rows: usize,
+    },
+
     /// Backend-independent logical metadata rejected a transition.
     #[error(transparent)]
     Metadata(

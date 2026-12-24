@@ -45,12 +45,31 @@
 //!
 //! The per-row APIs (`read_sequence`, `prepare_direct_writes`, …) remain for
 //! families that still run one row at a time.
+//!
+//! # Rows as sessions
+//!
+//! Each batch row is an independent session, and a serving engine moves
+//! sessions between rows and states ([`RowCopy`]):
+//!
+//! * [`TensorDecodeState::fork`] duplicates a whole state without copying a
+//!   tensor until one side writes;
+//! * [`TensorDecodeState::copy_rows`] and
+//!   [`TensorDecodeState::copy_rows_within`] bring rows, or shared prompt
+//!   prefixes of rows, into other rows;
+//! * [`TensorDecodeState::clear_rows`] empties single rows;
+//! * [`TensorDecodeState::focus_rows`] lets the next model calls see only a
+//!   contiguous range of rows, as if the state had no others.
+//!
+//! Their index logic is in `row_copy.rs` and `focus.rs`, which contain no
+//! tensor code.
 
 mod allocation;
 mod error;
+mod focus;
 mod kv;
 mod plan;
 mod recurrent;
+mod row_copy;
 mod state;
 
 pub(crate) use allocation::{validate_repeated_allocation, validate_tensor_shape};
@@ -62,6 +81,7 @@ pub use kv::{
 pub use recurrent::{
     RecurrentBatchStateRead, RecurrentStateCache, RecurrentStateRead, RecurrentStateSpec,
 };
+pub use row_copy::RowCopy;
 pub use state::{
     StepBank, TensorCacheBank, TensorCacheMark, TensorDecodeState, TensorStepWrites, TokenAlignment,
 };

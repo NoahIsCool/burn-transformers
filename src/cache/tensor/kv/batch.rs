@@ -252,10 +252,10 @@ enum BatchTarget {
 /// One run of rows and its physical destinations.
 #[derive(Debug)]
 struct PreparedRun {
-    /// Destination rows written together.
+    /// Allocated destination rows written together.
     rows: Range<usize>,
-    /// Matching rows of the input tensor (equal to `rows` for a batched input,
-    /// `0..1` for a single-row input).
+    /// Matching rows of the input tensor (the focused rows for a batched
+    /// input, `0..1` for a single-row input).
     source_rows: Range<usize>,
     /// Input column ranges and their destination slot ranges.
     segments: Vec<PreparedDirectSegment>,
@@ -456,7 +456,7 @@ impl<B: Backend> NativeKvCache<B> {
             return Err(TensorCacheError::TransactionNotActive);
         }
         let count = self.validate_planes(layer, sequence, &planes)?;
-        let rows = self.config.sequence_count();
+        let rows = self.focus.len();
         // Only row `sequence` is active, so every staging run starts at the
         // source offset `sequence` (verified one-hot counts).
         let counts = one_hot_counts(rows, sequence, count);
@@ -614,7 +614,7 @@ impl<B: Backend> NativeKvCache<B> {
         start: usize,
     ) -> TensorCacheResult<()> {
         self.layer(layer)?;
-        validate_sequence(sequence, self.config.sequence_count())?;
+        validate_sequence(sequence, self.focus.len())?;
         let Some(baseline) = &self.staging_baseline else {
             return Ok(());
         };
@@ -655,11 +655,12 @@ impl<B: Backend> NativeKvCache<B> {
 
     /// Plans the physical segments of one run, shifting inputs to the run's column.
     ///
-    /// Input row `b - source_offset` feeds destination row `b`. Every run
-    /// comes from `row_runs`, so it holds only active rows; a batched input
-    /// uses offset zero and a single-row input's one-hot counts make its row
-    /// the only active one, so every run starts at or after `source_offset`.
-    /// Validated layouts keep each run's columns inside the input block.
+    /// Input row `b - source_offset` feeds focused row `b`, which the result
+    /// names by its allocated row. Every run comes from `row_runs`, so it
+    /// holds only active rows; a batched input uses offset zero and a
+    /// single-row input's one-hot counts make its row the only active one, so
+    /// every run starts at or after `source_offset`. Validated layouts keep
+    /// each run's columns inside the input block.
     fn prepare_run(&self, run: RowRun, source_offset: usize) -> TensorCacheResult<PreparedRun> {
         let storage = self.spec.storage();
         // The Verus-verified planner shifts the inputs and rows and writes
@@ -680,7 +681,7 @@ impl<B: Backend> NativeKvCache<B> {
             )
         })?;
         Ok(PreparedRun {
-            rows: plan.rows,
+            rows: self.focus.allocated_range(&plan.rows),
             source_rows: plan.source_rows,
             segments: plan
                 .segments
@@ -698,7 +699,7 @@ impl<B: Backend> NativeKvCache<B> {
         planes: &[Tensor<B, 4>],
     ) -> TensorCacheResult<()> {
         self.layer(layer)?;
-        let rows = self.config.sequence_count();
+        let rows = self.focus.len();
         if append.rows() != rows {
             return Err(TensorCacheError::BatchSizeMismatch {
                 configured: rows,
@@ -1198,7 +1199,7 @@ impl<B: Backend> NativeKvCache<B> {
                 });
             }
         }
-        let rows = 0..self.config.sequence_count();
+        let rows = self.focus.range();
         let heads = 0..self.spec.key_value_heads();
         let channels = 0..self.spec.head_dimension();
         let segments = plan
@@ -1251,9 +1252,9 @@ impl<B: Backend> NativeKvCache<B> {
 
     /// Checks one length per row, each within logical capacity.
     fn validate_read_lengths(&self, lengths: &[usize]) -> TensorCacheResult<()> {
-        if lengths.len() != self.config.sequence_count() {
+        if lengths.len() != self.focus.len() {
             return Err(DecodeStateError::SequenceCountMismatch {
-                expected: self.config.sequence_count(),
+                expected: self.focus.len(),
                 actual: lengths.len(),
             }
             .into());

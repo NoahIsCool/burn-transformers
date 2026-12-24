@@ -17,7 +17,12 @@
 //! Speculative proposals are staged in separate linear buffers, or, for full
 //! storage with in-place staging, directly in committed slots beyond the
 //! committed length; see [`NativeKvCacheSpec::with_in_place_staging`]. Batched
-//! whole-layer reads and writes live in the `batch` submodule.
+//! whole-layer reads and writes live in the `batch` submodule, and forks, row
+//! copies, and row clearing in the `rows` submodule.
+//!
+//! Row indices of reads and writes count the *focused* rows of the owning
+//! decode state (all of them by default); see
+//! [`TensorDecodeState::focus_rows`](super::TensorDecodeState::focus_rows).
 
 use core::num::NonZeroUsize;
 use core::ops::Range;
@@ -29,6 +34,7 @@ use crate::cache::retention::first_unsafe_ring_rewind;
 use crate::cache::{CacheConfig, DecodeStateError};
 use crate::operations;
 
+use super::focus::RowFocus;
 use super::plan::{
     check_staged_commit, checked_product, first_index_out_of_range, next_version, portable_indices,
     rows_cleared_by_truncate, write_end,
@@ -39,17 +45,21 @@ use super::{
 
 mod batch;
 mod plan;
+mod rows;
 
 pub use batch::{KvBatchAppend, KvBatchRead, KvBatchReadPlan, KvBatchSegment};
 pub(crate) use batch::{PreparedNativeKvBatchWrite, left_padded_columns, token_segment_table};
 pub use plan::KvCacheStorage;
+pub(crate) use rows::{KvRowPlan, detached};
 
 use plan::{
-    DirectSegment, SegmentViolation, TimeExtent, TimeSlotViolation, commit_write_segments,
-    committed_read_segments, direct_write_segments, staged_read_ranges, visible_count,
+    DirectSegment, TimeExtent, TimeSlotViolation, commit_write_segments, staged_read_ranges,
     working_window,
 };
-pub(crate) use plan::{WriteAheadViolation, write_ahead_allowed};
+pub(crate) use plan::{
+    SegmentViolation, WriteAheadViolation, committed_read_segments, direct_write_segments,
+    visible_count, write_ahead_allowed,
+};
 
 impl KvCacheStorage {
     /// Returns a stable human-readable storage name for diagnostics.
@@ -475,7 +485,7 @@ impl<B: Backend> KvLayer<B> {
 pub(crate) struct PreparedNativeKvWrite<B: Backend> {
     /// Validated destination layer index.
     layer: usize,
-    /// Validated destination batch-row index.
+    /// Validated allocated destination row.
     sequence: usize,
     /// Validated input planes `[1, heads, tokens, dim]`, one per stored plane.
     planes: Vec<Tensor<B, 4>>,
@@ -595,6 +605,8 @@ pub struct NativeKvCache<B: Backend> {
     /// a plan from an earlier transaction is rejected even when its staged
     /// lengths happen to match.
     staging_epoch: u64,
+    /// Rows that reads and writes address; always all rows while staging.
+    focus: RowFocus,
 }
 
 impl<B: Backend> NativeKvCache<B> {
@@ -699,6 +711,7 @@ impl<B: Backend> NativeKvCache<B> {
             staging_baseline: None,
             identity: IdentityToken::new(),
             staging_epoch: 0,
+            focus: RowFocus::all(batch_size),
         })
     }
 
@@ -834,7 +847,7 @@ impl<B: Backend> NativeKvCache<B> {
         let segments = self.prepare_direct_segments(start, token_count)?;
         Ok(PreparedNativeKvWrite {
             layer,
-            sequence,
+            sequence: self.allocated_row(sequence)?,
             planes,
             segments,
         })
@@ -883,7 +896,7 @@ impl<B: Backend> NativeKvCache<B> {
         sequence_length: usize,
     ) -> TensorCacheResult<KvCacheRead<B>> {
         let cache_layer = self.layer(layer)?;
-        validate_sequence(sequence, self.config.sequence_count())?;
+        let sequence = self.allocated_row(sequence)?;
         if sequence_length > self.config.capacity() {
             return Err(TensorCacheError::ReadExceedsCapacity {
                 length: sequence_length,
@@ -918,12 +931,14 @@ impl<B: Backend> NativeKvCache<B> {
         committed_length: usize,
     ) -> TensorCacheResult<KvCacheRead<B>> {
         let cache_layer = self.layer(layer)?;
-        validate_sequence(sequence, self.config.sequence_count())?;
-        if self.staging_active {
-            self.validate_baseline(sequence, committed_length)?;
+        validate_sequence(sequence, self.focus.len())?;
+        if !self.staging_active {
+            return self.read_sequence(layer, sequence, committed_length);
         }
+        // Staging always covers every row, so `sequence` is also the allocated row.
+        self.validate_baseline(sequence, committed_length)?;
         let staged = self.staged_lengths[layer][sequence];
-        if !self.staging_active || staged == 0 {
+        if staged == 0 {
             return self.read_sequence(layer, sequence, committed_length);
         }
         let working_length = validate_write_end(committed_length, staged, self.config.capacity())?;
@@ -1044,7 +1059,7 @@ impl<B: Backend> NativeKvCache<B> {
     /// Returns an error for an invalid layer or sequence.
     pub fn staged_length(&self, layer: usize, sequence: usize) -> TensorCacheResult<usize> {
         self.layer(layer)?;
-        validate_sequence(sequence, self.config.sequence_count())?;
+        let sequence = self.allocated_row(sequence)?;
         Ok(self.staged_lengths[layer][sequence])
     }
 
@@ -1129,6 +1144,10 @@ impl<B: Backend> NativeKvCache<B> {
         if self.spec.staging_capacity() == 0 {
             return Err(TensorCacheError::StagingDisabled);
         }
+        debug_assert!(
+            self.focus.is_all(),
+            "the decode state focuses all rows first"
+        );
         for lengths in &mut self.staged_lengths {
             lengths.fill(0);
         }
@@ -1277,6 +1296,16 @@ impl<B: Backend> NativeKvCache<B> {
         }
     }
 
+    /// Maps a focused row to its row in the tensors, rejecting rows out of focus.
+    fn allocated_row(&self, sequence: usize) -> TensorCacheResult<usize> {
+        self.focus
+            .allocated(sequence)
+            .ok_or(TensorCacheError::SequenceOutOfBounds {
+                sequence,
+                batch_size: self.focus.len(),
+            })
+    }
+
     /// Returns a checked immutable layer reference.
     fn layer(&self, layer: usize) -> TensorCacheResult<&KvLayer<B>> {
         self.layers
@@ -1324,7 +1353,7 @@ impl<B: Backend> NativeKvCache<B> {
         planes: &[Tensor<B, 4>],
     ) -> TensorCacheResult<usize> {
         self.layer(layer)?;
-        validate_sequence(sequence, self.config.sequence_count())?;
+        validate_sequence(sequence, self.focus.len())?;
         validate_plane_count(self.spec, planes.len())?;
         let token_count = planes[0].dims()[2];
         let expected = [

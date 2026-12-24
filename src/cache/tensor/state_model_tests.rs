@@ -2,11 +2,16 @@
 //!
 //! Random sequences of append, step publication, write-ahead (published,
 //! abandoned, or invalidated by an interfering lifecycle operation), begin,
-//! stage, commit, rollback, reorder, truncate, and reset drive a real
+//! stage, commit, rollback, reorder, truncate, reset, row copies, row clears,
+//! steps on a narrowed row focus, and forks drive a real
 //! [`TensorDecodeState`] holding full, standard-ring, and mirrored-ring KV
 //! groups, a full latent group with in-place staging, and an optional
 //! recurrent group. Groups have one or two layers and one or two heads and
 //! channels.
+//!
+//! Every fork is kept with the oracle it had when it was made and checked
+//! again after all later operations, so a write that reaches the other side
+//! of a fork is detected.
 //!
 //! A straightforward oracle keeps each row's token history as a `Vec<f32>`.
 //! Every token carries a unique value, and each `(layer, head, channel)`
@@ -28,7 +33,7 @@ use core::num::NonZeroUsize;
 use proptest::prelude::*;
 
 use super::*;
-use crate::cache::{KvBatchRead, KvBatchReadPlan, KvCacheStorage};
+use crate::cache::{KvBatchRead, KvBatchReadPlan, KvCacheStorage, RowCopy};
 
 /// Deterministic host backend for exact value comparisons.
 type TestBackend = Flex<f32, i32>;
@@ -149,6 +154,49 @@ enum Operation {
     ),
     /// Clear every row.
     Reset,
+    /// Copy row prefixes within the state, all at once.
+    CopyWithin(
+        /// Source row, destination row, and optional prefix length.
+        Vec<CopyRequest>,
+    ),
+    /// Copy row prefixes from the state's latest fork.
+    CopyFromFork(
+        /// Source row, destination row, and optional prefix length.
+        Vec<CopyRequest>,
+    ),
+    /// Empty rows.
+    Clear(
+        /// Rows to empty; duplicates are allowed.
+        Vec<usize>,
+    ),
+    /// Publish one step on a contiguous range of rows only.
+    FocusedStep(
+        /// First focused row.
+        usize,
+        /// New tokens of each focused row; its length is the focus width.
+        Vec<usize>,
+        /// Whether the step records batched planes.
+        bool,
+    ),
+    /// Fork the state and go on with one of the two copies.
+    Fork(
+        /// Whether to go on with the fork (`true`) or the original.
+        bool,
+    ),
+}
+
+/// Source row, destination row, and optional prefix length of a row copy.
+type CopyRequest = (usize, usize, Option<usize>);
+
+/// Builds the library's row copies from generated requests.
+fn row_copies(requests: &[CopyRequest]) -> Vec<RowCopy> {
+    requests
+        .iter()
+        .map(|&(source, destination, length)| match length {
+            Some(length) => RowCopy::prefix(source, destination, length),
+            None => RowCopy::from((source, destination)),
+        })
+        .collect()
 }
 
 /// Naive reference: per-row token histories and an optional proposal suffix.
@@ -257,6 +305,8 @@ struct Harness {
     mark: Option<TensorCacheMark>,
     /// Next unique token value.
     next_value: f32,
+    /// The other side of every fork, frozen with its oracle.
+    forks: Vec<Harness>,
 }
 
 impl Harness {
@@ -309,6 +359,7 @@ impl Harness {
             },
             mark: None,
             next_value: 1.0,
+            forks: Vec::new(),
         }
     }
 
@@ -343,7 +394,191 @@ impl Harness {
             Operation::Reorder(indices) => self.reorder(indices),
             Operation::Truncate(lengths) => self.truncate(lengths),
             Operation::Reset => self.reset(),
+            Operation::CopyWithin(copies) => self.copy_within(copies),
+            Operation::CopyFromFork(copies) => self.copy_from_fork(copies),
+            Operation::Clear(rows) => self.clear(rows),
+            Operation::FocusedStep(start, counts, batched) => {
+                self.focused_step(*start, counts, *batched)
+            }
+            Operation::Fork(follow) => self.fork(*follow),
         }
+    }
+
+    /// Returns the histories after `copies` out of `source`, or `None` when they are invalid.
+    ///
+    /// Validity is derived from first principles: every position that a group
+    /// of this state must show after the copy has to be visible in the same
+    /// group of the source.
+    fn copied(&self, source: &Self, copies: &[CopyRequest]) -> Option<Vec<Vec<f32>>> {
+        if self.oracle.proposals.is_some() || source.oracle.proposals.is_some() {
+            return None;
+        }
+        let mut result = self.oracle.committed.clone();
+        let mut replaced = vec![false; result.len()];
+        for &(from, to, length) in copies {
+            let history = source.oracle.committed.get(from)?;
+            if *replaced.get(to)? {
+                return None;
+            }
+            replaced[to] = true;
+            let tokens = length.unwrap_or(history.len());
+            if tokens > history.len() || tokens > self.setup.capacity {
+                return None;
+            }
+            for group in [FULL, RING, MIRRORED, LATENT] {
+                let visible = |setup: &Setup, length: usize| {
+                    let keep = setup.window(group).unwrap_or(length);
+                    length.saturating_sub(keep)..length
+                };
+                let stored = visible(&source.setup, history.len());
+                if visible(&self.setup, tokens).any(|position| !stored.contains(&position)) {
+                    return None;
+                }
+            }
+            if self.setup.recurrent && tokens != 0 && tokens != history.len() {
+                return None;
+            }
+            result[to] = history[..tokens].to_vec();
+        }
+        Some(result)
+    }
+
+    /// Copies rows inside the state.
+    fn copy_within(&mut self, copies: &[CopyRequest]) -> bool {
+        let expected = self.copied(self, copies);
+        let result = self.state.copy_rows_within(&row_copies(copies));
+        assert_eq!(result.is_ok(), expected.is_some(), "{copies:?}: {result:?}");
+        self.adopt(expected)
+    }
+
+    /// Copies rows from the latest fork, which may still share buffers with the state.
+    fn copy_from_fork(&mut self, copies: &[CopyRequest]) -> bool {
+        let Some(fork) = self.forks.pop() else {
+            return false;
+        };
+        let accepted = self.copy_from(&fork, copies);
+        self.forks.push(fork);
+        accepted
+    }
+
+    /// Copies rows from another state of the same model.
+    fn copy_from(&mut self, source: &Self, copies: &[CopyRequest]) -> bool {
+        let expected = self.copied(source, copies);
+        let result = self.state.copy_rows(&source.state, &row_copies(copies));
+        assert_eq!(result.is_ok(), expected.is_some(), "{copies:?}: {result:?}");
+        self.adopt(expected)
+    }
+
+    /// Takes over the histories of an accepted row operation.
+    fn adopt(&mut self, histories: Option<Vec<Vec<f32>>>) -> bool {
+        match histories {
+            Some(histories) => {
+                self.oracle.committed = histories;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Empties rows outside a transaction.
+    fn clear(&mut self, rows: &[usize]) -> bool {
+        let valid =
+            self.oracle.proposals.is_none() && rows.iter().all(|&row| row < self.setup.rows);
+        assert_eq!(self.state.clear_rows(rows).is_ok(), valid, "clear {rows:?}");
+        if valid {
+            for &row in rows {
+                self.oracle.committed[row].clear();
+            }
+        }
+        valid
+    }
+
+    /// Publishes a step on `counts.len()` rows from row `start` as if there were no others.
+    fn focused_step(&mut self, start: usize, counts: &[usize], batched: bool) -> bool {
+        let rows = start..start + counts.len();
+        let exists = !rows.is_empty() && rows.end <= self.setup.rows;
+        let valid = exists && self.oracle.proposals.is_none();
+        let outstanding = self
+            .state
+            .step(&vec![0; self.setup.rows])
+            .expect("empty step");
+        assert_eq!(
+            self.state.focus_rows(rows.clone()).is_ok(),
+            valid,
+            "focus {rows:?}"
+        );
+        if !valid {
+            assert_eq!(self.state.focused_rows(), 0..self.setup.rows);
+            return false;
+        }
+        if rows != (0..self.setup.rows) {
+            assert!(matches!(
+                self.state.publish_step(outstanding),
+                Err(TensorCacheError::StaleStep { .. })
+            ));
+            for result in [
+                self.state.reset(),
+                self.state.truncate(&vec![0; counts.len()]),
+                self.state.reorder(&vec![0; counts.len()]),
+                self.state.clear_rows(&[0]),
+                self.state.copy_rows_within(&[RowCopy::whole(0, 0)]),
+                self.state.begin_transaction().map(drop),
+                self.state.fork().map(drop),
+            ] {
+                assert!(matches!(result, Err(TensorCacheError::RowsFocused { .. })));
+            }
+        }
+        // A harness over only the focused rows: the state must be
+        // indistinguishable from a separate state that holds just them.
+        let mut focused = Harness {
+            setup: Setup {
+                rows: counts.len(),
+                ..self.setup
+            },
+            state: TensorDecodeState::with_config(self.state.config(), &Default::default()),
+            oracle: Oracle {
+                committed: self.oracle.committed[rows.clone()].to_vec(),
+                proposals: None,
+            },
+            mark: None,
+            next_value: self.next_value,
+            forks: Vec::new(),
+        };
+        core::mem::swap(&mut focused.state, &mut self.state);
+        assert_eq!(focused.state.batch_size(), counts.len());
+        assert_eq!(focused.state.allocated_rows(), self.setup.rows);
+        focused.check();
+        let accepted = focused.step(counts, batched);
+        focused.check();
+        core::mem::swap(&mut focused.state, &mut self.state);
+        self.next_value = focused.next_value;
+        self.oracle.committed.splice(rows, focused.oracle.committed);
+        self.state.focus_all_rows();
+        accepted
+    }
+
+    /// Forks the state, keeps one side with its oracle, and goes on with the other.
+    fn fork(&mut self, follow: bool) -> bool {
+        if self.oracle.proposals.is_some() {
+            assert!(matches!(
+                self.state.fork(),
+                Err(TensorCacheError::TransactionActive { .. })
+            ));
+            return false;
+        }
+        let mut other = Harness {
+            setup: self.setup,
+            state: self.state.fork().expect("fork"),
+            oracle: self.oracle.clone(),
+            mark: None,
+            next_value: self.next_value,
+            forks: Vec::new(),
+        };
+        if follow {
+            core::mem::swap(&mut other.state, &mut self.state);
+        }
+        self.forks.push(other);
+        true
     }
 
     /// Stages proposal tokens in every group and layer, then advances the working cursor.
@@ -972,6 +1207,26 @@ fn finish() -> impl Strategy<Value = Finish> {
     ]
 }
 
+/// Generates row copies whose rows and lengths are occasionally out of range.
+fn copy_requests(rows: usize, maximum: usize) -> impl Strategy<Value = Vec<CopyRequest>> {
+    let row = move || prop_oneof![15 => 0..rows, 1 => 0..=rows + 1];
+    let length = prop_oneof![1 => Just(None), 1 => (0..=maximum + 1).prop_map(Some)];
+    prop::collection::vec((row(), row(), length), 0..=rows.min(2))
+}
+
+/// Generates row-level operations.
+fn row_operation(setup: Setup) -> impl Strategy<Value = Operation> {
+    let (rows, capacity) = (setup.rows, setup.capacity);
+    prop_oneof![
+        3 => copy_requests(rows, capacity).prop_map(Operation::CopyWithin),
+        2 => copy_requests(rows, capacity).prop_map(Operation::CopyFromFork),
+        1 => prop::collection::vec(0..=rows, 0..=2).prop_map(Operation::Clear),
+        3 => (0..=rows, prop::collection::vec(0..=capacity.min(4), 0..=rows), any::<bool>())
+            .prop_map(|(start, counts, batched)| Operation::FocusedStep(start, counts, batched)),
+        1 => any::<bool>().prop_map(Operation::Fork),
+    ]
+}
+
 /// Generates operations that straddle every validity boundary.
 fn operation(setup: Setup) -> impl Strategy<Value = Operation> {
     let rows = setup.rows;
@@ -988,6 +1243,7 @@ fn operation(setup: Setup) -> impl Strategy<Value = Operation> {
         1 => row_vector(rows, rows).prop_map(Operation::Reorder),
         2 => row_vector(rows, setup.capacity).prop_map(Operation::Truncate),
         1 => Just(Operation::Reset),
+        8 => row_operation(setup),
     ]
 }
 
@@ -1045,7 +1301,121 @@ proptest! {
             }
             harness.check();
         }
+        for fork in &harness.forks {
+            fork.check();
+        }
     }
+
+    /// Steps and row operations leave the bytes of a state that only ever received its tokens.
+    #[test]
+    fn row_operations_leave_the_bytes_of_a_fresh_state(
+        (setup, operations) in setup().prop_flat_map(|setup| {
+            let step = (row_vector(setup.rows, setup.capacity.min(4)), any::<bool>())
+                .prop_map(|(counts, batched)| Operation::Step(counts, batched));
+            (
+                Just(setup),
+                prop::collection::vec(prop_oneof![2 => step, 3 => row_operation(setup)], 0..30),
+            )
+        }),
+    ) {
+        let mut harness = Harness::new(setup);
+        for operation in &operations {
+            harness.apply(operation);
+        }
+        assert_same_bytes(&harness, &replayed(&harness));
+        for fork in &harness.forks {
+            assert_same_bytes(fork, &replayed(fork));
+        }
+    }
+
+    /// Rows move exactly between states of other batch sizes, capacities, and windows.
+    #[test]
+    fn rows_copied_between_states_match_the_model(
+        (source, destination) in setup().prop_flat_map(|source| {
+            (Just(source), setup()).prop_map(|(source, destination)| {
+                // Only what belongs to the model has to agree.
+                let destination = Setup {
+                    recurrent: source.recurrent,
+                    layers: source.layers,
+                    width: source.width,
+                    ..destination
+                };
+                (source, destination)
+            })
+        }),
+        steps in prop::collection::vec(prop::collection::vec(0_usize..=4, 3), 0..5),
+        replaced in prop::collection::vec(prop::collection::vec(0_usize..=4, 3), 0..4),
+        copies in copy_requests(3, 10),
+        after in prop::collection::vec(0_usize..=2, 3),
+    ) {
+        let mut from = Harness::new(source);
+        let mut to = Harness::new(destination);
+        // Distinct token values, so a row that leaks across states is detected.
+        to.next_value = 1_000.0;
+        for (harness, steps) in [(&mut from, &steps), (&mut to, &replaced)] {
+            for counts in steps {
+                harness.step(&counts[..harness.setup.rows], true);
+            }
+        }
+        let bytes = raw_bytes(&from);
+        to.copy_from(&from, &copies);
+        to.check();
+        assert_same_bytes(&to, &replayed(&to));
+        // Both states go on independently.
+        to.step(&after[..destination.rows], false);
+        from.check();
+        prop_assert_eq!(bytes, raw_bytes(&from));
+        from.step(&after[..source.rows], true);
+        from.check();
+        to.check();
+        assert_same_bytes(&to, &replayed(&to));
+    }
+}
+
+/// Feeds a harness's committed histories to a new state of the same geometry, one row each.
+fn replayed(harness: &Harness) -> Harness {
+    let mut fresh = Harness::new(harness.setup);
+    for (row, tokens) in harness.oracle.committed.iter().enumerate() {
+        let mut histories = vec![Vec::new(); harness.setup.rows];
+        histories[row] = tokens.clone();
+        let counts: Vec<usize> = histories.iter().map(Vec::len).collect();
+        let mut step = fresh.state.step(&counts).expect("step");
+        for group in [FULL, RING, MIRRORED, LATENT] {
+            fresh.push_group(&mut step, group, &histories, false);
+        }
+        fresh.push_recurrent(&mut step, &histories, false);
+        fresh.state.publish_step(step).expect("replayed row");
+    }
+    fresh.oracle = harness.oracle.clone();
+    fresh
+}
+
+/// Transfers every committed tensor of a state, complete allocations included.
+fn raw_bytes(harness: &Harness) -> Vec<Vec<f32>> {
+    let bank = harness.state.main();
+    let mut tensors = Vec::new();
+    for group in [FULL, RING, MIRRORED, LATENT] {
+        let group = bank.native_kv(group).expect("group");
+        for layer in 0..harness.setup.layers {
+            tensors.push(host(group.keys(layer).expect("keys").clone()));
+            tensors.push(host(group.values(layer).expect("values").clone()));
+        }
+    }
+    if harness.setup.recurrent {
+        let (matrix, convolution) = bank
+            .recurrent(0)
+            .and_then(|group| group.batch_state(0))
+            .expect("recurrent state");
+        tensors.push(host(matrix.clone()));
+        tensors.push(host(convolution.clone()));
+    }
+    tensors
+}
+
+/// Requires equal lengths and equal bytes in every committed tensor, unused slots included.
+fn assert_same_bytes(left: &Harness, right: &Harness) {
+    assert_eq!(left.state.lengths(), right.state.lengths());
+    assert_eq!(raw_bytes(left), raw_bytes(right));
 }
 
 /// A fixed multi-layer, multi-head sequence covering every write-ahead ending.
