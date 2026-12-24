@@ -13,10 +13,10 @@
 //! The prediction lives at another point of the model, so it is never mapped
 //! back through the input's normalization.
 //!
-//! `W_skip` is stored so that rows multiply it from the right. SAELens,
-//! `sparsify`, and circuit-tracer files hold its transpose, except Gemma
-//! Scope 2 (`affine_skip_connection`), which already has this layout; the
-//! loaders account for that.
+//! `W_skip` is stored so that rows multiply it from the right. Gemma Scope 2
+//! and circuit-tracer's cross-layer files have the same layout, while SAELens,
+//! `sparsify`, and circuit-tracer's single-layer files hold the transpose; the
+//! [loaders](super::load) account for that.
 //!
 //! The dtype rule is the one of [`SparseAutoencoder`](super::SparseAutoencoder):
 //! results are in the parameter dtype, except [`Transcoder::edit`], which
@@ -41,7 +41,7 @@ use super::{
 
 /// A transcoder between two `[batch, token, channel]` activations.
 ///
-/// Create one with [`TranscoderConfig::init`].
+/// Create one with [`TranscoderConfig::init`] or a [loader](super::load).
 #[derive(Module, Debug)]
 pub struct Transcoder<B: Backend> {
     /// Encoder of the input activation.

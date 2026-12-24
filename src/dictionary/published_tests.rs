@@ -170,7 +170,7 @@ fn heads_are_selected_where_they_exist() {
 }
 
 /// Every variant that belongs to a layer, for exhaustive layout tests.
-fn layer_sites(layer: usize) -> [PublishedSite; 14] {
+fn layer_sites(layer: usize) -> [PublishedSite; 15] {
     use PublishedSite::*;
     [
         ResidualPre(layer),
@@ -186,6 +186,7 @@ fn layer_sites(layer: usize) -> [PublishedSite; 14] {
         MlpInput(layer),
         MlpPreActivation(layer),
         MlpActivation(layer),
+        MlpModule(layer),
         MlpContribution(layer),
     ]
 }
@@ -242,8 +243,10 @@ fn output_norms_distinguish_modules_and_contributions() {
         output_norm: OutputNorm::BeforePoint,
         ..BlockLayout::pre_norm(RMS)
     };
-    assert_eq!(missing(&before), [AttentionModule(3), MlpActivation(3)]);
-    assert!(before.site(MlpModule(3)).is_err());
+    assert_eq!(
+        missing(&before),
+        [AttentionModule(3), MlpActivation(3), MlpModule(3)]
+    );
     assert_eq!(
         before.site(PostAttentionNorm(3)).unwrap(),
         Layer::decoder(3).attention_output().into()
@@ -264,7 +267,6 @@ fn output_norms_distinguish_modules_and_contributions() {
             MlpContribution(3),
         ]
     );
-    assert!(after.site(MlpModule(3)).is_ok());
 }
 
 /// Parallel blocks have no middle residual; their MLP reads the block's input.
@@ -289,6 +291,54 @@ fn parallel_blocks_read_their_input_twice() {
         read,
         ActivationSite::from(Layer::decoder(3).residual_pre()).read_only()
     );
+}
+
+/// Blocks with one sublayer have the activations of a mixer or of an MLP, never both.
+#[test]
+fn single_sublayers_have_no_middle() {
+    use PublishedSite::*;
+    let mlp = BlockLayout {
+        residual: ResidualOrder::Single,
+        heads: HeadForm::Absent,
+        mlp: MlpForm::Plain,
+        ..BlockLayout::pre_norm(RMS)
+    };
+    assert_eq!(
+        missing(&mlp),
+        [
+            ResidualMid(3),
+            AttentionInput(3),
+            heads(3),
+            AttentionModule(3),
+            AttentionContribution(3),
+            PostAttentionNorm(3),
+        ]
+    );
+    let before = ActivationSite::from(Layer::decoder(3).residual_pre());
+    assert_eq!(
+        mlp.site(MlpResidualInput(3)).unwrap(),
+        before.clone().read_only()
+    );
+    assert_eq!(
+        mlp.site(MlpNormalizedInput(3)).unwrap(),
+        before.normalized(RMS).unwrap()
+    );
+    let mixer = BlockLayout {
+        mlp: MlpForm::Absent,
+        ..mlp
+    };
+    let available = [
+        ResidualPre(3),
+        ResidualPost(3),
+        AttentionInput(3),
+        AttentionModule(3),
+        AttentionContribution(3),
+    ];
+    let resolved = layer_sites(3)
+        .into_iter()
+        .filter(|site| mixer.site(*site).is_ok())
+        .collect::<Vec<_>>();
+    assert_eq!(resolved, available);
 }
 
 /// Blocks without input normalization expose the residual stream as the MLP's input.
@@ -345,7 +395,7 @@ fn structural_gaps_are_explained() {
         ..base
     };
     assert!(scaled.site(TokenEmbedding).is_ok());
-    assert!(reason(scaled, EmbeddingModule).contains("embedding scale"));
+    assert!(reason(scaled, EmbeddingModule).contains("scaled embeddings"));
     let learned = BlockLayout {
         embedding: EmbeddingForm::TokensAndPositions,
         ..base
@@ -430,4 +480,24 @@ fn layouts_follow_composed_specifications() {
         }
     );
     assert!(BlockLayout::from_spec(&spec, 3).is_err());
+
+    // The specification resolves names layer by layer.
+    let post_norm = |layer| spec.published_site(PublishedSite::AttentionContribution(layer));
+    assert!(post_norm(0).is_ok());
+    assert!(
+        post_norm(1)
+            .unwrap_err()
+            .to_string()
+            .contains("before the output")
+    );
+    assert!(
+        post_norm(3)
+            .unwrap_err()
+            .to_string()
+            .contains("the model has 3")
+    );
+    let embedding = spec.published_site(PublishedSite::TokenEmbedding).unwrap();
+    assert_eq!(embedding, Stack::Decoder.embedding().into());
+    // A single layout stands for every layer.
+    assert_eq!(base.block_layout(70).unwrap(), base);
 }

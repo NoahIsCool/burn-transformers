@@ -331,6 +331,17 @@ impl PublishedSite {
         )
     }
 
+    /// Whether the activation exists only in blocks with an attention sublayer.
+    const fn belongs_to_attention(&self) -> bool {
+        matches!(
+            self,
+            Self::AttentionInput(_)
+                | Self::AttentionHeads { .. }
+                | Self::AttentionModule(_)
+                | Self::AttentionContribution(_)
+        )
+    }
+
     /// Layer of the activation, or `None` for embeddings.
     #[must_use]
     pub const fn layer(&self) -> Option<usize> {
@@ -356,6 +367,7 @@ impl PublishedSite {
 }
 
 impl FromStr for PublishedSite {
+    /// Names the part of the text that is not understood.
     type Err = Error;
 
     /// Parses a TransformerLens hook or a module path that ends in `.input` or `.output`.
@@ -433,6 +445,9 @@ pub enum ResidualOrder {
     Sequential,
     /// Attention and MLP read the same residual stream (GPT-J, Pythia).
     Parallel,
+    /// The block has one sublayer (Nemotron-H): a feed-forward network, or a
+    /// mixer if [`BlockLayout::mlp`] is [`MlpForm::Absent`].
+    Single,
 }
 
 /// Position of a sublayer's own output normalization relative to its output point.
@@ -480,7 +495,8 @@ pub enum HeadForm {
 pub enum EmbeddingForm {
     /// Rows of the embedding matrix.
     Tokens,
-    /// Rows of the embedding matrix times a constant.
+    /// Rows of the embedding matrix, multiplied by a constant (Gemma) or
+    /// scaled to unit root mean square (Muse Glimmer).
     ScaledTokens,
     /// Token embeddings plus learned position embeddings.
     TokensAndPositions,
@@ -488,9 +504,9 @@ pub enum EmbeddingForm {
 
 /// Structure of a decoder block, as far as it decides what published names mean.
 ///
-/// Start from [`Self::pre_norm`] or derive the layout of a composed model with
-/// [`Self::from_spec`], and change the fields that differ. The library's guide
-/// `DICTIONARIES.md` lists the layout of every supported family.
+/// The library's causal models state theirs through [`BlockLayouts`]. For a
+/// model of your own start from [`Self::pre_norm`] and change the fields that
+/// differ, or derive the layout from a specification with [`Self::from_spec`].
 ///
 /// ```
 /// use transformers::{
@@ -550,15 +566,7 @@ impl BlockLayout {
     ///
     /// Returns a configuration error for a layer outside the specification.
     pub fn from_spec(spec: &DecoderSpec, layer: usize) -> Result<Self> {
-        let block = spec.layers.get(layer).ok_or_else(|| {
-            Error::configuration(
-                "dictionary.layout.layer",
-                format!(
-                    "layer {layer} does not exist; the model has {}",
-                    spec.layers.len()
-                ),
-            )
-        })?;
+        let block = block_at(&spec.layers, layer)?;
         let embedding = match spec.embedding_scale {
             Some(_) => EmbeddingForm::ScaledTokens,
             None => EmbeddingForm::Tokens,
@@ -622,6 +630,10 @@ impl BlockLayout {
         if published.belongs_to_mlp() && self.mlp == MlpForm::Absent {
             return missing("the block has no feed-forward sublayer");
         }
+        let single = self.residual == ResidualOrder::Single;
+        if published.belongs_to_attention() && single && self.mlp != MlpForm::Absent {
+            return missing("the block has no attention sublayer");
+        }
         Ok(match published {
             PublishedSite::TokenEmbedding => match self.embedding {
                 EmbeddingForm::Tokens | EmbeddingForm::ScaledTokens => {
@@ -636,7 +648,7 @@ impl BlockLayout {
             PublishedSite::EmbeddingModule => match self.embedding {
                 EmbeddingForm::Tokens => Stack::Decoder.embedding().into(),
                 EmbeddingForm::ScaledTokens => {
-                    return missing("the embedding point is multiplied by the embedding scale");
+                    return missing("the embedding point holds the scaled embeddings");
                 }
                 EmbeddingForm::TokensAndPositions => {
                     return missing(
@@ -651,6 +663,7 @@ impl BlockLayout {
                 ResidualOrder::Parallel => {
                     return missing("attention and MLP read the same residual stream in parallel");
                 }
+                ResidualOrder::Single => return missing("the block has a single sublayer"),
             },
             PublishedSite::AttentionInput(_) => layer.attention_input().into(),
             PublishedSite::AttentionHeads { head, .. } => {
@@ -680,6 +693,9 @@ impl BlockLayout {
                     return missing("`attention_output` is taken before the output normalization");
                 }
             },
+            PublishedSite::PostAttentionNorm(_) if single => {
+                return missing("the block has a single sublayer");
+            }
             PublishedSite::PostAttentionNorm(_) => {
                 return self.site(match self.output_norm {
                     OutputNorm::Absent => PublishedSite::MlpInput(layer.index()),
@@ -745,7 +761,7 @@ impl BlockLayout {
         Ok(match (self.residual, self.mlp_norm) {
             // Without a normalization the MLP's own input is that stream.
             (_, None) => layer.mlp_input().into(),
-            (ResidualOrder::Parallel, Some(_)) => {
+            (ResidualOrder::Parallel | ResidualOrder::Single, Some(_)) => {
                 ActivationSite::from(layer.residual_pre()).read_only()
             }
             (ResidualOrder::Sequential, Some(_)) => {
@@ -753,6 +769,79 @@ impl BlockLayout {
             }
         })
     }
+}
+
+/// Description of every block of a model, by layer.
+///
+/// The causal families of the library implement it, as do
+/// [`AutoCausalLm`](crate::AutoCausalLm) and
+/// [`LoadedModel`](crate::LoadedModel). A [`DecoderSpec`] describes the model
+/// composed from it, and a [`BlockLayout`] a model whose blocks are all alike.
+/// Implement it for your own model to attach published dictionaries to it.
+///
+/// ```
+/// # use burn::backend::Flex;
+/// # use transformers::{AutoCausalLm, Result, intervention::Layer};
+/// use transformers::dictionary::BlockLayouts;
+///
+/// # fn main() -> Result<()> {
+/// # let json = r#"{"model_type": "llama", "vocab_size": 16, "hidden_size": 8,
+/// #     "intermediate_size": 16, "num_hidden_layers": 2, "num_attention_heads": 2,
+/// #     "num_key_value_heads": 1, "head_dim": 4, "max_position_embeddings": 16}"#;
+/// # let model = AutoCausalLm::<Flex<f32, i32>>::from_config_json(json, &Default::default())?;
+/// let site = model.published_site("blocks.1.hook_mlp_out".parse()?)?;
+/// assert_eq!(site, Layer::decoder(1).mlp_output().into());
+/// // The model has two layers.
+/// assert!(model.published_site("blocks.2.hook_mlp_out".parse()?).is_err());
+/// # Ok(())
+/// # }
+/// ```
+pub trait BlockLayouts {
+    /// Layout of decoder block `layer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error if the model has no such layer.
+    fn block_layout(&self, layer: usize) -> Result<BlockLayout>;
+
+    /// The activation of this model that equals a published one.
+    ///
+    /// Embeddings resolve through the first block's layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::block_layout`] and [`BlockLayout::site`].
+    fn published_site(&self, published: PublishedSite) -> Result<ActivationSite> {
+        self.block_layout(published.layer().unwrap_or(0))?
+            .site(published)
+    }
+}
+
+impl BlockLayouts for BlockLayout {
+    /// The same layout for every layer.
+    fn block_layout(&self, _layer: usize) -> Result<BlockLayout> {
+        Ok(*self)
+    }
+}
+
+impl BlockLayouts for DecoderSpec {
+    /// Derives the layout as [`BlockLayout::from_spec`] does.
+    fn block_layout(&self, layer: usize) -> Result<BlockLayout> {
+        BlockLayout::from_spec(self, layer)
+    }
+}
+
+/// Selects a block's description, naming the problem if the model has no such layer.
+pub(crate) fn block_at<T>(blocks: &[T], layer: usize) -> Result<&T> {
+    blocks.get(layer).ok_or_else(|| {
+        Error::configuration(
+            "dictionary.layout.layer",
+            format!(
+                "layer {layer} does not exist; the model has {}",
+                blocks.len()
+            ),
+        )
+    })
 }
 
 /// Attention output structure of a composed mixer.

@@ -76,7 +76,7 @@ pub struct CrossLayerOutput<B: Backend> {
 ///
 /// Results are in the parameter dtype, as for
 /// [`Transcoder`](super::Transcoder). Create one with
-/// [`CrossLayerTranscoderConfig::init`].
+/// [`CrossLayerTranscoderConfig::init`] or a [loader](super::load).
 #[derive(Module, Debug)]
 pub struct CrossLayerTranscoder<B: Backend> {
     /// One entry per model layer, in order.

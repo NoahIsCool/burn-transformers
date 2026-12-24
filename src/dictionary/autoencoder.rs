@@ -66,8 +66,9 @@ pub struct BatchFeatures<B: Backend> {
 
 /// A sparse autoencoder over `[batch, token, channel]` activations.
 ///
-/// Create one with [`SparseAutoencoderConfig::init`]. It is an ordinary Burn
-/// module: optimizers, records, and device moves work as for any other.
+/// Create one with [`SparseAutoencoderConfig::init`] or a [loader](super::load).
+/// It is an ordinary Burn module: optimizers, records, and device moves work as
+/// for any other.
 #[derive(Module, Debug)]
 pub struct SparseAutoencoder<B: Backend> {
     /// Encoder directions, biases, and activation-rule parameters.

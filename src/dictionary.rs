@@ -113,8 +113,9 @@
 //! [`AttachedCrossLayerTranscoder`] does the same for all layers at once.
 //!
 //! Published dictionaries name their activation in another library's terms.
-//! [`PublishedSite`] parses those names, and [`BlockLayout`] finds the equal
-//! [`ActivationSite`] of this library, or explains why there is none:
+//! [`PublishedSite`] parses those names. The equal [`ActivationSite`] of this
+//! library depends on the structure of the model's blocks, which every causal
+//! family describes ([`BlockLayouts`]); where none is equal, the error says why:
 //!
 //! ```
 //! use transformers::{
@@ -163,6 +164,7 @@ mod encoder;
 mod features;
 mod initialization;
 mod input;
+pub mod load;
 mod objective;
 mod published;
 mod select;
@@ -185,9 +187,10 @@ pub use encoder::FeatureEncoder;
 pub use features::{ActiveFeature, FeatureEdit, FeatureOperation, SparseFeatures};
 pub use input::TokenScale;
 pub use objective::{DictionaryLoss, ReconstructionStatistics, SplicedLoss};
+pub(crate) use published::block_at;
 pub use published::{
-    BlockLayout, EmbeddingForm, HeadForm, MlpForm, ModuleSide, OutputNorm, PublishedSite,
-    ResidualOrder,
+    BlockLayout, BlockLayouts, EmbeddingForm, HeadForm, MlpForm, ModuleSide, OutputNorm,
+    PublishedSite, ResidualOrder,
 };
 pub use site::{ActivationSite, SiteCapture};
 pub use splice::{
