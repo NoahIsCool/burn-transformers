@@ -37,6 +37,8 @@ everything else the next block needs in `context`: positions, padding, and
 attention settings. It also knows which block comes next, so running blocks out of
 order is an error.
 
+For a model that you write yourself, [add these stages](./custom-modules.md#its-stages).
+
 ## Getting logits
 
 The stages end at `normalize`; the head is yours to add. For the model's own logits,

@@ -209,11 +209,98 @@ impl<B: Backend> HookedModel<B> for RunningMeanLm<B> {
 
 The loop from [Cache everything](./hooks.md#cache-everything) now runs on this model.
 So does every other function that asks only for a `HookedModel`, if the model has the
-points that it uses; this one has no attention heads. The
-[logit lens](../checkpoints/logit-lens.md), the
+points that it uses; this one has no attention heads.
+
+### Its stages
+
+The [logit lens](../checkpoints/logit-lens.md), the
 [patching sweep](../checkpoints/patching.md), and
-[steering](../checkpoints/steering.md) also need `StagedModel`, which cuts the same
-pass into its stages.
+[steering](../checkpoints/steering.md) also need `StagedModel`. It cuts the same pass
+into [stages](./stages.md), and a `HiddenState` carries the result from one stage to
+the next:
+
+```rust
+# use std::ops::Range;
+# use burn::{
+#     module::Module,
+#     nn::{Embedding, Linear},
+#     tensor::backend::Backend,
+# };
+# use transformers::{
+#     CausalLmInput, Result,
+#     architecture::StagedModel,
+#     experiment::{ExecutionContext, HiddenState, HiddenTransform, ResidualBlock},
+#     feed_forward::DenseFeedForward,
+#     intervention::{Hooks, Layer, Stack},
+# };
+# type RunningMean<B> = Linear<B>; // stands in for the mixer above
+# type Block<B> = ResidualBlock<B, RunningMean<B>, DenseFeedForward<B>>;
+# #[derive(Module, Debug)]
+# struct RunningMeanLm<B: Backend> {
+#     embedding: Embedding<B>,
+#     blocks: Vec<Block<B>>,
+#     head: Linear<B>,
+# }
+impl<B: Backend> StagedModel<B> for RunningMeanLm<B> {
+    fn num_layers(&self) -> usize {
+        self.blocks.len()
+    }
+
+    fn stack(&self) -> Stack {
+        Stack::Decoder
+    }
+
+    fn embed_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<HiddenState<B>> {
+        let [batch, tokens] = input.token_ids.dims();
+        let context = ExecutionContext::contiguous(batch, tokens, &input.token_ids.device())?;
+        let point = Stack::Decoder.embedding();
+        let hidden = hooks.run(vec![point.info()], |hooks| {
+            hooks.apply(point, self.embedding.forward(input.token_ids))
+        })?;
+        HiddenState::new(hidden, context)
+    }
+
+    fn run_layers_with_hooks(
+        &self,
+        mut state: HiddenState<B>,
+        range: Range<usize>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<HiddenState<B>> {
+        state.validate_range(range.clone(), self.blocks.len())?;
+        let points = range
+            .clone()
+            .flat_map(|index| self.blocks[index].activation_points(Layer::decoder(index)))
+            .collect();
+        hooks.run(points, |hooks| {
+            for index in range {
+                let layer = Layer::decoder(index);
+                state.hidden =
+                    self.blocks[index].forward(state.hidden, &state.context, layer, hooks)?;
+                state.next_layer += 1;
+            }
+            Ok(state)
+        })
+    }
+
+    /// This model has no final norm, so only the flag changes.
+    fn normalize_with_hooks(
+        &self,
+        mut state: HiddenState<B>,
+        _hooks: &mut Hooks<'_, B>,
+    ) -> Result<HiddenState<B>> {
+        state.normalized = true;
+        Ok(state)
+    }
+}
+```
+
+Every stage opens a scope of its own and lists only the points that it computes.
+`validate_range` refuses to skip a block, to run one twice, or to run one after
+`normalize`.
 
 [custom_composition](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/custom_composition.rs)
 is a runnable program of this kind. It trains a classifier whose blocks have

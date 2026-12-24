@@ -133,5 +133,6 @@ let state = model.run_layers(state, 0..model.num_layers())?;
   bidirectionally and return an error.
 - GPT-2 and GPT-NeoX accept no policy and return an error.
 
-To let every token of a model built from a spec see the whole sequence, you need no
-staged run: call `model.forward_bidirectional(input, &options)`.
+Two kinds of model need no staged run to let every token see the whole sequence:
+causal models built from a spec, and GPT-NeoX. Call
+`model.forward_bidirectional(input, &options)`.

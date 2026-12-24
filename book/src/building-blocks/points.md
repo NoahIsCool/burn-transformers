@@ -79,11 +79,11 @@ These differences matter when you compare numbers:
   the product that enters the output projection.
 - `hook_resid_mid` has no counterpart. In a pre-norm block it is `residual_pre()` plus
   `attention_output()`.
-- `HookedTransformer.from_pretrained` changes the weights while loading them. This
-  moves the residual stream of GPT-2 and Pythia and the logits of most models. This
-  library keeps the checkpoint's weights, so compare with
-  `from_pretrained_no_processing`, or with a `TransformerBridge` without its
-  compatibility mode.
+- This library keeps the checkpoint's weights. So does TransformerLens 4, until you
+  call `enable_compatibility_mode()`. That call changes the weights, as
+  `HookedTransformer.from_pretrained` did in version 3 and older. It moves the residual
+  stream of GPT-2 and Pythia and the logits of most models. In an older version,
+  compare with `from_pretrained_no_processing`.
 - TransformerLens puts a start token before the text for most models. Compare the
   token IDs first.
 
