@@ -18,6 +18,7 @@ use core::ops::Range;
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend};
 
 use crate::cache::retention::first_inexact_recurrent_rewind;
+use crate::cache::rows::row_runs;
 use crate::cache::{CacheConfig, DecodeStateError};
 use crate::operations;
 
@@ -251,8 +252,51 @@ pub(crate) struct PreparedRecurrentBatchWrite<B: Backend> {
     matrix: Tensor<B, 4>,
     /// New histories `[batch, channels, width]`.
     convolution: Tensor<B, 3>,
-    /// Rows that keep committed state (`true`), or `None` when all rows change.
-    keep: Option<Tensor<B, 1, Bool>>,
+    /// Rows that take the new state.
+    changed: ChangedRows<B>,
+}
+
+/// Rows of a batched write that take the new state; the others keep theirs.
+#[derive(Debug)]
+enum ChangedRows<B: Backend> {
+    /// Every row, assigned in one piece.
+    All,
+    /// Runs of neighbouring rows, assigned one by one.
+    Runs(
+        /// Ascending, disjoint rows of the focus.
+        Vec<Range<usize>>,
+    ),
+    /// Every row but some, assigned in one piece after a selection.
+    AllBut(
+        /// `true` for a row that keeps its committed state.
+        Tensor<B, 1, Bool>,
+    ),
+}
+
+impl<B: Backend> ChangedRows<B> {
+    /// Chooses the cheapest way to leave out the rows whose `active` flag is false.
+    ///
+    /// Assigning runs touches the changed rows only, which is the least work
+    /// where an assignment happens `in_place`. An accelerator launches one
+    /// kernel per assignment whatever its size. A selection takes one launch
+    /// per tensor for any number of idle rows, so there it replaces the
+    /// assignments of two or more runs.
+    fn new(active: &[bool], in_place: bool, device: &B::Device) -> Self {
+        if !active.contains(&false) {
+            return Self::All;
+        }
+        let unused = vec![0; active.len()];
+        let counts: Vec<usize> = active.iter().map(|&row| usize::from(row)).collect();
+        let runs = row_runs(&unused, &unused, &counts);
+        if in_place || runs.len() <= 1 {
+            return Self::Runs(runs.iter().map(|run| run.first_row..run.end_row).collect());
+        }
+        let idle: Vec<bool> = active.iter().map(|&row| !row).collect();
+        Self::AllBut(Tensor::from_data(
+            TensorData::new(idle, [active.len()]),
+            device,
+        ))
+    }
 }
 
 /// A validated staging of post-token snapshots for a contiguous row range.
@@ -592,9 +636,8 @@ impl<B: Backend> RecurrentStateCache<B> {
 
     /// Validates a whole-batch terminal-state replacement that keeps inactive rows.
     ///
-    /// Rows with `active[b] == false` keep their committed state: applying
-    /// selects them from the old tensor with one `mask_where`, so a ragged
-    /// step needs no per-row assignment. When every row is active the input
+    /// Rows with `active[b] == false` keep their committed state, and nothing
+    /// needs to be computed for them. When every row is active the input
     /// replaces the state with a single full-range assignment.
     pub(crate) fn prepare_batch_state(
         &self,
@@ -617,17 +660,12 @@ impl<B: Backend> RecurrentStateCache<B> {
             }
             .into());
         }
-        let keep = active.contains(&false).then(|| {
-            Tensor::<B, 1, Bool>::from_data(
-                TensorData::new(active.iter().map(|&row| !row).collect::<Vec<_>>(), [rows]),
-                &self.device,
-            )
-        });
+        let in_place = operations::is_inference_flex::<B>(&self.device);
         Ok(PreparedRecurrentBatchWrite {
             layer,
             matrix,
             convolution,
-            keep,
+            changed: ChangedRows::new(active, in_place, &self.device),
         })
     }
 
@@ -639,17 +677,27 @@ impl<B: Backend> RecurrentStateCache<B> {
         for write in writes {
             let state = &mut self.layers[write.layer];
             let (mut matrix, mut convolution) = (write.matrix, write.convolution);
-            if let Some(keep) = write.keep {
-                let (old_matrix, old_convolution) = focused_state(state, focus);
-                let matrix_mask = keep
-                    .clone()
-                    .reshape([rows, 1, 1, 1])
-                    .expand(spec.matrix_shape(rows));
-                let convolution_mask = keep
-                    .reshape([rows, 1, 1])
-                    .expand(spec.convolution_shape(rows));
-                matrix = matrix.mask_where(matrix_mask, old_matrix);
-                convolution = convolution.mask_where(convolution_mask, old_convolution);
+            match write.changed {
+                ChangedRows::Runs(runs) => {
+                    for run in runs {
+                        assign_rows(&mut state.matrix, focus, &matrix, &run);
+                        assign_rows(&mut state.convolution, focus, &convolution, &run);
+                    }
+                    continue;
+                }
+                ChangedRows::AllBut(kept) => {
+                    let (old_matrix, old_convolution) = focused_state(state, focus);
+                    let matrix_mask = kept
+                        .clone()
+                        .reshape([rows, 1, 1, 1])
+                        .expand(spec.matrix_shape(rows));
+                    let convolution_mask = kept
+                        .reshape([rows, 1, 1])
+                        .expand(spec.convolution_shape(rows));
+                    matrix = matrix.mask_where(matrix_mask, old_matrix);
+                    convolution = convolution.mask_where(convolution_mask, old_convolution);
+                }
+                ChangedRows::All => {}
             }
             operations::assign_region(
                 &mut state.matrix,
@@ -765,7 +813,8 @@ impl<B: Backend> RecurrentStateCache<B> {
     /// than they return:
     ///
     /// * no row staged (or no transaction): the committed handles are cloned
-    ///   (or, for a narrowed focus, one slice of its contiguous rows);
+    ///   (or, for a narrowed focus, one slice of its contiguous rows, which
+    ///   the Flex CPU backend copies into a buffer of its own);
     /// * every row staged the same `s > 0`: one slice of snapshot `s - 1` over
     ///   the whole batch;
     /// * ragged: the contiguous `[batch, proposal, ...]` staging tensor is
@@ -787,7 +836,16 @@ impl<B: Backend> RecurrentStateCache<B> {
         let state = self.layer(layer)?;
         let staged_lengths = &self.staged_lengths[layer];
         if !self.staging_active || staged_lengths.iter().all(|&length| length == 0) {
-            let (matrix, convolution) = focused_state(state, self.focus);
+            let (mut matrix, mut convolution) = focused_state(state, self.focus);
+            if !self.focus.is_all() {
+                // Flex multiplies a view that starts inside a buffer by
+                // broadcast factors one element at a time, which took a third
+                // of a Qwen3.5 step. The copy costs nothing extra: a
+                // recurrence updates the whole state, and copies a shared
+                // buffer before its first write anyway.
+                matrix = operations::contiguous_where_preferred(matrix);
+                convolution = operations::contiguous_where_preferred(convolution);
+            }
             return Ok(RecurrentBatchStateRead {
                 matrix,
                 convolution,
@@ -1635,6 +1693,20 @@ fn focused_state<B: Backend>(
         matrix.slice([focus.range(), 0..heads, 0..rows, 0..columns]),
         convolution.slice([focus.range(), 0..channels, 0..width]),
     )
+}
+
+/// Assigns the rows `run` of `values`, which has one row per focused row, to `stored`.
+fn assign_rows<B: Backend, const D: usize>(
+    stored: &mut Tensor<B, D>,
+    focus: RowFocus,
+    values: &Tensor<B, D>,
+    run: &Range<usize>,
+) {
+    let mut region = values.dims().map(|extent| 0..extent);
+    region[0] = run.clone();
+    let rows = values.clone().slice(region.clone());
+    region[0] = focus.allocated_range(run);
+    operations::assign_region(stored, region, rows);
 }
 
 /// Assigns one committed matrix row.
