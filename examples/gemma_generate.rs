@@ -1,17 +1,16 @@
 //! Loads a local Gemma 2 or Gemma 3 checkpoint, tokenizes a prompt, and generates text.
 //!
-//! `MODEL` is a checkpoint folder, or the name of a model that is already in the
-//! Hugging Face cache: `org/name`, or `org/name@revision`.
+//! `MODEL` is a checkpoint folder, a GGUF file, or the name of a model that is
+//! already in the Hugging Face cache: `org/name`, or `org/name@revision`.
 //!
 //! Any `gemma2` or `gemma3_text` checkpoint works, and so does a
 //! multimodal Gemma 3 checkpoint (`gemma3`, such as `google/gemma-3-4b-it`):
 //! the automatic registry reads its `text_config`, strictly loads the
 //! language model's SafeTensors weights (cast to F32 while streaming), and
 //! reports the vision tower it intentionally leaves out. Nothing is
-//! downloaded. Generation uses the checkpoint's `generation_config.json`
-//! defaults with the requested token budget, one batched prefill, and cached
-//! single-token decode steps on the CPU; sliding-window layers keep only
-//! their window in a ring cache.
+//! downloaded. Generation uses the checkpoint's defaults with the requested
+//! token budget, one batched prefill, and cached single-token decode steps on
+//! the CPU; sliding-window layers keep only their window in a ring cache.
 //!
 //! ```text
 //! cargo run --release --locked --features tokenizers --example gemma_generate -- MODEL ["PROMPT"] [MAX_NEW_TOKENS]
@@ -54,7 +53,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     }
     let tokenizer = loaded
         .tokenizer()
-        .ok_or_else(|| Error::Tokenizer("the model directory has no tokenizer.json".into()))?;
+        .ok_or_else(|| Error::Tokenizer("the model comes without a tokenizer".into()))?;
     let prompt = tokenizer
         .encode(&text, &EncodeOptions::default())?
         .to_causal_input::<Cpu>(&device)?;
@@ -78,7 +77,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     Ok(())
 }
 
-/// Finds `MODEL`: a folder, or `org/name[@revision]` in the Hugging Face cache.
+/// Finds `MODEL`: a path, or `org/name[@revision]` in the Hugging Face cache.
 fn locate(model: &str) -> transformers::Result<PathBuf> {
     let path = PathBuf::from(model);
     if path.exists() {

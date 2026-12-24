@@ -234,12 +234,13 @@ CI runs the same gate on every push and pull request that changes `src/`,
 `verus/`, the gate, or the workflow. A proof change that alters a count must
 update the table in the same commit.
 
-**Fuzzing.** Run bounded campaigns for all twelve targets listed in
+**Fuzzing.** Run bounded campaigns for all fourteen targets listed in
 [fuzz/README.md](fuzz/README.md): `configuration`, `index_artifacts`,
 `masks_positions`, `cache_transactions`, `generation`,
 `experiment_interfaces`, `logits_processing`, `chat_templates`,
-`rope_parameters`, `safetensors_headers`, `attention_connectivity`, and
-`modular_specs`. The campaigns recorded in [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md)
+`rope_parameters`, `safetensors_headers`, `gguf_headers`, `gguf_imports`,
+`attention_connectivity`, and `modular_specs`. No campaign has been recorded for
+the two GGUF targets yet. The campaigns recorded in [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md)
 for the seven targets added or extended after v0.1 ran without a sanitizer,
 because the nightly AddressSanitizer runtime deadlocks on macOS 27; their
 sanitizer requirement stays open until they run on a host where it works.
@@ -524,12 +525,30 @@ python3 -I scripts/generate_tokenization_goldens.py --check src/tokenization_tes
 python3 -I scripts/generate_diffllama_reference.py --check src/attention/differential_tests.rs
 ```
 
-The GGUF block goldens come from the numpy decoder of llama.cpp at commit
-`f863e4313525bee97d44bd79749cb347f129d511` and are checked with a local checkout:
+### GGUF import
+
+Three generators make the goldens of the GGUF import with llama.cpp at commit
+`f863e4313525bee97d44bd79749cb347f129d511`: decoded blocks from its numpy
+decoder, and one tiny model for every architecture and one toy vocabulary for
+every kind of tokenizer from its converter. The last two also need the pinned
+Transformers release. `--check` compares the committed files with a local
+checkout:
 
 ```sh
 python3 -I scripts/generate_gguf_block_goldens.py --gguf-py LLAMA_CPP/gguf-py \
     --output tests/fixtures/gguf_blocks.json --check
+python3 -I scripts/generate_gguf_model_goldens.py --llama-cpp LLAMA_CPP \
+    --output tests/fixtures/gguf_models --check
+python3 -I scripts/generate_gguf_tokenizer_goldens.py --llama-cpp LLAMA_CPP --check
+```
+
+`tests/gguf_models.rs` and `tests/gguf_tokenizers.rs` compare the imports with
+them in the ordinary test run. The ignored tests of `tests/gguf_artifacts.rs`
+compare real files with the checkpoints they were converted from; the module
+documentation lists their environment variables:
+
+```sh
+cargo test --release --locked --features tokenizers --test gguf_artifacts -- --ignored --nocapture
 ```
 
 ### Replays required after the polish cycle
@@ -1973,8 +1992,9 @@ it is useful locally but is not a substitute for that final connected audit.
 - Execute bounded sanitizer fuzz campaigns for every fuzz target: configuration,
   shard indexes, masks/positions, cache transactions, generation, experiment
   interfaces, logits processing, chat templates, RoPE parameters, SafeTensors
-  headers, attention connectivity, and modular specs. Preserve minimized bugs
-  as ordinary regression tests; finite campaigns are not exhaustive proofs.
+  headers, GGUF headers and imports, attention connectivity, and modular specs.
+  Preserve minimized bugs as ordinary regression tests; finite campaigns are not
+  exhaustive proofs.
 - Replay authenticated Qwen and FLAN official full-vector references on their
   declared backend/precision, 32 exact stable greedy decisions, cached versus
   uncached top-1, tokenization/templates, padding, and context boundaries.

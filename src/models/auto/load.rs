@@ -113,7 +113,11 @@ pub struct AutoLoadOptions {
     pub checkpoint: LoadOptions,
     /// Explicit normalized generation defaults, bypassing local defaults when set.
     pub generation: Option<GenerationConfig>,
-    /// Load `tokenizer.json` when the crate feature and artifact are both present.
+    /// Load the tokenizer when the crate feature and the artifact are both present.
+    ///
+    /// The artifact is `tokenizer.json` or the vocabulary of a GGUF file. A
+    /// vocabulary of an unknown kind is an error; without this option the model
+    /// still loads.
     pub load_tokenizer: bool,
     /// Load Qwen's optional 15-tensor MTP graph instead of the base LM alone.
     pub qwen_mtp: bool,

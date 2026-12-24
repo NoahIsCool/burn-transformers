@@ -3,12 +3,13 @@
 //! Any `llama`, `mistral`, `qwen2`, `qwen3`, `smollm3`, or `olmo2` checkpoint
 //! works: the automatic registry reads `config.json`, strictly loads
 //! every SafeTensors weight (cast to F32 while streaming), and loads
-//! `tokenizer.json`. Nothing is downloaded. Generation uses the checkpoint's
-//! `generation_config.json` defaults with the requested token budget, one
-//! batched prefill, and cached single-token decode steps on the CPU.
+//! `tokenizer.json`. A GGUF file contains all of these itself. Nothing is
+//! downloaded. Generation uses the checkpoint's defaults with the requested
+//! token budget, one batched prefill, and cached single-token decode steps on
+//! the CPU.
 //!
-//! `MODEL` is a checkpoint folder, or the name of a model that is already in the
-//! Hugging Face cache: `org/name`, or `org/name@revision`.
+//! `MODEL` is a checkpoint folder, a GGUF file, or the name of a model that is
+//! already in the Hugging Face cache: `org/name`, or `org/name@revision`.
 //!
 //! ```text
 //! cargo run --release --locked --features tokenizers --example llama_generate -- MODEL ["PROMPT"] [MAX_NEW_TOKENS]
@@ -42,7 +43,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let loaded = AutoCausalLm::<Cpu>::load_local(&root, &options, &device)?;
     let tokenizer = loaded
         .tokenizer()
-        .ok_or_else(|| Error::Tokenizer("the model directory has no tokenizer.json".into()))?;
+        .ok_or_else(|| Error::Tokenizer("the model comes without a tokenizer".into()))?;
     let prompt = tokenizer
         .encode(&text, &EncodeOptions::default())?
         .to_causal_input::<Cpu>(&device)?;
@@ -66,7 +67,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     Ok(())
 }
 
-/// Finds `MODEL`: a folder, or `org/name[@revision]` in the Hugging Face cache.
+/// Finds `MODEL`: a path, or `org/name[@revision]` in the Hugging Face cache.
 fn locate(model: &str) -> transformers::Result<PathBuf> {
     let path = PathBuf::from(model);
     if path.exists() {

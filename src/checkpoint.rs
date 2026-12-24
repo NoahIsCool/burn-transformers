@@ -1,4 +1,7 @@
-//! Safe, bounded discovery and planning for local SafeTensors checkpoints.
+//! Safe, bounded discovery and planning for local checkpoints.
+//!
+//! Checkpoints are SafeTensors files, described below, or a model in the format
+//! of llama.cpp, whose import has its [own documentation](gguf).
 //!
 //! Model repositories are input data, not trusted code. In particular, a Hugging
 //! Face shard index controls filenames and tensor names. This module therefore

@@ -182,8 +182,8 @@ the new output (see [`scripts/package_contents.py`](../scripts/package_contents.
 ## Load a checkpoint and generate
 
 These programs read a local checkpoint; none downloads anything. The first two
-take a folder or the name of a model that is already in the Hugging Face cache,
-such as `google/gemma-2-2b-it`.
+take a folder, a `.gguf` file, or the name of a model that is already in the
+Hugging Face cache, such as `google/gemma-2-2b-it`.
 
 | Example | Checkpoints | Run with |
 | --- | --- | --- |
@@ -191,6 +191,7 @@ such as `google/gemma-2-2b-it`.
 | [gemma_generate.rs](gemma_generate.rs) | Gemma 2, Gemma 3 text, or the text tower of multimodal Gemma 3 | `--features tokenizers --example gemma_generate -- MODEL ["PROMPT"] [MAX_NEW_TOKENS]` |
 | [flan_t5_small.rs](flan_t5_small.rs) | The pinned FLAN-T5-small revision; cache-aware four-beam translation | `--no-default-features --features std,flex,tokenizers --example flan_t5_small -- MODEL_DIR "PROMPT"` |
 | [qwen35_chat.rs](qwen35_chat.rs) | The pinned Qwen3.5-0.8B revision on Metal; chat-template rendering | see [the Qwen profile](../QWEN3_5_0_8B_RELEASE.md) |
+| [gguf_inspect.rs](gguf_inspect.rs) | Any GGUF file; lists its metadata and tensors without loading it | `--example gguf_inspect -- MODEL.gguf` |
 
 Prefix each row with `cargo run --release --locked`. The Llama and Gemma
 examples require the `tokenizers` feature, cast weights to F32, and run on the

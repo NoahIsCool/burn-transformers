@@ -68,6 +68,57 @@ model's files are links into the `blobs` folder of the same `models--…` folder
 That is the only place outside the model folder to which links may lead: a link
 to anywhere else is an error that names its target.
 
+### Load a GGUF file
+
+The same call opens a model that was converted for llama.cpp. Pass a `.gguf`
+file, any part of a split model, or a folder that contains exactly one model:
+
+```rust
+use burn::backend::Flex;
+use transformers::{
+    AutoCausalLm, AutoLoadOptions, LoadedModel, Result, checkpoint::HubCache,
+};
+
+fn load_gguf() -> Result<LoadedModel<AutoCausalLm<Flex>>> {
+    let snapshot = HubCache::from_env()?.snapshot("ggml-org/SmolLM3-3B-GGUF", None)?;
+    let file = snapshot.path().join("SmolLM3-Q4_K_M.gguf");
+    let device = Default::default();
+    let loaded = AutoCausalLm::load_local(&file, &AutoLoadOptions::default(), &device)?;
+    // Keep with your results what the weights are: here, blocks of about 4 bits.
+    if let Some(origin) = &loaded.load_report().gguf {
+        for storage in &origin.storage {
+            println!("{} tensors in {}", storage.tensors, storage.tensor_type);
+        }
+    }
+    Ok(loaded)
+}
+```
+
+You get the model that the SafeTensors checkpoint gives you: the same type,
+parameter names, and activation points, so every experiment in this guide runs
+unchanged. The import reverses what the converter did, such as reordered query
+and key rows, shifted Gemma norms, and merged experts. Configuration, tokenizer,
+chat template, and defaults for sampling also come from the file. The
+documentation of `checkpoint::gguf` lists the architectures and block types; a
+feature that the model here cannot represent is an error that names it.
+
+Keep three things in mind:
+
+- **Quantized weights are other weights.** Blocks are decoded exactly, but they
+  are not the published numbers, and activations differ from those of the
+  original checkpoint. For statements about the published model use SafeTensors,
+  or a file whose report lists only `f32`, `f16`, or `bf16`.
+- **Nothing stays packed.** The decoded model needs the memory of the original:
+  in F32 about seven times the size of a 4-bit file. Set `dtype_policy` in
+  `AutoLoadOptions::checkpoint` to `DTypePolicy::Cast(TensorDType::F16)` to halve
+  that on a backend that computes in F16.
+- **Splitting rules are only named in the file.** If their name is unknown, the
+  error says so. Put the original `tokenizer.json` next to the file, or set
+  `load_tokenizer: false` and pass token IDs.
+
+To see what a file contains without loading it, run
+`cargo run --release --example gguf_inspect -- MODEL.gguf`.
+
 ## One experiment, any model
 
 Two traits make an experiment independent of the model family:

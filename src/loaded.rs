@@ -213,7 +213,7 @@ pub struct LoadedModelParts<M> {
     pub source: ModelSourceMetadata,
     /// Finalized tensor-level load accounting.
     pub load_report: LoadReport,
-    /// SafeTensors plan-execution counters, when the loader retained them.
+    /// Counters of the load plan's execution, when the loader retained them.
     pub execution_stats: Option<ExecutionStats>,
     /// Burnpack preflight, decode, and provenance counters of a quantized load.
     pub quantized_load_audit: Option<QuantizedLoadAudit>,
@@ -241,7 +241,7 @@ pub struct LoadedModel<M> {
     source: ModelSourceMetadata,
     /// Finalized accounting of all checkpoint tensor dispositions.
     load_report: LoadReport,
-    /// SafeTensors execution counters when supplied by the loader.
+    /// Execution counters of the load plan when supplied by the loader.
     execution_stats: Option<ExecutionStats>,
     /// Additional Burnpack validation and provenance work when applicable.
     quantized_load_audit: Option<QuantizedLoadAudit>,
@@ -465,8 +465,9 @@ impl<M> LoadedModel<M> {
     /// Returns checkpoint generation settings that were present but not applied.
     ///
     /// Keys are `generation_config.json` field names such as `num_beams` or
-    /// `typical_p`; an empty map means every behavior-changing setting the
-    /// checkpoint declared is honored by [`Self::generation_defaults`].
+    /// `typical_p`, or entries of a GGUF file such as `general.sampling.mirostat`.
+    /// An empty map means every behavior-changing setting the checkpoint
+    /// declared is honored by [`Self::generation_defaults`].
     pub fn unsupported_generation_settings(&self) -> &BTreeMap<String, Value> {
         &self.unsupported_generation_settings
     }
