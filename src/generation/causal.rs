@@ -148,8 +148,12 @@ where
 /// its tokens are processed, so an edit without a token selection steers the
 /// prompt and every generated token, and edited keys and values stay in the
 /// cache. A capture finally holds what one stateless pass over the complete
-/// text would have captured; its token axis ends before the last generated
-/// token, which the model never reads.
+/// text would have captured, provided that edits treat each token on its own
+/// (see [`Hooks::edit`]).
+///
+/// The model never reads the last token of a row. A row of `n` generated tokens
+/// therefore has activations for the first `n - 1` of them, and reads zero in
+/// later columns while other rows continue.
 ///
 /// ```
 /// use burn::tensor::{Tensor, backend::Backend};
@@ -161,25 +165,29 @@ where
 /// };
 ///
 /// /// Adds `direction` to every generated token's residual stream and returns what layer `layer` wrote.
+/// ///
+/// /// Nothing is returned for a generation of one token, which the model never reads.
 /// fn steer<B: Backend, M: HookedCausalLanguageModel<B>>(
 ///     model: &M,
 ///     request: CausalGenerationRequest<B>,
 ///     layer: usize,
 ///     direction: Tensor<B, 3>,
-/// ) -> Result<(Vec<u32>, Tensor<B, 3>)> {
+/// ) -> Result<(Vec<u32>, Option<Tensor<B, 3>>)> {
 ///     let prompt = request.prompt.token_ids.dims()[1];
 ///     let residual = Layer::decoder(layer).residual_post();
 ///     let mut hooks = Hooks::new();
 ///     hooks.edit(residual.tokens(prompt..), move |hidden| hidden + direction.clone());
 ///     let steered = hooks.capture(residual.tokens(prompt..));
 ///     let output = generate_causal_with_hooks(model, request, &mut hooks)?;
-///     Ok((output.sequences[0].token_ids.clone(), hooks.get(&steered)?))
+///     Ok((output.sequences[0].token_ids.clone(), hooks.get(&steered).ok()))
 /// }
 /// ```
 ///
 /// Generation may stop before it reaches a selected token. That is not an
-/// error: [`Hooks::unreached`] lists the affected actions. Without registered
-/// actions this is [`generate_causal`].
+/// error: [`Hooks::unreached`] lists the affected actions. Because the last token
+/// is never read, `tokens(prompt..prompt + max_new_tokens)` always counts as
+/// unreached; leave the range open to capture as much as there is. Without
+/// registered actions this is [`generate_causal`].
 ///
 /// # Errors
 ///

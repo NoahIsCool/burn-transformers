@@ -125,6 +125,7 @@ need these changes too.
 | What changed | What to do |
 | --- | --- |
 | `ParameterInit` gained `Ones` and `Constant { value }` | Add arms to exhaustive matches. |
+| `intervention::PointInfo` gained `source` | Add `source: SourceAxes::None` to literals, or `SourceAxes::All` or `Keys` for a point over a fixed source, such as encoder tokens. `Point::custom` and `Point::with_source` set it for custom points. |
 | `ModularLayer::init` takes `Option<&CrossAttentionSpec>` | Pass `Some(&CrossAttentionSpec::new(heads, head_dim))` instead of `Some((heads, head_dim))`. |
 | `MaskGeometry` gained a key-start field | Build it with `MaskGeometry::new(…)` and `with_key_start`. |
 | GPT-NeoX `hidden_states` holds `L + 2` entries | Crate index `L + 1` is Transformers' index `L`. |

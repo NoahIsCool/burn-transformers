@@ -154,7 +154,9 @@ hooks.observe(&neurons, |x| println!("mean: {:?}", x.mean().into_scalar()));
 
 Here `into_scalar()` explicitly transfers a result to the host. An observer
 sees a detached view and never rewrites the activation, so it adds no edit or
-constraint work: observing an attention pattern costs nothing quadratic.
+constraint work of its own. The activation itself has to exist, though:
+observing attention scores or a pattern makes that layer compute its complete
+quadratic matrix ([below](#attention-scores-patterns-and-sinks)).
 Register all actions before the forward call. Reusing hooks reruns the actions
 and replaces their captures; a failed call discards partial and previous
 captures.
@@ -258,25 +260,37 @@ println!("{:?} {:?}", output.sequences[0].token_ids, states.dims());
 
 The rules follow from one promise: hooks do not notice the cache. Every
 capture, and the effect of every edit on every later token, equals that of one
-stateless hooked pass over the complete text.
+stateless hooked pass over the complete text, as long as an edit treats each
+token on its own.
 
+- A callback runs once per pass that holds part of its selection, and a pass
+  may hold the whole prompt, a part of it, or one token. An edit may combine
+  rows, heads, and channels as it likes, but not tokens: a mean over the token
+  axis would be another mean in every pass. Compute such statistics beforehand
+  and capture them in the closure. `edit_at` and `observe_at` also pass a
+  `Site`: which pass, and which columns.
 - An edited key or value is what enters the cache, so later tokens attend to
   it. Edits of other activations act through what they change downstream.
-- The last generated token is never read back, so a capture ends one column
-  before it. Generation may also stop before it reaches a selected column;
-  that is not an error, and `hooks.unreached()` lists such actions.
-- A callback runs once per pass that holds part of its selection.
-  `edit_at` and `observe_at` also pass a `Site`: which pass, and which columns.
-- Padding reads zero, and attention keys outside a sliding window read zero.
+- The last generated token is never read back, so its column has no
+  activations. In a batch this holds for the last token of every row; from
+  there on, a row that has ended reads zero.
+- Generation may stop before it reaches a selected column. That is not an
+  error: `hooks.unreached()` lists such actions, and reading a capture that
+  names a column beyond the end is an error of `hooks.get`.
+- Padding reads zero, and so do attention patterns wherever a query may not
+  attend. *Scores* have a defined value only where it may: a stateless pass
+  also scores the keys that its mask then hides, while a cached pass never sees
+  later ones. An edit of scores that compares keys must leave those out.
 - A failing action aborts the pass before the cache changes.
 
 For your own decoding loop, call `prefill_with_hooks` and `decode_with_hooks`.
 On its own, each call is one scope: token 0 is its first input column, and
 attention keys are cache positions. Wrap the loop in
 `hooks.run_passes(model.cached_activation_points()?, plan, body)` to address
-the whole text as above; `SequencePlan::with_prompt` describes its columns.
-Rust's documentation of `Hooks::run_passes` has a complete loop. Beam search
-and speculative decoding take no hooks.
+the whole text as above. `SequencePlan::new(columns)` says how long the text may
+become, and `.after(columns)` or `.after_prompt(mask, batch)` what the cache
+already holds. Rust's documentation of `Hooks::run_passes` has a complete loop.
+Beam search and speculative decoding take no hooks.
 
 The Llama family and Gemma support this. `AutoCausalConfig::supports_cached_hooks`
 reports it per family; other families return `Error::BackendCapability` and
@@ -359,7 +373,10 @@ println!("{effect}");
 The gradient belongs to the capture's place in the order of actions: before or
 after an edit makes a difference. It also works over the passes of a
 generation, where it flows through the cached keys and values to earlier
-tokens. Burn frees a graph after its first `backward()`; use one loss per run.
+tokens. The one difference concerns attention links from a query to later keys:
+a stateless pass has a gradient there although its mask hides them, and in a
+cached pass they do not exist. Burn frees a graph after its first `backward()`;
+use one loss per run.
 Packed quantized weights are not differentiable in Burn 0.21.
 
 ## Find the right point
@@ -429,12 +446,12 @@ activations are not guaranteed to be zero; select valid tokens explicitly.
 Fused attention kernels never expose scores or patterns, so requesting either
 evaluates that layer's attention with the eager graph, for that call only. It
 materializes the full quadratic attention matrix; provide the memory or select
-short sequences. The Llama family, Gemma, and standalone attention do this by
-themselves.
+short sequences. The Llama family, Gemma, standalone attention, and attention in
+composed blocks do this by themselves.
 
 `AttentionPrecisionMode::EagerFp32Softmax` runs the eager graph always, with and
 without hooks. Custom models, gpt-oss, GPT-2, GPT-NeoX, and the Qwen families
-list scores and patterns only in that mode so far. Custom models, the Llama
+list scores, patterns, and sink probabilities only in that mode so far. Custom models, the Llama
 family, Gemma, gpt-oss, GPT-2, and GPT-NeoX expose `with_attention_precision`
 (GPT-2 and GPT-NeoX also `set_attention_precision`); standalone attention uses
 `GroupedQueryAttentionConfig::with_precision_mode`, and Qwen attention modules

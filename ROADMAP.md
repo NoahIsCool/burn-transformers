@@ -104,8 +104,9 @@ preserved; its only change was a newly generated plot-validation report.
 
 This is an unreleased implementation milestone. New coverage, hardware, and
 package qualification remain required before extending release claims; the
-package version remains 0.1.0. Cached interventions need a separate state
-contract. The v0.3 training implementation is described below.
+package version remains 0.1.0. Interventions in cached passes were not part of
+this milestone; section 2 describes the contract that has been added since. The
+v0.3 training implementation is described below.
 
 ### 1. Select, observe, and modify intermediate tensors
 
@@ -354,7 +355,8 @@ milestones above or the advertised checkpoint support:
 - **Verification.** 25 Verus harnesses (2,035 verified, 0 errors at
   `889a7ea`), checked in CI on every source change, and twelve fuzz targets.
 
-Open work carried forward: cached-state interventions, T5 staged views on the
+Open work carried forward: hooks in the cached passes of the families whose
+registry entry says `cached_hooks: pending`, T5 staged views on the
 full encoder-decoder model, registering GPT-2 and GPT-NeoX in `AutoCausalLm`
 (they need external decode state), acceptance records and half-precision
 gates for the new families, and the release gates in

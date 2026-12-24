@@ -159,7 +159,8 @@ attention policies, custom points, and the per-family point catalogs.
 
 The same hooks run inside cached generation, at the cost of one cached step
 per token. Here they steer only the generated text (column `prompt` is the
-first generated token) and return what the steered layer wrote:
+first generated token) and return what the steered layer wrote. The model never
+reads its last token, so a generation of a single token has nothing to return:
 
 ```rust
 use burn::tensor::{Tensor, backend::Backend};
@@ -174,14 +175,14 @@ fn steer_generation<B: Backend, M: HookedCausalLanguageModel<B>>(
     model: &M,
     request: CausalGenerationRequest<B>,
     direction: Tensor<B, 3>, // [1, 1, hidden]
-) -> Result<(Vec<u32>, Tensor<B, 3>)> {
+) -> Result<(Vec<u32>, Option<Tensor<B, 3>>)> {
     let prompt = request.prompt.token_ids.dims()[1];
     let residual = Layer::decoder(0).residual_post();
     let mut hooks = Hooks::new();
     hooks.edit(residual.tokens(prompt..), move |hidden| hidden + direction.clone());
     let steered = hooks.capture(residual.tokens(prompt..));
     let output = generate_causal_with_hooks(model, request, &mut hooks)?;
-    Ok((output.sequences[0].token_ids.clone(), hooks.get(&steered)?))
+    Ok((output.sequences[0].token_ids.clone(), hooks.get(&steered).ok()))
 }
 ```
 
@@ -284,8 +285,9 @@ cargo run --release --locked --features autodiff --example t5_classifier -- --tr
 ### Model families and status
 
 `AutoCausalLm` dispatches the causal families below by `model_type`, and
-`AutoSeq2SeqLm` dispatches `t5`. `AutoCausalLm` implements both experiment
-traits and `AutoSeq2SeqLm` implements `HookedModel`. A family
+`AutoSeq2SeqLm` dispatches `t5`. `AutoCausalLm` implements the experiment
+traits `HookedModel`, `StagedModel`, and `HookedCausalLanguageModel`, and
+`AutoSeq2SeqLm` implements `HookedModel`. A family
 being implemented is not a support claim: support requires a committed
 acceptance record for an exact checkpoint, backend, and dtype
 ([SUPPORT.md](SUPPORT.md)). Evidence for every row is on the
@@ -504,7 +506,8 @@ fn greedy<B: Backend, M: CausalLanguageModel<B>>(
 `ForwardOptions` selects logits with `LogitsSelection` (`Last` by default,
 `All`, or explicit `Positions`) and makes hidden states, router logits, and
 auxiliary losses opt-in. Its `attentions` flag returns the probabilities of
-every layer: for the Llama family and Gemma in stateless and cached passes, for
+every layer: for the Llama family and Gemma in stateless and cached passes (a
+cached pass numbers its keys by cache position), for
 DeepSeek-V2 in stateless passes, and for gpt-oss in stateless passes when every
 block uses `AttentionPrecisionMode::EagerFp32Softmax`. Other combinations
 return an error. Attention-pattern hook points are the general route

@@ -43,8 +43,9 @@
 //! runs a complete generation in one scope: token `i` is the `i`-th column of the
 //! prompt followed by the generated tokens, an edit applies to every pass that
 //! holds a selected token, and a capture finally holds all of them, exactly as if
-//! one stateless pass had read the complete text. [`Point::tokens`] selects
-//! ranges, also open ones:
+//! one stateless pass had read the complete text. This holds for edits that treat
+//! each token on its own; see [`Hooks::edit`]. [`Point::tokens`] selects ranges,
+//! also open ones:
 //!
 //! ```
 //! use burn::{backend::Flex, tensor::Tensor};

@@ -270,6 +270,15 @@ Each test verifies the checkpoint/bundle pairing through the bundle's
 | Gemma | `--test gemma_artifacts -- --ignored --nocapture --test-threads 1` | `TRANSFORMERS_GEMMA_DIR`, `TRANSFORMERS_GEMMA_REFERENCE_DIR`, `TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR`, `_DECODE_TRUTH_DIR` and `_LONG_DECODE_TRUTH_DIR` (cached tests); optional `_TOLERANCE`, `_LONG_TOLERANCE`, `_MIN_GREEDY`; `_DTYPE` (`f32` default, `bf16`; `f16` expects the library's Gemma 3 refusal, and with `_RANGE_HAZARDS=accept` evaluates the faithful graph and fails), which for BF16 needs `_OFFICIAL_DIRS` and `_LONG_OFFICIAL_DIRS`, and in half precision refuses both tolerances | F32: `1e-3`; `5e-3` across the sliding window, where Transformers' own eager and SDPA graphs differ by `3.2e-3`. Half precision: the Llama-family rule |
 | gpt-oss | `--test gpt_oss_artifacts -- --ignored --nocapture --test-threads 1` | `TRANSFORMERS_GPT_OSS_DIR`, `TRANSFORMERS_GPT_OSS_REFERENCE_DIR`; optional `_DTYPE` (defaults to the bundle's dtype), `_TOLERANCE`, `_MEAN_TOLERANCE`, `_MIN_GREEDY` | F32 run and bundle: `1e-3` max, `1e-4` mean; any half-precision side: `2.7` max, Transformers' own full-model BF16 deviation from the full F32 reference (`2.665`) rounded up, and `0.15` mean, kept from the earlier four-block calibration (the official BF16 mean is at most `0.108`, the crate's Flex/BF16 mean `0.112`) |
 
+Hooks in cached generation have a gate without a reference bundle.
+`--test cached_hooks_artifacts` (same options) generates from the checkpoint in
+`TRANSFORMERS_CACHED_HOOKS_DIR` with captures, an edit of every generated token,
+and an attention knockout, then compares all captures and tokens with one
+stateless pass over the same text. `TRANSFORMERS_CACHED_HOOKS_DTYPE` is `f32`
+(default), `f16`, or `bf16`. The root-mean-square difference of a capture,
+relative to its own root-mean-square value, may be `1e-5` in F32 and `1e-2` in
+half precision or where the device multiplies matrices in TF32.
+
 Every cached-greedy check feeds the reference's tokens back and compares each
 step whose reference top-2 margin exceeds twice the absolute tolerance; a
 closer race is a tie at that tolerance and is skipped, not a reason to stop

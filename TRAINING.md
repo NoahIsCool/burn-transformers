@@ -311,7 +311,8 @@ one owner if they must stay shared.
 | Packed Q4/Q8 graph on autodiff | Unsupported in Burn 0.21; rejected with a contextual error. |
 | Explicitly dequantized frozen weights | Floating-point training path, with its memory and compute costs. |
 | Packed inference prefix on the inner backend | May supply detached features to a trainable head. |
-| Cached or recurrent decode interventions | Require a separate state contract; use stateless full-sequence training here. |
+| Hooks in cached passes | Differentiable for the families that support them (Llama family and Gemma): gradients reach earlier tokens through the cached keys and values. Train on stateless full sequences, where a cache saves nothing. |
+| Recurrent decode states | Tests check gradients within one pass, not through a state that one pass hands to the next; train on stateless full sequences. |
 | Long sequences under autodiff | Score-bounded attention chunking bounds inference only: Muse, DeepSeek, and `GroupedQueryAttention::attend_bounded` switch to one unbounded call on autodiff backends (`AttentionExecutionPolicy::effective_on`), so memory grows with the full score plane. |
 
 ## Train, then test the mechanism

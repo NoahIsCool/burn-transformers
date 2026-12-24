@@ -225,6 +225,11 @@ impl<'a, B: Backend> Hooks<'a, B> {
     /// the gradient of the loss with respect to the activation at this place in
     /// the order of actions; no model parameter needs to require gradients.
     ///
+    /// In a generation the gradient equals that of one stateless pass, except at
+    /// attention links from a query to later keys. A stateless pass has a gradient
+    /// there although its mask hides the link; a cached pass has no such link, so
+    /// its gradient reads zero.
+    ///
     /// On a backend without gradients this is [`Self::capture`].
     pub fn capture_with_grad<const D: usize>(
         &mut self,
@@ -302,7 +307,16 @@ impl<'a, B: Backend> Hooks<'a, B> {
     /// Transform a selected activation. The closure receives a rank-preserving slice.
     ///
     /// In a generation the closure runs once per pass that holds a selected
-    /// token, with that pass's part of the selection.
+    /// token, with that pass's part of the selection: the whole prompt, a chunk of
+    /// it, or one token. The result equals that of one stateless pass if the edit
+    /// treats each token on its own. It may combine rows, heads, and channels, but
+    /// a mean over the token axis, for example, would differ from pass to pass;
+    /// compute it beforehand and move it into the closure.
+    ///
+    /// Attention scores need the same care on their key axis. They have a defined
+    /// value only for keys to which the query may attend; the other entries depend
+    /// on how the text was split into passes, so an edit that compares keys must
+    /// leave them out.
     pub fn edit<const D: usize>(
         &mut self,
         selection: impl Into<Selection<D>>,
@@ -363,7 +377,8 @@ impl<'a, B: Backend> Hooks<'a, B> {
     /// Compute a reduction or record your own small result in the callback. The
     /// forward tensor and its gradient connectivity remain unchanged, and no
     /// slice assignment, validity re-application, or point constraint runs for
-    /// an observer, so observing an attention pattern adds no quadratic work.
+    /// an observer. Like every action it makes the model compute the point:
+    /// observing attention scores or a pattern forms the full quadratic matrix.
     pub fn observe<const D: usize>(
         &mut self,
         selection: impl Into<Selection<D>>,
@@ -624,10 +639,11 @@ impl<B: Backend> Hooks<'_, B> {
     /// applies the part of every selection it holds, and afterwards a capture
     /// holds what one stateless pass over the complete text would have captured.
     ///
-    /// Attention keys are addressed by column too. A query never attends to
-    /// later keys, evicted keys of a sliding window, or padding; those entries
-    /// read zero, although the *scores* of a stateless pass are nonzero there,
-    /// before its causal mask.
+    /// Attention keys are addressed by column too. The pattern is zero wherever a
+    /// query may not attend: at later keys, at padding, and at keys that a sliding
+    /// window has evicted. The *scores* there have no defined value. A stateless
+    /// pass computes them before its mask hides them, while a cached pass never
+    /// sees later keys and reads zero.
     ///
     /// Every pass must use these hooks, and rows must keep their place: a pass
     /// after a model call without hooks is refused, and so is one after a

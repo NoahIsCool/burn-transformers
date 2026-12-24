@@ -180,6 +180,8 @@ pub struct ForwardOptions {
     /// Whether to return the embedding output and every layer hidden state.
     pub hidden_states: bool,
     /// Whether to return materialized attention probability tensors.
+    ///
+    /// A family that cannot provide them reports [`Error::BackendCapability`].
     pub attentions: bool,
     /// Whether to return pre-top-k router logits for MoE layers.
     pub router_logits: bool,
@@ -207,7 +209,11 @@ pub struct CausalLmOutput<B: Backend> {
     pub final_hidden_state: Option<Tensor<B, 3>>,
     /// Embedding and per-layer hidden states when requested.
     pub hidden_states: Vec<Tensor<B, 3>>,
-    /// Per-attention-layer probabilities when requested.
+    /// Per-attention-layer probabilities `[batch, head, query, key]` when requested.
+    ///
+    /// Queries are the columns of this pass. Keys are the same columns in a
+    /// stateless pass, and in a cached one the cache positions of each row, up to
+    /// the longest row; what a query cannot attend to reads zero.
     pub attentions: Vec<Tensor<B, 4>>,
     /// Per-MoE-layer router data when requested.
     pub routers: Vec<RouterDiagnostics<B>>,
