@@ -1,4 +1,4 @@
-//! Select, observe, and change activations during one stateless forward pass.
+//! Select, observe, and change activations while a model runs.
 //!
 //! Start with a semantic point, rather than a checkpoint parameter name:
 //! ```
@@ -36,6 +36,42 @@
 //! with `Point::<D>::try_from(info)`, or capture any point regardless of rank
 //! with [`Hooks::capture_dynamic`].
 //!
+//! # Cached passes and generation
+//!
+//! The same actions work while a model generates text with its cache.
+//! [`generate_causal_with_hooks`](crate::generation::generate_causal_with_hooks)
+//! runs a complete generation in one scope: token `i` is the `i`-th column of the
+//! prompt followed by the generated tokens, an edit applies to every pass that
+//! holds a selected token, and a capture finally holds all of them, exactly as if
+//! one stateless pass had read the complete text. [`Point::tokens`] selects
+//! ranges, also open ones:
+//!
+//! ```
+//! use burn::{backend::Flex, tensor::Tensor};
+//! use transformers::intervention::{Hooks, Layer};
+//!
+//! let prompt_columns = 12;
+//! let direction = Tensor::<Flex, 3>::zeros([1, 1, 64], &Default::default());
+//! let residual = Layer::decoder(8).residual_post();
+//! let mut hooks = Hooks::<Flex>::new();
+//! // Steer only the generated tokens, and record what the next layer reads.
+//! hooks.edit(residual.tokens(prompt_columns..), move |hidden| hidden + direction.clone());
+//! let steered = hooks.capture(residual.tokens(prompt_columns..));
+//! ```
+//!
+//! Edited keys and values are what enters the cache, so an edit of an early
+//! token keeps acting on every later one. For one pass at a time, call
+//! `prefill_with_hooks` and `decode_with_hooks` of
+//! [`HookedCausalLanguageModel`](crate::architecture::HookedCausalLanguageModel);
+//! your own decoding loop can join its passes with [`Hooks::run_passes`].
+//!
+//! # Gradients at an activation
+//!
+//! [`Hooks::capture_with_grad`] keeps a capture in the gradient graph. After
+//! `loss.backward()`, [`Hooks::gradient`] returns the gradient of the loss with
+//! respect to that activation, the quantity behind attribution patching. No model
+//! parameter has to require gradients.
+//!
 //! # Derived points
 //!
 //! Attention with learned sinks drops its sink column after the softmax, so
@@ -44,10 +80,9 @@
 //! `p_sink[b, h, q] = 1 - sum_k pattern[b, h, q, k]`, through
 //! [`Hooks::apply_sink_probability`]; it is computed only when requested, and
 //! edits are rejected because changing it would not change the computation
-//! (edit the pattern instead). Built-in attention does not emit this point
-//! yet, so requesting it from a built-in model fails preflight as an unknown
-//! point; custom attention emits it by calling
-//! [`Hooks::apply_sink_probability`] right after emitting its pattern.
+//! (edit the pattern instead). Built-in attention with learned sinks emits it
+//! right after its pattern; custom attention does the same by calling
+//! [`Hooks::apply_sink_probability`].
 //!
 //! # Mixture-of-experts points
 //!
@@ -66,21 +101,24 @@
 //! Custom models declare [`Point::custom`] and emit tensors with [`Hooks::apply`]
 //! inside one [`Hooks::run`] scope. Built-in model wrappers create that scope for you.
 
-use std::{
-    ops::Range,
-    sync::atomic::{AtomicU64, Ordering},
-};
-
-use burn::tensor::{Tensor, backend::Backend};
+use std::ops::{Bound, Range, RangeBounds};
 
 use crate::{Error, Result};
 
+mod capture;
+mod emission;
+mod engine;
+mod entry;
+mod pass;
 mod selection;
 mod validity;
-use selection::{
-    ResolvedSlice, first_ill_formed_slice, resolve_slice, selection_ranges, unit_range,
-};
+mod window;
+
+pub use engine::{Capture, DynamicActivation, DynamicCapture, Hooks};
+pub use pass::{KeyAxis, PassLayout, SequencePlan, Site};
+use selection::unit_range;
 pub use validity::PointValidity;
+use window::OPEN_END;
 
 // Semantic tensor coordinates and rank-preserving selections.
 
@@ -107,6 +145,11 @@ pub enum Axis {
 }
 
 impl Axis {
+    /// Whether the axis indexes the tokens a pass computes: tokens or attention queries.
+    pub(crate) fn follows_tokens(&self) -> bool {
+        matches!(self, Self::Token | Self::Query)
+    }
+
     /// Routed experts of a sparse mixture-of-experts layer, the last axis of
     /// [`Layer::router_logits`]; select experts with
     /// `point.slice(Axis::EXPERT, first..end)`.
@@ -193,6 +236,19 @@ impl<const D: usize> Point<D> {
         Selection::from(self).token(index)
     }
 
+    /// Select a contiguous range of tokens, such as `2..5`, `..prompt`, or `prompt..`.
+    ///
+    /// For an attention matrix this selects query tokens. An open end reaches
+    /// the last token of the pass or of the generated sequence.
+    pub fn tokens(&self, range: impl RangeBounds<usize>) -> Selection<D> {
+        Selection::from(self).tokens(range)
+    }
+
+    /// Select a contiguous range of attended keys, such as `..prompt`.
+    pub fn keys(&self, range: impl RangeBounds<usize>) -> Selection<D> {
+        Selection::from(self).keys(range)
+    }
+
     /// Select one attention head while preserving its length-one dimension.
     pub fn head(&self, index: usize) -> Selection<D> {
         Selection::from(self).head(index)
@@ -203,8 +259,8 @@ impl<const D: usize> Point<D> {
         Selection::from(self).batch(index)
     }
 
-    /// Select a contiguous channel range.
-    pub fn channels(&self, range: Range<usize>) -> Selection<D> {
+    /// Select a contiguous channel range, which may be open.
+    pub fn channels(&self, range: impl RangeBounds<usize>) -> Selection<D> {
         Selection::from(self).channels(range)
     }
 
@@ -218,8 +274,8 @@ impl<const D: usize> Point<D> {
         Selection::from(self).key_token(index)
     }
 
-    /// Select a contiguous range along a declared semantic axis.
-    pub fn slice(&self, axis: Axis, range: Range<usize>) -> Selection<D> {
+    /// Select a contiguous range along a declared semantic axis; it may be open, as in `4..`.
+    pub fn slice(&self, axis: Axis, range: impl RangeBounds<usize>) -> Selection<D> {
         Selection::from(self).slice(axis, range)
     }
 }
@@ -258,14 +314,27 @@ impl<const D: usize> From<&Selection<D>> for Selection<D> {
 }
 
 impl<const D: usize> Selection<D> {
-    /// Select a range; nonexistent axes, duplicate axes, and invalid bounds are errors at execution.
-    pub fn slice(mut self, axis: Axis, range: Range<usize>) -> Self {
-        self.slices.push((axis, range));
+    /// Select a range, which may be open; missing or repeated axes and invalid bounds fail at execution.
+    pub fn slice(mut self, axis: Axis, range: impl RangeBounds<usize>) -> Self {
+        self.slices.push((axis, half_open(&range)));
         self
     }
     /// Select one token.
     pub fn token(self, index: usize) -> Self {
         self.one(Axis::Token, index)
+    }
+    /// Select a contiguous range of tokens (query tokens of an attention matrix); it may be open.
+    pub fn tokens(self, range: impl RangeBounds<usize>) -> Self {
+        let axis = if self.point.info.axes.contains(&Axis::Query) {
+            Axis::Query
+        } else {
+            Axis::Token
+        };
+        self.slice(axis, range)
+    }
+    /// Select a contiguous range of attended keys; it may be open.
+    pub fn keys(self, range: impl RangeBounds<usize>) -> Self {
+        self.slice(Axis::Key, range)
     }
     /// Select one head.
     pub fn head(self, index: usize) -> Self {
@@ -275,8 +344,8 @@ impl<const D: usize> Selection<D> {
     pub fn batch(self, index: usize) -> Self {
         self.one(Axis::Batch, index)
     }
-    /// Select neuron, residual, or per-head channels.
-    pub fn channels(self, range: Range<usize>) -> Self {
+    /// Select neuron, residual, or per-head channels; the range may be open.
+    pub fn channels(self, range: impl RangeBounds<usize>) -> Self {
         self.slice(Axis::Channel, range)
     }
     /// Select one query position in an attention matrix.
@@ -294,6 +363,25 @@ impl<const D: usize> Selection<D> {
     fn one(self, axis: Axis, index: usize) -> Self {
         self.slice(axis, unit_range(index))
     }
+}
+
+/// Converts any range to `start..end`, with [`OPEN_END`] for a missing end only.
+///
+/// An explicit bound that would reach the marker saturates just below it. No
+/// tensor is that long, so such a range is rejected like any other that leaves
+/// its axis, instead of silently becoming an open one.
+fn half_open(range: &impl RangeBounds<usize>) -> Range<usize> {
+    let start = match range.start_bound() {
+        Bound::Included(&start) => start,
+        Bound::Excluded(&start) => start.saturating_add(1),
+        Bound::Unbounded => 0,
+    };
+    let end = match range.end_bound() {
+        Bound::Included(&end) => end.saturating_add(1).min(OPEN_END - 1),
+        Bound::Excluded(&end) => end.min(OPEN_END - 1),
+        Bound::Unbounded => OPEN_END,
+    };
+    start..end
 }
 
 /// Encoder or decoder stack; decoder-only models use [`Stack::Decoder`].
@@ -556,9 +644,7 @@ impl AttentionPoints {
     /// zero when no mass reaches the sink and one for a row whose keys are
     /// all excluded. The point is derived and read-only; implementations emit
     /// it with [`Hooks::apply_sink_probability`] only where sinks exist and
-    /// list it in their catalogs only then. Built-in attention (including
-    /// modular specifications with `attention_sinks`) does not emit it yet, so
-    /// only custom attention that calls `apply_sink_probability` provides it.
+    /// list it in their catalogs only then.
     pub fn sink_probability(self) -> Point<3> {
         Point::custom(
             format!(
@@ -589,723 +675,6 @@ impl AttentionPoints {
             self.pattern().info(),
             self.head_context().info(),
         ]
-    }
-}
-
-/// Typed handle to a selected capture, owned by the [`Hooks`] that created it.
-#[derive(Clone, Debug)]
-pub struct Capture<const D: usize> {
-    /// Unique hook-collection identity that prevents cross-collection handle reuse.
-    owner: u64,
-    /// Index of the capture action in its owning collection.
-    entry: usize,
-}
-
-/// Handle to a capture whose rank is known only at run time.
-///
-/// Created by [`Hooks::capture_dynamic`] for catalog-driven tools that capture
-/// every point a model lists without knowing ranks at compile time.
-#[derive(Clone, Debug)]
-pub struct DynamicCapture {
-    /// Unique hook-collection identity that prevents cross-collection handle reuse.
-    owner: u64,
-    /// Index of the capture action in its owning collection.
-    entry: usize,
-    /// Captured point, retained so results can be labeled.
-    point: PointInfo,
-}
-
-impl DynamicCapture {
-    /// The captured point's name and axes.
-    pub fn point(&self) -> &PointInfo {
-        &self.point
-    }
-}
-
-/// A captured activation of run-time rank: row-major values plus their shape.
-#[derive(Clone, Debug)]
-pub struct DynamicActivation<B: Backend> {
-    /// Flattened row-major values, on the device that produced them.
-    pub values: Tensor<B, 1>,
-    /// Original dimensions; `values` holds their product of elements.
-    pub shape: Vec<usize>,
-}
-
-impl<B: Backend> DynamicActivation<B> {
-    /// Restores the original rank-`D` tensor; fails if the activation has another rank.
-    pub fn into_tensor<const D: usize>(self) -> Result<Tensor<B, D>> {
-        let shape: [usize; D] = self.shape.clone().try_into().map_err(|_| {
-            Error::shape(
-                "hooks.dynamic_activation",
-                format!("rank {D}"),
-                format!("{:?}", self.shape),
-            )
-        })?;
-        Ok(self.values.reshape(shape))
-    }
-}
-
-/// Rank-independent captured activation retained with its original shape.
-struct Saved<B: Backend> {
-    /// Flattened activation, detached only when requested by the capture policy.
-    tensor: Tensor<B, 1>,
-    /// Runtime dimensions restored when reading or editing the capture.
-    shape: Vec<usize>,
-}
-/// Borrowed mutable callback receiving a flattened activation and its runtime shape.
-type Edit<'a, B> = Box<dyn FnMut(Tensor<B, 1>, Vec<usize>) -> Result<Saved<B>> + 'a>;
-/// Borrowed observer receiving a detached, flattened selection and its runtime shape.
-type Observer<'a, B> = Box<dyn FnMut(Tensor<B, 1>, Vec<usize>) -> Result<()> + 'a>;
-/// One ordered observer or mutation registered at a computation point.
-enum Action<'a, B: Backend> {
-    /// Retain the selected activation when its point is emitted.
-    Capture {
-        /// Whether the saved tensor must start outside the active gradient graph.
-        detach: bool,
-        /// Most recent successful capture, cleared at each run boundary or failure.
-        saved: Option<Saved<B>>,
-    },
-    /// Replace a selection through a shape-checked callback.
-    Edit(
-        /// Rank-erased edit callback invoked in registration order.
-        Edit<'a, B>,
-    ),
-    /// Inspect a detached selection without changing the activation.
-    Observe(
-        /// Rank-erased observer invoked in registration order.
-        Observer<'a, B>,
-    ),
-}
-/// Registered point selection and action together with run-local visit accounting.
-struct Entry<'a, B: Backend> {
-    /// Point name and semantic axes used during preflight and execution.
-    point: PointInfo,
-    /// Optional rank-preserving ranges to capture or replace, by semantic axis.
-    slices: Vec<(Axis, Range<usize>)>,
-    /// The same ranges resolved to tensor dimensions for the verified selection core.
-    resolved: Vec<ResolvedSlice>,
-    /// Capture, observer, or edit to perform when the selected point is reached.
-    action: Action<'a, B>,
-    /// Number of emissions seen during the current scoped execution.
-    visits: usize,
-}
-
-impl<'a, B: Backend> Entry<'a, B> {
-    /// Registers an action, resolving each semantic axis to its tensor dimension once.
-    ///
-    /// The verified [`resolve_slice`] picks the first dimension declaring the
-    /// axis and counts every declaration. An axis absent from the point resolves
-    /// to zero occurrences and is rejected by preflight; its placeholder
-    /// dimension is never used.
-    fn new(point: PointInfo, slices: Vec<(Axis, Range<usize>)>, action: Action<'a, B>) -> Self {
-        let resolved = slices
-            .iter()
-            .map(|(axis, range)| {
-                let matches = point
-                    .axes
-                    .iter()
-                    .map(|candidate| candidate == axis)
-                    .collect::<Vec<_>>();
-                resolve_slice(&matches, range.clone())
-            })
-            .collect();
-        Self {
-            point,
-            slices,
-            resolved,
-            action,
-            visits: 0,
-        }
-    }
-
-    /// Rejects ambiguous, missing, duplicate, or empty axis selections before execution.
-    fn validate_selection(&self) -> Result<()> {
-        let Some(index) = first_ill_formed_slice(&self.resolved) else {
-            return Ok(());
-        };
-        let (axis, range) = &self.slices[index];
-        let reason = if self.resolved[index].occurrences != 1 {
-            format!(
-                "selection needs exactly one {axis:?} axis; found {:?}",
-                self.point.axes
-            )
-        } else if range.start >= range.end {
-            format!("empty {axis:?} selection {range:?}")
-        } else {
-            format!("duplicate {axis:?} selection; select each axis at most once")
-        };
-        Err(Error::configuration(&self.point.name, reason))
-    }
-}
-/// Next hook-collection identity used to reject captures belonging to another owner.
-static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
-
-// Run-scoped action registration, capture ownership, and execution.
-
-/// Scoped, ordered activation actions. Create one collection per experiment run policy.
-/// No `Send` or `'static` bound is imposed on callbacks, so local modules can be borrowed.
-pub struct Hooks<'a, B: Backend> {
-    /// Collection identity attached to all capture handles issued here.
-    owner: u64,
-    /// Registered actions in the exact order that execution must apply them.
-    entries: Vec<Entry<'a, B>>,
-    /// Whether a validated model execution scope is currently active.
-    running: bool,
-    /// Registration count fixed by preflight to detect mid-run additions.
-    run_entry_count: usize,
-    /// Execution-scoped validity masks, applied even when no action is registered.
-    validity: Vec<PointValidity<B>>,
-}
-
-impl<B: Backend> Default for Hooks<'_, B> {
-    /// Creates an empty hook collection with its own capture-handle identity.
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<'a, B: Backend> Hooks<'a, B> {
-    /// Create an empty collection. No tensors are retained until requested.
-    pub fn new() -> Self {
-        Self {
-            owner: NEXT_OWNER.fetch_add(1, Ordering::Relaxed),
-            entries: Vec::new(),
-            running: false,
-            run_entry_count: 0,
-            validity: Vec::new(),
-        }
-    }
-
-    /// Whether no captures or edits have been registered.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Whether a precise point is requested, allowing kernels to avoid unnecessary materialization.
-    pub fn is_requested(&self, point: PointInfo) -> bool {
-        self.entries.iter().any(|entry| entry.point == point)
-    }
-
-    /// Whether execution must visit a point for an action or scoped validity.
-    ///
-    /// Model and kernel dispatch should use this predicate when skipping an
-    /// intermediate would also skip a declared validity invariant. Score/pattern
-    /// points still require the implementation's explicit precision capability.
-    pub fn needs_point(&self, point: PointInfo) -> bool {
-        self.is_requested(point.clone()) || self.validity.iter().any(|mask| mask.point == point)
-    }
-
-    /// Whether this scope has registered actions or active validity invariants.
-    /// Unlike [`Self::is_empty`], this includes execution-only validity masks.
-    pub fn has_work(&self) -> bool {
-        !self.entries.is_empty() || !self.validity.is_empty()
-    }
-
-    /// Capture the selected tensor on its device, detached from the gradient graph.
-    /// Repeated visits retain the latest value; model-provided stateless points occur once.
-    pub fn capture<const D: usize>(&mut self, selection: impl Into<Selection<D>>) -> Capture<D> {
-        self.capture_impl(selection.into(), true)
-    }
-
-    /// Capture while retaining gradient connectivity and its associated memory.
-    pub fn capture_with_grad<const D: usize>(
-        &mut self,
-        selection: impl Into<Selection<D>>,
-    ) -> Capture<D> {
-        self.capture_impl(selection.into(), false)
-    }
-
-    /// Registers a capture with an explicit graph-retention policy and a collection-bound handle.
-    fn capture_impl<const D: usize>(
-        &mut self,
-        selection: Selection<D>,
-        detach: bool,
-    ) -> Capture<D> {
-        let handle = Capture {
-            owner: self.owner,
-            entry: self.entries.len(),
-        };
-        self.entries.push(Entry::new(
-            selection.point.info,
-            selection.slices,
-            Action::Capture {
-                detach,
-                saved: None,
-            },
-        ));
-        handle
-    }
-
-    /// Capture a complete point of any rank, detached, for catalog-driven tools.
-    ///
-    /// Read the result with [`Self::get_dynamic`]. For example, capturing every
-    /// point a model lists reproduces a full activation cache:
-    ///
-    /// ```
-    /// use burn::{backend::Flex, tensor::Tensor};
-    /// use transformers::intervention::{Hooks, Layer};
-    ///
-    /// let points = vec![Layer::decoder(0).mlp_output().info()];
-    /// let mut hooks = Hooks::<Flex>::new();
-    /// let handles = points
-    ///     .iter()
-    ///     .map(|point| hooks.capture_dynamic(point.clone()))
-    ///     .collect::<Vec<_>>();
-    /// hooks.run(points, |hooks| {
-    ///     let device = Default::default();
-    ///     hooks.apply(Layer::decoder(0).mlp_output(), Tensor::ones([1, 2, 4], &device))
-    /// })?;
-    /// let activation = hooks.get_dynamic(&handles[0])?;
-    /// assert_eq!(activation.shape, [1, 2, 4]);
-    /// # Ok::<(), transformers::Error>(())
-    /// ```
-    pub fn capture_dynamic(&mut self, point: PointInfo) -> DynamicCapture {
-        let handle = DynamicCapture {
-            owner: self.owner,
-            entry: self.entries.len(),
-            point: point.clone(),
-        };
-        self.entries.push(Entry::new(
-            point,
-            Vec::new(),
-            Action::Capture {
-                detach: true,
-                saved: None,
-            },
-        ));
-        handle
-    }
-
-    /// Transform a selected activation. The closure receives a rank-preserving slice.
-    pub fn edit<const D: usize>(
-        &mut self,
-        selection: impl Into<Selection<D>>,
-        mut edit: impl FnMut(Tensor<B, D>) -> Tensor<B, D> + 'a,
-    ) {
-        self.try_edit(selection, move |tensor| Ok(edit(tensor)));
-    }
-
-    /// Inspect a detached on-device selection without retaining it in this collection.
-    ///
-    /// Compute a reduction or record your own small result in the callback. The
-    /// forward tensor and its gradient connectivity remain unchanged, and no
-    /// slice assignment, validity re-application, or point constraint runs for
-    /// an observer, so observing an attention pattern adds no quadratic work.
-    pub fn observe<const D: usize>(
-        &mut self,
-        selection: impl Into<Selection<D>>,
-        mut observe: impl FnMut(Tensor<B, D>) + 'a,
-    ) {
-        let selection = selection.into();
-        let callback = move |tensor: Tensor<B, 1>, shape: Vec<usize>| {
-            let shape: [usize; D] = shape.try_into().map_err(|_| {
-                Error::configuration("hooks.rank", "observer rank does not match point")
-            })?;
-            observe(tensor.reshape(shape));
-            Ok(())
-        };
-        self.entries.push(Entry::new(
-            selection.point.info,
-            selection.slices,
-            Action::Observe(Box::new(callback)),
-        ));
-    }
-
-    /// Transform a selected activation with an application-defined fallible callback.
-    pub fn try_edit<const D: usize>(
-        &mut self,
-        selection: impl Into<Selection<D>>,
-        mut edit: impl FnMut(Tensor<B, D>) -> Result<Tensor<B, D>> + 'a,
-    ) {
-        let selection = selection.into();
-        let callback = move |tensor: Tensor<B, 1>, shape: Vec<usize>| {
-            let shape: [usize; D] = shape.try_into().map_err(|_| {
-                Error::configuration("hooks.rank", "callback rank does not match point")
-            })?;
-            let result = edit(tensor.reshape(shape))?;
-            Ok(Saved {
-                shape: result.dims().to_vec(),
-                tensor: result.flatten(0, D - 1),
-            })
-        };
-        self.entries.push(Entry::new(
-            selection.point.info,
-            selection.slices,
-            Action::Edit(Box::new(callback)),
-        ));
-    }
-
-    /// Replace a selected activation, for example with a saved clean-run tensor.
-    pub fn replace<const D: usize>(
-        &mut self,
-        selection: impl Into<Selection<D>>,
-        tensor: Tensor<B, D>,
-    ) {
-        self.edit(selection, move |_| tensor.clone());
-    }
-
-    /// Read a capture from the latest successful run. No implicit host transfer occurs.
-    pub fn get<const D: usize>(&self, capture: &Capture<D>) -> Result<Tensor<B, D>> {
-        let (point, saved) = self.saved(capture.owner, capture.entry)?;
-        let shape: [usize; D] = saved
-            .shape
-            .clone()
-            .try_into()
-            .map_err(|_| Error::configuration(&point.name, "capture rank mismatch"))?;
-        Ok(saved.tensor.clone().reshape(shape))
-    }
-
-    /// Read a run-time-rank capture from the latest successful run, still on device.
-    pub fn get_dynamic(&self, capture: &DynamicCapture) -> Result<DynamicActivation<B>> {
-        let (_, saved) = self.saved(capture.owner, capture.entry)?;
-        Ok(DynamicActivation {
-            values: saved.tensor.clone(),
-            shape: saved.shape.clone(),
-        })
-    }
-
-    /// Looks up a saved capture by owner and entry, rejecting foreign or unrun handles.
-    fn saved(&self, owner: u64, entry: usize) -> Result<(&PointInfo, &Saved<B>)> {
-        if owner != self.owner {
-            return Err(Error::configuration(
-                "hooks.capture",
-                "capture belongs to another Hooks collection",
-            ));
-        }
-        let entry = self
-            .entries
-            .get(entry)
-            .ok_or_else(|| Error::configuration("hooks.capture", "unknown capture"))?;
-        match &entry.action {
-            Action::Capture {
-                saved: Some(saved), ..
-            } => Ok((&entry.point, saved)),
-            _ => Err(Error::configuration(
-                &entry.point.name,
-                "capture is unavailable; complete a successful forward pass first",
-            )),
-        }
-    }
-
-    /// Execute a model's stateless scope, validating requested points before computation.
-    /// Missing points, impossible axes, nested scopes, and unvisited points are errors.
-    /// A failed run discards partial captures. Actions may be reused for another run.
-    /// Register actions before starting the scope; adding actions during execution
-    /// is rejected. Side effects in user callbacks are not rolled back on failure.
-    pub fn run<T>(
-        &mut self,
-        points: Vec<PointInfo>,
-        forward: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        self.run_with_validity(points, Vec::new(), forward)
-    }
-
-    /// Execute a stateless scope with point-specific activation validity.
-    ///
-    /// Validity is an execution invariant, independent of captures and edits.
-    /// Invalid elements are zero before actions and after each edit, even when
-    /// the point has no registered actions. Masks must name catalog points and
-    /// are discarded after success or failure; an ordinary [`Self::run`] starts
-    /// with no validity masks. Nested scopes remain unsupported.
-    pub fn run_with_validity<T>(
-        &mut self,
-        points: Vec<PointInfo>,
-        validity: Vec<PointValidity<B>>,
-        forward: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        if self.running {
-            return Err(Error::configuration(
-                "hooks.scope",
-                "nested hook scopes are unsupported",
-            ));
-        }
-        self.clear_captures();
-        self.validity.clear();
-        for (index, mask) in validity.iter().enumerate() {
-            if !points.contains(&mask.point) {
-                return Err(Error::configuration(
-                    &mask.point.name,
-                    "activation validity point is unavailable on this execution path",
-                ));
-            }
-            if validity[..index]
-                .iter()
-                .any(|previous| previous.point == mask.point)
-            {
-                return Err(Error::configuration(
-                    &mask.point.name,
-                    "each activation point may have only one validity mask",
-                ));
-            }
-        }
-        for entry in &self.entries {
-            if !points.contains(&entry.point) {
-                return Err(Error::configuration(
-                    &entry.point.name,
-                    "activation point is unavailable on this execution path; inspect activation_points()",
-                ));
-            }
-            if entry.point.axes.is_empty() {
-                return Err(Error::configuration(
-                    &entry.point.name,
-                    "activation rank must be positive",
-                ));
-            }
-            entry.validate_selection()?;
-        }
-        self.validity = validity;
-        self.running = true;
-        self.run_entry_count = self.entries.len();
-        let result = forward(self).and_then(|output| {
-            self.check_registration_count()?;
-            if let Some(entry) = self.entries.iter().find(|entry| entry.visits == 0) {
-                Err(Error::configuration(
-                    &entry.point.name,
-                    "requested activation was not visited during this forward pass",
-                ))
-            } else {
-                Ok(output)
-            }
-        });
-        self.running = false;
-        self.validity.clear();
-        if result.is_err() {
-            self.clear_captures();
-        }
-        result
-    }
-
-    /// Rejects registrations added during execution because the validated scope must remain fixed.
-    fn check_registration_count(&self) -> Result<()> {
-        if self.entries.len() != self.run_entry_count {
-            Err(Error::configuration(
-                "hooks.scope",
-                "register captures and edits before starting the forward pass",
-            ))
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Releases captured tensors and resets visit counts before a run or after failure.
-    fn clear_captures(&mut self) {
-        for entry in &mut self.entries {
-            entry.visits = 0;
-            if let Action::Capture { saved, .. } = &mut entry.action {
-                *saved = None;
-            }
-        }
-    }
-
-    /// Emit a typed point from a model implementation. Public model wrappers call
-    /// this inside [`Hooks::run`]. Unrequested tensors pass through unchanged.
-    pub fn apply<const D: usize>(
-        &mut self,
-        point: Point<D>,
-        tensor: Tensor<B, D>,
-    ) -> Result<Tensor<B, D>> {
-        self.apply_constrained(point, tensor, Ok)
-    }
-
-    /// Emit a point while restoring a model invariant after each edit, before
-    /// subsequent actions see the value. For example, attention implementations
-    /// reapply excluded links after a pattern edit. The constraint receives the
-    /// full tensor after any selected slice has been assigned back; it must
-    /// preserve shape, dtype, and device. The incoming tensor must already obey
-    /// the invariant. Captures alone do not invoke the constraint.
-    pub fn apply_constrained<const D: usize>(
-        &mut self,
-        point: Point<D>,
-        mut tensor: Tensor<B, D>,
-        mut constraint: impl FnMut(Tensor<B, D>) -> Result<Tensor<B, D>>,
-    ) -> Result<Tensor<B, D>> {
-        if self.entries.is_empty() && self.validity.is_empty() {
-            return Ok(tensor);
-        }
-        if !self.running {
-            return Err(Error::configuration(
-                "hooks.scope",
-                "emit activations inside Hooks::run",
-            ));
-        }
-        self.check_registration_count()?;
-        let validity = self.validity.iter().find(|mask| mask.point == point.info);
-        if let Some(validity) = validity {
-            tensor = validity.apply(tensor)?;
-        }
-        for entry in &mut self.entries {
-            if entry.point != point.info {
-                continue;
-            }
-            tensor = apply_entry(entry, tensor, validity, &mut constraint)?;
-            entry.visits += 1;
-        }
-        Ok(tensor)
-    }
-}
-
-impl<B: Backend> Hooks<'_, B> {
-    /// Emits the derived sink-probability point of an attention pattern that has just been emitted.
-    ///
-    /// `pattern` is the effective `[batch, head, query, key]` attention
-    /// pattern after any edits (the value [`Hooks::apply_constrained`]
-    /// returned for [`AttentionPoints::pattern`]), and `points` addresses the
-    /// same attention operation. When the sink point is requested, this
-    /// computes `p_sink = 1 - sum_k pattern` in F32 (the subtraction cancels
-    /// almost all of the sum, which half precision would lose) and emits it as
-    /// `[batch, head, query]`; otherwise it does no work. Captures and
-    /// observers see the value; edits fail with [`Error::Intervention`],
-    /// because the sink mass is derived and changing it would not change the
-    /// attention output. Call it only for attention with learned sinks, inside
-    /// the same hook scope as the pattern.
-    ///
-    /// ```
-    /// use burn::{backend::Flex, tensor::Tensor};
-    /// use transformers::intervention::{Hooks, Layer};
-    ///
-    /// let points = Layer::decoder(0).self_attention();
-    /// let mut hooks = Hooks::<Flex>::new();
-    /// let sink = hooks.capture(points.sink_probability());
-    /// let pattern = Tensor::<Flex, 4>::from_floats([[[[0.5, 0.25], [0.0, 0.0]]]], &Default::default());
-    /// hooks.run(vec![points.pattern().info(), points.sink_probability().info()], |hooks| {
-    ///     let pattern = hooks.apply(points.pattern(), pattern)?;
-    ///     hooks.apply_sink_probability(points, &pattern)
-    /// })?;
-    /// assert_eq!(hooks.get(&sink)?.into_data().to_vec::<f32>().unwrap(), [0.25, 1.0]);
-    /// # Ok::<(), transformers::Error>(())
-    /// ```
-    pub fn apply_sink_probability(
-        &mut self,
-        points: AttentionPoints,
-        pattern: &Tensor<B, 4>,
-    ) -> Result<()> {
-        let point = points.sink_probability();
-        if !self.needs_point(point.info()) {
-            return Ok(());
-        }
-        let [batch, heads, queries, _] = pattern.dims();
-        let mass = pattern
-            .clone()
-            .cast(burn::tensor::DType::F32)
-            .sum_dim(3)
-            .reshape([batch, heads, queries]);
-        let sink = mass.neg().add_scalar(1.0);
-        let name = point.info().name;
-        self.apply_constrained(point, sink, |_| {
-            Err(Error::intervention(
-                &name,
-                "the sink probability is derived from the attention pattern and read-only; edit the pattern or the sink logits instead",
-            ))
-        })
-        .map(|_| ())
-    }
-}
-
-/// Applies one registered action to an emitted activation and returns the result.
-///
-/// Captures and observers read the selection and return the activation
-/// unchanged. Edits replace the selection, then re-apply validity and the
-/// point's constraint; every failure names the point as an intervention error.
-fn apply_entry<B: Backend, const D: usize>(
-    entry: &mut Entry<'_, B>,
-    tensor: Tensor<B, D>,
-    validity: Option<&PointValidity<B>>,
-    constraint: &mut impl FnMut(Tensor<B, D>) -> Result<Tensor<B, D>>,
-) -> Result<Tensor<B, D>> {
-    let shape = tensor.dims();
-    let ranges = selection_ranges(&shape, &entry.resolved).map_err(|index| {
-        let (axis, range) = &entry.slices[index];
-        let dimension = entry.resolved[index].dimension;
-        // Preflight resolves every axis to a declared dimension, so the
-        // missing-dimension arm only guards a point emitted at the wrong rank.
-        let reason = match shape.get(dimension) {
-            Some(extent) => format!(
-                "{axis:?} selection {range:?} is outside extent {extent} of the emitted {shape:?} activation"
-            ),
-            None => format!(
-                "{axis:?} selection resolves to dimension {dimension}, which the emitted {shape:?} activation lacks"
-            ),
-        };
-        Error::intervention(&entry.point.name, reason)
-    })?;
-    let ranges: [Range<usize>; D] = ranges.try_into().map_err(|_| {
-        Error::intervention(
-            &entry.point.name,
-            "selection rank differs from the activation",
-        )
-    })?;
-    let selected = if entry.slices.is_empty() {
-        tensor.clone()
-    } else {
-        tensor.clone().slice(ranges.clone())
-    };
-    let selected_shape = selected.dims();
-    match &mut entry.action {
-        Action::Capture { detach, saved } => {
-            let selected = if *detach { selected.detach() } else { selected };
-            *saved = Some(Saved {
-                tensor: selected.flatten(0, D - 1),
-                shape: selected_shape.to_vec(),
-            });
-            Ok(tensor)
-        }
-        Action::Observe(observe) => {
-            observe(selected.detach().flatten(0, D - 1), selected_shape.to_vec()).map_err(
-                |error| Error::intervention_caused_by(&entry.point.name, "observer failed", error),
-            )?;
-            Ok(tensor)
-        }
-        Action::Edit(edit) => {
-            let dtype = selected.dtype();
-            let device = selected.device();
-            let changed =
-                edit(selected.flatten(0, D - 1), selected_shape.to_vec()).map_err(|error| {
-                    Error::intervention_caused_by(
-                        &entry.point.name,
-                        "edit callback returned an error",
-                        error,
-                    )
-                })?;
-            if changed.shape != selected_shape
-                || changed.tensor.dtype() != dtype
-                || changed.tensor.device() != device
-            {
-                return Err(Error::intervention(
-                    &entry.point.name,
-                    format!(
-                        "replacement must preserve selected shape {selected_shape:?}, dtype {dtype:?}, and device; found shape {:?}, dtype {:?}. Use an explicit module boundary for dimension changes",
-                        changed.shape,
-                        changed.tensor.dtype()
-                    ),
-                ));
-            }
-            let changed = changed.tensor.reshape(selected_shape);
-            let mut tensor = if entry.slices.is_empty() {
-                changed
-            } else {
-                tensor.slice_assign(ranges, changed)
-            };
-            if let Some(validity) = validity {
-                tensor = validity.apply(tensor)?;
-            }
-            tensor = constraint(tensor).map_err(|error| {
-                Error::intervention_caused_by(
-                    &entry.point.name,
-                    "activation constraint failed",
-                    error,
-                )
-            })?;
-            if tensor.dims() != shape || tensor.dtype() != dtype || tensor.device() != device {
-                return Err(Error::intervention(
-                    &entry.point.name,
-                    "activation constraint must preserve full shape, dtype, and device",
-                ));
-            }
-            match validity {
-                Some(validity) => validity.apply(tensor),
-                None => Ok(tensor),
-            }
-        }
     }
 }
 

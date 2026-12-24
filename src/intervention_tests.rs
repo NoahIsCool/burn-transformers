@@ -5,7 +5,8 @@ use burn::{
     tensor::{DType, Tensor},
 };
 
-use super::{Axis, Hooks, Layer, Point};
+use super::{Axis, Hooks, Layer, Point, Selection};
+use crate::Error;
 
 /// Deterministic F32 CPU backend used to inspect hook values exactly.
 type B = Flex<f32, i32>;
@@ -390,26 +391,34 @@ fn sliced_edits_and_captures_preserve_the_requested_gradient_policy() {
     use burn::backend::Autodiff;
     /// Differentiable fixture backend for capture and sliced-edit gradient policies.
     type Ad = Autodiff<B>;
+    /// Builds a scalar loss from a finished run and its output.
+    type Loss<'l> = &'l dyn Fn(&Hooks<'_, Ad>, Tensor<Ad, 3>) -> Tensor<Ad, 1>;
     let point = Layer::decoder(0).mlp_activation();
     let input = Tensor::<Ad, 3>::ones([1, 2, 2], &Default::default()).require_grad();
     let mut hooks = Hooks::<Ad>::new();
     let detached = hooks.capture(point.clone());
     let connected = hooks.capture_with_grad(point.clone());
     hooks.edit(point.clone().token(1), |x| x * 3.0);
-    let output = hooks
-        .run(vec![point.info()], |hooks| {
-            hooks.apply(point, input.clone())
-        })
-        .unwrap();
-    let gradients = output.sum().backward();
+    // Burn frees a graph after its first backward pass, so every loss gets its own run.
+    let mut run = |loss: Loss<'_>| {
+        let output = hooks
+            .run(vec![point.info()], |hooks| {
+                hooks.apply(point.clone(), input.clone())
+            })
+            .unwrap();
+        input.grad(&loss(&hooks, output).backward()).map(values)
+    };
     assert_eq!(
-        values(input.grad(&gradients).unwrap()),
-        vec![1., 1., 3., 3.]
+        run(&|_, output| output.sum()),
+        Some(vec![1., 1., 3., 3.]),
+        "the edit scales one token"
     );
-    let captured_loss = hooks.get(&connected).unwrap().sum();
-    assert!(input.grad(&captured_loss.backward()).is_some());
-    let detached_loss = hooks.get(&detached).unwrap().sum();
-    assert!(input.grad(&detached_loss.backward()).is_none());
+    assert_eq!(
+        run(&|hooks, _| hooks.get(&connected).unwrap().sum()),
+        Some(vec![1.0; 4]),
+        "a connected capture precedes the edit"
+    );
+    assert_eq!(run(&|hooks, _| hooks.get(&detached).unwrap().sum()), None);
 }
 
 // Observers, typed failures, and catalog-driven access.
@@ -972,5 +981,34 @@ fn moe_layer_points_capture_from_every_sparse_family() {
         dense.shared_output(),
     ] {
         assert!(!catalog.contains(&point.info()), "{:?}", point.info());
+    }
+}
+
+/// Open ranges end with their axis, while explicit bounds at the integer limit stay invalid.
+#[test]
+fn only_a_missing_bound_opens_a_range() {
+    let point = Layer::decoder(0).mlp_activation();
+    let run = |selection: Selection<3>| {
+        let mut hooks = Hooks::<B>::new();
+        let saved = hooks.capture(selection);
+        hooks.run(vec![point.info()], |hooks| {
+            hooks.apply(point.clone(), Tensor::ones([1, 3, 4], &Default::default()))
+        })?;
+        Ok::<_, Error>(hooks.get(&saved)?.dims())
+    };
+    assert_eq!(run(point.tokens(1..)).unwrap(), [1, 2, 4]);
+    assert_eq!(run(point.channels(..=1)).unwrap(), [1, 3, 2]);
+    assert_eq!(run(point.slice(Axis::Channel, 3..)).unwrap(), [1, 3, 1]);
+    assert_eq!(run(point.tokens(..)).unwrap(), [1, 3, 4]);
+    for selection in [
+        point.tokens(0..usize::MAX),
+        point.tokens(0..=usize::MAX),
+        point.tokens(..=usize::MAX - 1),
+        point.channels(0..usize::MAX),
+        point.token(usize::MAX),
+        point.tokens(3..),
+    ] {
+        let rejected = format!("{selection:?}");
+        assert!(run(selection).is_err(), "{rejected}");
     }
 }
