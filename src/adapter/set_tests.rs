@@ -265,7 +265,10 @@ fn a_model_without_projections_gets_an_empty_set() {
 #[test]
 fn a_new_adapter_has_the_activation_dtype() {
     /// One projection inside a model that computes in F16.
-    struct Half(Projection<B>);
+    struct Half(
+        /// Its only matrix.
+        Projection<B>,
+    );
     impl ProjectionTree<B> for Half {
         /// Visits the projection.
         fn visit_projections(

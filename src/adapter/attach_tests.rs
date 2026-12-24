@@ -451,7 +451,12 @@ fn factors_that_overflow_the_activation_dtype_are_refused() {
 #[test]
 fn a_layout_must_describe_the_model() {
     /// A chain with a hand-written layout.
-    struct Named(Chain<B>, AdapterLayout);
+    struct Named(
+        /// The projections.
+        Chain<B>,
+        /// The names that the model claims to have.
+        AdapterLayout,
+    );
     impl ProjectionTree<B> for Named {
         /// Visits the chain.
         fn visit_projections(
