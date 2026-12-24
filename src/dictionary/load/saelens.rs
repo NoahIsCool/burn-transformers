@@ -333,8 +333,8 @@ pub(super) fn load<B: Backend>(
             Some(scale) if description.ranks_by_norm => scale,
             _ => 1.0,
         };
-        dictionary = dictionary
-            .fold(|halves| fold::threshold(halves, |old| old.full_like(threshold / divisor)));
+        dictionary =
+            dictionary.fold(|halves| fold::constant_threshold(halves, threshold / divisor));
     }
     Ok(PublishedDictionary {
         dictionary,

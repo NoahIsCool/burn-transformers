@@ -23,7 +23,7 @@
 
 use burn::{
     module::Param,
-    tensor::{Tensor, backend::Backend},
+    tensor::{DType, Tensor, backend::Backend},
 };
 
 use crate::{Error, Result, TokenMask};
@@ -32,7 +32,7 @@ use super::{
     activation::{batch_top_k, read},
     config::InputPolicy,
     decoder::{FeatureDecoder, combine, concatenate},
-    encoder::{FeatureEncoder, RowFeatures},
+    encoder::{FeatureEncoder, RowFeatures, require_dtype},
     features::{FeatureEdit, ResolvedEdits, SparseFeatures, check_features},
     input::{RowScale, TokenGrid, normalize_rows, read_included, zero_excluded_rows},
     select::{CHUNK_ELEMENTS, chunk_ranges, rows_per_chunk},
@@ -63,14 +63,24 @@ impl<B: Backend> DictionaryCore<'_, B> {
         self.encoder.widths()[1]
     }
 
+    /// Floating dtype of all parameters, in which rows are processed.
+    ///
+    /// # Errors
+    ///
+    /// As [`FeatureEncoder::dtype`], also for the decoder and the skip connection.
+    pub(super) fn dtype(&self) -> Result<DType> {
+        let dtype = self.encoder.dtype()?;
+        require_dtype("decoder.weight", &self.decoder.weight, dtype)?;
+        require_dtype("decoder.bias", &self.decoder.bias, dtype)?;
+        if let Some(skip) = self.skip {
+            require_dtype("skip", skip, dtype)?;
+        }
+        Ok(dtype)
+    }
+
     /// Checks and flattens an input activation, casting it to the parameter dtype.
     pub(super) fn rows(&self, input: Tensor<B, 3>) -> Result<(TokenGrid, Tensor<B, 2>)> {
-        TokenGrid::flatten(
-            "dictionary.input",
-            input,
-            self.input_width(),
-            self.encoder.dtype()?,
-        )
+        TokenGrid::flatten("dictionary.input", input, self.input_width(), self.dtype()?)
     }
 
     /// Normalizes rows and subtracts the decoder bias where the policy asks for it.
@@ -210,7 +220,7 @@ impl<B: Backend> DictionaryCore<'_, B> {
     ) -> Result<Tensor<B, 2>> {
         let [_, output] = self.decoder.weight.lazy_shape().dims();
         let (target_grid, rows) =
-            TokenGrid::flatten("dictionary.target", target, output, self.encoder.dtype()?)?;
+            TokenGrid::flatten("dictionary.target", target, output, self.dtype()?)?;
         if target_grid != grid {
             return Err(Error::shape(
                 "dictionary.target",

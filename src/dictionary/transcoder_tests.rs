@@ -202,7 +202,13 @@ fn unsuitable_arguments_are_refused() {
         .unwrap_err();
     assert!(text(error).contains("dictionary.output"));
     assert!(text(module.decode(zeros([1, 2, 4])).unwrap_err()).contains("dictionary.features"));
-    assert!(module.read_features(input, &[8]).is_err());
+    assert!(module.read_features(input.clone(), &[8]).is_err());
+    // A skip matrix of another dtype cannot be added to the prediction.
+    let mut module = module;
+    let skip = Tensor::zeros([4, 3], (&device, DType::F64));
+    module.skip = Some(Param::from_tensor(skip));
+    let error = text(module.predict(input).unwrap_err());
+    assert!(error.contains("dictionary.skip"), "{error}");
 }
 
 /// Directions and norms describe the output side for the decoder and the input side for the encoder.

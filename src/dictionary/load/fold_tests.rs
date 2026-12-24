@@ -4,7 +4,10 @@
 //! compares it with the folded module. F64 parameters leave no rounding to
 //! hide a wrong factor behind.
 
-use burn::tensor::{DType, Tensor};
+use burn::{
+    module::Param,
+    tensor::{DType, Tensor},
+};
 
 use super::*;
 use crate::dictionary::{
@@ -245,7 +248,12 @@ fn folded_parameters_stay_in_their_dtype() {
         let module = reference.autoencoder::<Cpu>(dtype);
         let halves = input_scale((module.encoder, module.decoder), 0.5);
         let halves = feature_factors(decoder_norms(halves), &[2.0; 8]);
-        let (encoder, decoder) = threshold(halves, |old| old.full_like(0.25));
+        let (mut encoder, decoder) = halves;
+        // A threshold for which nothing was loaded has the dtype of a new module.
+        let fresh = Tensor::ones([8], (&Default::default(), DType::F32));
+        encoder.threshold = Some(Param::from_tensor(fresh));
+        let (encoder, decoder) = constant_threshold((encoder, decoder), 0.25);
+        assert_eq!(values(encoder.threshold.as_ref().unwrap().val()), [0.25; 8]);
         for found in [
             encoder.weight.val().dtype(),
             encoder.bias.val().dtype(),

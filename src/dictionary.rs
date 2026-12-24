@@ -79,9 +79,9 @@
 //!
 //! # Precision
 //!
-//! Activations are cast to the dtype of the parameters, which must be a
-//! floating dtype; results stay in it. Methods that return a changed
-//! activation use that activation's own dtype instead. Statistics and norms
+//! Activations are cast to the dtype of the parameters, which must be one
+//! floating dtype for all of them; results stay in it. Methods that return a
+//! changed activation use that activation's own dtype instead. Statistics and norms
 //! are computed in F32 for F16 and BF16 parameters, because a sum of squares
 //! overflows F16. Ranking rules compare exact values and resolve ties by the
 //! smallest feature index, on every backend.

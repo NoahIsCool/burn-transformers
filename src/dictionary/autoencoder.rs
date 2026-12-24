@@ -190,7 +190,7 @@ impl<B: Backend> SparseAutoencoder<B> {
         features: Tensor<B, 3>,
         scale: Option<&TokenScale<B>>,
     ) -> Result<Tensor<B, 3>> {
-        let dtype = self.encoder.dtype()?;
+        let dtype = self.core().dtype()?;
         let (grid, rows) =
             TokenGrid::flatten("dictionary.features", features, self.features(), dtype)?;
         let scale = scale
@@ -327,7 +327,7 @@ impl<B: Backend> SparseAutoencoder<B> {
             ));
         }
         let grid = TokenGrid { batch, tokens };
-        let dtype = self.encoder.dtype()?;
+        let dtype = self.core().dtype()?;
         let scale = scale
             .map(|scale| RowScale::from_tokens(scale, grid, dtype))
             .transpose()?;
@@ -500,7 +500,8 @@ impl<B: Backend> SparseAutoencoder<B> {
         };
         self.encoder.threshold = self.encoder.threshold.map(|threshold| {
             threshold.map(|value| {
-                (value.detach() * (1.0 - rate) + smallest.detach() * rate).set_require_grad(false)
+                let smallest = smallest.detach().cast(value.dtype());
+                (value.detach() * (1.0 - rate) + smallest * rate).set_require_grad(false)
             })
         });
         Ok(self)
@@ -517,6 +518,7 @@ impl<B: Backend> SparseAutoencoder<B> {
     ///
     /// Returns a configuration error for TopK, GroupMax, and BatchTopK: their
     /// features compete by activation, so rescaling would change which win.
+    /// Returns one too for parameters of different dtypes.
     pub fn normalize_decoder(mut self) -> Result<Self> {
         let activation = self.encoder.activation();
         if activation.ranks_features() || matches!(activation, FeatureActivation::BatchTopK { .. })
@@ -526,6 +528,7 @@ impl<B: Backend> SparseAutoencoder<B> {
                 "features that compete by activation cannot be rescaled without changing which are active",
             ));
         }
+        self.core().dtype()?;
         let norms = self.decoder.norms();
         let zero = norms.clone().equal_elem(0.0);
         let norms = norms.mask_fill(zero, 1.0);

@@ -235,9 +235,7 @@ pub(super) fn load<B: Backend>(
     )?;
     let dictionary = dictionary.fold(|halves| {
         let scaled = fold::scales(halves, description.input_scale, description.output_scale);
-        fold::threshold(fold::decoder_norms(scaled), |threshold| {
-            threshold.full_like(description.threshold)
-        })
+        fold::constant_threshold(fold::decoder_norms(scaled), description.threshold)
     });
     Ok(PublishedDictionary {
         dictionary,

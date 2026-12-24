@@ -23,7 +23,7 @@
 
 use burn::{
     module::{Module, Param},
-    tensor::{Tensor, backend::Backend},
+    tensor::{DType, Tensor, backend::Backend},
 };
 
 use crate::{Error, Result, TokenMask};
@@ -32,7 +32,7 @@ use super::{
     config::{CrossLayerTranscoderConfig, FeatureActivation, InputPolicy},
     core::DictionaryCore,
     decoder::{FeatureDecoder, combine, concatenate},
-    encoder::FeatureEncoder,
+    encoder::{FeatureEncoder, require_dtype},
     features::{FeatureEdit, ResolvedEdits, SparseFeatures, check_feature},
     initialization::{InitialDirections, zeros},
     input::{TokenGrid, zero_excluded_rows},
@@ -131,6 +131,25 @@ impl<B: Backend> CrossLayerTranscoder<B> {
                 ),
             )
         })
+    }
+
+    /// Checks that all parameters of all layers have one floating dtype.
+    ///
+    /// Layers add to each other's outputs, so they cannot differ either.
+    fn check_dtypes(&self) -> Result<()> {
+        let first = self.source(0)?.dtype()?;
+        for (layer, source) in self.layers.iter().enumerate() {
+            let found = source.dtype()?;
+            if found != first {
+                return Err(Error::configuration(
+                    format!("dictionary.layers.{layer}"),
+                    format!(
+                        "has dtype {found:?}, but layer 0 has {first:?}; all layers of a transcoder need the same dtype"
+                    ),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Features read at `layer`, `[batch, token, feature]`.
@@ -271,15 +290,30 @@ impl<B: Backend> CrossLayerTranscoder<B> {
 }
 
 impl<B: Backend> CrossLayerSource<B> {
+    /// Floating dtype of all parameters of this layer.
+    ///
+    /// # Errors
+    ///
+    /// As [`FeatureEncoder::dtype`], also for the decoder, bias, and skip connection.
+    fn dtype(&self) -> Result<DType> {
+        let dtype = self.encoder.dtype()?;
+        require_dtype("decoder", &self.decoder, dtype)?;
+        require_dtype("bias", &self.bias, dtype)?;
+        if let Some(skip) = &self.skip {
+            require_dtype("skip", skip, dtype)?;
+        }
+        Ok(dtype)
+    }
+
     /// Runs shared row computations on this layer's encoder.
     ///
     /// The core also borrows a single-output decoder, which the encoder-only
     /// operations used here never read; a one-element placeholder stands in.
     fn with_core<T>(&self, run: impl FnOnce(&DictionaryCore<'_, B>) -> Result<T>) -> Result<T> {
-        let device = self.bias.lazy_device();
+        let options = (&self.bias.lazy_device(), self.dtype()?);
         let unused = FeatureDecoder {
-            weight: zeros([1, 1], &device),
-            bias: zeros([1], &device),
+            weight: Param::from_tensor(Tensor::zeros([1, 1], options)),
+            bias: Param::from_tensor(Tensor::zeros([1], options)),
         };
         run(&DictionaryCore {
             encoder: &self.encoder,
@@ -376,7 +410,8 @@ impl<'a, B: Backend> CrossLayerPass<'a, B> {
     /// # Errors
     ///
     /// Returns a configuration error for an edit of an unknown layer or
-    /// feature, or with a non-finite value.
+    /// feature, or with a non-finite value, and for a transcoder without
+    /// layers or with parameters of different dtypes.
     pub fn new(
         transcoder: &'a CrossLayerTranscoder<B>,
         edits: &[LayerFeatureEdit],
@@ -405,6 +440,7 @@ impl<'a, B: Backend> CrossLayerPass<'a, B> {
         mask: Option<&TokenMask<B>>,
         accumulation: Accumulation,
     ) -> Result<Self> {
+        transcoder.check_dtypes()?;
         for edit in edits {
             transcoder.source(edit.layer)?;
         }

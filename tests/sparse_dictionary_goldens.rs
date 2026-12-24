@@ -21,6 +21,7 @@ use std::{
 
 use burn::{
     backend::Flex,
+    module::{Module, ModuleVisitor, Param},
     tensor::{DType, Tensor, TensorData, backend::BackendTypes},
 };
 use proptest::prelude::*;
@@ -276,16 +277,30 @@ impl Loaded {
         ]
     }
 
-    /// Dtype of the first encoder.
-    fn dtype(&self) -> DType {
-        let encoder = match self {
+    /// Dtypes of all parameters.
+    fn dtypes(&self) -> Vec<DType> {
+        let mut found = ParameterDTypes(Vec::new());
+        match self {
             Self::Single(module) => match module.as_ref() {
-                LoadedDictionary::Autoencoder(module) => &module.encoder,
-                LoadedDictionary::Transcoder(module) => &module.encoder,
+                LoadedDictionary::Autoencoder(module) => module.visit(&mut found),
+                LoadedDictionary::Transcoder(module) => module.visit(&mut found),
             },
-            Self::Layers(module) => &module.layers[0].encoder,
-        };
-        encoder.weight.val().dtype()
+            Self::Layers(module) => module.visit(&mut found),
+        }
+        found.0
+    }
+}
+
+/// Collects the dtypes of a module's parameters.
+struct ParameterDTypes(
+    /// Dtypes in visiting order.
+    Vec<DType>,
+);
+
+impl ModuleVisitor<Cpu> for ParameterDTypes {
+    /// Records the dtype of one parameter.
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Cpu, D>>) {
+        self.0.push(parameter.val().dtype());
     }
 }
 
@@ -387,20 +402,31 @@ fn every_format_agrees_with_the_reference_in_f32() {
     compare(TensorDType::F32, |_| F32_ABSOLUTE);
 }
 
-/// Without a dtype option, parameters have the dtype in which the publisher computes.
+/// All parameters have the dtype in which the publisher computes, unless the options choose one.
+///
+/// Thresholds deserve this test most: some files state them as one number,
+/// for which the loaders create the tensor themselves.
 #[test]
-fn parameters_have_the_published_dtype_by_default() {
+fn parameters_have_the_published_or_the_chosen_dtype() {
     for case in cases() {
         let half = case.name.starts_with("llama-scope")
             || ["circuit-tracer-relu-skip", "circuit-tracer-jumprelu"]
                 .contains(&case.name.as_str());
-        let expected = if half { DType::BF16 } else { DType::F32 };
-        assert_eq!(
-            case.loaded(DTypePolicy::Auto).dtype(),
-            expected,
-            "{}",
-            case.name
-        );
+        let published = if half { DType::BF16 } else { DType::F32 };
+        for (policy, expected) in [
+            (DTypePolicy::Auto, published),
+            (DTypePolicy::Cast(TensorDType::F16), DType::F16),
+            (DTypePolicy::Cast(TensorDType::F64), DType::F64),
+        ] {
+            let dtypes = case.loaded(policy).dtypes();
+            // At least a matrix and a bias for either half.
+            assert!(dtypes.len() >= 4, "{}: {dtypes:?}", case.name);
+            assert!(
+                dtypes.iter().all(|dtype| *dtype == expected),
+                "{} in {expected:?}: {dtypes:?}",
+                case.name
+            );
+        }
     }
 }
 

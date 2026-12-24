@@ -137,7 +137,7 @@ impl<B: Backend> Transcoder<B> {
             "dictionary.features",
             features,
             self.features(),
-            self.encoder.dtype()?,
+            self.core().dtype()?,
         )?;
         Ok(grid.restore(self.core().decode(rows, None, None)))
     }

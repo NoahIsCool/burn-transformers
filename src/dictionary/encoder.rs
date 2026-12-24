@@ -143,19 +143,30 @@ impl<B: Backend> FeatureEncoder<B> {
         self.weight.lazy_shape().dims()
     }
 
-    /// Floating dtype of the encoder matrix, in which rows are processed.
+    /// Floating dtype of every encoder parameter, in which rows are processed.
     ///
     /// # Errors
     ///
     /// Returns a capability error for packed matrices: Burn's packed kernels
     /// only take vectors and matrices of their own layout, and dictionaries
-    /// have no accepted quantized format.
+    /// have no accepted quantized format. Returns the error of
+    /// [`require_dtype`] for a bias or threshold of another dtype.
     pub(super) fn dtype(&self) -> Result<DType> {
         let dtype = self.weight.val().dtype();
         if !dtype.is_float() {
             return Err(Error::BackendCapability(format!(
                 "dictionary matrices must be stored in a floating dtype, found {dtype:?}"
             )));
+        }
+        require_dtype("encoder.bias", &self.bias, dtype)?;
+        for (name, parameter) in [
+            ("encoder.threshold", &self.threshold),
+            ("encoder.magnitude_scale", &self.magnitude_scale),
+            ("encoder.magnitude_bias", &self.magnitude_bias),
+        ] {
+            if let Some(parameter) = parameter {
+                require_dtype(name, parameter, dtype)?;
+            }
         }
         Ok(dtype)
     }
@@ -293,6 +304,31 @@ impl<B: Backend> FeatureEncoder<B> {
         self.magnitude_bias = self.magnitude_bias.map(|bias| scale_entries(bias, norms));
         self
     }
+}
+
+/// Checks that the parameter `name` has the dtype of the encoder's matrix.
+///
+/// Burn has no operations between two dtypes; without this check, a parameter
+/// that was replaced or loaded in another one would panic within a forward pass.
+///
+/// # Errors
+///
+/// Returns a configuration error that names the parameter and both dtypes.
+pub(super) fn require_dtype<B: Backend, const D: usize>(
+    name: &str,
+    parameter: &Param<Tensor<B, D>>,
+    expected: DType,
+) -> Result<()> {
+    let found = parameter.val().dtype();
+    if found == expected {
+        return Ok(());
+    }
+    Err(Error::configuration(
+        format!("dictionary.{name}"),
+        format!(
+            "has dtype {found:?}, but `encoder.weight` has {expected:?}; all parameters of a dictionary need the same dtype"
+        ),
+    ))
 }
 
 /// Multiplies entry `j` of a vector parameter by `factors[j]`.

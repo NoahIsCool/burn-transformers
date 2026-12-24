@@ -358,6 +358,48 @@ fn unsuitable_arguments_are_refused() {
     assert!(empty.config().is_err() && empty.predict(&[]).is_err());
 }
 
+/// A change to the parameters of one layer.
+type Change = fn(&mut CrossLayerSource<Cpu>);
+
+/// Casts one parameter to F64.
+fn widen<const D: usize>(parameter: &mut Param<Tensor<Cpu, D>>) {
+    *parameter = Param::from_tensor(parameter.val().cast(DType::F64));
+}
+
+/// Parameters of different dtypes are reported, within one layer and between layers.
+#[test]
+fn parameters_of_different_dtypes_are_reported() {
+    let inputs = upload_all(&activations(86));
+    let changes: [(_, Change); 5] = [
+        ("dictionary.encoder.threshold", |source| {
+            widen(source.encoder.threshold.as_mut().unwrap());
+        }),
+        ("dictionary.decoder", |source| widen(&mut source.decoder)),
+        ("dictionary.bias", |source| widen(&mut source.bias)),
+        ("dictionary.skip", |source| {
+            widen(source.skip.as_mut().unwrap());
+        }),
+        ("dictionary.layers.1", |source| {
+            widen(&mut source.encoder.weight);
+            widen(&mut source.encoder.bias);
+            widen(source.encoder.threshold.as_mut().unwrap());
+            widen(&mut source.decoder);
+            widen(&mut source.bias);
+            widen(source.skip.as_mut().unwrap());
+        }),
+    ];
+    let reference = CrossLayerReference::new(FeatureActivation::jump_relu(), true);
+    for (name, change) in changes {
+        let mut module = reference.module::<Cpu>();
+        change(&mut module.layers[1]);
+        let error = module.predict(&inputs).unwrap_err().to_string();
+        assert!(error.contains(name), "{name}: {error}");
+        // Reading one layer needs only that layer's parameters to agree.
+        let alone = module.encode(1, inputs[1].clone());
+        assert_eq!(alone.is_ok(), name == "dictionary.layers.1", "{name}");
+    }
+}
+
 /// Records hold every layer's encoder, decoder, bias, and skip matrix.
 #[test]
 fn records_round_trip() {

@@ -271,7 +271,10 @@ impl<B: Backend> ActivationDictionary<B> for LoadedDictionary<B> {
 /// The weights are usable without it, so the reason becomes an error only
 /// when somebody asks for the activation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Site(std::result::Result<PublishedSite, String>);
+struct Site(
+    /// The parsed name, or what is wrong with it.
+    std::result::Result<PublishedSite, String>,
+);
 
 impl Site {
     /// Keeps the outcome of parsing a name.
@@ -630,8 +633,8 @@ enum Shape {
 
 /// Creates a module and installs the tensors of `files`.
 ///
-/// `computed` names a parameter that the files do not contain; the caller sets
-/// it afterwards.
+/// `computed` names a parameter that the files do not contain. The caller sets
+/// its value and its dtype afterwards, as [`fold::constant_threshold`] does.
 fn build<B: Backend>(
     shape: Shape,
     files: Vec<(TensorFile, Assignment)>,

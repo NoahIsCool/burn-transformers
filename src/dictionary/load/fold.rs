@@ -99,6 +99,16 @@ pub(super) fn feature_factors<B: Backend>(
     (encoder, decoder)
 }
 
+/// Sets every threshold to `value`; the encoder's rule must have one.
+///
+/// For files that state the threshold as one number or in other units. No
+/// tensor was loaded for that parameter, so it still has the dtype of a new
+/// module; here it takes the dtype of the encoder's matrix.
+pub(super) fn constant_threshold<B: Backend>(halves: Halves<B>, value: f64) -> Halves<B> {
+    let dtype = halves.0.weight.val().dtype();
+    threshold(halves, |initial| initial.cast(dtype).full_like(value))
+}
+
 /// Replaces the threshold; the encoder's rule must have one.
 pub(super) fn threshold<B: Backend>(
     (encoder, decoder): Halves<B>,

@@ -223,7 +223,7 @@ fn excluded_tokens_are_zero_everywhere() {
 /// A token with a NaN yields NaN or an error, never a plausible reconstruction, and no other token changes.
 #[test]
 fn invalid_activations_are_not_hidden() {
-    // The last token, which is in the second chunk.
+    /// The last token, which is in the second chunk.
     const INVALID: usize = 9;
     let clean = tokens();
     let mut poisoned = clean.clone();
@@ -386,6 +386,61 @@ fn dtypes_follow_the_documented_rule() {
     assert_eq!(half.encode(input).unwrap().dtype(), DType::F16);
 }
 
+/// A change to one parameter of a module.
+type Change = fn(&mut SparseAutoencoder<Cpu>);
+
+/// Casts one parameter to F64.
+fn widen<const D: usize>(parameter: &mut Param<Tensor<Cpu, D>>) {
+    *parameter = replace_value(parameter.clone(), |value| value.cast(DType::F64));
+}
+
+/// A parameter of another dtype is reported by its name; Burn itself would panic.
+#[test]
+fn parameters_of_different_dtypes_are_reported() {
+    let input = activation(&tokens(), DType::F32);
+    let features = Tensor::zeros([2, 5, FEATURES], &input.device());
+    let (jump, gated) = (FeatureActivation::jump_relu(), FeatureActivation::Gated);
+    // The matrix sets the dtype, so changing it makes the bias the first misfit.
+    let changes: [(_, _, Change); 7] = [
+        (jump, "encoder.bias", |module| {
+            widen(&mut module.encoder.weight);
+        }),
+        (jump, "encoder.bias", |module| {
+            widen(&mut module.encoder.bias);
+        }),
+        (jump, "encoder.threshold", |module| {
+            widen(module.encoder.threshold.as_mut().unwrap());
+        }),
+        (gated, "encoder.magnitude_scale", |module| {
+            widen(module.encoder.magnitude_scale.as_mut().unwrap());
+        }),
+        (gated, "encoder.magnitude_bias", |module| {
+            widen(module.encoder.magnitude_bias.as_mut().unwrap());
+        }),
+        (jump, "decoder.weight", |module| {
+            widen(&mut module.decoder.weight);
+        }),
+        (jump, "decoder.bias", |module| {
+            widen(&mut module.decoder.bias);
+        }),
+    ];
+    for (rule, name, change) in changes {
+        let mut module = reference(rule, InputPolicy::default()).autoencoder::<Cpu>(DType::F32);
+        change(&mut module);
+        for error in [
+            module.forward(input.clone()).unwrap_err(),
+            module.encode_sparse(input.clone(), None).unwrap_err(),
+            module.read_features(input.clone(), &[1]).unwrap_err(),
+            module.decode(features.clone()).unwrap_err(),
+            module.normalize_decoder().unwrap_err(),
+        ] {
+            let error = error.to_string();
+            assert!(error.contains(&format!("dictionary.{name}")), "{error}");
+            assert!(error.contains("F64") && error.contains("F32"), "{error}");
+        }
+    }
+}
+
 /// Unit decoder rows leave every reconstruction unchanged and scale the features.
 #[test]
 fn normalizing_the_decoder_preserves_the_function() {
@@ -477,6 +532,12 @@ fn batch_threshold_is_a_running_mean() {
         &[0.75 * start + 0.5],
         1e-6,
     );
+    // A statistic of another dtype does not change that of the threshold.
+    let wide = Some(tensor::<Cpu, 1>(&[2.0], [1], DType::F64));
+    let updated = module.clone().update_batch_threshold(wide, 0.25).unwrap();
+    let threshold = updated.encoder.threshold.unwrap().val();
+    assert_eq!(threshold.dtype(), DType::F32);
+    assert_close(&values(threshold), &[0.75 * start + 0.5], 1e-6);
     let unchanged = module.clone().update_batch_threshold(None, 0.25).unwrap();
     assert_eq!(values(unchanged.encoder.threshold.unwrap().val()), [start]);
     assert!(module.update_batch_threshold(smallest(), 1.5).is_err());
