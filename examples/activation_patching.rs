@@ -95,8 +95,10 @@ fn main() -> Result<(), Box<dyn StdError>> {
         .position(|(clean, corrupt)| clean != corrupt)
         .ok_or("the prompts tokenize identically")?;
     let positions = first_change..tokens.len();
-    let answer = single_token(tokenizer, ANSWER)?;
-    let distractor = single_token(tokenizer, DISTRACTOR)?;
+    // The prompts hold each name as the model reads it. Alone, " Mary" is two tokens
+    // for tokenizers that put a space mark before every text, such as Llama 2's.
+    let answer = name_token(tokenizer, corrupt.token_ids()[0][first_change], ANSWER)?;
+    let distractor = name_token(tokenizer, tokens[first_change], DISTRACTOR)?;
 
     let patches = model.num_layers() * positions.len();
     eprintln!("Running {patches} patched forward passes...");
@@ -209,16 +211,16 @@ where
 }
 // ANCHOR_END: sweep
 
-/// Returns the ID of `text`, which must encode to exactly one token without special tokens.
-fn single_token(tokenizer: &LocalTokenizer, text: &str) -> Result<usize, Box<dyn StdError>> {
-    let options = EncodeOptions {
-        add_special_tokens: false,
-        ..EncodeOptions::default()
-    };
-    match tokenizer.encode(text, &options)?.token_ids()[0].as_slice() {
-        [id] => Ok(*id as usize),
-        ids => Err(format!("{text:?} encodes to {} tokens, not one", ids.len()).into()),
+/// Returns `id` as a vocabulary index after checking that this one token spells `name`.
+///
+/// Names that share their first token would differ only in a later one, but the
+/// model predicts the first token at the end of the prompt.
+fn name_token(tokenizer: &LocalTokenizer, id: u32, name: &str) -> Result<usize, Box<dyn StdError>> {
+    let text = tokenizer.decode(&[id], false)?;
+    if text.trim() != name.trim() {
+        return Err(format!("the token {text:?} is not the whole name {name:?}").into());
     }
+    Ok(id as usize)
 }
 
 /// Final-token `logit(answer) - logit(distractor)` from `[batch = 1, 1, vocabulary]` logits.

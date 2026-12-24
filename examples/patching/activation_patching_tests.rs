@@ -139,6 +139,40 @@ fn identical_prompts_are_rejected() {
     assert!(error.to_string().contains("nothing to recover"));
 }
 
+/// A tokenizer that puts a space mark before every text, as Llama 2's does.
+fn space_marking_tokenizer() -> LocalTokenizer {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    std::fs::write(
+        directory.path().join("tokenizer.json"),
+        r#"{"version": "1.0", "truncation": null, "padding": null, "added_tokens": [],
+            "normalizer": {"type": "Sequence", "normalizers": [
+                {"type": "Prepend", "prepend": "▁"},
+                {"type": "Replace", "pattern": {"String": " "}, "content": "▁"}]},
+            "pre_tokenizer": null, "post_processor": null,
+            "decoder": {"type": "Replace", "pattern": {"String": "▁"}, "content": " "},
+            "model": {"type": "Unigram", "unk_id": 0, "byte_fallback": false, "vocab": [
+                ["<unk>", 0.0], ["▁", -1.0], ["▁Mary", -1.0], ["▁gave", -1.0]]}}"#,
+    )
+    .expect("write tokenizer.json");
+    LocalTokenizer::from_directory(directory.path()).expect("valid tokenizer")
+}
+
+/// A name inside a prompt is one token, even if the same name alone is two; other tokens are refused.
+#[test]
+fn names_are_read_from_the_prompt() {
+    let tokenizer = space_marking_tokenizer();
+    let ids = |text| {
+        let encoded = tokenizer.encode(text, &EncodeOptions::default());
+        encoded.expect("known text").token_ids()[0].clone()
+    };
+    assert_eq!(ids(ANSWER), [1, 2]);
+    let prompt = ids("Mary gave");
+    assert_eq!(prompt, [2, 3]);
+    assert_eq!(name_token(&tokenizer, prompt[0], ANSWER).unwrap(), 2);
+    let error = name_token(&tokenizer, prompt[1], ANSWER).unwrap_err();
+    assert!(error.to_string().contains("is not the whole name"));
+}
+
 /// The metric subtracts the distractor's final-token logit from the answer's.
 #[test]
 fn logit_difference_reads_the_two_named_logits() {
