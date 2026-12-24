@@ -9,6 +9,7 @@ use burn::{
 use super::*;
 use crate::intervention::{Hooks, Layer};
 use crate::position::{RopeScaling, YarnConfig};
+use crate::projection::test_support::adapter;
 
 /// Deterministic F32 CPU backend for latent-attention projections and scalar references.
 type TestBackend = Flex<f32, i32>;
@@ -25,7 +26,7 @@ fn deterministic_mla(
     config.rms_norm_epsilon = 1e-6;
     let mut mla = config.init::<TestBackend>(&device).unwrap();
     let mut counter = 0usize;
-    let mut fill = |linear: &mut Linear<TestBackend>| {
+    let mut fill = |linear: &mut Projection<TestBackend>| {
         let [input, output] = linear.weight.val().dims();
         let values = (0..input * output)
             .map(|index| ((index + counter * 3) % 19) as f32 * 0.01 - 0.09)
@@ -132,6 +133,64 @@ fn absorbed_attention_matches_reference_unabsorbed_path() {
             &reference.probabilities.unwrap().into_data(),
             Tolerance::absolute(1e-5),
         );
+}
+
+/// Absorbed decode includes adapters of the K/V expansion, whose matrix it splits by head.
+#[test]
+fn absorbed_attention_includes_expansion_adapters() {
+    let (mut mla, device) = deterministic_mla(None);
+    let plain = mla.clone();
+    let history = mla
+        .project_self(Tensor::from_floats(
+            [[
+                [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+                [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1],
+                [0.2, -0.1, 0.4, -0.3, 0.6, -0.5, 0.8, -0.7],
+            ]],
+            &device,
+        ))
+        .unwrap();
+    // K/V expansion of rank-5 latents into 2 heads of 3 key and 4 value channels.
+    mla.kv_b_proj.adapters = vec![
+        adapter("style", [5, 2, 14], 0.1, 1.0),
+        adapter("tone", [5, 1, 14], -0.2, 2.0),
+    ];
+    let absorbed = |mla: &MultiLatentAttention<TestBackend>| {
+        mla.mix_absorbed(
+            &history,
+            history.normalized_latent.clone(),
+            history.rotated_key.clone(),
+            None,
+            true,
+        )
+    };
+    let expected = mla
+        .mix_unabsorbed(
+            &history,
+            history.normalized_latent.clone(),
+            history.rotated_key.clone(),
+            None,
+            true,
+        )
+        .unwrap();
+    let actual = absorbed(&mla).unwrap();
+    let tolerance = Tolerance::<f32>::absolute(1e-5);
+    actual
+        .hidden_state
+        .to_data()
+        .assert_approx_eq(&expected.hidden_state.into_data(), tolerance);
+    actual
+        .probabilities
+        .unwrap()
+        .into_data()
+        .assert_approx_eq(&expected.probabilities.unwrap().into_data(), tolerance);
+    // The adapters matter: without them the same call returns something else.
+    let change = (actual.hidden_state - absorbed(&plain).unwrap().hidden_state).abs();
+    assert!(change.max().into_scalar() > 1e-2);
+
+    mla.kv_b_proj.adapters[1].up = Param::from_tensor(Tensor::zeros([1, 13], &device));
+    let error = absorbed(&mla).unwrap_err();
+    assert!(matches!(error, Error::Shape { tensor, .. } if tensor == "adapter.tone.up"));
 }
 
 /// YaRN tables remain compatible with DeepSeek's interleaved input channels.
@@ -499,7 +558,7 @@ fn init_allocates_every_projection_from_the_validated_widths() {
         );
         assert_eq!(widths.expanded_width, config.expanded_kv_width().unwrap());
         let mla = config.init::<TestBackend>(&device).unwrap();
-        let dims = |linear: &Linear<TestBackend>| linear.weight.val().dims();
+        let dims = |linear: &Projection<TestBackend>| linear.weight.val().dims();
         match q_lora_rank {
             None => assert_eq!(dims(mla.q_proj.as_ref().unwrap()), [8, widths.query_width]),
             Some(rank) => {

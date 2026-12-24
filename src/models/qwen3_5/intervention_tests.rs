@@ -19,7 +19,7 @@ struct AdaptedQwen<B: Backend> {
     /// Registered hybrid language model whose residual stream receives the intervention.
     backbone: Qwen3_5ForCausalLm<B>,
     /// Registered trainable map applied at the second block residual output.
-    adapter: Linear<B>,
+    adapter: Projection<B>,
 }
 
 #[cfg(feature = "autodiff")]

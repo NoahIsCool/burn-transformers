@@ -53,7 +53,7 @@ use core::ops::Range;
 use burn::{
     module::{Initializer, Module, Param},
     nn::{
-        Linear, LinearConfig, LinearLayout, PaddingConfig1d,
+        LinearConfig, LinearLayout, PaddingConfig1d,
         conv::{Conv1d, Conv1dConfig},
     },
     tensor::{
@@ -63,7 +63,10 @@ use burn::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Result, architecture::TokenMask, normalization::RmsNormConfig, operations};
+use crate::{
+    Error, Result, architecture::TokenMask, normalization::RmsNormConfig, operations,
+    projection::Projection,
+};
 
 pub(crate) mod plan;
 
@@ -506,13 +509,13 @@ fn convolution_snapshots<B: Backend>(
 #[derive(Module, Debug)]
 pub struct GatedDeltaNet<B: Backend> {
     /// Fused query/key/value projection.
-    pub in_proj_qkv: Linear<B>,
+    pub in_proj_qkv: Projection<B>,
     /// Value-width output gate projection.
-    pub in_proj_z: Linear<B>,
+    pub in_proj_z: Projection<B>,
     /// Per-value-head delta strength projection.
-    pub in_proj_b: Linear<B>,
+    pub in_proj_b: Projection<B>,
     /// Per-value-head discretized decay projection.
-    pub in_proj_a: Linear<B>,
+    pub in_proj_a: Projection<B>,
     /// Depthwise causal convolution over projected Q/K/V channels.
     pub conv1d: Conv1d<B>,
     /// Learned positive-time-step offset used inside softplus.
@@ -522,7 +525,7 @@ pub struct GatedDeltaNet<B: Backend> {
     /// Per-value-head RMS normalization applied before the output gate.
     pub norm: crate::normalization::RmsNorm<B>,
     /// Projection from concatenated value heads to the residual stream.
-    pub out_proj: Linear<B>,
+    pub out_proj: Projection<B>,
     /// Number of independently projected query/key heads.
     pub key_heads: usize,
     /// Number of recurrent value heads.

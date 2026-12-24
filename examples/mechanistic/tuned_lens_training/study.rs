@@ -42,6 +42,8 @@ use transformers::{
     checkpoint::LoadOptions,
     intervention::{Hooks, Layer, Stack},
     models::gpt_neox::{GptNeoXConfig, GptNeoXForCausalLm},
+    operations::linear,
+    projection::Projection,
 };
 
 /// CPU inference backend for frozen-data evaluation.
@@ -122,7 +124,7 @@ pub struct Lens<B: Backend> {
     /// Frozen final LayerNorm that retains input-gradient propagation.
     final_norm: LayerNorm<B>,
     /// Frozen vocabulary projection that retains input-gradient propagation.
-    unembedding: Linear<B>,
+    unembedding: Projection<B>,
 }
 
 impl<T: Backend> Lens<T> {
@@ -149,8 +151,8 @@ impl<T: Backend> Lens<T> {
     /// and unembedding, matching the raw lens when the correction is zero.
     pub fn forward(&self, hidden: Tensor<T, 2>) -> Tensor<T, 2> {
         let translated = hidden.clone() + self.translator.forward(hidden);
-        self.unembedding
-            .forward(self.final_norm.forward(translated))
+        linear(self.final_norm.forward(translated), &self.unembedding)
+            .expect("the frozen readout accepts normalized residuals")
     }
 
     /// Hash the final LayerNorm and readout separately to detect accidental updates.

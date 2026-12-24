@@ -15,7 +15,6 @@ use std::path::Path;
 
 use burn::{
     module::Param,
-    nn::Linear,
     tensor::{Tensor, TensorData, backend::Backend},
 };
 use thiserror::Error;
@@ -28,6 +27,7 @@ use crate::{
     },
     feed_forward::GatedFeedForward,
     normalization::RmsNorm,
+    projection::Projection,
 };
 
 use super::{ConfigError, Qwen3MoeCheckpointOptions, Qwen3MoeDecoderLayer, Qwen3MoeForCausalLm};
@@ -383,7 +383,7 @@ fn install_mlp_tensor<B: Backend>(
 /// Installs a linear weight through Burn's layout-aware record mapper.
 fn install_linear_weight<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     data: TensorData,
 ) -> Result<(), Qwen3MoeLoadError> {
     install(target, &mut linear.weight, data)
@@ -392,7 +392,7 @@ fn install_linear_weight<B: Backend>(
 /// Installs an enabled linear bias.
 fn install_linear_bias<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     data: TensorData,
 ) -> Result<(), Qwen3MoeLoadError> {
     let bias = linear
