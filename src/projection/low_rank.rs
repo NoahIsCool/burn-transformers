@@ -33,6 +33,14 @@
 //! A batch may also weigh its rows differently, `s g w_b` for row `b`; the module
 //! `rows` beside this one explains how. Such weights belong to the calls that
 //! follow, not to the adapter, so records omit them.
+//!
+//! # Precision
+//!
+//! `x D`, the scaling, the product with `U` and the sum with the base result each
+//! round once to the activation dtype. In half precision the scaling multiplies by
+//! the unrounded `s · g` in F32, as PyTorch multiplies such a tensor by a number.
+//! Rounding `s · g` first would change the strength of the whole adapter, in BF16 by
+//! up to one part in 256.
 
 use burn::{
     module::{
@@ -53,7 +61,20 @@ use super::{
     rows::{InputRows, RowWeights},
     visit_field,
 };
-use crate::{Error, Result};
+use crate::{Error, Result, feed_forward::evaluate_in_f32};
+
+/// Returns whether activations of `dtype` can be multiplied by `value` without
+/// rounding `value` to half precision first.
+///
+/// Every number qualifies for F32 and F64, whose own rounding is the convention for
+/// scales in this crate.
+pub(super) fn stays_exact(value: f64, dtype: DType) -> bool {
+    match dtype {
+        DType::F16 => f16::from_f64(value).to_f64() == value,
+        DType::BF16 => bf16::from_f64(value).to_f64() == value,
+        _ => true,
+    }
+}
 
 /// Returns whether `value` is finite after rounding to the floating `dtype`.
 pub(super) fn stays_finite(value: f64, dtype: DType) -> bool {
@@ -326,12 +347,17 @@ impl<B: Backend> LowRank<B> {
     }
 
     /// Multiplies an intermediate by `s · g`, skipping the identity.
+    ///
+    /// Half precision takes the detour through F32 only for a number that it cannot
+    /// hold, which the usual powers of two are not.
     fn scaled_uniformly<const D: usize>(&self, inner: Tensor<B, D>) -> Tensor<B, D> {
         let multiplier = self.multiplier();
         if multiplier == 1.0 {
             inner
-        } else {
+        } else if stays_exact(multiplier, inner.dtype()) {
             inner * multiplier
+        } else {
+            evaluate_in_f32(inner, |inner| inner * multiplier)
         }
     }
 

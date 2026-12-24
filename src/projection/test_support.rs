@@ -2,7 +2,7 @@
 
 use burn::{
     module::{Module, ModuleMapper, ModuleVisitor, Param},
-    tensor::{DType, Tensor, TensorData, backend::Backend},
+    tensor::{DType, Tensor, TensorData, backend::Backend, bf16, f16},
 };
 
 use super::{LowRank, Projection};
@@ -49,6 +49,21 @@ pub(crate) fn plain<B: Backend>([input, output]: [usize; 2], bias: bool) -> Proj
         Param::from_tensor(matrix(input, output, 0.3)),
         bias.then(|| Param::from_tensor(matrix(1, output, 1.1).reshape([output]))),
     )
+}
+
+/// Rounds a number to the half-precision `dtype` on the host.
+pub(super) fn rounded(value: f32, dtype: DType) -> f32 {
+    match dtype {
+        DType::F16 => f16::from_f32(value).to_f32(),
+        DType::BF16 => bf16::from_f32(value).to_f32(),
+        _ => panic!("{dtype:?} is no half-precision dtype"),
+    }
+}
+
+/// Values of a tensor of any floating dtype, in F32 and row-major order.
+pub(super) fn floats<B: Backend, const D: usize>(tensor: Tensor<B, D>) -> Vec<f32> {
+    let data = tensor.cast(DType::F32).into_data();
+    data.to_vec().expect("F32 values")
 }
 
 /// Adapter `input -> rank -> output` with reproducible factors; `salt` tells adapters apart.

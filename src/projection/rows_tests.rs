@@ -195,6 +195,35 @@ fn weights_are_validated_when_they_are_set() {
     assert_eq!(attached.row_weights(), None);
 }
 
+/// Weights are not rounded, so a row gets the numbers of a batch with its scale alone.
+#[test]
+fn weights_are_not_rounded_to_half_precision() {
+    let device = Default::default();
+    let weights = [0.1, 0.5, 1.0];
+    for (scale, dtype) in [
+        (4.0 / 3.0, DType::F32),
+        (4.0 / 3.0, DType::F16),
+        (4.0 / 3.0, DType::BF16),
+        // Both dtypes hold these products, so nothing is converted.
+        (5.0, DType::F16),
+        (5.0, DType::BF16),
+    ] {
+        let rows = RowWeights::<B>::new(weights, scale, dtype, &device).unwrap();
+        let inner = matrix::<B>(3, 64, 0.4).cast(dtype);
+        let scaled = rows.scale(inner.clone());
+        assert_eq!(scaled.dtype(), dtype);
+        for (row, weight) in weights.into_iter().enumerate() {
+            let mut alone = adapter::<B>("alone", [2, 1, 2], scale, 0.0);
+            alone.strength = weight;
+            assert_eq!(
+                scaled.clone().narrow(0, row, 1).into_data(),
+                alone.scaled(inner.clone().narrow(0, row, 1)).into_data(),
+                "{scale} in {dtype:?}, row {row}"
+            );
+        }
+    }
+}
+
 /// F32 routers use the exact products although the model runs in F16.
 #[test]
 fn weights_keep_full_precision_for_f32_projections() {

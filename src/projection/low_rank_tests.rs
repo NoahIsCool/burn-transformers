@@ -8,7 +8,7 @@ use burn::{
 };
 
 use super::{
-    super::test_support::{Trace, adapter, matrix},
+    super::test_support::{Trace, adapter, floats, matrix, rounded},
     *,
 };
 
@@ -71,6 +71,32 @@ fn multipliers_must_fit_the_activation_dtype() {
     assert!(error.contains("adapter.style.scale"), "{error}");
     style.strength = 1e-300;
     assert!(style.validate_dtype(DType::F32).is_ok());
+}
+
+/// A multiplier that half precision cannot hold is not rounded; only its product is.
+#[test]
+fn half_precision_multipliers_are_not_rounded() {
+    let above_one = 1.0 + 2f64.powi(-10);
+    for (value, dtype, exact) in [
+        (0.75, DType::BF16, true),
+        (above_one, DType::F16, true),
+        (above_one, DType::BF16, false),
+        (0.1, DType::F16, false),
+        (0.1, DType::F32, true),
+    ] {
+        assert_eq!(stays_exact(value, dtype), exact, "{value} in {dtype:?}");
+    }
+    let style = adapter::<B>("style", [6, 2, 5], 4.0 / 3.0, 1.0);
+    for dtype in [DType::F16, DType::BF16] {
+        let inner = matrix::<B>(16, 8, 0.2).cast(dtype);
+        let expected: Vec<f32> = floats(inner.clone())
+            .into_iter()
+            .map(|value| rounded(value * (4.0 / 3.0) as f32, dtype))
+            .collect();
+        // Burn's product with a number rounds the number first.
+        assert_ne!(floats(inner.clone() * (4.0 / 3.0)), expected, "{dtype:?}");
+        assert_eq!(floats(style.scaled(inner)), expected, "{dtype:?}");
+    }
 }
 
 /// The two-product term and the product with the dense update agree; a unit scale adds no step.

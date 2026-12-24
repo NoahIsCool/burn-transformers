@@ -13,10 +13,12 @@
 //!
 //! # Precision
 //!
-//! The weights are kept twice: rounded to the activation dtype for ordinary
-//! products, and in F32 for expert routers, which run in F32 whatever the model's
-//! dtype. Both are uploaded once per change, not per call, and not at all for an
-//! adapter that no row uses.
+//! No weight is rounded to half precision, just as a scale shared by all rows is
+//! not. The products `s_a g_a w_{a,b}` are kept in the activation dtype if it holds
+//! all of them exactly. They are also kept in F32, where half-precision activations
+//! are multiplied otherwise, and for expert routers, which run in F32 whatever the
+//! model's dtype. Both are uploaded once per change, not per call, and not at all for
+//! an adapter that no row uses.
 //!
 //! # Rows do not affect each other
 //!
@@ -48,7 +50,10 @@ use burn::{
     },
 };
 
-use super::{Projection, low_rank::stays_finite};
+use super::{
+    Projection,
+    low_rank::{stays_exact, stays_finite},
+};
 use crate::{
     Error, Result,
     feed_forward::{DenseFeedForward, GatedFeedForward},
@@ -173,10 +178,10 @@ pub(crate) struct RowWeights<B: Backend> {
 /// Device copies of `s · g · w_b` for every batch row `b`.
 #[derive(Clone, Debug)]
 struct Products<B: Backend> {
-    /// The products in the activation dtype, `[batch]`.
-    rounded: Tensor<B, 1>,
-    /// The same products in F32, for projections evaluated in F32.
-    exact: Tensor<B, 1>,
+    /// The products in the activation dtype, `[batch]`, if none is rounded by it.
+    exact: Option<Tensor<B, 1>>,
+    /// The products in F32, `[batch]`.
+    single: Tensor<B, 1>,
     /// Marks rows of weight zero, `[batch]`; only for F16 batches that have some.
     unused: Option<Tensor<B, 1, Bool>>,
 }
@@ -208,34 +213,38 @@ impl<B: Backend> Products<B> {
                 (device, dtype),
             )
         };
-        let exact = upload(DType::F32);
+        let single = upload(DType::F32);
+        let exact = products.iter().all(|&product| stays_exact(product, dtype));
         let unused: Vec<bool> = weights.iter().map(|&weight| weight == 0.0).collect();
         Ok(Self {
-            rounded: if dtype == DType::F32 {
-                exact.clone()
-            } else {
-                upload(dtype)
+            exact: match dtype {
+                DType::F32 => Some(single.clone()),
+                _ => exact.then(|| upload(dtype)),
             },
-            exact,
+            single,
             unused: (dtype == DType::F16 && unused.contains(&true))
                 .then(|| Tensor::from_data(TensorData::new(unused, [rows]), device)),
         })
     }
 
-    /// Returns the products in `dtype`.
-    fn in_dtype(&self, dtype: DType) -> Tensor<B, 1> {
-        if dtype == self.rounded.dtype() {
-            self.rounded.clone()
-        } else {
-            self.exact.clone().cast(dtype)
-        }
+    /// Returns the products for activations of `dtype`: in that dtype if it is the one
+    /// they were uploaded for and holds them, and otherwise in F32.
+    fn for_activations(&self, dtype: DType) -> Tensor<B, 1> {
+        self.exact
+            .as_ref()
+            .filter(|exact| exact.dtype() == dtype)
+            .unwrap_or(&self.single)
+            .clone()
     }
 
     /// Copies the products to `device`.
     fn to_device(&self, device: &B::Device) -> Self {
         Self {
-            rounded: self.rounded.clone().to_device(device),
-            exact: self.exact.clone().to_device(device),
+            exact: self
+                .exact
+                .as_ref()
+                .map(|exact| exact.clone().to_device(device)),
+            single: self.single.clone().to_device(device),
             unused: self
                 .unused
                 .as_ref()
@@ -336,7 +345,8 @@ impl<B: Backend> RowWeights<B> {
         }
     }
 
-    /// Multiplies every entry of `inner`'s leading axis by its row's weight.
+    /// Multiplies every entry of `inner`'s leading axis by its row's weight and rounds
+    /// the product once to the dtype of `inner`.
     ///
     /// The leading extent of `inner` is the number of entries accepted by
     /// [`Self::check`], or a multiple of it when each entry spans several
@@ -346,7 +356,7 @@ impl<B: Backend> RowWeights<B> {
             return inner.zeros_like();
         };
         let (shape, dtype) = (inner.dims(), inner.dtype());
-        let mut values = products.in_dtype(dtype);
+        let mut values = products.for_activations(dtype);
         let mut unused = products.unused.clone().filter(|_| dtype == DType::F16);
         if let Some(map) = &self.map {
             values = values.select(0, map.rows.clone());
@@ -357,7 +367,8 @@ impl<B: Backend> RowWeights<B> {
             return inner;
         }
         let width = shape.iter().product::<usize>() / entries;
-        let mut scaled = inner.reshape([entries, width]) * values.reshape([entries, 1]);
+        let inner = inner.reshape([entries, width]).cast(values.dtype());
+        let mut scaled = (inner * values.reshape([entries, 1])).cast(dtype);
         if let Some(unused) = unused {
             let unused = unused.reshape([entries, 1]).expand([entries, width]);
             scaled = scaled.mask_fill(unused, 0.0);
@@ -409,8 +420,8 @@ impl<B: AutodiffBackend> RowWeights<B> {
             weights: Arc::clone(&self.weights),
             multiplier: self.multiplier,
             products: self.products.as_ref().map(|products| Products {
-                rounded: products.rounded.clone().inner(),
-                exact: products.exact.clone().inner(),
+                exact: products.exact.clone().map(Tensor::inner),
+                single: products.single.clone().inner(),
                 unused: products.unused.clone().map(Tensor::inner),
             }),
             map: self.map.as_ref().map(|map| RowMap {
@@ -427,8 +438,8 @@ impl<B: AutodiffBackend> RowWeights<B> {
             weights: weights.weights,
             multiplier: weights.multiplier,
             products: weights.products.map(|products| Products {
-                rounded: Tensor::from_inner(products.rounded),
-                exact: Tensor::from_inner(products.exact),
+                exact: products.exact.map(Tensor::from_inner),
+                single: Tensor::from_inner(products.single),
                 unused: products.unused.map(Tensor::from_inner),
             }),
             map: weights.map.map(|map| RowMap {

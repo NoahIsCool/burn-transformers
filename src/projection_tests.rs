@@ -8,7 +8,7 @@ use burn::{
 };
 
 use super::{
-    test_support::{Cast, Trace, adapter, matrix, packed, plain},
+    test_support::{Cast, Trace, adapter, floats, matrix, packed, plain, rounded},
     *,
 };
 use crate::{
@@ -107,6 +107,46 @@ fn adapters_add_their_products_in_attachment_order() {
         &actual.narrow(0, 2, 1).reshape([5]).into_data(),
         Tolerance::absolute(1e-5),
     );
+}
+
+/// In half precision both products, the scaling and the sums each round once.
+///
+/// Every matrix product here has a single term, so nothing depends on how a backend
+/// adds up terms.
+#[test]
+fn half_precision_steps_round_once() {
+    for dtype in [DType::F16, DType::BF16] {
+        let mut projection = plain::<B>([1, 9], true);
+        // The factor 1.2 is no half-precision number.
+        let mut style = adapter("style", [1, 1, 9], 2.4, 0.7);
+        style.strength = 0.5;
+        projection.adapters.push(style);
+        let projection = projection.map(&mut Cast(dtype));
+        let input = matrix::<B>(48, 1, 2.9).cast(dtype);
+
+        let round = |value| rounded(value, dtype);
+        let [style] = &projection.adapters[..] else {
+            panic!("one adapter");
+        };
+        let down = floats(style.down.val())[0];
+        let columns: Vec<[f32; 3]> = floats(projection.weight.val())
+            .into_iter()
+            .zip(floats(projection.bias.as_ref().unwrap().val()))
+            .zip(floats(style.up.val()))
+            .map(|((weight, bias), up)| [weight, bias, up])
+            .collect();
+        let mut expected = Vec::new();
+        for value in floats(input.clone()) {
+            let scaled = round(round(value * down) * (2.4 * 0.5) as f32);
+            for [weight, bias, up] in &columns {
+                let base = round(round(value * weight) + bias);
+                expected.push(round(base + round(scaled * up)));
+            }
+        }
+        let output = linear(input, &projection).unwrap();
+        assert_eq!(output.dtype(), dtype);
+        assert_eq!(floats(output), expected, "{dtype:?}");
+    }
 }
 
 /// A zero scale skips an adapter, even one that could not run, and keeps it attached.
