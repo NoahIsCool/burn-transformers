@@ -131,7 +131,7 @@ fn sentences_are_split_and_consistent() {
     assert_eq!(train.len() + test.len(), DIGITS * STEPS.pow(3));
     assert!(test.len() * 5 > train.len(), "{} held out", test.len());
     for sentence in train.union(&test) {
-        let mut before = None;
+        let mut before: Option<usize> = None;
         for group in sentence.chunks(GROUP) {
             let step = group[0] - DIGITS + 1;
             assert!((1..=STEPS).contains(&step));

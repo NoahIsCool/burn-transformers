@@ -284,7 +284,7 @@ fn sentences<B: Backend>(held_out: bool) -> Tensor<B, 2, Int> {
             1 + (choice / DIGITS / STEPS.pow(group as u32) + group) % STEPS
         });
         let mix = (1..).zip(steps).map(|(factor, step)| factor * step);
-        if ((digit + mix.sum::<usize>()) % 4 == 0) != held_out {
+        if (digit + mix.sum::<usize>()).is_multiple_of(4) != held_out {
             continue;
         }
         for step in steps {
