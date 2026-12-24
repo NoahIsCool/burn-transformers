@@ -34,6 +34,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "dictionary_files"
+path = "fuzz_targets/dictionary_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "masks_positions"
 path = "fuzz_targets/masks_positions.rs"
 test = false
