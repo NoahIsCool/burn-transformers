@@ -122,9 +122,11 @@ let loss = task_loss + hidden.square().mean() * 0.01;
 ```
 
 See [the activation guide](EXPERIMENTS.md) for the exact retrieval interface and
-selection rules. A connected capture promises a differentiable loss path; it
-does not promise Burn will retain that nonleaf tensor's own gradient from an
-unrelated downstream loss. Edits preserve their returned tensor's graph.
+selection rules. A connected capture promises a differentiable loss path, and
+`hooks.gradient(&capture, &gradients)` returns the loss's gradient at the
+captured activation itself
+([example](EXPERIMENTS.md#gradients-at-an-activation)). Edits preserve their
+returned tensor's graph.
 Explicit `detach()` or conversion to host data breaks that path.
 
 ## Freeze parameters without cutting the graph

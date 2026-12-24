@@ -149,10 +149,13 @@ explicit positions, masks, encoder context, and normalization boundaries.
 Researchers should be able to use a pretrained prefix followed by their own
 blocks and classifier without editing library internals.
 
-Keep stateless intervention the first supported execution path. For cached or
-recurrent execution, specify which interventions affect existing state and when
-recomputation is required. Reject unsupported combinations before mutation;
-changing an earlier activation cannot silently reuse its old dependent cache.
+Keep stateless intervention the reference that defines every other path. In
+cached passes hooks act before the cache is written, so an edit persists for
+later tokens; `models::shared::hook_conformance` compares every point with the
+stateless pass. For recurrent execution, specify which interventions affect
+existing state and when recomputation is required. Reject unsupported
+combinations before mutation; changing an earlier activation cannot silently
+reuse its old dependent cache.
 
 **Exit criteria:** splitting and resuming an unchanged stack matches a complete
 forward pass; a prefix plus replacement head runs through public APIs; supported
