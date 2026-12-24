@@ -15,10 +15,12 @@
 //! allocates. No count in a file can therefore make the reader allocate more
 //! than the smaller of the two.
 //!
-//! The accepted files are those of the reference reader (`gguf.cpp`), minus
-//! names that are not UTF-8: tensor offsets must be exactly the running sum of
-//! aligned tensor sizes (see `layout.rs`), keys and names must be unique,
-//! and the rank is at most four.
+//! The rules are those of the reference reader (`gguf.cpp`): tensor offsets must
+//! be exactly the running sum of aligned tensor sizes (see `layout.rs`), keys and
+//! names must be unique, and the rank is at most four. In addition, keys and
+//! names must be UTF-8, and a truth value must be 0 or 1. ggml's description of
+//! the format (`docs/gguf.md`) demands both, but the reference does not check
+//! them.
 
 use std::{
     collections::BTreeMap,
@@ -449,7 +451,7 @@ fn read_entry<R: Read>(
                     "arrays of arrays are not part of the format".into(),
                 ));
             }
-            GgufValue::Array(read_array(input, element)?)
+            GgufValue::Array(read_array(input, element, invalid)?)
         }
         GgufValueType::String => {
             GgufValue::String(GgufString(input.string(u64::MAX, "a metadata string")?))
@@ -459,10 +461,7 @@ fn read_entry<R: Read>(
             let width = scalar.scalar_bytes().unwrap_or(0);
             input.fill(&mut bytes[..width], "a metadata value")?;
             if scalar == GgufValueType::Bool && bytes[0] > 1 {
-                return Err(invalid(format!(
-                    "{} is not a truth value (0 or 1)",
-                    bytes[0]
-                )));
+                return Err(invalid(not_a_truth_value(bytes[0])));
             }
             GgufValue::from_scalar_bytes(scalar, &bytes[..width])
                 .ok_or_else(|| invalid("the value has no scalar representation".into()))?
@@ -471,10 +470,18 @@ fn read_entry<R: Read>(
     Ok((key, value))
 }
 
+/// Says that a byte does not encode a truth value.
+fn not_a_truth_value(byte: u8) -> String {
+    format!("{byte} is not a truth value (0 or 1)")
+}
+
 /// Reads the length and the packed elements of an array.
+///
+/// `invalid` attaches the entry's key to a reason.
 fn read_array<R: Read>(
     input: &mut Cursor<R>,
     element: GgufValueType,
+    invalid: impl Fn(String) -> GgufError,
 ) -> Result<GgufArray, GgufError> {
     /// Part of the header named by errors.
     const CONTEXT: &str = "a metadata array";
@@ -484,6 +491,11 @@ fn read_array<R: Read>(
         Some(width) => {
             let total = length.saturating_mul(width as u64);
             input.append(&mut bytes, total, CONTEXT)?;
+            if element == GgufValueType::Bool
+                && let Some(byte) = bytes.iter().find(|&&byte| byte > 1)
+            {
+                return Err(invalid(not_a_truth_value(*byte)));
+            }
             Ok(GgufArray::scalars(element, bytes))
         }
         None => {

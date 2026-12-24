@@ -264,7 +264,7 @@ fn unusable_tensors_are_refused() {
         norm.contains("`output_norm.weight` is stored as tq1_0"),
         "{norm}"
     );
-    assert!(norm.contains("q4_k"), "{norm}");
+    assert!(norm.contains("q4_K"), "{norm}");
 }
 
 /// Plain dtypes survive, and everything else is served in F32.

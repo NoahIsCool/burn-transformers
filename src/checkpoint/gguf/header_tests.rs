@@ -192,6 +192,12 @@ fn malformed_metadata_is_refused() {
         value.extend_from_slice(&1_u64.to_le_bytes());
         value
     };
+    let truths = {
+        let mut value = 7_u32.to_le_bytes().to_vec();
+        value.extend_from_slice(&3_u64.to_le_bytes());
+        value.extend_from_slice(&[1, 0, 3]);
+        value
+    };
     let cases: Vec<(GgufBuilder, &str)> = vec![
         (GgufBuilder::new().u32("", 1), "empty"),
         (GgufBuilder::new().u32("a\0b", 1), "NUL"),
@@ -205,7 +211,14 @@ fn malformed_metadata_is_refused() {
             GgufBuilder::new().raw("a", 9, &[99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
             "unknown array element type 99",
         ),
-        (GgufBuilder::new().raw("a", 7, &[2]), "not a truth value"),
+        (
+            GgufBuilder::new().raw("a", 7, &[2]),
+            "2 is not a truth value",
+        ),
+        (
+            GgufBuilder::new().raw("a", 9, &truths),
+            "3 is not a truth value",
+        ),
         (
             GgufBuilder::new().u32("general.alignment", 24),
             "not a power of two",
