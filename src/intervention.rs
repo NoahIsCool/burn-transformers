@@ -110,6 +110,8 @@ mod emission;
 mod engine;
 mod entry;
 mod pass;
+#[cfg(test)]
+pub(crate) mod random_actions;
 mod selection;
 mod sequence;
 mod validity;

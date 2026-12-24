@@ -2,7 +2,7 @@
 
 use burn::{
     backend::Flex,
-    tensor::{Bool, Tensor, Tolerance},
+    tensor::{Bool, Tensor, TensorData, Tolerance},
 };
 
 use super::*;
@@ -532,41 +532,76 @@ fn sink_probability_is_the_mass_missing_from_the_pattern() {
 }
 
 /// Structural pattern transforms run with empty hooks and appear unchanged in subsequent captures.
+///
+/// They need the attention matrix, so they also run in a module that is
+/// configured for a fused kernel, which never forms one.
 #[test]
 fn structural_pattern_runs_without_hooks_and_is_visible_to_observers() {
     let device = Default::default();
-    let module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
+    for precision in [
+        AttentionPrecisionMode::BackendDefault,
+        AttentionPrecisionMode::EagerFp32Softmax,
+    ] {
+        let module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
+            .with_precision_mode(precision)
+            .init::<Flex>(&device)
+            .unwrap();
+        let points = Layer::decoder(0).self_attention();
+        let attend = |hooks: &mut Hooks<'_, Flex>| {
+            let ones = |pattern| Ok(pattern * 0.0 + 1.0);
+            module.attend_with_pattern(projection(), None, None, false, points, hooks, ones)
+        };
+        let empty_output = attend(&mut Hooks::new()).unwrap();
+        let mut hooks = Hooks::new();
+        let pattern = hooks.capture(points.pattern());
+        let context = hooks.capture(points.head_context());
+        let observed_output = hooks.run(points.all(), attend).unwrap();
+        assert_eq!(values(empty_output), values(observed_output));
+        assert_eq!(values(hooks.get(&pattern).unwrap()), vec![1.0; 8]);
+        assert_eq!(
+            values(hooks.get(&context).unwrap()),
+            vec![4., 6., 4., 6., 4., 6., 4., 6.]
+        );
+    }
+}
+
+/// Hooks that need no attention matrix leave the configured kernel in place, bit for bit.
+///
+/// Both kernels round differently on this input, so the comparison can tell them apart.
+#[test]
+fn hooks_away_from_the_matrix_keep_the_fused_kernel() {
+    let device = Default::default();
+    let mut module = GroupedQueryAttentionConfig::new(64, 4, 4, 16)
         .with_precision_mode(AttentionPrecisionMode::EagerFp32Softmax)
         .init::<Flex>(&device)
         .unwrap();
+    let heads = |salt: u64| {
+        let draw = |index: u64| (index * 2_654_435_761 + salt * 977) % 1009;
+        let values = (0..4 * 24 * 16).map(|index| draw(index) as f32 / 251.0 - 2.0);
+        let values = TensorData::new(values.collect::<Vec<_>>(), [1, 4, 24, 16]);
+        Tensor::<Flex, 4>::from_data(values, &device)
+    };
+    let projection = || AttentionProjection {
+        query: heads(1),
+        key: heads(2),
+        value: heads(3),
+        gate: None,
+    };
+    let eager = values(module.attend(projection(), None, None, true).unwrap());
+    module.precision_mode = AttentionPrecisionMode::BackendDefault;
+    let fused = values(module.attend(projection(), None, None, true).unwrap());
+    assert_ne!(eager, fused, "the kernels agree bit for bit");
+
     let points = Layer::decoder(0).self_attention();
-    let empty_output = module
-        .attend_with_pattern(
-            projection(),
-            None,
-            None,
-            false,
-            points,
-            &mut Hooks::new(),
-            |pattern| Ok(pattern * 0.0 + 1.0),
-        )
-        .unwrap();
     let mut hooks = Hooks::new();
-    let pattern = hooks.capture(points.pattern());
+    let query = hooks.capture(points.query());
     let context = hooks.capture(points.head_context());
-    let observed_output = hooks
-        .run(points.all(), |hooks| {
-            module.attend_with_pattern(projection(), None, None, false, points, hooks, |pattern| {
-                Ok(pattern * 0.0 + 1.0)
-            })
-        })
-        .unwrap();
-    assert_eq!(values(empty_output), values(observed_output));
-    assert_eq!(values(hooks.get(&pattern).unwrap()), vec![1.0; 8]);
-    assert_eq!(
-        values(hooks.get(&context).unwrap()),
-        vec![4., 6., 4., 6., 4., 6., 4., 6.]
-    );
+    let hooked = hooks.run(module.activation_points(points), |hooks| {
+        module.attend_with_hooks(projection(), None, None, true, points, hooks)
+    });
+    assert_eq!(values(hooked.unwrap()), fused);
+    assert_eq!(values(hooks.get(&query).unwrap()), values(heads(1)));
+    assert_eq!(hooks.get(&context).unwrap().dims(), [1, 4, 24, 16]);
 }
 
 /// Structural edits retain causal exclusions, reject changed shapes, and preserve identity-transform output.

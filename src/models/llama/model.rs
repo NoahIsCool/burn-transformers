@@ -80,7 +80,7 @@ pub(crate) mod graph;
 mod sequence;
 mod step;
 #[cfg(test)]
-pub(super) mod test_support;
+pub(crate) mod test_support;
 
 pub use decode::LlamaDecodeState;
 

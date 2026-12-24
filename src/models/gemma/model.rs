@@ -88,7 +88,7 @@ use super::config::GemmaConfig;
 mod decode;
 mod experiment;
 #[cfg(test)]
-pub(super) mod test_support;
+pub(crate) mod test_support;
 
 pub use decode::GemmaDecodeState;
 

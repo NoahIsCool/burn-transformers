@@ -806,3 +806,7 @@ fn finish_output(
 #[cfg(test)]
 #[path = "causal_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "causal_hooked_tests.rs"]
+mod hooked_tests;

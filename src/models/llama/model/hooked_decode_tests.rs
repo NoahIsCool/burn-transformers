@@ -1,24 +1,39 @@
 //! Hooks in cached Llama-family passes: every point, padding layout, and cache storage.
 //!
-//! The checks themselves are `models::shared::hook_conformance`; this file
-//! chooses the texts. Between them the variants cover global and sliding
-//! layers, ring storage that wraps (window 3 under longer texts), Q/K norms,
-//! output norms, and a layer without rotation.
+//! Most checks are `models::shared::hook_conformance`; this file chooses the
+//! texts. Between them the variants cover global and sliding layers, ring storage
+//! that wraps (window 3 under longer texts), Q/K norms, output norms, and a layer
+//! without rotation. The other tests are about calls that a caller's own loop
+//! can make: steps outside a sequence, sequences over a cache that already holds
+//! tokens, and calls that a sequence must refuse.
 
-use super::super::test_support::{B, VOCABULARY, input, ints, mask, tiny_model};
+use proptest::prelude::*;
+
+use super::super::test_support::{
+    B, VOCABULARY, assert_close, host, input, ints, mask, max_gap, tiny_model,
+};
 use super::*;
 use crate::{
     architecture::HookedModel,
     cache::CacheConfig,
-    intervention::Layer,
+    intervention::{Layer, SequencePlan, random_actions::random_actions},
     models::{
         llama::LlamaVariant,
         shared::hook_conformance::{
             HookCase, assert_cached_attentions_conform, assert_cached_hooks_conform,
-            assert_generation_hooks_conform,
+            assert_generation_hooks_conform, assert_half_precision_hooks_conform,
+            assert_random_actions_conform, random_cases,
         },
     },
 };
+
+/// Allocates a state for `batch` rows of up to `capacity` tokens.
+fn state_for(model: &LlamaForCausalLm<B>, batch: usize, capacity: usize) -> LlamaDecodeState<B> {
+    let config = CacheConfig::new(batch, capacity).unwrap();
+    model
+        .new_decode_state_for(config, &Default::default())
+        .unwrap()
+}
 
 /// A dense batch: slots are columns and keys are chronological.
 #[test]
@@ -82,11 +97,59 @@ fn padded_chunks_and_finished_rows_conform() {
         LlamaVariant::Llama,
     ] {
         let model = tiny_model(variant, 32);
-        let case = HookCase::new(&rows, 5).chunked(2);
-        assert!(
-            assert_cached_hooks_conform(&model, &case).is_empty(),
-            "{variant:?}"
-        );
+        for case in [
+            HookCase::new(&rows, 5).chunked(2),
+            // A second turn: several columns at once after the prompt, over rows of unequal length.
+            HookCase::new(&rows, 3).stepped(2),
+        ] {
+            assert!(
+                assert_cached_hooks_conform(&model, &case).is_empty(),
+                "{variant:?}"
+            );
+            assert_cached_attentions_conform(&model, &case);
+        }
+    }
+}
+
+/// Calls in which no row holds a token return zero probabilities of the usual shape.
+#[test]
+fn attentions_of_calls_without_a_token_conform() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, None, Some(8), Some(25), None, Some(4), None],
+        &[None, None, None, Some(9), None, None, None],
+    ];
+    for variant in [LlamaVariant::Mistral, LlamaVariant::Llama] {
+        let model = tiny_model(variant, 38);
+        assert_cached_attentions_conform(&model, &HookCase::new(&rows, 4).chunked(2));
+    }
+}
+
+/// F16 and BF16 models keep their dtype and give the stateless results up to rounding.
+#[test]
+fn half_precision_hooks_conform() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), Some(11), Some(4), Some(29)],
+        &[Some(12), Some(5), Some(30), Some(9), Some(21), None],
+    ];
+    for variant in [LlamaVariant::Mistral, LlamaVariant::Llama] {
+        let model = tiny_model(variant, 39);
+        // Thirty-two steps of BF16 at one, over three layers of attention and normalization.
+        let case = HookCase::new(&rows, 4).chunked(3).with_tolerance(0.25);
+        assert_half_precision_hooks_conform(&model, &case);
+    }
+}
+
+proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(96))]
+
+    /// Any actions on any text, however it is padded and split, act as in one stateless pass.
+    #[test]
+    fn random_actions_conform(
+        variant in prop::sample::select(LlamaVariant::ALL.to_vec()),
+        case in random_cases(VOCABULARY),
+        actions in random_actions(),
+    ) {
+        assert_random_actions_conform(&tiny_model(variant, 40), &case, &actions);
     }
 }
 
@@ -108,10 +171,14 @@ fn hooked_generation_conforms() {
         &[None, None, None, Some(8), Some(25)],
         &[None, None, Some(5), Some(30), Some(9)],
     ];
+    let mut uneven = false;
     for variant in LlamaVariant::ALL {
         let model = tiny_model(variant, 34);
-        assert_generation_hooks_conform(&model, &HookCase::new(&rows, 5).chunked(2), 5, VOCABULARY);
+        let prompt = HookCase::new(&rows, 5).chunked(2);
+        let lengths = assert_generation_hooks_conform(&model, &prompt, 5, VOCABULARY);
+        uneven |= lengths[0] != lengths[1];
     }
+    assert!(uneven, "no model ends its rows at different steps");
 }
 
 /// A call in which no row has a token has nothing to hook, except inside a sequence.
@@ -119,9 +186,7 @@ fn hooked_generation_conforms() {
 fn inactive_calls_reject_actions_of_their_own() {
     let model = tiny_model(LlamaVariant::Llama, 35);
     let options = ForwardOptions::default();
-    let mut state = model
-        .new_decode_state_for(CacheConfig::new(1, 4).unwrap(), &Default::default())
-        .unwrap();
+    let mut state = state_for(&model, 1, 4);
     model
         .prefill(input(ints([[1, 2]]), None, None), &mut state, &options)
         .unwrap();
@@ -148,10 +213,7 @@ fn inactive_calls_reject_actions_of_their_own() {
 fn a_single_decode_step_sees_the_whole_history() {
     let model = tiny_model(LlamaVariant::Mistral, 36);
     let options = ForwardOptions::default();
-    let device = Default::default();
-    let mut state = model
-        .new_decode_state_for(CacheConfig::new(1, 8).unwrap(), &device)
-        .unwrap();
+    let mut state = state_for(&model, 1, 8);
     let prompt: CausalLmInput<B> = input(ints([[3, 17, 8, 25]]), None, None);
     model.prefill(prompt, &mut state, &options).unwrap();
     let pattern = Layer::decoder(1).self_attention().pattern();
@@ -181,6 +243,170 @@ fn a_single_decode_step_sees_the_whole_history() {
         &expected.into_data(),
         burn::tensor::Tolerance::absolute(2e-5),
     );
+}
+
+/// Inside a sequence, a call without any token still counts its columns.
+#[test]
+fn calls_without_a_token_keep_the_address_of_later_ones() {
+    let model = tiny_model(LlamaVariant::Llama, 41);
+    let options = ForwardOptions::default();
+    let residual = Layer::decoder(1).residual_post();
+    let mut state = state_for(&model, 1, 4);
+    let mut hooks = Hooks::new();
+    let actual = hooks.capture(&residual);
+    let points = model.cached_activation_points().unwrap();
+    hooks
+        .run_passes(points, SequencePlan::new(4), |hooks| {
+            let prompt = input(ints([[3, 17]]), None, None);
+            model.prefill_with_hooks(prompt, &mut state, &options, hooks)?;
+            let nothing = DecodeInput::new(ints([[0]])).with_mask(mask([[false]]));
+            model.decode_with_hooks(nothing, &mut state, &options, hooks)?;
+            model.decode_with_hooks(DecodeInput::new(ints([[8]])), &mut state, &options, hooks)
+        })
+        .unwrap();
+    let actual = hooks.get(&actual).unwrap();
+    assert_eq!(actual.dims(), [1, 4, 16]);
+
+    let mut hooks = Hooks::new();
+    let expected = hooks.capture(&residual);
+    let valid = mask([[true, true, false, true]]);
+    let text = input(ints([[3, 17, 0, 8]]), Some(valid), None);
+    HookedModel::forward_with_hooks(&model, text, &options, &mut hooks).unwrap();
+    let expected = hooks.get(&expected).unwrap();
+    assert_close(actual, expected, 2e-5, "with a call without a token");
+}
+
+/// Whatever changes the cache behind a sequence's back is refused instead of misread.
+#[test]
+fn sequences_refuse_a_cache_they_cannot_account_for() {
+    type Model = LlamaForCausalLm<B>;
+    type State = LlamaDecodeState<B>;
+    let model = tiny_model(LlamaVariant::Llama, 42);
+    let options = ForwardOptions::default();
+    let prompt = || {
+        let valid = mask([[false, true, true], [true, true, true]]);
+        input(ints([[0, 3, 17], [12, 5, 30]]), Some(valid), None)
+    };
+    let step = || DecodeInput::new(ints([[8], [9]]));
+    let decode = |model: &Model, state: &mut State| {
+        let output = model.decode(step(), state, &ForwardOptions::default());
+        output.map(|_| ())
+    };
+    let changes: [(&str, &dyn Fn(&Model, &mut State) -> crate::Result<()>); 4] = [
+        ("a plain call", &decode),
+        ("truncation", &|_, state| state.truncate(&[1, 3])),
+        ("reordering", &|_, state| state.reorder(&[1, 1])),
+        ("reset", &|_, state| state.reset()),
+    ];
+    let pattern = Layer::decoder(1).self_attention().pattern();
+    for (name, change) in changes {
+        let mut state = state_for(&model, 2, 8);
+        let mut hooks = Hooks::new();
+        let links = hooks.capture(&pattern);
+        let points = model.cached_activation_points().unwrap();
+        let error = hooks
+            .run_passes(points, SequencePlan::new(8), |hooks| {
+                model.prefill_with_hooks(prompt(), &mut state, &options, hooks)?;
+                change(&model, &mut state)?;
+                model.decode_with_hooks(step(), &mut state, &options, hooks)
+            })
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("this sequence account for"),
+            "{name}: {error}"
+        );
+        assert!(hooks.get(&links).is_err(), "{name}");
+    }
+
+    // Tokens from before the sequence must be declared.
+    let mut state = state_for(&model, 2, 8);
+    model.prefill(prompt(), &mut state, &options).unwrap();
+    let mut hooks = Hooks::new();
+    let _links = hooks.capture(&pattern);
+    let points = model.cached_activation_points().unwrap();
+    let error = hooks
+        .run_passes(points, SequencePlan::new(8), |hooks| {
+            model.decode_with_hooks(step(), &mut state, &options, hooks)
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("SequencePlan::after"), "{error}");
+    assert_eq!(state.lengths(), [2, 3]);
+}
+
+/// Keys and values that a failed step wrote ahead of the committed ones never reach a later step.
+#[test]
+fn failed_steps_leave_no_trace_in_later_ones() {
+    let model = tiny_model(LlamaVariant::Llama, 43);
+    let options = ForwardOptions::default();
+    let filled = || {
+        let mut state = state_for(&model, 2, 8);
+        let valid = mask([[false, true, true], [true, true, true]]);
+        let prompt = input(ints([[0, 3, 17], [12, 5, 30]]), Some(valid), None);
+        model.prefill(prompt, &mut state, &options).unwrap();
+        state
+    };
+    let step = |state: &mut _| {
+        let step = DecodeInput::new(ints([[8], [9]]));
+        model.decode(step, state, &options).unwrap().logits
+    };
+    let expected = step(&mut filled());
+    let mut state = filled();
+    let mut hooks = Hooks::new();
+    let value = Layer::decoder(0).self_attention().value();
+    hooks.edit(value, |values| values * f32::INFINITY);
+    hooks.try_edit(Stack::Decoder.final_norm(), |_| {
+        Err(Error::Generation("deliberate".into()))
+    });
+    let longer = DecodeInput::new(ints([[1, 2], [3, 4]]));
+    let error = model
+        .decode_with_hooks(longer, &mut state, &options, &mut hooks)
+        .unwrap_err();
+    assert!(matches!(error, Error::Intervention { .. }), "{error}");
+    assert_close(step(&mut state), expected, 2e-5, "after a failed step");
+}
+
+/// Explicit positions of a cached call reach the rotary tables, with and without hooks.
+#[test]
+fn cached_calls_use_explicit_positions() {
+    let model = tiny_model(LlamaVariant::Llama, 44);
+    let options = ForwardOptions::default();
+    let logits = |position: Option<i64>, hooked: bool| {
+        let mut state = state_for(&model, 1, 6);
+        let prompt = input(ints([[3, 17, 8]]), None, None);
+        model.prefill(prompt, &mut state, &options).unwrap();
+        let mut step = DecodeInput::new(ints([[25]]));
+        step.position_ids = position.map(|position| ints([[position]]));
+        let output = if hooked {
+            let mut hooks = Hooks::new();
+            hooks.edit(Layer::decoder(0).residual_post(), |hidden| hidden);
+            model.decode_with_hooks(step, &mut state, &options, &mut hooks)
+        } else {
+            model.decode(step, &mut state, &options)
+        };
+        host(output.unwrap().logits)
+    };
+    for hooked in [false, true] {
+        assert_eq!(logits(None, hooked), logits(Some(3), hooked));
+        let moved = max_gap(&logits(None, hooked), &logits(Some(11), hooked));
+        assert!(moved > 1e-3, "hooked: {hooked}, {moved:e}");
+    }
+}
+
+/// Attention probabilities come from the options of a plain call or from hooks, not from both.
+#[test]
+fn hooked_calls_reject_the_attention_option() {
+    let model = tiny_model(LlamaVariant::Llama, 45);
+    let options = ForwardOptions {
+        attentions: true,
+        ..ForwardOptions::default()
+    };
+    let mut state = state_for(&model, 1, 4);
+    let prompt = input(ints([[3, 17]]), None, None);
+    let error = model
+        .prefill_with_hooks(prompt, &mut state, &options, &mut Hooks::new())
+        .unwrap_err();
+    assert!(matches!(error, Error::BackendCapability(_)), "{error}");
+    assert_eq!(state.lengths(), [0]);
 }
 
 /// Gradients flow from a generated token through the cache to activations of earlier passes.

@@ -292,11 +292,16 @@ fn every_registered_causal_family_dispatches_experiments_through_the_auto_enum()
 
 /// Hooks run in the cached passes and generations of every family that declares them.
 ///
-/// A pending family must refuse the call by name and leave its state unchanged.
+/// A pending family must refuse the call by name, say which model types accept
+/// it, and leave its state unchanged. A collection without actions asks for
+/// nothing, so it generates with every family.
 #[test]
 fn every_registered_causal_family_dispatches_cached_hooks_through_the_auto_enum() {
     use crate::{
+        CausalGenerationRequest,
         architecture::{DecodeState, HookedCausalLanguageModel},
+        generate_causal,
+        generation::generate_causal_with_hooks,
         models::shared::hook_conformance::{
             HookCase, assert_cached_hooks_conform, assert_generation_hooks_conform,
         },
@@ -308,19 +313,38 @@ fn every_registered_causal_family_dispatches_cached_hooks_through_the_auto_enum(
     ];
     for &family in AutoCausalConfig::ALL {
         let model = deterministic_parameters(tiny_family_model(family, &device), 11);
+        let request = CausalGenerationRequest {
+            prompt: registry_tokens([[1, 2], [3, 4]], &device),
+            cache: CacheConfig::new(2, 5).unwrap(),
+            generation: GenerationConfig {
+                max_new_tokens: 3,
+                ..GenerationConfig::default()
+            },
+            prefill_chunk_size: None,
+            vocabulary_size: model.config().vocabulary_size(),
+        };
+        let plain = generate_causal(&model, request.clone()).unwrap();
+        let hooked = generate_causal_with_hooks(&model, request, &mut Hooks::new()).unwrap();
+        assert_eq!(hooked, plain, "{}", family.model_type());
         if family.supports_cached_hooks() {
             let _untracked = assert_cached_hooks_conform(&model, &HookCase::new(&rows, 4));
             let prompt = [&rows[0][..4], &rows[1][..4]];
             let vocabulary = model.config().vocabulary_size();
-            assert_generation_hooks_conform(&model, &HookCase::new(&prompt, 4), 3, vocabulary);
+            let prompt = HookCase::new(&prompt, 4);
+            let _lengths = assert_generation_hooks_conform(&model, &prompt, 3, vocabulary);
             continue;
         }
         let refused = |error: Error| {
-            assert!(
-                matches!(&error, Error::BackendCapability(reason)
-                    if reason.contains(family.model_type()) && reason.contains("cached passes")),
-                "{error}"
-            );
+            let reason = match &error {
+                Error::BackendCapability(reason) => reason,
+                error => panic!("{error}"),
+            };
+            for part in [family.model_type(), "cached passes"] {
+                assert!(reason.contains(part), "{error}");
+            }
+            for accepted in ["llama", "mistral", "qwen3", "gemma2", "gemma3_text"] {
+                assert!(reason.contains(accepted), "{accepted}: {error}");
+            }
         };
         let options = ForwardOptions::default();
         let cache = CacheConfig::new(2, 4).unwrap();
