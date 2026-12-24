@@ -10,16 +10,16 @@
 //! source before compilation so that each of them calls a bounded filter
 //! from the `sandbox` module with the original semantics plus size checks:
 //!
-//! | Source                | Rewritten                                       |
-//! |-----------------------|-------------------------------------------------|
-//! | `a + b`               | `a|__bounded_add(b)`                            |
-//! | `a ~ b * c`           | `a|__bounded_concat(b|__bounded_mul(c))`        |
-//! | `a + b + c`           | `a|__bounded_add(b)|__bounded_add(c)`           |
-//! | `a - b + c`           | `(a - b)|__bounded_add(c)`                      |
-//! | `x ** y * z`          | `(x ** y)|__bounded_mul(z)`                     |
-//! | `s[1:]`, `l[::-1]`    | `s|__bounded_slice(1, none, none)`, `l|__bounded_slice(none, none, -1)` |
-//! | `s[1:].upper()`       | `(s|__bounded_slice(1, none, none)).upper()`    |
-//! | `f(*xs, **kw)`        | `f(*xs|__bounded_splat, **kw|__bounded_splat)`  |
+//! | Source             | Rewritten                                                                 |
+//! |--------------------|---------------------------------------------------------------------------|
+//! | `a + b`            | `a\|__bounded_add(b)`                                                     |
+//! | `a ~ b * c`        | `a\|__bounded_concat(b\|__bounded_mul(c))`                                |
+//! | `a + b + c`        | `a\|__bounded_add(b)\|__bounded_add(c)`                                   |
+//! | `a - b + c`        | `(a - b)\|__bounded_add(c)`                                               |
+//! | `x ** y * z`       | `(x ** y)\|__bounded_mul(z)`                                              |
+//! | `s[1:]`, `l[::-1]` | `s\|__bounded_slice(1, none, none)`, `l\|__bounded_slice(none, none, -1)` |
+//! | `s[1:].upper()`    | `(s\|__bounded_slice(1, none, none)).upper()`                             |
+//! | `f(*xs, **kw)`     | `f(*xs\|__bounded_splat, **kw\|__bounded_splat)`                          |
 //!
 //! A filter binds tighter than every binary operator and as tightly as
 //! postfix syntax, so the left operand is parenthesized unless it already is

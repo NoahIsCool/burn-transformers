@@ -122,6 +122,29 @@ proptest::proptest! {
     }
 }
 
+/// A config nested through serde_json's `RawValue` marker is an error, not a stack overflow.
+///
+/// Parsing a `Value` reads the marker's string as another JSON document. Before
+/// serde_json 1.0.157 each such document restarted the limit of 128 nested
+/// containers, so this 27 kB file nested 4,800 lists (RUSTSEC-2026-0650). In a
+/// debug build they overflowed a test thread's stack, which aborted the
+/// process; a release build accepted the file, so there the assertion fails.
+#[test]
+fn nested_raw_value_markers_are_refused() {
+    let mut nested = String::from("1");
+    for _ in 0..40 {
+        let document = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{document}"}}"#);
+    }
+    let json = format!(r#"{{"width":4,"unknown":{nested}}}"#);
+    assert!(matches!(
+        parse_text_config::<TinyConfig>(&json),
+        Err(ConfigLoadError::Json(_))
+    ));
+}
+
 /// Normalization does not conceal malformed JSON or invalid topology fields.
 #[test]
 fn configuration_loading_preserves_parser_and_validation_failures() {

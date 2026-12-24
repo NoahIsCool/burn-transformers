@@ -2386,7 +2386,7 @@ fn assert_regular_file(path: &Path) {
 fn sha256_file_hex(path: &Path) -> String {
     let mut reader = BufReader::new(File::open(path).expect("open anchored bundle member"));
     let mut digest = Sha256::new();
-    let mut buffer = [0_u8; 1024 * 1024];
+    let mut buffer = vec![0_u8; 1024 * 1024];
     loop {
         let read = reader
             .read(&mut buffer)

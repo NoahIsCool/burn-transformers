@@ -11,7 +11,7 @@ use crate::{
     LogitsSelection,
     architecture::TokenMask,
     models::{
-        config::{RopeType, yarn_mscale},
+        config::{ModelConfig, RopeType, yarn_mscale},
         shared::{ensure_same_device, test_support::deterministic_parameters},
     },
     position::RopeScaling,
@@ -308,6 +308,66 @@ fn pinned_yarn_scaling_matches_closed_form() {
     assert!((yarn.attention_factor() - 1.0).abs() < 1e-12);
     let expected = (192.0_f64).sqrt().recip() * yarn_mscale(40.0, 0.707).powi(2);
     assert!((scale - expected).abs() < 1e-12);
+}
+
+/// A file's RoPE keys, or their absence, decide the logits of the built graph.
+///
+/// Without RoPE keys the reference runs default RoPE with base 10,000, so the
+/// logits must be bit-identical to those of a file that says so, and to those
+/// of the older top-level spelling. Regression: the absent keys selected the
+/// YaRN of the V2-Lite preset. The two negative controls show that the
+/// comparison would notice: YaRN and another base both change the logits. The
+/// rotary sub-head is four wide because the only frequency of a two-wide one
+/// is `theta^0 = 1` for every base, and the position limit is the released one
+/// because a limit below YaRN's original context would refuse the preset.
+#[test]
+fn rope_keys_decide_the_logits_of_the_built_graph() {
+    let device = Default::default();
+    let logits = |rope: serde_json::Value| {
+        let mut document = serde_json::to_value(DeepseekV2Config {
+            qk_rope_head_dim: 4,
+            max_position_embeddings: 163_840,
+            ..tests_support::tiny_config()
+        })
+        .unwrap();
+        let keys = document.as_object_mut().unwrap();
+        keys.remove("rope_theta").unwrap();
+        keys.remove("rope_scaling").unwrap();
+        keys.extend(rope.as_object().unwrap().clone());
+        let config = DeepseekV2Config::from_json_str(&document.to_string()).unwrap();
+        let model = deterministic_parameters(
+            DeepseekV2ForCausalLm::<TestBackend>::init(config, &device).unwrap(),
+            211,
+        );
+        let input = CausalLmInput {
+            token_ids: Tensor::from_ints([[1, 2, 3, 4]], &device),
+            token_mask: None,
+            position_ids: None,
+        };
+        model
+            .forward(input, &ForwardOptions::default())
+            .unwrap()
+            .logits
+    };
+    let absent = logits(serde_json::json!({}));
+    for explicit in [
+        serde_json::json!({"rope_parameters": {"rope_type": "default", "rope_theta": 10_000.0}}),
+        serde_json::json!({"rope_theta": 10_000, "rope_scaling": null}),
+    ] {
+        assert_eq!(logits(explicit).to_data(), absent.to_data());
+    }
+    let nested = logits(
+        serde_json::json!({"rope_parameters": {"rope_type": "default", "rope_theta": 10.0}}),
+    );
+    let top_level = logits(serde_json::json!({"rope_theta": 10, "rope_scaling": null}));
+    assert_eq!(nested.to_data(), top_level.to_data());
+
+    let preset = serde_json::to_value(DeepseekV2Config::default().rope_scaling).unwrap();
+    let yarn = logits(serde_json::json!({"rope_scaling": preset}));
+    for (other, label) in [(nested, "base 10"), (yarn, "YaRN")] {
+        let effect = (other - absent.clone()).abs().max().into_scalar();
+        assert!(effect > 1e-3, "{label} changes the logits by only {effect}");
+    }
 }
 
 /// One-sided YaRN beta overrides retain the official default for the other bound.

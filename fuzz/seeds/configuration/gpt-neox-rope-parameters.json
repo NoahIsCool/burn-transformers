@@ -1,0 +1,39 @@
+{
+  "attention_bias": true,
+  "attention_dropout": 0.0,
+  "bos_token_id": 0,
+  "classifier_dropout": 0.1,
+  "eos_token_id": 2,
+  "hidden_act": "gelu",
+  "hidden_dropout": 0.0,
+  "hidden_size": 16,
+  "initializer_range": 0.02,
+  "intermediate_size": 12,
+  "is_decoder": false,
+  "layer_norm_eps": 1e-05,
+  "max_position_embeddings": 64,
+  "model_type": "gpt_neox",
+  "num_attention_heads": 2,
+  "num_hidden_layers": 2,
+  "pad_token_id": null,
+  "rope_parameters": {
+    "factor": 2.0,
+    "long_factor": [
+      2.0,
+      5.0
+    ],
+    "original_max_position_embeddings": 32,
+    "partial_rotary_factor": 0.5,
+    "rope_theta": 5000.0,
+    "rope_type": "longrope",
+    "short_factor": [
+      1.0,
+      1.5
+    ]
+  },
+  "tie_word_embeddings": false,
+  "transformers_version": "5.2.0",
+  "use_cache": true,
+  "use_parallel_residual": true,
+  "vocab_size": 13
+}

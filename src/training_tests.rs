@@ -6,6 +6,20 @@ use burn::{backend::Flex, tensor::TensorData};
 /// Deterministic F32 CPU backend for stable-loss numerical references.
 type Cpu = Flex<f32, i32>;
 
+/// Largest F32 error allowed in the KL loss and in its teacher gradient, against F64 references.
+///
+/// `exp` and `ln` come from the host's math library. A good library returns
+/// one of the two F32 numbers next to the exact value, but not always the
+/// nearer one (glibc's `logf` errs by up to 0.82 units in the last place). The
+/// inputs of both KL tests are constants, and their sums add three numbers in
+/// the same order on every CPU, so both neighbors of every inexact `exp` and
+/// `ln` result were tried. Over the 128 combinations of the loss test the
+/// largest error is `2.50e-7`. Over the 512 of the gradient test it is
+/// `2.04e-7` for the teacher and `8.7e-8` for the student, whose tolerance is
+/// `1e-7`. A reversed direction, or a teacher gradient without the divergence
+/// term, is wrong by more than `0.04`.
+const KL_TOLERANCE: f64 = 3e-7;
+
 /// Balanced F32 loss preserves small tail mass against an F64 oracle where sequential accumulation loses it.
 #[test]
 fn large_vocabulary_loss_matches_f64_despite_sequential_f32_tail_loss() {
@@ -105,7 +119,7 @@ fn kl_uses_teacher_to_student_direction_and_example_mean() {
     let loss = kl_divergence(student, teacher.clone())
         .unwrap()
         .into_scalar();
-    assert!((f64::from(loss) - expected).abs() < 2e-7);
+    assert!((f64::from(loss) - expected).abs() < KL_TOLERANCE);
     assert_eq!(
         kl_divergence(teacher.clone(), teacher)
             .unwrap()
@@ -191,7 +205,7 @@ mod autodiff {
         for i in 0..3 {
             assert!((f64::from(student_gradient[i]) - (p[i] - q[i])).abs() < 1e-7);
             let expected = q[i] * (q[i].ln() - p[i].ln() - divergence);
-            assert!((f64::from(teacher_gradient[i]) - expected).abs() < 1e-7);
+            assert!((f64::from(teacher_gradient[i]) - expected).abs() < KL_TOLERANCE);
         }
         // Each backward consumes its graph. Build independent leaves for the
         // separate fixed-teacher experiment, just as a new forward step does.

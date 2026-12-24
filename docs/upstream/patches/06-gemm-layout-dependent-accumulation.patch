@@ -35,9 +35,9 @@ index 07626e2..1951c5e 100644
 +/// column-major gemv accumulates one sequential pass over `k`, and the packed
 +/// microkernel accumulates `k` in cache blocks. These orders round
 +/// differently, so results depend on memory layout. When enabled, the gemv
-+/// and horizontal shortcuts are skipped and every product takes the packed
-+/// microkernel path, so `A · B` is bitwise independent of how `A` and `B` are
-+/// strided, at the cost of packing the operands of matrix-vector products.
++/// and horizontal shortcuts are skipped and every product with `k > 2` takes
++/// the packed microkernel path, so `A · B` is bitwise independent of how `A`
++/// and `B` are strided, at the cost of packing for matrix-vector products.
 +#[inline]
 +pub fn set_layout_independent_accumulation(value: bool) {
 +    LAYOUT_INDEPENDENT_ACCUMULATION.store(value, Ordering::Relaxed);

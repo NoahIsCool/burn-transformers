@@ -268,9 +268,13 @@ const HALF_MEAN_TOLERANCE: f32 = 0.15;
 /// The batched check compares a left-padded batch with each prompt run
 /// alone, so it also absorbs any shape dependence of half-precision kernels.
 /// On four real blocks on Flex the largest gaps were `3.6e-5` (F32), `0.125`
-/// (BF16), and `0.41` (F16): Flex's F16 matmul accumulates in F16, so F16
-/// runs there are noisier than BF16 ones. The F32 gaps measured at `f4c56c4`
-/// and again at `c2936fe` reach `4.8e-5` on four blocks and `5.3e-5` on one
+/// (BF16), and `0.41` (F16). They were measured on Apple silicon, where
+/// Flex's F16 matmul adds in F16, so F16 runs there are noisier than BF16
+/// ones; on other CPUs, x86-64 included, it keeps F16 partial sums only in
+/// some layouts (`flex_f16_matmul_keeps_f16_partial_sums` in
+/// `src/operations_tests.rs`).
+/// The F32 gaps measured at `f4c56c4` and again at `c2936fe` reach `4.8e-5` on
+/// four blocks and `5.3e-5` on one
 /// (`acceptance/measurements/mac-validation-20261017.json`), far inside `1e-3`.
 const SELF_CONSISTENCY_TOLERANCE: [(TensorDType, f32); 3] = [
     (TensorDType::F32, 1e-3),

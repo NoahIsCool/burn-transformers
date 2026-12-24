@@ -618,8 +618,7 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
         let mut cosine = Vec::with_capacity(batch);
         let mut sine = Vec::with_capacity(batch);
         let mut rotary_dimension = 0;
-        for row in 0..batch {
-            let context = contexts.rows[row];
+        for (row, &context) in contexts.rows.iter().enumerate() {
             let frequencies = RotaryFrequencies::new(self.model.rope, context)?;
             let angles = rotary_angles_from_frequencies(
                 &frequencies,

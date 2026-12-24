@@ -848,8 +848,8 @@ fn deepseek_v2() -> DeepseekV2Config {
         qk_rope_head_dim: 2,
         v_head_dim: 4,
         topk_method: DeepseekTopKMethod::Greedy,
-        n_group: 1,
-        topk_group: 1,
+        n_group: Some(1),
+        topk_group: Some(1),
         num_experts_per_tok: 2,
         moe_layer_freq: 1,
         first_k_dense_replace: 1,
@@ -1348,7 +1348,7 @@ fn gpt_neox() -> GptNeoXConfig {
         num_attention_heads: 4,
         vocab_size: 32,
         max_position_embeddings: 16,
-        rotary_pct: 0.5,
+        rotary_pct: Some(0.5),
         ..GptNeoXConfig::default()
     }
 }

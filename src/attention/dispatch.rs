@@ -58,12 +58,15 @@
 //! - `P = round(softmax_f32(t))`, as `softmax(..., dtype=torch.float32).to(dtype)`;
 //! - `out = round(P V)`, summed in F32 and rounded once.
 //!
-//! Burn Flex 0.21's F16 GEMM keeps F16 partial sums, so on inference Flex the
-//! two F16 products are widened to F32 and rounded once
-//! ([`f32_accumulated_matmul`]); Burn's BF16 products on Flex and its F16
-//! products on Metal already are F32 sums rounded once. `dispatch_tests.rs`
-//! compares the probabilities and outputs with an emulation of these five
-//! points bit for bit.
+//! Burn's BF16 products on Flex and its F16 products on Metal are F32 sums
+//! rounded once. Burn Flex 0.21's F16 products are not: they keep F16 partial
+//! sums in every layout on an AArch64 CPU with FP16 arithmetic (Apple
+//! silicon), and in some layouts on every other CPU, for example for a single
+//! row of probabilities times the values. On inference Flex the two F16
+//! products are therefore widened to F32 and rounded once
+//! ([`f32_accumulated_matmul`]). `dispatch_tests.rs` compares the
+//! probabilities and outputs with an emulation of these five points bit for
+//! bit.
 //!
 //! # Attention sinks
 //!
@@ -480,13 +483,17 @@ pub(crate) fn grouped_mix<B: Backend>(
 /// them to F32 operands) and its F16 products on Metal do too
 /// (`operations_tests.rs`: `flex_f16_matmul_keeps_f16_partial_sums` and
 /// `metal_f16_matmul_is_an_f32_sum_rounded_once`), and are returned
-/// unchanged. Burn Flex 0.21's F16 GEMM reads F16 operands directly and
-/// keeps F16 partial sums, so on inference Flex an F16 product is formed from
-/// F32 copies of both operands and rounded once; an exact sum then rounds
-/// exactly as PyTorch's does, and other sums differ from it only by F32
-/// summation order. The copies cost four bytes per operand element for the
-/// duration of the call. Other backends, including autodiff ones (half
-/// precision is not a training contract), use their own products.
+/// unchanged. Burn Flex 0.21's F16 products depend on the CPU and the layout.
+/// On AArch64 with FP16 arithmetic they add in F16. Elsewhere, x86-64
+/// included, they add in F32 but still round partial sums to F16 in some
+/// layouts: for example after every term for a single row times a row-major
+/// matrix (`P V` for one query), and once per cache block of terms for
+/// several rows and columns. So on inference Flex, whatever the CPU, an F16
+/// product is formed from F32 copies of both operands and rounded once; an
+/// exact sum then rounds exactly as PyTorch's does, and other sums differ from
+/// it only by F32 summation order. The copies cost four bytes per operand
+/// element for the duration of the call. Other backends, including autodiff
+/// ones (half precision is not a training contract), use their own products.
 pub(crate) fn f32_accumulated_matmul<B: Backend>(
     lhs: Tensor<B, 4>,
     rhs: Tensor<B, 4>,

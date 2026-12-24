@@ -5,7 +5,7 @@
 //! `y = x' + FFN(RMSNorm(x'))`. The pinned Lite checkpoint uses one dense
 //! SwiGLU block followed by 26 blocks that add a top-6 routed mixture to one
 //! always-active SwiGLU whose intermediate width is exactly twice an expert's
-//! width (see [`DeepseekV2Moe`](crate::models::deepseek_v2::model::DeepseekV2Moe) for the routing policies and balance losses).
+//! width (see [`DeepseekV2Moe`] for the routing policies and balance losses).
 //!
 //! # Positions and attention scale
 //!
@@ -25,7 +25,7 @@
 //!
 //! Reference (unabsorbed) MLA expands keys and values and forms one
 //! `[batch, head, query, key]` score plane per layer. The model's
-//! [`AttentionExecutionPolicy`](crate::attention::AttentionExecutionPolicy) evaluates that plane in synchronized query
+//! [`AttentionExecutionPolicy`] evaluates that plane in synchronized query
 //! chunks, each restricted to its causally visible key prefix, so a long
 //! prompt needs `O(chunk * key)` score workspace instead of `O(query * key)`.
 //! Requesting attention probabilities (`ForwardOptions::attentions`)
@@ -94,7 +94,7 @@ fn rope_context(config: &DeepseekV2Config) -> RopeContext {
         config.qk_rope_head_dim,
         config.max_position_embeddings,
     )
-    .with_rope_theta(Some(config.rope_theta))
+    .with_rope_theta(config.rope_theta)
     .with_partial_rotary(PartialRotary::FullHeadOnly)
     .with_yarn_mscale_convention(YarnMscaleConvention::DeepSeekReference)
     .with_softmax_mscale(SoftmaxMscale::MscaleAllDimSquared)
@@ -104,6 +104,9 @@ fn rope_context(config: &DeepseekV2Config) -> RopeContext {
 ///
 /// Returns the executable [`RopeConfig`] and the softmax scale
 /// `m(f, mscale_all_dim)^2 / sqrt(qk_nope_head_dim + qk_rope_head_dim)`.
+/// Without RoPE metadata this is default RoPE with base 10,000 and
+/// `m = 1`. Configuration validation runs this translation too, so a
+/// validated configuration always translates.
 ///
 /// # Errors
 ///

@@ -484,12 +484,13 @@ fn qwen35_padded_batch_matches_independent_prefill_decode_and_generation() {
         assert_eq!(batch_state.lengths(), lengths);
         for step in 0..STEPS {
             for row in 0..2 {
+                let expected_tokens = &independent[row].token_ids;
                 assert_logits(
                     "padded versus independent cached logits",
                     &batch_rows[row],
                     &single_rows[row],
                 );
-                assert_eq!(top1(&batch_rows[row]), independent[row].token_ids[step]);
+                assert_eq!(top1(&batch_rows[row]), expected_tokens[step]);
                 assert_eq!(single_states[row].lengths(), &[lengths[row] + step]);
             }
             assert_logits(

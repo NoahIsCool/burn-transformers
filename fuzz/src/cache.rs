@@ -49,7 +49,7 @@ fn check_ring(start: usize, count: usize, capacity: usize) {
         .flat_map(|segment| segment.input().zip(segment.physical()))
         .collect::<Vec<_>>();
     let expected = retained
-        .map(|offset| (offset, (start + offset) % capacity.get()))
+        .map(|offset| (offset, (start + offset) % capacity))
         .collect::<Vec<_>>();
     assert_eq!(observed, expected);
     let staged = plan_staged_ring_transaction(start, count).unwrap();

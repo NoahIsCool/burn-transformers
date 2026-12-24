@@ -403,12 +403,16 @@ fn silu_f64(x: f64) -> f64 {
 /// evaluation of `x * sigmoid(x)` adds a few F32 roundings relative to `|y|`
 /// (the exponential, the sum, the quotient and the product, about `6e-8`
 /// each; SiLU has no cancellation, since `1 + exp(-x) >= 1`), bounded by
-/// `1e-6 |y|`. Below `x = -87` the F32 `exp(x)` is subnormal and carries an
-/// absolute error of at most `2^-149`, which the product scales by
-/// `|x| < 104` to below `2^-142`; `2^-140` covers it. Both slacks are far
-/// smaller than half a unit of either format (BF16's smallest half-step is
-/// `2^-134`), so a result one unit away from the correctly rounded value
-/// fails this bound.
+/// `1e-6 |y|`. The slack also covers Flex's BF16 cast, which drops up to
+/// seven F32 units before it rounds
+/// (`flex_bf16_cast_rounds_values_just_above_a_tie_down`), at most
+/// `8.4e-7 |y|`: no finite BF16 input uses more than 60% of it, even when its
+/// F32 value is six units off. Below `x = -87` the F32 `exp(x)` is subnormal
+/// and carries an absolute error of at most `2^-149`, which the product
+/// scales by `|x| < 104` to below `2^-142`; `2^-140` covers it. Both slacks
+/// are far smaller than half a unit of either format (BF16's smallest
+/// half-step is `2^-134`), so a result one unit away from the correctly
+/// rounded value fails this bound.
 fn silu_once_rounded_bound(exact: f64, dtype: burn::tensor::DType) -> f64 {
     use burn::tensor::DType;
 
@@ -944,9 +948,14 @@ fn hooked_mlp_forward_propagates_point_failures() {
 /// to BF16 on Flex (`evaluate_in_f32`, the F32 norms, the F32 softmax) can
 /// therefore differ from PyTorch by one unit in the last place on such
 /// near-ties, about one value in 18,700 for uniformly distributed low bits.
-/// Odd kept halves, F16 casts, and Flex's own elementwise BF16 kernels round
-/// correctly. This test fails once Burn fixes the cast; the comparisons that
-/// allow one unit for it should then be tightened.
+/// A BF16 multiplication after the cast can turn that unit into two
+/// (`rms_norm_outputs_of_both_bf16_casts_are_allowed_two_units_apart` in
+/// `normalization_tests.rs`). Odd kept halves and Flex's own elementwise BF16
+/// kernels round correctly. So do F16 casts on a CPU with a conversion
+/// instruction (F16C on x86, FP16 on AArch64); without one, `half` converts
+/// F16 in software and drops the same three bits. This test fails once Burn
+/// fixes the cast; the RMSNorm tests should then stop accepting the
+/// truncating one (`round_half_truncated`).
 #[test]
 fn flex_bf16_cast_rounds_values_just_above_a_tie_down() {
     use burn::tensor::{DType, bf16};

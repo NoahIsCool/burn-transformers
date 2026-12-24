@@ -352,8 +352,9 @@ fn mxfp4_checkpoints_decode_experts_exactly() {
             .any(|record| record.operation == "dequantize_mxfp4")
     );
     for (layer, name, rows, columns, blocks, scales) in &pairs {
-        for expert in 0..experts {
-            let mlp = &model.model.layers[*layer].mlp.experts[expert];
+        let layer_experts = &model.model.layers[*layer].mlp.experts;
+        assert_eq!(layer_experts.len(), experts);
+        for (expert, mlp) in layer_experts.iter().enumerate() {
             match *name {
                 "gate_up_proj" => {
                     // Decoded rows are output features 2j (gate) and 2j + 1 (up).
