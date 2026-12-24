@@ -2,7 +2,8 @@
 
 ## Generate
 
-`generate_causal` runs any causal model, custom or loaded:
+`generate_causal` runs any decoder built from a spec and any checkpoint that
+`AutoCausalLm` loads. The GPT-2 and GPT-NeoX study models do not support it.
 
 ```rust
 # use burn::tensor::backend::Backend;
@@ -39,14 +40,20 @@ fn sample<B: Backend, M: CausalLanguageModel<B>>(
 }
 ```
 
-- **The default strategy is greedy**, which ignores `temperature` and `top_p`. Set
-  `SamplingStrategy::Sample` to sample.
+- **`vocabulary_size`** is `model.spec().vocabulary_size` for a model you built and
+  `loaded.model().config().vocabulary_size()` for a checkpoint.
+- **The default strategy is greedy**, which does not use `temperature` and `top_p`. Set
+  `SamplingStrategy::Sample` to sample. A `temperature` of zero is an error, even for
+  greedy.
 - **A loaded checkpoint has its own defaults.** Start from
   `loaded.generation_defaults().clone()` to respect them, including the tokens that
-  end a reply.
+  end a reply. [Working with checkpoints](../checkpoints/index.md#generating) has a
+  complete program.
 - **`generate_causal_streaming`** calls your closure for every token as it appears.
-- **`prefill_chunk_size: Some(256)`** processes a long prompt in pieces and needs
-  less memory.
+- **`prefill_chunk_size: Some(256)`** processes a long prompt in pieces. This saves
+  memory when a loaded checkpoint stores full attention scores, as with
+  `EagerFp32Softmax`. Leave it at `None` for a model built from a spec: each piece
+  recomputes the prompt so far, which takes more time and more memory.
 
 `GenerationConfig` also has top-k, min-p, repetition penalties, stop sequences, and
 logit biases. For T5, `models::t5::generate_t5_beam_search` adds beam search.
@@ -72,7 +79,8 @@ fn greedy<B: Backend, M: CausalLanguageModel<B>>(
     let options = ForwardOptions::default();
 
     let mut tokens = prompt.token_ids.clone();
-    let mut state = model.new_decode_state_for(CacheConfig::new(batch, prompt_tokens + steps)?, &device)?;
+    let cache = CacheConfig::new(batch, prompt_tokens + steps)?;
+    let mut state = model.new_decode_state_for(cache, &device)?;
     let mut logits = model.prefill(prompt, &mut state, &options)?.logits;
     for _ in 0..steps {
         let next = logits.argmax(2).squeeze_dim::<2>(2); // [batch, 1]
@@ -92,7 +100,7 @@ model can serve several states, and you can manipulate a state directly:
 | Method | Effect |
 | --- | --- |
 | `lengths()` | Tokens stored for each row |
-| `truncate(...)` | Rolls rows back to an earlier length, to try another continuation |
+| `truncate(...)` | Rolls rows back to an earlier length, to try another continuation. Qwen3.5, Nemotron-H, and sliding windows that have already dropped tokens can only go back to 0 |
 | `reorder(...)` | Rearranges or duplicates rows, as beam search needs |
 | `reset()` | Empties the state for reuse |
 

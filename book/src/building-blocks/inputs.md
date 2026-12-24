@@ -31,16 +31,72 @@ fn padded_batch<B: Backend>(device: &B::Device) -> CausalLmInput<B> {
 }
 ```
 
-With a tokenizer, `encode_batch(...)` followed by `to_causal_input(&device)` builds
-the same thing ([Working with checkpoints](../checkpoints/index.md)).
-
 Padding may be on either side. Padded tokens take no part in attention, and
-positions count only real tokens unless you pass `position_ids`.
+positions count only real tokens unless you pass `position_ids`. GPT-2 and GPT-NeoX
+count every column instead, padding included. Left padding therefore changes GPT-2's
+result: pad on the right, or pass `position_ids`.
 
 > **Masks have different polarities.** In a `TokenMask`, `true` means a *real
 > token*. In an `AttentionPolicy`, `true` means an *allowed* pair. In low-level
 > exclusion masks, `true` means *blocked*. Check which one you have before you
 > invert anything.
+
+## Prompts of different lengths
+
+With a tokenizer, `encode_batch` followed by `to_causal_input` builds a batch. All
+rows must have the same length and the default options do not pad, so ask for it:
+
+```rust
+# use burn::tensor::backend::Backend;
+use transformers::{CausalLmInput, EncodeOptions, LocalTokenizer, Padding, PaddingSide, Result};
+
+/// Encodes prompts of any length as one batch, padded on the left.
+fn encode<B: Backend>(
+    tokenizer: &LocalTokenizer,
+    prompts: &[&str],
+    device: &B::Device,
+) -> Result<CausalLmInput<B>> {
+    let options = EncodeOptions {
+        padding: Padding::Longest,
+        padding_side: Some(PaddingSide::Left),
+        ..EncodeOptions::default()
+    };
+    tokenizer.encode_batch(prompts, &options)?.to_causal_input(device)
+}
+```
+
+This needs a tokenizer that declares a padding token. Some do not, SmolLM-135M's
+among them, and `encode_batch` then reports "padding requested but no pad token is
+declared". In that case, encode with the default options and pad the rows of
+`token_ids()` yourself. Any valid ID can fill the gap, because the mask marks it as
+padding:
+
+```rust
+# use burn::tensor::{Bool, Tensor, TensorData, backend::Backend};
+# use transformers::{CausalLmInput, TokenMask};
+/// Token rows of any length as one batch, padded on the left with token 0.
+fn pad_left<B: Backend>(rows: &[Vec<u32>], device: &B::Device) -> CausalLmInput<B> {
+    let width = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let (mut ids, mut valid) = (Vec::new(), Vec::new());
+    for row in rows {
+        let padding = width - row.len();
+        ids.extend(std::iter::repeat_n(0, padding));
+        ids.extend(row.iter().map(|&id| id as i32));
+        valid.extend((0..width).map(|token| token >= padding));
+    }
+    let shape = [rows.len(), width];
+    let valid = Tensor::<B, 2, Bool>::from_data(TensorData::new(valid, shape), device);
+    CausalLmInput {
+        token_ids: Tensor::from_data(TensorData::new(ids, shape), device),
+        token_mask: Some(TokenMask::new(valid)),
+        position_ids: None,
+    }
+}
+```
+
+Hooks count the padded columns too. With left padding, the last token of every
+prompt sits in the last column, so one selection reaches them all. Leave padded
+columns out when you average, because some families keep values there.
 
 ## Choosing the output
 
@@ -64,5 +120,6 @@ let all = ForwardOptions {
 difference matters: all logits of a 1,000-token prompt with 150,000 vocabulary
 entries take 600 MB in F32.
 
-To read hidden states, prefer a [hook](./hooks.md) to an output option. Hooks
-reach every activation and store only what you ask for.
+To read hidden states, prefer a [hook](./hooks.md) to an output option. Hooks reach
+every point in the model's [catalog](./points.md#asking-the-model) and store only what
+you ask for.

@@ -67,17 +67,24 @@ more than a different list.
 
 ## The menu
 
-**Mixer**: how tokens exchange information.
+### Sequence mixers
 
-| `MixerSpec` | Mechanism |
-| --- | --- |
-| `Attention` | Multi-head, grouped-query, or multi-query attention, depending on `key_value_heads` |
-| `SlidingAttention` | The same, limited to the most recent tokens |
-| `AttentionWithOptions` | All attention options: local chunks, score caps, attention sinks, biases, gates |
-| `Mla` | Multi-head latent attention, as in DeepSeek |
-| `DifferentialAttention` | The difference of two attention patterns |
-| `DeltaNet` | Gated DeltaNet, a linear-attention recurrence |
-| `Mamba2` | A Mamba-2 state-space layer |
+A mixer decides how tokens exchange information. Choose it with the experiment in
+mind, because [hooks](./hooks.md) see more of some mixers than of others:
+
+| `MixerSpec` | Mechanism | Inside, hooks see |
+| --- | --- | --- |
+| `Attention` | Multi-head, grouped-query, or multi-query attention, depending on `key_value_heads` | Queries, keys, values, and head results; [on request](./attention.md#reading-scores-and-patterns) scores and patterns |
+| `SlidingAttention` | The same, limited to the most recent tokens | The same |
+| `AttentionWithOptions` | All attention options: local chunks, score caps, attention sinks, biases, gates | The same |
+| `Mla` | Multi-head latent attention, as in DeepSeek | The same, always with scores and patterns, plus the compressed states |
+| `DifferentialAttention` | The difference of two attention patterns | Nothing |
+| `DeltaNet` | Gated DeltaNet, a linear-attention recurrence | Nothing |
+| `Mamba2` | A Mamba-2 state-space layer | Nothing |
+
+What goes into a mixer and what comes out is visible for all of them.
+
+### Everything else
 
 **Positions**: `Rope` (with every common scaling rule), `T5RelativeBias`, or `None`.
 
@@ -90,11 +97,47 @@ both sides (`Sandwich`) of each sublayer.
 The [API reference](https://noahiscool.github.io/burn-transformers/api/transformers/architecture/index.html)
 describes every field.
 
+### Expert layers
+
+A mixture-of-experts layer shows hooks only its input and output. Ask for its routing
+data in the options instead. In training, add the balancing loss, which keeps a few
+experts from taking every token:
+
+```rust
+# use burn::tensor::{Tensor, backend::Backend};
+# use transformers::{CausalLmInput, Result, models::custom::ModularCausalLm};
+use transformers::{ForwardOptions, LogitsSelection};
+
+/// The task's loss plus a small penalty for uneven routing.
+fn balanced_loss<B: Backend>(
+    model: &ModularCausalLm<B>,
+    input: CausalLmInput<B>,
+    task_loss: impl Fn(Tensor<B, 3>) -> Tensor<B, 1>,
+) -> Result<Tensor<B, 1>> {
+    let options = ForwardOptions {
+        logits: LogitsSelection::All,
+        auxiliary_losses: true, // `router_logits: true` returns every expert's score
+        ..ForwardOptions::default()
+    };
+    let output = model.forward(input, &options)?;
+    let mut loss = task_loss(output.logits);
+    for router in output.routers {
+        if let Some(balance) = router.load_balancing_loss {
+            loss = loss + balance * 0.01;
+        }
+    }
+    Ok(loss)
+}
+```
+
+`output.routers` has one entry for each expert layer.
+
 ## Save and load
 
-A spec implements Serde's traits, so any Serde format can store it. With
-`serde_json` among your dependencies, saving a model and rebuilding it takes a few
-lines:
+A spec implements Serde's traits, so a self-describing format such as JSON, TOML, or
+MessagePack can store it. `bincode` cannot: it writes a spec but fails to read it
+back. With `serde_json` among your dependencies, saving a model and rebuilding it
+takes a few lines:
 
 ```rust,ignore
 {{#include ../../../examples/guide/model.rs:records}}

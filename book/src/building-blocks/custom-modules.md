@@ -4,16 +4,19 @@ When no `MixerSpec` describes your idea, write it as a Burn module and implement
 `HiddenTransform`. Your layer then works with the library's normalization,
 residual connections, hooks, and training.
 
+A module of your own cannot go into a `DecoderSpec`, which lists only built-in parts.
+You assemble the model around it yourself, and this page ends with a complete one.
+
 ## A mixer of your own
 
-This layer replaces every token by a projection of the sequence's mean. It has no
-attention at all.
+This layer has no attention at all. Each token reads the average of all tokens up to
+itself:
 
 ```rust
 use burn::{
     module::Module,
     nn::{Linear, LinearConfig},
-    tensor::{Tensor, backend::Backend},
+    tensor::{Int, Tensor, backend::Backend},
 };
 use transformers::{
     Result,
@@ -24,11 +27,11 @@ use transformers::{
 };
 
 #[derive(Module, Debug)]
-struct MeanMixer<B: Backend> {
+struct RunningMean<B: Backend> {
     projection: Linear<B>,
 }
 
-impl<B: Backend> HiddenTransform<B> for MeanMixer<B> {
+impl<B: Backend> HiddenTransform<B> for RunningMean<B> {
     fn forward(
         &self,
         hidden: Tensor<B, 3>, // [batch, token, channel]
@@ -36,18 +39,20 @@ impl<B: Backend> HiddenTransform<B> for MeanMixer<B> {
         _layer: Layer,
         _hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        let shape = hidden.dims();
-        Ok(self.projection.forward(hidden.mean_dim(1)).expand(shape))
+        let tokens = hidden.dims()[1];
+        let count = Tensor::<B, 1, Int>::arange(1..tokens as i64 + 1, &hidden.device());
+        let count = count.float().cast(hidden.dtype()).reshape([1, tokens, 1]);
+        Ok(self.projection.forward(hidden.cumsum(1) / count))
     }
 }
 
-/// A pre-norm block: the mean mixer, then a feed-forward layer.
-type Block<B> = ResidualBlock<B, MeanMixer<B>, DenseFeedForward<B>>;
+/// A pre-norm block: the running mean, then a feed-forward layer.
+type Block<B> = ResidualBlock<B, RunningMean<B>, DenseFeedForward<B>>;
 
 fn block<B: Backend>(width: usize, device: &B::Device) -> Result<Block<B>> {
     ResidualBlock::new(
         width,
-        MeanMixer { projection: LinearConfig::new(width, width).init(device) },
+        RunningMean { projection: LinearConfig::new(width, width).init(device) },
         DenseFeedForwardConfig::new(width, 4 * width).init(device)?,
         NormalizationSpec::Rms { epsilon: 1e-6, zero_centered: false },
         NormPlacement::Pre,
@@ -56,15 +61,15 @@ fn block<B: Backend>(width: usize, device: &B::Device) -> Result<Block<B>> {
 }
 ```
 
+> **Keep the future out.** Nothing checks that your mixer is causal. With
+> `hidden.mean_dim(1)`, the average of the whole sequence, every token would see what
+> comes after it, and next-token prediction would be meaningless.
+
 `ExecutionContext` carries positions, padding, and attention settings. A mixer for
 padded batches must read the padding from it; this one ignores it and is only
 correct for unpadded input.
 
 `block.run(...)` runs the block alone, and `block.run_with_hooks(...)` with hooks.
-In a larger model, call `block.forward(...)` for each block inside one hook scope,
-as
-[custom_composition](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/custom_composition.rs)
-does for a complete classifier.
 
 ## Ready-made parts
 
@@ -72,7 +77,7 @@ does for a complete classifier.
 | --- | --- |
 | `GroupedQueryAttention` | Attention without positions |
 | `RotaryAttention` | The same with rotary positions |
-| `MultiLatentAttention` | Latent attention, for self- or cross-attention |
+| `MultiLatentAttention` | Latent attention, for self- or cross-attention. It is not a `HiddenTransform`: call its `project` and `attend` from your own `forward` |
 | `GatedFeedForward`, `DenseFeedForward` | Feed-forward layers with and without a gate |
 | `WidthAdapter` | Projections around a block whose width differs from its neighbors |
 
@@ -99,3 +104,112 @@ let logits = hooks.run(vec![point.info()], |hooks| {
 ```
 
 Open the scope once, in the outermost function. Scopes do not nest.
+
+Inside a `ResidualBlock`, `run_with_hooks` opens the scope for you, and the block asks
+your module for its points. List them in `activation_points`, and put the layer number
+in the name so that two blocks do not share a point:
+
+```rust
+# use burn::{module::Module, nn::Linear, tensor::{Int, Tensor, backend::Backend}};
+# use transformers::{Result, experiment::{ExecutionContext, HiddenTransform}};
+use transformers::intervention::{Axis, Hooks, Layer, Point, PointInfo};
+
+# #[derive(Module, Debug)]
+# struct RunningMean<B: Backend> { projection: Linear<B> }
+/// The running mean before its projection, `[batch, token, channel]`.
+fn mean_point(layer: Layer) -> Point<3> {
+    let name = format!("decoder.layers.{}.mixer.mean", layer.index());
+    Point::custom(name, [Axis::Batch, Axis::Token, Axis::Channel])
+}
+
+impl<B: Backend> HiddenTransform<B> for RunningMean<B> {
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        vec![mean_point(layer).info()]
+    }
+
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        _context: &ExecutionContext<B>,
+        layer: Layer,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let tokens = hidden.dims()[1];
+        let count = Tensor::<B, 1, Int>::arange(1..tokens as i64 + 1, &hidden.device());
+        let count = count.float().cast(hidden.dtype()).reshape([1, tokens, 1]);
+        let mean = hooks.apply(mean_point(layer), hidden.cumsum(1) / count)?;
+        Ok(self.projection.forward(mean))
+    }
+}
+```
+
+## A complete model
+
+To run the experiments of this book on a model of your own, implement `HookedModel`.
+It needs a list of the points and one pass that opens the scope:
+
+```rust
+# use burn::{
+#     module::Module,
+#     nn::{Embedding, Linear},
+#     tensor::backend::Backend,
+# };
+# use transformers::{
+#     CausalLmInput, CausalLmOutput, ForwardOptions, Result,
+#     architecture::HookedModel,
+#     experiment::{ExecutionContext, HiddenTransform, ResidualBlock},
+#     feed_forward::DenseFeedForward,
+#     intervention::{Hooks, Layer, PointInfo, Stack},
+# };
+# type RunningMean<B> = Linear<B>; // stands in for the mixer above
+# type Block<B> = ResidualBlock<B, RunningMean<B>, DenseFeedForward<B>>;
+/// Embedding, blocks, and output matrix. For unpadded prompts only.
+#[derive(Module, Debug)]
+struct RunningMeanLm<B: Backend> {
+    embedding: Embedding<B>,
+    blocks: Vec<Block<B>>,
+    head: Linear<B>,
+}
+
+impl<B: Backend> HookedModel<B> for RunningMeanLm<B> {
+    type Input = CausalLmInput<B>;
+    type Output = CausalLmOutput<B>;
+
+    fn activation_points(&self) -> Result<Vec<PointInfo>> {
+        let mut points = vec![Stack::Decoder.embedding().info()];
+        for (index, block) in self.blocks.iter().enumerate() {
+            points.extend(block.activation_points(Layer::decoder(index)));
+        }
+        Ok(points)
+    }
+
+    /// Returns logits for every position, whatever the options say.
+    fn forward_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        _options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        let [batch, tokens] = input.token_ids.dims();
+        let context = ExecutionContext::contiguous(batch, tokens, &input.token_ids.device())?;
+        hooks.run(self.activation_points()?, |hooks| {
+            let embedded = self.embedding.forward(input.token_ids);
+            let mut hidden = hooks.apply(Stack::Decoder.embedding(), embedded)?;
+            for (index, block) in self.blocks.iter().enumerate() {
+                hidden = block.forward(hidden, &context, Layer::decoder(index), hooks)?;
+            }
+            Ok(CausalLmOutput::from_logits(self.head.forward(hidden)))
+        })
+    }
+}
+```
+
+The loop from [Cache everything](./hooks.md#cache-everything) now runs on this model,
+and so does every other function that asks only for a `HookedModel`. The
+[logit lens](../checkpoints/logit-lens.md) and the
+[patching sweep](../checkpoints/patching.md) also need `StagedModel`, which cuts the
+same pass into its stages.
+
+[custom_composition](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/custom_composition.rs)
+is a runnable program of this kind. It trains a classifier whose blocks have
+different widths.

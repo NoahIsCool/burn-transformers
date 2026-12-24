@@ -1,8 +1,8 @@
 # Backends and features
 
 A Burn *backend* decides where tensors live and how they are computed. Library
-code is generic over the backend `B`; your program picks one, usually with a type
-alias:
+code is generic over the backend `B` ([what `B` means](../getting-started.md#what-b-means));
+your program picks one, usually with a type alias:
 
 ```rust
 use burn::backend::{Autodiff, Flex};
@@ -26,10 +26,20 @@ testing, and with Burn 0.21 it computes some models incorrectly. Use `flex`.
 
 ## Choosing features
 
+These dependencies run checkpoints on an Apple GPU. Name the backend for both crates,
+and add `flex` or `autodiff` to the lists if you also want the CPU or training:
+
 ```toml
-[dependencies]
-burn = { version = "=0.21.0", default-features = false, features = ["std", "metal"] }
-burn-transformers = { git = "https://github.com/NoahIsCool/burn-transformers", rev = "<commit>", default-features = false, features = ["std", "metal", "tokenizers"] }
+[dependencies.burn]
+version = "=0.21.0"
+default-features = false
+features = ["std", "metal"]
+
+[dependencies.burn-transformers]
+git = "https://github.com/NoahIsCool/burn-transformers"
+rev = "<commit>"
+default-features = false
+features = ["std", "metal", "tokenizers"]
 ```
 
 | Feature | Adds |
@@ -58,6 +68,11 @@ B::seed(&device, 1);
 ```
 
 The same seed gives different numbers on different backends.
+
+Burn draws most weights when they are first used, not when the model is created. Run
+the model once before you seed again, create another model, or draw other random
+numbers. A model built with [`init_with`](./initialization.md) draws all its weights
+at once.
 
 ## GPU habits
 

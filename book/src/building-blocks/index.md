@@ -23,5 +23,7 @@ Each page here covers one part of the library and can be read on its own.
 | `HookedModel` | A list of activation points, and a full forward pass with hooks attached | Reading and changing activations |
 | `StagedModel` | The same pass cut into `embed`, `run_layers`, and `normalize` | Moving states between runs, custom heads |
 
-Every causal model implements both, whether you built it or loaded it. Write
-experiments against the traits and they run on all of them.
+Every causal model implements both, whether you built it or loaded it, so an
+experiment written against the traits compiles for all of them. Whether it runs
+depends on the activation points it uses:
+[ask the model](./points.md#asking-the-model) which ones it has.

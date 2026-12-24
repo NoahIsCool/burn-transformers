@@ -24,46 +24,76 @@ let model = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Soft
 # }
 ```
 
-A loaded checkpoint is an `AutoCausalLm`, an enum over the families. Take the
-family's model out, switch it, and put it back:
+This affects `Attention`, `SlidingAttention`, and `AttentionWithOptions` blocks. `Mla`
+always provides patterns. `DifferentialAttention`, `DeltaNet`, and `Mamba2` never do.
+
+> The two modes run different kernels, so results can differ: in the last digits with
+> F32 weights, and visibly with 16-bit weights. Compare an edited run with an unedited
+> run in the **same** mode.
+
+### Patterns of a loaded checkpoint
+
+`load_local` returns a bundle of model, tokenizer, and generation defaults. Take it
+apart, then switch the model. That is an `AutoCausalLm`, an enum over the families:
 
 ```rust
 # use burn::tensor::backend::Backend;
-# use transformers::{AutoCausalLm, attention::AttentionPrecisionMode};
-# fn eager<B: Backend>(model: AutoCausalLm<B>) -> AutoCausalLm<B> {
-let model = match model {
-    AutoCausalLm::Llama(llama) => {
-        AutoCausalLm::Llama(llama.with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax))
-    }
-    other => other, // Gemma and GptOss work the same way
+use transformers::{
+    AutoCausalLm, LoadedModel, LoadedModelParts, ModelTokenizer,
+    attention::AttentionPrecisionMode,
 };
-# model
-# }
+
+/// Takes a loaded checkpoint apart and makes its attention patterns readable.
+fn readable<B: Backend>(
+    loaded: LoadedModel<AutoCausalLm<B>>,
+) -> (AutoCausalLm<B>, Option<ModelTokenizer>) {
+    let LoadedModelParts { model, tokenizer, .. } = loaded.into_named_parts();
+    let mode = AttentionPrecisionMode::EagerFp32Softmax;
+    let model = match model {
+        AutoCausalLm::Llama(llama) => AutoCausalLm::Llama(llama.with_attention_precision(mode)),
+        AutoCausalLm::Gemma(gemma) => AutoCausalLm::Gemma(gemma.with_attention_precision(mode)),
+        AutoCausalLm::Qwen3_5(mut qwen) => {
+            for layer in &mut qwen.model.layers {
+                // DeltaNet blocks have no attention and therefore no pattern.
+                if let Some(attention) = &mut layer.self_attn {
+                    attention.precision_mode = mode;
+                }
+            }
+            AutoCausalLm::Qwen3_5(qwen)
+        }
+        other => other, // see the table
+    };
+    (model, tokenizer)
+}
 ```
 
-GPT-2, GPT-NeoX, and DeepSeek-V2 always provide patterns. Muse Glimmer never does.
+| Family | Patterns |
+| --- | --- |
+| Llama, Gemma, gpt-oss | After `with_attention_precision` on the model |
+| Qwen3.5, Qwen3-MoE, Nemotron-H, T5 | After setting `precision_mode` on each attention layer |
+| DeepSeek-V2 | Always |
+| GPT-2, GPT-NeoX | Always, unless you switch them to `BackendDefault` |
+| Muse Glimmer | Never |
 
-> The two modes run different kernels, so results differ in the last digits.
-> Compare an edited run with an unedited run in the **same** mode.
+[`activation_points()`](./points.md#asking-the-model) tells you whether it worked.
 
 ## Editing a pattern
 
-A pattern is an activation like any other. This makes head 1 attend evenly to
-everything it may see:
+A pattern is an activation like any other, and so are the scores before the softmax.
+Equal scores make head 1 attend evenly to everything it may see:
 
 ```rust
-# use burn::tensor::{Tensor, backend::Backend};
+# use burn::tensor::backend::Backend;
 # use transformers::intervention::{Hooks, Layer};
 # fn uniform<B: Backend>(hooks: &mut Hooks<'_, B>) {
-hooks.edit(Layer::decoder(0).self_attention().pattern().head(1), |pattern| {
-    let allowed = pattern.clone().greater_elem(0.0).float();
-    allowed.clone() / allowed.sum_dim(3) // rows of [batch, 1, query, key] sum to one
+hooks.edit(Layer::decoder(0).self_attention().scores().head(1), |scores| {
+    scores.zeros_like() // the mask and the softmax come after this
 });
 # }
 ```
 
-Rows do not have to sum to one afterwards. Entries that causality or padding
-blocks are set back to zero.
+You can edit `.pattern()` in the same way. Its rows do not have to sum to one
+afterwards. Entries that causality or padding blocks are set back to zero.
 
 ## Changing who may attend
 
@@ -89,11 +119,15 @@ let state = model.run_layers(state, 0..model.num_layers())?;
 # }
 ```
 
-- A block's own policy wins over the policy for the whole pass.
+- A policy for one block wins over the policy for the whole pass.
+- A policy replaces the block's own rule. A sliding-window block with any policy, even
+  `causal()`, sees the whole past.
 - Padding stays blocked whatever the policy says.
 - `AttentionPolicy::causal().with_bias(bias)` adds a tensor to the scores instead
-  of blocking entries.
+  of blocking entries. Differential attention, DeltaNet, and Mamba-2 do not accept a
+  bias.
 - Mixers that process tokens in order, such as DeltaNet and Mamba-2, cannot run
   bidirectionally and return an error.
+- GPT-2 and GPT-NeoX accept no policy and return an error.
 
 For a custom model, `forward_bidirectional` is a shortcut for the first case.

@@ -34,6 +34,10 @@ Replace `<commit>` with a commit hash from `main`. Two details matter:
 - **Turn off Burn's default features.** On GPU backends they enable kernel
   fusion, which changes the backend types.
 
+When you move to a newer commit,
+[MIGRATION.md](https://github.com/NoahIsCool/burn-transformers/blob/main/MIGRATION.md) lists
+what changed.
+
 ## A first experiment
 
 This program builds an untrained two-block model, runs it once, and records the
@@ -47,8 +51,8 @@ use burn::{
 use transformers::{
     CausalLmInput, ForwardOptions, Result,
     architecture::{
-        AttentionSpec, DecoderLayerSpec, DecoderSpec, FeedForwardSpec, HookedModel, MixerSpec,
-        NormPlacement, NormalizationSpec, PositionEncodingSpec, ResidualTopology, RopeScaling,
+        AttentionSpec, DecoderLayerSpec, DecoderSpec, FeedForwardSpec, MixerSpec, NormPlacement,
+        NormalizationSpec, PositionEncodingSpec, ResidualTopology, RopeScaling,
     },
     intervention::{Hooks, Layer},
     models::custom::ModularCausalLm,
@@ -127,6 +131,26 @@ stream*. Because every layer reads from it and writes to it, it is the natural
 place to look at what the model knows so far.
 
 </details>
+
+## What `B` means
+
+`B` stands for the *backend*, the code that runs tensor operations. `Flex<f32, i32>`
+is one that runs on the CPU. `Tensor<B, 3>` is a tensor on that backend with three
+axes, and `Tensor<B, 2, Int>` holds integers. Functions in this book take
+`B: Backend` as a parameter, so they work on every backend.
+
+The [Burn Book](https://burn.dev/books/burn/) teaches a newer version of Burn that
+dropped this parameter. Its ideas carry over, and its code translates like this:
+
+| Burn Book (0.22) | Here (0.21) |
+| --- | --- |
+| `Tensor<2>` | `Tensor<B, 2>` |
+| `struct Probe { linear: Linear }` | `struct Probe<B: Backend> { linear: Linear<B> }` |
+| `let device = Device::flex();` | `type B = Flex<f32, i32>;` and `let device = Default::default();` |
+| `device.autodiff()` turns on gradients | `Autodiff<B>` is the same backend with gradients |
+
+For exact signatures, use the
+[Burn 0.21 reference](https://docs.rs/burn/0.21.0/burn/).
 
 ## Where to go next
 

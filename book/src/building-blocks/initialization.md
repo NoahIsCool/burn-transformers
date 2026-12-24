@@ -1,9 +1,10 @@
 # Initialization
 
 Random starting weights decide how fast a transformer learns, and sometimes
-whether it learns. Burn's defaults suit many networks but not this one: for a small
-language model they give initial logits so large that the first loss is near 250
-instead of about 6.
+whether it learns. Burn's defaults suit many networks, but not a language model that
+reuses its embedding as the output layer (`tie_word_embeddings: true`). Its first
+logits are so large that the loss starts near 250 instead of about 6, measured with
+width 256 and 512 tokens in the vocabulary.
 
 `InitPolicy` states the distribution explicitly. For a model built from a spec,
 use the matching policy:
@@ -41,8 +42,12 @@ let (model, report) = policy.apply(model)?;
 # }
 ```
 
-A name that matches nothing is an error, so a renamed field cannot silently lose
-its initialization. `report` lists every parameter and what happened to it.
+- **Check the report.** A name that matches nothing is an error, but a name that only
+  some blocks use is not. `report` lists every parameter and what happened to it. Every
+  projection that writes to the residual stream should have the role
+  `ResidualProjection`.
+- **An override covers everything below its path.** For Burn's `LayerNorm`, name only
+  the scale, `final_norm.gamma`; otherwise the bias becomes one too.
 
 Two habits make comparisons fair: seed the backend first with `B::seed(&device, 1)`,
 and give every candidate the same policy.

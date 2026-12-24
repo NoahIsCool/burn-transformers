@@ -38,10 +38,11 @@ capture sees the original and the second sees the edit.
 | `observe(point, f)` | Shows it to `f` without storing or changing it |
 | `edit(point, f)` | Replaces it with `f(activation)` |
 | `try_edit(point, f)` | The same, for an `f` that can fail |
-| `replace(point, tensor)` | Replaces it with a tensor you already have |
+| `replace(point, tensor)` | Replaces it with a tensor of the same shape that you already have |
 
 `f` receives only the selected slice, and the rest of the activation stays as it
-was. Its result must have the same shape, dtype, and device.
+was. Its result must have the same shape, dtype, and device. Many checkpoints run in
+16 bits, so convert tensors of your own first, with `direction.cast(x.dtype())`.
 
 ## Recipes
 
@@ -59,8 +60,10 @@ let block = Layer::decoder(2);
 // Silence a head.
 hooks.edit(block.self_attention().head_context().head(0), |x| x.zeros_like());
 
-// Replace a head's output with its average over a dataset.
-hooks.replace(block.self_attention().head_context().head(1), mean);
+// Replace a head's output with its average over a dataset, [1, 1, 1, channel].
+hooks.edit(block.self_attention().head_context().head(1), move |x| {
+    mean.clone().expand(x.dims())
+});
 
 // Clamp one neuron at every token.
 hooks.edit(block.mlp_activation().channels(17..18), |x| x.clamp_max(1.0));
@@ -78,6 +81,65 @@ hooks.edit(block.mlp_output(), |x| x.clone() + adapter.forward(x));
 
 The last recipe borrows `adapter`. If you want to train it, keep the adapter and
 the model together in one Burn module ([Fine-tuning](../fine-tuning.md)).
+
+<details>
+<summary>Borrowing in a hook</summary>
+
+A hook may borrow your data for as long as the `Hooks` value lives. A function that
+adds such a hook has to say so with a lifetime:
+
+```rust
+# use burn::{nn::Linear, tensor::backend::Backend};
+# use transformers::intervention::{Hooks, Layer};
+fn add_adapter<'a, B: Backend>(hooks: &mut Hooks<'a, B>, adapter: &'a Linear<B>) {
+    hooks.edit(Layer::decoder(2).mlp_output(), |x| x.clone() + adapter.forward(x));
+}
+```
+
+A closure that owns what it uses needs no lifetime. Write `move` in front of it.
+
+</details>
+
+## Averages over many runs
+
+`observe` shows an activation to your code without storing it. That is how you
+collect a statistic over more data than fits in memory. This computes the average
+output of one head, the `mean` in the recipe above:
+
+```rust
+# use burn::tensor::{Tensor, backend::Backend};
+# use transformers::{
+#     CausalLmInput, CausalLmOutput, ForwardOptions, Result, architecture::HookedModel,
+#     intervention::{Hooks, Layer},
+# };
+/// Average output of head 1 in block 2, `[1, 1, 1, channel]`; `None` without batches.
+fn mean_output<B: Backend, M>(
+    model: &M,
+    batches: Vec<CausalLmInput<B>>,
+) -> Result<Option<Tensor<B, 4>>>
+where
+    M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>>,
+{
+    let head = Layer::decoder(2).self_attention().head_context().head(1);
+    let count = batches.len() as f64;
+    let mut sum: Option<Tensor<B, 4>> = None;
+    for batch in batches {
+        let mut hooks = Hooks::new();
+        hooks.observe(&head, |x| {
+            let mean = x.mean_dim(0).mean_dim(2);
+            sum = Some(match sum.take() {
+                Some(total) => total + mean,
+                None => mean,
+            });
+        });
+        model.forward_with_hooks(batch, &ForwardOptions::default(), &mut hooks)?;
+    }
+    Ok(sum.map(|total| total / count))
+}
+```
+
+Every batch counts the same here, and padded tokens are included. Use batches of one
+size without padding, or weight them yourself.
 
 ## Cache everything
 
