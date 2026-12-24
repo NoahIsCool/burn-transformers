@@ -17,6 +17,15 @@
 //! separation makes malformed artifacts fail before expensive model allocations
 //! occur and avoids staging the complete checkpoint in host memory.
 //!
+//! # Where a checkpoint may live
+//!
+//! A checkpoint root is any local folder, including a snapshot folder of the
+//! Hugging Face cache, which [`HubCache`] finds by repository name. All readers
+//! share one rule for symbolic links: they may lead anywhere below the root
+//! and, in a cache snapshot (`models--…/snapshots/<commit>`), to a file in the
+//! `blobs` folder of the same `models--…` folder. Any other target is
+//! [`CheckpointError::PathEscapesRoot`].
+//!
 //! # Loading a concrete family
 //!
 //! [`crate::models::AutoCausalLm`] chooses the family from `config.json`. When
@@ -75,9 +84,11 @@
 pub(crate) mod accounting;
 mod artifact;
 mod budget;
+pub(crate) mod containment;
 mod dtype;
 mod error;
 mod hazard;
+mod hub;
 mod layout;
 mod lexical;
 mod mapping;
@@ -97,6 +108,8 @@ pub(crate) use budget::require_source_tensors;
 pub use dtype::TensorDType;
 pub use error::{CheckpointError, Result};
 pub use hazard::{RangeHazard, RangeHazardPolicy, check_range_hazards};
+pub(crate) use hub::{EnclosingSnapshot, enclosing_snapshot};
+pub use hub::{HubCache, HubSnapshot};
 pub(crate) use mapping::build_load_plan_with_index_total_size_policy;
 pub use mapping::{
     ExpectedTensor, KeyMatcher, LoadPlan, MappingPlan, PlannedSource, PlannedTensor,

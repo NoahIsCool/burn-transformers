@@ -6,23 +6,23 @@
 //! seeks directly to each requested interval. The default local source never maps
 //! or buffers a complete shard: it owns one file handle and returns one payload.
 //!
-//! Checkpoint directories are an untrusted boundary. Shard paths are canonicalized
-//! again at open time to prevent a replaced symlink from escaping the repository
-//! after discovery. File and header lengths are also compared with pass one. A
+//! Checkpoint directories are an untrusted boundary. The shared containment rule
+//! (`checkpoint::containment`) is applied again at open time, so a symlink replaced
+//! after discovery cannot redirect a read: the shard's name must still lead to the
+//! inventoried file. File and header lengths are also compared with pass one. A
 //! same-size in-place weight mutation is intentionally treated like any other
 //! local file mutation; provenance hashes, recorded by the caller's acceptance
 //! manifest, are the mechanism for cryptographic identity.
 
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{Read, Seek, SeekFrom},
+    path::Path,
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 
 use super::super::{
     CheckpointError, CheckpointManifest, PlannedSource, Result, TensorDType, TensorInventory,
+    containment::{OpenFault, ReopenFault, reopen_contained},
     layout::{element_count, tensor_file_offset},
 };
 
@@ -219,49 +219,10 @@ impl<'a> LocalShardSource<'a> {
                 reason: "plan references a shard absent from the manifest".into(),
             }
         })?;
-        let canonical =
-            fs::canonicalize(&shard.path).map_err(|error| CheckpointError::ArtifactChanged {
-                path: shard.path.clone(),
-                reason: format!("cannot canonicalize shard: {error}"),
-            })?;
-        if canonical != shard.path || !canonical.starts_with(&self.manifest.root) {
-            return Err(CheckpointError::ArtifactChanged {
-                path: shard.path.clone(),
-                reason: format!("canonical path is now `{}`", canonical.display()),
-            });
-        }
-
-        let path_metadata =
-            fs::symlink_metadata(&canonical).map_err(|error| CheckpointError::ArtifactChanged {
-                path: canonical.clone(),
-                reason: format!("cannot inspect shard path without following links: {error}"),
-            })?;
-        if path_metadata.file_type().is_symlink() || !path_metadata.is_file() {
-            return Err(CheckpointError::ArtifactChanged {
-                path: canonical.clone(),
-                reason: "shard path is no longer a regular non-symlink file".into(),
-            });
-        }
-        let mut file = File::open(&canonical)
-            .map_err(|error| CheckpointError::io("open checkpoint shard", &canonical, error))?;
-        let opened_metadata = file
-            .metadata()
-            .map_err(|error| CheckpointError::io("inspect checkpoint shard", &canonical, error))?;
-        if !opened_metadata.is_file() {
-            return Err(CheckpointError::ArtifactChanged {
-                path: canonical.clone(),
-                reason: "opened shard is no longer a regular file".into(),
-            });
-        }
-        #[cfg(unix)]
-        if path_metadata.dev() != opened_metadata.dev()
-            || path_metadata.ino() != opened_metadata.ino()
-        {
-            return Err(CheckpointError::ArtifactChanged {
-                path: canonical.clone(),
-                reason: "shard path changed between no-follow inspection and open".into(),
-            });
-        }
+        let canonical = shard.path.clone();
+        let (mut file, opened_metadata) =
+            reopen_contained(&self.manifest.root, relative_path, &canonical)
+                .map_err(|fault| reopen_error(&canonical, fault))?;
         let current_bytes = opened_metadata.len();
         if current_bytes != shard.file_bytes {
             return Err(CheckpointError::ArtifactChanged {
@@ -450,6 +411,38 @@ struct OpenShard {
     file: File,
     /// Absolute byte offset immediately after the SafeTensors header.
     data_start: u64,
+}
+
+/// Explains why an inventoried file could not be opened again.
+fn reopen_error(path: &Path, fault: ReopenFault) -> CheckpointError {
+    let changed = |reason: String| CheckpointError::ArtifactChanged {
+        path: path.to_path_buf(),
+        reason,
+    };
+    match fault {
+        ReopenFault::Unresolved(error) => changed(format!("cannot canonicalize shard: {error}")),
+        ReopenFault::Moved { canonical } => {
+            changed(format!("canonical path is now `{}`", canonical.display()))
+        }
+        ReopenFault::Open(OpenFault::Inspect(error)) => changed(format!(
+            "cannot inspect shard path without following links: {error}"
+        )),
+        ReopenFault::Open(OpenFault::NotRegular) => {
+            changed("shard path is no longer a regular non-symlink file".into())
+        }
+        ReopenFault::Open(OpenFault::Open(error)) => {
+            CheckpointError::io("open checkpoint shard", path, error)
+        }
+        ReopenFault::Open(OpenFault::InspectOpened(error)) => {
+            CheckpointError::io("inspect checkpoint shard", path, error)
+        }
+        ReopenFault::Open(OpenFault::OpenedNotRegular) => {
+            changed("opened shard is no longer a regular file".into())
+        }
+        ReopenFault::Open(OpenFault::Replaced) => {
+            changed("shard path changed between no-follow inspection and open".into())
+        }
+    }
 }
 
 /// Revalidates a mutable public load-plan source against immutable discovery data.

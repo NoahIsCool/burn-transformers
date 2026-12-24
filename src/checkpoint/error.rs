@@ -108,12 +108,16 @@ pub enum CheckpointError {
         /// Security rule that rejected it.
         reason: &'static str,
     },
-    /// A lexically safe path resolved outside the canonical repository root.
+    /// A lexically safe path led, through symbolic links, to a file the checkpoint may not use.
+    ///
+    /// Links may lead anywhere below the root and, when the root is a Hugging
+    /// Face cache snapshot (`models--…/snapshots/<commit>`), to a file in the
+    /// `blobs` folder of the same `models--…` folder.
     #[error("checkpoint path `{path}` resolves outside repository root `{root}`")]
     PathEscapesRoot {
         /// Canonical repository root.
         root: PathBuf,
-        /// Canonical candidate path.
+        /// First location outside the permitted folders.
         path: PathBuf,
     },
     /// A configured metadata limit was exceeded.

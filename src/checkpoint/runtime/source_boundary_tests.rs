@@ -1,6 +1,6 @@
 //! Checks descriptor integrity, shard replacement, and bounded source reads.
 
-use std::io::Write;
+use std::{fs, io::Write};
 
 use tempfile::TempDir;
 

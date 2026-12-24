@@ -28,14 +28,11 @@
 
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
+    fs,
     io::Read,
     path::{Component, Path},
     sync::atomic::{AtomicUsize, Ordering},
 };
-
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -48,6 +45,7 @@ use super::{
 use crate::checkpoint::{
     CheckpointManifest, LoadPlan, PlannedSource, PlannedTensor, PlannedTransform,
     artifact::deserialize_unique_map,
+    containment::{OpenFault, ReopenFault, reopen_contained},
     lexical::{canonical_components, is_lowercase_sha256, lexical_path_violation, spell_lower_hex},
 };
 
@@ -614,6 +612,42 @@ fn hash_source(hasher: &mut Sha256, source: &PlannedSource) {
     hasher.update(source.data_offsets[1].to_le_bytes());
 }
 
+/// Explains why an inventoried shard could not be opened again for hashing.
+fn reopen_error(
+    shard: &crate::checkpoint::ShardInventory,
+    fault: ReopenFault,
+) -> QuantizationError {
+    let io = |operation: &'static str, source| QuantizationError::ArtifactIo {
+        operation,
+        path: shard.path.clone(),
+        source,
+    };
+    let invalid = |problem: &str| QuantizationError::InvalidProvenance {
+        reason: format!("checkpoint shard `{}` {problem}", shard.relative_path),
+    };
+    match fault {
+        ReopenFault::Unresolved(source) => {
+            io("canonicalize checkpoint shard for provenance", source)
+        }
+        ReopenFault::Moved { .. } => invalid("resolves outside its discovered canonical path"),
+        ReopenFault::Open(OpenFault::Inspect(source)) => {
+            io("inspect checkpoint shard for provenance", source)
+        }
+        ReopenFault::Open(OpenFault::NotRegular | OpenFault::OpenedNotRegular) => {
+            invalid("is not a regular non-symlink file")
+        }
+        ReopenFault::Open(OpenFault::Open(source)) => {
+            io("open checkpoint shard for provenance", source)
+        }
+        ReopenFault::Open(OpenFault::InspectOpened(source)) => {
+            io("inspect opened checkpoint shard for provenance", source)
+        }
+        ReopenFault::Open(OpenFault::Replaced) => {
+            invalid("changed between path inspection and open")
+        }
+    }
+}
+
 /// Hashes one complete shard after path, inode, and length revalidation.
 ///
 /// Returns `Ok(None)` when `cancellation` fires before a read: an earlier shard
@@ -627,56 +661,10 @@ fn hash_shard(
     cancellation: Cancellation<'_>,
     stats: &mut ProvenanceHashStats,
 ) -> Result<Option<BurnpackShardProvenance>> {
-    let canonical =
-        fs::canonicalize(&shard.path).map_err(|source| QuantizationError::ArtifactIo {
-            operation: "canonicalize checkpoint shard for provenance",
-            path: shard.path.clone(),
-            source,
-        })?;
-    if canonical != shard.path || !canonical.starts_with(&manifest.root) {
-        return Err(QuantizationError::InvalidProvenance {
-            reason: format!(
-                "checkpoint shard `{}` resolves outside its discovered canonical path",
-                shard.relative_path
-            ),
-        });
-    }
-    let path_metadata =
-        fs::symlink_metadata(&canonical).map_err(|source| QuantizationError::ArtifactIo {
-            operation: "inspect checkpoint shard for provenance",
-            path: canonical.clone(),
-            source,
-        })?;
-    if path_metadata.file_type().is_symlink() || !path_metadata.is_file() {
-        return Err(QuantizationError::InvalidProvenance {
-            reason: format!(
-                "checkpoint shard `{}` is not a regular non-symlink file",
-                shard.relative_path
-            ),
-        });
-    }
-    let mut file = File::open(&canonical).map_err(|source| QuantizationError::ArtifactIo {
-        operation: "open checkpoint shard for provenance",
-        path: canonical.clone(),
-        source,
-    })?;
-    let opened_metadata = file
-        .metadata()
-        .map_err(|source| QuantizationError::ArtifactIo {
-            operation: "inspect opened checkpoint shard for provenance",
-            path: canonical.clone(),
-            source,
-        })?;
-    #[cfg(unix)]
-    if path_metadata.dev() != opened_metadata.dev() || path_metadata.ino() != opened_metadata.ino()
-    {
-        return Err(QuantizationError::InvalidProvenance {
-            reason: format!(
-                "checkpoint shard `{}` changed between path inspection and open",
-                shard.relative_path
-            ),
-        });
-    }
+    let canonical = shard.path.clone();
+    let (mut file, opened_metadata) =
+        reopen_contained(&manifest.root, &shard.relative_path, &canonical)
+            .map_err(|fault| reopen_error(shard, fault))?;
     if opened_metadata.len() != shard.file_bytes {
         return Err(QuantizationError::CheckpointProvenanceLengthMismatch {
             shard: shard.relative_path.clone(),

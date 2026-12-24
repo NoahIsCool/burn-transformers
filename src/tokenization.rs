@@ -118,6 +118,7 @@ use tokenizers::{
 use crate::{
     CausalLmInput, Error, Result,
     architecture::{TokenMask, bool_tensor_from_values},
+    checkpoint::containment::{ContainmentError, read_resolved, resolve_contained},
 };
 
 // Submodules document themselves with `//!`; an outer `///` here would make
@@ -145,6 +146,8 @@ use vocabulary::{declared_special_id, id_fits_vocabulary, reconcile_special_id};
 const MAX_TOKENIZER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum accepted auxiliary metadata file size in bytes.
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+/// Reported when the shared containment rule refuses a tokenizer artifact.
+const ESCAPING_SYMLINK: &str = "artifact symlink escapes the canonical tokenizer root";
 /// Marker appended to the final message when it is rendered as an open prefix.
 ///
 /// The same text Hugging Face uses; rendering is cut at its last occurrence.
@@ -681,7 +684,8 @@ impl LocalTokenizer {
                 path: root.join("tokenizer.json"),
                 reason: "required tokenizer artifact is missing".into(),
             })?;
-        let mut tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|error| {
+        let serialized = read_bounded(&tokenizer_path, MAX_TOKENIZER_BYTES)?;
+        let mut tokenizer = Tokenizer::from_bytes(&serialized).map_err(|error| {
             Error::Tokenizer(format!(
                 "failed to decode {}: {error}",
                 tokenizer_path.display()
@@ -1067,6 +1071,8 @@ fn is_absent(path: &Path) -> bool {
 
 /// Resolves an artifact path relative to `root` and ensures symlinks cannot escape it.
 ///
+/// Links follow the shared containment rule of every checkpoint reader: below
+/// the root or, in a Hugging Face cache snapshot, into its repository's `blobs`.
 /// Returns `None` only for an absent optional artifact; the resolved file
 /// must be a regular file of at most `maximum_bytes`.
 fn contained_file(
@@ -1079,19 +1085,21 @@ fn contained_file(
     if !required && is_absent(&candidate) {
         return Ok(None);
     }
-    let canonical = match candidate.canonicalize() {
+    let canonical = match resolve_contained(root, name) {
         Ok(path) => path,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound && !required => {
+        Err(ContainmentError::Unresolved { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound && !required =>
+        {
             return Ok(None);
         }
-        Err(source) => return Err(Error::io(candidate, source)),
+        Err(ContainmentError::Unresolved { path, source }) => return Err(Error::io(path, source)),
+        Err(ContainmentError::Escapes { .. }) => {
+            return Err(Error::Artifact {
+                path: candidate,
+                reason: ESCAPING_SYMLINK.into(),
+            });
+        }
     };
-    if !canonical.starts_with(root) {
-        return Err(Error::Artifact {
-            path: candidate,
-            reason: "artifact symlink escapes the canonical tokenizer root".into(),
-        });
-    }
     let metadata = canonical
         .metadata()
         .map_err(|source| Error::io(&canonical, source))?;
@@ -1118,10 +1126,22 @@ fn read_optional_json(root: &Path, name: &str) -> Result<Option<Value>> {
     let Some(path) = contained_file(root, name, false, MAX_METADATA_BYTES)? else {
         return Ok(None);
     };
-    let bytes = fs::read(&path).map_err(|source| Error::io(&path, source))?;
+    let bytes = read_bounded(&path, MAX_METADATA_BYTES)?;
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|source| Error::json(path, source))
+}
+
+/// Reads a resolved artifact whole, refusing one that was replaced or grew past its limit.
+fn read_bounded(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>> {
+    let bytes = read_resolved(path, maximum_bytes).map_err(|source| Error::io(path, source))?;
+    if bytes.len() as u64 > maximum_bytes {
+        return Err(Error::Artifact {
+            path: path.to_path_buf(),
+            reason: format!("artifact exceeds safety limit {maximum_bytes} while being read"),
+        });
+    }
+    Ok(bytes)
 }
 
 /// Combines permissive Hugging Face JSON shapes into a stable metadata schema.

@@ -42,8 +42,9 @@
 //! of the selected architecture contract and shared checkpoint planner.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -54,8 +55,9 @@ use crate::{
     Error, GenerationConfig, LoadedModel, ModelSourceMetadata, ModelTokenizer, Result,
     SamplingStrategy,
     checkpoint::{
-        CheckpointManifest, ExecutionOutcome, LoadOptions, LoadPlan, TensorSink,
-        execute_local_load_plan,
+        CheckpointManifest, EnclosingSnapshot, ExecutionOutcome, LoadOptions, LoadPlan, TensorSink,
+        containment::{ContainmentError, read_resolved, resolve_contained},
+        enclosing_snapshot, execute_local_load_plan,
         quantization::{
             AuditedQuantizedExecutionOutcome, QuantizedBurnpackArtifact,
             execute_local_quantized_load_plan_audited,
@@ -114,6 +116,10 @@ pub struct AutoLoadOptions {
     /// Optional packed weight sidecar; relative paths resolve below the model root.
     pub quantized_burnpack: Option<PathBuf>,
     /// Optional upstream repository recorded in [`ModelSourceMetadata`].
+    ///
+    /// When neither this nor [`Self::revision`] is set, a model loaded from a
+    /// Hugging Face cache snapshot records the repository and commit that the
+    /// cache folders name.
     pub repository: Option<String>,
     /// Optional immutable upstream revision recorded in source metadata.
     pub revision: Option<String>,
@@ -140,12 +146,19 @@ impl<B: Backend> AutoCausalLm<B> {
     /// The method never contacts a model hub. Configuration, tokenizer, and all
     /// SafeTensors files must already exist below `root`. It returns a
     /// [`LoadedModel`] only after the load report has no unexplained mismatch.
+    ///
+    /// `root` may be a snapshot folder of the Hugging Face cache, which
+    /// [`HubCache`](crate::checkpoint::HubCache) finds by repository name. Its
+    /// files are links into the `blobs` folder of the same repository, the one
+    /// place outside `root` that links may lead to; [`LoadedModel::source`]
+    /// then names the repository and commit even if `options` do not.
     pub fn load_local(
         root: impl AsRef<Path>,
         options: &AutoLoadOptions,
         device: &B::Device,
     ) -> Result<LoadedModel<Self>> {
         let (root, json) = read_required_config(root.as_ref())?;
+        let options = &*with_snapshot_identity(&root, options);
         let model_type = detect_model_type(&json)?;
         validate_causal_options(&model_type, options)?;
         Self::load_registered_family(&model_type, &root, &json, options, device)
@@ -308,6 +321,7 @@ impl<B: Backend> AutoSeq2SeqLm<B> {
             )));
         }
         let (root, json) = read_required_config(root.as_ref())?;
+        let options = &*with_snapshot_identity(&root, options);
         let model_type = detect_model_type(&json)?;
         if model_type != "t5" {
             return Err(Error::UnsupportedArchitecture(format!(
@@ -354,6 +368,32 @@ impl<B: Backend> AutoSeq2SeqLm<B> {
     }
 }
 
+/// Completes the options with the repository and commit that a cache snapshot names.
+///
+/// The folders of the Hugging Face cache state both. They are recorded unless
+/// the options name either one: a caller who states only one of them describes
+/// something else than the snapshot, so the other stays open instead of being
+/// mixed in. Like options set by hand, they are labels, not proof of content;
+/// a policy that depends on them (Nemotron-H's pinned index accounting) also
+/// checks the digests of the files it was reviewed for.
+fn with_snapshot_identity<'a>(
+    root: &Path,
+    options: &'a AutoLoadOptions,
+) -> Cow<'a, AutoLoadOptions> {
+    if options.repository.is_some() || options.revision.is_some() {
+        return Cow::Borrowed(options);
+    }
+    let snapshot = enclosing_snapshot(root);
+    match snapshot.as_ref().and_then(EnclosingSnapshot::identity) {
+        Some((repository, revision)) => Cow::Owned(AutoLoadOptions {
+            repository: Some(repository),
+            revision: Some(revision.to_owned()),
+            ..options.clone()
+        }),
+        None => Cow::Borrowed(options),
+    }
+}
+
 /// Builds validated source metadata before expensive tensor materialization.
 fn source_metadata(
     root: &Path,
@@ -390,13 +430,16 @@ fn read_required_config(root: &Path) -> Result<(PathBuf, String)> {
                 reason: "required config.json was not resolved".into(),
             }
         })?;
-    let json = fs::read_to_string(&path).map_err(|source| Error::io(&path, source))?;
-    if json.len() as u64 > MAX_CONFIG_BYTES {
+    let bytes =
+        read_resolved(&path, MAX_CONFIG_BYTES).map_err(|source| Error::io(&path, source))?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
         return Err(Error::Artifact {
             path,
             reason: format!("config exceeds {MAX_CONFIG_BYTES} bytes while being read"),
         });
     }
+    let json = String::from_utf8(bytes)
+        .map_err(|error| Error::io(&path, io::Error::new(io::ErrorKind::InvalidData, error)))?;
     Ok((root, json))
 }
 
@@ -764,7 +807,8 @@ fn read_generation_config(root: &Path) -> Result<Option<LocalGenerationConfig>> 
     else {
         return Ok(None);
     };
-    let bytes = fs::read(&path).map_err(|source| Error::io(&path, source))?;
+    let bytes = read_resolved(&path, MAX_GENERATION_CONFIG_BYTES)
+        .map_err(|source| Error::io(&path, source))?;
     if bytes.len() as u64 > MAX_GENERATION_CONFIG_BYTES {
         return Err(Error::Artifact {
             path,
@@ -779,6 +823,9 @@ fn read_generation_config(root: &Path) -> Result<Option<LocalGenerationConfig>> 
 }
 
 /// Resolves one fixed child path and enforces containment, type, and byte limits.
+///
+/// Links follow the shared containment rule of every checkpoint reader: below
+/// the root or, in a Hugging Face cache snapshot, into its repository's `blobs`.
 fn contained_regular_file(
     root: &Path,
     name: &str,
@@ -788,18 +835,21 @@ fn contained_regular_file(
     let canonical_root = root
         .canonicalize()
         .map_err(|source| Error::io(root, source))?;
-    let supplied = canonical_root.join(name);
-    let path = match supplied.canonicalize() {
+    let path = match resolve_contained(&canonical_root, name) {
         Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => return Ok(None),
-        Err(error) => return Err(Error::io(supplied, error)),
+        Err(ContainmentError::Unresolved { source, .. })
+            if source.kind() == io::ErrorKind::NotFound && !required =>
+        {
+            return Ok(None);
+        }
+        Err(ContainmentError::Unresolved { path, source }) => return Err(Error::io(path, source)),
+        Err(ContainmentError::Escapes { location }) => {
+            return Err(Error::Artifact {
+                path: location,
+                reason: format!("{name} resolves outside the model source root"),
+            });
+        }
     };
-    if !path.starts_with(&canonical_root) {
-        return Err(Error::Artifact {
-            path,
-            reason: format!("{name} resolves outside the model source root"),
-        });
-    }
     let metadata = fs::metadata(&path).map_err(|source| Error::io(&path, source))?;
     if !metadata.is_file() {
         return Err(Error::Artifact {

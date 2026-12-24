@@ -6,13 +6,15 @@
 //! rejection, and contiguous non-overlapping ranges make the inventory safe to
 //! consume before expensive backend allocation.
 //!
-//! Index paths remain inside the canonical local root. Index aliases and defective
-//! byte-total exceptions require explicit architecture policy; matching names or
+//! Every file is reached through the shared containment rule, so index paths and
+//! links remain inside the canonical local root (or, for a Hugging Face cache
+//! snapshot, its repository's own `blobs`). Index aliases and defective byte-total
+//! exceptions require explicit architecture policy; matching names or
 //! total element counts alone never establish compatible tensor wiring.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::{ErrorKind, Read},
     path::{Component, Path, PathBuf},
 };
@@ -24,6 +26,7 @@ use super::{
     ArtifactSelection, CheckpointError, IndexAliasSizeAccounting, IndexTensorAlias, LoadOptions,
     Result, TensorDType,
     accounting::{IndexTotalSizeEvidence, PinnedControlFile, PinnedIndexTotalSizePolicy},
+    containment::{ContainmentError, open_resolved, resolve_contained},
     layout::{
         DataSectionError, TilingError, data_section, element_count, tensor_file_offset,
         validate_contiguous_tiling,
@@ -671,8 +674,7 @@ fn read_pinned_control_identity(
     expected: &PinnedControlFile,
 ) -> Result<(u64, String)> {
     let path = resolve_local_file(root, &expected.relative_path, "checkpoint control file")?;
-    let file = File::open(&path)
-        .map_err(|error| CheckpointError::io("open checkpoint control file", &path, error))?;
+    let (file, _) = open_artifact(&path, "open checkpoint control file")?;
     let read_limit = expected.bytes.saturating_add(1);
     let capacity = usize::try_from(read_limit).map_err(|_| CheckpointError::LimitExceeded {
         kind: "pinned control-file byte",
@@ -728,21 +730,23 @@ pub(super) fn validated_index_alias_policy(
 
 // Portable paths and bounded SafeTensors metadata validation.
 
-/// Resolves an untrusted relative filename to a regular file inside the root.
+/// Resolves an untrusted relative filename to a regular file the root may use.
 ///
-/// Canonical containment rejects symlink escapes after the portable path check.
-/// The runtime source repeats containment checks when opening payloads.
+/// After the portable path check, the shared containment rule
+/// ([`resolve_contained`]) follows links: they may lead only below the root or,
+/// in a Hugging Face cache snapshot, into the `blobs` folder of the same
+/// repository. The runtime source repeats the rule when opening payloads.
 fn resolve_local_file(root: &Path, untrusted: &str, kind: &'static str) -> Result<PathBuf> {
     validate_relative_path(untrusted)?;
-    let joined = root.join(untrusted);
-    let canonical = fs::canonicalize(&joined)
-        .map_err(|error| CheckpointError::io("canonicalize checkpoint artifact", &joined, error))?;
-    if !canonical.starts_with(root) {
-        return Err(CheckpointError::PathEscapesRoot {
+    let canonical = resolve_contained(root, untrusted).map_err(|error| match error {
+        ContainmentError::Unresolved { path, source } => {
+            CheckpointError::io("canonicalize checkpoint artifact", path, source)
+        }
+        ContainmentError::Escapes { location } => CheckpointError::PathEscapesRoot {
             root: root.to_path_buf(),
-            path: canonical,
-        });
-    }
+            path: location,
+        },
+    })?;
     let metadata = fs::metadata(&canonical)
         .map_err(|error| CheckpointError::io("inspect checkpoint artifact", &canonical, error))?;
     if !metadata.is_file() {
@@ -756,6 +760,11 @@ fn resolve_local_file(root: &Path, untrusted: &str, kind: &'static str) -> Resul
         });
     }
     Ok(canonical)
+}
+
+/// Opens a resolved artifact, refusing a path that was replaced since its resolution.
+fn open_artifact(path: &Path, operation: &'static str) -> Result<(File, Metadata)> {
+    open_resolved(path).map_err(|fault| CheckpointError::io(operation, path, fault.into_io()))
 }
 
 /// Rejects absolute, parent, drive-prefixed, NUL, and nonportable artifact paths.
@@ -813,12 +822,8 @@ fn inspect_shard(
     path: PathBuf,
     options: &LoadOptions,
 ) -> Result<ShardInventory> {
-    let mut file = File::open(&path)
-        .map_err(|error| CheckpointError::io("open SafeTensors shard", &path, error))?;
-    let file_bytes = file
-        .metadata()
-        .map_err(|error| CheckpointError::io("inspect SafeTensors shard", &path, error))?
-        .len();
+    let (mut file, metadata) = open_artifact(&path, "open SafeTensors shard")?;
+    let file_bytes = metadata.len();
     if file_bytes < 8 {
         return Err(CheckpointError::TruncatedFile {
             path,
@@ -1271,12 +1276,8 @@ where
 /// The reader allows at most one byte beyond the configured bound to detect a file
 /// that grows after its initial metadata check; such growth is rejected.
 fn read_index(path: &Path, options: &LoadOptions) -> Result<RawIndexDocument> {
-    let file = File::open(path)
-        .map_err(|error| CheckpointError::io("open checkpoint index", path, error))?;
-    let size = file
-        .metadata()
-        .map_err(|error| CheckpointError::io("inspect checkpoint index", path, error))?
-        .len();
+    let (file, metadata) = open_artifact(path, "open checkpoint index")?;
+    let size = metadata.len();
     if size > options.limits.max_index_bytes {
         return Err(CheckpointError::LimitExceeded {
             kind: "checkpoint index byte",
