@@ -5,6 +5,24 @@ selection, or inserted module. Models and learned additions remain ordinary
 Burn `Module` values. Read the [activation guide](../EXPERIMENTS.md) and
 [training guide](../TRAINING.md) for the shared interface and training contracts.
 
+## Follow the guide
+
+[guide](guide/main.rs) is the project behind the book's
+[Basic Workflow](../book/src/basic-workflow/README.md):
+train a two-block transformer on repeated sequences, then find, test, and use the
+induction heads it learned. It needs no download and takes under a minute.
+
+```sh
+cargo run --release --locked --features autodiff --example guide
+```
+
+| Example | What it shows | Run with |
+| --- | --- | --- |
+| [Guide](guide/main.rs) | Data, model, training loop, attention patterns, ablation, patching, probes, records, and cached generation. | `--features autodiff --example guide` |
+| [Compare mixers](compare_mixers.rs) | Swap one `MixerSpec` and train each variant on the same task (about two minutes). | `--features autodiff --example compare_mixers` |
+| [Logit lens](logit_lens.rs) | Read a prediction after every block of any local causal checkpoint. | `--features tokenizers --example logit_lens -- MODEL_DIR` |
+| [Steering](steering.rs) | Build a contrastive steering vector and generate with it on any local causal checkpoint. | `--features tokenizers --example steering -- MODEL_DIR` |
+
 ## Start small
 
 These examples require no downloads and train on Flex CPU. The tasks are

@@ -147,6 +147,10 @@ name = "clock_and_pizza_train"
 required-features = ["std", "flex", "autodiff"]
 
 [[example]]
+name = "compare_mixers"
+required-features = ["std", "flex", "autodiff"]
+
+[[example]]
 name = "custom_composition"
 required-features = ["std", "flex"]
 
@@ -175,7 +179,16 @@ name = "grokking_train"
 required-features = ["std", "flex", "autodiff"]
 
 [[example]]
+name = "guide"
+path = "examples/guide/main.rs"
+required-features = ["std", "flex", "autodiff"]
+
+[[example]]
 name = "llama_generate"
+required-features = ["std", "flex", "tokenizers"]
+
+[[example]]
+name = "logit_lens"
 required-features = ["std", "flex", "tokenizers"]
 
 [[example]]
@@ -189,6 +202,10 @@ required-features = ["std", "metal", "chat-templates"]
 [[example]]
 name = "qwen_prefix"
 required-features = ["std", "flex"]
+
+[[example]]
+name = "steering"
+required-features = ["std", "flex", "tokenizers"]
 
 [[example]]
 name = "t5_classifier"

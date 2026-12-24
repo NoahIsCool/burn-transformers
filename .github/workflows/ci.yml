@@ -367,6 +367,8 @@ jobs:
       - name: Run download-free examples
         run: |
           run() { cargo run --release --locked --no-default-features --features "$CPU_FEATURES" --example "$@"; }
+          run guide
+          run compare_mixers -- attention
           run activation_workbench
           run attention_head_attribution
           run custom_composition
