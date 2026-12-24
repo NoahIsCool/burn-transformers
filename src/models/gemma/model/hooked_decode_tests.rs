@@ -78,7 +78,7 @@ fn half_precision_hooks_conform() {
     ];
     for variant in GemmaVariant::ALL {
         let model = tiny_model(variant, 43);
-        let case = HookCase::new(&rows, 4).chunked(3).with_tolerance(0.25);
+        let case = HookCase::new(&rows, 4).chunked(3);
         assert_half_precision_hooks_conform(&model, &case);
     }
 }

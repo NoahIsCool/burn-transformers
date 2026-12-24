@@ -897,8 +897,10 @@ impl ModuleMapper<TestBackend> for Cast {
     }
 }
 
-/// Asserts the contract for F16 and BF16 copies of the model, up to the case's tolerance.
+/// Asserts the contract for F16 and BF16 copies of the model, up to eight units of rounding.
 ///
+/// Both evaluation orders round every result to the narrow type, which nearly always
+/// gives the same number: on x86-64 and on AArch64 the tiny models agree bit for bit.
 /// Every activation must keep the dtype that it has in the stateless pass, also
 /// where the hook engine fills in zeros for tokens and keys that a pass lacks.
 pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<TestBackend>>(
@@ -906,6 +908,8 @@ pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<T
     case: &HookCase,
 ) {
     for dtype in [DType::F16, DType::BF16] {
+        let unit = dtype.finfo().unwrap().epsilon as f32;
+        let case = &case.clone().with_tolerance(8.0 * unit);
         let model = model.clone().map(&mut Cast(dtype));
         let catalog = model.cached_activation_points().unwrap();
         assert_captures_conform(&model, case, &catalog);
