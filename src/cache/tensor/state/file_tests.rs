@@ -193,8 +193,10 @@ fn files_hold_the_retained_tokens_in_order() {
             let tensor = file.tensor(name).expect("tensor");
             let values: Vec<f32> = tensor
                 .data()
-                .chunks_exact(4)
-                .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four bytes")))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&bytes| f32::from_le_bytes(bytes))
                 .collect();
             (tensor.shape().to_vec(), values)
         };
