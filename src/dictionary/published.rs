@@ -459,7 +459,8 @@ pub enum OutputNorm {
     /// The model normalizes first and then emits `attention_output` and
     /// `mlp_output`, so the points are what the residual stream receives.
     BeforePoint,
-    /// The model emits the module's own output and normalizes it afterwards.
+    /// The model emits the module's own output and normalizes it afterwards,
+    /// alone (`x + N(F(x))`) or together with the residual stream (`N(x + F(x))`).
     AfterPoint,
 }
 
@@ -749,7 +750,7 @@ impl BlockLayout {
             return Err(Error::configuration(
                 "dictionary.site",
                 format!(
-                    "no activation point equals {published}: the block normalizes `attention_output` before adding it to the residual stream"
+                    "no activation point equals {published}: a normalization follows `attention_output`, so the residual stream is not the block's input plus that activation"
                 ),
             ));
         }

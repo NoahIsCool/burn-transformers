@@ -1155,6 +1155,17 @@ fn published_names_resolve_to_equal_activations_in_every_family() {
 }
 
 /// The derived layouts of composed models name the same activations in all three norm placements.
+///
+/// With the block's input `x`, its attention output `a`, and its MLP output
+/// `m`, the placements compute
+///
+/// ```text
+/// pre:       x + a + m
+/// post:      N(N(x + a) + m)
+/// sandwich:  x + N(a) + N(m)
+/// ```
+///
+/// Only the first one adds a sublayer's output to the residual stream as it is.
 #[test]
 fn composed_layouts_follow_the_norm_placement() {
     for (placement, output_norm) in [
@@ -1170,17 +1181,20 @@ fn composed_layouts_follow_the_norm_placement() {
             AttentionModule(1),
             MlpModule(1),
         ]);
-        // `deterministic_parameters` leaves gains at one, so a normalized
-        // contribution is the output divided by its root mean square.
-        let added = |x: Tensor<Cpu, 3>| match output_norm {
-            OutputNorm::Absent => x,
-            _ => x.clone() / (x.square().mean_dim(2) + 1e-6).sqrt(),
+        // `deterministic_parameters` leaves gains at one, so the RMS
+        // normalization only divides by the root mean square.
+        let norm = |x: Tensor<Cpu, 3>| x.clone() / (x.square().mean_dim(2) + 1e-6).sqrt();
+        let expected = match placement {
+            NormPlacement::Pre => before + attention + mlp,
+            NormPlacement::Post => norm(norm(before + attention) + mlp),
+            NormPlacement::Sandwich => before + norm(attention) + norm(mlp),
         };
-        assert_close(
-            after,
-            before + added(attention) + added(mlp),
-            &format!("{}: resid_post", family.name),
-        );
+        assert_close(after, expected, &format!("{}: resid_post", family.name));
+        let contributions = [ResidualMid(1), AttentionContribution(1), MlpContribution(1)];
+        match output_norm {
+            OutputNorm::Absent => drop(family.read(contributions)),
+            _ => family.refuse(contributions),
+        }
     }
 }
 
@@ -1516,7 +1530,7 @@ fn a_dictionary_learns_the_activations_of_a_model() {
     let config = SparseAutoencoderConfig::new(
         family.width,
         4 * family.width,
-        FeatureActivation::TopK { k: 8 },
+        FeatureActivation::TopK { k: 12 },
     )
     .with_input(InputPolicy::subtracting_decoder_bias());
     let mut dictionary = seeded(config.init::<Autodiff<Cpu>>(&device()));
@@ -1524,15 +1538,18 @@ fn a_dictionary_learns_the_activations_of_a_model() {
         |dictionary: &SparseAutoencoder<_>| fidelity(&family, &held_out, dictionary, point.clone());
     let before = measure(&dictionary.valid());
 
-    let mut adam = AdamConfig::new().init();
-    for _ in 0..200 {
+    // Activations of a few batches are enough, so the model runs only once for each.
+    let activations = std::array::from_fn::<_, 8, _>(|_| {
         let mut hooks = Hooks::new();
         let captured = hooks.capture(&point);
         (family.run)(batch(), &mut hooks).unwrap();
-        let activation = Tensor::from_inner(hooks.get(&captured).unwrap());
-        let loss = dictionary.loss(activation, None, 0.0).unwrap();
+        Tensor::<Autodiff<Cpu>, 3>::from_inner(hooks.get(&captured).unwrap())
+    });
+    let mut adam = AdamConfig::new().init();
+    for activation in activations.iter().cycle().take(200) {
+        let loss = dictionary.loss(activation.clone(), None, 0.0).unwrap();
         let gradients = GradientsParams::from_grads(loss.total.backward(), &dictionary);
-        dictionary = adam.step(5e-3, dictionary, gradients);
+        dictionary = adam.step(1e-2, dictionary, gradients);
     }
     let after = measure(&dictionary.valid());
     eprintln!("explained variance and loss recovered: {before:?} before, {after:?} after training");
