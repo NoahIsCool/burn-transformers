@@ -73,11 +73,11 @@ works without. A model that was not trained to end its turns may also need a
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--address IP:PORT` | `127.0.0.1:8080` | Reachable from this machine only, unless changed. |
-| `--context TOKENS` | 4096, or the model's limit if less | Tokens one answer can use together with its prompt. |
+| `--context TOKENS` | 4096, or the model's limit if less | Tokens one answer can use together with its prompt; more than the model's limit is refused. |
 | `--slots COUNT` | 4 | Answers computed at the same time. |
 | `--queue COUNT` | 64 | Answers that may wait before more are refused. |
 | `--spare-rows COUNT` | 0 | Extra rows that only keep prompts for [reuse](#prompt-reuse). |
-| `--prompt-step TOKENS` | 512 | Most prompt tokens computed between two tokens of a running answer. |
+| `--prompt-step TOKENS` | 512 | Most prompt tokens computed between two tokens of a running answer; at least 3. |
 | `--dtype` | `f32` | `f32`, `f16`, `bf16` (not on Metal, nor on NVIDIA GPUs before Ampere), or `auto` for the checkpoint's own, which is `bf16` for one in FP8. |
 | `--max-new-tokens TOKENS` | what fits | Most new tokens that a request may ask for. |
 | `--api-key-file FILE` | none | Key that clients must send; see [Security](#security). |

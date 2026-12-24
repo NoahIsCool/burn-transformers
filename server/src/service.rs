@@ -37,9 +37,7 @@ impl Service {
     /// Returns an error for unusable options and for a model that cannot be
     /// loaded.
     pub fn start(options: &Options, key: Option<ApiKey>) -> Result<Self, ServerError> {
-        if options.max_body == 0 {
-            return Err(ServerError::Options("--max-body must be at least 1".into()));
-        }
+        options.check()?;
         let policy = Policy {
             // With a key, a foreign page cannot do anything even if it reaches the server.
             local_names_only: key.is_none() && options.address.ip().is_loopback(),

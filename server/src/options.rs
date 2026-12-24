@@ -5,7 +5,7 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use clap::{Parser, ValueEnum};
 use transformers::checkpoint::{DTypePolicy, TensorDType};
 
-use crate::Backend;
+use crate::{Backend, ServerError};
 
 /// Serve one local checkpoint with an OpenAI-compatible HTTP API.
 ///
@@ -42,7 +42,8 @@ pub struct Options {
     /// Tokens one answer can use together with its prompt [default: 4096, or
     /// the model's limit if that is less].
     ///
-    /// Memory for this many tokens is reserved for every slot at the start.
+    /// More than the model's limit is refused. Memory for this many tokens is
+    /// reserved for every slot at the start.
     #[arg(long, value_name = "TOKENS")]
     pub context: Option<usize>,
 
@@ -64,6 +65,7 @@ pub struct Options {
     /// Most prompt tokens computed between two tokens of a running answer.
     ///
     /// More finishes long prompts sooner, fewer keeps running answers steady.
+    /// At least 3.
     #[arg(long, value_name = "TOKENS", default_value_t = 512)]
     pub prompt_step: usize,
 
@@ -96,6 +98,32 @@ pub struct Options {
 }
 
 impl Options {
+    /// Refuses sizes that are of no use.
+    ///
+    /// The engine would refuse most of them, too, but only after the weights
+    /// were read, and without the name of the flag.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error that names the first flag whose value is too small.
+    pub fn check(&self) -> Result<(), ServerError> {
+        for (flag, value, least) in [
+            ("--context", self.context.unwrap_or(1), 1),
+            ("--slots", self.slots, 1),
+            // A shorter part of a prompt could be a single token.
+            ("--prompt-step", self.prompt_step, 3),
+            ("--max-new-tokens", self.max_new_tokens.unwrap_or(1), 1),
+            ("--max-body", self.max_body, 1),
+        ] {
+            if value < least {
+                return Err(ServerError::Options(format!(
+                    "{flag} must be at least {least}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Returns how long running answers get after a stop signal.
     pub const fn grace_period(&self) -> Duration {
         Duration::from_secs(self.grace)

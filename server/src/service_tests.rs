@@ -40,12 +40,12 @@ async fn a_lost_engine_ends_the_server() {
     assert!(matches!(result, Err(ServerError::EngineStopped)));
 }
 
-/// Options without a use are refused before the model is loaded.
+/// Useless options are refused before the model is loaded.
 #[test]
-fn a_body_limit_of_zero_is_refused() {
-    let options = Options::parse_from(["transformers-server", "/nowhere", "--max-body=0"]);
+fn options_are_checked_before_the_model() {
+    let options = Options::parse_from(["transformers-server", "/nowhere", "--slots=0"]);
     let error = Service::start(&options, None).unwrap_err();
-    assert!(error.to_string().contains("--max-body"), "{error}");
+    assert!(error.to_string().contains("--slots"), "{error}");
 }
 
 /// A key file is read, and a missing one is an error.

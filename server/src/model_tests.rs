@@ -92,12 +92,11 @@ fn both_ends_of_sequence_count() {
     assert_eq!(model.defaults.eos_token_ids, [1, 2]);
 }
 
-/// Problems name the directory or the flag.
+/// Problems name the directory and what is missing in it.
 #[test]
 fn problems_are_explained() {
     let directory = fixture::model_directory();
     let message = |flags: &[&str]| load_with(directory.path(), flags).unwrap_err().to_string();
-    assert!(message(&["--max-new-tokens=0"]).contains("--max-new-tokens"));
     fs::remove_file(directory.path().join("tokenizer.json")).unwrap();
     assert!(message(&[]).contains("tokenizer.json"));
     fs::remove_file(directory.path().join("config.json")).unwrap();

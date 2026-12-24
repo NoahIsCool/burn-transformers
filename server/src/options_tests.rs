@@ -73,6 +73,26 @@ fn flags_reach_their_fields() {
     assert_eq!(options.log.filter(), tracing::Level::DEBUG);
 }
 
+/// Sizes that are of no use are refused by the name of their flag.
+#[test]
+fn sizes_have_a_minimum() {
+    for (flag, least) in [
+        ("--context", 1),
+        ("--slots", 1),
+        ("--prompt-step", 3),
+        ("--max-new-tokens", 1),
+        ("--max-body", 1),
+    ] {
+        let check = |value: usize| {
+            let argument = format!("{flag}={value}");
+            Options::parse_from(["transformers-server", "model", &argument]).check()
+        };
+        check(least).unwrap();
+        let error = check(least - 1).unwrap_err().to_string();
+        assert_eq!(error, format!("{flag} must be at least {least}"));
+    }
+}
+
 /// A key on the command line would be visible to other users, so there is no such flag.
 #[test]
 fn keys_cannot_be_given_on_the_command_line() {

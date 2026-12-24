@@ -63,6 +63,11 @@ pub fn load<B: Backend>(
 ) -> Result<(AutoCausalLm<B>, Model), ServerError> {
     let failed = |context: String| move |source| ServerError::Model { context, source };
     let directory = options.model.display();
+    // Before the weights, which take long, so that a wrong path is known at once.
+    let template = match &options.chat_template {
+        Some(path) => Some((path.display(), read_template(path)?)),
+        None => None,
+    };
     let load_options = AutoLoadOptions {
         checkpoint: LoadOptions {
             dtype_policy: options.dtype.policy(),
@@ -86,14 +91,10 @@ pub fn load<B: Backend>(
         .map_err(failed(format!(
             "the tokenizer in {directory} does not fit the model"
         )))?;
-    if let Some(path) = &options.chat_template {
-        let source = read_template(path)?;
+    if let Some((path, source)) = &template {
         tokenizer
-            .set_chat_template("default", &source)
-            .map_err(failed(format!(
-                "cannot use the chat template {}",
-                path.display()
-            )))?;
+            .set_chat_template("default", source)
+            .map_err(failed(format!("cannot use the chat template {path}")))?;
     }
     let maximum = weights.config().maximum_positions();
     let context = options
@@ -113,11 +114,6 @@ pub fn load<B: Backend>(
         context,
         max_new_tokens: options.max_new_tokens.unwrap_or(usize::MAX),
     };
-    if model.max_new_tokens == 0 {
-        return Err(ServerError::Options(
-            "--max-new-tokens must be at least 1".into(),
-        ));
-    }
     tracing::info!(
         name = model.name,
         family = weights.config().model_type(),

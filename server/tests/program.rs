@@ -145,9 +145,13 @@ async fn a_second_signal_ends_the_program_at_once() {
 /// Unusable options end the program with an explanation.
 #[test]
 fn unusable_options_are_explained() {
-    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
-    let taken = format!("--address={}", taken.local_addr().unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = format!("--address={}", listener.local_addr().unwrap());
     let free = "--address=127.0.0.1:0";
+    let directory = fixture::model_directory();
+    let path = directory.path().to_str().unwrap();
+    let beyond = format!("--context={}", fixture::POSITIONS + 1);
+    let limit = format!("max_position_embeddings {}", fixture::POSITIONS);
     for (arguments, key, code, explanation) in [
         (&["/no/such/model", free][..], None, 1, "/no/such/model"),
         (&["/no/such/model", &taken], None, 1, "cannot listen on"),
@@ -158,7 +162,10 @@ fn unusable_options_are_explained() {
             1,
             "both",
         ),
+        (&["/no/such/model", free, "--slots=0"], None, 1, "--slots"),
         (&["/no/such/model", "--slots=many"], None, 2, "--slots"),
+        // A longer context than the model was trained for would give nonsense.
+        (&[path, free, &beyond], None, 1, &limit),
         (&[], None, 2, "DIRECTORY"),
     ] {
         let (status, log) = Program::start(arguments, key).end();
