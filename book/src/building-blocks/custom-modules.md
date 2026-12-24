@@ -213,11 +213,10 @@ points that it uses; this one has no attention heads.
 
 ### Its stages
 
-The [logit lens](../checkpoints/logit-lens.md), the
-[patching sweep](../checkpoints/patching.md), and
-[steering](../checkpoints/steering.md) also need `StagedModel`. It cuts the same pass
-into [stages](./stages.md), and a `HiddenState` carries the result from one stage to
-the next:
+The [logit lens](../checkpoints/logit-lens.md) and the
+[patching sweep](../checkpoints/patching.md) also need `StagedModel`. It cuts the same
+pass into [stages](./stages.md), and a `HiddenState` carries the result from one stage
+to the next:
 
 ```rust
 # use std::ops::Range;

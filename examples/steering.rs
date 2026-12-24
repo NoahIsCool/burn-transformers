@@ -12,22 +12,24 @@
 //! subtract. Adding `strength * vector` to the residual stream while generating
 //! pushes the continuation toward one side or the other.
 //!
-//! Hooks act on complete stateless passes, so generation here recomputes the
-//! whole sequence for every token instead of using a cache. Hidden states are
-//! `[batch, token, channel]`; weights are cast to F32 for the Flex CPU backend.
+//! Generation uses the cache, and the edit applies to the prompt and to every new
+//! token, exactly as if the whole text were run again for each token. Hidden states
+//! are `[batch, token, channel]`; weights are cast to F32 for the Flex CPU backend.
 
 use std::error::Error as StdError;
 
 use burn::{
     backend::{Flex, flex::FlexDevice},
-    tensor::{ElementConversion, Tensor, TensorData, backend::Backend},
+    tensor::{Tensor, TensorData, backend::Backend},
 };
 use transformers::{
-    AutoCausalLm, AutoLoadOptions, CausalLmInput, CausalLmOutput, EncodeOptions, ForwardOptions,
-    LocalTokenizer,
-    architecture::{HookedModel, StagedModel},
+    AutoCausalLm, AutoLoadOptions, CausalGenerationRequest, CausalLmInput, CausalLmOutput,
+    EncodeOptions, ForwardOptions, GenerationConfig, LocalTokenizer,
+    architecture::{HookedCausalLanguageModel, HookedModel, StagedModel},
+    cache::CacheConfig,
     checkpoint::{DTypePolicy, LoadOptions, TensorDType},
-    intervention::Hooks,
+    generate_causal_with_hooks,
+    intervention::{Hooks, Layer},
 };
 
 /// CPU backend with F32 activations and I32 token IDs.
@@ -67,20 +69,31 @@ fn main() -> Result<(), Box<dyn StdError>> {
         },
         ..AutoLoadOptions::default()
     };
-    let model = AutoCausalLm::<Cpu>::load_local(&root, &options, &device)?;
-    let tokenizer = model
+    let loaded = AutoCausalLm::<Cpu>::load_local(&root, &options, &device)?;
+    let model = loaded.model();
+    let tokenizer = loaded
         .tokenizer()
         .ok_or("the model directory has no tokenizer.json")?;
 
     // Two thirds of the way up, a middle layer that is late enough to hold sentiment
     // and early enough for later blocks to act on it. Other layers are worth trying.
     let layer = 2 * model.num_layers() / 3;
-    let vector = steering_vector(&model, tokenizer, layer, &device)?;
+    let vector = steering_vector(model, tokenizer, layer, &device)?;
     let prompt = encode(tokenizer, &prompt)?;
+    let request = CausalGenerationRequest {
+        prompt: input(&prompt, &device),
+        cache: CacheConfig::new(1, prompt.len() + NEW_TOKENS)?,
+        generation: GenerationConfig {
+            max_new_tokens: NEW_TOKENS,
+            ..GenerationConfig::default()
+        },
+        prefill_chunk_size: None,
+        vocabulary_size: model.config().vocabulary_size(),
+    };
     for strength in STRENGTHS {
-        let change = vector.clone() * strength;
-        let ids = generate(&model, &prompt, layer, change, NEW_TOKENS, &device)?;
-        println!("{strength:>+5.1}  {:?}", tokenizer.decode(&ids, true)?);
+        let new_ids = steer(model, request.clone(), layer, vector.clone() * strength)?;
+        let text = tokenizer.decode(&[&prompt[..], &new_ids].concat(), true)?;
+        println!("{strength:>+5.1}  {text:?}");
     }
     Ok(())
 }
@@ -94,13 +107,12 @@ fn steering_vector<M>(
     device: &FlexDevice,
 ) -> Result<Tensor<Cpu, 3>, Box<dyn StdError>>
 where
-    M: HookedModel<Cpu, Input = CausalLmInput<Cpu>, Output = CausalLmOutput<Cpu>>
-        + StagedModel<Cpu>,
+    M: HookedModel<Cpu, Input = CausalLmInput<Cpu>, Output = CausalLmOutput<Cpu>>,
 {
     let last_residual = |text: &str| -> Result<Tensor<Cpu, 3>, Box<dyn StdError>> {
         let ids = encode(tokenizer, text)?;
         let mut hooks = Hooks::new();
-        let point = model.layer(layer).residual_post().token(ids.len() - 1);
+        let point = Layer::decoder(layer).residual_post().token(ids.len() - 1);
         let residual = hooks.capture(point);
         model.forward_with_hooks(input(&ids, device), &ForwardOptions::default(), &mut hooks)?;
         Ok(hooks.get(&residual)?)
@@ -114,36 +126,22 @@ where
 // ANCHOR_END: vector
 
 // ANCHOR: generate
-/// Greedy generation with `change` added to the residual stream leaving block `layer`.
-fn generate<B, M>(
+/// Generates with `change` added to the residual stream leaving block `layer`.
+///
+/// Returns the new tokens of the first row.
+fn steer<B: Backend, M: HookedCausalLanguageModel<B>>(
     model: &M,
-    prompt: &[u32],
+    request: CausalGenerationRequest<B>,
     layer: usize,
     change: Tensor<B, 3>,
-    new_tokens: usize,
-    device: &B::Device,
-) -> Result<Vec<u32>, Box<dyn StdError>>
-where
-    B: Backend,
-    M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>> + StagedModel<B>,
-{
-    let mut ids = prompt.to_vec();
+) -> transformers::Result<Vec<u32>> {
     let mut hooks = Hooks::new();
-    // `[1, 1, channel]` broadcasts over every token of the sequence.
-    hooks.edit(model.layer(layer).residual_post(), move |hidden| {
+    // `[1, 1, channel]` broadcasts over the prompt, then over every new token.
+    hooks.edit(Layer::decoder(layer).residual_post(), move |hidden| {
         hidden + change.clone()
     });
-    for _ in 0..new_tokens {
-        // Reusing the hooks applies the same edit to every pass.
-        let output = model.forward_with_hooks(
-            input(&ids, device),
-            &ForwardOptions::default(),
-            &mut hooks,
-        )?;
-        let next = output.logits.flatten::<1>(0, 2).argmax(0);
-        ids.push(next.into_scalar().elem());
-    }
-    Ok(ids)
+    let output = generate_causal_with_hooks(model, request, &mut hooks)?;
+    Ok(output.sequences[0].token_ids.clone())
 }
 // ANCHOR_END: generate
 
@@ -156,14 +154,10 @@ fn encode(tokenizer: &LocalTokenizer, text: &str) -> Result<Vec<u32>, Box<dyn St
 }
 
 /// One unpadded sequence as a `[1, token]` model input.
-fn input<B: Backend>(ids: &[u32], device: &B::Device) -> CausalLmInput<B> {
+fn input(ids: &[u32], device: &FlexDevice) -> CausalLmInput<Cpu> {
     let ids = ids.iter().map(|&id| id as i32).collect::<Vec<_>>();
     let shape = [1, ids.len()];
-    CausalLmInput {
-        token_ids: Tensor::from_data(TensorData::new(ids, shape), device),
-        token_mask: None,
-        position_ids: None,
-    }
+    CausalLmInput::new(Tensor::from_data(TensorData::new(ids, shape), device))
 }
 
 #[cfg(test)]

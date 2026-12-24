@@ -10,7 +10,7 @@ use transformers::{
 };
 
 /// Residual width of the tiny model.
-pub const WIDTH: usize = 16;
+const WIDTH: usize = 16;
 
 /// Builds `layers` attention-only blocks over an 11-token vocabulary, from a fixed seed.
 pub fn model<B: Backend>(layers: usize, device: &B::Device) -> ModularCausalLm<B> {
@@ -49,12 +49,4 @@ pub fn model<B: Backend>(layers: usize, device: &B::Device) -> ModularCausalLm<B
     };
     B::seed(device, 1);
     ModularCausalLm::init(spec, device).expect("the tiny specification is valid")
-}
-
-/// The output direction of one token as `[1, 1, channel]`.
-#[allow(dead_code)] // only the steering tests need it
-pub fn unembedding<B: Backend>(model: &ModularCausalLm<B>, token: usize) -> Tensor<B, 3> {
-    let head = model.lm_head.as_ref().expect("the embeddings are untied");
-    // Burn stores linear weights as `[input, output]`.
-    head.weight.val().narrow(1, token, 1).reshape([1, 1, WIDTH])
 }

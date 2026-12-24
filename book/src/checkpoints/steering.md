@@ -38,9 +38,13 @@ over pairs weakens what is peculiar to one of them.
 {{#include ../../../examples/steering.rs:generate}}
 ```
 
-The closure adds the vector to the residual stream at every token. Hooks act on
-complete passes, so this loop recomputes the sequence for each new token. That is
-slower than cached generation, but fine for a paragraph.
+`request` is an ordinary [generation request](../building-blocks/generation.md). The
+closure adds the vector to the residual stream at every token, first in the prompt and
+then in the new text. The cache only saves work: the text is the one you would get by
+running everything again for each new token.
+
+To leave the prompt alone, change only the
+[new tokens](../building-blocks/generation.md#generate-with-hooks).
 
 ## Reading the result honestly
 
