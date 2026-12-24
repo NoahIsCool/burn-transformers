@@ -241,8 +241,8 @@ fn expert_inventories_beyond_the_artifact_limit_are_rejected_before_listing() {
 
     let config = DeepseekV2Config {
         n_routed_experts: MAX_EXPERTS,
-        n_group: 1,
-        topk_group: 1,
+        n_group: Some(1),
+        topk_group: Some(1),
         ..Default::default()
     };
     assert!(config.checkpoint_tensor_count().unwrap() > MAX_CHECKPOINT_TENSORS);
@@ -257,8 +257,8 @@ fn expert_inventories_beyond_the_artifact_limit_are_rejected_before_listing() {
         let error = DeepseekV2Config {
             num_hidden_layers: layers,
             n_routed_experts: experts,
-            n_group: 1,
-            topk_group: 1,
+            n_group: Some(1),
+            topk_group: Some(1),
             ..Default::default()
         }
         .validate()

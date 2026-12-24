@@ -27,7 +27,7 @@ fn tiny() -> GptNeoXConfig {
         num_attention_heads: 2,
         vocab_size: 7,
         max_position_embeddings: 8,
-        rotary_pct: 1.0,
+        rotary_pct: Some(1.0),
         ..GptNeoXConfig::default()
     }
 }

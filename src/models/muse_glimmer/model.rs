@@ -42,14 +42,14 @@
 //!
 //! RoPE metadata goes through the shared translator
 //! ([`RopeParameters::to_rope_config`](crate::models::config::RopeParameters::to_rope_config)).
-//! The reference rotates every RoPE layer with the global
-//! `rope_parameters.rope_theta` and reads `layer_rope_theta` only as a
-//! RoPE/NoPE switch; the crate additionally honors explicit per-layer thetas
-//! as an experiment extension, which equals the reference whenever every
-//! nonzero entry equals the global theta (as in every published config). Whole
-//! heads always rotate, so a `partial_rotary_factor` other than one is
-//! rejected. Cosine/sine tables are built once per forward for each distinct
-//! rotary configuration and shared by its layers.
+//! The reference rotates every RoPE layer with one global base
+//! ([`MuseGlimmerTextConfig::global_rope_theta`]) and reads `layer_rope_theta`
+//! only as a RoPE/NoPE switch; the crate additionally honors explicit
+//! per-layer thetas as an experiment extension, which equals the reference
+//! whenever every nonzero entry equals the global theta (as in every
+//! published config). Whole heads always rotate, so a `partial_rotary_factor`
+//! other than one is rejected. Cosine/sine tables are built once per forward
+//! for each distinct rotary configuration and shared by its layers.
 
 use core::ops::Range;
 

@@ -417,11 +417,11 @@ fn assert_within(actual: &[f32], expected: &[f32], tolerance: f32, context: &str
 /// [`f32_accumulated_matmul`]). Observed maxima on Flex: the folded and
 /// repeated graphs are equal in both dtypes (up to the sign of zero on fully
 /// padded rows); against F64, F16 `1.6e-3` eager and `7.9e-4` fused, BF16
-/// `9.8e-3` eager and `5.1e-3` fused. While Flex's F16 GEMM still formed the
-/// eager products with F16 partial sums, eager F16 differed between graphs
-/// by up to `2.0e-3` and from F64 by `7.6e-3`. The bounds below, unchanged by
-/// that fix, leave at least 1.6x headroom and match common F16/BF16 attention
-/// parity tolerances.
+/// `9.8e-3` eager and `5.1e-3` fused. While Flex's own F16 products still
+/// formed the eager graph's, with F16 partial sums on the Apple CPU of these
+/// measurements, eager F16 differed between graphs by up to `2.0e-3` and from
+/// F64 by `7.6e-3`. The bounds below, unchanged by that fix, leave at least
+/// 1.6x headroom and match common F16/BF16 attention parity tolerances.
 const REDUCED_PRECISION: [(DType, f32, f32); 2] =
     [(DType::F16, 4e-3, 1.25e-2), (DType::BF16, 1.6e-2, 1.6e-2)];
 
@@ -1570,8 +1570,10 @@ fn differing_bits(actual: &[f32], expected: &[f32]) -> usize {
 /// [`EagerVariant`] must differ from the emulation, so the grid detects dtype
 /// partial sums in either product, a bias added after widening, and a softmax
 /// in the dtype. On Flex the F16 products are formed in F32
-/// ([`f32_accumulated_matmul`]); Flex's own F16 GEMM, which keeps F16 partial
-/// sums, fails this test in either product.
+/// ([`f32_accumulated_matmul`]). Flex's own F16 products, used for either one,
+/// fail this test on a CPU where they add in F16 (AArch64 with FP16). On
+/// other CPUs they round these shapes once and pass; there,
+/// `inference_flex_eager_products_are_f32_sums_in_every_layout` detects them.
 #[test]
 fn half_precision_eager_attention_rounds_like_transformers_eager() {
     let problem = EagerGrid::new();
@@ -1651,6 +1653,65 @@ fn half_precision_eager_attention_rounds_like_transformers_eager() {
             eprintln!("{dtype:?} {variant:?}: {moved} probabilities and outputs move");
             assert!(moved > 0, "{dtype:?}: the grid does not detect {variant:?}");
         }
+    }
+}
+
+/// On inference Flex, both eager products are F32 sums rounded once, even in layouts where Flex's own F16 products are not on any CPU.
+///
+/// The shapes of [`EagerGrid`] show F16 partial sums only on a CPU that adds
+/// in F16. The products here show them on every CPU, x86-64 included
+/// (`flex_f16_matmul_keeps_f16_partial_sums` in `operations_tests.rs`), and
+/// go through both call sites. So this test fails on every CPU when either
+/// site, or [`f32_accumulated_matmul`] itself, leaves an F16 product to Flex:
+///
+/// - [`grouped_mix`]: every query attends equally to 512 keys, whose values
+///   make the terms 64 ones, 384 times `2^-11`, and 64 minus ones. Their F32
+///   sum is `3 / 16`. For one query and three value channels Flex's own F16
+///   product is zero on every CPU.
+/// - [`scaled_scores`]: one query and one key of two channels make the terms
+///   `(1 + s)^2` and `s / 2`, where `s` is the distance from one to the next
+///   value of the dtype. Their F32 sum rounds to `1 + 3 s`. Flex's own F16
+///   product is `1 + 2 s` on every CPU. With 3 to 512 channels, score
+///   products show F16 partial sums only on a CPU that adds in F16.
+#[test]
+fn inference_flex_eager_products_are_f32_sums_in_every_layout() {
+    let device = Default::default();
+    for (dtype, step) in [
+        (DType::BF16, 2.0_f32.powi(-7)),
+        (DType::F16, 2.0_f32.powi(-10)),
+    ] {
+        let half = |values: Vec<f32>, shape: [usize; 4]| {
+            let data = TensorData::new(values, shape);
+            Tensor::<TestBackend, 4>::from_data(data, &device).cast(dtype)
+        };
+        let widen = |product: Tensor<TestBackend, 4>| {
+            assert_eq!(product.dtype(), dtype);
+            let product = product.cast(DType::F32).into_data();
+            product.to_vec::<f32>().unwrap()
+        };
+        for (queries, channels) in [(1, 1), (1, 3), (3, 3)] {
+            let probabilities = vec![1.0 / 512.0; queries * 512];
+            let values = [(512.0, 64), (0.25, 384), (-512.0, 64)]
+                .into_iter()
+                .flat_map(|(value, keys)| std::iter::repeat_n(value, keys * channels))
+                .collect();
+            let output = grouped_mix(
+                half(probabilities, [1, 1, queries, 512]),
+                half(values, [1, 1, 512, channels]),
+            );
+            assert_eq!(
+                widen(output),
+                vec![3.0 / 16.0; queries * channels],
+                "{dtype:?} output for {queries} queries and {channels} value channels"
+            );
+        }
+        let scores = scaled_scores(
+            half(vec![1.0 + step, 1.0], [1, 1, 1, 2]),
+            half(vec![1.0 + step, step / 2.0], [1, 1, 1, 2]),
+            1.0,
+            None,
+        );
+        assert_eq!(widen(scores), [1.0 + 3.0 * step], "{dtype:?} scores");
     }
 }
 

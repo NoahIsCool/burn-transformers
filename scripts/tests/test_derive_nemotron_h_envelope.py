@@ -15,7 +15,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import numpy
+#: Whether NumPy, which holds the derivation's rows, is available.
+HAS_NUMPY = importlib.util.find_spec("numpy") is not None
+if HAS_NUMPY:
+    import numpy
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "derive_nemotron_h_envelope.py"
@@ -72,6 +75,7 @@ class StatisticTests(unittest.TestCase):
         self.assertAlmostEqual(DERIVE.normalized_deviation(0.0), math.sqrt(2.0), places=15)
         self.assertAlmostEqual(DERIVE.normalized_deviation(math.cos(0.1)), chord(0.1), places=12)
 
+    @unittest.skipUnless(HAS_NUMPY, "needs NumPy")
     def test_row_cosines_accumulate_in_f64_and_refuse_bad_rows(self) -> None:
         """Cosines are per row; shape changes, non-finite values, and zero rows are refused."""
 
@@ -105,6 +109,7 @@ class StatisticTests(unittest.TestCase):
             DERIVE.leave_one_out({"a": 1.0, "b": 0.0, "c": 0.0})
 
 
+@unittest.skipUnless(HAS_NUMPY, "needs NumPy")
 class DerivationTests(unittest.TestCase):
     """Envelopes, slacks, and floors from synthetic graphs with known geometry."""
 
@@ -157,6 +162,7 @@ class DerivationTests(unittest.TestCase):
             DERIVE.derive_paths(graphs, truth())
 
 
+@unittest.skipUnless(HAS_NUMPY, "needs NumPy")
 class BundleTests(unittest.TestCase):
     """Fail-closed pairing of graph-tool bundles against the oracle and the precision manifest."""
 

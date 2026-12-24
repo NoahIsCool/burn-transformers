@@ -277,8 +277,22 @@ fn guarded_syntax_errors_name_the_expected_token() {
 }
 
 /// Nesting and chains beyond the limits are refused before MiniJinja can overflow its stack.
+///
+/// An unoptimized build needs about 1.9 MiB of stack for the 100 parentheses
+/// that reach `MAX_NESTING`, close to the 2 MiB of a test thread, so the check
+/// runs on a larger one.
 #[test]
 fn excessive_nesting_and_chains_are_refused() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(check_nesting_and_chain_limits)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// The assertions of `excessive_nesting_and_chains_are_refused`.
+fn check_nesting_and_chain_limits() {
     let nested = |depth: usize| format!("{{{{ {}1{} }}}}", "(".repeat(depth), ")".repeat(depth));
     // Each parenthesis is a primary and an expression level, as in MiniJinja.
     assert!(guard_operators(&nested(90)).is_ok());

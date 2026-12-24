@@ -9,6 +9,8 @@
 //! RoPE rotates an even prefix of each actual head width using physical positions.
 //! The cosine and sine tables are built once per forward for every distinct
 //! head width (one table for an unedited model) and shared by its layers.
+//! Context-dependent scaling (LongRoPE) sees the evaluated context, the largest
+//! position in the batch plus one, as Transformers does, not the configured limit.
 //! Padding removes keys but retains query computations; empty-valid-token rows are
 //! rejected. Causal and bidirectional entry points share this padding contract.
 //! Parameter and residual dtype/device must agree. Source dropout and decode
@@ -66,7 +68,7 @@ use crate::{
     feed_forward::{DenseFeedForward, DenseFeedForwardConfig},
     intervention::{Hooks, Layer, PointInfo, Stack},
     operations,
-    position::{RopeConfig, RopeScaling, RotaryAngles, apply_rotary, rotary_angles},
+    position::{RotaryAngles, apply_rotary, rotary_angles},
 };
 
 mod experiment;
@@ -493,9 +495,9 @@ impl<B: Backend> GptNeoXForCausalLm<B> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<(Tensor<B, 3>, Vec<Tensor<B, 3>>)> {
         self.validate_parameters()?;
-        let positions =
-            validate_public_input(input, &self.config, &self.embed_in.weight.lazy_device())?
-                .require_positions(INPUT_NAMES.position_ids)?;
+        let validated =
+            validate_public_input(input, &self.config, &self.embed_in.weight.lazy_device())?;
+        let positions = validated.require_positions(INPUT_NAMES.position_ids)?;
         let mut hidden = hooks.apply(
             Stack::Decoder.embedding(),
             self.embed_in.forward(input.token_ids.clone()),
@@ -507,6 +509,7 @@ impl<B: Backend> GptNeoXForCausalLm<B> {
         hidden = self.run_blocks(
             hidden,
             &positions,
+            validated.evaluated_context,
             input.token_mask.as_ref(),
             0..self.layers.len(),
             causal,
@@ -527,11 +530,17 @@ impl<B: Backend> GptNeoXForCausalLm<B> {
     /// tables are keyed by head width: an unedited model builds one table pair
     /// per call instead of one per layer. Tables are cast once to the residual
     /// dtype. Each block output is appended to `retained` when given.
+    ///
+    /// Every position lies in `0..evaluated_context`. LongRoPE compares that
+    /// extent with its original context to choose between its short and long
+    /// frequency tables, so passing the configured maximum here would always
+    /// select the long one. Unscaled and linear RoPE do not read it.
     #[allow(clippy::too_many_arguments)]
     fn run_blocks(
         &self,
         mut hidden: Tensor<B, 3>,
         positions: &Tensor<B, 2, Int>,
+        evaluated_context: usize,
         token_mask: Option<&TokenMask<B>>,
         range: std::ops::Range<usize>,
         causal: bool,
@@ -545,24 +554,14 @@ impl<B: Backend> GptNeoXForCausalLm<B> {
             let slot = match tables.iter().position(|(cached, _)| *cached == width) {
                 Some(slot) => slot,
                 None => {
-                    let rope = RopeConfig::from_partial_factor(
-                        width,
-                        self.config.rotary_pct,
-                        self.config.rotary_emb_base,
-                        RopeScaling::None,
-                    )
-                    .map_err(|error| {
+                    let rope = self.config.rope_config_for_width(width).map_err(|error| {
                         Error::configuration(
                             format!("gpt_neox.layers.{index}.rotary"),
                             error.to_string(),
                         )
                     })?;
-                    let angles = rotary_angles(
-                        rope,
-                        positions.clone(),
-                        self.config.max_position_embeddings,
-                    )?
-                    .to_dtype(hidden.dtype());
+                    let angles = rotary_angles(rope, positions.clone(), evaluated_context)?
+                        .to_dtype(hidden.dtype());
                     tables.push((width, angles));
                     tables.len() - 1
                 }

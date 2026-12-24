@@ -28,8 +28,9 @@ use super::*;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 use crate::cache::{CacheConfig, KvCacheStorage, NativeKvCache, NativeKvCacheSpec};
 use crate::{
-    CausalLmInput, ForwardOptions, LogitsSelection, checkpoint::TensorSink,
-    models::muse_glimmer::MuseGlimmerCheckpointOptions,
+    CausalLmInput, ForwardOptions, LogitsSelection,
+    checkpoint::TensorSink,
+    models::{config::ModelConfig, muse_glimmer::MuseGlimmerCheckpointOptions},
 };
 use burn::tensor::ElementConversion;
 
@@ -612,10 +613,14 @@ fn stress_muse_32k_attention_envelope_on_metal() {
     )
     .expect("audit all global chunks");
     assert_eq!(global_chunks.len(), 512);
-    assert!(
-        global_chunks
-            .iter()
-            .all(|chunk| chunk.plane_elements == MUSE_32K_STRESS_PLANE_LIMIT)
+    // Causal trimming: a chunk ending at row `end` scores only keys `0..end`, so
+    // only the last chunk reaches the ceiling.
+    assert!(global_chunks.iter().all(|chunk| {
+        chunk.plane_shape == [1, MUSE_32K_STRESS_HEADS, 64, chunk.query_range.end]
+    }));
+    assert_eq!(
+        global_chunks.last().unwrap().plane_elements,
+        MUSE_32K_STRESS_PLANE_LIMIT
     );
     assert_contiguous_query_coverage(&global_chunks, MUSE_32K_STRESS_SEQUENCE);
 
@@ -886,8 +891,9 @@ fn stress_muse_32k_attention_envelope_on_metal() {
             .map(|chunk| chunk.plane_shape)
             .collect::<Vec<_>>(),
         [
-            [1, MUSE_32K_STRESS_HEADS, 64, MUSE_32K_STRESS_SEQUENCE,],
-            [1, MUSE_32K_STRESS_HEADS, 1, MUSE_32K_STRESS_SEQUENCE,],
+            // The first 64 rows stop one short of the last key.
+            [1, MUSE_32K_STRESS_HEADS, 64, MUSE_32K_STRESS_SEQUENCE - 1],
+            [1, MUSE_32K_STRESS_HEADS, 1, MUSE_32K_STRESS_SEQUENCE],
         ]
     );
     let global_projection = metal_32k_global_projection(GLOBAL_QUERY_ROWS, &device);
@@ -971,7 +977,7 @@ fn stress_muse_32k_attention_envelope_on_metal() {
     }
     <Metal as Backend>::sync(&device).expect("synchronize sliding stress attention");
     eprintln!(
-        "synthetic Muse 32K Metal envelope passed: global={}x[1,32,64,32768], local={} chunks with peak {} elements; this is not full 30B 32K acceptance",
+        "synthetic Muse 32K Metal envelope passed: global={} chunks up to [1,32,64,32768], local={} chunks with peak {} elements; this is not full 30B 32K acceptance",
         global_chunks.len(),
         local_chunks.len(),
         local_chunks
@@ -1094,8 +1100,11 @@ fn pinned_eager_last_query(projection: &MuseAttentionProjection<Metal>) -> Tenso
         0..METAL_ATTENTION_SEQUENCE,
         0..METAL_ATTENTION_HEAD_DIM,
     ]);
-    let scores =
-        query.matmul(key.swap_dims(2, 3)) * (METAL_ATTENTION_HEAD_DIM as f64).sqrt().recip();
+    // PyTorch keeps the Python-float scale unrounded and rounds each F16 score
+    // once. Burn 0.21 would round the scalar to F16 first, so scale in F32.
+    let scores = (query.matmul(key.swap_dims(2, 3)).cast(DType::F32)
+        * (METAL_ATTENTION_HEAD_DIM as f64).sqrt().recip())
+    .cast(DType::F16);
     let probabilities =
         burn::tensor::activation::softmax(scores.cast(DType::F32), 3).cast(DType::F16);
     probabilities.matmul(value)
@@ -2258,6 +2267,41 @@ fn global_rope_theta_has_one_resolver() {
             .iter()
             .all(|&theta| theta == 0.0 || theta == 500_000.0)
     );
+}
+
+/// A file's RoPE keys decide the frequencies of the layers that are built from it.
+///
+/// This follows a parsed file to the frequencies `theta^(-2i/d)` that its
+/// layers use, here with head width `d = 4`: `[1, theta^(-1/2)]`. That is
+/// `[1, 0.01]` for the reference's default base of 10,000 and `[1, 0.001414]`
+/// for the released base of 500,000, wherever the file states it.
+#[test]
+fn rope_keys_decide_the_frequencies_of_the_built_layers() {
+    for (rope, theta) in [
+        (serde_json::json!({}), 10_000_f64),
+        (serde_json::json!({"rope_theta": 500_000.0}), 500_000.0),
+        (
+            serde_json::json!({"rope_parameters": {"rope_type": "default", "rope_theta": 500_000.0}}),
+            500_000.0,
+        ),
+    ] {
+        let mut document = serde_json::to_value(tiny_config()).unwrap();
+        let keys = document.as_object_mut().unwrap();
+        keys.remove("rope_parameters").unwrap();
+        keys.extend(rope.as_object().unwrap().clone());
+        let config = MuseGlimmerTextConfig::from_json_str(&document.to_string()).unwrap();
+        let model =
+            MuseGlimmerForCausalLm::<TestBackend>::init(config, &Default::default()).unwrap();
+        for layer in &model.model.layers[..3] {
+            let frequencies = RotaryFrequencies::new(layer.rope.unwrap(), 1).unwrap();
+            assert_eq!(
+                frequencies.inverse(),
+                [1.0, theta.sqrt().recip() as f32],
+                "{rope}"
+            );
+        }
+        assert!(model.model.layers[3].rope.is_none(), "{rope}");
+    }
 }
 
 /// Deterministic `[2, 3, width]` hidden states with irregular F32 values.

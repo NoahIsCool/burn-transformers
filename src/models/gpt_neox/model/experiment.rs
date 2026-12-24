@@ -10,6 +10,7 @@
 //!   (default: physical columns, including padding) and the padding mask;
 //! - `run_layers` applies blocks `range` causally with partial RoPE at the
 //!   context's positions, sharing one table per head width across the range;
+//!   LongRoPE chooses its table by the context's `evaluated_context`;
 //! - `normalize` applies the final LayerNorm once.
 //!
 //! The stages compose to the complete causal pass bit for bit. Because
@@ -136,6 +137,7 @@ impl<B: Backend> StagedModel<B> for GptNeoXForCausalLm<B> {
             state.hidden = self.run_blocks(
                 state.hidden.clone(),
                 &state.context.positions,
+                state.context.evaluated_context,
                 state.context.token_mask.as_ref(),
                 range.clone(),
                 true,

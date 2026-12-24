@@ -569,7 +569,7 @@ fn loader_distinguishes_configuration_planning_and_execution_failures() {
     ));
 
     let mut model = DeepseekV2ForCausalLm::<TestBackend>::init(config.clone(), &device).unwrap();
-    model.model.config.topk_group = model.model.config.n_group + 1;
+    model.model.config.topk_group = model.model.config.n_group.map(|groups| groups + 1);
     let error = model
         .load_checkpoint(temp.path(), &LoadOptions::default())
         .expect_err("an invalid configuration has no contract");

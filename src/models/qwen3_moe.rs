@@ -78,7 +78,14 @@ pub struct Qwen3MoeConfig {
     /// Modern RoPE object, also accepting the historic `rope_scaling` key.
     #[serde(alias = "rope_scaling")]
     pub rope_parameters: Option<RopeParameters>,
-    /// Top-level theta retained by early Qwen3 artifacts.
+    /// Top-level rotary base, as Transformers 4.x writes it.
+    ///
+    /// Transformers 5.x states the base only inside `rope_parameters`, so an
+    /// absent key stays `None` instead of being filled with a preset number: a
+    /// preset would look like a second, contradicting statement. With neither
+    /// key the base is 10,000, as in the reference (see [`Self::rope_config`]).
+    /// `None` is not serialized, because the reference cannot run a `null` base.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rope_theta: Option<f64>,
     /// Whether the attention projections contain bias vectors.
     pub attention_bias: bool,
@@ -137,7 +144,7 @@ impl Default for Qwen3MoeConfig {
             use_cache: true,
             tie_word_embeddings: false,
             rope_parameters: None,
-            rope_theta: Some(10_000.0),
+            rope_theta: None,
             attention_bias: false,
             attention_dropout: 0.0,
             use_sliding_window: false,
@@ -227,7 +234,8 @@ impl Qwen3MoeConfig {
     /// rejected as an unused field. Resolution and strictness follow the shared
     /// [`RopeParameters::to_rope_config`] translator: the nested
     /// `rope_parameters` are authoritative, the legacy top-level `rope_theta`
-    /// is a fallback, and a disagreement between the two is an error.
+    /// is a fallback, a disagreement between the two is an error, and a base
+    /// stated in neither place is 10,000.
     ///
     /// # Errors
     ///
@@ -248,6 +256,12 @@ impl Qwen3MoeConfig {
 
 impl Validate for Qwen3MoeConfig {
     /// Checks attention grouping, expert routing, sparse cadence, RoPE, and tokens.
+    ///
+    /// RoPE is checked twice. The range check names the serialized field that
+    /// holds an impossible value. [`Qwen3MoeConfig::rope_config`] then runs the
+    /// same strict translation as the graph constructor, reported at
+    /// `rope_parameters`, so that a file whose RoPE settings contradict each
+    /// other is refused when it is read and not when the model is built.
     fn validate(&self) -> Result<(), ConfigError> {
         /// Family label attached to configuration validation errors.
         const FAMILY: &str = "qwen3_moe";
@@ -372,6 +386,8 @@ impl Validate for Qwen3MoeConfig {
             self.eos_token_id.as_ref(),
             self.vocab_size,
         )?;
+        self.rope_config()
+            .map_err(|error| ConfigError::new(FAMILY, "rope_parameters", error.to_string()))?;
         Ok(())
     }
 }

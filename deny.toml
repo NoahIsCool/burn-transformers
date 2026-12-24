@@ -23,7 +23,7 @@ crate = "option-ext@=0.2.0"
 allow = ["MPL-2.0"]
 
 [[licenses.exceptions]]
-crate = "webpki-roots@=1.0.9"
+crate = "webpki-roots@=1.0.12"
 allow = ["CDLA-Permissive-2.0"]
 
 # Advisories for the graph this crate actually builds (all of its own features).

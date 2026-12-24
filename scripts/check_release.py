@@ -51,12 +51,21 @@ SOURCE_EXPERIMENTS = (
 )
 # These are maintenance notices, not vulnerability waivers. New IDs fail.
 MAINTENANCE_NOTICES = ("RUSTSEC-2025-0141", "RUSTSEC-2024-0436")
-# Vulnerabilities in zip 0.6.6 and 7.2.0, which only Burn's optional Candle and
-# LibTorch backends pull in. No feature of this crate activates them, so they are
-# never compiled, and no compatible fixed release exists. Only the whole-lockfile
-# cargo-audit scan waives them; cargo-deny's built-graph check (deny.toml) does
-# not, so it still fails if anything this crate builds ever needs them.
-UNREACHABLE_ADVISORIES = ("RUSTSEC-2026-0367", "RUSTSEC-2026-0368", "RUSTSEC-2026-0369")
+# Advisories in zip 0.6.6 and 7.2.0 and in zstd-safe 5.0.2 (through zip 0.6.6),
+# which only Burn's optional Candle and LibTorch backends pull in. No feature of
+# this crate activates them, so they are never compiled, and no compatible fixed
+# release exists. Only the whole-lockfile cargo-audit scan waives them;
+# cargo-deny's built-graph check (deny.toml) does not, so it still fails if
+# anything this crate builds ever needs them.
+UNREACHABLE_ADVISORIES = (
+    # zip, fixed in 9.0.0 (0548 in 9.0.5)
+    "RUSTSEC-2026-0367", "RUSTSEC-2026-0368", "RUSTSEC-2026-0369", "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545", "RUSTSEC-2026-0546", "RUSTSEC-2026-0547", "RUSTSEC-2026-0548",
+    # zstd-safe, fixed in 7.4.0 and 8.2.0
+    "RUSTSEC-2026-0395", "RUSTSEC-2026-0397", "RUSTSEC-2026-0399", "RUSTSEC-2026-0400",
+    "RUSTSEC-2026-0401", "RUSTSEC-2026-0402", "RUSTSEC-2026-0403", "RUSTSEC-2026-0404",
+    "RUSTSEC-2026-0406",
+)
 UNFILTERED_OPTION_NOTICE = "warning: --disable-default-ignore-filename-regex option is unstable"
 RUNNER_INPUTS = tuple(Path(__file__).resolve().with_name(name) for name in (
     "check_release.py", "coverage_provenance.py", "coverage_binding.py", "coverage_compiler.py", "coverage_dependencies.py",
