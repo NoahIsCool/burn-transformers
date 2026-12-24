@@ -1,0 +1,136 @@
+"""Pure tests for the adapter golden generator and its committed fixtures."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "generate_lora_goldens.py"
+FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "lora_goldens"
+SPEC = importlib.util.spec_from_file_location("generate_lora_goldens", SCRIPT)
+assert SPEC is not None and SPEC.loader is not None
+GOLDENS = importlib.util.module_from_spec(SPEC)
+# Dataclasses look their module up by name.
+sys.modules[SPEC.name] = GOLDENS
+SPEC.loader.exec_module(GOLDENS)
+
+
+def header(path: Path) -> dict[str, dict]:
+    """Return the entries of a SafeTensors header without its metadata."""
+
+    data = path.read_bytes()
+    (length,) = struct.unpack("<Q", data[:8])
+    entries = json.loads(data[8 : 8 + length])
+    entries.pop("__metadata__", None)
+    return entries
+
+
+class LoraGoldenTests(unittest.TestCase):
+    """Check generator invariants and fixture integrity without importing PyTorch."""
+
+    def test_every_case_has_one_base(self) -> None:
+        """A case either reuses a tiny golden or brings a model with the shared tokens."""
+
+        for name, case in GOLDENS.CASES.items():
+            with self.subTest(case=name):
+                self.assertTrue(case.purpose.endswith("."))
+                self.assertNotEqual(case.base is None, case.model is None)
+                if case.base is not None:
+                    self.assertTrue((GOLDENS.TINY_GOLDENS / case.base / "model.safetensors").is_file())
+                else:
+                    _, settings = case.model
+                    self.assertEqual(settings["vocab_size"], GOLDENS.VOCAB_SIZE)
+                    self.assertEqual(settings["pad_token_id"], 0)
+
+    def test_committed_fixtures_match_the_case_inventory(self) -> None:
+        """Each case has its base, adapters and goldens, and nothing else."""
+
+        self.assertEqual(sorted(path.name for path in FIXTURES.iterdir()), sorted(GOLDENS.CASES))
+        for name, case in GOLDENS.CASES.items():
+            with self.subTest(case=name):
+                folder = FIXTURES / name
+                conditions = ["attached", "both", "merged"]
+                expected = {"first", "golden.json", "golden.safetensors", "second"}
+                if case.model is not None:
+                    expected |= {"config.json", "model.safetensors"}
+                if case.per_expert:
+                    expected.add("per-expert")
+                    conditions.append("per-expert")
+                self.assertEqual({path.name for path in folder.iterdir()}, expected)
+
+                golden = json.loads((folder / "golden.json").read_text())
+                self.assertEqual((golden["case"], golden["base"]), (name, case.base))
+                base = GOLDENS.base_folder(name, FIXTURES)
+                self.assertEqual(golden["base_sha256"], GOLDENS.file_sha256(base / "model.safetensors"))
+                shape = [2, GOLDENS.SEQUENCE_LENGTH, GOLDENS.VOCAB_SIZE]
+                logits = header(folder / "golden.safetensors")
+                self.assertEqual(sorted(logits), conditions)
+                for entry in logits.values():
+                    self.assertEqual((entry["dtype"], entry["shape"]), ("F32", shape))
+
+    def test_adapters_have_reproducible_configurations(self) -> None:
+        """Options name no local path, keep PEFT's version, and list modules in order."""
+
+        for name, case in GOLDENS.CASES.items():
+            for which in ("first", "second"):
+                with self.subTest(case=name, adapter=which):
+                    folder = FIXTURES / name / which
+                    self.assertEqual(
+                        sorted(path.name for path in folder.iterdir()),
+                        ["adapter_config.json", "adapter_model.safetensors"],
+                    )
+                    config = json.loads((folder / "adapter_config.json").read_text())
+                    self.assertEqual(config["base_model_name_or_path"], f"tiny/{name}")
+                    self.assertEqual(config["peft_version"], "0.18.1")
+                    for option, value in getattr(case, which).items():
+                        if isinstance(value, list) and all(isinstance(entry, str) for entry in value):
+                            value = sorted(value)
+                        self.assertEqual(config[option], value, option)
+                    for tensor in header(folder / "adapter_model.safetensors"):
+                        self.assertRegex(tensor, r"^base_model\.model\..*\.lora_[AB]\.weight$")
+
+    def test_official_half_precision_graphs_are_complete(self) -> None:
+        """Every available graph has both statistics of both rows for every condition."""
+
+        for name, case in GOLDENS.CASES.items():
+            with self.subTest(case=name):
+                golden = json.loads((FIXTURES / name / "golden.json").read_text())
+                deviations = golden["f16_deviations"]
+                if not case.half:
+                    self.assertEqual(deviations, {})
+                    continue
+                base = GOLDENS.base_folder(name, FIXTURES)
+                model_type = json.loads((base / "config.json").read_text())["model_type"]
+                missing = GOLDENS.UNAVAILABLE.get(model_type, [])
+                graphs = [
+                    f"{device}-{attention}"
+                    for device in ("cpu", "mps")
+                    for attention in ("eager", "sdpa")
+                    if (device, attention) not in missing
+                ]
+                self.assertEqual(sorted(deviations), sorted(header(FIXTURES / name / "golden.safetensors")))
+                for condition, measured in deviations.items():
+                    self.assertEqual(sorted(measured), graphs, condition)
+                    for rows in measured.values():
+                        self.assertEqual(len(rows), 2)
+                        for row in rows:
+                            self.assertGreater(row["mean"], 0.0)
+                            self.assertGreater(row["max"], row["mean"])
+
+    def test_the_second_row_is_left_padded(self) -> None:
+        """Positions restart at the first token of the padded row, as in the other goldens."""
+
+        golden = json.loads((FIXTURES / "llama3" / "golden.json").read_text())
+        tokens = GOLDENS.SEQUENCE_LENGTH - GOLDENS.PADDING
+        self.assertEqual(golden["attention_mask"][1], [0] * GOLDENS.PADDING + [1] * tokens)
+        self.assertEqual(golden["position_ids"][1][GOLDENS.PADDING :], list(range(tokens)))
+        self.assertEqual(golden["input_ids"][1][: GOLDENS.PADDING], [0] * GOLDENS.PADDING)
+
+
+if __name__ == "__main__":
+    unittest.main()

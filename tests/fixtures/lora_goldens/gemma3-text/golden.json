@@ -1,0 +1,106 @@
+{
+ "attention_mask": [
+  [
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  [
+   0,
+   0,
+   0,
+   0,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1,
+   1
+  ]
+ ],
+ "base": "gemma3-text",
+ "base_sha256": "226bd38d5d87df91bb95a2319eb4acf3db1ee2d7a06ad156cccc36216c9cd657",
+ "case": "gemma3-text",
+ "f16_deviations": {},
+ "generator": {
+  "peft": "0.18.1",
+  "platform": "macOS 27.0.1 arm64",
+  "script": "scripts/generate_lora_goldens.py",
+  "script_sha256": "9cbddbd8f9c8b4090f208000db60d4f8fb21f802519dc64c3a88e5ac77c13102",
+  "torch": "2.10.0",
+  "transformers": "5.2.0"
+ },
+ "input_ids": [
+  [
+   30,
+   42,
+   30,
+   14,
+   71,
+   28,
+   81,
+   30,
+   94,
+   63,
+   90,
+   25
+  ],
+  [
+   0,
+   0,
+   0,
+   0,
+   18,
+   18,
+   15,
+   81,
+   33,
+   42,
+   36,
+   33
+  ]
+ ],
+ "position_ids": [
+  [
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11
+  ],
+  [
+   0,
+   0,
+   0,
+   0,
+   0,
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7
+  ]
+ ],
+ "purpose": "The names of the text-only Gemma 3 class; the crate refuses Gemma 3 in F16.",
+ "schema_version": 1
+}

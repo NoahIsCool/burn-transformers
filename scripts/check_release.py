@@ -687,20 +687,26 @@ def require_msrv(toolchain: str) -> None:
 # Committed tiny random-weight goldens that the packaged tests read. They are
 # reference fixtures, not checkpoints: one directory per case, each file a
 # regular file no larger than the cap, so real weights still fail the listing.
+# A case of the adapter goldens also has one directory per PEFT adapter.
 TINY_GOLDEN_FIXTURES = Path("tests/fixtures/tiny_goldens")
+LORA_GOLDEN_FIXTURES = Path("tests/fixtures/lora_goldens")
 TINY_GOLDEN_MAX_BYTES = 1024 * 1024
 
 
 def is_tiny_golden_fixture(path: Path, root: Path) -> bool:
     """Whether a listed weight file is a committed tiny golden the archive's tests read.
 
-    Only ``tests/fixtures/tiny_goldens/<case>/<name>.safetensors`` qualifies,
-    and only as a regular file (not a symlink) of at most
+    Only ``tests/fixtures/{tiny,lora}_goldens/<case>/<name>.safetensors`` and
+    ``tests/fixtures/lora_goldens/<case>/<adapter>/adapter_model.safetensors``
+    qualify, and only as regular files (not symlinks) of at most
     ``TINY_GOLDEN_MAX_BYTES`` below ``root``.
     """
 
     candidate = root / path
-    return (path.suffix == ".safetensors" and path.parent.parent == TINY_GOLDEN_FIXTURES
+    case = path.parent
+    if path.name == "adapter_model.safetensors" and case.parent.parent == LORA_GOLDEN_FIXTURES:
+        case = case.parent
+    return (path.suffix == ".safetensors" and case.parent in (TINY_GOLDEN_FIXTURES, LORA_GOLDEN_FIXTURES)
             and not candidate.is_symlink() and candidate.is_file()
             and candidate.stat().st_size <= TINY_GOLDEN_MAX_BYTES)
 

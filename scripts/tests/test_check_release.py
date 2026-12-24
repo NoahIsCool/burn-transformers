@@ -1308,9 +1308,17 @@ class ReleaseGateTests(unittest.TestCase):
             (root / fixture).parent.mkdir(parents=True)
             (root / fixture).write_bytes(b"\0" * 1024)
             self.assertEqual(GATES.validate_package_listing(base + fixture + "\n", root), 5)
+            for entry in ("tests/fixtures/lora_goldens/gpt2/golden.safetensors",
+                          "tests/fixtures/lora_goldens/gpt2/first/adapter_model.safetensors"):
+                (root / entry).parent.mkdir(parents=True, exist_ok=True)
+                (root / entry).write_bytes(b"\0" * 1024)
+                self.assertEqual(GATES.validate_package_listing(base + entry + "\n", root), 5)
             for entry in ("tests/fixtures/tiny_goldens/qwen2/model.safetensors",  # absent
                           "tests/fixtures/model.safetensors",
                           "tests/fixtures/tiny_goldens/llama3/nested/model.safetensors",
+                          "tests/fixtures/tiny_goldens/llama3/first/adapter_model.safetensors",
+                          "tests/fixtures/lora_goldens/gpt2/first/model.safetensors",
+                          "tests/fixtures/lora_goldens/gpt2/first/second/adapter_model.safetensors",
                           "tests/fixtures/tiny_goldens/llama3/model.bin",
                           "tests/fixtures/tiny_goldens/llama3/model.bpk"):
                 (root / entry).parent.mkdir(parents=True, exist_ok=True)
@@ -1333,9 +1341,12 @@ class ReleaseGateTests(unittest.TestCase):
     def test_package_listing_accepts_the_repository_tiny_goldens(self):
         """The committed goldens that the packaged tests read pass the listing check."""
 
-        fixtures = sorted(path.relative_to(GATES.CRATE).as_posix()
-                          for path in (GATES.CRATE / GATES.TINY_GOLDEN_FIXTURES).glob("*/*.safetensors"))
-        self.assertTrue(fixtures)
+        fixtures = []
+        for root in (GATES.TINY_GOLDEN_FIXTURES, GATES.LORA_GOLDEN_FIXTURES):
+            files = sorted(path.relative_to(GATES.CRATE).as_posix()
+                           for path in (GATES.CRATE / root).rglob("*.safetensors"))
+            self.assertTrue(files)
+            fixtures += files
         listing = "Cargo.toml\nCargo.lock\nREADME.md\nsrc/lib.rs\n" + "".join(f"{entry}\n" for entry in fixtures)
         self.assertEqual(GATES.validate_package_listing(listing), 4 + len(fixtures))
 
