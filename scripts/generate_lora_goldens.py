@@ -11,6 +11,9 @@ adapters, loads them again, and evaluates the model
 * ``merged``: with the first adapter added to the weights,
 * ``both``: with both adapters at once.
 
+The condition ``base`` is the model without any, so that a difference in the model
+itself is not taken for one of the adapters.
+
 A case may also have an adapter ``per-expert``, whose modules are the single
 matrices of every expert. Adapters that were trained with Transformers 4 have
 such names, but Transformers 5 stacks experts and cannot load them. Its
@@ -19,11 +22,11 @@ weights by this script.
 
 Each folder holds the adapters as PEFT wrote them, F32 logits of every position in
 ``golden.safetensors``, and ``golden.json`` with the inputs and with the
-deviations of the official F16 evaluations. Those follow the rule of
-``tests/support/half_precision_calibration.rs``: the largest and the mean
+deviations of the official evaluations in F32, BF16 and F16. Those follow the rule
+of ``tests/support/half_precision_calibration.rs``: the largest and the mean
 absolute difference from the F32 logits of one row, for each of the four graphs
 CPU or MPS with eager or SDPA attention, as far as they exist (``UNAVAILABLE``).
-Every graph must reproduce the reference in F32. Bases that
+In F32 every graph must reproduce the reference (``SPREAD``). Bases that
 ``scripts/generate_tiny_goldens.py`` already provides are not stored twice.
 
 The script never contacts a model hub.
@@ -65,6 +68,13 @@ SEQUENCE_LENGTH = 12
 PADDING = 4
 #: Standard deviation of the factors, so that updates are as large as the weights.
 FACTOR_DEVIATION = 0.15
+#: Largest deviation of an official F32 graph from the reference, by attention.
+#:
+#: A tiny random model can amplify rounding errors until a comparison in F32 depends on
+#: the CPU. The eager graphs may therefore differ by a quarter of the tolerance of
+#: ``tests/lora_goldens.rs`` at most; other seeds for the factors help. SDPA leaves out
+#: Gemma 2's soft cap of the scores, and only has to be exact beside half precision.
+SPREAD = {"eager": 2.5e-6, "sdpa": 1e-4}
 #: Committed goldens that ``--verify`` compares with.
 GOLDENS = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "lora_goldens"
 #: Tiny bases of ``generate_tiny_goldens.py``.
@@ -102,11 +112,16 @@ class Case:
     base: str | None = None
     #: Model type and configuration of a base that this script writes.
     model: tuple[str, dict[str, Any]] | None = None
-    #: Whether the crate evaluates the architecture in F16.
-    half: bool = True
+    #: Seeds of the factors of the first and the second adapter.
+    seeds: tuple[int, int] = (1, 2)
+    #: Half-precision dtypes in which the crate evaluates the architecture.
+    half: tuple[str, ...] = ("BF16", "F16")
     #: Whether to add the adapter with one module per expert.
     per_expert: bool = False
 
+
+#: PyTorch's names of the dtypes that the goldens name as the crate does.
+DTYPES = {"BF16": "bfloat16", "F16": "float16", "F32": "float32"}
 
 #: Graphs that the installed packages do not have, by model type.
 UNAVAILABLE = {
@@ -163,7 +178,7 @@ CASES: dict[str, Case] = {
         base="gemma3-text",
         first={"r": 2, "lora_alpha": 2, "target_modules": BLOCK, "layers_to_transform": 2},
         second={"r": 1, "lora_alpha": 1, "target_modules": ["o_proj"]},
-        half=False,
+        half=("BF16",),
     ),
     "gpt-oss": Case(
         purpose="Stacked experts with alternating gate and up columns, and the router's weight.",
@@ -206,7 +221,8 @@ CASES: dict[str, Case] = {
     ),
     "gpt-neox": Case(
         purpose="Query, key and value interleaved head by head, and the untied output embedding.",
-        model=("gpt_neox", {**SMALL, "rotary_pct": 0.5}),
+        # Transformers 5.2.0 loads any other fraction than 0.25 from its own files as 0.25.
+        model=("gpt_neox", {**SMALL, "rotary_pct": 0.25}),
         first={
             "r": 2,
             "lora_alpha": 4,
@@ -339,6 +355,8 @@ CASES: dict[str, Case] = {
             ],
         },
         second={"r": 1, "lora_alpha": 1, "target_modules": ["in_proj_qkv", "q_proj"]},
+        # The first adapters drawn with seeds 1 to 5 violate the limit on the spread.
+        seeds=(6, 2),
     ),
 }
 
@@ -406,17 +424,16 @@ def model_class(model_type: str) -> Any:
     return transformers.AutoModelForCausalLM
 
 
-def load_base(folder: Path, name: str, graph: tuple[str, str], half: bool) -> Any:
-    """Load a base checkpoint for one device and attention implementation."""
+def load_base(folder: Path, name: str, graph: tuple[str, str], dtype: str = "F32") -> Any:
+    """Load a base checkpoint for one device, attention implementation and dtype."""
 
     import torch
 
     device, attention = graph
     config = json.loads((folder / "config.json").read_text())
-    dtype = torch.float16 if half else torch.float32
     model = model_class(config["model_type"]).from_pretrained(
         folder,
-        dtype=dtype,
+        dtype=getattr(torch, DTYPES[dtype]),
         attn_implementation=attention,
         # The fused alternatives compute the same sums; MPS lacks one of them.
         experts_implementation="eager",
@@ -449,7 +466,7 @@ def write_adapter(name: str, which: str, folder: Path, base: Path, seed: int) ->
     import torch
 
     options = dict(getattr(CASES[name], which))
-    model = load_base(base, name, ("cpu", "eager"), half=False)
+    model = load_base(base, name, ("cpu", "eager"))
     task = "SEQ_2_SEQ_LM" if model.config.is_encoder_decoder else "CAUSAL_LM"
     config = peft.LoraConfig(task_type=task, **options)
     adapted = peft.get_peft_model(model, config)
@@ -485,10 +502,10 @@ def adapted_model(model: Any, folder: Path, names: list[str]) -> Any:
     from safetensors.torch import load_file
 
     options = {
-        # By default PEFT keeps adapters in F32 beside an F16 model.
+        # By default PEFT keeps adapters in F32 beside a half-precision model.
         "autocast_adapter_dtype": False,
         # By default PEFT reads files onto the GPU. On a Mac, PyTorch 2.10.0 then
-        # corrupts some of them while it copies them into F16 weights on the CPU.
+        # corrupts some of them while it copies them into half-precision weights on the CPU.
         "torch_device": "cpu",
     }
     adapted = peft.PeftModel.from_pretrained(model, folder / names[0], adapter_name=names[0], **options)
@@ -505,19 +522,19 @@ def adapted_model(model: Any, folder: Path, names: list[str]) -> Any:
     return adapted.eval()
 
 
-def conditions(folder: Path, base: Path, name: str, graph: tuple[str, str], half: bool) -> dict[str, Any]:
+def conditions(folder: Path, base: Path, name: str, graph: tuple[str, str], dtype: str) -> dict[str, Any]:
     """Evaluate a case with PEFT for one device, attention implementation and dtype."""
 
     import torch
 
     rows = inputs(torch)
-    results = {}
+    results = {"base": logits(load_base(base, name, graph, dtype), rows)}
     for condition, names in [("attached", ["first"]), ("both", ["first", "second"])]:
-        results[condition] = logits(adapted_model(load_base(base, name, graph, half), folder, names), rows)
-    merged = adapted_model(load_base(base, name, graph, half), folder, ["first"]).merge_and_unload()
+        results[condition] = logits(adapted_model(load_base(base, name, graph, dtype), folder, names), rows)
+    merged = adapted_model(load_base(base, name, graph, dtype), folder, ["first"]).merge_and_unload()
     results["merged"] = logits(merged.eval(), rows)
     if CASES[name].per_expert:
-        updated = with_expert_updates(load_base(base, name, graph, half), folder / "per-expert")
+        updated = with_expert_updates(load_base(base, name, graph, dtype), folder / "per-expert")
         results["per-expert"] = logits(updated, rows)
     return results
 
@@ -528,7 +545,7 @@ def write_per_expert(name: str, folder: Path, base: Path) -> None:
     import torch
     from safetensors.torch import save_file
 
-    model = load_base(base, name, ("cpu", "eager"), half=False)
+    model = load_base(base, name, ("cpu", "eager"))
     torch.manual_seed(3)
     rank, alpha = 2, 3
     tensors = {}
@@ -581,7 +598,7 @@ def with_expert_updates(model: Any, folder: Path) -> Any:
                 ]:
                     key = f"base_model.model.{path}.{expert}.{matrix}"
                     update = factors[f"{key}.lora_B.weight"] @ factors[f"{key}.lora_A.weight"] * scale
-                    # One rounding, as when a merged checkpoint is written in F16.
+                    # One rounding, as when a merged checkpoint is written in half precision.
                     weight.copy_(weight.float().cpu() + update)
     return model
 
@@ -590,7 +607,7 @@ def graphs(base: Path, torch: Any) -> list[tuple[str, str]]:
     """List the official graphs: CPU and MPS, each with eager and SDPA attention."""
 
     if not torch.backends.mps.is_available():
-        raise SystemExit("the F16 deviations need a Mac with MPS")
+        raise SystemExit("the half-precision deviations need a Mac with MPS")
     model_type = json.loads((base / "config.json").read_text())["model_type"]
     pairs = [(device, attention) for device in ("cpu", "mps") for attention in ("eager", "sdpa")]
     return [pair for pair in pairs if pair not in UNAVAILABLE.get(model_type, [])]
@@ -624,12 +641,12 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
     base = base_folder(name, output)
     if case.model is not None:
         write_base(name, folder)
-    write_adapter(name, "first", folder / "first", base, seed=1)
-    write_adapter(name, "second", folder / "second", base, seed=2)
+    for which, seed in zip(("first", "second"), case.seeds, strict=True):
+        write_adapter(name, which, folder / which, base, seed)
     if case.per_expert:
         write_per_expert(name, folder / "per-expert", base)
 
-    reference = conditions(folder, base, name, ("cpu", "eager"), half=False)
+    reference = conditions(folder, base, name, ("cpu", "eager"), "F32")
     gap = (reference["attached"] - reference["merged"]).abs().max().item()
     if gap > 1e-5:
         # The model reads a weight without calling the layer that PEFT wrapped.
@@ -639,18 +656,15 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
     encoder_decoder = "t5" == json.loads((base / "config.json").read_text())["model_type"]
     # The padding mask does not apply to the decoder.
     mask = torch.ones_like(rows["attention_mask"]) if encoder_decoder else rows["attention_mask"]
-    half: dict[str, Any] = {}
-    if case.half:
+    measured: dict[str, Any] = {}
+    for dtype in ("F32", *case.half):
+        by_condition = measured[dtype] = {condition: {} for condition in reference}
         for graph in graphs(base, torch):
-            exact = conditions(folder, base, name, graph, half=False)
-            gaps = [deviations(exact[key], reference[key], mask) for key in reference]
-            gap = max(row["max"] for rows in gaps for row in rows)
-            if gap > 1e-4:
-                # Its F16 results would not measure rounding.
-                raise SystemExit(f"{name}: in F32, {'-'.join(graph)} deviates by {gap}")
-            for condition, actual in conditions(folder, base, name, graph, half=True).items():
-                measured = deviations(actual, reference[condition], mask)
-                half.setdefault(condition, {})["-".join(graph)] = measured
+            for condition, actual in conditions(folder, base, name, graph, dtype).items():
+                gaps = deviations(actual, reference[condition], mask)
+                if dtype == "F32" and max(row["max"] for row in gaps) > SPREAD[graph[1]]:
+                    raise SystemExit(f"{name}, {condition}: {graph} deviates in F32 by {gaps}")
+                by_condition[condition]["-".join(graph)] = gaps
 
     golden = {
         "schema_version": 1,
@@ -667,7 +681,7 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
             "platform": f"macOS {platform.mac_ver()[0]} {platform.machine()}",
         },
         **{key: value.tolist() for key, value in rows.items()},
-        "f16_deviations": half,
+        "deviations": measured,
     }
     (folder / "golden.json").write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n")
     largest = {key: value.abs().max().item() for key, value in reference.items()}
@@ -688,7 +702,7 @@ def verify(folder: Path, names: list[str]) -> int:
             shutil.copytree(folder / name, merged)
             if CASES[name].per_expert:
                 shutil.copytree(GOLDENS / name / "per-expert", merged / "per-expert")
-            actual = conditions(merged, base, name, ("cpu", "eager"), half=False)
+            actual = conditions(merged, base, name, ("cpu", "eager"), "F32")
         expected = load_file(GOLDENS / name / "golden.safetensors")
         gaps = {key: (actual[key] - expected[key]).abs().max().item() for key in expected}
         failures += any(gap > 1e-6 for gap in gaps.values())

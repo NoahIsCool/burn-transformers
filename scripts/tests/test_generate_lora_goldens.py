@@ -39,6 +39,7 @@ class LoraGoldenTests(unittest.TestCase):
         for name, case in GOLDENS.CASES.items():
             with self.subTest(case=name):
                 self.assertTrue(case.purpose.endswith("."))
+                self.assertNotEqual(*case.seeds)
                 self.assertNotEqual(case.base is None, case.model is None)
                 if case.base is not None:
                     self.assertTrue((GOLDENS.TINY_GOLDENS / case.base / "model.safetensors").is_file())
@@ -54,7 +55,7 @@ class LoraGoldenTests(unittest.TestCase):
         for name, case in GOLDENS.CASES.items():
             with self.subTest(case=name):
                 folder = FIXTURES / name
-                conditions = ["attached", "both", "merged"]
+                conditions = ["attached", "base", "both", "merged"]
                 expected = {"first", "golden.json", "golden.safetensors", "second"}
                 if case.model is not None:
                     expected |= {"config.json", "model.safetensors"}
@@ -94,16 +95,13 @@ class LoraGoldenTests(unittest.TestCase):
                     for tensor in header(folder / "adapter_model.safetensors"):
                         self.assertRegex(tensor, r"^base_model\.model\..*\.lora_[AB]\.weight$")
 
-    def test_official_half_precision_graphs_are_complete(self) -> None:
-        """Every available graph has both statistics of both rows for every condition."""
+    def test_official_graphs_are_complete(self) -> None:
+        """In every dtype of a case, each available graph has the statistics of both rows."""
 
         for name, case in GOLDENS.CASES.items():
             with self.subTest(case=name):
                 golden = json.loads((FIXTURES / name / "golden.json").read_text())
-                deviations = golden["f16_deviations"]
-                if not case.half:
-                    self.assertEqual(deviations, {})
-                    continue
+                self.assertEqual(sorted(golden["deviations"]), sorted(("F32", *case.half)))
                 base = GOLDENS.base_folder(name, FIXTURES)
                 model_type = json.loads((base / "config.json").read_text())["model_type"]
                 missing = GOLDENS.UNAVAILABLE.get(model_type, [])
@@ -113,14 +111,19 @@ class LoraGoldenTests(unittest.TestCase):
                     for attention in ("eager", "sdpa")
                     if (device, attention) not in missing
                 ]
-                self.assertEqual(sorted(deviations), sorted(header(FIXTURES / name / "golden.safetensors")))
-                for condition, measured in deviations.items():
-                    self.assertEqual(sorted(measured), graphs, condition)
-                    for rows in measured.values():
-                        self.assertEqual(len(rows), 2)
-                        for row in rows:
-                            self.assertGreater(row["mean"], 0.0)
-                            self.assertGreater(row["max"], row["mean"])
+                conditions = sorted(header(FIXTURES / name / "golden.safetensors"))
+                for dtype, deviations in golden["deviations"].items():
+                    self.assertEqual(sorted(deviations), conditions)
+                    for condition, measured in deviations.items():
+                        self.assertEqual(sorted(measured), graphs, condition)
+                        for graph, rows in measured.items():
+                            self.assertEqual(len(rows), 2)
+                            for row in rows:
+                                if dtype == "F32":
+                                    self.assertLessEqual(row["max"], GOLDENS.SPREAD[graph.split("-")[1]])
+                                else:
+                                    self.assertGreater(row["mean"], 0.0)
+                                    self.assertGreater(row["max"], row["mean"])
 
     def test_the_second_row_is_left_padded(self) -> None:
         """Positions restart at the first token of the padded row, as in the other goldens."""
