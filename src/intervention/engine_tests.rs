@@ -378,6 +378,51 @@ fn edits_over_passes_equal_edits_of_one_stateless_pass() {
     }
 }
 
+/// Settled actions see what all others leave, and keep their own order among themselves.
+#[test]
+fn settled_actions_run_after_all_others() {
+    let rows = fixture();
+    let order = RefCell::new(Vec::new());
+    let note = |name: &'static str| {
+        let order = &order;
+        move |states: Tensor<Cpu, 3>| {
+            order.borrow_mut().push(name);
+            states
+        }
+    };
+    let settled = || Selection::from(hidden()).settled();
+    let mut hooks = Hooks::<Cpu>::new();
+    let finished = hooks.capture(settled());
+    let some_finished = hooks.capture(hidden().tokens(3..5).settled());
+    hooks.edit(settled(), note("settled first"));
+    let original = hooks.capture(hidden());
+    hooks.edit(hidden(), note("first"));
+    hooks.edit(settled(), note("settled second"));
+    hooks.edit(hidden(), |states| states * 2.0 + 1.0);
+    hooks.edit(hidden(), note("second"));
+    let edited = hooks.capture(hidden());
+    let expected_order = ["first", "second", "settled first", "settled second"];
+
+    let output = stateless(&rows, &mut hooks).unwrap();
+    assert_eq!(order.take(), expected_order);
+    let expected = read(hooks.get(&original).unwrap())
+        .iter()
+        .enumerate()
+        // The first two tokens are padding, which stays zero.
+        .map(|(index, state)| if index < 4 { 0.0 } else { state * 2.0 + 1.0 })
+        .collect::<Vec<_>>();
+    for widths in [vec![], vec![6], vec![4, 1, 1], vec![1; 6], vec![2, 3, 1]] {
+        if !widths.is_empty() {
+            assert_eq!(in_passes(&rows, &widths, &mut hooks).unwrap(), output);
+        }
+        let all = hooks.get(&finished).unwrap();
+        let some = hooks.get(&some_finished).unwrap();
+        assert_eq!(read(some), read(all.clone().slice([0..2, 3..5, 0..2])));
+        assert_eq!(read(all), expected);
+        assert_eq!(read(hooks.get(&edited).unwrap()), expected);
+    }
+}
+
 /// Callbacks learn which pass and which columns of the sequence they see.
 #[test]
 fn callbacks_receive_their_place_in_the_sequence() {

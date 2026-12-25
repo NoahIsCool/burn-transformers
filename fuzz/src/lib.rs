@@ -22,6 +22,7 @@ pub mod attention_connectivity;
 pub mod cache;
 pub mod chat_templates;
 pub mod configuration;
+pub mod dictionary_files;
 pub mod experiment_interfaces;
 pub mod generation;
 mod gguf;

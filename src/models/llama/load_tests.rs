@@ -1,8 +1,8 @@
-//! Strict loading: committed tiny checkpoints load exactly, malformed
+//! Strict loading: complete tiny checkpoints load exactly, malformed
 //! checkpoints fail before any payload is installed, and the sink rejects
 //! targets the configured graph does not own.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use burn::tensor::TensorData;
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
@@ -13,15 +13,9 @@ use crate::models::llama::model::test_support::{
     B, assert_close, host, input, ints, max_gap, tiny_model,
 };
 use crate::models::llama::{LlamaFamilyConfig, LlamaVariant};
+use crate::models::shared::tiny_checkpoints::tiny_checkpoint;
 use crate::projection::test_support::adapter;
 use crate::{CausalLanguageModel, DecodeInput, ForwardOptions, LogitsSelection};
-
-/// Returns a committed tiny-golden fixture directory.
-fn fixture(case: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/tiny_goldens")
-        .join(case)
-}
 
 /// Loads a fixture's configuration and allocates its graph.
 fn graph(root: &Path) -> LlamaForCausalLm<B> {
@@ -36,7 +30,7 @@ fn rewritten(
     case: &str,
     edit: impl FnOnce(&mut Vec<(String, TensorView<'_>)>),
 ) -> tempfile::TempDir {
-    let source = fixture(case);
+    let source = tiny_checkpoint(case);
     let directory = tempfile::tempdir().unwrap();
     std::fs::copy(
         source.join("config.json"),
@@ -52,9 +46,9 @@ fn rewritten(
     directory
 }
 
-/// Every committed fixture loads with zero unexplained tensors.
+/// A complete checkpoint of every variant loads with zero unexplained tensors.
 #[test]
-fn committed_fixtures_load_strictly() {
+fn complete_checkpoints_load_strictly() {
     for case in [
         "llama3",
         "llama-bias-tied",
@@ -64,7 +58,7 @@ fn committed_fixtures_load_strictly() {
         "smollm3",
         "olmo2",
     ] {
-        let root = fixture(case);
+        let root = tiny_checkpoint(case);
         let mut model = graph(&root);
         let outcome = model
             .load_checkpoint(&root, &LoadOptions::default())
@@ -185,7 +179,7 @@ fn the_tied_head_alias_is_validated() {
 /// A graph edited after planning fails in the sink and reports the partial load.
 #[test]
 fn sink_failures_after_planning_keep_the_partial_report() {
-    let root = fixture("qwen3");
+    let root = tiny_checkpoint("qwen3");
     let mut model = graph(&root);
     model.model.layers[1].self_attn.query_norm = None;
     let error = model
@@ -208,7 +202,7 @@ fn sink_failures_after_planning_keep_the_partial_report() {
 /// `load_checkpoint_with` under the (empty) family options equals `load_checkpoint`.
 #[test]
 fn load_checkpoint_with_default_options_matches_load_checkpoint() {
-    let root = fixture("qwen3");
+    let root = tiny_checkpoint("qwen3");
     let detected = graph(&root)
         .load_checkpoint(&root, &LoadOptions::default())
         .unwrap();
@@ -249,7 +243,7 @@ fn projections(model: &mut LlamaForCausalLm<B>) -> Vec<&mut Projection<B>> {
 /// logits do, so the tolerance is the one of the model's cache parity tests.
 #[test]
 fn adapters_stay_attached_to_loaded_base_weights() {
-    let root = fixture("qwen3");
+    let root = tiny_checkpoint("qwen3");
     let loaded = |mut model: LlamaForCausalLm<B>| {
         let outcome = model.load_checkpoint(&root, &LoadOptions::default());
         assert!(outcome.unwrap().report.is_strictly_valid());

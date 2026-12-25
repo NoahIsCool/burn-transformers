@@ -108,6 +108,8 @@ pub(super) struct Entry<'a, B: Backend> {
     pub(super) keys: Range<usize>,
     /// Capture, observer, or edit to perform when the selected point is reached.
     pub(super) action: Action<'a, B>,
+    /// Whether it runs after all other actions at the point; see [`Selection::settled`](super::Selection::settled).
+    pub(super) settled: bool,
     /// Whether the executing pass computes selected elements, so that it must emit the point.
     pub(super) expected: bool,
     /// Whether the executing pass has emitted the point.
@@ -153,6 +155,7 @@ impl<'a, B: Backend> Entry<'a, B> {
             columns: 0..OPEN_END,
             keys: 0..OPEN_END,
             action,
+            settled: false,
             expected: false,
             visited: false,
             seen: false,

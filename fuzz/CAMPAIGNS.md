@@ -461,6 +461,51 @@ fuzz/seeds/configuration -- -runs=50000 -max_len=4096 -timeout=10
 It found no crash, timeout, or out-of-memory input. An earlier run on
 `64ddd4d`, at the former 2^20 layer bound, also had no findings.
 
+## 2026-12-24: sparse dictionary files
+
+First recorded campaign of `dictionary_files`, on x86-64 Linux with
+AddressSanitizer (`cargo-fuzz 0.13.2`, `rustc 1.103.0-nightly (9431e4e32
+2026-12-23)`), an empty writable corpus, the six committed seeds,
+`RAYON_NUM_THREADS=1`, and `-runs=1000000 -max_total_time=900 -seed=20261224
+-max_len=4096 -timeout=10 -rss_limit_mb=2048 -print_final_stats=1`.
+
+Source: `src/` tree `149bb6308ab1760bb3099d47931485e4e1ac8307`, `fuzz/src` tree
+`ef1677b8d44b6d2c5ac9efca2a9df50eac66cb1c`, `fuzz/fuzz_targets` tree
+`9209805795783c92144fe410272e37f1ec48710d`, `fuzz/seeds` tree
+`13b754f846702de1c837834baa3febfc029a7b11`, and `fuzz/Cargo.lock` with SHA-256
+`44c2affd7e43382fbf487033b3710b5b7c836df128b8851ff10a9b297a937ef2`, unchanged by
+the run. The host was shared with other builds (load average between 16 and 23
+when sampled), so the rate is a concurrent rate.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dictionary_files` | 852 | 1,000,000 | 1,173 | 12767 | 34224 | 2635 | 480 MB |
+
+It exited with status 0 and wrote no crash, timeout, or out-of-memory
+artifact.
+
+### Repeated after the review
+
+The same command ran again after the review of the loaders: archives have a
+limit on what they may expand to, old SAELens files need `center_channels`, and
+foreign configuration files are ignored. The toolchain, the options, and the
+seed did not change, and the corpus was empty again.
+
+Source: `src/` tree `58b00b7accffef507a8c8f9b63abcac95fc8de19`, `fuzz/src` tree
+`103690fc21de9a2066b0f51c45d1845a718ec223`, `fuzz/fuzz_targets` tree
+`9209805795783c92144fe410272e37f1ec48710d`, `fuzz/seeds` tree
+`13b754f846702de1c837834baa3febfc029a7b11`, and `fuzz/Cargo.lock` with SHA-256
+`44c2affd7e43382fbf487033b3710b5b7c836df128b8851ff10a9b297a937ef2`, unchanged by
+the run. The host was shared with other builds (load average between 27 and 71
+when sampled).
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dictionary_files` | 821 | 1,000,000 | 1,218 | 12818 | 34605 | 2706 | 478 MB |
+
+It exited with status 0 and wrote no crash, timeout, or out-of-memory
+artifact.
+
 ## 2026-12-24: GGUF headers and imports
 
 The GGUF import added the targets `gguf_headers` and `gguf_imports`. Their first
