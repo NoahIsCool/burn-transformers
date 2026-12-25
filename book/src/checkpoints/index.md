@@ -171,11 +171,12 @@ For Pythia, use `GptNeoXConfig` and `GptNeoXForCausalLm` from `models::gpt_neox`
 same way.
 
 Both models implement `HookedModel` and `StagedModel`, so the functions behind the
-[logit lens](./logit-lens.md), [activation patching](./patching.md), and
-[steering](./steering.md) run on them. You can read their
+[logit lens](./logit-lens.md) and [activation patching](./patching.md) run on them, and
+so does the one that finds the direction for [steering](./steering.md). You can read their
 [attention patterns](../building-blocks/attention.md#patterns-of-a-loaded-checkpoint)
-without changing a setting. They have no cached generation. To write text, use the
-loop from the steering page.
+without changing a setting. They have no cached generation. To write text, with or
+without hooks, [rerun the whole text](../building-blocks/generation.md#rerun-the-whole-text)
+for each new token.
 
 ## Encoder-decoder models
 

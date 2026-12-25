@@ -15,7 +15,9 @@ cargo run --release --locked --features tokenizers --example steering -- models/
 ```
 
 The prompt and the weights are the same each time. Only one vector, added after one
-block, differs.
+block, differs. The example takes any checkpoint of the Llama family or Gemma, the models
+that accept [hooks while they generate](../building-blocks/generation.md#generate-with-hooks)
+so far.
 
 ## Finding the direction
 

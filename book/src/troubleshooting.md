@@ -60,6 +60,12 @@ A selection such as `.token(9)` is larger than the tensor. Indices start at zero
 `generate_causal` takes no hooks. Pass them to
 [`generate_causal_with_hooks`](./building-blocks/generation.md#generate-with-hooks).
 
+**"hooks in cached passes are not implemented for model_type …"**
+
+So far, only checkpoints of the Llama family and Gemma take hooks while they generate. For
+the others, [rerun the whole text](./building-blocks/generation.md#rerun-the-whole-text)
+for each new token.
+
 ## Loading
 
 **"resolves outside the model source root"**

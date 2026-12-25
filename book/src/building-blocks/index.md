@@ -29,3 +29,7 @@ depends on the model. [Ask it](./points.md#asking-the-model) which activation po
 it has. Some models also limit [staged runs](./stages.md) and
 [who may attend](./attention.md#changing-who-may-attend). For a model that you write
 yourself, [implement the traits](./custom-modules.md#a-complete-model).
+
+A third trait, `HookedCausalLanguageModel`, runs the same hooks
+[while text is generated](./generation.md#generate-with-hooks). So far, only checkpoints
+of the Llama family and Gemma support it.

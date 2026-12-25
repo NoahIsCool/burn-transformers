@@ -232,9 +232,10 @@ from `transformers::intervention`.
   overwrites its captures.
 - **Mistakes are errors.** An unknown point fails before the model runs, and a
   selection outside the tensor fails during the run with the point's name.
-- **Hooks work while text is generated, too.** Use
-  [`generate_causal_with_hooks`](./generation.md#generate-with-hooks) instead of
-  `forward_with_hooks`.
+- **Hooks work while text is generated, too.** Checkpoints of the Llama family and Gemma
+  take them in [`generate_causal_with_hooks`](./generation.md#generate-with-hooks). For
+  other models, [rerun the whole text](./generation.md#rerun-the-whole-text) for each new
+  token.
 - **Causality is preserved.** After you edit a pattern, blocked entries are
   cleared again. To show a token its future, change the
   [attention policy](./attention.md#changing-who-may-attend).

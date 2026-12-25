@@ -61,8 +61,10 @@ logit biases. For T5, `models::t5::generate_t5_beam_search` adds beam search.
 ## Generate with hooks
 
 `generate_causal_with_hooks` takes the same request and a [`Hooks`](./hooks.md) value,
-and still uses the cache at every step. Tokens are numbered over the whole text: first
-the prompt with its padding, then the new tokens.
+and still uses the cache at every step. So far this works for checkpoints of the Llama
+family and Gemma; other models can [rerun the whole text](#rerun-the-whole-text) instead.
+Tokens are numbered over the whole text: first the prompt with its padding, then the new
+tokens.
 
 ```rust
 # use burn::tensor::{Tensor, backend::Backend};
@@ -102,6 +104,41 @@ fn steer<B: Backend, M: HookedCausalLanguageModel<B>>(
   an error. An open range such as `prompt_tokens..` misses nothing once the model has
   read one of its tokens.
 - **`edit_at` and `observe_at`** also tell your closure which tokens it is looking at.
+
+### Rerun the whole text
+
+Without a cache, every new token costs a pass over the complete text. That is slower, but
+it works for every causal model: other families, GPT-2 and Pythia, and models you build.
+
+```rust
+# use burn::tensor::{Int, Tensor, backend::Backend};
+# use transformers::{
+#     CausalLmInput, CausalLmOutput, ForwardOptions, Result, architecture::HookedModel,
+#     intervention::Hooks,
+# };
+/// Greedily appends `steps` tokens to an unpadded batch, with `hooks` in every pass.
+fn rerun<B: Backend, M>(
+    model: &M,
+    prompt: Tensor<B, 2, Int>,
+    steps: usize,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<Tensor<B, 2, Int>>
+where
+    M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>>,
+{
+    let mut tokens = prompt;
+    for _ in 0..steps {
+        let input = CausalLmInput::new(tokens.clone());
+        let output = model.forward_with_hooks(input, &ForwardOptions::default(), hooks)?;
+        let next = output.logits.argmax(2).squeeze_dim::<2>(2); // [batch, 1]
+        tokens = Tensor::cat(vec![tokens, next], 1);
+    }
+    Ok(tokens)
+}
+```
+
+Each pass overwrites the captures of the one before. A selection of new tokens only is an
+error in the first pass, which has none yet.
 
 ## Your own loop
 
