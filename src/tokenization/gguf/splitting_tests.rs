@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use serde_json::{Value, json};
 use tokenizers::{OffsetReferential, OffsetType, PreTokenizedString, PreTokenizer};
 
 use super::*;
@@ -50,6 +51,72 @@ fn all_entries_are_reachable_and_valid() {
     for unknown in ["", "default", "llama", "qwen", "QWEN2"] {
         assert_eq!(Splitting::find(unknown, None), None);
     }
+}
+
+/// Describes the steps of a `pre_tokenizer` by what decides where words end.
+fn steps(pipeline: &Value) -> Vec<String> {
+    let single = std::slice::from_ref(pipeline);
+    let steps = pipeline["pretokenizers"].as_array();
+    steps
+        .map_or(single, Vec::as_slice)
+        .iter()
+        .map(|step| match step["type"].as_str().unwrap() {
+            "Split" => {
+                // OLMo 2 drops what lies between the matches. Its pattern
+                // matches letters, digits, whitespace, and all the rest, so
+                // nothing does.
+                let kept = [json!(["Isolated", false]), json!(["Removed", true])];
+                assert!(kept.contains(&json!([step["behavior"], step["invert"]])));
+                // A pattern may spell a line break or contain it.
+                let pattern = step["pattern"]["Regex"].as_str().unwrap();
+                pattern.replace('\r', r"\r").replace('\n', r"\n")
+            }
+            "ByteLevel" => {
+                assert_eq!(step["add_prefix_space"], false);
+                // Old files do not have this setting, which was always on.
+                let splits = step["use_regex"].as_bool().unwrap_or(true);
+                format!("bytes, split: {splits}")
+            }
+            "Digits" => format!("digits, single: {}", step["individual_digits"]),
+            "Punctuation" => format!("punctuation, {}", step["behavior"]),
+            other => panic!("unexpected step {other}"),
+        })
+        .collect()
+}
+
+/// Every entry has the steps, patterns, and settings of its original.
+///
+/// Token IDs alone would not show all differences: no vocabulary has tokens
+/// for each letter that a pattern names.
+#[test]
+fn entries_equal_their_originals() {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/gguf_tokenizers/originals.json"
+    );
+    let originals: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut compared = BTreeSet::new();
+    for (case, original) in originals.as_object().unwrap() {
+        let pipeline = &original["pipeline"];
+        if pipeline["decoder"]["type"] != "ByteLevel" {
+            continue; // Its tokens are spelled in characters.
+        }
+        let name = original["pre"].as_str().unwrap();
+        let architecture = match original["architecture"].as_str().unwrap() {
+            "SmolLM3ForCausalLM" => "smollm3",
+            "NemotronHForCausalLM" => "nemotron_h",
+            _ => "llama",
+        };
+        let entry = Splitting::find(name, Some(architecture)).unwrap();
+        let built = serde_json::to_value(entry.pre_tokenizer().unwrap()).unwrap();
+        assert_eq!(steps(&built), steps(&pipeline["pre_tokenizer"]), "{case}");
+        let composes = pipeline["normalizer"]["type"] == "NFC";
+        assert_eq!(entry.composes, composes, "{case}");
+        let whole_words = original["model"]["ignore_merges"] == true;
+        assert_eq!(entry.whole_words, whole_words, "{case}");
+        compared.insert(TABLE.iter().position(|other| other == entry));
+    }
+    assert_eq!(compared.len(), TABLE.len(), "every entry needs an original");
 }
 
 /// Two architectures share a name but not all settings.

@@ -126,6 +126,38 @@ fn any_part_opens_a_split_model() {
     );
 }
 
+/// The limit for tensors applies to a split model as a whole.
+#[test]
+fn parts_share_the_limit_for_tensors() {
+    let folder = tempfile::tempdir().unwrap();
+    for index in 0..3 {
+        let path = folder
+            .path()
+            .join(format!("m-{:05}-of-00003.gguf", index + 1));
+        fs::write(path, part(index, 3, 3).build()).unwrap();
+    }
+    let open = |max_tensors| {
+        let limits = ArtifactLimits {
+            max_tensors,
+            ..limits()
+        };
+        GgufModel::open(folder.path(), &limits)
+    };
+    assert!(open(3).is_ok());
+    let error = open(2).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CheckpointError::LimitExceeded {
+                actual: 3,
+                limit: 2,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
 /// Every inconsistency between names, numbers, and parts is refused.
 #[test]
 fn inconsistent_parts_are_refused() {

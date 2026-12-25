@@ -96,6 +96,17 @@ fn large_maps_are_shared_between_threads() {
     for experts in [1, 3, 8] {
         assert_eq!(scattered(&interleaved, experts * 37 * 300), whole);
     }
+    // Pieces of this size are large, but end in the middle of an expert.
+    assert_eq!(scattered(&interleaved, 6 * 37 * 300 + 301), whole);
+    // This one consists of whole experts in number only: it begins inside one.
+    let source: Vec<u32> = (1..=interleaved.elements() as u32).collect();
+    let mut target = vec![0; interleaved.end() as usize];
+    let ends = [0, 1, 1 + 7 * 37 * 300, source.len()];
+    for piece in ends.windows(2) {
+        let values = &source[piece[0]..piece[1]];
+        scatter(&interleaved, piece[0] as u64, values, &mut target);
+    }
+    assert_eq!(target, whole);
 }
 
 /// A placement built from arbitrary digits in an arbitrary order.

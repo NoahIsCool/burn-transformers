@@ -3,8 +3,10 @@
 //! `scripts/generate_gguf_tokenizer_goldens.py` gives a toy vocabulary to the
 //! `tokenizer.json` of one published model for each supported kind of
 //! tokenizer and converts it with llama.cpp's own converter. The vocabulary has
-//! many tokens that reach across the borders between words, so a text only gets
-//! the same token IDs if it is split at the same places.
+//! many tokens that reach across the borders between words, so that most
+//! differences in the splitting change token IDs. It cannot have them for every
+//! letter that a rule names; a unit test therefore compares the rules
+//! themselves with those of the originals.
 //!
 //! The original, read by the ordinary loader, is the reference. The digests in
 //! the fixture make sure that it is the tokenizer that Hugging Face's Python

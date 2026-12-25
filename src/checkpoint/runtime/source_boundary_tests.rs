@@ -5,7 +5,9 @@ use std::{fs, io::Write};
 use tempfile::TempDir;
 
 use super::*;
-use crate::checkpoint::{LoadOptions, discover_checkpoint};
+use crate::checkpoint::{
+    ArtifactSelection, LoadOptions, discover_checkpoint, gguf::test_support::tiny_decoder,
+};
 
 /// Writes a real two-element shard so mutation tests start with audited bytes.
 fn fixture() -> (TempDir, CheckpointManifest, PlannedSource) {
@@ -271,6 +273,27 @@ fn reused_handle_detects_truncated_payload_and_close_allows_reopen() {
         source.stats().shard_open_order,
         vec![descriptor.shard.clone(), descriptor.shard]
     );
+}
+
+/// A GGUF file also stays open between reads until the source is closed.
+#[test]
+fn close_releases_a_gguf_file() {
+    let (folder, _model) = tiny_decoder("llama").open();
+    let options = LoadOptions {
+        artifact: ArtifactSelection::Gguf("model.gguf".into()),
+        ..LoadOptions::default()
+    };
+    let manifest = discover_checkpoint(folder.path(), &options).unwrap();
+    let mut source = LocalShardSource::new(&manifest);
+    for opened in [1, 2] {
+        for name in ["model.norm.weight", "model.embed_tokens.weight"] {
+            let descriptor = PlannedSource::from(manifest.tensor(name).unwrap());
+            source.read_tensor(&descriptor).unwrap();
+            assert_eq!(source.stats().shard_opens, opened);
+        }
+        source.close().unwrap();
+    }
+    assert_eq!(source.stats().max_open_shards, 1);
 }
 
 /// Preserves scalar/empty shapes while rejecting storage-size overflow.
