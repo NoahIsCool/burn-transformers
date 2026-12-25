@@ -40,7 +40,8 @@
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend};
 
 use super::{
-    Axis, Component, Hooks, Layer, Padding, Point, PointInfo, PointValidity, SourceAxes, Stack,
+    Axis, Component, Hooks, Layer, Padding, PassLayout, Point, PointInfo, PointValidity,
+    SourceAxes, Stack,
 };
 use crate::{
     Error, Result, TokenMask,
@@ -288,6 +289,17 @@ struct RowTokens {
     new: usize,
 }
 
+/// Where a cached pass holds the new tokens of every row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CachedPass {
+    /// Slots of a row, with or without a token.
+    pub(crate) slots: usize,
+    /// Tokens that every row had before the pass.
+    pub(crate) cached: Vec<usize>,
+    /// The slots that hold each row's new tokens, in order.
+    pub(crate) tokens: Vec<Vec<usize>>,
+}
+
 impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// The layer's address, under which it names its own points.
     ///
@@ -456,6 +468,12 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// Give such an operation the points of [`Self::layer`], for example
     /// `step.layer().self_attention()`, and list them like the points of
     /// [`Self::apply`]. Their padding then reads zero in the same way.
+    ///
+    /// An attention in a cached pass sees more keys than the pass has tokens, so its
+    /// scores and pattern belong into the scope of [`Hooks::with_keys`], which says
+    /// which token each key belongs to. The ready
+    /// [`AttentionLayer`](crate::extension::AttentionLayer) and
+    /// [`KeyValueState`](crate::extension::KeyValueState) take care of that.
     pub fn hooks(&mut self) -> &mut Hooks<'h, B> {
         self.hooks
     }
@@ -518,9 +536,9 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
 
     /// Moves a value of every input column to the slot that the pass gives its token.
     fn to_slots(&self, columns: Tensor<B, 2, Int>) -> Tensor<B, 2, Int> {
-        match (self.layer().stack(), self.hooks.executing_layout()) {
-            (Stack::Decoder, Some(layout)) => layout.to_slots(columns),
-            _ => columns,
+        match self.hooks.layout_of(self.layer().stack()) {
+            Some(layout) => layout.to_slots(columns),
+            None => columns,
         }
     }
 
@@ -566,6 +584,43 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
             inherit_policy(&mut context.layer_cross_attention, block, self.layer());
         }
         Ok(context)
+    }
+
+    /// Which tokens an attention of this layer may connect, if the caller chose that.
+    ///
+    /// A staged run may give the model's blocks attention policies through its
+    /// [`HiddenState`](crate::experiment::HiddenState). Such a policy takes the place of
+    /// the layer's own rule for which token sees which, but never shows padding. As in
+    /// [`Self::context`], it is the one for [`Self::layer`], or else the one for the block
+    /// whose attention the layer replaces or wraps, or else that of the whole run.
+    ///
+    /// Returns `None` when the caller gave none, and in every pass of the whole model.
+    #[must_use]
+    pub fn attention_policy(&self) -> Option<AttentionPolicy<B>> {
+        let StackTokens::Stage(caller) = &self.tokens.caller else {
+            return None;
+        };
+        let block = self.added.place.component().map(Component::layer);
+        latest_override(&caller.layer_attention, self.layer())
+            .or_else(|| latest_override(&caller.layer_attention, block?))
+            .or_else(|| caller.attention.clone())
+    }
+
+    /// Returns the slots of the new tokens in a cached pass, or `None` in a complete one.
+    pub(crate) fn cached_pass(&self) -> Option<CachedPass> {
+        let rows = self.tokens.rows.as_ref()?;
+        let layout = self.hooks.layout_of(self.layer().stack())?;
+        let occupied = |row| match layout.row_slots(row) {
+            Some(slots) => (0..slots.len())
+                .filter(|&slot| slots[slot].is_some())
+                .collect(),
+            None => (0..layout.columns()).collect(),
+        };
+        Some(CachedPass {
+            slots: layout.slots_per_row(),
+            cached: rows.iter().map(|row| row.cached).collect(),
+            tokens: (0..rows.len()).map(occupied).collect(),
+        })
     }
 
     /// Returns the largest position that the pass evaluates, plus one.
@@ -936,14 +991,19 @@ impl<'a, B: Backend> Hooks<'a, B> {
             ));
         }
         let (shape, dtype, device) = (hidden.dims(), hidden.dtype(), hidden.device());
-        let (tokens, columns) = self.tokens_of(&self.layers[group].tokens, layer.stack());
+        let tokens = self.tokens_of(&self.layers[group].tokens, layer.stack());
         let valid = tokens.valid.clone();
         let [batch, slots, _] = shape;
-        let positions = tokens.caller.positions();
-        if valid
-            .as_ref()
-            .is_some_and(|valid| valid.dims() != [batch, slots])
-            || positions.is_some_and(|given| given.dims() != [batch, columns.unwrap_or(slots)])
+        let (rows, held, columns) = match self.layout_of(layer.stack()) {
+            Some(layout) => (layout.rows(), layout.slots_per_row(), layout.columns()),
+            None => (batch, slots, slots),
+        };
+        // The mask covers the slots of the pass, positions the columns of its input.
+        let mask = valid.as_ref().map(|valid| valid.dims());
+        let given = tokens.caller.positions().map(|given| given.dims());
+        if [rows, held] != [batch, slots]
+            || mask.is_some_and(|grid| grid != [batch, slots])
+            || given.is_some_and(|grid| grid != [batch, columns])
         {
             return Err(Error::intervention(
                 name(),
@@ -1002,8 +1062,7 @@ impl<'a, B: Backend> Hooks<'a, B> {
         stack: Stack,
         valid: Option<&Tensor<B, 2, Bool>>,
     ) -> Result<Vec<PointValidity<B>>> {
-        let laid_out = stack == Stack::Decoder && self.executing_layout().is_some();
-        let Some(valid) = valid.filter(|_| !laid_out) else {
+        let Some(valid) = valid.filter(|_| self.layout_of(stack).is_none()) else {
             return Ok(Vec::new());
         };
         let padding = Padding::new(valid.clone());
@@ -1019,34 +1078,37 @@ impl<'a, B: Backend> Hooks<'a, B> {
             .collect()
     }
 
-    /// Returns the tokens of `stack` in the executing pass, and the columns of its input.
+    /// Returns how the executing cached pass stores the tokens of `stack`.
     ///
-    /// Only a cached pass, which processes the decoder's sequence, may give its tokens
-    /// slots that differ from their columns. It returns their number.
-    fn tokens_of(&self, tokens: &CallTokens<B>, stack: Stack) -> (PassTokens<B>, Option<usize>) {
+    /// Only a cached pass has a layout, and it processes the decoder's text. The result is
+    /// `None` for a complete pass and for the encoder, whose slots are their columns.
+    fn layout_of(&self, stack: Stack) -> Option<&PassLayout<B>> {
+        self.executing_layout().filter(|_| stack == Stack::Decoder)
+    }
+
+    /// Returns the tokens of `stack` in the executing pass.
+    fn tokens_of(&self, tokens: &CallTokens<B>, stack: Stack) -> PassTokens<B> {
         let caller = match stack {
             Stack::Encoder => tokens.encoder.clone(),
             Stack::Decoder => tokens.decoder.clone(),
         };
-        let Some(layout) = self.executing_layout().filter(|_| stack == Stack::Decoder) else {
+        let Some(layout) = self.layout_of(stack) else {
             // A mask may arrive in any Boolean storage; comparing integers normalizes it.
             let valid = caller.mask();
             let valid = valid.map(|mask| mask.as_tensor().clone().int().bool());
-            let tokens = PassTokens {
+            return PassTokens {
                 valid,
                 rows: None,
                 caller,
             };
-            return (tokens, None);
         };
         let rows = layout.lengths().iter().zip(layout.new_tokens());
         let rows = rows.map(|(&cached, new)| RowTokens { cached, new });
-        let tokens = PassTokens {
+        PassTokens {
             valid: layout.occupied(),
             rows: Some(rows.collect()),
             caller,
-        };
-        (tokens, Some(layout.columns()))
+        }
     }
 }
 

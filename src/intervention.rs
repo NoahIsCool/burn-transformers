@@ -147,7 +147,9 @@ mod window;
 
 pub use engine::{Capture, DynamicActivation, DynamicCapture, Hooks, Unreached};
 pub use layers::{AddedLayer, LayerStep, Place};
-pub(crate) use layers::{CallTokens, LayerGroup, LayerSlot, RunLayer, StackTokens, convert};
+pub(crate) use layers::{
+    CachedPass, CallTokens, LayerGroup, LayerSlot, RunLayer, StackTokens, convert,
+};
 pub use pass::{KeyAxis, PassLayout, Site};
 use selection::unit_range;
 pub use sequence::SequencePlan;

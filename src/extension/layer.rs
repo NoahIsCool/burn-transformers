@@ -149,6 +149,15 @@ pub trait TokenLayer: Module<<Self as TokenLayer>::Backend> + ModuleDisplay + 's
 ///     }
 /// }
 /// ```
+///
+/// # Attention
+///
+/// [`AttentionLayer`](super::AttentionLayer) is a sequence layer that is ready to be
+/// added. An attention with a kernel of its own can keep its keys and values in a
+/// [`KeyValueState`](super::KeyValueState), which masks what a token must not see and
+/// says which token every key belongs to. An attention that stores its keys in another
+/// way tells hooks so with
+/// [`Hooks::with_keys`](crate::intervention::Hooks::with_keys).
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be added to a model",
     note = "implement `TokenLayer` for a layer that treats every token on its own, or `SequenceLayer` for one that looks at earlier tokens"

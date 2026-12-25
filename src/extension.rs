@@ -103,8 +103,79 @@
 //! * [`SequenceLayer`] for a layer that looks at earlier tokens. It names the state
 //!   that carries them from one cached pass to the next.
 //!
-//! One extended model holds layers of one type. To mix types, derive `Module` for
-//! an enum of them, or extend the extended model again.
+//! [`AttentionLayer`] is a sequence layer that is ready to be added.
+//!
+//! One extended model holds layers of one type. To mix types, extend the extended
+//! model again, or derive `Module` for an enum of them. Its state is an option when
+//! only some of the variants have one:
+//!
+//! ```
+//! use burn::{module::Module, nn::Linear, tensor::{Tensor, backend::Backend}};
+//! use transformers::{
+//!     Result,
+//!     cache::CacheConfig,
+//!     extension::{AttentionLayer, KeyValueState, LayerStep, SequenceLayer, TokenLayer},
+//!     intervention::{Layer, PointInfo},
+//! };
+//!
+//! /// Computes `h + W h`, for every token on its own.
+//! #[derive(Module, Debug)]
+//! struct Steering<B: Backend> {
+//!     map: Linear<B>,
+//! }
+//!
+//! impl<B: Backend> TokenLayer for Steering<B> {
+//!     type Backend = B;
+//!
+//!     fn forward(
+//!         &self,
+//!         hidden: Tensor<B, 3>,
+//!         _step: &mut LayerStep<'_, '_, B>,
+//!     ) -> Result<Tensor<B, 3>> {
+//!         Ok(hidden.clone() + self.map.forward(hidden))
+//!     }
+//! }
+//!
+//! /// The two kinds of layers of one experiment.
+//! #[derive(Module, Debug)]
+//! enum Addition<B: Backend> {
+//!     Steering(Steering<B>),
+//!     Attention(AttentionLayer<B>),
+//! }
+//!
+//! impl<B: Backend> SequenceLayer for Addition<B> {
+//!     type Backend = B;
+//!     type State = Option<KeyValueState<B>>;
+//!
+//!     fn new_state(&self, cache: &CacheConfig, device: &B::Device) -> Result<Self::State> {
+//!         match self {
+//!             Self::Steering(_) => Ok(None),
+//!             Self::Attention(layer) => layer.new_state(cache, device).map(Some),
+//!         }
+//!     }
+//!
+//!     fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+//!         match self {
+//!             Self::Steering(kind) => TokenLayer::activation_points(kind, layer),
+//!             Self::Attention(kind) => kind.activation_points(layer),
+//!         }
+//!     }
+//!
+//!     fn forward(
+//!         &self,
+//!         hidden: Tensor<B, 3>,
+//!         state: Option<&mut Self::State>,
+//!         step: &mut LayerStep<'_, '_, B>,
+//!     ) -> Result<Tensor<B, 3>> {
+//!         match self {
+//!             Self::Steering(layer) => TokenLayer::forward(layer, hidden, step),
+//!             Self::Attention(layer) => {
+//!                 layer.forward(hidden, state.and_then(Option::as_mut), step)
+//!             }
+//!         }
+//!     }
+//! }
+//! ```
 //!
 //! # Precision
 //!
@@ -134,6 +205,7 @@
 //! same layers at the same places in the same order;
 //! [`load_layers`](ExtendedModel::load_layers) shows how.
 
+mod attention;
 mod layer;
 mod parameters;
 mod run;
@@ -157,6 +229,7 @@ use crate::{
 use parameters::OwnParameters;
 
 pub use crate::intervention::LayerStep;
+pub use attention::{AttentionCall, AttentionLayer, KeyValueState};
 pub use layer::{LayerState, SequenceLayer, TokenLayer};
 pub use run::ExtendedDecodeState;
 

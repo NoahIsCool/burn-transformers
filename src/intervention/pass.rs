@@ -204,6 +204,13 @@ impl<B: Backend> PassLayout<B> {
             .map(|slots| &slots.columns[row * slots.per_row..(row + 1) * slots.per_row])
     }
 
+    /// Returns the number of slots that every row has, with or without a token.
+    pub(super) fn slots_per_row(&self) -> usize {
+        self.slots
+            .as_ref()
+            .map_or(self.columns, |slots| slots.per_row)
+    }
+
     /// Returns the number of rows.
     pub(super) fn rows(&self) -> usize {
         self.lengths.len()

@@ -13,7 +13,8 @@ use super::*;
 use crate::{
     CausalGenerationOutput, CausalGenerationRequest, CausalLmOutput, Seq2SeqInput,
     architecture::{DecodeState, MaskedInput},
-    extension::{ExtendedModel, LayerStep, TokenLayer},
+    attention::GroupedQueryAttentionConfig,
+    extension::{AttentionLayer, ExtendedModel, LayerStep, TokenLayer},
     generate_causal,
     generation::generate_causal_with_hooks,
     intervention::{Axis, Point, PointInfo},
@@ -499,6 +500,46 @@ fn layers_of_t5_see_the_text_of_their_own_stack() {
     });
     assert_eq!(encoder, [0.0, 1.0, 2.0, 1.0, 0.0, 0.0]);
     assert_eq!(decoder, [1.0, 2.0, 3.0, 1.0, 2.0, 0.0]);
+}
+
+/// An added attention sees later tokens in an encoder, but not in a decoder, and never padding.
+#[test]
+fn added_attentions_follow_the_order_of_their_stack() {
+    let device = Default::default();
+    let model = T5ForConditionalGeneration::init(tiny_t5(), &device).unwrap();
+    let config = GroupedQueryAttentionConfig::new(tiny_t5().d_model, 2, 2, 4);
+    let mut model = ExtendedModel::new(AutoSeq2SeqLm::<TestBackend>::from(model));
+    let mut insert = |stack: Stack| {
+        let attention = AttentionLayer::new(config.init(&device).unwrap());
+        let place = stack.layer(0).residual_post();
+        model.insert(place, attention).unwrap()
+    };
+    let added = [insert(Stack::Encoder), insert(Stack::Decoder)];
+    let valid = [[false, true, true], [true, true, false]];
+    let input = Seq2SeqInput {
+        encoder: padded([[0, 7, 8], [12, 4, 0]], valid),
+        decoder: padded([[0, 4, 9], [6, 5, 0]], valid),
+    };
+    let mut hooks = Hooks::new();
+    let patterns = added.map(|layer| hooks.capture(layer.self_attention().pattern()));
+    model
+        .forward_with_hooks(input, &ForwardOptions::default(), &mut hooks)
+        .unwrap();
+    for (layer, pattern) in added.into_iter().zip(&patterns) {
+        let pattern = hooks.get(pattern).unwrap();
+        assert_eq!(pattern.dims(), [2, 2, 3, 3], "[batch, head, query, key]");
+        let weights = pattern.into_data().to_vec::<f32>().unwrap();
+        for (link, weight) in weights.into_iter().enumerate() {
+            let (row, query, key) = (link / 18, link / 3 % 3, link % 3);
+            let ordered = layer.stack() == Stack::Encoder || key <= query;
+            let visible = ordered && valid[row][query] && valid[row][key];
+            assert_eq!(
+                weight > 0.0,
+                visible,
+                "{layer}: {query} to {key} of row {row}"
+            );
+        }
+    }
 }
 
 // Padding.
