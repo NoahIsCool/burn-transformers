@@ -74,6 +74,12 @@ fn chat_templates_can_be_replaced() {
     );
     fs::write(&template, " ").unwrap();
     assert!(load_with(directory.path(), &[&flag]).is_err());
+    let file = fs::File::create(&template).unwrap();
+    file.set_len(MAX_TEMPLATE_BYTES + 1).unwrap();
+    let error = load_with(directory.path(), &[&flag])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("other.jinja is larger than"), "{error}");
     fs::remove_file(&template).unwrap();
     let error = load_with(directory.path(), &[&flag])
         .unwrap_err()

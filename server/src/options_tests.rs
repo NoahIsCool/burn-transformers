@@ -102,6 +102,16 @@ fn keys_cannot_be_given_on_the_command_line() {
     assert!(help.contains(API_KEY_VARIABLE), "{help}");
 }
 
+/// The levels of the log have the names of the logging library.
+#[test]
+fn log_levels_keep_their_names() {
+    for level in LogLevel::value_variants() {
+        let name = level.to_possible_value().unwrap();
+        let filter = level.filter().to_string();
+        assert!(filter.eq_ignore_ascii_case(name.get_name()), "{filter}");
+    }
+}
+
 /// The precisions are the library's.
 #[test]
 fn precisions_are_the_librarys() {

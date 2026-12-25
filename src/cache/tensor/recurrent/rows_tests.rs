@@ -164,6 +164,11 @@ fn rows_only_move_between_groups_of_equal_geometry() {
     let new = |layers, rows, width, dtype| {
         group(RecurrentStateSpec::new(layers, 1, rows, 2, 1, width, dtype).expect("geometry"))
     };
+    let (matrix, convolution) = (DType::F32, DType::F16);
+    let half_precision_convolution = group(
+        RecurrentStateSpec::new_with_dtypes(2, 1, 2, 2, 1, 3, matrix, convolution)
+            .expect("geometry"),
+    );
     for (source, reason) in [
         (
             new(1, 2, 3, DType::F32),
@@ -179,6 +184,10 @@ fn rows_only_move_between_groups_of_equal_geometry() {
         ),
         (
             new(2, 2, 3, DType::F16),
+            "the recurrent state dtypes differ",
+        ),
+        (
+            half_precision_convolution,
             "the recurrent state dtypes differ",
         ),
     ] {

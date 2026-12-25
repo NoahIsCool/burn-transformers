@@ -1,6 +1,6 @@
 //! Starting, running, and stopping the whole server.
 
-use std::{env, sync::Arc, time::Duration};
+use std::{env, ffi::OsStr, path::Path, sync::Arc, time::Duration};
 
 use axum::serve::ListenerExt;
 use tokio::{net::TcpListener, sync::watch};
@@ -134,7 +134,16 @@ impl Service {
 /// Returns an error for an unusable key, and if there are two.
 pub fn api_key(options: &Options) -> Result<Option<ApiKey>, ServerError> {
     let variable = env::var_os(API_KEY_VARIABLE);
-    match (&options.api_key_file, variable) {
+    key_from(options.api_key_file.as_deref(), variable.as_deref())
+}
+
+/// Reads the API key from a file or from the value of the variable.
+///
+/// # Errors
+///
+/// Returns an error for an unusable key, and if there are two.
+fn key_from(file: Option<&Path>, variable: Option<&OsStr>) -> Result<Option<ApiKey>, ServerError> {
+    match (file, variable) {
         (Some(_), Some(_)) => Err(ServerError::Options(format!(
             "both --api-key-file and {API_KEY_VARIABLE} are set; use one of them"
         ))),

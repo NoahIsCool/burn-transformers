@@ -404,6 +404,30 @@ async fn chat_answers_continue_the_rendered_conversation() {
     );
 }
 
+/// A chat needs a template, and the template must accept the conversation.
+#[tokio::test]
+async fn chats_without_a_usable_template_are_refused() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let model = fixture::gguf_file(directory.path());
+    let template = directory.path().join("strict.jinja");
+    std::fs::write(&template, "{{ raise_exception('two users in a row') }}").unwrap();
+    let flag = format!("--chat-template={}", template.display());
+    let body = json!({"messages": [{"role": "user", "content": "the cat"}]});
+    for (flags, parameter, explanation) in [
+        // The file itself has none.
+        (&[][..], Value::Null, "--chat-template"),
+        (&[flag.as_str()], json!("messages"), "two users in a row"),
+    ] {
+        let server = Server::serving(&model, flags, None).await;
+        let reply = post(server.address, "/v1/chat/completions", &body).await;
+        assert_eq!(reply.status, 400, "{flags:?}");
+        let error = &reply.json().await["error"];
+        assert_eq!(error["param"], parameter);
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains(explanation), "{message}");
+    }
+}
+
 /// Streams carry the same answers, piece by piece, and the counts if wanted.
 #[tokio::test]
 async fn streams_add_up_to_whole_answers() {
@@ -543,22 +567,27 @@ async fn stop_strings_end_answers() {
         server.reference.tokenizer.decode(tokens, true).unwrap()
     };
     let needed = (1..=60).find(|&count| decode(count).contains(&stop));
+    let needed = needed.unwrap();
 
     let mut body = json!({
-        "prompt": prompt, "max_tokens": FOREVER, "temperature": 0, "ignore_eos": true,
+        "prompt": prompt, "temperature": 0, "ignore_eos": true,
         "stop": ["never in this text", stop],
     });
-    let whole = server.complete(body.clone()).await;
-    assert_eq!(whole["choices"][0]["text"], json!(before));
-    assert_eq!(whole["choices"][0]["finish_reason"], "stop");
-    assert_eq!(whole["usage"]["completion_tokens"], json!(needed.unwrap()));
+    // The string may also end with the last token that the answer may have.
+    for limit in [needed, FOREVER] {
+        body["max_tokens"] = json!(limit);
+        let whole = server.complete(body.clone()).await;
+        assert_eq!(whole["choices"][0]["text"], json!(before));
+        assert_eq!(whole["choices"][0]["finish_reason"], "stop");
+        assert_eq!(whole["usage"]["completion_tokens"], json!(needed));
+    }
 
     body["stream"] = json!(true);
     let reply = post(server.address, "/v1/completions", &body).await;
     let expected = (before.to_owned(), "stop".to_owned());
     assert_eq!(assemble(&reply.events().await, "/text"), [expected]);
     server.wait_for("answers_running", 0.0).await;
-    // Both answers ended long before their limit.
+    // All answers together are shorter than the limit of one.
     assert!(server.metric("generated_tokens_total").await < FOREVER as f64);
 }
 
@@ -769,7 +798,8 @@ async fn bad_requests_are_explained() {
     );
 }
 
-/// A key is needed if there is one, and foreign host names are refused if not.
+/// A key is needed if there is one. Without one, foreign host names are
+/// refused, unless the server is open to others.
 #[tokio::test]
 async fn strangers_are_kept_out() {
     let server = Server::with_key(&[], Some("secret")).await;
@@ -794,10 +824,12 @@ async fn strangers_are_kept_out() {
     }
     assert_eq!(get(server.address, "/health").await.status, 200);
 
-    let server = Server::start(&[]).await;
-    let headers = [("Host", "models.example")];
-    let reply = Reply::read(send(server.address, line, &headers, b"").await).await;
-    assert_eq!(reply.status, 403);
+    for (address, status) in [("127.0.0.1:0", 403), ("0.0.0.0:0", 200)] {
+        let server = Server::start(&["--address", address]).await;
+        let headers = [("Host", "models.example")];
+        let reply = Reply::read(send(server.address, line, &headers, b"").await).await;
+        assert_eq!(reply.status, status, "{address}");
+    }
 }
 
 /// When every slot and the queue are taken, clients are told to come back.

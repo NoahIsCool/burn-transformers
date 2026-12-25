@@ -169,6 +169,10 @@ fn foreign_descriptions_are_rejected_by_name() {
         header.replace(r#"{\"version\":1,"#, r#"{\"version\":1,\"extra\":0,"#)
     });
     rejected(&unknown, "unknown field `extra`");
+    let negative = with_header(&bytes, |header| {
+        header.replace(r#"\"rows\":2"#, r#"\"rows\":-2"#)
+    });
+    rejected(&negative, "invalid state");
     let other = written(KIND, "model@another", &tensors());
     let error = load(&other).expect_err("identity");
     assert!(matches!(error, StateFileError::Identity { .. }));
@@ -227,6 +231,22 @@ fn identities_have_a_length() {
         let valid = written(KIND, MODEL, &[]);
         let read = StateFile::open(Cursor::new(valid), KIND, &identity, 1 << 16);
         assert!(matches!(read, Err(StateFileError::InvalidIdentity { .. })));
+    }
+}
+
+/// Every dtype of a cache or a history is stored under its own name.
+#[test]
+fn dtypes_keep_their_names() {
+    for (dtype, stored) in [
+        (DType::F64, Dtype::F64),
+        (DType::F32, Dtype::F32),
+        (DType::F16, Dtype::F16),
+        (DType::BF16, Dtype::BF16),
+        (DType::I64, Dtype::I64),
+        (DType::I32, Dtype::I32),
+    ] {
+        assert_eq!(stored_dtype(dtype).unwrap(), stored);
+        assert_eq!(8 * dtype.size(), stored.bitsize(), "{dtype:?}");
     }
 }
 

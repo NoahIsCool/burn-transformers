@@ -537,6 +537,7 @@ fn run_with_faults(faults: Faults) -> ([Outcome; 3], u64, Option<String>) {
         .submit(Request::new(vec![1], greedy(1)))
         .err()
         .map(|error| error.to_string());
+    assert_eq!(engine.failure().is_some(), refusal.is_some());
     let failures = engine.statistics().failed_requests;
     let outcomes: Vec<Outcome> = ids
         .iter()
@@ -567,6 +568,23 @@ fn a_failed_call_ends_only_its_requests() {
     // It took over the row that the failed call had already written to.
     assert_eq!(waiting.token_ids, undisturbed(&WAITING));
     assert_eq!(waiting.error, None);
+    assert_eq!((failures, refusal), (1, None));
+}
+
+/// Scores that are no numbers end the request that they belong to, and no other.
+#[test]
+fn scores_that_are_no_numbers_end_only_their_request() {
+    let (outcomes, failures, refusal) = run_with_faults(Faults {
+        scores: true,
+        ..Default::default()
+    });
+    let [running, poisoned, waiting] = outcomes;
+    assert_eq!(running.token_ids, undisturbed(&RUNNING));
+    assert!(poisoned.token_ids.is_empty());
+    let error = poisoned.error.unwrap();
+    assert!(error.contains("non-finite"), "{error}");
+    assert_eq!(waiting.token_ids, undisturbed(&WAITING));
+    assert_eq!((running.error, waiting.error), (None, None));
     assert_eq!((failures, refusal), (1, None));
 }
 

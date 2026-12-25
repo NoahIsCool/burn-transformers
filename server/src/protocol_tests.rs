@@ -362,6 +362,9 @@ fn messages_take_the_form_templates_expect() {
         {"role": "assistant", "content": "c", "refusal": null, "tool_calls": null, "audio": null},
         {"role": "assistant", "content": null, "tool_calls": [
             {"id": "1", "type": "function", "function": {"name": "f", "arguments": "{\"x\": 1}"}},
+            // Some clients send an object, or no arguments at all.
+            {"id": "2", "type": "function", "function": {"name": "g", "arguments": {"y": 2}}},
+            {"id": "3", "type": "function", "function": {"name": "h"}},
         ]},
         {"role": "tool", "content": "42", "tool_call_id": "1"},
     ]}))
@@ -372,6 +375,8 @@ fn messages_take_the_form_templates_expect() {
         ChatMessage::text("assistant", "c"),
         ChatMessage::text("assistant", "").with_tool_calls(json!([
             {"id": "1", "type": "function", "function": {"name": "f", "arguments": {"x": 1}}},
+            {"id": "2", "type": "function", "function": {"name": "g", "arguments": {"y": 2}}},
+            {"id": "3", "type": "function", "function": {"name": "h"}},
         ])),
         ChatMessage::text("tool", "42").with_tool_call_id("1"),
     ];
@@ -433,6 +438,9 @@ fn template_options_are_passed_on() {
     );
     assert!(request.template.continue_final_message);
     assert!(!request.template.add_generation_prompt);
+    let request = chat(json!({"chat_template_kwargs": {"enable_thinking": null}})).unwrap();
+    assert_eq!(request.template.enable_thinking, None);
+    assert!(request.template.extra_context.is_empty());
     let error = chat(json!({"chat_template_kwargs": {"enable_thinking": "no"}})).unwrap_err();
     assert_eq!(error.parameter.as_deref(), Some("chat_template_kwargs"));
 }

@@ -96,6 +96,8 @@ impl Program {
 async fn the_program_serves_and_stops() {
     let directory = fixture::model_directory();
     let path = directory.path().to_str().unwrap();
+    let settings = directory.path().join("generation_config.json");
+    std::fs::write(settings, r#"{"num_beams": 4}"#).unwrap();
     let arguments = [path, "--address=127.0.0.1:0", "--log=debug"];
     let mut program = Program::start(&arguments, [(KEY_VARIABLE, "open-sesame")]);
     let address = program.address();
@@ -115,6 +117,8 @@ async fn the_program_serves_and_stops() {
     assert!(status.success(), "{log}");
     assert!(log.contains("outcome=\"finished\""), "{log}");
     assert!(log.contains("generated_tokens=40"), "{log}");
+    // The model's own settings ask for a search that the server does not have.
+    assert!(log.contains("setting=num_beams value=4"), "{log}");
     for secret in ["PRIVATE", "open-sesame", "in-the-query", &text] {
         assert!(!log.contains(secret), "{secret} in {log}");
     }

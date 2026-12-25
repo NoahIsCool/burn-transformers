@@ -64,3 +64,23 @@ fn keys_come_from_a_file() {
     let options = Options::parse_from(["transformers-server", "/nowhere"]);
     assert!(api_key(&options).unwrap().is_none());
 }
+
+/// The variable holds a key as well, but not beside a file, and only as text.
+#[test]
+fn keys_come_from_the_variable() {
+    let key = key_from(None, Some(OsStr::new("secret"))).unwrap();
+    assert!(key.unwrap().matches(b"secret"));
+    let explanation = |file: Option<&str>, value: &OsStr| {
+        let error = key_from(file.map(Path::new), Some(value)).unwrap_err();
+        error.to_string()
+    };
+    let both = explanation(Some("/no/such/key"), OsStr::new("secret"));
+    assert!(both.contains("use one of them"), "{both}");
+    assert!(!both.contains("secret"), "{both}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let unreadable = explanation(None, OsStr::from_bytes(b"\xFF"));
+        assert!(unreadable.contains("not valid UTF-8"), "{unreadable}");
+    }
+}

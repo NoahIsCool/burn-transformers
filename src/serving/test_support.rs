@@ -327,13 +327,15 @@ pub(super) struct Faults {
     pub(super) call: bool,
     /// A call that contains [`POISON`] returns scores but computes nothing.
     pub(super) idle_call: bool,
+    /// The scores of rows that contain [`POISON`] are no numbers.
+    pub(super) scores: bool,
     /// Rows cannot be emptied.
     pub(super) clear: bool,
     /// The state cannot be reset.
     pub(super) reset: bool,
     /// Rows cannot be copied.
     pub(super) copy: bool,
-    /// How all of these show, except for [`idle_call`](Self::idle_call).
+    /// How calls and row operations that fail show it.
     pub(super) symptom: Symptom,
 }
 
@@ -504,7 +506,7 @@ impl CausalLanguageModel<TestBackend> for FaultyModel<TestBackend> {
         Ok(FaultyState { inner })
     }
 
-    /// Fails, or computes nothing, for poisoned input on demand.
+    /// Fails, computes nothing, or returns no numbers for poisoned input on demand.
     fn prefill(
         &self,
         input: CausalLmInput<TestBackend>,
@@ -515,8 +517,15 @@ impl CausalLanguageModel<TestBackend> for FaultyModel<TestBackend> {
         if poisoned && FAULTS.get().idle_call {
             return self.inner.forward(input, options);
         }
-        let output = CausalLanguageModel::prefill(&self.inner, input, &mut state.inner, options)?;
+        let tokens = input.token_ids.clone();
+        let mut output =
+            CausalLanguageModel::prefill(&self.inner, input, &mut state.inner, options)?;
         injected(poisoned && FAULTS.get().call)?;
+        if FAULTS.get().scores {
+            let lost = tokens.equal_elem(POISON).any_dim(1).unsqueeze_dim::<3>(2);
+            let lost = lost.expand(output.logits.dims());
+            output.logits = output.logits.mask_fill(lost, f32::NAN);
+        }
         Ok(output)
     }
 
