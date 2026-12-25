@@ -13,6 +13,7 @@ use crate::models::shared::{
 };
 use crate::{
     architecture::TokenMask,
+    attention::AttentionPrecisionMode,
     experiment::AttentionPolicy,
     mamba2::Mamba2Mode,
     models::{
@@ -21,7 +22,10 @@ use crate::{
             expert_conformance::{assert_experts_conform, padded},
             mixer_host::HostMamba2,
             recurrence_conformance::{RecurrentLayer, assert_recurrences_conform, texts},
-            test_support::deterministic_parameters,
+            test_support::{
+                assert_edit_failures_propagate, assert_staged_edit_failures_propagate,
+                deterministic_parameters,
+            },
         },
     },
     moe::host::{HostExpert, HostGroups, HostLinear, HostRouter, HostScoring, SparseLayer},
@@ -67,6 +71,7 @@ fn activation_points_follow_block_kinds() {
     let expected = [
         "decoder.embedding",
         "decoder.layers.0.residual.pre",
+        "decoder.layers.0.attention_norm.scale",
         "decoder.layers.0.attention.input",
         "decoder.layers.0.attention.recurrence.value",
         "decoder.layers.0.attention.recurrence.write",
@@ -78,20 +83,30 @@ fn activation_points_follow_block_kinds() {
         "decoder.layers.0.attention.output",
         "decoder.layers.0.residual.post",
         "decoder.layers.1.residual.pre",
+        "decoder.layers.1.attention_norm.scale",
         "decoder.layers.1.attention.input",
+        "decoder.layers.1.attention.query_input",
+        "decoder.layers.1.attention.key_input",
+        "decoder.layers.1.attention.value_input",
         "decoder.layers.1.attention.query",
         "decoder.layers.1.attention.key",
         "decoder.layers.1.attention.value",
+        "decoder.layers.1.attention.scores",
+        "decoder.layers.1.attention.pattern",
         "decoder.layers.1.attention.head_context",
+        "decoder.layers.1.attention.head_output",
         "decoder.layers.1.attention.output",
         "decoder.layers.1.residual.post",
         "decoder.layers.2.residual.pre",
+        "decoder.layers.2.mlp_norm.scale",
         "decoder.layers.2.mlp.input",
         "decoder.layers.2.mlp.pre_activation",
         "decoder.layers.2.mlp.activation",
+        "decoder.layers.2.mlp.neurons",
         "decoder.layers.2.mlp.output",
         "decoder.layers.2.residual.post",
         "decoder.layers.3.residual.pre",
+        "decoder.layers.3.mlp_norm.scale",
         "decoder.layers.3.mlp.input",
         "decoder.layers.3.mlp.router_logits",
         "decoder.layers.3.mlp.expert_ids",
@@ -102,15 +117,44 @@ fn activation_points_follow_block_kinds() {
         "decoder.layers.3.mlp.shared_output",
         "decoder.layers.3.mlp.output",
         "decoder.layers.3.residual.post",
+        "decoder.final_norm_scale",
         "decoder.final_norm",
     ];
     assert_eq!(names, expected);
     assert_eq!(
-        HookedModel::<TestBackend>::activation_points(&model)
-            .unwrap()
-            .len(),
-        expected.len()
+        HookedModel::<TestBackend>::activation_points(&model).unwrap(),
+        model.activation_points()
     );
+}
+
+/// A block and its one branch can be replaced; the branch is named after its kind.
+#[test]
+fn components_follow_block_kinds() {
+    let device = Default::default();
+    let model = NemotronHForCausalLm::<TestBackend>::init(tiny_config(false), &device).unwrap();
+    let [mamba, attention, dense, sparse] = [0, 1, 2, 3].map(Layer::decoder);
+    let expected = [
+        [mamba.block(), mamba.attention()],
+        [attention.block(), attention.attention()],
+        [dense.block(), dense.mlp()],
+        [sparse.block(), sparse.mlp()],
+    ];
+    assert_eq!(
+        HookedModel::components(&model).unwrap(),
+        expected.as_flattened()
+    );
+    assert_eq!(model.model.components(), expected.as_flattened());
+}
+
+/// A failing edit at any point of the catalog aborts complete and staged passes at that point.
+#[test]
+fn a_failing_edit_aborts_the_pass_at_its_point() {
+    let model = sparse_model::<TestBackend>(Some(5));
+    let points = model.activation_points();
+    assert_edit_failures_propagate(&points, |hooks| {
+        model.forward_with_hooks(padded_input(), &ForwardOptions::default(), hooks)
+    });
+    assert_staged_edit_failures_propagate(&model, &padded_input(), &points);
 }
 
 /// Describes the sparse layer of [`tiny_config`] to the host oracle.
@@ -264,7 +308,8 @@ fn captures_cover_every_point_and_edits_propagate() {
         output.hidden_states[3].clone().into_data()
     );
 
-    // Zeroing the attention block's output changes every later activation.
+    // Zeroing the attention block's output leaves its input, and changes every later activation.
+    let plain = model.forward(padded_input(), &hidden_options()).unwrap();
     let mut hooks = Hooks::new();
     hooks.edit(
         Layer::decoder(1).mixer_output(),
@@ -275,9 +320,10 @@ fn captures_cover_every_point_and_edits_propagate() {
         .unwrap();
     assert_eq!(
         ablated.hidden_states[2].clone().into_data(),
-        output.hidden_states[1].clone().into_data()
+        plain.hidden_states[1].clone().into_data()
     );
-    assert_ne!(ablated.logits.into_data(), output.logits.into_data());
+    let last = |logits: Tensor<TestBackend, 3>| logits.narrow(1, 3, 1).into_data();
+    assert_ne!(last(ablated.logits), last(plain.logits));
 
     // A point that does not exist on this schedule is rejected before execution.
     let mut hooks = Hooks::new();
@@ -409,64 +455,55 @@ fn hooked_edits_are_differentiable() {
     assert!(model.model.embed_tokens.weight.grad(&gradients).is_some());
 }
 
-/// Eager attention adds its score and pattern points; a broken block lists no mixer points.
+/// Scores and patterns can be read whatever kernel is configured, and are the same.
+///
+/// Every valid query row is a probability distribution, and the padded query of row zero
+/// attends to nothing.
 #[test]
-fn activation_points_follow_attention_precision_and_skip_broken_mixers() {
+fn patterns_need_no_particular_kernel() {
     let device = Default::default();
     let mut model = NemotronHForCausalLm::<TestBackend>::init(tiny_config(false), &device).unwrap();
+    let catalog = model.activation_points();
+    let read = |model: &NemotronHForCausalLm<TestBackend>| {
+        let mut hooks = Hooks::new();
+        let pattern = hooks.capture(Layer::decoder(1).self_attention().pattern());
+        model
+            .forward_with_hooks(padded_input(), &hidden_options(), &mut hooks)
+            .unwrap();
+        hooks.get(&pattern).unwrap()
+    };
+    let fused = read(&model);
     model.model.layers[1]
         .attention
         .as_mut()
         .unwrap()
         .precision_mode = AttentionPrecisionMode::EagerFp32Softmax;
-    let names = |model: &NemotronHForCausalLm<TestBackend>| {
-        model
-            .activation_points()
-            .into_iter()
-            .filter(|point| point.name.starts_with("decoder.layers.1."))
-            .map(|point| point.name)
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        names(&model),
-        [
-            "decoder.layers.1.residual.pre",
-            "decoder.layers.1.attention.input",
-            "decoder.layers.1.attention.query",
-            "decoder.layers.1.attention.key",
-            "decoder.layers.1.attention.value",
-            "decoder.layers.1.attention.scores",
-            "decoder.layers.1.attention.pattern",
-            "decoder.layers.1.attention.head_context",
-            "decoder.layers.1.attention.output",
-            "decoder.layers.1.residual.post",
-        ]
-    );
-    // The eager pattern is observable: every valid query row is a probability
-    // distribution and the padded query of row zero attends to nothing.
-    let mut hooks = Hooks::new();
-    let pattern = hooks.capture(Layer::decoder(1).self_attention().pattern());
-    model
-        .forward_with_hooks(padded_input(), &hidden_options(), &mut hooks)
-        .unwrap();
-    let rows = hooks
-        .get(&pattern)
-        .unwrap()
-        .sum_dim(3)
+    assert_eq!(model.activation_points(), catalog);
+    let eager = read(&model);
+    eager
+        .clone()
         .into_data()
-        .to_vec::<f32>()
-        .unwrap();
+        .assert_approx_eq::<f32>(&fused.into_data(), Tolerance::absolute(1e-6));
+    let rows = eager.sum_dim(3).into_data().to_vec::<f32>().unwrap();
     // `[batch, head, query]` row sums; batch zero's query zero is padding.
     for (index, sum) in rows.iter().enumerate() {
         let padded = index / 8 == 0 && index % 4 == 0;
         let expected = if padded { 0.0 } else { 1.0 };
         assert!((sum - expected).abs() < 1e-5, "row {index}: {rows:?}");
     }
+}
 
-    // A block whose optional mixers disagree with its type advertises only its residuals.
-    model.model.layers[1].block_type = crate::models::nemotron_h::NemotronHBlockType::Mlp;
+/// A block whose optional mixers disagree with its type lists only its residuals, and fails.
+#[test]
+fn broken_blocks_list_no_mixer_points() {
+    let device = Default::default();
+    let mut model = NemotronHForCausalLm::<TestBackend>::init(tiny_config(false), &device).unwrap();
+    model.model.layers[1].block_type = NemotronHBlockType::Mlp;
+    let points = model.activation_points().into_iter();
+    let points = points.filter(|point| point.name.starts_with("decoder.layers.1."));
+    let names = points.map(|point| point.name).collect::<Vec<_>>();
     assert_eq!(
-        names(&model),
+        names,
         [
             "decoder.layers.1.residual.pre",
             "decoder.layers.1.residual.post",
@@ -482,26 +519,70 @@ fn activation_points_follow_attention_precision_and_skip_broken_mixers() {
     );
 }
 
-/// Hooked execution refuses probability capture and delegates through the trait.
+/// The attentions of a hybrid are the patterns of its attention blocks, in order.
+///
+/// A hooked pass refuses the option, whose captures would collide with the caller's, and a
+/// model without an attention block says that it has none.
 #[test]
-fn hooked_forward_refuses_attention_capture_and_trait_delegates() {
+fn attention_probabilities_are_those_of_the_attention_blocks() {
+    let device = Default::default();
+    let options = hidden_options();
+    let asking = ForwardOptions {
+        attentions: true,
+        ..options.clone()
+    };
+    let config = |blocks: Vec<NemotronHBlockType>| NemotronHConfig {
+        num_hidden_layers: Some(blocks.len()),
+        layers_block_type: blocks,
+        ..tiny_config(false)
+    };
+    let schedule = tiny_config(false).layers_block_type;
+    let hybrid = config([schedule.clone(), schedule].concat());
+    let model = NemotronHForCausalLm::<TestBackend>::init(hybrid, &device).unwrap();
+    let plain = model.forward(padded_input(), &options).unwrap().logits;
+    let output = model.forward(padded_input(), &asking).unwrap();
+    output
+        .logits
+        .into_data()
+        .assert_approx_eq::<f32>(&plain.into_data(), Tolerance::absolute(1e-5));
+    let mut hooks = Hooks::new();
+    let patterns = [1, 5].map(|index| Layer::decoder(index).self_attention().pattern());
+    let patterns = patterns.map(|pattern| hooks.capture(pattern));
+    model
+        .forward_with_hooks(padded_input(), &options, &mut hooks)
+        .unwrap();
+    assert_eq!(output.attentions.len(), 2);
+    for (attention, pattern) in output.attentions.into_iter().zip(&patterns) {
+        assert_eq!(attention.dims(), [2, 2, 4, 4]);
+        let pattern = hooks.get(pattern).unwrap();
+        assert_eq!(attention.into_data(), pattern.into_data());
+    }
+
+    let refused = |model: &NemotronHForCausalLm<TestBackend>, hooked: bool| {
+        let result = if hooked {
+            model.forward_with_hooks(padded_input(), &asking, &mut Hooks::new())
+        } else {
+            model.forward(padded_input(), &asking)
+        };
+        let Err(Error::BackendCapability(reason)) = result else {
+            panic!("expected a capability error");
+        };
+        reason
+    };
+    assert!(refused(&model, true).contains("attention.pattern"));
+    let without = config(vec![
+        NemotronHBlockType::LinearAttention,
+        NemotronHBlockType::Mlp,
+    ]);
+    let without = NemotronHForCausalLm::<TestBackend>::init(without, &device).unwrap();
+    assert!(refused(&without, false).contains("no attention layer"));
+}
+
+/// The traits run the inherent methods.
+#[test]
+fn hooked_and_staged_traits_delegate() {
     let device = Default::default();
     let model = NemotronHForCausalLm::<TestBackend>::init(tiny_config(false), &device).unwrap();
-    let error = model
-        .forward_with_hooks(
-            padded_input(),
-            &ForwardOptions {
-                attentions: true,
-                ..Default::default()
-            },
-            &mut Hooks::new(),
-        )
-        .unwrap_err();
-    assert!(
-        matches!(&error, Error::BackendCapability(reason)
-            if reason == "Nemotron-H attention probability capture is not yet exposed"),
-        "{error}"
-    );
     let direct = model
         .forward_with_hooks(padded_input(), &hidden_options(), &mut Hooks::new())
         .unwrap();
