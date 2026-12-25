@@ -115,13 +115,32 @@ use core::ops::Range;
 use burn::{
     module::Param,
     nn::{LinearConfig, LinearLayout},
-    tensor::{DType, Tensor, backend::Backend, module::conv1d, ops::ConvOptions},
+    tensor::{
+        DType, Tensor, TensorCreationOptions, backend::Backend, module::conv1d, ops::ConvOptions,
+    },
 };
 
 use crate::{
     Error, Result,
     projection::{Projection, ProjectionRef},
 };
+
+/// Creates a tensor of zeros. Its shape may have an empty dimension.
+///
+/// Burn fills a tensor with a kernel. CubeCL 0.10's CUDA backend cannot launch a kernel over no
+/// elements, and reports that when anything is read next, as an error of that read
+/// (`docs/upstream/20-cubecl-cuda-empty-tensors.md`). A tensor without elements has nothing to
+/// fill, so it is only allocated.
+pub(crate) fn zeros<B: Backend, const D: usize>(
+    shape: [usize; D],
+    options: impl Into<TensorCreationOptions<B>>,
+) -> Tensor<B, D> {
+    if shape.contains(&0) {
+        Tensor::empty(shape, options)
+    } else {
+        Tensor::zeros(shape, options)
+    }
+}
 
 /// Initializes a lazy projection whose stored weight is an autodiff leaf.
 ///

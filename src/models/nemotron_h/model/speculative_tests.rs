@@ -1419,3 +1419,17 @@ fn selected_token_readback_converts_and_requires_a_row() {
         "{error}"
     );
 }
+
+/// An empty selection is reported on CUDA too, which cannot read a tensor without elements.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_empty_selection_is_not_read() {
+    let none = Tensor::<burn::backend::Cuda, 1, Int>::empty([0], &Default::default());
+    let error = first_token(none).unwrap_err();
+    assert!(
+        matches!(&error, Error::Generation(reason)
+            if reason == "Nemotron-H token selector returned no row"),
+        "{error}"
+    );
+}

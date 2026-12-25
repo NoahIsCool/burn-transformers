@@ -2,7 +2,7 @@
 
 use burn::{
     backend::Flex,
-    tensor::{Bool, Int, Tensor, TensorData},
+    tensor::{Bool, Int, Tensor, TensorData, backend::Backend},
 };
 
 use super::{CountView, NgramIndex, TokenHistory};
@@ -12,12 +12,13 @@ use crate::{GenerationConfig, TokenMask, generation::PenaltyScope};
 type TestBackend = Flex<f32, i32>;
 
 /// Reads one `[batch, vocabulary]` count view to host integers.
-fn counts(history: &TokenHistory<TestBackend>, view: CountView) -> Vec<i32> {
+fn counts<B: Backend>(history: &TokenHistory<B>, view: CountView) -> Vec<i32> {
     history
         .counts(view)
         .expect("tracked count view")
         .clone()
         .into_data()
+        .convert::<i32>()
         .to_vec::<i32>()
         .expect("integer counts")
 }
@@ -48,11 +49,10 @@ fn prompt_counts_skip_masked_sentinels() {
     assert_eq!(history.vocabulary_size(), 4);
 }
 
-/// Recording updates both count tensors and lengths only for active rows.
-#[test]
-fn record_updates_active_rows_only() {
+/// Checks the counts and lengths of a history that starts without tokens.
+fn assert_records_count_active_rows_only<B: Backend>() {
     let device = Default::default();
-    let mut history = TokenHistory::<TestBackend>::empty(&penalized(), 3, 2, &device).unwrap();
+    let mut history = TokenHistory::<B>::empty(&penalized(), 3, 2, &device).unwrap();
     history.record(&[2, 1], &[true, false]).unwrap();
     history.record(&[2, 0], &[true, true]).unwrap();
     history.record(&[0, 0], &[false, false]).unwrap();
@@ -66,6 +66,20 @@ fn record_updates_active_rows_only() {
     assert!(error.to_string().contains("row 1 has token 5"), "{error}");
     // An inactive row may carry any value; it is never indexed.
     history.record(&[u32::MAX, 1], &[false, true]).unwrap();
+}
+
+/// Recording updates both count tensors and lengths only for active rows.
+#[test]
+fn record_updates_active_rows_only() {
+    assert_records_count_active_rows_only::<TestBackend>();
+}
+
+/// A history without tokens works on CUDA, which cannot fill a tensor without elements.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_histories_start_without_tokens() {
+    assert_records_count_active_rows_only::<burn::backend::Cuda>();
 }
 
 /// Without history-dependent controls the prompt is never read or stored.

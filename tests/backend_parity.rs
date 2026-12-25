@@ -113,7 +113,7 @@
 //! logits by `1e-2` of their scale or more, and the DeltaNet reshape defect
 //! moved them by `0.5`. Not every fault is that visible: the wrong step sizes
 //! that Mamba-2 once read for a prompt of one token moved the logits of the
-//! five-mixer decoder by only `3.8e-5`. Kernels that treat a segment of one
+//! five-mixer decoder by at most `2.5e-4`. Kernels that treat a segment of one
 //! token in their own way therefore also have the cases of their own above,
 //! where the same fault changes values of the kernel's own scale.
 //!
@@ -1147,13 +1147,50 @@ fn check_registry<A: Backend>(
     largest
 }
 
+/// Checks a cached call before the prompt in which no row has a token yet.
+///
+/// The requested attention probabilities then cover no position. CubeCL's CUDA backend fails on
+/// most operations on a tensor without elements, but only when anything is read next
+/// (`docs/upstream/20-cubecl-cuda-empty-tensors.md`), so the logits are read here.
+fn assert_idle_calls_before_the_prompt_give_zeros<B: Backend>(
+    cases: impl IntoIterator<Item = (&'static str, RegistryConfig)>,
+    device: &B::Device,
+) {
+    let options = ForwardOptions {
+        attentions: true,
+        ..ForwardOptions::default()
+    };
+    for (name, config) in cases {
+        let model = config.build::<B>(device);
+        let mut state = model
+            .new_decode_state_for(CacheConfig::new(2, CAPACITY).unwrap(), device)
+            .unwrap();
+        let idle = Batch::new(1, 0, model.config().vocabulary_size())
+            .without(0, 0..1)
+            .without(1, 0..1)
+            .step(0, true, device);
+        let output = model.decode(idle, &mut state, &options).unwrap();
+        assert!(!output.attentions.is_empty(), "{name}");
+        for attentions in &output.attentions {
+            assert_eq!(attentions.dims()[2..], [1, 0], "{name}");
+        }
+        assert!(
+            host(output.logits).iter().all(|&logit| logit == 0.0),
+            "{name}"
+        );
+        assert_eq!(DecodeState::lengths(&state), [0, 0], "{name}");
+    }
+}
+
 /// Llama family, every tiny-golden variant, on the accelerator.
 fn llama_family_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
+    assert_idle_calls_before_the_prompt_give_zeros::<A>(json_cases(LLAMA_FAMILY), device);
     check_registry::<A>(json_cases(LLAMA_FAMILY), device, bound)
 }
 
 /// Gemma 2 and Gemma 3 text on the accelerator.
 fn gemma_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
+    assert_idle_calls_before_the_prompt_give_zeros::<A>(json_cases(GEMMA), device);
     check_registry::<A>(json_cases(GEMMA), device, bound)
 }
 
