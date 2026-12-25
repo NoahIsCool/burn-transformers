@@ -20,6 +20,8 @@
 //!   index 0 when `stop` resolves to it.) The empty list has no items; there
 //!   MiniJinja's own arithmetic panics.
 //!
+//! The characters of a string are selected in the same way.
+//!
 //! # Verified behavior
 //!
 //! `verus/tokenization.rs` checks every function here in place: [`select`]
@@ -28,6 +30,8 @@
 //! for an iterable that cannot tell its length; [`within`] composes two
 //! selections item by item; [`reversed`] selects every index once, last to
 //! first; and [`position`] returns the `k`-th index without overflow.
+//! [`falling_count`] and [`falling_item`] give exactly the items of a `range`
+//! with a negative step.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -564,6 +568,53 @@ pub(crate) fn within(outer: Selection, inner: Selection) -> Selection {
         }
     }
     both
+}
+
+/// Number of items of `range(start, end, -step)`, which falls from `start` and stays above `end`.
+///
+/// Verified: that many items `start - k * step` lie above `end`, and the next
+/// one does not. MiniJinja adds the distance and the step before it divides,
+/// which overflows for numbers near the ends of the integers.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(count =>
+    requires
+        step > 0,
+    ensures
+        forall|k: int| 0 <= k < count ==> start - #[trigger] (k * step) > end,
+        start - count * step <= end,
+))]
+pub(crate) fn falling_count(start: i64, end: i64, step: u64) -> u64 {
+    if start <= end {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(0 * step == 0) by (nonlinear_arith);
+        }
+        return 0;
+    }
+    let distance = (start as i128 - end as i128) as u64;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_steps(distance - 1, step as int);
+    }
+    (distance - 1) / step + 1
+}
+
+/// The item of such a range that `k` others precede.
+///
+/// Verified: exactly `start - k * step`, if that is an integer of 64 bits.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(item =>
+    requires
+        start - k * step >= i64::MIN,
+    ensures
+        item == start - k * step,
+))]
+pub(crate) fn falling_item(start: i64, step: u64, k: u64) -> i64 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(0 <= k * step) by (nonlinear_arith);
+    }
+    (start as i128 - k as i128 * step as i128) as i64
 }
 
 #[cfg(verus_keep_ghost)]

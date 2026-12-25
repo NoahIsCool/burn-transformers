@@ -47,7 +47,8 @@
 //! - [`marker_widths`] never measures more than the tag body holds;
 //! - [`char_boundary_at_most`] returns the largest character boundary at or
 //!   below its limit;
-//! - [`newlines`] counts exactly the line feeds;
+//! - [`newlines`] counts exactly the line feeds, and [`has_line_of`] tells
+//!   exactly whether a line reaches a length;
 //! - [`is_identifier`] accepts exactly the ASCII identifiers.
 
 // Delimiters and tag names are spelled as byte arrays (`[b'{', b'%']`)
@@ -1313,6 +1314,74 @@ pub(crate) fn newlines(bytes: &[u8]) -> usize {
         assert(bytes@.take(index as int) =~= bytes@);
     }
     count
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// The `length` bytes from `start` on lie in `bytes` and hold no line feed.
+pub(crate) open spec fn unbroken(bytes: Seq<u8>, start: int, length: int) -> bool {
+    &&& 0 <= start
+    &&& start + length <= bytes.len()
+    &&& forall|i: int| start <= i < start + length ==> #[trigger] bytes[i] != 10
+}
+
+} // verus!
+
+/// Whether `bytes` has a line of at least `length` bytes, its line feed not counted.
+///
+/// Verified: exactly when `length` bytes in a row hold no line feed.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(found =>
+    requires
+        length > 0,
+    ensures
+        found == exists|start: int| #[trigger] unbroken(bytes@, start, length as int),
+))]
+pub(crate) fn has_line_of(bytes: &[u8], length: usize) -> bool {
+    if bytes.len() < length {
+        return false;
+    }
+    let mut index = 0;
+    // Bytes of the current line in front of `index`.
+    let mut read = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            index <= bytes.len(),
+            read <= index,
+            read < length,
+            read < index ==> bytes@[index - read - 1] == 10,
+            forall|i: int| index - read <= i < index ==> #[trigger] bytes@[i] != 10,
+            forall|start: int|
+                start + length <= index ==> !#[trigger] unbroken(bytes@, start, length as int),
+        decreases bytes.len() - index,
+    ))]
+    while index < bytes.len() {
+        read = if bytes[index] == b'\n' { 0 } else { read + 1 };
+        index += 1;
+        if read == length {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(unbroken(bytes@, index - read, length as int));
+            }
+            return true;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            // A run that ends here would reach the line feed before the current line.
+            assert forall|start: int| start + length <= index implies !#[trigger] unbroken(
+                bytes@,
+                start,
+                length as int,
+            ) by {
+                if start + length == index && unbroken(bytes@, start, length as int) {
+                    assert(start <= index - read - 1 < start + length);
+                    assert(bytes@[index - read - 1] != 10);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether `name` is an ASCII identifier MiniJinja's lexer reads as one name.

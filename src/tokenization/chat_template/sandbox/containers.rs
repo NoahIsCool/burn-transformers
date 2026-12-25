@@ -21,8 +21,8 @@
 //! calls an iterable rather than a sequence, with these exceptions:
 //!
 //! - a slice of a value that cannot tell its length can;
-//! - a slice with a negative step of an empty list is empty, as in Python,
-//!   where MiniJinja's arithmetic counts one item and panics;
+//! - a slice with a negative step of an empty list or string is empty, as in
+//!   Python, where MiniJinja's arithmetic counts one item and panics;
 //! - a reversed map lists its keys last to first, as in Jinja2, where
 //!   MiniJinja leaves them in order;
 //! - `zip` refuses every argument that is not iterable, where MiniJinja yields
@@ -121,6 +121,21 @@ pub(super) fn sliced(
         .step_by(selection.stride)
         .take(selection.count);
     collect_bounded(budget, chosen, OPERATION).map(iterable)
+}
+
+/// `text[start:stop:step]`, counted in characters, for a negative `step`.
+///
+/// MiniJinja selects the same characters, but panics for an empty text and, in
+/// a build with overflow checks, for a start before the stop.
+pub(super) fn sliced_text(text: &str, start: Option<i64>, stop: Option<i64>, step: i64) -> String {
+    let length = text.chars().count();
+    let selection = select(length, start, stop, step);
+    text.chars()
+        .rev()
+        .skip(length.saturating_sub(selection.first + 1))
+        .step_by(selection.stride)
+        .take(selection.count)
+        .collect()
 }
 
 /// `value|reverse` for a sequence, iterable, or map (whose keys it reverses).

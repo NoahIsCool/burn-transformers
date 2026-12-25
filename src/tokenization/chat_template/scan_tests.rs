@@ -91,6 +91,29 @@ fn identifiers_are_ascii_names() {
     }
 }
 
+/// A line counts all bytes up to its line feed, and the last one those up to the end.
+#[test]
+fn lines_are_measured_up_to_their_line_feeds() {
+    for (text, longest) in [
+        ("", 0),
+        ("\n\n", 0),
+        ("abc", 3),
+        ("abc\nab", 3),
+        ("ab\nabc", 3),
+        ("ab\nabcd\nabc\n", 4),
+        ("\nab\r\n", 3),
+        ("é\n", 2),
+    ] {
+        for length in 1..8 {
+            assert_eq!(
+                has_line_of(text.as_bytes(), length),
+                length <= longest,
+                "{text:?} {length}"
+            );
+        }
+    }
+}
+
 /// A pattern matches only at an index inside the text; the empty pattern matches at its end.
 #[test]
 fn patterns_match_only_inside_the_text() {

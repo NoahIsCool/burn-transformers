@@ -134,6 +134,33 @@ fn whole_and_reversed_lists_select_every_index() {
     }
 }
 
+/// A falling range holds every number from its start down that is above its end.
+#[test]
+fn falling_ranges_hold_the_numbers_above_their_end() {
+    for start in -6i64..=6 {
+        for end in -6i64..=6 {
+            for step in 1u64..=7 {
+                let items = (0..falling_count(start, end, step))
+                    .map(|k| falling_item(start, step, k))
+                    .collect::<Vec<_>>();
+                let expected = (-20..=start)
+                    .rev()
+                    .step_by(step as usize)
+                    .take_while(|number| *number > end)
+                    .collect::<Vec<_>>();
+                assert_eq!(items, expected, "{start} {end} -{step}");
+            }
+        }
+    }
+    let (first, last) = (i64::MAX, i64::MIN);
+    assert_eq!(falling_count(first, last, 1), u64::MAX);
+    assert_eq!(falling_item(first, 1, u64::MAX - 1), last + 1);
+    assert_eq!(falling_count(first, last, i64::MAX as u64), 3);
+    assert_eq!(falling_item(first, i64::MAX as u64, 2), -i64::MAX);
+    assert_eq!(falling_count(first, last, u64::MAX), 1);
+    assert_eq!(falling_count(last, first, 1), 0);
+}
+
 /// The longest lengths and steps do not overflow.
 #[test]
 fn extreme_lengths_stay_in_range() {

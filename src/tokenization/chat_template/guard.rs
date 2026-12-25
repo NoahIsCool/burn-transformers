@@ -74,6 +74,12 @@
 //! inside filter arguments, where `not` would become the operator, so such a
 //! tag is refused if anything in it has to be rewritten.
 //!
+//! MiniJinja's lexer counts columns in 16 bits and adds one to the column of a
+//! mistake, which panics after 65,535 characters in a line if the build checks
+//! for overflow. The guard therefore refuses the mistakes of a template with
+//! such a line itself: text that is no token, a number MiniJinja cannot read,
+//! and a tag, comment, or raw section that is not closed.
+//!
 //! # Nesting limit
 //!
 //! MiniJinja parses, compiles, and drops a template by native recursion over
@@ -131,8 +137,11 @@ use std::borrow::Cow;
 use minijinja::Environment;
 
 use super::{
-    TagKind, sandbox,
-    scan::{char_boundary_at_most, newlines, next_tag_start},
+    TagKind, TagOpening, sandbox,
+    scan::{
+        basic_tag_end, char_boundary_at_most, find_pattern, has_line_of, newlines,
+        next_tag_opening, next_tag_start, raw_section_end,
+    },
     statement_parts, try_rewrite_tags,
 };
 
@@ -163,6 +172,17 @@ pub(crate) struct GuardError {
     pub(crate) reason: String,
 }
 
+impl GuardError {
+    /// Refuses `tag`, which starts at `offset`, for `reason`.
+    fn new(offset: usize, tag: &str, reason: String) -> Self {
+        Self {
+            offset,
+            tag: shorten(tag),
+            reason,
+        }
+    }
+}
+
 impl std::fmt::Display for GuardError {
     /// Names the tag, its offset, and the reason.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -174,6 +194,12 @@ impl std::fmt::Display for GuardError {
     }
 }
 
+/// Characters in a line after which MiniJinja's lexer cannot report a mistake.
+///
+/// Its column is a `u16` that stands still at the largest one, and the range
+/// of a mistake ends one column further.
+const LONGEST_LINE: usize = u16::MAX as usize;
+
 /// Rewrites every binary `+`, `~`, and `*` in `source` into a bounded filter call.
 ///
 /// Returns the source unchanged (borrowed) when it has none.
@@ -182,15 +208,57 @@ impl std::fmt::Display for GuardError {
 ///
 /// Returns a [`GuardError`] for a tag that uses a guarded operator in syntax
 /// the parser cannot read, or whose nesting, counted from the root of the
-/// template, exceeds the limit above.
+/// template, exceeds the limit above, and for a mistake MiniJinja's lexer
+/// could not report.
 pub(crate) fn guard_operators(source: &str) -> Result<Cow<'_, str>, GuardError> {
-    let (guarded, values) = guard_template(source, Values::new(Vec::new()))?;
+    let (mut guarded, values) = guard_template(source, Values::new(Vec::new()))?;
     let deep = values.deep_sites();
-    if deep.is_empty() {
-        return Ok(guarded);
+    if !deep.is_empty() {
+        // The second pass meets the same places in the same order.
+        guarded = guard_template(source, Values::new(deep))?.0;
     }
-    // The second pass meets the same places in the same order.
-    guard_template(source, Values::new(deep)).map(|(checked, _)| checked)
+    if has_line_of(guarded.as_bytes(), LONGEST_LINE) {
+        check_lexemes(source)?;
+    }
+    Ok(guarded)
+}
+
+/// Refuses the mistakes MiniJinja's lexer would report in `source`, wherever they stand.
+///
+/// Called for a template with a line in which it could not (see the failure
+/// policy above). A rewrite copies mistakes unchanged, so the source has the
+/// same ones, and there a user can find them.
+fn check_lexemes(source: &str) -> Result<(), GuardError> {
+    let mut scanned = 0;
+    try_rewrite_tags(source, |_, offset, tag| {
+        scanned = offset + tag.len();
+        let (tokens, mistake) = lex_prefix(statement_parts(tag).1);
+        let mistake = mistake.or_else(|| {
+            let number = tokens.iter().find(|token| !token.is_readable())?;
+            Some(format!(
+                "MiniJinja cannot read the number `{}`",
+                shorten(number.text)
+            ))
+        });
+        mistake.map_or(Ok(None), |reason| Err(GuardError::new(offset, tag, reason)))
+    })?;
+    // After the last complete tag only comments and raw sections can still close.
+    let bytes = source.as_bytes();
+    while let Some((start, opening)) = next_tag_opening(bytes, scanned) {
+        let body = start + 2;
+        let end = match opening {
+            TagOpening::Comment => find_pattern(bytes, body, b"#}").map(|close| close + 2),
+            TagOpening::Statement => basic_tag_end(bytes, body, b"raw")
+                .and_then(|content| raw_section_end(bytes, content)),
+            TagOpening::Expression => None,
+        };
+        let Some(end) = end else {
+            let reason = "the tag is not closed".to_owned();
+            return Err(GuardError::new(start, &source[start..], reason));
+        };
+        scanned = end;
+    }
+    Ok(())
 }
 
 /// One pass over `source`: rewrites it, and records in `values` where its values go.
@@ -201,24 +269,19 @@ fn guard_template<'a>(
     source: &'a str,
     mut values: Values<'a>,
 ) -> Result<(Cow<'a, str>, Values<'a>), GuardError> {
-    let refused = |offset: usize, tag: &str, reason: String| GuardError {
-        offset,
-        tag: shorten(tag),
-        reason,
-    };
     let mut blocks = depth::no_open_blocks();
     let mut scanned = 0;
     let guarded = try_rewrite_tags(source, |kind, offset, tag| {
         scanned = offset + tag.len();
         guard_tag(kind, tag, &mut blocks, &mut values)
-            .map_err(|reason| refused(offset, tag, reason))
+            .map_err(|reason| GuardError::new(offset, tag, reason))
     })?;
     // A tag that starts after the last complete one has no end, and MiniJinja
     // reads into it before it notices.
     if let Some((kind, start)) = next_tag_start(source.as_bytes(), scanned) {
         let tag = &source[start..];
         check_unclosed_tag(kind, tag, &mut blocks, &mut values)
-            .map_err(|reason| refused(start, tag, reason))?;
+            .map_err(|reason| GuardError::new(start, tag, reason))?;
     }
     Ok((guarded, values))
 }
@@ -320,7 +383,8 @@ fn check_unclosed_tag<'a>(
 /// The tag is compiled on its own, inside the block it needs, and only if any
 /// reading of its tokens fits the nesting limit. This makes the guard
 /// independent of its parser's coverage: a tag that MiniJinja accepts is never
-/// kept without having been read.
+/// kept without having been read. A tag in which its lexer could not report a
+/// mistake is not tried.
 fn engine_rejects(tokens: &[Token<'_>], used: usize, kind: TagKind, tag: &str) -> bool {
     if !reading_fits(tokens, used) {
         return false;
@@ -334,9 +398,10 @@ fn engine_rejects(tokens: &[Token<'_>], used: usize, kind: TagKind, tag: &str) -
         TagKind::Statement => vec![tag.to_owned(), format!("{tag}{{% end{keyword} %}}")],
     };
     let environment = Environment::new();
-    sources
-        .iter()
-        .all(|source| environment.template_from_str(source).is_err())
+    sources.iter().all(|source| {
+        !has_line_of(source.as_bytes(), LONGEST_LINE)
+            && environment.template_from_str(source).is_err()
+    })
 }
 
 /// Whether MiniJinja can read any part of `tokens` and drop it again within the nesting limit.
@@ -378,6 +443,28 @@ impl Token<'_> {
     /// the guard.
     fn needs_guard(&self) -> bool {
         self.is_guarded() || (self.kind == Kind::Symbol && matches!(self.text, "**" | ":"))
+    }
+
+    /// Whether MiniJinja's lexer reads this token without a mistake.
+    ///
+    /// Only a number can have one: it must not end in an underscore, an
+    /// exponent needs a digit, and an integer has a digit and at most 128 bits.
+    fn is_readable(&self) -> bool {
+        if !matches!(self.kind, Kind::Integer | Kind::Float) {
+            return true;
+        }
+        let (radix, digits) = match self.text.get(..2) {
+            Some("0b" | "0B") => (2, &self.text[2..]),
+            Some("0o" | "0O") => (8, &self.text[2..]),
+            Some("0x" | "0X") => (16, &self.text[2..]),
+            _ => (10, self.text),
+        };
+        let number = digits.replace('_', "");
+        !digits.ends_with('_')
+            && match self.kind {
+                Kind::Float => number.parse::<f64>().is_ok(),
+                _ => u128::from_str_radix(&number, radix).is_ok(),
+            }
     }
 
     /// Most stack any reading of this token costs MiniJinja (see [`depth`]).

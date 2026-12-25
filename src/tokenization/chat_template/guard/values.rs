@@ -83,9 +83,10 @@ const MACRO: usize = 2;
 const CONSTRUCTORS: [&str; 2] = ["dict", "namespace"];
 /// Most levels `map('map', ..., 'groupby')` adds with the `map`s the sandbox lets nest.
 ///
-/// Each `map` replaces a list by a list or splits a string into its
-/// characters, one level at most, and no filter adds more than two.
-const NESTED_MAP: usize = sandbox::NESTED_MAPS + 3;
+/// The filter and each `map` it applies replace a list by a list or split a
+/// string into its characters, one level at most. No last filter adds more
+/// than two levels to a list or three to a string.
+const NESTED_MAP: usize = sandbox::NESTED_MAPS + 4;
 
 /// A variable: its name and the scope that assigns or reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

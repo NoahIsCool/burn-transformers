@@ -513,6 +513,66 @@ fn strftime_is_bounded() {
     }
 }
 
+/// `range` yields MiniJinja's numbers, and counts a falling range without overflow.
+///
+/// Found by a sweep over huge arguments: MiniJinja adds the distance and the
+/// step before it divides, so `range(0, -9223372036854775807,
+/// -9223372036854775807)` panicked in a build with overflow checks.
+#[test]
+fn ranges_are_counted_without_overflow() {
+    let described = |result: Result<String, Error>| {
+        result.map_err(|error| (error.kind(), error.detail().map(str::to_owned)))
+    };
+    let probe =
+        "{{ r | list }} {{ r | length }} {{ r is iterable }} {{ r[0] }} {{ r[-1:] | list }}";
+    let numbers = ["-5", "-1", "0", "1", "4", "none"];
+    for (lower, upper) in numbers
+        .iter()
+        .flat_map(|lower| numbers.iter().map(move |upper| (lower, upper)))
+    {
+        for step in ["-7", "-2", "-1", "0", "1", "3", "none", "'a'"] {
+            let source = format!("{{% set r = range({lower}, {upper}, {step}) %}}{probe}");
+            assert_eq!(
+                described(render(&source)),
+                described(render_plain(&source)),
+                "{source}"
+            );
+        }
+    }
+    for source in [
+        "{{ range(5) | list }}",
+        "{{ range(-3, none, -1) | list }}",
+        "{{ range(100000, 0, -1) | length }}",
+        "{{ range(100001, 0, -1) | length }}",
+        "{{ range() }}",
+        "{{ range(1.5, 0, -1) | list }}",
+    ] {
+        assert_eq!(
+            described(render(source)),
+            described(render_plain(source)),
+            "{source}"
+        );
+    }
+    let (first, last) = (i64::MAX, i64::MIN);
+    for (range, numbers) in [
+        (format!("0, -{first}, -{first}"), "[0]"),
+        (
+            format!("{first}, {last}, -{first}"),
+            "[9223372036854775807, 0, -9223372036854775807]",
+        ),
+        (
+            format!("{first}, {last}, {last}"),
+            "[9223372036854775807, -1]",
+        ),
+        (format!("{last}, {first}, -1"), "[]"),
+    ] {
+        let rendered = render(&format!("{{{{ range({range}) | list }}}}")).unwrap();
+        assert_eq!(rendered, numbers, "{range}");
+    }
+    let error = render(&format!("{{{{ range({first}, {last}, -1) }}}}")).unwrap_err();
+    assert_eq!(error.detail(), Some("range has too many elements"));
+}
+
 /// A panic inside the engine or a callback becomes a contextual error.
 #[test]
 fn panics_never_escape_rendering() {

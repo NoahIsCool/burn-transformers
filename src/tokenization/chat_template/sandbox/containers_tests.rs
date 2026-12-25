@@ -1,5 +1,7 @@
 //! Compares the sandbox's containers with the MiniJinja builtins they replace.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
 use minijinja::{Environment, context};
 
 use super::*;
@@ -139,6 +141,42 @@ fn merged_maps_look_like_minijinjas_chains() {
     assert_eq!(sandboxed.as_deref(), Ok("12true"));
 }
 
+/// Slices of a string with a negative step hold MiniJinja's characters, and none where it panics.
+#[test]
+fn characters_are_selected_like_minijinjas() {
+    let environment = Environment::new();
+    let slice = environment
+        .compile_expression("text[start:stop:step]")
+        .expect("a valid expression");
+    let bounds = [None, Some(i64::MIN), Some(i64::MAX)]
+        .into_iter()
+        .chain((-7..=7).map(Some))
+        .collect::<Vec<_>>();
+    for text in ["", "a", "a\u{f1}b", "\u{e9}\u{6f22}\u{1f642}xyz"] {
+        for (&start, &stop) in bounds
+            .iter()
+            .flat_map(|start| bounds.iter().map(move |stop| (start, stop)))
+        {
+            for step in [-1, -2, -3, -9, -i64::MAX] {
+                let engine = catch_unwind(AssertUnwindSafe(|| {
+                    slice.eval(context! { text, start, stop, step })
+                }));
+                let expected = match engine {
+                    Ok(sliced) => sliced.expect("a slice of a string").to_string(),
+                    Err(_) => String::new(),
+                };
+                assert_eq!(
+                    sliced_text(text, start, stop, step),
+                    expected,
+                    "{text:?}[{start:?}:{stop:?}:{step}]"
+                );
+            }
+        }
+    }
+    // MiniJinja cannot negate this step.
+    assert_eq!(sliced_text("abc", None, None, i64::MIN), "c");
+}
+
 /// Mistakes are reported with MiniJinja's words.
 #[test]
 fn mistakes_are_reported_like_minijinjas() {
@@ -178,6 +216,8 @@ fn documented_differences_from_minijinja() {
         ("[][::-1]|list", true, "[]"),
         ("[][::-1]|length", false, "0"),
         ("[1, 2, 3][0:2:-1]|list", cfg!(debug_assertions), "[]"),
+        ("''[::-1]", true, ""),
+        ("'abc'[0:2:-1]", cfg!(debug_assertions), ""),
         // MiniJinja leaves the keys of a map in order; Jinja2 reverses them.
         ("m|reverse|list", false, "[\"b\", \"a\"]"),
         // MiniJinja's rows end before the first when an operand is no iterable.
@@ -185,7 +225,7 @@ fn documented_differences_from_minijinja() {
     ] {
         let source = format!("{{{{ {expression} }}}}");
         let guarded = guard_operators(&source).expect("an accepted template");
-        let plain = std::panic::catch_unwind(|| outcome(&Environment::new(), &source));
+        let plain = catch_unwind(|| outcome(&Environment::new(), &source));
         assert_eq!(
             !matches!(plain, Ok(Ok(_))),
             engine_fails,

@@ -135,6 +135,11 @@ fn growing_values_are_checked_where_they_are_stored() {
         "{% macro f(x) %}{{ {'g': f}.g([x]) }}{% endmacro %}",
         "{% macro f(x) %}{% for i in [1] %}{% if x %}{% set f = 1 %}{% endif %}{{ f([x]) or f }}{% endfor %}{% endmacro %}",
         "{% macro f(x) %}{{ f({}.get('a', x=[x])) }}{% endmacro %}",
+        // An argument reaches its parameter by position, by name, or after a splat.
+        "{% macro f(a, x) %}{% set g = f %}{{ f(1, [x]) }}{% endmacro %}",
+        "{% macro f(a, x) %}{% set g = f %}{{ f(1, x=[x]) }}{% endmacro %}",
+        "{% macro f() %}{{ f(caller=[caller]) }}{% endmacro %}",
+        "{% for i in y recursive %}{{ loop(*[[i, [i]]]) }}{% endfor %}",
         // The `else` of a loop runs after it, among the variables around it.
         "{% for i in y %}{% for j in i %}{% else %}{% set x = z %}{% endfor %}{% set z = [x] %}{% endfor %}",
         // A macro can take the name of a function, and more than it.
@@ -301,6 +306,10 @@ fn renamed_constructors_are_checked_everywhere() {
         "{{ [1]|map('default', namespace) }}{% set x = 1 %}",
         // Only one branch hides the function.
         "{% if y %}{% set dict = 1 %}{% endif %}{{ dict }}{% set x = 1 %}",
+        "{% if y %}{% set dict = 1 %}{% else %}{{ dict }}{% endif %}{% set x = 1 %}",
+        "{% if y %}{% set dict = 1 %}{% elif [dict] %}{% endif %}{% set x = 1 %}",
+        // `self.b()` runs the block without what stands around it.
+        "{% if y %}{% set dict = 1 %}{% block b %}{{ dict }}{% endblock %}{% endif %}{{ self.b() }}{% set x = 1 %}",
         // A loop inside a macro may miss the variable that hides it.
         "{% set dict = 1 %}{% macro m(l) %}{{ l([1]) }}{% endmacro %}\
          {% for i in y recursive %}{{ dict }}{{ m(loop) }}{% endfor %}{% set x = 1 %}",
@@ -755,6 +764,163 @@ fn any_program(rounds: usize) -> impl Strategy<Value = String> {
     })
 }
 
+/// Small programs for rules that random ones rarely need: the deepest value has exactly the levels given here.
+///
+/// `None` says that one of the places has no bound.
+#[test]
+fn small_programs_reach_their_bounds() {
+    let mut wrong = Vec::new();
+    for (source, levels) in [
+        // Arguments reach parameters by position and name, and after a splat any of them.
+        (
+            "{% macro f(a, b) %}{% set z = b %}{% endmacro %}{{ f(1, [[1]]) }}",
+            Some(2),
+        ),
+        (
+            "{% macro f(a, b) %}{% set z = b %}{% endmacro %}{{ f(1, b=[[1]]) }}",
+            Some(2),
+        ),
+        (
+            "{% macro f(a, b) %}{% set z = b %}{% endmacro %}{{ f(*[1], [[1]]) }}",
+            Some(2),
+        ),
+        (
+            "{% macro f(a, b) %}{% set z = b %}{% endmacro %}{{ f(*[1, [[1]]]) }}",
+            Some(3),
+        ),
+        (
+            "{% macro f(a, b) %}{% set z = b %}{% endmacro %}{{ f(**{'b': [[1]]}) }}",
+            Some(3),
+        ),
+        (
+            "{% macro f(a, b=[[1]]) %}{% set z = b %}{% endmacro %}{{ f(1) }}",
+            Some(2),
+        ),
+        (
+            "{% macro f() %}{% set z = caller %}{% endmacro %}{{ f(caller=[[[1]]]) }}",
+            Some(3),
+        ),
+        (
+            "{% macro f() %}{% set z = caller %}{% endmacro %}{% call f() %}{% endcall %}",
+            Some(2),
+        ),
+        (
+            "{% macro f() %}{{ caller(1, [[1]]) }}{% endmacro %}{% call(a, b) f() %}{% set z = b %}{% endcall %}",
+            Some(2),
+        ),
+        ("{% macro f() %}{% endmacro %}{% set z = [f] %}", Some(3)),
+        // A macro calls one of its own name that an earlier iteration defined.
+        (
+            "{% set f = 1 %}{% for i in [1, 2, 3] %}{% set g = f %}\
+             {% macro f(x) %}{% set z = x %}{{ g([x]) }}{% endmacro %}\
+             {% if loop.last %}{{ f(1) }}{% endif %}{% endfor %}",
+            None,
+        ),
+        // A macro's body runs after the name has got another value.
+        (
+            "{% if true %}{% set f = 1 %}\
+             {% macro g(x) %}{% set h = f %}{% set z = x %}{{ h([x]) }}{% endmacro %}{% endif %}\
+             {% macro f(x) %}{{ g(x) }}{% endmacro %}{{ g(1) }}",
+            None,
+        ),
+        // Loops.
+        (
+            "{% for i in [1] recursive %}{% set z = i %}\
+             {% if loop.depth < 2 %}{{ loop(*[[[[1]]]]) }}{% endif %}{% endfor %}",
+            Some(4),
+        ),
+        (
+            "{% for i in [1] recursive %}{% set z = i %}\
+             {% if loop.depth < 2 %}{{ loop([[[1]]]) }}{% endif %}{% endfor %}",
+            Some(3),
+        ),
+        (
+            "{% for i, j in [[1, [1]]] %}{% set z = [j] %}{% endfor %}",
+            Some(3),
+        ),
+        (
+            "{% for i in [[1], 2] %}{% set z = [[[loop.previtem]]] %}{% endfor %}",
+            Some(4),
+        ),
+        // Scopes.
+        (
+            "{% set x = [[1]] %}{% for i in [1] %}{% set z = x %}{% set x = 1 %}{% endfor %}",
+            Some(2),
+        ),
+        (
+            "{% for i in [1, 2] %}{% with z = [x] %}{% endwith %}{% set x = z %}{% endfor %}",
+            Some(1),
+        ),
+        (
+            "{% with x = [1] %}{% with y = [x] %}{% set z = [y] %}{% endwith %}{% endwith %}",
+            Some(3),
+        ),
+        (
+            "{% for x in [] %}{% else %}{% set x = [1] %}{% endfor %}{% set z = [x] %}",
+            Some(2),
+        ),
+        // Expressions.
+        ("{% set z = 1 if false else [1] %}", Some(1)),
+        ("{% set z = [1] if true else 1 %}", Some(1)),
+        ("{% set z = 0 or [1] %}{% set z = [1] or 0 %}", Some(1)),
+        ("{% set z = 1 and [1] %}{% set z = [1] and 0 %}", Some(1)),
+        ("{% set z = 1, [1], 1 %}{% set y = z %}", Some(2)),
+        ("{% set z = [1], 1 %}{% set y = z %}", Some(2)),
+        (
+            "{% set z = (1, [1], 1) %}{% set z = [1, [1], 1] %}",
+            Some(2),
+        ),
+        ("{% set z = {([1],): 1, 2: 3} %}", Some(3)),
+        ("{% set z = {1: [1], 2: 3} %}", Some(2)),
+        ("{% set z = () %}{% set z = [] %}{% set z = {} %}", Some(1)),
+        ("{% set z = [[1]] + [1] %}", Some(2)),
+        ("{% set z = [[1]][0:1] %}", Some(2)),
+        ("{% set z = [[[1]]][0] %}{% set z = [[[1]]].0 %}", Some(2)),
+        (
+            "{% set x = [[1]] %}{% set z = [x[0]] %}{% set z = [x.0] %}",
+            Some(2),
+        ),
+        (
+            "{% set z | default([1], true) %}{% endset %}{% set y = [z] %}",
+            Some(2),
+        ),
+        (
+            "{% set a, (b, c) = 1, (2, [[1]]) %}{% set z = [[[c]]] %}",
+            Some(5),
+        ),
+        (
+            "{% set ns = namespace(a=1) %}{% set ns.a, b = [[1]], 1 %}{% set z = [ns.a] %}",
+            Some(3),
+        ),
+        (
+            "{% set z = 'ab'|map('upper' if false else 'map', 'map', 'map', 'map', \
+             'map', 'map', 'map', 'map', 'groupby', 1) %}",
+            Some(12),
+        ),
+        ("{% set z = dict({'a': [[1]]}) %}", Some(3)),
+        ("{% set z = dict(a=[[1]]) %}", Some(3)),
+    ] {
+        let bounds = site_bounds(source);
+        let deepest = bounds
+            .iter()
+            .try_fold(0, |deepest, &bound| Some(bound?.max(deepest)));
+        if deepest != levels {
+            wrong.push(format!("{source}\n{bounds:?}, not {levels:?}"));
+        }
+        for (site, bound) in bounds.iter().enumerate() {
+            let Some(bound) = *bound else { continue };
+            wrong.extend(probed(source, site, bound).err());
+        }
+        if let Some(levels) = levels {
+            let mut deepest = (0..bounds.len()).filter(|&site| bounds[site] == Some(levels));
+            if !deepest.any(|site| probed(source, site, levels - 1).is_err()) {
+                wrong.push(format!("{source}\nnever has {levels} levels"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// No filter or method returns a deeper value than its rule says, whatever its operand and arguments.
 ///
 /// Many combinations end the render, which bounds what they return as well.
@@ -816,6 +982,40 @@ fn no_filter_or_method_exceeds_its_rule() {
         }
     }
     assert!(returned > 500, "{returned}");
+}
+
+/// `map('map', ...)` adds no more levels than its rule says, whatever filter comes last.
+///
+/// Every `map` can split a string into its characters, and the last filter can
+/// do that once more.
+#[test]
+fn nested_maps_stay_within_their_rule() {
+    let filters = extensions("filters");
+    let filters = filters.iter().filter(|name| !name.starts_with("__"));
+    let mut tight = Vec::new();
+    let counts = [0, 1, 2, sandbox::NESTED_MAPS];
+    for (name, count) in filters.flat_map(|name| counts.map(|count| (name, count))) {
+        for operand in ["'ab'", "['ab']", "[[{'a': ['bc']}]]"] {
+            for arguments in ["", ", 1", ", 'a'", ", attribute='a'"] {
+                let maps = "'map', ".repeat(count);
+                let value = format!("{operand}|map({maps}'{name}'{arguments})");
+                let source = format!("{{% set z = {value} %}}{{% set w = z %}}");
+                let bounds = site_bounds(&source);
+                let site = bounds.len() - 1;
+                let bound = bounds[site].unwrap();
+                let passed = probed(&source, site, bound);
+                assert!(passed.is_ok(), "{}", passed.unwrap_err());
+                if probed(&source, site, bound - 1).is_err() {
+                    tight.push(value);
+                }
+            }
+        }
+    }
+    // The bound is reached, so it could not be lower.
+    assert!(
+        tight.iter().any(|value| value.contains("'groupby'")),
+        "{tight:?}"
+    );
 }
 
 /// `source` with a check at every place, or `None` if that makes it nest too deeply.

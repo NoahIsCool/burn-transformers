@@ -95,8 +95,10 @@
 //!   `marker_widths` never exceeds the tag body, and `char_boundary_at_most`
 //!   returns the largest character boundary at or below its limit (against
 //!   vstd's UTF-8 model of `str`); `newlines` counts exactly the line feeds;
-//!   and `is_identifier`, which picks the namespace attributes the sandbox
-//!   clears to break reference cycles, accepts exactly the ASCII identifiers.
+//!   `has_line_of` finds exactly a line in which MiniJinja's lexer could not
+//!   report a mistake; and `is_identifier`, which picks the namespace
+//!   attributes the sandbox clears to break reference cycles, accepts exactly
+//!   the ASCII identifiers.
 //!
 //! and to `src/tokenization/chat_template/guard/lexer.rs`, the operator
 //! guard's tag-body lexer:
@@ -179,7 +181,9 @@
 //!   length and none missing at the end;
 //! - `within` selects from a selection what selecting twice does, item by
 //!   item; `reversed` and `everything` select every index once; `position`
-//!   is the `k`-th index without overflow.
+//!   is the `k`-th index without overflow;
+//! - `falling_count` and `falling_item` give exactly the numbers of a `range`
+//!   with a negative step, for all 64-bit bounds.
 //!
 //! and to `src/tokenization/chat_template/keywords.rs`: for every sequence of
 //! lexemes, with brackets matched or not, `conditional_ends` returns for every

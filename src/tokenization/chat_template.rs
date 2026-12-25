@@ -92,16 +92,17 @@
 //!     expansion before it is formatted.
 //!
 //!   Checks happen before the value is built, except for string slices,
-//!   which the engine builds (at most one input-sized copy) before the
-//!   result is charged. Slices of lists, and reversed lists, are views, and
+//!   which are built (at most one input-sized copy) before the result is
+//!   charged. Slices of lists, and reversed lists, are views, and
 //!   `split` and `items` compute their items on demand; none of them copies
 //!   anything.
 //! - **Panics.** A panic inside MiniJinja is caught and reported as a
-//!   rendering error; it never unwinds into the caller. MiniJinja's own
-//!   `divisibleby` test panics on an integer divisor of zero, so it is
-//!   replaced by a checked version that reports the error Jinja2 raises.
-//!   Some negative-step slices of empty or short strings still panic inside
-//!   MiniJinja (`''[::-1]`); those become rendering errors, not crashes.
+//!   rendering error; it never unwinds into the caller. A build whose panics
+//!   abort cannot catch them, so the known ones cannot happen: the
+//!   `divisibleby` test reports an integer divisor of zero as Jinja2 does,
+//!   `''[::-1]` is empty, `range` counts without overflow, and the `guard`
+//!   module reports mistakes in lines longer than MiniJinja can count (65 535
+//!   characters).
 //! - **Cycles.** Namespaces are the only values a template can change, so it
 //!   can make one reference itself (`{% set ns.me = ns %}`), and the
 //!   cycle would outlive the render and leak everything it reaches. Every

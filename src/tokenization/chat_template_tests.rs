@@ -1224,9 +1224,11 @@ proptest! {
     fn typed_templates_match_minijinja(source in typed_template()) {
         let context = json!({"x": 3, "s": "q", "l": [1, 2, 3], "m": {"a": 1, "b": [1, 2]}});
         let guarded = render_template(&source, &context, Some(0));
-        // Plain MiniJinja panics on `n is divisibleby 0`; the sandbox reports an error.
+        // Plain MiniJinja panics on `n is divisibleby 0`, which the sandbox reports as an
+        // error, and on some slices of text with a negative step, which are empty.
         let Ok(plain) = std::panic::catch_unwind(|| render_unguarded(&source, &context)) else {
-            prop_assert!(guarded.is_err(), "{}: plain MiniJinja panicked", source);
+            let sliced = source.contains(":-");
+            prop_assert!(guarded.is_err() || sliced, "{}: plain MiniJinja panicked", source);
             return Ok(());
         };
         match (&guarded, &plain) {

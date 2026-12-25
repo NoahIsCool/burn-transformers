@@ -576,6 +576,89 @@ fn unreadable_and_unclosed_tags_are_bounded() {
     });
 }
 
+/// The mistakes that MiniJinja's lexer reports, and the guard's reasons to refuse them.
+const MISTAKES: [(&str, &str); 12] = [
+    ("{{ $ }}", "unexpected character at byte 0"),
+    ("{{ a, \\ }}", "unexpected character at byte 3"),
+    ("{{ 12_ }}", "MiniJinja cannot read the number `12_`"),
+    ("{{ [1e+] }}", "MiniJinja cannot read the number `1e+`"),
+    ("{{ 0x }}", "MiniJinja cannot read the number `0x`"),
+    (
+        "{{ 340282366920938463463374607431768211456 }}",
+        "MiniJinja cannot read the number `340282366920938463463374607431768211456`",
+    ),
+    ("{{ 'a }}", "the tag is not closed"),
+    ("{{ a", "the tag is not closed"),
+    ("{% if a %}{{ 'b", "the tag is not closed"),
+    ("{# a {{ b }}", "the tag is not closed"),
+    ("{% raw %}{{ a }}", "the tag is not closed"),
+    ("{% raw %}{{ a }}{% endraw %}{#- b", "the tag is not closed"),
+];
+
+/// A mistake in a line of 65,535 characters or more is the guard's to report.
+///
+/// Found by fuzzing: MiniJinja's lexer adds one to a 16-bit column there,
+/// which panics in a build with overflow checks.
+#[test]
+fn mistakes_in_long_lines_are_refused() {
+    let context = serde_json::json!({});
+    for (mistake, reason) in MISTAKES {
+        let long = "x".repeat(LONGEST_LINE);
+        for padding in [
+            long.clone(),
+            format!("{long}\n"),
+            format!("{{# {long} #}}\n{{{{ 1 }}}}"),
+        ] {
+            let source = format!("{padding}{mistake}");
+            let error = guard_operators(&source).expect_err(mistake);
+            assert_eq!(error.reason, reason, "{mistake}");
+            // The place is that of the tag, comment, or raw section that is wrong.
+            let place = ["{{ 'b", "{#- b"]
+                .iter()
+                .find_map(|part| source.rfind(part))
+                .unwrap_or(padding.len());
+            assert_eq!(error.offset, place, "{mistake}");
+            assert!(source[place..].starts_with(error.tag.trim_end_matches("...")));
+        }
+        // MiniJinja reports it itself if every line has one character less.
+        let source = format!("{}\n{}{mistake}", &long[1..], &long[1 + mistake.len()..]);
+        assert!(guard_operators(&source).is_ok(), "{mistake}");
+        let error = super::super::render_template(&source, &context, Some(0)).unwrap_err();
+        assert!(
+            !error.to_string().contains("panicked"),
+            "{mistake}: {error}"
+        );
+    }
+    // Rewriting makes a line longer.
+    let source = format!("{}{{{{ 1_ }}}}", "{{ a + b }}".repeat(5_000));
+    assert!(source.len() < LONGEST_LINE);
+    let error = guard_operators(&source).unwrap_err();
+    assert_eq!((error.offset, error.tag.as_str()), (55_000, "{{ 1_ }}"));
+    // A tag this long is not even tried on its own.
+    let spaces = " ".repeat(LONGEST_LINE);
+    for mistake in ["$", "a b", "12_"] {
+        let source = format!("{{{{{spaces}{mistake} }}}}");
+        assert!(guard_operators(&source).is_err(), "{mistake}");
+    }
+}
+
+/// A line of any length is accepted if everything in it can be read.
+#[test]
+fn long_lines_without_mistakes_are_accepted() {
+    let long = "x".repeat(2 * LONGEST_LINE);
+    let zeros = "0".repeat(LONGEST_LINE);
+    let source = format!(
+        "{{# {long} #}}{{% raw %}}{{{{ $ {{# 'a {{% endraw %}}{{{{ '{long}'|length }}}}{{{{ 0x1_F }}}} \
+         {{{{ {zeros}7 }}}} {{{{ 1_0.5_0e+0_1 }}}} {{{{ 0b1_1 + 0o17 }}}}{{# a #}} {{"
+    );
+    let context = serde_json::json!({});
+    let text = super::super::render_template(&source, &context, Some(0)).unwrap();
+    assert_eq!(
+        text,
+        format!("{{{{ $ {{# 'a {}31 7 105.0 18 {{", long.len())
+    );
+}
+
 /// Blocks cannot evaluate each other through `self`, which nests without a bound of the guard's.
 #[test]
 fn self_is_refused_inside_blocks() {
@@ -877,6 +960,26 @@ fn lexer_matches_minijinja_tokens() {
     assert_eq!(number_end(b"0xfg", 0), (3, false));
     assert_eq!(string_end(b"'a\\", 0), None);
     assert_eq!(shorten("short"), "short");
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4_096))]
+
+    /// A number is readable exactly if MiniJinja compiles it.
+    #[test]
+    fn numbers_are_read_like_minijinjas(
+        number in "(0[bBoOxX])?[0-9][0-9a-fA-F_.eE+-]{0,6}|[0-9]{36,42}|0x[0-9a-f]{30,34}",
+    ) {
+        // The lexer may split the text; only a lone number is compared.
+        if let Ok([token]) = lex(&number).as_deref()
+            && matches!(token.kind, Kind::Integer | Kind::Float)
+        {
+            let compiled = Environment::new()
+                .template_from_str(&format!("{{{{ {number} }}}}"))
+                .is_ok();
+            prop_assert_eq!(token.is_readable(), compiled, "{}", number);
+        }
+    }
 }
 
 prop_compose! {

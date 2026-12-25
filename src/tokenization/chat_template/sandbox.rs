@@ -30,8 +30,8 @@
 //!   `endingwith` tests) with bounded versions, charges the builtins that
 //!   copy their input (`list`, `sort`, `unique`, `map`, `select`, `reject`,
 //!   `selectattr`, `rejectattr`, `dictsort`, `groupby`, `reverse`, `lines`,
-//!   and `dict()`), removes `debug()`, and replaces the `divisibleby` test,
-//!   which panics on a zero divisor, with a checked one.
+//!   and `dict()`), removes `debug()`, and replaces the `divisibleby` test and
+//!   the `range` function, which panic for some numbers, with checked ones.
 //! - Slices, `reverse`, `zip`, `chain`, and `groupby` return containers of
 //!   this module instead of MiniJinja's lazy views, which keep values alive
 //!   that nothing outside can see (`containers`, with the verified index
@@ -547,19 +547,28 @@ pub(crate) fn bounded_multiply(
 ///
 /// An omitted bound arrives as `none`, which is how MiniJinja compiles it. A
 /// slice of a list is a view of it and costs nothing (see
-/// [`containers::sliced`]). The engine slices everything else, and reports
-/// every error. Slicing a string or bytes builds a new copy of at most the
-/// input's size, which is charged before the filter returns it.
+/// [`containers::sliced`]). Slicing a string builds a new copy of at most the
+/// input's size, which is charged before the filter returns it. The engine
+/// does that for a positive step, slices everything else, and reports every
+/// error.
 pub(crate) fn bounded_slice(
     state: &State<'_, '_>,
     budget: &RenderBudget,
     value: Value,
     bounds: [Value; 3],
 ) -> Result<Value, Error> {
-    if is_sequence(&value)
-        && let Some((start, stop, step)) = containers::slice_bounds(&bounds)
-    {
-        return containers::sliced(budget, &value, start, stop, step);
+    if let Some((start, stop, step)) = containers::slice_bounds(&bounds) {
+        if is_sequence(&value) {
+            return containers::sliced(budget, &value, start, stop, step);
+        }
+        if step < 0
+            && value.kind() == ValueKind::String
+            && let Some(text) = value.as_str()
+        {
+            let sliced = containers::sliced_text(text, start, stop, step);
+            budget.reserve_text(sliced.len(), "slice `[:]`")?;
+            return Ok(Value::from(sliced));
+        }
     }
     let [start, stop, step] = bounds;
     let sliced = state
@@ -659,6 +668,31 @@ pub(crate) fn install(environment: &mut Environment<'_>, budget: &Arc<RenderBudg
     install_copying_builtins(environment, budget);
     nesting::install(environment, budget.limits());
     environment.add_test("divisibleby", is_divisible_by);
+    environment.add_function("range", range);
+}
+
+/// MiniJinja's `range` function without its overflow for a negative step.
+///
+/// The builtin adds the distance and the step before it divides, which panics
+/// for numbers near the ends of the integers in a build with overflow checks.
+/// The verified [`slices::falling_count`] counts exactly the same items
+/// everywhere else.
+fn range(lower: isize, upper: Option<isize>, step: Option<isize>) -> Result<Value, Error> {
+    /// Most items of a range, the builtin's own limit.
+    const LIMIT: u64 = 100_000;
+    let Some(step) = step.filter(|step| *step < 0) else {
+        return functions::range(lower, upper, step);
+    };
+    let (start, end) = upper.map_or((0, lower), |upper| (lower, upper));
+    let (start, step) = (start as i64, step.unsigned_abs() as u64);
+    let count = slices::falling_count(start, end as i64, step);
+    if count > LIMIT {
+        // The builtin's error for any range that is too long.
+        return functions::range(isize::MAX, None, None);
+    }
+    Ok(Value::make_iterable(move || {
+        (0..count as usize).map(move |k| slices::falling_item(start, step, k as u64))
+    }))
 }
 
 /// MiniJinja's `divisibleby` test without its integer panics.
