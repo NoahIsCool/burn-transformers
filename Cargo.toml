@@ -159,6 +159,10 @@ name = "gemma_generate"
 required-features = ["std", "flex", "tokenizers"]
 
 [[example]]
+name = "gguf_inspect"
+required-features = ["std"]
+
+[[example]]
 name = "greater_than"
 required-features = ["std", "flex"]
 
