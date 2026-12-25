@@ -1,0 +1,16 @@
+== label backend_parity--cuda_gemma_matches_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_gemma_matches_flex --nocapture --test-threads 1
+== start 2026-12-24T12:57:08-05:00 timeout 3600s load 0.19 0.04 0.01
+
+running 1 test
+test cuda::cuda_gemma_matches_flex ... CUDA F32 matrix products use Tf32 inputs; bound Bound { absolute: 0.01, relative: 0.01 }
+Gemma 2: stateless 9.38e-3, unpadded 7.76e-3, cached 9.38e-3, cached vs stateless 0.00e0 (largest relative 3.67e-4, logit scale 25.58)
+Gemma 2 (eager attention): stateless 9.38e-3, unpadded 7.76e-3, cached 9.38e-3, cached vs stateless 0.00e0 (largest relative 3.67e-4, logit scale 25.58)
+Gemma 3 text: stateless 7.60e-3, unpadded 9.88e-3, cached 7.58e-3, cached vs stateless 0.00e0 (largest relative 2.61e-4, logit scale 37.86)
+Gemma 3 text (eager attention): stateless 7.60e-3, unpadded 9.88e-3, cached 7.58e-3, cached vs stateless 0.00e0 (largest relative 2.61e-4, logit scale 37.86)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 9.41s
+
+== end 2026-12-24T12:57:19-05:00 rc=0 secs=11 gpu_peak_mib=469

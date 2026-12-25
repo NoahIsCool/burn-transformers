@@ -77,6 +77,8 @@ Changing attention normalization or mixing must be part of the module's ordinary
 computation, visible to subsequent consumer hooks. The Clock and Pizza mixture
 `alpha * softmax(scores) + (1 - alpha) * ones` is a structural example. Eager
 score/pattern access is explicit; it must not silently change native arithmetic.
+(Later versions let a request for scores or patterns select the eager graph for
+that call, and [say so](EXPERIMENTS.md#attention-scores-patterns-and-sinks).)
 
 Open `HiddenTransform` modules, residual blocks, and registered width adapters
 support arbitrary processing between blocks. Editable T5 and Qwen recipes retain

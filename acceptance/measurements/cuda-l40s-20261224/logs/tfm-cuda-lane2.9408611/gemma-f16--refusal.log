@@ -1,0 +1,19 @@
+== label gemma-f16--refusal
+== binary main-gemma_artifacts
+== args --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_GEMMA_DTYPE=f16
+== env TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it
+== env TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38
+== env TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager
+== env TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long
+== env TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager
+== start 2026-12-24T13:10:44-05:00 timeout 1800s load 2.01 1.35 0.63
+
+running 1 test
+test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs; Gemma 3 (model_type gemma3 or gemma3_text) declares a range hazard for F16, so no official envelope judges this run (TRANSFORMERS_GEMMA_RANGE_HAZARDS policy Refuse)
+refused while planning, 0.0 s after the load began (444 planned F16 parameters, first `model.embed_tokens.weight`): checkpoint error: Gemma 3 (model_type gemma3 or gemma3_text) checkpoints are known to overflow F16, so loading 444 planned parameters in F16 (first `model.embed_tokens.weight`) is refused: activations take their parameters' dtype, and values beyond F16's largest finite magnitude become infinite and then NaN. Evidence: measured on google/gemma-3-4b-it (revision 093f9f38): the residual addition after block 5's MLP reaches 73,509.6 at the BOS position, channel 443 (51,941.5 + 21,568.1 in F32), beyond F16's largest finite value 65,504, and Transformers 5.2.0's CPU and MPS F16 graphs and this crate's Metal and Flex F16 graphs all overflow there and return non-finite logits; gemma-3-12b-it and gemma-3-27b-it first exceed 65,504 at the BOS position of blocks 6 and 8 (83,968 and 83,456 in Transformers' CPU BF16 graphs), and their Transformers CPU F16 graphs are non-finite from there. Unmeasured: other sizes (such as 1B and 270M) and fine-tunes, which this family-wide default refuses too. Records: acceptance/measurements/half-precision-envelope-20261018.json and decision (d) of acceptance/measurements/half-precision-followups-20261017.json. Load the checkpoint in F32 (`DTypePolicy::Cast(TensorDType::F32)`) or BF16 (`DTypePolicy::Cast(TensorDType::BF16)`) on a backend that can store it (Burn 0.21's Metal backend cannot) instead. Packed Q4/Q8 weights with F32 activations are not offered: the family has not certified a packed path for these checkpoints, and the automatic loader refuses a quantized Burnpack sidecar for them. To evaluate the faithful F16 graph anyway, for example to study the overflow, set `LoadOptions::range_hazards` to `RangeHazardPolicy::Accept`; its logits are expected to be non-finite.
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.35s
+
+== end 2026-12-24T13:10:45-05:00 rc=0 secs=1 gpu_peak_mib=0

@@ -40,20 +40,24 @@ published-checkpoint measurements.
 
 ## One experiment, any model
 
-Two traits make an experiment independent of the model family:
+Three traits make an experiment independent of the model family:
 
 - `HookedModel` lists a model's activation points and runs a complete
   stateless forward pass inside one hook scope.
 - `StagedModel` runs a stack in explicit stages: `embed`, `run_layers` over a
   contiguous block range, and `normalize`, exchanging a `HiddenState`.
+- `HookedCausalLanguageModel` runs the same hooks in cached passes, and
+  therefore while text is generated
+  ([below](#steer-and-read-generated-text)).
 
-Every causal family implements both. T5 implements `HookedModel` for the full
+Every causal family implements the first two. T5 implements `HookedModel` for the full
 model and both traits for `T5Encoder`; a modular seq2seq model implements
 `HookedModel` and stages through `encoder_stages()` and `decoder_stages(…)`.
-`AutoCausalLm` implements both for every registered family, `AutoSeq2SeqLm`
+`AutoCausalLm` implements these two for every registered family, `AutoSeq2SeqLm`
 implements `HookedModel`, and a `LoadedModel` forwards both to its model, so
 this function for causal models runs on a concrete family, on an `AutoCausalLm`,
-or directly on a checkpoint loaded with `AutoCausalLm::load_local`:
+or directly on a checkpoint loaded with `AutoCausalLm::load_local`. (Cached
+passes need the model inside, `loaded.model()`.)
 
 ```rust
 use burn::tensor::backend::Backend;
@@ -72,6 +76,8 @@ where
     M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>> + StagedModel<B>,
 {
     // Activation cache: capture every point the model lists, whatever its rank.
+    // Attention scores and patterns grow with the square of the text. For a long
+    // one, skip them: `.filter(|point| !point.axes.contains(&Axis::Key))`.
     let mut cache = Hooks::new();
     let handles = model
         .activation_points()?
@@ -151,7 +157,9 @@ hooks.observe(&neurons, |x| println!("mean: {:?}", x.mean().into_scalar()));
 
 Here `into_scalar()` explicitly transfers a result to the host. An observer
 sees a detached view and never rewrites the activation, so it adds no edit or
-constraint work: observing an attention pattern costs nothing quadratic.
+constraint work of its own. The activation itself has to exist, though:
+observing attention scores or a pattern makes that layer compute its complete
+quadratic matrix ([below](#attention-scores-patterns-and-sinks)).
 Register all actions before the forward call. Reusing hooks reruns the actions
 and replaces their captures; a failed call discards partial and previous
 captures.
@@ -214,6 +222,84 @@ for a callback that returns the crate's `Result`. Errors come in two kinds:
 To change a block's width, compose modules with explicit adapters instead of
 returning a different shape from a tensor edit.
 
+## Steer and read generated text
+
+`generate_causal_with_hooks` takes the request of `generate_causal` and a
+`Hooks` collection. Nothing is recomputed: every model call stays one cached
+prefill or decode step, and the actions address the whole text by column. With
+a prompt of `P` columns, padding included, columns `0..P` are the prompt and
+column `P + i` is generated token `i` of every row.
+
+<!-- doctest-context hooked-generation
+use burn::tensor::{Tensor, backend::Backend};
+use transformers::{
+    CausalGenerationRequest, Result, architecture::HookedCausalLanguageModel,
+    generation::generate_causal_with_hooks, intervention::{Hooks, Layer},
+};
+
+fn fragment<B: Backend, M: HookedCausalLanguageModel<B>>(
+    model: &M,
+    request: CausalGenerationRequest<B>,
+    direction: Tensor<B, 3>,
+) -> Result<()> {
+    __FRAGMENT__
+    Ok(())
+}
+-->
+<!-- doctest hooked-generation -->
+```rust
+let prompt = request.prompt.token_ids.dims()[1];
+let layer = Layer::decoder(1);
+let mut hooks = Hooks::new();
+// Steer the generated tokens only; without a selection the prompt changes too.
+hooks.edit(layer.residual_post().tokens(prompt..), |hidden| hidden + direction.clone());
+// No query may look at column 0, now or later.
+hooks.edit(layer.self_attention().pattern().keys(..1), |links| links.zeros_like());
+let read = hooks.capture(layer.residual_post());
+let output = generate_causal_with_hooks(model, request, &mut hooks)?;
+let states = hooks.get(&read)?; // [batch, columns processed, hidden]
+println!("{:?} {:?}", output.sequences[0].token_ids, states.dims());
+```
+
+The rules follow from one promise: hooks do not notice the cache. Every
+capture, and the effect of every edit on every later token, equals that of one
+stateless hooked pass over the complete text, as long as an edit treats each
+token on its own.
+
+- A callback runs once per pass that holds part of its selection, and a pass
+  may hold the whole prompt, a part of it, or one token. An edit may combine
+  rows, heads, and channels as it likes, but not tokens: a mean over the token
+  axis would be another mean in every pass. Compute such statistics beforehand
+  and capture them in the closure. `edit_at` and `observe_at` also pass a
+  `Site`: which pass, and which columns.
+- An edited key or value is what enters the cache, so later tokens attend to
+  it. Edits of other activations act through what they change downstream.
+- The last generated token is never read back, so its column has no
+  activations. In a batch this holds for the last token of every row; from
+  there on, a row that has ended reads zero.
+- Generation may stop before it reaches a selected column. That is not an
+  error: `hooks.unreached()` lists such actions, and reading a capture that
+  names a column beyond the end is an error of `hooks.get`.
+- Padding reads zero, and so do attention patterns wherever a query may not
+  attend. *Scores* have a defined value only where it may: a pass also scores
+  those of its keys that its mask then hides, and reads zero for keys that only
+  a later pass holds. An edit of scores that compares keys, or that combines
+  rows of unequal padding, must leave both out.
+- A failing action aborts the pass before the cache changes.
+
+For your own decoding loop, call `prefill_with_hooks` and `decode_with_hooks`.
+On its own, each call is one scope: token 0 is its first input column, and
+attention keys are cache positions. Wrap the loop in
+`hooks.run_passes(model.cached_activation_points()?, plan, body)` to address
+the whole text as above. `SequencePlan::new(columns)` says how long the text may
+become, and `.after(columns)` or `.after_prompt(mask, batch)` what the cache
+already holds. Rust's documentation of `Hooks::run_passes` has a complete loop.
+Beam search and speculative decoding take no hooks.
+
+The Llama family and Gemma support this. `AutoCausalConfig::supports_cached_hooks`
+reports it per family; other families return `Error::BackendCapability` and
+offer the stateless `forward_with_hooks`.
+
 ## Insert your own processing
 
 An edit can borrow an ordinary Burn module:
@@ -244,10 +330,57 @@ the workbench does. This registers the adapter for parameter traversal,
 checkpointing, and optimization; the temporary closure only executes it.
 Hooks do not detach edit results; gradient connectivity follows your callback's
 operations and replacement tensors. Use `capture_with_grad` for a differentiable
-patch. [Training examples](TRAINING.md) validate actual optimizer updates,
+patch, or to read the gradient of a loss at that activation
+([below](#gradients-at-an-activation)). [Training examples](TRAINING.md) validate actual optimizer updates,
 learning, freezing, and model/optimizer record round trips. Keep a shared weight
 in one registered owner when optimizing; duplicate parameter fields do not
 remain tied under Burn 0.21 optimizers.
+
+## Gradients at an activation
+
+Attribution patching and similar methods need `∂loss/∂activation`. Register the
+capture with `capture_with_grad`, run the model on an `Autodiff` backend, and
+ask for the gradient after `backward()`. No parameter needs to require
+gradients:
+
+<!-- doctest-context activation-gradient
+use burn::tensor::{Tensor, backend::AutodiffBackend};
+use transformers::{
+    CausalLmInput, CausalLmOutput, ForwardOptions, Result, architecture::HookedModel,
+    intervention::{Hooks, Layer},
+};
+
+fn fragment<B: AutodiffBackend, M>(
+    model: &M,
+    clean: CausalLmInput<B>,
+    difference: Tensor<B::InnerBackend, 3>,
+) -> Result<()>
+where
+    M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>>,
+{
+    __FRAGMENT__
+    Ok(())
+}
+-->
+<!-- doctest activation-gradient -->
+```rust
+let mut hooks = Hooks::<B>::new();
+let saved = hooks.capture_with_grad(Layer::decoder(0).residual_post());
+let output = model.forward_with_hooks(clean, &ForwardOptions::default(), &mut hooks)?;
+let gradients = output.logits.sum().backward();
+let gradient = hooks.gradient(&saved, &gradients)?; // [batch, token, hidden]
+// First-order effect of moving every activation by `difference`, per token.
+let effect = (gradient * difference).sum_dim(2);
+println!("{effect}");
+```
+
+The gradient belongs to the capture's place in the order of actions: before or
+after an edit makes a difference. It also works over the passes of a
+generation, where it flows through the cached keys and values to earlier
+tokens. Where an edit has no effect the gradient is zero: at padding, and at
+attention links from a query to keys that it may not attend to. Burn frees a
+graph after its first `backward()`; use one loss per run.
+Packed quantized weights are not differentiable in Burn 0.21.
 
 ## Find the right point
 
@@ -272,8 +405,10 @@ the catalog does not list fails before computation.
 
 Decoder cross-attention uses `.cross_attention()` and the corresponding
 `cross_attention_input/output()` points. Select with `.token(i)`, `.head(i)`,
-`.batch(i)`, `.channels(start..end)`, or `.slice(Axis::Token, start..end)`.
-Attention matrices use `.query_token(i)` and `.key_token(i)` instead of `.token(i)`.
+`.batch(i)`, `.tokens(start..end)`, `.channels(start..end)`, or
+`.slice(axis, start..end)`; any range may be open, as in `.tokens(4..)`.
+Attention matrices use `.query_token(i)` or `.tokens(range)` for queries and
+`.key_token(i)` or `.keys(range)` for keys.
 For example, on a full-attention layer, ablate one head before its output projection:
 
 <!-- doctest hooks -->
@@ -291,7 +426,7 @@ mixture-of-experts family addresses its router points through the same
 
 | Family | Notes on its catalog |
 | --- | --- |
-| Llama family, Gemma | Embedding; per block `residual.pre`, `attention.input`, Q/K/V, head context, `attention.output`, `mlp.input`, `mlp.pre_activation`, `mlp.activation`, `mlp.output`, `residual.post`; final norm. Gemma's embedding point is the `sqrt(d)`-scaled residual, and its `attention.output`/`mlp.output` follow the post-sublayer norms. |
+| Llama family, Gemma | Embedding; per block `residual.pre`, `attention.input`, Q/K/V, scores, pattern, head context, `attention.output`, `mlp.input`, `mlp.pre_activation`, `mlp.activation`, `mlp.output`, `residual.post`; final norm. Gemma's embedding point is the `sqrt(d)`-scaled residual, and its `attention.output`/`mlp.output` follow the post-sublayer norms. |
 | gpt-oss | Like the Llama family, but the MLP exposes `mlp.router_logits` (`Layer::router_logits()`, `[batch, token, expert]`, before top-k: editing it changes which experts run) and `mlp.router_weights` (`Layer::router_weights()`, `[batch, token, expert_slot]` F32 mixture weights) instead of neuron points. |
 | Qwen3-MoE | The same two router points on sparse blocks (`Layer::router_logits()` and `router_weights()`); dense blocks expose neuron points. `Qwen3MoeModel` is a headless backbone with its own staged execution. |
 | Qwen3.5 / Qwen3.8 | DeltaNet blocks expose mixer input/output; full-attention blocks expose the attention points; the text backbone and individual blocks are public. |
@@ -311,15 +446,21 @@ activations are not guaranteed to be zero; select valid tokens explicitly.
 
 ### Attention scores, patterns, and sinks
 
-Scores and patterns exist only when a layer materializes them. Grouped-query
-attention requires an explicit `AttentionPrecisionMode::EagerFp32Softmax`
-choice, which materializes the full quadratic attention matrix, so select
-short sequences. Custom models, the Llama family, Gemma, gpt-oss, GPT-2, and
-GPT-NeoX expose `with_attention_precision` (GPT-2 and GPT-NeoX also
-`set_attention_precision`); standalone attention uses
-`GroupedQueryAttentionConfig::with_precision_mode`, and Qwen attention modules
-have a public `precision_mode` field. For a loaded `AutoCausalLm`, take the
-concrete variant from `loaded.into_model()` first. Check the resulting catalog.
+Fused attention kernels never expose scores or patterns, so requesting either
+evaluates that layer's attention with the eager graph, for that call only. It
+materializes the full quadratic attention matrix; provide the memory or select
+short sequences. The Llama family, Gemma, standalone attention, and attention in
+composed blocks do this by themselves.
+
+`AttentionPrecisionMode::EagerFp32Softmax` runs the eager graph always, with and
+without hooks. Custom models, gpt-oss, GPT-2, GPT-NeoX, T5, Nemotron-H, and the
+Qwen families list scores and patterns only in that mode so far. Custom models,
+the Llama family, Gemma, gpt-oss, GPT-2, and GPT-NeoX expose
+`with_attention_precision` (GPT-2 and GPT-NeoX also `set_attention_precision`);
+standalone attention uses `GroupedQueryAttentionConfig::with_precision_mode`, and
+the attention modules of the other three have a public `precision_mode` field. For
+a loaded `AutoCausalLm`, take the concrete variant from `loaded.into_model()`
+first. Check the resulting catalog.
 
 <!-- doctest-context modular-model
 use burn::tensor::backend::Backend;
@@ -335,18 +476,20 @@ use transformers::attention::AttentionPrecisionMode;
 let model = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
 ```
 
-Q/K/V and head-context hooks preserve the configured attention dispatch.
-Switching precision changes the numerical execution graph; compare an
-intervention with a clean run using the **same** precision setting. Gemma's
-scores are soft-capped before masking, as in the reference.
+Q/K/V and head-context hooks preserve the configured attention dispatch. The
+eager and the fused graph agree up to rounding, which is coarse in F16; compare
+an intervention with a clean run that captures the same points, or select the
+eager mode for both. Gemma's scores are soft-capped before masking, as in the
+reference.
 
 With learned attention sinks (gpt-oss), each softmax row includes one sink
 logit that is dropped afterwards, so an emitted pattern row sums to
 `1 - p_sink`. The derived, read-only point `AttentionPoints::sink_probability`
-(`[batch, head, query]`) exposes `p_sink = 1 - sum_k pattern`; an attention
-implementation emits it with `Hooks::apply_sink_probability` and lists it in
-its catalog. Edit the pattern, not the sink probability, to change the
-computation.
+(`[batch, head, query]`) exposes `p_sink = 1 - sum_k pattern`. Grouped-query
+attention with sinks emits it when you call it yourself, and your own attention
+does so with `Hooks::apply_sink_probability`; the catalogs of gpt-oss and custom
+models do not list it yet, so capture their pattern and subtract. Edit the
+pattern, not the sink probability, to change the computation.
 
 ## Run in stages
 
@@ -704,6 +847,12 @@ graph language or checkpoint naming convention.
 
 ### Cached decoding for your own modules
 
+A model of your own keeps its cache as it likes, and takes hooks in cached passes
+by four rules: run every call inside `Hooks::run_pass`, emit keys and values
+before storing them, surround each attention with `Hooks::with_keys`, and keep the
+new cache only when the call has succeeded. The Rust documentation of
+`Hooks::run_pass` shows them in one complete example with a padded batch.
+
 Family runtimes share one cache protocol, available to your own models through
 `cache::TensorDecodeState`. One cached forward step:
 
@@ -735,10 +884,10 @@ prefix arithmetic, and `prompt_lookup_draft` for draft-model-free speculation.
 
 ## Current boundaries
 
-Interventions remain stateless; hooks do not modify cached generation or
-recurrent decode state. Changed bidirectional computation requires a fresh
-full-sequence execution. Recurrent architectures keep their explicit
-capability restrictions. Inside a Nemotron-H transaction, multi-token steps
+Hooks run in the cached passes of the Llama family and Gemma; in every other
+family they run in stateless passes over the complete text. Changed
+bidirectional computation requires a fresh full-sequence execution. Recurrent
+architectures keep their explicit capability restrictions. Inside a Nemotron-H transaction, multi-token steps
 follow token-by-token decode semantics, which can differ from a multi-token
 prefill outside one where the reference clamps prefill time steps.
 

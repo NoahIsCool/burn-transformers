@@ -114,6 +114,11 @@ impl StatefulRows {
         plan::active_row_contexts(&self.evaluated_contexts, &self.token_counts).into_iter()
     }
 
+    /// Whether no row appends a token, so that the call computes nothing.
+    pub(crate) fn is_inactive(&self) -> bool {
+        self.token_counts.iter().all(|&count| count == 0)
+    }
+
     /// Returns each row's last valid column for [`LogitsSelection::Last`].
     ///
     /// An inactive row reports `S - 1`; its hidden states are zero, so any

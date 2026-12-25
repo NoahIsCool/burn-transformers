@@ -1,0 +1,8 @@
+== label qwen2-7b-bf16--population-official-sdpa
+== command env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/scratch/9408677.1.gpu/hf PYTHONNOUSERSITE=1 /share/pkg.8/academic-ml/fall-2026/install/fall-2026-pyt/bin/python /project/transformers-validation/jobs/shortfalls-a0af2273/half_precision_population.py official --model-dir /project/transformers-validation/models/Qwen2-7B --tokens /scratch/9408677.1.gpu/population-qwen2-7b-bf16/tokens.json --dtype bf16 --attention sdpa --output /scratch/9408677.1.gpu/population-qwen2-7b-bf16/official-sdpa
+== start 2026-12-24T14:18:29-05:00 timeout 3600s load 1.06 1.57 1.93
+
+Loading weights:   0%|          | 0/339 [00:00<?, ?it/s]
+Loading weights: 100%|██████████| 339/339 [00:00<00:00, 18005.64it/s]
+OFFICIAL {"torch": "2.13.0+cu132", "transformers": "5.16.1", "device": "NVIDIA L40S", "dtype": "bf16", "attention": "sdpa", "peak_bytes": 15316178432}
+== end 2026-12-24T14:19:18-05:00 rc=0 secs=49 gpu_peak_mib=15265

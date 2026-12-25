@@ -1,0 +1,18 @@
+== label smollm-135m-bf16--population-burn-eager
+== binary main-cuda_logits
+== args --ignored --exact dump_cuda_logits_of_a_token_file --nocapture --test-threads 1
+== env TRANSFORMERS_DUMP_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4
+== env TRANSFORMERS_DUMP_DTYPE=bf16
+== env TRANSFORMERS_DUMP_TOKENS=/scratch/9408677.1.gpu/population-smollm-135m-bf16/tokens.json
+== env TRANSFORMERS_DUMP_OUT=/scratch/9408677.1.gpu/population-smollm-135m-bf16/burn-eager
+== env TRANSFORMERS_DUMP_ATTENTION=eager
+== env TRANSFORMERS_DUMP_PREFILL=8
+== start 2026-12-24T14:07:04-05:00 timeout 3600s load 3.48 3.05 2.30
+
+running 1 test
+test dump_cuda_logits_of_a_token_file ... dumped 256 rows, prefill 8, to /scratch/9408677.1.gpu/population-smollm-135m-bf16/burn-eager
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 142.47s
+
+== end 2026-12-24T14:09:27-05:00 rc=0 secs=143 gpu_peak_mib=981

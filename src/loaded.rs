@@ -9,7 +9,8 @@
 //!
 //! A bundle whose model implements [`HookedModel`] or [`StagedModel`]
 //! implements them too, by delegating to that model, so family-generic
-//! experiment code accepts `&loaded` directly.
+//! experiment code accepts `&loaded` directly. Generation and cached passes,
+//! with or without hooks, take the Burn module itself: `loaded.model()`.
 
 use std::{
     collections::BTreeMap,

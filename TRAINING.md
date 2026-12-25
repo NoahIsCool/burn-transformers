@@ -122,9 +122,11 @@ let loss = task_loss + hidden.square().mean() * 0.01;
 ```
 
 See [the activation guide](EXPERIMENTS.md) for the exact retrieval interface and
-selection rules. A connected capture promises a differentiable loss path; it
-does not promise Burn will retain that nonleaf tensor's own gradient from an
-unrelated downstream loss. Edits preserve their returned tensor's graph.
+selection rules. A connected capture promises a differentiable loss path, and
+`hooks.gradient(&capture, &gradients)` returns the loss's gradient at the
+captured activation itself
+([example](EXPERIMENTS.md#gradients-at-an-activation)). Edits preserve their
+returned tensor's graph.
 Explicit `detach()` or conversion to host data breaks that path.
 
 ## Freeze parameters without cutting the graph
@@ -313,7 +315,8 @@ one owner if they must stay shared.
 | Packed Q4/Q8 graph on autodiff | Unsupported in Burn 0.21; rejected with a contextual error. |
 | Explicitly dequantized frozen weights | Floating-point training path, with its memory and compute costs. |
 | Packed inference prefix on the inner backend | May supply detached features to a trainable head. |
-| Cached or recurrent decode interventions | Require a separate state contract; use stateless full-sequence training here. |
+| Hooks in cached passes | Differentiable for the families that support them (Llama family and Gemma): gradients reach earlier tokens through the cached keys and values. Train on stateless full sequences, where a cache saves nothing. |
+| Recurrent decode states | Tests check gradients within one pass, not through a state that one pass hands to the next; train on stateless full sequences. |
 | Long sequences under autodiff | Score-bounded attention chunking bounds inference only: Muse, DeepSeek, and `GroupedQueryAttention::attend_bounded` switch to one unbounded call on autodiff backends (`AttentionExecutionPolicy::effective_on`), so memory grows with the full score plane. |
 
 ## Train, then test the mechanism

@@ -1,0 +1,475 @@
+{
+ "scope": "The CUDA suites and the real-checkpoint gates of f05357cc in F32, BF16 and F16 on an NVIDIA L40S, its F32 gates on a Tesla V100, and the diagnosis of four half-precision gates that fail on the L40S. Snapshots with the same library code and more tests add single operations, Qwen3.5-0.8B, speed and profiles, and two F16 models on the V100.",
+ "date_utc": "2026-12-24",
+ "command": "On an SGE cluster: qsub -N <name> -l gpu_type=<type> -v VALIDATION_JOBS=<folder of jobs/> gpu.sh <groups>, with each job's groups as in its entry, after build.sh. scripts/cuda/rerun.sh submit <commit> now does all of it.",
+ "documented_outcomes": [
+  {
+   "steps": [
+    "9408566/flan-t5-small--release-gate"
+   ],
+   "outcome": "The gate qualifies F32 numerics at 1e-4 and refuses a device that rounds F32 matrix inputs to TF32. It passes on the V100 (job 9408747)."
+  },
+  {
+   "steps": [
+    "9408610/qwen2-7b-f16--uncalibrated"
+   ],
+   "outcome": "Qwen2-7B overflows F16 in Transformers' own eager graph on the CPU, so no official envelope exists and no F16 gate of this checkpoint runs."
+  },
+  {
+   "steps": [
+    "9408566/smollm-135m-bf16--greedy",
+    "9408610/smollm3-3b-bf16--greedy",
+    "9408610/qwen2-7b-bf16--greedy"
+   ],
+   "outcome": "The BF16 envelope is wider than every margin of the 32 greedy steps, so none is decisive and the test's minimum of two is missed. The next step repeats the test with TRANSFORMERS_LLAMA_FAMILY_MIN_GREEDY=0, which judges every cached row by the envelope: it passes for SmolLM-135M and SmolLM3-3B, and stops for Qwen2-7B at the finding qwen2-7b-bf16-prompt."
+  }
+ ],
+ "findings": [
+  {
+   "id": "smollm-135m-f16-prompt",
+   "steps": [
+    "9408566/smollm-135m-f16--prompt"
+   ],
+   "what": "Prompt 0: max |d| 0.53564 against the bound 0.47231, and mean |d| 0.04242 against 0.03848. The same values were measured in October at 6aafede.",
+   "cause": "The order in which a matrix product adds its terms. PyTorch's own eager graph on the same GPU exceeds the bound of the maximum in 2.5 % of 200 random orders and that of the mean in 8.5 %, and 1 % and 3.5 % of the orders deviate at least as much as this crate (job 9409408). With F32 products, 0.5 % and 1 % do; with Burn's attention, none and 2.5 %; and in a first set of 200 orders with F32 products none did (job 9408677; the largest values were 0.4828 and 0.0410). The share depends on how accurately a kernel adds. On a CPU, whose F32 sums are as accurate as a chain of additions, 15.7 % and 26.8 % of 2,000 orders exceed the two bounds, and 6.8 % and 15.7 % deviate at least as much as this crate; with sums three times as accurate, 1.0 % and 2.0 % exceed them, and 0.6 % and 1.2 % reach this crate (later_checks). The F16 products of this crate on the L40S are about as accurate as a chain of additions. Over many positions of a text this crate is as accurate as PyTorch's graph (job 9408677). On the V100, whose F16 products accumulated 1.4 to 2.1 times less rounding error than the L40S's in three shapes (tests/cuda_operations.rs), this crate passes the same gate with 0.364 and 0.0370 (job 9409496).",
+   "state": "Open: no defect of this crate was found, and the bound was not changed. Four official graphs do not span the spread of correct evaluations."
+  },
+  {
+   "id": "qwen3-4b-bf16-decode",
+   "steps": [
+    "9408610/qwen3-4b-bf16--greedy"
+   ],
+   "what": "Cached decode, step 23: max |d| 1.19922 against the bound 1.05424; the mean over the rows is 0.14715 against 0.10046. The same values were measured in October at 6aafede.",
+   "cause": "As above: 8 % of 200 random orders of PyTorch's graph exceed the bound of the maximum and 27 % that of the mean; 2.5 % and 4 % deviate at least as much as this crate (job 9409408). In the two other sets of orders of that job 1.5 % to 3.5 % do, and in a first set of 200 with F32 products 1.5 % and 1 % (job 9408677). With an F32 softmax 82 of the 108 blocks on the three prompts have exactly the error of PyTorch's blocks, so every step of a block rounds at the same places (later_checks).",
+   "state": "Open, as above."
+  },
+  {
+   "id": "qwen2-7b-bf16-prompt",
+   "steps": [
+    "9408610/qwen2-7b-bf16--prompt",
+    "9408610/qwen2-7b-bf16--greedy-min0"
+   ],
+   "what": "Prompt 1: mean |d| 0.56672 against the bound 0.40569, with and without a cache. The same value was measured in October at 6aafede.",
+   "cause": "This crate rounds twice where PyTorch rounds once, on top of attention scores in BF16. operations::linear rounds a projection with a bias after the product and again after adding the bias; PyTorch rounds once (later_checks). The query, key and value projections of this checkpoint have a bias. PyTorch's eager graph with Burn's attention and with such biases exceeds the bound on prompt 1 in each of 200 random orders. By the mean deviation, 59.5 % of them are at least as far from the truth as this crate there, 49.5 % on prompt 0, 94.5 % on prompt 2 and 51 % on the decode rows (job 9409480). With one rounding, 9 % exceed the bound (8.5 % with Burn's attention) and the largest reaches 0.475, and on prompt 2 every order is farther from the truth than this crate (jobs 9409408 and 9409480, whose common figures are equal). The first block shows the same: on every sequence its error lies among 20 orders with two roundings and outside 20 orders with one (later_checks). The second rounding is not worse everywhere: over many positions this crate's median error is 1.17 beside 1.29 for PyTorch's eager graph (job 9409370). Burn's softmax, which rounds every step, is not enough by itself: with it alone the spread is that of PyTorch's graph. The scores matter as well. PyTorch's eager graph rounds them to BF16 as Burn does on CUDA, and both are 7 to 8 times less accurate over many positions than PyTorch's graphs with scores in F32 (job 9409370). On Flex, whose attention keeps the scores in F32 and whose projections round twice too, this gate passed at f9f78b5 with a mean of 0.138 on prompt 1 (half-precision-envelope-20261018.json, run Qwen2-7B-f64.bf16.flex.prompt_logits_match_the_reference), like PyTorch's SDPA graphs on the CPU (0.155) and on MPS (0.146). gpt-oss-20b, the only other checkpoint here with biased projections, passes on CUDA.",
+   "state": "Open. A projection with a bias should be rounded once in half precision (src/operations.rs). That alone would not make this gate safe: PyTorch's own eager graph exceeds the bound of the mean on prompt 0 in 35.5 % of the orders, and that of the maximum on the decode rows in 39 %. With attention scores in F32 on CUDA this crate should pass as it does on Flex. Neither change has been made in this crate."
+  },
+  {
+   "id": "gemma-bf16-long-cached",
+   "steps": [
+    "9408611/gemma-bf16--long-cached-min0"
+   ],
+   "what": "The cached chunk of 1,000 tokens differs from the stateless pass by 0.53125 at position 999, against the provisional BF16 self-consistency tolerance of 0.5.",
+   "cause": "The tolerance is below the model's own rounding. Two evaluations of PyTorch's graph in different random orders differ there by 0.625 in the median, and 76.8 % of the pairs of 60 orders differ by more than 0.5 (job 9409242); in a first set of 60 orders 72.0 % did (job 9408677).",
+   "state": "Open: the tolerance is marked provisional in RELEASE_GATES.md and was not changed."
+  }
+ ],
+ "diagnosis_jobs": {
+  "9409408": {
+   "source_commit": "10abe08f76d8e95d3e944e5c28991451094d87e9",
+   "note": "snapshot on no branch; src/, Cargo.toml and Cargo.lock equal those of f05357cc33877377f378bddb790fbc010812be65; cluster_jobs names the versions of its scripts. Its folder was not copied, only the logs of its three measuring steps",
+   "gpu": "NVIDIA L40S, compute capability 8.9, driver 610.57.04"
+  }
+ },
+ "not_run": [
+  "A campaign of one commit that holds every group. The groups that f05357cc lacks ran at snapshots with the same library code (snapshot_jobs and diagnosis_jobs).",
+  "BF16 models on the V100, where BF16 products do not compile (docs/upstream/18), and F16 models there other than SmolLM-135M and Qwen3.5-0.8B.",
+  "gpt-oss-20b with all its layers in F32, and the F32 gates of Qwen3-4B, Qwen2-7B, Llama-3.1-8B, gemma-3-4b-it and gpt-oss-20b with four layers on the V100: too large for the GPU's memory. In F16, gpt-oss-20b ran with four layers only, not with one or all of them.",
+  "Any CUDA GPU other than an L40S and a V100, and ROCm. On an RTX 3090 the crate was built, but products on tensor cores need headers of a CUDA toolkit that the machine lacks (SUPPORT.md).",
+  "Metal, CPU models and coverage: no library code changed."
+ ],
+ "notes": [
+  "The five snapshots named here, and commit 0bbabadc, whose scripts two of the jobs used, are on no published branch. Their library sources equal those of the campaign commit; they add tests and scripts that the branch has since committed. The Rust files of the last one, 88b039b5, are the branch's.",
+  "October's unfinished campaign (77420dad on refs/archive/2026-12-15/claude/tfm-cuda-l40s) ran 6aafede on the same cluster and found the same four exceedances with the same values.",
+  "logs/qacct.txt is the accounting of 12 jobs; the connection to the cluster ended before the entries of the other six were copied (9408677, 9408678, 9408747, 9409242, 9409243 and 9409496). logs/qacct-printed.txt is what the cluster had printed about those six, and nine others, shortly before. Both agree with the status that each job's own log ends with.",
+  "logs/identities.sha256 was made at 14:13 by job 9409241, after the gates of the campaign commit. Its 21 weight files equal those of the pinned revisions, by the SHA-256 in the Git LFS pointer of each file.",
+  "An audit on the same day compared this record and the documents with the logs, at first without access to the cluster and then with the logs of every GPU job (for 9409408, of its three measuring steps). The logs of the builds 9408571, 9408746, 9409241 and 9409369 were not copied; their status is that of qacct. The audit added cluster_jobs, later_checks and snapshot_jobs, whose logs replaced figures that had been read on the cluster. It corrected the causes of the first three findings, the notes on qacct and the weight files, the size of the accuracy study of SmolLM-135M (256 rows, not 64), and llama.cpp's rates for Qwen3.5-0.8B in F16 (the averages that it prints, not rates computed from its mean times). Every other figure was confirmed.",
+  "Names that identify the cluster's users and machines were replaced in every file before this record was committed: the project and its folder (now /project/transformers-validation), the account's user, the nodes (node-1 to node-8, the same number for the same node) and the queue (gpu). Nothing else in the logs was changed."
+ ],
+ "cluster_jobs": [
+  {
+   "job": 9408527,
+   "ran": "build.sh main flan tracing",
+   "source_commit": "f05357cc33877377f378bddb790fbc010812be65",
+   "host": "node-5",
+   "gpu": null,
+   "start": "2026-12-24T12:46:23-05:00",
+   "end": "2026-12-24T12:55:54-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "572",
+    "maxvmem": "26.308G"
+   }
+  },
+  {
+   "job": 9408566,
+   "ran": "gpu.sh suites flan f32:smollm-135m half:smollm-135m:bf16 half:smollm-135m:f16",
+   "source_commit": "f05357cc33877377f378bddb790fbc010812be65",
+   "host": "node-3",
+   "gpu": "NVIDIA L40S",
+   "start": "2026-12-24T12:57:03-05:00",
+   "end": "2026-12-24T13:01:25-05:00",
+   "status": 30,
+   "accounting": {
+    "exit_status": "30",
+    "ru_wallclock": "263",
+    "maxvmem": "95.035G"
+   },
+   "note": "The findings and documented outcomes explain its failed steps."
+  },
+  {
+   "job": 9408571,
+   "ran": "llama_cpp_build.sh",
+   "source_commit": "f05357cc33877377f378bddb790fbc010812be65",
+   "host": "node-8",
+   "gpu": null,
+   "start": "2026-12-24T12:57:02-05:00",
+   "end": "2026-12-24T13:13:16-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "974",
+    "maxvmem": "8.626G"
+   },
+   "note": "llama.cpp f863e43 with CUDA. The commit is the one in the header of the source archive that was copied to the cluster; the programs themselves report it as unknown, because an archive has no Git metadata."
+  },
+  {
+   "job": 9408610,
+   "ran": "gpu.sh with the groups of its entry under jobs",
+   "source_commit": "f05357cc33877377f378bddb790fbc010812be65",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2026-12-24T13:05:34-05:00",
+   "end": "2026-12-24T13:16:25-05:00",
+   "status": 30,
+   "accounting": {
+    "exit_status": "30",
+    "ru_wallclock": "653",
+    "maxvmem": "122.635G"
+   },
+   "note": "The findings and documented outcomes explain its failed steps."
+  },
+  {
+   "job": 9408611,
+   "ran": "gpu.sh with the groups of its entry under jobs",
+   "source_commit": "f05357cc33877377f378bddb790fbc010812be65",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2026-12-24T13:05:34-05:00",
+   "end": "2026-12-24T13:29:58-05:00",
+   "status": 30,
+   "accounting": {
+    "exit_status": "30",
+    "ru_wallclock": "1465",
+    "maxvmem": "137.573G"
+   },
+   "note": "The findings and documented outcomes explain its failed steps."
+  },
+  {
+   "job": 9408653,
+   "ran": "build.sh",
+   "source_commit": "3f434733cd5978f37e2f4686fbcdff260e63ac2f",
+   "host": null,
+   "gpu": null,
+   "start": null,
+   "end": null,
+   "status": null,
+   "note": "Deleted before it started, at 13:21, with the two jobs that waited for it, for a newer snapshot."
+  },
+  {
+   "job": 9408655,
+   "ran": "gpu.sh, the diagnosis",
+   "source_commit": "3f434733cd5978f37e2f4686fbcdff260e63ac2f",
+   "host": null,
+   "gpu": null,
+   "start": null,
+   "end": null,
+   "status": null,
+   "note": "Deleted before it started, as above."
+  },
+  {
+   "job": 9408656,
+   "ran": "gpu.sh, the speed runs",
+   "source_commit": "3f434733cd5978f37e2f4686fbcdff260e63ac2f",
+   "host": null,
+   "gpu": null,
+   "start": null,
+   "end": null,
+   "status": null,
+   "note": "Deleted before it started, as above."
+  },
+  {
+   "job": 9408676,
+   "ran": "build.sh",
+   "source_commit": "a0af2273a5eff92bee3dc5c9699093bd3540a7b1",
+   "host": null,
+   "gpu": null,
+   "start": null,
+   "end": null,
+   "status": null,
+   "note": "Deleted before it started, at 13:33, because the public CPU queues were closed. Job 9408746 replaced it."
+  },
+  {
+   "job": 9408677,
+   "ran": "gpu.sh operations qwen35 order:smollm-135m:f16 order:qwen3-4b:bf16 order:qwen2-7b:bf16 order:gemma:bf16 population:smollm-135m:f16 population:smollm-135m:bf16 population:qwen3-4b:bf16 population:qwen2-7b:bf16",
+   "source_commit": "a0af2273a5eff92bee3dc5c9699093bd3540a7b1",
+   "host": "node-3",
+   "gpu": "NVIDIA L40S",
+   "start": "2026-12-24T13:44:09-05:00",
+   "end": "2026-12-24T14:23:47-05:00",
+   "status": 30,
+   "accounting": {
+    "exit_status": "30",
+    "ru_wallclock": "2380"
+   },
+   "failed_steps": {
+    "packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight": "It stopped at a Q8 product with a relative error of 2.318e-3, more than its fixed limit of 2e-3. The next step refused the same product.",
+    "packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them": "26 of 168 products, all in Q8, exceeded fixed limits of 2e-3 (F32) and 1e-2 (BF16). The products were right, and the limits lay below the rounding of a correct kernel (later_checks). Both tests now derive their limits; they passed in job 9409242.",
+    "qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache": "The test had packed the weights once, for F16, and loaded that file into an F32 model on Flex as well. The loader refused it, because a packed file belongs to the load plan of one dtype. The test now writes one file for each.",
+    "qwen2-7b-bf16--order": "PyTorch ran out of GPU memory. The script now releases each model; the step passed in jobs 9409242 and 9409408."
+   }
+  },
+  {
+   "job": 9408678,
+   "ran": "gpu.sh speed:smollm-135m:f16 llama:smollm-135m:f16 speed:qwen3.5-0.8b:f16 llama:qwen3.5-0.8b:f16 profile:smollm-135m:f16 profile:qwen3.5-0.8b:f16 speed:qwen3.5-0.8b:q4 llama:qwen3.5-0.8b:q4_0 speed:qwen3.5-0.8b:q8 llama:qwen3.5-0.8b:q8_0 speed:llama-3.1-8b:bf16 llama:llama-3.1-8b:bf16 profile:llama-3.1-8b:bf16",
+   "source_commit": "a0af2273a5eff92bee3dc5c9699093bd3540a7b1",
+   "host": "node-3",
+   "gpu": "NVIDIA L40S",
+   "start": "2026-12-24T13:44:09-05:00",
+   "end": "2026-12-24T14:09:59-05:00",
+   "status": 30,
+   "accounting": {
+    "exit_status": "30",
+    "ru_wallclock": "1551",
+    "maxvmem": "120.843G"
+   },
+   "failed_steps": {
+    "smollm-135m-f16--llama.cpp-convert": "llama.cpp's converter imports the Python package sentencepiece, which that environment lacks. The step passed in job 9409242 with a stand-in for the unused import.",
+    "qwen3.5-0.8b-f16--llama.cpp-prefill": "llama-bench needs a newer libstdc++ than the node's. The step passed in job 9409370 with the compiler's.",
+    "qwen3.5-0.8b-f16--llama.cpp-decode_sync": "As above."
+   }
+  },
+  {
+   "job": 9408692,
+   "ran": "gpu.sh, the F32 lane",
+   "source_commit": "f05357cc33877377f378bddb790fbc010812be65",
+   "host": null,
+   "gpu": null,
+   "start": null,
+   "end": null,
+   "status": null,
+   "note": "Deleted before it started, at 13:33. Job 9408747 replaced it."
+  },
+  {
+   "job": 9408746,
+   "ran": "build.sh",
+   "source_commit": "a0af2273a5eff92bee3dc5c9699093bd3540a7b1",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2026-12-24T13:35:05-05:00",
+   "end": "2026-12-24T13:43:13-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "488",
+    "maxvmem": "20.942G"
+   },
+   "note": "It ran on a GPU node, because the public CPU queues were closed, and did not use the GPU."
+  },
+  {
+   "job": 9408747,
+   "ran": "gpu.sh suites flan f32:smollm-135m f32:gpt-oss-1layer f32:smollm3-3b",
+   "source_commit": "f05357cc33877377f378bddb790fbc010812be65",
+   "host": "node-2",
+   "gpu": "Tesla V100-PCIE-16GB",
+   "start": "2026-12-24T13:35:06-05:00",
+   "end": "2026-12-24T13:43:13-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "488"
+   }
+  },
+  {
+   "job": 9409241,
+   "ran": "build.sh and artifacts.py",
+   "source_commit": "10abe08f76d8e95d3e944e5c28991451094d87e9",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2026-12-24T14:12:14-05:00",
+   "end": "2026-12-24T14:20:19-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "485",
+    "maxvmem": "20.626G"
+   },
+   "note": "It ran on a GPU node, because the public CPU queues were closed, and did not use the GPU. It also made logs/identities.sha256, at 14:13."
+  },
+  {
+   "job": 9409242,
+   "ran": "gpu.sh operations qwen35 llama:smollm-135m:f16 order:smollm-135m:f16 order:qwen3-4b:bf16 order:qwen2-7b:bf16 order:gemma:bf16",
+   "source_commit": "10abe08f76d8e95d3e944e5c28991451094d87e9",
+   "host": "node-4",
+   "gpu": "NVIDIA L40S",
+   "start": "2026-12-24T14:22:17-05:00",
+   "end": "2026-12-24T14:36:20-05:00",
+   "status": 30,
+   "accounting": {
+    "exit_status": "30",
+    "ru_wallclock": "844"
+   },
+   "failed_steps": {
+    "qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache": "The test demanded equal codes and scales of the two files, which packing the F16 cast of a BF16 weight cannot guarantee. It now prints how many differ. Its rule on the logits did not change, and it passed in job 9409370."
+   }
+  },
+  {
+   "job": 9409243,
+   "ran": "gpu.sh operations",
+   "source_commit": "10abe08f76d8e95d3e944e5c28991451094d87e9",
+   "host": "node-2",
+   "gpu": "Tesla V100-PCIE-16GB",
+   "start": "2026-12-24T14:37:16-05:00",
+   "end": "2026-12-24T14:37:47-05:00",
+   "status": 30,
+   "accounting": {
+    "exit_status": "30",
+    "ru_wallclock": "32"
+   },
+   "failed_steps": {
+    "cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once": "It stopped at its first BF16 matrix product, which does not compile on this GPU (docs/upstream/18).",
+    "cuda_operations--cuda_half_matmul_accumulates_like_f32": "It stopped at its first BF16 matrix product, which does not compile on this GPU (docs/upstream/18).",
+    "cuda_operations--cuda_half_attention_stays_within_its_rounding_steps": "It stopped at its first BF16 matrix product, which does not compile on this GPU (docs/upstream/18).",
+    "packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them": "As above.",
+    "packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight": "As above.",
+    "packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels": "As above."
+   }
+  },
+  {
+   "job": 9409369,
+   "ran": "build.sh",
+   "source_commit": "48c8f2e1595d90e6035392e3cd7a517542660402",
+   "host": "node-7",
+   "gpu": null,
+   "start": "2026-12-24T14:31:16-05:00",
+   "end": "2026-12-24T14:46:18-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "902",
+    "maxvmem": "32.378G"
+   }
+  },
+  {
+   "job": 9409370,
+   "ran": "gpu.sh qwen35 llama:qwen3.5-0.8b:f16 profile:smollm-135m:f16 population:qwen2-7b:bf16 population:qwen3.5-0.8b:f16 population:qwen3.5-0.8b:f32",
+   "source_commit": "48c8f2e1595d90e6035392e3cd7a517542660402",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2026-12-24T14:47:19-05:00",
+   "end": "2026-12-24T15:08:52-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "1294",
+    "maxvmem": "108.948G"
+   }
+  },
+  {
+   "job": 9409408,
+   "ran": "gpu.sh order:qwen2-7b:bf16 order:qwen3-4b:bf16 order:smollm-135m:f16",
+   "source_commit": "10abe08f76d8e95d3e944e5c28991451094d87e9",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2026-12-24T14:44:19-05:00",
+   "end": "2026-12-24T14:57:04-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "765",
+    "maxvmem": "108.949G"
+   },
+   "note": "Its scripts were newer than the snapshot: gpu.sh, attention_graphs.py and half_precision_population.py of 0bbabadc, and summation_order.py of 0bbabadc without its fourth population."
+  },
+  {
+   "job": 9409480,
+   "ran": "gpu.sh order:qwen2-7b:bf16",
+   "source_commit": "48c8f2e1595d90e6035392e3cd7a517542660402",
+   "host": "node-4",
+   "gpu": "NVIDIA L40S",
+   "start": "2026-12-24T14:57:14-05:00",
+   "end": "2026-12-24T15:05:16-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "482",
+    "maxvmem": "108.949G"
+   },
+   "note": "With the scripts of 0bbabadc, whose fourth population rounds a projection with a bias twice."
+  },
+  {
+   "job": 9409495,
+   "ran": "build.sh",
+   "source_commit": "88b039b579a339f086645fac93878714363e2a39",
+   "host": "node-6",
+   "gpu": null,
+   "start": "2026-12-24T14:58:16-05:00",
+   "end": "2026-12-24T15:13:01-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "886",
+    "maxvmem": "32.614G"
+   },
+   "note": "The Rust files of this snapshot are those of the branch."
+  },
+  {
+   "job": 9409496,
+   "ran": "gpu.sh operations half:smollm-135m:f16 qwen35",
+   "source_commit": "88b039b579a339f086645fac93878714363e2a39",
+   "host": "node-2",
+   "gpu": "Tesla V100-PCIE-16GB",
+   "start": "2026-12-24T15:14:14-05:00",
+   "end": "2026-12-24T15:22:39-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "506",
+    "maxvmem": "42.834G"
+   },
+   "note": "The V100 has no BF16 tensor cores, so the tests of this snapshot leave the BF16 products out there and say so."
+  }
+ ],
+ "later_checks": [
+  {
+   "files": [
+    "smollm_f16_orders.py",
+    "smollm_f16_orders.library.log",
+    "smollm_f16_orders.burn-attention.log",
+    "smollm_f16_orders.sixteen-blocks.log"
+   ],
+   "what": "SmolLM-135M in F16 on prompt 0: 2,000 random orders of Transformers' eager graph on a CPU, with the library's F32 sums, with Burn's attention, and with sums in sixteen blocks, which are three times as accurate. In the order of the library the script repeats the deviation of the official CPU graph that the gate printed. The largest deviation is at the first token in every order, where attention has nothing to weigh, so Burn's attention does not change it."
+  },
+  {
+   "files": [
+    "block_errors.py",
+    "block_errors.log"
+   ],
+   "what": "Which decoder blocks have exactly the error of PyTorch's, and how large the error of the first one is beside 20 random orders, from the logs of jobs 9409408 and 9409480."
+  },
+  {
+   "files": [
+    "bias_rounding.py",
+    "bias_rounding.log"
+   ],
+   "what": "How often PyTorch rounds a half-precision projection with a bias: once, on the CPU and on MPS. On CUDA that was read in its source; job 9409480 shows there that the result is not the rounded product plus the bias, which leaves the logits farther from the truth."
+  },
+  {
+   "files": [
+    "packed_limits.py",
+    "packed_limits.log"
+   ],
+   "what": "Whether the products were wrong that the first version of tests/packed_cuda_kernels.rs refused in job 9408677: they were not. A correct kernel, evaluated without a GPU, repeats all 168 printed errors, and its rounding exceeds the fixed limits of that version."
+  }
+ ]
+}

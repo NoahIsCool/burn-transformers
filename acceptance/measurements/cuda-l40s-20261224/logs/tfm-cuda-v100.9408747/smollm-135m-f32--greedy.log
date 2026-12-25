@@ -1,0 +1,17 @@
+== label smollm-135m-f32--greedy
+== binary main-llama_family_artifacts
+== args --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4
+== env TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723
+== env TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager
+== start 2026-12-24T13:40:06-05:00 timeout 5400s load 0.95 0.74 0.55
+
+running 1 test
+test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use F32 inputs; tolerance 1e-3
+greedy: 32 of 32 greedy tokens decisive and matching (smallest decisive margin 4.6289444e-2), 0 ties skipped
+cached decode: 32 decode rows from position 5: max |Δ| = 5.435943603515625e-5 to the decode truth, at step 13 (tolerance 1e-3)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 8.90s
+
+== end 2026-12-24T13:40:16-05:00 rc=0 secs=10 gpu_peak_mib=922

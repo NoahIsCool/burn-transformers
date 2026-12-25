@@ -12,26 +12,30 @@
 //! on three different families: the modular decoder, GPT-2, and a
 //! Llama-family model selected from its configuration by `AutoCausalLm`. A
 //! checkpoint loaded with `AutoCausalLm::load_local` runs through the same
-//! function unchanged, because a loaded bundle implements both traits.
+//! function unchanged, because a loaded bundle implements both traits. Part three
+//! steers the Llama-family model while it generates text with its cache.
 //!
 //! Hidden tensors use `[batch, token, channel]`; selecting a token retains a
 //! length-one token axis. Captures detach by default, while edits replace values
 //! consumed by later operations. Flex uses F32 activations and I32 token IDs.
-//! No dropout or decode cache is used.
+//! No dropout is used.
 
 use burn::{
     backend::Flex,
     module::Module,
     nn::{Linear, LinearConfig},
-    tensor::{Tensor, backend::Backend},
+    tensor::{Int, Tensor, backend::Backend},
 };
 use transformers::{
-    CausalLmInput, CausalLmOutput, ForwardOptions, LogitsSelection,
+    CausalGenerationRequest, CausalLmInput, CausalLmOutput, ForwardOptions, GenerationConfig,
+    LogitsSelection,
     architecture::{
         Activation, AttentionSpec, DecoderLayerSpec, DecoderSpec, DenseFeedForwardSpec,
-        FeedForwardSpec, HookedModel, MixerSpec, NormPlacement, NormalizationSpec,
-        PositionEncodingSpec, ResidualTopology, StagedModel,
+        FeedForwardSpec, HookedCausalLanguageModel, HookedModel, MixerSpec, NormPlacement,
+        NormalizationSpec, PositionEncodingSpec, ResidualTopology, StagedModel,
     },
+    cache::CacheConfig,
+    generation::generate_causal_with_hooks,
     intervention::{Hooks, Layer},
     models::{
         AutoCausalLm,
@@ -54,7 +58,7 @@ struct ExperimentModel<B: Backend> {
     adapter: Linear<B>,
 }
 
-/// Run both parts: one model in depth, then one generic function on three families.
+/// Run all parts: one model in depth, one generic function on three families, and generation.
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let device = Default::default();
     B::seed(&device, 42);
@@ -110,7 +114,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "max_position_embeddings": 16}"#,
         &device,
     )?;
-    residual_experiment("Llama via AutoCausalLm", &llama, input, corrupted)?;
+    residual_experiment("Llama via AutoCausalLm", &llama, input.clone(), corrupted)?;
+
+    println!("\nHooks while generating:");
+    steered_generation(&llama, input)?;
+    Ok(())
+}
+
+/// Steers only the generated tokens of a cached generation, and shows that nothing was approximated.
+///
+/// Column `prompt` of the text is its first generated token. Every model call
+/// is one cached step, yet the captured states equal those of one stateless
+/// pass over the complete text with the same edit.
+fn steered_generation<M: HookedCausalLanguageModel<B>>(
+    model: &M,
+    prompt_input: CausalLmInput<B>,
+) -> transformers::Result<()> {
+    let [batch, prompt] = prompt_input.token_ids.dims();
+    let residual = Layer::decoder(0).residual_post();
+    let request = CausalGenerationRequest {
+        prompt: prompt_input.clone(),
+        cache: CacheConfig::new(batch, prompt + 6)?,
+        generation: GenerationConfig {
+            max_new_tokens: 6,
+            ..Default::default()
+        },
+        prefill_chunk_size: None,
+        vocabulary_size: 16,
+    };
+    let plain = generate_causal_with_hooks(model, request.clone(), &mut Hooks::new())?;
+
+    let mut hooks = Hooks::new();
+    hooks.edit(residual.tokens(prompt..), |hidden| hidden * -2.0);
+    let states = hooks.capture(&residual);
+    let steered = generate_causal_with_hooks(model, request, &mut hooks)?;
+    let cached = hooks.get(&states)?;
+
+    // The last token was never read back, so the states cover the text without it.
+    let generated = &steered.sequences[0].token_ids;
+    let read = &generated[..generated.len() - 1];
+    let read = Tensor::<B, 1, Int>::from_ints(read, &cached.device());
+    let text = Tensor::cat(vec![prompt_input.token_ids, read.unsqueeze()], 1);
+    let options = ForwardOptions::default();
+    model.forward_with_hooks(CausalLmInput::new(text), &options, &mut hooks)?;
+    let gap = max_difference(cached, hooks.get(&states)?);
+    assert!(
+        gap < 1e-5,
+        "a cached hooked pass must equal the stateless one"
+    );
+    println!("  plain:   {:?}", plain.sequences[0].token_ids);
+    println!("  steered: {generated:?}");
+    println!("  captured states differ from one stateless pass by at most {gap:.1e}");
     Ok(())
 }
 

@@ -1,0 +1,39 @@
+== label qwen2-7b-f32--greedy
+== binary main-llama_family_artifacts
+== args --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Qwen2-7B
+== env TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Qwen2-7B-453ed157-f64
+== env TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Qwen2-7B-453ed157-f64-cpu-eager
+== env TRANSFORMERS_LLAMA_FAMILY_TOLERANCE=1
+== start 2026-12-24T13:14:05-05:00 timeout 5400s load 2.26 1.78 0.95
+
+running 1 test
+test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs; tolerance 1e0
+greedy: greedy step 0: margin 6.0307217e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 1: margin 9.8269844e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 2: margin 1.03925705e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 3: margin 1.6008148e0 is a tie at tolerance 1e0; skipped
+greedy: greedy step 4: margin 4.0694046e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 5: margin 3.3669567e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 8: margin 1.8895817e0 is a tie at tolerance 1e0; skipped
+greedy: greedy step 9: margin 3.2487488e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 10: margin 4.8582077e-2 is a tie at tolerance 1e0; skipped
+greedy: greedy step 11: margin 7.8510284e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 12: margin 4.0393066e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 14: margin 1.2395687e0 is a tie at tolerance 1e0; skipped
+greedy: greedy step 15: margin 1.5843296e0 is a tie at tolerance 1e0; skipped
+greedy: greedy step 21: margin 6.4845467e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 22: margin 1.671793e0 is a tie at tolerance 1e0; skipped
+greedy: greedy step 23: margin 4.495182e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 25: margin 1.6178703e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 26: margin 4.5007515e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 27: margin 6.2498665e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 28: margin 4.0938568e-1 is a tie at tolerance 1e0; skipped
+greedy: greedy step 30: margin 3.2040596e-1 is a tie at tolerance 1e0; skipped
+greedy: 11 of 32 greedy tokens decisive and matching (smallest decisive margin 2.000492e0), 21 ties skipped
+cached decode: 32 decode rows from position 5: max |Δ| = 2.9915571212768555e-2 to the decode truth, at step 21 (tolerance 1e0)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 44.85s
+
+== end 2026-12-24T13:14:50-05:00 rc=0 secs=45 gpu_peak_mib=29557

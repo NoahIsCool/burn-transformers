@@ -1,0 +1,13 @@
+== label tiny_goldens_gpt_oss--cuda_cached_greedy_continuation_matches_transformers
+== binary main-tiny_goldens_gpt_oss
+== args --ignored --exact cuda::cuda_cached_greedy_continuation_matches_transformers --nocapture --test-threads 1
+== start 2026-12-24T13:38:56-05:00 timeout 3600s load 0.98 0.68 0.51
+
+running 1 test
+test cuda::cuda_cached_greedy_continuation_matches_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+gpt-oss: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 1.33651495e-2), 0 ties skipped
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 8.99s
+
+== end 2026-12-24T13:39:05-05:00 rc=0 secs=9 gpu_peak_mib=346

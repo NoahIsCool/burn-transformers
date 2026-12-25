@@ -1,0 +1,12 @@
+== label qwen3-4b-bf16--population-truth
+== command env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/scratch/9408677.1.gpu/hf PYTHONNOUSERSITE=1 /share/pkg.8/academic-ml/fall-2026/install/fall-2026-pyt/bin/python /project/transformers-validation/jobs/shortfalls-a0af2273/half_precision_population.py official --model-dir /project/transformers-validation/models/Qwen3-4B --tokens /scratch/9408677.1.gpu/population-qwen3-4b-bf16/tokens.json --dtype f32 --attention eager --output /scratch/9408677.1.gpu/population-qwen3-4b-bf16/truth-f32
+== start 2026-12-24T14:09:59-05:00 timeout 3600s load 2.76 2.98 2.41
+
+Loading weights:   0%|          | 0/398 [00:00<?, ?it/s]
+Loading weights:   0%|          | 1/398 [00:00<01:35,  4.18it/s]
+Loading weights:  45%|████▍     | 179/398 [00:00<00:00, 666.80it/s]
+Loading weights:  71%|███████▏  | 284/398 [00:00<00:00, 665.39it/s]
+Loading weights:  93%|█████████▎| 372/398 [00:00<00:00, 653.22it/s]
+Loading weights: 100%|██████████| 398/398 [00:00<00:00, 591.18it/s]
+OFFICIAL {"torch": "2.13.0+cu132", "transformers": "5.16.1", "device": "NVIDIA L40S", "dtype": "f32", "attention": "eager", "peak_bytes": 16241722368}
+== end 2026-12-24T14:10:54-05:00 rc=0 secs=55 gpu_peak_mib=16027

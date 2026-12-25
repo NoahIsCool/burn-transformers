@@ -1,0 +1,27 @@
+== label cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once
+== binary main-cuda_operations
+== args --ignored --exact cuda_half_matmul_is_an_f32_sum_rounded_once --nocapture --test-threads 1
+== start 2026-12-24T14:22:29-05:00 timeout 3600s load 0.29 0.07 0.10
+
+running 1 test
+test cuda_half_matmul_is_an_f32_sum_rounded_once ... F16 [1, 1, 256] x [1, 256, 16]: 0 of 16 values differ from the exact result rounded once
+F16 [1, 1, 576] x [1, 576, 1536]: 0 of 1536 values differ from the exact result rounded once
+F16 [1, 3, 256] x [1, 256, 40]: 0 of 120 values differ from the exact result rounded once
+F16 [3, 5, 64] x [3, 64, 5]: 0 of 75 values differ from the exact result rounded once
+F16 [1, 16, 256] x [1, 256, 16]: 0 of 256 values differ from the exact result rounded once
+F16 [1, 33, 128] x [1, 128, 70]: 0 of 2310 values differ from the exact result rounded once
+F16 [2, 64, 512] x [2, 512, 64]: 0 of 8192 values differ from the exact result rounded once
+F16 [1, 128, 576] x [1, 576, 1536]: 0 of 196608 values differ from the exact result rounded once
+BF16 [1, 1, 256] x [1, 256, 16]: 0 of 16 values differ from the exact result rounded once
+BF16 [1, 1, 576] x [1, 576, 1536]: 0 of 1536 values differ from the exact result rounded once
+BF16 [1, 3, 256] x [1, 256, 40]: 0 of 120 values differ from the exact result rounded once
+BF16 [3, 5, 64] x [3, 64, 5]: 0 of 75 values differ from the exact result rounded once
+BF16 [1, 16, 256] x [1, 256, 16]: 0 of 256 values differ from the exact result rounded once
+BF16 [1, 33, 128] x [1, 128, 70]: 0 of 2310 values differ from the exact result rounded once
+BF16 [2, 64, 512] x [2, 512, 64]: 0 of 8192 values differ from the exact result rounded once
+BF16 [1, 128, 576] x [1, 576, 1536]: 0 of 196608 values differ from the exact result rounded once
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 7.81s
+
+== end 2026-12-24T14:22:37-05:00 rc=0 secs=8 gpu_peak_mib=691

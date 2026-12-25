@@ -1,0 +1,19 @@
+== label gpt-oss-1layer-f32--greedy
+== binary main-gpt_oss_artifacts
+== args --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b
+== env TRANSFORMERS_GPT_OSS_TOLERANCE=0.02
+== env TRANSFORMERS_GPT_OSS_MEAN_TOLERANCE=0.002
+== env TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+== start 2026-12-24T13:11:17-05:00 timeout 5400s load 1.92 1.41 0.68
+
+running 1 test
+test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs
+loaded 1 blocks as F32 in 7.067342361s
+greedy: greedy step 2: margin 9.462357e-3 is a tie at tolerance 2e-2; skipped
+greedy: 31 of 32 greedy tokens decisive and matching (smallest decisive margin 4.787445e-2), 1 ties skipped
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 14.17s
+
+== end 2026-12-24T13:11:31-05:00 rc=0 secs=14 gpu_peak_mib=8245

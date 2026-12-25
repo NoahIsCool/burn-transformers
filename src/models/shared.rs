@@ -49,6 +49,8 @@ pub(crate) mod block;
 pub(crate) mod block_plan;
 pub(crate) mod checks;
 pub(crate) mod decoder_plan;
+#[cfg(test)]
+pub(crate) mod hook_conformance;
 pub(crate) mod input;
 pub(crate) mod load_audit;
 pub(crate) mod logits;

@@ -1,0 +1,19 @@
+== label tiny_goldens_llama--cuda_stateless_logits_and_hidden_states_match_transformers
+== binary main-tiny_goldens_llama
+== args --ignored --exact cuda::cuda_stateless_logits_and_hidden_states_match_transformers --nocapture --test-threads 1
+== start 2026-12-24T13:37:49-05:00 timeout 3600s load 0.87 0.59 0.47
+
+running 1 test
+test cuda::cuda_stateless_logits_and_hidden_states_match_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+llama3: largest stateless logit gap 4.17e-7, hidden-state gap 7.15e-7 (scale 2.46)
+llama-bias-tied: largest stateless logit gap 8.34e-7, hidden-state gap 1.19e-6 (scale 3.00)
+qwen2: largest stateless logit gap 5.07e-7, hidden-state gap 8.34e-7 (scale 2.72)
+qwen3: largest stateless logit gap 4.47e-7, hidden-state gap 8.34e-7 (scale 3.28)
+mistral-sliding: largest stateless logit gap 5.29e-7, hidden-state gap 9.54e-7 (scale 3.16)
+smollm3: largest stateless logit gap 4.77e-7, hidden-state gap 5.96e-7 (scale 2.44)
+olmo2: largest stateless logit gap 7.75e-7, hidden-state gap 3.10e-6 (scale 7.76)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 4.62s
+
+== end 2026-12-24T13:37:54-05:00 rc=0 secs=5 gpu_peak_mib=346

@@ -272,9 +272,8 @@
 //! stored F16 or BF16 tensors as operands (F32 appears only in elementwise
 //! steps and reductions such as normalization, softmax, and activation
 //! functions). An `f16` run of a Gemma 3 checkpoint expects the loader's
-//! refusal on CUDA as everywhere ([F16](#f16)). All of
-//! this is read from the source, not measured: no CUDA run, in any dtype, has
-//! been recorded yet.
+//! refusal on CUDA as everywhere ([F16](#f16)). The recorded runs are in the
+//! CUDA campaign section of `RELEASE_GATES.md`.
 
 #![cfg(feature = "flex")]
 

@@ -36,7 +36,8 @@
 //! 8.0 and newer: the release gate's tolerance has no TF32 counterpart, and
 //! the backend-parity suite (`tests/backend_parity.rs`) already measures T5
 //! on such GPUs. A GPU below compute capability 8.0 multiplies in F32 and
-//! runs the full gate. No CUDA run has been recorded yet.
+//! runs the full gate; a Tesla V100 passes it (CUDA campaign section of
+//! `RELEASE_GATES.md`).
 
 #![cfg(feature = "tokenizers")]
 

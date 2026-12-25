@@ -116,20 +116,22 @@ fn cached_context_limits_come_from_used_sets_only() {
     assert!(unlimited.cached_context_limit().is_none());
 }
 
-/// Block points follow emission order, with score and pattern points only when eager.
+/// Block points follow emission order and always include scores and patterns.
 #[test]
 fn block_points_list_every_emission_in_order() {
-    let fused = decoder_block_points(2, false);
-    let eager = decoder_block_points(2, true);
-    assert_eq!(fused.len(), 12);
-    assert_eq!(eager.len(), 14);
+    let points = decoder_block_points(2);
+    assert_eq!(points.len(), 14);
     let layer = Layer::decoder(2);
-    assert_eq!(fused[0], layer.residual_pre().info());
-    assert_eq!(fused[11], layer.residual_post().info());
-    assert_eq!(eager[5], layer.self_attention().scores().info());
-    assert_eq!(eager[6], layer.self_attention().pattern().info());
+    assert_eq!(points[0], layer.residual_pre().info());
+    assert_eq!(points[13], layer.residual_post().info());
+    assert_eq!(points[5], layer.self_attention().scores().info());
+    assert_eq!(points[6], layer.self_attention().pattern().info());
     for hidden in HIDDEN_POINTS {
-        assert!(fused.contains(&hidden(layer).info()), "{:?}", hidden(layer));
+        assert!(
+            points.contains(&hidden(layer).info()),
+            "{:?}",
+            hidden(layer)
+        );
     }
-    assert!(!fused.contains(&Stack::Decoder.embedding().info()));
+    assert!(!points.contains(&Stack::Decoder.embedding().info()));
 }

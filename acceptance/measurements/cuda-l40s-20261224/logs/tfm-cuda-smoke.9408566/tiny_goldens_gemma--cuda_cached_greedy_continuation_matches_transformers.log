@@ -1,0 +1,16 @@
+== label tiny_goldens_gemma--cuda_cached_greedy_continuation_matches_transformers
+== binary main-tiny_goldens_gemma
+== args --ignored --exact cuda::cuda_cached_greedy_continuation_matches_transformers --nocapture --test-threads 1
+== start 2026-12-24T12:58:59-05:00 timeout 3600s load 0.91 0.35 0.13
+
+running 1 test
+test cuda::cuda_cached_greedy_continuation_matches_transformers ... F32 matrix products use Tf32 inputs; golden bound Bound { absolute: 0.01, relative: 0.01 }
+gemma2: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 1.3156366e-1), 0 ties skipped
+gemma3-text: greedy step 0: margin 2.5866032e-3 is a tie at tolerance 2.1392083e-2; skipped
+gemma3-text: greedy step 2: margin 3.36504e-2 is a tie at tolerance 2.3041094e-2; skipped
+gemma3-text: 4 of 6 greedy tokens decisive and matching (smallest decisive margin 5.936545e-2), 2 ties skipped
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 3.95s
+
+== end 2026-12-24T12:59:03-05:00 rc=0 secs=4 gpu_peak_mib=469

@@ -1,0 +1,14 @@
+== label tiny_goldens_gemma--cuda_chunked_ragged_steps_match_the_reference
+== binary main-tiny_goldens_gemma
+== args --ignored --exact cuda::cuda_chunked_ragged_steps_match_the_reference --nocapture --test-threads 1
+== start 2026-12-24T13:38:10-05:00 timeout 3600s load 0.84 0.61 0.48
+
+running 1 test
+test cuda::cuda_chunked_ragged_steps_match_the_reference ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+gemma2: largest chunked-step logit gap 9.54e-7
+gemma3-text: largest chunked-step logit gap 7.90e-7
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 8.08s
+
+== end 2026-12-24T13:38:18-05:00 rc=0 secs=8 gpu_peak_mib=346
