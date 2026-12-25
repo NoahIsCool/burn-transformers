@@ -231,6 +231,11 @@ pub mod tensor {
         /// can panic (`docs/upstream/19-cubecl-reshape-unit-axis.md`), and where they copy it,
         /// CUDA reports an error at the next read of any tensor
         /// (`docs/upstream/20-cubecl-cuda-empty-tensors.md`).
+        ///
+        /// The last condition is for the backward pass, which gives the gradient the shape of
+        /// this tensor again. The gradient has the shape of the result, and it can be a view, so
+        /// it must be [`extendable`] or gain its dimensions in front if this call removes
+        /// dimensions.
         #[verifier::external_body]
         pub fn reshape<const D2: usize>(self, shape: [usize; D2]) -> (result: Tensor<B, D2, K>)
             requires
@@ -238,6 +243,7 @@ pub mod tensor {
                 elements(shape@) == elements(self.shape()),
                 taken_literally(shape@),
                 D2 <= D || extendable(self.shape()) || prepends(self.shape(), shape@),
+                D <= D2 || extendable(shape@) || prepends(shape@, self.shape()),
             ensures
                 result.shape() == shape@,
                 same_order(self, result),
