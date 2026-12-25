@@ -288,8 +288,13 @@ impl ModuleTarget {
 
 /// Names of the modules that adapters may address in one model.
 ///
-/// See the [module documentation](self) for what a name maps to and why a model may
-/// have several naming schemes.
+/// A name maps to a [`ModuleTarget`], because some fields of a model are called
+/// differently in its checkpoints, and some checkpoints store several projections in one
+/// matrix, such as GPT-2's `c_attn`.
+///
+/// One architecture may be saved under different names, for example with and without the
+/// prefix of a multimodal wrapper. All accepted naming schemes are recognized when an
+/// adapter is attached. The first one names the modules of an adapter that is written.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdapterLayout {
     /// Accepted naming schemes; the first one names modules in written files.
