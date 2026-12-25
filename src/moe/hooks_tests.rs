@@ -505,6 +505,31 @@ fn misuse_is_a_contextual_error() {
     );
 }
 
+/// A consumer may give one expert more neurons. It runs, but one tensor cannot hold them all.
+#[test]
+fn neurons_need_experts_of_one_width() {
+    // Both experts run for every token.
+    let mut moe = sparse(&SparseMoeConfig::new(6, 7, 2, 2), 46);
+    moe.routed[1] = sparse(&SparseMoeConfig::new(6, 9, 2, 2), 47).routed[1].clone();
+    let input = states::<TestBackend>([1, 4, 6]);
+    let plain = moe.forward(input.clone()).unwrap();
+
+    let mut hooks = Hooks::new();
+    let outputs = hooks.capture(LAYER.expert_outputs());
+    let output = run(&moe, None, &input, None, &mut hooks).unwrap();
+    assert_eq!(output.into_data(), plain.hidden_state.into_data());
+    assert_eq!(hooks.get(&outputs).unwrap().dims(), [1, 4, 2, 6]);
+
+    let mut hooks = Hooks::new();
+    hooks.capture(LAYER.expert_neurons());
+    let error = run(&moe, None, &input, None, &mut hooks).unwrap_err();
+    let error = error.to_string();
+    assert!(
+        error.contains("moe.expert_neurons") && error.contains("7 in expert 0, 9 in expert 1"),
+        "{error}"
+    );
+}
+
 /// Gradients at neurons and outputs are what edits along them do, zero at padding.
 #[cfg(feature = "autodiff")]
 #[test]

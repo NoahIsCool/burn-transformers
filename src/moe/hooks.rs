@@ -202,7 +202,8 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
     ///
     /// # Errors
     ///
-    /// Returns the errors of the experts and of [`Hooks::apply_constrained`].
+    /// Returns the errors of the experts and of [`Hooks::apply_constrained`], and a shape
+    /// error for a request of neurons that no common tensor can hold.
     pub(super) fn contributions(
         &mut self,
         experts: &impl ExpertBank<B>,
@@ -234,6 +235,7 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         let layout = SlotLayout::new([batch, tokens, slots], rows)?;
         let [neurons_point, outputs_point] = points;
         let outputs = if needed[0] {
+            check_equal_neurons(experts)?;
             let neurons = rows.evaluate(|expert, input| experts.neurons(expert, input))?;
             let neurons = self.emit_rows(neurons_point, neurons, &layout)?;
             rows.map_experts(|expert, range| {
@@ -287,6 +289,30 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         let mut columns = [1; D];
         columns[..2].copy_from_slice(&self.shape);
         Some(mask.bool_not().reshape(columns).expand(shape))
+    }
+}
+
+/// Checks that the neurons of all experts fit into the slots of one tensor.
+///
+/// Dispatch itself does not care: a consumer may have made one expert wider or narrower,
+/// for example by removing some of its neurons.
+///
+/// # Errors
+///
+/// Returns a shape error that names the first expert with another number of neurons.
+fn check_equal_neurons<B: Backend>(experts: &impl ExpertBank<B>) -> Result<()> {
+    let neurons = |expert| experts.output_projection(expert).weight.dims()[0];
+    let expected = neurons(0);
+    match (1..experts.count()).find(|&expert| neurons(expert) != expected) {
+        None => Ok(()),
+        Some(other) => Err(Error::shape(
+            "moe.expert_neurons",
+            "the same number of neurons in every expert",
+            format!(
+                "{expected} in expert 0, {} in expert {other}",
+                neurons(other)
+            ),
+        )),
     }
 }
 
