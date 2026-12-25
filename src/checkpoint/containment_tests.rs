@@ -207,7 +207,7 @@ fn snapshot_links_to_any_other_place_are_refused() {
     assert_eq!(cache.resolve("config.json").unwrap(), own);
 }
 
-/// A chain that leaves the permitted folders is refused even if it returns.
+/// A chain of links to files that leaves the permitted folders is refused even if it returns.
 #[test]
 fn chains_that_leave_and_return_are_refused() {
     let cache = Cache::new();
@@ -227,6 +227,26 @@ fn chains_that_leave_and_return_are_refused() {
     symlink(&file, &bridge).unwrap();
     symlink(&bridge, root.join("config.json")).unwrap();
     assert_escapes(resolve_contained(&root, "config.json"), &bridge);
+}
+
+/// Of a link to a folder, only the folder that it leads to matters.
+///
+/// The operating system follows such links, so a chain through an outside
+/// folder is accepted if it ends below the root, and refused otherwise.
+#[test]
+fn folder_links_count_by_their_target() {
+    let (_directory, root) = plain_root();
+    let inside = write(&root.join("real/part.bin"), b"inside");
+    let outside = root.parent().unwrap().join("outside");
+    let secret = write(&outside.join("secret/part.bin"), b"outside");
+    symlink(root.join("real"), outside.join("back")).unwrap();
+    symlink(outside.join("back"), root.join("returns")).unwrap();
+    symlink(outside.join("secret"), root.join("leaves")).unwrap();
+    assert_eq!(
+        resolve_contained(&root, "returns/part.bin").unwrap(),
+        inside
+    );
+    assert_escapes(resolve_contained(&root, "leaves/part.bin"), &secret);
 }
 
 /// A `blobs` folder that is a link to another folder does not count as the repository's own.
@@ -310,6 +330,175 @@ fn a_path_replaced_after_resolution_is_not_opened() {
     );
     fs::create_dir(&file).unwrap();
     assert!(matches!(open_resolved(&file), Err(OpenFault::NotRegular)));
+}
+
+/// A name that led to another file a moment ago is an error, not that file.
+#[test]
+fn a_link_exchanged_during_resolution_is_an_error() {
+    let (_directory, root) = plain_root();
+    let first = write(&root.join("first"), b"1");
+    let second = write(&root.join("second"), b"2");
+    symlink("second", root.join("name")).unwrap();
+    // The operating system saw the link when it still led to the first file.
+    let error = follow(&root, root.join("name"), first).unwrap_err();
+    assert!(
+        matches!(&error, ContainmentError::Unresolved { source, .. }
+            if source.to_string().contains("changed while it was being resolved")),
+        "{error:?}"
+    );
+    assert_eq!(
+        follow(&root, root.join("name"), second.clone()).unwrap(),
+        second
+    );
+}
+
+/// A file that takes the place of the inspected one is not used.
+#[test]
+fn a_file_replaced_between_inspection_and_opening_is_refused() {
+    let (_directory, root) = plain_root();
+    let file = write(&root.join("config.json"), b"inspected");
+    let inspected = inspect(&file).unwrap();
+    assert_eq!(open_inspected(&file, &inspected).unwrap().1.len(), 9);
+    // Both files exist at the same time, so their inode numbers differ.
+    let other = write(&root.join("other.json"), b"other");
+    fs::rename(&other, &file).unwrap();
+    assert!(matches!(
+        open_inspected(&file, &inspected),
+        Err(OpenFault::Replaced)
+    ));
+    // The place of the file is taken by a link to it.
+    let moved = root.join("moved.json");
+    let inspected = inspect(&file).unwrap();
+    fs::rename(&file, &moved).unwrap();
+    symlink(&moved, &file).unwrap();
+    assert!(matches!(
+        open_inspected(&file, &inspected),
+        Err(OpenFault::Replaced)
+    ));
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(matches!(
+        open_inspected(&file, &inspected),
+        Err(OpenFault::OpenedNotRegular)
+    ));
+    fs::remove_dir(&file).unwrap();
+    assert!(matches!(
+        open_inspected(&file, &inspected),
+        Err(OpenFault::Open(_))
+    ));
+}
+
+/// A folder that is exchanged for a link after resolution does not redirect a read.
+#[test]
+fn a_folder_replaced_after_resolution_is_not_followed() {
+    let (_directory, root) = plain_root();
+    let file = write(&root.join("weights/part.bin"), b"inside");
+    let resolved = resolve_contained(&root, "weights/part.bin").unwrap();
+    assert_eq!(resolved, file);
+    let outside = root.parent().unwrap().join("outside");
+    write(&outside.join("part.bin"), b"outside");
+    fs::rename(root.join("weights"), root.join("old")).unwrap();
+    symlink(&outside, root.join("weights")).unwrap();
+    assert!(matches!(open_resolved(&resolved), Err(OpenFault::Replaced)));
+    assert!(read_resolved(&resolved, 100).is_err());
+}
+
+/// Requires an artifact error at `path` and returns its reason.
+#[track_caller]
+fn artifact<T: std::fmt::Debug>(result: crate::Result<T>, path: &Path) -> String {
+    match result {
+        Err(Error::Artifact {
+            path: found,
+            reason,
+        }) => {
+            assert_eq!(found, path);
+            reason
+        }
+        other => panic!("expected an artifact error, found {other:?}"),
+    }
+}
+
+/// The size of a file is limited before and while it is read.
+#[test]
+fn whole_files_are_read_up_to_their_limit() {
+    let (_directory, root) = plain_root();
+    let file = write(&root.join("config.json"), b"{}");
+    let found = contained_regular_file(&root, "config.json", 2, true).unwrap();
+    assert_eq!(found.as_ref(), Some(&file));
+    assert_eq!(read_bounded(&file, 2).unwrap(), b"{}");
+    assert_eq!(
+        artifact(contained_regular_file(&root, "config.json", 1, true), &file),
+        "config.json exceeds the 1-byte limit"
+    );
+    // A file that grew after its size was checked.
+    assert_eq!(
+        artifact(read_bounded(&file, 1), &file),
+        "the file exceeds the 1-byte limit while being read"
+    );
+    // The root itself may be reached through a link.
+    let alias = root.parent().unwrap().join("alias");
+    symlink(&root, &alias).unwrap();
+    let found = contained_regular_file(&alias, "config.json", 2, false).unwrap();
+    assert_eq!(found, Some(file));
+}
+
+/// Only regular files inside the model folder are accepted, and nothing else is opened.
+#[test]
+fn whole_files_must_be_regular_and_contained() {
+    let (_directory, root) = plain_root();
+    let outside = write(&root.parent().unwrap().join("private.json"), b"{}");
+    symlink(&outside, root.join("link.json")).unwrap();
+    fs::create_dir(root.join("folder.json")).unwrap();
+    let pipe = root.join("pipe.json");
+    let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    for required in [true, false] {
+        let find = |name| contained_regular_file(&root, name, 100, required);
+        assert_eq!(
+            artifact(find("link.json"), &outside),
+            "link.json resolves outside the model source root"
+        );
+        for name in ["folder.json", "pipe.json"] {
+            assert_eq!(
+                artifact(find(name), &root.join(name)),
+                format!("{name} must be a regular file")
+            );
+        }
+    }
+}
+
+/// An optional file may be absent, but not unreadable; a required one must exist.
+#[test]
+fn only_missing_optional_files_are_absent() {
+    let (_directory, root) = plain_root();
+    write(&root.join("file.json"), b"{}");
+    symlink("missing.json", root.join("dangling.json")).unwrap();
+    symlink("loop.json", root.join("loop.json")).unwrap();
+    for (name, absent) in [
+        ("missing.json", true),
+        ("missing/nested.json", true),
+        ("dangling.json", true),
+        ("loop.json", false),
+        ("file.json/nested.json", false),
+    ] {
+        let optional = contained_regular_file(&root, name, 100, false);
+        let required = contained_regular_file(&root, name, 100, true).unwrap_err();
+        assert!(
+            matches!(&required, Error::Io { path, source } if *path == root.join(name)
+                && (source.kind() == io::ErrorKind::NotFound) == absent),
+            "{required}"
+        );
+        match optional {
+            Ok(found) => assert!(absent && found.is_none(), "{name}"),
+            Err(error) => {
+                assert!(!absent, "{name}");
+                assert_eq!(error.to_string(), required.to_string());
+            }
+        }
+    }
+    let nowhere = root.join("no-folder");
+    let error = contained_regular_file(&nowhere, "config.json", 100, true).unwrap_err();
+    assert!(matches!(error, Error::Io { path, .. } if path == nowhere));
 }
 
 /// Every open failure has an I/O spelling for readers without their own error.

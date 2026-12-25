@@ -933,47 +933,12 @@ fn packed_certification_names_registered_families() {
     }
 }
 
-/// Required config reading rejects missing files and non-directory roots.
+/// Generation defaults are optional, limited in size, and a regular file.
 #[test]
-fn required_config_is_bounded_and_regular() {
-    let root = tempfile::tempdir().expect("temporary model root");
-    assert!(read_required_config(root.path()).is_err());
-    let file = root.path().join("not-a-directory");
-    std::fs::write(&file, b"{}").expect("fixture file");
-    assert!(read_required_config(&file).is_err());
-    std::fs::create_dir(root.path().join("config.json")).expect("fixture directory");
-    assert!(read_required_config(root.path()).is_err());
-}
-
-/// Fixed local artifacts preserve exact size limits and contextual I/O errors.
-#[test]
-fn contained_artifacts_enforce_boundaries_and_requiredness() {
+fn generation_defaults_are_bounded_and_regular() {
     let directory = tempfile::tempdir().expect("temporary artifact root");
     let root = directory.path().canonicalize().expect("canonical root");
-    assert_eq!(
-        contained_regular_file(&root, "absent.json", 2, false).unwrap(),
-        None
-    );
-    let error = contained_regular_file(&root, "absent.json", 2, true).unwrap_err();
-    assert!(matches!(error, Error::Io { path, source }
-        if path == root.join("absent.json") && source.kind() == std::io::ErrorKind::NotFound));
-
-    let path = root.join("config.json");
-    std::fs::write(&path, b"{}").expect("bounded fixture");
-    assert_eq!(
-        contained_regular_file(&root, "config.json", 2, true).unwrap(),
-        Some(path.clone())
-    );
-    assert_eq!(
-        read_required_config(&root).unwrap(),
-        (root.clone(), "{}".into())
-    );
-    assert!(
-        matches!(contained_regular_file(&root, "config.json", 1, true).unwrap_err(),
-        Error::Artifact { path: actual, reason }
-        if actual == path && reason == "config.json exceeds the 1-byte limit")
-    );
-
+    assert!(read_generation_config(&root).unwrap().is_none());
     let generation_path = root.join("generation_config.json");
     File::create(&generation_path)
         .unwrap()
@@ -982,30 +947,7 @@ fn contained_artifacts_enforce_boundaries_and_requiredness() {
     assert!(matches!(read_generation_config(&root).unwrap_err(),
         Error::Artifact { path: actual, reason }
         if actual == generation_path && reason == format!("generation_config.json exceeds the {MAX_GENERATION_CONFIG_BYTES}-byte limit")));
-    File::create(&path)
-        .unwrap()
-        .set_len(MAX_CONFIG_BYTES + 1)
-        .unwrap();
-    assert!(matches!(read_required_config(&root).unwrap_err(),
-        Error::Artifact { path: actual, reason }
-        if actual == path && reason == format!("config.json exceeds the {MAX_CONFIG_BYTES}-byte limit")));
-}
-
-/// Artifact type and text decoding errors identify the actual offending path.
-#[test]
-fn required_config_preserves_artifact_type_and_encoding_errors() {
-    let directory = tempfile::tempdir().expect("temporary artifact root");
-    let root = directory.path().canonicalize().expect("canonical root");
-    let missing = root.join("missing-root");
-    assert!(matches!(read_required_config(&missing).unwrap_err(),
-        Error::Io { path, source } if path == missing && source.kind() == std::io::ErrorKind::NotFound));
-    let config_path = root.join("config.json");
-    std::fs::write(&config_path, [0xff]).unwrap();
-    assert!(matches!(read_required_config(&root).unwrap_err(),
-        Error::Io { path, source } if path == config_path && source.kind() == std::io::ErrorKind::InvalidData));
-    assert!(matches!(read_required_config(&config_path).unwrap_err(),
-        Error::Artifact { path, reason } if path == config_path && reason == "model source root must be a directory"));
-    let generation_path = root.join("generation_config.json");
+    std::fs::remove_file(&generation_path).unwrap();
     std::fs::create_dir(&generation_path).unwrap();
     assert!(matches!(read_generation_config(&root).unwrap_err(),
         Error::Artifact { path, reason } if path == generation_path && reason == "generation_config.json must be a regular file"));
@@ -1028,7 +970,7 @@ fn automatic_metadata_resolves_symlinks_without_escaping_model_root() {
         Some(config)
     );
     assert_eq!(
-        read_required_config(&root).unwrap(),
+        read_local_config(&root).unwrap(),
         (root.clone(), "{}".into())
     );
 

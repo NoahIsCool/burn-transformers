@@ -104,7 +104,7 @@
 
 use std::{
     collections::BTreeMap,
-    fmt, fs,
+    fmt,
     path::{Path, PathBuf},
 };
 
@@ -123,7 +123,7 @@ use crate::{
     CausalLmInput, Error, Result,
     architecture::{TokenMask, bool_tensor_from_values},
     checkpoint::{
-        containment::{ContainmentError, read_resolved, resolve_contained},
+        containment::{contained_regular_file, read_bounded},
         gguf::GgufModel,
     },
 };
@@ -156,8 +156,6 @@ const TOKENIZER_FILE: &str = "tokenizer.json";
 const MAX_TOKENIZER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum accepted auxiliary metadata file size in bytes.
 const MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
-/// Reported when the shared containment rule refuses a tokenizer artifact.
-const ESCAPING_SYMLINK: &str = "artifact symlink escapes the canonical tokenizer root";
 /// Marker appended to the final message when it is rendered as an open prefix.
 ///
 /// The same text Hugging Face uses; rendering is cut at its last occurrence.
@@ -1126,7 +1124,8 @@ fn clear_serialized_batch_policy(tokenizer: &mut Tokenizer) -> Result<()> {
 ///
 /// Returns `None` only if the file is absent and not `required`.
 fn read_pipeline(root: &Path, required: bool) -> Result<Option<Tokenizer>> {
-    let Some(path) = contained_file(root, TOKENIZER_FILE, required, MAX_TOKENIZER_BYTES)? else {
+    let Some(path) = contained_regular_file(root, TOKENIZER_FILE, MAX_TOKENIZER_BYTES, required)?
+    else {
         return Ok(None);
     };
     let serialized = read_bounded(&path, MAX_TOKENIZER_BYTES)?;
@@ -1137,88 +1136,15 @@ fn read_pipeline(root: &Path, required: bool) -> Result<Option<Tokenizer>> {
     Ok(Some(tokenizer))
 }
 
-/// Whether nothing, not even a dangling symlink, exists at `path`.
-///
-/// One `lstat` settles the common case of an absent optional artifact, which
-/// `canonicalize` would decide only after resolving every path component.
-/// Dangling and looping symlinks exist here; resolving them reports them.
-fn is_absent(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-}
-
-/// Resolves an artifact path relative to `root` and ensures symlinks cannot escape it.
-///
-/// Links follow the shared containment rule of every checkpoint reader: below
-/// the root or, in a Hugging Face cache snapshot, into its repository's `blobs`.
-/// Returns `None` only for an absent optional artifact; the resolved file
-/// must be a regular file of at most `maximum_bytes`.
-fn contained_file(
-    root: &Path,
-    name: &str,
-    required: bool,
-    maximum_bytes: u64,
-) -> Result<Option<PathBuf>> {
-    let candidate = root.join(name);
-    if !required && is_absent(&candidate) {
-        return Ok(None);
-    }
-    let canonical = match resolve_contained(root, name) {
-        Ok(path) => path,
-        Err(ContainmentError::Unresolved { source, .. })
-            if source.kind() == std::io::ErrorKind::NotFound && !required =>
-        {
-            return Ok(None);
-        }
-        Err(ContainmentError::Unresolved { path, source }) => return Err(Error::io(path, source)),
-        Err(ContainmentError::Escapes { .. }) => {
-            return Err(Error::Artifact {
-                path: candidate,
-                reason: ESCAPING_SYMLINK.into(),
-            });
-        }
-    };
-    let metadata = canonical
-        .metadata()
-        .map_err(|source| Error::io(&canonical, source))?;
-    if !metadata.is_file() {
-        return Err(Error::Artifact {
-            path: canonical,
-            reason: "artifact must be a regular file".into(),
-        });
-    }
-    if metadata.len() > maximum_bytes {
-        return Err(Error::Artifact {
-            path: canonical,
-            reason: format!(
-                "artifact size {} exceeds safety limit {maximum_bytes}",
-                metadata.len()
-            ),
-        });
-    }
-    Ok(Some(canonical))
-}
-
 /// Reads a small optional JSON metadata artifact with contextual errors.
 fn read_optional_json(root: &Path, name: &str) -> Result<Option<Value>> {
-    let Some(path) = contained_file(root, name, false, MAX_METADATA_BYTES)? else {
+    let Some(path) = contained_regular_file(root, name, MAX_METADATA_BYTES, false)? else {
         return Ok(None);
     };
     let bytes = read_bounded(&path, MAX_METADATA_BYTES)?;
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|source| Error::json(path, source))
-}
-
-/// Reads a resolved artifact whole, refusing one that was replaced or grew past its limit.
-fn read_bounded(path: &Path, maximum_bytes: u64) -> Result<Vec<u8>> {
-    let bytes = read_resolved(path, maximum_bytes).map_err(|source| Error::io(path, source))?;
-    if bytes.len() as u64 > maximum_bytes {
-        return Err(Error::Artifact {
-            path: path.to_path_buf(),
-            reason: format!("artifact exceeds safety limit {maximum_bytes} while being read"),
-        });
-    }
-    Ok(bytes)
 }
 
 /// Combines permissive Hugging Face JSON shapes into a stable metadata schema.

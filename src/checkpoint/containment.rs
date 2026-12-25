@@ -23,33 +23,48 @@
 //! each file once under its content hash in `blobs` and fills a snapshot with
 //! links such as `config.json -> ../../blobs/b201d1cd…`. Everything else is
 //! refused: another repository's `blobs`, any absolute or relative link to
-//! somewhere else, a `blobs` folder that is itself a link, and a chain that
-//! leaves the permitted folders even if it later returns to them, because
-//! whoever controls the outside link then chooses the file.
+//! somewhere else, a `blobs` folder that is itself a link, and a chain of links
+//! to files that leaves the permitted folders even if it later returns to them,
+//! because whoever controls the outside link then chooses the file.
 //!
-//! Because folders are canonicalized before they are compared, `..` inside a
-//! link target needs no special treatment: only where it leads matters. For
-//! the same reason a snapshot reached through a link (a cache moved to another
-//! disk, say) works, since `root` is then the real folder.
+//! Links to *folders* are followed by the operating system, and only the folder
+//! that they lead to is compared. So `..` inside a link target needs no special
+//! treatment, and a snapshot reached through a link (a cache moved to another
+//! disk, say) works, since `root` is then the real folder. It also means that
+//! links to folders may pass through other places: with `weights ->
+//! /elsewhere/link` and `/elsewhere/link -> <root>/real`, the name
+//! `weights/part` is accepted as `<root>/real/part`. Such a link can only
+//! choose among files that the model folder may use anyway.
 //!
 //! # Time of check, time of use
 //!
 //! The result is the canonical path of a file that was not a link when it was
-//! inspected. [`open_resolved`] opens that path and refuses it if the entry
-//! has become a link or another file in between, and [`reopen_contained`]
-//! repeats the whole rule for a file that an earlier pass resolved (weights
-//! are inventoried first and read later), so a link that is swapped after
-//! validation cannot redirect a read.
+//! inspected. [`open_resolved`] opens that path and refuses it if the entry has
+//! become a link or another file in between, or if the path no longer is
+//! canonical because one of its folders has become a link. [`reopen_contained`]
+//! repeats the whole rule for a file that an earlier pass resolved (weights are
+//! inventoried first and read later). A link that is swapped after validation
+//! therefore does not redirect a read.
+//!
+//! These checks look at a path several times, because the standard library
+//! cannot open a file relative to a folder that is already open. They do not
+//! protect a folder against a program that may write to it and exchanges the
+//! same entry back and forth between two of these looks.
 //!
 //! # Readers
 //!
 //! | reader | files |
 //! | --- | --- |
 //! | `models::auto` | `config.json`, `generation_config.json`, the tokenizer probe |
+//! | `Qwen3_5BackboneRecipe` | `config.json` |
 //! | [`discover_checkpoint`](super::discover_checkpoint) | shard index, shards, pinned control files |
+//! | [`GgufModel`](super::gguf::GgufModel) | `.gguf` files, when their headers and when their payloads are read |
 //! | [`LocalShardSource`](super::LocalShardSource) | every shard again, when its payloads are read |
 //! | `quantization::provenance` | every shard again, when it is hashed |
 //! | `LocalTokenizer` | `tokenizer.json`, its metadata files, chat templates |
+//!
+//! Readers of a whole file with a fixed name use [`contained_regular_file`] and
+//! [`read_bounded`], which add the check of type and size.
 
 use std::{
     fs::{self, File, Metadata},
@@ -58,6 +73,7 @@ use std::{
 };
 
 use super::hub::enclosing_snapshot;
+use crate::Error;
 
 /// Links followed for one name before resolution gives up.
 ///
@@ -89,6 +105,17 @@ impl ContainmentError {
         Self::Unresolved {
             path: path.to_path_buf(),
             source,
+        }
+    }
+
+    /// Reports the failure for the file or folder `name` of a model folder.
+    pub(crate) fn into_error(self, name: &str) -> Error {
+        match self {
+            Self::Unresolved { path, source } => Error::io(path, source),
+            Self::Escapes { location } => Error::Artifact {
+                path: location,
+                reason: format!("{name} resolves outside the model source root"),
+            },
         }
     }
 }
@@ -143,6 +170,15 @@ pub(crate) fn resolve_contained(
     // Missing files and loops fail here, so the walk below follows a finite chain.
     let resolved = fs::canonicalize(&requested)
         .map_err(|source| ContainmentError::unresolved(&requested, source))?;
+    follow(root, requested, resolved)
+}
+
+/// Visits every location on the way from `requested` to `resolved`.
+///
+/// `resolved` is what the operating system made of the same path before. A
+/// walk that ends elsewhere met a link that was exchanged in the meantime, so
+/// it is an error.
+fn follow(root: &Path, requested: PathBuf, resolved: PathBuf) -> Result<PathBuf, ContainmentError> {
     let area = PermittedArea::of(root);
     let mut step = requested;
     for _ in 0..=MAX_LINKS {
@@ -236,26 +272,46 @@ impl OpenFault {
 
 /// Opens the canonical path of a resolved file, refusing a link or a replaced file.
 ///
-/// The entry is inspected without following links and compared with the opened
-/// handle (device and inode, where the platform has them), so a path that is
-/// turned into a link between resolution and opening is refused.
+/// The entry is inspected without following links, so that a link, a folder,
+/// and a named pipe (whose opening would wait for a writer) are refused before
+/// they are opened. The opened file must then be the inspected one.
 pub(crate) fn open_resolved(path: &Path) -> Result<(File, Metadata), OpenFault> {
+    let inspected = inspect(path)?;
+    open_inspected(path, &inspected)
+}
+
+/// Describes the entry at `path`, which must be a regular file and no link.
+fn inspect(path: &Path) -> Result<Metadata, OpenFault> {
     let entry = fs::symlink_metadata(path).map_err(OpenFault::Inspect)?;
-    if entry.file_type().is_symlink() || !entry.is_file() {
+    // A link is not a regular file, so this refuses it as well.
+    if !entry.is_file() {
         return Err(OpenFault::NotRegular);
     }
+    Ok(entry)
+}
+
+/// Opens the file at the canonical `path`, which must be the inspected one.
+///
+/// Neither the inspection nor the opening notices a folder of the path that has
+/// become a link, because the operating system follows it both times. Then the
+/// path is no longer canonical, which the last check finds.
+fn open_inspected(path: &Path, inspected: &Metadata) -> Result<(File, Metadata), OpenFault> {
     let file = File::open(path).map_err(OpenFault::Open)?;
     let opened = file.metadata().map_err(OpenFault::InspectOpened)?;
     if !opened.is_file() {
         return Err(OpenFault::OpenedNotRegular);
     }
-    if !same_file(&entry, &opened) {
+    let canonical = fs::canonicalize(path).is_ok_and(|now| now == path);
+    if !canonical || !same_file(inspected, &opened) {
         return Err(OpenFault::Replaced);
     }
     Ok((file, opened))
 }
 
 /// Whether two metadata records describe one file: equal device and inode numbers.
+///
+/// A file system may give the number of a deleted file to a new one. That file
+/// then counts as the old one, like a file whose contents were changed.
 #[cfg(unix)]
 fn same_file(inspected: &Metadata, opened: &Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -279,6 +335,71 @@ pub(crate) fn read_resolved(path: &Path, maximum_bytes: u64) -> io::Result<Vec<u
     bytes.try_reserve(usize::try_from(expected).unwrap_or(0))?;
     file.take(maximum_bytes.saturating_add(1))
         .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+// Whole files with a fixed name: configuration, tokenizer, and template files.
+
+/// Resolves the file `name` of a model folder and checks its type and size.
+///
+/// Returns the canonical path, or `None` if the file is absent and not
+/// `required`. A link that leads nowhere counts as absent, like a missing file.
+/// Every reader of a whole file starts here, so that all of them refuse the
+/// same links, folders, named pipes, and sizes with the same words.
+///
+/// # Errors
+///
+/// [`Error::Artifact`] names the location that is not permitted, or the file
+/// that is not regular or longer than `maximum_bytes`; [`Error::Io`] reports
+/// what the operating system could not resolve.
+pub(crate) fn contained_regular_file(
+    root: &Path,
+    name: &str,
+    maximum_bytes: u64,
+    required: bool,
+) -> crate::Result<Option<PathBuf>> {
+    // One look settles the common case of an absent optional file. A link that
+    // leads nowhere does exist, so resolving it decides.
+    if !required && is_absent(&root.join(name)) {
+        return Ok(None);
+    }
+    let root = fs::canonicalize(root).map_err(|source| Error::io(root, source))?;
+    let path = match resolve_contained(&root, name) {
+        Ok(path) => path,
+        Err(ContainmentError::Unresolved { source, .. })
+            if source.kind() == io::ErrorKind::NotFound && !required =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into_error(name)),
+    };
+    let metadata = fs::metadata(&path).map_err(|source| Error::io(&path, source))?;
+    let reason = if !metadata.is_file() {
+        format!("{name} must be a regular file")
+    } else if metadata.len() > maximum_bytes {
+        format!("{name} exceeds the {maximum_bytes}-byte limit")
+    } else {
+        return Ok(Some(path));
+    };
+    Err(Error::Artifact { path, reason })
+}
+
+/// Whether nothing, not even a link that leads nowhere, exists at `path`.
+fn is_absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Reads a file that [`contained_regular_file`] returned, under the same limit.
+///
+/// The size is checked again because the file may have grown since then.
+pub(crate) fn read_bounded(path: &Path, maximum_bytes: u64) -> crate::Result<Vec<u8>> {
+    let bytes = read_resolved(path, maximum_bytes).map_err(|source| Error::io(path, source))?;
+    if bytes.len() as u64 > maximum_bytes {
+        return Err(Error::Artifact {
+            path: path.to_path_buf(),
+            reason: format!("the file exceeds the {maximum_bytes}-byte limit while being read"),
+        });
+    }
     Ok(bytes)
 }
 

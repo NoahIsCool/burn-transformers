@@ -90,10 +90,10 @@ use std::{
 
 use serde_json::Value;
 
-use super::{ESCAPING_SYMLINK, MAX_METADATA_BYTES, contained_file};
+use super::MAX_METADATA_BYTES;
 use crate::{
     Error, Result,
-    checkpoint::containment::{ContainmentError, read_resolved, resolve_contained},
+    checkpoint::containment::{contained_regular_file, read_resolved, resolve_contained},
 };
 
 /// Name of the template a scalar config entry or `chat_template.jinja` defines.
@@ -206,7 +206,7 @@ fn template_file(root: &Path, relative: &str, maximum_bytes: u64) -> Result<Opti
     // Like `os.path.isfile`, `Path::is_file` follows symlinks and is false
     // whenever `stat` fails.
     if root.join(relative).is_file() {
-        contained_file(root, relative, true, maximum_bytes)
+        contained_regular_file(root, relative, maximum_bytes, true)
     } else {
         Ok(None)
     }
@@ -221,20 +221,13 @@ fn template_file(root: &Path, relative: &str, maximum_bytes: u64) -> Result<Opti
 /// entries may end in `.jinja`, counting entries later skipped, so that the
 /// number of paths probed stays bounded too.
 fn additional_template_entries(root: &Path, maximum: usize) -> Result<Vec<OsString>> {
-    let candidate = root.join(ADDITIONAL_TEMPLATE_DIRECTORY);
     // Like `Path.is_dir()`, `Path::is_dir` follows symlinks and is false when
     // `stat` fails.
-    if !candidate.is_dir() {
+    if !root.join(ADDITIONAL_TEMPLATE_DIRECTORY).is_dir() {
         return Ok(Vec::new());
     }
-    let directory =
-        resolve_contained(root, ADDITIONAL_TEMPLATE_DIRECTORY).map_err(|error| match error {
-            ContainmentError::Unresolved { path, source } => Error::io(path, source),
-            ContainmentError::Escapes { .. } => Error::Artifact {
-                path: candidate,
-                reason: ESCAPING_SYMLINK.into(),
-            },
-        })?;
+    let directory = resolve_contained(root, ADDITIONAL_TEMPLATE_DIRECTORY)
+        .map_err(|error| error.into_error(ADDITIONAL_TEMPLATE_DIRECTORY))?;
     let entries = fs::read_dir(&directory).map_err(|source| Error::io(&directory, source))?;
     let mut file_names = Vec::new();
     for entry in entries {

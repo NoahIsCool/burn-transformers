@@ -44,7 +44,6 @@
 use std::{
     borrow::Cow,
     collections::BTreeMap,
-    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -57,7 +56,7 @@ use crate::{
     checkpoint::{
         ArtifactSelection, CheckpointManifest, EnclosingSnapshot, ExecutionOutcome, LoadOptions,
         LoadPlan, TensorSink,
-        containment::{ContainmentError, read_resolved, resolve_contained},
+        containment::{contained_regular_file, read_bounded},
         enclosing_snapshot, execute_local_load_plan,
         gguf::GgufModel,
         quantization::{
@@ -74,7 +73,7 @@ use super::{
     family::{CausalFamily, PlannedCheckpoint},
 };
 use crate::models::{
-    config::{ModelConfig, TokenIds},
+    config::{ModelConfig, TokenIds, local::read_local_config},
     t5::{T5CheckpointLoadError, T5Config, T5ForConditionalGeneration},
 };
 use burn::tensor::backend::Backend;
@@ -85,8 +84,6 @@ mod report; // Verified reporting rules for unapplied generation defaults.
 use gguf::GgufSelection;
 use report::{reported_min_new_tokens, reported_no_repeat_ngram, single_token};
 
-/// Maximum accepted architecture JSON size, in bytes, before and after reading.
-const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum accepted generation-default JSON size, in bytes, before and after reading.
 const MAX_GENERATION_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -183,7 +180,7 @@ impl<B: Backend> AutoCausalLm<B> {
         let (root, json, options) = match &selection {
             Some(gguf) => (gguf.root.clone(), gguf.config.clone(), &gguf.options),
             None => {
-                let (root, json) = read_required_config(root.as_ref())?;
+                let (root, json) = read_local_config(root.as_ref())?;
                 (root, json, options)
             }
         };
@@ -361,7 +358,7 @@ impl<B: Backend> AutoSeq2SeqLm<B> {
                 reason: "encoder-decoder models cannot be imported from GGUF".into(),
             });
         }
-        let (root, json) = read_required_config(root.as_ref())?;
+        let (root, json) = read_local_config(root.as_ref())?;
         let options = &*with_snapshot_identity(&root, options);
         let model_type = detect_model_type(&json)?;
         if model_type != "t5" {
@@ -455,37 +452,6 @@ fn source_metadata(
 }
 
 // Contained artifact discovery and generation-default normalization.
-
-/// Reads a required bounded `config.json` and returns its canonical root.
-fn read_required_config(root: &Path) -> Result<(PathBuf, String)> {
-    let root = root
-        .canonicalize()
-        .map_err(|source| Error::io(root, source))?;
-    if !root.is_dir() {
-        return Err(Error::Artifact {
-            path: root,
-            reason: "model source root must be a directory".into(),
-        });
-    }
-    let path =
-        contained_regular_file(&root, "config.json", MAX_CONFIG_BYTES, true)?.ok_or_else(|| {
-            Error::Artifact {
-                path: root.join("config.json"),
-                reason: "required config.json was not resolved".into(),
-            }
-        })?;
-    let bytes =
-        read_resolved(&path, MAX_CONFIG_BYTES).map_err(|source| Error::io(&path, source))?;
-    if bytes.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(Error::Artifact {
-            path,
-            reason: format!("config exceeds {MAX_CONFIG_BYTES} bytes while being read"),
-        });
-    }
-    let json = String::from_utf8(bytes)
-        .map_err(|error| Error::io(&path, io::Error::new(io::ErrorKind::InvalidData, error)))?;
-    Ok((root, json))
-}
 
 /// Loads a tokenizer only when both its feature and primary artifact are present.
 #[cfg(feature = "tokenizers")]
@@ -893,63 +859,10 @@ fn read_generation_config(root: &Path) -> Result<Option<LocalGenerationConfig>> 
     else {
         return Ok(None);
     };
-    let bytes = read_resolved(&path, MAX_GENERATION_CONFIG_BYTES)
-        .map_err(|source| Error::io(&path, source))?;
-    if bytes.len() as u64 > MAX_GENERATION_CONFIG_BYTES {
-        return Err(Error::Artifact {
-            path,
-            reason: format!(
-                "generation config exceeds {MAX_GENERATION_CONFIG_BYTES} bytes while being read"
-            ),
-        });
-    }
+    let bytes = read_bounded(&path, MAX_GENERATION_CONFIG_BYTES)?;
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|source| Error::json(path, source))
-}
-
-/// Resolves one fixed child path and enforces containment, type, and byte limits.
-///
-/// Links follow the shared containment rule of every checkpoint reader: below
-/// the root or, in a Hugging Face cache snapshot, into its repository's `blobs`.
-fn contained_regular_file(
-    root: &Path,
-    name: &str,
-    max_bytes: u64,
-    required: bool,
-) -> Result<Option<PathBuf>> {
-    let canonical_root = root
-        .canonicalize()
-        .map_err(|source| Error::io(root, source))?;
-    let path = match resolve_contained(&canonical_root, name) {
-        Ok(path) => path,
-        Err(ContainmentError::Unresolved { source, .. })
-            if source.kind() == io::ErrorKind::NotFound && !required =>
-        {
-            return Ok(None);
-        }
-        Err(ContainmentError::Unresolved { path, source }) => return Err(Error::io(path, source)),
-        Err(ContainmentError::Escapes { location }) => {
-            return Err(Error::Artifact {
-                path: location,
-                reason: format!("{name} resolves outside the model source root"),
-            });
-        }
-    };
-    let metadata = fs::metadata(&path).map_err(|source| Error::io(&path, source))?;
-    if !metadata.is_file() {
-        return Err(Error::Artifact {
-            path,
-            reason: format!("{name} must be a regular file"),
-        });
-    }
-    if metadata.len() > max_bytes {
-        return Err(Error::Artifact {
-            path,
-            reason: format!("{name} exceeds the {max_bytes}-byte limit"),
-        });
-    }
-    Ok(Some(path))
 }
 
 /// Converts and canonicalizes a scalar-or-vector token field.

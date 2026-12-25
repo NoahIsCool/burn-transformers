@@ -104,6 +104,23 @@ fn home_references_are_expanded_and_other_shell_syntax_is_refused() {
     }
 }
 
+/// A reference wins over a folder with its name, and only commits are folders.
+#[test]
+fn folders_do_not_stand_in_for_references() {
+    let (directory, cache) = fixture();
+    let snapshots = directory.path().join("models--org--model-1.5_B/snapshots");
+    for name in ["main", "refs/pr/4"] {
+        fs::create_dir_all(snapshots.join(name)).unwrap();
+    }
+    for revision in [None, Some("main")] {
+        let snapshot = cache.snapshot("org/model-1.5_B", revision).unwrap();
+        assert_eq!(snapshot.revision(), COMMIT);
+        assert_eq!(snapshot.path(), snapshots.join(COMMIT));
+    }
+    let missing = cache.snapshot("org/model-1.5_B", Some("refs/pr/4"));
+    assert!(matches!(missing, Err(Error::Artifact { .. })));
+}
+
 /// Branches, pull-request references, and commits lead to their snapshot.
 #[test]
 fn references_and_commits_resolve_to_snapshot_folders() {
