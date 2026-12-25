@@ -197,8 +197,9 @@ let (model, report) = policy.apply(model)?;
   components, as an exact parameter path or a module prefix; the last
   matching override wins.
 - Names are checked before anything changes: an override that matches no
-  parameter, or a residual projection that names no `Linear` field, is an
-  error rather than a silently skipped rule.
+  parameter, or a residual projection that names no linear layer (Burn's
+  `Linear` or this crate's `Projection`), is an error rather than a silently
+  skipped rule.
 - Replaced values keep their parameter identity, dtype, device, trainability,
   and save/load mapper, so records and optimizers see the same parameters;
   tied parameters receive one shared tensor; packed quantized parameters are

@@ -2,9 +2,10 @@
 
 ## Reading scores and patterns
 
-Attention patterns take memory proportional to the square of the sequence length,
-and fast kernels never build them as a whole. Most layers therefore compute the full
-pattern only when you want it:
+Attention patterns take memory proportional to the square of the sequence length, and
+the default kernels do not hand them out. On the CPU, they work through a long text in
+small pieces. On Metal and CUDA, they compute the full scores of a layer and then drop
+them. Most layers therefore return the pattern only when you want it:
 
 - **Checkpoints of the Llama family and Gemma** need no setting, and neither do the
   [attention parts](./custom-modules.md#ready-made-parts) in blocks of your own. Hook
