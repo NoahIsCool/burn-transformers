@@ -175,6 +175,16 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `CausalLanguageModel::new_decode_state_for` and
   `Seq2SeqLanguageModel::new_decode_state_for` size a decode state from its
   `CacheConfig` alone.
+- Hugging Face cache: `load_local` opens a snapshot folder of the cache, whose
+  files are links into `blobs`, and `checkpoint::HubCache` finds it by the name
+  of the model without a network. Every reader follows the same rule: a link may
+  lead into the `blobs` of the same model, and to nothing else outside of the
+  folder.
+- GGUF: `AutoCausalLm::load_local` also loads a GGUF file, split or not, for 14
+  architectures and 17 block types, with its tokenizer, chat template, and
+  defaults for sampling (`checkpoint::gguf`). `LoadReport::gguf` tells the origin
+  of the weights and names every setting that the file does not hold and the
+  import had to assume. Example: `gguf_inspect`.
 - Errors: `Error::CacheConfig` and `Error::Rope`, so `?` works on
   `CacheConfig::new` and `RopeConfig::new`; `Error::CheckpointPlan`, with a
   `From<CheckpointError>` conversion, for discovery and planning failures, and
@@ -730,6 +740,9 @@ code written against unreleased sources.
 - Chat templates: the renderer reads `\r\n` and `\r` in template source as
   `\n`, as Jinja2 does, and keeps the newline right after `{% raw %}`, which
   Jinja2 does not trim and MiniJinja did.
+- `Qwen3_5BackboneRecipe` reads `config.json` under the same rule for links as
+  `load_local`. It followed a link to any file, and a named pipe in place of the
+  file blocked it forever.
 - Packaging: the source archive now includes `verus/*.rs` and
   `verus/README.md`, which `tests/verus_harness.rs` reads, so `cargo test`
   passes from the extracted archive (all three Verus structure tests failed

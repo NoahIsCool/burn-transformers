@@ -1,4 +1,7 @@
-//! Safe, bounded discovery and planning for local SafeTensors checkpoints.
+//! Safe, bounded discovery and planning for local checkpoints.
+//!
+//! Checkpoints are SafeTensors files, described below, or a model in the format
+//! of llama.cpp, whose import has its [own documentation](gguf).
 //!
 //! Model repositories are input data, not trusted code. In particular, a Hugging
 //! Face shard index controls filenames and tensor names. This module therefore
@@ -16,6 +19,15 @@
 //! [`burn::tensor::TensorData`] into an architecture-owned [`TensorSink`]. That
 //! separation makes malformed artifacts fail before expensive model allocations
 //! occur and avoids staging the complete checkpoint in host memory.
+//!
+//! # Where a checkpoint may live
+//!
+//! A checkpoint root is any local folder, including a snapshot folder of the
+//! Hugging Face cache, which [`HubCache`] finds by repository name. All readers
+//! share one rule for symbolic links: they may lead anywhere below the root
+//! and, in a cache snapshot (`models--…/snapshots/<commit>`), to a file in the
+//! `blobs` folder of the same `models--…` folder. Any other target is
+//! [`CheckpointError::PathEscapesRoot`].
 //!
 //! # Loading a concrete family
 //!
@@ -75,9 +87,12 @@
 pub(crate) mod accounting;
 mod artifact;
 mod budget;
+pub(crate) mod containment;
 mod dtype;
 mod error;
+pub mod gguf;
 mod hazard;
+mod hub;
 mod layout;
 mod lexical;
 mod mapping;
@@ -88,15 +103,17 @@ pub mod quantization;
 mod report;
 mod runtime;
 
-pub(crate) use artifact::discover_checkpoint_with_index_total_size_policy;
 pub use artifact::{
     ArtifactSource, CheckpointManifest, ResolvedIndexTensorAlias, ShardInventory, TensorInventory,
     discover_checkpoint,
 };
+pub(crate) use artifact::{automatic_gguf, discover_checkpoint_with_index_total_size_policy};
 pub(crate) use budget::require_source_tensors;
 pub use dtype::TensorDType;
 pub use error::{CheckpointError, Result};
 pub use hazard::{RangeHazard, RangeHazardPolicy, check_range_hazards};
+pub(crate) use hub::{EnclosingSnapshot, enclosing_snapshot};
+pub use hub::{HubCache, HubSnapshot};
 pub(crate) use mapping::build_load_plan_with_index_total_size_policy;
 pub use mapping::{
     ExpectedTensor, KeyMatcher, LoadPlan, MappingPlan, PlannedSource, PlannedTensor,
@@ -108,8 +125,8 @@ pub use options::{
     LoadOptions,
 };
 pub use report::{
-    AliasRecord, CheckpointEquivalenceRecord, DTypeConversion, LoadReport, MemoryEstimate,
-    QuantizationRecord, TransformRecord,
+    AliasRecord, CheckpointEquivalenceRecord, DTypeConversion, GgufRecord, GgufStorageRecord,
+    LoadReport, MemoryEstimate, QuantizationRecord, TransformRecord,
 };
 #[cfg(test)]
 pub(crate) use runtime::packed_sink_support;

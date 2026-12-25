@@ -33,7 +33,9 @@ use super::{
     BurnpackStagingStats, QuantizationEligibility, QuantizationError, QuantizationExclusion,
     QuantizedBurnpackSession, QuantizedTensorMetadata, SourceFloatDType, WeightQuantizationConfig,
     classify_weight_for_quantization,
-    provenance::{ProvenanceExecutionStats, hash_local_checkpoint_provenance_audited},
+    provenance::{
+        ProvenanceExecutionStats, hash_local_checkpoint_provenance_audited, require_safetensors,
+    },
 };
 use crate::checkpoint::{
     CheckpointError, CheckpointManifest, ExecutionFailureCause, ExecutionStats, LoadPlan,
@@ -302,6 +304,9 @@ pub type CheckpointQuantizationResult<T> =
 /// create-only and atomic; every error leaves `output_path` absent or preserves a
 /// file that already existed before this call.
 ///
+/// Only a SafeTensors checkpoint can have a sidecar. A GGUF model is refused
+/// with [`QuantizationError::GgufCheckpoint`] before any of it is read.
+///
 /// Provenance requires two complete sequential reads of every source shard. This
 /// adds bounded-I/O work to offline conversion and prevents publication when an
 /// ordinary persistent checkpoint modification spans execution. It is not a
@@ -334,6 +339,20 @@ fn quantize_with_post_execution_hook(
     let output_path = output_path.to_path_buf();
     let mut report = plan.report.without_progress();
     let mut provenance_stats = ProvenanceExecutionStats::default();
+    if let Err(cause) = require_safetensors(manifest) {
+        return Err(conversion_failure(
+            output_path,
+            None,
+            CheckpointQuantizationFailureCause::Quantization(cause),
+            CheckpointQuantizationProgress {
+                report,
+                execution: ExecutionStats::default(),
+                staging: BurnpackStagingStats::default(),
+                excluded: Vec::new(),
+                provenance: provenance_stats,
+            },
+        ));
+    }
     if options.unaligned == UnalignedMatrixPolicy::Reject
         && let Some(target) = first_unaligned_target(plan, options.weights)
     {

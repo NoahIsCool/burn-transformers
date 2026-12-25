@@ -169,6 +169,19 @@ the earlier records stay byte-identical, and
 decision record's verdict, figures, quotes, and identities. It promotes no
 checkpoint.
 
+The [GGUF import record](gguf-import-20261224.json) compares models imported
+from GGUF files with the checkpoints that they were made from and with
+llama.cpp at commit `f863e43`: logits of SmolLM-135M, Qwen3.5-0.8B, and
+gemma-2-2b-it, with every block type that the import decodes except F64, token
+IDs from the tokenizers of 24 files, the load plans of 41 published files whose
+headers were read, and the time to load a file of 2 GB. It names the files by
+digest and says what was not measured. It also shows that llama.cpp's default
+path for the CPU is no reference for quantized files, because it rounds the
+activations. After the last changes to the import, the part `repeated` compares
+SmolLM-135M, the F16 file of Qwen3.5-0.8B, 17 tokenizers, and 48 headers again.
+`scripts/tests/test_gguf_import_record.py` checks it against the tests that it
+names and the text that quotes it. It promotes no checkpoint.
+
 The [CUDA record](cuda-l40s-20261224.json) holds the first recorded runs on
 NVIDIA GPUs: every CUDA suite and the real-checkpoint gates of `f05357cc` on an
 L40S, its F32 gates on a Tesla V100, and the diagnosis of four half-precision

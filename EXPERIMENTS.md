@@ -38,6 +38,101 @@ frozen Qwen adapters and native Burn Learner integration. The
 [paper examples](examples/README.md) include actual training and retained
 published-checkpoint measurements.
 
+## Load a model you already have
+
+`AutoCausalLm::load_local` reads a folder with `config.json`, SafeTensors
+weights, and `tokenizer.json`; it downloads nothing. A model that `hf download`,
+Transformers, or vLLM fetched needs no copy: find it by name in the Hugging Face
+cache and load it in place.
+
+```rust
+use burn::backend::Flex;
+use transformers::{
+    AutoCausalLm, AutoLoadOptions, LoadedModel, Result, checkpoint::HubCache,
+};
+
+fn load_from_cache() -> Result<LoadedModel<AutoCausalLm<Flex>>> {
+    // `None` means the `main` branch; a tag, `refs/pr/3`, or a commit also works.
+    let snapshot = HubCache::from_env()?.snapshot("google/gemma-2-2b-it", None)?;
+    let device = Default::default();
+    let loaded = AutoCausalLm::load_local(&snapshot, &AutoLoadOptions::default(), &device)?;
+    // Keep the exact commit with your results.
+    println!("{:?} at {:?}", loaded.source().repository(), loaded.source().revision());
+    Ok(loaded)
+}
+```
+
+`HubCache::from_env` honors `HF_HUB_CACHE`, `HF_HOME`, and `XDG_CACHE_HOME`
+like the Python tools; `HubCache::at(folder)` uses another cache. A cached
+model's files are links into the `blobs` folder of the same `models--…` folder.
+That is the only place outside the model folder to which links may lead: a link
+to anywhere else is an error that names its target.
+
+### Load a GGUF file
+
+The same call opens a model that was converted for llama.cpp. Pass a `.gguf`
+file, any part of a split model, or a folder that contains exactly one model:
+
+```rust
+use burn::backend::Flex;
+use transformers::{
+    AutoCausalLm, AutoLoadOptions, LoadedModel, Result, checkpoint::HubCache,
+};
+
+fn load_gguf() -> Result<LoadedModel<AutoCausalLm<Flex>>> {
+    let snapshot = HubCache::from_env()?.snapshot("ggml-org/SmolLM3-3B-GGUF", None)?;
+    let file = snapshot.path().join("SmolLM3-Q4_K_M.gguf");
+    let device = Default::default();
+    let loaded = AutoCausalLm::load_local(&file, &AutoLoadOptions::default(), &device)?;
+    // Keep with your results what the weights are: here, blocks of about 4 bits.
+    if let Some(origin) = &loaded.load_report().gguf {
+        for storage in &origin.storage {
+            println!("{} tensors in {}", storage.tensors, storage.tensor_type);
+        }
+        // Settings that the file does not hold, with the values used instead.
+        println!("assumed: {:?}", origin.assumed);
+    }
+    Ok(loaded)
+}
+```
+
+You get a model of the same type as from the SafeTensors checkpoint, with the
+same parameter names and activation points, so every experiment in this guide
+runs unchanged. The import reverses what the converter did, such as reordered
+query and key rows, shifted Gemma norms, and merged experts. Configuration,
+tokenizer, chat template, and defaults for sampling also come from the file. The
+documentation of `checkpoint::gguf` lists the architectures and block types; a
+feature that the model here cannot represent is an error that names it.
+
+Keep five things in mind:
+
+- **Quantized weights are other weights.** Blocks are decoded exactly, but they
+  are not the published numbers, and activations differ from those of the
+  original checkpoint. For statements about the published model use SafeTensors,
+  or a file whose report lists only `f32`, `f16`, or `bf16`.
+- **Files leave settings out.** llama.cpp's converter drops what llama.cpp takes
+  for granted, for example the activation function, or that a Mistral, Qwen, or
+  SmolLM3 model only attends to a sliding window. The import assumes the same
+  values and lists them in `assumed`. Compare them with the `config.json` of the
+  original: Mistral 7B v0.1 attends to the last 4,096 tokens, but its import to
+  all, so for longer texts they are different models.
+- **Nothing stays packed.** The decoded model needs the memory of the original:
+  in F32 about seven times the size of a 4-bit file. Set `dtype_policy` in
+  `AutoLoadOptions::checkpoint` to `DTypePolicy::Cast(TensorDType::F16)` to halve
+  that on a backend that computes in F16.
+- **The tokenizer is rebuilt.** A file only names the rules that split a text. If
+  the name is unknown, the error says so. The flags `lstrip`, `rstrip`,
+  `single_word`, and `normalized` of added tokens are not in the file at all, so
+  a tokenizer that uses them gives other token IDs for some texts. In both cases
+  put the original `tokenizer.json` next to the file, or set
+  `load_tokenizer: false` and pass token IDs.
+- **Generation may stop earlier.** It ends at every token that ends it in
+  llama.cpp. These can be more than the original names, among them `</s>` where a
+  vocabulary has that text. `generation` in `AutoLoadOptions` replaces them.
+
+To see what a file contains and what its import would assume, without loading
+it, run `cargo run --release --example gguf_inspect -- MODEL.gguf`.
+
 ## One experiment, any model
 
 Three traits make an experiment independent of the model family:

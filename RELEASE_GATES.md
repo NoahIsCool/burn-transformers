@@ -249,15 +249,17 @@ CI runs the same gate on every push and pull request that changes `src/`,
 `verus/`, the gate, or the workflow. A proof change that alters a count must
 update the table in the same commit.
 
-**Fuzzing.** Run bounded campaigns for all twelve targets listed in
+**Fuzzing.** Run bounded campaigns for all fourteen targets listed in
 [fuzz/README.md](fuzz/README.md): `configuration`, `index_artifacts`,
 `masks_positions`, `cache_transactions`, `generation`,
 `experiment_interfaces`, `logits_processing`, `chat_templates`,
-`rope_parameters`, `safetensors_headers`, `attention_connectivity`, and
-`modular_specs`. The campaigns recorded in [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md)
-for the seven targets added or extended after v0.1 ran without a sanitizer,
-because the nightly AddressSanitizer runtime deadlocks on macOS 27; their
-sanitizer requirement stays open until they run on a host where it works.
+`rope_parameters`, `safetensors_headers`, `gguf_headers`, `gguf_imports`,
+`attention_connectivity`, and `modular_specs`. The two GGUF targets have run with
+AddressSanitizer, on Linux. The campaigns recorded in
+[fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) for the seven targets added or extended
+after v0.1 ran without a sanitizer, because the nightly AddressSanitizer runtime
+deadlocks on macOS 27; their sanitizer requirement stays open until they run on a
+host where it works.
 Open findings are kept as ignored reproducers
 (`cargo test --manifest-path fuzz/Cargo.toml --lib -- --ignored`).
 
@@ -564,6 +566,49 @@ same local directories, by:
 python3 -I scripts/generate_tokenization_goldens.py --check src/tokenization_tests.rs
 python3 -I scripts/generate_diffllama_reference.py --check src/attention/differential_tests.rs
 ```
+
+### GGUF import
+
+Three generators make the goldens of the GGUF import with llama.cpp at commit
+`f863e4313525bee97d44bd79749cb347f129d511`: decoded blocks from its numpy
+decoder, and one tiny model for every architecture and one toy vocabulary for
+every kind of tokenizer from its converter. The last two also need the pinned
+Transformers release. `--check` compares the committed files with a local
+checkout:
+
+```sh
+python3 -I scripts/generate_gguf_block_goldens.py --gguf-py LLAMA_CPP/gguf-py \
+    --output tests/fixtures/gguf_blocks.json --check
+python3 -I scripts/generate_gguf_model_goldens.py --llama-cpp LLAMA_CPP \
+    --output tests/fixtures/gguf_models --check
+python3 -I scripts/generate_gguf_model_goldens.py --llama-cpp LLAMA_CPP \
+    --output tests/fixtures/gguf_models --sweep
+python3 -I scripts/generate_gguf_tokenizer_goldens.py --llama-cpp LLAMA_CPP --check
+```
+
+`tests/gguf_models.rs` and `tests/gguf_tokenizers.rs` compare the imports with
+them in the ordinary test run. Ignored tests need real files, which environment
+variables name:
+
+| Test | Variables | Requirement |
+| --- | --- | --- |
+| `f32_files_reproduce_the_original_logits_exactly` | `TRANSFORMERS_GGUF_ORIGINAL_DIR`, `TRANSFORMERS_GGUF_F32` | logits bitwise equal to those of the original checkpoint |
+| `f16_files_equal_the_original_in_half_precision` | `TRANSFORMERS_GGUF_ORIGINAL_DIR`, `TRANSFORMERS_GGUF_F16` | logits bitwise equal to those of the original cast to F16 |
+| `quantized_files_reproduce_the_logits_of_llama_cpp` | `TRANSFORMERS_GGUF_QUANTIZED`, `TRANSFORMERS_GGUF_LLAMA_CPP_LOGITS` | logits within `1e-3`, the F32 bound for real checkpoints on Flex |
+| `loading_times_are_reported` | `TRANSFORMERS_GGUF_TIMED` | prints the time to load a file |
+| `a_real_tokenizer_agrees_with_its_original` | `TRANSFORMERS_GGUF_FILE`, `TRANSFORMERS_GGUF_ORIGINAL_DIR` | token IDs equal to those of the original `tokenizer.json` |
+| `real_files_are_accounted_for` | `TRANSFORMERS_GGUF_FOLDER` | every file below the folder has a strict load plan and a tokenizer, or an architecture that is not supported |
+
+```sh
+cargo test --release --locked --features tokenizers --test gguf_artifacts \
+    --test gguf_tokenizers -- --ignored --nocapture TEST
+cargo test --release --locked --features tokenizers --lib \
+    real_files_are_accounted_for -- --ignored --nocapture
+```
+
+`scripts/llama_cpp_logits.cpp` writes the reference of the third test. It is
+compiled against a local llama.cpp at the pinned commit; the command and the
+conditions that make llama.cpp compute in F32 are in its header.
 
 ### Replays required after the polish cycle
 
@@ -1608,20 +1653,22 @@ baseline. Every other campaign directory (raw logs, coverage exports, replay
 reports, copied lockfiles, runner scripts) is repository-only, as are the
 recorded outputs of the mechanistic example studies: figures, `result.json`
 records, and captured `evidence/` and `results/` runs. Their programs,
-protocols, fixtures, and tests are published.
+protocols, fixtures, and tests are published. The tiny GGUF models in
+`tests/fixtures/gguf_models/` and `tests/gguf_models.rs`, which loads them, are
+repository-only too, because their random weights take 0.3 MiB even compressed.
 [`scripts/package_contents.py`](scripts/package_contents.py) defines this
-split. The gate rejects a listing that contains repository-only evidence, and
+split. The gate rejects a listing that contains repository-only files, and
 fails when the verified `.crate` exceeds an 8 MiB budget, which leaves headroom
 below the upload limit; it records the archive's size and SHA-256 in its
-manifest. Record tests read repository-only files through
+manifest. Python tests read repository-only files through
 `scripts/tests/repository_evidence.py`: run from an extracted archive
 (recognized by the `Cargo.toml.orig` that Cargo writes into every archive,
 with no `.git` beside it), they skip with a message naming the omitted file;
 in a Git checkout a missing file still fails, even when a stray
 `Cargo.toml.orig` such as a `git mergetool` backup is present, and a published
-record is never skipped. With this split the
-archive is about 6.4 MiB compressed and holds about 950 files, against about
-28.5 MiB and 2,060 files before.
+record is never skipped. The split first reduced the archive from about
+28.5 MiB and 2,060 files to 6.4 MiB and 950 files; since then it has grown to
+about 7.7 MiB and 1,100 files (2026-12-25), so 0.3 MiB of the budget are left.
 The MSRV gate checks `rustc --version` exactly: `--msrv-toolchain stable` is
 permitted only while that local alias actually resolves to Rust **1.92.0**.
 Coverage export warnings (including mismatched profile data) fail validation
@@ -2202,8 +2249,9 @@ it is useful locally but is not a substitute for that final connected audit.
 - Execute bounded sanitizer fuzz campaigns for every fuzz target: configuration,
   shard indexes, masks/positions, cache transactions, generation, experiment
   interfaces, logits processing, chat templates, RoPE parameters, SafeTensors
-  headers, attention connectivity, and modular specs. Preserve minimized bugs
-  as ordinary regression tests; finite campaigns are not exhaustive proofs.
+  headers, GGUF headers and imports, attention connectivity, and modular specs.
+  Preserve minimized bugs as ordinary regression tests; finite campaigns are not
+  exhaustive proofs.
 - Replay authenticated Qwen and FLAN official full-vector references on their
   declared backend/precision, 32 exact stable greedy decisions, cached versus
   uncached top-1, tokenization/templates, padding, and context boundaries.

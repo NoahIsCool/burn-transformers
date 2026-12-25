@@ -878,6 +878,8 @@ class ReleaseGateTests(unittest.TestCase):
             "!/examples/mechanistic/**/*.png", "!/examples/mechanistic/**/*.svg",
             "!/examples/mechanistic/**/result.json", "!/examples/mechanistic/**/*.result.json",
             "!/examples/mechanistic/*/evidence/**", "!/examples/mechanistic/*/results/**",
+            f"!/{'/'.join(GATES.package_contents.GGUF_MODELS)}/**",
+            f"!/{'/'.join(GATES.package_contents.GGUF_MODELS_TEST)}",
         })
         for campaign in GATES.package_contents.PUBLISHED_CAMPAIGNS:
             if not GATES.package_contents.is_packaged_archive(GATES.CRATE):
@@ -912,6 +914,17 @@ class ReleaseGateTests(unittest.TestCase):
                       "examples/mechanistic/clock_and_pizza_training/results/alpha0-paper/protocol.json"):
             with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "repository-only evidence"):
                 GATES.validate_package_listing(base + entry + "\n")
+
+    def test_package_listing_rejects_the_gguf_models(self):
+        """The model fixtures and their test fail the listing check; the tokenizers' pass."""
+
+        base = "Cargo.toml\nCargo.lock\nREADME.md\nsrc/lib.rs\n"
+        for entry in ("tests/fixtures/gguf_models/llama3.json", "tests/gguf_models.rs"):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "repository-only test models"):
+                GATES.validate_package_listing(base + entry + "\n")
+        for entry in ("tests/fixtures/gguf_tokenizers/goldens.json", "tests/gguf_tokenizers.rs"):
+            with self.subTest(entry=entry):
+                self.assertEqual(GATES.validate_package_listing(base + entry + "\n"), 5)
 
     def run_package_fixture(self, crate, archive_bytes):
         """Run the real package gate over a fixture crate whose archive has ``archive_bytes``.

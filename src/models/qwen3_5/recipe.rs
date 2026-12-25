@@ -14,8 +14,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::Read,
     path::Path,
 };
 
@@ -44,7 +42,7 @@ use super::{
     Qwen3_5CheckpointOptions, Qwen3_5CheckpointSource, Qwen3_5DecoderLayer, Qwen3_5LayerType,
     Qwen3_5TextConfig, Qwen3_5TextModel,
 };
-use crate::models::config::ModelConfig;
+use crate::models::config::{ModelConfig, local::read_local_config};
 
 // Consumer-editable topology, independent of checkpoint parameter ownership.
 
@@ -587,37 +585,9 @@ fn source_namespace(
     })
 }
 
-/// Reads and parses local `config.json` under a 16 MiB bound.
-///
-/// Both metadata and the actual read are bounded so a growing file cannot
-/// bypass the configuration-size limit.
+/// Reads and parses the `config.json` of a local model folder.
 fn read_config(root: &Path) -> Result<Qwen3_5TextConfig> {
-    let path = root.join("config.json");
-    let metadata = fs::metadata(&path).map_err(|source| Error::Io {
-        path: path.clone(),
-        source,
-    })?;
-    if metadata.len() > 16 * 1024 * 1024 {
-        return Err(Error::configuration(
-            "qwen.recipe.config",
-            "config.json exceeds 16 MiB",
-        ));
-    }
-    let mut json = String::new();
-    fs::File::open(&path)
-        .map_err(|source| Error::Io {
-            path: path.clone(),
-            source,
-        })?
-        .take(16 * 1024 * 1024 + 1)
-        .read_to_string(&mut json)
-        .map_err(|source| Error::Io { path, source })?;
-    if json.len() > 16 * 1024 * 1024 {
-        return Err(Error::configuration(
-            "qwen.recipe.config",
-            "config.json exceeds 16 MiB",
-        ));
-    }
+    let (_, json) = read_local_config(root)?;
     Qwen3_5TextConfig::from_json_str(&json)
         .map_err(|error| Error::configuration("qwen.recipe.config", error.to_string()))
 }
