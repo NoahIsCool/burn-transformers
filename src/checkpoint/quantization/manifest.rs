@@ -314,7 +314,8 @@ impl QuantizedTensorMetadata {
         let shape = self.host_shape()?;
         // Verified: `None` exactly for a group-aligned matrix with one scale per block. Its
         // rows then fill whole packed `u32` words too, because group sizes are multiples of
-        // eight. After validation the last three faults need a host narrower than 64 bits.
+        // eight. A validated entry with whole-group rows can still fail with `Blocks`, but
+        // only on a host narrower than 64 bits.
         match block_fault(&shape, self.group_size, self.group_count) {
             None => Ok(()),
             Some(BlockFault::Rank) => Err(QuantizationError::BurnQFloatIncompatible {

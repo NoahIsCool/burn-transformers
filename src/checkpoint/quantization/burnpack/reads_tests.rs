@@ -99,7 +99,7 @@ fn audits_accumulate_reads_and_valid_payloads_separately() {
             peak_owned_payload_bytes: 90,
         }
     );
-    // A failed read contributes nothing but may still have owned nothing.
+    // A read that failed before anything was copied changes nothing.
     assert_eq!(
         audit_after_read(audit, BurnpackPayloadReadStats::default()),
         Ok(audit)

@@ -11,8 +11,9 @@
 //! - [`is_transposed`] holds exactly for two matrices with exchanged dimensions.
 //! - [`check_concatenation`] accepts exactly the plans whose sources share one dtype and
 //!   all dimensions but the axis, and whose target has the sum of the axis lengths there.
-//!   Each fault names the first source that breaks a rule. An accepted concatenation writes
-//!   every target element exactly once: no two sources overlap, and nothing stays unwritten
+//!   Each fault names the first source that breaks a rule. The blocks into which
+//!   [`crate::checkpoint::layout::slice_block`] places accepted sources hold every target
+//!   element exactly once: no two overlap, and nothing stays unwritten
 //!   (`lemma_accepted_sources_write_every_element_once`).
 //! - [`equivalence_pair`] accepts two payloads exactly when they have the same length and
 //!   both fit the memory bound together, and returns their exact size.

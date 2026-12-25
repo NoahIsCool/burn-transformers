@@ -2,9 +2,10 @@
 //!
 //! A binary format with `e` exponent bits and `m` explicit mantissa bits holds finite
 //! magnitudes up to `(2 - 2^-m) · 2^(2^(e-1) - 1)`, which is the integer
-//! `(2^(m+1) - 1) · 2^(2^(e-1) - 1 - m)` for each of F16, BF16, F32, and F64. Comparing
-//! those integers orders the ranges without floating-point reasoning, so Verus can check
-//! this file in place through `verus/checkpoint.rs`.
+//! `(2^(m+1) - 1) · 2^(2^(e-1) - 1 - m)` for each of F16, BF16, F32, and F64. The proofs
+//! compare those integers with the order that [`range_exceeds`] lists as a table. This
+//! needs no floating-point reasoning, so Verus can check this file in place through
+//! `verus/checkpoint.rs`.
 //!
 //! # Verified properties
 //!

@@ -22,11 +22,11 @@
 //!   parallel threshold, and whose per-band target slice of `rows · w` scalars
 //!   never exceeds the whole matrix (`band_width_bounds`,
 //!   `band_count_bounds`); all of its arithmetic is overflow-free;
-//! - the walk over that plan is a permutation: for every source scalar `(r, c)`
-//!   exactly one step of the nested loops over bands, blocks, tiles, and their rows
-//!   reads it (`lemma_every_scalar_is_visited_once`, by the uniqueness of quotient and
-//!   remainder, `lemma_split_is_unique`), and it writes target element `c · rows + r`
-//!   (`lemma_visits_transpose`). No two threads write one element, none is left
+//! - a model of the copy's nested loops over bands, blocks, tiles, and their rows walks
+//!   that plan as a permutation: for every source scalar `(r, c)` exactly one step reads it
+//!   (`lemma_every_scalar_is_visited_once`, by the uniqueness of quotient and remainder,
+//!   `lemma_split_is_unique`), and that step writes target element `c · rows + r`
+//!   (`lemma_visits_transpose`). So no two threads write one element, none is left
 //!   unwritten, and the result is independent of the thread count.
 //!
 //! It also verifies `src/checkpoint/quantization/hash_workers.rs`, the

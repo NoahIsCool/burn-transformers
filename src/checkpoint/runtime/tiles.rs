@@ -33,14 +33,14 @@
 //!
 //! The copy walks the plan in five nested loops: bands of `w` target rows, blocks of
 //! `b` target rows, tiles of `TILE_EDGE` source rows, the target rows of the block, and
-//! the source rows of the tile. For every scalar `(r, c)` of the source, exactly one
-//! step of these loops reads it (`lemma_every_scalar_is_visited_once`), and that step
-//! writes target element `c · rows + r` (`lemma_visits_transpose`). So every target
-//! element is written exactly once, no two threads share one, and the result does not
-//! depend on the thread count.
+//! the source rows of the tile. The proofs model one step of these loops by its five
+//! counters (`Visit`). In this model exactly one step reads each scalar `(r, c)` of the
+//! source (`lemma_every_scalar_is_visited_once`), and that step writes target element
+//! `c · rows + r` (`lemma_visits_transpose`). So every target element is written exactly
+//! once, no two threads share one, and the result does not depend on the thread count.
 //!
-//! The copy itself, which takes its slices with `chunks_mut` and `chunks_exact`, is
-//! covered by tests: exact-permutation property tests on small shapes, and element-wise
+//! That the copy, which takes its slices with `chunks_mut` and `chunks_exact`, follows the
+//! model is covered by tests: exact-permutation property tests on small shapes, and element-wise
 //! checks of a ragged `[1031, 1037]` matrix with injected parallelism budgets
 //! of 1, 2, 3, 7, 14 and 64 threads, for identity and dtype-converting copies.
 //!

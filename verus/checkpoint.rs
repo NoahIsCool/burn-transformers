@@ -101,8 +101,8 @@
 //!   aliases, limited to `usize::MAX`, and the limit never changes whether a requirement
 //!   is met (`lemma_the_limit_never_changes_a_verdict`);
 //! - `src/checkpoint/hazard/range.rs`: `range_exceeds` holds exactly when both dtypes are
-//!   castable and the first one's largest finite value is strictly larger, computed as the
-//!   exact integers `(2^(m+1) - 1) * 2^(bias - m)` (`lemma_ranges_are_ordered`);
+//!   castable and the first one's largest finite value is strictly larger, which the proof
+//!   compares as exact integers `(2^(m+1) - 1) * 2^(bias - m)` (`lemma_ranges_are_ordered`);
 //!   `wider_dtypes` offers exactly the wider alternatives in their documented order; and
 //!   `first_match` finds a declared hazard exactly when a planned tensor takes its dtype,
 //!   with the first such declaration, its first tensor, and the exact number of tensors
@@ -159,8 +159,8 @@
 //! - `src/checkpoint/runtime/transform/checks.rs`: `is_transposed` holds exactly for
 //!   exchanged matrix dimensions; `check_concatenation` accepts exactly the sources that
 //!   share a dtype and all dimensions but the axis and whose axis lengths sum to the
-//!   target's, naming the first broken rule and source otherwise, so that the accepted
-//!   sources write every target element exactly once
+//!   target's, naming the first broken rule and source otherwise, so that the blocks of the
+//!   accepted sources hold every target element exactly once
 //!   (`lemma_accepted_sources_write_every_element_once`); `equivalence_pair` gives
 //!   the exact size of an alias and its owner within the memory bound; the read counters
 //!   and staging peaks (`counters_after_read`, `peak_after_staging`) are exact or name the
@@ -213,11 +213,12 @@
 //!   accepts session limits exactly when each lies in `[1, cap]` and otherwise
 //!   names the first zero or over-cap limit, every earlier one admissible;
 //! - `src/checkpoint/quantization/burnpack/spool.rs`: a payload starts exactly at the
-//!   committed length of the staging file (`append_offset`) and is committed exactly when
-//!   the file grew by its length (`check_append`); after a commit or a rollback the file
-//!   holds exactly the committed bytes (`lemma_append_settles`), and the ranges of all
-//!   payloads tile it (`lemma_commit_extends_tiling`), so no two share a byte
-//!   (`lemma_ranges_are_disjoint`) and every byte has one owner (`lemma_byte_has_an_owner`);
+//!   committed length of the staging file (`append_offset`) and passes the length check
+//!   exactly when the file grew by its length (`check_append`); the length after a commit,
+//!   or after truncating the file to the payload's start, is again the committed one
+//!   (`lemma_append_settles`), and the ranges of all committed payloads tile that length
+//!   (`lemma_commit_extends_tiling`), so no two share a byte (`lemma_ranges_are_disjoint`)
+//!   and every byte has one owner (`lemma_byte_has_an_owner`);
 //! - `src/checkpoint/quantization/burnpack/totals.rs`: after an admitted append,
 //!   `totals_after_append` returns the exact totals, which are within every limit; a
 //!   nonempty inventory passes the step-by-step check exactly when its number, largest
@@ -225,13 +226,13 @@
 //!   never matters (`lemma_inventory_order_is_irrelevant`); `entry_estimate` and
 //!   `shard_estimate` are exact sums or name the overflow, and `estimate_after_binding` is
 //!   the largest of its three values;
-//! - `src/checkpoint/quantization/burnpack/reads.rs`: `byte_vector_fault` and
-//!   `manifest_length` accept a stored vector exactly when its dtype is U8 and its length
-//!   is the one expected (or within the limit), before anything is read; payload lengths,
-//!   scale counts, and owned bytes (`payload_length`, `scale_count`, `owned_bytes`) are
-//!   exact; and an audit counts each read once, with exact maxima, never more valid
-//!   payloads than reads (`audit_after_read`, `audit_after_validation`,
-//!   `lemma_valid_payloads_were_read`);
+//! - `src/checkpoint/quantization/burnpack/reads.rs`: `byte_vector_fault` accepts exactly a
+//!   U8 vector of the expected length whose data, once read, has that many bytes, and
+//!   `manifest_length` exactly a U8 vector within the limit; payload lengths, scale counts,
+//!   and owned bytes (`payload_length`, `scale_count`, `owned_bytes`) are exact; and one
+//!   read or one valid payload changes exactly its own counters of an audit
+//!   (`audit_after_read`, `audit_after_validation`), so that counting each complete read
+//!   first keeps valid payloads within reads (`lemma_valid_payloads_were_read`);
 //! - `src/checkpoint/quantization/burnpack/inventory.rs`: `key_fault` accepts exactly the
 //!   files that store every tensor of their manifest and nothing else but the manifest
 //!   itself (`lemma_accepted_names_agree`), and reports a missing tensor before an

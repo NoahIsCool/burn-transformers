@@ -21,8 +21,11 @@
 //!   is ever decoded.
 //! - Payload lengths, scale counts, and owned capacities are exact, or name the
 //!   conversion or sum that overflows.
-//! - An audit changes by exactly one read or not at all, its maxima are those of the
-//!   reads that it counted, and it never counts more valid payloads than copied ones.
+//! - An audit changes by exactly one read or not at all, and its maxima are those of the
+//!   reads that it counted.
+//! - If every payload is counted as a complete read before it is counted as valid, which
+//!   is the loader's order, an audit never holds more valid payloads than reads
+//!   (`lemma_valid_payloads_were_read`).
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -116,8 +119,8 @@ pub(crate) fn audit_after_read(
 /// Returns the audit after the payload that it counted last was found valid.
 ///
 /// Verified: the count of valid payloads grows by one and nothing else changes, or
-/// `None` exactly when that count is already `usize::MAX`. Since a payload is copied
-/// before it can be valid, an audit never counts more valid payloads than reads
+/// `None` exactly when that count is already `usize::MAX`. The caller counts the complete
+/// read of the payload first, so valid payloads never outnumber reads
 /// (`lemma_valid_payloads_were_read`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(next =>

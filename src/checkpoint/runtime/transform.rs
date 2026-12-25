@@ -17,8 +17,9 @@
 //! zero-filled, while transposes and concatenations write into one zeroed
 //! allocation because their writes are not sequential.
 //!
-//! The shape and size rules that decide whether an operation may run are the
-//! Verus-checked functions of [`checks`] and [`crate::checkpoint::layout`].
+//! Whether a transpose, a slice, a concatenation, or the comparison of two declared
+//! duplicates may run is decided by the Verus-checked functions of [`checks`] and
+//! [`crate::checkpoint::layout`].
 
 mod checks;
 
@@ -442,8 +443,9 @@ fn validate_equivalences(plan: &LoadPlan) -> Result<()> {
 /// Validates one immutable source descriptor carried by a public load plan.
 ///
 /// `raw` marks a source whose bytes are decoded (MXFP4) or compared (declared duplicates)
-/// and never become a Burn tensor. Burn need not have its dtype, as it lacks F8_E8M0;
-/// [`validate_mxfp4`] and [`validate_equivalences`] check the dtype instead.
+/// and never become a Burn tensor. Burn need not have its dtype, as it lacks F8_E8M0.
+/// Instead, [`validate_mxfp4`] requires the dtypes that the decoder reads, and
+/// [`validate_equivalences`] requires the same dtype on both sides.
 fn validate_source_descriptor(source: &PlannedSource, raw: bool) -> Result<()> {
     if source.name.is_empty() || source.shard.is_empty() {
         return invalid_plan("source descriptor has an empty tensor name or shard");

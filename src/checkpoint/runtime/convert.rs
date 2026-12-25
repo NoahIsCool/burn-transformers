@@ -352,9 +352,9 @@ impl ScalarKernel for TransposeInto<'_> {
 /// are independent, so [`transpose_plan`] cuts the target into contiguous bands
 /// of whole tile blocks and, for large matrices, assigns them to up to
 /// [`std::thread::available_parallelism`] scoped threads, each owning its band.
-/// The verified plan covers every column exactly once, and `tiles` proves that these nested
-/// loops visit every scalar exactly once (`lemma_every_scalar_is_visited_once`), so the
-/// result is independent of the thread count.
+/// The verified plan covers every column exactly once, and `tiles` proves for a model of
+/// these nested loops that they visit every scalar exactly once
+/// (`lemma_every_scalar_is_visited_once`), so the result is independent of the thread count.
 pub(super) fn transpose_tiles<const SOURCE: usize, const TARGET: usize>(
     source: &[[u8; SOURCE]],
     target: &mut [[u8; TARGET]],

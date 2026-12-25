@@ -187,7 +187,7 @@ impl RangeHazard {
     /// take such a dtype.
     #[must_use]
     pub fn alternatives(self) -> Vec<TensorDType> {
-        // Verified: compares the formats' exact largest finite values.
+        // Verified: exactly the list described above, by the formats' largest finite values.
         wider_dtypes(self.dtype)
     }
 }
@@ -262,8 +262,8 @@ pub fn check_range_hazards(
 /// Returns the largest finite magnitude of a castable float, `(2 - 2^-m) · 2^(2^(e-1) - 1)`.
 ///
 /// `None` for every dtype the loader cannot cast ([`TensorDType::is_castable_float`]).
-/// The check itself compares these values exactly, as integers; this table is the
-/// floating-point reference that its tests compare it with.
+/// The check itself uses the table of wider pairs in [`range`], whose proof compares the
+/// same values as exact integers. This function is the floating-point reference for the tests.
 #[cfg(test)]
 fn largest_finite(dtype: TensorDType) -> Option<f64> {
     match dtype {

@@ -1,10 +1,12 @@
 //! Which scalar conversions exist, and how wide their scalars are.
 //!
-//! The planner, the executor, and the conversion kernels must agree about the pairs of
-//! dtypes they accept: a pair that planning accepts and the kernels reject would fail in
-//! the middle of a load, and a pair with a wrong width would read or write the wrong
-//! bytes. This file is the one table of those pairs. It has no dependency but the scalar
-//! dtypes, so Verus can check it in place through `verus/checkpoint.rs`.
+//! Plan validation, which runs before anything is read, and the conversion kernels must
+//! agree about the pairs of dtypes they accept: a pair that validation accepts and the
+//! kernels reject would fail in the middle of a load, and a pair with a wrong width would
+//! read or write the wrong bytes. Both take the pairs from this file. The planner
+//! (`mapping`) states the same rules again in its own code, which these proofs do not
+//! cover. This file has no dependency but the scalar dtypes, so Verus can check it in place
+//! through `verus/checkpoint.rs`.
 //!
 //! # Verified properties
 //!
