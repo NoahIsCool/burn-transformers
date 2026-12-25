@@ -349,7 +349,8 @@ fn duplicate_empty_reserved_and_long_names_are_rejected_before_writing() {
         ),
         Err(QuantizationError::SessionLimitExceeded {
             kind: "tensor name",
-            ..
+            attempted: 26,
+            limit: 16
         })
     ));
 
@@ -1916,8 +1917,9 @@ fn manifest_descriptor_errors_quote_the_stored_value_and_the_limit() {
             "physical shape is [2, 2], expected one dimension",
         ),
     ] {
+        // Both vectors are also longer than this limit, which is the last rule.
         assert!(matches!(
-            open(data, 4),
+            open(data, 3),
             QuantizationError::InvalidArtifactTensor { name, reason }
                 if name == BURNPACK_MANIFEST_TENSOR && reason == expected
         ));
@@ -2029,4 +2031,54 @@ fn manifest_errors_name_the_broken_version_rule() {
             Err(QuantizationError::UnsupportedFormatVersion { version: found }) if found == version
         ));
     }
+    // Provenance that belongs to the version must be well formed itself.
+    manifest.format_version = 2;
+    manifest.provenance = Some(BurnpackProvenance {
+        load_plan_sha256: "no digest".into(),
+        ..fixture_provenance()
+    });
+    assert!(matches!(
+        manifest.validate(),
+        Err(QuantizationError::InvalidProvenance { reason })
+            if reason == "load plan SHA-256 must be 64 lowercase hexadecimal characters"
+    ));
+}
+
+/// A planned inventory is added to what the session holds already, and changes nothing.
+#[test]
+fn planned_inventories_continue_from_the_staged_tensors() {
+    let directory = tempdir().unwrap();
+    let mut session = QuantizedBurnpackSession::with_limits(
+        directory.path().join("planned.bpk"),
+        BurnpackSessionLimits {
+            max_tensors: 2,
+            ..BurnpackSessionLimits::default()
+        },
+    )
+    .unwrap();
+    session
+        .append(
+            "a.weight",
+            &TensorData::new(vec![1.0_f32; 64], [2, 32]),
+            config(SymmetricQuantization::Q4),
+        )
+        .unwrap();
+    let staged = session.stats();
+    let metadata = session.manifest().tensors["a.weight"].clone();
+    let provenance = fixture_provenance();
+    session
+        .preflight_inventory([("b.weight", &metadata)], &provenance)
+        .unwrap();
+    assert!(matches!(
+        session.preflight_inventory(
+            [("b.weight", &metadata), ("c.weight", &metadata)],
+            &provenance
+        ),
+        Err(QuantizationError::SessionLimitExceeded {
+            kind: "tensor count",
+            attempted: 3,
+            limit: 2
+        })
+    ));
+    assert_eq!(session.stats(), staged);
 }

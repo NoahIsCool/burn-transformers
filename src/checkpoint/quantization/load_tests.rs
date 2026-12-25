@@ -489,6 +489,8 @@ fn local_overlay_installs_mixed_precision_and_reports_exact_io() {
         outcome.report.quantized[0].target,
         "model.layers.0.self_attn.q_proj.weight"
     );
+    // 1,024 one-byte codes and 32 four-byte scales.
+    assert_eq!(outcome.report.quantized[0].bytes, 1_152);
     assert!(matches!(
         sink.tensors["model.layers.0.self_attn.q_proj.weight"].dtype,
         DType::QFloat(_)
@@ -1090,6 +1092,48 @@ fn preserved_sidecar_composes_with_a_cast_inference_plan() {
         sink.tensors["model.layers.0.self_attn.q_proj.weight"].dtype,
         DType::QFloat(_)
     ));
+}
+
+/// A legacy entry may keep its checkpoint's dtype only if every source has that dtype.
+#[test]
+fn legacy_entries_need_one_dtype_common_to_all_sources() {
+    let directory = tempfile::tempdir().unwrap();
+    executable_sidecar(&directory);
+    let target = "model.layers.0.self_attn.q_proj.weight";
+    let output = directory.path().join("legacy-dtypes.bpk");
+    write_sidecar(&output, &[(target, vec![32, 32])]);
+    let artifact = QuantizedBurnpackArtifact::open(output).unwrap();
+    let (_, mut plan) = fixture_plan(directory.path(), Some(TensorDType::F16));
+    let position = plan
+        .tensors
+        .iter()
+        .position(|tensor| tensor.target == target)
+        .unwrap();
+    let source = plan.tensors[position].sources[0].clone();
+    for (other, admitted) in [(TensorDType::F32, true), (TensorDType::BF16, false)] {
+        for other_first in [false, true] {
+            let mut second = source.clone();
+            second.dtype = other;
+            let mut sources = vec![source.clone(), second];
+            if other_first {
+                sources.reverse();
+            }
+            plan.tensors[position].sources = sources;
+            match validate_sidecar_contract(&plan, &artifact) {
+                Ok(()) => assert!(admitted),
+                Err(QuantizationError::SidecarContract { name, reason }) => {
+                    assert!(!admitted);
+                    assert_eq!(name, target);
+                    assert_eq!(
+                        reason,
+                        "legacy quantizer-input dtype F32 matches neither planned target dtype \
+                         F16 nor its checkpoint source dtypes"
+                    );
+                }
+                Err(error) => panic!("unexpected contract error: {error}"),
+            }
+        }
+    }
 }
 
 /// V2 cannot use legacy source-dtype compatibility under a matching plan hash.
@@ -2010,6 +2054,18 @@ fn corrupt_v1_packed_payload_cannot_create_partial_model_writes() {
     fs::write(&output, artifact_bytes).unwrap();
     let mut artifact = QuantizedBurnpackArtifact::open(output).unwrap();
     let mut sink = RecordingSink::default();
+
+    // Without the validation pass the read itself fails, and it counts as no decoded tensor.
+    let unvalidated = execute_prevalidated_quantized_load_plan(
+        &plan,
+        &mut LocalShardSource::new(&manifest),
+        &mut artifact,
+        &mut RecordingSink::default(),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(unvalidated.failed_target.as_deref(), Some(target));
+    assert_eq!(unvalidated.packed, PackedLoadStats::default());
 
     let audited =
         execute_local_quantized_load_plan_audited(&manifest, &plan, &mut artifact, &mut sink)
