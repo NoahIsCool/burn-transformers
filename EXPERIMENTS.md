@@ -130,8 +130,8 @@ Keep five things in mind:
   llama.cpp. These can be more than the original names, among them `</s>` where a
   vocabulary has that text. `generation` in `AutoLoadOptions` replaces them.
 
-To see what a file contains without loading it, run
-`cargo run --release --example gguf_inspect -- MODEL.gguf`.
+To see what a file contains and what its import would assume, without loading
+it, run `cargo run --release --example gguf_inspect -- MODEL.gguf`.
 
 ## One experiment, any model
 
