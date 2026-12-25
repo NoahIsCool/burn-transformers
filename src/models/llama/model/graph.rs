@@ -44,9 +44,7 @@ use burn::{
 
 use crate::{
     Error, Result,
-    attention::{
-        AttentionConnectivity, AttentionPrecisionMode, AttentionProjection, GroupedQueryAttention,
-    },
+    attention::{AttentionConnectivity, AttentionProjection, GroupedQueryAttention},
     feed_forward::mlp_hook_points,
     intervention::{AttentionPoints, Hooks, Layer, Point, PointInfo},
     models::shared::{InputContract, InputNames, ensure_same_device},
@@ -264,51 +262,36 @@ pub(crate) trait DecoderBlock<B: Backend> {
     /// Returns which earlier keys a query may see, on top of causality and padding.
     fn connectivity(&self) -> AttentionConnectivity;
 
-    /// Returns the attention operation graph of this block.
-    fn attention_precision(&self) -> AttentionPrecisionMode;
-
     /// Lists the points this block emits as block `index`, in emission order.
     fn block_points(&self, index: usize) -> Vec<PointInfo> {
-        decoder_block_points(
-            index,
-            self.attention_precision() == AttentionPrecisionMode::EagerFp32Softmax,
-        )
+        decoder_block_points(index)
     }
 }
 
 /// Lists the points of one attention-plus-MLP block, in emission order.
 ///
 /// ```text
-/// residual.pre, attention.input, attention.{query, key, value},
-/// [attention.{scores, pattern} when eager], attention.head_context,
-/// attention.output, mlp.input, mlp.pre_activation, mlp.activation,
-/// mlp.output, residual.post
+/// residual.pre, attention.input, attention.{query, key, value, scores,
+/// pattern, head_context}, attention.output, mlp.input, mlp.pre_activation,
+/// mlp.activation, mlp.output, residual.post
 /// ```
 ///
 /// `attention.output` and `mlp.output` are the branches added to the
 /// residual stream, after any output norm. Every hidden-width point among
 /// them is listed in [`HIDDEN_POINTS`].
-pub(crate) fn decoder_block_points(index: usize, eager: bool) -> Vec<PointInfo> {
+pub(crate) fn decoder_block_points(index: usize) -> Vec<PointInfo> {
     let layer = Layer::decoder(index);
-    let attention = layer.self_attention();
-    let mut points = vec![
-        layer.residual_pre().info(),
-        layer.attention_input().info(),
-        attention.query().info(),
-        attention.key().info(),
-        attention.value().info(),
-    ];
-    if eager {
-        points.extend([attention.scores().info(), attention.pattern().info()]);
-    }
-    points.extend([
-        attention.head_context().info(),
-        layer.attention_output().info(),
-        layer.mlp_input().info(),
-    ]);
+    let mut points = vec![layer.residual_pre().info(), layer.attention_input().info()];
+    points.extend(layer.self_attention().all());
+    points.extend([layer.attention_output().info(), layer.mlp_input().info()]);
     points.extend(mlp_hook_points(layer));
     points.extend([layer.mlp_output().info(), layer.residual_post().info()]);
     points
+}
+
+/// Returns the attention pattern point of every decoder layer, in order.
+pub(crate) fn attention_patterns(layers: usize) -> impl Iterator<Item = Point<4>> {
+    (0..layers).map(|index| Layer::decoder(index).self_attention().pattern())
 }
 
 /// Every `[batch, token, width]` point of a block listed by [`decoder_block_points`].

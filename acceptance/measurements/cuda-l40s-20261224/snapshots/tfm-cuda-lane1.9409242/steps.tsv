@@ -1,0 +1,26 @@
+label	rc	secs	gpu_peak_mib	result
+cuda_operations--cuda_half_arithmetic_rounds_once	0	3	467	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.06s
+cuda_operations--cuda_half_attention_stays_within_its_rounding_steps	0	4	467	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.67s
+cuda_operations--cuda_half_functions_round_once	0	2	467	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.10s
+cuda_operations--cuda_half_matmul_accumulates_like_f32	0	3	1395	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.45s
+cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once	0	8	691	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 7.81s
+cuda_operations--cuda_routing_stays_total_for_non_finite_rows	0	2	467	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.14s
+packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them	0	51	693	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 49.14s
+packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight	0	21	691	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 21.35s
+packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels	0	3	467	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.18s
+qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache	101	18	0	test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out; finished in 17.94s
+qwen3.5-0.8b--cuda_padded_batch_matches_independent_prefill_decode_and_generation	0	30	2135	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 29.48s
+qwen3.5-0.8b--cuda_public_chat_generation_matches_official_32_tokens	0	18	1973	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 18.40s
+smollm-135m-f16--llama.cpp-convert	0	68	0	
+smollm-135m-f16--llama.cpp-prefill	0	5	823	
+smollm-135m-f16--llama.cpp-decode_sync	0	2	881	
+smollm-135m-f16--order-tokens	0	1	0	
+smollm-135m-f16--order-crate	0	7	1013	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 6.82s
+smollm-135m-f16--order	0	62	1077	
+qwen3-4b-bf16--order-tokens	0	1	0	
+qwen3-4b-bf16--order-crate	0	16	8373	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 15.89s
+qwen3-4b-bf16--order	0	147	16051	
+qwen2-7b-bf16--order-tokens	0	1	0	
+qwen2-7b-bf16--order-crate	0	25	15221	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 24.08s
+qwen2-7b-bf16--order	0	270	29869	
+gemma-bf16--order	0	74	14029	

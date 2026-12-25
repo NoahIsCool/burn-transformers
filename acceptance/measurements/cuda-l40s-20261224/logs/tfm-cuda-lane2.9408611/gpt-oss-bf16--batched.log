@@ -1,0 +1,20 @@
+== label gpt-oss-bf16--batched
+== binary main-gpt_oss_artifacts
+== args --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_GPT_OSS_DTYPE=bf16
+== env TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b
+== env TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-f32-reference.bundle
+== start 2026-12-24T13:25:18-05:00 timeout 7200s load 2.50 1.67 1.25
+
+running 1 test
+test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use Tf32 inputs
+loaded all blocks as BF16 in 74.780292819s
+batched row 0: max |Δ| = 2.895236e-1 to the reference, 0e0 to the stateless pass
+batched row 1: max |Δ| = 2.344079e-1 to the reference, 0e0 to the stateless pass
+batched row 2: max |Δ| = 1.9083118e-1 to the reference, 0e0 to the stateless pass
+batched row 3: max |Δ| = 7.9225373e-1 to the reference, 0e0 to the stateless pass
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 91.14s
+
+== end 2026-12-24T13:26:50-05:00 rc=0 secs=92 gpu_peak_mib=43957

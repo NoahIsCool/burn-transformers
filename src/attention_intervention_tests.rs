@@ -2,7 +2,7 @@
 
 use burn::{
     backend::Flex,
-    tensor::{Bool, Tensor, Tolerance},
+    tensor::{Bool, Tensor, TensorData, Tolerance},
 };
 
 use super::*;
@@ -435,64 +435,245 @@ fn entirely_negative_infinity_scores_have_finite_zero_pattern() {
     }
 }
 
-/// Requesting unavailable native scores fails before any action can observe or edit tensors.
+/// A score or pattern request evaluates the eager graph for that call, whatever kernel is configured.
 #[test]
-fn native_score_requests_fail_before_any_callback() {
+fn score_requests_evaluate_the_eager_graph_for_that_call() {
     let device = Default::default();
-    let module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
+    let native = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
         .init::<Flex>(&device)
         .unwrap();
+    // Burn draws a parameter on its first read; both modules must share the drawn weight.
+    let _drawn = native.o_proj.weight.val();
+    let mut eager = native.clone();
+    eager.precision_mode = AttentionPrecisionMode::EagerFp32Softmax;
     let points = Layer::decoder(0).self_attention();
+    let run = |module: &GroupedQueryAttention<Flex>, edit: bool| {
+        let mut hooks = Hooks::new();
+        if edit {
+            hooks.edit(points.scores(), |scores| scores * 3.0);
+        }
+        let scores = hooks.capture(points.scores());
+        let pattern = hooks.capture(points.pattern());
+        let output = hooks
+            .run(module.activation_points(points), |hooks| {
+                module.attend_with_hooks(projection(), None, None, true, points, hooks)
+            })
+            .unwrap();
+        [
+            values(output),
+            values(hooks.get(&scores).unwrap()),
+            values(hooks.get(&pattern).unwrap()),
+        ]
+    };
+    assert_eq!(run(&native, false), run(&eager, false));
+    let edited = run(&native, true);
+    assert_eq!(edited, run(&eager, true));
+    assert_ne!(edited, run(&native, false));
+    assert_eq!(
+        native.precision_mode,
+        AttentionPrecisionMode::BackendDefault
+    );
+}
+
+/// Attention with learned sinks lists and emits the probability each query gives its sink.
+#[test]
+fn sink_probability_is_the_mass_missing_from_the_pattern() {
+    use burn::module::Param;
+    let device = Default::default();
+    let mut module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
+        .with_attention_sinks(true)
+        .init::<Flex>(&device)
+        .unwrap();
+    // One learned sink logit per head.
+    module.sinks = Some(Param::from_tensor(Tensor::from_floats(
+        [0.5, -0.25],
+        &device,
+    )));
+    let points = Layer::decoder(0).self_attention();
+    let catalog = module.activation_points(points);
+    assert_eq!(catalog.len(), 7);
+    assert_eq!(catalog[5], points.sink_probability().info());
+    assert_eq!(catalog[6], points.head_context().info());
+
     let mut hooks = Hooks::new();
-    let query = hooks.capture(points.query());
-    hooks.edit(points.scores(), |_| {
-        panic!("unsupported graph must fail first")
-    });
+    let probability = hooks.capture(points.sink_probability());
+    let pattern = hooks.capture(points.pattern());
+    hooks
+        .run(catalog.clone(), |hooks| {
+            module.attend_with_hooks(projection(), None, None, false, points, hooks)
+        })
+        .unwrap();
+    let probability = values(hooks.get(&probability).unwrap());
+    // Query [1, 0] scores keys [1, 0] and [0, 1] with [1, 0] / sqrt(2); the sink's logit is 0.5.
+    let [first, second, sink] = [0.5_f32.sqrt(), 0.0, 0.5].map(f32::exp);
+    assert!((probability[0] - sink / (first + second + sink)).abs() < 1e-6);
+    let pattern = values(hooks.get(&pattern).unwrap());
+    for (row, probability) in pattern.chunks(2).zip(probability) {
+        assert!((row.iter().sum::<f32>() + probability - 1.0).abs() < 1e-6);
+    }
+
+    // The point alone is enough to materialize the graph, and it can only be observed.
+    let mut hooks = Hooks::new();
+    let alone = hooks.capture(points.sink_probability());
+    hooks
+        .run(catalog.clone(), |hooks| {
+            module.attend_with_hooks(projection(), None, None, false, points, hooks)
+        })
+        .unwrap();
+    assert_eq!(hooks.get(&alone).unwrap().dims(), [1, 2, 2]);
+    let mut hooks = Hooks::new();
+    hooks.edit(points.sink_probability(), |probability| probability * 0.0);
     let error = hooks
-        .run(points.all(), |hooks| {
-            module.attend_with_hooks(projection(), None, None, true, points, hooks)
+        .run(catalog, |hooks| {
+            module.attend_with_hooks(projection(), None, None, false, points, hooks)
         })
         .unwrap_err();
-    assert!(error.to_string().contains("EagerFp32Softmax"));
-    assert!(hooks.get(&query).is_err());
+    assert!(matches!(error, Error::Intervention { .. }), "{error}");
 }
 
 /// Structural pattern transforms run with empty hooks and appear unchanged in subsequent captures.
+///
+/// They need the attention matrix, so they also run in a module that is
+/// configured for a fused kernel, which never forms one.
 #[test]
 fn structural_pattern_runs_without_hooks_and_is_visible_to_observers() {
     let device = Default::default();
-    let module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
+    for precision in [
+        AttentionPrecisionMode::BackendDefault,
+        AttentionPrecisionMode::EagerFp32Softmax,
+    ] {
+        let module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
+            .with_precision_mode(precision)
+            .init::<Flex>(&device)
+            .unwrap();
+        let points = Layer::decoder(0).self_attention();
+        let attend = |hooks: &mut Hooks<'_, Flex>| {
+            let ones = |pattern| Ok(pattern * 0.0 + 1.0);
+            module.attend_with_pattern(projection(), None, None, false, points, hooks, ones)
+        };
+        let empty_output = attend(&mut Hooks::new()).unwrap();
+        let mut hooks = Hooks::new();
+        let pattern = hooks.capture(points.pattern());
+        let context = hooks.capture(points.head_context());
+        let observed_output = hooks.run(points.all(), attend).unwrap();
+        assert_eq!(values(empty_output), values(observed_output));
+        assert_eq!(values(hooks.get(&pattern).unwrap()), vec![1.0; 8]);
+        assert_eq!(
+            values(hooks.get(&context).unwrap()),
+            vec![4., 6., 4., 6., 4., 6., 4., 6.]
+        );
+    }
+}
+
+/// Hooks that need no attention matrix leave the configured kernel in place, bit for bit.
+///
+/// In F16 the fused kernel rounds once and the eager graph after every product,
+/// so the comparison can tell them apart.
+#[test]
+fn hooks_away_from_the_matrix_keep_the_fused_kernel() {
+    use burn::module::Param;
+    let device = Default::default();
+    let mut module = GroupedQueryAttentionConfig::new(64, 4, 4, 16)
         .with_precision_mode(AttentionPrecisionMode::EagerFp32Softmax)
         .init::<Flex>(&device)
         .unwrap();
+    module.o_proj.weight = Param::from_tensor(module.o_proj.weight.val().cast(DType::F16));
+    let heads = |salt: u64| {
+        let draw = |index: u64| (index * 2_654_435_761 + salt * 977) % 1009;
+        let values = (0..4 * 24 * 16).map(|index| draw(index) as f32 / 251.0 - 2.0);
+        let values = TensorData::new(values.collect::<Vec<_>>(), [1, 4, 24, 16]);
+        Tensor::<Flex, 4>::from_data(values, &device).cast(DType::F16)
+    };
+    let projection = || AttentionProjection {
+        query: heads(1),
+        key: heads(2),
+        value: heads(3),
+        gate: None,
+    };
+    let attend = |module: &GroupedQueryAttention<Flex>| {
+        let output = module.attend(projection(), None, None, true).unwrap();
+        values(output.cast(DType::F32))
+    };
+    let eager = attend(&module);
+    module.precision_mode = AttentionPrecisionMode::BackendDefault;
+    let fused = attend(&module);
+    assert_ne!(eager, fused, "the kernels agree bit for bit");
+
     let points = Layer::decoder(0).self_attention();
-    let empty_output = module
-        .attend_with_pattern(
-            projection(),
-            None,
-            None,
-            false,
-            points,
-            &mut Hooks::new(),
-            |pattern| Ok(pattern * 0.0 + 1.0),
-        )
-        .unwrap();
     let mut hooks = Hooks::new();
-    let pattern = hooks.capture(points.pattern());
+    let query = hooks.capture(points.query());
     let context = hooks.capture(points.head_context());
-    let observed_output = hooks
-        .run(points.all(), |hooks| {
-            module.attend_with_pattern(projection(), None, None, false, points, hooks, |pattern| {
-                Ok(pattern * 0.0 + 1.0)
-            })
-        })
-        .unwrap();
-    assert_eq!(values(empty_output), values(observed_output));
-    assert_eq!(values(hooks.get(&pattern).unwrap()), vec![1.0; 8]);
+    let hooked = hooks.run(module.activation_points(points), |hooks| {
+        module.attend_with_hooks(projection(), None, None, true, points, hooks)
+    });
+    assert_eq!(values(hooked.unwrap().cast(DType::F32)), fused);
+    let query = hooks.get(&query).unwrap();
     assert_eq!(
-        values(hooks.get(&context).unwrap()),
-        vec![4., 6., 4., 6., 4., 6., 4., 6.]
+        values(query.cast(DType::F32)),
+        values(heads(1).cast(DType::F32))
     );
+    assert_eq!(hooks.get(&context).unwrap().dims(), [1, 4, 24, 16]);
+}
+
+/// A cached pass that needs no attention matrix still tells hooks its shape and dtype.
+///
+/// Later passes must agree with them, and a column that no pass computes reads zero.
+#[test]
+fn cached_passes_without_a_matrix_tell_its_shape() {
+    use burn::module::Param;
+
+    use crate::intervention::{KeyAxis, PassLayout, SequencePlan};
+    let device = Default::default();
+    let half = DType::F16;
+    let mut module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
+        .with_attention_sinks(true)
+        .init::<Flex>(&device)
+        .unwrap();
+    module.o_proj.weight = Param::from_tensor(module.o_proj.weight.val().cast(half));
+    let sinks = Tensor::<Flex, 1>::from_floats([0.5, -0.25], &device);
+    module.sinks = Some(Param::from_tensor(sinks.cast(half)));
+    let points = Layer::decoder(0).self_attention();
+    let mut hooks = Hooks::new();
+    let captures = [1, 2].map(|column| {
+        (
+            hooks.capture(points.scores().token(column)),
+            hooks.capture(points.pattern().token(column)),
+            hooks.capture(points.sink_probability().token(column)),
+        )
+    });
+    // Pass `column` holds one query and every key so far; the third column is padding.
+    let plan = SequencePlan::new(3);
+    let ran = hooks.run_passes(module.activation_points(points), plan, |hooks| {
+        for column in 0..2 {
+            let whole = projection();
+            let step = AttentionProjection {
+                query: whole.query.narrow(2, column, 1).cast(half),
+                key: whole.key.narrow(2, 0, column + 1).cast(half),
+                value: whole.value.narrow(2, 0, column + 1).cast(half),
+                gate: None,
+            };
+            let layout = || Ok(PassLayout::dense(1, &[column]));
+            let _output = hooks.run_pass(Vec::new, layout, |hooks| {
+                assert_eq!(hooks.needs_point(points.pattern().info()), column == 1);
+                let keys = || Ok(KeyAxis::dense());
+                hooks.with_keys(keys, |hooks| {
+                    module.attend_cached_with_hooks(step, None, None, true, points, hooks)
+                })
+            })?;
+        }
+        hooks.skip_columns(1)
+    });
+    ran.unwrap();
+    for ((scores, pattern, sink), computed) in captures.into_iter().zip([true, false]) {
+        let sink = hooks.get(&sink).unwrap();
+        assert_eq!((sink.dims(), sink.dtype()), ([1, 2, 1], DType::F32));
+        for matrix in [scores, pattern] {
+            let matrix = hooks.get(&matrix).unwrap();
+            assert_eq!((matrix.dims(), matrix.dtype()), ([1, 2, 1, 3], half));
+            let matrix = values(matrix.cast(DType::F32));
+            assert_eq!(matrix.iter().any(|link| *link != 0.0), computed);
+        }
+    }
 }
 
 /// Structural edits retain causal exclusions, reject changed shapes, and preserve identity-transform output.
@@ -544,9 +725,9 @@ fn structural_pattern_preserves_masks_and_checks_shape() {
     assert_eq!(values(actual), values(expected));
 }
 
-/// Execution validity affects native queries without observers but materialized patterns require eager attention.
+/// Execution validity acts without observers, and a declared pattern mask materializes the pattern.
 #[test]
-fn point_validity_runs_without_observers_and_keeps_precision_explicit() {
+fn point_validity_runs_without_observers_and_materializes_declared_patterns() {
     use crate::intervention::PointValidity;
     let device = Default::default();
     let module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
@@ -577,20 +758,19 @@ fn point_validity_runs_without_observers_and_keeps_precision_explicit() {
         )
         .unwrap()
     };
-    let error = Hooks::new()
-        .run_with_validity(points.all(), vec![validity()], |hooks| {
-            module.attend_with_hooks(projection(), None, None, false, points, hooks)
-        })
-        .unwrap_err();
-    assert!(error.to_string().contains("EagerFp32Softmax"));
-    let mut module = module;
-    module.precision_mode = AttentionPrecisionMode::EagerFp32Softmax;
-    let output = Hooks::new()
-        .run_with_validity(points.all(), vec![validity()], |hooks| {
-            module.attend_with_hooks(projection(), None, None, false, points, hooks)
-        })
-        .unwrap();
-    assert_eq!(values(output), vec![0.; 8]);
+    for precision in [
+        AttentionPrecisionMode::BackendDefault,
+        AttentionPrecisionMode::EagerFp32Softmax,
+    ] {
+        let mut module = module.clone();
+        module.precision_mode = precision;
+        let output = Hooks::new()
+            .run_with_validity(points.all(), vec![validity()], |hooks| {
+                module.attend_with_hooks(projection(), None, None, false, points, hooks)
+            })
+            .unwrap();
+        assert_eq!(values(output), vec![0.; 8]);
+    }
 }
 
 #[cfg(feature = "autodiff")]

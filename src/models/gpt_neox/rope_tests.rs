@@ -19,7 +19,10 @@ use crate::{
     CausalLmInput, Error, ForwardOptions, LogitsSelection,
     architecture::StagedModel,
     attention::GroupedQueryAttentionConfig,
-    models::config::{ConfigLoadError, ModelConfig, Validate},
+    models::{
+        config::{ConfigLoadError, ModelConfig, Validate},
+        shared::test_support::max_gap,
+    },
     position::{LinearRopeScaling, RopeConfig, RopeScaling},
     projection::Projection,
 };
@@ -654,15 +657,6 @@ fn staged_logits(model: &GptNeoXForCausalLm<B>, positions: [i64; 3]) -> Vec<f32>
     logits.into_data().to_vec().unwrap()
 }
 
-/// Largest absolute difference between two equally long vectors.
-fn deviation(left: &[f32], right: &[f32]) -> f32 {
-    assert_eq!(left.len(), right.len());
-    left.iter()
-        .zip(right)
-        .map(|(left, right)| (left - right).abs())
-        .fold(0.0, f32::max)
-}
-
 /// One set of rotary settings recorded from Transformers.
 #[derive(Deserialize)]
 struct Case {
@@ -705,7 +699,7 @@ fn scaled_files_match_the_logits_of_transformers() {
         for pass in case.passes {
             let label = format!("{} at {:?}", case.name, pass.position_ids);
             let plain = logits(&model, pass.position_ids);
-            let error = deviation(&plain, &pass.logits);
+            let error = max_gap(&plain, &pass.logits);
             assert!(error <= 1e-5, "{label}: {error}");
             assert_eq!(staged_logits(&model, pass.position_ids), plain, "{label}");
             passes += 1;
@@ -741,7 +735,7 @@ fn long_rope_chooses_its_table_by_the_evaluated_context() {
     ] {
         let actual = logits(&both, positions);
         assert_eq!(actual, logits(expected, positions), "{positions:?}");
-        assert!(deviation(&actual, &logits(other, positions)) > 1e-3);
+        assert!(max_gap(&actual, &logits(other, positions)) > 1e-3);
         assert_eq!(staged_logits(&both, positions), actual, "{positions:?}");
     }
 }

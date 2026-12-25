@@ -1,0 +1,5 @@
+== label qwen3-4b-bf16--order-tokens
+== command env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/scratch/9408677.1.gpu/hf PYTHONNOUSERSITE=1 /share/pkg.8/academic-ml/fall-2026/install/fall-2026-pyt/bin/python /project/transformers-validation/jobs/shortfalls-a0af2273/summation_order.py tokens --reference /project/transformers-validation/references/T9/Qwen3-4B-531c80e2 --decode-truth /project/transformers-validation/references/T9/Qwen3-4B-531c80e2-f32-cpu-eager --output /scratch/9408677.1.gpu/order-qwen3-4b-bf16/tokens.json
+== start 2026-12-24T13:47:34-05:00 timeout 600s load 2.06 1.22 0.53
+wrote 4 sequences of [5, 13, 8, 37] tokens
+== end 2026-12-24T13:47:35-05:00 rc=0 secs=1 gpu_peak_mib=0

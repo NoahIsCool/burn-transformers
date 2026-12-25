@@ -1,0 +1,8 @@
+== label qwen3.5-0.8b-f16--llama.cpp-prefill
+== command /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench -m /scratch/9408678.1.gpu/qwen3.5-0.8b-f16.gguf -ngl 99 -fa on -r 10 -o jsonl -p 512 -n 0
+== start 2026-12-24T13:50:02-05:00 timeout 1800s load 2.49 1.75 0.84
+/project/transformers-validation/bin/llama.cpp-f863e43/llama-bench: /lib64/libstdc++.so.6: version `GLIBCXX_3.4.30' not found (required by /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench)
+/project/transformers-validation/bin/llama.cpp-f863e43/llama-bench: /lib64/libstdc++.so.6: version `GLIBCXX_3.4.29' not found (required by /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench)
+/project/transformers-validation/bin/llama.cpp-f863e43/llama-bench: /lib64/libstdc++.so.6: version `CXXABI_1.3.13' not found (required by /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench)
+/project/transformers-validation/bin/llama.cpp-f863e43/llama-bench: /lib64/libstdc++.so.6: version `GLIBCXX_3.4.26' not found (required by /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench)
+== end 2026-12-24T13:50:03-05:00 rc=1 secs=1 gpu_peak_mib=0

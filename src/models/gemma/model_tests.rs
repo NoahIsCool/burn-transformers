@@ -11,7 +11,7 @@ use super::test_support::{
 use super::*;
 use crate::{
     Error, LogitsSelection,
-    architecture::{HookedModel, StagedModel},
+    architecture::{HookedCausalLanguageModel, HookedModel, StagedModel},
     experiment::AttentionPolicy,
     intervention::Stack,
     models::gemma::{GemmaConfig, GemmaVariant},
@@ -285,14 +285,12 @@ fn eager_attention_matches_fused_attention_and_captures_patterns() {
         attentions: true,
         ..ForwardOptions::default()
     };
-    let error = fused
+    let requested = fused
         .forward(
             input(tokens.clone(), Some(token_mask.clone()), None),
             &options,
         )
-        .unwrap_err();
-    assert!(matches!(error, Error::BackendCapability(_)), "{error}");
-    assert!(error.to_string().contains("Gemma"), "{error}");
+        .unwrap();
     let captured = eager
         .forward(
             input(tokens.clone(), Some(token_mask.clone()), None),
@@ -304,11 +302,17 @@ fn eager_attention_matches_fused_attention_and_captures_patterns() {
         .unwrap();
     let valid_logits = |logits: Tensor<B, 3>| logits.narrow(1, 1, 5);
     assert_close(
-        valid_logits(captured.logits),
+        valid_logits(captured.logits.clone()),
         valid_logits(plain.logits),
         TOLERANCE,
         "eager vs fused",
     );
+    // A fused model materializes exactly the eager graph for the request.
+    assert_eq!(host(requested.logits), host(captured.logits.clone()));
+    assert_eq!(requested.attentions.len(), captured.attentions.len());
+    for (requested, captured) in requested.attentions.into_iter().zip(&captured.attentions) {
+        assert_eq!(host(requested), host(captured.clone()));
+    }
     assert_eq!(captured.attentions.len(), 4);
     for (layer, pattern) in captured.attentions.into_iter().enumerate() {
         assert_eq!(pattern.dims(), [1, 4, 6, 6]);
@@ -405,12 +409,12 @@ fn saturated_attention_scores_are_soft_capped_exactly() {
     assert_close(fused_logits, eager_logits, TOLERANCE, "fused vs eager");
 }
 
-/// The catalog lists every point in emission order, with scores only under eager attention.
+/// The catalog lists every point in emission order, whatever attention graph is configured.
 #[test]
 fn activation_points_follow_emission_order() {
     let model = tiny_model(GemmaVariant::Gemma3Text, 5);
     let points = model.activation_points();
-    assert_eq!(points.len(), 2 + 4 * 12);
+    assert_eq!(points.len(), 2 + 4 * 14);
     assert_eq!(points.first(), Some(&Stack::Decoder.embedding().info()));
     assert_eq!(points.last(), Some(&Stack::Decoder.final_norm().info()));
     let layer = Layer::decoder(1);
@@ -421,6 +425,8 @@ fn activation_points_follow_emission_order() {
         attention.query().info(),
         attention.key().info(),
         attention.value().info(),
+        attention.scores().info(),
+        attention.pattern().info(),
         attention.head_context().info(),
         layer.attention_output().info(),
         layer.mlp_input().info(),
@@ -435,17 +441,10 @@ fn activation_points_follow_emission_order() {
         .position(|point| *point == expected[0])
         .unwrap();
     assert_eq!(points[start..start + expected.len()], expected);
-    assert!(!points.contains(&attention.scores().info()));
     let eager = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
-    assert!(
-        eager
-            .activation_points()
-            .contains(&attention.pattern().info())
-    );
-    assert_eq!(
-        HookedModel::activation_points(&eager).unwrap(),
-        eager.activation_points()
-    );
+    assert_eq!(eager.activation_points(), points);
+    assert_eq!(HookedModel::activation_points(&eager).unwrap(), points);
+    assert_eq!(eager.cached_activation_points().unwrap(), points);
 }
 
 /// Points sit after the sandwich norms: the output points are exactly the residual branches.
@@ -726,16 +725,14 @@ fn gradients_reach_every_parameter_kind() {
 
 /// A failing edit at any point of either variant aborts the complete and the staged passes.
 ///
-/// Eager attention adds the score and pattern points; right padding runs the
-/// validity-masked scope.
+/// Right padding runs the validity-masked scope.
 #[test]
 fn every_variant_propagates_edit_failures() {
     use crate::models::shared::test_support::{
         assert_edit_failures_propagate, assert_staged_edit_failures_propagate,
     };
     for variant in GemmaVariant::ALL {
-        let model = tiny_model(variant, 31)
-            .with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
+        let model = tiny_model(variant, 31);
         let padded = || {
             input(
                 ints([[1, 2, 3], [4, 5, 0]]),

@@ -1,0 +1,13 @@
+== label tiny_goldens_gpt_oss--cuda_stateless_logits_and_hidden_states_match_transformers
+== binary main-tiny_goldens_gpt_oss
+== args --ignored --exact cuda::cuda_stateless_logits_and_hidden_states_match_transformers --nocapture --test-threads 1
+== start 2026-12-24T12:59:52-05:00 timeout 3600s load 0.97 0.46 0.18
+
+running 1 test
+test cuda::cuda_stateless_logits_and_hidden_states_match_transformers ... F32 matrix products use Tf32 inputs; golden bound Bound { absolute: 0.01, relative: 0.01 }
+gpt-oss fused: largest stateless logit gap 1.59e-3, hidden-state gap 2.88e-3 (scale 2.63)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 5.25s
+
+== end 2026-12-24T12:59:58-05:00 rc=0 secs=6 gpu_peak_mib=469

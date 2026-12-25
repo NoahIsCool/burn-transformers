@@ -47,7 +47,8 @@
 //! the activation dtype; soft-caps run in the activation dtype. Attention
 //! uses the backend's fused kernels (with a native soft-cap) unless
 //! [`GemmaForCausalLm::with_attention_precision`] selects the eager
-//! F32-softmax graph, which also exposes score and pattern hooks.
+//! F32-softmax graph. Layers whose scores or probabilities are requested, by a
+//! hook or [`ForwardOptions::attentions`], always run that graph.
 //!
 //! # Padding
 //!
@@ -88,7 +89,7 @@ use super::config::GemmaConfig;
 mod decode;
 mod experiment;
 #[cfg(test)]
-pub(super) mod test_support;
+pub(crate) mod test_support;
 
 pub use decode::GemmaDecodeState;
 
@@ -210,8 +211,7 @@ impl<B: Backend> GemmaDecoderLayer<B> {
     ///
     /// `attention.input` and `mlp.input` follow the pre-norms;
     /// `attention.output` and `mlp.output` follow the post-norms, i.e. they
-    /// are exactly the branches added to the residual. Score and pattern
-    /// points exist only under [`AttentionPrecisionMode::EagerFp32Softmax`].
+    /// are exactly the branches added to the residual.
     #[must_use]
     pub fn activation_points(&self, index: usize) -> Vec<PointInfo> {
         self.block_points(index)
@@ -238,11 +238,6 @@ impl<B: Backend> DecoderBlock<B> for GemmaDecoderLayer<B> {
     /// Returns the layer's global or sliding-window rule.
     fn connectivity(&self) -> AttentionConnectivity {
         self.schedule.connectivity
-    }
-
-    /// Returns the attention operation graph selected for this layer.
-    fn attention_precision(&self) -> AttentionPrecisionMode {
-        self.self_attn.precision_mode
     }
 }
 
@@ -335,10 +330,9 @@ impl<B: Backend> GemmaForCausalLm<B> {
     /// Selects the attention operation graph of every layer.
     ///
     /// [`AttentionPrecisionMode::EagerFp32Softmax`] materializes scores
-    /// (soft-capped before exclusion), runs softmax in F32 as the eager
-    /// reference does, and exposes the score and pattern hook points and
-    /// [`ForwardOptions::attentions`]; the default backend graph uses fused
-    /// kernels.
+    /// (soft-capped before exclusion) and runs softmax in F32 as the eager
+    /// reference does; the default backend graph uses fused kernels, except in
+    /// layers whose scores or probabilities are requested.
     #[must_use]
     pub fn with_attention_precision(mut self, mode: AttentionPrecisionMode) -> Self {
         for layer in &mut self.model.layers {
@@ -350,16 +344,15 @@ impl<B: Backend> GemmaForCausalLm<B> {
     /// Evaluates the stateless, differentiable forward pass.
     ///
     /// Implicit positions are valid-token ordinals, so left padding does not
-    /// shift rotary phases. `options.attentions` requires
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`]; router outputs are
+    /// shift rotary phases. With `options.attentions` every layer materializes
+    /// its probabilities (see [`AttentionPrecisionMode`]); router outputs are
     /// empty because every block is dense. `hidden_states` holds the scaled
     /// embedding (the input of layer 0), every block output, and the
     /// final-normalized states.
     ///
     /// # Errors
     ///
-    /// Returns input validation errors (see `models::shared`), or a
-    /// capability error for attention capture under fused kernels.
+    /// Returns input validation errors (see `models::shared`).
     pub fn forward(
         &self,
         input: CausalLmInput<B>,

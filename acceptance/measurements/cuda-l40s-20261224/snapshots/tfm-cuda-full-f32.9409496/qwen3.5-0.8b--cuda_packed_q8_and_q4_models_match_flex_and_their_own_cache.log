@@ -1,0 +1,27 @@
+== label qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache
+== binary main-qwen35_cuda
+== args --ignored --exact cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache --nocapture --test-threads 1
+== env TRANSFORMERS_QWEN35_DIR=/project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17
+== env TRANSFORMERS_QWEN35_REFERENCE_DIR=/project/transformers-validation/references/acceptance
+== start 2026-12-24T15:16:18-05:00 timeout 3600s load 0.84 0.35 0.13
+
+running 1 test
+test cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache ... q8 for Flex-F32: tensors=186, payload_bytes=528715776, artifact_bytes=528849013
+q8 for CUDA-F16: tensors=186, payload_bytes=528715776, artifact_bytes=528849013
+Q8: packing for F16 instead of F32 changed 14336 codes and 224 scales, and no weight by more than 1.2e-37
+q8 CUDA/F16 stateless against Flex/F32 cached rows: lowest cosine 0.999998911 over 9 rows
+q8 CUDA/F16 cached against Flex/F32 cached rows: lowest cosine 0.999998911 over 9 rows
+q8 CUDA/F16 cached against CUDA/F16 stateless rows: lowest cosine 0.999999010 over 9 rows
+q8: against the official unquantized F16 rows (quantization loss, not a gate): lowest cosine 0.999861, equal greedy decisions 9 of 9
+q4 for Flex-F32: tensors=186, payload_bytes=279908352, artifact_bytes=280044715
+q4 for CUDA-F16: tensors=186, payload_bytes=279908352, artifact_bytes=280044715
+Q4: packing for F16 instead of F32 changed 14336 codes and 224 scales, and no weight by more than 1.2e-37
+q4 CUDA/F16 stateless against Flex/F32 cached rows: lowest cosine 0.999998736 over 9 rows
+q4 CUDA/F16 cached against Flex/F32 cached rows: lowest cosine 0.999998736 over 9 rows
+q4 CUDA/F16 cached against CUDA/F16 stateless rows: lowest cosine 0.999998912 over 9 rows
+q4: against the official unquantized F16 rows (quantization loss, not a gate): lowest cosine 0.949893, equal greedy decisions 7 of 9
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 286.06s
+
+== end 2026-12-24T15:21:05-05:00 rc=0 secs=287 gpu_peak_mib=1724

@@ -402,30 +402,31 @@ fn composition_gqa_obeys_causality_bias_padding_and_fully_masked_rows() {
         masked.token_mask = Some(TokenMask::new(
             Tensor::<B, 2, Int>::from_data([[1, 1, 0]], &device).bool(),
         ));
+        let masked_output = [4.0, 4.0, 0.0, 0.0, 0.0, 0.0];
+        let plain = adapter.run(input.clone(), &masked, Layer::decoder(0));
+        composition_close(plain.unwrap(), &masked_output);
+        // Capturing the pattern materializes it, whichever kernel the module is configured for.
         let mut hooks = Hooks::new();
-        let pattern = (mode == AttentionPrecisionMode::EagerFp32Softmax)
-            .then(|| hooks.capture(Layer::decoder(0).self_attention().pattern()));
+        let pattern = hooks.capture(Layer::decoder(0).self_attention().pattern());
         composition_close(
             adapter
                 .run_with_hooks(input.clone(), &masked, Layer::decoder(0), &mut hooks)
                 .unwrap(),
-            &[4.0, 4.0, 0.0, 0.0, 0.0, 0.0],
+            &masked_output,
         );
-        if let Some(pattern) = pattern {
-            let values = hooks
-                .get(&pattern)
-                .unwrap()
-                .into_data()
-                .to_vec::<f32>()
-                .unwrap();
-            assert_eq!(
-                values,
-                vec![
-                    0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0,
-                    0.0, 0.0
-                ]
-            );
-        }
+        let values = hooks
+            .get(&pattern)
+            .unwrap()
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap();
+        assert_eq!(
+            values,
+            vec![
+                0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0
+            ]
+        );
         // Bias log(3) triples the first key's weight: (3*2 + 6 + 10) / 5 = 4.4.
         let biased = context().with_attention(
             AttentionPolicy::bidirectional()

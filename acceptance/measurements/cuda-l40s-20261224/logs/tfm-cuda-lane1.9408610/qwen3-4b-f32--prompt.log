@@ -1,0 +1,19 @@
+== label qwen3-4b-f32--prompt
+== binary main-llama_family_artifacts
+== args --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Qwen3-4B
+== env TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Qwen3-4B-531c80e2
+== env TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Qwen3-4B-531c80e2-f32-cpu-eager
+== env TRANSFORMERS_LLAMA_FAMILY_TOLERANCE=0.1
+== start 2026-12-24T13:05:35-05:00 timeout 5400s load 0.00 0.00 0.04
+
+running 1 test
+test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs; tolerance 1e-1
+prompt 0: 5 tokens, max |Δ| = 3.0218124e-2
+prompt 1: 13 tokens, max |Δ| = 1.3839483e-2
+prompt 2: 8 tokens, max |Δ| = 9.456277e-3
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 35.87s
+
+== end 2026-12-24T13:06:11-05:00 rc=0 secs=36 gpu_peak_mib=16021

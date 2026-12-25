@@ -350,10 +350,15 @@ tokenizer/template parity evidence, not checkpoint support.
   overflows F16 in Transformers too; Metal cannot store BF16 on
   the pinned Burn 0.21, so Metal qualifies Gemma in F32
   ([half-precision envelope record](acceptance/measurements/half-precision-envelope-20261018.json)).
-  The crate now refuses F16 Gemma 3 loads by default; no acceptance record
-  covers that refusal yet.
-  Their CUDA variants (F32, TF32 with explicit tolerances, and the same
-  half-precision profiles) have not run on any GPU. Qwen2-7B is qualified
+  The crate now refuses F16 Gemma 3 loads by default, which the CUDA campaign
+  checked with the real checkpoint.
+  The CUDA variants of these gates ran on an L40S and, in F32 and for
+  SmolLM-135M in F16, on a Tesla V100. Every F32 gate that ran passes.
+  SmolLM-135M in F16, and Qwen3-4B, Qwen2-7B and gemma-3-4b-it in BF16, exceed a
+  bound on the L40S. For Qwen2-7B this crate rounds biased projections once too
+  often; the others lie within the spread of PyTorch's own graph
+  ([CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24)).
+  Qwen2-7B is qualified
   against an F64 reference, and its Metal run needs the documented `2.5e-3`
   tolerance (above). Gemma contexts beyond 1,237 tokens and Gemma 2 real
   weights are not gated. Full 24-block gpt-oss references exist in BF16 and

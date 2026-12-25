@@ -131,7 +131,15 @@ autotuning; Part 2 calls cubek directly and is unchanged, documenting the kernel
 
 burn 0.22.0 / burn-cubecl 0.22.0 / cubek-matmul 0.3.0 and burn 0.21.0 / cubek-matmul 0.2.0,
 wgpu Metal (MSL), Apple M3 Max, macOS 27.0.1, Rust 1.99.1 (0.22.0) and 1.94 nightly
-(0.21.0). Not run on CUDA, ROCm or Vulkan.
+(0.21.0). On CUDA, burn 0.21.0 was measured without autotuning on an NVIDIA L40S (driver
+610.57.04, CUDA 12.8) and shows no defect: with the weights in the transposed layout with
+64-element groups, all 378 Q4S and all 378 Q8S products with several rows are right (nine
+shapes from `[1024, 16]` to `[1024, 6144]`, 14 row counts from 2 to 512, F32, F16 and BF16
+activations; `tests/packed_cuda_kernels.rs`), because the cooperative-matrix routine takes
+them. On a Tesla V100 (driver 580.178.04) all 252 Q4S and all 252 Q8S products of the same
+shapes and row counts with F32 and F16 activations are right too, although those with F32
+activations use no cooperative matrices there; BF16 products do not compile
+([18](18-cubecl-bf16-tensor-cores-before-ampere.md)). Not run on ROCm or Vulkan.
 
 ## Notes for this crate
 
@@ -151,5 +159,9 @@ wgpu Metal (MSL), Apple M3 Max, macOS 27.0.1, Rust 1.99.1 (0.22.0) and 1.94 nigh
   Any packed projection fed F32 activations with more than one row before `8a8f660` was
   wrong, and the cached-versus-stateless comparisons in those smokes could not have
   noticed; re-running them is the way to confirm.
+- On an L40S and a V100 the per-row path is not needed for correctness (above), and it is
+  expensive: on the L40S the 512-token Q4 prefill of Qwen3.5-0.8B runs at 98 tokens per
+  second, against 8,803 with Q8, whose products are not split
+  ([CUDA campaign](../../RELEASE_GATES.md#cuda-campaign-december-24)).
 - The autotune guard (`packed_metal_autotune_is_unavailable`) stays: 0.21.0's autotuner picks
   wrong candidates for packed Q8 and Q2, and 0.22.0's sometimes for Q4 × F16.

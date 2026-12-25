@@ -140,9 +140,15 @@
 //! for OLMo 2 and Muse Glimmer, and at most `4.2e-7` for every other family,
 //! modular decoder, and attention mode; the largest relative deviation is
 //! `1.2e-6` (Muse Glimmer, scale `0.19`). The gated delta rule's kernels
-//! deviate by at most `6e-8`. CUDA has not been measured yet: record the first
-//! run's per-case output, and the probed matrix precision, in
-//! `RELEASE_GATES.md`.
+//! deviate by at most `6e-8`.
+//!
+//! On CUDA (Burn 0.21.0, driver 610.57.04) an L40S probes as a TF32 device and
+//! passes [`TF32_BOUND`]: the largest absolute deviation is `9.9e-3` for Gemma
+//! 3 text (logit scale `37.9`) and the largest relative one `1.8e-3` (OLMo 2),
+//! under a fifth of the bound's relative part. A Tesla V100 (driver
+//! 580.178.04) multiplies in F32 and passes [`F32_BOUND`] with at most
+//! `7.6e-6` (scale `37.5`) and a relative `9.4e-7`. The per-case output is in
+//! `acceptance/measurements/cuda-l40s-20261224/`.
 //!
 //! On the CubeCL CPU backend (the same machine, debug build), every case but
 //! the two the `cpu` module ignores for an upstream defect passes
@@ -170,7 +176,7 @@ use burn::{
     backend::Flex,
     module::Module,
     nn::LinearConfig,
-    tensor::{Bool, Tensor, TensorData, backend::Backend},
+    tensor::{Bool, DType, Tensor, TensorData, backend::Backend},
 };
 use transformers::{
     ArchitectureConfig, AutoCausalConfig, AutoCausalLm, AutoSeq2SeqConfig, CausalLanguageModel,
@@ -2055,6 +2061,16 @@ fn matmul_precision_probe_classifies_input_rounding() {
             absolute: 1e-2,
             relative: 1e-2
         }
+    );
+}
+
+/// A CUDA GPU without TF32 products has no BF16 tensor cores either.
+#[test]
+fn half_products_need_the_tensor_cores_that_came_with_tf32() {
+    assert_eq!(MatmulPrecision::F32.cuda_half_products(), [DType::F16]);
+    assert_eq!(
+        MatmulPrecision::Tf32.cuda_half_products(),
+        [DType::F16, DType::BF16]
     );
 }
 

@@ -1,0 +1,28 @@
+label	rc	secs	gpu_peak_mib	result
+smollm-135m-f16--speed	0	96	1045	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 95.35s
+smollm-135m-f16--llama.cpp-convert	1	85	0	
+qwen3.5-0.8b-f16--speed	0	146	2485	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 145.86s
+qwen3.5-0.8b-f16--llama.cpp-convert	0	24	0	
+qwen3.5-0.8b-f16--llama.cpp-prefill	1	1	0	
+qwen3.5-0.8b-f16--llama.cpp-decode_sync	1	1	0	
+smollm-135m-f16--profile	0	28	1049	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 16.49s
+smollm-135m-f16--profile-export	0	2	0	
+smollm-135m-f16--profile-summary	0	2	0	
+qwen3.5-0.8b-f16--profile	0	30	2489	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 20.72s
+qwen3.5-0.8b-f16--profile-export	0	3	0	
+qwen3.5-0.8b-f16--profile-summary	0	2	0	
+qwen3.5-0.8b-q4--speed	0	386	1749	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 385.67s
+qwen3.5-0.8b-q4_0--llama.cpp-quantize	0	6	3	
+qwen3.5-0.8b-q4_0--llama.cpp-prefill	0	2	1465	
+qwen3.5-0.8b-q4_0--llama.cpp-decode_sync	0	3	1489	
+qwen3.5-0.8b-q8--speed	0	200	1973	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 200.13s
+qwen3.5-0.8b-q8_0--llama.cpp-quantize	0	2	3	
+qwen3.5-0.8b-q8_0--llama.cpp-prefill	0	2	0	
+qwen3.5-0.8b-q8_0--llama.cpp-decode_sync	0	3	1785	
+llama-3.1-8b-bf16--speed	0	375	16981	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 374.27s
+llama-3.1-8b-bf16--llama.cpp-convert	0	56	0	
+llama-3.1-8b-bf16--llama.cpp-prefill	0	5	15167	
+llama-3.1-8b-bf16--llama.cpp-decode_sync	0	30	15193	
+llama-3.1-8b-bf16--profile	0	41	16853	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 33.01s
+llama-3.1-8b-bf16--profile-export	0	3	0	
+llama-3.1-8b-bf16--profile-summary	0	2	0	

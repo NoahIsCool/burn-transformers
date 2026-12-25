@@ -1,0 +1,23 @@
+== label cuda_operations--cuda_half_arithmetic_rounds_once
+== binary main-cuda_operations
+== args --ignored --exact cuda_half_arithmetic_rounds_once --nocapture --test-threads 1
+== start 2026-12-24T15:14:15-05:00 timeout 3600s load 0.12 0.03 0.01
+
+running 1 test
+test cuda_half_arithmetic_rounds_once ... F16 round trip: 0 of 63488 values differ from the exact result rounded once
+F16 a + b: 0 of 63488 values differ from the exact result rounded once
+F16 a - b: 0 of 63488 values differ from the exact result rounded once
+F16 a * b: 0 of 63488 values differ from the exact result rounded once
+F16 cast from F32: 0 of 122448 values differ from the exact result rounded once
+F16 sum over 1000 columns: 0 of 64 values differ from the exact result rounded once
+BF16 round trip: 0 of 65280 values differ from the exact result rounded once
+BF16 a + b: 0 of 65280 values differ from the exact result rounded once
+BF16 a - b: 0 of 65280 values differ from the exact result rounded once
+BF16 a * b: 0 of 65280 values differ from the exact result rounded once
+BF16 cast from F32: 0 of 15300 values differ from the exact result rounded once
+BF16 sum over 1000 columns: 0 of 64 values differ from the exact result rounded once
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.25s
+
+== end 2026-12-24T15:14:17-05:00 rc=0 secs=2 gpu_peak_mib=344

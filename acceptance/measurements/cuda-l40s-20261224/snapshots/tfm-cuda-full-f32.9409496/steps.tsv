@@ -1,0 +1,18 @@
+label	rc	secs	gpu_peak_mib	result
+cuda_operations--cuda_half_arithmetic_rounds_once	0	2	344	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.25s
+cuda_operations--cuda_half_attention_stays_within_its_rounding_steps	0	3	344	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.30s
+cuda_operations--cuda_half_functions_round_once	0	2	344	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.48s
+cuda_operations--cuda_half_matmul_accumulates_like_f32	0	2	1368	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.01s
+cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once	0	6	408	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 5.23s
+cuda_operations--cuda_routing_stays_total_for_non_finite_rows	0	2	344	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.52s
+packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them	0	46	984	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 45.80s
+packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight	0	16	408	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 14.89s
+packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels	0	2	344	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.02s
+smollm-135m-f16--calibrate	0	2	0	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.25s
+smollm-135m-f16--leave-one-out	0	1	0	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.54s
+smollm-135m-f16--prompt	0	11	730	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 9.65s
+smollm-135m-f16--batched	0	11	666	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 11.01s
+smollm-135m-f16--greedy	0	16	730	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 15.44s
+qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache	0	287	1724	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 286.06s
+qwen3.5-0.8b--cuda_padded_batch_matches_independent_prefill_decode_and_generation	0	54	2044	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 53.21s
+qwen3.5-0.8b--cuda_public_chat_generation_matches_official_32_tokens	0	40	1818	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 39.39s

@@ -12,6 +12,7 @@ use crate::{
     TokenMask,
     attention::AttentionPrecisionMode,
     experiment::{AttentionPolicy, ResidualBlock},
+    models::shared::test_support::max_gap,
     position::RopeScaling,
     projection::Projection,
 };
@@ -87,15 +88,6 @@ fn run(
         .unwrap()
 }
 
-/// Largest absolute elementwise difference between two equally long vectors.
-fn max_difference(left: &[f32], right: &[f32]) -> f32 {
-    assert_eq!(left.len(), right.len());
-    left.iter()
-        .zip(right)
-        .map(|(left, right)| (left - right).abs())
-        .fold(0.0, f32::max)
-}
-
 /// Rotates one two-channel head by angle `position` (frequency `theta^0 = 1`).
 fn rotate(x: [f64; 2], position: f64) -> [f64; 2] {
     let (sin, cos) = position.sin_cos();
@@ -157,7 +149,7 @@ fn rotary_attention_matches_a_scalar_rope_reference() {
             let actual = run(&attention, hidden.clone(), &context_at(&positions, None));
             let expected = reference(&tokens, &positions);
             assert!(
-                max_difference(&actual, &expected) < 1e-5,
+                max_gap(&actual, &expected) < 1e-5,
                 "{mode:?} {positions:?}: {actual:?} != {expected:?}"
             );
         }
@@ -191,7 +183,7 @@ fn query_and_key_hooks_observe_rotated_projections() {
         let actual = hooks.get(&capture).unwrap();
         assert_eq!(actual.dims(), [1, 1, 2, 2]);
         let actual = actual.into_data().to_vec::<f32>().unwrap();
-        assert!(max_difference(&actual, &expected) < 1e-6, "{actual:?}");
+        assert!(max_gap(&actual, &expected) < 1e-6, "{actual:?}");
     }
 }
 
@@ -213,8 +205,8 @@ fn rotary_attention_depends_only_on_relative_positions() {
     let reordered = context_at(&[0, 3, 1, 4, 2], None);
     for rotary in [&partial, &full] {
         let at_base = run(rotary, hidden.clone(), &base);
-        assert!(max_difference(&at_base, &run(rotary, hidden.clone(), &shifted)) < 1e-4);
-        assert!(max_difference(&at_base, &run(rotary, hidden.clone(), &reordered)) > 1e-3);
+        assert!(max_gap(&at_base, &run(rotary, hidden.clone(), &shifted)) < 1e-4);
+        assert!(max_gap(&at_base, &run(rotary, hidden.clone(), &reordered)) > 1e-3);
     }
     let position_free = &partial.attention;
     let at_base = run(position_free, hidden.clone(), &base);
@@ -247,7 +239,7 @@ fn equal_positions_reduce_rotary_attention_to_position_free_attention() {
             .with_attention(AttentionPolicy::bidirectional().with_allowed(allowed.clone()));
         let rotary = run(&attention, hidden.clone(), &context);
         let position_free = run(&attention.attention, hidden.clone(), &context);
-        assert!(max_difference(&rotary, &position_free) < 1e-5, "{position}");
+        assert!(max_gap(&rotary, &position_free) < 1e-5, "{position}");
     }
 }
 
@@ -422,13 +414,13 @@ fn rotary_attention_matches_a_scalar_yarn_reference() {
             &context_at(&positions, None),
         );
         assert!(
-            max_difference(&actual, &expected) < 1e-4,
+            max_gap(&actual, &expected) < 1e-4,
             "{mode:?}: {actual:?} != {expected:?}"
         );
     }
     // Without the amplitude the reference differs, so the check above is sensitive to it.
     let unscaled = general_reference(&tokens, &positions, &frequencies, 1.0);
-    assert!(max_difference(&unscaled, &expected) > 1e-3);
+    assert!(max_gap(&unscaled, &expected) > 1e-3);
 }
 
 /// Dynamic scaling reads `evaluated_context`: same positions, longer context, new output.
@@ -454,7 +446,7 @@ fn dynamic_rope_follows_the_context_evaluated_context() {
     assert_eq!(short.evaluated_context, 4);
     let at_short = run(&attention, hidden_from(&tokens), &short);
     let expected_short = general_reference(&tokens, &positions, &frequencies(theta), 1.0);
-    assert!(max_difference(&at_short, &expected_short) < 1e-4);
+    assert!(max_gap(&at_short, &expected_short) < 1e-4);
 
     let mut long = context_at(&positions, None);
     long.evaluated_context = 64;
@@ -463,9 +455,9 @@ fn dynamic_rope_follows_the_context_evaluated_context() {
     let stretch = factor * (64.0 / original as f64) - (factor - 1.0);
     let base = theta * stretch.powf(width as f64 / (width as f64 - 2.0));
     let expected_long = general_reference(&tokens, &positions, &frequencies(base), 1.0);
-    assert!(max_difference(&at_long, &expected_long) < 1e-4);
+    assert!(max_gap(&at_long, &expected_long) < 1e-4);
     assert!(
-        max_difference(&at_short, &at_long) > 1e-3,
+        max_gap(&at_short, &at_long) > 1e-3,
         "evaluated_context must reach the rotary tables"
     );
 }
@@ -516,13 +508,13 @@ fn residual_blocks_compose_rotary_attention_with_mixer_points() {
         .into_data()
         .to_vec::<f32>()
         .unwrap();
-    assert!(max_difference(&mixed, &expected) < 1e-5);
+    assert!(max_gap(&mixed, &expected) < 1e-5);
     let residual = (hidden + Tensor::from_data(TensorData::new(expected, [1, 3, 2]), &device))
         .into_data()
         .to_vec::<f32>()
         .unwrap();
     let output = output.into_data().to_vec::<f32>().unwrap();
-    assert!(max_difference(&output, &residual) < 1e-5);
+    assert!(max_gap(&output, &residual) < 1e-5);
 }
 
 /// Gradients reach every rotary-attention projection through a residual block.

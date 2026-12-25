@@ -1,0 +1,17 @@
+== label cuda_operations--cuda_half_functions_round_once
+== binary main-cuda_operations
+== args --ignored --exact cuda_half_functions_round_once --nocapture --test-threads 1
+== start 2026-12-24T14:22:24-05:00 timeout 3600s load 0.23 0.05 0.10
+
+running 1 test
+test cuda_half_functions_round_once ... F16 exp: 2 of 26574 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+F16 SiLU: 1 of 26574 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+F16 RMS norm: 6 of 18432 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+BF16 exp: 0 of 3318 values are not the exact result rounded once; largest distance 0 unit(s) in the last place
+BF16 SiLU: 3 of 3318 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+BF16 RMS norm: 1 of 18432 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.10s
+
+== end 2026-12-24T14:22:26-05:00 rc=0 secs=2 gpu_peak_mib=467

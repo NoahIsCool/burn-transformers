@@ -1,0 +1,14 @@
+== label backend_parity--cuda_gpt2_matches_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_gpt2_matches_flex --nocapture --test-threads 1
+== start 2026-12-24T12:57:19-05:00 timeout 3600s load 0.32 0.08 0.02
+
+running 1 test
+test cuda::cuda_gpt2_matches_flex ... CUDA F32 matrix products use Tf32 inputs; bound Bound { absolute: 0.01, relative: 0.01 }
+GPT-2 (EagerFp32Softmax): stateless 8.86e-5, unpadded 8.83e-5, cached 0.00e0, cached vs stateless 0.00e0 (largest relative 8.86e-5, logit scale 0.36)
+GPT-2 (BackendDefault): stateless 8.86e-5, unpadded 8.83e-5, cached 0.00e0, cached vs stateless 0.00e0 (largest relative 8.86e-5, logit scale 0.36)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 2.64s
+
+== end 2026-12-24T12:57:22-05:00 rc=0 secs=3 gpu_peak_mib=469

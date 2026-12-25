@@ -1,0 +1,19 @@
+== label tiny_goldens_llama--cuda_batched_cached_decode_matches_reference_logits
+== binary main-tiny_goldens_llama
+== args --ignored --exact cuda::cuda_batched_cached_decode_matches_reference_logits --nocapture --test-threads 1
+== start 2026-12-24T13:37:29-05:00 timeout 3600s load 0.94 0.58 0.47
+
+running 1 test
+test cuda::cuda_batched_cached_decode_matches_reference_logits ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+llama3: largest cached logit gap 3.58e-7 (capacity 16)
+llama-bias-tied: largest cached logit gap 5.96e-7 (capacity 16)
+qwen2: largest cached logit gap 4.25e-7 (capacity 16)
+qwen3: largest cached logit gap 6.56e-7 (capacity 16)
+mistral-sliding: largest cached logit gap 4.77e-7 (capacity 16)
+smollm3: largest cached logit gap 4.47e-7 (capacity 16)
+olmo2: largest cached logit gap 7.45e-7 (capacity 16)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 7.98s
+
+== end 2026-12-24T13:37:37-05:00 rc=0 secs=8 gpu_peak_mib=346

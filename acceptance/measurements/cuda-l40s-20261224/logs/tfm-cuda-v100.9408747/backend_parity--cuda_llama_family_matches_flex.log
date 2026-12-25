@@ -1,0 +1,26 @@
+== label backend_parity--cuda_llama_family_matches_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_llama_family_matches_flex --nocapture --test-threads 1
+== start 2026-12-24T13:36:29-05:00 timeout 3600s load 0.82 0.48 0.43
+
+running 1 test
+test cuda::cuda_llama_family_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+Llama 3: stateless 3.58e-7, unpadded 3.58e-7, cached 3.58e-7, cached vs stateless 2.38e-7 (largest relative 2.93e-7, logit scale 1.32)
+Llama 3 (eager attention): stateless 3.58e-7, unpadded 3.58e-7, cached 3.58e-7, cached vs stateless 2.38e-7 (largest relative 2.93e-7, logit scale 1.32)
+Llama with bias and tied embeddings: stateless 4.29e-6, unpadded 4.77e-6, cached 5.72e-6, cached vs stateless 3.81e-6 (largest relative 1.62e-7, logit scale 35.52)
+Llama with bias and tied embeddings (eager attention): stateless 4.29e-6, unpadded 4.77e-6, cached 5.72e-6, cached vs stateless 3.81e-6 (largest relative 1.62e-7, logit scale 35.52)
+Qwen2: stateless 2.38e-7, unpadded 2.38e-7, cached 2.98e-7, cached vs stateless 2.38e-7 (largest relative 2.76e-7, logit scale 1.11)
+Qwen2 (eager attention): stateless 2.38e-7, unpadded 2.38e-7, cached 2.98e-7, cached vs stateless 2.38e-7 (largest relative 2.76e-7, logit scale 1.11)
+Qwen3: stateless 2.98e-7, unpadded 2.98e-7, cached 2.68e-7, cached vs stateless 2.38e-7 (largest relative 2.49e-7, logit scale 1.32)
+Qwen3 (eager attention): stateless 2.98e-7, unpadded 2.98e-7, cached 2.68e-7, cached vs stateless 2.38e-7 (largest relative 2.49e-7, logit scale 1.32)
+Mistral sliding window: stateless 3.58e-7, unpadded 2.38e-7, cached 3.58e-7, cached vs stateless 1.79e-7 (largest relative 2.71e-7, logit scale 1.32)
+Mistral sliding window (eager attention): stateless 3.58e-7, unpadded 2.38e-7, cached 3.58e-7, cached vs stateless 1.79e-7 (largest relative 2.71e-7, logit scale 1.32)
+SmolLM3 NoPE layers: stateless 7.63e-6, unpadded 5.72e-6, cached 7.63e-6, cached vs stateless 3.81e-6 (largest relative 2.04e-7, logit scale 37.49)
+SmolLM3 NoPE layers (eager attention): stateless 7.63e-6, unpadded 5.72e-6, cached 7.63e-6, cached vs stateless 3.81e-6 (largest relative 2.04e-7, logit scale 37.49)
+OLMo 2: stateless 1.02e-6, unpadded 1.02e-6, cached 9.54e-7, cached vs stateless 4.17e-7 (largest relative 9.37e-7, logit scale 1.12)
+OLMo 2 (eager attention): stateless 1.02e-6, unpadded 1.02e-6, cached 9.54e-7, cached vs stateless 4.17e-7 (largest relative 9.37e-7, logit scale 1.12)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 11.41s
+
+== end 2026-12-24T13:36:41-05:00 rc=0 secs=12 gpu_peak_mib=346

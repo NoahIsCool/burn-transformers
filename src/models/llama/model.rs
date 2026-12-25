@@ -41,7 +41,8 @@
 //! call in F32 and converted once to the rotation dtype
 //! ([`RotaryPrecision`](super::RotaryPrecision)). Attention uses the backend's
 //! fused kernels unless [`LlamaForCausalLm::with_attention_precision`] selects
-//! the eager F32-softmax graph, which also exposes score and pattern hooks.
+//! the eager F32-softmax graph. Layers whose scores or probabilities are
+//! requested, by a hook or [`ForwardOptions::attentions`], always run that graph.
 //!
 //! # Padding
 //!
@@ -80,7 +81,7 @@ pub(crate) mod graph;
 mod sequence;
 mod step;
 #[cfg(test)]
-pub(super) mod test_support;
+pub(crate) mod test_support;
 
 pub use decode::LlamaDecodeState;
 
@@ -92,7 +93,7 @@ pub(crate) mod engine {
     //! functions with itself; the Llama family's own inherent methods do
     //! exactly that.
 
-    pub(crate) use super::decode::{Phase, forward_cached};
+    pub(crate) use super::decode::{Phase, forward_cached, forward_cached_with_hooks};
     pub(crate) use super::experiment::{
         activation_points, embed_with_hooks, forward, forward_with_hooks, normalize_with_hooks,
         run_layers_with_hooks,
@@ -231,8 +232,7 @@ impl<B: Backend> LlamaDecoderLayer<B> {
     /// Lists the points this block emits as block `index`, in emission order.
     ///
     /// `attention.output` and `mlp.output` are the branches added to the
-    /// residual, i.e. after OLMo 2's output norms. Score and pattern points
-    /// exist only under [`AttentionPrecisionMode::EagerFp32Softmax`].
+    /// residual, i.e. after OLMo 2's output norms.
     #[must_use]
     pub fn activation_points(&self, index: usize) -> Vec<PointInfo> {
         self.block_points(index)
@@ -259,11 +259,6 @@ impl<B: Backend> DecoderBlock<B> for LlamaDecoderLayer<B> {
     /// Returns the layer's global or sliding-window rule.
     fn connectivity(&self) -> AttentionConnectivity {
         self.schedule.connectivity
-    }
-
-    /// Returns the attention operation graph selected for this layer.
-    fn attention_precision(&self) -> AttentionPrecisionMode {
-        self.self_attn.precision_mode
     }
 }
 
@@ -354,10 +349,10 @@ impl<B: Backend> LlamaForCausalLm<B> {
 
     /// Selects the attention operation graph of every layer.
     ///
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`] materializes scores, runs
-    /// softmax in F32 as the eager reference does, and exposes the score and
-    /// pattern hook points and [`ForwardOptions::attentions`]; the default
-    /// backend graph uses fused kernels.
+    /// [`AttentionPrecisionMode::EagerFp32Softmax`] materializes scores and runs
+    /// softmax in F32 as the eager reference does; the default backend graph
+    /// uses fused kernels, except in layers whose scores or probabilities are
+    /// requested.
     #[must_use]
     pub fn with_attention_precision(mut self, mode: AttentionPrecisionMode) -> Self {
         for layer in &mut self.model.layers {
@@ -369,14 +364,13 @@ impl<B: Backend> LlamaForCausalLm<B> {
     /// Evaluates the stateless, differentiable forward pass.
     ///
     /// Implicit positions are valid-token ordinals, so left padding does not
-    /// shift rotary phases. `options.attentions` requires
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`]; router outputs are empty
-    /// because every block is dense.
+    /// shift rotary phases. With `options.attentions` every layer materializes
+    /// its probabilities (see [`AttentionPrecisionMode`]); router outputs are
+    /// empty because every block is dense.
     ///
     /// # Errors
     ///
-    /// Returns input validation errors (see `models::shared`), or a
-    /// capability error for attention capture under fused kernels.
+    /// Returns input validation errors (see `models::shared`).
     pub fn forward(
         &self,
         input: CausalLmInput<B>,

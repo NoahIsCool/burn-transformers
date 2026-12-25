@@ -1,0 +1,16 @@
+== label backend_parity--cuda_modular_causal_matches_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_modular_causal_matches_flex --nocapture --test-threads 1
+== start 2026-12-24T13:36:41-05:00 timeout 3600s load 0.86 0.51 0.44
+
+running 1 test
+test cuda::cuda_modular_causal_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+modular causal (BackendDefault): stateless 1.49e-7, unpadded 2.09e-7, cached 1.49e-7, cached vs stateless 1.34e-7 (largest relative 2.09e-7, logit scale 0.78)
+modular causal (EagerFp32Softmax): stateless 1.49e-7, unpadded 2.09e-7, cached 1.49e-7, cached vs stateless 1.34e-7 (largest relative 2.09e-7, logit scale 0.78)
+single-head modular causal (BackendDefault): stateless 1.19e-7, unpadded 2.38e-7, cached 1.19e-7, cached vs stateless 1.64e-7 (largest relative 2.38e-7, logit scale 0.86)
+single-head modular causal (EagerFp32Softmax): stateless 1.19e-7, unpadded 2.38e-7, cached 1.19e-7, cached vs stateless 1.64e-7 (largest relative 2.38e-7, logit scale 0.86)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 27.69s
+
+== end 2026-12-24T13:37:09-05:00 rc=0 secs=28 gpu_peak_mib=412

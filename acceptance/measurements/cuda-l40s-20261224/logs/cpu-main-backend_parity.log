@@ -1,0 +1,49 @@
+
+running 44 tests
+test cuda::cuda_delta_rule_kernels_match_flex ... ignored, requires a CUDA device
+test cuda::cuda_gemma_matches_flex ... ignored, requires a CUDA device
+test cuda::cuda_gpt2_matches_flex ... ignored, requires a CUDA device
+test cuda::cuda_gpt_neox_matches_flex ... ignored, requires a CUDA device
+test cuda::cuda_gpt_oss_matches_flex ... ignored, requires a CUDA device
+test cuda::cuda_hybrid_registry_families_match_flex ... ignored, requires a CUDA device
+test cuda::cuda_llama_family_matches_flex ... ignored, requires a CUDA device
+test cuda::cuda_modular_causal_matches_flex ... ignored, requires a CUDA device
+test cuda::cuda_modular_seq2seq_matches_flex ... ignored, requires a CUDA device
+test cuda::cuda_t5_matches_flex ... ignored, requires a CUDA device
+test checkpoint_tolerances_take_overrides_and_keep_f32_defaults_to_f32_devices ... ok
+test gaps_and_bounds_measure_relative_to_the_reference_scale ... ok
+test gaps_with_non_finite_values_never_pass_a_bound ... ok
+test greedy_argmax_prefers_the_lowest_index_among_equal_maxima ... ok
+test greedy_steps_are_decisive_only_strictly_above_twice_the_tolerance ... ok
+test run_margins_within_twice_the_tolerance_are_ties ... ok
+test run_scale_allowances_cover_every_admissible_reference ... ok
+test decisive_reference_margins_force_the_argmax_within_the_tolerance ... ok
+test decisive_run_margins_force_the_reference_argmax_within_the_bound ... ok
+test teacher_forced_greedy_caps_the_minimum_at_the_continuation_length ... ok
+test teacher_forced_greedy_compares_every_decisive_step_of_the_full_bf16_gpt_oss_bundle ... ok
+test checkpoint_tolerances_refuse_a_malformed_override - should panic ... ok
+test bounds_reject_deviations_beyond_the_allowance - should panic ... ok
+test checkpoint_tolerances_require_an_override_on_tf32_devices - should panic ... ok
+test teacher_forced_greedy_skips_ties_and_feeds_the_reference_tokens ... ok
+test gaps_refuse_sets_of_different_lengths - should panic ... ok
+test greedy_argmax_refuses_an_empty_slice - should panic ... ok
+test tf32_rounding_matches_the_device_conversion ... ok
+test top_two_margins_measure_the_gap_to_the_runner_up ... ok
+test matmul_precision_probe_refuses_inputs_coarser_than_tf32 - should panic ... ok
+test run_margin_comparisons_require_the_minimum_decisive_count - should panic ... ok
+test run_scale_allowances_refuse_a_non_finite_scale - should panic ... ok
+test run_scale_allowances_refuse_a_relative_bound_of_one - should panic ... ok
+test parameter_copies_refuse_a_shape_mismatch - should panic ... ok
+test teacher_forced_greedy_rejects_a_decisive_mismatch - should panic ... ok
+test parameter_copies_refuse_a_parameter_count_mismatch - should panic ... ok
+test teacher_forced_greedy_rejects_non_finite_logits - should panic ... ok
+test parameter_copies_are_exact_and_apply_the_transform ... ok
+test teacher_forced_greedy_requires_the_minimum_decisive_count - should panic ... ok
+test top_two_margins_refuse_an_empty_slice - should panic ... ok
+test matmul_precision_probe_classifies_input_rounding ... ok
+test every_registered_family_has_a_parity_case ... ok
+test tf32_weight_rounding_stays_within_a_quarter_of_the_tf32_bound ... ok
+test every_family_matches_itself_on_flex ... ok
+
+test result: ok. 34 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 0.84s
+
