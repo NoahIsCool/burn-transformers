@@ -1089,13 +1089,16 @@ fn router_projections_apply_adapters_at_either_precision() {
     let fp32 = router_logits(input.clone(), &router, RouterProjectionPrecision::Fp32);
     assert_eq!(fp32.expect("fp32").into_data(), expected);
 
-    router.adapters[0].scale = f64::NAN;
-    for precision in [
-        RouterProjectionPrecision::ModelDtype,
-        RouterProjectionPrecision::Fp32,
-    ] {
-        let error = router_logits(input.clone(), &router, precision).expect_err("NaN scale");
-        assert!(error.to_string().contains("adapter.style.scale"), "{error}");
+    // Neither NaN nor a number beyond F32 may reach the logits.
+    for scale in [f64::NAN, 1e39] {
+        router.adapters[0].scale = scale;
+        for precision in [
+            RouterProjectionPrecision::ModelDtype,
+            RouterProjectionPrecision::Fp32,
+        ] {
+            let error = router_logits(input.clone(), &router, precision).expect_err("scale");
+            assert!(error.to_string().contains("adapter.style.scale"), "{error}");
+        }
     }
 }
 

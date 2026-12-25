@@ -17,6 +17,8 @@
 //! 4. The converter drops some settings without a word. An import cannot
 //!    restore them, but it names every one of them together with the value that
 //!    it assumes.
+//! 5. A low-rank adapter names the original modules, so the imported model takes
+//!    it like the original one, with the same logits.
 
 #![cfg(feature = "flex")]
 
@@ -26,12 +28,14 @@ use burn::{
     backend::Flex,
     tensor::{Int, Tensor, TensorData},
 };
+use low_rank::wave_adapter;
 use safetensors::{Dtype, tensor::TensorView};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use transformers::{
     AutoCausalLm, AutoLoadOptions, CausalLmInput, Error, ForwardOptions, LoadedModel,
     LogitsSelection,
+    adapter::AdapterTargets,
     checkpoint::{
         ArtifactLimits, ArtifactSelection, ArtifactSource, CheckpointManifest, DTypePolicy,
         LoadOptions, LocalShardSource, PlannedSource, TensorDType, TensorSource,
@@ -42,6 +46,8 @@ use transformers::{
 
 #[path = "support/base64.rs"]
 mod base64;
+#[path = "support/low_rank.rs"]
+mod low_rank;
 
 /// Deterministic F32 CPU backend.
 type Cpu = Flex<f32, i32>;
@@ -457,22 +463,22 @@ fn deviations(case: &str, golden: Golden) -> Vec<String> {
     let original = tempfile::tempdir().unwrap();
     write_original(&golden, &manifest, original.path());
 
-    let imported = load(&folder.path().join(&file));
-    let original = load(original.path());
+    let mut imported = load(&folder.path().join(&file));
+    let mut original = load(original.path());
     let mut deviations = Vec::new();
-    let found = logits(&imported, &golden.token_ids);
+    let base = logits(&imported, &golden.token_ids);
     let rounded = |tensor: &Original| matches!(tensor.content, Content::Rounded(_));
     let bound = if golden.tensors.values().any(rounded) {
         REFERENCE_TOLERANCE
     } else {
         0.0
     };
-    let difference = largest_difference(&found, &logits(&original, &golden.token_ids));
+    let difference = largest_difference(&base, &logits(&original, &golden.token_ids));
     if difference > bound {
         deviations.push(format!("{case}: {difference:e} from the original"));
     }
     if let Some(reference) = &golden.logits {
-        let difference = largest_difference(&found, reference);
+        let difference = largest_difference(&base, reference);
         if difference > REFERENCE_TOLERANCE {
             deviations.push(format!("{case}: {difference:e} from Transformers"));
         }
@@ -488,10 +494,23 @@ fn deviations(case: &str, golden: Golden) -> Vec<String> {
             deviations.push(format!("{case}: {setting}: {found} instead of {original}"));
         }
     }
+
+    let layout = original.adapter_layout().unwrap();
+    let adapter = wave_adapter("style", &layout, 2, 0.25, 0.3, &Default::default());
+    for model in [&mut imported, &mut original] {
+        model.attach(&adapter).unwrap();
+    }
+    let adapted = logits(&imported, &golden.token_ids);
+    let change = largest_difference(&adapted, &base);
+    assert!(change > 1e-2, "{case}: the adapter changes {change:e}");
+    let difference = largest_difference(&adapted, &logits(&original, &golden.token_ids));
+    if difference > bound {
+        deviations.push(format!("{case} with an adapter: {difference:e}"));
+    }
     deviations
 }
 
-/// An imported model computes what the original checkpoint computes.
+/// An imported model computes what the original checkpoint computes, also with an adapter.
 #[test]
 fn imported_models_reproduce_the_original_logits() {
     let deviations: Vec<_> = CASES

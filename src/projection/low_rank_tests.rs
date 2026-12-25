@@ -55,7 +55,7 @@ fn construction_validates_metadata_and_keeps_factors_lazy() {
 
 /// A multiplier beyond the range of the activations is an error instead of infinity.
 #[test]
-fn multipliers_must_fit_the_activation_dtype() {
+fn multipliers_must_fit_the_evaluation_dtype() {
     for (value, dtype, fits) in [
         (65504.0, DType::F16, true),
         (65520.0, DType::F16, false),
@@ -67,10 +67,14 @@ fn multipliers_must_fit_the_activation_dtype() {
         assert_eq!(stays_finite(value, dtype), fits, "{value} in {dtype:?}");
     }
     let mut style = adapter::<B>("style", [6, 2, 5], 1e300, 1.0);
-    let error = style.validate_dtype(DType::F32).unwrap_err().to_string();
+    let error = style.validate_range(DType::F32).unwrap_err().to_string();
     assert!(error.contains("adapter.style.scale"), "{error}");
+    assert!(style.validate_range(DType::F64).is_ok());
+    // Two finite numbers may have an infinite product.
+    style.strength = 1e300;
+    assert!(style.validate_range(DType::F64).is_err());
     style.strength = 1e-300;
-    assert!(style.validate_dtype(DType::F32).is_ok());
+    assert!(style.validate_range(DType::F32).is_ok());
 }
 
 /// A multiplier that half precision cannot hold is not rounded; only its product is.

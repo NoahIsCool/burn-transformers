@@ -11,29 +11,46 @@
 //! cargo test --release --test lora_artifacts -- --ignored --nocapture --test-threads 1
 //! ```
 //!
-//! Both sides compute in F32. The bundle records the SHA-256 of `config.json` and of the
-//! weights, which are checked before anything is computed.
+//! The bundle records the SHA-256 of `config.json` and of the weights, which are checked
+//! before anything is computed.
 //!
 //! # Tolerance
 //!
-//! Logits may differ by `1e-3`, the tolerance of the same comparison without adapters
-//! (`tests/llama_family_artifacts.rs`, "Tolerance"). `TRANSFORMERS_LORA_TOLERANCE` sets
-//! another one for other checkpoints or backends. The reference's greedy tokens are fed
-//! back, and a step counts if its top-2 margin exceeds twice the tolerance.
+//! In F32, logits may differ by `1e-3`, the tolerance of the same comparison without
+//! adapters (`tests/llama_family_artifacts.rs`, "Tolerance"). `TRANSFORMERS_LORA_TOLERANCE`
+//! sets another one for other checkpoints and for devices that multiply in TF32.
+//!
+//! `TRANSFORMERS_LORA_DTYPE=bf16` or `f16` runs the model in half precision against the
+//! same F32 logits. The bundle must then have been made with `--half-precision`: it holds
+//! the deviations of PEFT's own graphs in that dtype, which bound the run by the rule of
+//! `tests/support/half_precision_calibration.rs`.
+//!
+//! The reference's greedy tokens are fed back, and a step counts if its top-2 margin
+//! exceeds twice the largest deviation that the first prompt's logits may have.
 
 #![cfg(feature = "flex")]
 
 #[path = "support/backend_numerics.rs"]
 mod backend_numerics;
+#[path = "support/half_precision_calibration.rs"]
+#[allow(
+    dead_code,
+    reason = "this gate uses the deviations and slacks, not the bundles without adapters"
+)]
+mod half_precision_calibration;
 
 use std::path::{Path, PathBuf};
 
 use backend_numerics::{
-    Gap, MatmulPrecision, check_teacher_forced_greedy, checkpoint_tolerance, host,
+    MatmulPrecision, check_teacher_forced_greedy, checkpoint_tolerance, flex_products_round_once,
+    host,
 };
 use burn::{
     backend::Flex,
     tensor::{Int, Tensor, TensorData, backend::Backend},
+};
+use half_precision_calibration::{
+    Deviation, Statistic, is_half_precision, max_slack, mean_slack, reject_overrides, run_dtype,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -49,18 +66,112 @@ use transformers::{
 /// Name under which the adapter is attached.
 const ADAPTER: &str = "trained";
 
-/// The adapter must change some logit of every prompt by at least this many tolerances.
-///
-/// Otherwise the comparison would also pass without the adapter.
-const LEAST_CHANGE: f64 = 100.0;
+/// Variable that replaces the F32 tolerance.
+const TOLERANCE: &str = "TRANSFORMERS_LORA_TOLERANCE";
 
-/// Greedy continuation of the first prompt: every token with its top-2 margin.
-type Greedy = Vec<(i64, f32)>;
+/// Official graphs that bound a half-precision run: CPU and MPS, each eager and SDPA.
+const OFFICIAL_GRAPHS: usize = 4;
 
-/// What PEFT computed in one condition.
+/// How far a run may be from the F32 reference.
+enum Rule {
+    /// Every logit within one tolerance, for a run in F32.
+    Tolerance(
+        /// Largest allowed difference of a logit.
+        f32,
+    ),
+    /// The envelope of the official graphs.
+    Envelope(
+        /// Dtype of the run.
+        TensorDType,
+    ),
+}
+
+impl Rule {
+    /// Chooses the rule for a run in `dtype` on a device.
+    ///
+    /// # Panics
+    ///
+    /// If a tolerance is set for a half-precision run, or not set for F32 products that
+    /// the device computes in TF32.
+    fn new<B: Backend>(dtype: TensorDType, device: &B::Device) -> Self {
+        let precision = MatmulPrecision::probe::<B>(device);
+        eprintln!("{dtype} run; F32 matrix products use {precision:?} inputs");
+        if is_half_precision(dtype) {
+            reject_overrides(&[TOLERANCE]);
+            Self::Envelope(dtype)
+        } else {
+            Self::Tolerance(checkpoint_tolerance(TOLERANCE, 1e-3, precision))
+        }
+    }
+
+    /// Returns the largest allowed maximum and mean deviation of one prompt's logits.
+    fn bound(&self, reference: &Value, condition: &str, prompt: usize) -> Statistic {
+        let dtype = match *self {
+            Self::Tolerance(tolerance) => {
+                let tolerance = tolerance.into();
+                return Statistic {
+                    maximum: tolerance,
+                    mean: tolerance,
+                };
+            }
+            Self::Envelope(dtype) => dtype,
+        };
+        let graphs = reference["deviations"][dtype.to_string()][condition]
+            .as_object()
+            .expect("a bundle made with --half-precision");
+        assert_eq!(graphs.len(), OFFICIAL_GRAPHS, "{condition}");
+        let read = |graph: &Value, field| graph[prompt][field].as_f64().expect("a deviation");
+        let envelope = graphs
+            .values()
+            .map(|graph| Statistic {
+                maximum: read(graph, "max"),
+                mean: read(graph, "mean"),
+            })
+            .reduce(Statistic::larger)
+            .expect("an official graph");
+        Statistic {
+            maximum: max_slack(dtype) * envelope.maximum,
+            mean: mean_slack(dtype) * envelope.mean,
+        }
+    }
+}
+
+/// Greedy continuation of the first prompt.
+struct Greedy {
+    /// Every token with its top-2 margin.
+    steps: Vec<(i64, f32)>,
+    /// Largest allowed deviation of a logit; margins of at most twice of it are ties.
+    tolerance: f32,
+}
+
+impl Greedy {
+    /// Reads the continuation in `condition`.
+    fn read(reference: &Value, condition: &str, rule: &Rule) -> Self {
+        let steps = reference["greedy"][condition]
+            .as_array()
+            .expect("greedy steps")
+            .iter()
+            .map(|step| {
+                let margin = step["margin"].as_f64().expect("margin") as f32;
+                (step["token"].as_i64().expect("token"), margin)
+            })
+            .collect();
+        Self {
+            steps,
+            tolerance: rule.bound(reference, condition, 0).maximum as f32,
+        }
+    }
+
+    /// Returns the tokens.
+    fn tokens(&self) -> Vec<i64> {
+        self.steps.iter().map(|step| step.0).collect()
+    }
+}
+
+/// What PEFT computed with the adapter in one condition.
 struct Evaluation {
-    /// Logits `[tokens, vocabulary]` of every prompt.
-    logits: Vec<Vec<f32>>,
+    /// Logits `[tokens, vocabulary]` of every prompt, with their largest deviations.
+    prompts: Vec<(Vec<f32>, Statistic)>,
     /// Greedy continuation of the first prompt.
     greedy: Greedy,
 }
@@ -79,8 +190,6 @@ struct Case<B: Backend> {
     merged: Evaluation,
     /// Greedy continuation of the base model.
     base_greedy: Greedy,
-    /// Largest allowed difference of two logits.
-    tolerance: f32,
 }
 
 /// Returns the folder that an environment variable names.
@@ -103,47 +212,42 @@ fn verified(path: &Path, digest: &Value) -> Vec<u8> {
 
 impl Evaluation {
     /// Reads the results of `condition`.
-    fn read(bundle: &Path, reference: &Value, condition: &str, tolerance: f32) -> Self {
-        let logits = reference["prompts"]
+    ///
+    /// The adapter must change some logit of every prompt by more than twice the allowed
+    /// deviation. A model that ignores the adapter then cannot pass, even if it is as far
+    /// from its own reference as a model may be.
+    fn read(bundle: &Path, reference: &Value, condition: &str, rule: &Rule) -> Self {
+        let prompts = reference["prompts"]
             .as_array()
             .expect("prompts")
             .iter()
-            .map(|prompt| {
+            .enumerate()
+            .map(|(index, prompt)| {
                 let record = &prompt[condition];
+                let bound = rule.bound(reference, condition, index);
                 let change = record["largest_change"].as_f64().expect("largest_change");
-                assert!(change >= LEAST_CHANGE * f64::from(tolerance), "{change}");
+                assert!(change > 2.0 * bound.maximum, "prompt {index}: {change}");
                 let name = record["logits_file"].as_str().expect("logits_file");
-                verified(&bundle.join(name), &record["logits_sha256"])
+                let logits = verified(&bundle.join(name), &record["logits_sha256"])
                     .as_chunks()
                     .0
                     .iter()
                     .map(|bytes| f32::from_le_bytes(*bytes))
-                    .collect()
+                    .collect();
+                (logits, bound)
             })
             .collect();
-        let greedy = steps(&reference["greedy"][condition]);
-        Self { logits, greedy }
+        Self {
+            prompts,
+            greedy: Greedy::read(reference, condition, rule),
+        }
     }
 }
 
-/// Reads greedy tokens with their margins.
-fn steps(steps: &Value) -> Greedy {
-    steps
-        .as_array()
-        .expect("greedy steps")
-        .iter()
-        .map(|step| {
-            let margin = step["margin"].as_f64().expect("margin") as f32;
-            (step["token"].as_i64().expect("token"), margin)
-        })
-        .collect()
-}
-
 impl<B: Backend> Case<B> {
-    /// Reads the bundle and loads the model that it was made from.
-    fn load(device: &B::Device) -> Self {
-        let precision = MatmulPrecision::probe::<B>(device);
-        let tolerance = checkpoint_tolerance("TRANSFORMERS_LORA_TOLERANCE", 1e-3, precision);
+    /// Reads the bundle and loads the model that it was made from in `dtype`.
+    fn load(dtype: TensorDType, device: &B::Device) -> Self {
+        let rule = Rule::new::<B>(dtype, device);
         let root = folder("TRANSFORMERS_LORA_DIR");
         let bundle = folder("TRANSFORMERS_LORA_REFERENCE_DIR");
         let text = std::fs::read_to_string(bundle.join("reference.json")).expect("reference.json");
@@ -162,14 +266,14 @@ impl<B: Backend> Case<B> {
 
         let options = AutoLoadOptions {
             checkpoint: LoadOptions {
-                dtype_policy: DTypePolicy::Cast(TensorDType::F32),
+                dtype_policy: DTypePolicy::Cast(dtype),
                 ..LoadOptions::default()
             },
             load_tokenizer: false,
             ..AutoLoadOptions::default()
         };
         let prompts = reference["prompts"].as_array().expect("prompts").iter();
-        let read = |condition| Evaluation::read(&bundle, &reference, condition, tolerance);
+        let read = |condition| Evaluation::read(&bundle, &reference, condition, &rule);
         Self {
             model: AutoCausalLm::load_local(&root, &options, device)
                 .expect("strict load")
@@ -180,8 +284,7 @@ impl<B: Backend> Case<B> {
                 .collect(),
             attached: read("attached"),
             merged: read("merged"),
-            base_greedy: steps(&reference["greedy"]["base"]),
-            tolerance,
+            base_greedy: Greedy::read(&reference, "base", &rule),
         }
     }
 
@@ -209,14 +312,17 @@ impl<B: Backend> Case<B> {
 
     /// Compares the logits of every prompt with the reference.
     fn check_logits(&self, condition: &str, expected: &Evaluation, device: &B::Device) {
-        for (index, (actual, expected)) in
-            self.logits(device).iter().zip(&expected.logits).enumerate()
-        {
-            let largest = Gap::measure(actual, expected).deviation;
-            eprintln!("{condition}, prompt {index}: max |difference| = {largest:e}");
+        let logits = self.logits(device);
+        for (index, (actual, (truth, bound))) in logits.iter().zip(&expected.prompts).enumerate() {
+            let context = format!("{condition}, prompt {index}");
+            let observed = Deviation::measure(&context, actual, truth);
+            eprintln!(
+                "{context}: |difference| at most {:.3e} (allowed {:.3e}), mean {:.3e} (allowed {:.3e})",
+                observed.maximum, bound.maximum, observed.mean, bound.mean
+            );
             assert!(
-                largest <= self.tolerance,
-                "{condition}, prompt {index}: {largest:e}"
+                observed.maximum <= bound.maximum && observed.mean <= bound.mean,
+                "{context}"
             );
         }
     }
@@ -224,7 +330,7 @@ impl<B: Backend> Case<B> {
     /// Decodes the first prompt with the tokens of the reference and compares every step.
     fn check_steps(&self, condition: &str, expected: &Greedy, device: &B::Device) {
         let prompt = &self.prompts[0];
-        let count = expected.len();
+        let count = expected.steps.len();
         let cache = CacheConfig::new(1, prompt.len() + count).expect("cache");
         let options = ForwardOptions::default();
         let mut state = self
@@ -245,10 +351,10 @@ impl<B: Backend> Case<B> {
         };
         check_teacher_forced_greedy(
             condition,
-            expected,
-            self.tolerance,
+            &expected.steps,
+            expected.tolerance,
             count / 2,
-            "TRANSFORMERS_LORA_TOLERANCE",
+            TOLERANCE,
             host(prefill.expect("prefill").logits),
             decode,
         );
@@ -259,9 +365,9 @@ impl<B: Backend> Case<B> {
         let prompt = &self.prompts[0];
         let request = CausalGenerationRequest {
             prompt: input(prompt, device),
-            cache: CacheConfig::new(1, prompt.len() + expected.len()).expect("cache"),
+            cache: CacheConfig::new(1, prompt.len() + expected.steps.len()).expect("cache"),
             generation: GenerationConfig {
-                max_new_tokens: expected.len(),
+                max_new_tokens: expected.steps.len(),
                 ..GenerationConfig::default()
             },
             prefill_chunk_size: None,
@@ -271,8 +377,9 @@ impl<B: Backend> Case<B> {
         let tokens = output.sequences[0].token_ids.iter();
         let generated: Vec<i64> = tokens.map(|&token| i64::from(token)).collect();
         let decisive: Vec<i64> = expected
+            .steps
             .iter()
-            .take_while(|(_, margin)| *margin > 2.0 * self.tolerance)
+            .take_while(|(_, margin)| *margin > 2.0 * expected.tolerance)
             .map(|&(token, _)| token)
             .collect();
         eprintln!("{condition}: {} tokens before a tie", decisive.len());
@@ -295,8 +402,8 @@ fn input<B: Backend>(tokens: &[i64], device: &B::Device) -> CausalLmInput<B> {
 }
 
 /// Compares every logit with the adapter attached, at strength zero, merged, and removed.
-fn check_all_logits<B: Backend>(device: &B::Device) {
-    let mut case = Case::<B>::load(device);
+fn check_all_logits<B: Backend>(dtype: TensorDType, device: &B::Device) {
+    let mut case = Case::<B>::load(dtype, device);
     let base = case.logits(device);
     case.attach();
     case.check_logits("attached", &case.attached, device);
@@ -313,10 +420,9 @@ fn check_all_logits<B: Backend>(device: &B::Device) {
 }
 
 /// Compares greedy continuations without the adapter, with it, and with it merged.
-fn check_all_greedy<B: Backend>(device: &B::Device) {
-    let mut case = Case::<B>::load(device);
-    let tokens = |steps: &Greedy| steps.iter().map(|step| step.0).collect::<Vec<_>>();
-    assert_ne!(tokens(&case.base_greedy), tokens(&case.attached.greedy));
+fn check_all_greedy<B: Backend>(dtype: TensorDType, device: &B::Device) {
+    let mut case = Case::<B>::load(dtype, device);
+    assert_ne!(case.base_greedy.tokens(), case.attached.greedy.tokens());
     case.check_generated("base", &case.base_greedy, device);
     case.attach();
     case.check_steps("attached", &case.attached.greedy, device);
@@ -328,37 +434,82 @@ fn check_all_greedy<B: Backend>(device: &B::Device) {
     case.check_generated("merged", &case.merged.greedy, device);
 }
 
+/// Reads the dtype of the run from `TRANSFORMERS_LORA_DTYPE`; F32 is the default.
+fn chosen_dtype() -> TensorDType {
+    run_dtype("TRANSFORMERS_LORA_DTYPE")
+}
+
+/// Reads the dtype of a run on Flex.
+///
+/// # Panics
+///
+/// If the CPU rounds the partial sums of products in that dtype, which no official graph
+/// does.
+fn dtype_on_flex() -> TensorDType {
+    let dtype = chosen_dtype();
+    assert!(
+        !is_half_precision(dtype) || flex_products_round_once(dtype),
+        "the official graphs do not bound {dtype} products on this CPU"
+    );
+    dtype
+}
+
 /// Flex: every logit of every prompt.
 #[test]
 #[ignore = "needs TRANSFORMERS_LORA_DIR and _REFERENCE_DIR"]
 fn flex_logits_match_peft() {
-    check_all_logits::<Flex<f32, i32>>(&Default::default());
+    check_all_logits::<Flex<f32, i32>>(dtype_on_flex(), &Default::default());
 }
 
 /// Flex: the cached greedy continuation of the first prompt.
 #[test]
 #[ignore = "needs TRANSFORMERS_LORA_DIR and _REFERENCE_DIR"]
 fn flex_greedy_tokens_match_peft() {
-    check_all_greedy::<Flex<f32, i32>>(&Default::default());
+    check_all_greedy::<Flex<f32, i32>>(dtype_on_flex(), &Default::default());
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal {
-    //! Metal counterparts of the Flex checks, in F32.
+    //! Metal counterparts of the Flex checks, in F32 or F16.
 
     use burn::backend::Metal;
+
+    use super::chosen_dtype;
 
     /// Metal: every logit of every prompt.
     #[test]
     #[ignore = "needs Metal, TRANSFORMERS_LORA_DIR, and _REFERENCE_DIR"]
     fn metal_logits_match_peft() {
-        super::check_all_logits::<Metal>(&Default::default());
+        super::check_all_logits::<Metal>(chosen_dtype(), &Default::default());
     }
 
     /// Metal: the cached greedy continuation of the first prompt.
     #[test]
     #[ignore = "needs Metal, TRANSFORMERS_LORA_DIR, and _REFERENCE_DIR"]
     fn metal_greedy_tokens_match_peft() {
-        super::check_all_greedy::<Metal>(&Default::default());
+        super::check_all_greedy::<Metal>(chosen_dtype(), &Default::default());
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod cuda {
+    //! CUDA counterparts of the Flex checks, in F32, F16 or BF16.
+
+    use burn::backend::Cuda;
+
+    use super::chosen_dtype;
+
+    /// CUDA: every logit of every prompt.
+    #[test]
+    #[ignore = "needs CUDA, TRANSFORMERS_LORA_DIR, and _REFERENCE_DIR"]
+    fn cuda_logits_match_peft() {
+        super::check_all_logits::<Cuda>(chosen_dtype(), &Default::default());
+    }
+
+    /// CUDA: the cached greedy continuation of the first prompt.
+    #[test]
+    #[ignore = "needs CUDA, TRANSFORMERS_LORA_DIR, and _REFERENCE_DIR"]
+    fn cuda_greedy_tokens_match_peft() {
+        super::check_all_greedy::<Cuda>(chosen_dtype(), &Default::default());
     }
 }

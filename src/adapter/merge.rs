@@ -112,9 +112,8 @@ pub(super) fn merge<B: Backend>(
     name: &str,
     base: BaseWeights,
 ) -> Result<MergedAdapter<B>> {
-    // Everything that can fail comes first, so that a refusal changes nothing. F16
-    // is the only dtype that a realistic sum can overflow; there the merged weights
-    // are formed twice rather than held in memory for the whole model.
+    // Everything that can fail comes first, so that a refusal changes nothing. The
+    // merged weights are formed twice rather than held in memory for the whole model.
     let mut finite = FiniteCheck::default();
     let mut found = false;
     model.visit_projections(&ModulePath::root(), &mut |path, projection| {
@@ -139,10 +138,9 @@ pub(super) fn merge<B: Backend>(
             )));
         }
         adapter.validate(projection.widths(), &projection.weight.lazy_device())?;
+        adapter.validate_range(sum_dtype(dtype))?;
         adapter.require_uniform()?;
-        if dtype == DType::F16 {
-            finite.push(&path.to_string(), &updated(projection, adapter, 1.0));
-        }
+        finite.push(&path.to_string(), &updated(projection, adapter, 1.0));
         Ok(())
     })?;
     if !found {
@@ -151,7 +149,9 @@ pub(super) fn merge<B: Backend>(
     finite.finish(|path| {
         Error::configuration(
             format!("adapter.{name}"),
-            format!("merging into {path} overflows the dtype of its weight"),
+            format!(
+                "merging into {path} gives entries that are not finite in the dtype of its weight"
+            ),
         )
     })?;
 
@@ -256,6 +256,15 @@ fn position<B: Backend>(projection: &Projection<B>, name: &str) -> Option<usize>
         .position(|adapter| adapter.name == name)
 }
 
+/// Returns the dtype in which weights of `dtype` and an update are added.
+fn sum_dtype(dtype: DType) -> DType {
+    if dtype == DType::F64 {
+        DType::F64
+    } else {
+        DType::F32
+    }
+}
+
 /// Returns `W + sign · s g D U`, summed in F32 or wider and rounded once.
 ///
 /// The result has the storage order that the checkpoint loader chose for `W`.
@@ -266,11 +275,7 @@ fn updated<B: Backend>(
 ) -> Tensor<B, 2> {
     let weight = projection.weight.val();
     let dtype = weight.dtype();
-    let wide = if dtype == DType::F64 {
-        DType::F64
-    } else {
-        DType::F32
-    };
+    let wide = sum_dtype(dtype);
     let update = adapter.delta(wide) * sign;
     if keeps_transposed_storage(&projection.weight) {
         // Backends that keep `[output, input]` storage get the sum in that order.

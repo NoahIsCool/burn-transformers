@@ -19,7 +19,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use burn::tensor::{DType, Tensor, TensorData, backend::Backend};
@@ -50,9 +50,9 @@ pub struct PeftOrigin {
 
 /// Writes an adapter set as a folder that PEFT 0.18.1 and [`PeftAdapter`] can load.
 ///
-/// The folder is created if necessary, and files of an earlier adapter are replaced.
-/// Factors keep their dtype. The name of the set is not stored: whoever loads the
-/// folder chooses one.
+/// The folder is created if necessary, and files of an earlier adapter are replaced once
+/// the new ones are complete. Factors keep their dtype. The name of the set is not
+/// stored: whoever loads the folder chooses one.
 ///
 /// Read the set of a trained model with [`AdapterTargets::adapter_set`]. PEFT finds
 /// modules under the names that Transformers gives them. These are the names of the
@@ -79,10 +79,11 @@ pub struct PeftOrigin {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Configuration`] for an empty set, for a stack of a single expert,
-/// which PEFT would read transposed, for an owner of several stacked parameters whose
-/// order is unknown, and for a scale without a finite `alpha`. Returns [`Error::Io`] if a
-/// file cannot be written.
+/// Returns [`Error::Configuration`] for an empty set, for factors with entries that are
+/// not finite, as a diverged training leaves them, for a stack of a single expert, which
+/// PEFT would read transposed, for an owner of several stacked parameters whose order is
+/// unknown, and for a scale without a finite `alpha`. Returns [`Error::Io`] if a file
+/// cannot be written; an earlier adapter in the folder then stays as it was.
 pub fn save_peft<B: Backend>(
     set: &AdapterSet<B>,
     folder: impl AsRef<Path>,
@@ -99,20 +100,36 @@ pub fn save_peft<B: Backend>(
         path: weights.clone(),
         reason: error.to_string(),
     })?;
-    replace(&weights, &bytes)?;
-
     let path = folder.join(CONFIG_FILE);
     let json = serde_json::to_vec_pretty(&config).map_err(|source| Error::json(&path, source))?;
-    replace(&path, &json)
+    replace([(&weights, &bytes), (&path, &json)])
 }
 
-/// Writes a file beside its target and moves it there, so no reader sees half a file.
-fn replace(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(".partial");
-    let temporary = Path::new(&temporary);
-    fs::write(temporary, bytes).map_err(|source| Error::io(temporary, source))?;
-    fs::rename(temporary, path).map_err(|source| Error::io(path, source))
+/// Writes files beside their targets and then moves them there.
+///
+/// No reader sees half a file, and nothing is replaced before all files are complete.
+/// Only between the moves can the folder have files of both adapters.
+fn replace(files: [(&Path, &[u8]); 2]) -> Result<()> {
+    let files = files.map(|(path, bytes)| {
+        let mut temporary = path.as_os_str().to_owned();
+        temporary.push(".partial");
+        (path, PathBuf::from(temporary), bytes)
+    });
+    let write = || {
+        for (_, temporary, bytes) in &files {
+            fs::write(temporary, bytes).map_err(|source| Error::io(temporary, source))?;
+        }
+        for (path, temporary, _) in &files {
+            fs::rename(temporary, path).map_err(|source| Error::io(*path, source))?;
+        }
+        Ok(())
+    };
+    write().inspect_err(|_| {
+        for (_, temporary, _) in &files {
+            // A file that is already moved, or was never written, is not there.
+            let _ = fs::remove_file(temporary);
+        }
+    })
 }
 
 /// Builds the options that make PEFT recreate the set.
@@ -285,10 +302,9 @@ fn tensors<B: Backend>(set: &AdapterSet<B>) -> Result<BTreeMap<String, Factors>>
             }
         };
         for (factor, matrix) in [(Factor::A, a), (Factor::B, b)] {
-            tensors.insert(
-                factor_name(owner, depth, factor),
-                Factors::new(module, matrix)?,
-            );
+            let name = factor_name(owner, depth, factor);
+            let factors = Factors::new(&name, matrix)?;
+            tensors.insert(name, factors);
         }
     }
     Ok(tensors)
@@ -313,21 +329,26 @@ struct Factors {
 }
 
 impl Factors {
-    /// Reads a factor from its device.
-    fn new<B: Backend>(module: &str, matrix: Tensor<B, 2>) -> Result<Self> {
+    /// Reads the factor that the file calls `name` from its device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] for entries that are not finite, which
+    /// [`PeftAdapter`](crate::adapter::PeftAdapter) would refuse to load, and for a dtype
+    /// that a file cannot have.
+    fn new<B: Backend>(name: &str, matrix: Tensor<B, 2>) -> Result<Self> {
+        let error = |reason: String| Error::configuration(format!("adapter.tensor.{name}"), reason);
         let data = matrix.into_data();
         let dtype = match data.dtype {
             DType::F16 => Dtype::F16,
             DType::BF16 => Dtype::BF16,
             DType::F32 => Dtype::F32,
             DType::F64 => Dtype::F64,
-            other => {
-                return Err(Error::configuration(
-                    format!("adapter.module.{module}"),
-                    format!("factors of dtype {other:?} cannot be saved"),
-                ));
-            }
+            other => return Err(error(format!("factors of dtype {other:?} cannot be saved"))),
         };
+        if !data.iter::<f64>().all(f64::is_finite) {
+            return Err(error("has entries that are not finite".into()));
+        }
         Ok(Self { dtype, data })
     }
 }

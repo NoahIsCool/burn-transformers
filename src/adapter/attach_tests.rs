@@ -63,6 +63,11 @@ fn with_update(family: &dyn Family, mut tensors: Vec<Stored>, set: &AdapterSet<B
 /// The comparison goes through every family's own loader, so names, orientations and
 /// the splits of fused matrices cannot disagree with it. Weights are compared entry by
 /// entry, which finds a transposed square matrix that logits might hide.
+///
+/// Whether a tiny model amplifies rounding errors depends on the factors by chance. With
+/// salt zero, one unit in the last place of the weights moves the logits of Nemotron-H's
+/// next-token head by `2.7e-5`, as much as the test allows. With the salt used here, every
+/// family stays below a third of the allowance.
 #[test]
 fn an_adapter_equals_a_checkpoint_that_contains_it() {
     for family in families() {
@@ -71,7 +76,7 @@ fn an_adapter_equals_a_checkpoint_that_contains_it() {
             continue;
         }
         let layout = family.targets().adapter_layout().unwrap();
-        let set = full_set::<B>("a", &layout, 2, 0.5, 0.0);
+        let set = full_set::<B>("a", &layout, 2, 0.5, 0.5);
         let folder = tempfile::tempdir().unwrap();
         let tensors = with_update(&*family, checkpoint_tensors(&*family), &set);
         write_checkpoint(folder.path(), &tensors);
@@ -339,6 +344,9 @@ fn a_refused_set_changes_nothing() {
     assert!(error.contains("no such module"), "{error}");
     assert!(error.contains(query), "suggests a similar name: {error}");
 
+    let error = refused(|_| {}, &AdapterSet::new("a").unwrap());
+    assert!(error.contains("adapter.a") && error.contains("without modules"));
+
     let error = refused(
         |_| {},
         &with_fitting(single("model.embed_tokens", [32, 12])),
@@ -511,7 +519,10 @@ fn a_layout_must_describe_the_model() {
 fn a_new_adapter_is_off_while_rows_have_scales() {
     let mut model = Chain::<B>::new(vec![plain([4, 3], false)]);
     let layout = model.adapter_layout().unwrap();
-    model.attach(&full_set("a", &layout, 2, 0.5, 0.0)).unwrap();
+    let off = "attached to 1 projections of 1 modules, off until the row scales are set again";
+    let report = model.attach(&full_set("a", &layout, 2, 0.5, 0.0)).unwrap();
+    assert!(!report.awaits_row_scales);
+    assert!(!report.to_string().contains("off"), "{report}");
     model
         .set_row_scales(&RowScales::one_each(&[Some("a"), None]))
         .unwrap();
@@ -519,7 +530,9 @@ fn a_new_adapter_is_off_while_rows_have_scales() {
     let run =
         |model: &Chain<B>| crate::operations::linear(input.clone(), &model.layers[0]).unwrap();
     let before = run(&model);
-    model.attach(&full_set("b", &layout, 1, 0.5, 3.0)).unwrap();
+    let report = model.attach(&full_set("b", &layout, 1, 0.5, 3.0)).unwrap();
+    assert!(report.awaits_row_scales);
+    assert_eq!(report.to_string(), format!("adapter b {off}"));
     assert_eq!(
         model.layers[0].adapters[1].row_weights(),
         Some(&[0.0; 2][..])
@@ -532,16 +545,18 @@ fn a_new_adapter_is_off_while_rows_have_scales() {
 
     // The same holds for one that takes the place of the only adapter.
     model.detach("b").unwrap();
-    model
+    let report = model
         .swap("a", &full_set("a", &layout, 1, 0.5, 3.0))
         .unwrap();
+    assert_eq!(report.to_string(), format!("adapter a {off}"));
     assert_eq!(
         model.layers[0].adapters[0].row_weights(),
         Some(&[0.0; 2][..])
     );
     // Without any adapter there is no batch to remember.
     model.detach("a").unwrap();
-    model.attach(&full_set("a", &layout, 1, 0.5, 3.0)).unwrap();
+    let report = model.attach(&full_set("a", &layout, 1, 0.5, 3.0)).unwrap();
+    assert!(!report.awaits_row_scales);
     assert_eq!(model.layers[0].adapters[0].row_weights(), None);
 }
 
@@ -556,4 +571,51 @@ fn the_finite_check_names_what_failed() {
     check.push("also", &(matrix::<B>(2, 2, 0.5) / 0.0));
     let message = check.finish(error).unwrap_err().to_string();
     assert!(message.contains("infinite"), "{message}");
+}
+
+#[cfg(feature = "autodiff")]
+mod training {
+    //! Attaching on the backend that trains.
+
+    use burn::backend::Autodiff;
+
+    use super::*;
+    use crate::adapter::train_only_adapters;
+
+    /// Differentiable CPU backend.
+    type Ad = Autodiff<B>;
+
+    /// Factors that are being trained fit a model of any dtype, as copies of their own.
+    #[test]
+    fn trained_factors_are_copied_out_of_their_graph() {
+        let trained = |rows, columns, salt| matrix::<Ad>(rows, columns, salt).require_grad();
+        let (down, up) = (trained(4, 2, 0.1), trained(2, 3, 0.2));
+        let mut set = AdapterSet::new("a").unwrap();
+        let factors = AdapterFactors::Matrix {
+            down: down.clone(),
+            up: up.clone(),
+        };
+        set.insert("layers.0", factors, 0.5).unwrap();
+        for dtype in [DType::F32, DType::BF16, DType::F16] {
+            let mut model = Chain::<Ad>::new(vec![plain([4, 3], false)]).map(&mut Cast(dtype));
+            model.attach(&set).unwrap();
+            let attached = &model.layers[0].adapters[0];
+            for (copy, original) in [(&attached.down, &down), (&attached.up, &up)] {
+                assert_eq!(copy.val().dtype(), dtype);
+                assert_eq!(
+                    copy.val().into_data(),
+                    original.clone().cast(dtype).into_data()
+                );
+            }
+            // The copies are leaves, so training can go on from here.
+            let model = train_only_adapters(model, |_| true).unwrap();
+            let input = matrix::<Ad>(2, 4, 0.7).cast(dtype);
+            let output = crate::operations::linear(input, &model.layers[0]).unwrap();
+            let gradients = output.sum().backward();
+            let attached = &model.layers[0].adapters[0];
+            assert!(attached.down.val().grad(&gradients).is_some());
+            assert!(attached.up.val().grad(&gradients).is_some());
+            assert!(down.grad(&gradients).is_none() && up.grad(&gradients).is_none());
+        }
+    }
 }

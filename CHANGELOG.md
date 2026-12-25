@@ -115,7 +115,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   the checkpoint, swaps, weakens, merges, and removes it, and `RowScales` gives
   every row of a batch its own adapters. `LoraConfig` and `train_only_adapters`
   train a new one in a frozen model; `PeftAdapter` and `save_peft` read and write
-  folders of PEFT 0.18.1. Eleven tiny families and SmolLM-135M agree with PEFT.
+  folders of PEFT 0.18.1. On CPUs, thirteen tiny models and SmolLM-135M agree with
+  PEFT; [the gates](RELEASE_GATES.md) list what differs on an RTX 3090.
   Head-wise points and matrices return an error while adapters have scales per row.
   Examples: `lora`, `lora_train`.
 - `training::unpack_weights` turns a model with packed Q4/Q8 weights into a

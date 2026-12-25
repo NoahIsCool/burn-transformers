@@ -292,29 +292,47 @@ fn an_unmerged_adapter_acts_in_every_row() {
     assert!(change > 1e-2, "{change}");
 }
 
-/// A sum beyond the range of F16 is found before any weight changes.
+/// A scale or a sum beyond the range of the numbers is found before any weight changes.
+///
+/// Without the checks, the product with an infinite scale fills the weights with NaN.
 #[test]
 fn an_overflowing_merge_changes_nothing() {
-    let mut model = adapted(DType::F16);
-    let mut set = AdapterSet::new("large").unwrap();
-    let factors = AdapterFactors::Matrix {
-        down: matrix(5, 1, 0.1),
-        up: matrix(1, 4, 0.2),
-    };
-    set.insert("layers.1", factors, 1e6).unwrap();
-    let factors = AdapterFactors::Matrix {
-        down: matrix(6, 1, 0.1),
-        up: matrix(1, 5, 0.2),
-    };
-    set.insert("layers.0", factors, 1.0).unwrap();
-    model.attach(&set).unwrap();
-    let before = stored(&model);
-    let error = model.merge("large", BaseWeights::Discard).unwrap_err();
-    let error = error.to_string();
-    assert!(error.contains("layers.1"), "{error}");
-    assert!(error.contains("overflows"), "{error}");
-    assert_eq!(stored(&model), before);
-    assert_eq!(model.adapters().unwrap().len(), 2);
+    let sum = "merging into layers.1 gives entries that are not finite";
+    for (dtype, scale, strength, expected) in [
+        // Finite in F32, but not after rounding to the dtype of the weight.
+        (DType::F16, 1e6, 1.0, sum),
+        (DType::BF16, 1.7e38, 1.0, sum),
+        // The scale itself has no F32 number, or no number at all.
+        (DType::F16, 1e39, 1.0, "adapter.large.scale"),
+        (DType::BF16, 1e39, 1.0, "adapter.large.scale"),
+        (DType::F32, 1e39, 1.0, "adapter.large.scale"),
+        (DType::F32, 1.0, 1e39, "adapter.large.scale"),
+        (DType::F64, 1e300, 1e300, "adapter.large.scale"),
+        // The scale fits, but its product with the factors does not.
+        (DType::F32, 2e38, 1.0, sum),
+        (DType::F64, 1e308, 1.0, sum),
+    ] {
+        let mut model = adapted(dtype);
+        let mut set = AdapterSet::new("large").unwrap();
+        // Every entry of `D U` is two.
+        for (module, [input, output], scale) in
+            [("layers.0", [6, 5], 1e-3), ("layers.1", [5, 4], scale)]
+        {
+            let factors = AdapterFactors::Matrix {
+                down: Tensor::ones([input, 2], &Default::default()),
+                up: Tensor::ones([2, output], &Default::default()),
+            };
+            set.insert(module, factors, scale).unwrap();
+        }
+        model.attach(&set).unwrap();
+        model.set_scale("large", strength).unwrap();
+        let before = stored(&model);
+        let error = model.merge("large", BaseWeights::Discard).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains(expected), "{dtype:?} {scale}: {error}");
+        assert_eq!(stored(&model), before, "{dtype:?} {scale}");
+        assert_eq!(model.adapters().unwrap().len(), 2);
+    }
 }
 
 /// Unmerging is refused where it would add an adapter twice or change foreign weights.
@@ -373,7 +391,7 @@ fn only_unique_attached_adapters_are_merged() {
     assert!(error.to_string().contains("two terms"), "{error}");
 }
 
-/// The parameter keeps its id, its mapper and whether it is trained.
+/// The parameter keeps its id and its mapper.
 #[test]
 fn a_merged_parameter_keeps_its_identity() {
     use burn::nn::{LinearConfig, LinearLayout};
@@ -383,17 +401,14 @@ fn a_merged_parameter_keeps_its_identity() {
         let linear = config.init::<B>(&device);
         // Materialize the lazy weight so that clones below share its values.
         let _ = linear.weight.val();
-        let mut model = Chain::new(vec![Projection::from(linear)]).no_grad();
+        let mut model = Chain::new(vec![Projection::from(linear)]);
         let names = model.adapter_layout().unwrap();
         model.attach(&full_set("a", &names, 2, 0.7, 0.0)).unwrap();
-        let (id, trainable) = (
-            model.layers[0].weight.id,
-            model.layers[0].weight.is_require_grad(),
-        );
+        let id = model.layers[0].weight.id;
         let expected = model.layers[0].effective_weight().unwrap();
         model.merge("a", BaseWeights::Discard).unwrap();
         let weight = &model.layers[0].weight;
-        assert_eq!((weight.id, weight.is_require_grad()), (id, trainable));
+        assert_eq!(weight.id, id);
         let deviation = (weight.val() - expected).abs().max().into_scalar();
         assert!(deviation <= 1e-6, "{deviation}");
         // Saving applies the layout's mapper; the record must still be transposed.
@@ -404,6 +419,62 @@ fn a_merged_parameter_keeps_its_identity() {
             [6, 5]
         };
         assert_eq!(saved, dims);
+    }
+}
+
+#[cfg(feature = "autodiff")]
+mod training {
+    //! What a merge keeps on the backend that trains.
+
+    use burn::{
+        backend::Autodiff,
+        nn::{LinearConfig, LinearLayout},
+    };
+
+    use super::*;
+
+    /// Differentiable CPU backend.
+    type Ad = Autodiff<B>;
+
+    /// Merges and unmerges in both ways; `check` sees the model after every step.
+    fn every_step(layer: Projection<Ad>, trainable: bool, check: impl Fn(&Projection<Ad>, &str)) {
+        for kept in [BaseWeights::Keep, BaseWeights::Discard] {
+            let mut model = Chain::new(vec![layer.clone()]);
+            if !trainable {
+                model = model.no_grad();
+            }
+            check(&model.layers[0], "before");
+            let names = model.adapter_layout().unwrap();
+            model.attach(&full_set("a", &names, 2, 0.7, 0.0)).unwrap();
+            let merged = model.merge("a", kept).unwrap();
+            check(&model.layers[0], "merged");
+            model.unmerge(&merged).unwrap();
+            check(&model.layers[0], "unmerged");
+        }
+    }
+
+    /// A trained weight stays trainable, and a frozen one frozen.
+    #[test]
+    fn a_merged_weight_is_trained_as_before() {
+        for trainable in [true, false] {
+            every_step(plain([6, 5], false), trainable, |layer, step| {
+                assert_eq!(layer.weight.is_require_grad(), trainable, "{step}");
+                assert_eq!(layer.weight.val().is_require_grad(), trainable, "{step}");
+            });
+        }
+    }
+
+    /// A weight stays in the order `[output, input]` where the loader keeps it.
+    #[test]
+    fn a_merged_weight_keeps_its_storage_order() {
+        for (layout, strides) in [(LinearLayout::Row, [5, 1]), (LinearLayout::Col, [1, 6])] {
+            let config = LinearConfig::new(6, 5).with_bias(false).with_layout(layout);
+            let layer = Projection::from(config.init::<Ad>(&Default::default()));
+            every_step(layer, true, |layer, step| {
+                let weight = layer.weight.val().inner().into_primitive().tensor();
+                assert_eq!(weight.layout().strides(), strides, "{step}");
+            });
+        }
     }
 }
 

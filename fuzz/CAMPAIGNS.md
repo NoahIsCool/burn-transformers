@@ -559,6 +559,7 @@ rates are lower:
 | `gguf_imports` | 901 | 74,760 | 82 | 32517 | 74808 | 1724 | 553 MiB |
 
 Both exited with status 0 and wrote no artifact.
+
 ## 2026-12-24: `peft_adapters`, a new target, with AddressSanitizer
 
 The target came with the loader for PEFT adapter folders. Its first campaign ran
@@ -597,6 +598,23 @@ evaluated, not how files are read.
 | Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `peft_adapters` | 601 | 279,227 | 464 | 11871 | 38793 | 1,539 | 448 MiB |
+
+## 2026-12-25: `peft_adapters` with tensors that a configuration does not select
+
+A review found that the loader attached the tensors of modules that the folder's
+configuration does not select, and called such a file complete, while PEFT ignores
+those tensors. The coverage report now names these modules, and the harness checks
+the list. The third campaign ran the command of the first on a fresh corpus, with
+the same host and tools (load average 27 at the start), on the exact files of commit
+`1378b1f16ba9` in `src`, `fuzz/src`, `fuzz/fuzz_targets`, and `fuzz/seeds`. The fuzz
+lockfile has the SHA-256
+`44c2affd7e43382fbf487033b3710b5b7c836df128b8851ff10a9b297a937ef2`. A later change
+in `src` separates the factors of stacked experts with `layout::reshape` instead of
+Burn's `reshape`.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `peft_adapters` | 601 | 281,974 | 469 | 11803 | 38908 | 1,480 | 463 MiB |
 
 It exited with status 0 and reported no crash, timeout, leak, or out-of-memory
 input.

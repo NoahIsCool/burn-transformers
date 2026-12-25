@@ -2,18 +2,30 @@
 
 use burn::{
     backend::Flex,
+    module::{Module, Param},
     tensor::{DType, Int, Tensor},
 };
 
 use super::*;
 use crate::{
+    CausalLmInput,
     adapter::{
         AdapterFactors,
         test_support::{
-            Chain, Family, families, family, full_set, gap, magnitude, prompt, weights,
+            Chain, Family, factors, families, family, full_set, gap, magnitude, prompt, weights,
         },
     },
-    projection::test_support::{matrix, plain},
+    cache::CacheConfig,
+    generation::{BeamSearchConfig, Seq2SeqBeamSearchRequest, generate_seq2seq_beam_search},
+    models::{
+        shared::test_support::deterministic_parameters,
+        t5::{T5Config, T5ForConditionalGeneration},
+    },
+    operations,
+    projection::{
+        Projection,
+        test_support::{Cast, matrix, plain},
+    },
 };
 
 /// Deterministic F32 CPU backend.
@@ -189,6 +201,9 @@ fn a_swap_succeeds_or_changes_nothing() {
     };
     unfit.insert("lm_head", factors, 1.0).unwrap();
     assert!(model.targets_mut().swap("a", &unfit).is_err());
+    let empty = AdapterSet::new("c").unwrap();
+    let error = model.targets_mut().swap("a", &empty).unwrap_err();
+    assert!(error.to_string().contains("without modules"), "{error}");
     let taken = full_set::<B>("b", &layout, 1, 1.0, 9.0);
     let error = model.targets_mut().swap("a", &taken).unwrap_err();
     assert!(error.to_string().contains("already attached"), "{error}");
@@ -279,6 +294,50 @@ fn batch_rows_use_their_own_adapters() {
                 "{name}, row {request}: {deviation}"
             );
             assert!(differs || deviation <= allowed, "{name}, row {request}");
+        }
+    }
+}
+
+/// Every module weighs rows on its own, also when no other module has an adapter.
+///
+/// Experts, latent projections and recurrent layers evaluate several matrices on
+/// regrouped rows, and first ask whether any of these matrices has weights per row. While
+/// all of them carry adapters, nobody notices one that the question leaves out.
+#[test]
+fn a_lone_module_weighs_rows_in_every_family() {
+    let runs = |model: &dyn Family| -> Vec<Tensor<B, 3>> {
+        let tokens = prompt(2, 4);
+        let stateless = model.logits(tokens.clone());
+        [Some(stateless), model.decoded(tokens)]
+            .into_iter()
+            .flatten()
+            .collect::<Result<_>>()
+            .unwrap_or_else(|error| panic!("{}: {error}", model.name()))
+    };
+    for family in families() {
+        let layout = family.targets().adapter_layout().unwrap();
+        let base = runs(&*family);
+        for (index, (module, target)) in layout.modules().enumerate() {
+            let mut set = AdapterSet::<B>::new("a").unwrap();
+            set.insert(module, factors(target, 2, index as f32), 0.5)
+                .unwrap();
+            let mut model = family.copy();
+            model.targets_mut().attach(&set).unwrap();
+            let uniform = runs(&*model);
+            let rows = RowScales::one_each(&[Some("a"), None]);
+            model.targets_mut().set_row_scales(&rows).unwrap();
+            for (run, output) in runs(&*model).into_iter().enumerate() {
+                for (row, expected) in [&uniform[run], &base[run]].into_iter().enumerate() {
+                    let expected = expected.clone().narrow(0, row, 1);
+                    let allowed = 4.0 * allowance(expected.clone());
+                    let deviation = gap(output.clone().narrow(0, row, 1), expected);
+                    assert!(
+                        deviation <= allowed,
+                        "{} {module}, run {run}, row {row}: {deviation} > {allowed}",
+                        family.name()
+                    );
+                }
+            }
         }
     }
 }
@@ -425,6 +484,52 @@ fn uploads_are_shared_between_equal_multipliers() {
     }
 }
 
+/// Projections that compute in different dtypes do not share an upload.
+///
+/// F16 has a smaller range, and it needs a mask of the rows that do not use the adapter:
+/// their products can overflow, and infinity times zero is not a number.
+#[test]
+fn every_dtype_gets_its_own_row_weights() {
+    let half = plain([3, 2], false).map(&mut Cast(DType::F16));
+    let mut model = Chain::<B>::new(vec![plain([4, 3], false), half]);
+    let layout = model.adapter_layout().unwrap();
+    model.attach(&full_set("a", &layout, 1, 1.0, 0.0)).unwrap();
+    // On paper `x D` is 1.2e5 in the second projection, beyond the range of F16.
+    let steep = Tensor::<B, 2>::full([3, 1], 4.0, (&Default::default(), DType::F16));
+    model.layers[1].adapters[0].down = Param::from_tensor(steep);
+    let mut scales = RowScales::one_each(&[Some("a"), None]);
+    model.set_row_scales(&scales).unwrap();
+
+    let input = Tensor::<B, 3>::from_floats([[[1.0; 3]], [[1e4; 3]]], &Default::default());
+    let input = input.cast(DType::F16);
+    let run = |projection: &Projection<B>| operations::linear(input.clone(), projection).unwrap();
+    let mut base = model.layers[1].clone();
+    base.adapters.clear();
+    let unused = |output: Tensor<B, 3>| output.narrow(0, 1, 1).into_data();
+    assert_eq!(unused(run(&model.layers[1])), unused(run(&base)));
+
+    let rows = |model: &Chain<B>| -> Vec<Vec<f64>> {
+        let adapters = model.layers.iter().map(|layer| &layer.adapters[0]);
+        adapters
+            .map(|adapter| adapter.row_weights().unwrap().to_vec())
+            .collect()
+    };
+    scales.set(0, "a", 1e5).unwrap();
+    let too_strong = [
+        model.set_row_scales(&scales).unwrap_err(),
+        model.set_scale("a", 1e5).unwrap_err(),
+    ];
+    for error in too_strong {
+        assert!(error.to_string().contains("overflows F16"), "{error}");
+    }
+    assert_eq!(rows(&model), [[1.0, 0.0]; 2]);
+    assert_eq!(model.adapters().unwrap()[0].strength, 1.0);
+    // F32 alone takes the same numbers.
+    model.layers.pop();
+    model.set_row_scales(&scales).unwrap();
+    assert_eq!(rows(&model), [[1e5, 0.0]]);
+}
+
 /// The automatic enums and a loaded bundle behave like the model inside them.
 #[test]
 fn wrappers_pass_everything_on() {
@@ -485,10 +590,8 @@ fn wrappers_pass_everything_on() {
     assert_eq!(auto.attach(&set).unwrap().projections, expected.len());
 }
 
-/// The encoder of T5 alone has the names that it has in the whole model.
-#[test]
-fn the_t5_encoder_can_be_adapted_alone() {
-    use crate::models::t5::{T5Config, T5ForConditionalGeneration};
+/// A T5 model with one block in each stack.
+fn t5() -> T5ForConditionalGeneration<B> {
     let config = T5Config {
         vocab_size: 32,
         d_model: 12,
@@ -498,7 +601,78 @@ fn the_t5_encoder_can_be_adapted_alone() {
         num_heads: 2,
         ..T5Config::default()
     };
-    let model = T5ForConditionalGeneration::<B>::init(config, &Default::default()).unwrap();
+    let model = T5ForConditionalGeneration::init(config, &Default::default()).unwrap();
+    deterministic_parameters(model, 3)
+}
+
+/// Beam search has one row per source in the encoder and one per beam in the decoder,
+/// so scales per row fit both with a single beam only.
+#[test]
+fn beam_search_takes_row_scales_with_a_single_beam() {
+    let mut model = t5();
+    let layout = model.adapter_layout().unwrap();
+    for (name, salt) in [("a", 0.0), ("b", 50.0)] {
+        model
+            .attach(&full_set(name, &layout, 2, 2.0, salt))
+            .unwrap();
+    }
+    let input = |token_ids| CausalLmInput {
+        token_ids,
+        token_mask: None,
+        position_ids: None,
+    };
+    // Every source is the same, so only the adapters can make a difference.
+    let search = |model: &T5ForConditionalGeneration<B>,
+                  sources: usize,
+                  num_beams: usize|
+     -> Result<Vec<Vec<u32>>> {
+        let request = Seq2SeqBeamSearchRequest {
+            source: input(prompt(1, 5).repeat_dim(0, sources)),
+            decoder_prompt: input(Tensor::zeros([sources, 1], &Default::default())),
+            cache: CacheConfig::new(sources * num_beams, 8).unwrap(),
+            search: BeamSearchConfig {
+                num_beams,
+                max_new_tokens: 6,
+                ..BeamSearchConfig::default()
+            },
+            vocabulary_size: 32,
+        };
+        let output = generate_seq2seq_beam_search(model, request)?;
+        let best = output
+            .sequences
+            .into_iter()
+            .map(|mut found| found.remove(0));
+        Ok(best.map(|sequence| sequence.token_ids).collect::<Vec<_>>())
+    };
+
+    let rows = RowScales::one_each(&[Some("a"), Some("b")]);
+    model.set_row_scales(&rows).unwrap();
+    let mixed = search(&model, 2, 1).unwrap();
+    assert_ne!(mixed[0], mixed[1]);
+    for (scales, found) in [
+        (rows, "the 4 rows of this call, found 2 rows"),
+        (RowScales::new(4), "the 2 rows of this call, found 4 rows"),
+    ] {
+        let mut scales = scales;
+        scales.set(0, "a", 1.0).unwrap();
+        model.set_row_scales(&scales).unwrap();
+        let error = search(&model, 2, 2).unwrap_err();
+        assert!(error.to_string().contains(found), "{error}");
+    }
+
+    model.clear_row_scales().unwrap();
+    for (row, other) in ["b", "a"].into_iter().enumerate() {
+        model.set_scale(other, 0.0).unwrap();
+        assert_eq!(search(&model, 1, 1).unwrap(), mixed[row..=row]);
+        assert_eq!(search(&model, 2, 2).unwrap().len(), 2);
+        model.set_scale(other, 1.0).unwrap();
+    }
+}
+
+/// The encoder of T5 alone has the names that it has in the whole model.
+#[test]
+fn the_t5_encoder_can_be_adapted_alone() {
+    let model = t5();
     let whole = model.adapter_layout().unwrap();
     let mut encoder = model.into_encoder().unwrap();
     let layout = encoder.adapter_layout().unwrap();

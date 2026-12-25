@@ -20,8 +20,11 @@
 //!   change the base weights.
 //! * A tensor that is no factor of a matrix is an error, and so is a rank that differs
 //!   from the configuration.
-//! * The configuration may name modules that the file or the model does not have.
-//!   PEFT then warns or stays silent; [`PeftAdapter::attach_to`] reports them.
+//! * The configuration may select modules that the file or the model does not have, and
+//!   the file may have tensors of modules that the configuration does not select. PEFT
+//!   then warns or stays silent, and it drops the tensors of unselected modules. Here
+//!   the tensors decide: all of them are attached, and [`PeftAdapter::attach_to`]
+//!   reports every difference.
 //!
 //! Adapters of the token embedding, and of a vocabulary head that shares its matrix,
 //! are refused as well: such a model has no projection to add them to.
@@ -45,7 +48,10 @@ use burn::tensor::backend::Backend;
 
 use self::config::PeftConfig;
 pub use self::save::{PeftOrigin, save_peft};
-use super::{AdapterLayout, AdapterSet, AdapterTargets, AttachReport, ModuleTarget};
+use super::{
+    AdapterFactors, AdapterLayout, AdapterModule, AdapterSet, AdapterTargets, AttachReport,
+    ModuleTarget,
+};
 use crate::{Result, checkpoint::ArtifactLimits};
 
 /// File with the options of an adapter.
@@ -129,7 +135,7 @@ impl<B: Backend> PeftAdapter<B> {
         self.config.base_model()
     }
 
-    /// Attaches the adapter and reports what its configuration promised but lacks.
+    /// Attaches every module of the file and reports where its configuration differs.
     ///
     /// # Errors
     ///
@@ -145,7 +151,7 @@ impl<B: Backend> PeftAdapter<B> {
     /// Compares the modules of the file with those that its configuration selects.
     ///
     /// If the model accepts several kinds of names, the kind that fits most modules of
-    /// the file is compared.
+    /// the file tells which ones are missing.
     #[must_use]
     pub fn coverage(&self, layout: &AdapterLayout) -> PeftCoverage {
         let modules: Vec<&str> = self.set.modules().map(|(module, _)| module).collect();
@@ -163,7 +169,11 @@ impl<B: Backend> PeftAdapter<B> {
             .max_by_key(|scheme| known(scheme));
         let is_missing = |module: &str, target: &ModuleTarget| {
             self.set.module(module).is_none()
-                && self.config.adapts(module, target.stack().is_some())
+                && self.config.adapts(module, target.stack().is_some()) == Some(true)
+        };
+        let is_unselected = |module: &str, update: &AdapterModule<B>| {
+            let stacked = matches!(update.factors, AdapterFactors::Stacked { .. });
+            self.config.adapts(module, stacked) == Some(false)
         };
         let layers = self.set.modules().filter(|(_, update)| !update.parameter);
         let layers: Vec<&str> = layers.map(|(module, _)| module).collect();
@@ -175,7 +185,13 @@ impl<B: Backend> PeftAdapter<B> {
                 .filter(|(module, target)| is_missing(module, target))
                 .map(|(module, _)| module.clone())
                 .collect(),
-            remarks: self.config.remarks().to_vec(),
+            unselected_modules: self
+                .set
+                .modules()
+                .filter(|(module, update)| is_unselected(module, update))
+                .map(|(module, _)| module.to_owned())
+                .collect(),
+            remarks: self.config.remarks(&layers),
         }
     }
 }
@@ -186,7 +202,7 @@ impl<B: Backend> PeftAdapter<B> {
 pub struct PeftReport {
     /// What was attached and converted.
     pub attached: AttachReport,
-    /// What the configuration selects beyond that.
+    /// Where the configuration says something else than the tensors.
     pub coverage: PeftCoverage,
 }
 
@@ -198,6 +214,11 @@ pub struct PeftCoverage {
     pub unused_targets: Vec<String>,
     /// Modules of the model that the configuration selects but the file lacks.
     pub missing_modules: Vec<String>,
+    /// Modules of the file that the configuration does not select.
+    ///
+    /// They are attached like all others. PEFT ignores their tensors without a word, so
+    /// it computes something else with this file.
+    pub unselected_modules: Vec<String>,
     /// Options that were not understood, in words.
     pub remarks: Vec<String>,
 }
@@ -225,7 +246,8 @@ impl fmt::Display for PeftCoverage {
     /// Writes the differences, long lists shortened to their first entry.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.is_complete() {
-            return formatter.write_str("the file has every module that its configuration selects");
+            return formatter
+                .write_str("the file has exactly the modules that its configuration selects");
         }
         let mut parts = Vec::new();
         if !self.unused_targets.is_empty() {
@@ -236,6 +258,12 @@ impl fmt::Display for PeftCoverage {
             let count = self.missing_modules.len();
             parts.push(format!(
                 "its configuration selects {count} modules that it has no tensors for, the first one is {first}"
+            ));
+        }
+        if let Some(first) = self.unselected_modules.first() {
+            let count = self.unselected_modules.len();
+            parts.push(format!(
+                "it has tensors for {count} modules that its configuration does not select, which PEFT would ignore, the first one is {first}"
             ));
         }
         parts.extend(self.remarks.iter().cloned());

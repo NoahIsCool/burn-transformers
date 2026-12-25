@@ -2,7 +2,7 @@
 //!
 //! An accelerator test asks one question: does a GPU backend evaluate the same
 //! graph as deterministic Flex/F32, or as a pinned F32 reference? Answering it
-//! needs six pieces, kept here so every suite answers it the same way:
+//! needs seven pieces, kept here so every suite answers it the same way:
 //!
 //! * [`copy_parameters`] installs one model's parameters into an independently
 //!   constructed model of the same configuration on another backend, so both
@@ -14,6 +14,8 @@
 //!   matrices in F32 or with TF32 inputs, and selects the matching bound;
 //! * [`round_to_tf32`] emulates TF32 input rounding on the host, so a CPU test
 //!   can measure its effect before any GPU is available;
+//! * [`flex_products_round_once`] tells whether this CPU's half-precision
+//!   products are the ones that official half-precision graphs describe;
 //! * [`checkpoint_tolerance`] keeps the real-checkpoint gates' F32 default
 //!   tolerances to F32 devices and requires an explicit one on a TF32 device;
 //! * [`compare_teacher_forced_greedy`] compares a cached greedy continuation
@@ -129,6 +131,7 @@ use burn::{
     module::{Module, ModuleMapper, ModuleVisitor, Param},
     tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend},
 };
+use transformers::checkpoint::TensorDType;
 
 /// Elementwise transformation applied to every copied floating parameter value.
 pub(crate) type ValueTransform = fn(f32) -> f32;
@@ -242,6 +245,20 @@ impl MatmulPrecision {
             Self::Tf32 => &[DType::F16, DType::BF16],
         }
     }
+}
+
+/// Whether Flex computes matrix products in the half-precision `dtype` as PyTorch does.
+///
+/// Those are sums in F32 that are rounded once, and the official envelope of half-precision
+/// runs describes nothing else. On AArch64 CPUs with FP16 arithmetic, the kernels of `gemm`
+/// keep partial sums in F16 instead (`docs/upstream/06-gemm-layout-dependent-accumulation.md`);
+/// `gemm` picks them by the same run-time check as this function.
+pub(crate) fn flex_products_round_once(dtype: TensorDType) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if dtype == TensorDType::F16 {
+        return !std::arch::is_aarch64_feature_detected!("fp16");
+    }
+    matches!(dtype, TensorDType::BF16 | TensorDType::F16)
 }
 
 /// Resolves a real-checkpoint gate's absolute tolerance from the environment variable `variable`.

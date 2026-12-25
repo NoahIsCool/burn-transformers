@@ -125,28 +125,41 @@ python3 -I scripts/generate_tiny_goldens.py --output tests/fixtures/tiny_goldens
 ```
 
 **Low-rank adapter goldens** (`lora_goldens`, also part of `cargo test`)
-compare eleven tiny models with two adapters each, written by PEFT 0.18.1 on
+compare thirteen tiny models with two adapters each, written by PEFT 0.18.1 on
 the same Transformers and PyTorch: without adapters, attached, both at once,
-by batch row, and merged. The F32 tolerance is `1e-5`; the largest measured
-deviation is `4.9e-6` (`qwen3-5` with both adapters, x86-64). BF16 and F16 runs
-follow the half-precision rule [below](#experimental-real-checkpoint-gates),
-with the deviations of the official graphs stored in the fixtures. An x86-64
-CPU (Intel Core i9-10900KF, 2026-12-24) meets both, with an F16 ratio of up to
-1.68 where 1.7 is allowed (`gpt-oss`). On AArch64 CPUs with FP16 arithmetic the
-F16 runs are held to the BF16 rule instead: Flex keeps F16 partial sums there
-([report 6](docs/upstream/06-gemm-layout-dependent-accumulation.md)), and the
-models without adapters already leave the F16 envelope. No accelerator has run
-these tests. The adapted cases of the accelerator parity suite below compare
-every family with Flex while its projections carry adapters, and DeepSeek-V2 once
-more with its matrices packed to Q8 and Q4. They have run on an accelerator in a
-modified build only: an RTX 3090 (2026-12-25) whose host lacks the headers of
-Burn's tensor-core products. A sum of elementwise products replaced every matrix
-product there, and packed matrices were unpacked for it, so Burn's own products
-are not covered. All cases met the F32 bound, with a largest deviation of `2.0e-5`
-at a logit scale of `23`, and of `1.6e-6` at a scale of `2.4` for the packed model.
+by batch row, and merged. Transformers 5.2.0 has neither Nemotron-H nor Muse
+Glimmer; `nemotron-h` and `muse-glimmer` use its commit `cfa309cfa34b`, like the
+references of those checkpoints. The F32 tolerance is `1e-5`; the largest
+measured deviation is `4.9e-6` (`qwen3-5` with both adapters, x86-64). BF16 and
+F16 runs of the other eleven follow the half-precision rule
+[below](#experimental-real-checkpoint-gates), with the deviations of the official
+graphs stored in the fixtures. An x86-64 CPU (Intel Core i9-10900KF, 2026-12-25)
+meets both, with an F16 ratio of up to 1.68 where 1.7 is allowed (`gpt-oss`). On
+AArch64 CPUs with FP16 arithmetic the tests print the F16 deviations without
+judging them: Flex keeps F16 partial sums there
+([report 6](docs/upstream/06-gemm-layout-dependent-accumulation.md)), which no
+rule here describes, and the models without adapters already leave the F16
+envelope. BF16 runs are judged on every CPU.
+
+The other two run in F32 only. For Nemotron-H the rule is not adopted
+([record](NEMOTRON_H_ACCEPTANCE.md)). For the tiny Muse Glimmer model it does not
+hold among the official graphs themselves: in BF16 one of them deviates 1.58 times
+as much as the others, where 1.5 is allowed. Against that envelope this library
+would pass in BF16 and fail in F16 in one row of eight, whose ratio is 1.90 with
+both adapters and 1.55 without any (1.7 is allowed).
+
+No accelerator has run these goldens. The adapted cases of the accelerator parity
+suite below compare every family with Flex while its projections carry adapters,
+and DeepSeek-V2 once more with its matrices packed to Q8 and Q4.
+They pass on an RTX 3090 with Burn's own CUDA kernels (2026-12-25). Its F32 products
+use TF32 inputs, for which this suite allows `1e-2` plus `1e-2` of the logit scale: the
+largest deviation is `3.7e-2` at a scale of `35.3` (SmolLM3), and `3.8e-3` at a scale of
+`2.4` for the packed model. Metal, ROCm, and the CubeCL CPU backend have not run them.
 
 Regenerate the fixtures only deliberately, on a Mac with those exact package
-versions. PEFT must also accept the adapters that this library writes:
+versions. PEFT must also accept the adapters that this library writes. The cases
+`nemotron-h` and `muse-glimmer` run only with `--transformers-source CHECKOUT_DIR`, a
+checkout of the commit above, and the others only without it:
 
 ```sh
 python3 -I scripts/generate_lora_goldens.py --output tests/fixtures/lora_goldens [--case NAME ...]
@@ -418,22 +431,52 @@ for the long-context bundle), and the one-block gpt-oss F32 bundle on Flex
 
 Low-rank adapters have a gate of their own. PEFT 0.18.1 trains an adapter on a
 local checkpoint for a few steps, and the bundle records its F32 logits and
-greedy tokens, attached and merged:
+greedy tokens, attached and merged. With `--half-precision`, on a Mac, it also
+holds the deviations of the official BF16 and F16 graphs with the adapter:
 
 ```sh
-python3 -I scripts/generate_lora_reference.py --model-dir MODEL_DIR --output BUNDLE_DIR \
-  --repository OWNER/NAME --revision COMMIT
-TRANSFORMERS_LORA_DIR=MODEL_DIR TRANSFORMERS_LORA_REFERENCE_DIR=BUNDLE_DIR cargo test --release \
+python3 -I scripts/generate_lora_reference.py --half-precision --model-dir MODEL_DIR \
+  --output BUNDLE_DIR --repository OWNER/NAME --revision COMMIT
+# TRANSFORMERS_LORA_DTYPE is f32 (default), bf16, or f16. An F32 run on a CUDA GPU that
+# uses TF32 also needs TRANSFORMERS_LORA_TOLERANCE, which the run below set to 0.2.
+TRANSFORMERS_LORA_DIR=MODEL_DIR TRANSFORMERS_LORA_REFERENCE_DIR=BUNDLE_DIR \
+  TRANSFORMERS_LORA_DTYPE=f32 cargo test --release \
   --test lora_artifacts -- --ignored --nocapture --test-threads 1
 ```
 
-Logits may differ by `1e-3`, as for the Llama family. The gate passes on Flex for
+F32 logits may differ by `1e-3`, as for the Llama family, and half-precision
+logits by the rule above. The gate passes on Flex in all three dtypes for
 SmolLM-135M (weights SHA-256 `c7a387d6fe81ca6d...`) with rank 8 on `q_proj`,
-`v_proj`, and `down_proj` of all 30 layers (2026-12-24). On three prompts the
-logits deviate by at most `2.0e-4` on an Apple M3 Max (a debug build whose
-numeric crates were optimized) and by `3.9e-4` on an Intel Core i9-10900KF. All
-32 greedy tokens match on both, without, with, and with the merged adapter.
-There is no half-precision or accelerator run of this gate yet.
+`v_proj`, and `down_proj` of all 30 layers (Intel Core i9-10900KF, 2026-12-25):
+
+| Dtype | Largest deviation of a logit, attached / merged | Allowed for that prompt | Greedy steps compared, attached / merged |
+|---|---|---|---|
+| F32 | `1.5e-4` / `3.9e-4` | `1e-3` | 32 / 32 of 32 |
+| BF16 | `1.77` / `2.80` | `4.16` / `3.36` | 18 / 17 of 32 |
+| F16 | `0.22` / `0.21` | `0.47` / `0.35` | 23 / 25 of 32 |
+
+Every compared greedy token matches; the other steps of the half-precision runs
+are ties, whose margin is too small for the allowed deviation to decide them. In
+F32 an Apple M3 Max deviates by at most `2.0e-4` (a debug build whose numeric
+crates were optimized) and matches the 32 tokens as well.
+
+An RTX 3090 does not pass this gate (CUDA, 2026-12-25). Every greedy token that its
+runs compare matches, attached and merged, in all three dtypes: 25 of 32 steps in
+F32, and as many as on Flex in BF16 and F16. The logits leave their limits, some of
+them barely, and the test stops at the first prompt that does:
+
+| Dtype | Within the limits | First prompt beyond them |
+|---|---|---|
+| F32 with TF32 inputs | attached: at most `0.11` of `0.2` | merged, prompt 0: `0.2011` of `0.2` |
+| BF16 | none | attached, prompt 0: mean `0.2225` of `0.2224`, largest `1.18` of `1.51` |
+| F16 | attached, prompts 0 and 1 | attached, prompt 2: mean `0.0381` of `0.0349`, largest `0.59` of `0.69` |
+
+The F32 limit is the one that `scripts/cuda/gpu.sh` sets for this checkpoint without
+adapters. Its F16 run without adapters fails on an L40S as well, in the
+[CUDA campaign](#cuda-campaign-december-24), which examines why. The causes here are
+not examined. One difference is known: the base weights are exact in BF16, so TF32
+products do not round them, but they do round merged weights. Metal has not run this
+gate.
 
 The Gemma long-context bundle and the gpt-oss truncated bundles are described
 in each test's module documentation, which also records the measured results.

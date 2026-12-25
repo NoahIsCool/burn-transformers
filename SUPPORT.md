@@ -196,8 +196,11 @@ not a claim that the historical regression was explained or repaired.
 LoRA folders in the format of PEFT 0.18.1 load for every family whose
 checkpoints load. Ranks, scales, patterns, and target rules follow PEFT, and
 every option that gives the file another meaning is refused by name. Adapters
-are experimental: eleven tiny families and one real checkpoint (SmolLM-135M,
-F32, Flex) agree with PEFT. An adapter does not extend a checkpoint's support.
+are experimental: on CPUs (Flex), thirteen tiny models and one real checkpoint
+(SmolLM-135M in F32, BF16, and F16) agree with PEFT. On an RTX 3090 every
+compared greedy token of that checkpoint agrees, but its logits exceed their
+limits ([gates](RELEASE_GATES.md)). An adapter does not extend a checkpoint's
+support.
 
 ### Performance gate of the Qwen3.5-0.8B profile
 

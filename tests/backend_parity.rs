@@ -168,6 +168,12 @@
 //! 580.178.04) multiplies in F32 and passes [`F32_BOUND`] with at most
 //! `7.6e-6` (scale `37.5`) and a relative `9.4e-7`. The per-case output is in
 //! `acceptance/measurements/cuda-l40s-20261224/`.
+//! The adapted cases ran on an RTX 3090 (driver 595.58.03), which is a TF32 device,
+//! and need at most 77 % of [`TF32_BOUND`]: the largest absolute deviation is `3.7e-2`
+//! for SmolLM3 (logit scale `35.3`), the largest relative one `1.3e-2` for the modular
+//! decoder (scale `1.5`), and DeepSeek-V2 packed as Q8 deviates by at most `3.8e-3`
+//! (scale `2.4`). Without adapters the largest figures of the same run are `1.0e-2`
+//! (Gemma 3 text, scale `37.9`) and `1.8e-3` (Qwen3.5).
 //!
 //! On the CubeCL CPU backend (the same machine, debug build), every case but
 //! the three the `cpu` module ignores for an upstream defect passes
@@ -182,6 +188,8 @@
 
 #[path = "support/backend_numerics.rs"]
 mod backend_numerics;
+#[path = "support/low_rank.rs"]
+mod low_rank;
 
 use std::sync::{Mutex, PoisonError};
 
@@ -197,14 +205,12 @@ use burn::{
     nn::LinearConfig,
     tensor::{BasicOps, Bool, DType, Element, Tensor, TensorData, backend::Backend},
 };
+use low_rank::{upload, wave, wave_adapter};
 use transformers::{
     ArchitectureConfig, AutoCausalConfig, AutoCausalLm, AutoSeq2SeqConfig, CausalLanguageModel,
     CausalLmInput, CausalLmOutput, DecodeInput, DecodeState, ForwardOptions, LogitsSelection,
     Result, Seq2SeqInput, Seq2SeqLanguageModel, TokenMask,
-    adapter::{
-        AdapterFactors, AdapterSet, AdapterTargets, ExpertStack, ModulePath, ProjectionTree,
-        RowScales, StackAxes,
-    },
+    adapter::{AdapterTargets, ModulePath, ProjectionTree, RowScales},
     architecture::{
         Activation, AttentionOptions, AttentionSpec, ClampedSwiGluSpec, DecoderLayerSpec,
         DecoderSpec, DenseFeedForwardSpec, DifferentialAttentionSpec, FeedForwardSpec, Mamba2Spec,
@@ -1639,22 +1645,6 @@ fn gpt_neox_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report
     largest
 }
 
-/// Uploads row-major `values` as a floating tensor of `shape`.
-fn upload<B: Backend, const D: usize>(
-    values: Vec<f32>,
-    shape: [usize; D],
-    device: &B::Device,
-) -> Tensor<B, D> {
-    Tensor::from_data(TensorData::new(values, shape), device)
-}
-
-/// Deterministic values `sin(0.731 (i + phase))` for `count` elements.
-fn wave(count: usize, phase: f32) -> Vec<f32> {
-    (0..count)
-        .map(|index| ((index as f32 + phase) * 0.731).sin())
-        .collect()
-}
-
 /// How a gated delta-rule case presents its per-head decay and update strength.
 #[derive(Clone, Copy, Debug)]
 enum DeltaRuleLayout {
@@ -1808,42 +1798,10 @@ const ADAPTER_RANK: usize = 2;
 const ADAPTER_SCALE: f64 = 0.25;
 
 /// Attaches [`ADAPTERS`] to every matrix of a model that can carry them.
-///
-/// Their factors are [`wave`] values, equal on every backend, so nothing is drawn or copied.
 fn attach_adapters<B: Backend>(model: &mut impl AdapterTargets<B>, device: &B::Device) {
     let layout = model.adapter_layout().unwrap();
-    let rank = ADAPTER_RANK;
     for (name, phase) in ADAPTERS {
-        let mut set = AdapterSet::new(name).unwrap();
-        for (index, (module, target)) in layout.modules().enumerate() {
-            let phase = phase + index as f32;
-            let (input, output) = (target.input(), target.output());
-            let factors = match target.stack() {
-                None => AdapterFactors::Matrix {
-                    down: upload(wave(input * rank, phase), [input, rank], device),
-                    up: upload(wave(rank * output, phase + 0.4), [rank, output], device),
-                },
-                Some(ExpertStack { experts, axes }) => {
-                    let (first, second) = match axes {
-                        StackAxes::InputOutput => (input, output),
-                        StackAxes::OutputInput => (output, input),
-                    };
-                    AdapterFactors::Stacked {
-                        first: upload(
-                            wave(experts * first * rank, phase),
-                            [experts, first, rank],
-                            device,
-                        ),
-                        second: upload(
-                            wave(experts * rank * second, phase + 0.4),
-                            [experts, rank, second],
-                            device,
-                        ),
-                    }
-                }
-            };
-            set.insert(module, factors, ADAPTER_SCALE).unwrap();
-        }
+        let set = wave_adapter(name, &layout, ADAPTER_RANK, ADAPTER_SCALE, phase, device);
         model.attach(&set).unwrap();
     }
 }
@@ -2083,6 +2041,61 @@ fn packed_adapted_model_matches_flex<A: Backend>(
         ));
     }
     largest
+}
+
+/// Checks that adapter factors on another device than their matrix are refused by name.
+///
+/// The factors elsewhere are only declared, and a declared parameter knows its device
+/// without using it, so a host with one accelerator is enough. Flex has a single device,
+/// on which nothing can be refused.
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+fn factors_on_another_device_are_refused<A: Backend>(device: &A::Device) {
+    use burn::{
+        module::{Param, ParamId},
+        tensor::backend::{Device, DeviceId},
+    };
+    use transformers::{
+        operations,
+        projection::{LowRank, Projection},
+    };
+
+    let elsewhere = A::Device::from_id(DeviceId::new(0, 1));
+    assert_ne!(*device, elsewhere);
+    let declared = |shape: [usize; 2], device: &A::Device| {
+        Param::<Tensor<A, 2>>::uninitialized(
+            ParamId::new(),
+            move |device, _| Tensor::zeros(shape, device),
+            device.clone(),
+            false,
+            shape.into(),
+        )
+    };
+    let refused = |factor: &str, error: transformers::Error| {
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "invalid configuration at adapter.style.{factor}: adapter factors must live on \
+                 {device:?} with the matrix they adapt, found {elsewhere:?}"
+            )
+        );
+    };
+
+    let adapter = |down: &A::Device, up: &A::Device| {
+        LowRank::new("style", declared([4, 2], down), declared([2, 3], up), 1.0)
+    };
+    refused("up", adapter(device, &elsewhere).unwrap_err());
+
+    let projection = Projection {
+        weight: Param::from_tensor(Tensor::ones([4, 3], device)),
+        bias: None,
+        adapters: vec![adapter(&elsewhere, &elsewhere).unwrap()],
+    };
+    let activations = Tensor::<A, 2>::ones([1, 4], device);
+    refused(
+        "down",
+        operations::linear(activations, &projection).unwrap_err(),
+    );
+    refused("down", projection.effective_weight().unwrap_err());
 }
 
 /// Results of a Mamba-2 mixer's chunked scan and of its recurrence.
@@ -3219,6 +3232,13 @@ mod metal {
         super::packed_adapted_model_matches_flex::<Metal>(&Default::default(), metal_bound(), true);
     }
 
+    /// Metal: low-rank factors on another device than their matrix.
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_factors_on_another_device_are_refused() {
+        super::factors_on_another_device_are_refused::<Metal>(&Default::default());
+    }
+
     /// Metal: the gated delta rule's recurrent, snapshot, and chunked kernels.
     #[test]
     #[ignore = "requires a Metal device"]
@@ -3322,6 +3342,13 @@ mod cuda {
     #[ignore = "requires a CUDA device"]
     fn cuda_packed_adapted_model_matches_flex() {
         super::packed_adapted_model_matches_flex::<Cuda>(&Default::default(), cuda_bound(), true);
+    }
+
+    /// CUDA: low-rank factors on another device than their matrix.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_factors_on_another_device_are_refused() {
+        super::factors_on_another_device_are_refused::<Cuda>(&Default::default());
     }
 
     /// CUDA: the gated delta rule's recurrent, snapshot, and chunked kernels.

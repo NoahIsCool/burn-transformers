@@ -42,9 +42,17 @@
 //! Factors are stored in the dtype of the activations, so a product never converts
 //! them. Attaching converts once and reports it. Beside a packed Q4/Q8 matrix they are
 //! dense, and the packed product is unchanged.
+//!
+//! # Hooks
+//!
+//! An adapter is part of its projection. [Hooks](crate::intervention) see and change
+//! activations that already include it, in stateless and in cached passes. For the
+//! effect of an adapter on an activation, compare captures at strength one and zero.
 
 mod attach;
 mod fuse;
+#[cfg(test)]
+mod hooks_tests;
 mod layout;
 mod merge;
 mod models;

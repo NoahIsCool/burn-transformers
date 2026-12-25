@@ -74,13 +74,13 @@ pub trait AdapterTargets<B: Backend>: ProjectionTree<B> {
     /// activation dtype; the report lists the conversions. The adapter is active at
     /// once with strength one. The exception is a model with
     /// [row scales](Self::set_row_scales), where it stays off in every row until the
-    /// scales are set again.
+    /// scales are set again; the report says so.
     ///
     /// # Errors
     ///
-    /// Returns an error naming the adapter or the module if an adapter of the same
-    /// name is attached, a module is unknown or cannot carry an adapter, factors do
-    /// not fit, or an entry is not finite in the activation dtype.
+    /// Returns an error naming the adapter or the module if the set is empty, an
+    /// adapter of the same name is attached, a module is unknown or cannot carry an
+    /// adapter, factors do not fit, or an entry is not finite in the activation dtype.
     fn attach(&mut self, set: &AdapterSet<B>) -> Result<AttachReport> {
         let (placements, report) = resolve(self, set, None)?;
         place(self, None, placements)?;
@@ -184,7 +184,9 @@ pub trait AdapterTargets<B: Backend>: ProjectionTree<B> {
     /// for adapters without a row.
     ///
     /// The following forward passes must have exactly `scales.rows()` rows. A pass
-    /// over another number of rows is an error, never a guess.
+    /// over another number of rows is an error, never a guess. Beam search over an
+    /// encoder-decoder model has two numbers of rows, one per source in the encoder and
+    /// one per beam in the decoder, so it takes these scales with a single beam only.
     ///
     /// A cached sequence keeps the keys and values of its earlier tokens, so a row
     /// must keep its adapter until its cache is reset.
@@ -308,7 +310,8 @@ pub trait AdapterTargets<B: Backend>: ProjectionTree<B> {
     ///
     /// Returns an error if no such adapter is attached, if it adapts a packed Q4/Q8
     /// weight, which would have to be quantized again, if its rows have scales of
-    /// their own, or if a merged weight overflows F16.
+    /// their own, or if its scale or a merged weight is too large for the dtype. The
+    /// model is then unchanged.
     fn merge(&mut self, name: &str, base: BaseWeights) -> Result<MergedAdapter<B>> {
         merge::merge(self, name, base)
     }

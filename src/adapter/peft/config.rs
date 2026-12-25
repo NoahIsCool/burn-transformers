@@ -6,12 +6,21 @@
 //! | Options | Treatment |
 //! | --- | --- |
 //! | `r`, `lora_alpha`, `use_rslora`, `rank_pattern`, `alpha_pattern` | give every module its rank and scale |
-//! | `target_modules`, `target_parameters`, `exclude_modules`, `layers_to_transform`, `layers_pattern` | say which modules the file should have, which is compared and reported |
+//! | `target_modules`, `target_parameters`, `exclude_modules`, `layers_to_transform`, `layers_pattern` | say which modules the file should have; every difference is reported |
 //! | [`REFUSED`], `bias`, some values of `init_lora_weights` | give the file another meaning than `s D U` and are refused by name |
 //! | [`INFORMATION`] | describe training or the origin of the file and are skipped |
 //!
 //! An option of a later version is refused if it is switched on. Null, `false` and
 //! empty values switch nothing on, and a number alone is reported.
+//!
+//! # Selected modules
+//!
+//! PEFT reads a file in two steps: it creates adapters for the modules that the options
+//! select, then it copies the tensors that these modules have. A tensor of any other
+//! module is dropped without a word. This crate goes by the tensors instead and compares
+//! them with the options afterwards. A rule that it cannot evaluate, such as a regular
+//! expression with look-around, leaves open which modules it selects. No module is then
+//! reported as missing or superfluous on its account, but the rule itself is.
 //!
 //! # Skipped options that look important
 //!
@@ -89,12 +98,6 @@ const INFORMATION: [&str; 14] = [
     "runtime_config",
     "task_type",
 ];
-
-/// Initializations that only draw the factors, which the file replaces anyway.
-///
-/// Others, such as `pissa` and `olora`, also subtract the first product `s D U` from
-/// the base weights, once when the adapter is created and again when PEFT loads it.
-const PLAIN_INITIALIZATIONS: [&str; 3] = ["gaussian", "eva", "orthogonal"];
 
 /// Expression for the name of any list, PEFT's rule without `layers_pattern`.
 const ANY_LIST: &str = "[^.]*";
@@ -239,6 +242,11 @@ pub(super) struct PeftConfig {
     alphas: Vec<(Pattern, f64)>,
     /// Rules for ordinary modules.
     modules: ModuleRules,
+    /// Whether `target_modules` is missing.
+    ///
+    /// PEFT then has a list for some types of base models, which it writes into the
+    /// files that it saves.
+    has_default_targets: bool,
     /// Entries of `target_parameters`: paths or endings of parameters.
     parameters: Vec<String>,
     /// Name or path of the base model.
@@ -269,10 +277,17 @@ impl PeftConfig {
         }
 
         let parameters = options.target_parameters.unwrap_or_default();
+        let has_default_targets = options.target_modules.is_none();
         let mut select = |option, rule| Selection::new(&mut compiler, option, rule, &mut remarks);
         let modules = ModuleRules {
-            selected: select("target_modules", options.target_modules),
-            excluded: select("exclude_modules", options.exclude_modules),
+            selected: options
+                .target_modules
+                .map_or(Selection::Unknown, |rule| select("target_modules", rule)),
+            excluded: options
+                .exclude_modules
+                .map_or(Selection::Names(Vec::new()), |rule| {
+                    select("exclude_modules", rule)
+                }),
             layers: LayerRule::new(
                 &mut compiler,
                 options.layers_to_transform,
@@ -287,6 +302,7 @@ impl PeftConfig {
             ranks,
             alphas,
             modules,
+            has_default_targets,
             parameters,
             base_model: options.base_model_name_or_path,
             remarks,
@@ -308,7 +324,7 @@ impl PeftConfig {
     /// Modules that `target_modules` selects have none: PEFT adapts either a layer or
     /// its parameters.
     pub(super) fn parameters_of(&self, owner: &str) -> Vec<&str> {
-        if self.modules.select(owner) {
+        if self.modules.select(owner) == Some(true) {
             return Vec::new();
         }
         let mut parameters: Vec<&str> = self
@@ -324,16 +340,19 @@ impl PeftConfig {
         parameters
     }
 
-    /// Returns whether the configuration adapts the module `module` of a model.
+    /// Returns whether the configuration adapts the module `module` of a model, or
+    /// `None` if a rule that cannot be evaluated decides that.
     ///
     /// `stacked` says that the module is a parameter of stacked experts. PEFT looks for
     /// `target_modules` among layers, so only `target_parameters` selects such a one.
-    pub(super) fn adapts(&self, module: &str, stacked: bool) -> bool {
+    pub(super) fn adapts(&self, module: &str, stacked: bool) -> Option<bool> {
         if stacked {
             let owner = module.rsplit_once('.');
-            owner.is_some_and(|(owner, name)| self.parameters_of(owner).contains(&name))
+            Some(owner.is_some_and(|(owner, name)| self.parameters_of(owner).contains(&name)))
+        } else if self.parameters_of(module).contains(&"weight") {
+            Some(true)
         } else {
-            self.modules.select(module) || self.parameters_of(module).contains(&"weight")
+            self.modules.select(module)
         }
     }
 
@@ -362,8 +381,18 @@ impl PeftConfig {
     }
 
     /// Returns remarks about options that could not be evaluated.
-    pub(super) fn remarks(&self) -> &[String] {
-        &self.remarks
+    ///
+    /// `layers` are the modules of the file that `target_parameters` did not select. An
+    /// adapter of bare parameters alone has no use for `target_modules`, so there its
+    /// absence is not worth a remark.
+    pub(super) fn remarks(&self, layers: &[&str]) -> Vec<String> {
+        let mut remarks = self.remarks.clone();
+        if self.has_default_targets && (self.parameters.is_empty() || !layers.is_empty()) {
+            remarks.push(
+                "target_modules is missing, for which PEFT has defaults by the type of the base model".into(),
+            );
+        }
+        remarks
     }
 }
 
@@ -381,31 +410,30 @@ struct ModuleRules {
 impl ModuleRules {
     /// Applies PEFT's `check_target_module_exists`.
     ///
-    /// Layer numbers restrict endings only, not modules that are named in full. If one
-    /// of the rules cannot be evaluated, no module is selected, so none is reported as
-    /// missing by mistake.
-    fn select(&self, module: &str) -> bool {
-        if matches!(self.excluded, Selection::Unknown) || self.excluded.matches(module) {
-            return false;
-        }
-        match &self.selected {
-            Selection::Names(names) => names.iter().any(|name| {
-                name == module
-                    || (names_module(name, module)
-                        && self.layers.as_ref().is_none_or(|rule| rule.adapts(module)))
-            }),
-            other => other.matches(module),
-        }
+    /// Layer numbers restrict endings only, not modules that are named in full. Returns
+    /// `None` if the answer depends on a rule that cannot be evaluated.
+    fn select(&self, module: &str) -> Option<bool> {
+        let by_ending = match &self.selected {
+            Selection::Names(names) => !names.iter().any(|name| name == module),
+            _ => false,
+        };
+        let layer = match &self.layers {
+            Some(rule) if by_ending => rule.adapts(module),
+            _ => Some(true),
+        };
+        let kept = self.excluded.matches(module).map(|excluded| !excluded);
+        both(both(self.selected.matches(module), layer), kept)
     }
 
     /// Returns the targets that select none of the given modules.
     ///
-    /// A target that `exclude_modules` takes back is not expected to select any.
+    /// A target that `exclude_modules` takes back, or may take back, is not expected to
+    /// select any.
     fn unused(&self, modules: &[&str]) -> Vec<String> {
         match &self.selected {
             Selection::Names(names) => names
                 .iter()
-                .filter(|name| !self.excluded.matches(name))
+                .filter(|name| self.excluded.matches(name) == Some(false))
                 .filter(|name| !modules.iter().any(|module| names_module(name, module)))
                 .cloned()
                 .collect(),
@@ -421,13 +449,24 @@ impl ModuleRules {
     }
 }
 
+/// Returns whether both conditions hold, or `None` if an unknown one decides.
+fn both(left: Option<bool>, right: Option<bool>) -> Option<bool> {
+    match (left, right) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    }
+}
+
 /// The layers that `layers_to_transform` selects.
 #[derive(Clone, Debug)]
 struct LayerRule {
     /// Numbers of the adapted layers.
     numbers: Vec<i64>,
     /// Expressions that find the number of a module's layer; the first match counts.
-    finders: Vec<Pattern>,
+    ///
+    /// `None` stands for one that cannot be evaluated.
+    finders: Vec<Option<Pattern>>,
 }
 
 impl LayerRule {
@@ -453,20 +492,27 @@ impl LayerRule {
         }
         let mut finders = Vec::with_capacity(lists.len());
         for list in lists {
-            match compiler.layer(&list) {
-                Ok(finder) => finders.push(finder),
-                Err(reason) => remarks.push(format!(
+            let finder = compiler.layer(&list).map_err(|reason| {
+                remarks.push(format!(
                     "layers_pattern {list:?} cannot be evaluated: {reason}"
-                )),
-            }
+                ));
+            });
+            finders.push(finder.ok());
         }
         Some(Self { numbers, finders })
     }
 
     /// Returns whether the layer of a module is adapted.
-    fn adapts(&self, module: &str) -> bool {
-        let layer = self.finders.iter().find_map(|finder| finder.number(module));
-        layer.is_some_and(|layer| self.numbers.contains(&layer))
+    ///
+    /// Returns `None` if an expression that cannot be evaluated comes before the first
+    /// match.
+    fn adapts(&self, module: &str) -> Option<bool> {
+        for finder in &self.finders {
+            if let Some(layer) = finder.as_ref()?.number(module) {
+                return Some(self.numbers.contains(&layer));
+            }
+        }
+        Some(false)
     }
 }
 
@@ -485,7 +531,7 @@ enum Selection {
         /// The compiled expression.
         Pattern,
     ),
-    /// By a rule that this reader cannot evaluate; a remark says why.
+    /// By a rule that this reader cannot evaluate, on which there is a remark.
     Unknown,
 }
 
@@ -497,13 +543,12 @@ impl Selection {
     fn new(
         compiler: &mut Compiler,
         option: &str,
-        value: Option<OneOrMany<String>>,
+        value: OneOrMany<String>,
         remarks: &mut Vec<String>,
     ) -> Self {
         let python = match value {
-            None => return Self::Names(Vec::new()),
-            Some(OneOrMany::Many(names)) => return Self::Names(names),
-            Some(OneOrMany::One(python)) => python,
+            OneOrMany::Many(names) => return Self::Names(names),
+            OneOrMany::One(python) => python,
         };
         if python.is_empty() {
             return Self::Names(Vec::new());
@@ -523,12 +568,12 @@ impl Selection {
         }
     }
 
-    /// Returns whether the rule matches a module.
-    fn matches(&self, module: &str) -> bool {
+    /// Returns whether the rule matches a module, if it can be evaluated.
+    fn matches(&self, module: &str) -> Option<bool> {
         match self {
-            Self::Names(names) => names.iter().any(|name| names_module(name, module)),
-            Self::Pattern(_, pattern) => pattern.matches(module),
-            Self::Unknown => false,
+            Self::Names(names) => Some(names.iter().any(|name| names_module(name, module))),
+            Self::Pattern(_, pattern) => Some(pattern.matches(module)),
+            Self::Unknown => None,
         }
     }
 }
@@ -553,16 +598,7 @@ fn refuse(options: &Options) -> Result<Vec<String>> {
             format!("{bias:?} is not supported: the file replaces biases of the base model"),
         ));
     }
-    if let Value::String(name) = &options.init_lora_weights
-        && !PLAIN_INITIALIZATIONS.contains(&name.to_ascii_lowercase().as_str())
-    {
-        return Err(refusal(
-            "init_lora_weights",
-            format!(
-                "{name:?} is not supported: it also changes the weights of the base model; PEFT's save_pretrained converts such an adapter to a plain one if it gets path_initial_model_for_weight_conversion"
-            ),
-        ));
-    }
+    check_initialization(&options.init_lora_weights)?;
     let mut remarks = Vec::new();
     for (option, value) in &options.other {
         if INFORMATION.contains(&option.as_str()) || !is_set(value) {
@@ -581,6 +617,44 @@ fn refuse(options: &Options) -> Result<Vec<String>> {
         }
     }
     Ok(remarks)
+}
+
+/// Requires an initialization that left the base weights alone.
+///
+/// Most only draw the factors, which the file replaces anyway. Others also subtract the
+/// first product `s D U` from the base weights, once when the adapter is created and
+/// again when PEFT loads it, or quantize them. PEFT 0.18.1 raises an error for any value
+/// that is not listed here.
+///
+/// # Errors
+///
+/// Returns [`Error::Configuration`] naming the value.
+fn check_initialization(value: &Value) -> Result<()> {
+    let reason = match value {
+        Value::Bool(true) => return Ok(()),
+        value if !is_set(value) => return Ok(()),
+        Value::String(name)
+            if matches!(name.as_str(), "eva" | "orthogonal")
+                || name.eq_ignore_ascii_case("gaussian") =>
+        {
+            return Ok(());
+        }
+        Value::String(name)
+            if name.starts_with("pissa")
+                || name.starts_with("corda")
+                || name.eq_ignore_ascii_case("olora") =>
+        {
+            "it also changes the weights of the base model; PEFT's save_pretrained converts such an adapter to a plain one if it gets path_initial_model_for_weight_conversion"
+        }
+        Value::String(name) if name == "loftq" => {
+            "it also replaces the weights of the base model by quantized ones"
+        }
+        _ => "it is no initialization of PEFT 0.18.1, so its effect on the base model is unknown",
+    };
+    Err(refusal(
+        "init_lora_weights",
+        format!("{value} is not supported: {reason}"),
+    ))
 }
 
 /// Returns whether a value switches an option on.

@@ -256,6 +256,71 @@ fn unreadable_sets_are_refused() {
     }
 }
 
+/// Factors that no loader accepts are refused with the loader's words.
+#[test]
+fn entries_that_are_not_finite_are_not_saved() {
+    let filled =
+        |value: f32, shape: [usize; 2]| Tensor::<B, 2>::full(shape, value, &Default::default());
+    for (value, dtype) in [
+        (f32::NAN, DType::F32),
+        (f32::INFINITY, DType::BF16),
+        (f32::NEG_INFINITY, DType::F16),
+    ] {
+        let bad = |shape| filled(value, shape).cast(dtype);
+        let good = |shape| filled(0.5, shape).cast(dtype);
+        for (down, up, tensor) in [
+            (bad([4, 2]), good([2, 3]), "lora_A"),
+            (good([4, 2]), bad([2, 3]), "lora_B"),
+        ] {
+            let mut set = AdapterSet::<B>::new("a").unwrap();
+            set.insert("lm_head", plain([4, 2, 3], 0.0), 1.0).unwrap();
+            set.insert("q_proj", AdapterFactors::Matrix { down, up }, 1.0)
+                .unwrap();
+            let parent = tempfile::tempdir().unwrap();
+            let folder = parent.path().join("adapter");
+            let error = save_peft(&set, &folder, &PeftOrigin::default()).unwrap_err();
+            let expected = format!("q_proj.{tensor}.weight: has entries that are not finite");
+            assert!(error.to_string().contains(&expected), "{error}");
+            assert!(!folder.exists());
+        }
+    }
+}
+
+/// Neither file of an old adapter is touched before both new ones are complete.
+#[test]
+fn a_failed_write_keeps_the_old_adapter() {
+    let old = mixed();
+    let mut new = AdapterSet::<B>::new("new").unwrap();
+    new.insert("lm_head", plain([4, 1, 9], 7.0), 1.0).unwrap();
+    for file in [WEIGHTS_FILE, CONFIG_FILE] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path();
+        let files = || {
+            let entries = fs::read_dir(path).unwrap();
+            let mut names: Vec<_> = entries.map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        save_peft(&old, path, &PeftOrigin::default()).unwrap();
+        let before = files();
+        // A folder in the place of the temporary file makes writing it impossible.
+        let obstacle = path.join(format!("{file}.partial"));
+        fs::create_dir(&obstacle).unwrap();
+        let error = save_peft(&new, path, &PeftOrigin::default()).unwrap_err();
+        assert!(matches!(error, Error::Io { .. }), "{error}");
+        assert!(error.to_string().contains(file), "{error}");
+        fs::remove_dir(&obstacle).unwrap();
+        assert_eq!(files(), before, "{file}");
+        let loaded = PeftAdapter::load(path, "old", &Default::default()).unwrap();
+        assert_eq!(contents(loaded.set()), contents(&old), "{file}");
+
+        save_peft(&new, path, &PeftOrigin::default()).unwrap();
+        assert_eq!(files(), before, "{file}");
+        let loaded = PeftAdapter::load(path, "new", &Default::default()).unwrap();
+        assert_eq!(contents(loaded.set()), contents(&new), "{file}");
+    }
+}
+
 /// A path that is no folder is an input-output error with the path.
 #[test]
 fn unwritable_folders_are_reported() {

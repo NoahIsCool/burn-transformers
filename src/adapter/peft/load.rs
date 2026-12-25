@@ -49,6 +49,7 @@ use crate::{
         MappingPlan, TensorDType, TensorInventory, TensorSink, build_load_plan,
         execute_local_load_plan,
     },
+    layout,
 };
 
 /// Largest accepted `adapter_config.json`, the same bound as for `config.json`.
@@ -400,8 +401,8 @@ fn unstack<B: Backend>(a: Tensor<B, 2>, b: Tensor<B, 2>, experts: usize) -> Adap
     let ([rows, first], [second, _]) = (a.dims(), b.dims());
     let rank = rows / experts;
     AdapterFactors::Stacked {
-        first: a.reshape([experts, rank, first]).swap_dims(1, 2),
-        second: b.reshape([second, rank, experts]).permute([2, 1, 0]),
+        first: layout::reshape(a, [experts, rank, first]).swap_dims(1, 2),
+        second: layout::reshape(b, [second, rank, experts]).permute([2, 1, 0]),
     }
 }
 

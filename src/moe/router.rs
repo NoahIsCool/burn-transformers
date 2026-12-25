@@ -559,7 +559,7 @@ pub fn router_logits<'a, B: Backend, const D: usize>(
                 ));
             }
             let rows = crate::operations::leading_rows("moe.router.input", &shape)?;
-            router.fit_adapters(&input.device(), &shape, experts)?;
+            router.fit_adapters(&input.device(), DType::F32, &shape, experts)?;
             let states = input.cast(DType::F32).reshape([rows, width]);
             let weight = crate::operations::unpack(weight, DType::F32)?;
             let mut logits = states.clone().matmul(weight);

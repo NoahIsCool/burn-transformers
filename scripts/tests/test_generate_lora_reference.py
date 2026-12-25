@@ -78,17 +78,22 @@ class BundleTests(unittest.TestCase):
         (checkpoint / "tokenizer_config.json").write_text(json.dumps(settings))
         return checkpoint
 
+    def options(self, folder: Path) -> list[str]:
+        """Return the command line that makes a small bundle for two prompts in `folder`."""
+
+        return [
+            "--model-dir", str(self.checkpoint(folder)), "--output", str(folder / "bundle"), "--steps", "3",
+            "--rank", "2", "--greedy-tokens", "4", "--prompt", "abc", "--prompt", "a longer one",
+            "--learning-rate", "0.05",
+        ]  # fmt: skip
+
     def test_a_bundle_is_complete_and_consistent(self) -> None:
         """The files have the recorded digests and shapes, and the adapter changes the logits."""
 
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             bundle = folder / "bundle"
-            options = [
-                "--model-dir", str(self.checkpoint(folder)), "--output", str(bundle), "--steps", "3",
-                "--rank", "2", "--greedy-tokens", "4", "--prompt", "abc", "--prompt", "a longer one",
-                "--learning-rate", "0.05",
-            ]  # fmt: skip
+            options = self.options(folder)
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(REFERENCE.main(options), 0)
                 with self.assertRaises(FileExistsError):
@@ -96,6 +101,7 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(sorted(path.name for path in folder.iterdir()), ["bundle", "checkpoint"])
 
             manifest = json.loads((bundle / "reference.json").read_text())
+            self.assertEqual(manifest["deviations"], {})
             digest = REFERENCE.CAUSAL.sha256_file
             files = {"reference.json"}
             self.assertEqual([len(prompt["token_ids"]) for prompt in manifest["prompts"]], [3, 12])
@@ -115,6 +121,33 @@ class BundleTests(unittest.TestCase):
             self.assertEqual({path.name: digest(path) for path in adapter.iterdir()}, manifest["adapter"]["sha256"])
             self.assertEqual({len(manifest["greedy"][name]) for name in ("base", *REFERENCE.CONDITIONS)}, {4})
             self.assertLess(manifest["training"]["last_loss"], manifest["training"]["first_loss"])
+
+    def test_half_precision_measures_every_official_graph(self) -> None:
+        """Every dtype, condition and graph has a small but nonzero deviation for each prompt."""
+
+        import torch
+
+        if not torch.backends.mps.is_available():
+            self.skipTest("two of the graphs need MPS")
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            options = [*self.options(folder), "--half-precision"]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(REFERENCE.main(options), 0)
+            manifest = json.loads((folder / "bundle" / "reference.json").read_text())
+            measured = manifest["deviations"]
+            self.assertEqual(set(measured), {"BF16", "F16"})
+            for dtype, by_condition in measured.items():
+                self.assertEqual(set(by_condition), {"base", "attached", "merged"})
+                for condition, by_graph in by_condition.items():
+                    self.assertEqual(set(by_graph), {"cpu-eager", "cpu-sdpa", "mps-eager", "mps-sdpa"})
+                    for graph, prompts in by_graph.items():
+                        with self.subTest(dtype=dtype, condition=condition, graph=graph):
+                            self.assertEqual(len(prompts), 2)
+                            for gap in prompts:
+                                self.assertGreater(gap["mean"], 0.0)
+                                self.assertGreater(gap["max"], gap["mean"])
+                                self.assertLess(gap["max"], 0.5)
 
 
 if __name__ == "__main__":

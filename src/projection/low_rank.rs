@@ -264,19 +264,31 @@ impl<B: Backend> LowRank<B> {
         Ok(())
     }
 
-    /// Requires both factors to be stored in the activation `dtype`, and `s · g` to
-    /// lie within its range.
+    /// Requires `s · g` to be finite in `dtype`, the one in which the term is evaluated.
+    ///
+    /// The scale and the strength may each be finite and their product not, or the
+    /// product may round to infinity. That would turn every entry of the term into
+    /// an infinity, or into NaN where the factors are zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] naming the scale of the adapter.
+    pub(crate) fn validate_range(&self, dtype: DType) -> Result<()> {
+        let multiplier = self.multiplier();
+        if stays_finite(multiplier, dtype) {
+            return Ok(());
+        }
+        Err(Error::configuration(
+            self.field("scale"),
+            format!("the product {multiplier:e} with the strength overflows {dtype:?}"),
+        ))
+    }
+
+    /// Requires both factors to be stored in the activation `dtype`.
     ///
     /// Evaluation never converts factors: a silent cast on every call would hide
     /// both its cost and its rounding. Whatever loads an adapter converts it once.
     pub(super) fn validate_dtype(&self, dtype: DType) -> Result<()> {
-        let multiplier = self.multiplier();
-        if !stays_finite(multiplier, dtype) {
-            return Err(Error::configuration(
-                self.field("scale"),
-                format!("the product {multiplier} with the strength overflows {dtype:?}"),
-            ));
-        }
         for (factor, parameter) in self.factors() {
             let found = parameter.val().dtype();
             if found != dtype {

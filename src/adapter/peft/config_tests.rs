@@ -25,8 +25,29 @@ fn defaults_are_those_of_peft() {
     let config = parsed(json!({})).unwrap();
     assert_eq!(config.rank_and_scale("lm_head"), (8, 1.0));
     assert_eq!(config.base_model(), None);
-    assert!(config.remarks().is_empty());
-    assert!(!config.adapts("lm_head", false));
+}
+
+/// Without `target_modules`, PEFT looks up the type of the base model, which the file
+/// does not tell.
+#[test]
+fn missing_targets_leave_the_modules_open() {
+    let lists = [json!({}), json!({"target_modules": null})];
+    for options in lists {
+        let config = parsed(options).unwrap();
+        assert_eq!(config.adapts("lm_head", false), None);
+        assert!(config.unused_targets(&MODULES, &MODULES).is_empty());
+        for layers in [&[][..], &MODULES] {
+            let remarks = config.remarks(layers);
+            assert_eq!(remarks.len(), 1, "{remarks:?}");
+            assert!(remarks[0].contains("target_modules is missing"));
+        }
+    }
+    // An adapter of bare parameters needs none, unless the file has other modules.
+    let config = parsed(json!({"target_parameters": ["experts.down_proj"]})).unwrap();
+    assert!(config.remarks(&[]).is_empty());
+    assert_eq!(config.remarks(&["lm_head"]).len(), 1);
+    assert_eq!(config.adapts("mlp.experts.down_proj", true), Some(true));
+    assert_eq!(config.adapts("mlp.experts.up_proj", true), Some(false));
 }
 
 /// The scale is `alpha / r`, or `alpha / √r` for rank-stabilized adapters.
@@ -124,7 +145,7 @@ fn hostile_expressions_are_refused() {
     assert!(error.to_string().contains("8192 characters"), "{error}");
     // Selections only describe the file, so it can be read without them.
     let config = parsed(json!({"target_modules": r"(\w{90}){90}"})).unwrap();
-    assert!(config.remarks()[0].contains("8192 characters"));
+    assert!(config.remarks(&[])[0].contains("8192 characters"));
 }
 
 /// Malformed files, zero ranks and unreadable patterns are errors with a location.
@@ -171,7 +192,7 @@ fn options_with_another_meaning_are_refused_by_name() {
         ("bias", json!("lora_only")),
         ("init_lora_weights", json!("pissa")),
         ("init_lora_weights", json!("pissa_niter_16")),
-        ("init_lora_weights", json!("olora")),
+        ("init_lora_weights", json!("OLoRA")),
         ("init_lora_weights", json!("corda")),
         ("init_lora_weights", json!("loftq")),
         // Options of later versions.
@@ -250,7 +271,8 @@ fn switched_off_options_are_accepted() {
     .unwrap();
     assert_eq!(config.base_model(), Some("tiny"));
     assert_eq!(config.rank_and_scale("q_proj"), (4, 2.0));
-    assert!(config.remarks().is_empty(), "{:?}", config.remarks());
+    let remarks = config.remarks(&["q_proj"]);
+    assert!(remarks.is_empty(), "{remarks:?}");
 }
 
 /// Initializations that only draw the factors do not matter once the file is loaded.
@@ -272,15 +294,43 @@ fn plain_initializations_are_accepted() {
     }
 }
 
+/// Values that PEFT 0.18.1 raises an error for say nothing about the base weights.
+///
+/// PEFT compares some names exactly and others in any case.
+#[test]
+fn unknown_initializations_are_refused() {
+    for value in [
+        json!(1),
+        json!(5),
+        json!(["gaussian"]),
+        json!({"eva": true}),
+        json!("kaiming"),
+        json!("Eva"),
+        json!("PiSSA"),
+    ] {
+        let error = refusal_of(json!({"init_lora_weights": value}));
+        assert!(
+            error.contains("adapter_config.init_lora_weights")
+                && error.contains("no initialization of PEFT"),
+            "{value}: {error}"
+        );
+    }
+}
+
 /// An unknown option matters if it is switched on; a number alone does not tell.
 #[test]
 fn unknown_options_are_refused_only_when_set() {
+    let remarks = |option: &str, value: &Value| {
+        let config = parsed(json!({"target_modules": [], option: value})).unwrap();
+        config.remarks(&[])
+    };
     for value in [json!(null), json!(false), json!(""), json!([]), json!({})] {
-        let config = parsed(json!({"a_new_mode": value})).unwrap();
-        assert!(config.remarks().is_empty(), "{value}");
+        assert!(remarks("a_new_mode", &value).is_empty(), "{value}");
     }
-    let config = parsed(json!({"a_new_size": 16})).unwrap();
-    assert_eq!(config.remarks(), ["the option a_new_size = 16 is unknown"]);
+    assert_eq!(
+        remarks("a_new_size", &json!(16)),
+        ["the option a_new_size = 16 is unknown"]
+    );
 }
 
 /// Names of modules that the rules below are tried on.
@@ -293,12 +343,16 @@ const MODULES: [&str; 6] = [
     "lm_head",
 ];
 
+/// Returns the positions in [`MODULES`] for which a configuration gives `answer`.
+fn positions(config: &PeftConfig, answer: Option<bool>) -> Vec<usize> {
+    (0..MODULES.len())
+        .filter(|&module| config.adapts(MODULES[module], false) == answer)
+        .collect()
+}
+
 /// Returns the positions in [`MODULES`] that a configuration adapts.
 fn adapted(options: Value) -> Vec<usize> {
-    let config = parsed(options).unwrap();
-    (0..MODULES.len())
-        .filter(|&module| config.adapts(MODULES[module], false))
-        .collect()
+    positions(&parsed(options).unwrap(), Some(true))
 }
 
 /// Lists select by exact name or ending, a single string by a whole-name expression.
@@ -336,9 +390,12 @@ fn target_modules_select_as_in_peft() {
             vec![0, 1, 2],
         ),
         (json!({"target_modules": []}), vec![]),
-        (json!({"target_modules": null}), vec![]),
+        (json!({"target_modules": ""}), vec![]),
     ] {
-        assert_eq!(adapted(options.clone()), expected, "{options}");
+        let config = parsed(options.clone()).unwrap();
+        assert_eq!(positions(&config, Some(true)), expected, "{options}");
+        // Every other module is known to be left out.
+        assert!(positions(&config, None).is_empty(), "{options}");
     }
 }
 
@@ -370,33 +427,76 @@ fn layers_are_found_as_in_peft() {
     }
 }
 
-/// Rules that cannot be evaluated are remarked, and nothing counts as missing.
+/// Rules that cannot be evaluated are remarked, and leave only those modules open that
+/// depend on them.
 #[test]
 fn unreadable_rules_are_remarked() {
-    for (options, expected) in [
-        (json!({"target_modules": "all-linear"}), "all-linear"),
-        (json!({"target_modules": "(?!lm_head).*"}), "target_modules"),
+    let layers = |targets: Value, lists: Value| {
+        json!({
+            "target_modules": targets,
+            "layers_to_transform": [1],
+            "layers_pattern": lists,
+        })
+    };
+    let unreadable = "(?!h).*";
+    for (options, expected, adapted, open) in [
+        (
+            json!({"target_modules": "all-linear"}),
+            "all-linear",
+            vec![],
+            vec![0, 1, 2, 3, 4, 5],
+        ),
+        (
+            json!({"target_modules": "(?!lm_head).*"}),
+            "target_modules",
+            vec![],
+            vec![0, 1, 2, 3, 4, 5],
+        ),
         (
             json!({"target_modules": ["q_proj"], "exclude_modules": "(?!model).*"}),
             "exclude_modules",
+            vec![],
+            vec![0, 1],
         ),
         (
-            json!({
-                "target_modules": ["q_proj"],
-                "layers_to_transform": [1],
-                "layers_pattern": "(?!h).*",
-            }),
+            layers(json!(["q_proj"]), json!(unreadable)),
             "layers_pattern",
+            vec![],
+            vec![0, 1],
+        ),
+        // Layer numbers do not restrict modules that are named in full.
+        (
+            layers(json!(["q_proj", MODULES[0]]), json!(unreadable)),
+            "layers_pattern",
+            vec![0],
+            vec![1],
+        ),
+        // The first expression that finds a layer decides.
+        (
+            layers(json!(["q_proj"]), json!(["layers", unreadable])),
+            "layers_pattern",
+            vec![1],
+            vec![],
+        ),
+        (
+            layers(json!(["q_proj"]), json!([unreadable, "layers"])),
+            "layers_pattern",
+            vec![],
+            vec![0, 1],
         ),
     ] {
         let config = parsed(options.clone()).unwrap();
-        let [remark] = config.remarks() else {
-            panic!("{options}: {:?}", config.remarks());
-        };
-        assert!(remark.contains(expected), "{options}: {remark}");
-        assert!(MODULES.iter().all(|module| !config.adapts(module, false)));
+        let remarks = config.remarks(&MODULES);
+        assert_eq!(remarks.len(), 1, "{options}: {remarks:?}");
+        assert!(remarks[0].contains(expected), "{options}: {remarks:?}");
+        assert_eq!(positions(&config, Some(true)), adapted, "{options}");
+        assert_eq!(positions(&config, None), open, "{options}");
         assert!(config.unused_targets(&MODULES, &MODULES).is_empty());
     }
+    // A target that an unreadable rule may take back is not reported as unused.
+    let options = json!({"target_modules": ["w_proj"], "exclude_modules": "(?!model).*"});
+    let config = parsed(options).unwrap();
+    assert!(config.unused_targets(&MODULES, &MODULES).is_empty());
 }
 
 /// Parameters are selected by path or by ending, unless their owner is a target itself.
@@ -431,7 +531,7 @@ fn target_parameters_name_parameters_of_modules() {
         ("model.layers.1.self_attn.q_proj", false, true),
         ("lm_head", false, false),
     ] {
-        assert_eq!(config.adapts(module, stacked), expected, "{module}");
+        assert_eq!(config.adapts(module, stacked), Some(expected), "{module}");
     }
 }
 
@@ -439,9 +539,13 @@ fn target_parameters_name_parameters_of_modules() {
 #[test]
 fn target_modules_select_no_stacked_parameter() {
     let config = parsed(json!({"target_modules": ["down_proj"]})).unwrap();
-    assert!(config.adapts("model.layers.0.mlp.down_proj", false));
-    assert!(config.adapts("model.layers.1.mlp.experts.0.down_proj", false));
-    assert!(!config.adapts("model.layers.1.mlp.experts.down_proj", true));
+    for (module, stacked, expected) in [
+        ("model.layers.0.mlp.down_proj", false, true),
+        ("model.layers.1.mlp.experts.0.down_proj", false, true),
+        ("model.layers.1.mlp.experts.down_proj", true, false),
+    ] {
+        assert_eq!(config.adapts(module, stacked), Some(expected), "{module}");
+    }
     let parameter = ["model.layers.1.mlp.experts.down_proj"];
     assert_eq!(config.unused_targets(&parameter, &[]), ["down_proj"]);
 }
@@ -451,7 +555,7 @@ fn target_modules_select_no_stacked_parameter() {
 fn a_bare_parameter_belongs_to_every_module() {
     let config = parsed(json!({"target_parameters": ["weight", "weight"]})).unwrap();
     assert_eq!(config.parameters_of("lm_head"), ["weight"]);
-    assert!(config.adapts("model.layers.1.self_attn.v_proj", false));
+    assert_eq!(config.adapts(MODULES[2], false), Some(true));
 }
 
 /// Targets without a module in the file are listed.
@@ -491,7 +595,7 @@ proptest! {
     /// Whatever the options are, reading them never panics.
     #[test]
     fn arbitrary_values_never_panic(
-        option in "(r|lora_alpha|rank_pattern|target_modules|layers_pattern|bias|use_dora)",
+        option in "(r|lora_alpha|rank_pattern|target_modules|exclude_modules|layers_pattern|bias|use_dora|init_lora_weights)",
         value in prop_oneof![
             Just(json!(null)),
             any::<bool>().prop_map(Value::from),
@@ -510,6 +614,7 @@ proptest! {
                 config.adapts(module, true);
             }
             config.unused_targets(&MODULES, &MODULES);
+            config.remarks(&MODULES);
         }
     }
 }

@@ -974,6 +974,7 @@ impl<B: Backend> MultiLatentAttention<B> {
         let expansion = ProjectionRef::from(&self.kv_b_proj);
         expansion.fit_adapters(
             &all_latents.device(),
+            all_latents.dtype(),
             &[batch, key_sequence, rank],
             heads * per_head,
         )?;
@@ -1049,28 +1050,14 @@ impl<B: Backend> MultiLatentAttention<B> {
         let (heads, latent) = (self.config.num_heads, self.config.kv_lora_rank);
         let (content, value) = (self.config.qk_nope_head_dim, self.config.value_head_dim);
         let rank = adapter.rank();
-        let up = adapter
-            .up
-            .val()
-            .cast(dtype)
-            .reshape([rank, heads, content + value])
-            .swap_dims(0, 1);
+        let (down, up) = (adapter.down.val().cast(dtype), adapter.up.val().cast(dtype));
+        let up = layout::reshape(up, [rank, heads, content + value]).swap_dims(0, 1);
+        let key = up.clone().narrow(2, 0, content).swap_dims(1, 2);
+        let value_up = up.narrow(2, content, value);
         ExpansionFactors {
-            down: adapter
-                .down
-                .val()
-                .cast(dtype)
-                .unsqueeze::<4>()
-                .expand([batch, heads, latent, rank]),
-            key: up
-                .clone()
-                .narrow(2, 0, content)
-                .swap_dims(1, 2)
-                .unsqueeze_dim::<4>(0)
-                .expand([batch, heads, content, rank]),
-            value: up
-                .narrow(2, content, value)
-                .unsqueeze_dim::<4>(0)
+            down: layout::reshape(down, [1, 1, latent, rank]).expand([batch, heads, latent, rank]),
+            key: layout::insert_axis::<_, 3, 4, _>(key, 0).expand([batch, heads, content, rank]),
+            value: layout::insert_axis::<_, 3, 4, _>(value_up, 0)
                 .expand([batch, heads, rank, value]),
         }
     }

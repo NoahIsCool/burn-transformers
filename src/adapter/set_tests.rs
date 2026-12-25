@@ -207,6 +207,15 @@ fn modules_are_selected_by_ending() {
         assert!(error.contains(field), "{error}");
         assert!(error.contains("names no module"), "{error}");
     }
+    let nothing = config
+        .with_modules(["q_proj", "lm_head"])
+        .without_modules(["self_attn.q_proj", "lm_head"]);
+    let error = nothing.init::<B>("a", family.targets()).unwrap_err();
+    let error = error.to_string();
+    assert!(
+        error.contains("selected module is also excluded"),
+        "{error}"
+    );
     for config in [LoraConfig::new(0, 1.0), LoraConfig::new(2, f64::NAN)] {
         let error = config.init::<B>("a", family.targets()).unwrap_err();
         assert!(error.to_string().contains("nonzero rank"), "{error}");
@@ -231,7 +240,7 @@ fn stacked_experts_start_with_a_random_first_factor() {
 
 /// A model without projections has nothing to adapt.
 #[test]
-fn a_model_without_projections_gets_an_empty_set() {
+fn a_model_without_projections_gets_no_adapter() {
     /// A model of no parameters.
     struct Nothing;
     impl ProjectionTree<B> for Nothing {
@@ -259,8 +268,9 @@ fn a_model_without_projections_gets_an_empty_set() {
             DType::F32
         }
     }
-    let set = LoraConfig::new(2, 1.0).init("a", &Nothing).unwrap();
-    assert!(set.is_empty());
+    let error = LoraConfig::new(2, 1.0).init("a", &Nothing).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("no module that can be adapted"), "{error}");
 }
 
 /// Beside packed weights, a new adapter has the dtype of the activations.

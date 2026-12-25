@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import struct
 import sys
 import unittest
@@ -30,8 +31,8 @@ def header(path: Path) -> dict[str, dict]:
     return entries
 
 
-class LoraGoldenTests(unittest.TestCase):
-    """Check generator invariants and fixture integrity without importing PyTorch."""
+class LoraCaseTests(unittest.TestCase):
+    """Check the generator's cases without importing PyTorch."""
 
     def test_every_case_has_one_base(self) -> None:
         """A case either reuses a tiny golden or brings a model with the shared tokens."""
@@ -42,11 +43,16 @@ class LoraGoldenTests(unittest.TestCase):
                 self.assertNotEqual(*case.seeds)
                 self.assertNotEqual(case.base is None, case.model is None)
                 if case.base is not None:
-                    self.assertTrue((GOLDENS.TINY_GOLDENS / case.base / "model.safetensors").is_file())
+                    self.assertTrue((GOLDENS.TINY_GOLDENS / case.base / "config.json").is_file())
                 else:
                     _, settings = case.model
+                    settings = settings.get("text_config", settings)
                     self.assertEqual(settings["vocab_size"], GOLDENS.VOCAB_SIZE)
                     self.assertEqual(settings["pad_token_id"], 0)
+
+
+class LoraGoldenTests(unittest.TestCase):
+    """Check the integrity of the committed fixtures without importing PyTorch."""
 
     def test_committed_fixtures_match_the_case_inventory(self) -> None:
         """Each case has its base, adapters and goldens, and nothing else."""
@@ -73,6 +79,43 @@ class LoraGoldenTests(unittest.TestCase):
                 self.assertEqual(sorted(logits), conditions)
                 for entry in logits.values():
                     self.assertEqual((entry["dtype"], entry["shape"]), ("F32", shape))
+
+    def test_references_name_their_transformers(self) -> None:
+        """Architectures that the release lacks record the commit of the checkout instead."""
+
+        for name, case in GOLDENS.CASES.items():
+            with self.subTest(case=name):
+                generator = json.loads((FIXTURES / name / "golden.json").read_text())["generator"]
+                self.assertEqual(generator["peft"], "0.18.1")
+                self.assertEqual(generator["torch"], "2.10.0")
+                if case.checkout:
+                    self.assertEqual(generator["transformers_commit"], GOLDENS.CHECKOUT)
+                    self.assertEqual(generator["transformers"], "5.17.0.dev0")
+                else:
+                    self.assertNotIn("transformers_commit", generator)
+                    self.assertEqual(generator["transformers"], "5.2.0")
+
+    def test_single_expert_adapters_use_checkpoint_names(self) -> None:
+        """Every expert has a module for each of its matrices, below its layer's own name."""
+
+        modules = {
+            "deepseek-v2": (r"model\.layers\.\d+\.mlp\.experts\.\d+", 3),
+            "nemotron-h": (r"backbone\.layers\.\d+\.mixer\.experts\.\d+", 2),
+            "qwen3-moe": (r"model\.layers\.\d+\.mlp\.experts\.\d+", 3),
+        }
+        self.assertEqual(sorted(modules), sorted(name for name, case in GOLDENS.CASES.items() if case.per_expert))
+        for name, (bank, matrices) in modules.items():
+            with self.subTest(case=name):
+                experts: dict[str, set[str]] = {}
+                for tensor in header(FIXTURES / name / "per-expert" / "adapter_model.safetensors"):
+                    match = re.fullmatch(rf"base_model\.model\.({bank})\.(\w+)\.lora_[AB]\.weight", tensor)
+                    self.assertIsNotNone(match, tensor)
+                    experts.setdefault(match[1], set()).add(match[2])
+                config = json.loads((FIXTURES / name / "per-expert" / "adapter_config.json").read_text())
+                for expert, names in experts.items():
+                    self.assertEqual(len(names), matrices, expert)
+                    for matrix in names:
+                        self.assertRegex(f"{expert}.{matrix}", rf"^(?:{config['target_modules']})$")
 
     def test_adapters_have_reproducible_configurations(self) -> None:
         """Options name no local path, keep PEFT's version, and list modules in order."""
