@@ -140,10 +140,10 @@ shared and re-verified by every harness that includes them:
 module documentation lists its verified functions, their postconditions,
 and what remains covered only by Rust tests.
 
-The 26 harnesses include 89 distinct source files, which are exactly the
+The 26 harnesses include 134 distinct source files, which are exactly the
 files under `src/` that contain Verus-only code (`verus_keep_ghost`). The
 counts are the "verified" totals that Verus reports for each harness of this
-source tree with the release recorded below: **2,108 verified, 0 errors**.
+source tree with the release recorded below: **3,056 verified, 0 errors**.
 `scripts/check_release.py --gate verus` fails when a harness reports a
 different count, so update this table with the proofs.
 
