@@ -431,6 +431,37 @@ fn heads_include_the_attached_adapters() {
     assert_near(halved, run_plain(&adapted, hidden * 0.5), 5.0e-6);
 }
 
+/// Adapters with a scale per row must fit the matrix and the batch they are used with.
+#[test]
+fn row_adapters_that_do_not_fit_are_refused() {
+    let [heads, _, width] = SHAPE;
+    let output = heads * width;
+    let products = |shape, scale, dtype| {
+        let mut factors = adapter::<Cpu>("probe", shape, scale, 11.0);
+        factors.set_row_weights(&[1.0, 0.5]).unwrap();
+        let mut projection = projection::<Cpu>(HIDDEN, output, 1.0);
+        projection.adapters.push(factors);
+        HeadProducts::of_input(&projection, heads, dtype)
+            .and_then(|products| {
+                let states = |rows| matrix(rows * heads, HIDDEN, 0.3);
+                products.multiply(states(2).cast(dtype).reshape([2, heads, 1, HIDDEN]))?;
+                products.multiply(states(3).cast(dtype).reshape([3, heads, 1, HIDDEN]))
+            })
+            .unwrap_err()
+            .to_string()
+    };
+    let fitting = [HIDDEN, 2, output];
+    for (message, reason) in [
+        (products(fitting, 0.5, DType::F32), "row"),
+        (products([HIDDEN + 1, 2, output], 0.5, DType::F32), "down"),
+        (products([HIDDEN, 2, output + heads], 0.5, DType::F32), "up"),
+        (products(fitting, 1.0e6, DType::F16), "F16"),
+    ] {
+        assert!(message.contains("probe"), "{message}");
+        assert!(message.contains(reason), "{message}");
+    }
+}
+
 /// Packed layers give the same points and dense matrices, and a head can still be edited.
 #[test]
 fn packed_layers_are_unpacked_for_single_heads() {

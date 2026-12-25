@@ -277,6 +277,31 @@ impl<'a, B: Backend> ProjectionRef<'a, B> {
         self.merge_into(operations::unpack(self.weight.val(), dtype)?)
     }
 
+    /// Returns the matrix with every adapter that it can include, and the other adapters.
+    ///
+    /// An adapter with a scale per batch row is another matrix in every row. It can only
+    /// be multiplied with activations, for which the caller gets it back. Without such
+    /// adapters the matrix is the one of [`Self::dense_weight`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`operations::unpack`] for a packed weight on an autodiff
+    /// backend, and the shape, device and scale errors of adapters that do not fit.
+    pub(crate) fn matrix_and_row_adapters(
+        &self,
+        dtype: DType,
+    ) -> Result<(Tensor<B, 2>, Vec<&'a LowRank<B>>)> {
+        let weight = operations::unpack(self.weight.val(), dtype)?;
+        let (by_row, uniform): (Vec<_>, Vec<_>) = self
+            .active_adapters()
+            .partition(|adapter| adapter.rows.is_some());
+        for adapter in &by_row {
+            adapter.validate(weight.dims(), &weight.device())?;
+            adapter.validate_range(dtype)?;
+        }
+        Ok((merge(weight, uniform)?, by_row))
+    }
+
     /// Returns the same map without its bias.
     pub(crate) fn without_bias(mut self) -> Self {
         self.bias = None;
@@ -376,28 +401,36 @@ impl<'a, B: Backend> ProjectionRef<'a, B> {
 
     /// Adds every active adapter's dense update to `weight`, in `weight`'s dtype.
     fn merge_into(&self, weight: Tensor<B, 2>) -> Result<Tensor<B, 2>> {
-        let mut merged = weight;
-        for adapter in self.active_adapters() {
-            if matches!(merged.dtype(), DType::QFloat(_)) {
-                return Err(Error::BackendCapability(format!(
-                    "adapter {} is attached to a packed {:?} weight, whose matrix cannot be combined with it; only products with activations (operations::linear) support this pair",
-                    adapter.name,
-                    merged.dtype()
-                )));
-            }
-            adapter.validate(merged.dims(), &merged.device())?;
-            adapter.validate_range(merged.dtype())?;
-            adapter.require_uniform()?;
-            let delta = adapter.delta(merged.dtype());
-            merged = merged + delta;
-        }
-        Ok(merged)
+        merge(weight, self.active_adapters())
     }
 
     /// Iterates over the adapters that contribute to some row, in attachment order.
-    pub(crate) fn active_adapters(&self) -> impl Iterator<Item = &LowRank<B>> {
+    pub(crate) fn active_adapters(&self) -> impl Iterator<Item = &'a LowRank<B>> {
         self.adapters.iter().filter(|adapter| adapter.is_active())
     }
+}
+
+/// Adds the dense updates of `adapters` to `weight`, in `weight`'s dtype.
+fn merge<'a, B: Backend>(
+    weight: Tensor<B, 2>,
+    adapters: impl IntoIterator<Item = &'a LowRank<B>>,
+) -> Result<Tensor<B, 2>> {
+    let mut merged = weight;
+    for adapter in adapters {
+        if matches!(merged.dtype(), DType::QFloat(_)) {
+            return Err(Error::BackendCapability(format!(
+                "adapter {} is attached to a packed {:?} weight, whose matrix cannot be combined with it; only products with activations (operations::linear) support this pair",
+                adapter.name,
+                merged.dtype()
+            )));
+        }
+        adapter.validate(merged.dims(), &merged.device())?;
+        adapter.validate_range(merged.dtype())?;
+        adapter.require_uniform()?;
+        let delta = adapter.delta(merged.dtype());
+        merged = merged + delta;
+    }
+    Ok(merged)
 }
 
 // ---------------------------------------------------------------------------

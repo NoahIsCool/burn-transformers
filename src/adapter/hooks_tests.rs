@@ -6,6 +6,8 @@
 //! capture, one edit of each kind, and complete generations of cached passes with what a
 //! single stateless pass gives.
 
+use burn::tensor::Tensor;
+
 use super::{
     AdapterTargets, BaseWeights, RowScales,
     test_support::{TestBackend, full_set, gap, gemma_config, llama_config, magnitude, prompt},
@@ -68,6 +70,76 @@ where
     let allowed = 4e-5 * (1.0 + magnitude(adapted.clone()));
     assert!(gap(captured(&model), adapted.clone()) <= allowed);
     assert!(gap(captured(&base), adapted) > 100.0 * allowed);
+}
+
+/// Runs the adapted model with an edit in single heads and returns what every head adds,
+/// `[batch, head, token, channel]`, and the layer's output, `[batch, token, channel]`.
+fn heads_with_edits(
+    model: &LlamaForCausalLm<TestBackend>,
+) -> (Tensor<TestBackend, 4>, Tensor<TestBackend, 3>) {
+    let layer = Layer::decoder(0);
+    let attention = layer.self_attention();
+    let mut hooks = Hooks::new();
+    // One head, one token, and one kind of input each, so that no edit reaches another.
+    for (point, head) in [
+        (attention.query_input(), 0),
+        (attention.key_input(), 0),
+        (attention.value_input(), 0),
+        (attention.head_output(), 1),
+    ] {
+        hooks.edit(point.head(head).tokens(3..=3), |states| states * 1.5);
+    }
+    let heads = hooks.capture(attention.head_output());
+    let output = hooks.capture(layer.attention_output());
+    let input = CausalLmInput::new(prompt(2, 6));
+    model
+        .forward_with_hooks(input, &ForwardOptions::default(), &mut hooks)
+        .unwrap();
+    (hooks.get(&heads).unwrap(), hooks.get(&output).unwrap())
+}
+
+/// In a batch whose rows use different adapters, a head reads and adds in every row what
+/// it does when the model has only that row's adapter.
+///
+/// One adapter for the whole batch is a part of the matrices of the heads, so the
+/// expected numbers never come from the split factors that this test is about. The
+/// second adapter has rank one, whose factors are columns and rows of one number.
+#[test]
+fn single_heads_use_the_adapter_of_their_row() {
+    let model = LlamaForCausalLm::init(llama_config(LlamaVariant::Llama), &Default::default());
+    let mut model = deterministic_parameters(model.unwrap(), 11);
+    let layout = model.adapter_layout().unwrap();
+    for (name, rank, salt) in [("a", 2, 0.0), ("b", 1, 50.0)] {
+        model
+            .attach(&full_set(name, &layout, rank, 0.25, salt))
+            .unwrap();
+    }
+    model
+        .set_row_scales(&RowScales::one_each(&[Some("a"), Some("b")]))
+        .unwrap();
+    let (mixed, output) = heads_with_edits(&model);
+    let sum = mixed.clone().sum_dim(1).squeeze_dim::<3>(1);
+    let bias = output.clone() - sum;
+    let first = bias.clone().narrow(1, 0, 1).expand(bias.dims());
+    assert!(gap(bias, first) <= 1e-5, "the heads sum to the output");
+    model.clear_row_scales().unwrap();
+    let mut alone = Vec::new();
+    for (row, name) in ["a", "b"].into_iter().enumerate() {
+        for other in ["a", "b"] {
+            model.set_scale(other, f64::from(other == name)).unwrap();
+        }
+        let (heads, _) = heads_with_edits(&model);
+        let expected = heads.clone().narrow(0, row, 1);
+        assert!(
+            gap(mixed.clone().narrow(0, row, 1), expected) <= 1e-5,
+            "{name}"
+        );
+        alone.push(heads);
+    }
+    assert!(
+        gap(alone.remove(0), alone.remove(0)) > 1e-2,
+        "the adapters differ"
+    );
 }
 
 /// Hooks in the Llama family see and change adapted activations in every pass.

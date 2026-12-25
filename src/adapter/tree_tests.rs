@@ -82,6 +82,7 @@ fn every_registered_model_type_has_a_tiny_model() {
     for model_type in causal.iter().chain(AutoSeq2SeqLm::<B>::MODEL_TYPES) {
         let name = match *model_type {
             "deepseek_v2" => "DeepSeek-V2",
+            "deepseek_v3" => "DeepSeek-V3",
             "gemma2" | "gemma3_text" => "Gemma 3",
             "gpt_oss" => "gpt-oss",
             "llama" | "mistral" | "qwen2" | "qwen3" | "smollm3" | "olmo2" => "Llama",

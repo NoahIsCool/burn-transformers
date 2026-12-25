@@ -525,6 +525,7 @@ pub(crate) fn families() -> Vec<Box<dyn Family>> {
         gpt_neox(),
         gpt_oss(),
         deepseek_v2(),
+        deepseek_v3(),
         qwen3_moe(),
         qwen3_5(),
         nemotron_h(),
@@ -722,9 +723,20 @@ fn deepseek_v2() -> Box<dyn Family> {
         q_lora_rank: Some(7),
         ..deepseek_v2::model::tests_support::tiny_config()
     };
+    deepseek("DeepSeek-V2", config)
+}
+
+/// DeepSeek-V3, whose router adds a bias to the scores of its experts.
+fn deepseek_v3() -> Box<dyn Family> {
+    let config = deepseek_v2::model::tests_support::reference_v3_config();
+    deepseek("DeepSeek-V3", config)
+}
+
+/// Wraps a member of the DeepSeek family.
+fn deepseek(name: &'static str, config: deepseek_v2::DeepseekV2Config) -> Box<dyn Family> {
     causal(
-        "DeepSeek-V2",
-        DeepseekV2ForCausalLm::init(config, &Default::default()).expect("tiny DeepSeek-V2"),
+        name,
+        DeepseekV2ForCausalLm::init(config, &Default::default()).expect("tiny DeepSeek"),
         checkpoint!(
             DeepseekV2ForCausalLm<TestBackend>,
             |model: &DeepseekV2ForCausalLm<TestBackend>| model
