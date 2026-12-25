@@ -92,7 +92,7 @@ pub(super) fn mask<const R: usize, const C: usize>(
 }
 
 /// Builds a token mask from a row-major host vector.
-pub(super) fn mask_from_rows(rows: &[Vec<bool>]) -> TokenMask<TestBackend> {
+pub(crate) fn mask_from_rows(rows: &[Vec<bool>]) -> TokenMask<TestBackend> {
     let batch = rows.len();
     let sequence = rows.first().map_or(0, Vec::len);
     let values = rows.iter().flatten().copied().collect::<Vec<_>>();
@@ -104,7 +104,7 @@ pub(super) fn mask_from_rows(rows: &[Vec<bool>]) -> TokenMask<TestBackend> {
 }
 
 /// Reads a float tensor into row-major host values.
-pub(super) fn floats<const D: usize>(tensor: Tensor<TestBackend, D>) -> Vec<f32> {
+pub(crate) fn floats<const D: usize>(tensor: Tensor<TestBackend, D>) -> Vec<f32> {
     tensor.into_data().to_vec::<f32>().expect("f32 tensor data")
 }
 

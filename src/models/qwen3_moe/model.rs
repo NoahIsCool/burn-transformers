@@ -44,7 +44,8 @@ use crate::{
     intervention::{Hooks, Layer, Point, PointInfo, Stack},
     moe::{
         RoutedExpertPrecision, RoutedWeightingPrecision, SparseMoe, SparseMoeConfig,
-        deterministic_top_k, dispatch_routed_experts, load_balancing_loss, router_logits,
+        deterministic_top_k, dispatch_routed_experts, experts::GatedExperts, load_balancing_loss,
+        router_logits,
     },
     normalization::{RmsNorm, RmsNormConfig},
     operations,
@@ -364,9 +365,12 @@ fn routed_with_hooks<B: Backend>(
         weights,
         decision.experts,
         Some(decision.non_finite_tokens),
-        experts,
+        &GatedExperts {
+            experts: &moe.routed,
+            unit: None,
+        },
         precision,
-        |expert, rows| moe.routed[expert].forward(rows),
+        None,
     )?;
     Ok((
         dispatch.hidden_state.reshape([batch, sequence, hidden]),

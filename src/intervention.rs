@@ -84,16 +84,28 @@
 //! (edit the pattern instead). Built-in attention with learned sinks emits it
 //! right after its pattern; custom attention does the same by calling
 //! [`Hooks::apply_sink_probability`].
+//! [`Layer::expert_ids`] is read-only for the same reason, and
+//! [`Hooks::apply_read_only`] emits such points in models of your own.
 //!
 //! # Mixture-of-experts points
 //!
-//! Sparse layers also emit router and expert-branch points, addressed like
-//! every other layer point: [`Layer::router_logits`], [`Layer::router_weights`],
-//! [`Layer::routed_output`], and [`Layer::shared_output`]. Router tensors end in
-//! [`Axis::EXPERT`] or [`Axis::EXPERT_SLOT`], so
-//! `Layer::decoder(3).router_logits().slice(Axis::EXPERT, 5..6)` selects one
-//! expert's score. Each family emits the subset its routing defines, only in
-//! sparse layers; `activation_points()` lists exactly what a model emits.
+//! Sparse layers also emit what their router decides and what their experts compute.
+//! The router chooses `K` of `E` experts for each token, so a token has `K` *slots*,
+//! ordered from the best score down:
+//!
+//! | accessor | axes after batch and token | value |
+//! | --- | --- | --- |
+//! | [`Layer::router_logits`] | expert | the scores that the router ranks |
+//! | [`Layer::expert_ids`] | slot | which experts run; read-only |
+//! | [`Layer::router_weights`] | slot | their mixture weights |
+//! | [`Layer::expert_neurons`] | slot, channel | what each expert's output projection reads |
+//! | [`Layer::expert_outputs`] | slot, channel | what each expert adds to the layer's output |
+//! | [`Layer::routed_output`] | channel | the sum of these, in a layer that also has shared experts |
+//! | [`Layer::shared_output`] | channel | what the shared experts add |
+//!
+//! `Layer::decoder(3).router_logits().slice(Axis::EXPERT, 5..6)` selects one expert's
+//! score, and [`Axis::EXPERT_SLOT`] selects slots. `activation_points()` lists exactly
+//! what a model emits.
 //!
 //! # Layers of your own
 //!
@@ -188,8 +200,9 @@ impl Axis {
     /// [`Layer::router_logits`]; select experts with
     /// `point.slice(Axis::EXPERT, first..end)`.
     pub const EXPERT: Self = Self::Other("expert");
-    /// Selected-expert slots of one token, the last axis of
-    /// [`Layer::router_weights`]: slot `j` holds the `j`-th selected expert in
+    /// Selected-expert slots of one token, the axis after the token in
+    /// [`Layer::expert_ids`], [`Layer::router_weights`], [`Layer::expert_neurons`], and
+    /// [`Layer::expert_outputs`]: slot `j` holds the `j`-th selected expert in
     /// decreasing router-score order.
     pub const EXPERT_SLOT: Self = Self::Other("expert_slot");
 }
@@ -234,15 +247,16 @@ impl PointInfo {
     ///
     /// Such a point can be captured and observed. An edit, a replacement, or an
     /// added layer there is an error, because the computation would not notice it.
-    /// [`AttentionPoints::sink_probability`] follows from the attention pattern.
-    /// Tools that change every point of a catalog leave these out:
+    /// [`AttentionPoints::sink_probability`] follows from the attention pattern, and
+    /// [`Layer::expert_ids`] from the router's scores. Tools that change every point of
+    /// a catalog leave these out:
     ///
     /// ```
     /// use transformers::intervention::Layer;
     ///
-    /// let attention = Layer::decoder(0).self_attention();
-    /// assert!(attention.sink_probability().info().is_read_only());
-    /// assert!(!attention.pattern().info().is_read_only());
+    /// let layer = Layer::decoder(0);
+    /// assert!(layer.expert_ids().info().is_read_only());
+    /// assert!(!layer.router_logits().info().is_read_only());
     /// ```
     #[must_use]
     pub fn is_read_only(&self) -> bool {
@@ -251,7 +265,7 @@ impl PointInfo {
 }
 
 /// Endings of the names of built-in points that take no edits.
-const READ_ONLY: [&str; 1] = ["attention.sink_probability"];
+const READ_ONLY: [&str; 2] = ["attention.sink_probability", "mlp.expert_ids"];
 
 impl<const D: usize> TryFrom<PointInfo> for Point<D> {
     /// A configuration error naming the point when its catalog rank differs from `D`.
@@ -544,6 +558,8 @@ impl Stack {
 const HIDDEN: [Axis; 3] = [Axis::Batch, Axis::Token, Axis::Channel];
 /// Axes of a projection split into attention heads.
 const PER_HEAD: [Axis; 4] = [Axis::Batch, Axis::Head, Axis::Token, Axis::Channel];
+/// Axes of an activation in each selected-expert slot.
+const PER_SLOT: [Axis; 4] = [Axis::Batch, Axis::Token, Axis::EXPERT_SLOT, Axis::Channel];
 /// Axes of attention scores and probabilities.
 const LINKS: [Axis; 4] = [Axis::Batch, Axis::Head, Axis::Query, Axis::Key];
 
@@ -705,16 +721,17 @@ impl Layer {
         self.attention_output()
     }
 
-    // Sparse mixture-of-experts points. Only sparse layers emit them, and each
-    // family emits the subset its routing defines; `activation_points()` lists
-    // exactly what a model emits.
+    // Sparse mixture-of-experts points. Every sparse layer emits those of the router and
+    // of the routed experts; the two branches are points only beside shared experts.
 
-    /// Pre-softmax router scores of a sparse MoE layer, `[batch, token, expert]`.
+    /// Router scores `z` of a sparse MoE layer, `[batch, token, expert]`.
     ///
-    /// Emitted after the router projection and before expert selection by
-    /// Qwen3-MoE, gpt-oss, and DeepSeek-V2/V3 (F32 there), so edits change which
-    /// experts run and their mixture weights. The last axis is [`Axis::EXPERT`].
-    /// Dense layers do not emit this point.
+    /// Emitted after the router projection, before any softmax or sigmoid and before
+    /// the choice of experts, so edits change which experts run and their mixture
+    /// weights. The last axis is [`Axis::EXPERT`]. The sparse layers of Qwen3-MoE,
+    /// gpt-oss, DeepSeek-V2/V3, Nemotron-H, and composed models emit it, and so they do
+    /// with [`Self::expert_ids`], [`Self::router_weights`], [`Self::expert_neurons`],
+    /// and [`Self::expert_outputs`]. Dense layers have none of these points.
     pub fn router_logits(self) -> Point<3> {
         self.point(
             "mlp.router_logits",
@@ -722,12 +739,45 @@ impl Layer {
         )
     }
 
-    /// Mixture weights of the selected experts, `[batch, token, expert_slot]`.
+    /// Which expert runs in each slot, `[batch, token, expert_slot]`, as F32 numbers.
     ///
-    /// Emitted by Qwen3-MoE and gpt-oss after top-k selection and any
-    /// renormalization: slot `j` weights the `j`-th selected expert in
-    /// decreasing router-score order ([`Axis::EXPERT_SLOT`]). Edits rescale each
-    /// selected expert's contribution without changing which experts run.
+    /// `e[b, t, j]` is the expert that the router ranks `j`-th for the token, counted
+    /// from zero along the last axis of [`Self::router_logits`]. F32 holds every ID
+    /// below `2^24` exactly. The same expert may sit in another slot for the next token,
+    /// so an experiment on one expert looks here for its slots:
+    ///
+    /// ```
+    /// use std::cell::RefCell;
+    /// use burn::backend::Flex;
+    /// use transformers::intervention::{Hooks, Layer};
+    ///
+    /// let layer = Layer::decoder(3);
+    /// let ids = RefCell::new(None);
+    /// let mut hooks = Hooks::<Flex>::new();
+    /// // Remove what expert 5 adds, wherever it runs.
+    /// hooks.observe(layer.expert_ids(), |x| *ids.borrow_mut() = Some(x));
+    /// hooks.edit(layer.expert_outputs(), |outputs| {
+    ///     let ids = ids.borrow().clone().expect("a layer emits its IDs first");
+    ///     let runs = ids.equal_elem(5.0).unsqueeze_dim::<4>(3);
+    ///     let shape = outputs.dims();
+    ///     outputs.mask_fill(runs.expand(shape), 0.0)
+    /// });
+    /// ```
+    ///
+    /// The point is read-only, because the scores decide: to run other experts, edit
+    /// [`Self::router_logits`]. Padding runs no expert and reads zero.
+    pub fn expert_ids(self) -> Point<3> {
+        self.point(
+            "mlp.expert_ids",
+            [Axis::Batch, Axis::Token, Axis::EXPERT_SLOT],
+        )
+    }
+
+    /// Mixture weights `w` of the selected experts, `[batch, token, expert_slot]`.
+    ///
+    /// Emitted in F32 after the choice of experts and any renormalization and scaling:
+    /// slot `j` weights expert `j` of [`Self::expert_ids`]. Edits rescale what each
+    /// selected expert adds without changing which experts run.
     pub fn router_weights(self) -> Point<3> {
         self.point(
             "mlp.router_weights",
@@ -735,17 +785,53 @@ impl Layer {
         )
     }
 
+    /// Neurons `n` of the expert in each slot, `[batch, token, expert_slot, channel]`.
+    ///
+    /// They are what the expert's output projection reads, like the neurons of a dense
+    /// MLP: `n = act(x W_gate) * x W_up` in a gated expert, the clamped unit of both
+    /// branches in gpt-oss, and `n = act(x W_up)` in Nemotron-H. Channel `i` is a
+    /// neuron of the expert that [`Self::expert_ids`] names, so two slots share a
+    /// neuron only if they run the same expert.
+    ///
+    /// Computed only on request, because it is `K` times as large as the neurons of a
+    /// dense MLP of the same width. Padding runs no expert: it reads zero and takes no
+    /// edit.
+    pub fn expert_neurons(self) -> Point<4> {
+        self.point("mlp.expert_neurons", PER_SLOT)
+    }
+
+    /// What the expert in each slot adds, `[batch, token, expert_slot, channel]`.
+    ///
+    /// `o[j] = w[j] (n[j] W_out + b)`: the mixture weight of [`Self::router_weights`]
+    /// times the output of the expert, in the dtype in which the family adds experts
+    /// (F32 in DeepSeek and Nemotron-H, else that of the residual stream). The sum over
+    /// the slots is the routed output: [`Self::routed_output`] beside shared experts,
+    /// and otherwise all that the network computes. Nemotron-H may run its experts in a
+    /// narrower space; then so are these outputs, and a common projection takes their
+    /// sum back to the residual width.
+    ///
+    /// Zeroing a slot removes one expert and leaves the others as they are. Lowering
+    /// its score in [`Self::router_logits`] lets the next expert run in its place.
+    /// Computed only on request; padding reads zero and takes no edit.
+    pub fn expert_outputs(self) -> Point<4> {
+        self.point("mlp.expert_outputs", PER_SLOT)
+    }
+
     /// Weighted sum of the routed experts, `[batch, token, channel]`.
     ///
-    /// Emitted by DeepSeek-V2/V3 before the always-active shared experts are
-    /// added, so edits reach only the routed branch.
+    /// Emitted before the output of the shared experts is added, so edits reach only
+    /// the routed branch. Only layers that have shared experts emit it: those of
+    /// DeepSeek-V2/V3, Nemotron-H, and composed models with shared experts. Elsewhere
+    /// this sum is the output of the whole network, [`Self::mlp_output`] unless a norm
+    /// follows.
     pub fn routed_output(self) -> Point<3> {
         self.point("mlp.routed_output", HIDDEN)
     }
 
-    /// Output of the always-active shared experts, `[batch, token, channel]`.
+    /// Output of the shared experts, which run for every token, `[batch, token, channel]`.
     ///
-    /// Emitted by DeepSeek-V2/V3 before it is added to [`Self::routed_output`].
+    /// Emitted by the layers that emit [`Self::routed_output`], after any gate on the
+    /// shared experts and before the two are added.
     pub fn shared_output(self) -> Point<3> {
         self.point("mlp.shared_output", HIDDEN)
     }

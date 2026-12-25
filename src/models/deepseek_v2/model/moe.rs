@@ -67,7 +67,7 @@ use crate::{
         ExpertSelection, GroupLimitedSelection, GroupScore, PrunedExpertScore,
         RenormalizationDenominator, RoutedExpertPrecision, RouterConfig, RouterProjectionPrecision,
         RouterScoring, RoutingPolicy, ScoringOrder, SparseMoe, SparseMoeConfig, SparseMoeOutput,
-        dispatch_routed_experts, router_logits,
+        dispatch_routed_experts, experts::GatedExperts, router_logits,
     },
 };
 
@@ -295,9 +295,12 @@ impl<B: Backend> DeepseekV2Moe<B> {
             decision.weights.clone(),
             decision.experts.clone(),
             Some(decision.non_finite_tokens),
-            experts,
+            &GatedExperts {
+                experts: &self.routed.routed,
+                unit: None,
+            },
             RoutedExpertPrecision::uniform(ROUTER_DTYPE),
-            |expert, rows| self.routed.routed[expert].forward(rows),
+            None,
         )?;
         let mut routed_hidden = dispatch
             .hidden_state

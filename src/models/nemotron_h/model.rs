@@ -44,7 +44,7 @@ use crate::{
         ExpertSelection, GroupLimitedSelection, GroupScore, PrunedExpertScore,
         RenormalizationDenominator, RoutedExpertPrecision, RouterConfig, RouterProjectionPrecision,
         RouterScoring, RoutingPolicy, ScoringOrder, deterministic_top_k, dispatch_routed_experts,
-        router_logits,
+        experts::DenseExperts, router_logits,
     },
     normalization::{RmsNorm, RmsNormConfig, RmsNormRootMode},
     operations,
@@ -434,9 +434,9 @@ impl<B: Backend> NemotronHMoe<B> {
             decision.weights.clone(),
             decision.experts.clone(),
             Some(decision.non_finite_tokens),
-            self.routed.len(),
+            &DenseExperts(&self.routed),
             RoutedExpertPrecision::uniform(DType::F32),
-            |expert, rows| self.routed[expert].forward(rows),
+            None,
         )?;
         let routed_output = dispatch.hidden_state.cast(routed_dtype);
         let routed_output = match &self.fc2_latent_proj {

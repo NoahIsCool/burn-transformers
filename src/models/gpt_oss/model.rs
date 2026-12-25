@@ -67,7 +67,7 @@ use crate::{
     intervention::{AttentionPoints, Hooks, Layer, PointInfo, Stack},
     moe::{
         RoutedExpertPrecision, RouterConfig, deterministic_top_k, dispatch_routed_experts,
-        load_balancing_loss, router_logits,
+        experts::GatedExperts, load_balancing_loss, router_logits,
     },
     normalization::RmsNorm,
     operations,
@@ -220,9 +220,12 @@ impl<B: Backend> GptOssSparseMlp<B> {
             weights,
             decision.experts,
             Some(decision.non_finite_tokens),
-            experts,
+            &GatedExperts {
+                experts: &self.experts,
+                unit: Some(&self.glu),
+            },
             RoutedExpertPrecision::uniform(dtype),
-            |expert, rows| self.experts[expert].forward_clamped(rows, &self.glu),
+            None,
         )?;
         Ok((
             dispatch.hidden_state.reshape([batch, tokens, hidden]),

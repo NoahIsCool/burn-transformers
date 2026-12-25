@@ -123,7 +123,7 @@ impl<B: Backend> ClampedExperts<B> {
     /// Propagates routing errors (including a non-finite router score, named
     /// with its token) and expert projection errors.
     fn forward(&self, input: Tensor<B, 3>) -> Result<SparseMoeOutput<B>> {
-        self.experts.forward_with_unit(input, Some(&self.glu))
+        self.experts.forward_with_unit(input, Some(&self.glu), None)
     }
 }
 
