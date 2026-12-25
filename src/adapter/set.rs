@@ -430,8 +430,8 @@ impl LoraConfig {
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] for a zero rank, an `alpha` that is not
-    /// finite, or an entry of either list that names no module, and the errors of
-    /// [`AdapterTargets::adapter_layout`].
+    /// finite, an entry of either list that names no module, or lists that together
+    /// select none, and the errors of [`AdapterTargets::adapter_layout`].
     pub fn init<B: Backend>(
         &self,
         name: impl Into<String>,
@@ -449,8 +449,9 @@ impl LoraConfig {
         let mut set = AdapterSet::new(name)?;
         let layout = model.adapter_layout()?;
         let dtype = model.activation_dtype();
+        let nothing = |reason| Err(Error::configuration("adapter.config", reason));
         let Some(device) = first_device(model)? else {
-            return Ok(set);
+            return nothing("the model has no module that can be adapted");
         };
         for (list, patterns) in [("modules", &self.modules), ("excluded", &self.excluded)] {
             let unused = patterns.iter().find(|pattern| {
@@ -492,6 +493,9 @@ impl LoraConfig {
                 parameter: target.is_parameter(),
             };
             set.insert_module(module, update)?;
+        }
+        if set.is_empty() {
+            return nothing("every selected module is also excluded");
         }
         Ok(set)
     }

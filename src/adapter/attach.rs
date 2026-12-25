@@ -34,6 +34,11 @@ pub struct AttachReport {
     pub projections: usize,
     /// Modules whose factors were converted to the dtype of the activations.
     pub converted: Vec<ConvertedModule>,
+    /// Whether the adapter is off in every row until
+    /// [`AdapterTargets::set_row_scales`] mentions it.
+    ///
+    /// That is so in a model whose rows already have scales; elsewhere the adapter is on.
+    pub awaits_row_scales: bool,
 }
 
 /// A module whose factors were stored in another dtype than the model computes in.
@@ -55,6 +60,9 @@ impl fmt::Display for AttachReport {
             "adapter {} attached to {} projections of {} modules",
             self.adapter, self.projections, self.modules
         )?;
+        if self.awaits_row_scales {
+            formatter.write_str(", off until the row scales are set again")?;
+        }
         if let Some(first) = self.converted.first() {
             write!(
                 formatter,
@@ -137,14 +145,20 @@ pub(super) type Placements<B> = BTreeMap<String, LowRank<B>>;
 ///
 /// # Errors
 ///
-/// Returns an error naming the adapter or the module if the name is taken, a module
-/// is unknown or cannot be adapted, a factor does not fit, two modules mean the same
-/// projection, or a factor is not finite in the dtype of the activations.
+/// Returns an error naming the adapter or the module if the set is empty, the name is
+/// taken, a module is unknown or cannot be adapted, a factor does not fit, two modules
+/// mean the same projection, or a factor is not finite in the dtype of the activations.
 pub(super) fn resolve<B: Backend>(
     model: &(impl AdapterTargets<B> + ?Sized),
     set: &AdapterSet<B>,
     replaced: Option<&str>,
 ) -> Result<(Placements<B>, AttachReport)> {
+    if set.is_empty() {
+        return Err(Error::configuration(
+            format!("adapter.{}", set.name()),
+            "an adapter without modules cannot be attached",
+        ));
+    }
     let layout = model.adapter_layout()?;
     let sites = Sites::read(model, set.name(), replaced)?;
     let mut placements = Placements::new();
@@ -197,6 +211,7 @@ pub(super) fn resolve<B: Backend>(
         modules: set.len(),
         projections: placements.len(),
         converted,
+        awaits_row_scales: sites.rows.is_some(),
     };
     Ok((placements, report))
 }
