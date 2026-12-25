@@ -1,0 +1,39 @@
+
+running 34 tests
+test cuda::cuda_batched_prefill_matches_the_reference ... ignored, needs CUDA, TRANSFORMERS_LLAMA_FAMILY_DIR, and _REFERENCE_DIR
+test cuda::cuda_cached_greedy_matches_the_reference ... ignored, needs CUDA, TRANSFORMERS_LLAMA_FAMILY_DIR, and _REFERENCE_DIR
+test cuda::cuda_prompt_logits_match_the_reference ... ignored, needs CUDA, TRANSFORMERS_LLAMA_FAMILY_DIR, and _REFERENCE_DIR
+test flex_batched_prefill_matches_the_reference ... ignored, needs TRANSFORMERS_LLAMA_FAMILY_DIR and _REFERENCE_DIR
+test flex_cached_greedy_matches_the_reference ... ignored, needs TRANSFORMERS_LLAMA_FAMILY_DIR and _REFERENCE_DIR
+test flex_prompt_logits_match_the_reference ... ignored, needs TRANSFORMERS_LLAMA_FAMILY_DIR and _REFERENCE_DIR
+test half_precision_calibration::tests::a_run_equal_to_any_official_graph_passes ... ok
+test half_precision_calibration::tests::bounds_scale_linearly_with_the_official_deviations ... ok
+test half_precision_calibration::tests::adding_a_graph_never_shrinks_the_envelope ... ok
+test half_precision_calibration::tests::greedy_steps_are_compared_only_beyond_twice_the_bound ... ok
+test half_precision_calibration::tests::greedy_tolerance_can_disagree_outside_the_normal_range ... ok
+test half_precision_calibration::tests::greedy_tolerance_decides_exactly_the_decisive_steps ... ok
+test half_precision_calibration::tests::official_graphs_are_the_four_device_and_attention_pairs ... ok
+test half_precision_calibration::tests::decoded_prompt_follows_the_generator_protocol ... ok
+test half_precision_calibration::tests::environment_readers_default_the_dtype_and_require_directories ... ok
+test half_precision_calibration::tests::f32_decode_rows_are_held_to_the_f32_tolerance ... ok
+test half_precision_calibration::tests::self_consistency_tolerances_cover_only_half_precision ... ok
+test official_graphs_admit_each_other_leave_one_out ... ignored, needs TRANSFORMERS_LLAMA_FAMILY_DTYPE, _REFERENCE_DIR, _DECODE_TRUTH_DIR, and _OFFICIAL_DIRS (bundles only)
+test official_graphs_calibrate_the_half_precision_envelope ... ignored, needs TRANSFORMERS_LLAMA_FAMILY_DTYPE, _REFERENCE_DIR, _DECODE_TRUTH_DIR, and _OFFICIAL_DIRS (bundles only)
+test half_precision_calibration::tests::overrides_and_retired_variables_are_found_and_refused ... ok
+test half_precision_calibration::tests::every_bundle_dtype_label_has_one_role ... ok
+test half_precision_calibration::tests::deviation_locates_the_first_largest_gap_and_the_first_non_finite_logit ... ok
+test half_precision_calibration::tests::envelope_is_the_largest_official_deviation_of_each_kind ... ok
+test half_precision_calibration::tests::run_dtype_defaults_to_f32_and_accepts_only_three_spellings ... ok
+test half_precision_calibration::tests::rule_applies_separate_slacks_and_admits_ties ... ok
+test half_precision_calibration::tests::decode_rows_are_each_checked_against_the_decode_truth ... ok
+test half_precision_calibration::tests::pairing_refuses_a_mismatched_truth_or_decode_truth ... ok
+test half_precision_calibration::tests::gate_applies_the_rule_to_prompts_rows_and_self_consistency ... ok
+test half_precision_calibration::tests::identity_refuses_every_mismatch ... ok
+test half_precision_calibration::tests::decoded_prompt_is_judged_by_the_prompt_decode_envelope ... ok
+test half_precision_calibration::tests::a_non_finite_official_graph_is_uncalibrated ... ok
+test half_precision_calibration::tests::degenerate_or_corrupted_official_graphs_are_refused ... ok
+test half_precision_calibration::tests::malformed_manifests_are_refused ... ok
+test half_precision_calibration::tests::pairing_refuses_every_mismatched_official_graph ... ok
+
+test result: ok. 26 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 0.03s
+

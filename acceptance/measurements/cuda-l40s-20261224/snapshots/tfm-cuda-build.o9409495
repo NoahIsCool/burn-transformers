@@ -1,0 +1,113 @@
+host=node-6 job=9409495 start=2026-12-24T14:58:16-05:00 slots=16 sets=main flan tracing
+model name	: Intel(R) Xeon(R) CPU E5-2650 v2 @ 2.60GHz
+Mem:            125           0         124           0           0         124
+fileserver:/project  2.0T  1.8T  229G  89% /project
+Cuda compilation tools, release 12.8, V12.8.61
+Build cuda_12.8.r12.8/compiler.35404655_0
+cargo 1.99.1 (5f94df478 2026-08-27)
+BUILD main :: cargo test --locked --offline --no-run --release --features cuda,tokenizers,chat-templates --lib --test backend_parity --test tiny_goldens_llama --test tiny_goldens_gemma --test tiny_goldens_gpt_oss --test llama_family_artifacts --test gemma_artifacts --test gpt_oss_artifacts --test flan_t5_small --test cuda_operations --test cuda_logits --test qwen35_cuda --test cuda_benchmarks
+   Compiling burn-transformers v0.1.0 (/project/transformers-validation/src/shortfalls-88b039b5)
+    Finished `release` profile [optimized] target(s) in 11m 07s
+BUILD main secs=667 warnings=0
+BUILD flan :: cargo test --locked --offline --no-run --release --no-default-features --features std,cuda,tokenizers --test flan_t5_small
+   Compiling burn-transformers v0.1.0 (/project/transformers-validation/src/shortfalls-88b039b5)
+    Finished `release` profile [optimized] target(s) in 1m 44s
+BUILD flan secs=105 warnings=0
+BUILD tracing :: cargo test --locked --offline --no-run --release --no-default-features --features std,cuda,burn/tracing --test packed_cuda_kernels
+   Compiling burn-transformers v0.1.0 (/project/transformers-validation/src/shortfalls-88b039b5)
+    Finished `release` profile [optimized] target(s) in 1m 20s
+BUILD tracing secs=81 warnings=0
+# test executables of campaign shortfalls-88b039b5
+# commit=88b039b579a339f086645fac93878714363e2a39 cargo_lock_sha256=3010e2541f5d1e6833c33d4236979a87266b084ddcfd38aee3ee5ad445b15bbb
+# toolchain=rustc 1.99.1 (58cf8f9c3 2026-10-13) profile=release
+# built by job 9409495 on node-6 at 2026-12-24T15:12:52-05:00; cuda/12.8, nvcc V12.8.61
+1f0990892568b01c2a846a224600fd6be14d0d9590659e1a110f76982c3d23cd  flan-flan_t5_small
+5e595d1dcec315dda63aca298549341797746380ece120ee5c3e2af33b8a3350  main-backend_parity
+b67bd67ef3e0c112bd15bf988531502d58d3faaf8a32787461372ad1dbb08e92  main-cuda_benchmarks
+9dd9abccebb376155fd0b5c92364c5df4a23427d7d975a2b0c4b9608ad012115  main-cuda_logits
+99f54d310030ec73036ba3410bcc1bec27bef171e42579776e4d23d74b267bb1  main-cuda_operations
+f114377a0806f07de3ec01d3af1bbc9c3eb75eb7f613ff773405df006977dd12  main-flan_t5_small
+7a7b01648f57ed5d713b8ca950ab366f40531da80f438c64b6e95ec968f4ff5d  main-gemma_artifacts
+0bb98b580b2cab4e9efa6a0115f720a91034319f2f92a067b060b74b352b540c  main-gpt_oss_artifacts
+08bee123a2833ee034aff65a13ec3fc49cc747c2566c54c3644f03dfe64a8103  main-lib
+0bb64f1894f16953bed42b20f3c6cecc0497e2ae746e836cec6733f87ed79c61  main-llama_family_artifacts
+08edd4ec952a4f87b56516989698c72456192c5637c82468c0f375ae0693d8c8  main-qwen35_cuda
+cf8e7d9b51110958ab86438360a56956393e0a94a8297fb4d19b34d57dc38c80  main-tiny_goldens_gemma
+3ffcbd5e74ff73e3071191c88b01ca3371badaa46e7d472f53e81b4db72d922d  main-tiny_goldens_gpt_oss
+0798db318c6a4811105ed3728b2afb2fbfaa653e36e634a49a262855f340f600  main-tiny_goldens_llama
+f9f52df016bd128762865c462b28975a5cf2c8ecf65f0585a53817b0078a2935  tracing-packed_cuda_kernels
+CPUTEST flan-flan_t5_small rc=0 secs=0 :: test result: ok. 2 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.05s
+IGNORED flan-flan_t5_small flan_t5_small_cuda_matches_official_reference: test
+CPUTEST main-backend_parity rc=0 secs=1 :: test result: ok. 35 passed; 0 failed; 10 ignored; 0 measured; 0 filtered out; finished in 0.84s
+IGNORED main-backend_parity cuda::cuda_delta_rule_kernels_match_flex: test
+IGNORED main-backend_parity cuda::cuda_gemma_matches_flex: test
+IGNORED main-backend_parity cuda::cuda_gpt2_matches_flex: test
+IGNORED main-backend_parity cuda::cuda_gpt_neox_matches_flex: test
+IGNORED main-backend_parity cuda::cuda_gpt_oss_matches_flex: test
+IGNORED main-backend_parity cuda::cuda_hybrid_registry_families_match_flex: test
+IGNORED main-backend_parity cuda::cuda_llama_family_matches_flex: test
+IGNORED main-backend_parity cuda::cuda_modular_causal_matches_flex: test
+IGNORED main-backend_parity cuda::cuda_modular_seq2seq_matches_flex: test
+IGNORED main-backend_parity cuda::cuda_t5_matches_flex: test
+CPUTEST main-cuda_benchmarks rc=0 secs=0 :: test result: ok. 5 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+IGNORED main-cuda_benchmarks generation_speed_on_cuda: test
+CPUTEST main-cuda_logits rc=0 secs=0 :: test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+IGNORED main-cuda_logits dump_cuda_logits_of_a_token_file: test
+CPUTEST main-cuda_operations rc=0 secs=0 :: test result: ok. 0 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.00s
+IGNORED main-cuda_operations cuda_half_arithmetic_rounds_once: test
+IGNORED main-cuda_operations cuda_half_attention_stays_within_its_rounding_steps: test
+IGNORED main-cuda_operations cuda_half_functions_round_once: test
+IGNORED main-cuda_operations cuda_half_matmul_accumulates_like_f32: test
+IGNORED main-cuda_operations cuda_half_matmul_is_an_f32_sum_rounded_once: test
+IGNORED main-cuda_operations cuda_routing_stays_total_for_non_finite_rows: test
+CPUTEST main-flan_t5_small rc=0 secs=0 :: test result: ok. 2 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.01s
+IGNORED main-flan_t5_small flan_t5_small_cuda_matches_official_reference: test
+CPUTEST main-gemma_artifacts rc=0 secs=0 :: test result: ok. 30 passed; 0 failed; 13 ignored; 0 measured; 0 filtered out; finished in 0.10s
+IGNORED main-gemma_artifacts cuda::cuda_batched_prefill_matches_the_reference: test
+IGNORED main-gemma_artifacts cuda::cuda_cached_greedy_matches_the_reference: test
+IGNORED main-gemma_artifacts cuda::cuda_long_context_cached_decode_wraps_the_rings: test
+IGNORED main-gemma_artifacts cuda::cuda_long_context_logits_cross_the_sliding_window: test
+IGNORED main-gemma_artifacts cuda::cuda_prompt_logits_match_the_reference: test
+CPUTEST main-gpt_oss_artifacts rc=0 secs=0 :: test result: ok. 2 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 0.02s
+IGNORED main-gpt_oss_artifacts cuda::cuda_batched_prefill_matches_the_reference: test
+IGNORED main-gpt_oss_artifacts cuda::cuda_cached_greedy_matches_the_reference: test
+IGNORED main-gpt_oss_artifacts cuda::cuda_cached_long_prompt_matches_the_reference: test
+IGNORED main-gpt_oss_artifacts cuda::cuda_prompt_logits_match_the_reference: test
+CPUTEST main-lib rc=0 secs=4 :: test result: ok. 3746 passed; 0 failed; 65 ignored; 0 measured; 0 filtered out; finished in 3.85s
+CPUTEST main-llama_family_artifacts rc=0 secs=0 :: test result: ok. 26 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 0.05s
+IGNORED main-llama_family_artifacts cuda::cuda_batched_prefill_matches_the_reference: test
+IGNORED main-llama_family_artifacts cuda::cuda_cached_greedy_matches_the_reference: test
+IGNORED main-llama_family_artifacts cuda::cuda_prompt_logits_match_the_reference: test
+CPUTEST main-qwen35_cuda rc=0 secs=0 :: test result: ok. 8 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.03s
+IGNORED main-qwen35_cuda cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache: test
+IGNORED main-qwen35_cuda cuda_padded_batch_matches_independent_prefill_decode_and_generation: test
+IGNORED main-qwen35_cuda cuda_public_chat_generation_matches_official_32_tokens: test
+CPUTEST main-tiny_goldens_gemma rc=0 secs=0 :: test result: ok. 9 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 0.02s
+IGNORED main-tiny_goldens_gemma cuda::cuda_batched_cached_decode_matches_reference_logits: test
+IGNORED main-tiny_goldens_gemma cuda::cuda_cached_greedy_continuation_matches_transformers: test
+IGNORED main-tiny_goldens_gemma cuda::cuda_chunked_ragged_steps_match_the_reference: test
+IGNORED main-tiny_goldens_gemma cuda::cuda_hooked_pass_without_actions_equals_the_plain_pass: test
+IGNORED main-tiny_goldens_gemma cuda::cuda_mixed_rope_mapping_reproduces_the_reference: test
+IGNORED main-tiny_goldens_gemma cuda::cuda_multimodal_wrappers_load_without_a_final_soft_cap: test
+IGNORED main-tiny_goldens_gemma cuda::cuda_saturated_attention_soft_cap_matches_transformers: test
+IGNORED main-tiny_goldens_gemma cuda::cuda_stateless_logits_and_hidden_states_match_transformers: test
+CPUTEST main-tiny_goldens_gpt_oss rc=0 secs=0 :: test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.04s
+IGNORED main-tiny_goldens_gpt_oss cuda::cuda_batched_cached_decode_matches_reference_logits: test
+IGNORED main-tiny_goldens_gpt_oss cuda::cuda_cached_greedy_continuation_matches_transformers: test
+IGNORED main-tiny_goldens_gpt_oss cuda::cuda_eager_sink_attention_matches_transformers: test
+IGNORED main-tiny_goldens_gpt_oss cuda::cuda_router_logits_and_load_balancing_loss_are_reported: test
+IGNORED main-tiny_goldens_gpt_oss cuda::cuda_stateless_logits_and_hidden_states_match_transformers: test
+CPUTEST main-tiny_goldens_llama rc=0 secs=0 :: test result: ok. 4 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.05s
+IGNORED main-tiny_goldens_llama cuda::cuda_batched_cached_decode_matches_reference_logits: test
+IGNORED main-tiny_goldens_llama cuda::cuda_cached_greedy_continuation_matches_transformers: test
+IGNORED main-tiny_goldens_llama cuda::cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens: test
+IGNORED main-tiny_goldens_llama cuda::cuda_stateless_logits_and_hidden_states_match_transformers: test
+CPUTEST tracing-packed_cuda_kernels rc=0 secs=0 :: test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+IGNORED tracing-packed_cuda_kernels burn_packed_products_on_cuda_are_right_where_linear_relies_on_them: test
+IGNORED tracing-packed_cuda_kernels packed_cuda_projections_match_the_dequantized_weight: test
+IGNORED tracing-packed_cuda_kernels packed_q4_q8_matmul_launches_quantized_cuda_kernels: test
+IDENTITIES files=200 done=2026-12-24T15:13:00-05:00
+2.4G	/project/transformers-validation/target/shortfalls
+774M	/project/transformers-validation/bin/shortfalls-88b039b5
+fileserver:/project  2.0T  1.8T  228G  89% /project
+EXIT status=0 end=2026-12-24T15:13:01-05:00

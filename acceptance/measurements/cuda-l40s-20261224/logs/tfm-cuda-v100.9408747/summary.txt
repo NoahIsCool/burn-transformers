@@ -1,0 +1,251 @@
+host=node-2 job=9408747 name=tfm-cuda-v100 args=suites flan f32:smollm-135m f32:gpt-oss-1layer f32:smollm3-3b start=2026-12-24T13:35:06-05:00
+campaign=shortfalls-f05357cc commit=f05357cc33877377f378bddb790fbc010812be65 dirty_entries=0
+CUDA_MODULE=cuda/12.8 CUDA_PATH=/share/pkg.8/cuda/12.8/install CUDA_VISIBLE_DEVICES=0 NSLOTS=8 TMPDIR=/scratch/9408747.1.gpu
+GPU 0, Tesla V100-PCIE-16GB, 7.0, 580.178.04, 16384, 250.00
+| NVIDIA-SMI 580.178.04             Driver Version: 580.178.04     CUDA Version: 13.0     |
+model name	: Intel(R) Xeon(R) Gold 6242 CPU @ 2.80GHz
+load=0.00 0.28 0.36 cores=32
+GROUP suites
+BINARY main-backend_parity sha256=7437f7f303f1b08c5428603de034428593a695132db415163374f56f194300bf
+START 2026-12-24T13:35:07-05:00 backend_parity--cuda_delta_rule_kernels_match_flex :: main-backend_parity --ignored --exact cuda::cuda_delta_rule_kernels_match_flex --nocapture --test-threads 1 :: 
+STEP backend_parity--cuda_delta_rule_kernels_match_flex rc=0 secs=7 gpu_peak_mib=344 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 6.24s
+    test cuda::cuda_delta_rule_kernels_match_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+    gated delta rule, 1 head(s), Masked, recurrent: max |Δ| 5.96e-8 (scale 0.69)
+    gated delta rule, 1 head(s), Masked, snapshots: max |Δ| 1.19e-7 (scale 1.00)
+    gated delta rule, 1 head(s), Masked, chunked: max |Δ| 2.98e-8 (scale 0.69)
+    gated delta rule, 1 head(s), Masked, recurrent vs chunked: max |Δ| 5.96e-8 (scale 0.69)
+    gated delta rule, 1 head(s), Strided, recurrent: max |Δ| 5.96e-8 (scale 0.69)
+    gated delta rule, 1 head(s), Strided, snapshots: max |Δ| 1.19e-7 (scale 0.92)
+    gated delta rule, 1 head(s), Strided, chunked: max |Δ| 2.98e-8 (scale 0.69)
+    gated delta rule, 1 head(s), Strided, recurrent vs chunked: max |Δ| 5.96e-8 (scale 0.69)
+    gated delta rule, 2 head(s), Masked, recurrent: max |Δ| 7.45e-8 (scale 0.78)
+    gated delta rule, 2 head(s), Masked, snapshots: max |Δ| 1.19e-7 (scale 1.00)
+    gated delta rule, 2 head(s), Masked, chunked: max |Δ| 5.96e-8 (scale 0.78)
+    gated delta rule, 2 head(s), Masked, recurrent vs chunked: max |Δ| 1.19e-7 (scale 0.78)
+    gated delta rule, 2 head(s), Strided, recurrent: max |Δ| 5.96e-8 (scale 0.72)
+    gated delta rule, 2 head(s), Strided, snapshots: max |Δ| 1.19e-7 (scale 0.92)
+    gated delta rule, 2 head(s), Strided, chunked: max |Δ| 5.96e-8 (scale 0.72)
+    gated delta rule, 2 head(s), Strided, recurrent vs chunked: max |Δ| 5.96e-8 (scale 0.72)
+START 2026-12-24T13:35:14-05:00 backend_parity--cuda_gemma_matches_flex :: main-backend_parity --ignored --exact cuda::cuda_gemma_matches_flex --nocapture --test-threads 1 :: 
+STEP backend_parity--cuda_gemma_matches_flex rc=0 secs=14 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 13.47s
+    test cuda::cuda_gemma_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+    Gemma 2: stateless 5.72e-6, unpadded 4.77e-6, cached 4.77e-6, cached vs stateless 3.81e-6 (largest relative 2.24e-7, logit scale 25.58)
+    Gemma 2 (eager attention): stateless 5.72e-6, unpadded 4.77e-6, cached 4.77e-6, cached vs stateless 3.81e-6 (largest relative 2.24e-7, logit scale 25.58)
+    Gemma 3 text: stateless 5.72e-6, unpadded 5.72e-6, cached 5.72e-6, cached vs stateless 3.81e-6 (largest relative 1.51e-7, logit scale 37.86)
+    Gemma 3 text (eager attention): stateless 5.72e-6, unpadded 5.72e-6, cached 5.72e-6, cached vs stateless 3.81e-6 (largest relative 1.51e-7, logit scale 37.86)
+START 2026-12-24T13:35:28-05:00 backend_parity--cuda_gpt2_matches_flex :: main-backend_parity --ignored --exact cuda::cuda_gpt2_matches_flex --nocapture --test-threads 1 :: 
+STEP backend_parity--cuda_gpt2_matches_flex rc=0 secs=5 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 3.92s
+    test cuda::cuda_gpt2_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+    GPT-2 (EagerFp32Softmax): stateless 4.47e-8, unpadded 5.96e-8, cached 0.00e0, cached vs stateless 0.00e0 (largest relative 5.96e-8, logit scale 0.36)
+    GPT-2 (BackendDefault): stateless 4.47e-8, unpadded 5.96e-8, cached 0.00e0, cached vs stateless 0.00e0 (largest relative 5.96e-8, logit scale 0.36)
+START 2026-12-24T13:35:33-05:00 backend_parity--cuda_gpt_neox_matches_flex :: main-backend_parity --ignored --exact cuda::cuda_gpt_neox_matches_flex --nocapture --test-threads 1 :: 
+STEP backend_parity--cuda_gpt_neox_matches_flex rc=0 secs=4 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 4.01s
+    test cuda::cuda_gpt_neox_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+    GPT-NeoX (EagerFp32Softmax): stateless 4.47e-8, unpadded 3.73e-8, cached 0.00e0, cached vs stateless 0.00e0 (largest relative 4.47e-8, logit scale 0.26)
+    GPT-NeoX (BackendDefault): stateless 4.47e-8, unpadded 3.73e-8, cached 0.00e0, cached vs stateless 0.00e0 (largest relative 4.47e-8, logit scale 0.26)
+START 2026-12-24T13:35:37-05:00 backend_parity--cuda_gpt_oss_matches_flex :: main-backend_parity --ignored --exact cuda::cuda_gpt_oss_matches_flex --nocapture --test-threads 1 :: 
+STEP backend_parity--cuda_gpt_oss_matches_flex rc=0 secs=16 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 16.05s
+    test cuda::cuda_gpt_oss_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+    gpt-oss: stateless 2.98e-7, unpadded 2.98e-7, cached 2.68e-7, cached vs stateless 2.38e-7 (largest relative 2.45e-7, logit scale 1.24)
+    gpt-oss (eager attention): stateless 2.98e-7, unpadded 2.98e-7, cached 2.68e-7, cached vs stateless 2.38e-7 (largest relative 2.45e-7, logit scale 1.24)
+START 2026-12-24T13:35:53-05:00 backend_parity--cuda_hybrid_registry_families_match_flex :: main-backend_parity --ignored --exact cuda::cuda_hybrid_registry_families_match_flex --nocapture --test-threads 1 :: 
+STEP backend_parity--cuda_hybrid_registry_families_match_flex rc=0 secs=36 gpu_peak_mib=348 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 34.26s
+    test cuda::cuda_hybrid_registry_families_match_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+    Qwen3.5: stateless 1.19e-7, unpadded 1.19e-7, cached 1.19e-7, cached vs stateless 4.47e-8 (largest relative 1.19e-7, logit scale 0.83)
+    Qwen3-MoE: stateless 1.79e-7, unpadded 1.79e-7, cached 1.79e-7, cached vs stateless 1.19e-7 (largest relative 1.79e-7, logit scale 0.87)
+    DeepSeek-V2: stateless 1.19e-7, unpadded 1.19e-7, cached 1.19e-7, cached vs stateless 8.94e-8 (largest relative 1.19e-7, logit scale 0.77)
+    Muse Glimmer: stateless 3.03e-7, unpadded 3.03e-7, cached 1.86e-7, cached vs stateless 6.71e-8 (largest relative 3.03e-7, logit scale 0.19)
+    Nemotron-H: stateless 1.79e-7, unpadded 1.79e-7, cached 1.79e-7, cached vs stateless 1.79e-7 (largest relative 1.79e-7, logit scale 0.81)
+START 2026-12-24T13:36:29-05:00 backend_parity--cuda_llama_family_matches_flex :: main-backend_parity --ignored --exact cuda::cuda_llama_family_matches_flex --nocapture --test-threads 1 :: 
+STEP backend_parity--cuda_llama_family_matches_flex rc=0 secs=12 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 11.41s
+    test cuda::cuda_llama_family_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+    Llama 3: stateless 3.58e-7, unpadded 3.58e-7, cached 3.58e-7, cached vs stateless 2.38e-7 (largest relative 2.93e-7, logit scale 1.32)
+    Llama 3 (eager attention): stateless 3.58e-7, unpadded 3.58e-7, cached 3.58e-7, cached vs stateless 2.38e-7 (largest relative 2.93e-7, logit scale 1.32)
+    Llama with bias and tied embeddings: stateless 4.29e-6, unpadded 4.77e-6, cached 5.72e-6, cached vs stateless 3.81e-6 (largest relative 1.62e-7, logit scale 35.52)
+    Llama with bias and tied embeddings (eager attention): stateless 4.29e-6, unpadded 4.77e-6, cached 5.72e-6, cached vs stateless 3.81e-6 (largest relative 1.62e-7, logit scale 35.52)
+    Qwen2: stateless 2.38e-7, unpadded 2.38e-7, cached 2.98e-7, cached vs stateless 2.38e-7 (largest relative 2.76e-7, logit scale 1.11)
+    Qwen2 (eager attention): stateless 2.38e-7, unpadded 2.38e-7, cached 2.98e-7, cached vs stateless 2.38e-7 (largest relative 2.76e-7, logit scale 1.11)
+    Qwen3: stateless 2.98e-7, unpadded 2.98e-7, cached 2.68e-7, cached vs stateless 2.38e-7 (largest relative 2.49e-7, logit scale 1.32)
+    Qwen3 (eager attention): stateless 2.98e-7, unpadded 2.98e-7, cached 2.68e-7, cached vs stateless 2.38e-7 (largest relative 2.49e-7, logit scale 1.32)
+    Mistral sliding window: stateless 3.58e-7, unpadded 2.38e-7, cached 3.58e-7, cached vs stateless 1.79e-7 (largest relative 2.71e-7, logit scale 1.32)
+    Mistral sliding window (eager attention): stateless 3.58e-7, unpadded 2.38e-7, cached 3.58e-7, cached vs stateless 1.79e-7 (largest relative 2.71e-7, logit scale 1.32)
+    SmolLM3 NoPE layers: stateless 7.63e-6, unpadded 5.72e-6, cached 7.63e-6, cached vs stateless 3.81e-6 (largest relative 2.04e-7, logit scale 37.49)
+    SmolLM3 NoPE layers (eager attention): stateless 7.63e-6, unpadded 5.72e-6, cached 7.63e-6, cached vs stateless 3.81e-6 (largest relative 2.04e-7, logit scale 37.49)
+    OLMo 2: stateless 1.02e-6, unpadded 1.02e-6, cached 9.54e-7, cached vs stateless 4.17e-7 (largest relative 9.37e-7, logit scale 1.12)
+    OLMo 2 (eager attention): stateless 1.02e-6, unpadded 1.02e-6, cached 9.54e-7, cached vs stateless 4.17e-7 (largest relative 9.37e-7, logit scale 1.12)
+START 2026-12-24T13:36:41-05:00 backend_parity--cuda_modular_causal_matches_flex :: main-backend_parity --ignored --exact cuda::cuda_modular_causal_matches_flex --nocapture --test-threads 1 :: 
+STEP backend_parity--cuda_modular_causal_matches_flex rc=0 secs=28 gpu_peak_mib=412 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 27.69s
+    test cuda::cuda_modular_causal_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+    modular causal (BackendDefault): stateless 1.49e-7, unpadded 2.09e-7, cached 1.49e-7, cached vs stateless 1.34e-7 (largest relative 2.09e-7, logit scale 0.78)
+    modular causal (EagerFp32Softmax): stateless 1.49e-7, unpadded 2.09e-7, cached 1.49e-7, cached vs stateless 1.34e-7 (largest relative 2.09e-7, logit scale 0.78)
+    single-head modular causal (BackendDefault): stateless 1.19e-7, unpadded 2.38e-7, cached 1.19e-7, cached vs stateless 1.64e-7 (largest relative 2.38e-7, logit scale 0.86)
+    single-head modular causal (EagerFp32Softmax): stateless 1.19e-7, unpadded 2.38e-7, cached 1.19e-7, cached vs stateless 1.64e-7 (largest relative 2.38e-7, logit scale 0.86)
+START 2026-12-24T13:37:09-05:00 backend_parity--cuda_modular_seq2seq_matches_flex :: main-backend_parity --ignored --exact cuda::cuda_modular_seq2seq_matches_flex --nocapture --test-threads 1 :: 
+STEP backend_parity--cuda_modular_seq2seq_matches_flex rc=0 secs=12 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 11.23s
+    test cuda::cuda_modular_seq2seq_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+    modular seq2seq (BackendDefault): stateless 2.38e-7, unpadded 1.19e-7, cached 8.94e-8, cached vs stateless 1.19e-7 (largest relative 1.19e-7, logit scale 2.41)
+    modular seq2seq (EagerFp32Softmax): stateless 2.38e-7, unpadded 1.19e-7, cached 8.94e-8, cached vs stateless 1.19e-7 (largest relative 1.19e-7, logit scale 2.41)
+START 2026-12-24T13:37:21-05:00 backend_parity--cuda_t5_matches_flex :: main-backend_parity --ignored --exact cuda::cuda_t5_matches_flex --nocapture --test-threads 1 :: 
+STEP backend_parity--cuda_t5_matches_flex rc=0 secs=8 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 7.25s
+    test cuda::cuda_t5_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+    T5: stateless 5.96e-7, unpadded 1.37e-6, cached 1.43e-6, cached vs stateless 7.15e-7 (largest relative 4.44e-7, logit scale 3.22)
+BINARY main-tiny_goldens_llama sha256=97f4e6aa4a527e22306dc1c6249a050c34363b23f1a7eb86d7a4adbdf6d225da
+START 2026-12-24T13:37:29-05:00 tiny_goldens_llama--cuda_batched_cached_decode_matches_reference_logits :: main-tiny_goldens_llama --ignored --exact cuda::cuda_batched_cached_decode_matches_reference_logits --nocapture --test-threads 1 :: 
+STEP tiny_goldens_llama--cuda_batched_cached_decode_matches_reference_logits rc=0 secs=8 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 7.98s
+    test cuda::cuda_batched_cached_decode_matches_reference_logits ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+    llama3: largest cached logit gap 3.58e-7 (capacity 16)
+    llama-bias-tied: largest cached logit gap 5.96e-7 (capacity 16)
+    qwen2: largest cached logit gap 4.25e-7 (capacity 16)
+    qwen3: largest cached logit gap 6.56e-7 (capacity 16)
+    mistral-sliding: largest cached logit gap 4.77e-7 (capacity 16)
+    smollm3: largest cached logit gap 4.47e-7 (capacity 16)
+    olmo2: largest cached logit gap 7.45e-7 (capacity 16)
+START 2026-12-24T13:37:37-05:00 tiny_goldens_llama--cuda_cached_greedy_continuation_matches_transformers :: main-tiny_goldens_llama --ignored --exact cuda::cuda_cached_greedy_continuation_matches_transformers --nocapture --test-threads 1 :: 
+STEP tiny_goldens_llama--cuda_cached_greedy_continuation_matches_transformers rc=0 secs=8 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 6.21s
+    test cuda::cuda_cached_greedy_continuation_matches_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+    llama3: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 3.0803084e-3), 0 ties skipped
+    llama-bias-tied: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 1.28701925e-2), 0 ties skipped
+    qwen2: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 9.279251e-3), 0 ties skipped
+    qwen3: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 5.300343e-2), 0 ties skipped
+    mistral-sliding: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 3.7546873e-2), 0 ties skipped
+    smollm3: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 2.1883798e-1), 0 ties skipped
+    olmo2: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 9.4139576e-4), 0 ties skipped
+START 2026-12-24T13:37:45-05:00 tiny_goldens_llama--cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens :: main-tiny_goldens_llama --ignored --exact cuda::cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens --nocapture --test-threads 1 :: 
+STEP tiny_goldens_llama--cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens rc=0 secs=4 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 3.33s
+    test cuda::cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+START 2026-12-24T13:37:49-05:00 tiny_goldens_llama--cuda_stateless_logits_and_hidden_states_match_transformers :: main-tiny_goldens_llama --ignored --exact cuda::cuda_stateless_logits_and_hidden_states_match_transformers --nocapture --test-threads 1 :: 
+STEP tiny_goldens_llama--cuda_stateless_logits_and_hidden_states_match_transformers rc=0 secs=5 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 4.62s
+    test cuda::cuda_stateless_logits_and_hidden_states_match_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+    llama-bias-tied: largest stateless logit gap 8.34e-7, hidden-state gap 1.19e-6 (scale 3.00)
+BINARY main-tiny_goldens_gemma sha256=8853641cc6dddd85f81f6962feefb2b5b9db6c9aea299c0832622c20d4337fad
+START 2026-12-24T13:37:54-05:00 tiny_goldens_gemma--cuda_batched_cached_decode_matches_reference_logits :: main-tiny_goldens_gemma --ignored --exact cuda::cuda_batched_cached_decode_matches_reference_logits --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gemma--cuda_batched_cached_decode_matches_reference_logits rc=0 secs=9 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 8.04s
+    test cuda::cuda_batched_cached_decode_matches_reference_logits ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+    gemma2: largest cached logit gap 9.54e-7 (capacity 16)
+    gemma3-text: largest cached logit gap 8.12e-7 (capacity 16)
+START 2026-12-24T13:38:03-05:00 tiny_goldens_gemma--cuda_cached_greedy_continuation_matches_transformers :: main-tiny_goldens_gemma --ignored --exact cuda::cuda_cached_greedy_continuation_matches_transformers --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gemma--cuda_cached_greedy_continuation_matches_transformers rc=0 secs=7 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 6.60s
+    test cuda::cuda_cached_greedy_continuation_matches_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+    gemma2: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 1.3227499e-1), 0 ties skipped
+    gemma3-text: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 2.2406578e-3), 0 ties skipped
+START 2026-12-24T13:38:10-05:00 tiny_goldens_gemma--cuda_chunked_ragged_steps_match_the_reference :: main-tiny_goldens_gemma --ignored --exact cuda::cuda_chunked_ragged_steps_match_the_reference --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gemma--cuda_chunked_ragged_steps_match_the_reference rc=0 secs=8 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 8.08s
+    test cuda::cuda_chunked_ragged_steps_match_the_reference ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+    gemma2: largest chunked-step logit gap 9.54e-7
+    gemma3-text: largest chunked-step logit gap 7.90e-7
+START 2026-12-24T13:38:18-05:00 tiny_goldens_gemma--cuda_hooked_pass_without_actions_equals_the_plain_pass :: main-tiny_goldens_gemma --ignored --exact cuda::cuda_hooked_pass_without_actions_equals_the_plain_pass --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gemma--cuda_hooked_pass_without_actions_equals_the_plain_pass rc=0 secs=5 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.66s
+    test cuda::cuda_hooked_pass_without_actions_equals_the_plain_pass ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+START 2026-12-24T13:38:23-05:00 tiny_goldens_gemma--cuda_mixed_rope_mapping_reproduces_the_reference :: main-tiny_goldens_gemma --ignored --exact cuda::cuda_mixed_rope_mapping_reproduces_the_reference --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gemma--cuda_mixed_rope_mapping_reproduces_the_reference rc=0 secs=6 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.17s
+    test cuda::cuda_mixed_rope_mapping_reproduces_the_reference ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+START 2026-12-24T13:38:29-05:00 tiny_goldens_gemma--cuda_multimodal_wrappers_load_without_a_final_soft_cap :: main-tiny_goldens_gemma --ignored --exact cuda::cuda_multimodal_wrappers_load_without_a_final_soft_cap --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gemma--cuda_multimodal_wrappers_load_without_a_final_soft_cap rc=0 secs=5 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.27s
+    test cuda::cuda_multimodal_wrappers_load_without_a_final_soft_cap ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+START 2026-12-24T13:38:34-05:00 tiny_goldens_gemma--cuda_saturated_attention_soft_cap_matches_transformers :: main-tiny_goldens_gemma --ignored --exact cuda::cuda_saturated_attention_soft_cap_matches_transformers --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gemma--cuda_saturated_attention_soft_cap_matches_transformers rc=0 secs=5 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.30s
+    test cuda::cuda_saturated_attention_soft_cap_matches_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+    fused row 0: max |Δ| = 4.172325e-7; cap 50 vs 0.25 = 3.1966314e-2
+    fused row 1: max |Δ| = 5.364418e-7; cap 50 vs 0.25 = 1.7630972e-2
+    eager row 0: max |Δ| = 4.172325e-7; cap 50 vs 0.25 = 3.1966314e-2
+    eager row 1: max |Δ| = 5.364418e-7; cap 50 vs 0.25 = 1.7630972e-2
+START 2026-12-24T13:38:39-05:00 tiny_goldens_gemma--cuda_stateless_logits_and_hidden_states_match_transformers :: main-tiny_goldens_gemma --ignored --exact cuda::cuda_stateless_logits_and_hidden_states_match_transformers --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gemma--cuda_stateless_logits_and_hidden_states_match_transformers rc=0 secs=5 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.28s
+    test cuda::cuda_stateless_logits_and_hidden_states_match_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+BINARY main-tiny_goldens_gpt_oss sha256=5220d0f0bb1208b06e2fc55ce616c1e535c875f714f458dd8fc6070a6180324e
+START 2026-12-24T13:38:45-05:00 tiny_goldens_gpt_oss--cuda_batched_cached_decode_matches_reference_logits :: main-tiny_goldens_gpt_oss --ignored --exact cuda::cuda_batched_cached_decode_matches_reference_logits --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gpt_oss--cuda_batched_cached_decode_matches_reference_logits rc=0 secs=11 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 10.64s
+    test cuda::cuda_batched_cached_decode_matches_reference_logits ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+    gpt-oss: largest cached logit gap 5.66e-7 (capacity 16)
+    gpt-oss: largest cached logit gap 5.66e-7 (capacity 12)
+START 2026-12-24T13:38:56-05:00 tiny_goldens_gpt_oss--cuda_cached_greedy_continuation_matches_transformers :: main-tiny_goldens_gpt_oss --ignored --exact cuda::cuda_cached_greedy_continuation_matches_transformers --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gpt_oss--cuda_cached_greedy_continuation_matches_transformers rc=0 secs=9 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 8.99s
+    test cuda::cuda_cached_greedy_continuation_matches_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+    gpt-oss: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 1.33651495e-2), 0 ties skipped
+START 2026-12-24T13:39:05-05:00 tiny_goldens_gpt_oss--cuda_eager_sink_attention_matches_transformers :: main-tiny_goldens_gpt_oss --ignored --exact cuda::cuda_eager_sink_attention_matches_transformers --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gpt_oss--cuda_eager_sink_attention_matches_transformers rc=0 secs=9 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 7.56s
+    test cuda::cuda_eager_sink_attention_matches_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+START 2026-12-24T13:39:14-05:00 tiny_goldens_gpt_oss--cuda_router_logits_and_load_balancing_loss_are_reported :: main-tiny_goldens_gpt_oss --ignored --exact cuda::cuda_router_logits_and_load_balancing_loss_are_reported --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gpt_oss--cuda_router_logits_and_load_balancing_loss_are_reported rc=0 secs=11 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 10.45s
+    test cuda::cuda_router_logits_and_load_balancing_loss_are_reported ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+START 2026-12-24T13:39:25-05:00 tiny_goldens_gpt_oss--cuda_stateless_logits_and_hidden_states_match_transformers :: main-tiny_goldens_gpt_oss --ignored --exact cuda::cuda_stateless_logits_and_hidden_states_match_transformers --nocapture --test-threads 1 :: 
+STEP tiny_goldens_gpt_oss--cuda_stateless_logits_and_hidden_states_match_transformers rc=0 secs=8 gpu_peak_mib=346 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 7.44s
+    test cuda::cuda_stateless_logits_and_hidden_states_match_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+BINARY main-lib sha256=f7bf57ccc5b33d166c4454b797d544e62003a400028800c28dcbeb35731a5841
+SKIP packed_cuda_kernels: not in this commit
+GROUP flan
+BINARY flan-flan_t5_small sha256=713d302ec82699dc3949bf278ba3bb42718f2ad483ba3aaecaff271ff091862c
+START 2026-12-24T13:39:34-05:00 flan-t5-small--release-gate :: flan-flan_t5_small --ignored --exact flan_t5_small_cuda_matches_official_reference --nocapture --test-threads 1 :: TRANSFORMERS_FLAN_T5_SMALL_DIR=/project/transformers-validation/models/flan-t5-small-0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab TRANSFORMERS_FLAN_T5_SMALL_REFERENCE_DIR=/project/transformers-validation/references/acceptance/flan-t5-small-0fc9ddf7-reference.bundle
+STEP flan-t5-small--release-gate rc=0 secs=17 gpu_peak_mib=952 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 17.25s
+    test flan_t5_small_cuda_matches_official_reference ... FLAN-T5-small CUDA/F32: load=0.455s stateless=4.605s cached32=2.897s teacher32=1.265s boundary512=4.396s beam=1.068s
+    FLAN-T5-small CUDA/F32 encoder: cosine=1.000000000000 max_abs=0.000000494 failures_1e-4=0 actual_f32le_sha256=75837db9b962fe3d6f3a36a2d5ddfd73a9b6d86aac33bc7e7701bc58ea34c07b
+    FLAN-T5-small CUDA/F32 decoder: cosine=0.999999999999 max_abs=0.000008821 failures_1e-4=0 actual_f32le_sha256=0e883aa6e45a89d5c1c7d5e91468cd6dce7fb2e7e814ab972df3357b52db6a02
+    FLAN-T5-small CUDA/F32 first: cosine=1.000000000000 max_abs=0.000034332 failures_1e-4=0 actual_f32le_sha256=736dc196f5b6436413028be94a085a667d7ab8ec29d8f37f0b623ece42afaad2
+    FLAN-T5-small CUDA/F32 cached: cosine=1.000000000000 max_abs=0.000049591 failures_1e-4=0 actual_f32le_sha256=c0949606b51d44728d9dbe963d1576b62c34b0c0ea9df09dfcd3c9c227edfbb4
+    FLAN-T5-small CUDA/F32 teacher: cosine=1.000000000000 max_abs=0.000026703 failures_1e-4=0 actual_f32le_sha256=6eed1c5309ea17f4cbc107a3c11a78b0d93ea4160deb9ac4bd49db319cc35953
+    FLAN-T5-small CUDA/F32 padded: cosine=1.000000000000 max_abs=0.000022888 failures_1e-4=0 actual_f32le_sha256=482a5fc9319389c6a187cd08af2da0389b64db0ff363a5e06e8431e904c28dc3
+    FLAN-T5-small CUDA/F32 boundary: cosine=1.000000000000 max_abs=0.000083923 failures_1e-4=0 actual_f32le_sha256=3da6182eca64240260b170e231f8d64e6f506d4faf38630c647e842b1ae42961
+GROUP f32:smollm-135m
+BINARY main-llama_family_artifacts sha256=273f2234ee95498e25c147095353c6da44cc60b7663941d0be11c41e590d9f5b
+START 2026-12-24T13:39:52-05:00 smollm-135m-f32--prompt :: main-llama_family_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723 TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager
+STEP smollm-135m-f32--prompt rc=0 secs=9 gpu_peak_mib=922 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 8.98s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use F32 inputs; tolerance 1e-3
+    prompt 0: 5 tokens, max |Δ| = 3.9100647e-5
+    prompt 1: 18 tokens, max |Δ| = 9.202957e-5
+    prompt 2: 8 tokens, max |Δ| = 1.399517e-4
+START 2026-12-24T13:40:01-05:00 smollm-135m-f32--batched :: main-llama_family_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723 TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager
+STEP smollm-135m-f32--batched rc=0 secs=5 gpu_peak_mib=922 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 4.84s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use F32 inputs; tolerance 1e-3
+    batched row 0: max |Δ| = 3.2424927e-5
+    batched row 1: max |Δ| = 4.053116e-5
+    batched row 2: max |Δ| = 3.0994415e-5
+START 2026-12-24T13:40:06-05:00 smollm-135m-f32--greedy :: main-llama_family_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723 TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager
+STEP smollm-135m-f32--greedy rc=0 secs=10 gpu_peak_mib=922 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 8.90s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use F32 inputs; tolerance 1e-3
+    greedy: 32 of 32 greedy tokens decisive and matching (smallest decisive margin 4.6289444e-2), 0 ties skipped
+    cached decode: 32 decode rows from position 5: max |Δ| = 5.435943603515625e-5 to the decode truth, at step 13 (tolerance 1e-3)
+GROUP f32:gpt-oss-1layer
+BINARY main-gpt_oss_artifacts sha256=2a08100ab4e85d453de9c538df03061cd6708970961c329e3249defa50e21d5b
+START 2026-12-24T13:40:16-05:00 gpt-oss-1layer-f32--prompt :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-f32--prompt rc=0 secs=26 gpu_peak_mib=8378 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 25.16s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use F32 inputs
+    loaded 1 blocks as F32 in 15.873639342s
+    prompt 0: 5 tokens, max |Δ| = 3.0517578e-5, mean |Δ| = 2.602697874536782e-6
+    prompt 1: 13 tokens, max |Δ| = 3.2424927e-5, mean |Δ| = 2.241991495687762e-6
+    prompt 2: 8 tokens, max |Δ| = 3.1471252e-5, mean |Δ| = 2.5506195207954286e-6
+START 2026-12-24T13:40:42-05:00 gpt-oss-1layer-f32--batched :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-f32--batched rc=0 secs=24 gpu_peak_mib=8122 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 23.28s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use F32 inputs
+    loaded 1 blocks as F32 in 13.361837749s
+    batched row 0: max |Δ| = 2.4795532e-5 to the reference, 0e0 to the stateless pass
+    batched row 1: max |Δ| = 1.6212463e-5 to the reference, 0e0 to the stateless pass
+    batched row 2: max |Δ| = 1.8119812e-5 to the reference, 8.821487e-6 to the stateless pass
+START 2026-12-24T13:41:06-05:00 gpt-oss-1layer-f32--greedy :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-f32--greedy rc=0 secs=23 gpu_peak_mib=8058 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 23.60s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use F32 inputs
+    loaded 1 blocks as F32 in 13.032988083s
+    greedy: 32 of 32 greedy tokens decisive and matching (smallest decisive margin 9.462357e-3), 0 ties skipped
+START 2026-12-24T13:41:29-05:00 gpt-oss-1layer-f32--long :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_long_prompt_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-f32--long rc=0 secs=24 gpu_peak_mib=8058 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 23.61s
+    test cuda::cuda_cached_long_prompt_matches_the_reference ... F32 matrix products use F32 inputs
+    loaded 1 blocks as F32 in 12.809296048s
+    cached decode of a 13-token prompt (prefill 3): max |Δ| = 3.1471252e-5
+GROUP f32:smollm3-3b
+START 2026-12-24T13:41:53-05:00 smollm3-3b-f32--prompt :: main-llama_family_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM3-3B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM3-3B-1fa6fa28 TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM3-3B-1fa6fa28-f32-cpu-eager
+STEP smollm3-3b-f32--prompt rc=0 secs=28 gpu_peak_mib=12154 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 27.83s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use F32 inputs; tolerance 1e-3
+    prompt 0: 5 tokens, max |Δ| = 1.487732e-4
+    prompt 1: 13 tokens, max |Δ| = 1.449585e-4
+    prompt 2: 8 tokens, max |Δ| = 1.7929077e-4
+START 2026-12-24T13:42:21-05:00 smollm3-3b-f32--batched :: main-llama_family_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM3-3B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM3-3B-1fa6fa28 TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM3-3B-1fa6fa28-f32-cpu-eager
+STEP smollm3-3b-f32--batched rc=0 secs=22 gpu_peak_mib=12090 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 21.62s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use F32 inputs; tolerance 1e-3
+    batched row 0: max |Δ| = 8.773804e-5
+    batched row 1: max |Δ| = 9.441376e-5
+    batched row 2: max |Δ| = 7.367134e-5
+START 2026-12-24T13:42:43-05:00 smollm3-3b-f32--greedy :: main-llama_family_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM3-3B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM3-3B-1fa6fa28 TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM3-3B-1fa6fa28-f32-cpu-eager
+STEP smollm3-3b-f32--greedy rc=0 secs=30 gpu_peak_mib=12090 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 28.99s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use F32 inputs; tolerance 1e-3
+    greedy: 32 of 32 greedy tokens decisive and matching (smallest decisive margin 1.0883331e-2), 0 ties skipped
+    cached decode: 32 decode rows from position 5: max |Δ| = 1.888275146484375e-4 to the decode truth, at step 29 (tolerance 1e-3)
+EXIT status=0 end=2026-12-24T13:43:13-05:00

@@ -1,0 +1,32 @@
+label	rc	secs	gpu_peak_mib	result
+qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache	0	90	1815	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 90.05s
+qwen3.5-0.8b--cuda_padded_batch_matches_independent_prefill_decode_and_generation	0	29	2135	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 27.91s
+qwen3.5-0.8b--cuda_public_chat_generation_matches_official_32_tokens	0	18	1973	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 17.77s
+qwen3.5-0.8b-f16--llama.cpp-convert	0	26	0	
+qwen3.5-0.8b-f16--llama.cpp-prefill	0	5	2415	
+qwen3.5-0.8b-f16--llama.cpp-decode_sync	0	5	2473	
+smollm-135m-f16--profile	0	26	1049	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 16.71s
+smollm-135m-f16--profile-export	0	3	0	
+smollm-135m-f16--profile-summary	0	2	0	
+qwen2-7b-bf16--population-tokens	0	9	0	
+qwen2-7b-bf16--population-truth	0	82	29929	
+qwen2-7b-bf16--population-official-eager	0	54	15265	
+qwen2-7b-bf16--population-official-f32-scores	0	55	15265	
+qwen2-7b-bf16--population-official-sdpa	0	58	15265	
+qwen2-7b-bf16--population-burn-default	0	125	15221	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 123.46s
+qwen2-7b-bf16--population-burn-eager	0	128	15221	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 127.68s
+qwen2-7b-bf16--population	0	20	0	
+qwen3.5-0.8b-f16--population-tokens	0	32	0	
+qwen3.5-0.8b-f16--population-truth	0	48	6431	
+qwen3.5-0.8b-f16--population-official-eager	0	43	2151	
+qwen3.5-0.8b-f16--population-official-f32-scores	0	41	2151	
+qwen3.5-0.8b-f16--population-official-sdpa	0	44	2151	
+qwen3.5-0.8b-f16--population-burn-default	0	58	2871	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 56.78s
+qwen3.5-0.8b-f16--population	0	25	0	
+qwen3.5-0.8b-f32--population-tokens	0	10	0	
+qwen3.5-0.8b-f32--population-truth	0	46	6431	
+qwen3.5-0.8b-f32--population-official-eager	0	40	3553	
+qwen3.5-0.8b-f32--population-official-f32-scores	0	47	3553	
+qwen3.5-0.8b-f32--population-official-sdpa	0	39	3553	
+qwen3.5-0.8b-f32--population-burn-default	0	52	4117	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 51.01s
+qwen3.5-0.8b-f32--population	0	26	0	

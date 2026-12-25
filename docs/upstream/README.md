@@ -38,7 +38,8 @@ Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-bin
 [11](11-softplus-overflow.md), [14](14-flex-quantized-layout-requantize.md),
 [15](15-cubecl-cpu-reshape-copy.md) (source reading: cubecl#1671),
 [16](16-cubecl-max-reduction-negative-infinity.md) (source reading: cubek#457),
-[17](17-cubecl-cpu-x86-sigfpe.md) (the defect of 15).
+[17](17-cubecl-cpu-x86-sigfpe.md) (the defect of 15),
+[18](18-cubecl-bf16-tensor-cores-before-ampere.md) (source reading: cubecl-cpp 0.11.0).
 
 ## Index
 
@@ -61,6 +62,7 @@ Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-bin
 | 15 | [CubeCL CPU copies a reshaped strided view at the wrong coordinates](15-cubecl-cpu-reshape-copy.md) | cubecl-std (CPU runtime only) | **Correctness** | 0.21.0, CubeCL CPU: 5 of 7 reshapes wrong → 0; crate parity: Nemotron-H and modular causal decoders deviate by up to 5.8e-1 → ≤ 2.8e-7 | **Fixed in 0.22.0** (cubecl#1671, cubecl-std 0.11.0; source reading) | None (not worked around); re-enable the three ignored CubeCL CPU tests in `tests/backend_parity.rs`, and see 17 |
 | 16 | [`max_dim` of a row of `-inf` is `f32::MIN` on CubeCL](16-cubecl-max-reduction-negative-infinity.md) | cubek-reduce | **Correctness** | 0.21.0: 2 wrong values per backend on CubeCL CPU and Metal (and `argmax` -1); no patch (fixed upstream) | **Fixed in 0.22.0** (cubek#457, cubek-reduce 0.3.0; source reading) | finite ranking keys of `deterministic_top_k` in `moe/router.rs` |
 | 17 | [The DeepSeek-V2 parity case fails on x86-64](17-cubecl-cpu-x86-sigfpe.md) | cubecl-std (CPU runtime only) | **Correctness**, **Crash** | 0.21.0, CubeCL CPU on `ubuntu-latest`: SIGFPE in 7 of 7 runs on Ubuntu 24.04, logits off by up to 3.2e-2 in 12 of 12 on 26.04. Both reproduced on arm64 with a chosen stray word → 1.2e-7 | **Fixed in 0.22.0** (the defect of 15; source reading) | None; CI runs the case as an expected failure |
+| 18 | [BF16 tensor cores offered before compute capability 8.0](18-cubecl-bf16-tensor-cores-before-ampere.md) | cubecl-cpp (CUDA) | **Launch failure** | 0.21.0, Tesla V100: every BF16 matrix product fails to compile; no patch (fixed upstream) | **Fixed in 0.22.0** (cubecl-cpp 0.11.0; source reading) | `MatmulPrecision::cuda_half_products` in `tests/support/backend_numerics.rs` |
 
 Figures are single runs on a shared Apple M3 Max unless a range is given; small timings
 vary by about 20% between runs, and every before/after contrast held in every run.
@@ -167,7 +169,11 @@ every patched Burn file passes `rustfmt --edition 2024` with Burn's `max_width =
   `cpu` feature (tracel-llvm 20.1.4-7); report 16 also on Metal. Their 0.22.0 status was
   checked by reading the cubecl-std 0.11.0 and cubek-reduce 0.3.0 sources: Burn 0.22's
   `cpu` feature builds against tracel-llvm 23, which was not downloaded for this round.
-- Not run: CUDA, ROCm and Vulkan (reports 05 and 07 were measured on Metal only), and
+- CUDA (2026-12-24): BU SCC, NVIDIA L40S, driver 610.57.04, CUDA 12.8, Rust 1.99.1, burn
+  0.21.0. This crate's tests, not the repros, measured reports 07 (`tests/packed_cuda_kernels.rs`:
+  no defect there) and 16 (`tests/cuda_operations.rs`: same defect). Report 18 comes from the
+  same tests on a Tesla V100-PCIE-16GB (driver 580.178.04), where report 07 has no defect either.
+- Not run: report 05 on CUDA, ROCm and Vulkan for any report, and
   Burn's own backend test suite (`burn-backend-tests`, not in the crates.io packages); the
   425 burn-flex unit tests were run with all v0.22.0 burn-flex patches applied.
 

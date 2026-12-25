@@ -1,0 +1,10 @@
+
+running 5 tests
+test flan_t5_small_cuda_matches_official_reference ... ignored, requires the pinned FLAN-T5-small checkpoint, reference bundle, and an F32 CUDA GPU
+test flan_t5_small_tokenizer_matches_pinned_reference_ids ... ignored, requires the pinned external FLAN-T5-small artifacts; executes no model graph
+test validates_pinned_flan_t5_small_reference_bundle ... ignored, requires the pinned external FLAN-T5-small reference bundle
+test reference_math_contract_is_stable ... ok
+test reference_parity_rejects_scaled_logits_with_perfect_cosine - should panic ... ok
+
+test result: ok. 2 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

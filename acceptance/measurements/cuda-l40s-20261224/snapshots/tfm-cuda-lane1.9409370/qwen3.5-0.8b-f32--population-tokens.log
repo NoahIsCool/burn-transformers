@@ -1,0 +1,5 @@
+== label qwen3.5-0.8b-f32--population-tokens
+== command env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/scratch/9409370.1.gpu/hf PYTHONNOUSERSITE=1 /share/pkg.8/academic-ml/fall-2026/install/fall-2026-pyt/bin/python /project/transformers-validation/jobs/shortfalls-48c8f2e1/half_precision_population.py tokens --model-dir /project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 --text /project/transformers-validation/src/shortfalls-48c8f2e1/ARCHITECTURES.md --rows 64 --output /scratch/9409370.1.gpu/population-qwen3.5-0.8b-f32/tokens.json
+== start 2026-12-24T15:04:30-05:00 timeout 600s load 1.18 1.41 1.35
+wrote 64 rows of 32 tokens
+== end 2026-12-24T15:04:40-05:00 rc=0 secs=10 gpu_peak_mib=0

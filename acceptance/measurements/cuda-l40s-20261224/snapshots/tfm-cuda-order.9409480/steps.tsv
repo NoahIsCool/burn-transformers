@@ -1,0 +1,5 @@
+label	rc	secs	gpu_peak_mib	result
+qwen2-7b-bf16--order-tokens	0	1	0	
+qwen2-7b-bf16--order-crate-default	0	19	15221	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 19.15s
+qwen2-7b-bf16--order-crate-eager	0	21	15221	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 20.03s
+qwen2-7b-bf16--order	0	440	29797	

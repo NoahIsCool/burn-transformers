@@ -1,0 +1,12 @@
+== label tiny_goldens_llama--cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens
+== binary main-tiny_goldens_llama
+== args --ignored --exact cuda::cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens --nocapture --test-threads 1
+== start 2026-12-24T13:37:45-05:00 timeout 3600s load 0.87 0.59 0.47
+
+running 1 test
+test cuda::cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 3.33s
+
+== end 2026-12-24T13:37:49-05:00 rc=0 secs=4 gpu_peak_mib=346

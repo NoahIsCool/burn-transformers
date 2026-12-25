@@ -173,8 +173,11 @@
 //! rounds F32 operands, while the matrix products of these graphs take the
 //! stored F16 or BF16 tensors as operands (F32 appears only in elementwise
 //! steps and reductions such as normalization, softmax, and activation
-//! functions). That is read from the source, not measured: no CUDA run, in
-//! any dtype, has been recorded yet.
+//! functions). A profile of decode steps on an L40S shows exactly that: every
+//! product launched by SmolLM-135M in F16 and by Llama-3.1-8B in BF16 has two
+//! operands of that type. The recorded runs, and what the half-precision
+//! exceedances among them mean, are in the CUDA campaign section of
+//! `RELEASE_GATES.md`.
 
 #![cfg(feature = "flex")]
 

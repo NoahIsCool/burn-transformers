@@ -70,9 +70,11 @@
 //! models only. A logit-moving kernel fault (a wrong mask, cache slot, ring
 //! offset, or routing decision) still fails it, but subtler F32
 //! discrepancies need an F32 device: Flex and Metal
-//! qualify F32 numerics, and a TF32 run qualifies execution. The bound is a
-//! derivation, not yet a CUDA measurement; the first Ampere-or-newer run
-//! records the measured deviations.
+//! qualify F32 numerics, and a TF32 run qualifies execution. The bound was
+//! derived before any GPU was available. Measured on an L40S (compute
+//! capability 8.9), the largest relative deviation of the suite is `1.8e-3`
+//! (OLMo 2), below the `2.5e-3` that rounding the weights alone gives on Flex
+//! and under a fifth of the bound's relative part.
 //!
 //! # Greedy ties
 //!
@@ -125,7 +127,7 @@ use std::collections::VecDeque;
 
 use burn::{
     module::{Module, ModuleMapper, ModuleVisitor, Param},
-    tensor::{Bool, Int, Tensor, TensorData, backend::Backend},
+    tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend},
 };
 
 /// Elementwise transformation applied to every copied floating parameter value.
@@ -220,6 +222,24 @@ impl MatmulPrecision {
         match self {
             Self::F32 => f32,
             Self::Tf32 => TF32_BOUND,
+        }
+    }
+
+    /// Half-precision dtypes in which a CUDA GPU with these F32 products multiplies matrices.
+    ///
+    /// Tensor cores for BF16 and for TF32 came together, with compute capability
+    /// 8.0. Burn 0.21 asks for BF16 ones from 7.0 on, so on an older GPU the
+    /// kernel of a BF16 product does not compile (`docs/upstream/18`), and only
+    /// F16 products are left. Prints a line when it leaves BF16 out.
+    pub(crate) fn cuda_half_products(self) -> &'static [DType] {
+        match self {
+            Self::F32 => {
+                eprintln!(
+                    "SKIP BF16 matrix products: this GPU has no BF16 tensor cores, and Burn 0.21 asks for them (docs/upstream/18)"
+                );
+                &[DType::F16]
+            }
+            Self::Tf32 => &[DType::F16, DType::BF16],
         }
     }
 }

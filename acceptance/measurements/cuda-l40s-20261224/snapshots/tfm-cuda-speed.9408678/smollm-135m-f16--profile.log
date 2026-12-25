@@ -1,0 +1,113 @@
+== label smollm-135m-f16--profile
+== command env TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_BENCHMARK_DTYPE=f16 nsys profile --trace=cuda --sample=none --cpuctxsw=none --output=/scratch/9408678.1.gpu/smollm-135m-f16.nsys-rep /project/transformers-validation/bin/shortfalls-a0af2273/main-cuda_benchmarks --ignored --exact decode_loop_for_a_profiler --nocapture --test-threads 1
+== start 2026-12-24T13:50:04-05:00 timeout 3600s load 2.49 1.75 0.84
+
+running 1 test
+test decode_loop_for_a_profiler ... PROFILE {"checkpoint":"SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4","decode_steps":64,"dtype":"f16","gap_seconds":1.5,"loop_seconds":2.785626563}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 16.49s
+
+Collecting data...
+Generating '/scratch/9408678.1.gpu/nsys-report-4607.qdstrm'
+
+[1/1] [0%                          ] smollm-135m-f16.nsys-rep
+[1/1] [0%                          ] smollm-135m-f16.nsys-rep
+[1/1] [=17%                        ] smollm-135m-f16.nsys-rep
+[1/1] [14%                         ] smollm-135m-f16.nsys-rep
+[1/1] [12%                         ] smollm-135m-f16.nsys-rep
+[1/1] [13%                         ] smollm-135m-f16.nsys-rep
+[1/1] [11%                         ] smollm-135m-f16.nsys-rep
+[1/1] [10%                         ] smollm-135m-f16.nsys-rep
+[1/1] [9%                          ] smollm-135m-f16.nsys-rep
+[1/1] [8%                          ] smollm-135m-f16.nsys-rep
+[1/1] [7%                          ] smollm-135m-f16.nsys-rep
+[1/1] [14%                         ] smollm-135m-f16.nsys-rep
+[1/1] [13%                         ] smollm-135m-f16.nsys-rep
+[1/1] [12%                         ] smollm-135m-f16.nsys-rep
+[1/1] [11%                         ] smollm-135m-f16.nsys-rep
+[1/1] [10%                         ] smollm-135m-f16.nsys-rep
+[1/1] [9%                          ] smollm-135m-f16.nsys-rep
+[1/1] [8%                          ] smollm-135m-f16.nsys-rep
+[1/1] [7%                          ] smollm-135m-f16.nsys-rep
+[1/1] [6%                          ] smollm-135m-f16.nsys-rep
+[1/1] [5%                          ] smollm-135m-f16.nsys-rep
+[1/1] [5%                          ] smollm-135m-f16.nsys-rep
+[1/1] [6%                          ] smollm-135m-f16.nsys-rep
+[1/1] [7%                          ] smollm-135m-f16.nsys-rep
+[1/1] [8%                          ] smollm-135m-f16.nsys-rep
+[1/1] [9%                          ] smollm-135m-f16.nsys-rep
+[1/1] [10%                         ] smollm-135m-f16.nsys-rep
+[1/1] [12%                         ] smollm-135m-f16.nsys-rep
+[1/1] [13%                         ] smollm-135m-f16.nsys-rep
+[1/1] [14%                         ] smollm-135m-f16.nsys-rep
+[1/1] [=15%                        ] smollm-135m-f16.nsys-rep
+[1/1] [=16%                        ] smollm-135m-f16.nsys-rep
+[1/1] [=17%                        ] smollm-135m-f16.nsys-rep
+[1/1] [==18%                       ] smollm-135m-f16.nsys-rep
+[1/1] [==19%                       ] smollm-135m-f16.nsys-rep
+[1/1] [==20%                       ] smollm-135m-f16.nsys-rep
+[1/1] [==21%                       ] smollm-135m-f16.nsys-rep
+[1/1] [===22%                      ] smollm-135m-f16.nsys-rep
+[1/1] [===23%                      ] smollm-135m-f16.nsys-rep
+[1/1] [====25%                     ] smollm-135m-f16.nsys-rep
+[1/1] [====26%                     ] smollm-135m-f16.nsys-rep
+[1/1] [====27%                     ] smollm-135m-f16.nsys-rep
+[1/1] [====28%                     ] smollm-135m-f16.nsys-rep
+[1/1] [=====29%                    ] smollm-135m-f16.nsys-rep
+[1/1] [=====30%                    ] smollm-135m-f16.nsys-rep
+[1/1] [=====31%                    ] smollm-135m-f16.nsys-rep
+[1/1] [=====32%                    ] smollm-135m-f16.nsys-rep
+[1/1] [======33%                   ] smollm-135m-f16.nsys-rep
+[1/1] [======34%                   ] smollm-135m-f16.nsys-rep
+[1/1] [======35%                   ] smollm-135m-f16.nsys-rep
+[1/1] [=======36%                  ] smollm-135m-f16.nsys-rep
+[1/1] [=======37%                  ] smollm-135m-f16.nsys-rep
+[1/1] [=======39%                  ] smollm-135m-f16.nsys-rep
+[1/1] [========40%                 ] smollm-135m-f16.nsys-rep
+[1/1] [========41%                 ] smollm-135m-f16.nsys-rep
+[1/1] [========42%                 ] smollm-135m-f16.nsys-rep
+[1/1] [=========43%                ] smollm-135m-f16.nsys-rep
+[1/1] [=========44%                ] smollm-135m-f16.nsys-rep
+[1/1] [=========45%                ] smollm-135m-f16.nsys-rep
+[1/1] [=========46%                ] smollm-135m-f16.nsys-rep
+[1/1] [==========47%               ] smollm-135m-f16.nsys-rep
+[1/1] [==========48%               ] smollm-135m-f16.nsys-rep
+[1/1] [==========49%               ] smollm-135m-f16.nsys-rep
+[1/1] [===========50%              ] smollm-135m-f16.nsys-rep
+[1/1] [===========52%              ] smollm-135m-f16.nsys-rep
+[1/1] [===========53%              ] smollm-135m-f16.nsys-rep
+[1/1] [============54%             ] smollm-135m-f16.nsys-rep
+[1/1] [============55%             ] smollm-135m-f16.nsys-rep
+[1/1] [============56%             ] smollm-135m-f16.nsys-rep
+[1/1] [============57%             ] smollm-135m-f16.nsys-rep
+[1/1] [=============58%            ] smollm-135m-f16.nsys-rep
+[1/1] [=============59%            ] smollm-135m-f16.nsys-rep
+[1/1] [=============60%            ] smollm-135m-f16.nsys-rep
+[1/1] [==============61%           ] smollm-135m-f16.nsys-rep
+[1/1] [==============62%           ] smollm-135m-f16.nsys-rep
+[1/1] [==============63%           ] smollm-135m-f16.nsys-rep
+[1/1] [==============64%           ] smollm-135m-f16.nsys-rep
+[1/1] [===============66%          ] smollm-135m-f16.nsys-rep
+[1/1] [===============67%          ] smollm-135m-f16.nsys-rep
+[1/1] [================68%         ] smollm-135m-f16.nsys-rep
+[1/1] [================69%         ] smollm-135m-f16.nsys-rep
+[1/1] [================70%         ] smollm-135m-f16.nsys-rep
+[1/1] [================71%         ] smollm-135m-f16.nsys-rep
+[1/1] [=================72%        ] smollm-135m-f16.nsys-rep
+[1/1] [=================73%        ] smollm-135m-f16.nsys-rep
+[1/1] [=================74%        ] smollm-135m-f16.nsys-rep
+[1/1] [==================75%       ] smollm-135m-f16.nsys-rep
+[1/1] [==================76%       ] smollm-135m-f16.nsys-rep
+[1/1] [==================77%       ] smollm-135m-f16.nsys-rep
+[1/1] [===================79%      ] smollm-135m-f16.nsys-rep
+[1/1] [===================80%      ] smollm-135m-f16.nsys-rep
+[1/1] [===================81%      ] smollm-135m-f16.nsys-rep
+[1/1] [===================82%      ] smollm-135m-f16.nsys-rep
+[1/1] [====================83%     ] smollm-135m-f16.nsys-rep
+[1/1] [====================84%     ] smollm-135m-f16.nsys-rep
+[1/1] [========================100%] smollm-135m-f16.nsys-rep
+[1/1] [========================100%] smollm-135m-f16.nsys-rep
+Generated:
+    /scratch/9408678.1.gpu/smollm-135m-f16.nsys-rep
+== end 2026-12-24T13:50:32-05:00 rc=0 secs=28 gpu_peak_mib=1049

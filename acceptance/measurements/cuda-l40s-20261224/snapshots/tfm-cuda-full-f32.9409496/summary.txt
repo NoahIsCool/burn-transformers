@@ -1,0 +1,240 @@
+host=node-2 job=9409496 name=tfm-cuda-full-f32 args=operations half:smollm-135m:f16 qwen35 start=2026-12-24T15:14:14-05:00
+campaign=shortfalls-88b039b5 commit=88b039b579a339f086645fac93878714363e2a39 dirty_entries=0
+CUDA_MODULE=cuda/12.8 CUDA_PATH=/share/pkg.8/cuda/12.8/install CUDA_VISIBLE_DEVICES=0 NSLOTS=8 TMPDIR=/scratch/9409496.1.gpu
+GPU 0, Tesla V100-PCIE-16GB, 7.0, 580.178.04, 16384, 250.00
+| NVIDIA-SMI 580.178.04             Driver Version: 580.178.04     CUDA Version: 13.0     |
+model name	: Intel(R) Xeon(R) Gold 6242 CPU @ 2.80GHz
+load=0.12 0.03 0.01 cores=32
+GROUP operations
+BINARY main-cuda_operations sha256=99f54d310030ec73036ba3410bcc1bec27bef171e42579776e4d23d74b267bb1
+START 2026-12-24T15:14:15-05:00 cuda_operations--cuda_half_arithmetic_rounds_once :: main-cuda_operations --ignored --exact cuda_half_arithmetic_rounds_once :: 
+STEP cuda_operations--cuda_half_arithmetic_rounds_once rc=0 secs=2 gpu_peak_mib=344 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.25s
+    test cuda_half_arithmetic_rounds_once ... F16 round trip: 0 of 63488 values differ from the exact result rounded once
+    F16 a + b: 0 of 63488 values differ from the exact result rounded once
+    F16 a - b: 0 of 63488 values differ from the exact result rounded once
+    F16 a * b: 0 of 63488 values differ from the exact result rounded once
+    F16 cast from F32: 0 of 122448 values differ from the exact result rounded once
+    F16 sum over 1000 columns: 0 of 64 values differ from the exact result rounded once
+    BF16 round trip: 0 of 65280 values differ from the exact result rounded once
+    BF16 a + b: 0 of 65280 values differ from the exact result rounded once
+    BF16 a - b: 0 of 65280 values differ from the exact result rounded once
+    BF16 a * b: 0 of 65280 values differ from the exact result rounded once
+    BF16 cast from F32: 0 of 15300 values differ from the exact result rounded once
+    BF16 sum over 1000 columns: 0 of 64 values differ from the exact result rounded once
+START 2026-12-24T15:14:17-05:00 cuda_operations--cuda_half_attention_stays_within_its_rounding_steps :: main-cuda_operations --ignored --exact cuda_half_attention_stays_within_its_rounding_steps :: 
+STEP cuda_operations--cuda_half_attention_stays_within_its_rounding_steps rc=0 secs=3 gpu_peak_mib=344 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.30s
+    test cuda_half_attention_stays_within_its_rounding_steps ... SKIP BF16 matrix products: this GPU has no BF16 tensor cores, and Burn 0.21 asks for them (docs/upstream/18)
+START 2026-12-24T15:14:20-05:00 cuda_operations--cuda_half_functions_round_once :: main-cuda_operations --ignored --exact cuda_half_functions_round_once :: 
+STEP cuda_operations--cuda_half_functions_round_once rc=0 secs=2 gpu_peak_mib=344 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.48s
+    test cuda_half_functions_round_once ... F16 exp: 2 of 26574 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+    F16 SiLU: 1 of 26574 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+    F16 RMS norm: 6 of 18432 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+    BF16 exp: 0 of 3318 values are not the exact result rounded once; largest distance 0 unit(s) in the last place
+    BF16 SiLU: 3 of 3318 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+    BF16 RMS norm: 1 of 18432 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+START 2026-12-24T15:14:22-05:00 cuda_operations--cuda_half_matmul_accumulates_like_f32 :: main-cuda_operations --ignored --exact cuda_half_matmul_accumulates_like_f32 :: 
+STEP cuda_operations--cuda_half_matmul_accumulates_like_f32 rc=0 secs=2 gpu_peak_mib=1368 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.01s
+    test cuda_half_matmul_accumulates_like_f32 ... SKIP BF16 matrix products: this GPU has no BF16 tensor cores, and Burn 0.21 asks for them (docs/upstream/18)
+START 2026-12-24T15:14:24-05:00 cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once :: main-cuda_operations --ignored --exact cuda_half_matmul_is_an_f32_sum_rounded_once :: 
+STEP cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once rc=0 secs=6 gpu_peak_mib=408 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 5.23s
+    test cuda_half_matmul_is_an_f32_sum_rounded_once ... SKIP BF16 matrix products: this GPU has no BF16 tensor cores, and Burn 0.21 asks for them (docs/upstream/18)
+    F16 [1, 1, 256] x [1, 256, 16]: 0 of 16 values differ from the exact result rounded once
+    F16 [1, 1, 576] x [1, 576, 1536]: 0 of 1536 values differ from the exact result rounded once
+    F16 [1, 3, 256] x [1, 256, 40]: 0 of 120 values differ from the exact result rounded once
+    F16 [3, 5, 64] x [3, 64, 5]: 0 of 75 values differ from the exact result rounded once
+    F16 [1, 16, 256] x [1, 256, 16]: 0 of 256 values differ from the exact result rounded once
+    F16 [1, 33, 128] x [1, 128, 70]: 0 of 2310 values differ from the exact result rounded once
+    F16 [2, 64, 512] x [2, 512, 64]: 0 of 8192 values differ from the exact result rounded once
+    F16 [1, 128, 576] x [1, 576, 1536]: 0 of 196608 values differ from the exact result rounded once
+START 2026-12-24T15:14:30-05:00 cuda_operations--cuda_routing_stays_total_for_non_finite_rows :: main-cuda_operations --ignored --exact cuda_routing_stays_total_for_non_finite_rows :: 
+STEP cuda_operations--cuda_routing_stays_total_for_non_finite_rows rc=0 secs=2 gpu_peak_mib=344 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.52s
+    test cuda_routing_stays_total_for_non_finite_rows ... Burn's CUDA maximum of a row of -inf: [-3.4028235e38] (upstream report 16: -340282350000000000000000000000000000000 instead of -inf)
+    CUDA experts [2, 3, 0, 1, 0, 1, 2, 0, 0, 1, 0, 1], non-finite [false, true, true, false, true, false]
+BINARY main-lib sha256=08bee123a2833ee034aff65a13ec3fc49cc747c2566c54c3644f03dfe64a8103
+BINARY tracing-packed_cuda_kernels sha256=f9f52df016bd128762865c462b28975a5cf2c8ecf65f0585a53817b0078a2935
+START 2026-12-24T15:14:33-05:00 packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them :: tracing-packed_cuda_kernels --ignored --exact burn_packed_products_on_cuda_are_right_where_linear_relies_on_them :: 
+STEP packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them rc=0 secs=46 gpu_peak_mib=984 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 45.80s
+    test burn_packed_products_on_cuda_are_right_where_linear_relies_on_them ... F32 matrix products on this device: F32
+    SKIP BF16 matrix products: this GPU has no BF16 tensor cores, and Burn 0.21 asks for them (docs/upstream/18)
+    Q4S W[64, 64] F32 raw matmul relative error: m=1 5.7e-8 ok; m=2 5.7e-8 ok; m=3 1.1e-7 ok; m=4 1.1e-7 ok; m=7 1.3e-7 ok; m=8 1.3e-7 ok; m=9 1.3e-7 ok; m=16 1.3e-7 ok; m=17 1.3e-7 ok; m=32 1.3e-7 ok; m=33 1.3e-7 ok; m=64 1.3e-7 ok; m=65 1.3e-7 ok; m=128 1.3e-7 ok; m=512 1.3e-7 ok;
+    Q4S W[64, 64] F16 raw matmul relative error: m=1 2.5e-4 ok; m=2 2.5e-4 ok; m=3 2.5e-4 ok; m=4 2.5e-4 ok; m=7 2.5e-4 ok; m=8 2.5e-4 ok; m=9 2.5e-4 ok; m=16 2.6e-4 ok; m=17 2.6e-4 ok; m=32 2.6e-4 ok; m=33 2.6e-4 ok; m=64 2.6e-4 ok; m=65 2.6e-4 ok; m=128 2.6e-4 ok; m=512 2.6e-4 ok;
+    Q4S W[1024, 16] F32 raw matmul relative error: m=1 2.7e-7 ok; m=2 2.7e-7 ok; m=3 4.0e-7 ok; m=4 4.0e-7 ok; m=7 4.0e-7 ok; m=8 4.0e-7 ok; m=9 4.0e-7 ok; m=16 4.0e-7 ok; m=17 4.0e-7 ok; m=32 4.0e-7 ok; m=33 4.0e-7 ok; m=64 4.0e-7 ok; m=65 4.0e-7 ok; m=128 4.0e-7 ok; m=512 4.0e-7 ok;
+    Q4S W[1024, 16] F16 raw matmul relative error: m=1 2.2e-4 ok; m=2 4.2e-4 ok; m=3 4.2e-4 ok; m=4 4.2e-4 ok; m=7 4.7e-4 ok; m=8 4.7e-4 ok; m=9 5.0e-4 ok; m=16 6.1e-4 ok; m=17 6.1e-4 ok; m=32 6.1e-4 ok; m=33 6.1e-4 ok; m=64 6.1e-4 ok; m=65 6.1e-4 ok; m=128 6.1e-4 ok; m=512 6.1e-4 ok;
+    Q4S W[1024, 512] F32 raw matmul relative error: m=1 4.2e-7 ok; m=2 4.8e-7 ok; m=3 4.8e-7 ok; m=4 4.8e-7 ok; m=7 4.9e-7 ok; m=8 4.9e-7 ok; m=9 4.9e-7 ok; m=16 7.0e-7 ok; m=17 7.0e-7 ok; m=32 7.0e-7 ok; m=33 7.0e-7 ok; m=64 7.0e-7 ok; m=65 7.0e-7 ok; m=128 7.0e-7 ok; m=512 7.0e-7 ok;
+    Q4S W[1024, 512] F16 raw matmul relative error: m=1 5.7e-4 ok; m=2 5.7e-4 ok; m=3 5.7e-4 ok; m=4 6.2e-4 ok; m=7 6.2e-4 ok; m=8 6.2e-4 ok; m=9 6.2e-4 ok; m=16 6.2e-4 ok; m=17 6.2e-4 ok; m=32 6.2e-4 ok; m=33 6.2e-4 ok; m=64 6.2e-4 ok; m=65 6.2e-4 ok; m=128 6.2e-4 ok; m=512 6.2e-4 ok;
+    Q4S W[2048, 1024] F32 raw matmul relative error: m=1 5.4e-7 ok; m=2 6.6e-7 ok; m=3 6.6e-7 ok; m=4 6.6e-7 ok; m=7 7.5e-7 ok; m=8 7.5e-7 ok; m=9 7.5e-7 ok; m=16 9.3e-7 ok; m=17 9.3e-7 ok; m=32 9.3e-7 ok; m=33 9.3e-7 ok; m=64 9.3e-7 ok; m=65 9.3e-7 ok; m=128 9.3e-7 ok; m=512 9.3e-7 ok;
+    Q4S W[2048, 1024] F16 raw matmul relative error: m=1 8.4e-4 ok; m=2 8.4e-4 ok; m=3 8.4e-4 ok; m=4 8.4e-4 ok; m=7 8.4e-4 ok; m=8 8.4e-4 ok; m=9 8.4e-4 ok; m=16 8.4e-4 ok; m=17 8.4e-4 ok; m=32 8.4e-4 ok; m=33 8.4e-4 ok; m=64 8.4e-4 ok; m=65 8.4e-4 ok; m=128 8.4e-4 ok; m=512 8.4e-4 ok;
+    Q4S W[3584, 1024] F32 raw matmul relative error: m=1 7.1e-7 ok; m=2 8.5e-7 ok; m=3 1.1e-6 ok; m=4 1.1e-6 ok; m=7 1.1e-6 ok; m=8 1.1e-6 ok; m=9 1.1e-6 ok; m=16 1.3e-6 ok; m=17 1.3e-6 ok; m=32 1.3e-6 ok; m=33 1.3e-6 ok; m=64 1.3e-6 ok; m=65 1.3e-6 ok; m=128 1.3e-6 ok; m=512 1.3e-6 ok;
+    Q4S W[3584, 1024] F16 raw matmul relative error: m=1 7.8e-4 ok; m=2 8.3e-4 ok; m=3 8.3e-4 ok; m=4 8.3e-4 ok; m=7 8.6e-4 ok; m=8 9.6e-4 ok; m=9 9.6e-4 ok; m=16 9.6e-4 ok; m=17 9.6e-4 ok; m=32 9.6e-4 ok; m=33 9.6e-4 ok; m=64 9.6e-4 ok; m=65 9.6e-4 ok; m=128 9.6e-4 ok; m=512 9.6e-4 ok;
+    Q4S W[1024, 2048] F32 raw matmul relative error: m=1 4.2e-7 ok; m=2 4.8e-7 ok; m=3 4.8e-7 ok; m=4 4.8e-7 ok; m=7 4.9e-7 ok; m=8 4.9e-7 ok; m=9 4.9e-7 ok; m=16 7.0e-7 ok; m=17 7.0e-7 ok; m=32 7.0e-7 ok; m=33 7.0e-7 ok; m=64 7.0e-7 ok; m=65 7.0e-7 ok; m=128 7.0e-7 ok; m=512 7.0e-7 ok;
+    Q4S W[1024, 2048] F16 raw matmul relative error: m=1 5.7e-4 ok; m=2 5.7e-4 ok; m=3 5.7e-4 ok; m=4 6.2e-4 ok; m=7 6.2e-4 ok; m=8 6.2e-4 ok; m=9 6.2e-4 ok; m=16 6.2e-4 ok; m=17 6.2e-4 ok; m=32 6.2e-4 ok; m=33 6.2e-4 ok; m=64 6.2e-4 ok; m=65 6.2e-4 ok; m=128 6.2e-4 ok; m=512 6.2e-4 ok;
+    Q4S W[1024, 3584] F32 raw matmul relative error: m=1 4.2e-7 ok; m=2 4.8e-7 ok; m=3 4.8e-7 ok; m=4 4.8e-7 ok; m=7 4.9e-7 ok; m=8 4.9e-7 ok; m=9 4.9e-7 ok; m=16 7.0e-7 ok; m=17 7.0e-7 ok; m=32 7.0e-7 ok; m=33 7.0e-7 ok; m=64 7.0e-7 ok; m=65 7.0e-7 ok; m=128 7.0e-7 ok; m=512 7.0e-7 ok;
+    Q4S W[1024, 3584] F16 raw matmul relative error: m=1 5.7e-4 ok; m=2 5.7e-4 ok; m=3 5.7e-4 ok; m=4 6.2e-4 ok; m=7 6.2e-4 ok; m=8 6.2e-4 ok; m=9 6.2e-4 ok; m=16 6.2e-4 ok; m=17 6.2e-4 ok; m=32 6.2e-4 ok; m=33 6.2e-4 ok; m=64 6.2e-4 ok; m=65 6.2e-4 ok; m=128 6.2e-4 ok; m=512 6.2e-4 ok;
+    Q4S W[1024, 4096] F32 raw matmul relative error: m=1 4.2e-7 ok; m=2 4.8e-7 ok; m=3 4.8e-7 ok; m=4 4.8e-7 ok; m=7 4.9e-7 ok; m=8 4.9e-7 ok; m=9 4.9e-7 ok; m=16 7.0e-7 ok; m=17 7.0e-7 ok; m=32 7.0e-7 ok; m=33 7.0e-7 ok; m=64 7.0e-7 ok; m=65 7.0e-7 ok; m=128 7.0e-7 ok; m=512 7.0e-7 ok;
+    Q4S W[1024, 4096] F16 raw matmul relative error: m=1 5.7e-4 ok; m=2 5.7e-4 ok; m=3 5.7e-4 ok; m=4 6.2e-4 ok; m=7 6.2e-4 ok; m=8 6.2e-4 ok; m=9 6.2e-4 ok; m=16 6.2e-4 ok; m=17 6.2e-4 ok; m=32 6.2e-4 ok; m=33 6.2e-4 ok; m=64 6.2e-4 ok; m=65 6.2e-4 ok; m=128 6.2e-4 ok; m=512 6.2e-4 ok;
+    Q4S W[1024, 6144] F32 raw matmul relative error: m=1 4.2e-7 ok; m=2 4.8e-7 ok; m=3 4.8e-7 ok; m=4 4.8e-7 ok; m=7 4.9e-7 ok; m=8 4.9e-7 ok; m=9 4.9e-7 ok; m=16 7.0e-7 ok; m=17 7.0e-7 ok; m=32 7.0e-7 ok; m=33 7.0e-7 ok; m=64 7.0e-7 ok; m=65 7.0e-7 ok; m=128 7.0e-7 ok; m=512 7.0e-7 ok;
+    Q4S W[1024, 6144] F16 raw matmul relative error: m=1 5.7e-4 ok; m=2 5.7e-4 ok; m=3 5.7e-4 ok; m=4 6.2e-4 ok; m=7 6.2e-4 ok; m=8 6.2e-4 ok; m=9 6.2e-4 ok; m=16 6.2e-4 ok; m=17 6.2e-4 ok; m=32 6.2e-4 ok; m=33 6.2e-4 ok; m=64 6.2e-4 ok; m=65 6.2e-4 ok; m=128 6.2e-4 ok; m=512 6.2e-4 ok;
+    Q4S: tile kernels of the raw products with several rows: {"F16 Cmma": 126, "F32 Register": 126}
+    Q4S: 0 of 252 raw products with several rows are wrong
+    Q8S W[64, 64] F32 raw matmul relative error: m=1 1.8e-7 ok; m=2 1.8e-7 ok; m=3 1.9e-7 ok; m=4 1.9e-7 ok; m=7 1.9e-7 ok; m=8 1.9e-7 ok; m=9 1.9e-7 ok; m=16 1.9e-7 ok; m=17 1.9e-7 ok; m=32 1.9e-7 ok; m=33 1.9e-7 ok; m=64 1.9e-7 ok; m=65 1.9e-7 ok; m=128 1.9e-7 ok; m=512 1.9e-7 ok;
+    Q8S W[64, 64] F16 raw matmul relative error: m=1 4.3e-4 ok; m=2 4.5e-4 ok; m=3 4.8e-4 ok; m=4 4.8e-4 ok; m=7 5.6e-4 ok; m=8 5.6e-4 ok; m=9 5.6e-4 ok; m=16 5.6e-4 ok; m=17 5.6e-4 ok; m=32 5.6e-4 ok; m=33 5.6e-4 ok; m=64 5.6e-4 ok; m=65 5.6e-4 ok; m=128 5.6e-4 ok; m=512 5.6e-4 ok;
+    Q8S W[1024, 16] F32 raw matmul relative error: m=1 5.7e-7 ok; m=2 6.1e-7 ok; m=3 6.1e-7 ok; m=4 6.1e-7 ok; m=7 6.6e-7 ok; m=8 6.6e-7 ok; m=9 6.6e-7 ok; m=16 7.3e-7 ok; m=17 7.3e-7 ok; m=32 7.3e-7 ok; m=33 7.3e-7 ok; m=64 7.3e-7 ok; m=65 7.3e-7 ok; m=128 7.3e-7 ok; m=512 7.3e-7 ok;
+    Q8S W[1024, 16] F16 raw matmul relative error: m=1 7.6e-4 ok; m=2 7.6e-4 ok; m=3 7.6e-4 ok; m=4 8.5e-4 ok; m=7 8.5e-4 ok; m=8 8.5e-4 ok; m=9 8.5e-4 ok; m=16 8.5e-4 ok; m=17 8.5e-4 ok; m=32 8.5e-4 ok; m=33 8.5e-4 ok; m=64 8.5e-4 ok; m=65 8.5e-4 ok; m=128 8.5e-4 ok; m=512 8.5e-4 ok;
+    Q8S W[1024, 512] F32 raw matmul relative error: m=1 1.1e-6 ok; m=2 1.1e-6 ok; m=3 1.5e-6 ok; m=4 1.5e-6 ok; m=7 1.5e-6 ok; m=8 1.5e-6 ok; m=9 1.5e-6 ok; m=16 1.5e-6 ok; m=17 1.5e-6 ok; m=32 1.5e-6 ok; m=33 1.5e-6 ok; m=64 1.5e-6 ok; m=65 1.5e-6 ok; m=128 1.5e-6 ok; m=512 1.5e-6 ok;
+    Q8S W[1024, 512] F16 raw matmul relative error: m=1 1.1e-3 ok; m=2 1.3e-3 ok; m=3 1.3e-3 ok; m=4 1.3e-3 ok; m=7 1.3e-3 ok; m=8 1.3e-3 ok; m=9 1.3e-3 ok; m=16 1.3e-3 ok; m=17 1.3e-3 ok; m=32 1.3e-3 ok; m=33 1.3e-3 ok; m=64 1.3e-3 ok; m=65 1.3e-3 ok; m=128 1.3e-3 ok; m=512 1.3e-3 ok;
+    Q8S W[2048, 1024] F32 raw matmul relative error: m=1 1.3e-6 ok; m=2 1.3e-6 ok; m=3 2.3e-6 ok; m=4 2.3e-6 ok; m=7 2.3e-6 ok; m=8 2.3e-6 ok; m=9 2.3e-6 ok; m=16 2.3e-6 ok; m=17 2.3e-6 ok; m=32 2.3e-6 ok; m=33 2.3e-6 ok; m=64 2.3e-6 ok; m=65 2.3e-6 ok; m=128 2.3e-6 ok; m=512 2.3e-6 ok;
+    Q8S W[2048, 1024] F16 raw matmul relative error: m=1 9.8e-4 ok; m=2 9.8e-4 ok; m=3 1.1e-3 ok; m=4 1.2e-3 ok; m=7 1.2e-3 ok; m=8 1.2e-3 ok; m=9 1.2e-3 ok; m=16 1.2e-3 ok; m=17 1.2e-3 ok; m=32 1.2e-3 ok; m=33 1.2e-3 ok; m=64 1.2e-3 ok; m=65 1.2e-3 ok; m=128 1.2e-3 ok; m=512 1.2e-3 ok;
+    Q8S W[3584, 1024] F32 raw matmul relative error: m=1 1.4e-6 ok; m=2 1.4e-6 ok; m=3 3.7e-6 ok; m=4 3.7e-6 ok; m=7 3.7e-6 ok; m=8 3.7e-6 ok; m=9 3.7e-6 ok; m=16 3.7e-6 ok; m=17 3.7e-6 ok; m=32 3.7e-6 ok; m=33 3.7e-6 ok; m=64 3.7e-6 ok; m=65 3.7e-6 ok; m=128 3.7e-6 ok; m=512 3.7e-6 ok;
+    Q8S W[3584, 1024] F16 raw matmul relative error: m=1 1.5e-3 ok; m=2 1.5e-3 ok; m=3 1.5e-3 ok; m=4 1.5e-3 ok; m=7 1.7e-3 ok; m=8 1.7e-3 ok; m=9 1.7e-3 ok; m=16 1.7e-3 ok; m=17 1.7e-3 ok; m=32 1.7e-3 ok; m=33 1.7e-3 ok; m=64 1.7e-3 ok; m=65 1.7e-3 ok; m=128 1.7e-3 ok; m=512 1.7e-3 ok;
+    Q8S W[1024, 2048] F32 raw matmul relative error: m=1 1.1e-6 ok; m=2 1.1e-6 ok; m=3 1.5e-6 ok; m=4 1.5e-6 ok; m=7 1.5e-6 ok; m=8 1.5e-6 ok; m=9 1.5e-6 ok; m=16 1.5e-6 ok; m=17 1.5e-6 ok; m=32 1.5e-6 ok; m=33 1.5e-6 ok; m=64 1.5e-6 ok; m=65 1.5e-6 ok; m=128 1.5e-6 ok; m=512 1.5e-6 ok;
+    Q8S W[1024, 2048] F16 raw matmul relative error: m=1 1.1e-3 ok; m=2 1.3e-3 ok; m=3 1.3e-3 ok; m=4 1.3e-3 ok; m=7 1.3e-3 ok; m=8 1.3e-3 ok; m=9 1.3e-3 ok; m=16 1.3e-3 ok; m=17 1.3e-3 ok; m=32 1.3e-3 ok; m=33 1.3e-3 ok; m=64 1.3e-3 ok; m=65 1.3e-3 ok; m=128 1.3e-3 ok; m=512 1.3e-3 ok;
+    Q8S W[1024, 3584] F32 raw matmul relative error: m=1 1.1e-6 ok; m=2 1.1e-6 ok; m=3 1.5e-6 ok; m=4 1.5e-6 ok; m=7 1.5e-6 ok; m=8 1.5e-6 ok; m=9 1.5e-6 ok; m=16 1.5e-6 ok; m=17 1.5e-6 ok; m=32 1.5e-6 ok; m=33 1.5e-6 ok; m=64 1.5e-6 ok; m=65 1.5e-6 ok; m=128 1.5e-6 ok; m=512 1.5e-6 ok;
+    Q8S W[1024, 3584] F16 raw matmul relative error: m=1 1.1e-3 ok; m=2 1.3e-3 ok; m=3 1.3e-3 ok; m=4 1.3e-3 ok; m=7 1.3e-3 ok; m=8 1.3e-3 ok; m=9 1.3e-3 ok; m=16 1.3e-3 ok; m=17 1.3e-3 ok; m=32 1.3e-3 ok; m=33 1.3e-3 ok; m=64 1.3e-3 ok; m=65 1.3e-3 ok; m=128 1.3e-3 ok; m=512 1.3e-3 ok;
+    Q8S W[1024, 4096] F32 raw matmul relative error: m=1 1.1e-6 ok; m=2 1.1e-6 ok; m=3 1.5e-6 ok; m=4 1.5e-6 ok; m=7 1.5e-6 ok; m=8 1.5e-6 ok; m=9 1.5e-6 ok; m=16 1.5e-6 ok; m=17 1.5e-6 ok; m=32 1.5e-6 ok; m=33 1.5e-6 ok; m=64 1.5e-6 ok; m=65 1.5e-6 ok; m=128 1.5e-6 ok; m=512 1.5e-6 ok;
+    Q8S W[1024, 4096] F16 raw matmul relative error: m=1 1.1e-3 ok; m=2 1.3e-3 ok; m=3 1.3e-3 ok; m=4 1.3e-3 ok; m=7 1.3e-3 ok; m=8 1.3e-3 ok; m=9 1.3e-3 ok; m=16 1.3e-3 ok; m=17 1.3e-3 ok; m=32 1.3e-3 ok; m=33 1.3e-3 ok; m=64 1.3e-3 ok; m=65 1.3e-3 ok; m=128 1.3e-3 ok; m=512 1.3e-3 ok;
+    Q8S W[1024, 6144] F32 raw matmul relative error: m=1 1.1e-6 ok; m=2 1.1e-6 ok; m=3 1.5e-6 ok; m=4 1.5e-6 ok; m=7 1.5e-6 ok; m=8 1.5e-6 ok; m=9 1.5e-6 ok; m=16 1.5e-6 ok; m=17 1.5e-6 ok; m=32 1.5e-6 ok; m=33 1.5e-6 ok; m=64 1.5e-6 ok; m=65 1.5e-6 ok; m=128 1.5e-6 ok; m=512 1.5e-6 ok;
+    Q8S W[1024, 6144] F16 raw matmul relative error: m=1 1.1e-3 ok; m=2 1.3e-3 ok; m=3 1.3e-3 ok; m=4 1.3e-3 ok; m=7 1.3e-3 ok; m=8 1.3e-3 ok; m=9 1.3e-3 ok; m=16 1.3e-3 ok; m=17 1.3e-3 ok; m=32 1.3e-3 ok; m=33 1.3e-3 ok; m=64 1.3e-3 ok; m=65 1.3e-3 ok; m=128 1.3e-3 ok; m=512 1.3e-3 ok;
+    Q8S: tile kernels of the raw products with several rows: {"F16 Cmma": 126, "F32 Register": 126}
+    Q8S: 0 of 252 raw products with several rows are wrong
+START 2026-12-24T15:15:19-05:00 packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight :: tracing-packed_cuda_kernels --ignored --exact packed_cuda_projections_match_the_dequantized_weight :: 
+STEP packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight rc=0 secs=16 gpu_peak_mib=408 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 14.89s
+    test packed_cuda_projections_match_the_dequantized_weight ... F32 matrix products on this device: F32
+    SKIP BF16 matrix products: this GPU has no BF16 tensor cores, and Burn 0.21 asks for them (docs/upstream/18)
+    Q4S: every shape, dtype and row count is right; largest relative error 9.613e-4, largest share of a limit 0.898
+    Q8S: every shape, dtype and row count is right; largest relative error 1.697e-3, largest share of a limit 0.923
+START 2026-12-24T15:15:35-05:00 packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels :: tracing-packed_cuda_kernels --ignored --exact packed_q4_q8_matmul_launches_quantized_cuda_kernels :: 
+STEP packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels rc=0 secs=2 gpu_peak_mib=344 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.02s
+    test packed_q4_q8_matmul_launches_quantized_cuda_kernels ... F32 matrix products on this device: F32
+    SKIP BF16 matrix products: this GPU has no BF16 tensor cores, and Burn 0.21 asks for them (docs/upstream/18)
+    Q4S F32 rows=1: packed launches=1, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Register,tiling_scheme:TilingScheme{tile_size:TileSize{m:1,n:8,k:8,},partition_size:PartitionSize{m:1,n:1,k:1,},stage_size:StageSize{m:2,n:16,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:B32,rhs:None,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:MainOnly,},hypercube_blueprint:HypercubeBlueprint{global_order:R
+    Q4S F32 rows=3: packed launches=3, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Register,tiling_scheme:TilingScheme{tile_size:TileSize{m:1,n:8,k:8,},partition_size:PartitionSize{m:1,n:1,k:1,},stage_size:StageSize{m:2,n:16,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:B32,rhs:None,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:MainOnly,},hypercube_blueprint:HypercubeBlueprint{global_order:R
+    Q4S F16 rows=1: packed launches=1, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Cmma,tiling_scheme:TilingScheme{tile_size:TileSize{m:8,n:32,k:16,},partition_size:PartitionSize{m:1,n:1,k:4,},stage_size:StageSize{m:1,n:1,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:None,rhs:None,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:MainOnly,},hypercube_blueprint:HypercubeBlueprint{global_order:Swi
+    Q4S F16 rows=3: packed launches=3, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Cmma,tiling_scheme:TilingScheme{tile_size:TileSize{m:8,n:32,k:16,},partition_size:PartitionSize{m:1,n:1,k:4,},stage_size:StageSize{m:1,n:1,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:None,rhs:None,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:MainOnly,},hypercube_blueprint:HypercubeBlueprint{global_order:Swi
+    Q8S F32 rows=1: packed launches=1, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Register,tiling_scheme:TilingScheme{tile_size:TileSize{m:1,n:4,k:4,},partition_size:PartitionSize{m:1,n:1,k:1,},stage_size:StageSize{m:2,n:16,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:B128,rhs:B128,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:MainOnly,},hypercube_blueprint:HypercubeBlueprint{global_order:
+    Q8S F32 rows=3: packed launches=1, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Register,tiling_scheme:TilingScheme{tile_size:TileSize{m:4,n:4,k:4,},partition_size:PartitionSize{m:2,n:2,k:2,},stage_size:StageSize{m:16,n:16,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:B32,rhs:B32,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:MainOnly,},hypercube_blueprint:HypercubeBlueprint{global_order:S
+    Q8S F16 rows=1: packed launches=1, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Cmma,tiling_scheme:TilingScheme{tile_size:TileSize{m:8,n:32,k:16,},partition_size:PartitionSize{m:1,n:1,k:4,},stage_size:StageSize{m:1,n:1,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:None,rhs:None,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:MainOnly,},hypercube_blueprint:HypercubeBlueprint{global_order:Swi
+    Q8S F16 rows=3: packed launches=1, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Cmma,tiling_scheme:TilingScheme{tile_size:TileSize{m:8,n:32,k:16,},partition_size:PartitionSize{m:1,n:1,k:4,},stage_size:StageSize{m:1,n:1,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:None,rhs:None,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:MainOnly,},hypercube_blueprint:HypercubeBlueprint{global_order:Swi
+GROUP half:smollm-135m:f16
+BINARY main-llama_family_artifacts sha256=0bb64f1894f16953bed42b20f3c6cecc0497e2ae746e836cec6733f87ed79c61
+START 2026-12-24T15:15:37-05:00 smollm-135m-f16--calibrate :: main-llama_family_artifacts --ignored --exact official_graphs_calibrate_the_half_precision_envelope :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723 TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-sdpa-7a50e44
+STEP smollm-135m-f16--calibrate rc=0 secs=2 gpu_peak_mib=0 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.25s
+    test official_graphs_calibrate_the_half_precision_envelope ... /project/transformers-validation/references/T9/SmolLM-135M-1d461723 (Float32): reference.json SHA-256 3d3235dc28250bf45284bcf16cb8525db6b1f800f7ec700286909e4afea05010
+    decode truth: reference.json SHA-256 3e765467b7fb41699cf0a7191b8683265799acff219d2999c46165372519e01f, 32 rows from position 5
+    prompt 0 (5 tokens): official cpu-eager max |Δ| = 1.2596797943115234e-1 at row 0, token 38171, mean |Δ| = 1.8751589034967105e-2
+    prompt 0 (5 tokens): official cpu-sdpa max |Δ| = 1.2596797943115234e-1 at row 0, token 38171, mean |Δ| = 1.739895431161278e-2
+    prompt 0 (5 tokens): official mps-eager max |Δ| = 2.7783203125e-1 at row 0, token 23309, mean |Δ| = 2.0615269525622922e-2
+    prompt 0 (5 tokens): official mps-sdpa max |Δ| = 2.7783203125e-1 at row 0, token 23309, mean |Δ| = 2.2637435556103615e-2
+    prompt 0 (5 tokens): envelope max 2.7783203125e-1, mean 2.2637435556103615e-2; bounds max 4.72314453125e-1, mean 3.8483640445376145e-2
+    prompt 1 (18 tokens): official cpu-eager max |Δ| = 2.2113466262817383e-1 at row 0, token 45473, mean |Δ| = 1.1734840582612602e-2
+    prompt 1 (18 tokens): official cpu-sdpa max |Δ| = 2.2113466262817383e-1 at row 0, token 45473, mean |Δ| = 1.2038623497337586e-2
+    prompt 1 (18 tokens): official mps-eager max |Δ| = 1.6149187088012695e-1 at row 0, token 35535, mean |Δ| = 9.733252286303616e-3
+    prompt 1 (18 tokens): official mps-sdpa max |Δ| = 1.6149187088012695e-1 at row 0, token 35535, mean |Δ| = 1.0890817142027102e-2
+    prompt 1 (18 tokens): envelope max 2.2113466262817383e-1, mean 1.2038623497337586e-2; bounds max 3.759289264678955e-1, mean 2.0465659945473894e-2
+    prompt 2 (8 tokens): official cpu-eager max |Δ| = 1.8513965606689453e-1 at row 0, token 34, mean |Δ| = 1.501945707539537e-2
+    prompt 2 (8 tokens): official cpu-sdpa max |Δ| = 1.8513965606689453e-1 at row 0, token 34, mean |Δ| = 2.5780370021533383e-2
+    prompt 2 (8 tokens): official mps-eager max |Δ| = 2.6979827880859375e-1 at row 0, token 43558, mean |Δ| = 2.1685892074472263e-2
+    prompt 2 (8 tokens): official mps-sdpa max |Δ| = 2.6979827880859375e-1 at row 0, token 43558, mean |Δ| = 2.245476347261745e-2
+    prompt 2 (8 tokens): envelope max 2.6979827880859375e-1, mean 2.5780370021533383e-2; bounds max 4.5865707397460936e-1, mean 4.382662903660675e-2
+    decode rows (cached): official cpu-eager max |Δ| = 6.363296508789063e-2 at row 14, token 31034, mean |Δ| = 1.0843603763615673e-2
+    decode rows (cached): official cpu-sdpa max |Δ| = 6.984424591064453e-2 at row 24, token 38099, mean |Δ| = 1.0795506318200296e-2
+    decode rows (cached): official mps-eager max |Δ| = 9.620475769042969e-2 at row 7, token 29780, mean |Δ| = 1.2236476171755481e-2
+    decode rows (cached): official mps-sdpa max |Δ| = 6.412196159362793e-2 at row 24, token 3454, mean |Δ| = 1.0284487148663566e-2
+    decode rows (cached): envelope max 9.620475769042969e-2, mean 1.2236476171755481e-2; bounds max 1.6354808807373047e-1, mean 2.0802009491984318e-2
+    decode rows (stateless): official cpu-eager max |Δ| = 6.789588928222656e-2 at row 13, token 2979, mean |Δ| = 1.0703677948883139e-2
+    decode rows (stateless): official cpu-sdpa max |Δ| = 6.312894821166992e-2 at row 7, token 2338, mean |Δ| = 1.0449702341807157e-2
+    decode rows (stateless): official mps-eager max |Δ| = 6.122145429253578e-2 at row 14, token 3307, mean |Δ| = 8.980618662796282e-3
+    decode rows (stateless): official mps-sdpa max |Δ| = 6.339550018310547e-2 at row 14, token 9555, mean |Δ| = 1.0150979580342384e-2
+    decode rows (stateless): envelope max 9.620475769042969e-2, mean 1.2236476171755481e-2; bounds max 1.6354808807373047e-1, mean 2.0802009491984318e-2
+    prompt 1 decoded after a 4-token prefill: official cpu-eager max |Δ| = 2.2113466262817383e-1 at row 0, token 45473, mean |Δ| = 1.0992388969701202e-2
+    prompt 1 decoded after a 4-token prefill: official cpu-sdpa max |Δ| = 2.2113466262817383e-1 at row 0, token 45473, mean |Δ| = 1.1273019772354802e-2
+    prompt 1 decoded after a 4-token prefill: official mps-eager max |Δ| = 1.5367937088012695e-1 at row 0, token 35535, mean |Δ| = 1.4434576489628322e-2
+    prompt 1 decoded after a 4-token prefill: official mps-sdpa max |Δ| = 1.5367937088012695e-1 at row 0, token 35535, mean |Δ| = 1.2261323053170018e-2
+    prompt 1 decoded after a 4-token prefill: envelope max 2.2113466262817383e-1, mean 1.4434576489628322e-2; bounds max 3.759289264678955e-1, mean 2.4538780032368146e-2
+    greedy: threshold 9.4462890625e-1; 13 of 32 steps decisive [0, 3, 6, 7, 9, 10, 15, 16, 18, 20, 22, 27, 30]
+START 2026-12-24T15:15:39-05:00 smollm-135m-f16--leave-one-out :: main-llama_family_artifacts --ignored --exact official_graphs_admit_each_other_leave_one_out :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723 TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-sdpa-7a50e44
+STEP smollm-135m-f16--leave-one-out rc=0 secs=1 gpu_peak_mib=0 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.54s
+    decode rows: official cpu-eager leave-one-out max ratio 0.7057 (slack 1.7), mean ratio 0.8862 (slack 1.7)
+    decode rows: official cpu-sdpa leave-one-out max ratio 0.7260 (slack 1.7), mean ratio 0.8822 (slack 1.7)
+    decode rows: official mps-eager leave-one-out max ratio 1.3774 (slack 1.7), mean ratio 1.1285 (slack 1.7)
+    decode rows: official mps-sdpa leave-one-out max ratio 0.6665 (slack 1.7), mean ratio 0.8405 (slack 1.7)
+    prompt 1 decoded rows: official cpu-eager leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 0.7615 (slack 1.7)
+    prompt 1 decoded rows: official cpu-sdpa leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 0.7810 (slack 1.7)
+    prompt 1 decoded rows: official mps-eager leave-one-out max ratio 0.6950 (slack 1.7), mean ratio 1.1772 (slack 1.7)
+    prompt 1 decoded rows: official mps-sdpa leave-one-out max ratio 0.6950 (slack 1.7), mean ratio 0.8494 (slack 1.7)
+START 2026-12-24T15:15:40-05:00 smollm-135m-f16--prompt :: main-llama_family_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723 TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-sdpa-7a50e44
+STEP smollm-135m-f16--prompt rc=0 secs=11 gpu_peak_mib=730 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 9.65s
+    test cuda::cuda_prompt_logits_match_the_reference ... F16 bounds of prompt 0: max 4.72314453125e-1, mean 3.8483640445376145e-2 (1.7 and 1.7 times the official envelope 2.7783203125e-1, 2.2637435556103615e-2)
+    F16 bounds of prompt 1: max 3.759289264678955e-1, mean 2.0465659945473894e-2 (1.7 and 1.7 times the official envelope 2.2113466262817383e-1, 1.2038623497337586e-2)
+    F16 bounds of prompt 2: max 4.5865707397460936e-1, mean 4.382662903660675e-2 (1.7 and 1.7 times the official envelope 2.6979827880859375e-1, 2.5780370021533383e-2)
+    F16 bounds of decode rows: max 1.6354808807373047e-1, mean 2.0802009491984318e-2 (1.7 and 1.7 times the official envelope 9.620475769042969e-2, 1.2236476171755481e-2)
+    F16 bounds of prompt 1 decoded rows: max 3.759289264678955e-1, mean 2.4538780032368146e-2 (1.7 and 1.7 times the official envelope 2.2113466262817383e-1, 1.4434576489628322e-2)
+    F32 matrix products use F32 inputs; the F16 run is judged by the official envelope, greedy steps at 4.7231445e-1
+    prompt 0: 5 tokens, max |Δ| = 3.6376953125e-1 at position 0 (bound 4.72314453125e-1), mean |Δ| = 3.701120859416814e-2 (bound 3.8483640445376145e-2)
+    prompt 1: 18 tokens, max |Δ| = 1.5863466262817383e-1 at position 0 (bound 3.759289264678955e-1), mean |Δ| = 1.2778662402226457e-2 (bound 2.0465659945473894e-2)
+    prompt 2: 8 tokens, max |Δ| = 2.8108787536621094e-1 at position 0 (bound 4.5865707397460936e-1), mean |Δ| = 2.3093683304984607e-2 (bound 4.382662903660675e-2)
+START 2026-12-24T15:15:51-05:00 smollm-135m-f16--batched :: main-llama_family_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723 TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-sdpa-7a50e44
+STEP smollm-135m-f16--batched rc=0 secs=11 gpu_peak_mib=666 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 11.01s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F16 bounds of prompt 0: max 4.72314453125e-1, mean 3.8483640445376145e-2 (1.7 and 1.7 times the official envelope 2.7783203125e-1, 2.2637435556103615e-2)
+    F16 bounds of prompt 1: max 3.759289264678955e-1, mean 2.0465659945473894e-2 (1.7 and 1.7 times the official envelope 2.2113466262817383e-1, 1.2038623497337586e-2)
+    F16 bounds of prompt 2: max 4.5865707397460936e-1, mean 4.382662903660675e-2 (1.7 and 1.7 times the official envelope 2.6979827880859375e-1, 2.5780370021533383e-2)
+    F16 bounds of decode rows: max 1.6354808807373047e-1, mean 2.0802009491984318e-2 (1.7 and 1.7 times the official envelope 9.620475769042969e-2, 1.2236476171755481e-2)
+    F16 bounds of prompt 1 decoded rows: max 3.759289264678955e-1, mean 2.4538780032368146e-2 (1.7 and 1.7 times the official envelope 2.2113466262817383e-1, 1.4434576489628322e-2)
+    F32 matrix products use F32 inputs; the F16 run is judged by the official envelope, greedy steps at 4.7231445e-1
+    batched row 0: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 0: max |Δ| = 4.8628807067871094e-2 to the reference (bound 4.72314453125e-1)
+    batched row 1: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 1: max |Δ| = 3.394097089767456e-2 to the reference (bound 3.759289264678955e-1)
+    batched row 2: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 2: max |Δ| = 4.0246784687042236e-2 to the reference (bound 4.5865707397460936e-1)
+START 2026-12-24T15:16:02-05:00 smollm-135m-f16--greedy :: main-llama_family_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723 TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-sdpa-7a50e44
+STEP smollm-135m-f16--greedy rc=0 secs=16 gpu_peak_mib=730 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 15.44s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F16 bounds of prompt 0: max 4.72314453125e-1, mean 3.8483640445376145e-2 (1.7 and 1.7 times the official envelope 2.7783203125e-1, 2.2637435556103615e-2)
+    F16 bounds of prompt 1: max 3.759289264678955e-1, mean 2.0465659945473894e-2 (1.7 and 1.7 times the official envelope 2.2113466262817383e-1, 1.2038623497337586e-2)
+    F16 bounds of prompt 2: max 4.5865707397460936e-1, mean 4.382662903660675e-2 (1.7 and 1.7 times the official envelope 2.6979827880859375e-1, 2.5780370021533383e-2)
+    F16 bounds of decode rows: max 1.6354808807373047e-1, mean 2.0802009491984318e-2 (1.7 and 1.7 times the official envelope 9.620475769042969e-2, 1.2236476171755481e-2)
+    F16 bounds of prompt 1 decoded rows: max 3.759289264678955e-1, mean 2.4538780032368146e-2 (1.7 and 1.7 times the official envelope 2.2113466262817383e-1, 1.4434576489628322e-2)
+    F32 matrix products use F32 inputs; the F16 run is judged by the official envelope, greedy steps at 4.7231445e-1
+    cached prefill: max |Δ| = 4.8628807067871094e-2 to the reference (bound 4.72314453125e-1)
+    cached prefill: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    greedy: greedy step 1: margin 4.6289444e-2 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 2: margin 1.4892101e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 4: margin 8.120594e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 5: margin 4.286003e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 8: margin 2.9800224e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 11: margin 6.684399e-2 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 12: margin 4.2426682e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 13: margin 5.978203e-2 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 14: margin 1.7164993e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 17: margin 8.5243225e-2 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 19: margin 2.2338295e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 21: margin 6.729698e-2 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 23: margin 5.201702e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 24: margin 6.178827e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 25: margin 7.8193283e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 26: margin 7.1063995e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 28: margin 3.4109116e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 29: margin 3.1811523e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: greedy step 31: margin 1.2944603e-1 is a tie at tolerance 4.7231445e-1; skipped
+    greedy: 13 of 32 greedy tokens decisive and matching (smallest decisive margin 9.7571754e-1), 19 ties skipped
+    cached decode (cached rows): 32 rows from position 5, max |Δ| = 5.162692070007324e-2 at step 24 (bound 1.6354808807373047e-1), mean |Δ| = 1.1049113598787874e-2 (bound 2.0802009491984318e-2) to the decode truth
+    cached decode (stateless rows): 32 rows from position 5, max |Δ| = 5.162692070007324e-2 at step 24 (bound 1.6354808807373047e-1), mean |Δ| = 1.1049113598787874e-2 (bound 2.0802009491984318e-2) to the decode truth
+    cached decode: cached-versus-stateless gap max |Δ| = 0e0 at step 0 (diagnostic only; at most 3.2709617614746095e-1 through the decode truth)
+    prompt 1 decoded after a 4-token prefill: 18 tokens, max |Δ| = 1.5863466262817383e-1 at position 0 (bound 3.759289264678955e-1), mean |Δ| = 1.2643909944095446e-2 (bound 2.4538780032368146e-2)
+GROUP qwen35
+BINARY main-qwen35_cuda sha256=08edd4ec952a4f87b56516989698c72456192c5637c82468c0f375ae0693d8c8
+START 2026-12-24T15:16:18-05:00 qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache :: main-qwen35_cuda --ignored --exact cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache :: TRANSFORMERS_QWEN35_DIR=/project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 TRANSFORMERS_QWEN35_REFERENCE_DIR=/project/transformers-validation/references/acceptance
+STEP qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache rc=0 secs=287 gpu_peak_mib=1724 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 286.06s
+    test cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache ... q8 for Flex-F32: tensors=186, payload_bytes=528715776, artifact_bytes=528849013
+    q8 CUDA/F16 stateless against Flex/F32 cached rows: lowest cosine 0.999998911 over 9 rows
+    q8 CUDA/F16 cached against Flex/F32 cached rows: lowest cosine 0.999998911 over 9 rows
+    q8 CUDA/F16 cached against CUDA/F16 stateless rows: lowest cosine 0.999999010 over 9 rows
+    q8: against the official unquantized F16 rows (quantization loss, not a gate): lowest cosine 0.999861, equal greedy decisions 9 of 9
+    q4 CUDA/F16 stateless against Flex/F32 cached rows: lowest cosine 0.999998736 over 9 rows
+    q4 CUDA/F16 cached against Flex/F32 cached rows: lowest cosine 0.999998736 over 9 rows
+    q4 CUDA/F16 cached against CUDA/F16 stateless rows: lowest cosine 0.999998912 over 9 rows
+    q4: against the official unquantized F16 rows (quantization loss, not a gate): lowest cosine 0.949893, equal greedy decisions 7 of 9
+START 2026-12-24T15:21:05-05:00 qwen3.5-0.8b--cuda_padded_batch_matches_independent_prefill_decode_and_generation :: main-qwen35_cuda --ignored --exact cuda_padded_batch_matches_independent_prefill_decode_and_generation :: TRANSFORMERS_QWEN35_DIR=/project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 TRANSFORMERS_QWEN35_REFERENCE_DIR=/project/transformers-validation/references/acceptance
+STEP qwen3.5-0.8b--cuda_padded_batch_matches_independent_prefill_decode_and_generation rc=0 secs=54 gpu_peak_mib=2044 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 53.21s
+START 2026-12-24T15:21:59-05:00 qwen3.5-0.8b--cuda_public_chat_generation_matches_official_32_tokens :: main-qwen35_cuda --ignored --exact cuda_public_chat_generation_matches_official_32_tokens :: TRANSFORMERS_QWEN35_DIR=/project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 TRANSFORMERS_QWEN35_REFERENCE_DIR=/project/transformers-validation/references/acceptance
+STEP qwen3.5-0.8b--cuda_public_chat_generation_matches_official_32_tokens rc=0 secs=40 gpu_peak_mib=1818 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 39.39s
+EXIT status=0 end=2026-12-24T15:22:39-05:00
