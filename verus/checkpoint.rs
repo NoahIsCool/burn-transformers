@@ -94,11 +94,9 @@
 //!
 //! # What a checkpoint offers
 //!
-//! - `src/checkpoint/namespace/sightings.rs`: `observe` adds one tensor name to the flags
-//!   for the two language layouts, so that a pass over all names, in any order, ends with
-//!   exactly the layouts that occur (`lemma_nothing_seen`, `lemma_observe_extends`);
-//!   `verdict` decides for a layout exactly when it occurred alone and tells a checkpoint
-//!   with neither from one with both;
+//! - `src/checkpoint/namespace/sightings.rs`: `layout_of` reads every tensor name and
+//!   decides for one of the two language layouts exactly when some name belongs to it and
+//!   none to the other, and it tells a checkpoint with neither from one with both;
 //! - `src/checkpoint/budget/offer.rs`: `offered_sources` is the number of tensors plus
 //!   aliases, limited to `usize::MAX`, and the limit never changes whether a requirement
 //!   is met (`lemma_the_limit_never_changes_a_verdict`);
