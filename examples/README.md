@@ -61,7 +61,8 @@ ablates and restores them, inserts an adapter, and allows future tokens through
 attention. It then runs one family-generic experiment, written once against
 the `HookedModel` and `StagedModel` traits (an activation cache of every point,
 a residual ablation, and staged clean-to-corrupted patching), on a modular
-decoder, GPT-2, and a Llama-family model selected by `AutoCausalLm`.
+decoder, GPT-2, and a Llama-family model selected by `AutoCausalLm`. Last, it
+steers the Llama-family model while that model generates text with its cache.
 [qwen_prefix.rs](qwen_prefix.rs) demonstrates block selection and optional
 local weight loading. Their random task outputs are not learned results.
 

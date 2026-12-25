@@ -70,7 +70,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Tokenizers** need the `tokenizers` feature.
 
 `loaded` implements `HookedModel` and `StagedModel`, so pass it straight to your
-experiments. `loaded.model()` is the model itself, which `generate_causal` takes.
+experiments. `loaded.model()` is the model itself, which `generate_causal` and
+`generate_causal_with_hooks` take.
 
 ## Generating
 

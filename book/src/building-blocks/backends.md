@@ -17,7 +17,7 @@ type CpuTraining = Autodiff<Cpu>;
 | Backend | Cargo feature | Type | Status |
 | --- | --- | --- | --- |
 | CPU | `flex` (default) | `Flex<f32, i32>` | The reference for all ordinary tests |
-| Apple GPU | `metal` | `burn::backend::Metal` | Used for the recorded GPU results |
+| Apple GPU | `metal` | `burn::backend::Metal` | Used for most recorded GPU results |
 | NVIDIA GPU | `cuda` | `burn::backend::Cuda` | [First recorded runs](#nvidia-gpus); no checkpoint supported |
 | AMD GPU | `rocm` | `burn::backend::Rocm` | Compiles; never run |
 
@@ -31,8 +31,14 @@ testing, and with Burn 0.21 it computes some models incorrectly. Use `flex`.
   `/usr/local/cuda/include`).
 - **BF16 weights need an Ampere GPU or newer** (compute capability 8.0). Load F32 or F16
   on older ones.
+- **F32 is less exact on Ampere and newer.** Burn 0.21 rounds the inputs of F32 matrix
+  products to 11 significant bits there. In the recorded runs, logits were off by up to
+  0.27, against less than 0.0002 on a V100. Where small differences matter, such as the
+  effect of one attention head, use the CPU backend.
 - **Results so far:** nine checkpoints were checked on an L40S, a V100, or both. All F32
-  checks passed. Four checks with 16-bit weights failed. The
+  checks passed, on the L40S within wider limits. FLAN-T5 small's passed only on the
+  V100, because it does not accept that rounding. Four checks with 16-bit weights
+  failed. The
   [record](https://github.com/NoahIsCool/burn-transformers/blob/main/RELEASE_GATES.md#cuda-campaign-december-24)
   explains each failure.
 
