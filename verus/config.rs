@@ -72,13 +72,32 @@
 //!   under both `mscale` conventions, the first key that this leaves unread, and
 //!   when the softmax reads `mscale_all_dim`;
 //! * `mapping_shape`: an object holds one mapping per layer type exactly when it
-//!   has entries and all of them are objects.
+//!   has entries and all of them are objects;
 //!
-//! Not proved here: serde decoding, floating-point checks (theta, factors, and
-//! the partial rotary product, whose verdicts `rotary_width` takes as inputs),
-//! the string-keyed per-layer-type lookups, and the `ConfigError`/`Error`
-//! construction in the callers, which the unit tests in
-//! `src/models/config_tests.rs` and `src/models/config/*_tests.rs` cover.
+//! and to `src/architecture/spec/choices.rs`, the decisions about a modular
+//! `DecoderSpec` or `Seq2SeqSpec`, which also comes from a file:
+//!
+//! * `option_fault`: the attention options are accepted exactly when none of
+//!   four rules is violated, and otherwise the first violated one is reported.
+//!   An accepted full-width norm has a norm to widen, an accepted SiLU gate has
+//!   a gate, and learned sinks have no soft cap beside them
+//!   (`lemma_accepted_options_take_effect`), so no option is silently ignored;
+//! * `gate_choice` and `ScoreScale::grouped_query_scale`: the output gate and
+//!   the softmax multiplier that a layer is built with. Only the legacy `Auto`
+//!   scale depends on the position encoding
+//!   (`lemma_stated_scales_ignore_the_position`);
+//! * `matrix_fits`: exactly when `usize` counts the elements of a matrix;
+//! * `stack_pair_fault`: an encoder and a decoder form one model exactly when
+//!   the encoder has no final soft cap and both have the same residual width,
+//!   the soft cap being reported first.
+//!
+//! Not proved here: serde decoding, floating-point checks (theta, factors, the
+//! partial rotary product, and the soft cap, whose verdicts `rotary_width` and
+//! `option_fault` take as inputs), the string-keyed per-layer-type lookups, and
+//! the `ConfigError`/`Error` construction in the callers, which the unit tests
+//! in `src/models/config_tests.rs`, `src/models/config/*_tests.rs`, and
+//! `src/architecture/spec_tests.rs` cover. The integer rules of a specification
+//! (`src/architecture/constraints.rs`) are verified by `verus/experiment.rs`.
 //!
 //! See `verus/README.md` for the method, toolchain, and command.
 
@@ -103,3 +122,6 @@ pub mod models {
 
 #[path = "../src/models/config/rope/rules.rs"]
 pub mod rope_rules;
+
+#[path = "../src/architecture/spec/choices.rs"]
+pub mod spec_choices;

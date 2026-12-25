@@ -44,7 +44,9 @@
 //! paths, and the modular models build their modules from the very same
 //! translations, so a spec that validates can be constructed. A property test
 //! checks validation against direct construction of each component in both
-//! directions.
+//! directions. The integer rules ([`super::constraints`]) and the rules for
+//! options that depend on one another (the private `choices` module) are
+//! verified by Verus: no accepted option is silently ignored.
 //!
 //! `validate` checks that a spec is well formed. One well-formed variant,
 //! [`ResidualTopology::Gated`], is describable but not executable by the
@@ -66,6 +68,13 @@
 //! | multi-token-prediction heads | Qwen3.5, Nemotron-H |
 //! | a learned residual gate ([`ResidualTopology::Gated`]) | none; its gate is unspecified |
 
+mod choices;
+
+pub use self::choices::ScoreScale;
+use self::choices::{
+    GateChoice, OptionFacts, OptionFault, StackPairFault, gate_choice, matrix_fits, option_fault,
+    stack_pair_fault,
+};
 use super::constraints::{
     ExpertCheck, HeadCheck, MlaCheck, StackCheck, attention_heads, cross_projection_fits,
     delta_net_heads, expert_counts, mamba2_dimensions, mla_dimensions, mla_qk_head_dim,
@@ -461,34 +470,6 @@ fn rope_error_field(error: &RopeConfigError) -> &'static str {
 // Attention
 // ---------------------------------------------------------------------------
 
-/// Multiplier `s` applied to query-key dot products before the softmax.
-///
-/// Attention computes `softmax(s * q.k + bias)`. The Transformer convention is
-/// `s = 1/sqrt(d_qk)`; T5 uses `s = 1` and folds `1/sqrt(d)` into its query
-/// initialization; Gemma uses `query_pre_attn_scalar^(-1/2)`; DeepSeek YaRN
-/// multiplies `1/sqrt(d_qk)` by `mscale^2`. Making the choice explicit keeps a
-/// position-encoding experiment from silently changing the softmax temperature.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ScoreScale {
-    /// The legacy inference, kept so earlier serialized specs build unchanged.
-    ///
-    /// Grouped-query attention uses `s = 1` with [`PositionEncodingSpec::T5RelativeBias`]
-    /// and `1/sqrt(head_dim)` otherwise; MLA always uses `1/sqrt(d_qk)`.
-    /// Prefer an explicit variant in new specs.
-    #[default]
-    Auto,
-    /// `s = 1/sqrt(d_qk)`, where `d_qk` is the query-key width per head.
-    InverseSqrtHeadDim,
-    /// `s = 1`: raw dot products, as in T5 and mT5.
-    Unscaled,
-    /// An explicit finite positive multiplier.
-    Fixed {
-        /// The multiplier `s`.
-        value: f64,
-    },
-}
-
 impl ScoreScale {
     /// Rejects a non-positive or non-finite fixed multiplier.
     pub fn validate(self, field: &str) -> Result<()> {
@@ -500,20 +481,6 @@ impl ScoreScale {
                 ))
             }
             _ => Ok(()),
-        }
-    }
-
-    /// Returns the grouped-query `scale` override; `None` keeps the kernel's `1/sqrt(head_dim)`.
-    ///
-    /// `t5_relative_bias` resolves [`Self::Auto`] to the legacy unscaled logits.
-    /// Returning `None` for the conventional scale preserves fused-kernel eligibility.
-    #[must_use]
-    pub const fn grouped_query_scale(self, t5_relative_bias: bool) -> Option<f64> {
-        match self {
-            Self::Auto if t5_relative_bias => Some(1.0),
-            Self::Auto | Self::InverseSqrtHeadDim => None,
-            Self::Unscaled => Some(1.0),
-            Self::Fixed { value } => Some(value),
         }
     }
 
@@ -608,40 +575,43 @@ impl AttentionOptions {
     /// without `output_gate`, would be silently ignored, so both are errors.
     /// Learned sinks with a soft cap are rejected here, at the spec level:
     /// the shared kernel accepts that pair only under an eager precision mode
-    /// that modular construction never selects.
+    /// that modular construction never selects. The Verus-verified
+    /// [`option_fault`] finds the first of these.
     fn validate_against(&self, attention: &AttentionSpec, field: &str) -> Result<()> {
         self.connectivity.validate().map_err(|error| {
             Error::configuration(format!("{field}.connectivity"), reason_of(error))
         })?;
         self.score_scale.validate(&format!("{field}.score_scale"))?;
-        if self
-            .logit_softcap
-            .is_some_and(|cap| !(cap.is_finite() && cap > 0.0))
-        {
-            return Err(Error::configuration(
-                format!("{field}.logit_softcap"),
+        let fault = option_fault(OptionFacts {
+            softcap: self.logit_softcap.is_some(),
+            softcap_in_range: self
+                .logit_softcap
+                .is_some_and(|cap| cap.is_finite() && cap > 0.0),
+            sinks: self.attention_sinks,
+            full_width_norm: self.query_key_norm_scope == QueryKeyNormScope::FullWidth,
+            query_key_norm: attention.query_key_norm,
+            silu_gate: self.output_gate_activation == OutputGateActivation::Silu,
+            output_gate: attention.output_gate,
+        });
+        let (option, reason) = match fault {
+            None => return Ok(()),
+            Some(OptionFault::SoftcapRange) => (
+                "logit_softcap",
                 "must be finite and greater than zero when present",
-            ));
-        }
-        if self.attention_sinks && self.logit_softcap.is_some() {
-            return Err(Error::configuration(
-                format!("{field}.attention_sinks"),
+            ),
+            Some(OptionFault::CappedSinks) => (
+                "attention_sinks",
                 "modular attention cannot combine learned sinks with a logit soft cap: its backend-default kernels would also cap the sink logit",
-            ));
-        }
-        if self.query_key_norm_scope == QueryKeyNormScope::FullWidth && !attention.query_key_norm {
-            return Err(Error::configuration(
-                format!("{field}.query_key_norm_scope"),
+            ),
+            Some(OptionFault::UnusedNormScope) => (
+                "query_key_norm_scope",
                 "a full-width scope requires query_key_norm",
-            ));
-        }
-        if self.output_gate_activation == OutputGateActivation::Silu && !attention.output_gate {
-            return Err(Error::configuration(
-                format!("{field}.output_gate_activation"),
-                "a SiLU gate requires output_gate",
-            ));
-        }
-        Ok(())
+            ),
+            Some(OptionFault::UnusedGateActivation) => {
+                ("output_gate_activation", "a SiLU gate requires output_gate")
+            }
+        };
+        Err(Error::configuration(format!("{field}.{option}"), reason))
     }
 }
 
@@ -736,10 +706,11 @@ impl AttentionSpec {
             config = config.with_query_key_norm(norm.epsilon(), options.query_key_norm_scope);
             config.query_key_norm_zero_centered = norm.is_zero_centered();
         }
-        config.output_gate = match (self.output_gate, options.output_gate_activation) {
-            (false, _) => AttentionOutputGate::None,
-            (true, OutputGateActivation::Sigmoid) => AttentionOutputGate::Sigmoid,
-            (true, OutputGateActivation::Silu) => AttentionOutputGate::Silu,
+        let silu = options.output_gate_activation == OutputGateActivation::Silu;
+        config.output_gate = match gate_choice(self.output_gate, silu) {
+            GateChoice::None => AttentionOutputGate::None,
+            GateChoice::Sigmoid => AttentionOutputGate::Sigmoid,
+            GateChoice::Silu => AttentionOutputGate::Silu,
         };
         config.scale = options
             .score_scale
@@ -1472,17 +1443,37 @@ impl FeedForwardSpec {
     }
 
     /// Validates this feed-forward operation as built inside a stack of `hidden_size` channels.
+    ///
+    /// The shared sparse configuration bounds its own matrices; the dense
+    /// projections are bounded here, after the shared checks of their widths.
     fn validate_in_block(&self, field: &str, hidden_size: usize) -> Result<()> {
+        let projections_fit = |intermediate_size: usize| {
+            if matrix_fits(hidden_size, intermediate_size) {
+                return Ok(());
+            }
+            Err(Error::configuration(
+                format!("{field}.intermediate_size"),
+                format!(
+                    "a projection of {hidden_size} by {intermediate_size} has more elements than usize counts"
+                ),
+            ))
+        };
         match self {
             Self::Dense(spec) | Self::Ungated(spec) if spec.intermediate_size == 0 => Err(
                 Error::configuration(format!("{field}.intermediate_size"), "must be non-zero"),
             ),
-            Self::Dense(spec) => GatedFeedForwardConfig::new(hidden_size, spec.intermediate_size)
-                .validate()
-                .map_err(|error| nested(field, error)),
-            Self::Ungated(spec) => DenseFeedForwardConfig::new(hidden_size, spec.intermediate_size)
-                .validate()
-                .map_err(|error| nested(field, error)),
+            Self::Dense(spec) => {
+                GatedFeedForwardConfig::new(hidden_size, spec.intermediate_size)
+                    .validate()
+                    .map_err(|error| nested(field, error))?;
+                projections_fit(spec.intermediate_size)
+            }
+            Self::Ungated(spec) => {
+                DenseFeedForwardConfig::new(hidden_size, spec.intermediate_size)
+                    .validate()
+                    .map_err(|error| nested(field, error))?;
+                projections_fit(spec.intermediate_size)
+            }
             Self::ClampedSwiGlu(spec) => {
                 if spec.intermediate_size == 0 {
                     return Err(Error::configuration(
@@ -1495,7 +1486,8 @@ impl FeedForwardSpec {
                 })?;
                 GatedFeedForwardConfig::new(hidden_size, spec.intermediate_size)
                     .validate()
-                    .map_err(|error| nested(field, error))
+                    .map_err(|error| nested(field, error))?;
+                projections_fit(spec.intermediate_size)
             }
             Self::MixtureOfExperts(spec) => spec.validate_in_block(field, hidden_size),
             Self::ClampedMixtureOfExperts {
@@ -1732,6 +1724,11 @@ pub struct DecoderSpec {
 
 impl DecoderSpec {
     /// Validates global dimensions, the readout multipliers, and every layer specification.
+    ///
+    /// The embedding table is checked last. Like every attention and
+    /// feed-forward projection of the layers, it must have no more elements
+    /// than `usize` counts; Burn creates parameters lazily, so a larger table
+    /// would fail only when it is first read.
     pub fn validate(&self) -> Result<()> {
         let failure = match stack_dimensions(
             self.vocabulary_size,
@@ -1762,6 +1759,15 @@ impl DecoderSpec {
         }
         for (index, layer) in self.layers.iter().enumerate() {
             layer.validate_at(&format!("layers[{index}]"), self.hidden_size)?;
+        }
+        if !matrix_fits(self.vocabulary_size, self.hidden_size) {
+            return Err(Error::configuration(
+                "vocabulary_size",
+                format!(
+                    "the embedding matrix of {} rows and {} columns has more elements than usize counts",
+                    self.vocabulary_size, self.hidden_size
+                ),
+            ));
         }
         Ok(())
     }
@@ -1798,17 +1804,25 @@ impl Seq2SeqSpec {
     pub fn validate(&self) -> Result<()> {
         self.encoder.validate()?;
         self.decoder.validate()?;
-        if self.encoder.final_logit_softcap.is_some() {
-            return Err(Error::configuration(
-                "encoder.final_logit_softcap",
-                "the encoder stack has no vocabulary readout; cap the decoder's logits instead",
-            ));
-        }
-        if self.encoder.hidden_size != self.decoder.hidden_size {
-            return Err(Error::configuration(
-                "decoder.hidden_size",
-                "must equal encoder.hidden_size",
-            ));
+        let fault = stack_pair_fault(
+            self.encoder.final_logit_softcap.is_some(),
+            self.encoder.hidden_size,
+            self.decoder.hidden_size,
+        );
+        match fault {
+            Some(StackPairFault::CappedEncoder) => {
+                return Err(Error::configuration(
+                    "encoder.final_logit_softcap",
+                    "the encoder stack has no vocabulary readout; cap the decoder's logits instead",
+                ));
+            }
+            Some(StackPairFault::WidthMismatch) => {
+                return Err(Error::configuration(
+                    "decoder.hidden_size",
+                    "must equal encoder.hidden_size",
+                ));
+            }
+            None => {}
         }
         self.cross_attention().validate_fields(
             "cross_attention",

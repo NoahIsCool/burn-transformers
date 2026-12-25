@@ -680,6 +680,49 @@ fn decoder_validation_checks_projection_sizes_at_the_residual_width() {
     assert_configuration_field(spec.validate(), "layers[0].mixer.attention");
 }
 
+/// Tables and dense projections are accepted up to the last matrix that `usize` counts.
+///
+/// Burn creates parameters lazily, so a larger one used to pass validation and
+/// failed only when the parameter was first read.
+#[test]
+fn unrepresentable_matrices_are_rejected_at_their_field() {
+    let vocabulary = |vocabulary_size| DecoderSpec {
+        vocabulary_size,
+        ..decoder()
+    };
+    // The fixture's residual stream has 32 channels.
+    let last = usize::MAX / 32;
+    vocabulary(last).validate().unwrap();
+    assert_configuration_field(vocabulary(last + 1).validate(), "vocabulary_size");
+
+    let widths = |intermediate_size| DenseFeedForwardSpec {
+        intermediate_size,
+        activation: Activation::Silu,
+        bias: false,
+    };
+    let clamped = |intermediate_size| ClampedSwiGluSpec {
+        intermediate_size,
+        bias: false,
+        limit: 7.0,
+        alpha: 1.0,
+        up_offset: 0.0,
+    };
+    let branches: [&dyn Fn(usize) -> FeedForwardSpec; 3] = [
+        &|size| FeedForwardSpec::Dense(widths(size)),
+        &|size| FeedForwardSpec::Ungated(widths(size)),
+        &|size| FeedForwardSpec::ClampedSwiGlu(clamped(size)),
+    ];
+    for branch in branches {
+        let mut spec = decoder();
+        spec.layers[0].feed_forward = branch(last);
+        spec.validate().unwrap();
+        spec.layers[0].feed_forward = branch(last + 1);
+        // Only the stack knows the residual width that makes the matrix too large.
+        spec.layers[0].validate(0).unwrap();
+        assert_configuration_field(spec.validate(), "layers[0].feed_forward.intermediate_size");
+    }
+}
+
 /// YaRN's logarithmic correction needs `theta > 1`, which plain RoPE does not.
 #[test]
 fn yarn_requires_a_base_above_one() {
