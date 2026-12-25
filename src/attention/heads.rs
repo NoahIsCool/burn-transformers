@@ -240,7 +240,7 @@ impl<B: Backend> GroupedQueryAttention<B> {
     /// Emits [`AttentionPoints::query_input`], [`AttentionPoints::key_input`], and
     /// [`AttentionPoints::value_input`], in this order, and returns what
     /// [`Self::project`] returns for the edited inputs. Unedited heads and tokens keep
-    /// their numbers bit for bit; see the [module documentation](self).
+    /// their numbers bit for bit.
     ///
     /// Call it inside the model's hook scope, then transform the projection (rotate
     /// it, for example) and continue with [`Self::attend_with_hooks`].
