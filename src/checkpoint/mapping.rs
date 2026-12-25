@@ -1351,8 +1351,8 @@ fn validate_manifest_index_provenance(
             }
         }
         ArtifactSource::Index {
+            relative_path,
             declared_total_size,
-            ..
         } => {
             let physical_bytes = manifest.tensors.values().try_fold(0_u64, |total, tensor| {
                 total
@@ -1407,6 +1407,12 @@ fn validate_manifest_index_provenance(
                     &manifest.tensors,
                     &manifest.index_aliases,
                     recorded,
+                )?
+                && !super::artifact::is_known_wrong_total(
+                    &manifest.root,
+                    relative_path,
+                    *declared,
+                    expected_indexed_bytes,
                 )?
             {
                 let Some(policy) = total_size_policy else {

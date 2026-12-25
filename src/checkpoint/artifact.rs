@@ -35,6 +35,7 @@ use super::{
     Result, TensorDType,
     accounting::{
         IndexTotalSizeEvidence, PinnedControlFile, PinnedIndexTotalSizePolicy, index_total_agrees,
+        known_wrong_total,
     },
     containment::{ContainmentError, open_resolved, resolve_contained},
     gguf::{self, GgufImport, is_gguf_name},
@@ -629,6 +630,7 @@ fn discover_index_document(
             &resolved_aliases,
             options.index_alias_size_accounting,
         )?
+        && !is_known_wrong_total(&root, relative_path, declared, indexed_tensor_bytes)?
     {
         let Some(policy) = policy else {
             return Err(CheckpointError::TotalSizeMismatch {
@@ -664,6 +666,24 @@ fn discover_index_document(
         artifact_bytes,
         fp8_block_size,
     })
+}
+
+/// Whether the index at `relative_path` is a published one whose wrong total is known.
+///
+/// It declares `declared` for tensors of `stored` bytes. Discovery and planning both ask, so a
+/// manifest that discovery accepted is not refused later. The file is read again and compared
+/// by its digest, but only if [`known_wrong_total`] knows the two numbers.
+pub(super) fn is_known_wrong_total(
+    root: &Path,
+    relative_path: &str,
+    declared: u64,
+    stored: u64,
+) -> Result<bool> {
+    let Some(published) = known_wrong_total(relative_path, declared, stored) else {
+        return Ok(false);
+    };
+    let (bytes, sha256) = read_pinned_control_identity(root, &published)?;
+    Ok(bytes == published.bytes && sha256 == published.sha256)
 }
 
 /// Authenticates and validates a policy against freshly discovered evidence.

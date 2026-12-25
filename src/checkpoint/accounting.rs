@@ -3,8 +3,8 @@
 //! SafeTensors shard indexes normally satisfy
 //! `metadata.total_size = sum(physical tensor payload bytes)`, after applying
 //! the explicitly selected index-alias convention. That equality remains the
-//! unconditional default. A published checkpoint can only deviate through a
-//! [`PinnedIndexTotalSizePolicy`] supplied by its architecture contract. The
+//! unconditional default. An architecture contract can supply a
+//! [`PinnedIndexTotalSizePolicy`] for a published checkpoint that deviates. The
 //! policy binds the deviation to exact control-file hashes, source labels,
 //! physical totals, and tensor descriptors; a numeric delta alone is never
 //! sufficient.
@@ -12,8 +12,13 @@
 //! One other total is as good as the stored bytes, because it follows from the
 //! tensor headers too: a checkpoint with FP8 matrices may declare two bytes for
 //! each element ([`index_total_agrees`]).
+//!
+//! The indexes of four FP8 editions of Qwen3 declare a wrong total. They are
+//! accepted by their digests ([`known_wrong_total`]), so they need no policy and
+//! no source labels.
 
 mod index_total;
+mod wrong_totals;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +27,7 @@ use super::{
     TensorInventory, lexical::decimal_layer_between,
 };
 use index_total::total_describes;
+pub(super) use wrong_totals::known_wrong_total;
 
 /// Whether `declared`, the total size in an index, describes the tensors that it lists.
 ///
