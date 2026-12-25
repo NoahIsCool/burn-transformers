@@ -613,7 +613,9 @@ fn cuda_routing_stays_total_for_non_finite_rows() {
     let (experts, flags) = routed::<Cuda>(&rows, &device);
     let expected = routed::<Flex>(&rows, &Default::default());
     eprintln!("CUDA experts {experts:?}, non-finite {flags:?}");
-    for pair in experts.chunks_exact(2) {
+    let (pairs, rest) = experts.as_chunks::<2>();
+    assert!(rest.is_empty(), "every row routes to two experts");
+    for pair in pairs {
         assert!(pair.iter().all(|id| (0..6).contains(id)) && pair[0] != pair[1]);
     }
     assert_eq!((experts, flags), expected);
