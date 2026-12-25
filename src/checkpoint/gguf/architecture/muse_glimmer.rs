@@ -13,7 +13,7 @@ use super::{
     decoder::{Decoder, layer_types, object, rope_parameters, sliding_layers},
     fields::shortest_decimal,
     gemma,
-    llama::{ENDS, FEED_FORWARD, ROTARY_QUERY_KEY, VALUE_OUTPUT},
+    llama::{ENDS, FEED_FORWARD, ROTARY_QUERY_KEY, VALUE_OUTPUT, attention_bias},
     rule, same,
 };
 use crate::checkpoint::Result;
@@ -70,7 +70,7 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         "hidden_activation": "silu",
         "rms_norm_eps": fields.number("attention.layer_norm_rms_epsilon")?,
         "post_norm_eps": 1e-8,
-        "attention_bias": fields.has("blk.0.attn_q.bias") || fields.has("blk.0.attn_qkv.bias"),
+        "attention_bias": attention_bias(fields),
         "rope_parameters": rope,
         "sliding_window": fields.count("attention.sliding_window")?,
         "layer_types": layer_types(&sliding),

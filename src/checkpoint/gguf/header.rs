@@ -23,7 +23,7 @@
 //! them.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{ErrorKind, Read},
 };
 
@@ -206,11 +206,11 @@ impl GgufHeader {
         }
         let alignment = read_alignment(&metadata)?;
 
-        let mut names = BTreeMap::new();
+        let mut names = BTreeSet::new();
         let mut described = Vec::new();
         for index in 0..tensor_count {
             let tensor = read_tensor(&mut input, index, limits.max_rank)?;
-            if names.insert(tensor.name.clone(), index).is_some() {
+            if !names.insert(tensor.name.clone()) {
                 return Err(GgufError::InvalidTensor {
                     tensor: tensor.name,
                     reason: "the name occurs twice".into(),

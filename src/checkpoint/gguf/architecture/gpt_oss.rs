@@ -11,7 +11,7 @@ use serde_json::json;
 use super::{
     Architecture, Configured, Fields, Pieces, Rule, Stored,
     decoder::{Decoder, experts, layer_types, object, rope_parameters, sliding_layers},
-    llama::{ENDS, PLAIN_QUERY_KEY, VALUE_OUTPUT},
+    llama::{ENDS, PLAIN_QUERY_KEY, VALUE_OUTPUT, attention_bias},
     rule, same, stack,
 };
 use crate::checkpoint::{Result, gguf::placement::Axis};
@@ -121,7 +121,7 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         "layer_types": layer_types(&sliding),
         "num_local_experts": experts,
         "num_experts_per_tok": fields.count("expert_used_count")?,
-        "attention_bias": fields.has("blk.0.attn_q.bias") || fields.has("blk.0.attn_qkv.bias"),
+        "attention_bias": attention_bias(fields),
     })));
     let mut geometry = decoder.geometry(key_value_heads);
     geometry.experts = experts;
