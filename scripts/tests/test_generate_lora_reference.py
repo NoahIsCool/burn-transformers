@@ -15,6 +15,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from repository_evidence import repository_evidence
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "generate_lora_reference.py"
 SPEC = importlib.util.spec_from_file_location("generate_lora_reference", SCRIPT)
@@ -60,6 +62,12 @@ class ArgumentTests(unittest.TestCase):
 @unittest.skipUnless(HAS_PEFT, "needs PyTorch, Transformers, PEFT and Tokenizers")
 class BundleTests(unittest.TestCase):
     """Train, save and evaluate an adapter of a tiny model."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Skip these tests in the published crate, which leaves the model out."""
+
+        repository_evidence(FIXTURE / "model.safetensors")
 
     def checkpoint(self, folder: Path) -> Path:
         """Copy the fixture and give it a tokenizer with one token per printable ASCII character."""
