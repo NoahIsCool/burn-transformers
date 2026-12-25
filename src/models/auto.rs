@@ -869,7 +869,7 @@ causal_registry! {
         config: GptOssConfig,
         state: GptOssDecodeState,
         experiments: supported,
-        cached_hooks: pending,
+        cached_hooks: supported,
     },
     // Llama-family dense decoder: Llama 2/3.x, Mistral, Qwen2/2.5, Qwen3, SmolLM3, and OLMo 2.
     Llama {
