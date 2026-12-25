@@ -1,9 +1,13 @@
-//! Running an extended model: every trait of the original model, with the layers in place.
+//! Running an extended model: the traits of the original model, with the layers in place.
 //!
 //! Each call binds copies of the layers to the call's hooks and then runs the
 //! original model, which reaches them through its activation points and
-//! [`Hooks::around`]. A cached call also binds a copy of every layer's state. The
-//! copies become the new states only after the model has accepted the pass:
+//! [`Hooks::around`]. Without layers it calls the method of the original model that
+//! the caller named, so that the model computes, trains, and generates as before
+//! whatever its family supports.
+//!
+//! A cached call also binds a copy of every layer's state. The copies become the new
+//! states only after the model has accepted the pass:
 //!
 //! ```text
 //! s' ← copy(s)
@@ -24,12 +28,12 @@ use crate::{
     CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions, Result,
     architecture::{
         CausalLanguageModel, DecodeState, HookedCausalLanguageModel, HookedModel, MaskedInput,
-        StagedModel,
+        StagedModel, tensor_bool_values,
     },
     cache::CacheConfig,
     experiment::HiddenState,
     intervention::{
-        AddedLayer, CallTokens, Component, Hooks, LayerGroup, LayerSlot, LayerStep, Point,
+        AddedLayer, CallTokens, Component, Hooks, LayerGroup, LayerSlot, LayerStep, Place, Point,
         PointInfo, RunLayer, Stack, convert,
     },
     models::shared::patterns::with_attention_patterns,
@@ -94,7 +98,7 @@ where
     /// Runs one call of the original model with every added layer in place.
     ///
     /// `states` holds one working state per layer, or nothing without a cache;
-    /// `partial` marks a stage of the model.
+    /// `partial` marks a stage of the model. Without layers this is only the call.
     fn run<T>(
         &self,
         tokens: CallTokens<B>,
@@ -103,6 +107,9 @@ where
         hooks: &mut Hooks<'_, B>,
         call: impl FnOnce(&M, &mut Hooks<'_, B>) -> Result<T>,
     ) -> Result<T> {
+        if self.layers.is_empty() {
+            return call(&self.model, hooks);
+        }
         let slots = self.layers.iter().zip(&self.places).enumerate();
         let slots = slots
             .map(|(index, (layer, added))| {
@@ -128,12 +135,7 @@ where
         hooks: &mut Hooks<'_, B>,
         pass: impl FnOnce(&M, &mut S, &mut Hooks<'_, B>) -> Result<T>,
     ) -> Result<T> {
-        if state.places != self.places {
-            return Err(Error::Cache(
-                "the decode state belongs to a model with other added layers; allocate it after adding them"
-                    .into(),
-            ));
-        }
+        state.check_places(&self.places)?;
         let working = state
             .layers
             .iter()
@@ -281,16 +283,39 @@ where
         options: &ForwardOptions,
         pass: impl FnOnce(&ForwardOptions, &mut Hooks<'_, B>) -> Result<CausalLmOutput<B>>,
     ) -> Result<CausalLmOutput<B>> {
-        if !options.attentions {
-            return pass(options, &mut Hooks::new());
+        if options.attentions {
+            with_attention_patterns(self.attention_patterns()?, options, pass)
+        } else {
+            pass(options, &mut Hooks::new())
         }
-        let patterns = self
-            .model
-            .activation_points()?
-            .into_iter()
-            .filter(|point| {
-                point.name.ends_with(".attention.pattern") && !point.name.contains(".added.")
-            })
+    }
+
+    /// Lists the attention pattern of every block of the original model.
+    ///
+    /// A replaced attention has no pattern that the library knows. Its place in the
+    /// list would be empty, and the patterns behind it would move to other blocks, so
+    /// the model then returns none, however deep the replacing layer is nested.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BackendCapability`] when a layer replaces an attention, or when
+    /// the original model lists no patterns.
+    fn attention_patterns(&self) -> Result<Vec<Point<4>>> {
+        for added in self.all_layers() {
+            if let Place::Replacing(component) = &added.place
+                && component.contains(&component.layer().self_attention().pattern().info())
+            {
+                return Err(Error::BackendCapability(format!(
+                    "ForwardOptions::attentions needs the attention of every block, but {} replaces {component}; capture the attention.pattern points that activation_points() lists instead",
+                    added.layer
+                )));
+            }
+        }
+        let patterns = self.model.activation_points()?;
+        let patterns = patterns.into_iter().filter(|point| {
+            point.name.ends_with(".attention.pattern") && !point.name.contains(".added.")
+        });
+        let patterns = patterns
             .map(Point::try_from)
             .collect::<Result<Vec<Point<4>>>>()?;
         if patterns.is_empty() {
@@ -299,8 +324,17 @@ where
                     .into(),
             ));
         }
-        with_attention_patterns(patterns, options, pass)
+        Ok(patterns)
     }
+}
+
+/// Whether no row of a decode call holds a token, so that no layer runs.
+fn is_idle<B: Backend>(input: &DecodeInput<B>) -> Result<bool> {
+    let Some(mask) = &input.token_mask else {
+        return Ok(false);
+    };
+    let valid = tensor_bool_values(mask.as_tensor().clone(), "decode token mask")?;
+    Ok(!valid.contains(&true))
 }
 
 impl<B, M, L> CausalLanguageModel<B> for ExtendedModel<B, M, L>
@@ -315,23 +349,46 @@ where
     type State = ExtendedDecodeState<M::State, L::State>;
 
     /// Runs the original model's stateless pass with the added layers.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the pass, and [`Error::BackendCapability`] for
+    /// [`ForwardOptions::attentions`] when a layer replaces an attention.
     fn forward(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
+        if self.layers.is_empty() {
+            return self.model.forward(input, options);
+        }
         self.run_plain(options, |options, hooks| {
             self.forward_with_hooks(input, options, hooks)
         })
     }
 
     /// Allocates the original model's cache and every added layer's state.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of both, and [`Error::BackendCapability`] when the cached
+    /// passes of the original model run no hooks and therefore no layers.
     fn new_decode_state(
         &self,
         config: CacheConfig,
         batch_size: usize,
         device: &B::Device,
     ) -> Result<Self::State> {
+        if !self.layers.is_empty() {
+            self.model
+                .cached_activation_points()
+                .map_err(|error| match error {
+                    Error::BackendCapability(reason) => Error::BackendCapability(format!(
+                        "layers added to this model run only in complete passes: {reason}"
+                    )),
+                    error => error,
+                })?;
+        }
         let model = self.model.new_decode_state(config, batch_size, device)?;
         let layers = self
             .layers
@@ -346,24 +403,47 @@ where
     }
 
     /// Reads a prompt with the added layers.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::forward`].
     fn prefill(
         &self,
         input: CausalLmInput<B>,
         state: &mut Self::State,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
+        if self.layers.is_empty() {
+            state.check_places(&self.places)?;
+            return self.model.prefill(input, &mut state.model, options);
+        }
         self.run_plain(options, |options, hooks| {
             self.prefill_with_hooks(input, state, options, hooks)
         })
     }
 
     /// Reads continuation tokens with the added layers.
+    ///
+    /// A call without any token runs no layer and returns what the original model does.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::forward`].
     fn decode(
         &self,
         input: DecodeInput<B>,
         state: &mut Self::State,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
+        // An idle hooked pass emits no pattern that could be collected.
+        let idle = options.attentions && !self.layers.is_empty() && is_idle(&input)?;
+        if idle {
+            self.attention_patterns()?;
+        }
+        if idle || self.layers.is_empty() {
+            state.check_places(&self.places)?;
+            return self.model.decode(input, &mut state.model, options);
+        }
         self.run_plain(options, |options, hooks| {
             self.decode_with_hooks(input, state, options, hooks)
         })
@@ -430,6 +510,17 @@ impl<S, T> ExtendedDecodeState<S, T> {
     /// The states of the added layers, in the order of [`ExtendedModel::layers`].
     pub fn layers(&self) -> &[T] {
         &self.layers
+    }
+
+    /// Requires that the state was allocated for the layers at `places`.
+    fn check_places(&self, places: &[AddedLayer]) -> Result<()> {
+        if self.places == places {
+            return Ok(());
+        }
+        Err(Error::Cache(
+            "the decode state belongs to a model with other added layers; allocate it after adding them"
+                .into(),
+        ))
     }
 
     /// Changes copies of the layers' states and then the model's cache.
@@ -509,3 +600,7 @@ impl<B: Backend, S: DecodeState<B>, T: LayerState> DecodeState<B> for ExtendedDe
         self.model.device()
     }
 }
+
+#[cfg(all(test, feature = "flex"))]
+#[path = "run_tests.rs"]
+mod tests;

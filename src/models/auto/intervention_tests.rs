@@ -20,6 +20,10 @@ use crate::{
     },
 };
 
+/// Layers added to every family.
+#[path = "extension_tests.rs"]
+mod extension_tests;
+
 /// Tiny Gemma 3 text configuration with one local and one global layer.
 fn tiny_gemma() -> GemmaConfig {
     GemmaConfig {

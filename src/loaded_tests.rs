@@ -12,6 +12,23 @@ use crate::checkpoint::{
 
 use super::{LoadedModel, LoadedModelParts, ModelSourceMetadata};
 
+/// Saves a tokenizer with the words `zero` and `one` in `directory` and loads it.
+#[cfg(feature = "tokenizers")]
+fn two_word_tokenizer(directory: &std::path::Path) -> crate::LocalTokenizer {
+    use tokenizers::{Tokenizer, models::wordlevel::WordLevel};
+
+    let vocabulary = [("zero".to_owned(), 0_u32), ("one".to_owned(), 1_u32)];
+    let model = WordLevel::builder()
+        .vocab(vocabulary.into_iter().collect())
+        .unk_token("zero".into())
+        .build()
+        .expect("word-level tokenizer");
+    Tokenizer::new(model)
+        .save(directory.join("tokenizer.json"), false)
+        .expect("save tokenizer fixture");
+    crate::LocalTokenizer::from_directory(directory).expect("load tokenizer fixture")
+}
+
 /// Source metadata canonicalizes roots and preserves pinned provenance.
 #[test]
 fn local_source_is_canonical_and_pinned() {
@@ -55,24 +72,8 @@ fn local_source_rejects_invalid_roots_and_labels() {
 #[cfg(feature = "tokenizers")]
 #[test]
 fn loaded_model_cross_validates_tokenizer_vocabulary() {
-    use std::collections::HashMap;
-
-    use tokenizers::{Tokenizer, models::wordlevel::WordLevel};
-
     let directory = tempfile::tempdir().expect("temporary tokenizer root");
-    let vocabulary = HashMap::from([("zero".to_owned(), 0_u32), ("one".to_owned(), 1_u32)])
-        .into_iter()
-        .collect();
-    let model = WordLevel::builder()
-        .vocab(vocabulary)
-        .unk_token("zero".into())
-        .build()
-        .expect("word-level tokenizer");
-    Tokenizer::new(model)
-        .save(directory.path().join("tokenizer.json"), false)
-        .expect("save tokenizer fixture");
-    let tokenizer =
-        crate::LocalTokenizer::from_directory(directory.path()).expect("load tokenizer fixture");
+    let tokenizer = two_word_tokenizer(directory.path());
     let source =
         ModelSourceMetadata::local(directory.path(), "qwen3_5_text").expect("valid source root");
 
@@ -870,6 +871,46 @@ fn mutable_model_access_and_consumption_preserve_bundle_ownership() {
     assert!(loaded.execution_stats().is_none());
     assert!(loaded.quantized_load_audit().is_none());
     assert_eq!(loaded.into_model(), [1, 2, 3]);
+}
+
+/// Another model in the bundle, such as one with layers added, keeps every other component.
+#[cfg(feature = "tokenizers")]
+#[test]
+fn mapping_the_model_keeps_the_rest_of_the_bundle() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = ModelSourceMetadata::local(directory.path(), "qwen3_moe").unwrap();
+    let defaults = crate::GenerationConfig {
+        max_new_tokens: 7,
+        ..crate::GenerationConfig::default()
+    };
+    let settings =
+        std::collections::BTreeMap::from([("num_beams".to_owned(), serde_json::json!(4))]);
+    let bundle = || {
+        LoadedModel::new_with_quantized_execution(
+            2_u8,
+            Some(two_word_tokenizer(directory.path())),
+            defaults.clone(),
+            source.clone(),
+            two_matrix_audit(),
+            32,
+        )
+        .unwrap()
+        .with_unsupported_generation_settings(settings.clone())
+    };
+    let expected = bundle().into_named_parts();
+    let actual = bundle().map_model(|model| [model; 2]).into_named_parts();
+    assert_eq!(actual.model, [2, 2]);
+    let tokenizer = actual.tokenizer.expect("the bundle's tokenizer");
+    assert_eq!(tokenizer.decode(&[1], false).unwrap(), "one");
+    assert_eq!(actual.generation_defaults, defaults);
+    assert_eq!(actual.source, source);
+    assert_eq!(actual.load_report, expected.load_report);
+    assert!(!actual.load_report.applied.is_empty());
+    assert_eq!(actual.execution_stats, expected.execution_stats);
+    assert!(actual.execution_stats.is_some());
+    assert_eq!(actual.quantized_load_audit, expected.quantized_load_audit);
+    assert!(actual.quantized_load_audit.is_some());
+    assert_eq!(actual.unsupported_generation_settings, settings);
 }
 
 /// Matching preflight/execution counters cannot conceal a missing report entry.
