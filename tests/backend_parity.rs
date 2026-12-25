@@ -53,6 +53,10 @@
 //! kernels with one and two heads, with masked and with strided inputs, and
 //! Mamba-2's chunked scan and recurrence over one, three, and five tokens.
 //!
+//! Mistral and SmolLM3 run once more with an added layer in the place of every
+//! attention ([`with_added_attentions`]), so that the earlier tokens' keys and
+//! values lie in the states of those layers instead of the models' caches.
+//!
 //! # Running
 //!
 //! The Flex-against-Flex run [`every_family_matches_itself_on_flex`] is an
@@ -197,6 +201,8 @@ use transformers::{
         DeltaRuleConfig, DeltaRuleInput, chunked_gated_delta_rule, recurrent_gated_delta_rule,
         recurrent_gated_delta_rule_with_snapshots,
     },
+    extension::{AttentionLayer, ExtendedModel},
+    intervention::Layer,
     mamba2::{Mamba2, Mamba2Config, Mamba2Mode, Mamba2State, TimeStepClamp},
     models::{
         config::TokenIds,
@@ -206,6 +212,7 @@ use transformers::{
         },
         gpt_neox::{GptNeoXConfig, GptNeoXForCausalLm},
         gpt2::{Gpt2Config, Gpt2ForCausalLm},
+        llama::LlamaForCausalLm,
         muse_glimmer::{MuseGlimmerForCausalLm, MuseGlimmerLayerType, MuseGlimmerTextConfig},
         nemotron_h::{NemotronHBlockType, NemotronHConfig, NemotronHForCausalLm},
         qwen3_5::{Qwen3_5ForCausalLm, Qwen3_5LayerType, Qwen3_5TextConfig},
@@ -1204,6 +1211,55 @@ fn hybrid_registry_families_match_flex<A: Backend>(device: &A::Device, bound: Bo
     check_registry::<A>(hybrid_registry_cases(), device, bound)
 }
 
+/// A Llama-family model whose every attention is a layer that was added to it.
+type AddedAttentions<B> = ExtendedModel<B, LlamaForCausalLm<B>, AttentionLayer<B>>;
+
+/// Puts a copy in the place of every attention of a Llama-family model.
+///
+/// The model computes what it did before, but the added layers keep the keys and values
+/// of the earlier tokens in states of their own.
+fn with_added_attentions<B: Backend>(model: AutoCausalLm<B>) -> AddedAttentions<B> {
+    let AutoCausalLm::Llama(model) = model else {
+        panic!("the case is a model of the Llama family");
+    };
+    let architecture = model.architecture();
+    let blocks = model.model.layers.iter().zip(&architecture.layers);
+    let copies: Vec<_> = blocks
+        .map(|(block, schedule)| {
+            let mut copy = AttentionLayer::new(block.self_attn.clone());
+            if schedule.rotary {
+                copy = copy.with_rope(architecture.rope).unwrap();
+            }
+            match schedule.sliding_window() {
+                Some(window) => copy.with_window(window).unwrap(),
+                None => copy,
+            }
+        })
+        .collect();
+    let mut extended = ExtendedModel::new(model);
+    for (block, copy) in copies.into_iter().enumerate() {
+        let attention = Layer::decoder(block).attention();
+        extended.replace(attention, copy).unwrap();
+    }
+    extended
+}
+
+/// Mistral, whose attentions have a sliding window, and SmolLM3, half of whose attentions
+/// have no rotary positions, with added attentions on the accelerator.
+fn added_attentions_match_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
+    let mut largest = Report::default();
+    for (name, config) in json_cases([LLAMA_FAMILY[4], LLAMA_FAMILY[5]]) {
+        let (reference, accelerated) = registry_pair::<A>(&config, device);
+        let vocabulary = reference.config().vocabulary_size();
+        let reference = with_added_attentions(reference);
+        let accelerated = with_added_attentions(accelerated);
+        let report = compare_causal(&reference, &accelerated, device, vocabulary);
+        report.check(&format!("{name} (added attentions)"), bound);
+        largest = largest.merge(report);
+    }
+    largest
+}
+
 /// Standard scale-only normalization of the modular cases.
 fn rms() -> NormalizationSpec {
     NormalizationSpec::Rms {
@@ -1856,6 +1912,7 @@ fn every_family_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Re
         gemma_matches_flex::<A>(device, bound),
         gpt_oss_matches_flex::<A>(device, bound),
         hybrid_registry_families_match_flex::<A>(device, bound),
+        added_attentions_match_flex::<A>(device, bound),
         modular_causal_matches_flex::<A>(device, bound),
         modular_seq2seq_matches_flex::<A>(device, bound),
         t5_matches_flex::<A>(device, bound),
@@ -2801,6 +2858,13 @@ mod metal {
         super::hybrid_registry_families_match_flex::<Metal>(&Default::default(), metal_bound());
     }
 
+    /// Metal: attentions added to Llama-family models.
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_added_attentions_match_flex() {
+        super::added_attentions_match_flex::<Metal>(&Default::default(), metal_bound());
+    }
+
     /// Metal: both modular causal decoders.
     #[test]
     #[ignore = "requires a Metal device"]
@@ -2890,6 +2954,13 @@ mod cuda {
     #[ignore = "requires a CUDA device"]
     fn cuda_hybrid_registry_families_match_flex() {
         super::hybrid_registry_families_match_flex::<Cuda>(&Default::default(), cuda_bound());
+    }
+
+    /// CUDA: attentions added to Llama-family models.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_added_attentions_match_flex() {
+        super::added_attentions_match_flex::<Cuda>(&Default::default(), cuda_bound());
     }
 
     /// CUDA: both modular causal decoders.
@@ -3130,6 +3201,13 @@ mod cpu {
             &Default::default(),
             cpu_bound(),
         );
+    }
+
+    /// CubeCL CPU: attentions added to Llama-family models.
+    #[test]
+    #[ignore = "slow: the CubeCL CPU backend compiles every kernel at run time; run with --include-ignored (module documentation)"]
+    fn cpu_added_attentions_match_flex() {
+        super::added_attentions_match_flex::<Cpu>(&Default::default(), cpu_bound());
     }
 
     /// CubeCL CPU: both modular causal decoders; fails on Burn 0.21 through the CubeCL CPU copy defect.
