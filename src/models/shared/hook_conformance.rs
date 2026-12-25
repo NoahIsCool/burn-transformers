@@ -10,6 +10,7 @@
 //! | Check | Reference |
 //! |---|---|
 //! | the order in which a pass emits its points | the catalog |
+//! | the extents that the catalog states | every axis that does not depend on the input |
 //! | captures of every point, with fused and with materialized attention | captures of the stateless pass |
 //! | an edit at each kind of point, limited to some tokens | the same edit in the stateless pass |
 //! | attention knockout by key and head, and replayed activations | the same actions in the stateless pass |
@@ -42,7 +43,13 @@
 //!
 //! Not every block has an attention. Checks about attention patterns look them up in the
 //! model's catalog, and recurrent mixers take part with their
-//! [`RecurrencePoints`](crate::intervention::RecurrencePoints).
+//! [`RecurrencePoints`](crate::intervention::RecurrencePoints). A family declares two more
+//! properties by the check that it calls:
+//!
+//! | property | instead of | call |
+//! |---|---|---|
+//! | padding between two tokens keeps them apart in a complete pass | [`random_cases`] | [`random_runs`] |
+//! | no mixer reads positions | [`assert_explicit_positions_conform`] | [`assert_unread_positions_conform`] |
 
 use core::ops::Range;
 use std::{cell::RefCell, iter};
@@ -207,13 +214,45 @@ impl HookCase {
 /// Every row holds a token somewhere, because stateless passes require one. Some
 /// leading passes may run before the hooked sequence, which still gets a token.
 pub(crate) fn random_cases(vocabulary: usize) -> impl Strategy<Value = HookCase> {
+    cases_of(vocabulary, |columns| {
+        let valid = prop::collection::vec(prop::bool::weighted(0.75), columns);
+        let valid = (valid, 0..columns).prop_map(|(mut valid, column)| {
+            valid[column] = true;
+            valid
+        });
+        valid.boxed()
+    })
+}
+
+/// Draws cases like [`random_cases`], in which the tokens of a row follow each other.
+///
+/// For models that read physical columns in a complete pass, as the reference convolution
+/// of Mamba-2 does. A column without a token then keeps its neighbours apart, while a cache
+/// holds nothing but tokens. Padding before and after them has no such effect.
+pub(crate) fn random_runs(vocabulary: usize) -> impl Strategy<Value = HookCase> {
+    cases_of(vocabulary, |columns| {
+        let valid = (0..columns, 0..columns).prop_map(move |(one, other)| {
+            let run = one.min(other)..=one.max(other);
+            (0..columns).map(|column| run.contains(&column)).collect()
+        });
+        valid.boxed()
+    })
+}
+
+/// Draws rows with tokens in the columns that `valid` selects, and a way to split them.
+///
+/// `valid` gets the number of columns, and has to select one of them at least.
+fn cases_of(
+    vocabulary: usize,
+    valid: fn(usize) -> BoxedStrategy<Vec<bool>>,
+) -> impl Strategy<Value = HookCase> {
     let token = 0..i64::try_from(vocabulary).unwrap();
     let shape = (1_usize..4, 2_usize..10);
     shape.prop_flat_map(move |(batch, columns)| {
-        let row = prop::collection::vec(prop::option::weighted(0.75, token.clone()), columns);
-        let row = (row, 0..columns, token.clone()).prop_map(|(mut row, column, token)| {
-            row[column] = row[column].or(Some(token));
-            row
+        let tokens = prop::collection::vec(token.clone(), columns);
+        let row = (valid(columns), tokens).prop_map(|(valid, tokens)| {
+            let row = valid.into_iter().zip(tokens);
+            row.map(|(valid, token)| valid.then_some(token)).collect()
         });
         let rows = prop::collection::vec(row, batch);
         let split = (1..=columns, 1..=columns, 1..=columns);
@@ -548,12 +587,28 @@ pub(crate) fn assert_cached_hooks_conform<M: HookedCausalLanguageModel<TestBacke
     case: &HookCase,
 ) -> Vec<String> {
     let catalog = model.cached_activation_points().unwrap();
+    assert_extents_are_stated(&catalog);
     assert_catalog_order(model, case, &catalog);
     assert_captures_conform(model, case, &catalog);
     assert_edits_conform(model, case, &catalog);
     assert_failures_leave_the_cache(model, case, &catalog);
     let untracked = catalog.into_iter().filter(|point| !follows_tokens(point));
     untracked.map(|point| point.name).collect()
+}
+
+/// The catalog states how many heads, channels, experts, and slots each of its points has.
+///
+/// A pass fails when an activation contradicts a stated extent, so only a missing one can
+/// stay unnoticed. What the points of a consumer's own layer state is up to the consumer.
+fn assert_extents_are_stated(catalog: &[PointInfo]) {
+    let of_the_input = [Axis::Batch, Axis::Token, Axis::Query, Axis::Key];
+    let built_in = catalog.iter();
+    for point in built_in.filter(|point| !point.name.contains(".added.")) {
+        for axis in &point.axes {
+            let known = of_the_input.contains(axis) || point.size(*axis).is_some();
+            assert!(known, "{} does not state its {axis:?}", point.name);
+        }
+    }
 }
 
 /// Every pass emits every point of the catalog once, in the catalog's order.
@@ -1342,11 +1397,32 @@ pub(crate) fn assert_cached_attentions_conform<M: HookedCausalLanguageModel<Test
 }
 
 /// Asserts that explicit positions of a cached call reach the model, with and without hooks.
-///
-/// The step after three cached tokens has position 3 by default.
 pub(crate) fn assert_explicit_positions_conform<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
 ) {
+    for (hooked, moved) in effect_of_another_position(model) {
+        assert!(moved > 1e-3, "hooked: {hooked}, {moved:e}");
+    }
+}
+
+/// Asserts that a model without position information accepts explicit positions and ignores them.
+///
+/// It replaces [`assert_explicit_positions_conform`] for such a model.
+pub(crate) fn assert_unread_positions_conform<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+) {
+    for (hooked, moved) in effect_of_another_position(model) {
+        assert_eq!(moved, 0.0, "hooked: {hooked}");
+    }
+}
+
+/// Returns how far another position of one token moves its logits, without and with hooks.
+///
+/// The token follows three cached ones. Its default position is 3, and naming that position
+/// must change nothing.
+fn effect_of_another_position<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+) -> [(bool, f32); 2] {
     let options = ForwardOptions::default();
     let case = HookCase::new(&[&[3, 17, 8, 25].map(Some)], 3);
     let logits = |position: Option<i64>, hooked: bool| {
@@ -1367,11 +1443,11 @@ pub(crate) fn assert_explicit_positions_conform<M: HookedCausalLanguageModel<Tes
         let output = model.decode_with_hooks(step, &mut state, &options, &mut hooks);
         host(output.unwrap().logits)
     };
-    for hooked in [false, true] {
-        assert_eq!(logits(None, hooked), logits(Some(3), hooked));
-        let moved = max_gap(&logits(None, hooked), &logits(Some(11), hooked));
-        assert!(moved > 1e-3, "hooked: {hooked}, {moved:e}");
-    }
+    [false, true].map(|hooked| {
+        let default = logits(None, hooked);
+        assert_eq!(default, logits(Some(3), hooked));
+        (hooked, max_gap(&default, &logits(Some(11), hooked)))
+    })
 }
 
 /// Asserts that gradients at captured activations are the same through a cache and without one.
