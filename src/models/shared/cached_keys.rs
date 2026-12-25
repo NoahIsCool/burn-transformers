@@ -33,10 +33,12 @@
 //! # Values that no query may see
 //!
 //! An excluded key has probability zero, which is harmless unless its value is not finite
-//! (`0 · NaN = NaN`). Ring slots cycle through old tokens, and a step that failed or a
-//! truncation leaves bytes behind a full group's tokens, so invalid values are zeroed
-//! before attention reads them. A state that knows its full group to hold zeros there
-//! passes `clean_tail` and saves the masked copy.
+//! (`0 · NaN = NaN`). A truncation leaves the values of dropped tokens in their slots, in a
+//! ring too, and a step that failed leaves its own behind the tokens of a full group. These
+//! values are zeroed before attention reads them. A state that knows its full group to hold
+//! zeros there passes `clean_tail` and saves the masked copy. Values of tokens that the
+//! cache still holds are never zeroed: an infinite one spoils the result of every query, in
+//! front of a window as in a complete pass.
 //!
 //! A padding slot may see no key at all. Backends disagree about a softmax over nothing,
 //! so the output of such slots is zeroed. Learned sinks give every query some probability

@@ -413,6 +413,36 @@ fn wrapped_rings_name_keys_by_cache_position() {
     }
 }
 
+/// A value that a ring keeps from a dropped token is never read, even if it is infinite.
+///
+/// A step reads the ring up to its longest row. Row 1 keeps its tokens, so what row 0 drops
+/// lies in the part that is read. The pass that stores the values replaces everything that it
+/// read itself, so only the ring could pass them on.
+#[test]
+fn rings_never_read_the_values_of_dropped_tokens() {
+    let options = ForwardOptions::default();
+    let model = Schedule::Sliding.model(66);
+    let layer = Layer::decoder(0);
+    let step_after = |stored: f32| {
+        let mut state = state_for(&model, 2, 8);
+        assert_eq!(state.ring_layers(), 3);
+        let mut hooks = Hooks::new();
+        let dropped = layer.self_attention().value().batch(0).tokens(1..);
+        hooks.edit(dropped, move |values| values.full_like(stored));
+        hooks.edit(layer.attention_output(), |output| output.zeros_like());
+        let prompt = input(ints([[3, 17, 8], [12, 5, 30]]), None, None);
+        model
+            .prefill_with_hooks(prompt, &mut state, &options, &mut hooks)
+            .unwrap();
+        state.truncate(&[1, 3]).unwrap();
+        let step = DecodeInput::new(ints([[11], [4]]));
+        host(model.decode(step, &mut state, &options).unwrap().logits)
+    };
+    let expected = step_after(1.0);
+    assert!(expected.iter().all(|logit| logit.is_finite()));
+    assert_eq!(step_after(f32::INFINITY), expected);
+}
+
 /// A rolled back state serves hooks like one that never held the dropped tokens.
 #[test]
 fn hooks_follow_a_rolled_back_cache() {

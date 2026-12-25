@@ -50,9 +50,9 @@
 //! tails are clean that masked copy of every full layer's values (one
 //! `[batch, K, T, h]` select per layer and step) is skipped: on Flex, a
 //! ragged 8-row decode over about 1000 cached keys (width 256, four layers)
-//! took 7.5–8.1 ms per step instead of 11.8–12.9 ms. Ring slots cycle
-//! through a row's own older tokens, so ring layers always zero invalid
-//! values.
+//! took 7.5–8.1 ms per step instead of 11.8–12.9 ms. The flag does not cover
+//! rings, whose slots keep dropped tokens after a truncation too, so ring
+//! layers always zero invalid values.
 //!
 //! # Rows without tokens
 //!
