@@ -201,7 +201,9 @@ sides to name a feature.
 For many open models, others have already trained dictionaries. The library reads the files
 of SAELens, Gemma Scope, `sparsify`, Llama Scope, and circuit-tracer. Like models, they are
 never downloaded for you. This one, from Gemma Scope, belongs to the base model Gemma 2 2B.
-The model is a download of 10.5 GB, and you must accept its license on Hugging Face first:
+The model is a download of 10.5 GB. Accept its license on
+[its Hugging Face page](https://huggingface.co/google/gemma-2-2b) first, and log in to the
+same account with `hf auth login`:
 
 ```sh
 hf download google/gemma-2-2b --local-dir models/gemma-2-2b

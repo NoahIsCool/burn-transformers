@@ -130,9 +130,9 @@ fn split_heads<B: Backend>(x: Tensor<B, 3>, heads: usize) -> Tensor<B, 4> {
 ```
 
 On NVIDIA and AMD GPUs, it can also happen to a tensor that you just made or computed, if you
-add two dimensions at its end one after the other, as in
-`x.unsqueeze_dim::<3>(2).unsqueeze_dim::<4>(3)`. The same route is right there too:
-`x.unsqueeze::<4>().reshape([rows, columns, 1, 1])`.
+add one dimension at its end and then, in a second step, another one anywhere but in front.
+An example is `x.unsqueeze_dim::<3>(2).unsqueeze_dim::<4>(3)`. The same route is right there
+too: `x.unsqueeze::<4>().reshape([rows, columns, 1, 1])`.
 
 The library's own layers take this route where they need it, and Burn 0.22 no longer has the
 problem. To check a layer of yours, compare its output on the GPU with the CPU, for one
