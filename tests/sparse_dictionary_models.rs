@@ -50,7 +50,7 @@ mod tiny_goldens;
 use burn::{
     backend::Flex,
     module::{Module, ModuleMapper, Param},
-    nn::{Embedding, LayerNorm},
+    nn::Embedding,
     tensor::{
         Int, Tensor, TensorData,
         backend::{Backend, BackendTypes},
@@ -89,7 +89,7 @@ use transformers::{
         qwen3_5::{Qwen3_5ForCausalLm, Qwen3_5LayerType, Qwen3_5TextConfig},
         qwen3_moe::{Qwen3MoeConfig, Qwen3MoeForCausalLm},
     },
-    normalization::RmsNorm,
+    normalization::{LayerNorm, RmsNorm},
     projection::Projection,
 };
 

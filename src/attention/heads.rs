@@ -40,7 +40,7 @@ use super::{AttentionOutputGate, AttentionProjection, GroupedQueryAttention};
 use crate::{
     Error, Result,
     intervention::{AttentionPoints, Hooks, Point},
-    operations,
+    layout, operations,
     projection::{Projection, ProjectionRef},
 };
 
@@ -357,7 +357,7 @@ fn project_each_head<B: Backend>(
         return Ok(projected);
     }
     let changes = hooks.is_edited(point.info());
-    let copies = hidden.unsqueeze_dim::<4>(1).expand(shape);
+    let copies = layout::insert_axis::<B, 3, 4, _>(hidden, 1).expand(shape);
     let read = hooks.apply(point, copies.clone())?;
     if !changes {
         return Ok(projected);

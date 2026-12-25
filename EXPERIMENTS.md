@@ -561,7 +561,7 @@ encoder-decoder model has no `Seq2SeqLanguageModel` and no beam search yet. With
 layers, an extended `AutoCausalLm` generates in every family.
 `HookedModel::components()` lists what can be replaced or wrapped:
 `Layer::attention()`, `Layer::mlp()`, and `Layer::block()` of every block, and
-`Layer::cross_attention()` in the decoder of a `ModularSeq2SeqLm`.
+`Layer::cross()`, the cross attention, in the decoder of a `ModularSeq2SeqLm`.
 
 Good to know when you write a layer:
 
@@ -820,6 +820,7 @@ use transformers::{
     CausalLmInput, ForwardOptions, Result,
     architecture::{HookedModel, ModelWeights},
     intervention::{Hooks, Layer, Stack},
+    operations::insert_axis,
 };
 
 fn fragment<B: Backend, M>(model: &M, input: CausalLmInput<B>, yes: usize, no: usize) -> Result<()>
@@ -847,8 +848,8 @@ let early = readout.logit_lens(hooks.get(&residual)?)?; // [batch, token, vocabu
 
 // Direct logit attribution: what does each head add to the logits of two answers?
 let effects = readout.token_logits(
-    hooks.get(&heads)?,                    // [batch, head, token, channel]
-    hooks.get(&divisor)?.unsqueeze_dim(1), // [batch, 1, token, 1]
+    hooks.get(&heads)?,                   // [batch, head, token, channel]
+    insert_axis(hooks.get(&divisor)?, 1), // [batch, 1, token, 1]
     &[yes, no],
 )?; // [batch, head, token, answer]
 ```

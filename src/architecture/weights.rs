@@ -69,6 +69,7 @@ impl<B: Backend> Copy for ComponentNorms<'_, B> {}
 ///     AutoCausalLm, CausalLmInput, ForwardOptions,
 ///     architecture::{HookedModel, ModelWeights},
 ///     intervention::{Hooks, Layer, Stack},
+///     operations::insert_axis,
 /// };
 ///
 /// /// How much each head of `layer` raises token `a` over token `b`, `[batch, head, token]`.
@@ -87,8 +88,8 @@ impl<B: Backend> Copy for ComponentNorms<'_, B> {}
 ///     let divisor = hooks.capture(Stack::Decoder.final_norm_scale());
 ///     model.forward_with_hooks(input, &ForwardOptions::default(), &mut hooks)?;
 ///     let logits = model.readout()?.token_logits(
-///         hooks.get(&heads)?,                       // [batch, head, token, channel]
-///         hooks.get(&divisor)?.unsqueeze_dim(1),    // [batch, 1, token, 1]
+///         hooks.get(&heads)?,                     // [batch, head, token, channel]
+///         insert_axis(hooks.get(&divisor)?, 1),   // [batch, 1, token, 1]
 ///         &[a, b],
 ///     )?;
 ///     Ok((logits.clone().narrow(3, 0, 1) - logits.narrow(3, 1, 1)).squeeze_dim(3))
