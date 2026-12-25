@@ -5,6 +5,7 @@ use burn::tensor::DType;
 use super::*;
 use crate::{
     CausalLmInput, ForwardOptions, LogitsSelection,
+    architecture::NormalizationSpec,
     dictionary::{
         CrossLayerTranscoderConfig, FeatureActivation, InputPolicy, SparseAutoencoderConfig,
         test_support::{
@@ -571,6 +572,99 @@ fn cross_layer(layers: usize, features: usize) -> CrossLayerTranscoder<Cpu> {
     transcoder
 }
 
+/// A transcoder reads its source as the model has it when it computes the target, in whatever
+/// order the actions were registered.
+///
+/// Its input is what the MLP in its place reads, and a capture pairs it with the output that the
+/// MLP computed from it.
+#[test]
+fn transcoders_read_the_final_values_of_their_source() {
+    let model = tiny_model::<Cpu>(2);
+    let layer = Layer::decoder(1);
+    let widths = [MODEL_WIDTH, 16, MODEL_WIDTH];
+    let policy = InputPolicy::default();
+    let transcoder =
+        Reference::new(720, widths, FeatureActivation::Relu, policy).transcoder::<Cpu>(DType::F32);
+    let norm = NormalizationSpec::Rms {
+        epsilon: 1e-6,
+        zero_centered: false,
+    };
+    let mid = ActivationSite::residual_mid(layer);
+    let sources = [
+        ActivationSite::from(layer.mlp_input()),
+        mid.clone(),
+        mid.normalized(norm).unwrap(),
+    ];
+    for source in sources {
+        let attached = AttachedDictionary::between(&transcoder, source.clone(), layer.mlp_output());
+        for point in source.points() {
+            let point = Point::<3>::try_from(point).unwrap();
+            let run = |edited_first: bool, replaced: bool| {
+                let edit_source = |hooks: &mut Hooks<'_, Cpu>| {
+                    hooks.edit(point.clone(), |x| x * -2.0);
+                };
+                let mut hooks = Hooks::new();
+                if edited_first {
+                    edit_source(&mut hooks);
+                }
+                let captured = attached.capture(&mut hooks);
+                if replaced {
+                    attached.replace(&mut hooks, &[]).unwrap();
+                } else {
+                    attached
+                        .edit(
+                            &mut hooks,
+                            &[FeatureEdit::scale(3, 4.0), FeatureEdit::ablate(5)],
+                        )
+                        .unwrap();
+                }
+                if !edited_first {
+                    edit_source(&mut hooks);
+                }
+                // What the source really is, read after every action.
+                let last = source.capture(&mut hooks);
+                let output = values(logits(&model, &mut hooks).unwrap());
+                let input = values(captured.input(&hooks).unwrap());
+                assert_eq!(input, values(last.get(&hooks).unwrap()), "{source:?}");
+                let mut statistics = ReconstructionStatistics::new();
+                captured.record(&hooks, &mut statistics).unwrap();
+                (output, input, statistics.mean_squared_error())
+            };
+            for replaced in [true, false] {
+                assert_eq!(run(true, replaced), run(false, replaced), "{source:?}");
+            }
+        }
+    }
+}
+
+/// A dictionary that reads the very point at which it writes reads it in order.
+#[test]
+fn sources_at_the_written_point_are_read_in_order() {
+    let reference = Reference::new(
+        730,
+        [4, 8, 4],
+        FeatureActivation::Relu,
+        InputPolicy::default(),
+    );
+    let dictionary = reference.transcoder::<Cpu>(DType::F32);
+    let point = LAYER.residual_post();
+    let attached = AttachedDictionary::between(&dictionary, point.clone(), point.clone());
+    let rows = matrix(731, 6, 4);
+    let mut hooks = Hooks::new();
+    let captured = attached.capture(&mut hooks);
+    attached.replace(&mut hooks, &[]).unwrap();
+    hooks.edit(point, |x| x + 1.0);
+    let written = values(emit(&mut hooks, batch(&rows, DType::F32)).unwrap());
+    let source = values(captured.input(&hooks).unwrap());
+    assert_eq!(source, values(captured.target(&hooks).unwrap()));
+    assert_close(&source, &rows.concat(), 0.0);
+    let expected = rows.iter().flat_map(|row| {
+        let output = reference.token(row).reconstruction;
+        output.into_iter().map(|x| x + 1.0)
+    });
+    assert_close(&written, &expected.collect::<Vec<_>>(), F32_TOLERANCE);
+}
+
 /// Input and output of one MLP.
 fn mlp_sites(layer: usize) -> (ActivationSite, ActivationSite) {
     let layer = Layer::decoder(layer);
@@ -666,6 +760,49 @@ fn cross_layer_edits_keep_every_error_term() {
     assert_eq!(same, values(logits(&model, &mut Hooks::new()).unwrap()));
     let losses = attached.spliced_loss(|hooks| loss(&model, hooks)).unwrap();
     assert!(losses.recovered().is_some());
+}
+
+/// Every source has its final value, whenever an edit of it was registered.
+#[test]
+fn cross_layer_sources_have_their_final_values() {
+    let model = tiny_model::<Cpu>(3);
+    let transcoder = cross_layer(3, 16);
+    let sites = (0..3).map(|layer| {
+        let layer = Layer::decoder(layer);
+        let source = ActivationSite::residual_mid(layer).read_only();
+        (source, layer.mlp_output().into())
+    });
+    let attached = AttachedCrossLayerTranscoder::new(&transcoder, sites.collect()).unwrap();
+    let edits = [LayerFeatureEdit {
+        layer: 0,
+        edit: FeatureEdit::scale(2, 3.0),
+    }];
+    let run = |edited_first: bool, replaced: bool| {
+        let edit_sources = |hooks: &mut Hooks<'_, Cpu>| {
+            hooks.edit(Layer::decoder(0).residual_pre(), |x| x * -2.0);
+            hooks.edit(Layer::decoder(2).attention_output(), |x| x + 1.0);
+        };
+        let mut hooks = Hooks::new();
+        if edited_first {
+            edit_sources(&mut hooks);
+        }
+        let captured = attached.capture(&mut hooks);
+        if replaced {
+            attached.replace(&mut hooks, &edits).unwrap();
+        } else {
+            attached.edit(&mut hooks, &edits).unwrap();
+        }
+        if !edited_first {
+            edit_sources(&mut hooks);
+        }
+        let output = values(logits(&model, &mut hooks).unwrap());
+        let statistics = captured.statistics(&hooks).unwrap();
+        let errors = statistics.iter().map(|one| one.mean_squared_error());
+        (output, errors.collect::<Vec<_>>())
+    };
+    for replaced in [true, false] {
+        assert_eq!(run(true, replaced), run(false, replaced));
+    }
 }
 
 /// A cross-layer transcoder needs one writable target per layer and valid edits.

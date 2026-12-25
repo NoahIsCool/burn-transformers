@@ -1,7 +1,7 @@
 //! Reads and writes of single, summed, normalized, and per-head sites in a hook scope.
 
 use super::*;
-use crate::dictionary::test_support::{Cpu, assert_close, matrix, tensor, values};
+use crate::dictionary::test_support::{Cpu, F32_TOLERANCE, assert_close, matrix, tensor, values};
 
 /// Layer whose points the tests emit.
 const LAYER: Layer = Layer::decoder(1);
@@ -137,22 +137,75 @@ fn sums_accumulate_every_term() {
     }
 }
 
-/// Edits registered on an earlier term are part of the sum that a later action reads.
+/// The earlier terms of a sum have their final values, whenever an edit of them was registered.
+///
+/// The model computes the last term from those values, so a sum with any other
+/// ones would belong neither to the edited run nor to the original one.
 #[test]
-fn sums_see_earlier_edits_of_their_terms() {
+fn sums_contain_the_final_values_of_their_earlier_terms() {
+    /// Changes the total `x` while the model runs.
+    type Edit = fn(Tensor<Cpu, 3>) -> Tensor<Cpu, 3>;
     let site = ActivationSite::residual_mid(LAYER);
+    let (pre, attention) = (activation(30), activation(31));
+    let total = pre.clone() * 3.0 + attention.clone();
+    let edits: [Edit; 3] = [|x| x * 2.0, |x| x.zeros_like(), |x| x];
+    for edit in edits {
+        for edited_first in [true, false] {
+            let edit_input = |hooks: &mut Hooks<'_, Cpu>| {
+                hooks.edit(LAYER.residual_pre(), |x| x * 3.0);
+            };
+            let mut hooks = Hooks::new();
+            if edited_first {
+                edit_input(&mut hooks);
+            }
+            let captured = site.capture(&mut hooks);
+            let connected = site.capture_with_grad(&mut hooks);
+            let read = Rc::new(RefCell::new(Vec::new()));
+            let sink = Rc::clone(&read);
+            site.try_read(&mut hooks, move |x| {
+                *sink.borrow_mut() = values(x);
+                Ok(())
+            });
+            site.try_edit(&mut hooks, move |x| Ok(edit(x))).unwrap();
+            if !edited_first {
+                edit_input(&mut hooks);
+            }
+            let (pre, attention) = emit(&mut hooks, pre.clone(), attention.clone()).unwrap();
+            let expected = values(total.clone());
+            assert_eq!(values(captured.get(&hooks).unwrap()), expected);
+            assert_eq!(values(connected.get(&hooks).unwrap()), expected);
+            assert_eq!(*read.borrow(), expected);
+            // The model adds the terms itself.
+            let expected = values(edit(total.clone()));
+            assert_close(&values(pre + attention), &expected, 1e-6);
+        }
+    }
+}
+
+/// At the last term, where a sum is read and written, the order of registration counts.
+#[test]
+fn edits_of_the_last_term_apply_in_order() {
+    let site = ActivationSite::residual_mid(LAYER);
+    let (pre, attention) = (activation(32), activation(33));
     let mut hooks = Hooks::new();
-    hooks.edit(LAYER.residual_pre(), |x| x * 0.0);
-    let seen = Rc::new(RefCell::new(Vec::new()));
-    let sink = Rc::clone(&seen);
-    site.try_read(&mut hooks, move |x| {
-        *sink.borrow_mut() = values(x);
-        Ok(())
-    });
-    let attention = activation(8);
-    let (_, unchanged) = emit(&mut hooks, activation(9), attention.clone()).unwrap();
-    assert_eq!(*seen.borrow(), values(attention.clone()));
-    assert_eq!(values(unchanged), values(attention));
+    let before = site.capture(&mut hooks);
+    site.try_edit(&mut hooks, |x| Ok(x.zeros_like())).unwrap();
+    hooks.edit(LAYER.attention_output(), |x| x + 1.0);
+    let after = site.capture(&mut hooks);
+    let (written_pre, written) = emit(&mut hooks, pre.clone(), attention.clone()).unwrap();
+    let original = values(pre.clone() + attention);
+    assert_eq!(values(before.get(&hooks).unwrap()), original);
+    assert_eq!(values(written_pre), values(pre.clone()));
+    assert_eq!(
+        values(after.get(&hooks).unwrap()),
+        values(pre + written.clone())
+    );
+    // The later edit adds one to the last term that brought the sum to zero.
+    assert_close(
+        &values(after.get(&hooks).unwrap()),
+        &[1.0; 12],
+        F32_TOLERANCE,
+    );
 }
 
 /// Terms emitted in another order than declared are an error, not a wrong sum.

@@ -204,6 +204,45 @@ fn generation_equals_one_pass_over_the_text() {
     }
 }
 
+/// A dictionary that reads a sum of several points sees later-registered edits of its terms in
+/// every pass.
+#[test]
+fn generation_reads_the_final_values_of_every_source() {
+    let model = tiny_model(LlamaVariant::Llama, 85);
+    let (autoencoder, transcoder) = dictionaries();
+    let layer = Layer::decoder(1);
+    let mid = ActivationSite::residual_mid(layer);
+    let edit_input = |hooks: &mut Hooks<'_, Cpu>| {
+        hooks.edit(layer.residual_pre(), |states| states * -2.0);
+    };
+    let spliced = AttachedDictionary::new(&autoencoder, mid.clone());
+    let across = AttachedDictionary::between(&transcoder, mid, layer.mlp_output());
+    assert_conforms("sum", &model, |hooks, scope| {
+        limited(&spliced, scope).replace(hooks, &[]).unwrap();
+        edit_input(hooks);
+    });
+    assert_conforms("source", &model, |hooks, scope| {
+        limited(&across, scope).replace(hooks, &[]).unwrap();
+        edit_input(hooks);
+    });
+    // Either order of registration has the same effect.
+    let generated = generate(&model, None, None, &mut Hooks::new()).unwrap();
+    let states = |edited_first: bool| {
+        let mut hooks = Hooks::new();
+        if edited_first {
+            edit_input(&mut hooks);
+        }
+        across.replace(&mut hooks, &[]).unwrap();
+        if !edited_first {
+            edit_input(&mut hooks);
+        }
+        let states = hooks.capture(Stack::Decoder.final_norm());
+        read(&model, &generated, &mut hooks);
+        values(hooks.get(&states).unwrap())
+    };
+    assert_eq!(states(true), states(false));
+}
+
 /// So have the actions of a transcoder that spans all layers, and its captures.
 #[test]
 fn cross_layer_generation_equals_one_pass_over_the_text() {

@@ -22,6 +22,15 @@
 //! residual stream, not something the model stores; and a value that only one
 //! sublayer reads cannot be replaced by changing the stream that every later
 //! sublayer reads, too.
+//!
+//! # Order of actions
+//!
+//! A site stands at the place of its last point. Actions registered there run
+//! in the order of their registration. The model has finished everything
+//! before that place, so the earlier terms of a sum are read after all actions
+//! at *their* points, including those registered later. Otherwise the sum
+//! would mix the unedited `p_1` with a `p_n` that the model computed from the
+//! edited one, a value that occurs in no run of the model.
 
 use std::{cell::RefCell, rc::Rc};
 
@@ -46,6 +55,9 @@ pub struct ActivationSite {
     normalization: Option<Normalization>,
     /// Whether replacing the points' values replaces exactly this activation.
     writable: bool,
+    /// Whether also the last point is read after all other actions there; see
+    /// [`Self::upstream_of`].
+    settled: bool,
 }
 
 /// How hook points combine into one activation.
@@ -107,6 +119,7 @@ impl ActivationSite {
             form,
             normalization: None,
             writable: true,
+            settled: false,
         }
     }
 
@@ -188,6 +201,18 @@ impl ActivationSite {
         self
     }
 
+    /// This activation as something that is computed at `target` reads it.
+    ///
+    /// If `target` lies at a later place of the model, that is the value after
+    /// all actions at this site. At the same place, only the actions registered
+    /// before count.
+    pub(super) fn upstream_of(&self, target: &Self) -> Self {
+        Self {
+            settled: self.points().last() != target.points().last(),
+            ..self.clone().read_only()
+        }
+    }
+
     // Description.
 
     /// The points this activation is computed from, in emission order.
@@ -234,9 +259,11 @@ impl ActivationSite {
 
     /// Retains the activation of the next run, detached from the gradient graph.
     ///
-    /// Actions run in registration order: a capture registered before an edit
-    /// of the same points returns the original values. Read it with
-    /// [`SiteCapture::get`].
+    /// Actions at a site run in registration order: a capture registered
+    /// before an edit of the same site returns the original values. Whatever
+    /// the model computes earlier has its final value: a capture of
+    /// [`Self::residual_mid`] includes every edit of the block's input. Read
+    /// the result with [`SiteCapture::get`].
     pub fn capture<B: Backend>(&self, hooks: &mut Hooks<'_, B>) -> SiteCapture {
         self.capture_impl(hooks, false, false)
     }
@@ -267,8 +294,10 @@ impl ActivationSite {
             SiteForm::Sum(points) => PointCaptures::Sum(
                 points
                     .iter()
-                    .map(|point| {
-                        let selection = select(point, from_start);
+                    .enumerate()
+                    .map(|(index, point)| {
+                        let earlier = index + 1 < points.len();
+                        let selection = select(point, from_start, earlier || self.settled);
                         if with_grad {
                             hooks.capture_with_grad(selection)
                         } else {
@@ -278,7 +307,7 @@ impl ActivationSite {
                     .collect(),
             ),
             SiteForm::Heads { point, head } => {
-                let mut selection = select(point, from_start);
+                let mut selection = select(point, from_start, self.settled);
                 if let Some(head) = head {
                     selection = selection.head(*head);
                 }
@@ -298,7 +327,8 @@ impl ActivationSite {
     /// Passes the activation to `read` while the model runs, without changing it.
     ///
     /// Unlike an observer, `read` receives the activation with its gradient
-    /// graph and can fail. It sees the effect of edits registered earlier.
+    /// graph and can fail. It sees the effect of the same edits as
+    /// [`Self::capture`].
     pub fn try_read<'a, B: Backend>(
         &self,
         hooks: &mut Hooks<'a, B>,
@@ -394,19 +424,28 @@ impl ActivationSite {
         hooks: &mut Hooks<'a, B>,
         step: impl FnMut(Tensor<B, 3>, &Site) -> Result<Change<B>> + 'a,
     ) {
+        let settled = self.settled;
         match &self.form {
-            SiteForm::Sum(points) => register_sum(points, hooks, step),
-            SiteForm::Heads { point, head } => register_heads(point, *head, hooks, step),
+            SiteForm::Sum(points) => register_sum(points, settled, hooks, step),
+            SiteForm::Heads { point, head } => register_heads(point, *head, settled, hooks, step),
         }
     }
 }
 
-/// Selects a complete point, naming its columns from zero on if `from_start` is set.
-fn select<const D: usize>(point: &Point<D>, from_start: bool) -> Selection<D> {
-    if from_start {
+/// Selects a complete point.
+///
+/// `from_start` names its columns from zero on explicitly, and `settled` runs
+/// the action after all others at the point.
+fn select<const D: usize>(point: &Point<D>, from_start: bool, settled: bool) -> Selection<D> {
+    let selection = if from_start {
         point.tokens(0..)
     } else {
         Selection::from(point)
+    };
+    if settled {
+        selection.settled()
+    } else {
+        selection
     }
 }
 
@@ -414,8 +453,11 @@ fn select<const D: usize>(point: &Point<D>, from_start: bool) -> Selection<D> {
 ///
 /// The partial sum lives in a cell shared by the points' callbacks. The first
 /// point always overwrites it, so a failed run leaves nothing for the next.
+/// Earlier points are always read after all other actions there, and the last
+/// one if it is `settled`.
 fn register_sum<'a, B: Backend>(
     points: &[Point<3>],
+    settled: bool,
     hooks: &mut Hooks<'a, B>,
     mut step: impl FnMut(Tensor<B, 3>, &Site) -> Result<Change<B>> + 'a,
 ) {
@@ -425,7 +467,7 @@ fn register_sum<'a, B: Backend>(
     let partial = Rc::new(RefCell::new(None::<Tensor<B, 3>>));
     for (index, point) in earlier.iter().enumerate() {
         let partial = Rc::clone(&partial);
-        hooks.try_edit(point.clone(), move |value: Tensor<B, 3>| {
+        hooks.try_edit(select(point, false, true), move |value: Tensor<B, 3>| {
             let sum = if index == 0 {
                 value.clone()
             } else {
@@ -436,7 +478,8 @@ fn register_sum<'a, B: Backend>(
         });
     }
     let single = earlier.is_empty();
-    hooks.try_edit_at(last.clone(), move |value: Tensor<B, 3>, site| {
+    let last = select(last, false, settled);
+    hooks.try_edit_at(last, move |value: Tensor<B, 3>, site| {
         let before = if single {
             None
         } else {
@@ -508,9 +551,12 @@ fn out_of_order() -> Error {
 }
 
 /// Registers `step` on one or all heads of a `[batch, head, token, channel]` point.
+///
+/// If `settled`, it runs after all other actions there.
 fn register_heads<'a, B: Backend>(
     point: &Point<4>,
     head: Option<usize>,
+    settled: bool,
     hooks: &mut Hooks<'a, B>,
     mut step: impl FnMut(Tensor<B, 3>, &Site) -> Result<Change<B>> + 'a,
 ) {
@@ -529,9 +575,10 @@ fn register_heads<'a, B: Backend>(
             }
         })
     };
+    let selection = select(point, false, settled);
     match head {
-        Some(head) => hooks.try_edit_at(point.head(head), edit),
-        None => hooks.try_edit_at(point.clone(), edit),
+        Some(head) => hooks.try_edit_at(selection.head(head), edit),
+        None => hooks.try_edit_at(selection, edit),
     }
 }
 

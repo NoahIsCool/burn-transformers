@@ -157,6 +157,13 @@ attached.edit(&mut hooks, &[edit])?; // changes the MLP outputs of layers 3 and 
 let changed = model.forward_with_hooks(input, &ForwardOptions::default(), &mut hooks)?;
 ```
 
+Several dictionaries can share one scope, registered in any order. The model
+computes one activation after the other, and each dictionary reads what the
+actions at earlier places left: a transcoder sees every edit of its source, as
+the MLP in its place would. At one activation, actions run in the order of
+their registration, so `capture` returns the original values if it comes before
+`edit`, and the edited ones if it comes after.
+
 ## While the model generates
 
 The same actions work in `generate_causal_with_hooks`

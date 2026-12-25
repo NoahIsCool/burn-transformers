@@ -16,6 +16,9 @@
 //!    addresses above, and an edit is converted back (see `pass.rs`).
 //! 3. An edit re-applies validity and the point's own constraint
 //!    (see `emission.rs`).
+//! 4. *Settled* actions ([`Selection::settled`]) do the same after all others,
+//!    whenever they were registered. They read the value with which the model
+//!    continues, as something downstream of the point does.
 //!
 //! Nothing happens for points that no action requests.
 
@@ -261,8 +264,15 @@ impl<'a, B: Backend> Hooks<'a, B> {
 
     /// Appends an action for a typed selection.
     fn register<const D: usize>(&mut self, selection: Selection<D>, action: Action<'a, B>) {
-        self.entries
-            .push(Entry::new(selection.point.info, selection.slices, action));
+        let Selection {
+            point,
+            slices,
+            settled,
+        } = selection;
+        self.entries.push(Entry {
+            settled,
+            ..Entry::new(point.info, slices, action)
+        });
     }
 
     /// Capture a complete point of any rank, detached, for catalog-driven tools.
@@ -1136,9 +1146,8 @@ impl<B: Backend> Hooks<'_, B> {
         self.emit(point, tensor, None, constraint)
     }
 
-    /// Applies validity and then every matching action to one activation.
+    /// Applies validity, every matching action, and then the settled ones to one activation.
     ///
-    /// Conversions to addresses are computed at most once between two edits.
     /// `read_only` is the reason why the point takes no edits, if it does not.
     fn emit<const D: usize>(
         &mut self,
@@ -1151,26 +1160,43 @@ impl<B: Backend> Hooks<'_, B> {
             return Ok(tensor);
         }
         self.check_registration_count()?;
-        let scope = executing(self.scope.as_ref())?;
-        let validity = self.validity.iter().find(|mask| mask.point == point.info);
-        let stored = match validity {
+        executing(self.scope.as_ref())?;
+        let point = point.info;
+        let stored = match self.validity.iter().find(|mask| mask.point == point) {
             Some(validity) => validity.apply(tensor)?,
             None => tensor,
         };
-        if !self.entries.iter().any(|entry| entry.point == point.info) {
+        let stored = self.act(&point, stored, false, read_only, &mut constraint)?;
+        self.act(&point, stored, true, read_only, &mut constraint)
+    }
+
+    /// Runs the matching actions that are settled, or those that are not, in registration order.
+    ///
+    /// Conversions to addresses are computed at most once between two edits.
+    fn act<const D: usize>(
+        &mut self,
+        point: &PointInfo,
+        stored: Tensor<B, D>,
+        settled: bool,
+        read_only: Option<&'static str>,
+        constraint: &mut impl FnMut(Tensor<B, D>) -> Result<Tensor<B, D>>,
+    ) -> Result<Tensor<B, D>> {
+        let takes_part = |entry: &Entry<'_, B>| entry.settled == settled && entry.point == *point;
+        if !self.entries.iter().any(takes_part) {
             return Ok(stored);
         }
-        let frame = scope.frame(&point.info, stored.dims(), &stored.device())?;
+        let scope = executing(self.scope.as_ref())?;
+        let frame = scope.frame(point, stored.dims(), &stored.device())?;
         let mut emission = Emission {
             frame: &frame,
-            validity,
+            validity: self.validity.iter().find(|mask| mask.point == *point),
             stored,
             addressed: None,
             read_only,
         };
         for entry in &mut self.entries {
-            if entry.point == point.info {
-                emission.apply(entry, &mut constraint)?;
+            if takes_part(entry) {
+                emission.apply(entry, constraint)?;
                 entry.visited = true;
                 entry.seen = true;
             }

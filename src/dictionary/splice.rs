@@ -45,9 +45,12 @@
 //!
 //! # Several dictionaries
 //!
-//! Actions run in registration order at each point. Dictionaries at different
-//! layers can share one collection, and a capture registered after an edit of
-//! the same activation sees the edited values.
+//! Dictionaries at different activations can share one collection, registered
+//! in any order: the model computes one activation after the other, and each
+//! dictionary reads what the earlier ones left. A transcoder thus reads what
+//! the MLP in its place would read, even if an action registered later edits
+//! that input. At one activation, actions run in the order of their
+//! registration, so a capture registered after an edit sees the edited values.
 
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
@@ -345,6 +348,10 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
     }
 
     /// Attaches a transcoder that reads `source` and predicts `target`, which the model computes later.
+    ///
+    /// It reads the source after all actions there, whenever they are
+    /// registered, as the part of the model that computes the target does. If
+    /// both are the same activation, only actions registered earlier count.
     pub fn between(
         dictionary: &'d D,
         source: impl Into<ActivationSite>,
@@ -423,9 +430,17 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
     // Actions.
 
     /// Retains the source and target activations of the next run.
+    ///
+    /// An autoencoder's activation is that at this place in the order of
+    /// actions. A transcoder's source is what it reads when it is spliced in,
+    /// after all actions there; see [`Self::between`].
     pub fn capture(&self, hooks: &mut Hooks<'_, B>) -> DictionaryCapture<'d, B, D> {
+        let source = match &self.target {
+            Some(target) => &self.source.upstream_of(target),
+            None => &self.source,
+        };
         DictionaryCapture {
-            source: self.scope.capture(&self.source, hooks),
+            source: self.scope.capture(source, hooks),
             target: self
                 .target
                 .as_ref()
@@ -552,7 +567,8 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
         // Overwritten by every run, so a failed run leaves nothing for the next.
         let held = Rc::new(RefCell::new(None));
         let sink = Rc::clone(&held);
-        self.source.try_read(hooks, move |input| {
+        let source = self.source.upstream_of(target);
+        source.try_read(hooks, move |input| {
             *sink.borrow_mut() = Some(input);
             Ok(())
         });
@@ -693,7 +709,8 @@ fn record_output<B: Backend>(
 ///
 /// Layer `ℓ` of the transcoder reads its source site and writes the target
 /// sites of layer `ℓ` and all later ones, so the model must compute the
-/// activations in the order source 0, target 0, source 1, and so on.
+/// activations in the order source 0, target 0, source 1, and so on. Each
+/// source is read after all actions there, as in [`AttachedDictionary::between`].
 #[derive(Clone, Debug)]
 pub struct AttachedCrossLayerTranscoder<'d, B: Backend> {
     /// Parameters, borrowed for as long as the hooks that use them.
@@ -762,7 +779,7 @@ impl<'d, B: Backend> AttachedCrossLayerTranscoder<'d, B> {
                 .sites
                 .iter()
                 .map(|(source, target)| {
-                    let source = self.scope.capture(source, hooks);
+                    let source = self.scope.capture(&source.upstream_of(target), hooks);
                     (source, self.scope.capture(target, hooks))
                 })
                 .collect(),
@@ -880,6 +897,7 @@ impl<'d, B: Backend> AttachedCrossLayerTranscoder<'d, B> {
         let (pass, change) = (Rc::new(RefCell::new(pass)), Rc::new(change));
         for (layer, (source, target)) in self.sites.iter().enumerate() {
             let (reader, scope) = (Rc::clone(&pass), self.scope.clone());
+            let source = source.upstream_of(target);
             source.try_read_at(hooks, move |input, site| {
                 let mut pass = reader.borrow_mut();
                 if layer == 0 {
