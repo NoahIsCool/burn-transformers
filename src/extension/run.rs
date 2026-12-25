@@ -543,7 +543,8 @@ impl<S, T> ExtendedDecodeState<S, T> {
 
     /// Changes copies of the layers' states and then the model's cache.
     ///
-    /// The copies become current only when everything succeeded.
+    /// The copies become current only when everything succeeded. An error of a layer
+    /// says which one it is.
     fn update(
         &mut self,
         layer: impl Fn(&mut T) -> Result<()>,
@@ -553,7 +554,15 @@ impl<S, T> ExtendedDecodeState<S, T> {
         T: LayerState,
     {
         let mut layers = self.layers.clone();
-        layers.iter_mut().try_for_each(layer)?;
+        for (state, added) in layers.iter_mut().zip(&self.places) {
+            layer(state).map_err(|error| match error {
+                Error::Cache(reason) => Error::Cache(format!("{}: {reason}", added.layer)),
+                error => {
+                    let point = added.layer.output().info().name;
+                    Error::intervention_caused_by(point, "the added layer's state failed", error)
+                }
+            })?;
+        }
         model(&mut self.model)?;
         self.layers = layers;
         Ok(())

@@ -448,7 +448,14 @@ fn state_operations_are_all_or_nothing() {
 
     // The average cannot run backwards, so the cache keeps its tokens as well.
     let refused = error(state.truncate(&[2, 2]));
-    assert!(refused.contains("cannot forget"), "{refused}");
+    for part in [
+        "decoder.added.0: ",
+        "cannot forget",
+        "`LayerState::truncate` for",
+        "Average",
+    ] {
+        assert!(refused.contains(part), "{refused}");
+    }
     assert_eq!(state.lengths(), [3, 3]);
     assert_eq!(average_of(&state), before);
     state.truncate(&[3, 3]).unwrap();
@@ -526,6 +533,40 @@ fn a_layer_keeps_its_own_precision() {
         logits(&model, tokens.clone()),
         logits(model.model(), tokens)
     );
+}
+
+/// A recurrent layer continues its state in the type of its parameters, whatever that is.
+#[test]
+fn a_state_has_the_precision_of_its_layer() {
+    let options = ForwardOptions {
+        logits: crate::LogitsSelection::All,
+        ..ForwardOptions::default()
+    };
+    for (dtype, tolerance) in [(DType::F16, 5e-3), (DType::BF16, 5e-2), (DType::F64, 2e-5)] {
+        let mut model = extend(LlamaVariant::Llama, 26);
+        let gain = values::<B, 1>(1, [WIDTH]).val().cast(dtype);
+        let layer = Probe::Trace(Trace {
+            gain: Param::from_tensor(gain),
+        });
+        let place = Layer::decoder(1).residual_post();
+        model.insert(place, layer).unwrap();
+        let text = input(ints([[3, 17, 8, 25, 9]]), None, None);
+        let complete = model.forward(text, &options).unwrap();
+
+        let cache = CacheConfig::new(1, 8).unwrap();
+        let mut state = model
+            .new_decode_state_for(cache, &Default::default())
+            .unwrap();
+        let prompt = input(ints([[3, 17, 8]]), None, None);
+        let prompt = model.prefill(prompt, &mut state, &options).unwrap();
+        let rest = DecodeInput::new(ints([[25, 9]]));
+        let rest = model.decode(rest, &mut state, &options).unwrap();
+        let average = &state.layers()[0].as_ref().unwrap().0;
+        assert_eq!(average.dtype(), dtype);
+        let cached = [host(prompt.logits), host(rest.logits)].concat();
+        let gap = max_gap(&cached, &host(complete.logits));
+        assert!(gap < tolerance, "{dtype:?}: {gap}");
+    }
 }
 
 /// With the model frozen, gradients reach every added layer and nothing else.

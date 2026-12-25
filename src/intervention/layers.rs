@@ -233,6 +233,9 @@ struct SlotIndex {
 
 // What a layer sees while it runs.
 
+/// Why a point that a layer shows with [`LayerStep::observe`] takes no edits.
+const MEASURED: &str = "the layer only measures this activation, so nothing would change; captures and observers can read it";
+
 /// Which `[batch, slot]` slots of a pass hold a token; `None` when all do.
 type Occupied<B> = Option<Tensor<B, 2, Bool>>;
 
@@ -253,11 +256,13 @@ type Original<'s, 'h, B> = dyn FnMut(Tensor<B, 3>, &mut Hooks<'h, B>) -> Result<
 ///
 /// The library passes it to [`TokenLayer::forward`](crate::extension::TokenLayer::forward)
 /// and [`SequenceLayer::forward`](crate::extension::SequenceLayer::forward). When
-/// [`Self::original`] or [`Self::apply`] returns an error, the pass fails, even if the
-/// layer goes on and returns a result.
+/// [`Self::original`], [`Self::apply`], or [`Self::observe`] returns an error, the pass
+/// fails, even if the layer goes on and returns a result.
 pub struct LayerStep<'s, 'h, B: Backend> {
     /// Address and place of the running layer.
     added: &'s AddedLayer,
+    /// Points that the layer said it emits.
+    points: &'s [PointInfo],
     /// Actions and other layers of the call.
     hooks: &'s mut Hooks<'h, B>,
     /// The wrapped computation; `None` for a layer that wraps nothing.
@@ -344,7 +349,11 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
 
     /// Emits a point of the layer's own, so that hooks can observe and edit it.
     ///
-    /// List the point in the layer's `activation_points`, and name it with
+    /// Compute the layer's result from the returned tensor, which carries the edits.
+    /// A value that the result does not depend on, such as a loss, belongs to
+    /// [`Self::observe`].
+    ///
+    /// Return the point from the layer's `activation_points`, and name it with
     /// [`Layer::point`] or an accessor of [`Self::layer`].
     ///
     /// Captures and edits see zero at padding, whatever `tensor` holds there, and
@@ -354,14 +363,92 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     ///
     /// # Errors
     ///
-    /// Returns the errors of the registered actions.
+    /// Returns [`Error::Intervention`] for a point that the layer does not list, and
+    /// the errors of the registered actions.
     pub fn apply<const D: usize>(
         &mut self,
         point: Point<D>,
         tensor: Tensor<B, D>,
     ) -> Result<Tensor<B, D>> {
-        let result = self.hooks.apply(point, tensor);
+        let result = self.check_listed(&point.info());
+        let result = result.and_then(|()| self.hooks.apply(point, tensor));
         self.noting(result)
+    }
+
+    /// Shows a value that the layer only measures, so that hooks can read it.
+    ///
+    /// An action that edits it fails with an explanation, because the layer's result
+    /// does not depend on the value. Everything else is as for [`Self::apply`].
+    ///
+    /// ```
+    /// use burn::{module::Module, tensor::{Tensor, backend::Backend}};
+    /// use transformers::{
+    ///     Result,
+    ///     extension::{LayerStep, TokenLayer},
+    ///     intervention::{Axis, Layer, Point, PointInfo},
+    /// };
+    ///
+    /// /// Replaces an MLP by nothing and shows how much its output held.
+    /// #[derive(Module, Debug)]
+    /// struct Ablated<B: Backend> {
+    ///     backend: core::marker::PhantomData<B>,
+    /// }
+    ///
+    /// /// The mean square of the ablated output at every token.
+    /// fn power(layer: Layer) -> Point<2> {
+    ///     layer.point("power", [Axis::Batch, Axis::Token])
+    /// }
+    ///
+    /// impl<B: Backend> TokenLayer for Ablated<B> {
+    ///     type Backend = B;
+    ///
+    ///     fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+    ///         vec![power(layer).info()]
+    ///     }
+    ///
+    ///     fn forward(
+    ///         &self,
+    ///         hidden: Tensor<B, 3>,
+    ///         step: &mut LayerStep<'_, '_, B>,
+    ///     ) -> Result<Tensor<B, 3>> {
+    ///         let output = step.original(hidden)?;
+    ///         let squares = output.clone().powi_scalar(2).mean_dim(2);
+    ///         step.observe(power(step.layer()), squares.squeeze_dim::<2>(2))?;
+    ///         Ok(output.zeros_like())
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns those of [`Self::apply`], and [`Error::Intervention`] when an action edits
+    /// the point or when another layer was inserted after it.
+    pub fn observe<const D: usize>(&mut self, point: Point<D>, tensor: Tensor<B, D>) -> Result<()> {
+        let info = point.info();
+        let result = self.check_listed(&info).and_then(|()| {
+            if self.hooks.holds_layer(&info) {
+                return Err(Error::intervention(info.name, MEASURED));
+            }
+            self.hooks.emit(point, tensor, Some(MEASURED), Ok)?;
+            Ok(())
+        });
+        self.noting(result)
+    }
+
+    /// Requires that hooks can find `point` in the catalog.
+    fn check_listed(&self, point: &PointInfo) -> Result<()> {
+        if self.points.contains(point) {
+            return Ok(());
+        }
+        let layer = self.layer();
+        let reason = if layer.output().info == *point {
+            format!("the library emits this point itself, with the result that {layer} returns")
+        } else {
+            format!(
+                "{layer} does not list this point; return it from `activation_points` with the same name and axes, so that hooks can find it"
+            )
+        };
+        Err(Error::intervention(&point.name, reason))
     }
 
     /// The hooks of the call, for shared operations that emit points themselves.
@@ -868,6 +955,7 @@ impl<'a, B: Backend> Hooks<'a, B> {
         self.validity.extend(padding);
         let mut step = LayerStep {
             added: &slot.added,
+            points: &slot.points,
             // Reborrowing shortens the closure's lifetime to that of the step.
             original: match original {
                 Some(original) => Some(&mut *original),

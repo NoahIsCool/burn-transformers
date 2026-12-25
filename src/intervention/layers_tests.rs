@@ -730,6 +730,89 @@ fn points_of_an_encoder_layer_follow_the_encoder_text() {
     assert_eq!(read(hooks.get(&seen).unwrap()), [1.0, 0.0, 0.0, 0.0]);
 }
 
+/// A layer that emits a point without listing it hears of that, also when nobody reads the point.
+#[test]
+fn a_layer_lists_the_points_that_it_emits() {
+    let address = added(0);
+    let points = [
+        address.point("size", [Axis::Batch, Axis::Token, Axis::Channel]),
+        // The right name over other axes.
+        address.point("latents", [Axis::Batch, Axis::Head, Axis::Channel]),
+    ];
+    let fail = |point: &Point<3>, only_shows: bool| {
+        let point = point.clone();
+        let layer = slot(address, after(BLOCK.mlp_output()), move |hidden, step| {
+            if only_shows {
+                step.observe(point.clone(), hidden.clone())?;
+                Ok(hidden)
+            } else {
+                step.apply(point.clone(), hidden)
+            }
+        });
+        message(run(group(vec![layer]), ones([1, 2, 1]), &mut Hooks::new()))
+    };
+    for only_shows in [false, true] {
+        for point in &points {
+            let error = fail(point, only_shows);
+            for part in [
+                &point.info().name,
+                "decoder.added.0 does not list",
+                "`activation_points`",
+            ] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+        let error = fail(&address.output(), only_shows);
+        assert!(error.contains("emits this point itself"), "{error}");
+    }
+}
+
+/// A value that a layer only measures can be read at real tokens, but nothing can change it.
+#[test]
+fn a_measurement_takes_no_edits() {
+    let address = added(0);
+    let measuring = || {
+        slot(address, after(BLOCK.mlp_output()), |hidden, step| {
+            step.observe(latents(step.layer()), hidden.clone() + 1.0)?;
+            Ok(hidden)
+        })
+    };
+    let pass = |layers: Vec<LayerSlot<Cpu>>, hooks: &mut Hooks<'_, Cpu>| {
+        let tokens = padded(valid([[false, true]]));
+        run(
+            LayerGroup::new(layers, tokens, false),
+            ones([1, 2, 1]),
+            hooks,
+        )
+    };
+    let plain = read(pass(vec![measuring()], &mut Hooks::new()).unwrap());
+
+    let observed = RefCell::new(Vec::new());
+    let mut hooks = Hooks::new();
+    let captured = hooks.capture(latents(address));
+    hooks.observe(latents(address), |values| {
+        observed.borrow_mut().push(read(values));
+    });
+    let output = pass(vec![measuring()], &mut hooks).unwrap();
+    assert_eq!(read(output), plain);
+    let captured = read(hooks.get(&captured).unwrap());
+    drop(hooks);
+    assert_eq!(captured, [0.0, 3.0]);
+    assert_eq!(observed.into_inner(), [[0.0, 3.0]]);
+
+    let mut hooks = Hooks::new();
+    hooks.edit(latents(address), |values| values);
+    let edited = message(pass(vec![measuring()], &mut hooks));
+    // A layer behind the point would change nothing either.
+    let behind = slot(added(1), after(latents(address)), |hidden, _| Ok(hidden));
+    let followed = message(pass(vec![measuring(), behind], &mut Hooks::new()));
+    for error in [edited, followed] {
+        for part in ["decoder.added.0.latents", "only measures"] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+}
+
 /// The masks of a layer's points hold only while it runs, and only for points that are read.
 #[test]
 fn masks_leave_with_their_layer() {

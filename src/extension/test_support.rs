@@ -134,9 +134,10 @@ impl<B: Backend> SequenceLayer for Probe<B> {
     /// Starts every row at a zero average.
     fn new_state(&self, cache: &CacheConfig, device: &B::Device) -> Result<Self::State> {
         Ok(match self {
-            Self::Trace(_) => {
+            Self::Trace(layer) => {
                 let shape = [cache.sequence_count(), 1, WIDTH];
-                Some(Average(Tensor::zeros(shape, device)))
+                let dtype = layer.gain.val().dtype();
+                Some(Average(Tensor::zeros(shape, (device, dtype))))
             }
             _ => None,
         })
@@ -185,7 +186,7 @@ fn trace_average<B: Backend>(
     let [batch, tokens, width] = hidden.dims();
     let mut average = match &state {
         Some(state) => state.0.clone(),
-        None => Tensor::zeros([batch, 1, width], &hidden.device()),
+        None => hidden.clone().narrow(1, 0, 1).zeros_like(),
     };
     let mut averages = Vec::with_capacity(tokens);
     for token in 0..tokens {

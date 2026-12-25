@@ -1180,7 +1180,7 @@ impl<B: Backend> Hooks<'_, B> {
     ///
     /// Conversions to addresses are computed at most once between two edits.
     /// `read_only` is the reason why the point takes no edits, if it does not.
-    fn emit<const D: usize>(
+    pub(super) fn emit<const D: usize>(
         &mut self,
         point: Point<D>,
         tensor: Tensor<B, D>,

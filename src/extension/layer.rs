@@ -25,14 +25,20 @@ use crate::{
 /// Derive `Module` for the type, implement [`Self::forward`], and add it with
 /// [`ExtendedModel`](super::ExtendedModel); its [module](super) shows a complete
 /// one. Every token layer also is a [`SequenceLayer`] without a state.
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be added to a model",
+    note = "implement `TokenLayer` for a layer that treats every token on its own, or `SequenceLayer` for one that looks at earlier tokens"
+)]
 pub trait TokenLayer: Module<<Self as TokenLayer>::Backend> + ModuleDisplay + 'static {
     /// The backend of the layer and of the model that takes it, `B` for a `Layer<B>`.
     type Backend: Backend;
 
-    /// Points that [`Self::forward`] emits with [`LayerStep::apply`], in emission order.
+    /// Points that [`Self::forward`] emits, in emission order.
     ///
-    /// Name them with [`Layer::point`] or an accessor of `layer`, the address the
-    /// layer gets in the model. The library adds [`Layer::output`] itself.
+    /// These are the points of [`LayerStep::apply`], [`LayerStep::observe`], and the
+    /// operations that get [`LayerStep::hooks`]. Name them with [`Layer::point`] or an
+    /// accessor of `layer`, the address the layer gets in the model. The library adds
+    /// [`Layer::output`] itself.
     fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         let _ = layer;
         Vec::new()
@@ -48,9 +54,8 @@ pub trait TokenLayer: Module<<Self as TokenLayer>::Backend> + ModuleDisplay + 's
     ///
     /// # Errors
     ///
-    /// Any error stops the pass, reaches the caller as an
-    /// [`Error::Intervention`](crate::Error::Intervention) that names the layer, and
-    /// leaves a decode state unchanged.
+    /// Any error stops the pass, reaches the caller as an [`Error::Intervention`] that
+    /// names the layer, and leaves a decode state unchanged.
     fn forward(
         &self,
         hidden: Tensor<Self::Backend, 3>,
@@ -107,7 +112,8 @@ pub trait TokenLayer: Module<<Self as TokenLayer>::Backend> + ModuleDisplay + 's
 ///
 ///     fn new_state(&self, cache: &CacheConfig, device: &B::Device) -> Result<Average<B>> {
 ///         let shape = [cache.sequence_count(), 1, self.gain.dims()[0]];
-///         Ok(Average(Tensor::zeros(shape, device)))
+///         let dtype = self.gain.val().dtype();
+///         Ok(Average(Tensor::zeros(shape, (device, dtype))))
 ///     }
 ///
 ///     fn forward(
@@ -119,7 +125,7 @@ pub trait TokenLayer: Module<<Self as TokenLayer>::Backend> + ModuleDisplay + 's
 ///         let [batch, tokens, width] = hidden.dims();
 ///         let mut average = match &state {
 ///             Some(state) => state.0.clone(),
-///             None => Tensor::zeros([batch, 1, width], &hidden.device()),
+///             None => hidden.clone().narrow(1, 0, 1).zeros_like(),
 ///         };
 ///         let mut trace = Vec::with_capacity(tokens);
 ///         for token in 0..tokens {
@@ -156,6 +162,10 @@ pub trait SequenceLayer:
     type State: LayerState;
 
     /// Creates the state of `cache.sequence_count()` rows that hold no token yet.
+    ///
+    /// Give its tensors the floating-point type of the layer's parameters, which is
+    /// also the type of the states that [`Self::forward`] receives. Without a type
+    /// Burn creates tensors in the backend's default, usually 32 bits.
     ///
     /// # Errors
     ///
@@ -261,9 +271,10 @@ pub trait LayerState: Clone + Debug + Send + 'static {
     /// Returns [`Error::Cache`] when the state cannot go back.
     fn truncate(&mut self, lengths: &[usize]) -> Result<()> {
         let _ = lengths;
-        Err(Error::Cache(
-            "the state of an added layer cannot forget its latest tokens".into(),
-        ))
+        Err(Error::Cache(format!(
+            "the layer's state cannot forget its latest tokens; implement `LayerState::truncate` for `{}` if it can",
+            core::any::type_name::<Self>()
+        )))
     }
 }
 
