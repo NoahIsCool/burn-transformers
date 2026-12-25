@@ -130,9 +130,10 @@ follow the half-precision rule [below](#experimental-real-checkpoint-gates),
 with the deviations of the official graphs stored in the fixtures. An x86-64
 CPU (Intel Core i9-10900KF, 2026-12-24) meets both, with an F16 ratio of up to
 1.68 where 1.7 is allowed (`gpt-oss`). On AArch64 CPUs with FP16 arithmetic the
-F16 runs are held to the BF16 rule instead: Flex keeps F16 partial sums there
-([report 6](docs/upstream/06-gemm-layout-dependent-accumulation.md)), and the
-models without adapters already leave the F16 envelope. No accelerator has run
+tests print the F16 deviations without judging them: Flex keeps F16 partial sums
+there ([report 6](docs/upstream/06-gemm-layout-dependent-accumulation.md)), which
+no rule here describes, and the models without adapters already leave the F16
+envelope. BF16 runs are judged on every CPU. No accelerator has run
 these tests. The adapted cases of the accelerator parity suite below compare
 every family with Flex while its projections carry adapters, and DeepSeek-V2 once
 more with its matrices packed to Q8 and Q4. They have run on an accelerator in a

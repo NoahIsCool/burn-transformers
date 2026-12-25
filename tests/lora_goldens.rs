@@ -42,10 +42,11 @@
 //! once. Flex computes BF16 products like that on every CPU. Its F16 products keep F16
 //! partial sums on AArch64 CPUs with FP16 arithmetic, such as Apple's
 //! (`docs/upstream/06-gemm-layout-dependent-accumulation.md`), and the models without
-//! adapters already leave the F16 envelope there. On such a CPU the F16 runs are therefore
-//! judged by the rule for BF16, whose unit in the last place is eight times larger, and
-//! their distance from the F16 envelope is only printed. `src/projection_tests.rs` checks
-//! every rounding of an adapter's F16 arithmetic exactly on every CPU.
+//! adapters already leave the F16 envelope there. No rule of this repository describes
+//! such sums, so on such a CPU the F16 deviations are printed but not judged; every other
+//! CPU judges them. What does not depend on the sums is checked everywhere: the BF16 runs
+//! of the same cases, and in `src/projection_tests.rs` every rounding of an adapter's own
+//! F16 arithmetic, exactly.
 //!
 //! # The other direction
 //!
@@ -76,7 +77,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use backend_numerics::host;
+use backend_numerics::{flex_products_round_once, host};
 use burn::backend::Flex;
 use half_precision_calibration::{Deviation, Statistic, max_slack, mean_slack};
 use safetensors::{Dtype, SafeTensors};
@@ -236,15 +237,13 @@ impl Case {
     }
 
     /// Checks logits in `dtype` of one condition against the envelope of official graphs.
+    ///
+    /// On a CPU whose products in `dtype` no envelope describes, it only prints how far
+    /// they are apart; see the module documentation.
     fn check_half(&self, condition: &str, dtype: TensorDType, model: &Model) {
         let reference = self.reference(condition);
         let logits = model.logits(self);
-        // The module documentation explains the exception.
-        let judged_as = if products_round_once(dtype) {
-            dtype
-        } else {
-            TensorDType::BF16
-        };
+        let judged = flex_products_round_once(dtype);
         let width = COLUMNS * reference.vocabulary;
         for row in 0..2 {
             let start = (0..COLUMNS)
@@ -254,22 +253,21 @@ impl Case {
             let context = format!("{}, {condition}, row {row}", self.name);
             let observed =
                 Deviation::measure(&context, &logits[tokens.clone()], &reference.logits[tokens]);
-            let ratios = |graphs: TensorDType| {
-                let envelope = self.envelope(graphs, condition, row);
-                [
-                    observed.maximum / envelope.maximum,
-                    observed.mean / envelope.mean,
-                ]
+            let envelope = self.envelope(dtype, condition, row);
+            let maximum = observed.maximum / envelope.maximum;
+            let mean = observed.mean / envelope.mean;
+            let note = if judged {
+                ""
+            } else {
+                ", not judged: this CPU rounds partial sums"
             };
-            let [maximum, mean] = ratios(dtype);
             eprintln!(
-                "{context}: {dtype} deviation {:.2e}, mean {:.2e}; {maximum:.2} and {mean:.2} of the envelope",
+                "{context}: {dtype} deviation {:.2e}, mean {:.2e}; {maximum:.2} and {mean:.2} of the envelope{note}",
                 observed.maximum, observed.mean
             );
-            let [maximum, mean] = ratios(judged_as);
             assert!(
-                maximum <= max_slack(judged_as) && mean <= mean_slack(judged_as),
-                "{context}: {dtype} deviations are {maximum} and {mean} of the {judged_as} envelope"
+                !judged || maximum <= max_slack(dtype) && mean <= mean_slack(dtype),
+                "{context}: {dtype} deviations are {maximum} and {mean} of the envelope"
             );
         }
     }
@@ -409,19 +407,6 @@ fn tensors(path: &Path) -> BTreeMap<String, (Dtype, Vec<usize>, Vec<u8>)> {
             (name.to_owned(), (view.dtype(), shape, view.data().to_vec()))
         })
         .collect()
-}
-
-/// Whether Flex computes matrix products in the half-precision `dtype` as the official
-/// graphs do, as F32 sums that are rounded once.
-///
-/// This CPU's F16 sums are exceptional if `gemm` picks its kernel for FP16 arithmetic,
-/// which it does by the same run-time check.
-fn products_round_once(dtype: TensorDType) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    if dtype == TensorDType::F16 {
-        return !std::arch::is_aarch64_feature_detected!("fp16");
-    }
-    matches!(dtype, TensorDType::BF16 | TensorDType::F16)
 }
 
 /// Returns the largest statistics of several official graphs.
