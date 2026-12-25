@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
+import itertools
 import json
 import math
+import struct
 import unittest
 from pathlib import Path
 
@@ -114,6 +117,23 @@ class TinyGoldenTests(unittest.TestCase):
         self.assertEqual(others, {
             ("float32", frozenset({"BF16", "F32"})), ("bfloat16", frozenset({"BF16"})), ("float32", frozenset({"F32"})),
         })
+
+    def test_fp8_goldens_tell_converted_weights_apart(self) -> None:
+        """Every conversion of the weights moves some logits by 50 times the tolerance of the Rust tests."""
+
+        repository_evidence(FIXTURES / "qwen3-fp8" / "golden.json")
+        for name in GOLDENS.FP8:
+            golden = json.loads((FIXTURES / name / "golden.json").read_text())
+            packed = {"q8", "q4"} if name == GOLDENS.PACKED_CASE else set()
+            self.assertEqual(set(golden["converted_logits"]), {"bfloat16", "float16"} | packed)
+            logits = {"none": golden["logits"]}
+            for conversion, text in golden["converted_logits"].items():
+                values = base64.b64decode(text, validate=True)
+                logits[conversion] = struct.unpack(f"<{len(golden['logits'])}f", values)
+            for left, right in itertools.combinations(logits, 2):
+                with self.subTest(case=name, conversions=(left, right)):
+                    moved = max(abs(a - b) for a, b in zip(logits[left], logits[right]))
+                    self.assertGreater(moved, 50 * 1e-5)
 
     def test_left_padded_row_positions_restart_at_zero(self) -> None:
         """The padded row's first valid token has position zero, matching generate()."""

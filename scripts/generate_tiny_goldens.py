@@ -21,7 +21,10 @@ compare against these values, so architecture parity runs in ordinary
 The cases of ``FP8`` are saved as publishers of FP8 weights do it: 8-bit codes
 with one scale for each block. Their reference is the same official
 implementation in F32, with the weights that the codes and scales stand for.
-PyTorch's own ``float8_e4m3fn`` dtype encodes and decodes them.
+PyTorch's own ``float8_e4m3fn`` dtype encodes and decodes them. A loader can
+convert the decoded weights once more, so these goldens also have the logits,
+again computed in F32, for weights rounded to BF16 and to F16 and, in one case,
+packed to eight and to four bits (:func:`converted_weights`).
 
 Python is used because the reference is the official PyTorch implementation.
 The script never contacts a model hub: architectures are built from local
@@ -35,12 +38,14 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import inspect
 import json
 import math
 import os
+import struct
 import tempfile
 import textwrap
 from pathlib import Path
@@ -349,6 +354,18 @@ NOT_IN_FP8 = ("embed_tokens.weight", "lm_head.weight", "mlp.gate.weight", "eh_pr
 #: Largest finite value of ``float8_e4m3fn``.
 FP8_LARGEST = 448.0
 
+#: End of the names of the weights that a model reads in F32 whatever its other weights are.
+KEPT_IN_F32 = "e_score_correction_bias"
+
+#: The case whose matrices are also packed, from a family that this crate runs with packed weights.
+PACKED_CASE = "qwen3-moe-fp8"
+
+#: Weights of a row that share a scale when they are packed. Rows of other lengths stay as they are.
+PACKED_GROUP = 32
+
+#: Ends of the names of matrices that are never packed: embeddings and the routers of experts.
+NEVER_PACKED = ("embed_tokens.weight", "mlp.gate.weight")
+
 #: Case name -> mean and standard deviation of the experts' correction biases.
 #:
 #: The sigmoid scores lie near one half. The second case therefore has few
@@ -383,6 +400,13 @@ def float_list(tensor: Any) -> Any:
     """Convert an F32 tensor to nested lists of shortest round-trip decimal strings' values."""
 
     return [float(format(value, ".9g")) for value in tensor.reshape(-1).tolist()]
+
+
+def float_base64(tensor: Any) -> str:
+    """Encode an F32 tensor as the base64 text of its little-endian elements."""
+
+    values = tensor.reshape(-1).tolist()
+    return base64.b64encode(struct.pack(f"<{len(values)}f", *values)).decode("ascii")
 
 
 def golden_inputs(torch: Any) -> tuple[Any, Any, Any]:
@@ -510,10 +534,49 @@ def store_fp8(tensors: dict[str, Any], form: Fp8Form, torch: Any) -> tuple[dict[
         if weight.ndim == 2 and not name.endswith(NOT_IN_FP8):
             stored[name], stored[f"{name}_scale_inv"], values[name] = quantize_fp8(weight, form, torch)
         else:
-            keeps_f32 = name.endswith("e_score_correction_bias")
-            stored[name] = weight.to(torch.float32 if keeps_f32 else getattr(torch, form.others))
+            kept = name.endswith(KEPT_IN_F32)
+            stored[name] = weight.to(torch.float32 if kept else getattr(torch, form.others))
             values[name] = stored[name].to(torch.float32)
     return stored, values
+
+
+def pack(weight: Any, largest: int, torch: Any) -> Any:
+    """Round a matrix to integers from ``-largest`` to ``largest``, and return what they stand for.
+
+    ``PACKED_GROUP`` neighbors in a row share the scale that makes the largest of them ``largest``.
+    A weight halfway between two multiples of the scale becomes the one farther from zero. The
+    sum of the rounding is exact in F64; in F32, 0.49999997 plus 0.5 would already be one.
+    """
+
+    groups = weight.reshape(-1, PACKED_GROUP)
+    scales = groups.abs().amax(dim=1, keepdim=True) / largest
+    multiples = groups / scales
+    codes = (multiples.abs().to(torch.float64) + 0.5).floor().clamp(max=largest)
+    return (codes.to(torch.float32) * multiples.sign() * scales).reshape(weight.shape)
+
+
+def converted_weights(values: dict[str, Any], case: str, torch: Any) -> dict[str, dict[str, Any]]:
+    """Return a case's decoded weights after each conversion that a loader can be asked for.
+
+    PyTorch rounds them to BF16 and to F16, except those that are ``KEPT_IN_F32``. The matrices
+    of ``PACKED_CASE`` are also packed to eight and to four bits. All results are in F32, which
+    holds the rounded values exactly.
+    """
+
+    def rounded(name: str, weight: Any, dtype: Any) -> Any:
+        return weight if name.endswith(KEPT_IN_F32) else weight.to(dtype).to(torch.float32)
+
+    def packed(name: str, weight: Any, largest: int) -> Any:
+        fits = weight.ndim == 2 and weight.shape[1] % PACKED_GROUP == 0
+        return pack(weight, largest, torch) if fits and not name.endswith(NEVER_PACKED) else weight
+
+    conversions = {"bfloat16": (rounded, torch.bfloat16), "float16": (rounded, torch.float16)}
+    if case == PACKED_CASE:
+        conversions |= {"q8": (packed, 127), "q4": (packed, 7)}
+    return {
+        label: {name: convert(name, weight, target) for name, weight in values.items()}
+        for label, (convert, target) in conversions.items()
+    }
 
 
 def draft_layer(tensors: dict[str, Any], layer: int, torch: Any) -> dict[str, Any]:
@@ -567,31 +630,47 @@ def write_fp8(stored: dict[str, Any], case: str, directory: Path) -> None:
         save_file({name: stored[name] for name in names}, directory / file, metadata={"format": "pt"})
 
 
-def publish_fp8(model: Any, case: str, directory: Path, torch: Any) -> tuple[Any, dict[str, int]]:
-    """Write a model as its publisher would in FP8, and return the model that the files stand for.
-
-    The returned model comes from Transformers' own loader, which gets the same weights in F32.
-    With it come the numbers of matrices and elements in FP8, without those of a draft layer.
-    """
+def load_official(config: str, weights: dict[str, Any], torch: Any) -> Any:
+    """Give F32 weights to Transformers' own loader, and return its model."""
 
     import transformers
-    from safetensors.torch import load_file, save_file
+    from safetensors.torch import save_file
+
+    with tempfile.TemporaryDirectory() as folder:
+        (Path(folder) / "config.json").write_text(config)
+        save_file(weights, Path(folder) / "model.safetensors", metadata={"format": "pt"})
+        model, loading = transformers.AutoModelForCausalLM.from_pretrained(
+            folder, dtype=torch.float32, attn_implementation="eager", output_loading_info=True
+        )
+    if any(loading.values()):
+        raise RuntimeError(f"Transformers did not load every weight: {loading}")
+    return model.eval()
+
+
+def publish_fp8(model: Any, case: str, directory: Path, torch: Any) -> tuple[Any, dict[str, Any], dict[str, int]]:
+    """Write a model as its publisher would in FP8, and return the models that the files stand for.
+
+    The first one has the decoded weights, and the others have them after each conversion of
+    :func:`converted_weights`. With them come the numbers of matrices and elements in FP8,
+    without those of a draft layer.
+    """
+
+    from safetensors.torch import load_file
 
     form = FP8[case]
     with tempfile.TemporaryDirectory() as folder:
-        plain = Path(folder)
-        model.save_pretrained(plain, safe_serialization=True)
-        settings = json.loads((plain / "config.json").read_text())
-        tensors = load_file(plain / "model.safetensors")
-        stored, values = store_fp8(tensors, form, torch)
-        save_file(values, plain / "model.safetensors", metadata={"format": "pt"})
-        decoded, loading = transformers.AutoModelForCausalLM.from_pretrained(
-            plain, dtype=torch.float32, attn_implementation="eager", output_loading_info=True
-        )
-    if any(loading.values()):
-        raise RuntimeError(f"{case}: Transformers did not load every weight: {loading}")
+        model.save_pretrained(folder, safe_serialization=True)
+        config = (Path(folder) / "config.json").read_text()
+        tensors = load_file(Path(folder) / "model.safetensors")
+    stored, values = store_fp8(tensors, form, torch)
+    decoded = load_official(config, values, torch)
+    converted = {
+        label: load_official(config, weights, torch)
+        for label, weights in converted_weights(values, case, torch).items()
+    }
     codes = [tensor for tensor in stored.values() if tensor.dtype == torch.float8_e4m3fn]
 
+    settings = json.loads(config)
     settings["dtype"] = "bfloat16"
     settings["quantization_config"] = {
         "activation_scheme": "dynamic",
@@ -605,7 +684,8 @@ def publish_fp8(model: Any, case: str, directory: Path, torch: Any) -> tuple[Any
         stored |= store_fp8(draft, form, torch)[0]
     write_fp8(stored, case, directory)
     (directory / "config.json").write_text(json.dumps(settings, indent=2, sort_keys=True) + "\n")
-    return decoded.eval(), {"matrices": len(codes), "elements": sum(tensor.numel() for tensor in codes)}
+    counts = {"matrices": len(codes), "elements": sum(tensor.numel() for tensor in codes)}
+    return decoded, converted, counts
 
 
 def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]:
@@ -627,15 +707,19 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
 
     directory = output / name
     directory.mkdir(parents=True, exist_ok=True)
-    fp8 = {}
+    converted, fp8 = {}, {}
     if name in FP8:
-        model, fp8["fp8"] = publish_fp8(model, name, directory, torch)
+        model, converted, fp8["fp8"] = publish_fp8(model, name, directory, torch)
 
     ids, mask, positions = golden_inputs(torch)
     pruning = pruned_with_negative_infinity() if name in NEGATIVE_INFINITY else contextlib.nullcontext()
     inputs = {"input_ids": ids, "attention_mask": mask, "position_ids": positions, "use_cache": False}
     with torch.no_grad(), pruning:
         output_full = model(**inputs, output_hidden_states=True)
+        if converted:
+            fp8["converted_logits"] = {
+                label: float_base64(other(**inputs).logits) for label, other in converted.items()
+            }
         prompt = ids[:1, :GREEDY_PROMPT]
         greedy = model.generate(
             input_ids=prompt,

@@ -5,6 +5,8 @@
 //! `scripts/generate_tiny_goldens.py` encodes the matrices with PyTorch's `float8_e4m3fn`,
 //! decodes them again, and gives the decoded weights to Transformers 5.2.0 in F32. Its
 //! outputs are recorded as for the other tiny goldens (`tests/support/tiny_goldens.rs`).
+//! With them are its logits for the same weights after PyTorch rounded them to BF16 and to
+//! F16 and, for `qwen3-moe-fp8`, after the script packed them to 8 and to 4 bits.
 //!
 //! | Case | Block | Scales | Other weights | Files | Total in the index |
 //! | --- | --- | --- | --- | --- | --- |
@@ -20,32 +22,36 @@
 //!
 //! 1. in F32, everything that the other suites compare with Transformers;
 //! 2. the report with the numbers of matrices and elements that the generator counted;
-//! 3. in BF16, which the automatic policy selects, all logits with those of the F32 model
-//!    after its weights are rounded to BF16, bit for bit;
-//! 4. the logits of one case after its matrices are packed to 8 and to 4 bits.
+//! 3. in BF16, which the automatic policy selects, and in F16, the weights: the model gets
+//!    them back in F32, which changes no value, and must give the logits for rounded weights;
+//! 4. the logits of `qwen3-moe-fp8` after its matrices are packed to 8 and to 4 bits.
 //!
 //! The matrices are decoded on the host before a parameter is uploaded, so another backend
 //! would repeat what the other suites test. These tests run on Flex only.
 //!
 //! # Tolerance
 //!
-//! The weights in F32 are those of the reference bit for bit, so the F32 tolerance of
-//! `tests/support/tiny_goldens.rs` applies.
+//! The loader must deliver the reference's weights bit for bit, rounded and packed ones, too,
+//! and both sides compute in F32. So the F32 tolerance of `tests/support/tiny_goldens.rs`
+//! applies everywhere. Rounding to F16 moves some logits of every case by `5e-4` or more,
+//! rounding to BF16 by `6e-3`, and packing by `8e-2`.
 
 #![cfg(feature = "flex")]
 
 #[path = "support/backend_numerics.rs"]
 mod backend_numerics;
+#[path = "support/base64.rs"]
+mod base64;
 #[path = "support/tiny_goldens.rs"]
 mod tiny_goldens;
 
 use std::{collections::BTreeMap, fs, path::Path};
 
-use backend_numerics::{Bound, host};
+use backend_numerics::host;
 use burn::{
     backend::Flex,
     module::{Module, ModuleMapper, ModuleVisitor, Param},
-    tensor::{DType, Tensor, TensorData, bf16},
+    tensor::{DType, Tensor},
 };
 use serde_json::Value;
 use tiny_goldens::{
@@ -66,12 +72,6 @@ use transformers::{
 
 /// Deterministic F32 CPU backend.
 type B = Flex<f32, i32>;
-
-/// Accepts every finite logit, to measure a gap without judging it.
-const ANY_GAP: Bound = Bound {
-    absolute: f32::MAX,
-    relative: 0.0,
-};
 
 /// Every fixture in FP8.
 const CASES: [&str; 3] = ["deepseek-v3-fp8", "qwen3-fp8", "qwen3-moe-fp8"];
@@ -152,6 +152,20 @@ fn json(case: &str, file: &str) -> Value {
     serde_json::from_slice(&fs::read(fixture(case).join(file)).unwrap()).unwrap()
 }
 
+/// The golden of a case with the logits that Transformers gives after a conversion of the weights.
+fn converted(case: &str, conversion: &str) -> Golden {
+    let logits = &json(case, "golden.json")["converted_logits"][conversion];
+    let bytes = base64::decode(logits.as_str().unwrap());
+    let (logits, rest) = bytes.as_chunks();
+    assert!(rest.is_empty());
+    let golden = Golden::case(case);
+    assert_eq!(logits.len(), golden.logits.len());
+    Golden {
+        logits: logits.iter().copied().map(f32::from_le_bytes).collect(),
+        ..golden
+    }
+}
+
 /// The report counts the decoded matrices of the model, and names every converted weight.
 #[test]
 fn reports_sum_up_the_decoded_matrices() {
@@ -189,39 +203,13 @@ fn stays_in_f32(path: &[String]) -> bool {
     path.last().is_some_and(|name| name == "correction_bias")
 }
 
-/// Rounds the parameters of a model to BF16, as loading in BF16 does.
-#[derive(Default)]
-struct RoundToBf16 {
-    /// Modules from the root to the current parameter.
-    path: Vec<String>,
-}
+/// Gives a model its parameters in F32, which holds every BF16 and F16 value.
+struct Widen;
 
-impl ModuleMapper<B> for RoundToBf16 {
-    /// Enters a module.
-    fn enter_module(&mut self, name: &str, _: &str) {
-        self.path.push(name.into());
-    }
-
-    /// Leaves a module.
-    fn exit_module(&mut self, _: &str, _: &str) {
-        self.path.pop();
-    }
-
-    /// Rounds one parameter to the nearest values, with ties to even.
-    ///
-    /// Flex's own cast does not do that for every value just above a tie, as
-    /// `flex_bf16_cast_rounds_values_just_above_a_tie_down` in `src/feed_forward_tests.rs` shows.
-    /// Some weights of these models are such values.
+impl ModuleMapper<B> for Widen {
+    /// Widens one parameter.
     fn map_float<const D: usize>(&mut self, parameter: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
-        if stays_in_f32(&self.path) {
-            return parameter;
-        }
-        parameter.map(|values| {
-            let device = values.device();
-            let data = values.into_data();
-            let rounded: Vec<bf16> = data.iter::<f32>().map(bf16::from_f32).collect();
-            Tensor::from_data(TensorData::new(rounded, data.shape), (&device, DType::BF16))
-        })
+        parameter.map(|values| values.cast(DType::F32))
     }
 }
 
@@ -256,31 +244,42 @@ impl ModuleVisitor<B> for Dtypes {
     }
 }
 
-/// The automatic policy gives a model in BF16 that computes, also if the other weights are F32.
+/// Weights loaded in BF16 or F16 are those that PyTorch rounds, and the model runs with them.
+///
+/// The automatic policy gives BF16 also if every other weight of the checkpoint is in F32.
 #[test]
-fn the_automatic_policy_computes_in_bf16() {
+fn rounded_weights_match_transformers() {
     for case in CASES {
-        let golden = Golden::case(case);
-        let model = load(&fixture(case), DTypePolicy::Auto).into_model();
-        let mut dtypes = Dtypes::default();
-        model.visit(&mut dtypes);
-        let dtypes: Vec<_> = dtypes.counts.keys().collect();
-        assert_eq!(dtypes, ["BF16"], "{case}");
+        for (dtype_policy, dtype, conversion) in [
+            (DTypePolicy::Auto, DType::BF16, "bfloat16"),
+            (
+                DTypePolicy::Cast(TensorDType::BF16),
+                DType::BF16,
+                "bfloat16",
+            ),
+            (DTypePolicy::Cast(TensorDType::F16), DType::F16, "float16"),
+        ] {
+            let golden = converted(case, conversion);
+            let model = load(&fixture(case), dtype_policy).into_model();
+            let mut dtypes = Dtypes::default();
+            model.visit(&mut dtypes);
+            let dtypes: Vec<_> = dtypes.counts.into_keys().collect();
+            assert_eq!(dtypes, [format!("{dtype:?}")], "{case}");
+            let computed = host(logits(&model, &golden));
+            assert!(computed.iter().all(|logit| logit.is_finite()), "{case}");
 
-        let rounded = load_f32(case).map(&mut RoundToBf16::default());
-        let [computed, expected] = [model, rounded].map(|model| logits(&model, &golden));
-        assert_eq!(computed.into_data(), expected.into_data(), "{case}");
+            let widened = host(logits(&model.map(&mut Widen), &golden));
+            let context = format!("{case} in {dtype:?}");
+            let gap = check_all_logits(&golden, &widened, F32_TOLERANCE, &context);
+            eprintln!("{context}: largest logit gap {:.2e}", gap.deviation);
+        }
     }
 }
 
-/// An FP8 checkpoint is packed to 8 and 4 bits, and the model runs with the packed weights.
-///
-/// The unit tests of the loader compare the packed bytes with those of a BF16 copy. This one
-/// shows that the packed files fit into a whole model.
+/// An FP8 checkpoint is packed to 8 and 4 bits, and the packed weights give the right logits.
 #[test]
-fn packed_weights_of_an_fp8_checkpoint_run_in_the_model() {
+fn packed_weights_of_an_fp8_checkpoint_match_transformers() {
     let case = "qwen3-moe-fp8";
-    let golden = Golden::case(case);
     let root = tempfile::tempdir().unwrap();
     for file in fs::read_dir(fixture(case)).unwrap() {
         let file = file.unwrap();
@@ -297,8 +296,11 @@ fn packed_weights_of_an_fp8_checkpoint_run_in_the_model() {
     let manifest = CheckpointManifest::discover(root.path(), &options).unwrap();
     let plan = contract.build_load_plan(&manifest, &options).unwrap();
 
-    let gaps = [SymmetricQuantization::Q8, SymmetricQuantization::Q4].map(|scheme| {
-        let file = format!("{scheme:?}.bpk");
+    for (scheme, conversion) in [
+        (SymmetricQuantization::Q8, "q8"),
+        (SymmetricQuantization::Q4, "q4"),
+    ] {
+        let file = format!("{conversion}.bpk");
         let packing = QuantizedCheckpointOptions {
             weights: WeightQuantizationConfig {
                 scheme,
@@ -326,15 +328,10 @@ fn packed_weights_of_an_fp8_checkpoint_run_in_the_model() {
             execution.source_reads,
             2 * 4 * 6 + (loaded.load_report().applied.len() as u64 - 65 - 24)
         );
+        let golden = converted(case, conversion);
         let packed = host(logits(loaded.model(), &golden));
-        let gap = check_all_logits(&golden, &packed, ANY_GAP, case);
-        eprintln!(
-            "{case} packed as {scheme:?}: largest logit gap {:.2e} (scale {:.2})",
-            gap.deviation, gap.scale
-        );
-        gap.deviation
-    });
-    // Steps of Q8 are 18 times finer than those of Q4. Wrong weights would give similar gaps.
-    let [eight, four] = gaps;
-    assert!(4.0 * eight < four, "{gaps:?}");
+        let context = format!("{case} packed as {scheme:?}");
+        let gap = check_all_logits(&golden, &packed, F32_TOLERANCE, &context);
+        eprintln!("{context}: largest logit gap {:.2e}", gap.deviation);
+    }
 }

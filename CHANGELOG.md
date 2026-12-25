@@ -1018,6 +1018,10 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   compares a step only when the run's own margin exceeds twice the bound's
   largest allowance (a margin above one allowance does not force the
   reference's token), and every case must compare at least two steps.
+- Tiny goldens of three FP8 checkpoints, with the logits of Transformers for the
+  decoded weights, for the same weights rounded to BF16 and to F16, and for one
+  model packed to Q8 and to Q4. `tests/checkpoint_memory.rs` holds the host
+  memory of a load to the promise of its plan.
 - Batched-versus-stateless and batched-versus-row-by-row parity suites in every
   family, with ragged and padded rows, ring wraparound, and rollback, reorder,
   and truncation.

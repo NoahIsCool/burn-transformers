@@ -129,7 +129,7 @@ ragged rows, and greedy continuations at an F32 tolerance of `1e-5`:
 | [`tiny_goldens_gemma`](tests/tiny_goldens_gemma.rs) | `gemma2` (soft caps, alternating windows), `gemma3-text` (Q/K norm, per-type RoPE), plus a saturated attention soft cap | `1.5e-6` |
 | [`tiny_goldens_gpt_oss`](tests/tiny_goldens_gpt_oss.rs) | `gpt-oss` (sinks, sliding/full, YaRN, router, clamped SwiGLU), plus the load-balancing loss | about `1e-6` |
 | [`tiny_goldens_deepseek`](tests/tiny_goldens_deepseek.rs) | `deepseek-v2`, `deepseek-v3` (latent queries, YaRN, groups of experts), `deepseek-v3-dense` (no experts, YaRN with an empty correction range), `deepseek-v3-narrow-ramp` (YaRN of Kimi K2), `deepseek-v3-pruned` (biased attention, mostly negative scores of experts), `moonlight` (direct queries, one group) | `9.3e-7` |
-| [`tiny_goldens_fp8`](tests/tiny_goldens_fp8.rs) | `deepseek-v3-fp8`, `qwen3-fp8`, `qwen3-moe-fp8`: matrices in FP8, with the reference computed from the decoded weights | `9.8e-7` |
+| [`tiny_goldens_fp8`](tests/tiny_goldens_fp8.rs) | `deepseek-v3-fp8`, `qwen3-fp8`, `qwen3-moe-fp8`: matrices in FP8, with references for the decoded weights in F32, rounded to BF16, and rounded to F16, and for those of `qwen3-moe-fp8` packed to Q8 and to Q4 | `9.8e-7` |
 
 `deepseek-v3-pruned` is not compared with the released Transformers. Version
 5.2.0 gives the experts of pruned groups the score zero, DeepSeek's own code
@@ -216,8 +216,9 @@ bits, too, and give other logits.
 These comparisons have run:
 
 - all 256 codes and their products with scales, against PyTorch 2.10.0;
-- three tiny models in FP8, against Transformers 5.2.0 on the decoded weights
-  ([tiny goldens](#tiny-reference-goldens));
+- three tiny models in FP8, against Transformers 5.2.0 on the decoded weights,
+  in F32, rounded to BF16, and rounded to F16; one of them also packed to Q8 and
+  to Q4 ([tiny goldens](#tiny-reference-goldens));
 - the bytes of Q8 and Q4 sidecars packed from an FP8 checkpoint, against those
   packed from its BF16 copy;
 - the load plans of 16 published checkpoints, made from their configurations,

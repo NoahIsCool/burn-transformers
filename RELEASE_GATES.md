@@ -89,10 +89,11 @@ DeepSeek-V3 cases), and `tiny_goldens_fp8` (DeepSeek-V3, Qwen3, and Qwen3-MoE
 stored in FP8), each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32
 tolerance of `1e-5`. For `deepseek-v3-pruned` the generator gives the experts of
 pruned groups the score of DeepSeek's own code, minus infinity instead of zero,
-and records that in the golden. The FP8 cases run on Flex only, since their
-matrices are decoded on the host. The other checks also run, ignored, on Metal
-and CUDA, and all but DeepSeek's on Burn's CubeCL CPU backend ("CubeCL CPU
-parity" below):
+and records that in the golden. The FP8 cases have further references for the
+decoded weights rounded to BF16 and to F16 and, for Qwen3-MoE, packed to Q8 and
+to Q4. They run on Flex only, since their matrices are decoded on the host. The
+other checks also run, ignored, on Metal and CUDA, and all but DeepSeek's on
+Burn's CubeCL CPU backend ("CubeCL CPU parity" below):
 
 ```sh
 cargo test --locked --features metal --test tiny_goldens_llama --test tiny_goldens_gemma \
