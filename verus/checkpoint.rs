@@ -170,9 +170,10 @@
 //!
 //! - `src/checkpoint/quantization/config/grid.rs`: a `QuantizationGroupSize` is 32, 64, or
 //!   128 wherever it exists (a proved invariant of the type), which `group_size` accepts
-//!   exactly; `qmax`, `code_width`, and `packed_layout` agree, and no code of a grid is the
-//!   reserved one (`lemma_grid_avoids_the_reserved_code`); rows of whole groups fill whole
-//!   `u32` words (`lemma_whole_groups_fill_words`);
+//!   exactly, and `MAX` is the largest of the three (`lemma_max_is_the_largest_size`);
+//!   `qmax`, `code_width`, and `packed_layout` agree, and no code of a grid is the reserved
+//!   one (`lemma_grid_avoids_the_reserved_code`); rows of whole groups fill whole `u32`
+//!   words (`lemma_whole_groups_fill_words`);
 //! - `src/checkpoint/quantization/packing.rs`: Q8/Q4 packed lengths
 //!   (`packed_len`: `n` and `ceil(n / 2)`, never above `n`), the
 //!   two's-complement nibble and byte encodings and their inverses
@@ -217,12 +218,13 @@
 //!   holds exactly the committed bytes (`lemma_append_settles`), and the ranges of all
 //!   payloads tile it (`lemma_commit_extends_tiling`), so no two share a byte
 //!   (`lemma_ranges_are_disjoint`) and every byte has one owner (`lemma_byte_has_an_owner`);
-//! - `src/checkpoint/quantization/burnpack/totals.rs`: `totals_after_append` keeps the
-//!   session's totals exact and within every limit; an inventory passes the step-by-step
-//!   check exactly when its number, largest payload, and sums fit
-//!   (`lemma_inventory_fits_by_sums`), so the order of the tensors is irrelevant
-//!   (`lemma_inventory_order_is_irrelevant`); `entry_estimate`, `shard_estimate`, and
-//!   `estimate_after_binding` are exact sums and maxima or name the overflow;
+//! - `src/checkpoint/quantization/burnpack/totals.rs`: after an admitted append,
+//!   `totals_after_append` returns the exact totals, which are within every limit; a
+//!   nonempty inventory passes the step-by-step check exactly when its number, largest
+//!   payload, and sums fit (`lemma_inventory_fits_by_sums`), and the order of the tensors
+//!   never matters (`lemma_inventory_order_is_irrelevant`); `entry_estimate` and
+//!   `shard_estimate` are exact sums or name the overflow, and `estimate_after_binding` is
+//!   the largest of its three values;
 //! - `src/checkpoint/quantization/burnpack/reads.rs`: `byte_vector_fault` and
 //!   `manifest_length` accept a stored vector exactly when its dtype is U8 and its length
 //!   is the one expected (or within the limit), before anything is read; payload lengths,

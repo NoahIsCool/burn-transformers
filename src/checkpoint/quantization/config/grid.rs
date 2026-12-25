@@ -15,7 +15,9 @@
 //! - A [`QuantizationGroupSize`] is 32, 64, or 128 wherever it exists: that is a
 //!   proved invariant of the type, so [`QuantizationGroupSize::get`] never returns
 //!   zero, never exceeds [`QuantizationGroupSize::MAX`] (the length of the stack
-//!   buffer that decodes one group), and is a multiple of eight.
+//!   buffer that decodes one group), and is a multiple of eight. `MAX` is itself a
+//!   size, so the buffer is no longer than the largest group needs
+//!   (`lemma_max_is_the_largest_size`).
 //! - [`group_size`] accepts exactly the three sizes and keeps the value.
 //! - [`SymmetricQuantization::qmax`] is the largest code the stored width can hold,
 //!   and its negation is one above the reserved code, so no code of the grid is ever
@@ -66,6 +68,14 @@ impl QuantizationGroupSize {
     spec fn is_supported(self) -> bool {
         supported_size(self.0 as int)
     }
+}
+
+/// [`QuantizationGroupSize::MAX`] is a supported size, and no supported size is larger.
+pub proof fn lemma_max_is_the_largest_size(size: int)
+    ensures
+        supported_size(QuantizationGroupSize::MAX as int),
+        supported_size(size) ==> size <= QuantizationGroupSize::MAX,
+{
 }
 
 /// The codes `[-qmax, qmax]` are all the codes of the stored width except the reserved one.

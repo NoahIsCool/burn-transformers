@@ -17,8 +17,10 @@
 //! # Verified properties
 //!
 //! - An admitted append changes the totals exactly by its own sizes and leaves every
-//!   total within its limit, so no session ever exceeds one.
-//! - The step-by-step check of an inventory accepts it exactly when the number of
+//!   total within its limit. A new session's manifest estimate already covers the
+//!   envelope, so it may exceed a very small manifest limit; such a session admits no
+//!   tensor at all.
+//! - The step-by-step check accepts a nonempty inventory exactly when the number of
 //!   tensors, every payload, the sum of the payloads, and the sum of the manifest
 //!   entries fit (`lemma_inventory_fits_by_sums`). The order of the tensors therefore
 //!   does not matter (`lemma_inventory_order_is_irrelevant`): an inventory that was
@@ -87,9 +89,9 @@ const JSON_STRING_ESCAPE_FACTOR: u64 = 6;
 /// `staged_payload_bytes` and `estimated_manifest_bytes` are the new totals that the
 /// bounded sums admitted.
 ///
-/// Verified: given an append that is admissible (`admits`) and its exact new sums, the
-/// result is `advanced`: one tensor more, the sums taken over, the largest payload
-/// updated, and every total within its limit.
+/// Verified: one tensor more, both sums taken over, and the largest payload updated. Given
+/// an append that is admissible (`admits`) and its exact new sums, this is `advanced`, and
+/// every total is within its limit if the largest payload was.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(next =>
     requires
@@ -104,7 +106,7 @@ const JSON_STRING_ESCAPE_FACTOR: u64 = 6;
             || next.largest_payload_bytes == payload_bytes,
         forall|limits: BurnpackSessionLimits, entry: nat|
             #[trigger] admits(totals(stats), limits, (payload_bytes as nat, entry))
-                && within_limits(totals(stats), limits)
+                && stats.largest_payload_bytes <= limits.max_tensor_payload_bytes
                 && staged_payload_bytes == stats.staged_payload_bytes + payload_bytes
                 && estimated_manifest_bytes == stats.estimated_manifest_bytes + entry
                 ==> totals(next) == advanced(totals(stats), (payload_bytes as nat, entry))
@@ -251,12 +253,17 @@ pub open spec fn totals(stats: BurnpackStagingStats) -> Totals {
     }
 }
 
-/// Specification: every total is within its limit.
-pub open spec fn within_limits(totals: Totals, limits: BurnpackSessionLimits) -> bool {
+/// Specification: the count and both sums are within their limits.
+pub open spec fn sums_within_limits(totals: Totals, limits: BurnpackSessionLimits) -> bool {
     &&& totals.count <= limits.max_tensors
     &&& totals.staged <= limits.max_staged_bytes
-    &&& totals.largest <= limits.max_tensor_payload_bytes
     &&& totals.manifest <= limits.max_manifest_bytes
+}
+
+/// Specification: every total is within its limit.
+pub open spec fn within_limits(totals: Totals, limits: BurnpackSessionLimits) -> bool {
+    &&& sums_within_limits(totals, limits)
+    &&& totals.largest <= limits.max_tensor_payload_bytes
 }
 
 /// Specification: one more tensor of the given `(payload, manifest entry)` bytes fits.
@@ -336,13 +343,16 @@ proof fn lemma_sum_unfolds(
 }
 
 /// The step-by-step check accepts an inventory exactly when its number and sums fit.
+///
+/// Without a tensor there is no step, so an empty inventory is accepted also by a session
+/// whose first manifest estimate exceeds its limit.
 pub(crate) proof fn lemma_inventory_fits_by_sums(
     totals: Totals,
     limits: BurnpackSessionLimits,
     inventory: Seq<(nat, nat)>,
 )
     requires
-        within_limits(totals, limits),
+        inventory.len() > 0 || sums_within_limits(totals, limits),
     ensures
         admits_inventory(totals, limits, inventory) <==> inventory_fits(totals, limits, inventory),
     decreases inventory.len(),
@@ -376,6 +386,8 @@ pub(crate) proof fn lemma_inventory_fits_by_sums(
 }
 
 /// Whether an inventory is admitted does not depend on the order of its tensors.
+///
+/// This holds for all totals and limits.
 pub(crate) proof fn lemma_inventory_order_is_irrelevant(
     totals: Totals,
     limits: BurnpackSessionLimits,
@@ -383,15 +395,18 @@ pub(crate) proof fn lemma_inventory_order_is_irrelevant(
     executed: Seq<(nat, nat)>,
 )
     requires
-        within_limits(totals, limits),
         planned.to_multiset() == executed.to_multiset(),
     ensures
         admits_inventory(totals, limits, planned) == admits_inventory(totals, limits, executed),
 {
-    lemma_inventory_fits_by_sums(totals, limits, planned);
-    lemma_inventory_fits_by_sums(totals, limits, executed);
     planned.to_multiset_ensures();
     executed.to_multiset_ensures();
+    assert(planned.len() == executed.len());
+    if planned.len() == 0 {
+        return;
+    }
+    lemma_inventory_fits_by_sums(totals, limits, planned);
+    lemma_inventory_fits_by_sums(totals, limits, executed);
     vstd::seq_lib::lemma_fold_right_permutation(planned, executed, plus_payload(), 0nat);
     vstd::seq_lib::lemma_fold_right_permutation(planned, executed, plus_entry(), 0nat);
     assert forall|i: int| inventory_fits(totals, limits, planned) && 0 <= i < executed.len()
