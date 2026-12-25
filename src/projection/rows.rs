@@ -352,10 +352,14 @@ impl<B: Backend> RowWeights<B> {
     /// [`Self::check`], or a multiple of it when each entry spans several
     /// consecutive rows of `inner`.
     pub(crate) fn scale<const D: usize>(&self, inner: Tensor<B, D>) -> Tensor<B, D> {
+        let (shape, dtype) = (inner.dims(), inner.dtype());
+        // Burn 0.21 cannot run an operation over no elements on CUDA.
+        if shape.contains(&0) {
+            return inner;
+        }
         let Some(products) = &self.products else {
             return inner.zeros_like();
         };
-        let (shape, dtype) = (inner.dims(), inner.dtype());
         let mut values = products.for_activations(dtype);
         let mut unused = products.unused.clone().filter(|_| dtype == DType::F16);
         if let Some(map) = &self.map {
@@ -363,9 +367,6 @@ impl<B: Backend> RowWeights<B> {
             unused = unused.map(|unused| unused.select(0, map.rows.clone()));
         }
         let entries = values.dims()[0];
-        if entries == 0 {
-            return inner;
-        }
         let width = shape.iter().product::<usize>() / entries;
         let inner = inner.reshape([entries, width]).cast(values.dtype());
         let mut scaled = (inner * values.reshape([entries, 1])).cast(dtype);

@@ -33,6 +33,17 @@ fn zero_weights_upload_nothing() {
     );
 }
 
+/// A list without tokens has nothing to scale and is returned as it is.
+#[test]
+fn an_empty_list_is_returned_unchanged() {
+    let device = Default::default();
+    let weights = RowWeights::<B>::new([1.0, 0.0], 3.0, DType::F32, &device).unwrap();
+    let nothing = RowMap::packed(&[0, 0], &device);
+    let mapped = weights.for_rows("style", &nothing).unwrap();
+    let scaled = mapped.scale(Tensor::<B, 2>::empty([0, 3], &device));
+    assert_eq!(scaled.dims(), [0, 3]);
+}
+
 /// Attaches two adapters and weighs them per row.
 fn weighted(weights: [&[f64]; 2], dims: [usize; 2]) -> Projection<B> {
     let [input, output] = dims;
