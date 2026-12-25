@@ -1921,7 +1921,9 @@ Rust classifier. The archive does carry the Verus harnesses and their guide,
 because `tests/verus_harness.rs` reads them. After `cargo package` builds the
 extracted archive, the package gate runs its default `cargo test` there (in
 Cargo's normal target directory, as the verification build does), so a Rust
-test that reads a file the archive omits fails the gate. It then runs the
+test that reads a file the archive omits fails the gate. The archive's build
+files get names of their own there; otherwise a later `cargo test` in the
+checkout would run the archive's old tests. The gate then runs the
 packaged Python tests (`scripts/tests`) from the archive too, so the package
 gate needs the same Python 3.11 reference environment as the source gate's
 tooling tests; on a clean Python the nine reference-environment tests error.

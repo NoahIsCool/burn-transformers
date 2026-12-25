@@ -252,11 +252,31 @@ def cargo_target_directory() -> Path:
     return CRATE / configured if configured else CRATE / "target"
 
 
+def package_table() -> dict:
+    """Return the ``[package]`` table of this crate's manifest."""
+
+    return tomllib.loads((CRATE / "Cargo.toml").read_text())["package"]
+
+
 def package_stem() -> str:
     """Return ``NAME-VERSION``, the stem Cargo gives this crate's archive and its extraction."""
 
-    package = tomllib.loads((CRATE / "Cargo.toml").read_text())["package"]
+    package = package_table()
     return f"{package['name']}-{package['version']}"
+
+
+def packaged_copy_options(name: str) -> list[str]:
+    """Return Cargo options that give the extracted copy of package ``name`` build files of its own.
+
+    Cargo names build files by the package, its profile, and its path inside its
+    workspace, which are the same for a checkout and for the copy that ``cargo
+    package`` extracts from it. In a shared target directory, Cargo would take the
+    copy's test binaries for the checkout's from then on, call them up to date, and
+    not even notice edits. Another number of codegen units, for this package alone,
+    gives its files other names. The dependencies stay shared.
+    """
+
+    return ["--config", f"profile.dev.package.{name}.codegen-units=255"]
 
 
 def package_directory() -> Path:
@@ -742,11 +762,12 @@ def command_plan(gate: str, output: Path, toolchain: str, msrv: str, offline: bo
         # archive directory, which the next `cargo package` deletes. The
         # packaged Python tests run there as well: record tests that need
         # repository-only evidence must skip, not fail (package_contents.py).
+        copy = packaged_copy_options(package_table()["name"])
         return [
             cargo + ["package"] + manifest + locked + ["--list"],
-            cargo + ["package"] + manifest + locked,
+            cargo + ["package"] + manifest + locked + copy,
             cargo + ["test", "--manifest-path", str(package_directory() / "Cargo.toml")] + locked
-            + ["--target-dir", str(cargo_target_directory())],
+            + ["--target-dir", str(cargo_target_directory())] + copy,
             [sys.executable, "-m", "unittest", "discover", "-s", str(package_directory() / "scripts/tests"), "-v"],
         ]
     if gate == "guides":
