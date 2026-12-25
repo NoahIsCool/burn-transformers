@@ -969,7 +969,7 @@ fn assert_blocks_of_one_token_match_flex<B: Backend>(tolerance: f32) {
             copy(b),
             copy(c),
             copy(dt),
-            copy(a),
+            StepDecay::Rates(copy(a)),
             copy(d),
             copy(initial),
             2,
