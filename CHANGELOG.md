@@ -504,7 +504,9 @@ code written against unreleased sources.
   bounded attention validates its full masks. A causal mask with more queries
   than keys returns a configuration error on a device whose default integers
   are unsigned; its leading rows have negative positions, and Burn panicked
-  while converting them.
+  while converting them. A padded mask whose token count exceeds the device's
+  default integers, such as 128 tokens with `i8`, returns a configuration
+  error too; the running count behind its positions overflowed inside Burn.
 - Sampling thresholds are scaled by the realized probability total, so the
   selected index always has positive mass.
 - RoPE: YaRN's wide correction ranges follow Transformers' `d - 1` clamp;

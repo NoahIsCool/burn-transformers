@@ -139,19 +139,39 @@ fn position_plans_hide_exactly_the_links_of_the_rule() {
     }
 }
 
-/// The peak is the largest number that comparing any two positions of a mask forms.
+/// The peak is the largest number that a mask needs: parameters, sums, and token counts.
+///
+/// Ordinals are formed from a running count, which reaches `K` in a row
+/// without padding although the last ordinal is only `K - 1`.
 #[test]
 fn position_peaks_are_attained_and_never_exceeded() {
     for rule in rules_up_to(9) {
         for keys in 1..=7usize {
-            for key_start in 0..=9usize {
-                let plan = plan_positions(rule, true, false, keys, keys, key_start).unwrap();
-                let formed = (0..keys as i64).map(|position| match plan.rule {
-                    PositionRule::Unrestricted => position,
-                    PositionRule::Window(window) => position + window,
-                    PositionRule::Chunk { phase, .. } => position + phase,
-                });
-                assert_eq!(formed.max(), Some(plan.peak), "{rule:?} K={keys}");
+            for (key_start, masked) in
+                (0..=9usize).flat_map(|start| [(start, false), (start, true)])
+            {
+                let plan = plan_positions(rule, true, masked, keys, keys, key_start).unwrap();
+                let mut formed = (0..keys as i64).collect::<Vec<_>>();
+                match plan.rule {
+                    PositionRule::Unrestricted => {}
+                    PositionRule::Window(window) => {
+                        formed.extend((0..keys as i64).map(|position| position + window));
+                        formed.push(window);
+                    }
+                    PositionRule::Chunk { width, phase } => {
+                        formed.extend((0..keys as i64).map(|position| position + phase));
+                        formed.extend([width, phase]);
+                    }
+                }
+                if masked {
+                    assert_eq!(plan.source, PositionSource::Ordinals { query_offset: 0 });
+                    formed.extend((1..=keys).map(|count| count as i64));
+                }
+                assert_eq!(
+                    formed.into_iter().max(),
+                    Some(plan.peak),
+                    "{rule:?} K={keys} start={key_start} masked={masked}"
+                );
             }
         }
     }

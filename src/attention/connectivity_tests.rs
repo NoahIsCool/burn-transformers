@@ -568,3 +568,72 @@ fn position_ranges_beyond_i64_are_rejected_from_metadata() {
         "{error:?}"
     );
 }
+
+/// Marks the re-executed test binary that runs the narrow default-integer child.
+const NARROW_DEFAULT_CHILD: &str = "TRANSFORMERS_CONNECTIVITY_NARROW_DEFAULT_CHILD";
+
+/// Padded masks whose token count leaves the default integer dtype fail with context.
+///
+/// Ordinals come from a running count that reaches `K`, one more than the last
+/// position. With `K = 128` and `i8` integers every position fits, but the
+/// count does not: it overflowed inside Burn. Default dtypes are per device,
+/// process-global, and settable only once, so the check runs in a fresh child
+/// process of this test binary.
+#[test]
+fn token_counts_beyond_the_integer_dtype_are_rejected() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "attention::connectivity::tests::narrow_default_integer_child",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(NARROW_DEFAULT_CHILD, "1")
+        .output()
+        .expect("spawn child test process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Child half of [`token_counts_beyond_the_integer_dtype_are_rejected`].
+#[test]
+#[ignore = "runs in a fresh process spawned by token_counts_beyond_the_integer_dtype_are_rejected"]
+fn narrow_default_integer_child() {
+    if std::env::var_os(NARROW_DEFAULT_CHILD).is_none() {
+        return;
+    }
+    let device = Default::default();
+    burn::tensor::set_default_dtypes::<TestBackend>(
+        &device,
+        burn::tensor::DType::F32,
+        burn::tensor::IntDType::I8,
+    )
+    .expect("fresh process has no tensors yet");
+    let causal = |keys: usize, padded: bool| {
+        let mask = token_mask(&[vec![true; keys]]);
+        AttentionConnectivity::Global.exclusion_mask(
+            true,
+            MaskGeometry::new(1, 1, keys, keys),
+            None,
+            padded.then_some(&mask),
+            &device,
+        )
+    };
+    // Positions `0..=127` fit `i8`, with a key mask only up to a count of 127.
+    for (keys, padded) in [(127, true), (128, false)] {
+        let actual = causal(keys, padded).unwrap().unwrap();
+        let expected = (0..keys * keys)
+            .map(|link| link % keys > link / keys)
+            .collect::<Vec<_>>();
+        assert_eq!(actual.into_data().to_vec::<bool>().unwrap(), expected);
+    }
+    let error = causal(128, true).unwrap_err().to_string();
+    assert!(
+        error.contains("attention.positions") && error.contains("128"),
+        "{error}"
+    );
+}

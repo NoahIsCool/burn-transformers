@@ -12,7 +12,8 @@
 //! `t + K - Q`. A column's *local position* is
 //!
 //! - its index when no key mask is given, or
-//! - the number of valid tokens before it in its row when one is: `cumsum(valid) - 1`.
+//! - the number of valid tokens before it in its row when one is: `cumsum(valid) - 1`,
+//!   formed from a running count of the row's tokens that can reach `K`.
 //!
 //! Its *absolute position* adds `key_start`, the number of tokens that a cache dropped
 //! before the first key. The rules speak about absolute positions, tensors compare local
@@ -27,8 +28,8 @@
 //! - [`connectivity_fault`] refuses exactly the rules under which a token cannot see itself.
 //! - [`plan_positions`] refuses a mask exactly when its alignment or its integers cannot
 //!   work, in this order. Otherwise its comparison hides exactly the links that the rule
-//!   hides, no number that it forms exceeds the reported peak, and it needs no positions
-//!   only when nothing is hidden.
+//!   hides, no parameter, sum, or token count that it forms exceeds the reported peak, and
+//!   it needs no positions only when nothing is hidden.
 //! - Without padding, row `t` therefore sees exactly the keys of its column's position
 //!   (`lemma_rows_see_exactly_the_rule`). With padding, valid tokens keep their order, so
 //!   causality never shows a later token, and a window hides a key exactly when as many
@@ -414,7 +415,7 @@ pub struct PositionPlan {
     pub rule: PositionRule,
     /// Position vectors that the comparison needs.
     pub source: PositionSource,
-    /// Largest integer that the comparison forms.
+    /// Largest integer that forming the positions and comparing them needs.
     pub peak: i64,
 }
 
@@ -476,6 +477,39 @@ pub open spec fn needed_addend(rule: AttentionConnectivity, key_start: int, span
     }
 }
 
+/// The parameters of `rule` are as small as [`PositionRule`] says for `span` keys.
+///
+/// A frame as wide as the span has a positive phase, so the width, too, is at
+/// most the largest sum of a position and the addend.
+pub open spec fn parameters_fit(rule: PositionRule, span: int) -> bool {
+    match rule {
+        PositionRule::Unrestricted => true,
+        PositionRule::Window(window) => 1 <= window < span,
+        PositionRule::Chunk { width, phase } => {
+            &&& 0 <= phase < width <= span
+            &&& width <= span - 1 + phase
+        },
+    }
+}
+
+/// The largest number that a mask of `key_sequence` keys forms.
+///
+/// The comparison adds its addend to positions below `K`. Ordinals are
+/// `cumsum(valid) - 1`, so they also need the count of a row's tokens, which
+/// is `K` in a row without padding.
+pub open spec fn largest_formed(
+    rule: PositionRule,
+    source: PositionSource,
+    key_sequence: int,
+) -> int {
+    let sum = key_sequence - 1 + added(rule);
+    if source is Ordinals && sum < key_sequence {
+        key_sequence
+    } else {
+        sum
+    }
+}
+
 /// Column position of query row `row`, bottom-right aligned with the keys.
 ///
 /// It is negative for the leading rows of a mask with more queries than keys.
@@ -530,10 +564,11 @@ pub open spec fn plan_is_exact(
             query,
             key,
         )
-    // No position, and no sum of a position and the addend, exceeds the peak.
-    &&& plan.peak == key_sequence - 1 + added(plan.rule)
+    // No position, parameter, sum of a position and the addend, or token count
+    // exceeds the peak.
+    &&& plan.peak == largest_formed(plan.rule, plan.source, key_sequence)
     &&& added(plan.rule) == needed_addend(connectivity, key_start, key_sequence)
-    &&& 0 <= added(plan.rule) < key_sequence
+    &&& parameters_fit(plan.rule, key_sequence)
     // Positions are left out only when nothing is hidden, and a rule that is
     // compared without causality hides at least the oldest key from the newest query.
     &&& plan.source == PositionSource::Unneeded ==> !causal && forall|query: int, key: int|
@@ -563,7 +598,8 @@ pub open spec fn plan_is_exact(
 /// Rewrites a usable rule for local positions of `span` keys after `key_start` dropped ones.
 ///
 /// Verified: the comparison hides exactly the links that the rule hides, for
-/// every pair of positions in the span, and the number it adds is below the span.
+/// every pair of positions in the span, and its parameters are in the ranges
+/// that [`PositionRule`] documents.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(rule =>
     requires
@@ -573,7 +609,7 @@ pub open spec fn plan_is_exact(
     ensures
         connectivity is Global ==> rule is Unrestricted,
         added(rule) == needed_addend(connectivity, key_start as int, span as int),
-        0 <= added(rule) < span,
+        parameters_fit(rule, span as int),
         forall|causal: bool, query: int, key: int|
             0 <= query < span && 0 <= key < span ==> #[trigger] shows_the_rule(
                 rule,
@@ -623,6 +659,14 @@ fn position_rule(
                 key,
             ) by {
             assert(plane_excluded(rule, false, query, key) == local_excluded(local, query, key));
+        }
+        // Without a phase, a frame as wide as the span would have no boundary inside it.
+        if let LocalRule::Chunk { width, phase } = local {
+            if phase == 0 && width == span {
+                vstd::arithmetic::div_mod::lemma_basic_div(span - 1, span as int);
+                vstd::arithmetic::div_mod::lemma_basic_div(0, span as int);
+                assert(!local_excluded(local, span - 1, 0));
+            }
         }
         assert(local_excluded(local, span - 1, 0) ==> shows_the_rule(
             rule,
@@ -701,11 +745,6 @@ pub fn plan_positions(
         PositionRule::Window(window) => (false, window),
         PositionRule::Chunk { phase, .. } => (false, phase),
     };
-    // Both addends are below `K`, so the sum is below `2 * K`; the check still
-    // guards spans beyond `i64::MAX / 2`.
-    let Some(peak) = rules::position_peak(key_sequence as i64, addend) else {
-        return Err(PositionFault::Overflow);
-    };
     let source = rules::position_source(
         unrestricted,
         causal,
@@ -713,6 +752,16 @@ pub fn plan_positions(
         query_sequence,
         key_sequence,
     );
+    // Ordinals subtract one from a count that reaches `K`, one past the last position.
+    let extent = match source {
+        PositionSource::Ordinals { .. } if addend == 0 => 1,
+        _ => addend,
+    };
+    // Both addends are below `K`, so the sum is below `2 * K`; the check still
+    // guards spans beyond `i64::MAX / 2`.
+    let Some(peak) = rules::position_peak(key_sequence as i64, extent) else {
+        return Err(PositionFault::Overflow);
+    };
     let plan = PositionPlan { rule, source, peak };
     #[cfg(verus_keep_ghost)]
     proof! {
