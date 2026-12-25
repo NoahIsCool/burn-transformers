@@ -714,6 +714,13 @@ impl Layer {
         self.added
     }
 
+    /// Whether this is one of the `count` layers that a model itself has in `stack`.
+    ///
+    /// Added layers are numbered from zero too, so the index alone would take one for a block.
+    pub(crate) fn is_built_in(self, stack: Stack, count: usize) -> bool {
+        !self.added && self.stack == stack && self.index < count
+    }
+
     /// Address layer `index` of `stack`, for code generic over encoder and decoder stacks.
     pub const fn new(stack: Stack, index: usize) -> Self {
         Self {
