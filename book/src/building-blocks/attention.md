@@ -37,9 +37,9 @@ the setting changes the kernel of `DifferentialAttention` too.
 
 > The two modes run different kernels, so results can differ: in the last digits with
 > F32 weights, and visibly with 16-bit weights. Compare an edited run with an unedited
-> run in the **same** mode. Where no setting is needed, a hook on the scores or the
-> pattern changes the kernel of its layer as well. With 16-bit weights, therefore, capture
-> the pattern of the same layers in the unedited run.
+> run in the **same** mode. In the Llama family, Gemma, and blocks of your own, a hook on
+> the scores or the pattern changes the kernel of its layer as well. With 16-bit weights,
+> therefore, capture the pattern of the same layers in the unedited run.
 
 ### Patterns of a loaded checkpoint
 

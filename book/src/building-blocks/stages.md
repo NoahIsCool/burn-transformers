@@ -72,8 +72,8 @@ where
 normal one, so it saves nothing when many runs share their first blocks. If you know
 the model's type, you can apply its output matrix to the normalized state instead:
 
-- For most models that is `lm_head`, or the transposed embedding when `lm_head` is
-  `None`.
+- For most models that is `lm_head`: `operations::linear(state.hidden, head)?`. When
+  `lm_head` is `None`, it is the transposed embedding.
 - GPT-2 has `model.project(state.hidden)` for it, and GPT-NeoX has
   `model.readout(state.hidden)`.
 - Gemma 2, Muse Glimmer, and models with a `final_logit_softcap` change the result once
