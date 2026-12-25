@@ -4,8 +4,8 @@
 //! a full-width norm scope needs a Q/K norm, a SiLU gate needs a gate, learned
 //! sinks exclude a soft cap, and an encoder stack has no vocabulary readout to
 //! cap. A specification read from a file may state any combination, and any
-//! widths. The rules here decide which combinations are refused, so that no
-//! accepted option is silently ignored, which softmax temperature a layer
+//! widths. The rules here decide which combinations are refused, so that none
+//! of these options is silently ignored, which softmax temperature a layer
 //! uses, and which matrices can be formed; [`super`] judges the floating-point
 //! values and words the errors.
 //!

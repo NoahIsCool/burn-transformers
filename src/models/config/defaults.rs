@@ -8,11 +8,13 @@
 //! | key absent | `None` | the reference constructor's default, or the derived value when it has none |
 //! | `"head_dim": null` | `Some(None)` | the derived value |
 //!
-//! Only the key/value head count and the head width may be `null`. Their
-//! derived values are the ones the reference constructors compute: as many
-//! key/value heads as query heads, and `hidden_size / num_attention_heads`
-//! channels per head. Both are derived from the *resolved* extents, so a
-//! document that states its width but not its heads derives consistently.
+//! Only for the key/value head count and the head width does `null` have a
+//! meaning of its own. A family refuses it for the other extents, or reads it
+//! like an absent key, before it calls [`resolve_extents`]. The derived values
+//! are the ones the reference constructors compute: as many key/value heads as
+//! query heads, and `hidden_size / num_attention_heads` channels per head. Both
+//! are derived from the *resolved* extents, so a document that states its width
+//! but not its heads derives consistently.
 //!
 //! # Verified properties
 //!

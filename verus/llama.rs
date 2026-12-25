@@ -17,7 +17,7 @@
 //!   validated model never meets conflicting windows or a chunked layer;
 //! - `attention_bias` and `mlp_bias` give each projection the bias that the
 //!   variant's reference gives it, and refuse exactly the serialized flags
-//!   that the reference would silently ignore;
+//!   that contradict a bias which that reference hard-codes;
 //!
 //! to `src/models/config/defaults.rs`, shared by the Llama family, Gemma, and
 //! gpt-oss: `resolve_extents` applies a constructor default exactly when the

@@ -109,10 +109,11 @@
 //! compile until it is either resolved for every algorithm or listed as an
 //! algorithm-specific field.
 //!
-//! Which source wins, which field is read, and which fault comes first are
-//! decided by the private `rules` module, which Verus verifies in place through
-//! `verus/config.rs`; this module supplies the serialized values, does the
-//! floating-point arithmetic, and words the errors.
+//! Which of two stated values wins, which fields are read, and which unread one
+//! is reported first are decided by the private `rules` module, and the trained
+//! context by `plan`; Verus verifies both in place through `verus/config.rs`.
+//! This module supplies the serialized values, orders the other checks, does
+//! the floating-point arithmetic, and words the errors.
 //!
 //! All arithmetic is host `f64`; the position module rounds frequencies to
 //! `f32` once. Formulas follow Transformers 5.2.0 `modeling_rope_utils.py`

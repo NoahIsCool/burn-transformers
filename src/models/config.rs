@@ -619,9 +619,10 @@ impl RopeParameters {
     ///
     /// The Verus-verified `rotary_width` decides which rule is violated
     /// first. An accepted mapping rotates an even number of at least two
-    /// channels that fits the head, its multimodal sections cover them, its
-    /// LongRoPE tables have one factor per rotated pair, and its trained
-    /// context lies in `1..=max_position_embeddings`.
+    /// channels that fits the head, and multimodal sections, when present,
+    /// cover them. LongRoPE has one factor per rotated pair in both tables, and
+    /// YaRN, LongRoPE, and Llama 3 have a trained context in
+    /// `1..=max_position_embeddings`.
     ///
     /// This is a range check, not the translation: fields that the algorithm
     /// never reads and sources that disagree are reported by
@@ -924,7 +925,7 @@ pub(crate) fn expert_count(
     bounded_count(architecture, field, value, MAX_EXPERTS, "experts")
 }
 
-/// The extents of one dense decoder, checked together before anything is sized by them.
+/// The extents of one decoder, checked together before anything is sized by them.
 ///
 /// The verdict is the Verus-verified `geometry_fault`. After
 /// [`Self::validate`] succeeds, every listed extent is positive, the depth is

@@ -55,17 +55,18 @@
 //!   rules, and otherwise the first violated rule is reported. What an accepted
 //!   mapping guarantees (`describes_rotation`): an even number of at least two
 //!   rotated channels that fits the head, the whole head for proportional RoPE;
-//!   multimodal sections that cover them; one usable LongRoPE factor per rotated
-//!   pair in both tables; and a trained context in
-//!   `1..=max_position_embeddings` for every extrapolating algorithm;
+//!   multimodal sections, when present, that cover them; one usable LongRoPE
+//!   factor per rotated pair in both tables; and for YaRN, LongRoPE, and Llama 3
+//!   a trained context in `1..=max_position_embeddings`;
 //! * `AlgorithmField::is_read_by` and `first_unread_field`: which algorithm
 //!   reads which field equals the table `is_read`, and `None` is returned
 //!   exactly when every stated field is read, otherwise the first unread one in
 //!   schema order; `first_unread_mrope_field` does the same for the multimodal
 //!   fields;
 //! * `resolve_sources`: a value stated in two places is refused exactly when
-//!   the values differ and the policy says so, and the result is always a
-//!   stated one;
+//!   the values differ and the policy says so. Otherwise the result is a stated
+//!   value, the one that the policy keeps, or absent exactly when neither place
+//!   states one;
 //! * `head_rotation`, `conflicting_original`, and `yarn_truncation`: exactly
 //!   which partial factor, trained context, and rounding flag has no effect;
 //! * `yarn_amplitude_source` and `corrects_softmax`: what sets YaRN's amplitude
@@ -81,7 +82,7 @@
 //!   four rules is violated, and otherwise the first violated one is reported.
 //!   An accepted full-width norm has a norm to widen, an accepted SiLU gate has
 //!   a gate, and learned sinks have no soft cap beside them
-//!   (`lemma_accepted_options_take_effect`), so no option is silently ignored;
+//!   (`lemma_accepted_options_take_effect`);
 //! * `gate_choice` and `ScoreScale::grouped_query_scale`: the output gate and
 //!   the softmax multiplier that a layer is built with. Only the legacy `Auto`
 //!   scale depends on the position encoding

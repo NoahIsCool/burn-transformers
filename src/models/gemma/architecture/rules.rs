@@ -1,8 +1,8 @@
 //! Verified translation rules of the Gemma family.
 //!
 //! [`super`] turns a serialized Gemma 2 or Gemma 3 configuration into an
-//! executable topology. The decisions of that translation that need no
-//! floating point, no strings, and no tensor types are made here:
+//! executable topology. These decisions of that translation need no floating
+//! point, no strings, and no tensor types, and are made here:
 //!
 //! * [`required_null`]: the first field whose explicit `null` leaves the
 //!   reference unable to build a model;
@@ -24,9 +24,10 @@
 //! `rope_parameters` and `rope_scaling` is present, so the RoPE translation
 //! never drops a second source, and the default period is positive, so
 //! [`sliding_layers`] cannot meet its [`LayerTypesFault::ZeroPeriod`]
-//! (`lemma_accepted_directives_have_a_period`). A mapping that [`rope_source`]
-//! accepts and that differs from default RoPE is read by the global layers, so
-//! none is dropped (`lemma_stated_rope_is_read`).
+//! (`lemma_accepted_directives_have_a_period`). When [`rope_source`] accepts a
+//! mapping that can differ from default RoPE, the global layers read it
+//! (`lemma_stated_rope_is_read`). Of one mapping per layer type they read their
+//! own entry, which stands for default RoPE when it is missing.
 
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
@@ -515,7 +516,10 @@ pub(crate) open spec fn source_rule(
     }
 }
 
-/// The global layers read every readable mapping that is not default RoPE.
+/// The global layers read every readable mapping that can differ from default RoPE.
+///
+/// Of one mapping per layer type they read their own entry, as
+/// [`RopeSource::OwnEntry`] describes.
 pub(crate) proof fn lemma_stated_rope_is_read(variant: GemmaVariant, stated: StatedRope)
     requires
         is_readable(variant, stated),

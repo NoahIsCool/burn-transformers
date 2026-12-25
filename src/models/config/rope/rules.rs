@@ -4,8 +4,8 @@
 //! it, of which each algorithm reads a few and some appear in two places.
 //! [`super`] translates them into a [`RopeConfig`](crate::position::RopeConfig),
 //! and [`RopeParameters::validate_for`](crate::models::config::RopeParameters::validate_for)
-//! checks their ranges when the file is read. Every decision of the two that
-//! needs no floating-point arithmetic is made here:
+//! checks their ranges when the file is read. These decisions of the two need
+//! no floating-point arithmetic and are made here:
 //!
 //! * [`resolve_sources`]: which of two places supplies a value;
 //! * [`AlgorithmField::is_read_by`], [`first_unread_field`], and
@@ -25,14 +25,15 @@
 //!
 //! # Verified properties
 //!
-//! Verus checks this file through `verus/config.rs`. A stated value is never
-//! dropped silently: `first_unread_field` and `yarn_amplitude_source` return
-//! `None` for the unread field exactly when every stated one is read. A mapping
-//! passes [`rotary_width`] exactly when no rule is violated, and otherwise the
-//! first violated rule is reported. An accepted mapping has an even width of at
-//! least two channels that fits the head, multimodal sections that cover it,
-//! LongRoPE tables with one entry per rotated pair, and a trained context in
-//! `1..=max_position_embeddings`, each where its algorithm reads it.
+//! Verus checks this file through `verus/config.rs`. `first_unread_field` and
+//! `yarn_amplitude_source` name a stated field that nothing reads whenever
+//! there is one, so a caller that reports it drops no stated value silently. A
+//! mapping passes [`rotary_width`] exactly when no rule is violated, and
+//! otherwise the first violated rule is reported. An accepted mapping has an
+//! even width of at least two channels that fits the head, and multimodal
+//! sections, when present, cover that width. LongRoPE has one usable factor per
+//! rotated pair in both tables, and YaRN, LongRoPE, and Llama 3 have a trained
+//! context in `1..=max_position_embeddings`.
 
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
@@ -1053,9 +1054,10 @@ pub(crate) open spec fn faultless(facts: ParameterFacts) -> bool {
 /// What the code after validation relies on for a mapping that rotates `width` channels.
 ///
 /// The width is even, holds at least one pair, and fits the head; multimodal
-/// sections cover its pairs; each LongRoPE table has one factor per pair; and
-/// the trained context of an extrapolating algorithm is positive and at most
-/// `max_position_embeddings`, so no context extension is below one.
+/// sections, when present, cover its pairs; each LongRoPE table has one factor
+/// per pair; and the trained context that YaRN, LongRoPE, and Llama 3 state is
+/// positive and at most `max_position_embeddings`, so no context extension is
+/// below one.
 pub(crate) open spec fn describes_rotation(facts: ParameterFacts, width: usize) -> bool {
     &&& 2 <= width <= facts.head_dim
     &&& width % 2 == 0

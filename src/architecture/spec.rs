@@ -46,7 +46,7 @@
 //! checks validation against direct construction of each component in both
 //! directions. The integer rules ([`super::constraints`]) and the rules for
 //! options that depend on one another (the private `choices` module) are
-//! verified by Verus: no accepted option is silently ignored.
+//! verified by Verus.
 //!
 //! `validate` checks that a spec is well formed. One well-formed variant,
 //! [`ResidualTopology::Gated`], is describable but not executable by the

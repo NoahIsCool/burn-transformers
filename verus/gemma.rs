@@ -17,8 +17,9 @@
 //! - `required_null`: the first required field that a document sets to `null`;
 //! - `rope_source`: which RoPE mapping the sliding and the global layers read,
 //!   and that a form which the variant's reference would not read is refused.
-//!   A readable mapping that is not default RoPE is read by the global layers
-//!   (`lemma_stated_rope_is_read`), so none is silently dropped;
+//!   The global layers read every accepted mapping that can differ from default
+//!   RoPE (`lemma_stated_rope_is_read`). Of one mapping per layer type they read
+//!   their own entry, which stands for default RoPE when it is missing;
 //!
 //! and to `src/models/gemma/plan.rs` and the shared checkpoint extents it
 //! re-exports (`src/models/shared/decoder_plan.rs`):

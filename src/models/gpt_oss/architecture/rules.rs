@@ -1,8 +1,8 @@
 //! Verified translation rules of gpt-oss.
 //!
-//! [`super`] turns a serialized configuration into an executable topology. The
-//! decisions of that translation that need no floating point, no strings, and
-//! no tensor types are made here:
+//! [`super`] turns a serialized configuration into an executable topology. These
+//! decisions of that translation need no floating point, no strings, and no
+//! tensor types, and are made here:
 //!
 //! * [`unsupported_setting`]: the first setting that the reference would ignore
 //!   or that this graph cannot honor;

@@ -7,7 +7,7 @@
 //! and which fault is reported first; [`super`] translates each verdict into
 //! the field-specific [`super::ConfigError`] of the family.
 //!
-//! * [`geometry_fault`] composes the extent checks of the dense decoders. Once
+//! * [`geometry_fault`] composes the extent checks of one decoder. Once
 //!   it returns `None`, every extent is positive, the depth lies in
 //!   `1..=maximum`, so does the expert count when there is one, and the query
 //!   heads form equal groups over the key/value heads (`sound_geometry`).

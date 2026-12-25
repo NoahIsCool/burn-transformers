@@ -1,8 +1,8 @@
 //! Verified translation rules of the Llama family.
 //!
-//! [`super`] turns a serialized configuration into an executable topology. The
-//! decisions of that translation that need no floating point, no strings, and
-//! no tensor types are made here:
+//! [`super`] turns a serialized configuration into an executable topology. These
+//! decisions of that translation need no floating point, no strings, and no
+//! tensor types, and are made here:
 //!
 //! * [`attention_bias`] and [`mlp_bias`]: which projections carry biases, and
 //!   which serialized flags contradict what the variant's reference
@@ -34,8 +34,8 @@
 //! exactly one entry per layer, each entry follows the table above, and every
 //! sliding layer has the same positive window. `lemma_schedule_fits_one_ring`
 //! concludes that the decode cache can always store it: for every capacity,
-//! [`plan_ring`](crate::models::llama::plan::plan_ring) finds one ring window
-//! and reports neither a conflict nor a chunked layer.
+//! [`plan_ring`](crate::models::llama::plan::plan_ring) reports neither a
+//! conflict nor a chunked layer.
 
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
@@ -172,7 +172,7 @@ pub(crate) fn attention_bias(
     }
 }
 
-/// Derives whether the MLP projections carry biases, or `None` for a flag the reference ignores.
+/// Derives whether the MLP projections carry biases, or `None` when the flag contradicts the reference.
 ///
 /// Verified: `None` exactly when the serialized flag is `true` and the
 /// variant's reference never reads it; otherwise the projections are biased
