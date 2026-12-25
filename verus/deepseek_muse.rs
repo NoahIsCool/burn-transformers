@@ -49,9 +49,9 @@
 //!   it is exactly the rows' window union, and it leaves the history out
 //!   exactly when no row sees its newest entry;
 //! * `lemma_chunks_cover_visible_keys`: whatever chunk sizes the policy
-//!   chose, successive chunks evaluate each query exactly once against every
-//!   key it sees, for the aligned slices of stateless and hooked passes as
-//!   well as for ring slices, so the joined chunks equal one unchunked call;
+//!   chose, each query lies in exactly one chunk, whose key slice holds every
+//!   key that the query sees, for the aligned slices of stateless and hooked
+//!   passes as well as for ring slices;
 //! * `planning_bound` is exactly the saturating per-rule formula clamped to
 //!   `K`, and no ring slice (or aligned window union of `rows + W - 1` keys)
 //!   of a chunk the policy admits exceeds it;

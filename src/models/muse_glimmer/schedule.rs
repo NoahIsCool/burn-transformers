@@ -43,13 +43,16 @@
 //! # Joined chunks
 //!
 //! The query chunks of a call follow each other from row `0` to row `Q`, and
-//! their outputs are joined in that order. Whatever chunk sizes the policy
-//! chose, each query belongs to exactly one chunk, whose slice holds every key
-//! that the query sees (`lemma_chunks_cover_visible_keys`), so the joined
-//! output is that of one unchunked evaluation. This holds for the ring slices
-//! above and for the aligned slices of stateless passes, which hooked passes
-//! use before they emit the joined head context; position-ordered cache reads
-//! take their slices from per-row limits instead ([`prefix_chunk_limit`](crate::models::muse_glimmer::schedule::prefix_chunk_limit)).
+//! their outputs are joined in that order. Proved, whatever chunk sizes the
+//! policy chose: each query belongs to exactly one chunk, whose slice holds
+//! every key that the query sees (`lemma_chunks_cover_visible_keys`). A chunk
+//! therefore omits only keys that its masks would hide anyway. That the joined
+//! numbers equal those of one unchunked call is not proved, because attention
+//! itself is floating-point work of Burn; tests compare the two within a
+//! tolerance. The proof covers the ring slices above and the aligned slices of
+//! stateless passes, hooked ones included; position-ordered cache reads take
+//! their slices from per-row limits instead
+//! ([`prefix_chunk_limit`](crate::models::muse_glimmer::schedule::prefix_chunk_limit)).
 //!
 //! # Chunk planning
 //!
@@ -257,13 +260,14 @@ pub(crate) open spec fn slice_start(rule: KeyRule, history: int, start: int) -> 
     }
 }
 
-/// Successive chunks evaluate every query once, against every key it sees.
+/// Every query lies in exactly one chunk, whose key slice holds every key it sees.
 ///
-/// Query `k` lies in exactly one chunk, and that chunk's key slice holds every
-/// column visible to `k`. Joining the chunk outputs in order therefore puts
-/// the complete result of row `k` at index `k`, whatever chunk sizes the
-/// policy chose. Keys with explicit limits are excluded here because their
-/// rows sit at different positions; [`prefix_chunk_limit`] covers them.
+/// This holds for all chunk sizes: `cuts` may be any increasing sequence from
+/// `0` to `queries`. The real cuts are those of
+/// [`AttentionExecutionPlan::query_ranges`](crate::attention::AttentionExecutionPlan::query_ranges),
+/// which `src/attention/plan.rs` proves to partition the query rows. Keys with
+/// explicit limits are excluded here because their rows sit at different
+/// positions; [`prefix_chunk_limit`] covers them.
 pub(crate) proof fn lemma_chunks_cover_visible_keys(
     rule: KeyRule,
     cuts: Seq<int>,

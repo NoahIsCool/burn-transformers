@@ -32,9 +32,10 @@
 //!   length, history vocabulary, lead vocabulary, hidden-state shape, and
 //!   staging capacity, or the `K + 1` tokens that a cycle of up to `K` drafts
 //!   stages at most;
-//! - verdicts are requested for draft `0, 1, 2, …`, each at most once, never
-//!   after a rejection or an accepted EOS, and the bonus exactly when every
-//!   draft was accepted without EOS;
+//! - a caller that answers every request with [`Verification::accept`] or
+//!   [`Verification::close`] is asked about drafts `0, 1, 2, …` in order and
+//!   about none twice, never after a rejection or an accepted EOS, and for the
+//!   bonus exactly when every draft was accepted without EOS;
 //! - the emitted tokens are the lead, the accepted drafts in order, and the
 //!   target's token if there is one. All but the last are exactly the staged
 //!   tokens that both caches keep: at least the lead, at most all `d + 1`, and
@@ -46,7 +47,12 @@
 //!   draft cache one token less;
 //! - with greedy verdicts (`lemma_greedy_cycle_is_lossless`) every emitted
 //!   token after the lead is the target's choice after all tokens before it,
-//!   which is what decoding one token at a time emits.
+//!   as when decoding one token at a time.
+//!
+//! The last point takes for granted that one pass over all staged tokens makes
+//! the choices that one pass per token would make. Rounding can break this
+//! where two logits almost tie, so it is not proved; the tests of both
+//! families compare the two ways of decoding on small models.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -281,8 +287,9 @@ pub proof fn lemma_cycles_chain(
 
 /// Greedy verification emits what decoding one token at a time emits.
 ///
-/// `next(prefix)` is the target's greedy choice after `prefix`; target row `i`
-/// of a cycle holds the choice after `history, y_0, …, y_i`. A greedy verdict
+/// `next(prefix)` is the target's greedy choice after `prefix`, the same in
+/// every pass; target row `i` of a cycle holds the choice after
+/// `history, y_0, …, y_i`. A greedy verdict
 /// accepts draft `y_(i+1)` exactly if it is that choice and otherwise supplies
 /// the choice as the correction, and the bonus is the choice after `y_d`. The
 /// premises state this for `accepted` drafts and the target's own token

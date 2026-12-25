@@ -27,8 +27,9 @@
 //!   (`shifted_mtp_length`, `shifted_mtp_lengths`) is exactly
 //!   `min(mtp, target - 1)` per row (restoring `target = MTP + 1`); the
 //!   staging preflight (`first_staging_overflow`) reports the first row whose
-//!   saturating request `(W_b - C_b) + n_b` exceeds the capacity; a cycle
-//!   needs exactly `K + 1` staging slots (`staging_requirement`); an MTP
+//!   saturating request `(W_b - C_b) + n_b` exceeds the capacity; a state for
+//!   cycles of `K` drafts needs exactly `K + 1` staging slots
+//!   (`staging_requirement`); an MTP
 //!   append ends exactly at `baseline + n` within the capacity
 //!   (`append_end`); and a cycle starts only from batch one with
 //!   `target = MTP + 1`, a matching history, and a suffix that fits

@@ -127,10 +127,11 @@
 //!   rule of a cycle's request in the order prompt length, history
 //!   vocabulary, lead vocabulary, hidden-state shape, `K + 1` overflow, and
 //!   staging capacity, or exactly `K + 1`;
-//! - `begin_verification`, `step`, `accept`, and `close` judge the drafts in
-//!   order, each at most once, stop after the first rejection or accepted
-//!   end-of-sequence token, and ask for a bonus token exactly when every
-//!   draft was accepted without one;
+//! - `begin_verification`, `step`, `accept`, and `close`: a caller that
+//!   answers every request is asked about the drafts in order and about none
+//!   twice, about none after the first rejection or accepted end-of-sequence
+//!   token, and for a bonus token exactly when every draft was accepted
+//!   without one;
 //! - `settle` emits exactly the lead, the accepted drafts, and the target's
 //!   own token if there is one. The accepted-prefix arithmetic of
 //!   `src/generation/bookkeeping.rs` (whose home harness is
@@ -139,8 +140,10 @@
 //!   the last, and those are a prefix of the staged tokens;
 //! - `lemma_cycles_chain`: across cycles no token is emitted twice or skipped,
 //!   the target cache again holds exactly the caller's next history, and the
-//!   draft cache one token less; `lemma_greedy_cycle_is_lossless`: greedy
-//!   cycles emit what decoding one token at a time emits.
+//!   draft cache one token less; `lemma_greedy_cycle_is_lossless`: every token
+//!   that a greedy cycle emits after its lead is the target's choice after all
+//!   tokens before it, as when decoding one token at a time, provided that one
+//!   pass over the staged tokens makes the choices of one pass per token.
 //!
 //! It verifies `src/models/shared/staging.rs`: `overridden_layers` refuses the
 //! attention overrides of a staged stack exactly when one of them addresses no
