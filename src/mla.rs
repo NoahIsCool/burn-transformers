@@ -763,7 +763,7 @@ impl<B: Backend> MultiLatentAttention<B> {
     /// Equivalent to [`Self::project`] followed by [`MlaProjection::with_rotary`]
     /// with identical query and key positions, but rotates both in one pass.
     /// Models build their tables once per forward and call
-    /// [`Self::project_with_angles`]; this test convenience builds them per call.
+    /// [`Self::project_with_angles_and_hooks`]; this test convenience builds them per call.
     #[cfg(test)]
     pub(crate) fn project_rotary(
         &self,
@@ -785,14 +785,8 @@ impl<B: Backend> MultiLatentAttention<B> {
         self.project_with_angles(hidden, &angles)
     }
 
-    /// Projects one self-attention segment and rotates it with precomputed tables.
-    ///
-    /// `angles` are `[batch, 1, sequence, rotary]` tables for the segment's
-    /// positions. Every layer of a model shares one table per forward pass, so
-    /// computing it once (and casting it once with [`RotaryAngles::to_dtype`])
-    /// removes a frequency evaluation, an upload, and an outer product from
-    /// each layer. The query rotary channels and the shared key rotate in one
-    /// joint pass.
+    /// [`Self::project_with_angles_and_hooks`] without hooks.
+    #[cfg(test)]
     pub(crate) fn project_with_angles(
         &self,
         hidden: Tensor<B, 3>,
@@ -806,9 +800,22 @@ impl<B: Backend> MultiLatentAttention<B> {
         )
     }
 
-    /// [`Self::project_with_angles`] that also emits the points of [`Self::project_with_hooks`].
+    /// Projects one self-attention segment and rotates it with precomputed tables.
     ///
-    /// Call inside the caller's [`Hooks::run`] scope. The points come before the rotation.
+    /// `angles` are `[batch, 1, sequence, rotary]` tables for the segment's
+    /// positions. Every layer of a model shares one table per forward pass, so
+    /// computing it once (and casting it once with [`RotaryAngles::to_dtype`])
+    /// removes a frequency evaluation, an upload, and an outer product from
+    /// each layer. The query rotary channels and the shared key rotate in one
+    /// joint pass.
+    ///
+    /// Emits the points of [`Self::project_with_hooks`], which come before the
+    /// rotation. Call it inside the caller's [`Hooks::run`] scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns shape errors for the input and the tables, the errors of the
+    /// projections, and those of the registered actions.
     pub(crate) fn project_with_angles_and_hooks(
         &self,
         hidden: Tensor<B, 3>,

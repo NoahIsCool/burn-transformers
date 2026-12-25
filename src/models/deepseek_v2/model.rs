@@ -29,13 +29,23 @@
 //! [`AttentionExecutionPolicy`] evaluates that plane in synchronized query
 //! chunks, each restricted to its causally visible key prefix, so a long
 //! prompt needs `O(chunk * key)` score workspace instead of `O(query * key)`.
-//! Requesting attention probabilities (`ForwardOptions::attentions`)
-//! materializes the full plane, which that output consists of.
+//! Attention probabilities, whether as an output (`ForwardOptions::attentions`)
+//! or for an action at the scores or the pattern, need the full plane, which
+//! they consist of.
+//!
+//! # One block for every pass
+//!
+//! [`DeepseekV2DecoderLayer`] implements the two equations once, with its
+//! activation points and the parts that an added layer can replace. Complete,
+//! staged, and cached passes differ only in where attention finds its keys
+//! (`sequence::LayerKeys`). Without hooks every emission is a no-op.
+
+use core::cell::RefCell;
 
 use burn::{
     module::Module,
     nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
-    tensor::{Bool, Int, Tensor, backend::Backend},
+    tensor::{Int, Tensor, backend::Backend},
 };
 
 use crate::{
@@ -43,8 +53,7 @@ use crate::{
     architecture::{ModelWeights, RouterDiagnostics, TokenMask},
     attention::AttentionExecutionPolicy,
     feed_forward::{GatedFeedForward, GatedFeedForwardConfig},
-    intervention::{Hooks, Layer, PointInfo, Stack},
-    moe::SparseMoeOutput,
+    intervention::{Hooks, Layer, Point, PointInfo, Stack},
     normalization::{RmsNorm, RmsNormConfig},
     operations,
     position::{RopeConfig, RotaryAngles, RotaryFrequencies, rotary_angles_from_frequencies},
@@ -60,6 +69,7 @@ use super::{
 };
 use crate::models::{
     config::{PartialRotary, RopeContext, SoftmaxMscale, YarnMscaleConvention},
+    llama::model::graph::attention_patterns,
     shared::{InputContract, InputNames, select_hidden, validate_input},
 };
 
@@ -69,13 +79,16 @@ mod decode;
 mod hooks;
 /// Routed-plus-shared expert block, router policies, and balance losses.
 mod moe;
+/// What a block asks of its pass, and the keys of complete passes.
+mod sequence;
 /// Parameters by their role (`ModelWeights`).
 mod weights;
 
 pub use decode::{DeepseekV2DecodeState, MlaExecutionPath};
 pub use moe::DeepseekV2Moe;
 
-use moe::{ROUTER_DTYPE, router_diagnostics};
+use moe::{ROUTER_DTYPE, Routes, router_diagnostics};
+use sequence::{LayerKeys, SequenceKeys};
 
 /// Tensor names reported by DeepSeek-V2 input errors.
 const INPUT_NAMES: InputNames<'static> = InputNames {
@@ -125,35 +138,11 @@ pub(crate) fn rope_and_softmax_scale(config: &DeepseekV2Config) -> Result<(RopeC
     Ok((rope, scale))
 }
 
-/// Layer-invariant inputs computed once per stateless forward pass.
-struct AttentionInputs<'a, B: Backend> {
-    /// Tokens of the pass, unless every column holds one.
-    token_mask: Option<&'a TokenMask<B>>,
-    /// Cosine/sine tables `[batch, 1, sequence, rotary]`, in the activation dtype.
-    angles: &'a RotaryAngles<B>,
-    /// Causal and padding visibility shared by every layer.
-    visibility: &'a PositionalVisibility<B>,
-    /// Peak score-plane policy for the reference path.
-    policy: AttentionExecutionPolicy,
-    /// Whether to return full attention probabilities (forces one full plane).
-    retain_attention: bool,
-}
-
-/// An experiment-supplied attention policy for one staged layer.
-///
-/// Custom connectivity replaces the default causal visibility, so it always
-/// evaluates one full `[batch, head, query, key]` plane through the hookable
-/// reference graph.
-struct CustomConnectivity<B: Backend> {
-    /// Whether bottom-right causality applies in addition to `exclusion`.
-    causal: bool,
-    /// Padding and disallowed links, `[batch, head, query, key]`, `true` = excluded.
-    exclusion: Option<Tensor<B, 4, Bool>>,
-    /// Additive score bias broadcastable to `[batch, head, query, key]`.
-    bias: Option<Tensor<B, 4>>,
-}
-
 /// One DeepSeek-V2 decoder layer.
+///
+/// With RMS norms `N₁` and `N₂`, latent attention, and a feed-forward network that is
+/// dense or routed, it maps the residual stream `x` to `x' + FFN(N₂(x'))`, where
+/// `x' = x + MLA(N₁(x))`.
 #[derive(Module, Debug)]
 pub struct DeepseekV2DecoderLayer<B: Backend> {
     /// Multi-head latent self-attention.
@@ -218,202 +207,122 @@ impl<B: Backend> DeepseekV2DecoderLayer<B> {
         })
     }
 
-    /// Evaluates one stateless layer, optionally emitting the points of `layer`.
+    /// Runs block `index` on `[batch, token, hidden]` states over `keys`.
     ///
-    /// Without custom connectivity or attention-internal hooks, attention runs
-    /// in bounded query chunks; probabilities, custom connectivity, and any
-    /// requested MLA point (latents, Q/K/V, scores, pattern, head context)
-    /// evaluate one full `[batch, head, query, key]` plane through the
-    /// reference graph instead.
+    /// Emits [`Self::activation_points`] in order. The block and its two branches run
+    /// through [`Hooks::around`], so a consumer can replace or wrap each of them. Returns
+    /// the new residual stream with the choices of the router. There are none from a dense
+    /// block, nor where an added layer ran in place of the experts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Checkpoint`] for a layer without exactly one feed-forward
+    /// network, the errors of the modules and of `keys`, and those of the registered
+    /// actions.
     fn forward(
         &self,
         hidden: Tensor<B, 3>,
-        inputs: &AttentionInputs<'_, B>,
-        custom: Option<&CustomConnectivity<B>>,
-        layer: Layer,
-        mut hooks: Option<&mut Hooks<'_, B>>,
-    ) -> Result<LayerOutput<B>> {
-        let mut hidden = hidden;
-        if let Some(hooks) = hooks.as_deref_mut() {
-            hidden = hooks.apply(layer.residual_pre(), hidden)?;
-        }
-        let residual = hidden.clone();
-        let mut normalized = self.input_layernorm.forward(hidden);
-        if let Some(hooks) = hooks.as_deref_mut() {
-            normalized = hooks.apply(layer.attention_input(), normalized)?;
-        }
-        let points = layer.self_attention();
-        let internal = hooks.as_deref().is_some_and(|hooks| {
-            self.self_attn
-                .activation_points(points)
-                .into_iter()
-                .any(|point| hooks.needs_point(point))
-        });
-        let (attended, probabilities) = match (hooks.as_deref_mut(), custom) {
-            (Some(hooks), custom) if internal || custom.is_some() => {
-                if inputs.retain_attention {
-                    return Err(Error::BackendCapability(
-                        "DeepSeek attention probabilities cannot be returned together with \
-                         attention-internal hooks; capture the pattern point instead"
-                            .into(),
-                    ));
+        index: usize,
+        keys: &mut impl LayerKeys<B>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<(Tensor<B, 3>, Option<Routes<B>>)> {
+        let layer = Layer::decoder(index);
+        let mut routes = None;
+        let residual = hooks.apply(layer.residual_pre(), hidden)?;
+        let hidden = hooks.around(layer.block(), residual, |residual, hooks| {
+            let attended = self.attention_branch(residual.clone(), index, keys, hooks)?;
+            let hidden = hooks.apply(layer.residual_mid(), residual + attended)?;
+            let input = self.post_attention_layernorm.forward_with_hooks(
+                hidden.clone(),
+                layer.mlp_norm_scale(),
+                hooks,
+            )?;
+            let input = hooks.apply(layer.mlp_input(), input)?;
+            let output = hooks.around(layer.mlp(), input, |input, hooks| {
+                match (&self.sparse_mlp, &self.dense_mlp) {
+                    (Some(moe), None) => {
+                        let output =
+                            moe.forward_with_hooks(input, keys.token_mask(), layer, hooks)?;
+                        routes = Some(output.routed.into());
+                        Ok(output.hidden_state)
+                    }
+                    (None, Some(mlp)) => mlp.forward_with_hooks(input, layer, hooks),
+                    _ => Err(Error::Checkpoint(
+                        "DeepSeek-V2 layer has an invalid dense/MoE topology".into(),
+                    )),
                 }
-                let projection = self.self_attn.project_with_angles_and_hooks(
-                    normalized,
-                    inputs.angles,
-                    points,
-                    hooks,
-                )?;
-                let (exclusion, bias, causal) = match custom {
-                    Some(custom) => (custom.exclusion.clone(), custom.bias.clone(), custom.causal),
-                    None => (
-                        Some(full_exclusion(&projection, inputs.visibility)),
-                        None,
-                        false,
-                    ),
-                };
-                let attended = self
-                    .self_attn
-                    .attend_with_hooks(projection, exclusion, bias, causal, points, hooks)?;
-                (attended, None)
-            }
-            (None, Some(_)) => {
-                return Err(Error::configuration(
-                    "deepseek_v2.execution.attention",
-                    "custom connectivity is evaluated inside a hook scope",
-                ));
-            }
-            _ => {
-                let projection = self
-                    .self_attn
-                    .project_with_angles(normalized, inputs.angles)?;
-                let history = MlaHistory::Latents {
-                    latents: projection.normalized_latent.clone(),
-                    rotary: projection.rotated_key.clone(),
-                };
-                let mut hooks = Hooks::new();
-                let pattern = inputs
-                    .retain_attention
-                    .then(|| hooks.capture(points.pattern()));
-                let attended = hooks.run(self.self_attn.attention_points(points), |hooks| {
-                    self.self_attn.mix_unabsorbed(
-                        &projection,
-                        history,
-                        inputs.visibility,
-                        inputs.policy,
-                        points,
-                        hooks,
-                    )
-                })?;
-                let pattern = pattern.map(|pattern| hooks.get(&pattern)).transpose()?;
-                (attended, pattern)
-            }
-        };
-        self.finish_block(
-            residual,
-            attended,
-            probabilities,
-            inputs.token_mask,
-            layer,
-            hooks,
-        )
+            })?;
+            Ok(hidden + hooks.apply(layer.mlp_output(), output)?)
+        })?;
+        Ok((hooks.apply(layer.residual_post(), hidden)?, routes))
     }
 
-    /// Adds the attention residual, then applies exactly one feed-forward topology.
+    /// Computes what the attention of block `index` adds to the residual stream.
     ///
-    /// `residual` is the block input and `attended` the attention output
-    /// before its residual addition; `probabilities` are returned unchanged.
-    /// Only `hooks` need the `token_mask`, which marks the tokens of the pass.
-    fn finish_block(
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward`].
+    fn attention_branch(
         &self,
         residual: Tensor<B, 3>,
-        attended: Tensor<B, 3>,
-        probabilities: Option<Tensor<B, 4>>,
-        token_mask: Option<&TokenMask<B>>,
-        layer: Layer,
-        mut hooks: Option<&mut Hooks<'_, B>>,
-    ) -> Result<LayerOutput<B>> {
-        let mut attended = attended;
-        if let Some(hooks) = hooks.as_deref_mut() {
-            attended = hooks.apply(layer.attention_output(), attended)?;
-        }
-        let hidden = residual + attended;
-        let residual = hidden.clone();
-        let mut normalized = self.post_attention_layernorm.forward(hidden);
-        if let Some(hooks) = hooks.as_deref_mut() {
-            normalized = hooks.apply(layer.mlp_input(), normalized)?;
-        }
-        let (mut fed, routed) = match (&self.sparse_mlp, &self.dense_mlp) {
-            (Some(moe), None) => {
-                let output = match hooks.as_deref_mut() {
-                    Some(hooks) => moe.forward_with_hooks(normalized, token_mask, layer, hooks)?,
-                    None => moe.forward(normalized)?,
-                };
-                (output.hidden_state, Some(output.routed))
-            }
-            (None, Some(mlp)) => (
-                match hooks.as_deref_mut() {
-                    Some(hooks) => mlp.forward_with_hooks(normalized, layer, hooks)?,
-                    None => mlp.forward(normalized)?,
-                },
-                None,
-            ),
-            _ => {
-                return Err(Error::Checkpoint(
-                    "DeepSeek-V2 layer has an invalid dense/MoE topology".into(),
-                ));
-            }
-        };
-        if let Some(hooks) = hooks.as_deref_mut() {
-            fed = hooks.apply(layer.mlp_output(), fed)?;
-        }
-        let mut hidden = residual + fed;
-        if let Some(hooks) = hooks {
-            hidden = hooks.apply(layer.residual_post(), hidden)?;
-        }
-        Ok(LayerOutput {
-            hidden,
-            attention: probabilities,
-            routed,
-        })
+        index: usize,
+        keys: &mut impl LayerKeys<B>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let layer = Layer::decoder(index);
+        let input = self.input_layernorm.forward_with_hooks(
+            residual,
+            layer.attention_norm_scale(),
+            hooks,
+        )?;
+        let input = hooks.apply(layer.attention_input(), input)?;
+        let output = hooks.around(layer.attention(), input, |input, hooks| {
+            let points = layer.self_attention();
+            let projection = self.self_attn.project_with_angles_and_hooks(
+                input,
+                keys.angles(),
+                points,
+                hooks,
+            )?;
+            keys.attend(index, &self.self_attn, projection, points, hooks)
+        })?;
+        hooks.apply(layer.attention_output(), output)
     }
 
-    /// Lists this layer's points in emission order (see [`DeepseekV2ForCausalLm::activation_points`]).
+    /// Lists the points that the block emits as `layer`, in emission order.
+    ///
+    /// ```text
+    /// residual.pre, attention_norm.scale, attention.input,
+    ///   the attention's points (MultiLatentAttention::activation_points),
+    ///   attention.output, residual.mid, mlp_norm.scale, mlp.input,
+    ///   the points of the dense or the routed network, mlp.output, residual.post
+    /// ```
+    ///
+    /// Every entry states the extents that the block fixes.
     fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
-        let mut points = vec![layer.residual_pre().info(), layer.attention_input().info()];
+        let width = self.self_attn.config.hidden_size;
+        let hidden = |point: Point<3>| point.with_channels(width);
+        let mut points = vec![
+            hidden(layer.residual_pre()),
+            layer.attention_norm_scale().with_channels(1),
+            hidden(layer.attention_input()),
+        ];
         points.extend(self.self_attn.activation_points(layer.self_attention()));
-        points.extend([layer.attention_output().info(), layer.mlp_input().info()]);
-        if self.sparse_mlp.is_some() {
-            points.extend(DeepseekV2Moe::<B>::activation_points(layer));
-        } else {
-            points.extend([
-                layer.mlp_pre_activation().info(),
-                layer.mlp_activation().info(),
-            ]);
+        points.extend([
+            hidden(layer.attention_output()),
+            hidden(layer.residual_mid()),
+            layer.mlp_norm_scale().with_channels(1),
+            hidden(layer.mlp_input()),
+        ]);
+        if let Some(moe) = &self.sparse_mlp {
+            points.extend(moe.activation_points(layer));
         }
-        points.extend([layer.mlp_output().info(), layer.residual_post().info()]);
+        if let Some(mlp) = &self.dense_mlp {
+            points.extend(mlp.activation_points(layer));
+        }
+        points.extend([hidden(layer.mlp_output()), hidden(layer.residual_post())]);
         points
     }
-}
-
-/// Materializes the complete `[batch, head, query, key]` exclusion of one projection.
-fn full_exclusion<B: Backend>(
-    projection: &MlaProjection<B>,
-    visibility: &PositionalVisibility<B>,
-) -> Tensor<B, 4, Bool> {
-    let [batch, heads, queries, _] = projection.query_content.dims();
-    let keys = projection.normalized_latent.dims()[1];
-    visibility.exclusion(batch, heads, 0..queries, 0..keys)
-}
-
-/// Private result of one decoder layer.
-struct LayerOutput<B: Backend> {
-    /// Residual stream after attention and feed-forward updates.
-    hidden: Tensor<B, 3>,
-    /// Attention probabilities when explicitly requested.
-    attention: Option<Tensor<B, 4>>,
-    /// Sparse-router internals, absent on dense-prefix layers.
-    routed: Option<SparseMoeOutput<B>>,
 }
 
 /// DeepSeek token embedding, decoder stack, and final RMS normalization.
@@ -501,110 +410,68 @@ impl<B: Backend> DeepseekV2Model<B> {
         ))
     }
 
-    /// Evaluates the stateless backbone while retaining only requested diagnostics.
+    /// Runs the whole decoder on `[batch, token]` IDs over `keys`.
     ///
-    /// With `hooks`, the embedding, every layer point, and the final norm are
-    /// emitted; the caller owns the surrounding [`Hooks::run`] scope.
-    fn forward(
+    /// Returns the final states and what `options` asks for beside them, all in the layout
+    /// of `tokens`. Emits the embedding, the points of every block, and those of the final
+    /// norm.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the blocks, of `keys`, and of the registered actions.
+    fn run(
         &self,
-        input: &CausalLmInput<B>,
+        tokens: Tensor<B, 2, Int>,
+        keys: &mut impl LayerKeys<B>,
         options: &ForwardOptions,
-        mut hooks: Option<&mut Hooks<'_, B>>,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<BackboneOutput<B>> {
-        let (positions, context) = self.validate_public_input(input)?;
-        let angles = self.rotary_tables(positions, context)?;
-        let visibility = PositionalVisibility::causal_columns(
-            input.token_ids.dims()[1],
-            input
-                .token_mask
-                .as_ref()
-                .map(|mask| mask.as_tensor().clone()),
-            &input.token_ids.device(),
-        )?;
-        let inputs = AttentionInputs {
-            token_mask: input.token_mask.as_ref(),
-            angles: &angles,
-            visibility: &visibility,
-            policy: self.execution_policy,
-            retain_attention: options.attentions,
-        };
-        let mut hidden = self.embed_tokens.forward(input.token_ids.clone());
-        if let Some(hooks) = hooks.as_deref_mut() {
-            hidden = hooks.apply(Stack::Decoder.embedding(), hidden)?;
-        }
-        let mut hidden_states = Vec::with_capacity(if options.hidden_states {
-            self.layers.len() + 2
-        } else {
-            0
-        });
-        let mut attentions = Vec::with_capacity(if options.attentions {
-            self.layers.len()
-        } else {
-            0
-        });
-        let retain_routers = options.router_logits || options.auxiliary_losses;
-        let mut routers = Vec::with_capacity(if retain_routers {
-            self.layers
-                .iter()
-                .filter(|layer| layer.sparse_mlp.is_some())
-                .count()
-        } else {
-            0
-        });
-        if options.hidden_states {
-            hidden_states.push(hidden.clone());
-        }
+        let embedded = self.embed_tokens.forward(tokens);
+        let mut hidden = hooks.apply(Stack::Decoder.embedding(), embedded)?;
+        let mut block_states = Vec::new();
+        let mut routers = Vec::new();
         for (index, layer) in self.layers.iter().enumerate() {
-            let output = layer.forward(
-                hidden,
-                &inputs,
-                None,
-                Layer::decoder(index),
-                hooks.as_deref_mut(),
-            )?;
-            hidden = output.hidden;
             if options.hidden_states {
-                hidden_states.push(hidden.clone());
+                block_states.push(hidden.clone());
             }
-            attentions.extend(output.attention);
-            if let Some(routed) = output.routed
-                && retain_routers
-            {
-                routers.push(router_diagnostics(
-                    routed.router_logits,
-                    routed.selected_experts,
-                    input.token_mask.as_ref(),
-                    options,
-                    &self.config,
-                )?);
+            let (output, routes) = layer.forward(hidden, index, keys, hooks)?;
+            hidden = output;
+            if layer.sparse_mlp.is_some() && (options.router_logits || options.auxiliary_losses) {
+                routers.push(routes);
             }
-        }
-        hidden = self.norm.forward(hidden);
-        if let Some(hooks) = hooks {
-            hidden = hooks.apply(Stack::Decoder.final_norm(), hidden)?;
         }
         if options.hidden_states {
-            hidden_states.push(hidden.clone());
+            block_states.push(hidden.clone());
         }
         Ok(BackboneOutput {
-            hidden,
-            hidden_states,
-            attentions,
+            hidden: self.normalize(hidden, hooks)?,
+            block_states,
             routers,
         })
     }
+
+    /// Applies the final norm to the residual stream after the last block.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the registered actions.
+    fn normalize(&self, hidden: Tensor<B, 3>, hooks: &mut Hooks<'_, B>) -> Result<Tensor<B, 3>> {
+        let scale = Stack::Decoder.final_norm_scale();
+        let hidden = self.norm.forward_with_hooks(hidden, scale, hooks)?;
+        hooks.apply(Stack::Decoder.final_norm(), hidden)
+    }
 }
 
-/// Internal backbone result.
+/// What a pass of the backbone returns, in the layout of its tokens.
 struct BackboneOutput<B: Backend> {
-    /// Final normalized residual stream.
+    /// States after the final norm, `[batch, token, hidden]`.
     hidden: Tensor<B, 3>,
-    /// Requested embedding and per-layer residual snapshots.
-    hidden_states: Vec<Tensor<B, 3>>,
-    /// Requested reference attention probabilities.
-    attentions: Vec<Tensor<B, 4>>,
-    /// Requested sparse-layer routing diagnostics.
-    routers: Vec<RouterDiagnostics<B>>,
+    /// The embedding and the output of every block, if hidden states were requested.
+    block_states: Vec<Tensor<B, 3>>,
+    /// Choices of every router, if its scores or its loss were requested.
+    ///
+    /// An entry is `None` where an added layer ran in place of the experts.
+    routers: Vec<Option<Routes<B>>>,
 }
 
 /// Decoder-only DeepSeek-V2 language model.
@@ -662,31 +529,109 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
     }
 
     /// Evaluates differentiable stateless inference or training math.
+    ///
+    /// `options.attentions` returns the `[batch, head, query, key]` probabilities of every
+    /// layer. They are zero for queries and keys that are padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns input validation errors and those of the modules.
     pub fn forward(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
-        let backbone = self.model.forward(&input, options, None)?;
-        self.finish_forward(&input, options, backbone)
+        if options.attentions {
+            return self.forward_with_attentions(input, options);
+        }
+        self.run_sequence(&input, options, &mut Hooks::new())
     }
 
-    /// Selects the requested positions and projects them to F32 vocabulary logits.
-    fn finish_forward(
+    /// Runs a complete pass that also returns the attention probabilities of every layer.
+    ///
+    /// They stay in the gradient graph, so that a loss may depend on them. A capture would
+    /// detach them; an edit that changes nothing does not.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward`].
+    fn forward_with_attentions(
+        &self,
+        input: CausalLmInput<B>,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>> {
+        let attentions = RefCell::new(Vec::new());
+        let mut hooks = Hooks::new();
+        for pattern in attention_patterns(self.model.layers.len()) {
+            hooks.edit(pattern, |probabilities| {
+                attentions.borrow_mut().push(probabilities.clone());
+                probabilities
+            });
+        }
+        let options = ForwardOptions {
+            attentions: false,
+            ..options.clone()
+        };
+        let mut output = self.forward_with_hooks(input, &options, &mut hooks)?;
+        drop(hooks);
+        output.attentions = attentions.into_inner();
+        Ok(output)
+    }
+
+    /// Runs one complete pass inside the caller's hook scope, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward`] and of the registered actions.
+    fn run_sequence(
         &self,
         input: &CausalLmInput<B>,
         options: &ForwardOptions,
-        backbone: BackboneOutput<B>,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<CausalLmOutput<B>> {
-        let hidden = backbone.hidden;
-        let selected = select_hidden(hidden.clone(), input.token_mask.as_ref(), &options.logits)?;
-        let logits = self.project_logits(selected)?;
+        let mask = input.token_mask.as_ref();
+        let (positions, context) = self.model.validate_public_input(input)?;
+        let mut keys = SequenceKeys::causal(&self.model, positions, context, mask)?;
+        let states = self
+            .model
+            .run(input.token_ids.clone(), &mut keys, options, hooks)?;
+        let selected = select_hidden(states.hidden.clone(), mask, &options.logits)?;
+        self.finish(states, selected, mask, options)
+    }
+
+    /// Builds the output of a call from `states` in the caller's columns.
+    ///
+    /// `selected` are the final states whose logits were requested. The balance losses
+    /// leave out the columns that `mask` marks as padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the readout and of the balance losses.
+    fn finish(
+        &self,
+        states: BackboneOutput<B>,
+        selected: Tensor<B, 3>,
+        mask: Option<&TokenMask<B>>,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>> {
+        let routers = states.routers.into_iter().map(|routes| match routes {
+            Some(routes) => router_diagnostics(routes, mask, options, self.config()),
+            None => Ok(RouterDiagnostics {
+                logits: None,
+                load_balancing_loss: None,
+                z_loss: None,
+            }),
+        });
+        let mut hidden_states = states.block_states;
+        if options.hidden_states {
+            hidden_states.push(states.hidden.clone());
+        }
         Ok(CausalLmOutput {
-            logits,
-            final_hidden_state: options.hidden_states.then_some(hidden),
-            hidden_states: backbone.hidden_states,
-            attentions: backbone.attentions,
-            routers: backbone.routers,
+            logits: self.project_logits(selected)?,
+            final_hidden_state: options.hidden_states.then_some(states.hidden),
+            hidden_states,
+            attentions: Vec::new(),
+            routers: routers.collect::<Result<_>>()?,
             load_balancing_loss: None,
         })
     }

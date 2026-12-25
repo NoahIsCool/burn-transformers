@@ -76,7 +76,7 @@ use crate::{
         RouterScoring, RoutingPolicy, ScoringOrder, SparseMoe, SparseMoeConfig, SparseMoeOutput,
         dispatch_routed_experts,
         experts::GatedExperts,
-        hooks::{MoeHooks, branches, route, sparse_points},
+        hooks::{MoeHooks, branches, route, sized_sparse_points},
         router_logits,
     },
 };
@@ -100,6 +100,25 @@ pub(super) struct DeepseekMoeOutput<B: Backend> {
     pub(super) hidden_state: Tensor<B, 3>,
     /// Routing choices and accounting retained for optional diagnostics.
     pub(super) routed: SparseMoeOutput<B>,
+}
+
+/// What a router chose for every token of a pass, as far as its diagnostics need it.
+#[derive(Clone, Debug)]
+pub(super) struct Routes<B: Backend> {
+    /// Scores before scoring function and selection, F32 `[batch, token, expert]`.
+    pub(super) logits: Tensor<B, 3>,
+    /// Experts that ran, `[batch, token, K]`.
+    pub(super) experts: Tensor<B, 3, Int>,
+}
+
+impl<B: Backend> From<SparseMoeOutput<B>> for Routes<B> {
+    /// Keeps the scores and the choice, and releases the rest.
+    fn from(output: SparseMoeOutput<B>) -> Self {
+        Self {
+            logits: output.router_logits,
+            experts: output.selected_experts,
+        }
+    }
 }
 
 /// DeepSeek's top-k routed bank plus one widened shared SwiGLU network.
@@ -247,7 +266,8 @@ impl<B: Backend> DeepseekV2Moe<B> {
     /// weights; [`Layer::routed_output`] and [`Layer::shared_output`] are the
     /// two branch outputs before they are added. `token_mask` marks the tokens
     /// of `input`; at the others, which are padding, the points of the experts
-    /// read zero. Call inside the caller's [`Hooks::run`] scope.
+    /// read zero. Call inside the caller's [`Hooks::run`] scope. Without hooks this is
+    /// [`Self::forward`].
     ///
     /// # Errors
     ///
@@ -259,6 +279,9 @@ impl<B: Backend> DeepseekV2Moe<B> {
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<DeepseekMoeOutput<B>> {
+        if !hooks.has_work() {
+            return self.forward(input);
+        }
         let [batch, sequence, _] = input.dims();
         let mut hooks = MoeHooks::new(hooks, layer, [batch, sequence], token_mask)?;
         self.forward_inner(input, Some(&mut hooks))
@@ -336,33 +359,39 @@ impl<B: Backend> DeepseekV2Moe<B> {
 
     /// Lists the points of the block in emission order: those of the router and
     /// the routed experts, their sum, and the output of the shared network.
-    pub(super) fn activation_points(layer: Layer) -> Vec<PointInfo> {
-        sparse_points(layer, true)
+    ///
+    /// Each states the extents that the block fixes: its experts, how many of them run
+    /// for a token, their neurons, and the width of what they write.
+    pub(super) fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        let experts = GatedExperts {
+            experts: &self.routed.routed,
+            unit: None,
+        };
+        let (slots, width) = (self.routed.experts_per_token, self.routed.hidden_size);
+        sized_sparse_points(layer, true, &experts, slots, width)
     }
 }
 
 /// Produces router diagnostics with DeepSeek's configured auxiliary-loss semantics.
 ///
-/// `router_logits` is `[batch, token, expert]` (F32) and `selected` the
-/// routed expert IDs `[batch, token, K]`; `mask` (`true` = valid) excludes
-/// padding from the loss while logits are reported unchanged. The loss is
-/// [`auxiliary_loss`] multiplied by `aux_loss_alpha`.
+/// `mask` (`true` = valid) excludes padding from the loss while logits are reported
+/// unchanged. The loss is [`auxiliary_loss`] multiplied by `aux_loss_alpha`.
 ///
 /// # Errors
 ///
 /// Returns the shape errors of [`auxiliary_loss`].
 pub(super) fn router_diagnostics<B: Backend>(
-    router_logits: Tensor<B, 3>,
-    selected: Tensor<B, 3, Int>,
+    routes: Routes<B>,
     mask: Option<&TokenMask<B>>,
     options: &ForwardOptions,
     config: &DeepseekV2Config,
 ) -> Result<RouterDiagnostics<B>> {
+    let Routes { logits, experts } = routes;
     let auxiliary = if options.auxiliary_losses {
         Some(
             auxiliary_loss(
-                router_logits.clone(),
-                selected,
+                logits.clone(),
+                experts,
                 mask,
                 scoring_function(config.scoring_func),
                 config.seq_aux,
@@ -372,7 +401,7 @@ pub(super) fn router_diagnostics<B: Backend>(
         None
     };
     Ok(RouterDiagnostics {
-        logits: options.router_logits.then_some(router_logits),
+        logits: options.router_logits.then_some(logits),
         load_balancing_loss: auxiliary,
         z_loss: None,
     })

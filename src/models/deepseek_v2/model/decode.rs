@@ -41,12 +41,13 @@ use burn::tensor::{Int, Tensor, backend::Backend};
 
 use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions, Result,
-    architecture::DecodeState as ArchitectureDecodeState,
+    architecture::{DecodeState as ArchitectureDecodeState, TokenMask},
+    attention::AttentionExecutionPolicy,
     cache::{
-        CacheConfig, KvCacheStorage, NativeKvCacheSpec, TensorCacheError, TensorCacheMark,
-        TensorDecodeState, TransactionalCache,
+        CacheConfig, KvBatchReadPlan, KvBatchSegment, KvCacheStorage, NativeKvCacheSpec,
+        TensorCacheError, TensorCacheMark, TensorDecodeState, TensorStepWrites, TransactionalCache,
     },
-    intervention::{Hooks, Layer},
+    intervention::{AttentionPoints, Hooks},
     models::shared::{
         EmptyRows, StatefulContract, StatefulRows,
         block::BlockLayout,
@@ -57,7 +58,10 @@ use crate::{
     position::{RotaryAngles, RotaryFrequencies, rotary_angles_from_frequencies},
 };
 
-use super::{DeepseekV2ForCausalLm, INPUT_NAMES, MlaHistory, ROUTER_DTYPE, router_diagnostics};
+use super::{
+    BackboneOutput, DeepseekV2ForCausalLm, INPUT_NAMES, LayerKeys, MlaHistory, MlaProjection,
+    MultiLatentAttention, PositionalVisibility, ROUTER_DTYPE, Routes,
+};
 use crate::models::deepseek_v2::plan::{LatentBytes, LatentFault, latent_cache_bytes};
 
 /// Owner named when an input tensor is on another device than the cache.
@@ -406,6 +410,118 @@ impl<B: Backend> CausalLanguageModel<B> for DeepseekV2ForCausalLm<B> {
     }
 }
 
+/// Keys of a cached pass: the latents in the decode state and those of the pass itself.
+///
+/// Every layer writes the latents of its tokens ahead, into slots that no read reaches
+/// before the pass is published, and then attends to one view of all its slots.
+struct CachedKeys<'s, B: Backend> {
+    /// The state being extended; only this pass writes it.
+    state: &'s mut DeepseekV2DecodeState<B>,
+    /// The pending writes of the pass.
+    step: TensorStepWrites<B>,
+    /// Read plan of the latents, through the writes of the pass.
+    plan: KvBatchReadPlan<B>,
+    /// Packing of the pass's tokens.
+    layout: &'s BlockLayout<B>,
+    /// Rotary tables of the packed tokens.
+    angles: RotaryAngles<B>,
+    /// Which keys the packed queries see; every layer has the same slots.
+    visibility: Option<PositionalVisibility<B>>,
+    /// Bound on the score planes of the reference equations.
+    policy: AttentionExecutionPolicy,
+    /// Equations that the phase of the call selects.
+    path: MlaExecutionPath,
+}
+
+impl<B: Backend> CachedKeys<'_, B> {
+    /// Stores the latents of one layer's tokens and reads those of all its tokens.
+    ///
+    /// A token takes `[normalized latent | rotated shared key]`. The read has the slots
+    /// `[0, E)` with `E = max_b (L_b + n_b)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the cache.
+    fn record(&mut self, layer: usize, projection: &MlaProjection<B>) -> Result<KvBatchSegment<B>> {
+        let latent = projection.normalized_latent.clone();
+        let [batch, block, _] = latent.dims();
+        let rotary = projection.rotated_key.clone();
+        let rotary = rotary.reshape([batch, block, self.state.rope_width]);
+        let latent = Tensor::cat(vec![latent, rotary], 2);
+        let tensors = &mut self.state.tensors;
+        tensors.write_latent_ahead(&mut self.step, LATENT_GROUP, layer, latent)?;
+        tensors
+            .read_kv_through(&self.step, LATENT_GROUP, layer, &self.plan)?
+            .materialize()
+            .ok_or_else(|| Error::Cache("DeepSeek step read no cached keys".into()))
+    }
+
+    /// Splits a read into latents `[batch, key, rank]` and rotary keys `[batch, 1, key, rotary]`.
+    ///
+    /// Slots without a token may hold stale bytes; they are zeroed so that `0 * NaN`
+    /// cannot occur.
+    fn compressed(&self, segment: &KvBatchSegment<B>) -> MlaHistory<B> {
+        let (rank, rope_width) = (self.state.kv_rank, self.state.rope_width);
+        let plane = segment.masked_values();
+        let [batch, _, keys, _] = plane.dims();
+        MlaHistory::Latents {
+            latents: plane
+                .clone()
+                .narrow(3, 0, rank)
+                .reshape([batch, keys, rank]),
+            rotary: plane.narrow(3, rank, rope_width),
+        }
+    }
+}
+
+impl<B: Backend> LayerKeys<B> for CachedKeys<'_, B> {
+    /// Returns the tables of the packed tokens.
+    fn angles(&self) -> &RotaryAngles<B> {
+        &self.angles
+    }
+
+    /// Returns `None`: the layout of the pass describes its padding.
+    fn token_mask(&self) -> Option<&TokenMask<B>> {
+        None
+    }
+
+    /// Attends to the cached latents and those of the pass.
+    fn attend(
+        &mut self,
+        layer: usize,
+        attention: &MultiLatentAttention<B>,
+        projection: MlaProjection<B>,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let projection = attention
+            .emit_projection(projection, points, hooks)?
+            .projection;
+        let segment = self.record(layer, &projection)?;
+        let history = self.compressed(&segment);
+        let layout = self.layout;
+        let visibility = self
+            .visibility
+            .get_or_insert_with(|| layout.visibility(&segment, true));
+        match (self.path, history) {
+            (MlaExecutionPath::AbsorbedDecode, MlaHistory::Latents { latents, rotary }) => {
+                let [batch, heads, queries, _] = projection.query_content.dims();
+                let keys = latents.dims()[1];
+                let excluded = visibility.exclusion(batch, heads, 0..queries, 0..keys);
+                attention.mix_absorbed(&projection, latents, rotary, Some(excluded), points, hooks)
+            }
+            (_, history) => attention.mix_unabsorbed(
+                &projection,
+                history,
+                visibility,
+                self.policy,
+                points,
+                hooks,
+            ),
+        }
+    }
+}
+
 impl<B: Backend> DeepseekV2ForCausalLm<B> {
     /// Evaluates a masked rectangular segment against the cache in one batched pass.
     fn forward_with_decode_state(
@@ -421,15 +537,13 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
             ));
         }
         state.validate_for_model(self)?;
-        let prepared = prepare_stateful_input(self, &input, state, phase)?;
-        validate_logits_selection(&options.logits, prepared.sequence)?;
+        let rows = prepare_stateful_input(self, &input, state, phase)?;
+        validate_logits_selection(&options.logits, rows.sequence)?;
         let device = input.token_ids.device();
-        let Some(layout) = BlockLayout::<B>::new(&prepared, state.working_lengths(), &device)?
-        else {
+        let Some(layout) = BlockLayout::<B>::new(&rows, state.working_lengths(), &device)? else {
             // Every row is finished: nothing to evaluate or append.
-            return self.inactive_output(&input, &prepared, options);
+            return self.inactive_output(&input, &rows, options);
         };
-        let path = phase.execution_path(prepared.sequence);
         // Masked columns are never validated, so padding entries receive the
         // valid token 0 and position 0 instead of whatever sentinel they hold.
         let tokens = layout.compact_inert(input.token_ids.clone(), 0);
@@ -437,116 +551,40 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
             Some(position_ids) => layout.compact_inert(position_ids.clone(), 0),
             None => layout.implicit_positions(),
         };
-        let angles = self.cached_rotary_tables(positions, &prepared)?;
-        let mut step = state.tensors.step(&prepared.token_counts)?;
-        let plan = state.tensors.kv_read_plan_through(&step, LATENT_GROUP)?;
-        let retain_routers = options.router_logits || options.auxiliary_losses;
-        let mut hidden = self.model.embed_tokens.forward(tokens);
-        let mut hidden_states = Vec::new();
-        if options.hidden_states {
-            hidden_states.push(layout.scatter(hidden.clone()));
-        }
-        let mut routers = Vec::new();
-        let mut visibility = None;
-        let (rank, rope_width) = (state.kv_rank, state.rope_width);
-        for (index, layer) in self.model.layers.iter().enumerate() {
-            let residual = hidden.clone();
-            let projection = layer
-                .self_attn
-                .project_with_angles(layer.input_layernorm.forward(hidden), &angles)?;
-            let [batch, block, _] = projection.normalized_latent.dims();
-            // Cache layout per token: [normalized latent | rotated shared key].
-            let rotary = projection
-                .rotated_key
-                .clone()
-                .swap_dims(1, 2)
-                .reshape([batch, block, rope_width]);
-            let latent = Tensor::cat(vec![projection.normalized_latent.clone(), rotary], 2);
-            state
-                .tensors
-                .write_latent_ahead(&mut step, LATENT_GROUP, index, latent)?;
-            let segment = state
-                .tensors
-                .read_kv_through(&step, LATENT_GROUP, index, &plan)?
-                .materialize()
-                .ok_or_else(|| Error::Cache("DeepSeek step read no cached keys".into()))?;
-            let visibility = match &visibility {
-                Some(visibility) => visibility,
-                None => visibility.insert(layout.visibility(&segment, true)),
-            };
-            // Invalid slots may hold stale bytes; zero them so `0 * NaN` cannot occur.
-            let history = segment.masked_values();
-            let [_, _, keys, width] = history.dims();
-            let history = history.reshape([batch, keys, width]);
-            let all_latents = history.clone().narrow(2, 0, rank);
-            let all_rotary = history
-                .narrow(2, rank, rope_width)
-                .reshape([batch, keys, 1, rope_width])
-                .swap_dims(1, 2);
-            let points = Layer::decoder(index).self_attention();
-            let attended = match path {
-                MlaExecutionPath::ReferenceUnabsorbed => layer.self_attn.mix_unabsorbed(
-                    &projection,
-                    MlaHistory::Latents {
-                        latents: all_latents,
-                        rotary: all_rotary,
-                    },
-                    visibility,
-                    self.model.execution_policy,
-                    points,
-                    &mut Hooks::new(),
-                )?,
-                MlaExecutionPath::AbsorbedDecode => {
-                    let heads = layer.self_attn.config.num_heads;
-                    let exclusion = visibility.exclusion(batch, heads, 0..block, 0..keys);
-                    layer.self_attn.mix_absorbed(
-                        &projection,
-                        all_latents,
-                        all_rotary,
-                        Some(exclusion),
-                        points,
-                        &mut Hooks::new(),
-                    )?
-                }
-            };
-            let output =
-                layer.finish_block(residual, attended, None, None, Layer::decoder(index), None)?;
-            hidden = output.hidden;
-            if options.hidden_states {
-                hidden_states.push(layout.scatter(hidden.clone()));
-            }
-            if let Some(routed) = output.routed
-                && retain_routers
-            {
-                routers.push(router_diagnostics(
-                    layout.scatter(routed.router_logits),
-                    layout.scatter(routed.selected_experts),
-                    input.token_mask.as_ref(),
-                    options,
-                    self.config(),
-                )?);
-            }
-        }
-        let hidden = layout.scatter(self.model.norm.forward(hidden));
-        if options.hidden_states {
-            hidden_states.push(hidden.clone());
-        }
-        let selected = select_hidden_with_last_columns(
-            hidden.clone(),
-            prepared.last_columns(),
-            &options.logits,
-        )?;
-        let logits = self.project_logits(selected)?;
+        let step = state.tensors.step(&rows.token_counts)?;
+        let path = phase.execution_path(rows.sequence);
+        let mut keys = CachedKeys {
+            plan: state.tensors.kv_read_plan_through(&step, LATENT_GROUP)?,
+            step,
+            layout: &layout,
+            angles: self.cached_rotary_tables(positions, &rows)?,
+            visibility: None,
+            policy: self.model.execution_policy,
+            path,
+            state,
+        };
+        let states = self
+            .model
+            .run(tokens, &mut keys, options, &mut Hooks::new())?;
+        let CachedKeys { state, step, .. } = keys;
+        let output = self.finish_cached(states.scattered(&layout), &input, &rows, options)?;
         state.tensors.publish_step(step)?;
         state.last_path = Some(path);
-        Ok(CausalLmOutput {
-            logits,
-            final_hidden_state: options.hidden_states.then_some(hidden),
-            hidden_states,
-            attentions: Vec::new(),
-            routers,
-            load_balancing_loss: None,
-        })
+        Ok(output)
+    }
+
+    /// Selects the requested columns and builds the output of a cached call.
+    fn finish_cached(
+        &self,
+        states: BackboneOutput<B>,
+        input: &CausalLmInput<B>,
+        rows: &StatefulRows,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>> {
+        let hidden = states.hidden.clone();
+        let selected =
+            select_hidden_with_last_columns(hidden, rows.last_columns(), &options.logits)?;
+        self.finish(states, selected, input.token_mask.as_ref(), options)
     }
 
     /// Builds the exact-zero output of a decode step in which every row is finished.
@@ -555,55 +593,34 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
     fn inactive_output(
         &self,
         input: &CausalLmInput<B>,
-        prepared: &StatefulRows,
+        rows: &StatefulRows,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
         let device = input.token_ids.device();
-        let [batch, sequence] = [prepared.batch, prepared.sequence];
+        let [batch, sequence] = [rows.batch, rows.sequence];
         let config = self.config();
+        let layers = &self.model.layers;
         let dtype = self.model.embed_tokens.weight.val().dtype();
-        let hidden = Tensor::<B, 3>::zeros([batch, sequence, config.hidden_size], (&device, dtype));
-        let sparse = self
-            .model
-            .layers
-            .iter()
-            .filter(|layer| layer.sparse_mlp.is_some())
-            .count();
-        let routers = if options.router_logits || options.auxiliary_losses {
-            (0..sparse)
-                .map(|_| {
-                    router_diagnostics(
-                        Tensor::zeros(
-                            [batch, sequence, config.n_routed_experts],
-                            (&device, ROUTER_DTYPE),
-                        ),
-                        Tensor::zeros([batch, sequence, config.num_experts_per_tok], &device),
-                        input.token_mask.as_ref(),
-                        options,
-                        config,
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            Vec::new()
+        let hidden = Tensor::zeros([batch, sequence, config.hidden_size], (&device, dtype));
+        let mut states = BackboneOutput {
+            block_states: Vec::new(),
+            routers: Vec::new(),
+            hidden: hidden.clone(),
         };
-        let selected = select_hidden_with_last_columns(
-            hidden.clone(),
-            prepared.last_columns(),
-            &options.logits,
-        )?;
-        Ok(CausalLmOutput {
-            logits: self.project_logits(selected)?,
-            final_hidden_state: options.hidden_states.then(|| hidden.clone()),
-            hidden_states: if options.hidden_states {
-                vec![hidden; self.model.layers.len() + 2]
-            } else {
-                Vec::new()
-            },
-            attentions: Vec::new(),
-            routers,
-            load_balancing_loss: None,
-        })
+        if options.hidden_states {
+            states.block_states = vec![hidden; layers.len() + 1];
+        }
+        if options.router_logits || options.auxiliary_losses {
+            let sparse = layers.iter().filter(|layer| layer.sparse_mlp.is_some());
+            let scores = [batch, sequence, config.n_routed_experts];
+            let experts = [batch, sequence, config.num_experts_per_tok];
+            let routes = Routes {
+                logits: Tensor::zeros(scores, (&device, ROUTER_DTYPE)),
+                experts: Tensor::zeros(experts, &device),
+            };
+            states.routers = vec![Some(routes); sparse.count()];
+        }
+        self.finish_cached(states, input, rows, options)
     }
 
     /// Builds the block's rotary tables, per row only where frequencies differ.
@@ -643,6 +660,28 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
             sine: Tensor::cat(sine, 0),
             rotary_dimension,
         })
+    }
+}
+
+impl<B: Backend> BackboneOutput<B> {
+    /// Moves everything from the packed block to the caller's columns.
+    ///
+    /// Padding, and every column of a row without a token, reads exact zeros.
+    fn scattered(self, layout: &BlockLayout<B>) -> Self {
+        let restore = |block| layout.scatter(block);
+        let routers = self.routers.into_iter();
+        Self {
+            hidden: restore(self.hidden),
+            block_states: self.block_states.into_iter().map(restore).collect(),
+            routers: routers
+                .map(|routes| {
+                    routes.map(|routes| Routes {
+                        logits: layout.scatter(routes.logits),
+                        experts: layout.scatter(routes.experts),
+                    })
+                })
+                .collect(),
+        }
     }
 }
 
