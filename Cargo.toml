@@ -179,6 +179,14 @@ name = "llama_generate"
 required-features = ["std", "flex", "tokenizers"]
 
 [[example]]
+name = "lora"
+required-features = ["std", "flex", "tokenizers"]
+
+[[example]]
+name = "lora_train"
+required-features = ["std", "flex", "autodiff", "tokenizers"]
+
+[[example]]
 name = "mla_encoder_decoder"
 required-features = ["std", "flex"]
 

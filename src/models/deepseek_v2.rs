@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
+mod adapter;
 /// Strict tensor inventory and mapping derived from the validated DeepSeek topology.
 mod checkpoint;
 /// Streamed installation of validated DeepSeek tensors into Burn parameters.

@@ -80,6 +80,7 @@ use crate::{
     position::RopeConfig,
 };
 
+mod adapter;
 mod model;
 pub use model::{GptNeoXForCausalLm, GptNeoXLayer};
 mod load;

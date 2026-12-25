@@ -12,6 +12,7 @@
 //! execution-mode switch. Compose stochastic regularization explicitly when
 //! optimizing floating parameters or inserted modules.
 
+mod adapter;
 pub mod model;
 
 pub use model::{

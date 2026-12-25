@@ -111,6 +111,7 @@ pub use report::{
     AliasRecord, CheckpointEquivalenceRecord, DTypeConversion, LoadReport, MemoryEstimate,
     QuantizationRecord, TransformRecord,
 };
+pub(crate) use runtime::keeps_transposed_storage;
 #[cfg(test)]
 pub(crate) use runtime::packed_sink_support;
 pub use runtime::{
