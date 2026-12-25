@@ -157,7 +157,7 @@ pub(crate) enum StackTokens<B: Backend> {
         /// Validity of every `[batch, column]`; `None` without padding.
         ///
         /// A cached pass describes its padding itself, through its
-        /// [`PassLayout`](super::PassLayout), so nobody reads the mask of one.
+        /// [`PassLayout`], so nobody reads the mask of one.
         mask: Option<TokenMask<B>>,
         /// Position of every `[batch, column]`; `None` when the model numbers the tokens.
         positions: Option<Tensor<B, 2, Int>>,
@@ -483,6 +483,10 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// The others are padding. Their states may hold anything, and the library zeroes
     /// the layer's result there, so only layers that combine several tokens need the
     /// mask.
+    ///
+    /// A capture of the layer's own points reads zero at padding in every model. One of
+    /// the model's points does so only in the Llama family, Gemma, gpt-oss, and the
+    /// decoder of T5; elsewhere it holds what the model computed there.
     #[must_use]
     pub fn valid(&self) -> Option<&Tensor<B, 2, Bool>> {
         self.tokens.valid.as_ref()

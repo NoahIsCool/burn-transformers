@@ -475,6 +475,8 @@ impl<M> LoadedModel<M> {
     ///
     /// The load report still describes the checkpoint, so it names no tensor that
     /// `map` added. The new model must read and write the same vocabulary.
+    /// [`extension`](crate::extension#which-models-take-layers) says which loaded
+    /// families generate text with added layers.
     #[must_use]
     pub fn map_model<N>(self, map: impl FnOnce(M) -> N) -> LoadedModel<N> {
         LoadedModel {

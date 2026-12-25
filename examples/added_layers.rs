@@ -14,7 +14,9 @@
 //!
 //! The tiny model has random weights and needs no download. It shows the mechanics;
 //! features of a real model need real activations. `AutoCausalLm::load_local` returns
-//! a model that takes the same layer.
+//! a model that takes the same layer, if the checkpoint belongs to the Llama family or
+//! to Gemma. In the other families layers can be inserted after an activation, but not
+//! yet replace a computation or run while text is generated.
 
 use burn::{
     backend::{Autodiff, Flex},
@@ -84,6 +86,7 @@ impl<B: Backend> Transcoder<B> {
 
 /// Every token is transcoded on its own, so cached generation needs nothing more.
 impl<B: Backend> TokenLayer for Transcoder<B> {
+    /// The backend of the matrices.
     type Backend = B;
 
     /// Lists the features, so that hooks can capture and edit them.

@@ -1,11 +1,12 @@
 //! Add layers of your own to a loaded model.
 //!
-//! [`ExtendedModel`] wraps any model with hooks and runs your Burn modules inside
-//! it: a sparse autoencoder, a transcoder, a low-rank edit, a probe that writes
-//! back, another attention layer. The layers belong to the model. They run in
-//! every forward pass and in cached generation, their parameters train and save
-//! with Burn's own tools, and their activations are hook points like the built-in
-//! ones.
+//! [`ExtendedModel`] wraps a model with hooks and runs your Burn modules inside it:
+//! a sparse autoencoder, a transcoder, a low-rank edit, a probe that writes back,
+//! another attention layer. The layers belong to the model. They run in every
+//! complete pass and, in the Llama family and Gemma, while the model generates text
+//! with its cache ([more](#which-models-take-layers)). Their parameters train and
+//! save with Burn's own tools, and their activations are hook points like the
+//! built-in ones.
 //!
 //! ```
 //! use burn::{module::Module, nn::{Linear, LinearConfig}, tensor::{Tensor, backend::Backend}};
@@ -96,6 +97,34 @@
 //! [`output`](Layer::output) see the layer's. An activation inside a replaced
 //! computation no longer exists, so it also leaves the catalog.
 //!
+//! # Which models take layers
+//!
+//! Every model that implements [`HookedModel`] does. What the layers can do depends
+//! on its family:
+//!
+//! | Model | Layers run in | You can |
+//! |---|---|---|
+//! | Llama family, Gemma | complete, staged, and cached passes | insert, replace, wrap |
+//! | other decoder-only models | complete and staged passes | insert |
+//! | encoder-decoder models | complete passes, in both stacks | insert |
+//!
+//! Text is generated in cached passes. [`HookedModel::components`] lists what a model
+//! lets you replace or wrap.
+//!
+//! The extended model takes the place of the original through these traits:
+//!
+//! * [`HookedModel`] always;
+//! * [`StagedModel`](crate::StagedModel) if the original has it;
+//! * [`CausalLanguageModel`](crate::CausalLanguageModel) and
+//!   [`HookedCausalLanguageModel`](crate::HookedCausalLanguageModel), which generation
+//!   needs, if the original has the second. That is the Llama family, Gemma, and
+//!   [`AutoCausalLm`](crate::models::AutoCausalLm). An `AutoCausalLm` of another family
+//!   generates as long as nothing is added to it; with a layer, it refuses to create a
+//!   decode state.
+//!
+//! It does not implement [`Seq2SeqLanguageModel`](crate::Seq2SeqLanguageModel) yet, so
+//! an extended encoder-decoder model runs complete passes only.
+//!
 //! # Which trait to implement
 //!
 //! * [`TokenLayer`] for a layer that treats every token on its own. It needs nothing
@@ -177,6 +206,40 @@
 //! }
 //! ```
 //!
+//! # Connecting two layers
+//!
+//! A layer receives the activation at its own place. Two hooks bring it anything else
+//! of the same pass, for example the features that a cross-layer transcoder reads after
+//! one block and writes after a later one. The later layer emits a point, continues with
+//! the tensor that [`LayerStep::apply`] returns, and the hooks put the earlier layer's
+//! tensor there:
+//!
+//! ```
+//! use std::cell::RefCell;
+//! use burn::tensor::backend::Backend;
+//! use transformers::{
+//!     ForwardOptions, HookedModel, Result,
+//!     intervention::{Hooks, Point},
+//! };
+//!
+//! /// Runs `model` with the activation of the point `from` also at the later point `to`.
+//! fn connected<B: Backend, M: HookedModel<B>>(
+//!     model: &M,
+//!     input: M::Input,
+//!     from: Point<3>,
+//!     to: Point<3>,
+//! ) -> Result<M::Output> {
+//!     let carried = RefCell::new(None);
+//!     let mut hooks = Hooks::new();
+//!     hooks.edit(from, |tensor| {
+//!         carried.replace(Some(tensor.clone()));
+//!         tensor
+//!     });
+//!     hooks.edit(to, |tensor| carried.take().unwrap_or(tensor));
+//!     model.forward_with_hooks(input, &ForwardOptions::default(), &mut hooks)
+//! }
+//! ```
+//!
 //! # Precision
 //!
 //! A layer receives its input in the floating-point type of its own first
@@ -199,11 +262,12 @@
 //!
 //! # Saving and loading
 //!
-//! A record of the [`layers`](ExtendedModel::layers) holds their parameters and
-//! nothing else, and so does a record of the whole extended model. It knows neither
-//! the places nor fields marked `#[module(skip)]`. Before you load one, add the
-//! same layers at the same places in the same order;
-//! [`load_layers`](ExtendedModel::load_layers) shows how.
+//! A record holds parameters and nothing else, whether it is one of the
+//! [`layers`](ExtendedModel::layers) or of the whole extended model. It knows neither
+//! the places of the layers nor fields marked `#[module(skip)]`. Before you load one,
+//! add the same layers at the same places in the same order;
+//! [`load_layers`](ExtendedModel::load_layers) shows how. To let a program check that,
+//! write `format!("{:?}", model.added_layers())` beside the record and compare it first.
 
 mod attention;
 mod layer;
@@ -235,8 +299,10 @@ pub use run::ExtendedDecodeState;
 
 /// A model with layers of the consumer's own inside it.
 ///
-/// It implements every model trait that `M` implements, so it loads, runs,
-/// generates, and trains wherever `M` does. See the [module documentation](self).
+/// It runs, stages, and generates through the traits of the original model `M`, as
+/// far as [the family of `M`](self#which-models-take-layers) runs layers. Without
+/// layers it computes exactly what `M` does. The [module documentation](self) explains
+/// how to write a layer and add it.
 #[derive(Module, Debug)]
 pub struct ExtendedModel<B: Backend, M: Module<B>, L: Module<B>> {
     /// The model as it was before.
@@ -288,6 +354,11 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
     }
 
     /// Mutable access to the added layers, for example to change a setting of one.
+    ///
+    /// To compare the model with and without a layer, give the layer a field
+    /// `#[module(skip)] enabled: bool` that lets it return its input, or the result of
+    /// [`LayerStep::original`], unchanged. Set here, it switches the layer off and on
+    /// again, and every address stays as it is.
     pub fn layers_mut(&mut self) -> &mut [L] {
         &mut self.layers
     }
@@ -389,6 +460,7 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
     /// Burn panics when a layer is an enum and the record holds another variant, or
     /// when a layer holds a list and the record's list has another length.
     pub fn load_layers(&mut self, record: Vec<L::Record>) -> Result<()> {
+        /// What to do about a record of other layers.
         const REMEDY: &str =
             "add the same layers at the same places in the same order before loading them";
         if record.len() != self.layers.len() {
@@ -438,7 +510,10 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
         }
     }
 
-    /// Separates the original model from the added layers.
+    /// Separates the original model from the added layers, whose places are given up.
+    ///
+    /// Layers that you add to a model again get new addresses, in the new order.
+    /// [`Self::layers_mut`] says how to switch one off without that.
     #[must_use]
     pub fn into_parts(self) -> (M, Vec<L>) {
         (self.model, self.layers)
@@ -539,6 +614,10 @@ where
     /// original computation once with [`LayerStep::original`], and returns the
     /// activation at [`Component::output`]. When several layers wrap the same
     /// component, the latest one is the outermost. Returns the layer's address.
+    ///
+    /// The catalog lists the layer's own points right before the component's output,
+    /// behind the points inside the computation. That holds also for a point that the
+    /// layer emits before it runs the computation.
     ///
     /// # Errors
     ///

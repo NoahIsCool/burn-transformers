@@ -107,6 +107,57 @@ fn a_wrapped_computation_equals_edits_of_its_input_and_output() {
     assert_equal(&gemma::tiny_model(GemmaVariant::Gemma2, 3));
 }
 
+/// Hooks carry an activation from one layer to a later one of the same pass, also with a cache.
+#[test]
+fn hooks_connect_two_layers_of_one_pass() {
+    let mut model = extend(LlamaVariant::Llama, 30);
+    let (early, late) = (Layer::decoder(0), Layer::decoder(2));
+    let first = model.insert(early.residual_post(), low_rank(1)).unwrap();
+    let second = model.insert(late.residual_post(), low_rank(3)).unwrap();
+    let [Probe::LowRank(reader), Probe::LowRank(writer)] = model.layers() else {
+        unreachable!("the layers that were added");
+    };
+
+    // The same computation as edits of the original model.
+    let carried = RefCell::new(None);
+    let mut hooks = Hooks::new();
+    hooks.edit(early.residual_post(), |hidden| {
+        let latent = hidden.clone().matmul(reader.read.val().unsqueeze());
+        carried.replace(Some(latent.clone()));
+        hidden + latent.matmul(reader.write.val().unsqueeze())
+    });
+    hooks.edit(late.residual_post(), |hidden| {
+        let latent: Tensor<B, 3> = carried.take().expect("the earlier block ran");
+        hidden + latent.matmul(writer.write.val().unsqueeze())
+    });
+    let tokens = ints([[3, 17, 8, 25], [12, 5, 30, 9]]);
+    let expected = hooked_logits(model.model(), tokens.clone(), &mut hooks);
+
+    let carried = RefCell::new(None);
+    let mut hooks = Hooks::new();
+    hooks.edit(latents(first), |latent| {
+        carried.replace(Some(latent.clone()));
+        latent
+    });
+    hooks.edit(latents(second), |latent| carried.take().unwrap_or(latent));
+    let connected = hooked_logits(&model, tokens.clone(), &mut hooks);
+    assert!(max_gap(&connected, &expected) < 1e-5);
+    assert!(max_gap(&connected, &logits(&model, tokens)) > 1e-3);
+
+    let cache = CacheConfig::new(2, 4).unwrap();
+    let mut state = model
+        .new_decode_state_for(cache, &Default::default())
+        .unwrap();
+    let options = ForwardOptions::default();
+    let prompt = input(ints([[3, 17, 8], [12, 5, 30]]), None, None);
+    model
+        .prefill_with_hooks(prompt, &mut state, &options, &mut hooks)
+        .unwrap();
+    let last = DecodeInput::new(ints([[25], [9]]));
+    let last = model.decode_with_hooks(last, &mut state, &options, &mut hooks);
+    assert!(max_gap(&host(last.unwrap().logits), &connected) < 1e-5);
+}
+
 /// A replacement computes from the component's input, and nothing else of the component runs.
 #[test]
 fn a_replaced_computation_does_not_run() {

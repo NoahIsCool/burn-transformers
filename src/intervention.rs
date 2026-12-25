@@ -102,7 +102,8 @@
 //! with it, add a layer with [`ExtendedModel`](crate::extension::ExtendedModel).
 //! Such a layer runs after a point, instead of a [`Component`], or around one, and
 //! its own activations are points like any other, addressed through the [`Layer`]
-//! it got.
+//! it got. The module [`extension`](crate::extension) says which families run it in
+//! cached passes.
 //!
 //! # Custom models
 //!
@@ -596,6 +597,17 @@ impl Layer {
     /// let latents: Point<3> = probe.point("latents", [Axis::Batch, Axis::Token, Axis::Channel]);
     /// assert_eq!(latents.info().name, "decoder.added.0.latents");
     /// ```
+    ///
+    /// # Points without a token axis
+    ///
+    /// A text is generated in many passes. A capture joins their activations along the
+    /// token axis, [`Axis::Token`] or [`Axis::Query`]. Without one there is nothing to
+    /// join, and the capture holds the value of the latest pass, which after the prompt
+    /// is that of a single token. An edit acts in every pass.
+    ///
+    /// So emit a value per token and summarize the capture afterwards. A running total,
+    /// which a layer keeps in its state, needs no token axis: its latest value covers
+    /// all tokens.
     pub fn point<const D: usize>(self, name: &str, axes: [Axis; D]) -> Point<D> {
         self.stack.point(&self.local_name(name), axes)
     }

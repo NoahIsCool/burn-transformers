@@ -130,7 +130,8 @@ use plan::{Assembly, Held, Join, query_positions, rewound};
 ///     }
 /// }
 /// # let layer = ExtraHeads::<burn::backend::Flex>::new(16, 4, &Default::default())?;
-/// # assert_eq!(layer.activation_points(Layer::decoder(0)).len(), 6);
+/// # let pattern = Layer::decoder(0).self_attention().pattern().info();
+/// # assert!(layer.activation_points(Layer::decoder(0)).contains(&pattern));
 /// # Ok::<(), transformers::Error>(())
 /// ```
 ///
@@ -206,7 +207,9 @@ pub struct AttentionLayer<B: Backend> {
 }
 
 impl<B: Backend> AttentionLayer<B> {
-    /// Attention over every earlier token, which knows their order but not their positions.
+    /// Attention over every token that the pass lets a token see, whatever its position.
+    ///
+    /// [`Self::with_rope`] adds positions, and [`Self::with_window`] a sliding window.
     #[must_use]
     pub const fn new(attention: GroupedQueryAttention<B>) -> Self {
         Self {

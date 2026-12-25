@@ -3,15 +3,16 @@
 //! # Why a layer needs parameters of its own
 //!
 //! A layer often starts as a copy of a part of the model: a transcoder begins with
-//! the weights of the MLP it replaces. Burn copies three things with a weight, its
-//! value, its identifier ([`ParamId`]), and its node in the gradient graph. After
-//! the backward pass Burn visits the module, and the first parameter with a node
-//! takes the node's gradient. The optimizer then gives the update to the first
-//! parameter with the identifier. The model comes before the layers it was given:
+//! the weights of the MLP it replaces. Burn recognizes a weight by two marks, which a
+//! copy shares: its identifier ([`ParamId`]) and its node in the gradient graph. After
+//! the backward pass Burn visits the module, and the first parameter with a node takes
+//! the node's gradient, under its own identifier. Then the optimizer visits the module,
+//! and the first parameter with that identifier takes the update. Both times the model
+//! comes before the layers that were added to it:
 //!
 //! ```text
-//! model.mlp.weight    id 7, node n, frozen       takes the gradient and the update
-//! layer.weight        id 7, node n, trainable    finds nothing left and never changes
+//! model.mlp.weight    id 7    takes the update, even when it is frozen
+//! layer.weight        id 7    finds nothing left and never changes
 //! ```
 //!
 //! The frozen model would change and the layer would not learn. [`OwnParameters`]
@@ -100,6 +101,10 @@ impl<B: Backend> ModuleMapper<B> for OwnParameters {
     /// weight's node. Every trainable leaf is therefore detached, which replaces its
     /// node and loses nothing, because a leaf has no history. A value that was
     /// computed from other parameters keeps its history unless it is a copy.
+    ///
+    /// Burn does not tell such a value from a frozen leaf. A frozen copy under a new
+    /// identifier therefore keeps the node, and shares its gradient if it is unfrozen
+    /// after it joined.
     fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
         let value = param.val();
         if !self.taken.contains(&param.id) && !value.is_require_grad() {

@@ -39,6 +39,10 @@ pub trait TokenLayer: Module<<Self as TokenLayer>::Backend> + ModuleDisplay + 's
     /// operations that get [`LayerStep::hooks`]. Name them with [`Layer::point`] or an
     /// accessor of `layer`, the address the layer gets in the model. The library adds
     /// [`Layer::output`] itself.
+    ///
+    /// Give a point the axes of batch and token first, `[batch, token, ..]`. One without
+    /// a token axis, such as a mean per row, keeps only the value of the latest pass
+    /// while text is generated ([why](Layer::point)).
     fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         let _ = layer;
         Vec::new()

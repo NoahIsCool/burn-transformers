@@ -241,7 +241,9 @@ impl<'a, B: Backend> Hooks<'a, B> {
     ///
     /// A point emitted repeatedly in one pass retains the latest value;
     /// model-provided points occur once per pass. Over a generation
-    /// ([`Self::run_passes`]) the capture grows to every selected token.
+    /// ([`Self::run_passes`]) the capture grows to every selected token. A point
+    /// [without a token axis](super::Layer::point) keeps the value of the latest pass
+    /// instead.
     pub fn capture<const D: usize>(&mut self, selection: impl Into<Selection<D>>) -> Capture<D> {
         self.capture_impl(selection.into(), true)
     }
@@ -619,9 +621,12 @@ impl<B: Backend> Hooks<'_, B> {
     ///
     /// Models call this from their cached forward pass. Outside another scope it
     /// is a scope of its own, like [`Self::run`]; inside [`Self::run_passes`] it
-    /// is the next pass of the sequence. `points` lists the pass's catalog and
-    /// `layout` describes how it stores tokens; both are evaluated only when an
-    /// action is registered, so passes without hooks pay nothing.
+    /// is the next pass of the sequence. `points` lists the pass's catalog, which
+    /// registered actions are checked against, and `layout` describes how the pass
+    /// stores tokens, which added layers need to know as well. Without an action
+    /// `points` is not evaluated, and without actions and
+    /// [added layers](crate::extension) neither is `layout`, so that a plain pass
+    /// pays nothing.
     ///
     /// This attention of a custom model gives every token the mean of its row so
     /// far. Its cache keeps one slot per column, padding included:
@@ -784,6 +789,8 @@ impl<B: Backend> Hooks<'_, B> {
     /// (padding included) and then one column per generated token. Each pass
     /// applies the part of every selection it holds, and afterwards a capture
     /// holds what one stateless pass over the complete text would have captured.
+    /// Only a point [without a token axis](super::Layer::point) keeps the value of the
+    /// latest pass.
     ///
     /// Attention keys are addressed by column too. The pattern is zero wherever a
     /// query may not attend: at later keys, at padding, and at keys that a sliding
@@ -857,13 +864,14 @@ impl<B: Backend> Hooks<'_, B> {
 
     /// Counts columns of a sequence in which no row holds a token, instead of running a pass.
     ///
-    /// Captures read zero there. Call it inside [`Self::run_passes`], between
-    /// passes; without registered actions it does nothing.
+    /// Captures read zero there, and added layers do not run. Call it inside
+    /// [`Self::run_passes`], between passes. Outside, only a pass without registered
+    /// actions may be skipped, and nothing is counted then.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Configuration`] outside [`Self::run_passes`], where the
-    /// registered actions would have nothing to act on, during a pass, after a
+    /// Returns [`Error::Configuration`] outside [`Self::run_passes`] when actions are
+    /// registered, which would have nothing to act on, and inside during a pass, after a
     /// failed one, or for columns beyond the plan.
     pub fn skip_columns(&mut self, columns: usize) -> Result<()> {
         self.mark_layers_served();
@@ -1164,7 +1172,7 @@ impl<B: Backend> Hooks<'_, B> {
     /// full tensor after any selected slice has been assigned back; it must
     /// preserve shape, dtype, and device. The incoming tensor must already obey
     /// the invariant. Detached captures alone do not invoke the constraint; those of
-    /// [`Self::capture_with_grad`] do.
+    /// [`Self::capture_with_grad`] do, and so does every added layer behind the point.
     ///
     /// In a cached pass the constraint sees the tensor as execution stores it.
     pub fn apply_constrained<const D: usize>(

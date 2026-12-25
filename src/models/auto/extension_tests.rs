@@ -652,3 +652,70 @@ fn padding_costs_nothing_without_an_action_in_any_family() {
         hooks.capture(&read);
     }
 }
+
+/// Names the `[batch, token, channel]` points whose captures hold more than zeros at padding.
+fn unmasked_points<M>(model: &M, input: M::Input) -> Vec<String>
+where
+    M: HookedModel<TestBackend>,
+    M::Input: MaskedInput<TestBackend>,
+{
+    let mask = |stack| input.token_mask(stack).unwrap().as_tensor().clone();
+    let (encoder, decoder) = (mask(Stack::Encoder), mask(Stack::Decoder));
+    let mut hooks = Hooks::new();
+    let mut captures = Vec::new();
+    for point in model.activation_points().unwrap() {
+        if matches!(point.axes.as_slice(), [Axis::Batch, Axis::Token, _]) {
+            let name = point.name.clone();
+            captures.push((name, hooks.capture(Point::<3>::try_from(point).unwrap())));
+        }
+    }
+    let options = ForwardOptions::default();
+    model
+        .forward_with_hooks(input, &options, &mut hooks)
+        .unwrap();
+    captures.retain(|(name, capture)| {
+        let activation = hooks.get(capture).unwrap();
+        let mask = if name.starts_with("encoder.") {
+            &encoder
+        } else {
+            &decoder
+        };
+        let real = mask.clone().unsqueeze_dim::<3>(2).expand(activation.dims());
+        activation.mask_fill(real, 0.0).abs().max().into_scalar() > 0.0
+    });
+    captures.into_iter().map(|(name, _)| name).collect()
+}
+
+/// The built-in points read zero at padding in the families that the guide names, not in others.
+#[test]
+fn padding_of_captures_is_zero_only_where_the_guide_says_so() {
+    let input = || {
+        padded(
+            [[0, 7, 8, 5], [12, 5, 0, 0]],
+            [[false, true, true, true], [true, true, false, false]],
+        )
+    };
+    for (family, model) in families() {
+        let masked = matches!(
+            family,
+            AutoCausalConfig::Llama | AutoCausalConfig::Gemma | AutoCausalConfig::GptOss
+        );
+        let unmasked = unmasked_points(&model, input());
+        let name = family.model_type();
+        assert_eq!(unmasked.is_empty(), masked, "{name}: {unmasked:?}");
+    }
+
+    // Of T5 only the decoder has masks.
+    let model = T5ForConditionalGeneration::init(tiny_t5(), &Default::default()).unwrap();
+    let input = Seq2SeqInput {
+        encoder: input(),
+        decoder: padded(
+            [[0, 4, 9], [0, 5, 0]],
+            [[true, true, true], [true, true, false]],
+        ),
+    };
+    let unmasked = unmasked_points(&deterministic_parameters(model, 5), input);
+    assert!(!unmasked.is_empty());
+    let encoder = unmasked.iter().filter(|name| name.starts_with("encoder."));
+    assert_eq!(encoder.count(), unmasked.len(), "{unmasked:?}");
+}

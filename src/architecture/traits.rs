@@ -11,9 +11,10 @@
 //! - [`StagedModel`]: run a stack in explicit stages, embedding, block ranges,
 //!   and final normalization, exchanging [`HiddenState`] values between them.
 //!
-//! [`ExtendedModel`](crate::extension::ExtendedModel) builds on the same traits:
-//! it adds layers of your own to any model with hooks, and implements every
-//! trait that the model implements.
+//! [`ExtendedModel`](crate::extension::ExtendedModel) builds on the same traits: it
+//! adds layers of your own to any [`HookedModel`] and takes its place in stateless and
+//! staged passes. It decodes with a cache when the model is a
+//! [`HookedCausalLanguageModel`], but does not implement [`Seq2SeqLanguageModel`] yet.
 //!
 //! Families implement them by delegating to their inherent methods of the same
 //! names, which keep working unchanged. Inherent methods take precedence in
@@ -267,6 +268,10 @@ pub trait HookedModel<B: Backend> {
 
     /// Every activation point the forward pass emits, in emission order.
     ///
+    /// The points of a layer that a consumer [wrapped](crate::extension::ExtendedModel::wrap)
+    /// around a computation make one exception. They follow all points of the
+    /// computation, also those that the layer emits before it runs the computation.
+    ///
     /// Returns a capability error when the model, or the variant behind an
     /// automatic loader, does not support hooks.
     fn activation_points(&self) -> Result<Vec<PointInfo>>;
@@ -393,7 +398,8 @@ impl<B: Backend> MaskedInput<B> for Seq2SeqInput<B> {
 pub trait HookedCausalLanguageModel<B: Backend>:
     CausalLanguageModel<B> + HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>>
 {
-    /// Every activation point a cached pass emits, in emission order.
+    /// Every activation point a cached pass emits, in the order of
+    /// [`HookedModel::activation_points`].
     ///
     /// The points of the stateless pass unless a family documents a difference.
     ///
