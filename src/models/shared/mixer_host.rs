@@ -749,9 +749,15 @@ pub(crate) type Ad = burn::backend::Autodiff<TestBackend>;
 #[cfg(feature = "autodiff")]
 enum Probe {
     /// One number per head and token.
-    Numbers(crate::intervention::Capture<3>),
+    Numbers(
+        /// The capture, `[batch, head, token]`.
+        crate::intervention::Capture<3>,
+    ),
     /// One vector per head and token.
-    Vectors(crate::intervention::Capture<4>),
+    Vectors(
+        /// The capture, `[batch, head, token, channel]`.
+        crate::intervention::Capture<4>,
+    ),
 }
 
 #[cfg(feature = "autodiff")]

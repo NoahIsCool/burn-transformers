@@ -139,7 +139,10 @@ fn activate(activation: Activation, x: f64) -> f64 {
 #[derive(Clone, Copy, Debug)]
 enum Neuron {
     /// `act(u)`, or `act(g) u` with a gate `g`.
-    Activated(Activation),
+    Activated(
+        /// The function `act`.
+        Activation,
+    ),
     /// `(clamp(u, -L, L) + c) h sigmoid(a h)` with `h = min(g, L)`.
     Clamped {
         /// The bound `L`.
