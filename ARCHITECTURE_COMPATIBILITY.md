@@ -128,7 +128,12 @@ ragged rows, and greedy continuations at an F32 tolerance of `1e-5`:
 | [`tiny_goldens_llama`](tests/tiny_goldens_llama.rs) | `llama3`, `llama-bias-tied`, `qwen2`, `qwen3`, `mistral-sliding`, `smollm3`, `olmo2` | `7.2e-7` |
 | [`tiny_goldens_gemma`](tests/tiny_goldens_gemma.rs) | `gemma2` (soft caps, alternating windows), `gemma3-text` (Q/K norm, per-type RoPE), plus a saturated attention soft cap | `1.5e-6` |
 | [`tiny_goldens_gpt_oss`](tests/tiny_goldens_gpt_oss.rs) | `gpt-oss` (sinks, sliding/full, YaRN, router, clamped SwiGLU), plus the load-balancing loss | about `1e-6` |
-| [`tiny_goldens_deepseek`](tests/tiny_goldens_deepseek.rs) | `deepseek-v3` (latent queries, YaRN, groups of experts), `deepseek-v3-pruned` (mostly negative scores of experts), `moonlight` (direct queries, one group) | `9.3e-7` |
+| [`tiny_goldens_deepseek`](tests/tiny_goldens_deepseek.rs) | `deepseek-v2`, `deepseek-v3` (latent queries, YaRN, groups of experts), `deepseek-v3-dense` (no experts, YaRN with an empty correction range), `deepseek-v3-narrow-ramp` (YaRN of Kimi K2), `deepseek-v3-pruned` (biased attention, mostly negative scores of experts), `moonlight` (direct queries, one group) | `9.3e-7` |
+
+`deepseek-v3-pruned` is not compared with the released Transformers. Version
+5.2.0 gives the experts of pruned groups the score zero, DeepSeek's own code
+minus infinity. The generator replaces this constant and records it in the
+golden.
 
 Shared components carry their own reference goldens in their unit tests: the
 router against Transformers' Mixtral, Qwen3-MoE, DeepSeek-V2/V3, and gpt-oss

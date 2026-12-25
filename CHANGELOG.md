@@ -53,7 +53,9 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   does not read yet.
 - DeepSeek-V2 runs V2's group-limited routing. A `deepseek_v2` file with the
   sigmoid scores and the `noaux_tc` selection of V3 runs as V3 does, and is held
-  to V3's rules. `GptNeoXForCausalLm` is the one GPT-NeoX model name.
+  to V3's rules. A stack of either generation may have dense layers only, and
+  then needs no settings of experts. `GptNeoXForCausalLm` is the one GPT-NeoX
+  model name.
 - `NemotronHConfig::attention_window` (never serialized) opts Nemotron-H's
   attention into a sliding window for experiments; the pinned graph has none.
 

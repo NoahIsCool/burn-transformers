@@ -185,6 +185,38 @@ fn overflowing_fused_widths_are_contract_errors() {
     assert_eq!(error.reason, "dimension product overflows usize");
 }
 
+/// A stack without experts lists a dense MLP per layer, whatever its expert settings say.
+///
+/// Regression: such a stack was refused, although Transformers runs it and
+/// public V3 files state it.
+#[test]
+fn a_stack_without_experts_lists_only_dense_blocks() {
+    for base in [DeepseekV2Config::default(), DeepseekV2Config::deepseek_v3()] {
+        let config = DeepseekV2Config {
+            num_hidden_layers: 3,
+            num_nextn_predict_layers: 0,
+            first_k_dense_replace: 3,
+            moe_intermediate_size: 0,
+            n_shared_experts: 0,
+            n_routed_experts: 0,
+            num_experts_per_tok: 0,
+            ..base
+        };
+        let contract = config.checkpoint_contract(Default::default()).unwrap();
+        let names: Vec<_> = contract
+            .expected_tensors()
+            .iter()
+            .map(|tensor| tensor.name.as_str())
+            .collect();
+        assert_eq!(Some(names.len()), config.checkpoint_tensor_count());
+        let mlps = names.iter().filter(|name| name.contains("mlp."));
+        assert_eq!(mlps.clone().count(), 3 * 3, "{names:?}");
+        for name in mlps {
+            assert!(name.contains(".dense_mlp."), "{name}");
+        }
+    }
+}
+
 /// The validation-time count equals the contract's length for every optional branch.
 ///
 /// Validation bounds the inventory with [`DeepseekV2Config::checkpoint_tensor_count`]
@@ -217,6 +249,14 @@ fn tensor_count_matches_the_contract_for_every_branch() {
         DeepseekV2Config {
             attention_bias: true,
             moe_layer_freq: 2,
+            ..base.clone()
+        },
+        DeepseekV2Config {
+            first_k_dense_replace: 3,
+            ..base.clone()
+        },
+        DeepseekV2Config {
+            moe_layer_freq: 5,
             ..base.clone()
         },
         noaux,

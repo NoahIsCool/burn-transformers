@@ -84,10 +84,13 @@ envelope derivation tests are skipped without NumPy, which CI installs.
 
 **Tiny reference goldens** run inside `cargo test`:
 `tiny_goldens_llama` (seven Llama-family cases), `tiny_goldens_gemma`,
-`tiny_goldens_gpt_oss`, and `tiny_goldens_deepseek` (three DeepSeek-V3 cases),
-each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32 tolerance of `1e-5`.
-The same checks run, ignored, on Metal and CUDA, and all but DeepSeek's on
-Burn's CubeCL CPU backend ("CubeCL CPU parity" below):
+`tiny_goldens_gpt_oss`, and `tiny_goldens_deepseek` (one DeepSeek-V2 and five
+DeepSeek-V3 cases), each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32
+tolerance of `1e-5`. For `deepseek-v3-pruned` the generator gives the experts of
+pruned groups the score of DeepSeek's own code, minus infinity instead of zero,
+and records that in the golden. The same checks run, ignored, on Metal and
+CUDA, and all but DeepSeek's on Burn's CubeCL CPU backend ("CubeCL CPU parity"
+below):
 
 ```sh
 cargo test --locked --features metal --test tiny_goldens_llama --test tiny_goldens_gemma \
