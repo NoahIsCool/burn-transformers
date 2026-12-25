@@ -35,12 +35,12 @@
 use burn::{
     module::Module,
     nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
-    tensor::{Bool, DType, Int, Tensor, backend::Backend},
+    tensor::{Bool, Int, Tensor, backend::Backend},
 };
 
 use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::RouterDiagnostics,
+    architecture::{ModelWeights, RouterDiagnostics},
     attention::AttentionExecutionPolicy,
     feed_forward::{GatedFeedForward, GatedFeedForwardConfig},
     intervention::{Hooks, Layer, PointInfo, Stack},
@@ -69,6 +69,8 @@ mod decode;
 mod hooks;
 /// Routed-plus-shared expert block, router policies, and balance losses.
 mod moe;
+/// Parameters by their role (`ModelWeights`).
+mod weights;
 
 pub use decode::{DeepseekV2DecodeState, MlaExecutionPath};
 pub use moe::DeepseekV2Moe;
@@ -687,15 +689,8 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
     }
 
     /// Applies the independent or tied vocabulary projection, returning F32 logits.
-    ///
-    /// A tied head multiplies by the transposed view of the embedding table
-    /// without copying it ([`operations::matmul_transposed`]).
     fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        match &self.lm_head {
-            Some(head) => operations::linear(hidden, head).map(|logits| logits.cast(DType::F32)),
-            None => operations::matmul_transposed(hidden, self.model.embed_tokens.weight.val())
-                .map(|logits| logits.cast(DType::F32)),
-        }
+        self.readout()?.unembed(hidden)
     }
 }
 

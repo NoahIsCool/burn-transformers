@@ -20,7 +20,7 @@ use burn::{
 
 use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::{HookedModel, StagedModel, TokenMask},
+    architecture::{HookedModel, ModelWeights, StagedModel, TokenMask},
     attention::{
         AttentionOutputGate, AttentionPrecisionMode, GroupedQueryAttention,
         GroupedQueryAttentionConfig, padding_attention_mask,
@@ -47,6 +47,7 @@ pub(crate) mod batch;
 mod decode;
 mod mtp;
 mod speculative;
+mod weights;
 
 pub use decode::{Qwen3_5DecodeState, Qwen3_5LayerCache};
 pub use mtp::{Qwen3_5Mtp, Qwen3_5MtpOutput, Qwen3_5MtpPrediction};
@@ -969,31 +970,8 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
     }
 
     /// Projects normalized hidden states with the shared base-model LM head.
-    ///
-    /// A tied head multiplies by the transposed view of the embedding table
-    /// without copying it ([`operations::matmul_transposed`]).
     pub(crate) fn project_hidden(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        let hidden_device = hidden.device();
-        match &self.lm_head {
-            Some(head) => {
-                ensure_same_device(
-                    "qwen.lm_head",
-                    &head.weight.lazy_device(),
-                    &hidden_device,
-                    PARAMETERS,
-                )?;
-                operations::linear(hidden, head)
-            }
-            None => {
-                ensure_same_device(
-                    "qwen.model.embed_tokens",
-                    &self.model.embed_tokens.weight.lazy_device(),
-                    &hidden_device,
-                    PARAMETERS,
-                )?;
-                operations::matmul_transposed(hidden, self.model.embed_tokens.weight.val())
-            }
-        }
+        self.readout()?.unembed(hidden)
     }
 }
 

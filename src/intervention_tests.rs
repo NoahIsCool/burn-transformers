@@ -39,6 +39,71 @@ fn query_and_key_point_helpers_follow_declared_axes() {
     assert_eq!(key.into_data().to_vec::<f32>().unwrap(), vec![4.0, 5.0]);
 }
 
+/// Sizes describe the point of one model; they are not part of its address.
+#[test]
+fn stated_sizes_do_not_change_which_point_is_meant() {
+    let point = Layer::decoder(0).self_attention().head_output().info();
+    let sized = point
+        .clone()
+        .with_size(Axis::Head, 3)
+        .with_size(Axis::Channel, 8)
+        .with_size(Axis::Head, 4);
+    assert_eq!(sized, point);
+    assert_eq!(sized.size(Axis::Head), Some(4), "the later statement holds");
+    assert_eq!(sized.size(Axis::Channel), Some(8));
+    assert_eq!(sized.size(Axis::Token), None, "tokens depend on the input");
+    let foreign = point.clone().with_size(Axis::Key, 2);
+    assert_eq!(foreign.size(Axis::Key), None, "the point has no such axis");
+    assert_eq!(point.size(Axis::Head), None);
+}
+
+/// One way of asking for an activation.
+type Registration<'a> = &'a dyn Fn(&mut Hooks<'_, B>);
+
+/// An activation that contradicts its catalog fails, whoever asks for it and however.
+#[test]
+fn activations_must_have_the_size_that_the_catalog_states() {
+    let point = Layer::decoder(0).mlp_neurons();
+    let run = |width: usize, hooks: &mut Hooks<'_, B>| {
+        let listed = point.info().with_size(Axis::Channel, 3);
+        hooks.run(vec![listed], |hooks| {
+            hooks.apply(
+                point.clone(),
+                Tensor::ones([1, 2, width], &Default::default()),
+            )
+        })
+    };
+    let registrations: [Registration<'_>; 4] = [
+        &|hooks| {
+            hooks.capture(&point);
+        },
+        &|hooks| {
+            hooks.capture_dynamic(point.info());
+        },
+        &|hooks| hooks.edit(point.channels(..2), |neurons| neurons),
+        &|hooks| hooks.observe(point.token(1), drop),
+    ];
+    for register in registrations {
+        let mut hooks = Hooks::new();
+        register(&mut hooks);
+        assert_eq!(run(3, &mut hooks).unwrap().dims(), [1, 2, 3]);
+        let error = run(4, &mut hooks).unwrap_err();
+        assert!(matches!(error, Error::Intervention { .. }), "{error:?}");
+        let message = error.to_string();
+        for part in [
+            "decoder.layers.0.mlp.neurons",
+            "states 3",
+            "Channel",
+            "has 4",
+        ] {
+            assert!(message.contains(part), "{part:?} is missing: {message}");
+        }
+        assert!(run(3, &mut hooks).is_ok(), "the failure is over");
+    }
+    let mut unused = Hooks::new();
+    assert!(run(4, &mut unused).is_ok(), "nobody looks at the point");
+}
+
 /// A rank-zero point fails registration preflight before the model callback executes.
 #[test]
 fn zero_rank_registration_is_rejected_before_running_the_model() {
@@ -818,6 +883,7 @@ fn moe_layer_points_have_documented_names_and_axes() {
         name: name.into(),
         axes: vec![Axis::Batch, Axis::Token, last],
         source: SourceAxes::None,
+        sizes: Vec::new(),
     };
     assert_eq!(Axis::EXPERT, Axis::Other("expert"));
     assert_eq!(Axis::EXPERT_SLOT, Axis::Other("expert_slot"));

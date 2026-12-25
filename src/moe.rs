@@ -47,6 +47,7 @@ pub mod router;
 #[cfg(test)]
 /// Host-side grouping oracle and the uniform-precision dispatch shorthand used by tests.
 mod test_oracle;
+mod weights;
 
 use assignment::{ExpertAssignmentPlan, InvalidExpertId, RoutedIdsError, plan_expert_assignments};
 use geometry::{
@@ -60,6 +61,7 @@ pub use router::{
 };
 #[cfg(test)]
 pub(crate) use test_oracle::group_selected_experts;
+pub use weights::ExpertsRef;
 
 /// Rounding boundary for selected router weights in a sparse expert block.
 ///

@@ -64,7 +64,7 @@ use burn::{
 
 use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::TokenMask,
+    architecture::{ModelWeights, TokenMask},
     attention::{
         AttentionExecutionPlan, AttentionExecutionPolicy, AttentionPrecisionMode,
         dispatch_attention, grouped_query_attention, sliding_window_key_range,
@@ -86,15 +86,14 @@ use super::{
 };
 use crate::models::{
     config::{PartialRotary, RopeContext},
-    shared::{
-        InputContract, InputNames, ValidatedInput, ensure_same_device, scaling::soft_cap,
-        select_hidden, validate_input,
-    },
+    shared::{InputContract, InputNames, ValidatedInput, select_hidden, validate_input},
 };
 
 mod decode;
 /// Activation hooks and staged execution (`HookedModel`, `StagedModel`).
 mod hooks;
+/// Parameters by their role (`ModelWeights`).
+mod weights;
 
 pub use decode::{MuseGlimmerDecodeState, MuseGlimmerLayerCache};
 
@@ -1081,8 +1080,13 @@ impl<B: Backend> MuseGlimmerModel<B> {
 
     /// Embeds tokens and applies the scale-free embedding norm.
     fn embed(&self, token_ids: Tensor<B, 2, Int>) -> Result<Tensor<B, 3>> {
+        self.normalize_embedding(self.embed_tokens.forward(token_ids))
+    }
+
+    /// Applies the scale-free norm to rows of the embedding table, `[.., channel]`.
+    fn normalize_embedding<const D: usize>(&self, rows: Tensor<B, D>) -> Result<Tensor<B, D>> {
         scale_free_rms_norm(
-            self.embed_tokens.forward(token_ids),
+            rows,
             self.config.rms_norm_eps,
             RmsNormRootMode::MultiplyByPower,
         )
@@ -1284,56 +1288,8 @@ impl<B: Backend> MuseGlimmerForCausalLm<B> {
 
     /// Projects selected hidden states and applies `T * tanh(m * logits / T)`.
     fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        let hidden_device = hidden.device();
-        let raw = match &self.lm_head {
-            Some(head) => {
-                ensure_same_device(
-                    "muse_glimmer.lm_head",
-                    &head.weight.lazy_device(),
-                    &hidden_device,
-                    PARAMETERS,
-                )?;
-                linear(hidden, head)?
-            }
-            None => {
-                ensure_same_device(
-                    "muse_glimmer.model.embed_tokens",
-                    &self.model.embed_tokens.weight.lazy_device(),
-                    &hidden_device,
-                    PARAMETERS,
-                )?;
-                tied_projection(hidden, self.model.embed_tokens.weight.val())?
-            }
-        };
-        // The bounded map `T · tanh(m · z / T)`: the multiplier, then the
-        // shared soft cap's divide, `tanh`, multiply.
-        Ok(soft_cap(
-            raw * self.config().output_multiplier,
-            Some(self.config().final_logit_softcapping),
-        ))
+        self.readout()?.unembed(hidden)
     }
-}
-
-/// Applies a tied `[vocabulary, hidden]` embedding matrix as a vocabulary projection.
-///
-/// `logits[b, t, v] = Σ_i hidden[b, t, i] · E[v, i]`, computed by
-/// [`crate::operations::matmul_transposed`] against the transposed view of `E`,
-/// which never copies the table (Burn's `module::linear` copies it on Flex on
-/// every call).
-fn tied_projection<B: Backend>(
-    hidden: Tensor<B, 3>,
-    embedding: Tensor<B, 2>,
-) -> Result<Tensor<B, 3>> {
-    let hidden_width = hidden.dims()[2];
-    let [vocabulary, embedding_width] = embedding.dims();
-    if hidden_width != embedding_width || vocabulary == 0 {
-        return Err(Error::shape(
-            "muse_glimmer.tied_lm_head",
-            format!("embedding [vocab>0, {hidden_width}]"),
-            format!("[{vocabulary}, {embedding_width}]"),
-        ));
-    }
-    crate::operations::matmul_transposed(hidden, embedding)
 }
 
 /// Translates one RoPE layer's configuration with the shared translator.

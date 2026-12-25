@@ -34,7 +34,7 @@ use burn::{
 
 use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::{HookedModel, RouterDiagnostics, StagedModel, TokenMask},
+    architecture::{HookedModel, ModelWeights, RouterDiagnostics, StagedModel, TokenMask},
     attention::{
         AttentionPrecisionMode, GroupedQueryAttention, GroupedQueryAttentionConfig,
         padding_attention_mask,
@@ -61,6 +61,7 @@ use crate::models::shared::{
 };
 
 mod decode;
+mod weights;
 
 pub use decode::Qwen3MoeDecodeState;
 
@@ -965,31 +966,8 @@ impl<B: Backend> Qwen3MoeForCausalLm<B> {
     }
 
     /// Applies the independent or tied vocabulary projection.
-    ///
-    /// A tied head multiplies by the transposed view of the embedding table
-    /// without copying it ([`operations::matmul_transposed`]).
     fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        let hidden_device = hidden.device();
-        match &self.lm_head {
-            Some(head) => {
-                ensure_same_device(
-                    "qwen3_moe.lm_head",
-                    &head.weight.lazy_device(),
-                    &hidden_device,
-                    PARAMETERS,
-                )?;
-                operations::linear(hidden, head)
-            }
-            None => {
-                ensure_same_device(
-                    "qwen3_moe.model.embed_tokens",
-                    &self.model.embed_tokens.weight.lazy_device(),
-                    &hidden_device,
-                    PARAMETERS,
-                )?;
-                operations::matmul_transposed(hidden, self.model.embed_tokens.weight.val())
-            }
-        }
+        self.readout()?.unembed(hidden)
     }
 }
 

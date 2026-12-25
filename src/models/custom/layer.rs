@@ -19,12 +19,12 @@
 //!
 //! # Activation points
 //!
-//! A block emits, in order: `residual_pre`, `attention_input`, the mixer's
-//! attention points, `attention_output`; for seq2seq decoders
-//! `cross_attention_input`, the cross-attention points, and
-//! `cross_attention_output`; then `mlp_input`, the dense MLP points,
-//! `mlp_output`, and `residual_post`. Attention-only blocks omit every MLP
-//! point.
+//! A block emits, in order: `residual_pre`, the mixer branch, `residual_mid`; for
+//! seq2seq decoders the cross-attention branch and `residual_mid_cross`; then the
+//! feed-forward branch and `residual_post`. A branch emits its input, the points of its
+//! computation, its output, and the divisors of its norms
+//! ([`NormLayout::branch_points`]). A residual that no further branch reads is only
+//! `residual_post`: attention-only blocks have no `residual_mid` and no MLP point.
 
 use burn::{
     module::Module,
@@ -36,16 +36,19 @@ use crate::{
     architecture::{CrossAttentionSpec, DecoderLayerSpec, MixerSpec, ResidualTopology},
     attention::{AttentionConnectivity, AttentionPrecisionMode},
     experiment::{ExecutionContext, HiddenTransform},
-    intervention::{Hooks, Layer, PointInfo, Stack},
+    intervention::{Component, Hooks, Layer, PointInfo, Stack},
     moe::SparseMoeOutput,
 };
 
 use super::{
     feed_forward::ModularFeedForward,
     mixer::{ModularAttention, ModularMixer, mamba2_config},
-    norm::NormLayout,
+    norm::{NormLayout, final_points},
     pass::{StackPass, explicit_cross_policy, explicit_self_policy},
 };
+
+/// Parameters of a block by their role.
+mod weights;
 
 /// Error text for a trailing window evaluated without a causal direction.
 pub(super) const ENCODER_SLIDING_WINDOW: &str = "defines a trailing (past-only) window and cannot represent symmetric bidirectional encoder attention; use chunked-local connectivity or an explicit attention policy";
@@ -190,21 +193,45 @@ impl<B: Backend> ModularLayer<B> {
 
     /// Returns only the intervention points implemented by this block's actual operators.
     pub fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
-        let mut points = vec![layer.residual_pre().info(), layer.attention_input().info()];
-        points.extend(self.mixer.activation_points(layer));
-        points.push(layer.attention_output().info());
-        if let Some(attention) = &self.cross_attention {
-            points.push(layer.cross_attention_input().info());
-            points.extend(attention.activation_points(layer.cross_attention()));
-            points.push(layer.cross_attention_output().info());
+        let width = self.hidden_size;
+        let mut points = vec![layer.residual_pre().with_channels(width)];
+        let mixer = self.mixer.activation_points(layer);
+        points.extend(
+            self.mixer_norm
+                .branch_points(layer.attention(), width, mixer),
+        );
+        if self.cross_attention.is_some() || !self.feed_forward.is_absent() {
+            points.push(layer.residual_mid().with_channels(width));
+        }
+        if let (Some(attention), Some(norm)) = (&self.cross_attention, &self.cross_attention_norm) {
+            let attention = attention.activation_points(layer.cross_attention());
+            points.extend(norm.branch_points(layer.cross(), width, attention));
+            if !self.feed_forward.is_absent() {
+                points.push(layer.residual_mid_cross().with_channels(width));
+            }
         }
         if !self.feed_forward.is_absent() {
-            points.push(layer.mlp_input().info());
-            points.extend(self.feed_forward.activation_points(layer));
-            points.push(layer.mlp_output().info());
+            let feed_forward = self.feed_forward.activation_points(layer);
+            points.extend(
+                self.feed_forward_norm
+                    .branch_points(layer.mlp(), width, feed_forward),
+            );
         }
-        points.push(layer.residual_post().info());
+        points.push(layer.residual_post().with_channels(width));
         points
+    }
+
+    /// Lists the computations of this block that an added layer can replace or wrap.
+    ///
+    /// The block runs itself and each of its branches through [`Hooks::around`].
+    pub(super) fn components(&self, layer: Layer) -> Vec<Component> {
+        let cross = self.cross_attention.as_ref().map(|_| layer.cross());
+        let mlp = (!self.feed_forward.is_absent()).then(|| layer.mlp());
+        [layer.block(), layer.attention()]
+            .into_iter()
+            .chain(cross)
+            .chain(mlp)
+            .collect()
     }
 
     /// Evaluates every residual branch of this block over one stack pass.
@@ -220,31 +247,56 @@ impl<B: Backend> ModularLayer<B> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<(Tensor<B, 3>, Option<SparseMoeOutput<B>>)> {
         let hidden = hooks.apply(layer.residual_pre(), hidden)?;
-        let residual = hidden.clone();
-        let prepared = hooks.apply(layer.attention_input(), self.mixer_norm.prepare(hidden)?)?;
-        let mixed = self.mixer.forward(prepared, pass, layer, hooks)?;
-        let mixed = hooks.apply(layer.attention_output(), mixed)?;
-        let mut hidden = self.mixer_norm.finish(residual, mixed)?;
+        // Stays empty when an added layer replaces the experts or the whole block.
+        let mut router = None;
+        let hidden = hooks.around(layer.block(), hidden, |hidden, hooks| {
+            self.run_branches(hidden, pass, layer, hooks, &mut router)
+        })?;
+        Ok((hooks.apply(layer.residual_post(), hidden)?, router))
+    }
+
+    /// Adds the output of every branch to the residual, from `residual_pre` to `residual_post`.
+    ///
+    /// Stores the routing state of an MoE feed-forward branch in `router`.
+    fn run_branches(
+        &self,
+        hidden: Tensor<B, 3>,
+        pass: &StackPass<'_, B>,
+        layer: Layer,
+        hooks: &mut Hooks<'_, B>,
+        router: &mut Option<SparseMoeOutput<B>>,
+    ) -> Result<Tensor<B, 3>> {
+        let mixer = |input: Tensor<B, 3>, hooks: &mut Hooks<'_, B>| {
+            self.mixer.forward(input, pass, layer, hooks)
+        };
+        let mut hidden = self
+            .mixer_norm
+            .run_branch(hidden, layer.attention(), hooks, mixer)?;
+        if self.cross_attention.is_some() || !self.feed_forward.is_absent() {
+            hidden = hooks.apply(layer.residual_mid(), hidden)?;
+        }
 
         if let (Some(attention), Some(norm)) = (&self.cross_attention, &self.cross_attention_norm) {
-            let residual = hidden.clone();
-            let prepared = hooks.apply(layer.cross_attention_input(), norm.prepare(hidden)?)?;
-            let attended = attention.forward_cross(prepared, pass, layer, hooks)?;
-            let attended = hooks.apply(layer.cross_attention_output(), attended)?;
-            hidden = norm.finish(residual, attended)?;
+            let attention = |input: Tensor<B, 3>, hooks: &mut Hooks<'_, B>| {
+                attention.forward_cross(input, pass, layer, hooks)
+            };
+            hidden = norm.run_branch(hidden, layer.cross(), hooks, attention)?;
+            if !self.feed_forward.is_absent() {
+                hidden = hooks.apply(layer.residual_mid_cross(), hidden)?;
+            }
         }
 
-        let mut router = None;
         if !self.feed_forward.is_absent() {
-            let residual = hidden.clone();
-            let prepared =
-                hooks.apply(layer.mlp_input(), self.feed_forward_norm.prepare(hidden)?)?;
-            let (projected, routing) = self.feed_forward.forward(prepared, layer, hooks)?;
-            router = routing;
-            let projected = hooks.apply(layer.mlp_output(), projected)?;
-            hidden = self.feed_forward_norm.finish(residual, projected)?;
+            let feed_forward = |input: Tensor<B, 3>, hooks: &mut Hooks<'_, B>| {
+                let (output, routing) = self.feed_forward.forward(input, layer, hooks)?;
+                *router = routing;
+                Ok(output)
+            };
+            hidden = self
+                .feed_forward_norm
+                .run_branch(hidden, layer.mlp(), hooks, feed_forward)?;
         }
-        Ok((hooks.apply(layer.residual_post(), hidden)?, router))
+        Ok(hidden)
     }
 
     /// Validates a block inside a range whose context values were checked once.
@@ -460,6 +512,31 @@ pub(super) fn ensure_executable(
             })?;
     }
     Ok(())
+}
+
+/// Lists one stack's embedding, block, and final-norm points in emission order.
+pub(super) fn stack_points<B: Backend>(
+    layers: &[ModularLayer<B>],
+    width: usize,
+    stack: Stack,
+) -> Vec<PointInfo> {
+    let mut points = vec![stack.embedding().with_channels(width)];
+    for (index, layer) in layers.iter().enumerate() {
+        points.extend(layer.activation_points(stack.layer(index)));
+    }
+    points.extend(final_points(stack, width));
+    points
+}
+
+/// Lists every computation of a stack that an added layer can replace, in execution order.
+pub(super) fn stack_components<B: Backend>(
+    layers: &[ModularLayer<B>],
+    stack: Stack,
+) -> impl Iterator<Item = Component> {
+    layers
+        .iter()
+        .enumerate()
+        .flat_map(move |(index, layer)| layer.components(stack.layer(index)))
 }
 
 #[cfg(test)]

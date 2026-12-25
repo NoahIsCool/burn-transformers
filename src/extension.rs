@@ -574,7 +574,8 @@ where
     ///
     /// The layer maps the activation at [`Component::input`] to the one at
     /// [`Component::output`]. The original computation does not run, and the
-    /// points inside it leave the catalog. Returns the layer's address.
+    /// points inside it leave the catalog. Experts that do not run report no router
+    /// diagnostics either. Returns the layer's address.
     ///
     /// # Errors
     ///

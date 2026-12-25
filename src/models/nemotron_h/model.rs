@@ -35,7 +35,7 @@ use burn::{
 
 use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::{Activation, RouterDiagnostics, TokenMask},
+    architecture::{Activation, ModelWeights, RouterDiagnostics, TokenMask},
     attention::{GroupedQueryAttention, GroupedQueryAttentionConfig, padding_attention_mask},
     experiment::AttentionPolicy,
     feed_forward::{DenseFeedForward, DenseFeedForwardConfig},
@@ -65,6 +65,7 @@ pub mod mamba2;
 mod mtp;
 mod plan;
 mod speculative;
+mod weights;
 
 pub use decode::NemotronHDecodeState;
 use mamba2::{
@@ -1076,7 +1077,7 @@ impl<B: Backend> NemotronHForCausalLm<B> {
     ) -> Result<CausalLmOutput<B>> {
         let hidden = backbone.hidden;
         let selected = select_hidden(hidden.clone(), input.token_mask.as_ref(), &options.logits)?;
-        let logits = self.project_logits(selected)?.cast(DType::F32);
+        let logits = self.project_logits(selected)?;
         Ok(CausalLmOutput {
             logits,
             final_hidden_state: options.hidden_states.then_some(hidden),
@@ -1117,29 +1118,14 @@ impl<B: Backend> NemotronHForCausalLm<B> {
         )?;
         let embedding = self.model.embed_tokens.forward(shifted_token_ids);
         let (hidden, _) = head.forward(embedding, base_hidden)?;
-        Ok(self.project_logits(hidden)?.cast(DType::F32))
+        self.project_logits(hidden)
     }
 
-    /// Applies the independent or tied vocabulary projection.
-    ///
-    /// A tied head multiplies by the transposed view of the embedding table
-    /// without copying it ([`operations::matmul_transposed`]).
+    /// Applies the independent or tied vocabulary projection, returning F32 logits.
     fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
         #[cfg(test)]
         LOGIT_PROJECTIONS.with(|projections| projections.set(projections.get() + 1));
-        let weight_device = self.lm_head.as_ref().map_or_else(
-            || self.model.embed_tokens.weight.val().device(),
-            |head| head.weight.val().device(),
-        );
-        if weight_device != hidden.device() {
-            return Err(Error::BackendCapability(
-                "Nemotron-H LM head and hidden states must share a device".into(),
-            ));
-        }
-        match &self.lm_head {
-            Some(head) => operations::linear(hidden, head),
-            None => operations::matmul_transposed(hidden, self.model.embed_tokens.weight.val()),
-        }
+        self.readout()?.unembed(hidden)
     }
 }
 

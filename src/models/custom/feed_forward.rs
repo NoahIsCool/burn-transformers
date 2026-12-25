@@ -4,11 +4,13 @@
 //! from the shared configuration its spec translates to. Dense variants emit
 //! the canonical MLP points through the shared hook-aware paths:
 //!
-//! | variant | `mlp_pre_activation` | `mlp_activation` |
-//! | --- | --- | --- |
-//! | gated `down(act(gate x) * up x)` | `gate x` | `act(gate x)` |
-//! | ungated `down(act(up x))` | `up x` | `act(up x)` |
-//! | clamped SwiGLU | `gate x` | `g * sigmoid(alpha g)`, `g = min(gate x, limit)` |
+//! | variant | `mlp_pre_activation` | `mlp_activation` | `mlp_content` |
+//! | --- | --- | --- | --- |
+//! | gated `down(act(gate x) * up x)` | `gate x` | `act(gate x)` | `up x` |
+//! | ungated `down(act(up x))` | `up x` | `act(up x)` | none |
+//! | clamped SwiGLU | `gate x` | `g * sigmoid(alpha g)`, `g = min(gate x, limit)` | `clamp(up x, ±limit) + up_offset` |
+//!
+//! `mlp_neurons` is what `down` reads: the product of the last two columns.
 //!
 //! Sparse experts expose only the surrounding MLP input and output points, and
 //! attention-only blocks have no feed-forward branch at all.
@@ -48,7 +50,7 @@ use crate::{
     architecture::{ClampedSwiGluSpec, FeedForwardSpec, MixtureOfExpertsSpec},
     feed_forward::{
         ClampedSwiGlu, DenseFeedForward, DenseFeedForwardConfig, GatedFeedForward,
-        GatedFeedForwardConfig, mlp_hook_points,
+        GatedFeedForwardConfig,
     },
     intervention::{Hooks, Layer, PointInfo},
     moe::{SparseMoe, SparseMoeOutput},
@@ -68,9 +70,9 @@ pub(super) struct ClampedFeedForward<B: Backend> {
 impl<B: Backend> ClampedFeedForward<B> {
     /// Evaluates `down(glu(gate x, up x))` while emitting the canonical MLP points.
     ///
-    /// The pre-activation point is the raw gate projection and the activation
-    /// point is the clamped gate nonlinearity `g * sigmoid(alpha g)` before
-    /// its product with `clamp(up, -limit, limit) + up_offset`, matching
+    /// The pre-activation point is the raw gate projection, the activation point the
+    /// clamped gate nonlinearity `g * sigmoid(alpha g)`, and the content point its
+    /// factor `clamp(up, -limit, limit) + up_offset`, matching
     /// [`ClampedSwiGlu::combine`] exactly when no hook edits the values.
     fn forward_with_hooks(
         &self,
@@ -90,7 +92,9 @@ impl<B: Backend> ClampedFeedForward<B> {
         let content = operations::linear(input, &self.projections.up_proj)?
             .clamp(-self.glu.limit, self.glu.limit)
             + self.glu.up_offset;
-        operations::linear(gate * content, &self.projections.down_proj)
+        let content = hooks.apply(layer.mlp_content(), content)?;
+        let neurons = hooks.apply(layer.mlp_neurons(), gate * content)?;
+        operations::linear(neurons, &self.projections.down_proj)
     }
 }
 
@@ -211,10 +215,12 @@ impl<B: Backend> ModularFeedForward<B> {
         matches!(self, Self::Absent(_))
     }
 
-    /// Lists the dense pre-activation and activation points; experts and absent branches expose none.
+    /// Lists the points inside a dense MLP; experts and absent branches expose none.
     pub(super) fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         match self {
-            Self::Dense(_) | Self::Ungated(_) | Self::ClampedSwiGlu(_) => mlp_hook_points(layer),
+            Self::Dense(dense) => dense.activation_points(layer),
+            Self::Ungated(dense) => dense.activation_points(layer),
+            Self::ClampedSwiGlu(clamped) => clamped.projections.activation_points(layer),
             Self::MixtureOfExperts(_) | Self::ClampedMixtureOfExperts(_) | Self::Absent(_) => {
                 Vec::new()
             }

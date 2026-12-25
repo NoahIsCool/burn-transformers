@@ -1045,7 +1045,7 @@ fn precision_is_converted_around_a_layer() {
     assert_eq!(read(output), [3.0; 2]);
 }
 
-/// A kernel has to emit exactly the points that a layer reads, even without an action.
+/// A kernel has to emit exactly the points that a layer reads or follows, even without an action.
 #[test]
 fn places_of_layers_are_needed_points() {
     let mut hooks = Hooks::<Cpu>::new();
@@ -1062,6 +1062,9 @@ fn places_of_layers_are_needed_points() {
                 .collect::<Vec<_>>();
             let expected = [BLOCK.mlp_input().info(), BLOCK.mlp_output().info()];
             assert_eq!(needed, expected);
+            // The wrapper reads the input; only the layer after the output changes a point.
+            assert!(!hooks.is_edited(BLOCK.mlp_input().info()));
+            assert!(hooks.is_edited(BLOCK.mlp_output().info()));
             hooks.run(catalog(), |hooks| block(ones([1, 2, 2]), hooks))
         })
         .unwrap();

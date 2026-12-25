@@ -8,8 +8,14 @@ use burn::{
     tensor::{DType, Tensor, TensorData, Tolerance, bf16, f16},
 };
 
-use super::{RmsNormConfig, RmsNormRootMode, scale_free_rms_norm};
-use crate::generation::SplitMix64;
+use super::{
+    LayerNormConfig, NormRef, RmsNorm, RmsNormConfig, RmsNormRootMode, scale_free_rms_norm,
+};
+use crate::{
+    generation::SplitMix64,
+    intervention::{Axis, Hooks, Layer, Point},
+    projection::test_support::matrix,
+};
 
 /// Conventional and zero-centered initialization both begin with unit scale.
 #[test]
@@ -748,4 +754,353 @@ fn half_precision_rms_norm_arithmetic_misses_the_bound() {
                 .is_empty()
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// LayerNorm
+// ---------------------------------------------------------------------------
+
+/// The crate's LayerNorm is Burn's in every bit, and each loads the other's records.
+#[test]
+fn layer_norm_equals_the_module_of_burn() {
+    use burn::{
+        module::Module,
+        record::{BinBytesRecorder, FullPrecisionSettings, NamedMpkBytesRecorder, Recorder},
+    };
+
+    /// Loads into `target` what `recorder` saved from `source`.
+    fn transfer<
+        S: Module<Flex>,
+        T: Module<Flex>,
+        R: Recorder<Flex, RecordArgs = (), LoadArgs = Vec<u8>, RecordOutput = Vec<u8>>,
+    >(
+        recorder: &R,
+        source: S,
+        target: T,
+    ) -> T {
+        let bytes = recorder.record(source.into_record(), ()).unwrap();
+        let record = recorder.load(bytes, &Default::default()).unwrap();
+        target.load_record(record)
+    }
+
+    let device = Default::default();
+    for bias in [true, false] {
+        let config = burn::nn::LayerNormConfig::new(5)
+            .with_epsilon(1.0e-3)
+            .with_bias(bias);
+        let mut theirs = config.init::<Flex>(&device);
+        theirs.gamma = Param::from_tensor(matrix::<Flex>(1, 5, 2.0).reshape([5]));
+        if bias {
+            theirs.beta = Some(Param::from_tensor(matrix::<Flex>(1, 5, 3.0).reshape([5])));
+        }
+        let new = || {
+            let config = LayerNormConfig::new(5).with_epsilon(1.0e-3);
+            config.with_bias(bias).init::<Flex>(&device).unwrap()
+        };
+        let binary = BinBytesRecorder::<FullPrecisionSettings>::default();
+        let named = NamedMpkBytesRecorder::<FullPrecisionSettings>::default();
+        for ours in [
+            transfer(&binary, theirs.clone(), new()),
+            transfer(&named, theirs.clone(), new()),
+        ] {
+            let back = transfer(&binary, ours.clone(), config.init::<Flex>(&device));
+            for dtype in [DType::F32, DType::F16, DType::BF16] {
+                let cast = |norm: &burn::nn::LayerNorm<Flex>| {
+                    let mut norm = norm.clone();
+                    norm.gamma = norm.gamma.map(|gamma| gamma.cast(dtype));
+                    norm.beta = norm.beta.map(|beta| beta.map(|beta| beta.cast(dtype)));
+                    norm.forward(states(dtype)).into_data()
+                };
+                let expected = cast(&theirs);
+                assert_eq!(cast(&back), expected);
+                let mut ours = ours.clone();
+                ours.gamma = ours.gamma.map(|gamma| gamma.cast(dtype));
+                ours.beta = ours.beta.map(|beta| beta.map(|beta| beta.cast(dtype)));
+                assert_eq!(ours.forward(states(dtype)).into_data(), expected);
+            }
+        }
+    }
+}
+
+/// A LayerNorm needs a width and a positive, finite stabilizer.
+#[test]
+fn layer_norm_configurations_are_validated() {
+    assert!(LayerNormConfig::new(1).validate().is_ok());
+    let field = |config: LayerNormConfig| match config.init::<Flex>(&Default::default()) {
+        Err(crate::Error::Configuration { field, .. }) => field,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(field(LayerNormConfig::new(0)), "layer_norm.size");
+    for epsilon in [0.0, -1.0e-5, f64::NAN, f64::INFINITY] {
+        let config = LayerNormConfig::new(5).with_epsilon(epsilon);
+        assert_eq!(field(config), "layer_norm.epsilon", "{epsilon}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The divisor as an activation
+// ---------------------------------------------------------------------------
+
+/// Two rows of three states with five channels, one of them zero.
+fn states(dtype: DType) -> Tensor<Flex, 3> {
+    let blank = Tensor::zeros([1, 5], &Default::default());
+    Tensor::cat(vec![matrix::<Flex>(5, 5, 0.4) * 3.0, blank], 0)
+        .reshape([2, 3, 5])
+        .cast(dtype)
+}
+
+/// An RMSNorm of width five with distinct scales, in `dtype`.
+fn scaled_norm(config: RmsNormConfig, dtype: DType) -> RmsNorm<Flex> {
+    let mut norm = config.init::<Flex>(&Default::default()).unwrap();
+    norm.weight = Param::from_tensor(matrix::<Flex>(1, 5, 2.0).reshape([5]).cast(dtype));
+    norm
+}
+
+/// Runs one normalization in a scope of its divisor.
+fn normalized(
+    hooks: &mut Hooks<'_, Flex>,
+    normalize: impl FnOnce(&mut Hooks<'_, Flex>) -> crate::Result<Tensor<Flex, 3>>,
+) -> Tensor<Flex, 3> {
+    let point = divisor_point().info().with_size(Axis::Channel, 1);
+    hooks.run(vec![point], normalize).unwrap()
+}
+
+/// The point that these tests emit divisors at.
+fn divisor_point() -> Point<3> {
+    Layer::decoder(0).attention_norm_scale()
+}
+
+/// Reads a tensor's numbers as F32.
+fn numbers(tensor: Tensor<Flex, 3>) -> Vec<f32> {
+    tensor.into_data().convert::<f32>().to_vec().unwrap()
+}
+
+/// Every root mode, dtype, and scale convention emits the divisor and computes what it always did.
+#[test]
+fn captured_divisors_leave_every_bit_of_the_result() {
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        for root in [
+            RmsNormRootMode::DivideBySqrt,
+            RmsNormRootMode::MultiplyByPower,
+        ] {
+            for zero_centered in [false, true] {
+                let config = RmsNormConfig::new(5)
+                    .with_root_mode(root)
+                    .with_zero_centered(zero_centered);
+                let norm = scaled_norm(config, dtype);
+                let input = states(dtype);
+                let mut hooks = Hooks::new();
+                let divisor = hooks.capture(divisor_point());
+                let output = normalized(&mut hooks, |hooks| {
+                    norm.forward_with_hooks(input.clone(), divisor_point(), hooks)
+                });
+                assert_eq!(output.into_data(), norm.forward(input.clone()).into_data());
+                let divisor = hooks.get(&divisor).unwrap();
+                assert_eq!((divisor.dims(), divisor.dtype()), ([2, 3, 1], DType::F32));
+                let rows = numbers(input);
+                for (row, sigma) in rows.chunks(5).zip(numbers(divisor)) {
+                    let square = row
+                        .iter()
+                        .map(|value| f64::from(value * value))
+                        .sum::<f64>();
+                    let expected = (square / 5.0 + norm.epsilon).sqrt() as f32;
+                    assert!((sigma - expected).abs() <= expected * 1.0e-6);
+                }
+            }
+        }
+    }
+}
+
+/// A new divisor divides the token by itself; writing the old one back changes nothing.
+#[test]
+fn an_edited_divisor_takes_the_place_of_the_computed_one() {
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let norm = scaled_norm(RmsNormConfig::new(5), dtype);
+        let input = states(dtype);
+        let plain = norm.forward(input.clone());
+        let mut same = Hooks::new();
+        same.edit(divisor_point(), |sigma| sigma + 0.0);
+        let output = normalized(&mut same, |hooks| {
+            norm.forward_with_hooks(input.clone(), divisor_point(), hooks)
+        });
+        assert_eq!(output.to_data(), plain.to_data());
+        let mut hooks = Hooks::new();
+        hooks.edit(divisor_point().token(1), |sigma| sigma * 2.0);
+        let output = normalized(&mut hooks, |hooks| {
+            norm.forward_with_hooks(input.clone(), divisor_point(), hooks)
+        });
+        assert_eq!(output.dtype(), dtype);
+        for token in 0..3 {
+            let of = |tensor: &Tensor<Flex, 3>| tensor.clone().narrow(1, token, 1);
+            let expected = if token == 1 {
+                of(&plain) / 2.0
+            } else {
+                of(&plain)
+            };
+            // Halving is exact, and so are the unedited tokens.
+            assert_eq!(of(&output).into_data(), expected.into_data());
+        }
+    }
+}
+
+/// With the divisor held at another input's value the normalization is linear.
+#[test]
+fn a_held_divisor_makes_the_normalization_linear() {
+    let norm = scaled_norm(RmsNormConfig::new(5), DType::F32);
+    let [first, second] = [matrix::<Flex>(6, 5, 0.4), matrix::<Flex>(6, 5, 1.9)]
+        .map(|states| states.reshape([2, 3, 5]));
+    let held = |input: Tensor<Flex, 3>| {
+        let mut hooks = Hooks::new();
+        hooks.edit(divisor_point(), |sigma| sigma.full_like(1.7));
+        normalized(&mut hooks, |hooks| {
+            norm.forward_with_hooks(input, divisor_point(), hooks)
+        })
+    };
+    let sum = held(first.clone() + second.clone()).into_data();
+    (held(first.clone()) + held(second))
+        .into_data()
+        .assert_approx_eq::<f32>(&sum, Tolerance::absolute(1.0e-6));
+    let scale = norm.weight.val().unsqueeze();
+    (first.clone() * scale / 1.7)
+        .into_data()
+        .assert_approx_eq::<f32>(&held(first).into_data(), Tolerance::absolute(1.0e-6));
+}
+
+/// LayerNorm subtracts the mean first and keeps its bias whatever the divisor is.
+#[test]
+fn layer_norm_divisors_leave_the_mean_and_the_bias_alone() {
+    let config = LayerNormConfig::new(5).with_epsilon(1.0e-3);
+    let mut norm = config.init::<Flex>(&Default::default()).unwrap();
+    norm.gamma = Param::from_tensor(matrix::<Flex>(1, 5, 2.0).reshape([5]));
+    let bias = matrix::<Flex>(1, 5, 3.0).reshape::<1, _>([5]);
+    norm.beta = Some(Param::from_tensor(bias.clone()));
+    let input = states(DType::F32);
+    let plain = norm.forward(input.clone());
+    let run = |hooks: &mut Hooks<'_, Flex>| {
+        normalized(hooks, |hooks| {
+            norm.forward_with_hooks(input.clone(), divisor_point(), hooks)
+        })
+    };
+    let mut hooks = Hooks::new();
+    let divisor = hooks.capture(divisor_point());
+    assert_eq!(run(&mut hooks).into_data(), plain.to_data());
+    let divisor = hooks.get(&divisor).unwrap();
+    let centered = input.clone() - input.clone().mean_dim(2);
+    (centered / divisor * norm.gamma.val().unsqueeze() + bias.clone().unsqueeze())
+        .into_data()
+        .assert_approx_eq::<f32>(&plain.to_data(), Tolerance::absolute(1.0e-6));
+    let mut hooks = Hooks::new();
+    hooks.edit(divisor_point().token(0), |sigma| sigma * 4.0);
+    let output = run(&mut hooks);
+    let shift = bias.unsqueeze::<3>();
+    let expected = (plain.clone() - shift.clone()) / 4.0 + shift;
+    output
+        .clone()
+        .narrow(1, 0, 1)
+        .into_data()
+        .assert_approx_eq::<f32>(
+            &expected.narrow(1, 0, 1).into_data(),
+            Tolerance::absolute(1.0e-6),
+        );
+    assert_eq!(
+        output.narrow(1, 1, 2).into_data(),
+        plain.narrow(1, 1, 2).into_data()
+    );
+}
+
+/// The shares of the summands of a state add up to its normalization, for both kinds of norm.
+#[test]
+fn shares_of_the_summands_add_up_to_the_normalized_state() {
+    for dtype in [DType::F32, DType::F16] {
+        let config = LayerNormConfig::new(5).with_epsilon(1.0e-3);
+        let mut layer = config.init::<Flex>(&Default::default()).unwrap();
+        layer.gamma = Param::from_tensor(matrix::<Flex>(1, 5, 2.0).reshape([5]).cast(dtype));
+        let bias = matrix::<Flex>(1, 5, 3.0).reshape::<1, _>([5]).cast(dtype);
+        layer.beta = Some(Param::from_tensor(bias));
+        let plain = scaled_norm(RmsNormConfig::new(5), dtype);
+        let centered = scaled_norm(RmsNormConfig::new(5).with_zero_centered(true), dtype);
+        for norm in [
+            NormRef::Rms(&plain),
+            NormRef::Rms(&centered),
+            NormRef::Layer(&layer),
+        ] {
+            assert_eq!(norm.width(), 5);
+            // Three summands per state, `[batch, summand, token, channel]`.
+            let summands = matrix::<Flex>(18, 5, 0.9).reshape([2, 3, 3, 5]).cast(dtype);
+            let state = summands.clone().sum_dim(1).squeeze_dim::<3>(1);
+            let divisor = norm.divisor(state.clone());
+            assert_eq!((divisor.dims(), divisor.dtype()), ([2, 3, 1], DType::F32));
+            let shares = norm.share(summands, divisor.unsqueeze_dim(1));
+            assert_eq!(shares.dtype(), dtype);
+            let mut sum = shares.cast(DType::F32).sum_dim(1).squeeze_dim::<3>(1);
+            assert_eq!(norm.bias().is_some(), matches!(norm, NormRef::Layer(_)));
+            if let Some(bias) = norm.bias() {
+                sum = sum + bias.cast(DType::F32).unsqueeze();
+            }
+            let expected = norm.forward(state).cast(DType::F32);
+            let tolerance = if dtype == DType::F32 { 1.0e-6 } else { 4.0e-3 };
+            sum.into_data()
+                .assert_approx_eq::<f32>(&expected.into_data(), Tolerance::absolute(tolerance));
+        }
+    }
+}
+
+/// A divisor of zero blanks its token instead of dividing by zero.
+#[test]
+fn a_divisor_of_zero_gives_a_blank_token() {
+    let norm = scaled_norm(RmsNormConfig::new(5), DType::F32);
+    let input = states(DType::F32);
+    let mut hooks = Hooks::new();
+    hooks.edit(divisor_point().token(0), |sigma| sigma.zeros_like());
+    let output = normalized(&mut hooks, |hooks| {
+        norm.forward_with_hooks(input.clone(), divisor_point(), hooks)
+    });
+    assert!(
+        numbers(output.clone().narrow(1, 0, 1))
+            .iter()
+            .all(|value| *value == 0.0)
+    );
+    assert_eq!(
+        output.narrow(1, 1, 2).into_data(),
+        norm.forward(input).narrow(1, 1, 2).into_data()
+    );
+}
+
+/// The gradient at a divisor is that of the formula, and it does not cut the path to the input.
+#[cfg(feature = "autodiff")]
+#[test]
+fn divisors_are_differentiable() {
+    use burn::backend::Autodiff;
+    /// Differentiable backend of this test.
+    type Ad = Autodiff<Flex>;
+    let mut norm = RmsNormConfig::new(5)
+        .init::<Ad>(&Default::default())
+        .unwrap();
+    norm.weight = Param::from_tensor(matrix::<Ad>(1, 5, 2.0).reshape([5]));
+    let input = matrix::<Ad>(6, 5, 0.4).reshape([2, 3, 5]).require_grad();
+    let probe = || matrix::<Ad>(6, 5, 7.0).reshape([2, 3, 5]);
+    let expected = (norm.forward(input.clone()) * probe()).sum().backward();
+    let expected = input.grad(&expected).unwrap();
+    let mut hooks = Hooks::new();
+    let divisor = hooks.capture_with_grad(divisor_point());
+    let output = hooks
+        .run(vec![divisor_point().info()], |hooks| {
+            norm.forward_with_hooks(input.clone(), divisor_point(), hooks)
+        })
+        .unwrap();
+    let gradients = (output.clone() * probe()).sum().backward();
+    let tolerance = Tolerance::<f32>::absolute(1.0e-5);
+    input
+        .grad(&gradients)
+        .unwrap()
+        .into_data()
+        .assert_approx_eq::<f32>(&expected.into_data(), tolerance);
+    // d/dσ Σ probe · x γ / σ = −Σ probe · y / σ.
+    let sigma = hooks.get(&divisor).unwrap().inner();
+    let by_hand = (output * probe()).inner().sum_dim(2) / sigma * -1.0;
+    hooks
+        .gradient(&divisor, &gradients)
+        .unwrap()
+        .into_data()
+        .assert_approx_eq::<f32>(&by_hand.into_data(), tolerance);
 }

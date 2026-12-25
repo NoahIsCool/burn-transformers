@@ -19,7 +19,6 @@ use std::path::Path;
 
 use burn::{
     module::Param,
-    nn::LayerNorm,
     tensor::{Tensor, TensorData, backend::Backend},
 };
 use thiserror::Error;
@@ -30,7 +29,7 @@ use crate::checkpoint::{
     ParameterInstallError, TensorSink, TransformRecord, build_load_plan, execute_local_load_plan,
     install_packed_parameter,
 };
-use crate::projection::Projection;
+use crate::{normalization::LayerNorm, projection::Projection};
 
 use super::{GptNeoXConfig, GptNeoXForCausalLm, GptNeoXLayer};
 

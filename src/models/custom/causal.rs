@@ -17,25 +17,28 @@ use burn::{
 use crate::{
     ArchitectureConfig, CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error,
     ForwardOptions, Result,
-    architecture::{DecoderSpec, HookedModel, StagedModel},
-    attention::AttentionPrecisionMode,
+    architecture::{ComponentNorms, DecoderSpec, HookedModel, ModelWeights, StagedModel},
+    attention::{AttentionPrecisionMode, AttentionWeights},
     cache::CacheConfig,
     experiment::{AttentionPolicy, HiddenState},
+    feed_forward::MlpWeights,
     initialization::InitPolicy,
-    intervention::{Hooks, Layer, PointInfo, Stack},
+    intervention::{AttentionPoints, Component, Hooks, Layer, PointInfo, Stack},
+    moe::ExpertsRef,
     projection::Projection,
+    readout::{Readout, VocabularyHead},
 };
 
-use crate::models::shared::scaling::soft_cap;
+use crate::models::shared::weights::{decoder_block, decoder_only, self_attention};
 
 use super::{
     common::{
         BackboneOutput, causal_output, embed_tokens, embedded_state, router_diagnostics,
-        select_hidden, tied_projection, validate_and_resolve_input, validate_forward_options,
+        scale_embeddings, select_hidden, validate_and_resolve_input, validate_forward_options,
         validate_stack_execution, validate_staged_positions,
     },
-    layer::ModularLayer,
-    norm::ModularNorm,
+    layer::{ModularLayer, stack_components, stack_points},
+    norm::{ModularNorm, final_points, normalize_final},
     pass::StackPass,
     state::{ModularDecodeState, StatePurpose},
 };
@@ -118,10 +121,10 @@ impl<B: Backend> ModularCausalLm<B> {
 
     /// Selects the numerical execution path for conventional projected self-attention layers.
     ///
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`] enables score and probability
-    /// capture/edit points, listed by [`Self::activation_points`]. This reference path
-    /// materializes attention matrices with quadratic sequence memory cost; select
-    /// it explicitly for experiments that need those points. Initialization uses
+    /// [`AttentionPrecisionMode::EagerFp32Softmax`] always forms the attention matrices and
+    /// normalizes them in F32, which costs memory quadratic in the sequence. Hooks do not
+    /// need it: in every mode an attention forms its scores and pattern when an action asks
+    /// for them. Initialization uses
     /// [`AttentionPrecisionMode::BackendDefault`] unless this method is called.
     /// DeltaNet and Mamba-2 keep their recurrent computation; MLA retains its explicit eager
     /// graph.
@@ -141,18 +144,13 @@ impl<B: Backend> ModularCausalLm<B> {
 
     /// Lists the exact activations that this model can observe or replace.
     ///
-    /// Residual points have shape `[batch, token, hidden]`. Dense feed-forward
-    /// pre/activation points expose the gate (or up) projection before/after its nonlinearity.
-    /// MoE layers expose only MLP input/output, and attention-only blocks no MLP point.
-    /// Attention input/output surround the configured mixer, including DeltaNet or Mamba-2
-    /// when that layer uses a recurrent mixer.
+    /// Residual points have shape `[batch, token, hidden]`. Dense feed-forward layers expose
+    /// both factors of their neurons and the neurons themselves; MoE layers expose only MLP
+    /// input/output, and attention-only blocks no MLP point. Attention input/output surround
+    /// the configured mixer, including DeltaNet or Mamba-2 when that layer uses a recurrent
+    /// mixer. See [`ModularLayer::activation_points`].
     pub fn activation_points(&self) -> Vec<PointInfo> {
-        let mut points = vec![Stack::Decoder.embedding().info()];
-        for (index, layer) in self.layers.iter().enumerate() {
-            points.extend(layer.activation_points(Layer::decoder(index)));
-        }
-        points.push(Stack::Decoder.final_norm().info());
-        points
+        stack_points(&self.layers, self.spec.hidden_size, Stack::Decoder)
     }
 
     /// Borrows the independently executable blocks, in architecture order.
@@ -177,14 +175,16 @@ impl<B: Backend> ModularCausalLm<B> {
         input: CausalLmInput<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.embedding().info()], |hooks| {
+        let embedding = Stack::Decoder.embedding();
+        let points = vec![embedding.with_channels(self.spec.hidden_size)];
+        hooks.run(points, |hooks| {
             let (positions, evaluated_context) = validate_and_resolve_input(
                 &input,
                 self.spec.vocabulary_size,
                 self.spec.max_position_embeddings,
                 "custom.embed",
             )?;
-            let hidden = hooks.apply(Stack::Decoder.embedding(), self.lookup(input.token_ids))?;
+            let hidden = hooks.apply(embedding, self.lookup(input.token_ids))?;
             embedded_state(hidden, positions, input.token_mask, evaluated_context, None)
         })
     }
@@ -304,13 +304,14 @@ impl<B: Backend> ModularCausalLm<B> {
         self.normalize_with_hooks(state, &mut Hooks::new())
     }
 
-    /// Applies final normalization with its own one-point hook scope.
+    /// Applies final normalization with a hook scope of its own points.
     pub fn normalize_with_hooks(
         &self,
         mut state: HiddenState<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.final_norm().info()], |hooks| {
+        let points = final_points(Stack::Decoder, self.spec.hidden_size);
+        hooks.run(points, |hooks| {
             self.validate_execution_state(&state)?;
             if state.normalized {
                 return Err(Error::configuration(
@@ -318,10 +319,7 @@ impl<B: Backend> ModularCausalLm<B> {
                     "final normalization has already been applied",
                 ));
             }
-            state.hidden = hooks.apply(
-                Stack::Decoder.final_norm(),
-                self.final_norm.forward(state.hidden),
-            )?;
+            state.hidden = normalize_final(&self.final_norm, state.hidden, Stack::Decoder, hooks)?;
             state.normalized = true;
             Ok(state)
         })
@@ -385,7 +383,7 @@ impl<B: Backend> ModularCausalLm<B> {
                 hidden_states.push(hidden.clone());
             }
         }
-        hidden = hooks.apply(Stack::Decoder.final_norm(), self.final_norm.forward(hidden))?;
+        hidden = normalize_final(&self.final_norm, hidden, Stack::Decoder, hooks)?;
         if retain_hidden_states {
             hidden_states.push(hidden.clone());
         }
@@ -404,17 +402,9 @@ impl<B: Backend> ModularCausalLm<B> {
         embed_tokens(&self.embed_tokens, token_ids, self.spec.embedding_scale)
     }
 
-    /// Applies an independent or exactly tied vocabulary projection, then the optional soft cap.
-    ///
-    /// A tied projection reads the unscaled embedding table; the spec's
-    /// `final_logit_softcap` `c` maps each logit `z` to `c · tanh(z / c)`
-    /// through the shared [`soft_cap`].
+    /// Turns normalized states into logits; see [`ModelWeights::readout`].
     pub(super) fn project(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        let logits = match &self.lm_head {
-            Some(head) => crate::operations::linear(hidden, head),
-            None => tied_projection(hidden, self.embed_tokens.weight.val()),
-        }?;
-        Ok(soft_cap(logits, self.spec.final_logit_softcap))
+        self.readout()?.unembed(hidden)
     }
 
     /// Evaluates the stateless, differentiable decoder graph.
@@ -657,6 +647,45 @@ impl<B: Backend> CausalLanguageModel<B> for ModularCausalLm<B> {
     }
 }
 
+impl<B: Backend> ModelWeights<B> for ModularCausalLm<B> {
+    /// The embedding table times the specification's `embedding_scale`.
+    fn embedding_matrix(&self, stack: Stack) -> Result<Tensor<B, 2>> {
+        decoder_only(stack)?;
+        let table = self.embed_tokens.weight.val();
+        Ok(scale_embeddings(table, self.spec.embedding_scale))
+    }
+
+    /// The final norm, the independent or tied vocabulary projection, and the optional soft cap.
+    ///
+    /// A tied projection reads the embedding table without `embedding_scale`.
+    fn readout(&self) -> Result<Readout<'_, B>> {
+        let head = VocabularyHead::new(self.lm_head.as_ref(), &self.embed_tokens);
+        Ok(Readout::new(Some((&self.final_norm).into()), head)
+            .with_soft_cap(self.spec.final_logit_softcap))
+    }
+
+    /// The norms of the block's specified placement.
+    fn norms(&self, component: Component) -> Result<ComponentNorms<'_, B>> {
+        decoder_block(&self.layers, component.layer())?.norms(component)
+    }
+
+    /// The matrices of a block with grouped-query or differential attention.
+    fn attention_weights(&self, attention: AttentionPoints) -> Result<AttentionWeights<B>> {
+        let layer = self_attention(attention)?;
+        decoder_block(&self.layers, layer)?.attention_weights(attention)
+    }
+
+    /// The matrices of a block's gated or ungated MLP.
+    fn mlp_weights(&self, layer: Layer) -> Result<MlpWeights<B>> {
+        decoder_block(&self.layers, layer)?.mlp_weights(layer)
+    }
+
+    /// The router and the experts of a sparse block.
+    fn experts(&self, layer: Layer) -> Result<ExpertsRef<'_, B>> {
+        decoder_block(&self.layers, layer)?.experts(layer)
+    }
+}
+
 impl<B: Backend> HookedModel<B> for ModularCausalLm<B> {
     /// Complete causal-model input.
     type Input = CausalLmInput<B>;
@@ -666,6 +695,11 @@ impl<B: Backend> HookedModel<B> for ModularCausalLm<B> {
     /// Every point of the causal forward pass, in emission order.
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         Ok(ModularCausalLm::activation_points(self))
+    }
+
+    /// Every block, mixer, and feed-forward network, in execution order.
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(stack_components(&self.layers, Stack::Decoder).collect())
     }
 
     /// Runs [`ModularCausalLm::forward_with_hooks`].

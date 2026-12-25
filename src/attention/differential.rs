@@ -31,7 +31,7 @@ use burn::{
 };
 
 use super::{
-    AttentionPrecisionMode, AttentionProjection,
+    AttentionPrecisionMode, AttentionProjection, AttentionWeights, HeadProjections,
     dispatch::{Operands, evaluate, repeat_key_value},
     grouping::{ValuePairing, value_pairing},
     widths::{PairedWidthError, ProjectionWidths, paired_projection_widths},
@@ -220,6 +220,38 @@ pub struct DifferentialAttention<B: Backend> {
 }
 
 impl<B: Backend> DifferentialAttention<B> {
+    /// Returns the layer's matrices and biases, split by query head.
+    ///
+    /// Heads `i` and `i + H / 2` form a pair and share the difference of their two
+    /// attention maps. `output[h]` reads the channels that come from the values of head
+    /// `h`, wherever they lie in the pair. Between the two, the pair's channels pass a
+    /// norm without weights and the factor `1 - lambda_init`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of
+    /// [`GroupedQueryAttention::weights`](super::GroupedQueryAttention::weights).
+    pub fn weights(&self) -> Result<AttentionWeights<B>> {
+        let mut weights = HeadProjections {
+            query: (&self.q_proj).into(),
+            key: (&self.k_proj).into(),
+            value: (&self.v_proj).into(),
+            gate: None,
+            output: (&self.o_proj).into(),
+            heads: self.query_heads,
+            key_value_heads: self.key_value_heads,
+        }
+        .weights(DType::F32)?;
+        // The projection stores pair by pair: `[pair, first or second head, width, channel]`.
+        let [heads, width, channels] = weights.output.dims();
+        weights.output = weights
+            .output
+            .reshape([heads / 2, 2, width, channels])
+            .swap_dims(0, 1)
+            .reshape([heads, width, channels]);
+        Ok(weights)
+    }
+
     /// Projects self-attention Q/K/V without a position transform.
     pub fn project_self(&self, hidden: Tensor<B, 3>) -> Result<AttentionProjection<B>> {
         self.project(hidden.clone(), hidden)

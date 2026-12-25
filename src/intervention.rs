@@ -221,7 +221,22 @@ pub enum SourceAxes {
 }
 
 /// Discoverable description of a computation point, independent of tensor rank.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Two descriptions are equal when they address the same point: by name, axes, and
+/// source. The sizes that a model adds in its catalog do not count, so
+/// `catalog.contains(&layer.mlp_neurons().info())` asks whether a model has a point,
+/// and [`Self::size`] of the entry it lists tells how wide the point is there:
+///
+/// ```
+/// use transformers::intervention::{Axis, Layer};
+///
+/// let point = Layer::decoder(3).mlp_neurons().info();
+/// let listed = point.clone().with_size(Axis::Channel, 1536);
+/// assert_eq!(listed, point);
+/// assert_eq!(listed.size(Axis::Channel), Some(1536));
+/// assert_eq!(point.size(Axis::Channel), None);
+/// ```
+#[derive(Clone, Debug)]
 pub struct PointInfo {
     /// Stable semantic name, such as `decoder.layers.0.mlp.activation`.
     pub name: String,
@@ -229,12 +244,60 @@ pub struct PointInfo {
     pub axes: Vec<Axis>,
     /// Which of these positions belong to a fixed source, such as an encoder's text.
     pub source: SourceAxes,
+    /// Extents that do not depend on the input, by axis.
+    sizes: Vec<(Axis, usize)>,
 }
+
+impl PartialEq for PointInfo {
+    /// Whether both descriptions address the same point; sizes do not count.
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.axes == other.axes && self.source == other.source
+    }
+}
+
+impl Eq for PointInfo {}
 
 impl PointInfo {
     /// Tensor rank of activations emitted at this point.
     pub fn rank(&self) -> usize {
         self.axes.len()
+    }
+
+    /// States that every activation of this point has `size` elements along `axis`.
+    ///
+    /// Catalogs state the extents that the model fixes: heads, channels, experts.
+    /// Rows and tokens depend on the input and are never stated. A pass whose
+    /// activation differs from the stated size fails. A second statement for the
+    /// same axis replaces the first one, and an axis that the point does not have
+    /// is ignored.
+    #[must_use]
+    pub fn with_size(mut self, axis: Axis, size: usize) -> Self {
+        self.sizes.retain(|(known, _)| *known != axis);
+        if self.axes.contains(&axis) {
+            self.sizes.push((axis, size));
+        }
+        self
+    }
+
+    /// Returns how many elements the point has along `axis`, if its catalog states it.
+    ///
+    /// Points built from an address, such as `Layer::decoder(0).mlp_output().info()`,
+    /// belong to no model yet and state nothing.
+    pub fn size(&self, axis: Axis) -> Option<usize> {
+        self.sizes
+            .iter()
+            .find(|(known, _)| *known == axis)
+            .map(|(_, size)| *size)
+    }
+
+    /// Returns the first axis of a tensor of this `shape` that contradicts a stated size.
+    ///
+    /// The result names the axis, its stated size, and its extent in `shape`.
+    fn contradiction(&self, shape: &[usize]) -> Option<(Axis, usize, usize)> {
+        self.axes.iter().zip(shape).find_map(|(axis, &extent)| {
+            let size = self.size(*axis)?;
+            (size != extent).then_some((*axis, size, extent))
+        })
     }
 }
 
@@ -275,6 +338,13 @@ pub struct Point<const D: usize> {
     info: PointInfo,
 }
 
+impl Point<3> {
+    /// Returns the catalog entry of a `[batch, token, channel]` activation with `width` channels.
+    pub(crate) fn with_channels(&self, width: usize) -> PointInfo {
+        self.info().with_size(Axis::Channel, width)
+    }
+}
+
 impl<const D: usize> Point<D> {
     /// Declare a point in a custom model and include it in that model's catalog.
     /// Names identify computation, not checkpoint keys. Axis declarations must
@@ -285,6 +355,7 @@ impl<const D: usize> Point<D> {
                 name: name.into(),
                 axes: axes.into(),
                 source: SourceAxes::None,
+                sizes: Vec::new(),
             },
         }
     }
@@ -519,6 +590,13 @@ impl Stack {
     pub fn final_norm(self) -> Point<3> {
         self.point("final_norm", HIDDEN)
     }
+    /// Divisor of the final normalization in F32, `[batch, token, 1]`.
+    ///
+    /// Hold it fixed to attribute logits to parts of the residual; see
+    /// [`Layer::attention_norm_scale`] for its definition.
+    pub fn final_norm_scale(self) -> Point<3> {
+        self.point("final_norm_scale", HIDDEN)
+    }
 
     /// Address layer `index` of this stack; `Stack::Decoder.layer(i) == Layer::decoder(i)`.
     pub const fn layer(self, index: usize) -> Layer {
@@ -670,6 +748,18 @@ impl Layer {
         }
     }
 
+    /// The attention to an encoder: everything from [`Self::cross_attention_input`] to
+    /// [`Self::cross_attention_output`].
+    ///
+    /// Only blocks of a decoder that reads an encoder have one. A norm that the family
+    /// applies to the branch's output belongs to it.
+    pub const fn cross(self) -> Component {
+        Component {
+            layer: self,
+            part: Part::CrossAttention,
+        }
+    }
+
     /// The feed-forward network: everything from [`Self::mlp_input`] to [`Self::mlp_output`].
     ///
     /// Dense or mixture-of-experts. A norm that the family applies to the
@@ -694,9 +784,13 @@ impl Layer {
         attention_output => ("attention.output", "Configured self-attention or recurrent mixer output, before residual addition."),
         cross_attention_input => ("cross_attention.input", "Query input to decoder cross attention, after any pre-sublayer normalization."),
         cross_attention_output => ("cross_attention.output", "Cross-attention output before its residual addition."),
+        residual_mid => ("residual.mid", "Residual after the mixer's output was added, before the next branch reads it. Blocks whose branches read the same residual have no such point."),
+        residual_mid_cross => ("residual.mid_cross", "Residual after the cross attention's output was added, before the MLP branch reads it."),
         mlp_input => ("mlp.input", "Input to the feed-forward operation, after any pre-sublayer normalization."),
         mlp_pre_activation => ("mlp.pre_activation", "Dense/gate projection before its nonlinearity; gated MLPs expose the gate branch."),
-        mlp_activation => ("mlp.activation", "After the nonlinearity, before output projection; gated MLPs expose the gate before multiplication."),
+        mlp_activation => ("mlp.activation", "After the nonlinearity; gated MLPs expose the gate before multiplication, others exactly what [`Self::mlp_neurons`] holds."),
+        mlp_content => ("mlp.content", "Second factor of a gated MLP: the projection that the activated gate multiplies. Dense MLPs have no such point."),
+        mlp_neurons => ("mlp.neurons", "The MLP's neurons: exactly what its output projection reads, so that `mlp_neurons * W_out` is the branch before any bias and output norm. A gated MLP multiplies [`Self::mlp_activation`] by [`Self::mlp_content`]."),
         mlp_output => ("mlp.output", "Feed-forward output before residual addition."),
         residual_post => ("residual.post", "Residual after the complete block, before the next block or final normalization."),
     }
@@ -715,6 +809,60 @@ impl Layer {
     /// Emitted before the residual addition as `<stack>.layers.<index>.attention.output`.
     pub fn mixer_output(self) -> Point<3> {
         self.attention_output()
+    }
+
+    // Normalization divisors. The names of pre-norms lie outside their branch,
+    // because the branch starts at its normalized input: a layer that replaces
+    // the branch leaves the norm in place.
+
+    /// Divisor of the norm before the sequence mixer in F32, `[batch, token, 1]`.
+    ///
+    /// A normalization divides each token by one number, the only way in which it
+    /// is not linear: `σ = sqrt(mean(x²) + ε)` for RMSNorm, and the same after
+    /// subtracting the mean for LayerNorm. It is this number, before the learned
+    /// scale. An edited divisor replaces `σ`, so a value from another run freezes
+    /// the normalization, and an edit of the residual then acts linearly on
+    /// [`Self::attention_input`]. A divisor of zero gives a zero token.
+    ///
+    /// Blocks without a norm at this place have no such point. Where one norm feeds
+    /// several branches, this is it.
+    pub fn attention_norm_scale(self) -> Point<3> {
+        self.point("attention_norm.scale", HIDDEN)
+    }
+
+    /// Divisor of the norm before decoder cross attention in F32, `[batch, token, 1]`.
+    ///
+    /// See [`Self::attention_norm_scale`].
+    pub fn cross_attention_norm_scale(self) -> Point<3> {
+        self.point("cross_attention_norm.scale", HIDDEN)
+    }
+
+    /// Divisor of the norm before the feed-forward network in F32, `[batch, token, 1]`.
+    ///
+    /// See [`Self::attention_norm_scale`].
+    pub fn mlp_norm_scale(self) -> Point<3> {
+        self.point("mlp_norm.scale", HIDDEN)
+    }
+
+    /// Divisor of the norm that a block applies to its mixer's output, in F32, `[batch, token, 1]`.
+    ///
+    /// See [`Self::attention_norm_scale`]. Gemma, OLMo 2 and Muse Glimmer have such norms.
+    pub fn attention_post_norm_scale(self) -> Point<3> {
+        self.point("attention.post_norm_scale", HIDDEN)
+    }
+
+    /// Divisor of the norm that a block applies to its cross attention's output, in F32, `[batch, token, 1]`.
+    ///
+    /// See [`Self::attention_norm_scale`].
+    pub fn cross_attention_post_norm_scale(self) -> Point<3> {
+        self.point("cross_attention.post_norm_scale", HIDDEN)
+    }
+
+    /// Divisor of the norm that a block applies to its MLP's output, in F32, `[batch, token, 1]`.
+    ///
+    /// See [`Self::attention_norm_scale`]. Gemma, OLMo 2 and Muse Glimmer have such norms.
+    pub fn mlp_post_norm_scale(self) -> Point<3> {
+        self.point("mlp.post_norm_scale", HIDDEN)
     }
 
     // Sparse mixture-of-experts points. Only sparse layers emit them, and each
@@ -789,7 +937,7 @@ impl core::fmt::Display for Layer {
 ///
 /// It reads the activation at [`Self::input`] and produces the one at
 /// [`Self::output`], both `[batch, token, channel]`. Address one with
-/// [`Layer::attention`], [`Layer::mlp`], or [`Layer::block`];
+/// [`Layer::attention`], [`Layer::cross`], [`Layer::mlp`], or [`Layer::block`];
 /// [`HookedModel::components`](crate::architecture::HookedModel::components)
 /// lists those of a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -802,9 +950,11 @@ pub struct Component {
 
 /// The replaceable computations of one layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
+pub(crate) enum Part {
     /// The sequence mixer.
     Attention,
+    /// The decoder's attention to an encoder.
+    CrossAttention,
     /// The feed-forward network.
     Mlp,
     /// The whole residual block.
@@ -817,10 +967,16 @@ impl Component {
         self.layer
     }
 
+    /// Which computation of the layer this is.
+    pub(crate) const fn part(self) -> Part {
+        self.part
+    }
+
     /// The activation the computation reads.
     pub fn input(self) -> Point<3> {
         match self.part {
             Part::Attention => self.layer.attention_input(),
+            Part::CrossAttention => self.layer.cross_attention_input(),
             Part::Mlp => self.layer.mlp_input(),
             Part::Block => self.layer.residual_pre(),
         }
@@ -830,8 +986,37 @@ impl Component {
     pub fn output(self) -> Point<3> {
         match self.part {
             Part::Attention => self.layer.attention_output(),
+            Part::CrossAttention => self.layer.cross_attention_output(),
             Part::Mlp => self.layer.mlp_output(),
             Part::Block => self.layer.residual_post(),
+        }
+    }
+
+    /// The divisor of the norm that belongs to the computation's residual branch, but not to it.
+    ///
+    /// It normalizes what the computation reads or, in a post-norm block, the sum that
+    /// the residual addition gives. `None` for a whole block, whose norms belong to its
+    /// branches. A model lists the point only if it has the norm; see
+    /// [`Layer::attention_norm_scale`].
+    pub fn norm_scale(self) -> Option<Point<3>> {
+        match self.part {
+            Part::Attention => Some(self.layer.attention_norm_scale()),
+            Part::CrossAttention => Some(self.layer.cross_attention_norm_scale()),
+            Part::Mlp => Some(self.layer.mlp_norm_scale()),
+            Part::Block => None,
+        }
+    }
+
+    /// The divisor of the norm that ends the computation, or `None` for a whole block.
+    ///
+    /// Like [`Self::norm_scale`], but for the norm that some models apply to a branch
+    /// before they add it to the residual.
+    pub fn post_norm_scale(self) -> Option<Point<3>> {
+        match self.part {
+            Part::Attention => Some(self.layer.attention_post_norm_scale()),
+            Part::CrossAttention => Some(self.layer.cross_attention_post_norm_scale()),
+            Part::Mlp => Some(self.layer.mlp_post_norm_scale()),
+            Part::Block => None,
         }
     }
 
@@ -842,6 +1027,7 @@ impl Component {
     pub fn contains(self, point: &PointInfo) -> bool {
         let inner = match self.part {
             Part::Attention => "attention.",
+            Part::CrossAttention => "cross_attention.",
             Part::Mlp => "mlp.",
             Part::Block => "",
         };
@@ -861,6 +1047,7 @@ impl core::fmt::Display for Component {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let part = match self.part {
             Part::Attention => "attention",
+            Part::CrossAttention => "cross_attention",
             Part::Mlp => "mlp",
             Part::Block => "block",
         };
@@ -878,6 +1065,16 @@ pub struct AttentionPoints {
 }
 
 impl AttentionPoints {
+    /// The layer that owns the attention.
+    pub const fn layer(self) -> Layer {
+        self.layer
+    }
+
+    /// Whether this is a decoder's attention to an encoder.
+    pub const fn is_cross(self) -> bool {
+        self.cross
+    }
+
     /// Builds a point of this attention; `cross` tells which positions cross attention takes from the source.
     fn point<const D: usize>(self, suffix: &str, axes: [Axis; D], cross: SourceAxes) -> Point<D> {
         if self.cross {
@@ -896,6 +1093,30 @@ impl AttentionPoints {
     /// Normalized optional query bottleneck before MLA query expansion, `[batch, token, latent]`.
     pub fn query_latent(self) -> Point<3> {
         self.point("query_latent", HIDDEN, SourceAxes::None)
+    }
+
+    /// What each query head's projection reads, `[batch, head, token, channel]` in residual width.
+    ///
+    /// Every head reads the same hidden state, so the unedited activation repeats
+    /// it along the head axis without copying. An edit of one head changes only
+    /// that head's queries, which is what path patching needs: "what if head 3
+    /// alone had seen the other prompt here?". An output gate that shares the
+    /// query projection follows.
+    pub fn query_input(self) -> Point<4> {
+        self.point("query_input", PER_HEAD, SourceAxes::None)
+    }
+    /// What each key head's projection reads, `[batch, key_value_head, token, channel]`.
+    ///
+    /// Like [`Self::query_input`], with the native key/value heads: an edit reaches
+    /// every query head that shares the key head.
+    pub fn key_input(self) -> Point<4> {
+        self.point("key_input", PER_HEAD, SourceAxes::All)
+    }
+    /// What each value head's projection reads, `[batch, key_value_head, token, channel]`.
+    ///
+    /// Like [`Self::query_input`], with the native key/value heads.
+    pub fn value_input(self) -> Point<4> {
+        self.point("value_input", PER_HEAD, SourceAxes::All)
     }
 
     /// Queries entering attention, after caller-applied normalization and position transforms.
@@ -940,10 +1161,29 @@ impl AttentionPoints {
     pub fn head_context(self) -> Point<4> {
         self.point("head_context", PER_HEAD, SourceAxes::None)
     }
-    /// Catalog the six attention points, without claiming a model supports them.
+
+    /// Factor that a gated attention multiplies into [`Self::head_context`], in the same axes.
     ///
-    /// The derived [`Self::sink_probability`] point is not included; models
-    /// with attention sinks list it separately.
+    /// The gate after its nonlinearity, such as `sigmoid(g)`. Only attention with
+    /// an output gate has this point.
+    pub fn output_gate(self) -> Point<4> {
+        self.point("output_gate", PER_HEAD, SourceAxes::None)
+    }
+
+    /// What each query head adds to the attention output, `[batch, head, token, channel]` in residual width.
+    ///
+    /// `o[h] = c[h] W_O[h]` with the gated context `c[h]`. The sum over the heads,
+    /// plus the bias of the output projection if it has one, is the output before
+    /// any output norm. Computed only on request: a complete capture is as large as
+    /// one hidden state per head.
+    pub fn head_output(self) -> Point<4> {
+        self.point("head_output", PER_HEAD, SourceAxes::None)
+    }
+    /// Catalog the six points between projection and output, without claiming a model supports them.
+    ///
+    /// [`GroupedQueryAttention::activation_points`](crate::attention::GroupedQueryAttention::activation_points)
+    /// lists everything one attention module emits, also the per-head inputs and
+    /// outputs and what only some modules have, with the sizes.
     pub fn all(self) -> Vec<PointInfo> {
         vec![
             self.query().info(),

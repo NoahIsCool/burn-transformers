@@ -405,52 +405,54 @@ fn recurrent_and_moe_layers_advertise_only_executable_points() {
     assert_eq!(hooks.get(&mlp).unwrap().dims(), [1, 3, 8]);
 }
 
-/// Eager precision exposes score/pattern hooks with zero future causal mass and positive bidirectional mass.
+/// Patterns are there in every precision mode, without future links in a causal pass and with them in a bidirectional one.
 #[test]
-fn explicit_eager_attention_exposes_causal_and_bidirectional_patterns() {
+fn every_precision_mode_exposes_causal_and_bidirectional_patterns() {
     use crate::attention::AttentionPrecisionMode;
 
-    let model = causal(NormPlacement::Pre);
     let points = Layer::decoder(0).self_attention();
-    assert!(!model.activation_points().contains(&points.pattern().info()));
-    let model = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
-    assert!(model.activation_points().contains(&points.scores().info()));
-    assert!(model.activation_points().contains(&points.pattern().info()));
+    for mode in [
+        AttentionPrecisionMode::BackendDefault,
+        AttentionPrecisionMode::EagerFp32Softmax,
+    ] {
+        let model = causal(NormPlacement::Pre).with_attention_precision(mode);
+        let catalog = model.activation_points();
+        for point in [points.scores().info(), points.pattern().info()] {
+            assert!(catalog.contains(&point), "{mode:?}: {}", point.name);
+        }
 
-    let mut hooks = Hooks::new();
-    let saved = hooks.capture(points.pattern());
-    model
-        .forward_with_hooks(input([[1, 2, 3]]), &ForwardOptions::default(), &mut hooks)
-        .unwrap();
-    let causal_pattern = hooks.get(&saved).unwrap();
-    assert_eq!(causal_pattern.dims(), [1, 2, 3, 3]);
-    assert_eq!(
-        causal_pattern
-            .slice([0..1, 0..2, 0..1, 1..3])
-            .abs()
-            .max()
-            .into_scalar(),
-        0.0
-    );
+        let mut hooks = Hooks::new();
+        let saved = hooks.capture(points.pattern());
+        model
+            .forward_with_hooks(input([[1, 2, 3]]), &ForwardOptions::default(), &mut hooks)
+            .unwrap();
+        let causal_pattern = hooks.get(&saved).unwrap();
+        assert_eq!(causal_pattern.dims(), [1, 2, 3, 3]);
+        assert_eq!(
+            causal_pattern
+                .slice([0..1, 0..2, 0..1, 1..3])
+                .abs()
+                .max()
+                .into_scalar(),
+            0.0
+        );
 
-    model
-        .forward_bidirectional_with_hooks(
-            input([[1, 2, 3]]),
-            &ForwardOptions::default(),
-            &mut hooks,
-        )
-        .unwrap();
-    let full_pattern = hooks.get(&saved).unwrap();
-    assert!(
-        full_pattern
-            .slice([0..1, 0..2, 0..1, 1..3])
-            .min()
-            .into_scalar()
-            > 0.0
-    );
-
-    let model = model.with_attention_precision(AttentionPrecisionMode::BackendDefault);
-    assert!(!model.activation_points().contains(&points.pattern().info()));
+        model
+            .forward_bidirectional_with_hooks(
+                input([[1, 2, 3]]),
+                &ForwardOptions::default(),
+                &mut hooks,
+            )
+            .unwrap();
+        let full_pattern = hooks.get(&saved).unwrap();
+        assert!(
+            full_pattern
+                .slice([0..1, 0..2, 0..1, 1..3])
+                .min()
+                .into_scalar()
+                > 0.0
+        );
+    }
 }
 
 /// Removing one attention-pattern head changes logits in either direction, and restoring it reproduces the clean result.

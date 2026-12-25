@@ -616,3 +616,44 @@ fn automatic_gpt_oss_exposes_router_points_and_applies_edits() {
         "zeroed router weights left the logits unchanged"
     );
 }
+
+/// Every registered family returns its parameters through the automatic enum.
+///
+/// The last residual state, read with the returned readout, gives the family's logits,
+/// and the state before the first block is a row of the returned embedding matrix.
+#[test]
+fn every_family_returns_its_parameters() {
+    let device = Default::default();
+    for &family in AutoCausalConfig::ALL {
+        let model = tiny_family_model(family, &device);
+        let ids = Tensor::<TestBackend, 2, Int>::from_ints([[3, 1, 7]], &device);
+        let blocks = model.activation_points().unwrap();
+        let blocks = (0..)
+            .take_while(|index| {
+                let point = Layer::decoder(*index).residual_post().info();
+                blocks.contains(&point)
+            })
+            .count();
+        let mut hooks = Hooks::new();
+        let embedded = hooks.capture(Stack::Decoder.embedding());
+        let last = hooks.capture(Layer::decoder(blocks - 1).residual_post());
+        let options = ForwardOptions {
+            logits: LogitsSelection::All,
+            ..ForwardOptions::default()
+        };
+        let output = model
+            .forward_with_hooks(CausalLmInput::new(ids.clone()), &options, &mut hooks)
+            .unwrap();
+        let readout = model.readout().unwrap();
+        let read = readout.logit_lens(hooks.get(&last).unwrap()).unwrap();
+        assert_eq!(read.into_data(), output.logits.into_data(), "{family:?}");
+        let table = model.embedding_matrix(Stack::Decoder).unwrap();
+        let rows = table.select(0, ids.squeeze_dim(0));
+        let embedded = hooks.get(&embedded).unwrap().squeeze_dim::<2>(0);
+        assert_eq!(rows.into_data(), embedded.into_data(), "{family:?}");
+        assert!(
+            model.norms(Layer::decoder(0).attention()).is_ok(),
+            "{family:?}"
+        );
+    }
+}

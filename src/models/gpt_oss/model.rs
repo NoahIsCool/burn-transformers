@@ -59,7 +59,7 @@ use burn::{
 
 use crate::{
     CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result, TokenMask,
-    architecture::{Activation, RouterDiagnostics},
+    architecture::{Activation, ModelWeights, RouterDiagnostics},
     attention::{
         AttentionConnectivity, AttentionPrecisionMode, AttentionProjection, GroupedQueryAttention,
     },
@@ -77,15 +77,14 @@ use crate::{
 
 use super::architecture::GptOssArchitecture;
 use super::config::GptOssConfig;
-use crate::models::shared::{
-    InputContract, InputNames, ensure_same_device, select_hidden, validate_input,
-};
+use crate::models::shared::{InputContract, InputNames, select_hidden, validate_input};
 
 mod decode;
 mod experiment;
 mod sequence;
 #[cfg(test)]
 pub(super) mod test_support;
+mod weights;
 
 pub use decode::GptOssDecodeState;
 use sequence::SequenceKeys;
@@ -638,28 +637,7 @@ impl<B: Backend> GptOssForCausalLm<B> {
 
     /// Applies the independent or tied vocabulary projection to `[batch, token, d]`.
     pub(super) fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        let device = hidden.device();
-        match &self.lm_head {
-            Some(head) => {
-                ensure_same_device(
-                    "gpt_oss.lm_head",
-                    &head.weight.lazy_device(),
-                    &device,
-                    PARAMETERS,
-                )?;
-                operations::linear(hidden, head)
-            }
-            None => {
-                let table = &self.model.embed_tokens.weight;
-                ensure_same_device(
-                    "gpt_oss.model.embed_tokens",
-                    &table.lazy_device(),
-                    &device,
-                    PARAMETERS,
-                )?;
-                operations::matmul_transposed(hidden, table.val())
-            }
-        }
+        self.readout()?.unembed(hidden)
     }
 }
 

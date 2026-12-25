@@ -6,17 +6,22 @@
 //!
 //! ```text
 //! decoder.embedding
-//! per layer l: residual.pre, attention.input, attention.{query, key, value,
-//!              scores, pattern, head_context}, attention.output, mlp.input,
-//!              mlp.pre_activation, mlp.activation, mlp.output, residual.post
-//! decoder.final_norm
+//! per layer l: residual.pre, [attention_norm.scale], attention.input,
+//!              attention.{query_input, key_input, value_input, query, key, value,
+//!              scores, pattern, head_context, head_output},
+//!              [attention.post_norm_scale], attention.output, residual.mid,
+//!              [mlp_norm.scale], mlp.input,
+//!              mlp.{pre_activation, activation, content, neurons},
+//!              [mlp.post_norm_scale], mlp.output, residual.post
+//! decoder.final_norm_scale, decoder.final_norm
 //! ```
 //!
-//! Queries and keys are observed after Q/K normalization and rotation; keys
-//! and values keep their native KV heads. With padding, every point that an
-//! action reads carries a validity mask, so padded entries read as zero and
-//! edits cannot revive them (and a padded value can never reach a valid query).
-//! Elsewhere padding keeps what the model computed, as in a pass without hooks.
+//! A norm's scale exists where the family has that norm. Queries and keys are
+//! observed after Q/K normalization and rotation; keys and values keep their
+//! native KV heads. With padding, every point that an action reads carries a
+//! validity mask, so padded entries read as zero and edits cannot revive them
+//! (and a padded value can never reach a valid query). Elsewhere padding keeps
+//! what the model computed, as in a pass without hooks.
 //!
 //! Staged execution exchanges [`HiddenState`] values: `embed` validates the
 //! input once and records positions, the evaluated rotary context, and the
@@ -48,7 +53,10 @@ use crate::{
 
 use super::{
     LlamaForCausalLm,
-    graph::{DecoderBlock, DecoderGraph, attention_patterns, decoder_components},
+    graph::{
+        DecoderBlock, DecoderGraph, attention_patterns, decoder_components, final_points,
+        normalize_final,
+    },
     sequence::{SequenceKeys, backbone, finish},
 };
 
@@ -106,7 +114,7 @@ impl<B: Backend> LlamaForCausalLm<B> {
         run_layers_with_hooks(self, state, range, hooks)
     }
 
-    /// Applies the final norm once, in a scope of the final-norm point.
+    /// Applies the final norm once, in a scope of its divisor and its result.
     ///
     /// # Errors
     ///
@@ -147,12 +155,19 @@ pub(crate) fn forward<B: Backend, G: DecoderGraph<B>>(
 
 /// Lists every point of a complete pass, in emission order.
 pub(crate) fn activation_points<B: Backend, G: DecoderGraph<B>>(graph: &G) -> Vec<PointInfo> {
-    let mut points = vec![Stack::Decoder.embedding().info()];
+    let mut points = vec![embedding_point(graph)];
     for (index, block) in graph.blocks().iter().enumerate() {
         points.extend(block.block_points(index));
     }
-    points.push(Stack::Decoder.final_norm().info());
+    points.extend(final_points(graph));
     points
+}
+
+/// Describes the residual stream before layer zero.
+fn embedding_point<B: Backend, G: DecoderGraph<B>>(graph: &G) -> PointInfo {
+    Stack::Decoder
+        .embedding()
+        .with_channels(graph.geometry().hidden_size)
 }
 
 /// Runs the stateless forward pass inside one hook scope, with padding validity.
@@ -229,7 +244,7 @@ pub(crate) fn embed_with_hooks<B: Backend, G: DecoderGraph<B>>(
     input: CausalLmInput<B>,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<HiddenState<B>> {
-    hooks.run(vec![Stack::Decoder.embedding().info()], |hooks| {
+    hooks.run(vec![embedding_point(graph)], |hooks| {
         let device = graph.parameter_device();
         let validated = validate_input(&input, &device, &graph.input_contract())?;
         let positions = validated.require_positions(G::LABELS.inputs.position_ids)?;
@@ -301,7 +316,7 @@ pub(crate) fn run_layers_with_hooks<B: Backend, G: DecoderGraph<B>>(
     })
 }
 
-/// Applies the final norm once, in a scope of the final-norm point.
+/// Applies the final norm once, in a scope of the final norm's points.
 ///
 /// # Errors
 ///
@@ -311,7 +326,7 @@ pub(crate) fn normalize_with_hooks<B: Backend, G: DecoderGraph<B>>(
     mut state: HiddenState<B>,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<HiddenState<B>> {
-    hooks.run(vec![Stack::Decoder.final_norm().info()], |hooks| {
+    hooks.run(final_points(graph).to_vec(), |hooks| {
         validate_staged_state(graph, &state)?;
         if state.normalized {
             return Err(Error::configuration(
@@ -319,7 +334,7 @@ pub(crate) fn normalize_with_hooks<B: Backend, G: DecoderGraph<B>>(
                 "final normalization has already been applied",
             ));
         }
-        state.hidden = hooks.apply(Stack::Decoder.final_norm(), graph.final_norm(state.hidden))?;
+        state.hidden = normalize_final(graph, state.hidden, hooks)?;
         state.normalized = true;
         Ok(state)
     })

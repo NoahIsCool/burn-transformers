@@ -264,8 +264,11 @@ where
     let points = points
         .into_iter()
         .filter(|point| matches!(point.axes.as_slice(), [Axis::Batch, Axis::Token, _]))
-        // The sublayers see 16 channels everywhere but between the matrices of an MLP.
-        .filter(|point| !point.name.contains("activation") && !point.name.contains("latents"))
+        // The layers take 16 channels, which leaves out the insides of MLPs and all divisors.
+        .filter(|point| match point.size(Axis::Channel) {
+            Some(width) => width == WIDTH,
+            None => !point.name.contains("latents"),
+        })
         .map(|point| Point::try_from(point).unwrap())
         .collect::<Vec<Point<3>>>();
     let added = match kind {

@@ -135,9 +135,16 @@ impl<B: Backend> LayerSlot<B> {
         }
     }
 
-    /// Whether the layer emits `point`.
-    fn emits(&self, point: &PointInfo) -> bool {
-        self.points.contains(point) || self.added.layer.output().info == *point
+    /// Returns the layer's own description of `point` if the layer emits it.
+    ///
+    /// The output, which every layer emits, need not be listed.
+    fn listed(&self, point: &PointInfo) -> Option<PointInfo> {
+        let output = || self.added.layer.output().info;
+        self.points
+            .iter()
+            .find(|listed| *listed == point)
+            .cloned()
+            .or_else(|| Some(output()).filter(|output| output == point))
     }
 }
 
@@ -847,9 +854,15 @@ impl<'a, B: Backend> Hooks<'a, B> {
         )
     }
 
-    /// Whether an attached layer emits `point`.
-    pub(super) fn emitted_by_layer(&self, point: &PointInfo) -> bool {
-        self.attached().any(|(_, slot)| slot.emits(point))
+    /// Returns the description of `point` by the attached layer that emits it, if any does.
+    pub(super) fn listed_by_layer(&self, point: &PointInfo) -> Option<PointInfo> {
+        self.attached().find_map(|(_, slot)| slot.listed(point))
+    }
+
+    /// Whether an attached layer changes the activation at `point`, because it runs after it.
+    pub(super) fn is_followed_by_layer(&self, point: &PointInfo) -> bool {
+        self.attached()
+            .any(|(_, slot)| matches!(&slot.added.place, Place::After(place) if place == point))
     }
 
     /// Rejects a point of a computation that an attached layer replaces.

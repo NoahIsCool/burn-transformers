@@ -54,9 +54,7 @@ use crate::{
         AttentionOptions, AttentionSpec, DifferentialAttentionSpec, Mamba2Spec, MixerSpec, MlaSpec,
         NormalizationSpec, PositionEncodingSpec, TokenMask,
     },
-    attention::{
-        AttentionConnectivity, AttentionPrecisionMode, DifferentialAttention, GroupedQueryAttention,
-    },
+    attention::{AttentionConnectivity, DifferentialAttention, GroupedQueryAttention},
     delta_net::GatedDeltaNet,
     intervention::{AttentionPoints, Hooks, Layer, PointInfo},
     layout,
@@ -147,18 +145,9 @@ impl<B: Backend> ModularAttention<B> {
         self.connectivity
     }
 
-    /// Lists projection points, plus score and pattern points under eager F32 softmax.
+    /// Lists every point of the attention, in emission order.
     pub(super) fn activation_points(&self, points: AttentionPoints) -> Vec<PointInfo> {
-        if self.attention.precision_mode == AttentionPrecisionMode::EagerFp32Softmax {
-            points.all()
-        } else {
-            vec![
-                points.query().info(),
-                points.key().info(),
-                points.value().info(),
-                points.head_context().info(),
-            ]
-        }
+        self.attention.activation_points(points)
     }
 
     /// Evaluates position-aware self-attention over the pass's complete sequence.
@@ -169,7 +158,10 @@ impl<B: Backend> ModularAttention<B> {
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        let mut projection = self.attention.project_self(hidden)?;
+        let points = layer.self_attention();
+        let mut projection = self
+            .attention
+            .project_self_with_hooks(hidden, points, hooks)?;
         if let Some(rope) = self.rope {
             let angles = pass.rotary_angles(rope)?;
             (projection.query, projection.key) =
@@ -189,7 +181,7 @@ impl<B: Backend> ModularAttention<B> {
             inputs.mask,
             inputs.bias,
             inputs.causal,
-            layer.self_attention(),
+            points,
             hooks,
         )?;
         Ok(zero_padded_queries(output, pass.token_mask()))
@@ -209,14 +201,17 @@ impl<B: Backend> ModularAttention<B> {
                 "decoder layer requires encoder hidden states",
             )
         })?;
-        let projection = self.attention.project(query, source.hidden.clone())?;
+        let points = layer.cross_attention();
+        let projection =
+            self.attention
+                .project_with_hooks(query, source.hidden.clone(), points, hooks)?;
         let inputs = pass.cross_attention(layer, self.attention.query_heads)?;
         let output = self.attention.attend_with_hooks(
             projection,
             inputs.mask,
             inputs.bias,
             inputs.causal,
-            layer.cross_attention(),
+            points,
             hooks,
         )?;
         Ok(zero_padded_queries(output, pass.token_mask()))

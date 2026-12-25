@@ -6,20 +6,25 @@
 //!
 //! ```text
 //! decoder.embedding                    the sqrt(d)-scaled embedding (layer 0's input)
-//! per layer l: residual.pre, attention.input (after input_layernorm),
+//! per layer l: residual.pre, attention_norm.scale (of input_layernorm),
+//!              attention.input (after it),
+//!              attention.{query_input, key_input, value_input} (per head),
 //!              attention.{query, key, value} (after Q/K norms and rotation),
 //!              attention.{scores, pattern} (scores soft-capped),
-//!              attention.head_context,
-//!              attention.output (after post_attention_layernorm),
-//!              mlp.input (after pre_feedforward_layernorm),
-//!              mlp.pre_activation, mlp.activation,
-//!              mlp.output (after post_feedforward_layernorm), residual.post
-//! decoder.final_norm
+//!              attention.{head_context, head_output},
+//!              attention.post_norm_scale (of post_attention_layernorm),
+//!              attention.output (after it), residual.mid,
+//!              mlp_norm.scale (of pre_feedforward_layernorm),
+//!              mlp.input (after it),
+//!              mlp.{pre_activation, activation, content, neurons},
+//!              mlp.post_norm_scale (of post_feedforward_layernorm),
+//!              mlp.output (after it), residual.post
+//! decoder.final_norm_scale, decoder.final_norm
 //! ```
 //!
-//! Keys and values keep their native KV heads. With padding, every point
-//! carries a validity mask so padded entries read as zero and edits cannot
-//! revive them. Staged execution exchanges [`HiddenState`] values; an
+//! Keys and values keep their native KV heads. With padding, every point that
+//! a hook reads carries a validity mask so padded entries read as zero and
+//! edits cannot revive them. Staged execution exchanges [`HiddenState`] values; an
 //! [`AttentionPolicy`](crate::experiment::AttentionPolicy) replaces a
 //! layer's causal/sliding rule while padding stays excluded.
 

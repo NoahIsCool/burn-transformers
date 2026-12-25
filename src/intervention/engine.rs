@@ -229,6 +229,41 @@ impl<'a, B: Backend> Hooks<'a, B> {
             || self.is_requested(point)
     }
 
+    /// Whether something may change this point in the executing pass.
+    ///
+    /// True for an edit or a replacement of tokens that the pass holds, for a
+    /// capture that keeps gradients, and for an added layer after the point. A
+    /// kernel that *derives* an activation from what it computes anyway, such as
+    /// the output of a single head, uses it to keep its own numbers when nobody
+    /// changes the derived ones:
+    ///
+    /// ```
+    /// use burn::tensor::{Tensor, backend::Backend};
+    /// use transformers::{Result, intervention::{Hooks, Point}};
+    ///
+    /// /// Emits the terms of a sum, and applies what an edit makes of them.
+    /// fn emit_terms<B: Backend>(
+    ///     sum: Tensor<B, 2>,
+    ///     terms: impl FnOnce() -> Tensor<B, 3>,
+    ///     point: Point<3>,
+    ///     hooks: &mut Hooks<'_, B>,
+    /// ) -> Result<Tensor<B, 2>> {
+    ///     if !hooks.needs_point(point.info()) {
+    ///         return Ok(sum);
+    ///     }
+    ///     let changes = hooks.is_edited(point.info());
+    ///     let terms = terms();
+    ///     let read = hooks.apply(point, terms.clone())?;
+    ///     Ok(if changes { sum + (read - terms).sum_dim(0).squeeze_dim(0) } else { sum })
+    /// }
+    /// ```
+    pub fn is_edited(&self, point: PointInfo) -> bool {
+        self.is_followed_by_layer(&point)
+            || self.entries.iter().any(|entry| {
+                entry.point == point && entry.action.changes_activation() && self.is_active(entry)
+            })
+    }
+
     /// Whether this scope has registered actions, active validity invariants, or added layers.
     /// Unlike [`Self::is_empty`], this includes work that no experiment registered.
     pub fn has_work(&self) -> bool {
@@ -963,16 +998,23 @@ impl<B: Backend> Hooks<'_, B> {
                 ));
             }
         }
+        let mut listed = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
             self.check_not_replaced(&entry.point)?;
-            if !points.contains(&entry.point) && !self.emitted_by_layer(&entry.point) {
-                return Err(Error::configuration(
+            let point = points.iter().find(|point| **point == entry.point);
+            let point = point
+                .cloned()
+                .or_else(|| self.listed_by_layer(&entry.point));
+            listed.push(point.ok_or_else(|| {
+                Error::configuration(
                     &entry.point.name,
                     "activation point is unavailable on this execution path; inspect activation_points()",
-                ));
-            }
+                )
+            })?);
         }
-        for entry in &mut self.entries {
+        for (entry, listed) in self.entries.iter_mut().zip(listed) {
+            // The same address, with the sizes that this model states.
+            entry.point = listed;
             if entry.point.axes.is_empty() {
                 return Err(Error::configuration(
                     &entry.point.name,

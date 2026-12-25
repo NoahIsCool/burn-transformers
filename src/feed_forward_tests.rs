@@ -6,11 +6,8 @@ use crate::architecture::Activation;
 
 use burn::{module::Param, tensor::TensorData};
 
-use super::{
-    ClampedSwiGlu, DenseFeedForwardConfig, GatedFeedForwardConfig, apply_activation,
-    mlp_hook_points,
-};
-use crate::intervention::{Hooks, Layer};
+use super::{ClampedSwiGlu, DenseFeedForwardConfig, GatedFeedForwardConfig, apply_activation};
+use crate::intervention::{Axis, Hooks, Layer};
 
 /// Every activation preserves shape and finite values on representative inputs.
 #[test]
@@ -653,14 +650,27 @@ fn hooked_mlp_forward_emits_canonical_points() {
         .unwrap();
     dense.up_proj = gated.gate_proj.clone();
     dense.down_proj = gated.down_proj.clone();
+    let names = [
+        layer.mlp_pre_activation().info(),
+        layer.mlp_activation().info(),
+        layer.mlp_neurons().info(),
+    ];
+    assert_eq!(dense.activation_points(layer), names);
+    let [pre_activation, activation, neurons] = names;
+    let content = layer.mlp_content().info();
     assert_eq!(
-        mlp_hook_points(layer),
-        [
-            layer.mlp_pre_activation().info(),
-            layer.mlp_activation().info()
-        ]
+        gated.activation_points(layer),
+        [pre_activation, activation, content, neurons]
     );
+    for point in gated.activation_points(layer) {
+        assert_eq!(point.size(Axis::Channel), Some(2));
+    }
     for gated_block in [false, true] {
+        let points = if gated_block {
+            gated.activation_points(layer)
+        } else {
+            dense.activation_points(layer)
+        };
         let forward = |hooks: &mut Hooks<'_, Flex>| {
             if gated_block {
                 gated.forward_with_hooks(input.clone(), layer, hooks)
@@ -676,8 +686,10 @@ fn hooked_mlp_forward_emits_canonical_points() {
         let mut hooks = Hooks::new();
         let pre_activation = hooks.capture(layer.mlp_pre_activation());
         let activation = hooks.capture(layer.mlp_activation());
-        let observed = hooks.run(mlp_hook_points(layer), forward).unwrap();
-        assert_eq!(observed.into_data(), ordinary.into_data());
+        let neurons = hooks.capture(layer.mlp_neurons());
+        let content = gated_block.then(|| hooks.capture(layer.mlp_content()));
+        let observed = hooks.run(points.clone(), forward).unwrap();
+        assert_eq!(observed.to_data(), ordinary.into_data());
         let pre_activation = hooks.get(&pre_activation).unwrap();
         let expected_pre = crate::operations::linear(input.clone(), &gated.gate_proj).unwrap();
         assert_eq!(pre_activation.clone().into_data(), expected_pre.into_data());
@@ -685,10 +697,22 @@ fn hooked_mlp_forward_emits_canonical_points() {
             hooks.get(&activation).unwrap().into_data(),
             apply_activation(pre_activation, Activation::Silu).into_data()
         );
+        // The output projection reads the neurons: the activation times the content.
+        let neurons = hooks.get(&neurons).unwrap();
+        let mut product = hooks.get(&activation).unwrap();
+        if let Some(content) = &content {
+            let content = hooks.get(content).unwrap();
+            let expected = crate::operations::linear(input.clone(), &gated.up_proj).unwrap();
+            assert_eq!(content.to_data(), expected.into_data());
+            product = product * content;
+        }
+        assert_eq!(neurons.to_data(), product.into_data());
+        let projected = crate::operations::linear(neurons, &gated.down_proj).unwrap();
+        assert_eq!(projected.into_data(), observed.into_data());
         // Ablating the activation removes the whole (bias-free) output.
         let mut ablation = Hooks::new();
         ablation.edit(layer.mlp_activation(), |activation| activation.zeros_like());
-        let ablated = ablation.run(mlp_hook_points(layer), forward).unwrap();
+        let ablated = ablation.run(points, forward).unwrap();
         assert!(
             ablated
                 .into_data()
@@ -863,7 +887,7 @@ fn clamped_and_hooked_forwards_are_differentiable() {
     }
     let layer = Layer::decoder(0);
     let gradients = Hooks::new()
-        .run(mlp_hook_points(layer), |hooks| {
+        .run(block.activation_points(layer), |hooks| {
             block.forward_with_hooks(input, layer, hooks)
         })
         .unwrap()
@@ -911,7 +935,7 @@ fn hooked_mlp_forward_propagates_point_failures() {
                 Err(crate::Error::configuration("test.edit", "refused"))
             });
             let error = hooks
-                .run(mlp_hook_points(layer), |hooks| {
+                .run(gated.activation_points(layer), |hooks| {
                     if gated_block {
                         gated.forward_with_hooks(input.clone(), layer, hooks)
                     } else {

@@ -185,10 +185,10 @@ pub(crate) fn assert_edit_failures_propagate<B: Backend, T>(
 /// Asserts that every staged call propagates a failing edit at each point it emits.
 ///
 /// `points` is the model's complete catalog for one stack: its embedding
-/// point, the points of every block, and its final-norm point. The embedding
+/// point, the points of every block, and those of its final norm. The embedding
 /// point must fail [`StagedModel::embed_with_hooks`], each block point must
 /// fail [`StagedModel::run_layers_with_hooks`] over all blocks, and the
-/// final-norm point must fail [`StagedModel::normalize_with_hooks`].
+/// final norm's points must fail [`StagedModel::normalize_with_hooks`].
 pub(crate) fn assert_staged_edit_failures_propagate<B: Backend, M: StagedModel<B>>(
     model: &M,
     input: &CausalLmInput<B>,
@@ -196,13 +196,13 @@ pub(crate) fn assert_staged_edit_failures_propagate<B: Backend, M: StagedModel<B
 ) {
     let stack = model.stack();
     let embedding = stack.embedding().info();
-    let final_norm = stack.final_norm().info();
-    assert!(points.contains(&embedding) && points.contains(&final_norm));
-    let blocks = points
+    let final_norm = [stack.final_norm_scale().info(), stack.final_norm().info()];
+    assert!(points.contains(&embedding) && points.contains(&final_norm[1]));
+    let (final_norm, blocks): (Vec<_>, Vec<_>) = points
         .iter()
-        .filter(|point| **point != embedding && **point != final_norm)
+        .filter(|point| **point != embedding)
         .cloned()
-        .collect::<Vec<_>>();
+        .partition(|point| final_norm.contains(point));
     let layers = 0..model.num_layers();
     assert_edit_failures_propagate(&[embedding], |hooks| {
         model.embed_with_hooks(input.clone(), hooks)
@@ -212,7 +212,7 @@ pub(crate) fn assert_staged_edit_failures_propagate<B: Backend, M: StagedModel<B
         model.run_layers_with_hooks(embedded.clone(), layers.clone(), hooks)
     });
     let ran = model.run_layers(embedded, layers).expect("unhooked blocks");
-    assert_edit_failures_propagate(&[final_norm], |hooks| {
+    assert_edit_failures_propagate(&final_norm, |hooks| {
         model.normalize_with_hooks(ran.clone(), hooks)
     });
 }

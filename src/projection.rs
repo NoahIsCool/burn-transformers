@@ -36,9 +36,10 @@
 //!
 //! A few kernels use `W` itself rather than a product with it, for example the
 //! absorbed decode of multi-head latent attention, which splits it by head. They
-//! must call [`Projection::effective_weight`], which includes the adapters, and
-//! never read [`Projection::weight`] for its values. Reading that field for its
-//! shape, dtype or device is fine: adapters change none of them.
+//! must call [`Projection::effective_weight`], or [`Projection::dense_weight`] where
+//! a packed weight has to be unpacked. Both include the adapters, which
+//! [`Projection::weight`] does not, so never read that field for its values. Reading
+//! it for its shape, dtype or device is fine: adapters change none of them.
 //!
 //! # Burn integration
 //!
@@ -136,6 +137,23 @@ impl<B: Backend> Projection<B> {
         ProjectionRef::from(self).merge_into(self.weight.val())
     }
 
+    /// Returns the matrix this projection applies as dense numbers of `dtype`.
+    ///
+    /// Like [`Self::effective_weight`], but a packed weight is unpacked, with or
+    /// without adapters, which are then added to the unpacked numbers. A dense
+    /// weight that already has `dtype` and no active adapter is returned as it is.
+    /// The weight and the factors are converted before they are combined.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BackendCapability`] for a packed weight on an autodiff
+    /// backend, which cannot unpack it (call this on the inner backend instead), and
+    /// the shape, device and scale errors of [`LowRank::new`] for an adapter that
+    /// does not fit the weight.
+    pub fn dense_weight(&self, dtype: DType) -> Result<Tensor<B, 2>> {
+        ProjectionRef::from(self).dense_weight(dtype)
+    }
+
     /// Converts a projection without adapters into Burn's linear module.
     ///
     /// # Errors
@@ -187,6 +205,15 @@ pub struct ProjectionRef<'a, B: Backend> {
     adapters: &'a [LowRank<B>],
 }
 
+impl<B: Backend> Clone for ProjectionRef<'_, B> {
+    /// Borrows the same operands again.
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for ProjectionRef<'_, B> {}
+
 impl<'a, B: Backend> From<&'a Projection<B>> for ProjectionRef<'a, B> {
     /// Borrows the weight, the bias and every attached adapter.
     fn from(projection: &'a Projection<B>) -> Self {
@@ -210,6 +237,53 @@ impl<'a, B: Backend> From<&'a Linear<B>> for ProjectionRef<'a, B> {
 }
 
 impl<B: Backend> ProjectionRef<'_, B> {
+    /// Returns the input and the output width.
+    #[must_use]
+    pub fn widths(&self) -> [usize; 2] {
+        self.weight.shape().dims()
+    }
+
+    /// Returns the bias `[output]` that is added to every product.
+    #[must_use]
+    pub fn bias(&self) -> Option<Tensor<B, 1>> {
+        self.bias.map(Param::val)
+    }
+
+    /// Returns the matrix that is applied, as dense numbers of `dtype`.
+    ///
+    /// See [`Projection::dense_weight`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Projection::dense_weight`].
+    pub fn dense_weight(&self, dtype: DType) -> Result<Tensor<B, 2>> {
+        let weight = self.weight.val();
+        if matches!(weight.dtype(), DType::QFloat(_)) && B::ad_enabled(&weight.device()) {
+            return Err(Error::BackendCapability(
+                "Burn 0.21's autodiff backend cannot unpack a packed Q4/Q8 weight; read its numbers from the model on the inner backend"
+                    .into(),
+            ));
+        }
+        self.effective_weight_in(dtype)
+    }
+
+    /// Returns the same map without its bias.
+    pub(crate) fn without_bias(mut self) -> Self {
+        self.bias = None;
+        self
+    }
+
+    /// Returns the dtype of the activations that this map takes, if its operands tell it.
+    ///
+    /// A packed weight does not, but its bias does.
+    pub(crate) fn activation_dtype(&self) -> Option<DType> {
+        let weight = self.weight.val().dtype();
+        [Some(weight), self.bias.map(|bias| bias.val().dtype())]
+            .into_iter()
+            .flatten()
+            .find(|dtype| !matches!(dtype, DType::QFloat(_)))
+    }
+
     /// Returns whether any adapter contributes to the output.
     pub(crate) fn is_adapted(&self) -> bool {
         self.active_adapters().next().is_some()
