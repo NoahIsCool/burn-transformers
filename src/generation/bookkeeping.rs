@@ -860,7 +860,9 @@ pub(crate) fn prompt_lookup_span(
 /// [`prompt_lookup_span`] defines it. The proof shows the result is the draft
 /// of the *largest* matching size in the range: every larger size in the range
 /// has no draft, and `None` means no size in the range has one. An empty range
-/// (`max(min_ngram, 1) > max_ngram`) yields `None`.
+/// (`max(min_ngram, 1) > max_ngram`) yields `None`. Sizes beyond the history
+/// have no earlier match and are skipped, so `usize::MAX` may stand for "no
+/// upper limit".
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(draft =>
     ensures
@@ -891,7 +893,7 @@ pub(crate) fn prompt_lookup_draft_span(
     max_tokens: usize,
 ) -> Option<(usize, usize, usize)> {
     let lowest = min_ngram.max(1);
-    let mut ngram = max_ngram;
+    let mut ngram = max_ngram.min(history.len());
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             lowest == if min_ngram == 0 { 1 } else { min_ngram },

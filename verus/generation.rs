@@ -83,7 +83,7 @@
 //!   resume after any cycle, so a generation of any number of cycles publishes
 //!   the greedy text (`lemma_greedy_generations_publish_the_greedy_tokens`).
 //!   `prompt_lookup_draft` returns the slice that `prompt_lookup_draft_span`
-//!   describes, empty exactly if no size has a match.
+//!   describes, empty exactly if no size has a match or no token may be drafted.
 //!
 //! Not proved here: the Burn-driven causal, sequence-to-sequence, and
 //! speculative coordinators that call these cores

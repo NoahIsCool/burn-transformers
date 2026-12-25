@@ -27,6 +27,15 @@ fn greedy_verdicts_always_emit_the_target_choice() {
     }
 }
 
+/// A range without an upper limit ends at once and finds the longest repeated ending.
+#[test]
+fn prompt_lookup_ranges_may_exceed_the_history() {
+    let history = [5, 6, 7, 5, 6];
+    assert_eq!(prompt_lookup_draft(&history, 1, usize::MAX, 4), [7, 5, 6]);
+    assert!(prompt_lookup_draft(&history, 6, usize::MAX, 4).is_empty());
+    assert!(prompt_lookup_draft(&[], 0, usize::MAX, 4).is_empty());
+}
+
 proptest! {
     /// Speculative cycles with an arbitrary drafter return the tokens of greedy decoding.
     ///

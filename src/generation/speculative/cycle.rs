@@ -23,7 +23,8 @@
 //!   (`lemma_greedy_generations_publish_the_greedy_tokens`);
 //! - [`prompt_lookup_draft`] returns the tokens that followed the earliest
 //!   earlier occurrence of the longest repeated ending of the history, and
-//!   nothing exactly if no ending in the size range is repeated.
+//!   nothing exactly if no ending in the size range is repeated or the draft
+//!   may hold no token.
 //!
 //! Not proved: that stochastic verification keeps the target distribution. That
 //! rule compares floating-point probabilities; the tests of `speculative.rs`
@@ -371,12 +372,15 @@ const fn greedy_verdict(proposal: u32, target_choice: u32) -> Verdict {
 /// whose trailing n-gram of `history` occurred earlier, returns up to
 /// `max_draft_tokens` tokens that followed the earliest such occurrence
 /// (Hugging Face `prompt_lookup_num_tokens`, vLLM's `ngram` method). Returns
-/// an empty slice when nothing matches. Accepted drafts must be verified
-/// with [`super::SpeculativeVerifier::verify_deterministic`].
+/// an empty slice when nothing matches. `max_ngram` may exceed the history:
+/// only sizes that fit it are tried, each with one scan of `history`. Accepted
+/// drafts must be verified with
+/// [`super::SpeculativeVerifier::verify_deterministic`].
 ///
 /// Verified: a nonempty draft is the slice of `history` that `lookup_hit`
 /// describes for the largest size with a match, and an empty one means that no
-/// size in `max(min_ngram, 1)..=max_ngram` has a match with a continuation.
+/// size in `max(min_ngram, 1)..=max_ngram` has a match or that
+/// `max_draft_tokens` is zero.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(draft =>
     ensures

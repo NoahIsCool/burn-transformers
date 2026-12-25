@@ -620,6 +620,9 @@ code written against unreleased sources.
   sliding windows in encoder stacks are rejected; earlier block records still
   load; range contexts are validated once.
 - Generation: seq2seq loads report generation constraints beam search ignores.
+  `prompt_lookup_draft` tries only n-gram sizes that fit the history; it used
+  to count down from `max_ngram`, which for a bound like `usize::MAX` never
+  ended.
 - Tokenization: content is truncated before special tokens; chat-template tags
   are scanned like MiniJinja's lexer.
 - Checkpoints: alias collisions are detected regardless of order; an index
