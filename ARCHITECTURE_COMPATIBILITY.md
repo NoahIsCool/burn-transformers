@@ -483,11 +483,11 @@ This is evidence for the import. It adds no supported checkpoint.
   39 GiB in F16/BF16; there is no packed MXFP4 execution. On Flex, batched
   decoding of wide MoE layers is not faster than row-by-row decoding.
 - Three model decode states support speculative transactions, through two
-  interfaces. DeepSeek-V2 implements `cache::TransactionalCache` (`mark`, one
+  interfaces. DeepSeek implements `cache::TransactionalCache` (`mark`, one
   uniform `commit_prefix`, `rollback`). Qwen3.5 and Nemotron-H instead expose
   inherent `mark`, `commit_prefixes(mark, target, mtp)`, and `rollback`,
   because their MTP head commits its own prefix; generic code bounded on
-  `TransactionalCache` therefore reaches only DeepSeek-V2. The Llama-family,
+  `TransactionalCache` therefore reaches only DeepSeek. The Llama-family,
   Gemma, gpt-oss, Qwen3-MoE, Muse Glimmer, T5, and modular decode states have
   no transactions; they roll back with `truncate`, which a sliding ring
   supports only within its window.

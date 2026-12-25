@@ -23,7 +23,7 @@ real-checkpoint gates.
   feed-forwards with configurable routing. Families are thin wiring over them.
 - **Efficient inference.** Genuinely batched cached prefill and decoding for
   ragged batches, native-KV-head attention, sliding-window ring caches,
-  score-bounded long-context attention (Muse Glimmer, DeepSeek-V2, and custom
+  score-bounded long-context attention (Muse Glimmer, DeepSeek, and custom
   code), and packed Q4/Q8 matmuls on Metal.
 - **Verified where it matters.** More than 2,500 tests, reference goldens generated
   with Hugging Face Transformers, property tests, fifteen fuzz targets, and 26
@@ -363,7 +363,7 @@ mechanism's equations, reference, and implementation.
 - Cached decoding attends over the stored grouped-query KV heads directly,
   never repeating keys and values per query head.
 - Sliding layers keep only their window in ring caches.
-- Muse Glimmer and DeepSeek-V2 (MLA) run long attention in query chunks whose
+- Muse Glimmer and DeepSeek (MLA) run long attention in query chunks whose
   score planes stay below a configurable `AttentionExecutionPolicy` bound, and
   `GroupedQueryAttention::attend_bounded` offers the same to custom code. The
   other families evaluate each call's full score plane, so for them
@@ -515,7 +515,7 @@ fn greedy<B: Backend, M: CausalLanguageModel<B>>(
 auxiliary losses opt-in. Its `attentions` flag returns the probabilities of
 every layer: for the Llama family and Gemma in stateless and cached passes (a
 cached pass numbers its keys by cache position), for
-DeepSeek-V2 in stateless passes, and for gpt-oss in stateless passes when every
+DeepSeek in stateless passes, and for gpt-oss in stateless passes when every
 block uses `AttentionPrecisionMode::EagerFp32Softmax`. Other combinations
 return an error. Attention-pattern hook points are the general route
 ([EXPERIMENTS.md](EXPERIMENTS.md#attention-scores-patterns-and-sinks)).

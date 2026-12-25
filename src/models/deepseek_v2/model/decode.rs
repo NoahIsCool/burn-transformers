@@ -1,4 +1,4 @@
-//! External compressed-latent cache and batched stateful DeepSeek-V2 execution.
+//! External compressed-latent cache and batched stateful DeepSeek execution.
 //!
 //! # Storage
 //!

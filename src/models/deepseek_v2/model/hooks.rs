@@ -1,4 +1,4 @@
-//! Activation hooks and staged execution for DeepSeek-V2.
+//! Activation hooks and staged execution for DeepSeek-V2 and V3.
 //!
 //! # Activation points
 //!
