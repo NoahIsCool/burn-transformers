@@ -34,11 +34,12 @@
 //! The two orders multiply differently shaped matrices, so they round
 //! differently and the difference grows with depth. [`tolerance`] bounds the
 //! root-mean-square difference relative to the captured tensor's own
-//! root-mean-square value. For the 30 layers of SmolLM-135M at `1d461723` the
-//! largest one is `7.9e-7` on Flex in F32 and `1.7e-3` on Metal in F16; the
-//! bounds leave about ten times that for deeper checkpoints. Each generated
-//! token must also be the stateless argmax, except where the top two logits
-//! are closer than four times the largest measured difference allows to tell.
+//! root-mean-square value. For the 30 layers of SmolLM-135M on an Apple M3 Max
+//! (December 24, 2026) the largest one is zero on Flex in F32 and F16, `1.9e-6`
+//! on Metal in F32, and `1.7e-3` on Metal in F16; the bounds leave more than
+//! five times that for deeper checkpoints. Each generated token must also be the
+//! stateless argmax, except where the top two logits are closer than four times
+//! the largest measured difference allows to tell.
 
 #[path = "support/backend_numerics.rs"]
 mod backend_numerics;
