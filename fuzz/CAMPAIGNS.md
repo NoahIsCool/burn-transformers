@@ -483,3 +483,25 @@ when sampled), so the rate is a concurrent rate.
 
 It exited with status 0 and wrote no crash, timeout, or out-of-memory
 artifact.
+
+### Repeated after the review
+
+The same command ran again after the review of the loaders: archives have a
+limit on what they may expand to, old SAELens files need `center_channels`, and
+foreign configuration files are ignored. The toolchain, the options, and the
+seed did not change, and the corpus was empty again.
+
+Source: `src/` tree `58b00b7accffef507a8c8f9b63abcac95fc8de19`, `fuzz/src` tree
+`103690fc21de9a2066b0f51c45d1845a718ec223`, `fuzz/fuzz_targets` tree
+`9209805795783c92144fe410272e37f1ec48710d`, `fuzz/seeds` tree
+`13b754f846702de1c837834baa3febfc029a7b11`, and `fuzz/Cargo.lock` with SHA-256
+`44c2affd7e43382fbf487033b3710b5b7c836df128b8851ff10a9b297a937ef2`, unchanged by
+the run. The host was shared with other builds (load average between 27 and 71
+when sampled).
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dictionary_files` | 821 | 1,000,000 | 1,218 | 12818 | 34605 | 2706 | 478 MB |
+
+It exited with status 0 and wrote no crash, timeout, or out-of-memory
+artifact.
