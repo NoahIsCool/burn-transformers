@@ -12,7 +12,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::{
     CausalLmInput, ForwardOptions,
-    checkpoint::{CheckpointError, TensorOperation, TensorSink},
+    checkpoint::{CheckpointError, KeyMatcher, TensorOperation, TensorSink},
     models::deepseek_v2::{DeepseekV2Config, model::tests_support::tiny_config},
 };
 
@@ -166,10 +166,10 @@ fn local_loader_streams_tied_and_untied_checkpoints() {
 /// Any other tensor that the model does not need is an error, also one that
 /// only looks similar: a layer behind the declared draft layers, a tensor of
 /// the draft layer under a decoder block, and draft layers that the
-/// configuration does not declare.
+/// configuration does not declare. Exceptions of the caller are added to these.
 #[test]
 fn draft_layers_and_stored_frequencies_are_skipped() {
-    let load = |draft_layers, extra: &[&str]| {
+    let load_with = |draft_layers, extra: &[&str], options: &LoadOptions| {
         let config = DeepseekV2Config {
             num_nextn_predict_layers: draft_layers,
             ..tiny_config()
@@ -181,8 +181,9 @@ fn draft_layers_and_stored_frequencies_are_skipped() {
         });
         let mut model =
             DeepseekV2ForCausalLm::<TestBackend>::init(config, &Default::default()).unwrap();
-        model.load_checkpoint(folder.path(), &LoadOptions::default())
+        model.load_checkpoint(folder.path(), options)
     };
+    let load = |draft_layers, extra: &[&str]| load_with(draft_layers, extra, &Default::default());
     let skipped = [
         "model.layers.0.self_attn.rotary_emb.inv_freq",
         "model.layers.1.self_attn.rotary_emb.inv_freq",
@@ -191,6 +192,14 @@ fn draft_layers_and_stored_frequencies_are_skipped() {
     ];
     let outcome = load(2, &skipped).unwrap();
     assert_eq!(outcome.report.allowlisted_ignored, skipped);
+
+    let vision = LoadOptions {
+        allow_unexpected: vec![KeyMatcher::prefix("vision.")],
+        ..Default::default()
+    };
+    let with_vision = [&skipped[..], &["vision.patch.weight"]].concat();
+    let outcome = load_with(2, &with_vision, &vision).unwrap();
+    assert_eq!(outcome.report.allowlisted_ignored, with_vision);
 
     for (draft_layers, name) in [
         (2, "model.layers.4.eh_proj.weight"),
