@@ -7,14 +7,16 @@ use burn::{
 
 use super::{ExtendedModel, LayerState, LayerStep, SequenceLayer};
 use crate::{
-    ForwardOptions, Result,
-    architecture::{CausalLanguageModel, HookedCausalLanguageModel, tensor_bool_values},
+    CausalLmInput, DecodeInput, ForwardOptions, LogitsSelection, Result, TokenMask,
+    architecture::{
+        CausalLanguageModel, HookedCausalLanguageModel, StagedModel, tensor_bool_values,
+    },
     cache::CacheConfig,
     intervention::{Axis, Hooks, Layer, Point, PointInfo, Stack},
     models::{
         llama::{
             LlamaForCausalLm, LlamaVariant,
-            model::test_support::{B, host, input, tiny_model},
+            model::test_support::{B, host, input, max_gap, tiny_model},
         },
         shared::hook_conformance::HookCase,
     },
@@ -380,6 +382,81 @@ where
     let input = input(tokens, None, None);
     let output = model.forward_with_hooks(input, &ForwardOptions::default(), hooks);
     host(output.unwrap().logits)
+}
+
+/// Options that return the logits of every token.
+pub(super) fn all_tokens() -> ForwardOptions {
+    ForwardOptions {
+        logits: LogitsSelection::All,
+        ..ForwardOptions::default()
+    }
+}
+
+/// Requires that each row of a padded batch computes what its tokens compute alone.
+///
+/// This holds in complete, staged, and cached passes. `act` registers the actions of every
+/// pass, at points of the blocks. Alone, no slot is padding, so whatever stands at padding
+/// would show here if it reached a token, an undefined value included.
+pub(super) fn assert_padding_reaches_no_token<M>(
+    context: &str,
+    model: &M,
+    act: impl Fn(&mut Hooks<'_, B>),
+) where
+    M: HookedCausalLanguageModel<B> + StagedModel<B>,
+{
+    let hooks = || {
+        let mut hooks = Hooks::new();
+        act(&mut hooks);
+        hooks
+    };
+    // The results of a text, `[row, column, channel]`, from every kind of pass.
+    let compute = |text: CausalLmInput<B>| -> Result<[Tensor<B, 3>; 3]> {
+        let options = all_tokens();
+        let complete = model.forward_with_hooks(text.clone(), &options, &mut hooks())?;
+        let state = model.embed(text.clone())?;
+        let state = model.run_layers_with_hooks(state, 0..model.num_layers(), &mut hooks())?;
+        let staged = model.normalize(state)?;
+        // The cached passes read one column each, so a row may have none of their tokens.
+        let [rows, columns] = text.token_ids.dims();
+        let cache = CacheConfig::new(rows, columns)?;
+        let mut state = model.new_decode_state_for(cache, &Default::default())?;
+        let mut cached = Vec::new();
+        for column in 0..columns {
+            let mut step = DecodeInput::new(text.token_ids.clone().narrow(1, column, 1));
+            step.token_mask = text.token_mask.as_ref().map(|mask| {
+                let mask = mask.as_tensor().clone();
+                TokenMask::new(mask.narrow(1, column, 1))
+            });
+            let output = model.decode_with_hooks(step, &mut state, &options, &mut hooks())?;
+            cached.push(output.logits);
+        }
+        Ok([complete.logits, staged.hidden, Tensor::cat(cached, 1)])
+    };
+    let padded = compute(padded_text()).expect(context);
+    // The tokens of each row, and the first column of the batch that holds them.
+    let rows = [(0, 2, vec![8, 25]), (1, 0, vec![12, 5, 30])];
+    for (row, first, tokens) in rows {
+        let count = tokens.len();
+        let tokens = TensorData::new(tokens, [1, count]);
+        let alone = Tensor::<B, 2, Int>::from_data(tokens, &Default::default());
+        let alone = compute(CausalLmInput::new(alone)).expect(context);
+        let kinds = ["complete", "staged", "cached"];
+        for ((kind, padded), alone) in kinds.iter().zip(&padded).zip(alone) {
+            let tokens = padded.clone().narrow(0, row, 1).narrow(1, first, count);
+            let gap = max_gap(&host(tokens), &host(alone));
+            assert!(gap < 2e-5, "{context}, {kind}: row {row} differs by {gap}");
+        }
+    }
+}
+
+/// Two rows of four columns: two tokens behind padding, and three in front of it.
+pub(super) fn padded_text<B: Backend>() -> CausalLmInput<B> {
+    let device = Default::default();
+    let valid = [[false, false, true, true], [true, true, true, false]];
+    CausalLmInput {
+        token_mask: Some(TokenMask::new(Tensor::from_data(valid, &device))),
+        ..CausalLmInput::new(Tensor::from_data([[0, 0, 8, 25], [12, 5, 30, 0]], &device))
+    }
 }
 
 /// Returns the error of `result`, which must have failed.

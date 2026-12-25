@@ -31,10 +31,10 @@ use crate::{
         ModelWeights, StagedModel, delegate_model_weights, tensor_bool_values,
     },
     cache::CacheConfig,
-    experiment::HiddenState,
+    experiment::{AttentionPolicy, HiddenState},
     intervention::{
-        AddedLayer, CallTokens, Component, Hooks, LayerGroup, LayerSlot, LayerStep, Place, Point,
-        PointInfo, RunLayer, Stack, StackTokens, convert,
+        AddedLayer, CallTokens, Component, Hooks, Layer, LayerGroup, LayerSlot, LayerStep, Place,
+        Point, PointInfo, RunLayer, Stack, StackTokens, convert,
     },
     models::shared::patterns::with_attention_patterns,
 };
@@ -126,6 +126,31 @@ where
             .collect();
         let group = LayerGroup::new(slots, tokens, partial);
         hooks.with_layers(group, |hooks| call(&self.model, hooks))
+    }
+
+    /// Runs a stage of the original model, which continues `state`, with every added layer in place.
+    ///
+    /// A caller may give the address of an added layer an attention policy. The original
+    /// model refuses policies for addresses that it does not have, so it gets the state
+    /// without those of this model's layers, and the result carries them on to the next
+    /// stage. In a chain of extended models each one takes out its own.
+    fn run_stage(
+        &self,
+        mut state: HiddenState<B>,
+        hooks: &mut Hooks<'_, B>,
+        stage: impl FnOnce(&M, HiddenState<B>, &mut Hooks<'_, B>) -> Result<HiddenState<B>>,
+    ) -> Result<HiddenState<B>> {
+        let context = &mut state.context;
+        let tokens = tokens_of_one_stack(StackTokens::Stage(Box::new(context.clone())));
+        let own = |(layer, _): &mut (Layer, AttentionPolicy<B>)| self.layer(*layer).is_some();
+        let attention: Vec<_> = context.layer_attention.extract_if(.., own).collect();
+        let cross: Vec<_> = context.layer_cross_attention.extract_if(.., own).collect();
+        let mut state = self.run(tokens, &[], true, hooks, |model, hooks| {
+            stage(model, state, hooks)
+        })?;
+        state.context.layer_attention.extend(attention);
+        state.context.layer_cross_attention.extend(cross);
+        Ok(state)
     }
 
     /// Runs one cached pass and keeps the layers' new states when it succeeds.
@@ -233,11 +258,6 @@ fn tokens_of_one_stack<B: Backend>(tokens: StackTokens<B>) -> CallTokens<B> {
     }
 }
 
-/// Describes the tokens of a stage, which continues `state`.
-fn tokens_of_stage<B: Backend>(state: &HiddenState<B>) -> CallTokens<B> {
-    tokens_of_one_stack(StackTokens::Stage(Box::new(state.context.clone())))
-}
-
 impl<B, M, L> StagedModel<B> for ExtendedModel<B, M, L>
 where
     B: Backend,
@@ -276,8 +296,7 @@ where
         range: Range<usize>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        let tokens = tokens_of_stage(&state);
-        self.run(tokens, &[], true, hooks, |model, hooks| {
+        self.run_stage(state, hooks, |model, state, hooks| {
             model.run_layers_with_hooks(state, range, hooks)
         })
     }
@@ -288,8 +307,7 @@ where
         state: HiddenState<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        let tokens = tokens_of_stage(&state);
-        self.run(tokens, &[], true, hooks, |model, hooks| {
+        self.run_stage(state, hooks, |model, state, hooks| {
             model.normalize_with_hooks(state, hooks)
         })
     }
@@ -413,7 +431,7 @@ where
                 .cached_activation_points()
                 .map_err(|error| match error {
                     Error::BackendCapability(reason) => Error::BackendCapability(format!(
-                        "layers added to this model run only in complete passes: {reason}"
+                        "layers added to this model do not run in cached passes, which generate text: {reason}"
                     )),
                     error => error,
                 })?;
