@@ -313,12 +313,7 @@ impl<B: Backend> ModularCausalLm<B> {
         let points = final_points(Stack::Decoder, self.spec.hidden_size);
         hooks.run(points, |hooks| {
             self.validate_execution_state(&state)?;
-            if state.normalized {
-                return Err(Error::configuration(
-                    "custom.normalize",
-                    "final normalization has already been applied",
-                ));
-            }
+            state.ensure_raw("custom.normalize")?;
             state.hidden = normalize_final(&self.final_norm, state.hidden, Stack::Decoder, hooks)?;
             state.normalized = true;
             Ok(state)

@@ -13,6 +13,7 @@
 //! | the outputs of sparse layers | each expert's matrices and the router's |
 //! | the residual stream | the sum of all branches, with the norms after them |
 //! | the logits | the last residual state, and the sum over its parts |
+//! | a logit lens after any number of blocks | the state that a staged run reached |
 //!
 //! A family that mixes up two matrices, leaves out a bias or a factor, or names another
 //! block's norm fails. Matrices alone do not give queries and keys, which are also
@@ -32,7 +33,7 @@ use burn::{
 use super::test_support::deterministic_parameters;
 use crate::{
     CausalLmInput, CausalLmOutput, Error, ForwardOptions, LogitsSelection, Result,
-    architecture::{HookedModel, ModelWeights},
+    architecture::{HookedModel, ModelWeights, StagedModel},
     feed_forward::MlpWeights,
     intervention::{AttentionPoints, Component, DynamicCapture, Hooks, Layer, Part, Point, Stack},
 };
@@ -180,14 +181,16 @@ impl<B: Backend> Run<B> {
 pub(crate) fn assert_causal_weights_explain<B, M>(model: &M, anatomy: &Anatomy<'_, B>)
 where
     B: Backend,
-    M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>> + ModelWeights<B>,
+    M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>>
+        + StagedModel<B>
+        + ModelWeights<B>,
 {
     let ids = Tensor::<B, 2, Int>::from_ints([[3, 7, 1, 11], [9, 2, 10, 4]], &Default::default());
-    let run = Run::of(model, CausalLmInput::new(ids.clone()), |output| {
-        output.logits
-    });
+    let input = CausalLmInput::new(ids.clone());
+    let run = Run::of(model, input.clone(), |output| output.logits);
     let parts = assert_stack_weights_explain(model, Stack::Decoder, &ids, &run, None, anatomy);
     assert_readout_explains(model, &run, parts);
+    assert_prefixes_read_out(model, &input, &run.logits);
     let layer = Layer::encoder(0);
     assert_refused(model, layer, "the model has no encoder");
     for result in [
@@ -202,6 +205,33 @@ where
     }
     assert!(model.embedding_matrix(Stack::Encoder).is_err());
     assert!(model.final_norm(Stack::Encoder).is_err());
+}
+
+/// Checks that a staged run can be read out after any number of blocks.
+///
+/// The state is normalized by the stage and by the readout, and both must agree. After
+/// all blocks the result is the model's `logits`.
+fn assert_prefixes_read_out<B: Backend, M: StagedModel<B> + ModelWeights<B>>(
+    model: &M,
+    input: &CausalLmInput<B>,
+    logits: &Tensor<B, 3>,
+) {
+    let readout = model.readout().expect("a vocabulary head");
+    let depth = model.num_layers();
+    for blocks in 0..=depth {
+        let state = model.embed(input.clone()).expect("an embedding");
+        let state = model.run_layers(state, 0..blocks).expect("a prefix");
+        let lens = readout.logit_lens(state.hidden.clone()).expect("a lens");
+        let state = model.normalize(state).expect("a raw state");
+        let read = readout.unembed(state.hidden.clone()).expect("logits");
+        let name = format!("the logits after {blocks} of {depth} blocks");
+        assert_same(&name, read.clone(), lens);
+        if blocks == depth {
+            assert_same(&name, read, logits.clone());
+        }
+        assert!(model.normalize(state.clone()).is_err(), "normalized twice");
+        assert!(model.run_layers(state, blocks..depth).is_err(), "not raw");
+    }
 }
 
 /// Checks everything but the logits for one stack, and returns the parts of its last residual.

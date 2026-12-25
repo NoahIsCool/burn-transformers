@@ -501,12 +501,7 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
         };
         hooks.run(final_points(stack, spec.hidden_size), |hooks| {
             self.validate_execution_state(&state, stack)?;
-            if state.normalized {
-                return Err(Error::configuration(
-                    "custom.seq2seq.normalize",
-                    "final normalization has already been applied",
-                ));
-            }
+            state.ensure_raw("custom.seq2seq.normalize")?;
             state.hidden = normalize_final(norm, state.hidden, stack, hooks)?;
             state.normalized = true;
             Ok(state)

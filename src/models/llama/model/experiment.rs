@@ -328,12 +328,7 @@ pub(crate) fn normalize_with_hooks<B: Backend, G: DecoderGraph<B>>(
 ) -> Result<HiddenState<B>> {
     hooks.run(final_points(graph).to_vec(), |hooks| {
         validate_staged_state(graph, &state)?;
-        if state.normalized {
-            return Err(Error::configuration(
-                G::LABELS.field("normalize"),
-                "final normalization has already been applied",
-            ));
-        }
+        state.ensure_raw(G::LABELS.field("normalize"))?;
         state.hidden = normalize_final(graph, state.hidden, hooks)?;
         state.normalized = true;
         Ok(state)

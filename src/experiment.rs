@@ -551,6 +551,24 @@ impl<B: Backend> HiddenState<B> {
         Ok(())
     }
 
+    /// Requires a state that the final norm has not been applied to yet.
+    ///
+    /// Any number of blocks may have run: normalizing the state after a prefix is how a
+    /// logit lens reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] naming `field` for a normalized state.
+    pub(crate) fn ensure_raw(&self, field: impl Into<String>) -> Result<()> {
+        if self.normalized {
+            return Err(Error::configuration(
+                field,
+                "final normalization has already been applied",
+            ));
+        }
+        Ok(())
+    }
+
     /// Export a normalized source representation for existing seq2seq consumers.
     pub fn into_encoder_output(self) -> Result<EncoderOutput<B>> {
         self.validate(self.hidden.dims()[2])?;
