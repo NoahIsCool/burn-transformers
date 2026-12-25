@@ -80,8 +80,10 @@ fn mismatched_factors_are_refused() {
     let matrix = |down, up| AdapterFactors::Matrix { down, up };
     let stacked = |first, second| AdapterFactors::Stacked { first, second };
     for (factors, message) in [
-        (matrix(zeros([4, 2]), zeros([3, 5])), "one nonzero rank"),
-        (matrix(zeros([4, 0]), zeros([0, 5])), "one nonzero rank"),
+        (matrix(zeros([4, 2]), zeros([3, 5])), "one rank"),
+        (matrix(zeros([4, 0]), zeros([0, 5])), "with entries"),
+        (matrix(zeros([0, 2]), zeros([2, 5])), "with entries"),
+        (matrix(zeros([4, 2]), zeros([2, 0])), "with entries"),
         (
             matrix(zeros([4, 2]), zeros([2, 5]).cast(DType::F16)),
             "one dense floating dtype",
@@ -90,10 +92,10 @@ fn mismatched_factors_are_refused() {
             stacked(stack([3, 4, 2]), stack([2, 2, 5])),
             "the same experts",
         ),
-        (
-            stacked(stack([3, 4, 2]), stack([3, 1, 5])),
-            "one nonzero rank",
-        ),
+        (stacked(stack([3, 4, 2]), stack([3, 1, 5])), "one rank"),
+        (stacked(stack([0, 4, 2]), stack([0, 2, 5])), "with entries"),
+        (stacked(stack([3, 0, 2]), stack([3, 2, 5])), "with entries"),
+        (stacked(stack([3, 4, 2]), stack([3, 2, 0])), "with entries"),
     ] {
         let mut set = AdapterSet::new("a").unwrap();
         let error = set.insert("layer.q", factors, 1.0).unwrap_err().to_string();

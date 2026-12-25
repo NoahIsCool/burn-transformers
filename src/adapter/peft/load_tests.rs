@@ -257,6 +257,17 @@ fn inconsistent_files_are_refused() {
             ],
             "convolutions",
         ),
+        // Matrices without entries.
+        (
+            rank.clone(),
+            pair(MODULE, [4, 2, 0]).to_vec(),
+            "with entries",
+        ),
+        (
+            experts.clone(),
+            pair(EXPERTS, [0, 4, 3]).to_vec(),
+            "with entries",
+        ),
         // Entries that are no numbers or no floating values.
         (
             rank.clone(),
@@ -296,6 +307,42 @@ fn inconsistent_files_are_refused() {
     ] {
         let error = loaded(options.clone(), &tensors).unwrap_err().to_string();
         assert!(error.contains(expected), "{options}: {error}");
+    }
+}
+
+/// Two small matrices are accepted exactly if they have entries and as many ranks as the
+/// options say, or that many for each of at least two stacked experts.
+#[test]
+fn every_small_shape_is_judged() {
+    let judge = |stacked: bool, rank: usize, [rows, input, output, columns]: [usize; 4]| {
+        let owner = if stacked { EXPERTS } else { MODULE };
+        let tensors = [
+            counting(&format!("{owner}.lora_A.weight"), &[rows, input], 0.0),
+            counting(&format!("{owner}.lora_B.weight"), &[output, columns], 0.0),
+        ];
+        let parameters = stacked.then_some(["experts.down_proj"]);
+        let ranks_fit = if stacked {
+            rows % rank == 0 && rows / rank >= 2
+        } else {
+            rows == rank
+        };
+        assert_eq!(
+            loaded(
+                json!({"r": rank, "target_parameters": parameters}),
+                &tensors
+            )
+            .is_ok(),
+            ranks_fit && rows == columns && input > 0 && output > 0,
+            "{owner} with rank {rank}: {rows}x{input} and {output}x{columns}"
+        );
+    };
+    let extents = [0, 1, 2, 4];
+    for index in 0..256 {
+        let shapes = [index / 64, index / 16 % 4, index / 4 % 4, index % 4].map(|i| extents[i]);
+        for rank in [1, 2] {
+            judge(false, rank, shapes);
+            judge(true, rank, shapes);
+        }
     }
 }
 
@@ -352,8 +399,11 @@ proptest! {
     fn arbitrary_folders_never_panic(
         rank in 0_usize..4,
         [rows, input, output, columns] in prop::array::uniform4(0_usize..5),
-        depths in prop::collection::vec(0_usize..3, 0..3),
-        targets in prop::collection::vec("(down_proj|gate_up_proj|weight|other)", 0..3),
+        depths in prop::sample::subsequence(vec![0_usize, 1, 2], 0..3),
+        targets in prop::sample::subsequence(
+            vec!["down_proj", "gate_up_proj", "weight", "other"],
+            0..3,
+        ),
     ) {
         let mut tensors = std::collections::BTreeMap::new();
         for depth in depths {

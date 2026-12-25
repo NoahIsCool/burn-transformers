@@ -102,7 +102,8 @@ impl<B: Backend> AdapterFactors<B> {
         }
     }
 
-    /// Checks that the factors belong together: ranks, experts, dtypes and devices.
+    /// Checks that the factors have entries and belong together: ranks, experts, dtypes
+    /// and devices.
     ///
     /// # Errors
     ///
@@ -114,7 +115,7 @@ impl<B: Backend> AdapterFactors<B> {
                 (
                     format!("[{input}, {rank}]"),
                     format!("[{up_rank}, {output}]"),
-                    rank == up_rank && rank > 0,
+                    rank == up_rank && ![input, rank, output].contains(&0),
                     [down.dtype(), up.dtype()],
                     down.device() == up.device(),
                 )
@@ -125,7 +126,9 @@ impl<B: Backend> AdapterFactors<B> {
                 (
                     format!("[{experts}, {left}, {rank}]"),
                     format!("[{other_experts}, {other_rank}, {right}]"),
-                    experts == other_experts && rank == other_rank && rank > 0,
+                    experts == other_experts
+                        && rank == other_rank
+                        && ![experts, left, rank, right].contains(&0),
                     [first.dtype(), second.dtype()],
                     first.device() == second.device(),
                 )
@@ -135,7 +138,7 @@ impl<B: Backend> AdapterFactors<B> {
         if !fits {
             return Err(Error::shape(
                 field(),
-                "two factors with the same experts and one nonzero rank",
+                "two factors with entries, the same experts and one rank",
                 format!("{left} and {right}"),
             ));
         }

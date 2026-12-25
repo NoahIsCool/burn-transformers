@@ -312,15 +312,16 @@ impl Assigned {
     }
 }
 
-/// Returns the two extents of a factor.
+/// Returns the two extents of a factor, neither of which is zero.
 fn shape_of(tensor: &TensorInventory) -> Result<[u64; 2]> {
-    tensor.shape.as_slice().try_into().map_err(|_| {
-        Error::shape(
+    match tensor.shape[..] {
+        [rows, columns] if rows > 0 && columns > 0 => Ok([rows, columns]),
+        _ => Err(Error::shape(
             format!("adapter.tensor.{}", tensor.name),
-            "a matrix; adapters of convolutions are not supported",
+            "a matrix with entries; adapters of convolutions are not supported",
             format!("{:?}", tensor.shape),
-        )
-    })
+        )),
+    }
 }
 
 /// Returns the dtype in which a factor is uploaded.
