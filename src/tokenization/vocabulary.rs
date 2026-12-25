@@ -64,7 +64,7 @@ pub(crate) fn reconcile_special_id(declared: Option<u32>, vocabulary: u32) -> Re
 /// Whether `id` indexes a row of an embedding table with `vocabulary_size` rows.
 ///
 /// Verified: exactly `id < vocabulary_size`; since every smaller ID then
-/// fits too, the tokenizer's largest ID decides the whole vocabulary.
+/// fits too, the largest of a set of IDs decides them all.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(fits =>
     ensures

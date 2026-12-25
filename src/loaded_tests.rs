@@ -51,7 +51,7 @@ fn local_source_rejects_invalid_roots_and_labels() {
     assert!(source.with_revision("bad\nrevision").is_err());
 }
 
-/// A successful model bundle cannot retain a tokenizer with out-of-range IDs.
+/// A model bundle refuses a tokenizer that gives an ordinary word an ID without an embedding row.
 #[cfg(feature = "tokenizers")]
 #[test]
 fn loaded_model_cross_validates_tokenizer_vocabulary() {

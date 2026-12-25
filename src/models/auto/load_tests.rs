@@ -2869,7 +2869,7 @@ fn nemotron_applies_pinned_accounting_only_with_complete_provenance() {
     assert!(matches!(loaded.model(), AutoCausalLm::NemotronH(_)));
 }
 
-/// A tokenizer whose IDs outrun the model vocabulary fails the bundle after a complete load.
+/// A tokenizer with ordinary words past the model vocabulary fails the bundle after a complete load.
 #[cfg(feature = "tokenizers")]
 #[test]
 fn tokenizers_beyond_the_model_vocabulary_fail_the_bundle() {
@@ -2902,4 +2902,43 @@ fn tokenizers_beyond_the_model_vocabulary_fail_the_bundle() {
         matches!(&error, Error::Tokenizer(reason) if reason.contains("tokenizer emits ID 4096")),
         "{error}"
     );
+}
+
+/// A special token without an embedding row does not stop a load, only the texts that contain it.
+///
+/// The text-only Gemma 3 270M comes with such a tokenizer: its image placeholder
+/// has the first ID past the table.
+#[cfg(feature = "tokenizers")]
+#[test]
+fn checkpoints_load_with_a_special_token_that_has_no_row() {
+    use tokenizers::{AddedToken, Tokenizer, models::wordlevel::WordLevel};
+
+    const ROWS: u32 = 96;
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_goldens/llama3");
+    let root = tempfile::tempdir().expect("temporary model root");
+    for file in ["config.json", "model.safetensors"] {
+        std::fs::copy(fixture.join(file), root.path().join(file)).unwrap();
+    }
+    let vocabulary = (0..ROWS).map(|id| (format!("w{id}"), id)).collect();
+    let model = WordLevel::builder()
+        .vocab(vocabulary)
+        .unk_token("w0".into())
+        .build()
+        .expect("word-level tokenizer");
+    let mut tokenizer = Tokenizer::new(model);
+    tokenizer.add_special_tokens(&[AddedToken::from("<image>", true)]);
+    tokenizer
+        .save(root.path().join("tokenizer.json"), false)
+        .expect("save tokenizer fixture");
+    let loaded = AutoCausalLm::<TestBackend>::load_local(
+        root.path(),
+        &AutoLoadOptions::default(),
+        &Default::default(),
+    )
+    .expect("only a text with the placeholder needs its row");
+    let tokenizer = loaded.tokenizer().expect("attached tokenizer");
+    let encode = |text| tokenizer.encode(text, &crate::EncodeOptions::default());
+    assert_eq!(encode("w95").unwrap().token_ids(), &[vec![95]]);
+    let error = encode("<image>").unwrap_err().to_string();
+    assert!(error.contains("`<image>` with ID 96"), "{error}");
 }

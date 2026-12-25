@@ -118,8 +118,12 @@ you set `load_tokenizer: false`.
 **"outside model vocabulary size"**
 
 If a text causes this, it contains a special token that the model cannot read, such as
-`<image_soft_token>` in the text-only Gemma 3 270M. Take the token out of the text. If
-loading causes it, `tokenizer.json` belongs to another model.
+`<image_soft_token>` in the text-only Gemma 3 270M. Take the token out of the text.
+
+If loading causes it, `tokenizer.json` belongs to another model, or it got new tokens,
+often one for padding, and the model was not resized for them. In the second case, set
+`load_tokenizer: false`, open the tokenizer with `LocalTokenizer::from_directory`, and
+keep the new tokens, padding included, out of your inputs.
 
 **"is not rectangular"** or **"no pad token is declared"**
 

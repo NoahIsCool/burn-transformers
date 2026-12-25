@@ -179,8 +179,32 @@ fn a_refused_text_names_the_token_that_the_model_has_no_row_for() {
         .encode_batch(&texts, &content_only(Some(1)))
         .unwrap();
     assert_eq!(encoding.token_ids(), &[vec![4], vec![5]]);
+    // A limit that keeps the token does not hide it.
+    let error = tokenizer
+        .encode_batch(&texts, &content_only(Some(2)))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("token `<image>` with ID 6"), "{error}");
     // The model never emits the ID, but decoding it still works.
     assert_eq!(tokenizer.decode(&[4, 6], false).unwrap(), "hello <image>");
+}
+
+/// A token that the post-processor adds under an ID of its own is refused by its name.
+#[test]
+fn a_refused_text_names_a_token_that_only_the_post_processor_knows() {
+    let directory = fixture_with(base_config(), |tokenizer| {
+        tokenizer.with_post_processor(Some(template("<start>", 9)));
+    });
+    let tokenizer = LocalTokenizer::from_directory(directory.path())
+        .and_then(|tokenizer| tokenizer.for_model_vocabulary(6))
+        .unwrap();
+    let encoding = tokenizer.encode("hello", &content_only(None)).unwrap();
+    assert_eq!(encoding.token_ids(), &[vec![4]]);
+    let error = tokenizer
+        .encode("hello", &EncodeOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("token `<start>` with ID 9"), "{error}");
 }
 
 /// A message in a chat cannot smuggle the token past the check either.
@@ -208,16 +232,69 @@ fn a_chat_with_a_token_outside_the_model_is_refused() {
     assert!(error.contains("token `<image>` with ID 6"), "{error}");
 }
 
+/// Begins every text with one special token.
+fn template(token: &str, id: u32) -> TemplateProcessing {
+    TemplateProcessing::builder()
+        .try_single(format!("{token} $A"))
+        .expect("template")
+        .special_tokens(vec![(token, id)])
+        .build()
+        .expect("post-processor")
+}
+
+/// Ties the tokenizer in `directory` to a model with `rows` rows, or returns the refusal.
+fn bind(directory: &TempDir, rows: usize) -> std::result::Result<(), String> {
+    LocalTokenizer::from_directory(directory.path())
+        .expect("load fixture")
+        .for_model_vocabulary(rows)
+        .map(drop)
+        .map_err(|error| error.to_string())
+}
+
+/// If every token is special and none has a role, the model may have a row for each or lack some.
+#[test]
+fn a_tokenizer_of_special_tokens_alone_fits_its_model() {
+    let words = ["<unk>", "<pad>", "<bos>", "<eos>", "hello", "world"];
+    let directory = fixture_with(serde_json::json!({}), |tokenizer| {
+        tokenizer.add_special_tokens(&words.map(|word| AddedToken::from(word, true)));
+        tokenizer.with_model(BPE::default());
+    });
+    let tokenizer = LocalTokenizer::from_directory(directory.path())
+        .and_then(|tokenizer| tokenizer.for_model_vocabulary(6))
+        .unwrap();
+    let encoding = tokenizer.encode("helloworld", &content_only(None));
+    assert_eq!(encoding.unwrap().token_ids(), &[vec![4, 5]]);
+    assert_eq!(bind(&directory, 5), Ok(()));
+}
+
+/// Tokens that the tokenizer writes by itself need a row, even if no role is declared for them.
+#[test]
+fn a_token_that_the_tokenizer_adds_itself_needs_a_row() {
+    // The post-processor begins every text with it.
+    let directory = fixture_with(serde_json::json!({}), |tokenizer| {
+        tokenizer.add_special_tokens(&[AddedToken::from("<start>", true)]);
+        tokenizer.with_post_processor(Some(template("<start>", 6)));
+    });
+    assert!(bind(&directory, 6).unwrap_err().contains("ID 6"));
+    assert_eq!(bind(&directory, 7), Ok(()));
+    // The model writes it for every word that it does not know.
+    let directory = fixture_with(serde_json::json!({}), |tokenizer| {
+        let vocabulary = [("hello".to_owned(), 0), ("<unk>".to_owned(), 1)];
+        let model = WordLevel::builder()
+            .vocab(vocabulary.into_iter().collect())
+            .unk_token("<unk>".into())
+            .build()
+            .expect("word-level model");
+        tokenizer.with_model(model);
+        tokenizer.add_special_tokens(&[AddedToken::from("<unk>", true)]);
+    });
+    assert!(bind(&directory, 1).unwrap_err().contains("ID 1"));
+    assert_eq!(bind(&directory, 2), Ok(()));
+}
+
 /// Tokens of ordinary text and special tokens with a role still need a row, as does any model.
 #[test]
 fn a_tokenizer_of_another_model_is_still_refused() {
-    let bind = |directory: &TempDir, rows| {
-        LocalTokenizer::from_directory(directory.path())
-            .unwrap()
-            .for_model_vocabulary(rows)
-            .map(drop)
-            .map_err(|error| error.to_string())
-    };
     // The vocabulary itself: `world` has ID 5.
     let directory = fixture(base_config());
     assert_eq!(bind(&directory, 6), Ok(()));

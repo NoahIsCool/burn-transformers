@@ -121,9 +121,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use serde_json::Value;
 use tokenizers::{
-    DecodeStream, PostProcessor, Tokenizer, TruncationDirection, decoders::DecoderWrapper,
-    models::ModelWrapper, normalizers::NormalizerWrapper, pre_tokenizers::PreTokenizerWrapper,
-    processors::PostProcessorWrapper,
+    DecodeStream, Encoding, Model, PostProcessor, Tokenizer, TruncationDirection,
+    decoders::DecoderWrapper, models::ModelWrapper, normalizers::NormalizerWrapper,
+    pre_tokenizers::PreTokenizerWrapper, processors::PostProcessorWrapper,
 };
 
 use crate::{
@@ -737,29 +737,42 @@ impl LocalTokenizer {
     /// be equal.
     ///
     /// The tokenizer of a [`LoadedModel`](crate::LoadedModel) follows a
-    /// narrower rule that some published checkpoints need: special tokens
-    /// without a role may lie outside, and encoding a text that contains one
-    /// fails.
+    /// narrower rule that some published checkpoints need. A special token may
+    /// lie outside if only a text that spells it out contains it, and encoding
+    /// such a text fails. Tokens that [`SpecialTokens::named`] lists still need
+    /// a row, and so do those that the tokenizer adds by itself.
     pub fn validate_model_vocabulary(&self, model_vocabulary_size: usize) -> Result<()> {
         self.check_largest_id(model_vocabulary_size, |_| true)
     }
 
     /// Ties this tokenizer to a model with `model_vocabulary_size` embedding rows.
     ///
-    /// Every token that ordinary text can produce, and every special token with
-    /// a role ([`SpecialTokens::named`]), must index a row; a tokenizer that
-    /// breaks this rule belongs to another model. Any other special token may
-    /// lie outside the table, because only a text that spells it out contains
-    /// it. From here on [`Self::encode_batch`] checks every ID and refuses such
-    /// a text, so no encoded ID can index outside the table.
+    /// A token must index a row if an encoded text can contain it without
+    /// spelling it out. These are the tokenizer model's own vocabulary with its
+    /// unknown token, added tokens that are not special, tokens that the
+    /// post-processor adds, and special tokens with a role
+    /// ([`SpecialTokens::named`]). A tokenizer that breaks this rule belongs to
+    /// another model, or got new tokens for which the model was not resized. Any
+    /// other special token may lie outside the table. From here on
+    /// [`Self::encode_batch`] checks every ID and refuses a text with such a
+    /// token, so no encoded ID can index outside the table.
     pub(crate) fn for_model_vocabulary(mut self, model_vocabulary_size: usize) -> Result<Self> {
         let added = self.tokenizer.get_added_tokens_decoder();
+        let model = self.tokenizer.get_model();
+        // An empty text receives just what the post-processor adds to every text.
+        let template = self
+            .tokenizer
+            .post_process(Encoding::default(), None, true)
+            .map_err(|error| Error::Tokenizer(format!("failed to post-process: {error}")))?;
         let has_role = |id| {
             let mut roles = self.metadata.special_tokens.named();
             roles.any(|(_, token)| token.id == id)
         };
         self.check_largest_id(model_vocabulary_size, |id| {
-            !added.get(&id).is_some_and(|token| token.special) || has_role(id)
+            !added.get(&id).is_some_and(|token| token.special)
+                || model.id_to_token(id).is_some()
+                || template.get_ids().contains(&id)
+                || has_role(id)
         })?;
         self.model_vocabulary_size = Some(model_vocabulary_size);
         Ok(self)
@@ -776,15 +789,18 @@ impl LocalTokenizer {
                 "model vocabulary size must be greater than zero".into(),
             ));
         }
-        let maximum_id = self
-            .tokenizer
-            .get_vocab(true)
-            .into_values()
-            .filter(|&id| counts(id))
-            .max()
-            .ok_or_else(|| Error::Tokenizer("tokenizer vocabulary must not be empty".into()))?;
-        // Verified: the largest ID fitting means every selected ID fits.
-        if !id_fits_vocabulary(maximum_id, model_vocabulary_size) {
+        let vocabulary = self.tokenizer.get_vocab(true);
+        if vocabulary.is_empty() {
+            return Err(Error::Tokenizer(
+                "tokenizer vocabulary must not be empty".into(),
+            ));
+        }
+        // Verified: the largest ID fitting means every selected ID fits. None is
+        // selected if all tokens are special ones without a role.
+        let maximum_id = vocabulary.into_values().filter(|&id| counts(id)).max();
+        if let Some(maximum_id) = maximum_id
+            && !id_fits_vocabulary(maximum_id, model_vocabulary_size)
+        {
             return Err(Error::Tokenizer(format!(
                 "tokenizer emits ID {maximum_id}, outside model vocabulary size {model_vocabulary_size}"
             )));
@@ -904,11 +920,12 @@ impl LocalTokenizer {
         }
         let ids = encoding.get_ids();
         // Every ID is checked, so the rule for loading only has to spot a
-        // tokenizer that belongs to another model.
+        // tokenizer that does not fit the model.
         if let Some(rows) = self.model_vocabulary_size
-            && let Some(&id) = ids.iter().find(|&&id| !id_fits_vocabulary(id, rows))
+            && let Some(position) = ids.iter().position(|&id| !id_fits_vocabulary(id, rows))
         {
-            let token = self.tokenizer.id_to_token(id).unwrap_or_default();
+            // The post-processor may add tokens that the vocabulary does not know.
+            let (token, id) = (&encoding.get_tokens()[position], ids[position]);
             return Err(Error::Tokenizer(format!(
                 "batch row {index} contains the token `{token}` with ID {id}, outside model vocabulary size {rows}"
             )));
