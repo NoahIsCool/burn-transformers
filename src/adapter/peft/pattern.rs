@@ -108,10 +108,16 @@ impl Compiler {
 /// A compiled expression over module names.
 #[derive(Clone, Debug)]
 pub(super) enum Pattern {
-    /// A path or the end of one, compared character by character.
-    Plain(PlainEnding),
-    /// Any other expression, which the engine holds alone.
-    Expression(KeyRemapper),
+    /// A path or the end of one.
+    Plain(
+        /// The characters to compare.
+        PlainEnding,
+    ),
+    /// Any other expression.
+    Expression(
+        /// The engine, which holds this expression alone.
+        KeyRemapper,
+    ),
 }
 
 impl Pattern {

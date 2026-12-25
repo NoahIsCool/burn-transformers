@@ -157,9 +157,15 @@ struct Options {
 #[serde(untagged)]
 enum OneOrMany<T> {
     /// One value.
-    One(T),
+    One(
+        /// The value itself.
+        T,
+    ),
     /// A list of values.
-    Many(Vec<T>),
+    Many(
+        /// The values in the order of the file.
+        Vec<T>,
+    ),
 }
 
 impl<T> OneOrMany<T> {
@@ -468,9 +474,17 @@ impl LayerRule {
 #[derive(Clone, Debug)]
 enum Selection {
     /// By exact names or by endings that begin after a dot.
-    Names(Vec<String>),
-    /// By an expression for the whole name, given with its source.
-    Pattern(String, Pattern),
+    Names(
+        /// The names and endings.
+        Vec<String>,
+    ),
+    /// By an expression for the whole name.
+    Pattern(
+        /// Source of the expression, which the coverage report quotes.
+        String,
+        /// The compiled expression.
+        Pattern,
+    ),
     /// By a rule that this reader cannot evaluate; a remark says why.
     Unknown,
 }

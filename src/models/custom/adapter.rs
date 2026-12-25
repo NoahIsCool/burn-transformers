@@ -17,26 +17,12 @@ use crate::{adapter::AdapterTargets, projection_tree};
 projection_tree!(ModularAttention { attention });
 projection_tree!(ModularMla { attention });
 projection_tree!(ModularDifferential { attention });
-projection_tree!(
-    enum ModularMixer {
-        Attention,
-        Mla,
-        DeltaNet,
-        Differential,
-        Mamba2,
-    }
-);
+projection_tree!(ModularMixer: Attention | Mla | DeltaNet | Differential | Mamba2);
 projection_tree!(ClampedFeedForward { projections });
 projection_tree!(ClampedExperts { experts });
 projection_tree!(
-    enum ModularFeedForward {
-        Dense,
-        MixtureOfExperts,
-        Ungated,
-        ClampedSwiGlu,
-        Absent,
-        ClampedMixtureOfExperts,
-    }
+    ModularFeedForward:
+    Dense | MixtureOfExperts | Ungated | ClampedSwiGlu | Absent | ClampedMixtureOfExperts
 );
 projection_tree!(ModularLayer {
     mixer,

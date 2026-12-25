@@ -70,9 +70,15 @@ pub struct ModulePath<'a> {
 #[derive(Clone, Copy)]
 enum Step<'a> {
     /// A named field.
-    Field(&'a str),
-    /// A position in a list of modules.
-    Index(usize),
+    Field(
+        /// Name of the field.
+        &'a str,
+    ),
+    /// An entry of a list of modules.
+    Index(
+        /// Position of the entry, counted from zero.
+        usize,
+    ),
 }
 
 impl<'a> ModulePath<'a> {
@@ -251,14 +257,14 @@ impl<B: Backend, T: ProjectionTree<B>> ProjectionTree<B> for Vec<T> {
 /// implement the trait itself, as projections, this crate's blocks, and options
 /// and vectors of either do. `Type` takes one parameter, the Burn backend.
 ///
-/// `projection_tree!(enum Type { Variant, .. })` does the same for an enum whose
-/// variants hold one module each. The name of the variant becomes part of the path.
+/// `projection_tree!(Type: Variant | ..)` does the same for an enum whose variants hold
+/// one module each. The name of the variant becomes part of the path.
 ///
 /// List every field that holds a projection. A forgotten one could not be adapted:
 /// attaching an adapter to it reports an unknown module.
 #[macro_export]
 macro_rules! projection_tree {
-    (enum $module:ident { $($variant:ident),* $(,)? }) => {
+    ($module:ident: $($variant:ident)|+) => {
         impl<B: ::burn::tensor::backend::Backend> $crate::adapter::ProjectionTree<B>
             for $module<B>
         {

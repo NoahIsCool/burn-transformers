@@ -467,9 +467,10 @@ fn the_t5_encoder_can_be_adapted_alone() {
     assert_eq!(encoder.attach(&set).unwrap().projections, names.len());
 }
 
-/// Training with a frozen base model.
 #[cfg(feature = "autodiff")]
 mod training {
+    //! Training with a frozen base model.
+
     use burn::{
         backend::Autodiff,
         module::{Module, ModuleVisitor, Param},

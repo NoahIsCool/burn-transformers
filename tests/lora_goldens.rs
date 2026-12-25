@@ -278,13 +278,25 @@ impl Case {
 /// A base model of any case.
 enum Model {
     /// A family that loads automatically.
-    Causal(Box<AutoCausalLm<B>>),
+    Causal(
+        /// The model of the detected family.
+        Box<AutoCausalLm<B>>,
+    ),
     /// An encoder-decoder that loads automatically.
-    Seq2Seq(Box<AutoSeq2SeqLm<B>>),
+    Seq2Seq(
+        /// The model of the detected family.
+        Box<AutoSeq2SeqLm<B>>,
+    ),
     /// GPT-2, which has a stateless graph only.
-    Gpt2(Box<Gpt2ForCausalLm<B>>),
+    Gpt2(
+        /// The model.
+        Box<Gpt2ForCausalLm<B>>,
+    ),
     /// GPT-NeoX, likewise.
-    GptNeoX(Box<GptNeoXForCausalLm<B>>),
+    GptNeoX(
+        /// The model.
+        Box<GptNeoXForCausalLm<B>>,
+    ),
 }
 
 impl Model {
@@ -511,7 +523,7 @@ macro_rules! cases {
         /// F32 logits against PEFT's.
         mod single {
             $(
-                #[doc = concat!("The adapters of `", $name, "` give PEFT's logits.")]
+                /// The adapters of one fixture give PEFT's logits.
                 #[test]
                 fn $test() {
                     super::check_f32($name);
@@ -522,7 +534,7 @@ macro_rules! cases {
         /// BF16 logits against the envelope of the official evaluations.
         mod brain {
             $(
-                #[doc = concat!("The adapters of `", $name, "` round as PEFT's do in BF16.")]
+                /// The adapters of one fixture round as PEFT's do in BF16.
                 #[test]
                 fn $test() {
                     super::check_half($name, super::TensorDType::BF16);
@@ -533,7 +545,7 @@ macro_rules! cases {
         /// F16 logits against the envelope of the official evaluations.
         mod half {
             $($(
-                #[doc = concat!("The adapters of `", $name, "` round as PEFT's do in F16.")]
+                /// The adapters of one fixture round as PEFT's do in F16.
                 #[test]
                 fn $test() {
                     super::check_half($name, super::TensorDType::$f16);
