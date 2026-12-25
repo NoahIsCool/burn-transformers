@@ -292,29 +292,47 @@ fn an_unmerged_adapter_acts_in_every_row() {
     assert!(change > 1e-2, "{change}");
 }
 
-/// A sum beyond the range of F16 is found before any weight changes.
+/// A scale or a sum beyond the range of the numbers is found before any weight changes.
+///
+/// Without the checks, the product with an infinite scale fills the weights with NaN.
 #[test]
 fn an_overflowing_merge_changes_nothing() {
-    let mut model = adapted(DType::F16);
-    let mut set = AdapterSet::new("large").unwrap();
-    let factors = AdapterFactors::Matrix {
-        down: matrix(5, 1, 0.1),
-        up: matrix(1, 4, 0.2),
-    };
-    set.insert("layers.1", factors, 1e6).unwrap();
-    let factors = AdapterFactors::Matrix {
-        down: matrix(6, 1, 0.1),
-        up: matrix(1, 5, 0.2),
-    };
-    set.insert("layers.0", factors, 1.0).unwrap();
-    model.attach(&set).unwrap();
-    let before = stored(&model);
-    let error = model.merge("large", BaseWeights::Discard).unwrap_err();
-    let error = error.to_string();
-    assert!(error.contains("layers.1"), "{error}");
-    assert!(error.contains("overflows"), "{error}");
-    assert_eq!(stored(&model), before);
-    assert_eq!(model.adapters().unwrap().len(), 2);
+    let sum = "merging into layers.1 gives entries that are not finite";
+    for (dtype, scale, strength, expected) in [
+        // Finite in F32, but not after rounding to the dtype of the weight.
+        (DType::F16, 1e6, 1.0, sum),
+        (DType::BF16, 1.7e38, 1.0, sum),
+        // The scale itself has no F32 number, or no number at all.
+        (DType::F16, 1e39, 1.0, "adapter.large.scale"),
+        (DType::BF16, 1e39, 1.0, "adapter.large.scale"),
+        (DType::F32, 1e39, 1.0, "adapter.large.scale"),
+        (DType::F32, 1.0, 1e39, "adapter.large.scale"),
+        (DType::F64, 1e300, 1e300, "adapter.large.scale"),
+        // The scale fits, but its product with the factors does not.
+        (DType::F32, 2e38, 1.0, sum),
+        (DType::F64, 1e308, 1.0, sum),
+    ] {
+        let mut model = adapted(dtype);
+        let mut set = AdapterSet::new("large").unwrap();
+        // Every entry of `D U` is two.
+        for (module, [input, output], scale) in
+            [("layers.0", [6, 5], 1e-3), ("layers.1", [5, 4], scale)]
+        {
+            let factors = AdapterFactors::Matrix {
+                down: Tensor::ones([input, 2], &Default::default()),
+                up: Tensor::ones([2, output], &Default::default()),
+            };
+            set.insert(module, factors, scale).unwrap();
+        }
+        model.attach(&set).unwrap();
+        model.set_scale("large", strength).unwrap();
+        let before = stored(&model);
+        let error = model.merge("large", BaseWeights::Discard).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains(expected), "{dtype:?} {scale}: {error}");
+        assert_eq!(stored(&model), before, "{dtype:?} {scale}");
+        assert_eq!(model.adapters().unwrap().len(), 2);
+    }
 }
 
 /// Unmerging is refused where it would add an adapter twice or change foreign weights.

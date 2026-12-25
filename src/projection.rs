@@ -319,32 +319,36 @@ impl<'a, B: Backend> ProjectionRef<'a, B> {
         shape: &[usize],
         output: usize,
     ) -> Result<()> {
-        self.fit_adapters(&activations.device(), shape, output)?;
+        let dtype = activations.dtype();
+        self.fit_adapters(&activations.device(), dtype, shape, output)?;
         for adapter in self.active_adapters() {
-            adapter.validate_dtype(activations.dtype())?;
+            adapter.validate_dtype(dtype)?;
         }
         Ok(())
     }
 
     /// Checks every active adapter against activations of `shape` on `device`.
     ///
-    /// Unlike [`Self::validate_adapters`] this accepts factors of any float dtype,
-    /// for callers that convert them.
+    /// `dtype` is the one in which the caller evaluates the terms. Unlike
+    /// [`Self::validate_adapters`] this accepts factors of any float dtype, for
+    /// callers that convert them.
     ///
     /// # Errors
     ///
-    /// Returns an error naming the adapter for a non-finite multiplier, a shape
-    /// that does not fit `[input, output]`, another device, or scales per row that
-    /// do not describe the rows of these activations.
+    /// Returns an error naming the adapter for a multiplier that is not finite in
+    /// `dtype`, a shape that does not fit `[input, output]`, another device, or
+    /// scales per row that do not describe the rows of these activations.
     pub(crate) fn fit_adapters(
         &self,
         device: &B::Device,
+        dtype: DType,
         shape: &[usize],
         output: usize,
     ) -> Result<()> {
         for adapter in self.active_adapters() {
             let input = shape.last().copied().unwrap_or_default();
             adapter.validate([input, output], device)?;
+            adapter.validate_range(dtype)?;
             adapter.validate_rows(InputRows::of(shape))?;
         }
         Ok(())
@@ -376,6 +380,7 @@ impl<'a, B: Backend> ProjectionRef<'a, B> {
                 )));
             }
             adapter.validate(merged.dims(), &merged.device())?;
+            adapter.validate_range(merged.dtype())?;
             adapter.require_uniform()?;
             let delta = adapter.delta(merged.dtype());
             merged = merged + delta;

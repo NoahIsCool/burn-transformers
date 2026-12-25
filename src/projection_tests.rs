@@ -188,7 +188,7 @@ fn misfitting_adapters_are_contextual_errors() {
     }
     // The last column tells whether the effective weight fails in the same way; it
     // converts dtypes instead of rejecting them.
-    let cases: [(Damage, &str, bool); 7] = [
+    let cases: [(Damage, &str, bool); 8] = [
         (
             |style| style.down = Param::from_tensor(matrix(7, 2, 0.0)),
             "shape mismatch for adapter.style.down: expected [6, nonzero_rank], found [7, 2]",
@@ -212,6 +212,11 @@ fn misfitting_adapters_are_contextual_errors() {
         (
             |style| style.scale = f64::NAN,
             "invalid configuration at adapter.style.scale: must be finite, found NaN",
+            true,
+        ),
+        (
+            |style| style.strength = 1e39,
+            "invalid configuration at adapter.style.scale: the product 5e38 with the strength overflows F32",
             true,
         ),
         (

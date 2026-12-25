@@ -188,6 +188,10 @@ fn absorbed_attention_includes_expansion_adapters() {
     let change = (actual.hidden_state - absorbed(&plain).unwrap().hidden_state).abs();
     assert!(change.max().into_scalar() > 1e-2);
 
+    // A scale beyond F32 would turn into infinity.
+    mla.kv_b_proj.adapters[1].scale = 1e39;
+    let error = absorbed(&mla).unwrap_err().to_string();
+    assert!(error.contains("adapter.tone.scale"), "{error}");
     mla.kv_b_proj.adapters[1].up = Param::from_tensor(Tensor::zeros([1, 13], &device));
     let error = absorbed(&mla).unwrap_err();
     assert!(matches!(error, Error::Shape { tensor, .. } if tensor == "adapter.tone.up"));

@@ -974,6 +974,7 @@ impl<B: Backend> MultiLatentAttention<B> {
         let expansion = ProjectionRef::from(&self.kv_b_proj);
         expansion.fit_adapters(
             &all_latents.device(),
+            all_latents.dtype(),
             &[batch, key_sequence, rank],
             heads * per_head,
         )?;

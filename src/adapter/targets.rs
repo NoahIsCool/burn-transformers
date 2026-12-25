@@ -308,7 +308,8 @@ pub trait AdapterTargets<B: Backend>: ProjectionTree<B> {
     ///
     /// Returns an error if no such adapter is attached, if it adapts a packed Q4/Q8
     /// weight, which would have to be quantized again, if its rows have scales of
-    /// their own, or if a merged weight overflows F16.
+    /// their own, or if its scale or a merged weight is too large for the dtype. The
+    /// model is then unchanged.
     fn merge(&mut self, name: &str, base: BaseWeights) -> Result<MergedAdapter<B>> {
         merge::merge(self, name, base)
     }
