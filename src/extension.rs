@@ -445,12 +445,13 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
     }
 }
 
-// Adding layers.
+// Adding layers. Each method asks for a layer itself, so that the compiler explains what
+// another type lacks. A bound of the whole block would make the method seem to be missing.
 impl<B, M, L> ExtendedModel<B, M, L>
 where
     B: Backend,
     M: HookedModel<B> + Module<B> + ModuleDisplay,
-    L: SequenceLayer<Backend = B>,
+    L: Module<B>,
 {
     /// Runs `layer` after an activation and lets the model continue with its result.
     ///
@@ -463,7 +464,10 @@ where
     /// Returns [`Error::Configuration`] for a point that this model does not emit
     /// or that does not hold one state per token, and for a layer whose own points
     /// are not named after its address.
-    pub fn insert(&mut self, point: Point<3>, layer: L) -> Result<Layer> {
+    pub fn insert(&mut self, point: Point<3>, layer: L) -> Result<Layer>
+    where
+        L: SequenceLayer<Backend = B>,
+    {
         let point = point.info();
         if !matches!(point.axes.as_slice(), [Axis::Batch, Axis::Token, _]) {
             return Err(Error::configuration(
@@ -503,7 +507,10 @@ where
     /// offer, when a layer added earlier runs inside the component and would
     /// never run again, and for a layer whose own points are not named after its
     /// address.
-    pub fn replace(&mut self, component: Component, layer: L) -> Result<Layer> {
+    pub fn replace(&mut self, component: Component, layer: L) -> Result<Layer>
+    where
+        L: SequenceLayer<Backend = B>,
+    {
         self.check_offered(component)?;
         let added = self.all_layers();
         if let Some(inner) = added
@@ -536,11 +543,22 @@ where
     ///
     /// Returns [`Error::Configuration`] for a component that this model does not
     /// offer, and for a layer whose own points are not named after its address.
-    pub fn wrap(&mut self, component: Component, layer: L) -> Result<Layer> {
+    pub fn wrap(&mut self, component: Component, layer: L) -> Result<Layer>
+    where
+        L: SequenceLayer<Backend = B>,
+    {
         self.check_offered(component)?;
         self.add(component.layer().stack(), Place::Wrapping(component), layer)
     }
+}
 
+// Places, addresses, and the catalog.
+impl<B, M, L> ExtendedModel<B, M, L>
+where
+    B: Backend,
+    M: HookedModel<B> + Module<B> + ModuleDisplay,
+    L: SequenceLayer<Backend = B>,
+{
     /// Requires that the model runs `component` where layers can take it over.
     fn check_offered(&self, component: Component) -> Result<()> {
         if self.offered_components()?.contains(&component) {
