@@ -350,9 +350,18 @@ fn assert_inserted_layers_equal_edits<M>(
         if !matches!(point.axes.as_slice(), [Axis::Batch, Axis::Token, _]) {
             continue;
         }
-        places += 1;
         let context = format!("{name}: {}", point.name);
+        let read_only = point.is_read_only();
         let place = Point::<3>::try_from(point).unwrap();
+        if read_only {
+            // The model derives these numbers and never reads them.
+            assert!(
+                extendable(model.clone()).insert(place, BEND).is_err(),
+                "{context}"
+            );
+            continue;
+        }
+        places += 1;
         let mut hooks = Hooks::new();
         hooks.edit(&place, bend);
         let expected = model.forward_with_hooks(input(), &options, &mut hooks);

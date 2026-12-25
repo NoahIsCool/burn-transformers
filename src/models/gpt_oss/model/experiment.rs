@@ -9,18 +9,19 @@
 //! per layer l: residual.pre, attention.input, attention.{query, key, value},
 //!              [attention.{scores, pattern} under eager attention],
 //!              attention.head_context, attention.output, mlp.input,
-//!              mlp.router_logits, mlp.router_weights, mlp.output, residual.post
+//!              mlp.router_logits, mlp.expert_ids, mlp.router_weights,
+//!              mlp.expert_neurons, mlp.expert_outputs, mlp.output, residual.post
 //! decoder.final_norm
 //! ```
 //!
 //! Queries and keys are observed after rotation; keys and values keep their
 //! native KV heads. Under eager attention the pattern excludes the dropped
-//! sink column, so its rows sum to `1 - p_sink`. The router points are the
-//! same `mlp.router_logits` (`[batch, token, E]`, before top-k: edits change
-//! which experts run) and `mlp.router_weights` (`[batch, token, K]` F32
-//! mixture weights of the selected experts) that Qwen3-MoE exposes. With
-//! padding, every point carries a validity mask so padded entries read as
-//! zero and edits cannot revive them.
+//! sink column, so its rows sum to `1 - p_sink`. The points between
+//! `mlp.input` and `mlp.output` are those of every sparse layer (see
+//! [`Layer::router_logits`]). Edits of the `[batch, token, E]` scores change
+//! which experts run; the neurons are the outputs of the clamped unit. With
+//! padding, entries of padded columns read zero at every point, and edits
+//! cannot revive them.
 //!
 //! Staged execution exchanges [`HiddenState`] values: `embed` validates the
 //! input once and records positions, the evaluated rotary context, and the

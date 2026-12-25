@@ -39,11 +39,13 @@ use crate::{
     attention::{GroupedQueryAttention, GroupedQueryAttentionConfig, padding_attention_mask},
     experiment::AttentionPolicy,
     feed_forward::{DenseFeedForward, DenseFeedForwardConfig},
-    intervention::{Hooks, Layer, Point, Stack},
+    intervention::{Hooks, Layer, Point, PointInfo, Stack},
     moe::{
         ExpertSelection, GroupLimitedSelection, GroupScore, PrunedExpertScore,
         RenormalizationDenominator, RoutedExpertPrecision, RouterConfig, RouterProjectionPrecision,
         RouterScoring, RoutingPolicy, ScoringOrder, deterministic_top_k, dispatch_routed_experts,
+        experts::DenseExperts,
+        hooks::{MoeHooks, branches, route, sparse_points},
         router_logits,
     },
     normalization::{RmsNorm, RmsNormConfig, RmsNormRootMode},
@@ -384,6 +386,49 @@ impl<B: Backend> NemotronHMoe<B> {
     /// contextual `moe.router_scores` shape error naming the first token whose
     /// router scores or weights are not finite.
     pub fn forward(&self, input: Tensor<B, 3>) -> Result<NemotronHMoeOutput<B>> {
+        self.forward_inner(input, None)
+    }
+
+    /// Lists the points of [`Self::forward_with_hooks`] for `layer`, in emission order.
+    ///
+    /// They are the router's scores, the experts that it chooses, their weights,
+    /// neurons, and weighted outputs, then the routed and the shared branch (see
+    /// [`Layer::router_logits`]).
+    #[must_use]
+    pub fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        sparse_points(layer, true)
+    }
+
+    /// Evaluates the block like [`Self::forward`] while emitting the points of `layer`.
+    ///
+    /// `token_mask` marks the tokens of `input`; at the others, which are padding, the
+    /// points of the experts read zero and take no edit. With a latent space the
+    /// experts' outputs `o` are in it, and [`Layer::routed_output`] is
+    /// `(sum_j o_j) W_fc2`, in the residual width. Call inside the caller's
+    /// [`Hooks::run`] scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward`] and of [`Hooks::apply`], and a shape error
+    /// for a mask of another shape than `[batch, sequence]`.
+    pub fn forward_with_hooks(
+        &self,
+        input: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
+        layer: Layer,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<NemotronHMoeOutput<B>> {
+        let [batch, sequence, _] = input.dims();
+        let mut hooks = MoeHooks::new(hooks, layer, [batch, sequence], token_mask)?;
+        self.forward_inner(input, Some(&mut hooks))
+    }
+
+    /// Flattens the tokens, evaluates them, and restores `[batch, sequence, ..]`.
+    fn forward_inner(
+        &self,
+        input: Tensor<B, 3>,
+        hooks: Option<&mut MoeHooks<'_, '_, B>>,
+    ) -> Result<NemotronHMoeOutput<B>> {
         let [batch, sequence, hidden] = input.dims();
         if batch == 0 || sequence == 0 || hidden != self.hidden_size {
             return Err(Error::shape(
@@ -395,7 +440,7 @@ impl<B: Backend> NemotronHMoe<B> {
         let tokens = batch.checked_mul(sequence).ok_or_else(|| {
             Error::configuration("nemotron_h.moe", "batch * sequence overflows usize")
         })?;
-        let output = self.forward_tokens(input.reshape([tokens, hidden]))?;
+        let output = self.evaluate(input.reshape([tokens, hidden]), hooks)?;
         let k = self.experts_per_token;
         Ok(NemotronHMoeOutput {
             hidden_state: output.hidden_state.reshape([batch, sequence, hidden]),
@@ -414,6 +459,15 @@ impl<B: Backend> NemotronHMoe<B> {
     /// Stateful execution uses this directly on packed valid tokens so padded
     /// batch slots never reach the router or an expert.
     pub(crate) fn forward_tokens(&self, flat: Tensor<B, 2>) -> Result<NemotronHFlatMoeOutput<B>> {
+        self.evaluate(flat, None)
+    }
+
+    /// Routes `[tokens, hidden]` states and adds the routed and the shared branch.
+    fn evaluate(
+        &self,
+        flat: Tensor<B, 2>,
+        mut hooks: Option<&mut MoeHooks<'_, '_, B>>,
+    ) -> Result<NemotronHFlatMoeOutput<B>> {
         let [tokens, hidden] = flat.dims();
         if tokens == 0 || hidden != self.hidden_size {
             return Err(Error::shape(
@@ -424,7 +478,8 @@ impl<B: Backend> NemotronHMoe<B> {
         }
         let config = self.router_config();
         let router_logits = router_logits(flat.clone(), &self.router, config.policy.projection)?;
-        let decision = config.route(router_logits.clone(), Some(self.correction_bias.val()))?;
+        let bias = Some(self.correction_bias.val());
+        let (router_logits, decision) = route(hooks.as_deref_mut(), &config, router_logits, bias)?;
         let routed_input = match &self.fc1_latent_proj {
             Some(projection) => operations::linear(flat.clone(), projection)?,
             None => flat.clone(),
@@ -435,9 +490,9 @@ impl<B: Backend> NemotronHMoe<B> {
             decision.weights.clone(),
             decision.experts.clone(),
             Some(decision.non_finite_tokens),
-            self.routed.len(),
+            &DenseExperts(&self.routed),
             RoutedExpertPrecision::uniform(DType::F32),
-            |expert, rows| self.routed[expert].forward(rows),
+            hooks.as_deref_mut(),
         )?;
         let routed_output = dispatch.hidden_state.cast(routed_dtype);
         let routed_output = match &self.fc2_latent_proj {
@@ -445,6 +500,7 @@ impl<B: Backend> NemotronHMoe<B> {
             None => routed_output,
         };
         let shared = self.shared.forward(flat)?;
+        let [routed_output, shared] = branches(hooks, routed_output, shared)?;
         Ok(NemotronHFlatMoeOutput {
             hidden_state: routed_output + shared,
             router_logits,
@@ -621,11 +677,17 @@ impl<B: Backend> NemotronHBlock<B> {
         let (mixed, routed) = match self.mixer()? {
             BlockMixer::Mamba2(mamba) => {
                 let normalized = emit(hooks.as_deref_mut(), layer.mixer_input(), normalized)?;
-                let mixed = mamba.forward(
-                    normalized,
-                    context.token_mask,
-                    NemotronMamba2Mode::ChunkedPrefill,
-                )?;
+                let (mask, mode) = (context.token_mask, NemotronMamba2Mode::ChunkedPrefill);
+                let mixed = match hooks.as_deref_mut() {
+                    Some(hooks) => mamba.forward_with_hooks(
+                        normalized,
+                        mask,
+                        mode,
+                        layer.recurrence(),
+                        hooks,
+                    )?,
+                    None => mamba.forward(normalized, mask, mode)?,
+                };
                 (
                     emit(hooks.as_deref_mut(), layer.mixer_output(), mixed)?,
                     None,
@@ -677,7 +739,12 @@ impl<B: Backend> NemotronHBlock<B> {
             }
             BlockMixer::Moe(moe) => {
                 let normalized = emit(hooks.as_deref_mut(), layer.mlp_input(), normalized)?;
-                let output = moe.forward(normalized)?;
+                let output = match hooks.as_deref_mut() {
+                    Some(hooks) => {
+                        moe.forward_with_hooks(normalized, context.token_mask, layer, hooks)?
+                    }
+                    None => moe.forward(normalized)?,
+                };
                 let mixed = emit(
                     hooks.as_deref_mut(),
                     layer.mlp_output(),

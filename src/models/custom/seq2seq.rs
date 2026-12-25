@@ -178,9 +178,10 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
 
     /// Lists executable activation points from both independently identified stacks.
     ///
-    /// Dense MLPs expose both factors of their neurons and the neurons themselves; MoE exposes
-    /// only MLP input/output. Cross-attention points belong to decoder layers and surround the
-    /// source-reading branch. All residual points use `[batch, token, hidden]` axes. See
+    /// Dense MLPs expose both factors of their neurons and the neurons themselves. MoE exposes
+    /// its router and every selected expert instead, and a recurrent mixer its recurrence
+    /// ([`Layer::recurrence`]). Cross-attention points belong to decoder layers and surround
+    /// the source-reading branch. All residual points use `[batch, token, hidden]` axes. See
     /// [`ModularLayer::activation_points`].
     pub fn activation_points(&self) -> Vec<PointInfo> {
         let mut points = self.encoder_activation_points();

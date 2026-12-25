@@ -109,7 +109,8 @@
 //! latch. The crate-internal `depthwise_conv1d` evaluates that single column
 //! on inference Flex in F32 as one elementwise product and one sequential
 //! middle-axis sum, which reproduces the Flex kernel's accumulation order bit
-//! for bit; every other case is Burn's `conv1d`.
+//! for bit; every other case is Burn's `conv1d`. On autodiff backends it also
+//! keeps the gradient of that column from being misread on CubeCL.
 //!
 //! # Adding a dimension
 //!
@@ -528,6 +529,14 @@ fn region_runs<const D: usize>(
 /// for bit the same (tested); this is not a reassociated sum. F16 and BF16
 /// keep `conv1d`, whose per-tap rounding the F32-accumulating reduction would
 /// not reproduce.
+///
+/// On autodiff backends a single output column is also summed over its own
+/// axis. This changes no number, but makes its gradient a new, dense tensor.
+/// Burn 0.21's backward pass appends a unit axis to the gradient of the
+/// output, `[batch, channels, 1]`. If that is a view, as behind a `swap_dims`,
+/// it loses its strides on CubeCL backends, because it already ends in one
+/// element (see `delta_net::trailing_unit_axis`), and the input of a one-token
+/// text received a wrong gradient.
 pub(crate) fn depthwise_conv1d<B: Backend>(
     input: Tensor<B, 3>,
     weight: Tensor<B, 3>,
@@ -547,7 +556,13 @@ pub(crate) fn depthwise_conv1d<B: Backend>(
             .is_none_or(|bias| bias.dtype() == DType::F32 && bias.dims() == [channels])
         && is_inference_flex::<B>(&input.device());
     if !single_column {
-        return conv1d(input, weight, bias, ConvOptions::new([1], [0], [1], groups));
+        let differentiable = B::ad_enabled(&input.device());
+        let output = conv1d(input, weight, bias, ConvOptions::new([1], [0], [1], groups));
+        return if differentiable && width == kernel {
+            output.sum_dim(2)
+        } else {
+            output
+        };
     }
     let taps = channels * kernel;
     let products = input.reshape([batch, taps]) * weight.reshape([1, taps]);

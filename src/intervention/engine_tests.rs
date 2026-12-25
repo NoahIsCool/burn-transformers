@@ -1190,6 +1190,46 @@ fn an_edit_counts_only_where_it_applies() {
     assert_eq!(*edited.borrow(), [false, true, false]);
 }
 
+/// A derived value can be read like any activation, but nothing can be written to it.
+#[test]
+fn read_only_points_are_measured_and_never_changed() {
+    /// Why the summary takes no edits.
+    const REASON: &str = "the summary follows from the hidden states; edit those";
+    let run = |hooks: &mut Hooks<'_, Cpu>| {
+        hooks.run(catalog(), |hooks| {
+            hooks.apply_read_only(summary(), tensor(vec![3.0, 4.0], [1, 2]), REASON)
+        })
+    };
+    let seen = RefCell::new(Vec::new());
+    let mut hooks = Hooks::<Cpu>::new();
+    let all = hooks.capture(summary());
+    let last = hooks.capture(summary().channels(1..));
+    hooks.observe(summary(), |x| seen.borrow_mut().extend(read(x)));
+    run(&mut hooks).unwrap();
+    assert_eq!(read(hooks.get(&all).unwrap()), [3.0, 4.0]);
+    assert_eq!(read(hooks.get(&last).unwrap()), [4.0]);
+    drop(hooks);
+    assert_eq!(seen.into_inner(), [3.0, 4.0]);
+
+    let refused = |register: &dyn Fn(&mut Hooks<'_, Cpu>)| {
+        let mut hooks = Hooks::<Cpu>::new();
+        register(&mut hooks);
+        match run(&mut hooks) {
+            Err(Error::Intervention { point, reason, .. }) => {
+                assert_eq!((point.as_str(), reason.as_str()), ("toy.summary", REASON));
+            }
+            other => panic!("expected an intervention error, found {other:?}"),
+        }
+    };
+    refused(&|hooks| hooks.edit(summary(), |_| panic!("no edit may run")));
+    refused(&|hooks| hooks.replace(summary(), tensor(vec![0.0; 2], [1, 2])));
+
+    // Without a request nothing happens, so a kernel may call it outside a scope.
+    Hooks::<Cpu>::new()
+        .apply_read_only(summary(), tensor(vec![0.0; 2], [1, 2]), REASON)
+        .unwrap();
+}
+
 /// A replacement must cover the tokens that its passes ask for.
 #[test]
 fn replacements_must_cover_the_selection() {

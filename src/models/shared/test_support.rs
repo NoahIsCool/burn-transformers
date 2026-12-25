@@ -6,6 +6,9 @@
 //! call, with that point's [`Error::Intervention`]. The modular custom models
 //! and the T5, GPT-2, GPT-NeoX, Llama, Gemma, and gpt-oss unit tests use them.
 //!
+//! [`checkpoint_in_f32`] loads a published checkpoint for the ignored tests that
+//! compare its layers with an F64 evaluation of the equations.
+//!
 //! [`deterministic_parameters`] gives a randomly initialized model weights
 //! that do not depend on Burn's random number generator. Burn Flex keeps one
 //! process-wide generator and draws a parameter lazily, on its first read, so
@@ -23,13 +26,31 @@ use burn::{
 };
 
 use crate::{
-    CausalLmInput, Error, Result,
+    AutoCausalLm, AutoLoadOptions, CausalLmInput, Error, Result,
     architecture::{StagedModel, TokenMask},
+    checkpoint::{DTypePolicy, LoadOptions, TensorDType},
     intervention::{Hooks, Point, PointInfo},
 };
 
 /// CPU Flex backend with F32 activations and portable I32 indices.
 pub(super) type TestBackend = Flex<f32, i32>;
+
+/// Loads the local checkpoint that an environment variable names, with F32 weights.
+pub(crate) fn checkpoint_in_f32(variable: &str) -> AutoCausalLm<TestBackend> {
+    let root = std::env::var_os(variable)
+        .unwrap_or_else(|| panic!("{variable} must name the folder of a checkpoint"));
+    let options = AutoLoadOptions {
+        checkpoint: LoadOptions {
+            dtype_policy: DTypePolicy::Cast(TensorDType::F32),
+            ..LoadOptions::default()
+        },
+        load_tokenizer: false,
+        ..AutoLoadOptions::default()
+    };
+    AutoCausalLm::load_local(root, &options, &Default::default())
+        .unwrap()
+        .into_model()
+}
 
 /// Asserts that two errors have the same variant and the same rendered message.
 pub(super) fn assert_same_error(actual: Error, expected: Error) {
@@ -92,7 +113,7 @@ pub(super) fn mask<const R: usize, const C: usize>(
 }
 
 /// Builds a token mask from a row-major host vector.
-pub(super) fn mask_from_rows(rows: &[Vec<bool>]) -> TokenMask<TestBackend> {
+pub(crate) fn mask_from_rows<B: Backend>(rows: &[Vec<bool>]) -> TokenMask<B> {
     let batch = rows.len();
     let sequence = rows.first().map_or(0, Vec::len);
     let values = rows.iter().flatten().copied().collect::<Vec<_>>();
@@ -104,7 +125,7 @@ pub(super) fn mask_from_rows(rows: &[Vec<bool>]) -> TokenMask<TestBackend> {
 }
 
 /// Reads a float tensor into row-major host values.
-pub(super) fn floats<const D: usize>(tensor: Tensor<TestBackend, D>) -> Vec<f32> {
+pub(crate) fn floats<const D: usize>(tensor: Tensor<TestBackend, D>) -> Vec<f32> {
     tensor.into_data().to_vec::<f32>().expect("f32 tensor data")
 }
 
@@ -143,12 +164,34 @@ pub(crate) fn register_failing_edit<B: Backend>(hooks: &mut Hooks<'_, B>, point:
     }
 }
 
+/// Registers an edit that halves everything a point of one layer shows at one token.
+///
+/// # Panics
+///
+/// Panics for a rank other than three and four, which the points of experts and recurrences have.
+pub(crate) fn halve_token<B: Backend>(hooks: &mut Hooks<'_, B>, point: &PointInfo, token: usize) {
+    /// Installs the edit at a point of known rank `D`.
+    fn typed<B: Backend, const D: usize>(
+        hooks: &mut Hooks<'_, B>,
+        point: &PointInfo,
+        token: usize,
+    ) {
+        let point = Point::<D>::try_from(point.clone()).expect("catalog point has this rank");
+        hooks.edit(point.token(token), |shown| shown * 0.5);
+    }
+    match point.rank() {
+        3 => typed::<B, 3>(hooks, point, token),
+        4 => typed::<B, 4>(hooks, point, token),
+        rank => panic!("{} has rank {rank}", point.name),
+    }
+}
+
 /// Asserts that a failing edit at each of `points` aborts `run` at that point.
 ///
 /// For every point, a fresh [`Hooks`] holds exactly one edit whose callback
 /// fails; `run` must then return [`Error::Intervention`] naming that point,
 /// with the callback's error as its cause. Points whose edits the hook
-/// machinery rejects by design (derived sink probabilities) must still fail
+/// machinery rejects by design ([`PointInfo::is_read_only`]) must still fail
 /// at that point. Running every catalog point proves that each family's
 /// emission sites propagate user failures instead of dropping or remapping
 /// them, whichever block, branch, or stack emitted the point.
@@ -168,7 +211,7 @@ pub(crate) fn assert_edit_failures_propagate<B: Backend, T>(
             }) => {
                 assert_eq!(failed, point.name, "{reason}");
                 assert!(
-                    reason.contains(EDIT_FAILURE) || point.name.ends_with("sink_probability"),
+                    reason.contains(EDIT_FAILURE) || point.is_read_only(),
                     "{}: {reason}",
                     point.name
                 );

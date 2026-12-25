@@ -80,7 +80,7 @@ use burn::tensor::{Bool, DType, Tensor, backend::Backend};
 
 use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions,
-    LogitsSelection, Result,
+    LogitsSelection, Result, TokenMask,
     architecture::DecodeState as ArchitectureDecodeState,
     attention::{AttentionConnectivity, AttentionProjection, GroupedQueryAttention},
     cache::{
@@ -508,6 +508,11 @@ impl<B: Backend> LayerKeys<B> for CachedKeys<'_, B> {
     /// Returns the block's rotary tables.
     fn angles(&self) -> &RotaryAngles<B> {
         &self.angles
+    }
+
+    /// Returns which slots of the compact step hold a token.
+    fn token_mask(&self) -> Option<TokenMask<B>> {
+        self.batch.token_mask()
     }
 
     /// Attends over the layer's cached history plus the step's own keys.

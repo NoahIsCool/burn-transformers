@@ -12,8 +12,9 @@
 //!
 //! `mlp_neurons` is what `down` reads: the product of the last two columns.
 //!
-//! Sparse experts expose only the surrounding MLP input and output points, and
-//! attention-only blocks have no feed-forward branch at all.
+//! Sparse experts emit the points of [`SparseMoe::activation_points`] instead: the
+//! router's scores, the experts it chooses, and their weights, neurons, and outputs.
+//! Attention-only blocks have no feed-forward branch at all.
 //!
 //! # Clamped experts
 //!
@@ -47,13 +48,13 @@ use burn::{
 
 use crate::{
     Result,
-    architecture::{ClampedSwiGluSpec, FeedForwardSpec, MixtureOfExpertsSpec},
+    architecture::{ClampedSwiGluSpec, FeedForwardSpec, MixtureOfExpertsSpec, TokenMask},
     feed_forward::{
         ClampedSwiGlu, DenseFeedForward, DenseFeedForwardConfig, GatedFeedForward,
         GatedFeedForwardConfig,
     },
     intervention::{Hooks, Layer, PointInfo},
-    moe::{SparseMoe, SparseMoeOutput},
+    moe::{SparseMoe, SparseMoeOutput, hooks::MoeHooks},
     operations,
 };
 
@@ -120,14 +121,20 @@ impl<B: Backend> ClampedExperts<B> {
     /// precision, FP32 ranking and normalization, weights rounded per the
     /// layer's [`RoutedWeightingPrecision`](crate::moe::RoutedWeightingPrecision),
     /// and expert-major accumulation through the shared memory-bounded
-    /// dispatcher, with the same [`SparseMoeOutput`] diagnostics.
+    /// dispatcher, with the same [`SparseMoeOutput`] diagnostics. `hooks` see the
+    /// points of [`SparseMoe::activation_points`].
     ///
     /// # Errors
     ///
     /// Propagates routing errors (including a non-finite router score, named
-    /// with its token) and expert projection errors.
-    fn forward(&self, input: Tensor<B, 3>) -> Result<SparseMoeOutput<B>> {
-        self.experts.forward_with_unit(input, Some(&self.glu))
+    /// with its token), expert projection errors, and the errors of the hooks.
+    fn forward_with_hooks(
+        &self,
+        input: Tensor<B, 3>,
+        hooks: &mut MoeHooks<'_, '_, B>,
+    ) -> Result<SparseMoeOutput<B>> {
+        self.experts
+            .forward_with_unit(input, Some(&self.glu), Some(hooks))
     }
 }
 
@@ -215,24 +222,45 @@ impl<B: Backend> ModularFeedForward<B> {
         matches!(self, Self::Absent(_))
     }
 
-    /// Lists the points inside a dense MLP; experts and absent branches expose none.
+    /// Returns the router and experts of a sparse branch, and the unit that they run
+    /// instead of their activation.
+    #[cfg(test)]
+    pub(super) fn experts(&self) -> Option<(&SparseMoe<B>, Option<&ClampedSwiGlu>)> {
+        match self {
+            Self::MixtureOfExperts(experts) => Some((experts, None)),
+            Self::ClampedMixtureOfExperts(ClampedExperts { experts, glu }) => {
+                Some((experts, Some(glu)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Lists the points between the branch's input and output, in emission order.
+    ///
+    /// They are the pre-activation and activation of a dense branch, or the router and
+    /// the selected experts of a sparse one. An absent branch has none.
     pub(super) fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         match self {
             Self::Dense(dense) => dense.activation_points(layer),
             Self::Ungated(dense) => dense.activation_points(layer),
             Self::ClampedSwiGlu(clamped) => clamped.projections.activation_points(layer),
-            Self::MixtureOfExperts(_) | Self::ClampedMixtureOfExperts(_) | Self::Absent(_) => {
-                Vec::new()
+            Self::MixtureOfExperts(experts)
+            | Self::ClampedMixtureOfExperts(ClampedExperts { experts, .. }) => {
+                experts.activation_points(layer)
             }
+            Self::Absent(_) => Vec::new(),
         }
     }
 
     /// Evaluates the branch and returns sparse-routing state only for an expert layer.
     ///
     /// An absent branch contributes zeros; blocks skip it (and its norms) entirely.
+    /// `token_mask` marks the tokens of the pass; at the others, which are padding, the
+    /// points of the experts read zero.
     pub(super) fn forward(
         &self,
         hidden: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<(Tensor<B, 3>, Option<SparseMoeOutput<B>>)> {
@@ -242,12 +270,14 @@ impl<B: Backend> ModularFeedForward<B> {
             Self::ClampedSwiGlu(clamped) => {
                 Ok((clamped.forward_with_hooks(hidden, layer, hooks)?, None))
             }
-            Self::MixtureOfExperts(moe) => {
-                let output = moe.forward(hidden)?;
+            Self::MixtureOfExperts(experts) => {
+                let output = experts.forward_with_hooks(hidden, token_mask, layer, hooks)?;
                 Ok((output.hidden_state.clone(), Some(output)))
             }
             Self::ClampedMixtureOfExperts(experts) => {
-                let output = experts.forward(hidden)?;
+                let [batch, tokens, _] = hidden.dims();
+                let mut hooks = MoeHooks::new(hooks, layer, [batch, tokens], token_mask)?;
+                let output = experts.forward_with_hooks(hidden, &mut hooks)?;
                 Ok((output.hidden_state.clone(), Some(output)))
             }
             Self::Absent(_) => Ok((hidden.zeros_like(), None)),

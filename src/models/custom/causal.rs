@@ -145,10 +145,11 @@ impl<B: Backend> ModularCausalLm<B> {
     /// Lists the exact activations that this model can observe or replace.
     ///
     /// Residual points have shape `[batch, token, hidden]`. Dense feed-forward layers expose
-    /// both factors of their neurons and the neurons themselves; MoE layers expose only MLP
-    /// input/output, and attention-only blocks no MLP point. Attention input/output surround
-    /// the configured mixer, including DeltaNet or Mamba-2 when that layer uses a recurrent
-    /// mixer. See [`ModularLayer::activation_points`].
+    /// both factors of their neurons and the neurons themselves. MoE layers expose their
+    /// router and every selected expert instead, and attention-only blocks no MLP point.
+    /// Attention input/output surround the configured mixer; between them DeltaNet and
+    /// Mamba-2 expose their recurrence ([`Layer::recurrence`]). See
+    /// [`ModularLayer::activation_points`].
     pub fn activation_points(&self) -> Vec<PointInfo> {
         stack_points(&self.layers, self.spec.hidden_size, Stack::Decoder)
     }

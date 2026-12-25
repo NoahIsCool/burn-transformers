@@ -130,7 +130,8 @@ fn per_row_forward<B: Backend>(
             let normalized = layer
                 .post_attention_layernorm
                 .forward(hidden_after_attention.clone());
-            let (mlp, logits) = layer.feed_forward(normalized, Layer::decoder(index), None)?;
+            let (mlp, logits) =
+                layer.feed_forward(normalized, None, Layer::decoder(index), None)?;
             hidden = hidden_after_attention + mlp;
             diagnostics.push(hidden.clone());
             routers.extend(logits);

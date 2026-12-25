@@ -139,7 +139,8 @@ fn recurrent_scan_matches_scalar_golden_values() {
     let a = Tensor::<TestBackend, 1>::from_floats([-1.0], &device);
     let d = Tensor::<TestBackend, 1>::from_floats([0.5], &device);
     let initial = Tensor::<TestBackend, 4>::from_floats([[[[2.0]]]], &device);
-    let (output, terminal, _) = recurrent_scan(x, b, c, dt, a, d, initial, false).unwrap();
+    let (output, terminal, _) =
+        recurrent_scan(x, b, c, dt, StepDecay::Rates(a), d, initial, false).unwrap();
     output.into_data().assert_approx_eq::<f32>(
         &TensorData::from([[[[16.548_374]], [[5.792_34]]]]),
         Tolerance::absolute(1e-5),
@@ -369,7 +370,8 @@ fn recurrent_scan_matches_pinned_f16_operation_order() {
         &device,
     );
 
-    let (output, terminal, _) = recurrent_scan(x, b, c, dt, a, d, initial, false).unwrap();
+    let (output, terminal, _) =
+        recurrent_scan(x, b, c, dt, StepDecay::Rates(a), d, initial, false).unwrap();
     assert_eq!(output.dtype(), DType::F16);
     let bits = output
         .into_data()
@@ -407,14 +409,23 @@ fn recurrent_and_chunked_scans_preserve_reference_output_dtypes() {
         b.clone(),
         c.clone(),
         dt.clone(),
-        a.clone(),
+        StepDecay::Rates(a.clone()),
         d.clone(),
         initial.clone(),
         false,
     )
     .unwrap();
-    let (chunked, chunked_state) =
-        chunked_scan(x, b, c, dt, a, d.cast(DType::F32), initial, 2).unwrap();
+    let (chunked, chunked_state) = chunked_scan(
+        x,
+        b,
+        c,
+        dt,
+        StepDecay::Rates(a),
+        d.cast(DType::F32),
+        initial,
+        2,
+    )
+    .unwrap();
     assert_eq!(recurrent.dtype(), DType::F16);
     assert_eq!(chunked.dtype(), DType::F32);
     assert_eq!(recurrent_state.dtype(), DType::F32);
@@ -435,7 +446,7 @@ fn recurrent_and_chunked_scans_preserve_reference_output_dtypes() {
         bf16_b.clone(),
         bf16_c.clone(),
         bf16_dt.clone(),
-        Tensor::from_floats([-1.0], &device),
+        StepDecay::Rates(Tensor::from_floats([-1.0], &device)),
         bf16_d.clone(),
         bf16_initial.clone(),
         false,
@@ -446,7 +457,7 @@ fn recurrent_and_chunked_scans_preserve_reference_output_dtypes() {
         bf16_b,
         bf16_c,
         bf16_dt,
-        Tensor::from_floats([-1.0], &device),
+        StepDecay::Rates(Tensor::from_floats([-1.0], &device)),
         bf16_d.cast(DType::F32),
         bf16_initial,
         1,
@@ -479,7 +490,7 @@ fn f16_recurrent_cache_matches_repeated_single_token_updates() {
         b.clone(),
         c.clone(),
         dt.clone(),
-        a.clone(),
+        StepDecay::Rates(a.clone()),
         d.clone(),
         initial.clone(),
         false,
@@ -490,7 +501,7 @@ fn f16_recurrent_cache_matches_repeated_single_token_updates() {
         b.clone().narrow(1, 0, 1),
         c.clone().narrow(1, 0, 1),
         dt.clone().narrow(1, 0, 1),
-        a.clone(),
+        StepDecay::Rates(a.clone()),
         d.clone(),
         initial,
         false,
@@ -501,7 +512,7 @@ fn f16_recurrent_cache_matches_repeated_single_token_updates() {
         b.narrow(1, 1, 1),
         c.narrow(1, 1, 1),
         dt.narrow(1, 1, 1),
-        a,
+        StepDecay::Rates(a),
         d,
         first_state,
         false,
@@ -545,7 +556,7 @@ fn semantic_mask_prevents_padding_decay() {
         Tensor::zeros([1, 1, 1, 1], &device),
         Tensor::zeros([1, 1, 1, 1], &device),
         dt,
-        Tensor::from_floats([-7.0], &device),
+        StepDecay::Rates(Tensor::from_floats([-7.0], &device)),
         Tensor::ones([1], &device),
         initial.clone(),
         false,
@@ -899,7 +910,7 @@ fn grouped_block_scan_matches_sequential_and_recurrent_oracles() {
         b.clone(),
         c.clone(),
         dt.clone(),
-        a.clone(),
+        StepDecay::Rates(a.clone()),
         d.clone(),
         initial.clone(),
         false,
@@ -911,7 +922,7 @@ fn grouped_block_scan_matches_sequential_and_recurrent_oracles() {
             b.clone(),
             c.clone(),
             dt.clone(),
-            a.clone(),
+            StepDecay::Rates(a.clone()),
             d.clone(),
             initial.clone(),
             3,
@@ -1018,7 +1029,7 @@ fn single_chunk_outputs_match_the_former_scan_closely() {
         initial.clone(),
         8,
     );
-    let (output, _) = chunked_scan(x, b, c, dt, a, d, initial, 8).unwrap();
+    let (output, _) = chunked_scan(x, b, c, dt, StepDecay::Rates(a), d, initial, 8).unwrap();
     output
         .into_data()
         .assert_approx_eq::<f32>(&legacy.into_data(), Tolerance::absolute(1e-6));
@@ -1301,10 +1312,10 @@ proptest::proptest! {
         let (heads, groups) = [(2, 1), (4, 2), (4, 4)][grouping];
         let (x, b, c, dt, a, d, initial) = scan_operands(1, sequence, heads, groups);
         let (expected, expected_state, _) = recurrent_scan(
-            x.clone(), b.clone(), c.clone(), dt.clone(), a.clone(), d.clone(), initial.clone(), false,
+            x.clone(), b.clone(), c.clone(), dt.clone(), StepDecay::Rates(a.clone()), d.clone(), initial.clone(), false,
         ).unwrap();
         let (actual, state) = chunked_scan_with_budget(
-            x, b, c, dt, a, d, initial, chunk_size, budget,
+            x, b, c, dt, StepDecay::Rates(a), d, initial, chunk_size, budget,
         ).unwrap();
         let actual = actual.into_data().to_vec::<f32>().unwrap();
         let expected = expected.into_data().to_vec::<f32>().unwrap();
@@ -1366,7 +1377,7 @@ fn block_scan_timing() {
             b.clone(),
             c.clone(),
             dt.clone(),
-            a.clone(),
+            StepDecay::Rates(a.clone()),
             d.clone(),
             initial.clone(),
             chunk,
@@ -1449,7 +1460,7 @@ fn recurrent_scan_update_forms_are_bit_identical() {
                 b.clone(),
                 c.clone(),
                 dt.clone(),
-                a.clone(),
+                StepDecay::Rates(a.clone()),
                 d.clone(),
                 initial.clone(),
                 true,
@@ -1521,7 +1532,7 @@ fn recurrent_update_timing() {
                     b.clone(),
                     c.clone(),
                     dt.clone(),
-                    a.clone(),
+                    StepDecay::Rates(a.clone()),
                     d.clone(),
                     initial.clone(),
                     false,
@@ -1983,7 +1994,7 @@ fn scan_kernels_reject_inconsistent_operands() {
         empty([1, 0, 1, 3]),
         empty([1, 0, 1, 3]),
         Tensor::from_data(TensorData::new(Vec::<f32>::new(), [1, 0, 2]), &device),
-        Tensor::from_floats([-1.0, -1.0], &device),
+        StepDecay::Rates(Tensor::from_floats([-1.0, -1.0], &device)),
         Tensor::ones([2], &device),
         Tensor::zeros([1, 2, 2, 2], &device),
         false,
@@ -2017,7 +2028,7 @@ fn scan_kernels_reject_inconsistent_operands() {
             b,
             c,
             dt,
-            Tensor::from_floats([-1.0, -0.5, -0.25, -2.0], &device),
+            StepDecay::Rates(Tensor::from_floats([-1.0, -0.5, -0.25, -2.0], &device)),
             Tensor::ones([4], &device),
             Tensor::zeros([1, 4, 2, 3], &device),
             chunk,
@@ -2150,5 +2161,94 @@ fn convolution_silu_is_rounded_once_in_half_precision() {
         if dtype == DType::BF16 {
             assert_eq!((once[0], composed[0]), (2.656_25, 2.640_625));
         }
+    }
+}
+
+#[cfg(feature = "cpu")]
+mod cubecl_cpu {
+    //! The mixer on Burn's CubeCL CPU backend, which reshapes views by the rules of the GPU
+    //! backends.
+
+    use burn::backend::Cpu;
+
+    use super::*;
+    use crate::models::shared::{
+        mixer_host::{mamba2, states},
+        test_support::{mask_from_rows, max_gap},
+    };
+
+    /// Returns the output and the last state of eight tokens, the first row padded if asked.
+    fn run<B: Backend>(config: &Mamba2Config, mode: Mamba2Mode, padded: bool) -> [Vec<f32>; 2] {
+        let mixer = mamba2::<B>(config, 3);
+        let text = states::<B>([2, 8, config.hidden_size], 5);
+        let mask = padded.then(|| {
+            let first = (0..8).map(|token| token >= 3).collect();
+            mask_from_rows(&[first, vec![true; 8]])
+        });
+        let state = Mamba2State::zeros(config, 2, DType::F32, &Default::default()).unwrap();
+        let (output, state) = mixer
+            .forward_with_state(text, mask.as_ref(), &state, mode)
+            .unwrap();
+        let state = state.recurrent.into_data().to_vec().unwrap();
+        [output.into_data().to_vec().unwrap(), state]
+    }
+
+    /// Both algorithms match Flex, also where an axis of the scan has one element.
+    ///
+    /// Heads and states of one number and chunks of one token make views that end in such an
+    /// axis. Burn 0.21 would lose their strides if [`reshape`] did not flatten them first.
+    #[test]
+    #[ignore = "slow: the CubeCL CPU backend compiles every kernel at run time; run with --include-ignored"]
+    fn cubecl_cpu_matches_flex() {
+        let one_number = Mamba2Config {
+            num_heads: 2,
+            head_dim: 1,
+            state_size: 1,
+            groups: 1,
+            ..config()
+        };
+        let one_token = Mamba2Config {
+            chunk_size: 1,
+            ..config()
+        };
+        for (config, padded) in [(config(), true), (one_number, false), (one_token, false)] {
+            for mode in [Mamba2Mode::Recurrent, Mamba2Mode::ChunkedPrefill] {
+                let expected = run::<TestBackend>(&config, mode, padded);
+                let actual = run::<Cpu>(&config, mode, padded);
+                for (actual, expected) in actual.iter().zip(&expected) {
+                    let gap = max_gap(actual, expected);
+                    assert!(gap <= 1e-5, "{gap}: {mode:?}, padded {padded}, {config:?}");
+                }
+            }
+        }
+    }
+
+    /// The gradient of a text of one token matches Flex.
+    ///
+    /// Burn 0.21 would misread the gradient of the convolution's only output column; see
+    /// [`depthwise_conv1d`](crate::operations::depthwise_conv1d). Longer texts, and the chunked
+    /// algorithm, which pads a text to whole chunks, meet a defect of this backend alone in the
+    /// backward pass (`docs/upstream/15-cubecl-cpu-reshape-copy.md`).
+    #[cfg(feature = "autodiff")]
+    #[test]
+    #[ignore = "slow: the CubeCL CPU backend compiles every kernel at run time; run with --include-ignored"]
+    fn cubecl_cpu_gradient_of_one_token_matches_flex() {
+        use burn::{backend::Autodiff, tensor::backend::AutodiffBackend};
+
+        use crate::models::shared::mixer_host::text_gradient;
+
+        /// Returns the gradient of one token in each of two rows.
+        fn gradient<B: AutodiffBackend>() -> Vec<f32> {
+            let config = config();
+            let mixer = mamba2::<B>(&config, 3).no_grad();
+            let state = Mamba2State::zeros(&config, 2, DType::F32, &Default::default()).unwrap();
+            text_gradient(states([2, 1, config.hidden_size], 5), |text| {
+                let mixed = mixer.forward_with_state(text, None, &state, Mamba2Mode::Recurrent);
+                mixed.unwrap().0
+            })
+        }
+        let expected = gradient::<Autodiff<TestBackend>>();
+        let gap = max_gap(&gradient::<Autodiff<Cpu>>(), &expected);
+        assert!(gap <= 1e-5, "{gap}");
     }
 }

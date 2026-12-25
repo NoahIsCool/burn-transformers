@@ -162,9 +162,10 @@ jobs:
     timeout-minutes: 90
     env:
       # The `cpu` modules of backend_parity and of three tiny-golden suites,
-      # and the router's CubeCL CPU lib tests.
+      # and the CubeCL CPU lib tests of the router, experts, and recurrent mixers,
+      # which also compare gradients (`autodiff`).
       CPU_TESTS: >-
-        --no-default-features --features std,flex,cpu
+        --no-default-features --features std,flex,cpu,autodiff
         --lib --test backend_parity --test tiny_goldens_llama --test tiny_goldens_gemma
         --test tiny_goldens_gpt_oss
     steps:

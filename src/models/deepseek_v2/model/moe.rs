@@ -74,7 +74,10 @@ use crate::{
         ExpertSelection, GroupLimitedSelection, GroupScore, PrunedExpertScore,
         RenormalizationDenominator, RoutedExpertPrecision, RouterConfig, RouterProjectionPrecision,
         RouterScoring, RoutingPolicy, ScoringOrder, SparseMoe, SparseMoeConfig, SparseMoeOutput,
-        dispatch_routed_experts, router_logits,
+        dispatch_routed_experts,
+        experts::GatedExperts,
+        hooks::{MoeHooks, branches, route, sparse_points},
+        router_logits,
     },
 };
 
@@ -238,12 +241,13 @@ impl<B: Backend> DeepseekV2Moe<B> {
         self.forward_inner(input, None)
     }
 
-    /// Evaluates the block while emitting its router-logit and branch-output points.
+    /// Evaluates the block while emitting the points of [`Self::activation_points`].
     ///
     /// Editing [`Layer::router_logits`] changes which experts run and their
     /// weights; [`Layer::routed_output`] and [`Layer::shared_output`] are the
-    /// two branch outputs before they are added. Call inside the caller's
-    /// [`Hooks::run`] scope.
+    /// two branch outputs before they are added. `token_mask` marks the tokens
+    /// of `input`; at the others, which are padding, the points of the experts
+    /// read zero. Call inside the caller's [`Hooks::run`] scope.
     ///
     /// # Errors
     ///
@@ -251,17 +255,20 @@ impl<B: Backend> DeepseekV2Moe<B> {
     pub(super) fn forward_with_hooks(
         &self,
         input: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<DeepseekMoeOutput<B>> {
-        self.forward_inner(input, Some((layer, hooks)))
+        let [batch, sequence, _] = input.dims();
+        let mut hooks = MoeHooks::new(hooks, layer, [batch, sequence], token_mask)?;
+        self.forward_inner(input, Some(&mut hooks))
     }
 
     /// Shared routed/shared evaluation, emitting hook points when requested.
     fn forward_inner(
         &self,
         input: Tensor<B, 3>,
-        mut hooks: Option<(Layer, &mut Hooks<'_, B>)>,
+        mut hooks: Option<&mut MoeHooks<'_, '_, B>>,
     ) -> Result<DeepseekMoeOutput<B>> {
         let [batch, sequence, hidden] = input.dims();
         let experts = self.routed.routed.len();
@@ -282,16 +289,15 @@ impl<B: Backend> DeepseekV2Moe<B> {
         })?;
         let input_dtype = input.dtype();
         let flat_input = input.clone().reshape([tokens, hidden]);
-        let mut logits = router_logits(
+        let logits = router_logits(
             input.clone(),
             &self.routed.router,
             self.routed.routing.projection,
         )?;
-        if let Some((layer, hooks)) = hooks.as_mut() {
-            logits = hooks.apply(layer.router_logits(), logits)?;
-        }
-        let decision = self.routed.router_config().route(
-            logits.clone().reshape([tokens, experts]),
+        let (logits, decision) = route(
+            hooks.as_deref_mut(),
+            &self.routed.router_config(),
+            logits.reshape([tokens, experts]),
             self.routed.correction_bias.as_ref().map(Param::val),
         )?;
         // The reference keeps weighted expert contributions and their sum in
@@ -302,24 +308,24 @@ impl<B: Backend> DeepseekV2Moe<B> {
             decision.weights.clone(),
             decision.experts.clone(),
             Some(decision.non_finite_tokens),
-            experts,
+            &GatedExperts {
+                experts: &self.routed.routed,
+                unit: None,
+            },
             RoutedExpertPrecision::uniform(ROUTER_DTYPE),
-            |expert, rows| self.routed.routed[expert].forward(rows),
+            hooks.as_deref_mut(),
         )?;
-        let mut routed_hidden = dispatch
+        let routed_hidden = dispatch
             .hidden_state
             .cast(input_dtype)
             .reshape([batch, sequence, hidden]);
-        let mut shared_hidden = self.shared_experts.forward(input)?;
-        if let Some((layer, hooks)) = hooks.as_mut() {
-            routed_hidden = hooks.apply(layer.routed_output(), routed_hidden)?;
-            shared_hidden = hooks.apply(layer.shared_output(), shared_hidden)?;
-        }
+        let shared_hidden = self.shared_experts.forward(input)?;
+        let [routed_hidden, shared_hidden] = branches(hooks, routed_hidden, shared_hidden)?;
         Ok(DeepseekMoeOutput {
             hidden_state: routed_hidden.clone() + shared_hidden,
             routed: SparseMoeOutput {
                 hidden_state: routed_hidden,
-                router_logits: logits,
+                router_logits: logits.reshape([batch, sequence, experts]),
                 selected_experts: decision.experts.reshape([batch, sequence, top_k]),
                 selected_weights: decision.weights.reshape([batch, sequence, top_k]),
                 expert_token_counts: dispatch.expert_token_counts,
@@ -327,15 +333,12 @@ impl<B: Backend> DeepseekV2Moe<B> {
             },
         })
     }
-}
 
-/// Sparse-block points in emission order: router logits, routed sum, shared output.
-pub(super) fn activation_points(layer: Layer) -> [PointInfo; 3] {
-    [
-        layer.router_logits().info(),
-        layer.routed_output().info(),
-        layer.shared_output().info(),
-    ]
+    /// Lists the points of the block in emission order: those of the router and
+    /// the routed experts, their sum, and the output of the shared network.
+    pub(super) fn activation_points(layer: Layer) -> Vec<PointInfo> {
+        sparse_points(layer, true)
+    }
 }
 
 /// Produces router diagnostics with DeepSeek's configured auxiliary-loss semantics.

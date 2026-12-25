@@ -1161,6 +1161,22 @@ fn a_layer_cannot_hide_an_error() {
     assert!(run(group(vec![steady]), ones([1, 2, 1]), &mut Hooks::new()).is_ok());
 }
 
+/// A layer cannot follow a value that the model derives and never reads.
+#[test]
+fn layers_after_a_read_only_point_are_refused() {
+    /// Why the point takes no layer.
+    const REASON: &str = "nothing reads the output's copy";
+    let mut hooks = Hooks::<Cpu>::new();
+    let refused = hooks.with_layers(group(vec![identity(0)]), |hooks| {
+        hooks.run(catalog(), |hooks| {
+            hooks.apply_read_only(BLOCK.mlp_output(), ones([1, 1, 2]), REASON)
+        })
+    });
+    let error = message(refused);
+    assert!(error.contains("decoder.layers.0.mlp.output"), "{error}");
+    assert!(error.contains(REASON), "{error}");
+}
+
 /// An activation without one state per token cannot serve a layer of a padded call.
 #[test]
 fn activations_must_hold_one_state_per_token() {

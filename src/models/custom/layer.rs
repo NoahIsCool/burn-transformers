@@ -22,9 +22,10 @@
 //! A block emits, in order: `residual_pre`, the mixer branch, `residual_mid`; for
 //! seq2seq decoders the cross-attention branch and `residual_mid_cross`; then the
 //! feed-forward branch and `residual_post`. A branch emits its input, the points of its
-//! computation, its output, and the divisors of its norms
-//! ([`NormLayout::branch_points`]). A residual that no further branch reads is only
-//! `residual_post`: attention-only blocks have no `residual_mid` and no MLP point.
+//! computation (an attention, a recurrence, a dense MLP, or the router and its experts),
+//! its output, and the divisors of its norms ([`NormLayout::branch_points`]). A residual
+//! that no further branch reads is only `residual_post`: attention-only blocks have no
+//! `residual_mid` and no MLP point.
 
 use burn::{
     module::Module,
@@ -191,6 +192,18 @@ impl<B: Backend> ModularLayer<B> {
         })
     }
 
+    /// Returns the sequence mixer.
+    #[cfg(test)]
+    pub(super) const fn mixer(&self) -> &ModularMixer<B> {
+        &self.mixer
+    }
+
+    /// Returns the feed-forward branch.
+    #[cfg(test)]
+    pub(super) fn feed_forward(&self) -> &ModularFeedForward<B> {
+        &self.feed_forward
+    }
+
     /// Returns only the intervention points implemented by this block's actual operators.
     pub fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         let width = self.hidden_size;
@@ -288,7 +301,9 @@ impl<B: Backend> ModularLayer<B> {
 
         if !self.feed_forward.is_absent() {
             let feed_forward = |input: Tensor<B, 3>, hooks: &mut Hooks<'_, B>| {
-                let (output, routing) = self.feed_forward.forward(input, layer, hooks)?;
+                let (output, routing) =
+                    self.feed_forward
+                        .forward(input, pass.token_mask(), layer, hooks)?;
                 *router = routing;
                 Ok(output)
             };
