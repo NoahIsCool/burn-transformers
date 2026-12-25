@@ -178,7 +178,7 @@ fn grid(shape: [usize; 2], block: Option<[usize; 2]>) -> [usize; 2] {
 }
 
 /// Returns the value of an E4M3 code by its definition; exact in F32.
-fn code_value(code: u8) -> f32 {
+pub(crate) fn code_value(code: u8) -> f32 {
     let (exponent, fraction) = (i32::from(code >> 3 & 15), f32::from(code & 7) / 8.0);
     let magnitude = if exponent == 0 {
         2_f32.powi(-6) * fraction

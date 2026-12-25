@@ -439,6 +439,42 @@ fn physical_checkpoint_equivalence_mismatch_fails_before_any_sink_mutation() {
     assert_eq!(failure.stats.source_reads, 2);
 }
 
+/// Two stored copies must agree in every byte, wherever the only difference lies.
+#[test]
+fn physical_checkpoint_equivalence_compares_every_byte() {
+    let values: Vec<f32> = (0..3_000).map(|value| value as f32).collect();
+    let original = f32_bytes(&values);
+    let expected = [ExpectedTensor::new("shared.weight", [3_000])];
+    let options = LoadOptions {
+        index_aliases: vec![IndexTensorAlias::new("copy", "shared.weight")],
+        ..LoadOptions::default()
+    };
+    for changed in [0, 1, 63, 64, 4_095, 4_096, 8_191, 11_998, 11_999] {
+        let mut copy = original.clone();
+        copy[changed] ^= 1;
+        let (_temp, manifest) = single_manifest(&[
+            FixtureTensor::new("shared.weight", TensorDType::F32, [3_000], original.clone()),
+            FixtureTensor::new("copy", TensorDType::F32, [3_000], copy),
+        ]);
+        let mapping = MappingPlan::identity(&expected);
+        let plan = build_load_plan(&manifest, &expected, &mapping, &options).unwrap();
+        let mut sink = CollectingSink::default();
+        let failure = *execute_local_load_plan(&manifest, &plan, &mut sink).unwrap_err();
+        let ExecutionFailureCause::Checkpoint(CheckpointError::TensorEquivalenceMismatch {
+            reason,
+            ..
+        }) = failure.cause
+        else {
+            panic!("byte {changed}: {:?}", failure.cause);
+        };
+        assert_eq!(
+            reason,
+            format!("raw payload differs at byte offset {changed}")
+        );
+        assert!(sink.events.is_empty());
+    }
+}
+
 /// A later alias mismatch retains only earlier verified pairs and installs no tensors.
 #[test]
 fn equivalence_preflight_reports_only_verified_prefix_and_still_writes_nothing() {

@@ -16,7 +16,7 @@ use super::*;
 use crate::checkpoint::{
     CheckpointManifest, DTypePolicy, ExpectedTensor, IndexTensorAlias, KeyMatcher, LoadOptions,
     LoadPlan, MappingPlan, PlannedTensorEquivalence, PlannedTransform, build_load_plan,
-    fp8_fixture::{Matrix, Parameters, Stored, any_block, any_scale_dtype, discover},
+    fp8_fixture::{Matrix, Parameters, Stored, any_block, any_scale_dtype, code_value, discover},
 };
 
 /// A matrix whose blocks are cut off at both edges.
@@ -464,6 +464,106 @@ fn zero_scales_decode_to_zero() {
     assert_eq!(loaded, matrix.values());
     assert_eq!([loaded[0], loaded[1], loaded[7]], [0.0; 3]);
     assert_eq!(loaded[0].is_sign_negative(), matrix.codes[0] >= 128);
+}
+
+/// Every code that is a number, in the order of the codes.
+fn every_code() -> Vec<u8> {
+    (0..=u8::MAX).filter(|code| code & 0x7F != 0x7F).collect()
+}
+
+/// Returns a product as F64 holds it, which is exactly.
+fn exact(code: u8, scale: f32) -> f64 {
+    f64::from(code_value(code)) * f64::from(scale)
+}
+
+/// Subnormal scales count like all others in every dtype that has them.
+///
+/// Arithmetic that takes subnormal numbers for zero would lose the whole block.
+#[test]
+fn subnormal_scales_are_not_zero() {
+    let codes = every_code();
+    for (dtype, patterns, unit) in [
+        (TensorDType::F32, [1_u32, 1_234_567, 0x7F_FFFF], -149),
+        (TensorDType::BF16, [1, 53, 0x7F], -133),
+        (TensorDType::F16, [1, 341, 0x3FF], -24),
+    ] {
+        // A subnormal pattern is a multiple of the smallest positive number, and exact in F32.
+        let scales = patterns.map(|pattern| (f64::from(pattern) * 2_f64.powi(unit)) as f32);
+        check_scales(dtype, &patterns, &scales, &codes);
+    }
+    // Every E8M0 scale is a power of two, and the smallest one is subnormal in F32.
+    let scales = [-127, -126].map(|exponent| 2_f64.powi(exponent) as f32);
+    check_scales(TensorDType::F8_E8M0, &[0, 1], &scales, &codes);
+}
+
+/// Loads a matrix with a row of `codes` for every scale, and compares it with exact products.
+///
+/// `patterns` are the scales as `dtype` stores them.
+fn check_scales(dtype: TensorDType, patterns: &[u32], scales: &[f32], codes: &[u8]) {
+    let shape = [scales.len(), codes.len()];
+    let matrix = Matrix {
+        shape,
+        block: Some([1, codes.len()]),
+        codes: codes.repeat(scales.len()),
+        scales: scales.to_vec(),
+        scale_dtype: dtype,
+    };
+    let stored = matrix.stored("a.weight");
+    let width = stored[1].bytes.len() / scales.len();
+    for (bytes, pattern) in stored[1].bytes.chunks(width).zip(patterns) {
+        assert_eq!(bytes, &pattern.to_le_bytes()[..width], "{dtype}");
+    }
+    let (_root, manifest) = discover(&[stored.to_vec()], matrix.block);
+    let plan = single(&manifest, shape, &cast(TensorDType::F32));
+    let (parameters, _) = load(&manifest, &plan);
+    let loaded = parameters.tensors["p"].to_vec::<f32>().unwrap();
+    for (index, loaded) in loaded.into_iter().enumerate() {
+        let (scale, code) = (scales[index / codes.len()], codes[index % codes.len()]);
+        let expected = exact(code, scale) as f32;
+        assert_eq!(
+            loaded.to_bits(),
+            expected.to_bits(),
+            "{dtype}: {code:#x} times {scale:e} gave {loaded:e} instead of {expected:e}"
+        );
+    }
+}
+
+/// A product beyond the range of a 16-bit target becomes infinite, as in a cast of its F32 value.
+#[test]
+fn products_beyond_the_target_are_infinite() {
+    let codes = every_code();
+    // The first number that rounds to infinity lies half a step above the largest finite one.
+    for (dtype, scale, largest, limit) in [
+        (TensorDType::F16, 150.0, f64::from(f16::MAX), 65_520.0),
+        (
+            TensorDType::BF16,
+            7.59e35,
+            f64::from(bf16::MAX),
+            2_f64.powi(128) - 2_f64.powi(119),
+        ),
+    ] {
+        let matrix = Matrix {
+            shape: [1, codes.len()],
+            block: None,
+            codes: codes.clone(),
+            scales: vec![scale],
+            scale_dtype: TensorDType::F32,
+        };
+        let (_root, manifest) = discover(&[matrix.stored("a.weight").to_vec()], matrix.block);
+        let plan = single(&manifest, matrix.shape, &cast(dtype));
+        let (parameters, _) = load(&manifest, &plan);
+        let mut infinite = 0;
+        for (&code, loaded) in codes.iter().zip(parameters.tensors["p"].iter::<f64>()) {
+            let exact = exact(code, scale);
+            if exact.abs() >= limit {
+                assert_eq!(loaded, f64::INFINITY.copysign(exact), "{dtype}, {code:#x}");
+                infinite += 1;
+            } else {
+                assert!(loaded.abs() <= largest, "{dtype}, {code:#x}: {loaded}");
+            }
+        }
+        assert_eq!(infinite, 2, "{dtype}: the largest code with both signs");
+    }
 }
 
 /// Plans that a caller changed are refused before anything is read.
