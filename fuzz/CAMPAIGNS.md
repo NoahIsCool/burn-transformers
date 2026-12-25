@@ -460,3 +460,25 @@ fuzz/seeds/configuration -- -runs=50000 -max_len=4096 -timeout=10
 
 It found no crash, timeout, or out-of-memory input. An earlier run on
 `64ddd4d`, at the former 2^20 layer bound, also had no findings.
+
+## 2026-12-24: `peft_adapters`, a new target, with AddressSanitizer
+
+The target came with the loader for PEFT adapter folders. Its first campaign ran
+on x86-64 Linux, where AddressSanitizer works, on `src` tree
+`ca689c7ad227e1edc312a3bf96a2e70e121f85d2`, `fuzz/src` tree
+`7edee923278a9e994ae8f5cfa17799bca760f4f4`, `fuzz/fuzz_targets` tree
+`2be736f856349b340aceca624cfeea5369ebabd3`, and the fuzz lockfile with SHA-256
+`c962d13f5bb1dde3458a96e33cff4533ea17e93152162d32a70568a1953158b1`. One doc
+comment in `src` changed afterwards. The tools were `cargo-fuzz 0.13.2` and
+`rustc 1.103.0-nightly (9431e4e32 2026-12-23)`, with `RAYON_NUM_THREADS=1`, on a
+host shared with other builds (load average about 12 on 20 threads):
+`cargo +nightly fuzz run peft_adapters <fresh corpus> fuzz/seeds/peft_adapters
+-- -max_total_time=600 -max_len=4096 -timeout=10 -rss_limit_mb=2048
+-print_final_stats=1`.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `peft_adapters` | 601 | 245,413 | 408 | 11808 | 38518 | 1,459 | 453 MiB |
+
+It exited with status 0 and reported no crash, timeout, leak, or out-of-memory
+input.

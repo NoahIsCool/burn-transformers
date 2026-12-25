@@ -257,15 +257,17 @@ CI runs the same gate on every push and pull request that changes `src/`,
 `verus/`, the gate, or the workflow. A proof change that alters a count must
 update the table in the same commit.
 
-**Fuzzing.** Run bounded campaigns for all twelve targets listed in
+**Fuzzing.** Run bounded campaigns for all thirteen targets listed in
 [fuzz/README.md](fuzz/README.md): `configuration`, `index_artifacts`,
 `masks_positions`, `cache_transactions`, `generation`,
 `experiment_interfaces`, `logits_processing`, `chat_templates`,
-`rope_parameters`, `safetensors_headers`, `attention_connectivity`, and
-`modular_specs`. The campaigns recorded in [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md)
-for the seven targets added or extended after v0.1 ran without a sanitizer,
-because the nightly AddressSanitizer runtime deadlocks on macOS 27; their
-sanitizer requirement stays open until they run on a host where it works.
+`rope_parameters`, `safetensors_headers`, `attention_connectivity`,
+`modular_specs`, and `peft_adapters`. The campaigns recorded in
+[fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) for seven of the targets added or
+extended after v0.1 ran without a sanitizer, because the nightly
+AddressSanitizer runtime deadlocks on macOS 27; their sanitizer requirement
+stays open until they run on a host where it works. `peft_adapters` ran with
+AddressSanitizer on x86-64 Linux.
 Open findings are kept as ignored reproducers
 (`cargo test --manifest-path fuzz/Cargo.toml --lib -- --ignored`).
 
@@ -2008,8 +2010,9 @@ it is useful locally but is not a substitute for that final connected audit.
 - Execute bounded sanitizer fuzz campaigns for every fuzz target: configuration,
   shard indexes, masks/positions, cache transactions, generation, experiment
   interfaces, logits processing, chat templates, RoPE parameters, SafeTensors
-  headers, attention connectivity, and modular specs. Preserve minimized bugs
-  as ordinary regression tests; finite campaigns are not exhaustive proofs.
+  headers, attention connectivity, modular specs, and PEFT adapters. Preserve
+  minimized bugs as ordinary regression tests; finite campaigns are not
+  exhaustive proofs.
 - Replay authenticated Qwen and FLAN official full-vector references on their
   declared backend/precision, 32 exact stable greedy decisions, cached versus
   uncached top-1, tokenization/templates, padding, and context boundaries.

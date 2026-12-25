@@ -2,7 +2,7 @@
 
 This standalone development package follows the
 [Rust Fuzz Book cargo-fuzz workflow](https://rust-fuzz.github.io/book/cargo-fuzz/tutorial.html).
-It adds no dependencies or networking to the transformer library. Twelve
+It adds no dependencies or networking to the transformer library. Thirteen
 libFuzzer entry points reuse the same harnesses as ordinary deterministic unit
 tests. Each harness decodes its input with a *total* byte decoder (exhausted
 input reads as zero), so every byte string is a valid case, and checks the
@@ -21,6 +21,7 @@ library against an independent oracle:
 | `rope_parameters` | Flat and per-layer-type `rope_parameters` (every algorithm and key, legacy `type`, boundary values, raw JSON) through the shared RoPE translator under arbitrary family contexts: contextual errors, finite `f32` frequencies, angles at the largest integer position, and amplitudes for every accepted configuration, `Ignore ⊇ Reject`, finite softmax multipliers, bit-exact round trips, layer-type validation | Head width and context from fixed tables |
 | `chat_templates` | Untrusted Jinja templates (Hugging Face idioms, sandbox escapes, raw bytes, huge repetition, padding and doubling counts) and messages through `LocalTokenizer::render_chat` on a word-level fixture: no panics, contextual errors for every documented precondition (all six shadowed message fields, all fifteen reserved variables), determinism with a pinned clock, unnamed template selection against Hugging Face's `get_chat_template` rule, five template storage forms (including `chat_template.jinja` plus `additional_chat_templates/tool_use.jinja` replacing a decoy in `tokenizer_config.json`) with an exact loaded-templates oracle (Python universal newlines), `encode_chat` consistency, and time/output bounds | 24 fragments, three messages; 2 s and 64 MiB per render |
 | `modular_specs` | Typed modular `DecoderSpec`/`Seq2SeqSpec` with every mixer, feed-forward (clamped SwiGLU routed experts included), routing, position, connectivity and normalization option and the stack's embedding scale and final logit cap: validation totality, JSON round trips, construction exactly for valid specs without documented capability gaps, finite logits, and prefill+decode parity with the stateless forward | Width ≤16, two layers, vocabulary ≤16, four tokens |
+| `peft_adapters` | PEFT adapter folders built from a description (ranks, numerators, pattern exceptions, targets, adapted layers, wrapped stacked experts, four dtypes) and broken in at most one of eight ways: the harness predicts acceptance, every factor entry, rank, scale and the coverage report, and every accepted set must survive `save_peft`; also raw option files and raw tensor names | At most eight modules of widths ≤4, ranks ≤4 and three experts; one or two temporary folders of two files; no model initialization |
 | `experiment_interfaces` | Semantic-axis selection, activation-mask broadcasting, parameter-transfer ties and failure atomicity, stable categorical losses against scalar oracles | 4 KiB input; tensor extents ≤4, at most four parameter owners, five classes; no model initialization |
 
 Accepted invalid input is not automatically a bug: the harness asserts the
