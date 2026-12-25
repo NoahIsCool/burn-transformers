@@ -523,6 +523,9 @@ code written against unreleased sources.
   262144"). Encoding a text that contains such a token is an error that names
   it. Tokens of ordinary text, tokens that the tokenizer adds by itself, and
   special tokens with a role, such as padding, still need a row.
+- A `tokenizer.json` whose post-processor cannot finish a text, such as a template
+  that names a token missing from its own table, made `encode` panic inside the
+  `tokenizers` crate. It is an error now.
 - GPT-NeoX, Qwen3-MoE, DeepSeek-V2, and Muse Glimmer read their RoPE base from
   the nested mapping or from the top-level key, and RoPE settings that a file
   leaves out are no longer filled in from a model preset. The files of the

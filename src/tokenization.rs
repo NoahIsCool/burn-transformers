@@ -770,13 +770,11 @@ impl LocalTokenizer {
             let added = self.tokenizer.get_added_tokens_decoder();
             let model = self.tokenizer.get_model();
             // An empty text receives just what the post-processor adds to every text.
-            // The `tokenizers` crate panics on some malformed templates, such as one
-            // that names a token missing from its own table.
-            let template = catch_unwind(AssertUnwindSafe(|| {
-                self.tokenizer.post_process(Encoding::default(), None, true)
-            }))
-            .unwrap_or_else(|_| Err("its template is malformed".into()))
-            .map_err(|error| Error::Tokenizer(format!("failed to post-process: {error}")))?;
+            let template =
+                without_panic(|| self.tokenizer.post_process(Encoding::default(), None, true))
+                    .map_err(|error| {
+                        Error::Tokenizer(format!("failed to post-process: {error}"))
+                    })?;
             let has_role = |id| {
                 let mut roles = self.metadata.special_tokens.named();
                 roles.any(|(_, token)| token.id == id)
@@ -918,7 +916,8 @@ impl LocalTokenizer {
         let row_error = |error: tokenizers::Error| {
             Error::Tokenizer(format!("failed to encode batch row {index}: {error}"))
         };
-        let mut content = self.tokenizer.encode(text, false).map_err(row_error)?;
+        let mut content =
+            without_panic(|| self.tokenizer.encode(text, false)).map_err(row_error)?;
         if let Some(budget) = content_budget
             && content.len() > budget
         {
@@ -927,10 +926,11 @@ impl LocalTokenizer {
             // keeps the post-processor from templating each one.
             drop(content.take_overflowing());
         }
-        let encoding = self
-            .tokenizer
-            .post_process(content, None, add_special_tokens)
-            .map_err(row_error)?;
+        let encoding = without_panic(|| {
+            self.tokenizer
+                .post_process(content, None, add_special_tokens)
+        })
+        .map_err(row_error)?;
         if encoding.is_empty() {
             return Err(Error::Tokenizer(format!(
                 "batch row {index} encoded to no tokens"
@@ -1145,6 +1145,17 @@ impl LocalTokenizer {
         encode_options.add_special_tokens = false;
         self.encode(&prompt, &encode_options)
     }
+}
+
+/// Runs one step of the `tokenizers` crate and turns a panic in it into an error.
+///
+/// The crate panics on some malformed files, such as a template that names a
+/// token missing from its own table, or that asks for a second text. A panic
+/// leaves the tokenizer usable: its only mutable state is a cache of words,
+/// which it skips when the lock is poisoned.
+fn without_panic<T>(step: impl FnOnce() -> tokenizers::Result<T>) -> tokenizers::Result<T> {
+    catch_unwind(AssertUnwindSafe(step))
+        .unwrap_or_else(|_| Err("the tokenizer panicked, so its file is malformed".into()))
 }
 
 /// Clears truncation and padding serialized inside `tokenizer.json`.

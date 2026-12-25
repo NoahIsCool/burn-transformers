@@ -339,7 +339,7 @@ fn a_token_that_the_tokenizer_adds_itself_needs_a_row() {
 /// A tokenizer that fits completely loads as before, even if its post-processor cannot run.
 #[test]
 fn a_tokenizer_that_fits_is_not_examined_further() {
-    // The template asks for a second text, so encoding a single one panics.
+    // The template asks for a second text, so it cannot finish a single one.
     let directory = fixture_with(base_config(), |tokenizer| {
         let template = TemplateProcessing::builder()
             .try_single("$A $B")
@@ -359,9 +359,9 @@ fn write_post_processor(directory: &TempDir, post_processor: Value) {
     fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
 }
 
-/// A tokenizer that does not fit is refused by an error if its template makes the dependency panic.
+/// A template that makes the dependency panic is an error, while loading and while encoding.
 #[test]
-fn a_malformed_template_is_refused_without_a_panic() {
+fn a_malformed_template_is_an_error() {
     let directory = fixture_with(base_config(), |tokenizer| {
         tokenizer.add_special_tokens(&[AddedToken::from("<image>", true)]);
     });
@@ -381,9 +381,18 @@ fn a_malformed_template_is_refused_without_a_panic() {
                 "special_tokens": {}
             }),
         );
+        // Loading examines the template of a tokenizer that does not fit.
         let error = bind(&directory, 6).unwrap_err();
-        assert!(error.contains("template is malformed"), "{error}");
-        assert_eq!(bind(&directory, 7), Ok(()));
+        assert!(error.contains("file is malformed"), "{error}");
+        // One that fits still loads, and fails with the first text.
+        let tokenizer = LocalTokenizer::from_directory(directory.path())
+            .and_then(|tokenizer| tokenizer.for_model_vocabulary(7))
+            .unwrap();
+        let error = tokenizer
+            .encode("hello", &EncodeOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("file is malformed"), "{error}");
     }
 }
 
