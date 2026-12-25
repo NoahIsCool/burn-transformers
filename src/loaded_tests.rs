@@ -89,6 +89,55 @@ fn loaded_model_cross_validates_tokenizer_vocabulary() {
     assert!(error.to_string().contains("ID 1"));
 }
 
+/// A special token without a row does not block loading; encoding a text that contains it fails.
+///
+/// The text-only Gemma 3 270M is such a checkpoint: its tokenizer has an image
+/// placeholder one past the model's last embedding row.
+#[cfg(feature = "tokenizers")]
+#[test]
+fn loaded_model_accepts_a_special_token_it_cannot_read() {
+    use std::collections::HashMap;
+
+    use tokenizers::{
+        AddedToken, Tokenizer, models::wordlevel::WordLevel, pre_tokenizers::whitespace::Whitespace,
+    };
+
+    let directory = tempfile::tempdir().expect("temporary tokenizer root");
+    let vocabulary = HashMap::from([("zero".to_owned(), 0_u32), ("one".to_owned(), 1_u32)])
+        .into_iter()
+        .collect();
+    let model = WordLevel::builder()
+        .vocab(vocabulary)
+        .unk_token("zero".into())
+        .build()
+        .expect("word-level tokenizer");
+    let mut tokenizer = Tokenizer::new(model);
+    tokenizer.with_pre_tokenizer(Some(Whitespace {}));
+    tokenizer.add_special_tokens(&[AddedToken::from("<image>", true)]);
+    tokenizer
+        .save(directory.path().join("tokenizer.json"), false)
+        .expect("save tokenizer fixture");
+    let loaded = LoadedModel::new(
+        (),
+        Some(crate::LocalTokenizer::from_directory(directory.path()).expect("load tokenizer")),
+        Default::default(),
+        ModelSourceMetadata::local(directory.path(), "gemma3_text").expect("valid source root"),
+        LoadReport::new(),
+        2,
+    )
+    .expect("only a text that spells the placeholder out would need its row");
+
+    let encode = |text| {
+        let tokenizer = loaded.tokenizer().expect("attached tokenizer");
+        tokenizer.encode(text, &crate::EncodeOptions::default())
+    };
+    let encoding = encode("one zero").expect("every ID has a row");
+    assert_eq!(encoding.token_ids(), &[vec![1, 0]]);
+    let error = encode("one <image>").expect_err("ID 2 has no row");
+    assert!(matches!(error, crate::Error::Tokenizer(_)));
+    assert!(error.to_string().contains("`<image>` with ID 2"), "{error}");
+}
+
 /// Construction finalizes a strict report and round-trips every component.
 #[test]
 fn loaded_model_validates_and_preserves_components() {

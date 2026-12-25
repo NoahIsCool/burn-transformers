@@ -340,9 +340,9 @@ impl<M> LoadedModel<M> {
         } = retained_audit;
         generation_defaults.validate(vocabulary_size)?;
         #[cfg(feature = "tokenizers")]
-        if let Some(tokenizer) = &tokenizer {
-            tokenizer.validate_model_vocabulary(vocabulary_size)?;
-        }
+        let tokenizer = tokenizer
+            .map(|tokenizer| tokenizer.for_model_vocabulary(vocabulary_size))
+            .transpose()?;
         load_report.finalize();
         if !load_report.is_strictly_valid() {
             return Err(Error::Checkpoint(format!(
@@ -406,6 +406,9 @@ impl<M> LoadedModel<M> {
     }
 
     /// Returns the local tokenizer when this load attached one.
+    ///
+    /// It refuses to encode a text that contains a special token this model
+    /// has no embedding row for.
     pub fn tokenizer(&self) -> Option<&ModelTokenizer> {
         self.tokenizer.as_ref()
     }

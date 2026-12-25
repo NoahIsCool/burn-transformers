@@ -516,6 +516,13 @@ code written against unreleased sources.
 - RoPE: YaRN's wide correction ranges follow Transformers' `d - 1` clamp;
   configs carrying both `rope_type` and `type` are accepted when they agree;
   Gemma 3 RoPE mappings saved by Transformers 5.2 load.
+- Checkpoints load with their tokenizer when it declares special tokens past the
+  model's last embedding row. The text-only Gemma 3 270M is one: its
+  `<image_soft_token>` has ID 262144 in a vocabulary of 262,144, so `load_local`
+  refused the model ("tokenizer emits ID 262144, outside model vocabulary size
+  262144"). Encoding a text that contains such a token is an error that names
+  it. Tokens of ordinary text and special tokens with a role, such as padding,
+  still need a row.
 - GPT-NeoX, Qwen3-MoE, DeepSeek-V2, and Muse Glimmer read their RoPE base from
   the nested mapping or from the top-level key, and RoPE settings that a file
   leaves out are no longer filled in from a model preset. The files of the

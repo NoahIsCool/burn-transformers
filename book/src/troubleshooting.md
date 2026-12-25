@@ -115,6 +115,12 @@ with `DTypePolicy::Cast(TensorDType::F32)`.
 The directory has no `tokenizer.json`, the `tokenizers` feature is off (the default), or
 you set `load_tokenizer: false`.
 
+**"outside model vocabulary size"**
+
+If a text causes this, it contains a special token that the model cannot read, such as
+`<image_soft_token>` in the text-only Gemma 3 270M. Take the token out of the text. If
+loading causes it, `tokenizer.json` belongs to another model.
+
 **"is not rectangular"** or **"no pad token is declared"**
 
 The prompts in a batch have different lengths. Pad them as in

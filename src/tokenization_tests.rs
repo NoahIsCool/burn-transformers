@@ -11,7 +11,7 @@ use std::{collections::HashMap, fs};
 use burn::backend::Flex;
 use tempfile::TempDir;
 use tokenizers::{
-    PaddingParams, PaddingStrategy, Tokenizer, TruncationParams,
+    AddedToken, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams,
     models::{bpe::BPE, wordlevel::WordLevel},
     pre_tokenizers::{byte_level::ByteLevel, whitespace::Whitespace},
     processors::template::TemplateProcessing,
@@ -99,6 +99,167 @@ fn loads_only_local_artifacts_and_resolves_special_ids() {
     assert!(error.to_string().contains("ID 5"));
     assert!(error.to_string().contains("vocabulary size 5"));
     assert!(tokenizer.validate_model_vocabulary(0).is_err());
+}
+
+/// Options that encode content only, cut to `max_length` IDs if one is given.
+fn content_only(max_length: Option<usize>) -> EncodeOptions {
+    EncodeOptions {
+        add_special_tokens: false,
+        max_length,
+        ..EncodeOptions::default()
+    }
+}
+
+/// With a model, exactly the texts whose IDs all index its table encode, to the same IDs as before.
+///
+/// Covers every text of up to three words over `hello`, `world`, and the
+/// special token `<image>` (ID 6), for a table that lacks its row and for one
+/// that has it.
+#[test]
+fn a_models_tokenizer_refuses_exactly_the_texts_it_has_no_row_for() {
+    let directory = fixture_with(base_config(), |tokenizer| {
+        assert_eq!(
+            tokenizer.add_special_tokens(&[AddedToken::from("<image>", true)]),
+            1
+        );
+    });
+    let open = || LocalTokenizer::from_directory(directory.path()).unwrap();
+    let alone = open();
+    let error = alone.validate_model_vocabulary(6).unwrap_err();
+    assert!(error.to_string().contains("ID 6"), "{error}");
+    let mut texts = vec![String::new()];
+    for _ in 0..3 {
+        let longer: Vec<_> = texts
+            .iter()
+            .flat_map(|text| ["hello", "world", "<image>"].map(|word| format!("{text} {word}")))
+            .collect();
+        texts.extend(longer);
+    }
+    let mut refused = 0;
+    for rows in [6, 7] {
+        let bound = open().for_model_vocabulary(rows).unwrap();
+        assert_eq!(bound.metadata(), alone.metadata());
+        for text in texts.iter().filter(|text| !text.is_empty()) {
+            let expected = alone.encode(text, &content_only(None)).unwrap();
+            let actual = bound.encode(text, &content_only(None));
+            if rows == 6 && text.contains("<image>") {
+                assert!(matches!(actual, Err(Error::Tokenizer(_))), "{text}");
+                refused += 1;
+            } else {
+                assert_eq!(actual.unwrap(), expected, "{text}");
+            }
+        }
+    }
+    assert!(refused > 0);
+}
+
+/// The refusal names the row, the token, its ID, and the model's size, after truncation.
+#[test]
+fn a_refused_text_names_the_token_that_the_model_has_no_row_for() {
+    let directory = fixture_with(base_config(), |tokenizer| {
+        tokenizer.add_special_tokens(&[AddedToken::from("<image>", true)]);
+    });
+    let tokenizer = LocalTokenizer::from_directory(directory.path())
+        .and_then(|tokenizer| tokenizer.for_model_vocabulary(6))
+        .unwrap();
+    let texts = ["hello", "world <image> hello"];
+    let error = tokenizer
+        .encode_batch(&texts, &content_only(None))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        Error::Tokenizer(
+            "batch row 1 contains the token `<image>` with ID 6, outside model vocabulary size 6"
+                .into()
+        )
+        .to_string()
+    );
+    // A limit that cuts the token away leaves rows the model can read.
+    let encoding = tokenizer
+        .encode_batch(&texts, &content_only(Some(1)))
+        .unwrap();
+    assert_eq!(encoding.token_ids(), &[vec![4], vec![5]]);
+    // The model never emits the ID, but decoding it still works.
+    assert_eq!(tokenizer.decode(&[4, 6], false).unwrap(), "hello <image>");
+}
+
+/// A message in a chat cannot smuggle the token past the check either.
+#[cfg(feature = "chat-templates")]
+#[test]
+fn a_chat_with_a_token_outside_the_model_is_refused() {
+    let mut config = base_config();
+    config["chat_template"] =
+        Value::String("{% for message in messages %}{{ message.content }} {% endfor %}".into());
+    let directory = fixture_with(config, |tokenizer| {
+        tokenizer.add_special_tokens(&[AddedToken::from("<image>", true)]);
+    });
+    let tokenizer = LocalTokenizer::from_directory(directory.path())
+        .and_then(|tokenizer| tokenizer.for_model_vocabulary(6))
+        .unwrap();
+    let encode = |text: &str| {
+        tokenizer.encode_chat(
+            &[ChatMessage::text("user", text)],
+            &ChatTemplateOptions::default(),
+            &EncodeOptions::default(),
+        )
+    };
+    assert_eq!(encode("hello world").unwrap().token_ids(), &[vec![4, 5]]);
+    let error = encode("hello <image>").unwrap_err().to_string();
+    assert!(error.contains("token `<image>` with ID 6"), "{error}");
+}
+
+/// Tokens of ordinary text and special tokens with a role still need a row, as does any model.
+#[test]
+fn a_tokenizer_of_another_model_is_still_refused() {
+    let bind = |directory: &TempDir, rows| {
+        LocalTokenizer::from_directory(directory.path())
+            .unwrap()
+            .for_model_vocabulary(rows)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    };
+    // The vocabulary itself: `world` has ID 5.
+    let directory = fixture(base_config());
+    assert_eq!(bind(&directory, 6), Ok(()));
+    assert!(bind(&directory, 5).unwrap_err().contains("ID 5"));
+    assert!(
+        bind(&directory, 0)
+            .unwrap_err()
+            .contains("greater than zero")
+    );
+    // An added token that is not special: any text may contain the word.
+    let directory = fixture_with(base_config(), |tokenizer| {
+        tokenizer.add_tokens(&[AddedToken::from("image", false)]);
+    });
+    assert!(bind(&directory, 6).unwrap_err().contains("ID 6"));
+    assert_eq!(bind(&directory, 7), Ok(()));
+    // A special token that begins, ends, separates, masks, or pads rows.
+    for role in [
+        "bos_token",
+        "eos_token",
+        "unk_token",
+        "sep_token",
+        "pad_token",
+        "cls_token",
+        "mask_token",
+    ] {
+        let mut config = base_config();
+        config[role] = Value::from("<late>");
+        let directory = fixture_with(config, |tokenizer| {
+            tokenizer.add_special_tokens(&[AddedToken::from("<late>", true)]);
+        });
+        let error = bind(&directory, 6).expect_err(role);
+        assert!(error.contains("ID 6"), "{role}: {error}");
+        assert_eq!(bind(&directory, 7), Ok(()), "{role}");
+    }
+    // Without a role it may lie outside, also when the metadata lists it.
+    let mut config = base_config();
+    config["additional_special_tokens"] = serde_json::json!(["<late>"]);
+    let directory = fixture_with(config, |tokenizer| {
+        tokenizer.add_special_tokens(&[AddedToken::from("<late>", true)]);
+    });
+    assert_eq!(bind(&directory, 6), Ok(()));
+    assert!(bind(&directory, 5).unwrap_err().contains("ID 5"));
 }
 
 /// Debug output identifies the local artifact without dumping tokenizer internals.

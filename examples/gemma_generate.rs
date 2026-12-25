@@ -14,7 +14,8 @@
 //! cargo run --release --locked --features tokenizers --example gemma_generate -- MODEL_DIR ["PROMPT"] [MAX_NEW_TOKENS]
 //! ```
 //!
-//! An F32 Gemma 3 4B needs about 16 GiB of memory.
+//! Gemma 3 270M, the smallest checkpoint, needs about 2.5 GB of memory in F32;
+//! Gemma 3 4B needs about 16 GiB.
 
 use std::{env, error::Error as StdError, path::PathBuf};
 

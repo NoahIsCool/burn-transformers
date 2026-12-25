@@ -262,7 +262,9 @@ These programs read a local checkpoint directory; none downloads anything.
 
 Prefix each row with `cargo run --release --locked`. The Llama and Gemma
 examples require the `tokenizers` feature, cast weights to F32, and run on the
-Flex CPU backend; an F32 Gemma 3 4B needs about 16 GiB of memory. Follow each
+Flex CPU backend. The smallest Gemma 3, `google/gemma-3-270m`, needs about 2.5 GB
+of memory, and Gemma 3 4B about 16 GiB. Both sample by default, as their
+`generation_config.json` asks. Follow each
 example's feature and artifact requirements. Training compatibility does not extend checkpoint
 support claims; the [model status page](../ARCHITECTURE_COMPATIBILITY.md)
 records which checkpoints are validated.

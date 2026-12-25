@@ -17,6 +17,17 @@
 //! Truncation and padding blocks serialized inside `tokenizer.json` are cleared
 //! at load time: like `transformers`, this crate applies them only on request.
 //!
+//! # Special tokens that a model has no row for
+//!
+//! A tokenizer may declare special tokens that its model cannot read: that of
+//! the text-only Gemma 3 270M has the image placeholder `<image_soft_token>`
+//! at ID 262144, one past the last row of the embedding table. Hugging Face
+//! `transformers` loads both and fails with an index error once a text spells
+//! such a token out. Here, the tokenizer inside a
+//! [`LoadedModel`](crate::LoadedModel) knows how many rows its model has and
+//! refuses to encode that text. A tokenizer opened alone with
+//! [`LocalTokenizer::from_directory`] knows no model and returns every ID.
+//!
 //! # Chat templates
 //!
 //! With the `chat-templates` feature, [`LocalTokenizer::render_chat`] renders a
@@ -643,6 +654,8 @@ pub struct LocalTokenizer {
     metadata: TokenizerMetadata,
     /// Source model directory used for diagnostics and artifact resolution.
     root: PathBuf,
+    /// Embedding rows of the model this tokenizer belongs to, once it is known.
+    model_vocabulary_size: Option<usize>,
 }
 
 impl fmt::Debug for LocalTokenizer {
@@ -700,6 +713,7 @@ impl LocalTokenizer {
             tokenizer,
             metadata,
             root,
+            model_vocabulary_size: None,
         })
     }
 
@@ -721,7 +735,42 @@ impl LocalTokenizer {
     /// outside the embedding table. This method therefore validates the greatest
     /// concrete vocabulary ID rather than requiring the two reported counts to
     /// be equal.
+    ///
+    /// The tokenizer of a [`LoadedModel`](crate::LoadedModel) follows a
+    /// narrower rule that some published checkpoints need: special tokens
+    /// without a role may lie outside, and encoding a text that contains one
+    /// fails.
     pub fn validate_model_vocabulary(&self, model_vocabulary_size: usize) -> Result<()> {
+        self.check_largest_id(model_vocabulary_size, |_| true)
+    }
+
+    /// Ties this tokenizer to a model with `model_vocabulary_size` embedding rows.
+    ///
+    /// Every token that ordinary text can produce, and every special token with
+    /// a role ([`SpecialTokens::named`]), must index a row; a tokenizer that
+    /// breaks this rule belongs to another model. Any other special token may
+    /// lie outside the table, because only a text that spells it out contains
+    /// it. From here on [`Self::encode_batch`] checks every ID and refuses such
+    /// a text, so no encoded ID can index outside the table.
+    pub(crate) fn for_model_vocabulary(mut self, model_vocabulary_size: usize) -> Result<Self> {
+        let added = self.tokenizer.get_added_tokens_decoder();
+        let has_role = |id| {
+            let mut roles = self.metadata.special_tokens.named();
+            roles.any(|(_, token)| token.id == id)
+        };
+        self.check_largest_id(model_vocabulary_size, |id| {
+            !added.get(&id).is_some_and(|token| token.special) || has_role(id)
+        })?;
+        self.model_vocabulary_size = Some(model_vocabulary_size);
+        Ok(self)
+    }
+
+    /// Checks the greatest vocabulary ID among those that `counts` selects against the model's rows.
+    fn check_largest_id(
+        &self,
+        model_vocabulary_size: usize,
+        counts: impl Fn(u32) -> bool,
+    ) -> Result<()> {
         if model_vocabulary_size == 0 {
             return Err(Error::Tokenizer(
                 "model vocabulary size must be greater than zero".into(),
@@ -731,9 +780,10 @@ impl LocalTokenizer {
             .tokenizer
             .get_vocab(true)
             .into_values()
+            .filter(|&id| counts(id))
             .max()
             .ok_or_else(|| Error::Tokenizer("tokenizer vocabulary must not be empty".into()))?;
-        // Verified: the largest ID fitting means every emitted ID fits.
+        // Verified: the largest ID fitting means every selected ID fits.
         if !id_fits_vocabulary(maximum_id, model_vocabulary_size) {
             return Err(Error::Tokenizer(format!(
                 "tokenizer emits ID {maximum_id}, outside model vocabulary size {model_vocabulary_size}"
@@ -765,6 +815,9 @@ impl LocalTokenizer {
     /// checkpoint post-processor, which adds BOS/EOS-style template tokens
     /// when [`EncodeOptions::add_special_tokens`] is set. Padding is applied
     /// last and never truncates: a row wider than a fixed padding width fails.
+    ///
+    /// The tokenizer of a [`LoadedModel`](crate::LoadedModel) also fails on a
+    /// row that contains a special token its model has no embedding row for.
     pub fn encode_batch<S: AsRef<str>>(
         &self,
         texts: &[S],
@@ -849,7 +902,18 @@ impl LocalTokenizer {
                 "batch row {index} encoded to no tokens"
             )));
         }
-        Ok(encoding.get_ids().to_vec())
+        let ids = encoding.get_ids();
+        // Every ID is checked, so the rule for loading only has to spot a
+        // tokenizer that belongs to another model.
+        if let Some(rows) = self.model_vocabulary_size
+            && let Some(&id) = ids.iter().find(|&&id| !id_fits_vocabulary(id, rows))
+        {
+            let token = self.tokenizer.id_to_token(id).unwrap_or_default();
+            return Err(Error::Tokenizer(format!(
+                "batch row {index} contains the token `{token}` with ID {id}, outside model vocabulary size {rows}"
+            )));
+        }
+        Ok(ids.to_vec())
     }
 
     /// Pads encoded rows to a rectangle and builds their `true == valid` masks.

@@ -3,8 +3,8 @@
 //! Tokenizer metadata may declare special-token IDs (`pad_token_id`, ...) next
 //! to their text. Those IDs cannot create vocabulary rows: the tokenizer's own
 //! text-to-ID mapping is authoritative, so a declared ID must fit `u32` and
-//! must equal the ID the vocabulary gives the declared text. Every ID the
-//! tokenizer can emit must then index a row of the model's embedding table.
+//! must equal the ID the vocabulary gives the declared text. Every ID that
+//! reaches the model must then index a row of its embedding table.
 //!
 //! # Verified behavior
 //!
@@ -16,8 +16,7 @@
 //!   ID was declared or the declared ID equals it, so every accepted special
 //!   token names the vocabulary's own row;
 //! - [`id_fits_vocabulary`] holds exactly when the ID is below the model's
-//!   vocabulary size, so checking the tokenizer's largest ID bounds every ID
-//!   it emits.
+//!   vocabulary size, so checking the largest of a set of IDs bounds them all.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
