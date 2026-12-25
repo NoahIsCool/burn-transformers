@@ -384,8 +384,7 @@ pub(crate) fn add_head_change<B: Backend>(
     change: Tensor<B, 4>,
 ) -> Tensor<B, 3> {
     let dtype = projected.dtype();
-    let change = change.swap_dims(1, 2).reshape(projected.dims());
-    (projected.cast(DType::F32) + change).cast(dtype)
+    (projected.cast(DType::F32) + layout::join_heads(change)).cast(dtype)
 }
 
 /// Emits what every head adds to the output and applies what edits make of it.
@@ -403,6 +402,26 @@ pub(crate) fn emit_head_outputs<B: Backend>(
     point: Point<4>,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<Tensor<B, 3>> {
+    let (heads, dtype) = (context.dims()[1], context.dtype());
+    let matrices = || output_matrices(projection.into(), heads, dtype);
+    emit_head_products(matrices, context, output, point, hooks)
+}
+
+/// [`emit_head_outputs`] for a layer that knows the matrix of each head itself.
+///
+/// `matrices` returns `[head, width, channel]` in the dtype of `context`, and runs only if
+/// an action needs the products.
+///
+/// # Errors
+///
+/// Returns the errors of `matrices` and of the registered actions.
+pub(super) fn emit_head_products<B: Backend>(
+    matrices: impl FnOnce() -> Result<Tensor<B, 3>>,
+    context: Tensor<B, 4>,
+    output: Tensor<B, 3>,
+    point: Point<4>,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<Tensor<B, 3>> {
     let ([batch, heads, tokens, _], dtype) = (context.dims(), context.dtype());
     if !hooks.needs_point(point.info()) {
         let shape = [batch, heads, tokens, output.dims()[2]];
@@ -410,8 +429,7 @@ pub(crate) fn emit_head_outputs<B: Backend>(
         return Ok(output);
     }
     let changes = hooks.is_edited(point.info());
-    let weight = output_matrices(projection.into(), heads, dtype)?;
-    let outputs = context.matmul(weight.unsqueeze());
+    let outputs = context.matmul(matrices()?.unsqueeze());
     let read = hooks.apply(point, outputs.clone())?;
     if !changes {
         return Ok(output);
@@ -424,7 +442,7 @@ pub(crate) fn emit_head_outputs<B: Backend>(
 ///
 /// Returns `[batch, token, heads · width]`. `point` is the head input that the
 /// projection reads.
-fn project_each_head<B: Backend>(
+pub(super) fn project_each_head<B: Backend>(
     hidden: Tensor<B, 3>,
     projection: &Projection<B>,
     heads: usize,
@@ -453,7 +471,7 @@ fn input_matrices<B: Backend>(
 }
 
 /// Splits the matrix `[heads · width, channel]` of an output projection into `[head, width, channel]`.
-fn output_matrices<B: Backend>(
+pub(super) fn output_matrices<B: Backend>(
     projection: ProjectionRef<'_, B>,
     heads: usize,
     dtype: DType,

@@ -52,6 +52,8 @@ mod mask;
 /// Largest position an integer tensor of a given dtype can hold (shared with cache masks).
 pub(crate) use mask::position_limit;
 mod plan;
+#[cfg(test)]
+pub(crate) mod point_checks;
 mod rules;
 mod widths;
 
@@ -66,8 +68,10 @@ use burn::{
 use connectivity::ExclusionPlan;
 pub use connectivity::{AttentionConnectivity, MaskGeometry, valid_token_ordinals};
 pub use differential::{DifferentialAttention, DifferentialAttentionConfig, depth_lambda_init};
-use dispatch::{Operands, causal_exclusion, default_scale, grouped_mix, scaled_scores};
-pub(crate) use dispatch::{dispatch_attention, eager_probabilities, zero_excluded};
+use dispatch::{
+    Operands, causal_exclusion, default_scale, grouped_mix, scaled_scores, zero_excluded,
+};
+pub(crate) use dispatch::{dispatch_attention, eager_probabilities, emit_probabilities};
 pub use dispatch::{grouped_query_attention, repeat_key_value};
 use mask::padding_plane;
 pub(crate) use mask::{bottom_right_causal_mask, union_exclusions};

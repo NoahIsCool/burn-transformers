@@ -67,9 +67,9 @@ use crate::{
     Error, Result,
     attention::{
         AttentionExecutionPolicy, bottom_right_causal_mask, causal_mask_needed,
-        eager_probabilities,
+        eager_probabilities, emit_probabilities,
         heads::{emit_head_inputs, emit_head_outputs},
-        union_exclusions, zero_excluded,
+        union_exclusions,
     },
     intervention::{AttentionPoints, Axis, Hooks, PointInfo},
     layout,
@@ -1074,18 +1074,12 @@ impl<B: Backend> MultiLatentAttention<B> {
         // All heads now read the same cached latents and shared rotary key, so
         // heads fold into the rows of one GEMM: [b, h*q, rank] x [b, rank, key].
         let rows = heads * query_sequence;
-        let content_logits = absorbed_query
-            .reshape([batch, rows, rank])
+        let content_logits = layout::reshape(absorbed_query, [batch, rows, rank])
             .matmul(all_latents.clone().swap_dims(1, 2));
-        let rotary_logits = projection
-            .query_rotary
-            .clone()
-            .reshape([batch, rows, rotary])
-            .matmul(
-                all_rotary_keys
-                    .reshape([batch, key_sequence, rotary])
-                    .swap_dims(1, 2),
-            );
+        let rotary_queries = projection.query_rotary.clone();
+        let rotary_keys = layout::reshape(all_rotary_keys, [batch, key_sequence, rotary]);
+        let rotary_logits = layout::reshape(rotary_queries, [batch, rows, rotary])
+            .matmul(rotary_keys.swap_dims(1, 2));
         let logits = (content_logits + rotary_logits) * self.config.softmax_scale;
         let probabilities = emit_probabilities(
             layout::reshape(logits, plane),
@@ -1095,9 +1089,8 @@ impl<B: Backend> MultiLatentAttention<B> {
             hooks,
         )?;
         // sum_t p_t c_t for every head, again as one folded GEMM over the cache.
-        let aggregated_latent = probabilities
-            .reshape([batch, rows, key_sequence])
-            .matmul(all_latents);
+        let aggregated_latent =
+            layout::reshape(probabilities, [batch, rows, key_sequence]).matmul(all_latents);
         let aggregated_latent =
             layout::reshape(aggregated_latent, [batch, heads, query_sequence, rank]);
         self.project_contexts(aggregated_latent.matmul(value_weight), points, hooks)
@@ -1424,26 +1417,6 @@ fn mla_width_error(fault: MlaWidthFault) -> Error {
             )
         }
     }
-}
-
-/// Emits scores, turns them into probabilities, and emits those.
-///
-/// `scores` are scaled `[batch, head, query, key]` in the layer's dtype, before `bias`.
-/// Links that `exclusion` marks (`true == excluded`) become `-inf` in the input dtype,
-/// which the shared F32 softmax maps to exact zeros; rows without any visible key become
-/// zero rows. The links are zeroed again after every edit of the pattern.
-fn emit_probabilities<B: Backend>(
-    scores: Tensor<B, 4>,
-    exclusion: Option<&Tensor<B, 4, Bool>>,
-    bias: Option<Tensor<B, 4>>,
-    points: AttentionPoints,
-    hooks: &mut Hooks<'_, B>,
-) -> Result<Tensor<B, 4>> {
-    let scores = hooks.apply(points.scores(), scores)?;
-    let pattern = eager_probabilities(scores, exclusion, bias, None);
-    hooks.apply_constrained(points.pattern(), pattern, |pattern| {
-        Ok(zero_excluded(pattern, exclusion))
-    })
 }
 
 #[cfg(test)]

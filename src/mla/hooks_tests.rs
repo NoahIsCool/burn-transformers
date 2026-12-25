@@ -1,15 +1,14 @@
 //! Activation points of the two attention kernels, compared with each other and with the catalog.
 
-use core::cell::RefCell;
-
 use super::{
     expansion::tests::{angles, assert_near, layer, points, states},
     tests::validity,
     *,
 };
 use crate::{
+    attention::point_checks::{assert_catalog_describes, assert_omitted_points_keep_their_shape},
     checkpoint::quantization::SymmetricQuantization,
-    intervention::{KeyAxis, PassLayout, Point, SequencePlan},
+    intervention::Point,
     projection::test_support::{Cast, packed},
 };
 use burn::{backend::Flex, module::Param};
@@ -94,31 +93,6 @@ fn run(
     })
 }
 
-/// Records the name of `point` when it is emitted, after checking the stated sizes.
-fn observe<'a, const D: usize>(
-    hooks: &mut Hooks<'a, Cpu>,
-    point: &PointInfo,
-    seen: &'a RefCell<Vec<String>>,
-) {
-    let point = point.clone();
-    let address = Point::<D>::try_from(point.clone()).unwrap();
-    hooks.observe(address, move |tensor| {
-        for (axis, extent) in point.axes.iter().zip(tensor.dims()) {
-            let stated = point.size(*axis);
-            assert!(
-                stated.is_none_or(|stated| stated == extent),
-                "{} {axis:?}: {stated:?} is not {extent}",
-                point.name
-            );
-        }
-        for axis in [Axis::Head, Axis::Channel] {
-            let is_stated = point.size(axis).is_some();
-            assert_eq!(point.axes.contains(&axis), is_stated, "{}", point.name);
-        }
-        seen.borrow_mut().push(point.name.clone());
-    });
-}
-
 /// The catalog names every emission of every kernel once, in order, with all sizes.
 #[test]
 fn the_catalog_describes_every_emission_in_order() {
@@ -126,19 +100,8 @@ fn the_catalog_describes_every_emission_in_order() {
         let layer = layer(query_rank);
         let catalog = layer.activation_points(points());
         assert_eq!(catalog.len(), 11 + usize::from(query_rank.is_some()));
-        let listed: Vec<String> = catalog.iter().map(|point| point.name.clone()).collect();
         for kernel in KERNELS {
-            let seen = RefCell::new(Vec::new());
-            let mut hooks = Hooks::new();
-            for point in &catalog {
-                match point.rank() {
-                    3 => observe::<3>(&mut hooks, point, &seen),
-                    _ => observe::<4>(&mut hooks, point, &seen),
-                }
-            }
-            run(&layer, kernel, &mut hooks).unwrap();
-            drop(hooks);
-            assert_eq!(seen.into_inner(), listed, "{kernel:?}");
+            assert_catalog_describes(&catalog, |hooks| attend(&layer, kernel, hooks));
         }
     }
 }
@@ -309,65 +272,18 @@ fn excluded_links_stay_closed_after_an_edit() {
     }
 }
 
-/// Every kernel tells the shape of what it leaves out when nobody reads it in this pass.
+/// Every kernel tells the shape and dtype of what it leaves out, whatever else it computes.
 #[test]
 fn points_that_a_pass_leaves_out_keep_their_shape() {
-    let layer = layer(Some(4));
-    for kernel in KERNELS {
-        for point in layer.activation_points(points()) {
-            // The pass computes three of the four columns; the action reads the fourth.
-            let mut hooks = Hooks::new();
-            let shape = match point.rank() {
-                3 => {
-                    let capture =
-                        hooks.capture(Point::<3>::try_from(point.clone()).unwrap().token(3));
-                    padding_shape(&layer, kernel, &mut hooks);
-                    hooks.get(&capture).unwrap().dims().to_vec()
-                }
-                _ if point.axes.contains(&Axis::Query) => {
-                    let address = Point::<4>::try_from(point.clone()).unwrap();
-                    let capture = hooks.capture(address.query_token(3));
-                    padding_shape(&layer, kernel, &mut hooks);
-                    hooks.get(&capture).unwrap().dims().to_vec()
-                }
-                _ => {
-                    let capture =
-                        hooks.capture(Point::<4>::try_from(point.clone()).unwrap().token(3));
-                    padding_shape(&layer, kernel, &mut hooks);
-                    hooks.get(&capture).unwrap().dims().to_vec()
-                }
-            };
-            for (axis, extent) in point.axes.iter().zip(shape) {
-                let expected = match axis {
-                    Axis::Batch => 2,
-                    Axis::Token | Axis::Query => 1,
-                    Axis::Key => 4,
-                    axis => point.size(*axis).unwrap(),
-                };
-                assert_eq!(extent, expected, "{kernel:?} {} {axis:?}", point.name);
-            }
+    for dtype in [DType::F32, DType::F16] {
+        let layer = layer(Some(4)).map(&mut Cast(dtype));
+        let catalog = layer.activation_points(points());
+        for kernel in KERNELS {
+            assert_omitted_points_keep_their_shape(&catalog, [2, 3], |hooks| {
+                attend(&layer, kernel, hooks)
+            });
         }
     }
-}
-
-/// Runs a kernel as the first three of four columns, of which the last holds no token.
-fn padding_shape(layer: &MultiLatentAttention<Cpu>, kernel: Kernel, hooks: &mut Hooks<'_, Cpu>) {
-    hooks
-        .run_passes(
-            layer.activation_points(points()),
-            SequencePlan::new(4),
-            |hooks| {
-                let layout = || Ok(PassLayout::dense(3, &[0, 0]));
-                hooks.run_pass(Vec::new, layout, |hooks| {
-                    hooks.with_keys(
-                        || Ok(KeyAxis::dense()),
-                        |hooks| attend(layer, kernel, hooks),
-                    )
-                })?;
-                hooks.skip_columns(1)
-            },
-        )
-        .unwrap();
 }
 
 /// A packed expansion is unpacked for the absorbed product, with the numbers of the reference.
