@@ -1,5 +1,5 @@
-//! Verus harness for the checkpoint loader's pure layout, naming, scheduling,
-//! and packing logic.
+//! Verus harness for the checkpoint loader's pure layout, naming, planning, conversion,
+//! packing, and staging logic.
 //!
 //! Verifies, in place, the specifications attached to these sources.
 //!
@@ -114,11 +114,15 @@
 //!   mapped shape is a rearrangement of the probe, recovering a bijection
 //!   `axes` with `output[k] == input[axes[k]]`; its helper `position` returns
 //!   the first index of a value, `None` exactly when the value does not occur;
-//! - `src/checkpoint/runtime/rounding.rs`: `round_shifted` returns the integer
-//!   nearest `significand / 2^shift` with ties to even (within half a unit, an
-//!   exact tie gives an even result), bounded by `2^(53 - shift)`
-//!   (`lemma_round_shifted_bounds`), for every shift the binary64-to-16-bit
-//!   narrowing uses.
+//! - `src/checkpoint/runtime/rounding.rs`: `round_f64_bits` narrows a binary64 pattern to
+//!   BF16 or F16 correctly in every case. It keeps the sign, maps infinity to infinity and
+//!   a NaN to the quiet NaN with the same top payload bits, and rounds every finite value
+//!   to the pattern of the nearest value, an exact tie to the even pattern, with overflow
+//!   to infinity as IEEE 754 defines it. At most one pattern qualifies
+//!   (`lemma_nearest_pattern_is_unique`), no other is closer
+//!   (`lemma_nearest_pattern_is_closest`), and a representable value is returned unchanged
+//!   (`lemma_representable_magnitude_is_exact`). Its rounding step `round_shifted` returns
+//!   the integer nearest to `significand / 2^shift` with ties to even.
 //!
 //! # Quantized storage
 //!
@@ -163,10 +167,10 @@
 //!
 //! See `verus/README.md` for the method, toolchain, and command. Tensor copies
 //! driven by these plans, file I/O, error mapping, the string-keyed planner
-//! bookkeeping around the ledger (name lookups and the consumed-source set),
-//! and the bit assembly of the floating-point rounding encoder (sign, exponent
-//! field, NaN payload; checked exhaustively at every 16-bit midpoint and
-//! against independent oracles) remain covered by tests rather than proofs.
+//! bookkeeping around the ledger (name lookups and the consumed-source set), and the
+//! link between the rounding encoder's integer model and the host's `f64` values
+//! (checked exhaustively at every 16-bit midpoint and against independent oracles)
+//! remain covered by tests rather than proofs.
 
 // Loop invariants are attributes on `while` expressions, which rustc accepts
 // only with this feature; it applies solely under Verus.
