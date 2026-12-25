@@ -218,8 +218,8 @@ two speed-ups of 2026-10-15 round differently:
 - Commit `a1f29ff` turned on the SIMD and parallel kernels of the Flex CPU backend. It
   changes the Tuned Lens and Greater-Than runs.
 
-Neither touches the Grokking run, which uses Burn's own loss on the GPU. Reruns of commit
-`38dce55` on 2026-12-24, on an Apple M3 Max:
+Neither touches the Grokking run, which uses Burn's own loss on the GPU. Reruns with the
+code of commit `f05357c`, on 2026-12-24 and an Apple M3 Max:
 
 | Training | Recorded | Rerun |
 | --- | --- | --- |
@@ -245,8 +245,8 @@ random weights and ends at 0.0503
 
 Other processors round differently too. On an Intel Core i9-10900KF with Linux, the held-out
 KL values of the Tuned Lens and Greater-Than trainings are within 0.0005 of those on the M3
-Max. The analyses of released models print the same values there to within 0.000003, apart
-from the small errors against their reference programs.
+Max. The analyses of released models print the same values there to within 0.000005, apart
+from the small errors that they report.
 
 ## Load a checkpoint and generate
 

@@ -39,15 +39,18 @@ imply a better reconstruction: the full-vocabulary KL remains nonzero.
 ![Training loss and held-out learned-intervention results](training.png)
 
 The run verified unchanged backbone bytes, a finite nonzero student weight
-gradient through the frozen later block, changed student parameters, and exact
-next-step equality after student/Adam record reload. The 49,952 trainable
-parameters took 98.88 seconds for training and 136.52 seconds for loading,
-preparation, training, and evaluation on this CPU host, excluding compilation.
-This records the cost of this run, not a throughput or hardware qualification.
+gradient through the frozen later block, and exact next-step equality after
+student/Adam record reload. The 49,952 trainable parameters took 98.88 seconds
+for training and 136.52 seconds for loading, preparation, training, and
+evaluation on this CPU host, excluding compilation. This records the cost of
+this run, not a throughput or hardware qualification.
 
 The [execution evidence](../../../acceptance/measurements/v0_3-greater-than-20260910/README.md)
 retains the exact executed source, command, output logs, binary hash, and
-parameter-record hashes. Plot the frozen result with NumPy and Matplotlib:
+parameter-record hashes. It is kept as it was written, so its starting values,
+0.56219 and −0.44608, are those of [another student](#the-random-start-matters);
+the trained one started at 0.5656 and −0.4480. Plot the frozen result with NumPy
+and Matplotlib:
 
 ```sh
 python3 examples/mechanistic/greater_than_training/plot.py
@@ -70,12 +73,13 @@ copy and the trained student each drew their own. Since 2026-12-24 the program r
 weights before it copies them, and checks that both students are the same.
 
 This gives the training another random start. That day it ran from the new start, and from
-four more with other values of `SEED` in the program (Flex F32, Apple M3 Max):
+four more with other values of `SEED` in the program (Flex F32, Apple M3 Max). The first KL
+of the recorded run was measured then too, by drawing its student again from the seed:
 
 | Held-out clean prompts | KL, initial → trained | Probability difference | Mean gap recovery |
 | --- | ---: | ---: | ---: |
 | Original clean-output patch (the teacher) | | 0.2719 | 57.1% |
-| Recorded run | another student → 0.0500 | 0.2796 | 57.4% |
+| Recorded run | 0.5656 → 0.0500 | 0.2796 | 57.4% |
 | Corrected program, `SEED = 20260910` | 0.5622 → 0.0503 | 0.1513 | 46.8% |
 | `SEED = 1` | 0.5563 → 0.0418 | 0.2248 | 52.3% |
 | `SEED = 2` | 0.5696 → 0.0456 | 0.1925 | 48.9% |
