@@ -6,6 +6,8 @@
 //! included. The other tests compare an added layer with the same computation done
 //! through hooks, and pin the rules for places, states, and errors.
 
+use std::cell::RefCell;
+
 use burn::{
     module::{Module, Param},
     tensor::{DType, Int, Tensor, backend::Backend},
@@ -147,35 +149,51 @@ fn a_replaced_computation_does_not_run() {
 }
 
 /// Layers after one point run in insertion order, and the latest wrapper is the outermost.
+///
+/// It makes no difference which of them belong to the inner one of two nested models.
 #[test]
 fn layers_at_one_place_run_in_order() {
-    let tokens = ints([[3, 17, 8]]);
-    let place = Layer::decoder(0).residual_post();
-    let mut model = extend(LlamaVariant::Llama, 5);
-    let first = model.insert(place.clone(), low_rank(1)).unwrap();
-    let second = model.insert(place, low_rank(2)).unwrap();
-    // A layer behind the first one's result runs before the second one.
-    let between = model.insert(first.output(), low_rank(3)).unwrap();
-    let inner = model.wrap(Layer::decoder(1).mlp(), around(4)).unwrap();
-    let outer = model.wrap(Layer::decoder(1).mlp(), around(5)).unwrap();
-
-    let order = std::cell::RefCell::new(Vec::new());
-    let mut hooks = Hooks::new();
-    for layer in [first, second, between, inner, outer] {
-        let order = &order;
-        hooks.observe(layer.output(), move |_| order.borrow_mut().push(layer));
+    /// Adds the layer with this number to a model.
+    fn add<M>(model: &mut ExtendedModel<B, M, Probe<B>>, number: usize) -> Layer
+    where
+        M: HookedModel<B> + Module<B> + ModuleDisplay,
+        M::Input: MaskedInput<B>,
+    {
+        let added = match number {
+            0 | 1 => model.insert(Layer::decoder(0).residual_post(), low_rank(number as u64)),
+            // Behind the result of the first layer, so before the second one.
+            2 => model.insert(Stack::Decoder.added(0).output(), low_rank(2)),
+            _ => model.wrap(Layer::decoder(1).mlp(), around(number as u64)),
+        };
+        added.unwrap()
     }
-    hooked_logits(&model, tokens, &mut hooks);
-    drop(hooks);
-    assert_eq!(order.into_inner(), [first, between, second, inner, outer]);
-    // The catalog lists them in the same order.
-    let outputs = HookedModel::activation_points(&model)
-        .unwrap()
-        .into_iter()
-        .filter(|point| point.name.ends_with(".output") && point.name.contains(".added."))
-        .collect::<Vec<_>>();
-    let expected = [first, between, second, inner, outer].map(|layer| layer.output().info());
-    assert_eq!(outputs, expected);
+    for split in 0..=5 {
+        let mut inner = extend(LlamaVariant::Llama, 5);
+        let mut layers = Vec::new();
+        layers.extend((0..split).map(|number| add(&mut inner, number)));
+        let mut model = ExtendedModel::<B, _, Probe<B>>::new(inner);
+        layers.extend((split..5).map(|number| add(&mut model, number)));
+        let expected = [0, 2, 1, 3, 4].map(|number: usize| layers[number]);
+
+        let order = RefCell::new(Vec::new());
+        let mut hooks = Hooks::new();
+        for layer in layers {
+            let order = &order;
+            hooks.observe(layer.output(), move |_| order.borrow_mut().push(layer));
+        }
+        hooked_logits(&model, ints([[3, 17, 8]]), &mut hooks);
+        drop(hooks);
+        let context = format!("{split} layers in the inner model");
+        assert_eq!(order.into_inner(), expected, "{context}");
+        // The catalog lists them in the same order.
+        let outputs = HookedModel::activation_points(&model)
+            .unwrap()
+            .into_iter()
+            .filter(|point| point.name.ends_with(".output") && point.name.contains(".added."))
+            .collect::<Vec<_>>();
+        let expected = expected.map(|layer| layer.output().info());
+        assert_eq!(outputs, expected, "{context}");
+    }
 }
 
 /// Runs one random addition: a layer after a point, around a component, or instead of one.

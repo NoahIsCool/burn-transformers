@@ -511,47 +511,75 @@ fn run_call<M: CausalLanguageModel<B>>(
     }
 }
 
+/// Requires the results of the original model from every call of a generation with copies.
+///
+/// A sliding window makes some returns impossible, and then both models refuse them.
+fn assert_same_generation(variant: LlamaVariant, calls: &[Call]) {
+    let model = tiny_model(variant, 66);
+    let copies = with_copies(&model, &[0, 1, 2]);
+    let cache = CacheConfig::new(2, 24).unwrap();
+    let device = Default::default();
+    let mut original = model.new_decode_state_for(cache, &device).unwrap();
+    let mut state = copies.new_decode_state_for(cache, &device).unwrap();
+    for (index, call) in calls.iter().enumerate() {
+        let context = format!("{variant:?}, call {index}, {call:?}");
+        let expected = run_call(&model, &mut original, call);
+        let actual = run_call(&copies, &mut state, call);
+        match (actual, expected) {
+            (Ok(Some(actual)), Ok(Some(expected))) => {
+                let Call::Pass(rows, _) = call else {
+                    unreachable!("only a pass has logits");
+                };
+                let valid: Vec<bool> = rows.concat().iter().map(Option::is_some).collect();
+                assert_same_logits(&context, [actual, expected], &valid, 2e-5);
+            }
+            (Ok(None), Ok(None)) => {}
+            // The states of the copies word a refused return in their own way.
+            (Err(_), Err(_)) if matches!(call, Call::Forget(_)) => {}
+            (Err(actual), Err(expected)) => {
+                assert_eq!(actual.to_string(), expected.to_string(), "{context}");
+            }
+            (actual, expected) => panic!("{context}: {actual:?} instead of {expected:?}"),
+        }
+        assert_eq!(state.lengths(), original.lengths(), "{context}");
+    }
+}
+
+/// The rows of a copy's state move, go back, and start anew like those of the model's cache.
+#[test]
+fn rows_of_a_copy_follow_those_of_the_cache() {
+    let pass = |first: &[Option<i64>], second: &[Option<i64>]| {
+        Call::Pass([first.to_vec(), second.to_vec()], None)
+    };
+    let calls = [
+        pass(&[Some(3), Some(17), Some(8)], &[None, Some(12), None]),
+        Call::Reorder([1, 0]),
+        pass(&[Some(5)], &[Some(30)]),
+        Call::Reorder([1, 1]),
+        pass(&[Some(9)], &[None]),
+        Call::Forget([1, 1]),
+        pass(&[Some(25), None], &[Some(21), Some(14)]),
+        Call::Reset,
+        pass(&[Some(7), Some(4)], &[Some(11), None]),
+    ];
+    for variant in LlamaVariant::ALL {
+        assert_same_generation(variant, &calls);
+    }
+}
+
 proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(96))]
 
     /// A generation with copies is the original one, whatever its calls are and whichever fail.
     ///
     /// Passes have padding anywhere, leave out rows, and may bring positions of their own.
-    /// Rows change places, go back by different numbers of tokens, and start anew. A sliding
-    /// window makes some returns impossible, and then both models refuse them.
+    /// Rows change places, go back by different numbers of tokens, and start anew.
     #[test]
     fn generations_with_copies_are_the_original_ones(
         variant in prop::sample::select(LlamaVariant::ALL.to_vec()),
         calls in calls(),
     ) {
-        let model = tiny_model(variant, 66);
-        let copies = with_copies(&model, &[0, 1, 2]);
-        let cache = CacheConfig::new(2, 24).unwrap();
-        let device = Default::default();
-        let mut original = model.new_decode_state_for(cache, &device).unwrap();
-        let mut state = copies.new_decode_state_for(cache, &device).unwrap();
-        for (index, call) in calls.iter().enumerate() {
-            let context = format!("{variant:?}, call {index}, {call:?}");
-            let expected = run_call(&model, &mut original, call);
-            let actual = run_call(&copies, &mut state, call);
-            match (actual, expected) {
-                (Ok(Some(actual)), Ok(Some(expected))) => {
-                    let Call::Pass(rows, _) = call else {
-                        unreachable!("only a pass has logits");
-                    };
-                    let valid = rows.concat().iter().map(Option::is_some).collect::<Vec<_>>();
-                    assert_same_logits(&context, [actual, expected], &valid, 2e-5);
-                }
-                (Ok(None), Ok(None)) => {}
-                // The states of the copies word a refused return in their own way.
-                (Err(_), Err(_)) if matches!(call, Call::Forget(_)) => {}
-                (Err(actual), Err(expected)) => {
-                    prop_assert_eq!(actual.to_string(), expected.to_string());
-                }
-                (actual, expected) => panic!("{context}: {actual:?} instead of {expected:?}"),
-            }
-            prop_assert_eq!(state.lengths(), original.lengths());
-        }
+        assert_same_generation(variant, &calls);
     }
 
     /// Any actions on any text act as in one complete pass, however the text is split.

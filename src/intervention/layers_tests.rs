@@ -416,6 +416,9 @@ fn positions_of_a_stateless_pass_skip_padding() {
     let flat = [false, false, true, true, false, true];
     let some = told([0, 0, 0, 0, 0, 1], Some(flat), 2);
     assert_eq!(tokens_in(padded(valid(mask)), stateless), some);
+    // Padding has position zero, so that even a text without a token evaluates one position.
+    let none = told([0; 6], Some([false; 6]), 1);
+    assert_eq!(tokens_in(padded(valid([[false; 3]; 2])), stateless), none);
 }
 
 /// A cached pass continues every row where it ended, whatever padding the caller declared.
@@ -540,39 +543,51 @@ fn policies_of_a_stage_reach_a_layer() {
 }
 
 /// Layers of an encoder and a decoder each see the tokens of their own stack.
+///
+/// The layout of a cached pass describes the decoder's tokens, so it says nothing to a
+/// layer of the encoder.
 #[test]
 fn layers_see_the_tokens_of_their_stack() {
-    let tokens = CallTokens {
-        encoder: text(Some(valid([[true, false, false]]))),
-        decoder: text(Some(valid([[false, true]]))),
-    };
-    let encoder = Layer::encoder(0);
-    let seen = Rc::new(RefCell::new(Vec::new()));
-    let log = |layer: Layer, place: Place| {
-        let seen = Rc::clone(&seen);
-        slot(layer, place, move |hidden, step| {
-            seen.borrow_mut().push(step.valid().unwrap().dims()[1]);
-            Ok(hidden)
-        })
-    };
-    let layers = vec![
-        log(Stack::Encoder.added(0), after(encoder.mlp_output())),
-        log(added(1), after(BLOCK.mlp_output())),
-    ];
-    let points = vec![encoder.mlp_output().info(), BLOCK.mlp_output().info()];
-    let mut hooks = Hooks::<Cpu>::new();
-    let source = hooks.capture(Stack::Encoder.added(0).output());
-    hooks
-        .with_layers(LayerGroup::new(layers, tokens, false), |hooks| {
-            hooks.run(points, |hooks| {
-                hooks.apply(encoder.mlp_output(), ones([1, 3, 2]))?;
-                hooks.apply(BLOCK.mlp_output(), ones([1, 2, 2]))
+    for cached in [false, true] {
+        let tokens = CallTokens {
+            encoder: text(Some(valid([[true, false, false]]))),
+            decoder: text(Some(valid([[false, true]]))),
+        };
+        let encoder = Layer::encoder(0);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = |layer: Layer, place: Place| {
+            let seen = Rc::clone(&seen);
+            slot(layer, place, move |hidden, step| {
+                seen.borrow_mut().push(flags(step.valid().unwrap().clone()));
+                Ok(hidden)
             })
-        })
-        .unwrap();
-    assert_eq!(*seen.borrow(), [3, 2]);
-    let source = read(hooks.get(&source).unwrap());
-    assert_eq!(source, [1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+        };
+        let layers = vec![
+            log(Stack::Encoder.added(0), after(encoder.mlp_output())),
+            log(added(1), after(BLOCK.mlp_output())),
+        ];
+        let points = || vec![encoder.mlp_output().info(), BLOCK.mlp_output().info()];
+        let pass = |hooks: &mut Hooks<'_, Cpu>| {
+            hooks.apply(encoder.mlp_output(), ones([1, 3, 2]))?;
+            hooks.apply(BLOCK.mlp_output(), ones([1, 2, 2]))
+        };
+        let mut hooks = Hooks::<Cpu>::new();
+        let source = hooks.capture(Stack::Encoder.added(0).output());
+        hooks
+            .with_layers(LayerGroup::new(layers, tokens, false), |hooks| {
+                if cached {
+                    let layout = PassLayout::masked(&[false, true], &[4], &Default::default());
+                    hooks.run_pass(points, || layout, pass)
+                } else {
+                    hooks.run(points(), pass)
+                }
+            })
+            .unwrap();
+        let texts = [vec![true, false, false], vec![false, true]];
+        assert_eq!(*seen.borrow(), texts, "cached: {cached}");
+        let source = read(hooks.get(&source).unwrap());
+        assert_eq!(source, [1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
+    }
 }
 
 /// Padding stays zero at a layer's points, whatever the layer and the actions write there.
@@ -1150,6 +1165,15 @@ fn activations_must_hold_one_state_per_token() {
     let layers = LayerGroup::new(vec![identity(0)], tokens, false);
     let error = message(run(layers, ones([1, 1, 2]), &mut Hooks::new()));
     assert!(error.contains("one state per token"), "{error}");
+    // A cached pass says itself how many rows and tokens it has.
+    for shape in [[2, 1, 2], [1, 2, 2]] {
+        let layout = || Ok(PassLayout::dense(2, &[0, 0]));
+        let result = Hooks::new().with_layers(group(vec![identity(0)]), |hooks| {
+            hooks.run_pass(catalog, layout, |hooks| block(ones(shape), hooks))
+        });
+        let error = message(result);
+        assert!(error.contains("one state per token"), "{error}");
+    }
 }
 
 /// A cached call without any token serves its layers without running them.

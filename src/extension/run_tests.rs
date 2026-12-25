@@ -481,20 +481,26 @@ impl<B: Backend> TokenLayer for Reader<B> {
 /// The caller's positions and attention policies reach a layer in every kind of pass.
 #[test]
 fn a_layer_reads_the_positions_of_the_caller() {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let reader = Reader {
-        seen: Arc::clone(&seen),
+    let seen: [Arc<Mutex<Vec<Numbers>>>; 2] = Default::default();
+    let [embedding, attention] = seen.clone().map(|seen| Reader {
+        seen,
         backend: core::marker::PhantomData,
-    };
+    });
     let block = Layer::decoder(1);
     let mut model = ExtendedModel::new(tiny_model(LlamaVariant::Llama, 47));
-    model.replace(block.attention(), reader).unwrap();
+    let place = Stack::Decoder.embedding();
+    model.insert(place, embedding).unwrap();
+    model.replace(block.attention(), attention).unwrap();
+    // What the layer at the embedding and the one in the block saw since the last look.
     let last = || {
-        let mut seen = seen.lock().unwrap();
-        let numbers = seen.pop().expect("the layer ran");
-        assert!(seen.is_empty(), "once per pass");
-        numbers
+        seen.each_ref().map(|seen| {
+            let mut seen = seen.lock().unwrap();
+            let numbers = seen.pop();
+            assert!(seen.is_empty(), "once per pass");
+            numbers
+        })
     };
+    let both = |numbers: &Numbers| [Some(numbers.clone()), Some(numbers.clone())];
     let numbers = |positions: [&[i64]; 2], places: [&[i64]; 2], causal| Numbers {
         positions: positions.map(<[i64]>::to_vec).to_vec(),
         places: places.map(<[i64]>::to_vec).to_vec(),
@@ -512,11 +518,12 @@ fn a_layer_reads_the_positions_of_the_caller() {
         };
         let prompt = numbers(if explicit { given } else { places }, places, true);
         model.forward(text(), &options).unwrap();
-        assert_eq!(last(), prompt, "complete pass");
+        assert_eq!(last(), both(&prompt), "complete pass");
 
         let state = model.embed(text()).unwrap();
+        assert_eq!(last(), [Some(prompt.clone()), None], "embedding stage");
         model.run_layers(state.clone(), 0..2).unwrap();
-        assert_eq!(last(), prompt, "stage");
+        assert_eq!(last(), [None, Some(prompt.clone())], "stage of the blocks");
         let mut free = state;
         let policy = crate::experiment::AttentionPolicy::bidirectional();
         free.context = free.context.with_layer_attention(block, policy);
@@ -525,12 +532,12 @@ fn a_layer_reads_the_positions_of_the_caller() {
             causal: false,
             ..prompt.clone()
         };
-        assert_eq!(last(), expected, "stage with a policy");
+        assert_eq!(last(), [None, Some(expected)], "stage with a policy");
 
         let device = Default::default();
         let mut state = model.new_decode_state_for(cache, &device).unwrap();
         model.prefill(text(), &mut state, &options).unwrap();
-        assert_eq!(last(), prompt, "prompt");
+        assert_eq!(last(), both(&prompt), "prompt");
         let mut step = |valid, positions| {
             let step = DecodeInput {
                 position_ids: explicit.then(|| ints(positions)),
@@ -542,12 +549,13 @@ fn a_layer_reads_the_positions_of_the_caller() {
         let places: [&[i64]; 2] = [&[2], &[3]];
         let given: [&[i64]; 2] = [&[17], &[20]];
         let expected = numbers(if explicit { given } else { places }, places, true);
-        assert_eq!(step([[true], [true]], [[17], [20]]), expected, "a step");
+        let grown = step([[true], [true]], [[17], [20]]);
+        assert_eq!(grown, both(&expected), "a step");
         let places: [&[i64]; 2] = [&[], &[4]];
         let given: [&[i64]; 2] = [&[], &[21]];
         let expected = numbers(if explicit { given } else { places }, places, true);
         let finished = step([[false], [true]], [[31], [21]]);
-        assert_eq!(finished, expected, "a step in which a row ended");
+        assert_eq!(finished, both(&expected), "a step in which a row ended");
     }
 }
 
