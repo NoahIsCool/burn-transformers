@@ -90,20 +90,22 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   generation. They and composed models list the computations that a layer can
   replace in `HookedModel::components`; models of your own offer some with
   `Hooks::around`.
-  An added layer always has parameters of its own, even if it starts as a copy of
-  a part of the model, and `ExtendedModel::load_layers` loads a saved record after
+  A layer gets parameters of its own when it joins the model, even if it starts as
+  a copy of a part of the model. `ExtendedModel::set_layer` exchanges a layer under
+  the same rule, and `ExtendedModel::load_layers` loads a saved record after
   checking that it fits. `LoadedModel::map_model` extends a loaded checkpoint.
   Example: `added_layers`.
 - `extension::AttentionLayer`, an attention that can be added to a model, with
-  optional rotary positions and a sliding window. `KeyValueState` and
-  `AttentionCall` do the bookkeeping of earlier tokens for an attention of your
+  optional rotary positions and, in a decoder, a sliding window. `KeyValueState`
+  and `AttentionCall` do the bookkeeping of earlier tokens for an attention of your
   own, in complete and in cached passes.
 - `operations::insert_axis` adds a dimension to any tensor on any backend. Burn
   0.21's `unsqueeze_dim` reads wrong elements of some tensors on GPUs, for example
   of the mask of a single new token per row.
 - `MaskedInput::position_ids` returns the positions that a caller chose for a
   stack. An added layer reads them, and the attention policy of a staged run,
-  from its `LayerStep`.
+  from its `LayerStep`. In a staged run of any family,
+  `ExecutionContext::with_layer_attention` also takes the address of an added layer.
 - Parameters by their role: `architecture::ModelWeights` returns the matrices of every
   attention head (`AttentionWeights`, with `ov` and `qk`), MLP (`MlpWeights`), and
   expert (`ExpertsRef`), the norms around each branch, and the embeddings, in one
@@ -469,10 +471,12 @@ code written against unreleased sources.
 - **GPT-NeoX** `hidden_states` has `L + 2` entries (embedding, every block, final
   norm): crate index `L + 1` is Transformers' index `L`. Its activation points
   are listed in emission order.
-- **Padding in hooked passes.** The Llama family, Gemma, gpt-oss, and T5 zero the
-  padding only of activations that an action reads. The hidden states that a hooked
-  pass over a padded batch returns hold the model's own values at padding, as those
-  of a plain pass do; they were zero before. Captures read zero there as before.
+- **Padding in hooked passes.** The Llama family, Gemma, gpt-oss, and T5's decoder
+  zero the padding only of activations that an action reads, so their captures read
+  zero there as before. The hidden states that a hooked pass over a padded batch
+  returns were zero at padding too. They now hold what the model computes there, which
+  is what a plain pass computes, unless an action reads an activation before them.
+  That activation is then zero at padding, and the states after it follow from that.
 - **Error kinds and messages.** Runtime hook failures are `Error::Intervention`.
   GPT-2 and GPT-NeoX token, position, mask, and logits-selection errors are
   `Error::Shape` (device mismatches `BackendCapability`); T5 decode-device

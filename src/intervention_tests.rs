@@ -5,7 +5,7 @@ use burn::{
     tensor::{DType, Tensor},
 };
 
-use super::{Axis, Hooks, Layer, Point, Selection};
+use super::{Axis, Hooks, Layer, Point, Selection, Stack};
 use crate::Error;
 
 /// Deterministic F32 CPU backend used to inspect hook values exactly.
@@ -650,6 +650,20 @@ fn dynamic_captures_cover_every_rank_and_restore_typed_tensors() {
 
     let other = Hooks::<B>::new();
     assert!(other.get_dynamic(&handles[0]).is_err());
+}
+
+/// Added layers are numbered from zero, as blocks are, and still none passes for a block.
+#[test]
+fn an_added_layer_is_no_block_of_the_model() {
+    for (stack, other) in [
+        (Stack::Encoder, Stack::Decoder),
+        (Stack::Decoder, Stack::Encoder),
+    ] {
+        assert!(stack.layer(1).is_built_in(stack, 2));
+        assert!(!stack.layer(2).is_built_in(stack, 2));
+        assert!(!other.layer(1).is_built_in(stack, 2));
+        assert!(!stack.added(1).is_built_in(stack, 2));
+    }
 }
 
 /// The sink point is the mass missing from each pattern row, emitted only on request, and read-only.
