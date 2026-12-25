@@ -83,16 +83,19 @@ they need the whole history (a shallow clone fails six of them), and the
 envelope derivation tests are skipped without NumPy, which CI installs.
 
 **Tiny reference goldens** run inside `cargo test`:
-`tiny_goldens_llama` (seven Llama-family cases), `tiny_goldens_gemma`, and
-`tiny_goldens_gpt_oss`, each against Transformers 5.2.0 / PyTorch 2.10.0 at an
-F32 tolerance of `1e-5`. The same checks run, ignored, on Metal, CUDA, and
+`tiny_goldens_llama` (seven Llama-family cases), `tiny_goldens_gemma`,
+`tiny_goldens_gpt_oss`, and `tiny_goldens_deepseek` (three DeepSeek-V3 cases),
+each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32 tolerance of `1e-5`.
+The same checks run, ignored, on Metal and CUDA, and all but DeepSeek's on
 Burn's CubeCL CPU backend ("CubeCL CPU parity" below):
 
 ```sh
 cargo test --locked --features metal --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss -- --ignored --nocapture --test-threads 1
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek \
+  -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cuda --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss -- --ignored --nocapture --test-threads 1
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek \
+  -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cpu --test tiny_goldens_llama --test tiny_goldens_gemma \
   --test tiny_goldens_gpt_oss cpu:: -- --ignored --nocapture --test-threads 1
 ```
@@ -157,7 +160,7 @@ key-value cache (see the changelog).
 
 **CubeCL CPU parity.** Burn's CubeCL CPU backend (the `cpu` feature; see
 SUPPORT.md for its host requirement) compiles the same `burn-cubecl` kernels
-to host code, so `tests/backend_parity.rs` and the three tiny-golden suites
+to host code, so `tests/backend_parity.rs` and three of the tiny-golden suites
 run their Metal checks on it too, each after asserting with the matrix probe
 that it multiplies in F32. Its delta-rule case is part of
 `cargo test --features cpu` and fails if `layout::insert_axis` calls Burn's own

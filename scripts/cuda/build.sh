@@ -60,7 +60,7 @@ for set in "${SETS[@]}"; do
   case $set in
     main)
       targets=(--lib)
-      for t in backend_parity tiny_goldens_llama tiny_goldens_gemma tiny_goldens_gpt_oss \
+      for t in backend_parity tiny_goldens_llama tiny_goldens_gemma tiny_goldens_gpt_oss tiny_goldens_deepseek \
                llama_family_artifacts gemma_artifacts gpt_oss_artifacts flan_t5_small \
                cuda_operations cuda_logits qwen35_cuda cuda_benchmarks; do
         [ -f "tests/$t.rs" ] && targets+=(--test "$t")

@@ -61,6 +61,7 @@ MODEL_TESTS = frozenset({
     "tests/sparse_dictionary_goldens.rs",
     "tests/sparse_dictionary_models.rs",
     "tests/support/tiny_goldens.rs",
+    "tests/tiny_goldens_deepseek.rs",
     "tests/tiny_goldens_gemma.rs",
     "tests/tiny_goldens_gpt_oss.rs",
     "tests/tiny_goldens_llama.rs",
