@@ -62,6 +62,7 @@ use crate::{
     attention::{AttentionConnectivity, AttentionPrecisionMode, GroupedQueryAttention},
     feed_forward::{ClampedSwiGlu, GatedFeedForward},
     intervention::{Hooks, Layer, PointInfo},
+    layout,
     moe::{
         RoutedExpertPrecision, RouterConfig, deterministic_top_k, dispatch_routed_experts,
         experts::GatedExperts,
@@ -235,8 +236,8 @@ impl<B: Backend> GptOssSparseMlp<B> {
             Some(&mut hooks),
         )?;
         Ok((
-            dispatch.hidden_state.reshape([batch, tokens, hidden]),
-            logits.reshape([batch, tokens, experts]),
+            layout::reshape(dispatch.hidden_state, [batch, tokens, hidden]),
+            layout::reshape(logits, [batch, tokens, experts]),
         ))
     }
 }
