@@ -494,6 +494,12 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
 
     /// Adds `strength` units of a feature to every token in scope: `y' = y + strength · d_j`.
     ///
+    /// An autoencoder that normalizes its input measures features in the
+    /// normalized activation. There `d_j` is multiplied by each token's own
+    /// scale, as in a reconstruction, so the same `strength` adds a longer
+    /// vector to a token of larger norm; see
+    /// [`InputNormalization`](super::InputNormalization).
+    ///
     /// # Errors
     ///
     /// As [`Self::edit`].
@@ -505,6 +511,10 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
     }
 
     /// Removes a feature's contribution from every token in scope: `y' = y − f_j · d_j`.
+    ///
+    /// For an autoencoder that normalizes its input, `d_j` is scaled as in
+    /// [`Self::steer`], so that exactly the feature's part of the
+    /// reconstruction is removed.
     ///
     /// # Errors
     ///

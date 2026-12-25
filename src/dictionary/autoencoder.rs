@@ -399,6 +399,8 @@ impl<B: Backend> SparseAutoencoder<B> {
 
     /// Removes a feature's contribution: `x' = x − f_j(x) · d_j`.
     ///
+    /// The direction is scaled as in [`Self::steer`].
+    ///
     /// # Errors
     ///
     /// As [`Self::edit`].
