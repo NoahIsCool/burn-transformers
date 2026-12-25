@@ -197,7 +197,10 @@ enum LayerRows<'h, B: Backend> {
         mask: Option<&'h TokenMask<B>>,
     },
     /// Every token, text by text.
-    Tokens(&'h dyn PackedTokens<B>),
+    Tokens(
+        /// The block's own rule for the column of each token.
+        &'h dyn PackedTokens<B>,
+    ),
 }
 
 /// The hooks of one sparse layer, with the layout of the pass that runs it.
