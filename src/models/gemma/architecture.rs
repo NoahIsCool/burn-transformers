@@ -86,7 +86,8 @@ use burn::tensor::DType;
 use serde::{Deserialize, Serialize};
 
 use self::rules::{
-    Directives, LayerTypesFault, UnsupportedDirective, sliding_layers, unsupported_directive,
+    Directives, LayerTypesFault, RopeSource, StatedRope, UnsupportedDirective, rope_source,
+    sliding_layers, unsupported_directive,
 };
 use super::config::{FAMILY, GemmaConfig, GemmaVariant};
 use super::plan::{rotary_set_table, rotary_sets};
@@ -539,20 +540,7 @@ fn ropes(
     let error = |field, error: crate::Error| ConfigError::new(family, field, error.to_string());
     match variant {
         GemmaVariant::Gemma2 => {
-            let parameters = match (&config.rope_parameters, &config.rope_scaling) {
-                (Some(RopeParameterSet::ByLayerType(_)), _) => {
-                    return Err(ConfigError::new(
-                        family,
-                        "rope_parameters",
-                        "Gemma 2 reads one flat RoPE mapping, not a per-layer-type mapping",
-                    ));
-                }
-                (Some(RopeParameterSet::Uniform(parameters)), _) | (None, Some(parameters)) => {
-                    parameters.clone()
-                }
-                (None, None) => RopeParameters::default(),
-            };
-            let rope = parameters
+            let rope = layer_rope(config, variant, FULL_ATTENTION)?
                 .to_rope_config(&context(config.rope_theta, 10_000.0))
                 .map_err(|failure| error("rope_parameters", failure))?;
             Ok((rope, rope))
@@ -583,39 +571,65 @@ fn gemma3_rope_mapping(
     config: &GemmaConfig,
     family: &'static str,
 ) -> Result<RopeParametersByLayerType, ConfigError> {
-    let mut mapping = BTreeMap::new();
-    match (&config.rope_parameters, &config.rope_scaling) {
-        (Some(RopeParameterSet::ByLayerType(by_type)), _) => {
-            for (layer_type, parameters) in by_type.iter() {
-                if layer_type != SLIDING_ATTENTION && layer_type != FULL_ATTENTION {
-                    return Err(ConfigError::new(
-                        family,
-                        "rope_parameters",
-                        format!("`{layer_type}` is not {FULL_ATTENTION} or {SLIDING_ATTENTION}"),
-                    ));
-                }
-                mapping.insert(layer_type.to_owned(), parameters.clone());
-            }
-        }
-        (Some(RopeParameterSet::Uniform(parameters)), _) => {
-            if *parameters != RopeParameters::default() {
+    if let Some(RopeParameterSet::ByLayerType(by_type)) = &config.rope_parameters {
+        for (layer_type, _) in by_type.iter() {
+            if layer_type != SLIDING_ATTENTION && layer_type != FULL_ATTENTION {
                 return Err(ConfigError::new(
                     family,
                     "rope_parameters",
-                    "Gemma 3 reads RoPE per layer type; use {sliding_attention, full_attention} or the legacy rope_scaling (a flat mapping is silently replaced by defaults in Transformers 5.2)",
+                    format!("`{layer_type}` is not {FULL_ATTENTION} or {SLIDING_ATTENTION}"),
                 ));
             }
         }
-        (None, Some(scaling)) => {
-            mapping.insert(FULL_ATTENTION.to_owned(), scaling.clone());
-        }
-        (None, None) => {}
     }
+    let mut mapping = BTreeMap::new();
     for layer_type in [SLIDING_ATTENTION, FULL_ATTENTION] {
-        mapping.entry(layer_type.to_owned()).or_default();
+        mapping.insert(
+            layer_type.to_owned(),
+            layer_rope(config, GemmaVariant::Gemma3Text, layer_type)?,
+        );
     }
     RopeParametersByLayerType::new(mapping)
         .map_err(|error| ConfigError::new(family, "rope_parameters", error.to_string()))
+}
+
+/// Returns the serialized RoPE parameters that the layers of one kind read.
+///
+/// The Verus-verified [`rope_source`] decides which mapping that is, and that
+/// the reference reads a mapping of the stated form at all.
+fn layer_rope(
+    config: &GemmaConfig,
+    variant: GemmaVariant,
+    layer_type: &str,
+) -> Result<RopeParameters, ConfigError> {
+    let (stated, mapping) = match (&config.rope_parameters, &config.rope_scaling) {
+        (Some(RopeParameterSet::ByLayerType(by_type)), _) => {
+            (StatedRope::ByLayerType, by_type.get(layer_type))
+        }
+        (Some(RopeParameterSet::Uniform(shared)), _) => {
+            let is_default = *shared == RopeParameters::default();
+            (StatedRope::Uniform { is_default }, Some(shared))
+        }
+        (None, Some(legacy)) => (StatedRope::Legacy, Some(legacy)),
+        (None, None) => (StatedRope::Absent, None),
+    };
+    match rope_source(variant, stated, layer_type == SLIDING_ATTENTION) {
+        Some(RopeSource::Default) => Ok(RopeParameters::default()),
+        // A layer type without an entry of its own reads default RoPE.
+        Some(RopeSource::Stated | RopeSource::OwnEntry) => Ok(mapping.cloned().unwrap_or_default()),
+        None => Err(ConfigError::new(
+            variant.model_type(),
+            "rope_parameters",
+            match variant {
+                GemmaVariant::Gemma2 => {
+                    "Gemma 2 reads one flat RoPE mapping, not a per-layer-type mapping"
+                }
+                GemmaVariant::Gemma3Text => {
+                    "Gemma 3 reads RoPE per layer type; use {sliding_attention, full_attention} or the legacy rope_scaling (a flat mapping is silently replaced by defaults in Transformers 5.2)"
+                }
+            },
+        )),
+    }
 }
 
 #[cfg(test)]

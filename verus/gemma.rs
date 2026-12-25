@@ -15,6 +15,10 @@
 //!   is positive (`lemma_accepted_directives_have_a_period`), so the default
 //!   schedule always exists;
 //! - `required_null`: the first required field that a document sets to `null`;
+//! - `rope_source`: which RoPE mapping the sliding and the global layers read,
+//!   and that a form which the variant's reference would not read is refused.
+//!   A readable mapping that is not default RoPE is read by the global layers
+//!   (`lemma_stated_rope_is_read`), so none is silently dropped;
 //!
 //! and to `src/models/gemma/plan.rs` and the shared checkpoint extents it
 //! re-exports (`src/models/shared/decoder_plan.rs`):

@@ -187,6 +187,50 @@ fn first_listed(variant: GemmaVariant, directives: Directives) -> Option<Unsuppo
     .find_map(|(present, directive)| present.then_some(directive))
 }
 
+/// Every form in which a configuration can state RoPE parameters.
+const STATED: [StatedRope; 5] = [
+    StatedRope::Absent,
+    StatedRope::Uniform { is_default: false },
+    StatedRope::Uniform { is_default: true },
+    StatedRope::ByLayerType,
+    StatedRope::Legacy,
+];
+
+/// Gemma 2 reads its one mapping in every layer and refuses one per layer type.
+#[test]
+fn gemma_2_layers_share_the_stated_rope() {
+    for sliding in [false, true] {
+        assert_eq!(
+            STATED.map(|stated| rope_source(GemmaVariant::Gemma2, stated, sliding)),
+            [
+                Some(RopeSource::Default),
+                Some(RopeSource::Stated),
+                Some(RopeSource::Stated),
+                None,
+                Some(RopeSource::Stated),
+            ]
+        );
+    }
+}
+
+/// Gemma 3 reads one mapping per kind, and the legacy scaling in global layers only.
+#[test]
+fn gemma_3_layers_read_the_rope_of_their_kind() {
+    let sources =
+        |sliding| STATED.map(|stated| rope_source(GemmaVariant::Gemma3Text, stated, sliding));
+    let expected = |legacy| {
+        [
+            Some(RopeSource::Default),
+            None,
+            Some(RopeSource::Default),
+            Some(RopeSource::OwnEntry),
+            Some(legacy),
+        ]
+    };
+    assert_eq!(sources(true), expected(RopeSource::Default));
+    assert_eq!(sources(false), expected(RopeSource::Stated));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2048))]
 

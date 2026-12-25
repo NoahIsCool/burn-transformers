@@ -10,7 +10,9 @@
 //!   honor or that the variant's reference never reads;
 //! * [`sliding_layers`]: whether each layer attends through the sliding window,
 //!   from an explicit `layer_types` or from the variant's default period, or
-//!   why the explicit list describes no schedule.
+//!   why the explicit list describes no schedule;
+//! * [`rope_source`]: which of the stated RoPE mappings the sliding and the
+//!   global layers read.
 //!
 //! # Verified properties
 //!
@@ -22,7 +24,9 @@
 //! `rope_parameters` and `rope_scaling` is present, so the RoPE translation
 //! never drops a second source, and the default period is positive, so
 //! [`sliding_layers`] cannot meet its [`LayerTypesFault::ZeroPeriod`]
-//! (`lemma_accepted_directives_have_a_period`).
+//! (`lemma_accepted_directives_have_a_period`). A mapping that [`rope_source`]
+//! accepts and that differs from default RoPE is read by the global layers, so
+//! none is dropped (`lemma_stated_rope_is_read`).
 
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
@@ -439,6 +443,129 @@ pub(crate) fn sliding_layers(
         layer += 1;
     }
     Ok(flags)
+}
+
+// RoPE mappings.
+
+/// Where a configuration states its RoPE parameters.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatedRope {
+    /// Nowhere.
+    Absent,
+    /// In `rope_parameters`, one mapping for all layers.
+    Uniform {
+        /// The mapping says nothing but default RoPE.
+        is_default: bool,
+    },
+    /// In `rope_parameters`, one mapping per layer type.
+    ByLayerType,
+    /// In the legacy `rope_scaling`.
+    Legacy,
+}
+
+/// The RoPE mapping that the layers of one kind read.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RopeSource {
+    /// Default RoPE at the kind's own base.
+    Default,
+    /// The one mapping that the configuration states.
+    Stated,
+    /// The entry of the layer's kind, or default RoPE without one.
+    OwnEntry,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// The variant's reference reads a mapping of this form.
+///
+/// Gemma 2 knows one mapping only. Gemma 3 would replace a flat
+/// `rope_parameters` by its defaults, which loses nothing only if it states the
+/// default.
+pub(crate) open spec fn is_readable(variant: GemmaVariant, stated: StatedRope) -> bool {
+    match (variant, stated) {
+        (GemmaVariant::Gemma2, StatedRope::ByLayerType) => false,
+        (GemmaVariant::Gemma3Text, StatedRope::Uniform { is_default }) => is_default,
+        _ => true,
+    }
+}
+
+/// The source's mapping can differ from default RoPE.
+pub(crate) open spec fn is_scaled(stated: StatedRope) -> bool {
+    !(stated is Absent) && stated != StatedRope::Uniform { is_default: true }
+}
+
+/// What the layers of one kind read of a readable mapping.
+pub(crate) open spec fn source_rule(
+    variant: GemmaVariant,
+    stated: StatedRope,
+    sliding: bool,
+) -> RopeSource {
+    match stated {
+        StatedRope::Absent => RopeSource::Default,
+        StatedRope::ByLayerType => RopeSource::OwnEntry,
+        StatedRope::Uniform { .. } => {
+            if variant is Gemma2 { RopeSource::Stated } else { RopeSource::Default }
+        },
+        StatedRope::Legacy => {
+            if variant is Gemma2 || !sliding { RopeSource::Stated } else { RopeSource::Default }
+        },
+    }
+}
+
+/// The global layers read every readable mapping that is not default RoPE.
+pub(crate) proof fn lemma_stated_rope_is_read(variant: GemmaVariant, stated: StatedRope)
+    requires
+        is_readable(variant, stated),
+        is_scaled(stated),
+    ensures
+        !(source_rule(variant, stated, false) is Default),
+{
+}
+
+} // verus!
+
+/// Returns the RoPE mapping that sliding or global layers read, or `None` for an unreadable form.
+///
+/// Gemma 2 applies its one mapping to every layer. Gemma 3 has one per layer
+/// type, and Transformers 5.2 applies the legacy `rope_scaling` to the global
+/// layers alone.
+///
+/// Verified: `None` exactly when `is_readable` fails, for both kinds alike;
+/// otherwise the source of `source_rule`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(source =>
+    ensures
+        source is Some == is_readable(variant, stated),
+        source is Some ==> source->Some_0 == source_rule(variant, stated, sliding),
+))]
+pub(crate) fn rope_source(
+    variant: GemmaVariant,
+    stated: StatedRope,
+    sliding: bool,
+) -> Option<RopeSource> {
+    match (variant, stated) {
+        (_, StatedRope::Absent) => Some(RopeSource::Default),
+        (GemmaVariant::Gemma2, StatedRope::ByLayerType) => None,
+        (GemmaVariant::Gemma2, _) => Some(RopeSource::Stated),
+        (GemmaVariant::Gemma3Text, StatedRope::ByLayerType) => Some(RopeSource::OwnEntry),
+        (GemmaVariant::Gemma3Text, StatedRope::Uniform { is_default }) => {
+            if is_default {
+                Some(RopeSource::Default)
+            } else {
+                None
+            }
+        }
+        (GemmaVariant::Gemma3Text, StatedRope::Legacy) => {
+            if sliding {
+                Some(RopeSource::Default)
+            } else {
+                Some(RopeSource::Stated)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
