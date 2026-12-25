@@ -241,7 +241,7 @@ pub(super) struct Placeholders<'a> {
 
 /// A stored tensor as a [`Build`] function sees it.
 pub(super) struct Stored<'a> {
-    /// Row-major shape in the file.
+    /// Row-major shape in the file, without leading dimensions of one.
     pub(super) shape: &'a [u64],
     /// Sizes of the model.
     pub(super) geometry: &'a Geometry,
@@ -267,14 +267,30 @@ impl Stored<'_> {
         parts.join(".")
     }
 
-    /// Splits the shape into the given number of dimensions.
+    /// Returns the given number of dimensions, the missing leading ones being 1.
     fn dimensions<const RANK: usize>(&self) -> std::result::Result<[u64; RANK], String> {
-        self.shape.try_into().map_err(|_| {
+        let missing = RANK.checked_sub(self.shape.len()).ok_or_else(|| {
             format!(
                 "{RANK} dimensions expected, but its shape is {:?}",
                 self.shape
             )
-        })
+        })?;
+        let mut dimensions = [1; RANK];
+        dimensions[missing..].copy_from_slice(self.shape);
+        Ok(dimensions)
+    }
+
+    /// Checks the number of rows and returns the shape of one row.
+    ///
+    /// Of a matrix with a single row, only the shape of that row is known.
+    fn row_shape(&self, rows: u64) -> std::result::Result<&[u64], String> {
+        match self.shape {
+            [first, row @ ..] if *first == rows => Ok(row),
+            row if rows == 1 => Ok(row),
+            shape => Err(format!(
+                "its shape is {shape:?}, but {rows} rows are expected"
+            )),
+        }
     }
 
     /// Returns the number of rows and the number of elements in each.

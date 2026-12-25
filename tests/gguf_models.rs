@@ -18,7 +18,7 @@
 
 #![cfg(feature = "flex")]
 
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, iter, path::Path};
 
 use burn::{
     backend::Flex,
@@ -30,8 +30,9 @@ use sha2::{Digest, Sha256};
 use transformers::{
     AutoCausalLm, AutoLoadOptions, CausalLmInput, ForwardOptions, LoadedModel, LogitsSelection,
     checkpoint::{
-        ArtifactSelection, ArtifactSource, CheckpointManifest, DTypePolicy, LoadOptions,
-        LocalShardSource, PlannedSource, TensorDType, TensorSource, gguf::GgufTensorType,
+        ArtifactLimits, ArtifactSelection, ArtifactSource, CheckpointManifest, DTypePolicy,
+        LoadOptions, LocalShardSource, PlannedSource, TensorDType, TensorSource,
+        gguf::{GgufHeader, GgufTensorType},
     },
     models::AutoCausalConfigRef,
 };
@@ -141,10 +142,16 @@ struct Original {
 
 /// The values of an original tensor.
 enum Content {
-    /// SHA-256 of the little-endian F32 values, which the import recovers exactly.
-    Exact(String),
-    /// The values themselves, which the import recovers up to rounding.
-    Rounded(Vec<f32>),
+    /// The import recovers them exactly.
+    Exact(
+        /// SHA-256 of the little-endian F32 values.
+        String,
+    ),
+    /// The import recovers them up to rounding.
+    Rounded(
+        /// The values themselves.
+        Vec<f32>,
+    ),
 }
 
 /// Reads an array of F32 values.
@@ -194,6 +201,14 @@ impl Golden {
         }
     }
 
+    /// Replaces the files by what llama.cpp's own tools would write.
+    fn padded(mut self) -> Self {
+        for (_, content) in &mut self.files {
+            *content = with_padded_shapes(content);
+        }
+        self
+    }
+
     /// Writes the GGUF files and returns the name of the first.
     fn write_gguf(&self, folder: &Path) -> &str {
         for (name, content) in &self.files {
@@ -201,6 +216,39 @@ impl Golden {
         }
         &self.files[0].0
     }
+}
+
+/// Pads every stored shape to four dimensions.
+///
+/// The converter states the dimensions that a tensor has. `llama-quantize` and
+/// `llama-gguf-split`, through which most published files went, write four.
+fn with_padded_shapes(file: &[u8]) -> Vec<u8> {
+    let limits = ArtifactLimits::default();
+    let header = GgufHeader::read(file, file.len() as u64, &limits).expect("a GGUF file");
+    let alignment = header.alignment() as usize;
+    let end = header.header_bytes() as usize;
+    let data = end.next_multiple_of(alignment);
+    // Every description holds a name, the rank, the dimensions, the type, and
+    // the offset. The descriptions are the last part of the header.
+    let described = header
+        .tensors()
+        .iter()
+        .map(|tensor| 8 + tensor.name.len() + 4 + 8 * tensor.shape.len() + 4 + 8);
+    let mut padded = file[..end - described.sum::<usize>()].to_vec();
+    for tensor in header.tensors() {
+        padded.extend((tensor.name.len() as u64).to_le_bytes());
+        padded.extend(tensor.name.as_bytes());
+        padded.extend(4_u32.to_le_bytes());
+        let extents = tensor.shape.iter().rev().copied();
+        for extent in extents.chain(iter::repeat(1)).take(4) {
+            padded.extend(extent.to_le_bytes());
+        }
+        padded.extend(tensor.tensor_type.id().to_le_bytes());
+        padded.extend((tensor.file_offset - data as u64).to_le_bytes());
+    }
+    padded.resize(padded.len().next_multiple_of(alignment), 0);
+    padded.extend(&file[data..]);
+    padded
 }
 
 /// Lists the original tensors that an import finds.
@@ -248,10 +296,18 @@ fn text_only(name: &str) -> String {
 }
 
 /// The import finds exactly the original tensors.
+///
+/// It does not matter whether the converter or llama.cpp's C++ code wrote the
+/// file.
 #[test]
 fn imports_recover_every_original_tensor() {
-    for (case, architecture) in CASES {
+    let written = CASES.into_iter().flat_map(|(case, architecture)| {
         let golden = Golden::read(case);
+        [(golden, false), (Golden::read(case).padded(), true)]
+            .map(|(golden, padded)| (case, architecture, golden, padded))
+    });
+    for (case, architecture, golden, padded) in written {
+        let case = &format!("{case}, padded: {padded}");
         let folder = tempfile::tempdir().unwrap();
         let manifest = discover(folder.path(), golden.write_gguf(folder.path()));
         let ArtifactSource::Gguf { import, .. } = &manifest.source else {

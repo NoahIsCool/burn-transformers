@@ -63,6 +63,10 @@ pub struct GgufTensor {
     /// Name in llama.cpp's vocabulary, such as `blk.0.attn_q.weight`.
     pub name: String,
     /// Dimensions in row-major order: the reverse of the stored order.
+    ///
+    /// ggml pads every shape to four dimensions with ones, and files written
+    /// by llama.cpp's own tools state the padding. Leading ones therefore carry
+    /// no information and are left out, but at least one dimension remains.
     pub shape: Vec<u64>,
     /// Storage type of the payload.
     pub tensor_type: GgufTensorType,
@@ -532,6 +536,18 @@ fn read_alignment(metadata: &GgufMetadata) -> Result<u64, GgufError> {
     }
 }
 
+/// Reduces stored dimensions, fastest first, to those that are not padding.
+///
+/// A tensor without dimensions holds one element, as one of the shape `[1]`.
+fn remove_padding(stored: &mut Vec<u64>) {
+    if stored.is_empty() {
+        stored.push(1);
+    }
+    while stored.len() > 1 && stored.last() == Some(&1) {
+        stored.pop();
+    }
+}
+
 /// Reads one tensor description and computes its payload length.
 fn read_tensor<R: Read>(
     input: &mut Cursor<R>,
@@ -555,12 +571,11 @@ fn read_tensor<R: Read>(
     /// Part of the header named by errors.
     const SHAPE: &str = "a tensor shape";
     let rank = input.u32(SHAPE)?;
-    let bound = max_rank.min(MAX_RANK);
-    if rank as usize > bound {
-        return Err(invalid(format!("rank {rank} exceeds {bound}")));
+    if rank as usize > MAX_RANK {
+        return Err(invalid(format!("rank {rank} exceeds {MAX_RANK}")));
     }
     // Stored order: fastest dimension first.
-    let mut stored = Vec::with_capacity(rank as usize);
+    let mut stored = Vec::with_capacity(MAX_RANK);
     for _ in 0..rank {
         let dimension = input.u64(SHAPE)?;
         if dimension > i64::MAX as u64 {
@@ -570,6 +585,10 @@ fn read_tensor<R: Read>(
             )));
         }
         stored.push(dimension);
+    }
+    remove_padding(&mut stored);
+    if stored.len() > max_rank {
+        return Err(invalid(format!("rank {} exceeds {max_rank}", stored.len())));
     }
 
     let id = input.u32("a tensor type")?;

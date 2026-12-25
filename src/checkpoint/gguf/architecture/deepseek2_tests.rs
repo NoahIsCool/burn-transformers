@@ -213,5 +213,7 @@ fn separate_expansions_are_joined() {
     let wrong = trace(key_expansion, names, &geometry, &[heads, rank, keys + 1]).unwrap_err();
     assert!(wrong.contains("[2, 3, 4] were declared"), "{wrong}");
     let flat = trace(value_expansion, names, &geometry, &[heads, 20]).unwrap_err();
-    assert!(flat.contains("3 dimensions expected"), "{flat}");
+    assert!(flat.contains("[2, 3, 4] were declared"), "{flat}");
+    let deep = trace(value_expansion, names, &geometry, &[heads, 2, 2, rank]).unwrap_err();
+    assert!(deep.contains("3 dimensions expected"), "{deep}");
 }

@@ -265,7 +265,7 @@ fn reference(file: &[u8], limits: &ArtifactLimits) -> Option<Expected> {
             return None;
         }
         let rank = input.number(4)?;
-        if rank > 4 || rank > limits.max_rank as u128 {
+        if rank > 4 {
             return None;
         }
         let mut shape = Vec::new();
@@ -289,6 +289,12 @@ fn reference(file: &[u8], limits: &ArtifactLimits) -> Option<Expected> {
             || bytes > i64::MAX as u128
             || input.number(8)? != offset
         {
+            return None;
+        }
+        // Dimensions of one behind the others are padding, but one remains.
+        let rank = shape.iter().rposition(|&extent| extent != 1);
+        shape.resize(rank.unwrap_or(0) + 1, 1);
+        if shape.len() > limits.max_rank {
             return None;
         }
         shape.reverse();

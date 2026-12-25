@@ -309,6 +309,47 @@ fn a_custom_alignment_is_honoured() {
     assert_eq!(second.file_offset - first.file_offset, 256);
 }
 
+/// Leading ones, which ggml uses as padding, are not part of a shape.
+#[test]
+fn padded_dimensions_are_removed() {
+    let shapes: [(&[u64], &[u64]); 9] = [
+        (&[8], &[8]),
+        (&[1, 1, 1, 8], &[8]),
+        (&[1, 1, 4, 2], &[4, 2]),
+        (&[2, 1, 4], &[2, 1, 4]),
+        (&[8, 1], &[8, 1]),
+        (&[1, 1, 8, 1], &[8, 1]),
+        (&[1, 0, 8], &[0, 8]),
+        (&[1, 1, 1, 1], &[1]),
+        (&[], &[1]),
+    ];
+    let mut builder = GgufBuilder::new();
+    for (index, (stored, _)) in shapes.iter().enumerate() {
+        let values = vec![0.5; stored.iter().product::<u64>() as usize];
+        builder = builder.tensor_f32(&index.to_string(), stored, &values);
+    }
+    let bytes = builder.build();
+    let header = read(&bytes).unwrap();
+    for ((stored, expected), tensor) in shapes.iter().zip(header.tensors()) {
+        assert_eq!(tensor.shape, *expected, "{stored:?}");
+        assert_eq!(tensor.elements(), stored.iter().product::<u64>());
+        assert_eq!(tensor.byte_len, 4 * tensor.elements());
+    }
+
+    // Padding does not count towards the largest rank.
+    let limits = ArtifactLimits {
+        max_rank: 1,
+        ..ArtifactLimits::default()
+    };
+    let parse = |shape: &[u64]| {
+        let bytes = GgufBuilder::new().tensor_f32("a", shape, &[0.5; 8]).build();
+        GgufHeader::read(&bytes[..], bytes.len() as u64, &limits)
+    };
+    assert_eq!(parse(&[1, 1, 1, 8]).unwrap().tensors()[0].shape, [8]);
+    let message = parse(&[1, 1, 4, 2]).unwrap_err().to_string();
+    assert!(message.contains("rank 2 exceeds 1"), "{message}");
+}
+
 /// Scalars and empty tensors are legal and own the bytes they need.
 #[test]
 fn scalars_and_empty_tensors_are_accepted() {

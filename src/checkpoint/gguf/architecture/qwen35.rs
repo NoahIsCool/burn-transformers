@@ -334,11 +334,19 @@ const fn value_heads(geometry: &Geometry, width: u64, columns: u64) -> [Axis; 4]
 
 /// Describes `first` rows in place, followed by `width` rows of each value head.
 ///
-/// The run starts at row `begin` of the stored tensor.
-fn rows_of_heads(stored: &Stored<'_>, index: usize, begin: u64, first: u64, width: u64) -> Pieces {
-    let (_, columns) = stored.rows()?;
-    let mut shape = stored.shape.to_vec();
-    shape[0] = first + stored.geometry.linear_value_heads * width;
+/// `row` is the shape of one row. The run starts at row `begin` of the stored
+/// tensor.
+fn rows_of_heads(
+    stored: &Stored<'_>,
+    index: usize,
+    row: &[u64],
+    begin: u64,
+    first: u64,
+    width: u64,
+) -> Pieces {
+    let columns = row.iter().product();
+    let rows = first + stored.geometry.linear_value_heads * width;
+    let shape = [&[rows], row].concat();
     let in_place = stored.piece_at(
         stored.name(index, 0),
         shape.clone(),
@@ -360,14 +368,6 @@ fn rows_of_heads(stored: &Stored<'_>, index: usize, begin: u64, first: u64, widt
     })
 }
 
-/// Checks the number of rows of a stored tensor.
-fn expect_rows(stored: &Stored<'_>, expected: u64) -> std::result::Result<(), String> {
-    match stored.rows()? {
-        (rows, _) if rows == expected => Ok(()),
-        (rows, _) => Err(format!("it has {rows} rows instead of {expected}")),
-    }
-}
-
 /// Rows of the queries and keys of all key heads together.
 const fn query_key_rows(geometry: &Geometry) -> u64 {
     2 * (geometry.linear_heads * geometry.linear_head_width)
@@ -382,14 +382,15 @@ const fn value_rows(geometry: &Geometry) -> u64 {
 fn projections(stored: &Stored<'_>) -> Pieces {
     let geometry = stored.geometry;
     let first = query_key_rows(geometry);
-    expect_rows(stored, first + value_rows(geometry))?;
-    rows_of_heads(stored, 0, 0, first, geometry.linear_value_width)
+    let row = stored.row_shape(first + value_rows(geometry))?;
+    rows_of_heads(stored, 0, row, 0, first, geometry.linear_value_width)
 }
 
 /// The projection of the output gate, which has the width of the values.
 fn gate(stored: &Stored<'_>) -> Pieces {
-    expect_rows(stored, value_rows(stored.geometry))?;
-    rows_of_heads(stored, 0, 0, 0, stored.geometry.linear_value_width)
+    let geometry = stored.geometry;
+    let row = stored.row_shape(value_rows(geometry))?;
+    rows_of_heads(stored, 0, row, 0, 0, geometry.linear_value_width)
 }
 
 /// The joint projection with the gate's rows behind it.
@@ -397,25 +398,25 @@ fn projections_and_gate(stored: &Stored<'_>) -> Pieces {
     let geometry = stored.geometry;
     let first = query_key_rows(geometry);
     let values = value_rows(geometry);
-    expect_rows(stored, first + 2 * values)?;
+    let row = stored.row_shape(first + 2 * values)?;
     let width = geometry.linear_value_width;
-    let mut pieces = rows_of_heads(stored, 0, 0, first, width)?;
-    pieces.extend(rows_of_heads(stored, 1, first + values, 0, width)?);
+    let mut pieces = rows_of_heads(stored, 0, row, 0, first, width)?;
+    pieces.extend(rows_of_heads(stored, 1, row, first + values, 0, width)?);
     Ok(pieces)
 }
 
 /// One row, or one number, for every value head.
 fn per_value_head(stored: &Stored<'_>) -> Pieces {
-    expect_rows(stored, stored.geometry.linear_value_heads)?;
-    rows_of_heads(stored, 0, 0, 0, 1)
+    let row = stored.row_shape(stored.geometry.linear_value_heads)?;
+    rows_of_heads(stored, 0, row, 0, 0, 1)
 }
 
 /// The rows of `beta` followed by those of `alpha`.
 fn beta_and_alpha(stored: &Stored<'_>) -> Pieces {
     let heads = stored.geometry.linear_value_heads;
-    expect_rows(stored, 2 * heads)?;
-    let mut pieces = rows_of_heads(stored, 0, 0, 0, 1)?;
-    pieces.extend(rows_of_heads(stored, 1, heads, 0, 1)?);
+    let row = stored.row_shape(2 * heads)?;
+    let mut pieces = rows_of_heads(stored, 0, row, 0, 0, 1)?;
+    pieces.extend(rows_of_heads(stored, 1, row, heads, 0, 1)?);
     Ok(pieces)
 }
 

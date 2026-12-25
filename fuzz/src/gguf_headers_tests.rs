@@ -93,6 +93,28 @@ fn limits_bind_exactly() {
     }
 }
 
+/// Dimensions with which ggml pads a shape do not count towards its rank.
+#[test]
+fn padding_is_not_part_of_a_shape() {
+    let mut contents = sample();
+    let limits = ArtifactLimits {
+        max_rank: 1,
+        ..ArtifactLimits::default()
+    };
+    for (extents, accepted) in [
+        (&[96][..], true),
+        (&[96, 1, 1, 1], true),
+        (&[32, 3, 1, 1], false),
+        (&[32, 1, 3], false),
+    ] {
+        contents.tensors[1].extents = extents.to_vec();
+        contents.tensors[1].payload = vec![1; 54];
+        let file = contents.write(3).bytes;
+        assert!(check(&file, &ArtifactLimits::default()), "{extents:?}");
+        assert_eq!(check(&file, &limits), accepted, "{extents:?}");
+    }
+}
+
 /// Committed seeds keep their meaning.
 #[test]
 fn committed_seeds_pass() {

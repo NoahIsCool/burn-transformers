@@ -45,11 +45,16 @@ fn elements(rows: &[u64], columns: u64) -> Vec<u64> {
 
 /// Applies the rule for a stored tensor of block 1.
 fn traced(stored: &str, shape: &[u64]) -> Vec<Origin> {
+    traced_for(&HEADS, stored, shape)
+}
+
+/// Applies the rule for a stored tensor of block 1 of a model of other sizes.
+fn traced_for(geometry: &Geometry, stored: &str, shape: &[u64]) -> Vec<Origin> {
     let rule = LINEAR_ATTENTION
         .iter()
         .find(|rule| rule.stored == format!("blk.#.{stored}"))
         .unwrap();
-    let mut origins = trace(rule.build, rule.original, &HEADS, shape).unwrap();
+    let mut origins = trace(rule.build, rule.original, geometry, shape).unwrap();
     rule.original
         .iter()
         .map(|name| origins.remove(&name.replace('#', "1")).unwrap())
@@ -111,6 +116,28 @@ fn joined_tensors_are_separated() {
     );
 }
 
+/// The rows of a single value head are found although no header states them.
+#[test]
+fn a_single_value_head_is_supported() {
+    let geometry = Geometry {
+        linear_heads: 1,
+        linear_value_heads: 1,
+        ..HEADS
+    };
+    let traced = |name, shape: &[u64]| traced_for(&geometry, name, shape);
+    let in_order = |shape: &[u64], first| {
+        let elements: u64 = shape.iter().product();
+        (shape.to_vec(), (first..first + elements).collect())
+    };
+    assert_eq!(traced("ssm_beta.weight", &[5]), [in_order(&[1, 5], 0)]);
+    assert_eq!(
+        traced("ssm_beta_alpha.weight", &[2, 5]),
+        [in_order(&[1, 5], 0), in_order(&[1, 5], 5)]
+    );
+    assert_eq!(traced("ssm_dt.bias", &[1]), [in_order(&[1], 0)]);
+    assert_eq!(traced("attn_qkv.weight", &[8, 5]), [in_order(&[8, 5], 0)]);
+}
+
 /// A tensor of another size than the declared heads need is refused.
 #[test]
 fn other_sizes_are_refused() {
@@ -119,7 +146,12 @@ fn other_sizes_are_refused() {
             continue;
         }
         let reason = trace(rule.build, rule.original, &HEADS, &[7, 7]).unwrap_err();
-        assert!(reason.contains("it has 7"), "{}: {reason}", rule.stored);
+        let expected = if rule.stored == "blk.#.ssm_out.weight" {
+            "it has 7 columns instead of 12"
+        } else {
+            "its shape is [7, 7], but"
+        };
+        assert!(reason.contains(expected), "{}: {reason}", rule.stored);
     }
 }
 

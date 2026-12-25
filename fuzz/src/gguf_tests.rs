@@ -25,7 +25,7 @@ fn sample() -> Contents {
         tensors: vec![
             Tensor {
                 name: "plain".into(),
-                extents: vec![3, 1],
+                extents: vec![1, 3],
                 kind: 0,
                 payload: (0..12).collect(),
             },

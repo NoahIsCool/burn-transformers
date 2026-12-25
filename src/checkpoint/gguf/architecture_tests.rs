@@ -201,8 +201,44 @@ fn renamed_tensors_keep_their_order() {
     assert_eq!(changes(same), [ValueChange::None]);
     assert_eq!(changes(shifted), [ValueChange::SubtractOne]);
     assert!(changes(configuration).is_empty());
-    let flat = trace(convolution, names, &geometry, &[12]).unwrap_err();
-    assert!(flat.contains("2 dimensions expected"), "{flat}");
+    let deep = trace(convolution, names, &geometry, &[3, 1, 4]).unwrap_err();
+    assert!(deep.contains("2 dimensions expected"), "{deep}");
+}
+
+/// Leading dimensions of one, which no header states, are restored.
+#[test]
+fn missing_leading_dimensions_are_restored() {
+    let geometry = Geometry {
+        experts: 1,
+        ..Geometry::default()
+    };
+    let names = &["model.layers.#.x.*"];
+    let traced = |build, shape: &[u64]| trace(build, names, &geometry, shape).unwrap();
+    let expected = |shape: &[u64]| {
+        let elements = shape.iter().product();
+        let origin = (shape.to_vec(), (0..elements).collect());
+        BTreeMap::from([("model.layers.1.x.weight".to_owned(), origin)])
+    };
+    assert_eq!(traced(convolution, &[4]), expected(&[1, 1, 4]));
+    assert_eq!(traced(experts, &[2, 3]), expected(&[2, 3]));
+    let row_shape = |shape: &[u64], rows| {
+        let stored = Stored {
+            shape,
+            geometry: &geometry,
+            original: names,
+            found: Placeholders {
+                block: 0,
+                suffix: "",
+            },
+        };
+        stored.row_shape(rows).map(<[u64]>::to_vec)
+    };
+    assert_eq!(row_shape(&[3, 4], 3), Ok(vec![4]));
+    assert_eq!(row_shape(&[3], 3), Ok(vec![]));
+    assert_eq!(row_shape(&[4], 1), Ok(vec![4]));
+    assert_eq!(row_shape(&[1], 1), Ok(vec![]));
+    let reason = row_shape(&[4], 3).unwrap_err();
+    assert!(reason.contains("[4], but 3 rows"), "{reason}");
 }
 
 /// Rows of queries and keys return to the order of Hugging Face's RoPE.
@@ -317,7 +353,8 @@ fn stacked_experts_are_separated() {
             &[3, 2, 3][..],
             "3 matrices, but there are 2",
         ),
-        (experts, &[2, 6], "3 dimensions expected"),
+        (experts, &[2, 6], "1 matrices, but there are 2"),
+        (experts, &[2, 2, 3, 1], "3 dimensions expected"),
         (expert_pairs, &[2, 5, 3], "5 rows cannot hold two matrices"),
     ] {
         let reason = trace(build, names, &geometry, shape).unwrap_err();
