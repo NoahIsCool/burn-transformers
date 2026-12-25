@@ -4,10 +4,13 @@ use super::{
     super::tests::{assumed, configured, refusal, trace},
     *,
 };
-use crate::checkpoint::gguf::{
-    GgufTensorType,
-    architecture::Geometry,
-    test_support::{GgufBuilder, tiny_decoder},
+use crate::{
+    checkpoint::gguf::{
+        GgufTensorType,
+        architecture::Geometry,
+        test_support::{GgufBuilder, tiny_decoder},
+    },
+    models::{config::Validate, deepseek_v2::DeepseekV2Config},
 };
 
 /// A model with latent attention of rank three and four experts.
@@ -117,11 +120,106 @@ fn router_settings_are_translated() {
         let found = refusal(&builder);
         assert!(found.contains(reason), "{reason}: {found}");
     }
-    let normalized = tiny().bool("deepseek2.expert_weights_norm", true);
-    assert_eq!(
-        configured(&normalized).unwrap().config["norm_topk_prob"],
-        true
-    );
+    // Weights are normalized only if the file says so, also with V3's router,
+    // whose original configuration does by default.
+    for router in [tiny(), biased(function(2))] {
+        let stated = |value| router.clone().bool("deepseek2.expert_weights_norm", value);
+        for (builder, normalized) in [
+            (router.clone(), false),
+            (stated(false), false),
+            (stated(true), true),
+        ] {
+            let config = configured(&builder).unwrap().config;
+            assert_eq!(config["norm_topk_prob"], normalized);
+        }
+    }
+}
+
+/// The bias that tells DeepSeek-V3 apart belongs to the first block with experts.
+///
+/// Published models have one to three dense blocks before it.
+#[test]
+fn the_selection_bias_is_that_of_the_first_block_with_experts() {
+    /// Entry of the number of dense blocks.
+    const DENSE: &str = "deepseek2.leading_dense_block_count";
+    let method = |dense: Option<u32>, block: u32| {
+        let builder = tiny()
+            .without("deepseek2.block_count")
+            .u32("deepseek2.block_count", 4)
+            .without(DENSE)
+            .u32("deepseek2.expert_gating_func", 2)
+            .tensor_f32(&format!("blk.{block}.exp_probs_b.bias"), &[4], &[0.0; 4]);
+        let builder = match dense {
+            Some(blocks) => builder.u32(DENSE, blocks),
+            None => builder,
+        };
+        configured(&builder).map(|model| model.config["topk_method"].clone())
+    };
+    for (dense, block) in [(Some(3), 3), (Some(1), 1), (Some(0), 0), (None, 0)] {
+        assert_eq!(method(dense, block).unwrap(), "noaux_tc", "{dense:?}");
+    }
+    for (dense, block) in [(Some(3), 1), (Some(0), 1)] {
+        assert!(method(dense, block).is_err(), "{dense:?}");
+    }
+}
+
+/// The bias of the output projection tells that attention has biases.
+#[test]
+fn attention_biases_are_reported() {
+    let stated = |builder: &GgufBuilder| {
+        let config = configured(builder).unwrap().config;
+        config["attention_bias"].clone()
+    };
+    assert_eq!(stated(&tiny()), false);
+    let with_bias = tiny().tensor_f32("blk.0.attn_output.bias", &[8], &[0.0; 8]);
+    assert_eq!(stated(&with_bias), true);
+}
+
+/// A model of dense blocks is imported with or without entries about experts.
+///
+/// The converter writes some of them for every model with latent attention.
+/// Regression: without `expert_count` the entry was reported as missing, and
+/// with sigmoid scores the bias of a router that does not exist.
+#[test]
+fn a_model_without_experts_needs_no_entries_about_them() {
+    /// Entry of the number of dense blocks.
+    const DENSE: &str = "deepseek2.leading_dense_block_count";
+    let dense = |blocks| tiny().without(DENSE).u32(DENSE, blocks);
+    let without_entries = |builder: GgufBuilder| {
+        [
+            "expert_count",
+            "expert_used_count",
+            "expert_shared_count",
+            "expert_feed_forward_length",
+        ]
+        .iter()
+        .fold(builder, |builder, key| {
+            builder.without(&format!("deepseek2.{key}"))
+        })
+    };
+    let sigmoid = dense(2)
+        .u32("deepseek2.expert_gating_func", 2)
+        .u32("deepseek2.expert_group_count", 2)
+        .u32("deepseek2.expert_group_used_count", 1)
+        .bool("deepseek2.expert_weights_norm", true)
+        .f32("deepseek2.expert_weights_scale", 2.5);
+    for builder in [dense(2), dense(3), sigmoid, without_entries(dense(2))] {
+        let config = Value::Object(configured(&builder).unwrap().config);
+        let config = DeepseekV2Config {
+            // The file has no tokenizer, which would state these two.
+            bos_token_id: None,
+            eos_token_id: None,
+            ..serde_json::from_value(config).unwrap()
+        };
+        config.validate().unwrap();
+        assert!(!config.has_experts());
+        assert_eq!(
+            assumed(&builder),
+            ["hidden_act", "rope_parameters.rope_type"]
+        );
+    }
+    let missing = refusal(&without_entries(dense(1)));
+    assert!(missing.contains("expert_count` is missing"), "{missing}");
 }
 
 /// Files of GLM-4.7-Flash without a router function have sigmoid scores.
@@ -200,6 +298,18 @@ fn the_magnitude_belongs_to_yarn() {
         missing.contains("yarn_log_multiplier` is missing"),
         "{missing}"
     );
+    // For a zero nobody knows the original. A file with softmax scores was read
+    // as if both settings were zero.
+    let zero = yarn(Some(0.0));
+    let sigmoid = biased(zero.clone()).u32("deepseek2.expert_gating_func", 2);
+    for builder in [zero, sigmoid] {
+        let refused = refusal(&builder);
+        assert!(refused.contains("yarn_log_multiplier"), "{refused}");
+        assert!(
+            refused.contains("a magnitude of 0 does not tell"),
+            "{refused}"
+        );
+    }
 
     // Without scaling the logarithm that it multiplies is zero.
     let unscaled = configured(&tiny().f32(MAGNITUDE, 0.1)).unwrap().config;

@@ -41,7 +41,7 @@ pub mod rope;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 
-use serde::de::value::MapAccessDeserializer;
+use serde::de::value::{MapAccessDeserializer, MapDeserializer};
 use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -229,7 +229,8 @@ where
 ///   tag is decoded after parsing, exactly where Transformers recognizes it.
 ///
 /// The tagged `-Infinity` and `NaN`, which no supported field can hold, are
-/// rejected with the JSON path of the offending value.
+/// rejected with the JSON path of the offending value. A value of the wrong
+/// type is rejected with its key.
 pub fn parse_text_config<T>(json: &str) -> Result<T, ConfigLoadError>
 where
     T: Validate + DeserializeOwned,
@@ -237,14 +238,44 @@ where
     let normalized = normalize_positive_infinity(json);
     let mut value: serde_json::Value = serde_json::from_str(&normalized)?;
     decode_float_tags(&mut value, &mut String::new())?;
-    let text_value = ["text_config", "language_config", "llm_config"]
-        .iter()
-        .find_map(|key| value.get(*key).filter(|nested| !nested.is_null()))
-        .cloned()
-        .unwrap_or(value);
-    let config: T = serde_json::from_value(text_value)?;
+    let (wrapper, text_value) = ["text_config", "language_config", "llm_config"]
+        .into_iter()
+        .find_map(|key| Some((key, value.get(key).filter(|nested| !nested.is_null())?)))
+        .map_or((String::new(), &value), |(key, nested)| {
+            (format!("{key}."), nested)
+        });
+    let config = T::deserialize(text_value).map_err(|error| {
+        use serde::de::Error as _;
+
+        match failing_key::<T>(text_value, &error.to_string()) {
+            Some(key) => serde_json::Error::custom(format!("`{wrapper}{key}`: {error}")),
+            None => error,
+        }
+    })?;
     config.validate()?;
     Ok(config)
+}
+
+/// Returns the key of the value that cannot be read as part of a `T`.
+///
+/// `serde` says what it found and what it expected, but not where. The value at
+/// fault is the first one, in the order of the map, that gives the same `error`
+/// when `document` holds nothing else. Inside a nested mapping this is the key
+/// of the mapping. No entry is at fault if a key is missing, or if several
+/// entries only together make no sense.
+fn failing_key<'a, T: DeserializeOwned>(
+    document: &'a serde_json::Value,
+    error: &str,
+) -> Option<&'a str> {
+    // Any other entry alone can give this error too.
+    if error.starts_with("missing field") {
+        return None;
+    }
+    let (key, _) = document.as_object()?.iter().find(|&(key, value)| {
+        let alone = MapDeserializer::new(core::iter::once((key.as_str(), value)));
+        T::deserialize(alone).is_err_and(|found: serde_json::Error| found.to_string() == error)
+    })?;
+    Some(key)
 }
 
 /// Rewrites bare positive `Infinity` tokens outside strings to JSON `null`.
@@ -670,7 +701,7 @@ impl RopeParameters {
             original: self.original_max_position_embeddings,
             beta_fast: is_positive(fast),
             beta_slow: is_positive(slow),
-            beta_order: fast > slow,
+            beta_order: fast >= slow,
             short_table: FactorTable::checked(self.short_factor.as_deref()),
             long_table: FactorTable::checked(self.long_factor.as_deref()),
             low_band: Scalar::checked(self.low_freq_factor, is_positive),
@@ -741,7 +772,7 @@ impl RopeParameters {
             ),
             ParameterFault::BetaFast => ("beta_fast", POSITIVE),
             ParameterFault::BetaSlow => ("beta_slow", POSITIVE),
-            ParameterFault::BetaOrder => ("beta_fast", "must be greater than beta_slow"),
+            ParameterFault::BetaOrder => ("beta_fast", "must be at least beta_slow"),
             ParameterFault::MissingShortTable => ("short_factor", "is required for longrope"),
             ParameterFault::MissingLongTable => ("long_factor", "is required for longrope"),
             ParameterFault::ShortTable { pairs } => return ("short_factor", table_reason(pairs)),

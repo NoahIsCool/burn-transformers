@@ -1052,6 +1052,7 @@ fn custom_causal() -> [Box<dyn Family>; 2] {
                 value_head_dim: 4,
                 key_value_lora_rank: 5,
                 query_lora_rank: None,
+                latent_norm_epsilon: None,
                 position: rotary(2),
                 score_scale: Default::default(),
                 connectivity: Default::default(),

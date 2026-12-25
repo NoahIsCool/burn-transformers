@@ -28,7 +28,7 @@ real-checkpoint gates.
   feed-forwards with configurable routing. Families are thin wiring over them.
 - **Efficient inference.** Genuinely batched cached prefill and decoding for
   ragged batches, native-KV-head attention, sliding-window ring caches,
-  score-bounded long-context attention (Muse Glimmer, DeepSeek-V2, and custom
+  score-bounded long-context attention (Muse Glimmer, DeepSeek, and custom
   code), and packed Q4/Q8 matmuls on Metal.
 - **Verified where it matters.** More than 2,500 tests, reference goldens generated
   with Hugging Face Transformers, property tests, sixteen fuzz targets, and 26
@@ -322,7 +322,7 @@ acceptance record for an exact checkpoint, backend, and dtype
 | Gemma 2 / Gemma 3 text | `gemma2`, `gemma3_text` (and `gemma3`'s text tower) | Experimental: tiny goldens; gemma-3-4b-it Flex and Metal F32 parity across its sliding window (repeated at `c2936fe`). Half precision at `f9f78b5`: Flex/BF16 passes all 5 gates against the official-graph envelope; F16 is uncalibrated: gemma-3-4b-it overflows F16 in Transformers too, so all of its official F16 graphs are non-finite and an F16 gate run fails before loading ([half-precision envelope record](acceptance/measurements/half-precision-envelope-20261018.json)). Its F32 and Flex/BF16 gates reproduced their output exactly at the integrated head `8181605`, where the Metal `f16` runs were refused before loading ([half-precision follow-ups record](acceptance/measurements/half-precision-followups-20261017.json)); that gate-level refusal anticipated the maintainer's unconfirmed decision (d) and was withdrawn. At the review round's code head `1e38eec` the F32 and Flex/BF16 gates reproduced that output again and the Metal `f16` runs fail as uncalibrated ([half-precision review record](acceptance/measurements/half-precision-review-20261018.json)). F16 is now refused: by the maintainer's decision (d) the crate refuses F16 loads of `gemma3` and `gemma3_text` checkpoints (block 5's post-MLP residual reaches `73,509.6`) with `CheckpointError::RangeHazard` unless `LoadOptions::range_hazards` is `RangeHazardPolicy::Accept`, the opt-in that evaluates the faithful, overflowing graph; an `f16` gate run now checks that refusal, and no acceptance record covers the refusal or the opt-in runs yet. |
 | gpt-oss | `gpt_oss` | Experimental: tiny golden; truncated gpt-oss-20b Flex and Metal F32 parity with exact MXFP4 decoding (repeated at `c2936fe`, [Mac validation record](acceptance/measurements/mac-validation-20261017.json)); full-model Flex/BF16 and Metal/F16 parity against a full F32 reference ([reference-precision follow-ups](acceptance/measurements/reference-precision-followups-20261016.json)). |
 | Qwen3-MoE | `qwen3_moe` | Experimental: strict real-weight loading and Metal smokes (passed again at `8a4404a`, [large-checkpoint replay](acceptance/measurements/large-checkpoint-replay-20261016.json), and with Q8/Q4 conversions byte-identical at `c2936fe`, [Mac validation record](acceptance/measurements/mac-validation-20261017.json)). |
-| DeepSeek-V2, DeepSeek-V3, Moonlight | `deepseek_v2`, `deepseek_v3` | Experimental: strict real-weight loading of DeepSeek-V2-Lite and an internal Metal smoke; tiny goldens for V2's routing, V3, and Moonlight. DeepSeek-V3, V3.1, and R1 are published in FP8, which the loader does not read yet; BF16, F16, and F32 files load. |
+| DeepSeek-V2, DeepSeek-V3, Moonlight | `deepseek_v2`, `deepseek_v3` | Experimental: strict real-weight loading of DeepSeek-V2-Lite and an internal Metal smoke; tiny goldens for V2, V3, and Moonlight. DeepSeek-V3, V3.1, and R1 are published in FP8, which the loader does not read yet; BF16, F16, and F32 files load. |
 | Nemotron-H | `nemotron_h` | Experimental: strict real-weight loading and an internal Metal smoke. The official-precision gate against the official F32 rows passed at `9a9c730` ([reference-precision follow-ups](acceptance/measurements/reference-precision-followups-20261016.json), [analysis](NEMOTRON_H_ACCEPTANCE.md#first-official-comparison)) and fails its two-graph floor at cached decision 22 (`0.998558` against `0.998635`, from the once-rounded Mamba-2 convolution SiLU), measured at `f9f78b5` ([half-precision envelope record](acceptance/measurements/half-precision-envelope-20261018.json)) and at the current source inferred from the rows measured at `2cf83d7`, not rerun: an open finding. A four-graph official F16 envelope under which it passed at `2cf83d7`, only through the slack's rounding ([Nemotron-H envelope record](acceptance/measurements/nemotron-h-envelope-20261018.json)), was not adopted; the four-graph data is a printed diagnostic ([envelope decision record](acceptance/measurements/nemotron-h-envelope-decision-20261018.json)). |
 | GPT-2, GPT-NeoX / Pythia | concrete types only | Experimental stateless modules for interpretability studies. |
 | Custom modular models | `DecoderSpec`, `Seq2SeqSpec` | For experiments, not checkpoint compatibility. |
@@ -379,7 +379,7 @@ mechanism's equations, reference, and implementation.
 - Cached decoding attends over the stored grouped-query KV heads directly,
   never repeating keys and values per query head.
 - Sliding layers keep only their window in ring caches.
-- Muse Glimmer and DeepSeek-V2 (MLA) run long attention in query chunks whose
+- Muse Glimmer and DeepSeek (MLA) run long attention in query chunks whose
   score planes stay below a configurable `AttentionExecutionPolicy` bound, and
   `GroupedQueryAttention::attend_bounded` offers the same to custom code. The
   other families evaluate each call's full score plane, so for them
@@ -531,7 +531,7 @@ fn greedy<B: Backend, M: CausalLanguageModel<B>>(
 auxiliary losses opt-in. Its `attentions` flag returns the probabilities of
 every layer: for the Llama family and Gemma in stateless and cached passes (a
 cached pass numbers its keys by cache position), for
-DeepSeek-V2 in stateless passes, and for gpt-oss in stateless passes when every
+DeepSeek in stateless passes, and for gpt-oss in stateless passes when every
 block uses `AttentionPrecisionMode::EagerFp32Softmax`. Other combinations
 return an error. Attention-pattern hook points are the general route
 ([EXPERIMENTS.md](EXPERIMENTS.md#attention-scores-patterns-and-sinks)).

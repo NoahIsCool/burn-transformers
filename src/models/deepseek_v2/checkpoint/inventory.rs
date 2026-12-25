@@ -1,4 +1,4 @@
-//! Ordered tensor inventory of a DeepSeek-V2 checkpoint contract.
+//! Ordered tensor inventory of a DeepSeek-V2 or V3 checkpoint contract.
 //!
 //! The contract lists one entry per model parameter, and the loader accepts a
 //! checkpoint only if it produces exactly those entries. [`inventory`] decides

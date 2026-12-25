@@ -2,16 +2,22 @@
 
 ## Purpose and priorities
 
-Make established transformer mechanisms easy to inspect, change, and combine in
-Rust/Burn experiments, with either random initialization or selected pretrained
-weights. Editing intermediate activations and inserting learned processing into
-the forward computation is the first priority. Researchers must also be able to
-change attention rules, layer arrangements, dimensions, and task heads.
+Implement the popular open-weight models in Rust on Burn, for two uses.
 
-Faithful checkpoint inference is the initial correctness threshold and remains
-a regression check. Hosting, generation, and quantized execution are useful
-consequences of reusable implementations; adding supported model profiles does
-not take priority over the experiment interface.
+1. **Interpretability** is the first priority. Researchers read and change
+   intermediate activations, also while a model generates, and put layers of their
+   own into a loaded model. They can also change attention rules, layer
+   arrangements, dimensions, and task heads, with pretrained or random weights.
+2. **Hosting** comes second: run the same models as efficiently as llama.cpp does,
+   with packed weights, caches, and adapters.
+
+Both use one implementation, so what a researcher studies is what a host runs.
+Faithful inference of a checkpoint is the threshold for either use and remains a
+regression check. A model family that many people use is worth adding for its own
+sake.
+
+As much of the library as practical is proven with [Verus](verus/README.md). The
+rest is tested against pinned reference implementations.
 
 Milestones below define planned outcomes, not release dates. The progress
 section distinguishes implemented interfaces from remaining work.
