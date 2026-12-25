@@ -256,6 +256,22 @@ fn the_catalog_states_what_the_layer_fixes() {
     assert_eq!(stated(&moe, LAYER.expert_outputs()), [None, None]);
 }
 
+/// Listing the points of a layer whose weights were not loaded yet draws no parameter.
+#[test]
+fn the_catalog_leaves_parameters_uninitialized() {
+    let config = SparseMoeConfig::new(6, 7, 4, 2);
+    let moe = config.init::<TestBackend>(&Default::default()).unwrap();
+    let points = moe.activation_points(LAYER);
+    assert_eq!(points[3], LAYER.expert_neurons().info());
+    assert_eq!(points[3].size(Axis::Channel), Some(7));
+    assert_eq!(points[4].size(Axis::Channel), Some(6));
+    for expert in &moe.routed {
+        for projection in [&expert.gate_proj, &expert.up_proj, &expert.down_proj] {
+            assert!(!projection.weight.is_initialized());
+        }
+    }
+}
+
 /// Which half of an expert ran, on how many rows.
 type Call = (usize, &'static str, usize);
 
