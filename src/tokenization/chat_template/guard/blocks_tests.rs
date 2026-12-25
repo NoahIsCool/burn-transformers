@@ -232,6 +232,7 @@ fn rendered(source: &str) -> Result<String, String> {
 /// and comparing or dropping it overflowed the stack.
 #[test]
 fn loops_are_repeated_from_their_own_body_only() {
+    /// The namespace that the templates write to.
     const START: &str = "{% set ns = namespace(x=0) %}";
     for (source, tag) in [
         // The findings of a review, as they were reported.
@@ -337,6 +338,7 @@ fn loops_are_repeated_from_their_own_body_only() {
 /// The `else` part of a recursive loop left a truth value where the next call looks for its arguments.
 #[test]
 fn recursive_loops_have_no_else_part() {
+    /// The namespace and the macros that the templates use.
     const START: &str = "{% set ns = namespace(x=0, y=0) %}{% macro m(p, q) %}{{ ns.y }}{% set ns.x = p %}{% endmacro %}\
                          {% macro f(s, t) %}{% endmacro %}";
     for source in [
@@ -437,23 +439,46 @@ fn loops_are_left_from_their_own_body_only() {
 #[derive(Debug, Clone)]
 enum Step {
     /// Prints a letter.
-    Letter(char),
+    Letter(
+        /// The letter.
+        char,
+    ),
     /// Prints `i`, the item of the innermost loop.
     Item,
     /// Prints `v`, which every `with` around it has counted up.
     Count,
     /// Runs the first part if the item is this number, and else the second.
-    Branch(i64, Vec<Step>, Vec<Step>),
+    Branch(
+        /// The number that takes the first part.
+        i64,
+        /// The first part.
+        Vec<Step>,
+        /// The second part.
+        Vec<Step>,
+    ),
     /// Runs a loop over so many numbers from zero on.
-    Loop(i64, LoopParts),
+    Loop(
+        /// How many numbers.
+        i64,
+        /// Condition, body, and what else belongs to the loop.
+        LoopParts,
+    ),
     /// Runs its body through a statement that is no loop.
-    Inside(Statement, Vec<Step>),
+    Inside(
+        /// The statement around the body.
+        Statement,
+        /// The body.
+        Vec<Step>,
+    ),
     /// `break`.
     Break,
     /// `continue`.
     Continue,
     /// `loop(range(i))` in the place of this number in [`CALLS`].
-    Repeat(usize),
+    Repeat(
+        /// Index into [`CALLS`].
+        usize,
+    ),
 }
 
 /// The parts of a loop other than what it iterates over.
@@ -775,6 +800,7 @@ fn read_loop(
 ///
 /// The guard must refuse a program exactly if a step stands where it may not.
 fn check_program(steps: &[Step]) -> Result<(), String> {
+    /// The macros that the statements of a program call, and the counter `v`.
     const START: &str = "{% macro pair(a, b) %}({{ a }},{{ b }}){% endmacro %}\
                          {% macro pass(a) %}{{ caller(a) }}{{ caller(a) }}{% endmacro %}{% set v = 0 %}";
     let mut source = START.to_owned();

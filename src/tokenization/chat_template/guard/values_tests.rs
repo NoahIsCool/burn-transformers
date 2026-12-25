@@ -618,7 +618,7 @@ fn every_filter_has_a_rule() {
 /// Every method of the renderer has a rule; a name without one ends the render.
 #[test]
 fn every_method_has_a_rule() {
-    // The methods of Python's `str`, `dict`, and `list`, and of a `loop`.
+    /// The methods of Python's `str`, `dict`, and `list`, and of a `loop`.
     const METHODS: &str = "capitalize casefold center count encode endswith expandtabs find format \
         format_map index isalnum isalpha isascii isdecimal isdigit isidentifier islower isnumeric \
         isprintable isspace istitle isupper join ljust lower lstrip maketrans partition \
@@ -1097,6 +1097,7 @@ fn any_program(rounds: usize, tracked: bool) -> impl Strategy<Value = String> {
         weights[2] => any_statements(Style::Aliased),
     ];
     statements.prop_map(move |statements| {
+        /// The macros and variables that the statements use.
         const START: &str = "{% macro f(x) %}{{ x }}{% endmacro %}{% macro g(y, x=1) %}{{ x ~ y }}{% endmacro %}\
                              {% set x, y, z = 1, 1, 1 %}{% set ns = namespace(a=1, b=1) %}";
         /// A macro that takes a call block; only programs with one mention it.
@@ -1271,9 +1272,12 @@ fn small_programs_reach_their_bounds() {
 /// Many combinations end the render, which bounds what they return as well.
 #[test]
 fn no_filter_or_method_exceeds_its_rule() {
+    /// The variables of the template: nested lists and maps.
     const VALUES: &str =
         "{% set x = [[1], {'a': [2]}] %}{% set y = {'a': [x], 'b': 'a b', 'c': 3} %}";
+    /// What each filter and method is applied to.
     const OPERANDS: [&str; 4] = ["x", "y", "[y, y]", "y.b"];
+    /// The argument lists that each filter and method is called with.
     const ARGUMENTS: [&str; 13] = [
         "()",
         "(x)",
@@ -1495,6 +1499,7 @@ fn own_levels(value: &Value) -> usize {
 ///
 /// `None` if the guard refuses the template.
 fn deepest_held(source: &str, limit: usize) -> Option<usize> {
+    /// Every expression that may hold a value a statement stored.
     const VARIABLES: [&str; 7] = ["x", "y", "z", "ns.a", "ns.b", "loop.previtem", "caller"];
     let mut looks = VARIABLES
         .iter()
@@ -1806,7 +1811,9 @@ fn values_nested_by_calls_are_refused() {
 /// macro, which MiniJinja otherwise passes only what its body reads.
 #[test]
 fn values_that_escaped_the_flows_are_checked_or_refused() {
+    /// What the guard says about a repeated loop outside its body.
     const REPEATED: &str = "`loop(...)` must stand in the body of a loop";
+    /// What the guard says about a macro that is used as a value.
     const MACRO: &str = "a macro is used as a value in a template that declares macros";
     for (source, expected) in [
         // Whatever a call passes as `caller`, also one that a map or a keyword map holds.
@@ -1890,6 +1897,7 @@ fn values_that_escaped_the_flows_are_checked_or_refused() {
             NAMESPACE,
         ),
     ] {
+        /// A namespace that holds itself, and one that the templates write to.
         const START: &str =
             "{% set n = namespace() %}{% set n.a = n %}{% set ns = namespace(x=0, y=0, q=0) %}";
         assert_renders(&format!("{START}{source}"), Err(expected));
@@ -1899,7 +1907,7 @@ fn values_that_escaped_the_flows_are_checked_or_refused() {
 /// What a template prints is never deeper than `pycompat` prints, whatever way it takes there.
 #[test]
 fn deep_values_are_printed_up_to_a_limit() {
-    // 200 levels are stored without a check, and brackets add the rest.
+    /// Two macros, and 200 levels stored without a check; brackets add the rest.
     const START: &str = "{% macro m(v) %}{{ v }}{% endmacro %}{% macro c(v) %}{{ caller(v) }}{% endmacro %}\
                          {% for i in range(200) %}{% set ns.x = [ns.x] %}{% endfor %}";
     let nested =

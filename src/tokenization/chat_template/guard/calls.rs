@@ -69,6 +69,21 @@ pub(crate) enum Scope {
 #[cfg(verus_keep_ghost)]
 verus! {
 
+/// One store of a run: the flow it took, the macro calls around it, and the value's depth.
+pub(crate) struct NestedStore {
+    /// Index of the flow.
+    pub flow: int,
+    /// Number of macro calls around the code that stores.
+    pub call: int,
+    /// Depth of the value.
+    pub depth: nat,
+}
+
+} // verus!
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
 /// The copy of `cell` that code at call depth `call` uses; the flat cell has only one.
 pub(crate) open spec fn copy_of(cell: int, scopes: Seq<Scope>, call: int) -> int {
     if cell == 0 || scopes[cell] is Shared {
@@ -140,16 +155,6 @@ pub(crate) open spec fn unrolls(
     &&& forall|cell: int, call: int|
         0 < cell < scopes.len() && scopes[cell] is Variable && 0 < call <= calls
             ==> unrolled.flows().contains(#[trigger] inherited(cell, scopes, call))
-}
-
-/// One store of a run: the flow it took, the macro calls around it, and the value's depth.
-pub(crate) struct NestedStore {
-    /// Index of the flow.
-    pub flow: int,
-    /// Number of macro calls around the code that stores.
-    pub call: int,
-    /// Depth of the value.
-    pub depth: nat,
 }
 
 /// Deepest value that code at call depth `call` can read from `cell` after the stores `run`.

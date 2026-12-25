@@ -114,6 +114,19 @@ pub(crate) struct Flow {
 #[cfg(verus_keep_ghost)]
 verus! {
 
+/// One store of a run: the flow it took and the depth of the value it moved.
+pub(crate) struct Store {
+    /// Index of the flow.
+    pub flow: int,
+    /// Depth of the value.
+    pub depth: nat,
+}
+
+} // verus!
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
 /// Deepest value `bound` allows when the cells hold values of the depths `held`.
 pub(crate) open spec fn reach(bound: Bound, held: Seq<nat>) -> nat {
     let from = held[bound.cell as int];
@@ -157,14 +170,6 @@ pub(crate) open spec fn satisfied(flow: Flow, depths: Seq<usize>) -> bool {
 pub(crate) open spec fn initial(floors: Seq<usize>, held: Seq<nat>) -> bool {
     &&& held.len() == floors.len()
     &&& forall|cell: int| 0 <= cell < floors.len() ==> #[trigger] held[cell] <= floors[cell]
-}
-
-/// One store of a run: the flow it took and the depth of the value it moved.
-pub(crate) struct Store {
-    /// Index of the flow.
-    pub flow: int,
-    /// Depth of the value.
-    pub depth: nat,
 }
 
 /// Deepest value each cell held after the stores `run`.

@@ -123,6 +123,7 @@ fn broken_tags_are_read_to_their_end() {
 /// Reading each value on its own took over a minute for the first two tags.
 #[test]
 fn long_chains_and_deep_nests_take_linear_time() {
+    /// How many values stand in one tag.
     const VALUES: usize = 200_000;
     let chained = format!("w({}wi", "w=".repeat(VALUES));
     assert_eq!(values(&chained).len(), VALUES);

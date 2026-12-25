@@ -118,15 +118,6 @@ pub(crate) const TOKEN: usize = LINK / 2;
 #[cfg(verus_keep_ghost)]
 verus! {
 
-/// The larger of two weights.
-pub(crate) open spec fn heavier(left: nat, right: nat) -> nat {
-    if left >= right {
-        left
-    } else {
-        right
-    }
-}
-
 /// A syntax tree reduced to what costs stack: two parts and the weight of the edge to each.
 ///
 /// A chain link has its left operand on the left; a bracketed construct has
@@ -146,6 +137,20 @@ pub(crate) enum Syntax {
         /// Weight of the construct on the path to `right`.
         right_weight: usize,
     },
+}
+
+} // verus!
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// The larger of two weights.
+pub(crate) open spec fn heavier(left: nat, right: nat) -> nat {
+    if left >= right {
+        left
+    } else {
+        right
+    }
 }
 
 /// Weight of the heaviest path from the root of `tree` to a leaf.

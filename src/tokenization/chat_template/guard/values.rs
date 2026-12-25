@@ -189,10 +189,16 @@ enum Place<'a> {
 /// Which argument of a call a cell stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Slot<'a> {
-    /// The positional argument with this index.
-    Position(usize),
-    /// The keyword argument with this name.
-    Named(&'a str),
+    /// A positional argument.
+    Position(
+        /// Its index.
+        usize,
+    ),
+    /// A keyword argument.
+    Named(
+        /// Its name.
+        &'a str,
+    ),
     /// One from a splat, whose position or name only the running template knows.
     Any,
 }
