@@ -6,9 +6,9 @@
 //! ```
 //!
 //! `Mix` is Gated DeltaNet or gated full attention, as the layer schedule says. Both read
-//! earlier tokens, which [`Mixers`] gives them: a complete pass has them in its input
-//! ([`CompletePass`]). Complete and staged passes therefore evaluate one block and emit the
-//! same points in the same order:
+//! earlier tokens: a complete pass has them in its input ([`CompletePass`]), a cached one in
+//! a decode state. The block asks [`Mixers`] and does not know which it is, so complete,
+//! staged, and cached passes evaluate one block and emit the same points in the same order:
 //!
 //! ```text
 //! residual.pre

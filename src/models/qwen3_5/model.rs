@@ -12,10 +12,11 @@
 //!
 //! # Hooks
 //!
-//! Complete and staged passes run the same block (`block.rs`), so both emit the points of
-//! [`Qwen3_5TextModel::activation_points`], and both run the layers that a consumer put in
-//! the place of a block, a mixer, or a feed-forward network. Cached decoding, the
-//! multi-token-prediction head, and the speculative decoder have no hooks.
+//! Complete, staged, and cached passes run the same block (`block.rs`), so all of them emit
+//! the points of [`Qwen3_5TextModel::activation_points`], and all of them run the layers
+//! that a consumer put in the place of a block, a mixer, or a feed-forward network. The
+//! multi-token-prediction head and the speculative decoder have no hooks: the head is a
+//! model of its own beside the decoder, and a drafted token may be taken back.
 
 use std::ops::Range;
 
@@ -594,7 +595,7 @@ impl<B: Backend> Qwen3_5TextModel<B> {
 
     /// Lists every activation point in emission order, with the sizes the model fixes.
     ///
-    /// Complete and staged passes emit the same points. `attention.input` and
+    /// Complete, staged, and cached passes emit the same points. `attention.input` and
     /// `attention.output` surround the sequence mixer of a block, whether it is full
     /// attention or DeltaNet, and the points of [`GroupedQueryAttention::activation_points`]
     /// or [`GatedDeltaNet::activation_points`] lie between them. Queries and keys are
@@ -617,7 +618,9 @@ impl<B: Backend> Qwen3_5TextModel<B> {
     /// Lists the computations that a consumer's own layer can replace or wrap.
     ///
     /// These are every block, its sequence mixer, and its feed-forward network, see
-    /// [`ExtendedModel`](crate::extension::ExtendedModel).
+    /// [`ExtendedModel`](crate::extension::ExtendedModel). A layer that takes the place of a
+    /// mixer keeps its own history; the decode state then holds nothing for that block that
+    /// anyone reads.
     pub fn components(&self) -> Vec<Component> {
         decoder_components(self.layers.len())
     }
@@ -797,8 +800,9 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
     ///
     /// Hook replacements affect the returned logits and hidden states. With a token
     /// mask, padded entries of every point that an action reads are zero and stay zero.
-    /// Unknown points fail before model evaluation. Cached decoding and the optional MTP
-    /// graph do not run hooks.
+    /// Unknown points fail before model evaluation. Cached passes take hooks through
+    /// [`HookedCausalLanguageModel`](crate::architecture::HookedCausalLanguageModel); the
+    /// optional MTP graph never runs them.
     ///
     /// # Errors
     ///

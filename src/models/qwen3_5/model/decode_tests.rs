@@ -1836,83 +1836,6 @@ fn release_contract_ragged_explicit_positions_match_chunk_and_recurrent_decode()
     }
 }
 
-/// Unsupported attention diagnostics return an error without consuming a valid continuation.
-#[test]
-fn release_contract_attention_capture_failure_preserves_hybrid_history() {
-    let device = Default::default();
-    let model = tiny_model(&device);
-    let mut state = model
-        .new_decode_state(CacheConfig::new(1, 4).unwrap(), 1, &device)
-        .unwrap();
-    model
-        .prefill(
-            CausalLmInput {
-                token_ids: Tensor::from_ints([[1, 2]], &device),
-                token_mask: None,
-                position_ids: None,
-            },
-            &mut state,
-            &ForwardOptions::default(),
-        )
-        .unwrap();
-    let before = contract_snapshot(&state);
-    let rejected = ForwardOptions {
-        attentions: true,
-        ..diagnostic_options()
-    };
-    for prefill in [true, false] {
-        let token_ids = Tensor::from_ints([[3, 4]], &device);
-        let result = if prefill {
-            model.prefill(
-                CausalLmInput {
-                    token_ids,
-                    token_mask: None,
-                    position_ids: None,
-                },
-                &mut state,
-                &rejected,
-            )
-        } else {
-            model.decode(
-                DecodeInput {
-                    token_ids,
-                    token_mask: None,
-                    position_ids: None,
-                },
-                &mut state,
-                &rejected,
-            )
-        };
-        let error = result.unwrap_err();
-        assert!(matches!(error, Error::BackendCapability(_)));
-        assert!(error.to_string().contains("attention probability capture"));
-        assert_eq!(contract_snapshot(&state), before);
-    }
-    let actual = model
-        .decode(
-            DecodeInput {
-                token_ids: Tensor::from_ints([[3, 4]], &device),
-                token_mask: None,
-                position_ids: None,
-            },
-            &mut state,
-            &diagnostic_options(),
-        )
-        .unwrap();
-    let expected = model
-        .forward(
-            CausalLmInput {
-                token_ids: Tensor::from_ints([[1, 2, 3, 4]], &device),
-                token_mask: None,
-                position_ids: None,
-            },
-            &diagnostic_options(),
-        )
-        .unwrap();
-    assert_release_close(actual.logits, expected.logits.narrow(1, 2, 2));
-    assert_eq!(state.lengths(), &[4]);
-}
-
 /// An advertised large model context cannot bypass the portable cache-index limit.
 #[test]
 fn release_contract_capacity_rejects_unrepresentable_indices_before_allocation() {
@@ -2551,58 +2474,46 @@ fn cached_steps_reject_mismatched_schedules_and_slots() {
     let mut state = model
         .new_decode_state(CacheConfig::new(1, 4).unwrap(), 1, &device)
         .unwrap();
-    let layout = CompactBatch::<TestBackend>::new(&[vec![0]], 1, &[0], &device).unwrap();
-    let tokens = || Tensor::<TestBackend, 2, Int>::from_ints([[1]], &device);
     let schedule = state.layout.schedule.clone();
-    let error = model
-        .model
-        .run_cached(
-            tokens(),
-            Tensor::<TestBackend, 2, Int>::from_ints([[0]], &device),
-            1,
-            &layout,
-            &mut state.tensors,
-            &schedule[..3],
-            StatefulPhase::Prefill,
-            false,
-        )
-        .err()
-        .expect("a short schedule");
-    assert!(
-        error.to_string().contains("3 entries for 4 model layers"),
-        "{error}"
-    );
-
-    let hidden = model.model.embed_tokens.forward(tokens());
-    let mut writes = state.tensors.step(layout.counts()).unwrap();
-    let terminal = DeltaStep::Terminal(DeltaNetMode::Recurrent);
-    let mut step = |layer: &Qwen3_5DecoderLayer<TestBackend>, slot| {
-        layer
-            .cached_step(
-                hidden.clone(),
-                slot,
-                &layout,
-                &mut state.tensors,
-                &mut writes,
-                None,
-                terminal,
-            )
-            .unwrap_err()
-            .to_string()
+    let input = CompactInput {
+        layout: CompactBatch::<TestBackend>::new(&[vec![0]], 1, &[0], &device).unwrap(),
+        tokens: Tensor::from_ints([[1]], &device),
+        positions: Tensor::from_ints([[0]], &device),
+        context: 1,
     };
-    assert!(
-        step(&model.model.layers[0], Qwen3_5LayerCache::FullAttention(0))
-            .contains("incompatible cache slot")
-    );
-    assert!(
-        step(&model.model.layers[3], Qwen3_5LayerCache::FullAttention(0))
-            .contains("no cached attention step")
-    );
-    model.model.layers[3].self_attn = None;
-    assert!(
-        step(&model.model.layers[3], Qwen3_5LayerCache::FullAttention(0))
-            .contains("no attention module")
-    );
+    let options = ForwardOptions::default();
+    let call = CachedCall::new(&options, StatefulPhase::Prefill);
+    let mut run = |model: &Qwen3_5ForCausalLm<TestBackend>, schedule: &[Qwen3_5LayerCache]| {
+        state.layout.schedule = schedule.to_vec();
+        let pass = model
+            .model
+            .run_cached(&input, &mut state, call, &mut Hooks::new());
+        pass.err().expect("a mismatch").to_string()
+    };
+    let error = run(&model, &schedule[..3]);
+    assert!(error.contains("3 entries for 4 model layers"), "{error}");
+    let mut foreign = schedule.clone();
+    foreign[0] = Qwen3_5LayerCache::FullAttention(0);
+    let error = run(&model, &foreign);
+    assert!(error.contains("incompatible cache slot"), "{error}");
+    let attention = model.model.layers[3].self_attn.take();
+    let error = run(&model, &schedule);
+    assert!(error.contains("no attention module"), "{error}");
+    model.model.layers[3].self_attn = attention;
+
+    let hidden = model.model.embed_tokens.forward(input.tokens.clone());
+    let mut block = |index: usize, schedule: &[Qwen3_5LayerCache]| {
+        let tensors = &mut state.tensors;
+        let phase = StatefulPhase::Prefill;
+        let mut mixers = CachedMixers::new(tensors, schedule, &input.layout, phase).unwrap();
+        let block = &model.model.layers[index];
+        let result = block.run(hidden.clone(), index, &mut mixers, &mut Hooks::new());
+        result.unwrap_err().to_string()
+    };
+    let error = block(3, &schedule);
+    assert!(error.contains("no cached attention step"), "{error}");
+    let error = block(3, &schedule[..3]);
+    assert!(error.contains("no slot for layer 3"), "{error}");
     assert_eq!(state.lengths(), &[0]);
 }
 

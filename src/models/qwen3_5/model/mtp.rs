@@ -14,6 +14,10 @@
 //! `x_(t+2)`.  Thus this module intentionally owns neither a token embedding nor
 //! an LM head: sharing those two parameter stores is part of the architecture,
 //! not merely a checkpoint-loading optimization.
+//!
+//! The head runs without hooks and without added layers. It is a decoder of its own,
+//! and the points of its blocks would repeat the names of the target's. Hooks of the
+//! target can edit the hidden state `h_t` that the head receives.
 
 use burn::{
     module::Module,

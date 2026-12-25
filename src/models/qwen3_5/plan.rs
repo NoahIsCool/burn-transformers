@@ -189,6 +189,15 @@ pub open spec fn min_int(a: int, b: int) -> int {
     vstd::math::min(a, b)
 }
 
+/// The caller's column in slot `i` of a compact row that holds the tokens of `columns`.
+pub open spec fn column_of_slot(columns: Seq<usize>, i: int) -> Option<usize> {
+    if i < columns.len() {
+        Some(columns[i])
+    } else {
+        None
+    }
+}
+
 /// Active row `b` (positive count) evaluates a context beyond `limit`.
 pub open spec fn context_above(counts: Seq<usize>, contexts: Seq<usize>, limit: int, b: int) -> bool {
     counts[b] > 0 && contexts[b] > limit
@@ -647,6 +656,57 @@ pub(crate) fn slot_validity(counts: &[usize], width: usize) -> Option<Vec<Vec<bo
         b += 1;
     }
     Some(rows)
+}
+
+/// Returns the caller's column that every slot of a compact row holds, `None` for padding.
+///
+/// Proved: every row has `width` slots, slot `i` of row `b` holds its `i`-th valid column,
+/// and the slots behind a row's tokens hold nothing.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(rows =>
+    ensures
+        rows.len() == valid_columns.len(),
+        forall|b: int| 0 <= b < rows.len() ==> (#[trigger] rows[b])@.len() == width,
+        forall|b: int, i: int| 0 <= b < rows.len() && 0 <= i < width
+            ==> #[trigger] rows[b]@[i] == column_of_slot(valid_columns[b]@, i),
+))]
+pub(crate) fn slot_columns(valid_columns: &[Vec<usize>], width: usize) -> Vec<Vec<Option<usize>>> {
+    let mut rows: Vec<Vec<Option<usize>>> = Vec::with_capacity(valid_columns.len());
+    let mut b: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            b <= valid_columns.len(),
+            rows.len() == b,
+            forall|r: int| 0 <= r < b ==> (#[trigger] rows[r])@.len() == width,
+            forall|r: int, i: int| 0 <= r < b && 0 <= i < width
+                ==> #[trigger] rows[r]@[i] == column_of_slot(valid_columns[r]@, i),
+        decreases valid_columns.len() - b,
+    ))]
+    while b < valid_columns.len() {
+        let columns = &valid_columns[b];
+        let mut slots: Vec<Option<usize>> = Vec::with_capacity(width);
+        let mut slot: usize = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                slot <= width,
+                slots.len() == slot,
+                forall|i: int| 0 <= i < slot
+                    ==> #[trigger] slots@[i] == column_of_slot(columns@, i),
+            decreases width - slot,
+        ))]
+        while slot < width {
+            let column = if slot < columns.len() {
+                Some(columns[slot])
+            } else {
+                None
+            };
+            slots.push(column);
+            slot += 1;
+        }
+        rows.push(slots);
+        b += 1;
+    }
+    rows
 }
 
 /// Returns each row's slot cache positions `W_b + i`, or `None` when one exceeds the index range.
