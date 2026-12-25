@@ -45,12 +45,14 @@
 //! - **Instructions.** At most 250 000 units of fuel (one per VM
 //!   instruction); macro and call recursion at most 64 levels; `range` at most
 //!   100 000 items (MiniJinja's own limit).
-//! - **Parsing.** The `guard` module refuses expressions nested deeper than
-//!   200 levels or chaining more than 1 024 operators (unary, binary,
-//!   comparison, conditional, postfix, or filter), which would otherwise
-//!   overflow MiniJinja's recursive parser, code generator, or syntax-tree
-//!   destructor (a native stack overflow aborts the process). Flat lists
-//!   (literal items, call arguments, macro parameters) are not limited.
+//! - **Nesting.** MiniJinja parses, compiles, and drops a template by native
+//!   recursion, and a stack overflow aborts the process. The `guard` module
+//!   therefore weighs every path through a template's syntax in bytes of
+//!   stack and refuses a path over 960 KiB, less than half of a spawned
+//!   thread's stack even in an unoptimized build. That is about 40 nested
+//!   brackets, 80 nested statements, 310 `elif` branches, or 426 chained
+//!   operators, or any mixture that weighs as much. Flat lists (literal
+//!   items, call arguments, macro parameters) are not limited.
 //! - **Output.** The rendered prompt streams into a buffer of at most
 //!   `1 MiB + 4c` bytes, where `c` is the size of the template context
 //!   (`messages`, `tools`, ...) serialized as JSON; the write that crosses it

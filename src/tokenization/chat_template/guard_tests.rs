@@ -1,9 +1,22 @@
-//! Operator-guard tests: exact rewrites, MiniJinja precedence, failure policy, and nesting limits.
+//! Operator-guard tests: exact rewrites, MiniJinja precedence, failure policy, and the nesting limit.
 
 use proptest::prelude::*;
 
 use super::lexer::{number_end, string_end};
 use super::*;
+
+/// Stack of the threads that must survive every accepted template: half of a spawned thread's.
+const SMALL_STACK: usize = 1024 * 1024;
+
+/// Runs `job` on a thread with [`SMALL_STACK`]; an overflow aborts the test process.
+fn on_small_stack<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(job)
+        .unwrap()
+        .join()
+        .unwrap()
+}
 
 /// Rewrites `source`, panicking on a guard error.
 fn guarded(source: &str) -> String {
@@ -276,40 +289,482 @@ fn guarded_syntax_errors_name_the_expected_token() {
     }
 }
 
-/// Nesting and chains beyond the limits are refused before MiniJinja can overflow its stack.
-///
-/// An unoptimized build needs about 1.9 MiB of stack for the 100 parentheses
-/// that reach `MAX_NESTING`, close to the 2 MiB of a test thread, so the check
-/// runs on a larger one.
-#[test]
-fn excessive_nesting_and_chains_are_refused() {
-    std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
-        .spawn(check_nesting_and_chain_limits)
-        .unwrap()
-        .join()
-        .unwrap();
+/// A template that nests or chains one construct a given number of times.
+type Form = fn(usize) -> String;
+
+/// `open` `count` times, `core`, and `close` `count` times.
+fn nested(open: &str, core: &str, close: &str, count: usize) -> String {
+    format!("{}{core}{}", open.repeat(count), close.repeat(count))
 }
 
-/// The assertions of `excessive_nesting_and_chains_are_refused`.
-fn check_nesting_and_chain_limits() {
-    let nested = |depth: usize| format!("{{{{ {}1{} }}}}", "(".repeat(depth), ")".repeat(depth));
-    // Each parenthesis is a primary and an expression level, as in MiniJinja.
-    assert!(guard_operators(&nested(90)).is_ok());
-    for source in [
-        nested(MAX_NESTING),
-        format!("{{{{ {}x }}}}", "- ".repeat(MAX_CHAIN + 1)),
-        format!("{{{{ {}x }}}}", "not ".repeat(MAX_CHAIN + 1)),
-        format!("{{{{ x{} }}}}", " - 1".repeat(MAX_CHAIN + 1)),
-        format!("{{{{ x{} }}}}", "|upper".repeat(MAX_CHAIN + 1)),
-        format!("{{{{ x{} }}}}", ".a".repeat(MAX_CHAIN + 1)),
-        format!("{{{{ x{} }}}}", " if y else x".repeat(MAX_NESTING + 1)),
-    ] {
-        assert!(guard_operators(&source).is_err(), "{}", &source[..40]);
+/// Every recursion a template can start in the guard or in MiniJinja's parser, code generator, or
+/// destructor: a name, the deepest count the limit accepts, and the form.
+///
+/// The counts follow from the weights in `depth`: that many levels and the
+/// syntax around them weigh at most 983,040 bytes, one more does not fit.
+const NESTING_FORMS: &[(&str, usize, Form)] = &[
+    // Brackets.
+    ("group", 40, |n| {
+        format!("{{{{ {} }}}}", nested("(", "x", ")", n))
+    }),
+    ("tuple", 40, |n| {
+        format!("{{{{ {} }}}}", nested("(1, ", "x", ")", n))
+    }),
+    ("list", 40, |n| {
+        format!("{{{{ {} }}}}", nested("[", "x", "]", n))
+    }),
+    ("map value", 40, |n| {
+        format!("{{{{ {} }}}}", nested("{'a': ", "x", "}", n))
+    }),
+    ("map key", 40, |n| {
+        format!("{{{{ {} }}}}", nested("{", "x", ": 1}", n))
+    }),
+    ("call", 40, |n| {
+        format!("{{{{ {} }}}}", nested("f(", "x", ")", n))
+    }),
+    ("method call", 40, |n| {
+        format!("{{{{ {} }}}}", nested("a.get(", "x", ")", n))
+    }),
+    ("keyword argument", 40, |n| {
+        format!("{{{{ {} }}}}", nested("f(k=", "x", ")", n))
+    }),
+    ("sequence splat", 36, |n| {
+        format!("{{{{ {} }}}}", nested("f(*", "x", ")", n))
+    }),
+    ("mapping splat", 36, |n| {
+        format!("{{{{ {} }}}}", nested("f(**", "x", ")", n))
+    }),
+    ("subscript", 40, |n| {
+        format!("{{{{ {} }}}}", nested("x[", "x", "]", n))
+    }),
+    ("slice bound", 40, |n| {
+        format!("{{{{ {} }}}}", nested("x[", "x", ":]", n))
+    }),
+    ("filter argument", 40, |n| {
+        format!("{{{{ {} }}}}", nested("x|default(", "x", ")", n))
+    }),
+    ("filter keyword", 40, |n| {
+        format!("{{{{ {} }}}}", nested("x|default(k=", "x", ")", n))
+    }),
+    ("test argument", 40, |n| {
+        format!("{{{{ {} }}}}", nested("x is f(", "x", ")", n))
+    }),
+    ("bare test argument", 36, |n| {
+        format!("{{{{ {} }}}}", nested("x is f [", "x", "]", n))
+    }),
+    // A guarded operator adds a filter call, and sometimes parentheses, to what is written.
+    ("guarded right operand", 20, |n| {
+        format!("{{{{ {} }}}}", nested("(1 + ", "x", ")", n))
+    }),
+    ("guarded left operand", 33, |n| {
+        format!("{{{{ x{} }}}}", " - 1 + 1".repeat(n))
+    }),
+    ("repeated slice", 36, |n| {
+        format!("{{{{ x{} }}}}", "[1:]".repeat(n))
+    }),
+    // Chains. One with brackets in every link carries the weight of the first pair along.
+    ("minus", 426, |n| format!("{{{{ {}x }}}}", "-".repeat(n))),
+    ("not", 426, |n| format!("{{{{ {}x }}}}", "not ".repeat(n))),
+    ("else", 426, |n| {
+        format!("{{{{ {}x }}}}", "x if x else ".repeat(n))
+    }),
+    ("if without else", 426, |n| {
+        format!("{{{{ x{} }}}}", " if x".repeat(n))
+    }),
+    ("addition", 417, |n| {
+        format!("{{{{ x{} }}}}", " + 1".repeat(n))
+    }),
+    ("subtraction", 426, |n| {
+        format!("{{{{ x{} }}}}", " - 1".repeat(n))
+    }),
+    ("or", 426, |n| format!("{{{{ x{} }}}}", " or x".repeat(n))),
+    ("comparison", 426, |n| {
+        format!("{{{{ x{} }}}}", " < 1".repeat(n))
+    }),
+    ("not in", 213, |n| {
+        format!("{{{{ x{} }}}}", " not in x".repeat(n))
+    }),
+    ("attribute", 426, |n| {
+        format!("{{{{ x{} }}}}", ".a".repeat(n))
+    }),
+    ("index", 417, |n| format!("{{{{ x{} }}}}", "[0]".repeat(n))),
+    ("call chain", 417, |n| {
+        format!("{{{{ x{} }}}}", "()".repeat(n))
+    }),
+    ("filter", 426, |n| {
+        format!("{{{{ x{} }}}}", "|default".repeat(n))
+    }),
+    ("test", 426, |n| format!("{{{{ x{} }}}}", " is f".repeat(n))),
+    ("negated test", 213, |n| {
+        format!("{{{{ x{} }}}}", " is not f".repeat(n))
+    }),
+    // Statements.
+    ("if", 80, |n| nested("{% if x %}", "x", "{% endif %}", n)),
+    ("elif", 313, |n| {
+        format!("{{% if x %}}{}{{% endif %}}", "{% elif x %}".repeat(n))
+    }),
+    ("for", 80, |n| {
+        nested("{% for x in x %}", "x", "{% endfor %}", n)
+    }),
+    ("with", 80, |n| {
+        nested("{% with a = 1 %}", "x", "{% endwith %}", n)
+    }),
+    ("set block", 80, |n| {
+        nested("{% set a %}", "x", "{% endset %}", n)
+    }),
+    ("filter block", 79, |n| {
+        nested("{% filter upper %}", "x", "{% endfilter %}", n)
+    }),
+    ("autoescape", 80, |n| {
+        nested("{% autoescape true %}", "x", "{% endautoescape %}", n)
+    }),
+    ("macro", 80, |n| {
+        nested("{% macro m(a=1) %}", "x", "{% endmacro %}", n)
+    }),
+    ("call block", 78, |n| {
+        nested("{% call(a) m() %}", "x", "{% endcall %}", n)
+    }),
+    ("block", 20, |n| {
+        let open = |index: usize| format!("{{% block b{index} %}}");
+        let opened = (0..n).map(open).collect::<String>();
+        format!("{opened}x{}", "{% endblock %}".repeat(n))
+    }),
+    // Assignment targets and the filter chains of blocks.
+    ("set target", 316, |n| {
+        format!("{{% set {} = 1 %}}", nested("(", "a", ")", n))
+    }),
+    ("for target", 316, |n| {
+        format!(
+            "{{% for {} in x %}}{{% endfor %}}",
+            nested("(", "a", ")", n)
+        )
+    }),
+    ("with target", 316, |n| {
+        format!(
+            "{{% with {} = x %}}{{% endwith %}}",
+            nested("(", "a", ")", n)
+        )
+    }),
+    ("dotted target", 421, |n| {
+        format!("{{% set a{} = 1 %}}", ".a".repeat(n))
+    }),
+    ("filter chain", 421, |n| {
+        let more = "upper|".repeat(n.saturating_sub(1));
+        format!("{{% filter {more}upper %}}x{{% endfilter %}}")
+    }),
+];
+
+/// The reason every template past the nesting limit is refused with.
+const TOO_DEEP: &str =
+    "its nesting needs more than 960 KiB of native stack, the limit for one template";
+
+/// Renders `source` with a small context; only the absence of a stack overflow matters.
+fn render(source: &str) {
+    let context = serde_json::json!({ "x": [1, [2]], "a": { "a": 1 } });
+    // Most forms call undefined names, so most renders end in an ordinary error.
+    drop(super::super::render_template(source, &context, Some(0)));
+}
+
+/// The largest count below `refused` that `accepts` accepts, if it accepts all smaller ones.
+fn last_accepted(mut refused: usize, accepts: impl Fn(usize) -> bool) -> usize {
+    let mut accepted = 0;
+    assert!(accepts(accepted) && !accepts(refused));
+    while refused - accepted > 1 {
+        let middle = accepted.midpoint(refused);
+        if accepts(middle) {
+            accepted = middle;
+        } else {
+            refused = middle;
+        }
     }
-    // Chains within the limit are accepted.
-    let chain = format!("{{{{ x{} }}}}", " + 1".repeat(MAX_CHAIN));
-    assert!(guard_operators(&chain).is_ok());
+    accepted
+}
+
+/// Each form is accepted exactly up to its limit, and the deepest accepted one runs on 1 MiB.
+///
+/// Compared with the separate limits this replaces (200 levels of brackets
+/// and 1,024 chained operators), the counts are lower because they must hold
+/// in unoptimized builds, where 107 parentheses overflowed 2 MiB.
+#[test]
+fn every_form_runs_up_to_its_limit_and_is_refused_beyond() {
+    on_small_stack(|| {
+        let limits = NESTING_FORMS.iter().map(|&(name, _, form)| {
+            let accepts = |count: usize| guard_operators(&form(count)).is_ok();
+            (name, last_accepted(4_096, accepts))
+        });
+        let expected = NESTING_FORMS
+            .iter()
+            .map(|&(name, deepest, _)| (name, deepest));
+        assert_eq!(limits.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
+        for &(name, deepest, form) in NESTING_FORMS {
+            render(&form(deepest));
+            for count in [deepest + 1, 2 * deepest, 20_000] {
+                let error = guard_operators(&form(count)).expect_err(name);
+                assert_eq!(error.reason, TOO_DEEP, "{name} at {count}");
+            }
+        }
+    });
+}
+
+/// Weights along one path add up across tags, statements, and brackets.
+#[test]
+fn nesting_adds_up_across_constructs() {
+    let accepted = |source: &str| guard_operators(source).is_ok();
+    // 40 loops leave room for 20 brackets, 20 brackets for 213 links.
+    let loops = |body: &str| nested("{% for x in x %}", body, "{% endfor %}", 40);
+    let brackets = |core: &str| nested("(", core, ")", 20);
+    assert!(accepted(&loops(&format!("{{{{ {} }}}}", brackets("x")))));
+    assert!(!accepted(&loops(&format!("{{{{ {} }}}}", brackets("(x)")))));
+    let chain = |links: usize| format!("x{}", ".a".repeat(links));
+    assert!(accepted(&format!("{{{{ {} }}}}", brackets(&chain(213)))));
+    assert!(!accepted(&format!("{{{{ {} }}}}", brackets(&chain(214)))));
+    // A closed statement releases its weight and that of its branches.
+    let branches = "{% elif x %}".repeat(313);
+    let closed = format!("{{% if x %}}{branches}{{% endif %}}");
+    assert!(accepted(&closed.repeat(3)));
+    assert!(!accepted(&format!("{{% if x %}}{closed}{{% endif %}}")));
+    // An end tag that closes nothing releases nothing.
+    let stray = format!(
+        "{}{{% endif %}}{{% for x in x %}}",
+        "{% for x in x %}".repeat(80)
+    );
+    assert!(!accepted(&stray));
+}
+
+/// Tags MiniJinja rejects are read on a small stack too, or refused before they reach it.
+#[test]
+fn unreadable_and_unclosed_tags_are_bounded() {
+    on_small_stack(|| {
+        // Nesting inside a tag without an end, or with an error after it.
+        for source in [
+            format!("{{{{ {}1", "(".repeat(100_000)),
+            format!("{{{{ {}1", "f(k=".repeat(100_000)),
+            format!("{{{{ {}1 \\ }}}}", "f(k=".repeat(100_000)),
+            format!("{{% set {}", "(".repeat(100_000)),
+            format!("{{{{ {}", "-".repeat(100_000)),
+        ] {
+            let error = guard_operators(&source).unwrap_err();
+            assert_eq!(error.reason, TOO_DEEP, "{}", error.tag);
+        }
+        // Text whose every reading may be too deep is refused with its own mistake.
+        let unread = format!("{{{{ a b {}1{} }}}}", "(".repeat(100), ")".repeat(100));
+        let error = guard_operators(&unread).unwrap_err();
+        assert_eq!(error.reason, "expected the end of the tag, found `b`");
+        for rest in ["c ", "f("] {
+            let source = format!("ok {{{{ a b {}", rest.repeat(5_000));
+            let error = guard_operators(&source).unwrap_err();
+            assert_eq!(
+                (error.offset, error.reason.as_str()),
+                (3, "the tag is not closed")
+            );
+        }
+        // Ordinary mistakes are still MiniJinja's to report.
+        for source in [
+            "{{ a",
+            "{% if a",
+            "{{ (a }}",
+            "{{ 'a }}",
+            "{% for x in",
+            "{{",
+        ] {
+            assert!(
+                matches!(guard_operators(source), Ok(Cow::Borrowed(_))),
+                "{source}"
+            );
+            render(source);
+        }
+    });
+}
+
+/// Blocks cannot evaluate each other through `self`, which nests without a bound of the guard's.
+#[test]
+fn self_is_refused_inside_blocks() {
+    for source in [
+        "{% block a %}{{ self.a() }}{% endblock %}",
+        "{% block a %}{% if x %}{{ (self).b() }}{% endif %}{% endblock %}",
+    ] {
+        let error = guard_operators(source).unwrap_err();
+        assert!(error.reason.contains("`self` inside"), "{error}");
+    }
+    let outside = "{% block a %}x{% endblock %}{{ self.a() }}";
+    assert!(guard_operators(outside).is_ok());
+    let context = serde_json::json!({});
+    let text = super::super::render_template(outside, &context, Some(0)).unwrap();
+    assert_eq!(text, "xx");
+}
+
+/// A tag MiniJinja reads but this parser does not is refused, never kept.
+#[test]
+fn tags_only_the_engine_reads_are_refused() {
+    let lexed = |body: &'static str| lex(body).unwrap();
+    // Accepted by MiniJinja on its own or in its block.
+    for (kind, tag, body) in [
+        (TagKind::Expression, "{{ a.b }}", "a.b"),
+        (TagKind::Statement, "{% set a = 1 %}", "set a = 1"),
+        (TagKind::Statement, "{% set a %}", "set a"),
+        (TagKind::Statement, "{% for a in b %}", "for a in b"),
+        (TagKind::Statement, "{% elif a %}", "elif a"),
+    ] {
+        assert!(!engine_rejects(&lexed(body), 0, kind, tag), "{tag}");
+    }
+    for (kind, tag, body) in [
+        (TagKind::Expression, "{{ a b }}", "a b"),
+        (TagKind::Statement, "{% for a on b %}", "for a on b"),
+        (TagKind::Statement, "{% elif %}", "elif"),
+    ] {
+        assert!(engine_rejects(&lexed(body), 0, kind, tag), "{tag}");
+    }
+}
+
+/// How tightly an expression holds together, loosest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tightness {
+    /// Anything: a conditional, a binary operation, a test without parentheses.
+    Loose,
+    /// An operand with filters, which more filters and tests can follow.
+    Filtered,
+    /// An operand that `.name`, `[...]`, and `(...)` can follow.
+    Primary,
+}
+
+/// One way to put an expression inside a larger one.
+#[derive(Debug, Clone, Copy)]
+struct Wrapper {
+    /// Text before the expression.
+    before: &'static str,
+    /// Text after it.
+    after: &'static str,
+    /// The loosest expression it reads without parentheses.
+    takes: Tightness,
+    /// What the result is.
+    gives: Tightness,
+}
+
+/// A wrapper that reads `takes` and yields `gives`.
+const fn wrapper(
+    before: &'static str,
+    after: &'static str,
+    takes: Tightness,
+    gives: Tightness,
+) -> Wrapper {
+    Wrapper {
+        before,
+        after,
+        takes,
+        gives,
+    }
+}
+
+/// A wrapper that reads any expression and yields an operand.
+const fn bracket(before: &'static str, after: &'static str) -> Wrapper {
+    wrapper(before, after, Tightness::Loose, Tightness::Primary)
+}
+
+/// A filter or test that reads any expression as its argument.
+const fn argument(before: &'static str, after: &'static str) -> Wrapper {
+    wrapper(before, after, Tightness::Loose, Tightness::Filtered)
+}
+
+/// A wrapper around an operand that yields a looser expression.
+const fn operator(before: &'static str, after: &'static str) -> Wrapper {
+    wrapper(before, after, Tightness::Filtered, Tightness::Loose)
+}
+
+/// A wrapper that continues an operand with postfix syntax.
+const fn suffix(after: &'static str) -> Wrapper {
+    wrapper("", after, Tightness::Primary, Tightness::Primary)
+}
+
+/// Every way of nesting an expression, one per construct of the grammar.
+const WRAPPERS: &[Wrapper] = &[
+    bracket("(", ")"),
+    bracket("(1, ", ")"),
+    bracket("[", "]"),
+    bracket("{'a': ", "}"),
+    bracket("{", ": 1}"),
+    bracket("f(", ")"),
+    bracket("a.f(k=(", "))"),
+    bracket("f(*(", "))"),
+    bracket("f(**(", "))"),
+    bracket("x[", "]"),
+    bracket("x[", ":]"),
+    bracket("x[::", "]"),
+    argument("x|f(", ")"),
+    argument("x is f(", ")"),
+    argument("x is f [", "]"),
+    operator("-", ""),
+    operator("not ", ""),
+    operator("1 + ", ""),
+    operator("1 - ", ""),
+    operator("", " + 1"),
+    operator("", " * 1"),
+    operator("", " ~ 1"),
+    operator("", " - 1"),
+    operator("", " == 1"),
+    operator("", " not in x"),
+    operator("x or ", ""),
+    operator("", " and x"),
+    operator("x if x else ", ""),
+    operator("", " if x"),
+    operator("", " is not f"),
+    suffix(".a"),
+    suffix("[1:]"),
+    suffix("()"),
+    wrapper("", "|f", Tightness::Filtered, Tightness::Filtered),
+];
+
+/// Statements that nest around whatever they enclose.
+const BODIES: &[(&str, &str)] = &[
+    ("{% if x %}", "{% endif %}"),
+    ("{% if x %}{% elif x %}{% else %}", "{% endif %}"),
+    ("{% for x in x %}", "{% endfor %}"),
+    ("{% with a = 1 %}", "{% endwith %}"),
+    ("{% set a %}", "{% endset %}"),
+    ("{% filter f %}", "{% endfilter %}"),
+    ("{% macro m(a) %}", "{% endmacro %}"),
+    ("{% call(a) m() %}", "{% endcall %}"),
+];
+
+/// A template with the `wrappers` around one expression, innermost first, inside the `bodies`.
+fn wrapped_template(wrappers: &[usize], bodies: &[usize]) -> String {
+    let mut text = "x".to_owned();
+    let mut tightness = Tightness::Primary;
+    for &index in wrappers {
+        let wrapper = WRAPPERS[index];
+        if tightness < wrapper.takes {
+            text = format!("({text})");
+        }
+        text = format!("{}{text}{}", wrapper.before, wrapper.after);
+        tightness = wrapper.gives;
+    }
+    let mut template = format!("{{{{ {text} }}}}");
+    for &index in bodies {
+        let (open, close) = BODIES[index];
+        template = format!("{open}{template}{close}");
+    }
+    template
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(96))]
+
+    /// Any mixture of constructs, nested as deep as the guard accepts, runs on 1 MiB of stack.
+    #[test]
+    fn the_deepest_accepted_mixture_runs_on_a_small_stack(
+        wrappers in prop::collection::vec(0..WRAPPERS.len(), 420),
+        bodies in prop::collection::vec(0..BODIES.len(), 0..60),
+    ) {
+        let accepts = |depth: usize| {
+            guard_operators(&wrapped_template(&wrappers[..depth], &bodies)).is_ok()
+        };
+        // No wrapper removes weight, so the accepted depths are a prefix.
+        let accepted = last_accepted(wrappers.len(), accepts);
+        let refused = wrapped_template(&wrappers[..=accepted], &bodies);
+        let error = guard_operators(&refused).unwrap_err();
+        prop_assert_eq!(error.reason, TOO_DEEP);
+        let deepest = wrapped_template(&wrappers[..accepted], &bodies);
+        on_small_stack(move || render(&deepest));
+    }
 }
 
 /// The guard's filter names are the sandbox's, so every rewrite reaches a bounded filter.
@@ -356,7 +811,8 @@ fn rewrites_keep_line_breaks() {
 /// are limited.
 #[test]
 fn long_flat_lists_are_rewritten() {
-    let count = MAX_CHAIN + 100;
+    // More items than an expression may nest or chain.
+    let count = 1_124;
     let join = |item: &dyn Fn(usize) -> String| (0..count).map(item).collect::<Vec<_>>().join(", ");
     for source in [
         format!("{{{{ [{}] }}}}", join(&|index| format!("{index} + 1"))),
@@ -518,14 +974,9 @@ fn syntax_expression() -> impl Strategy<Value = String> {
 /// Parses an expression tag body with the guard's grammar, returning the refusal if any.
 fn parse_expression(body: &str) -> Result<(), Refusal> {
     let tokens = lex(body).map_err(Refusal::Syntax)?;
-    let mut parser = Parser {
-        source: body,
-        tokens: &tokens,
-        position: 0,
-        depth: 0,
-        rewrites: 0,
-    };
-    parser.expression_tag().map(drop)
+    Parser::new(body, &tokens)
+        .tag(TagKind::Expression, &mut depth::no_open_blocks())
+        .map(drop)
 }
 
 proptest! {
@@ -573,14 +1024,16 @@ proptest! {
             // Invalid syntax: the guard may keep or refuse it; MiniJinja rejects it.
             return Ok(());
         }
-        match parse_expression(&body) {
-            Ok(()) => {}
-            Err(Refusal::Syntax(reason)) if reason.contains("variable named `not`") => {
+        if let Err(refusal) = parse_expression(&body) {
+            prop_assert!(false, "{source}: {refusal:?}");
+        }
+        let rewritten = match guard_operators(&source) {
+            Ok(rewritten) => rewritten,
+            Err(error) => {
+                prop_assert!(error.reason.contains("variable named `not`"), "{source}: {error}");
                 return Ok(());
             }
-            Err(refusal) => prop_assert!(false, "{source}: {refusal:?}"),
-        }
-        let rewritten = guard_operators(&source).unwrap();
+        };
         prop_assert!(environment.template_from_str(&rewritten).is_ok(), "{}", rewritten);
     }
 }

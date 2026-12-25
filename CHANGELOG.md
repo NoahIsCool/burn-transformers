@@ -702,6 +702,13 @@ code written against unreleased sources.
 - Chat templates: the renderer reads `\r\n` and `\r` in template source as
   `\n`, as Jinja2 does, and keeps the newline right after `{% raw %}`, which
   Jinja2 does not trim and MiniJinja did.
+- Chat templates: no template can overflow the native stack, which aborts the
+  whole process, while it is parsed, compiled, or dropped. Nested keyword
+  arguments, `elif` branches, parenthesized assignment targets, unclosed tags,
+  and operator chains inside brackets escaped the previous limits (200 levels
+  and 1,024 operators), and a 5 KB template was enough. Everything a template
+  nests now counts toward one limit in bytes of stack: about 40 brackets, 80
+  statements, 310 `elif` branches, or 426 chained operators.
 - Packaging: the source archive now includes `verus/*.rs` and
   `verus/README.md`, which `tests/verus_harness.rs` reads, so `cargo test`
   passes from the extracted archive (all three Verus structure tests failed
@@ -766,7 +773,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 25 Verus harnesses (2,148 verified, 0 errors, over 92 source files) prove
+- 25 Verus harnesses (2,181 verified, 0 errors, over 93 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE
@@ -1034,9 +1041,8 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   code is unchanged. They still expected the graph from before two October
   changes: every global chunk scoring all 32,768 keys, and a score scale
   rounded to F16.
-- The test of the chat-template guard's nesting limits runs on a 16 MiB stack.
-  In an unoptimized build it needed about 1.9 of the 2 MiB that a test thread
-  has, and the exact amount depends on the compiler.
+- The tests of the chat-template guard's nesting limit run the deepest accepted
+  template of every form, and of random mixtures, on a 1 MiB stack.
 - CI's tooling job checks out the whole history and installs the reference
   environment's NumPy, so the Nemotron-H record tests and the envelope
   derivation tests run there. The source also satisfies the Clippy and rustdoc

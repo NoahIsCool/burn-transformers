@@ -61,44 +61,61 @@
 //! `import`, `from`, `extends`, and `block`; tags without expressions (`else`,
 //! `endfor`, `break`, ...) are kept verbatim.
 //!
-//! # Failure policy and nesting limits
+//! # Failure policy
 //!
 //! A tag the parser cannot read is kept verbatim when it contains no `+`,
-//! `~`, `*`, `**`, or `:` token: MiniJinja then rejects the syntax itself or
-//! runs no guarded operation. The same applies to a variable named `not` used as an
-//! operand (`x * not(y)`): MiniJinja reads it as a name there, but a
-//! rewritten operand is re-read inside filter arguments, where `not` would
-//! become the operator, so such a tag is refused rather than changed. A tag that does contain one is refused with a
-//! [`GuardError`], so syntax this parser does not understand can never carry
-//! an unbounded operator past the guard. An unknown statement keyword is kept
-//! verbatim either way, because MiniJinja rejects it while parsing, before
-//! anything is folded or evaluated.
+//! `~`, `*`, `**`, or `:` token and MiniJinja rejects it too, so MiniJinja
+//! reports the mistake. Otherwise it is refused with a [`GuardError`], so
+//! syntax this parser does not understand can never carry an unbounded
+//! operation past the guard. An unknown statement keyword is kept verbatim
+//! either way, because MiniJinja rejects it while parsing, before anything is
+//! folded or evaluated. A variable named `not` used as an operand
+//! (`x * not(y)`) is a name to MiniJinja, but a rewritten operand is re-read
+//! inside filter arguments, where `not` would become the operator, so such a
+//! tag is refused if anything in it has to be rewritten.
 //!
-//! MiniJinja guards its parser recursion (150 levels) but not chains of unary
-//! operators (`- - - x`, `not not x`), which it parses recursively, nor the
-//! depth of the syntax tree its code generator and destructor then recurse
-//! over (`a - b - c - ...` is a left-deep tree). A template with a few hundred
-//! thousand such operators therefore overflows the native stack, which aborts
-//! the process. This rewrite refuses expressions nested deeper than
-//! [`MAX_NESTING`] levels and chains (unary, binary, comparison, conditional,
-//! postfix, or filter) longer than [`MAX_CHAIN`], far beyond any published
-//! template. Comma-separated lists (list, tuple, and map items, call
-//! arguments, macro parameters) are flat in MiniJinja's parser, code
-//! generator, and destructor, so their length is not limited.
+//! # Nesting limit
+//!
+//! MiniJinja parses, compiles, and drops a template by native recursion over
+//! its syntax tree, and a stack overflow aborts the process. Its parser counts
+//! some of that recursion (150 levels) but not keyword arguments, `elif`,
+//! `else`, unary operators, or assignment targets, and nothing counts chains
+//! (`a - b - c - ...` is a left-deep tree). The guard therefore measures every
+//! path through the template's syntax in bytes of stack (see [`depth`]) and
+//! refuses a template with a path over 960 KiB: about 40 nested brackets, 80
+//! nested statements, 310 `elif` branches, or 426 chained operators, or any
+//! mixture of them that weighs as much. The parts add up, so a chain inside
+//! brackets inside a loop has what the loop and the brackets leave.
+//! Comma-separated lists (list, tuple, and map items, call arguments, macro
+//! parameters) are flat in MiniJinja's parser, code generator, and
+//! destructor, so their length is not limited.
+//!
+//! The measure is taken on the *rewritten* template, whose filter calls and
+//! parentheses are nested one level deeper than the operators they replace.
+//! Text MiniJinja reads before it reports a syntax error counts as well: an
+//! unreadable or unclosed tag is handed on only if no reading of its tokens
+//! could exceed the limit. `self.name()` inside `{% block %}` is refused,
+//! because blocks that evaluate each other nest at run time, where the guard
+//! cannot count them.
 
 use std::borrow::Cow;
 
-use super::{TagKind, sandbox, scan::char_boundary_at_most, statement_parts, try_rewrite_tags};
+use minijinja::Environment;
 
-// Documents itself with `//!`; an outer `///` here would change its link scope.
+use super::{
+    TagKind, sandbox,
+    scan::{char_boundary_at_most, next_tag_start},
+    statement_parts, try_rewrite_tags,
+};
+
+// Each documents itself with `//!`; an outer `///` here would change its link scope.
+mod depth; // Stack weight of nested syntax (Verus-verified).
 mod lexer; // Byte-level tag-body lexer mirroring MiniJinja (Verus-verified).
 
+use depth::{
+    BLOCK, BRACKET, BRANCH, LINK, OpenBlocks, STACK_LIMIT, STATEMENT, Statement, TARGET, TOKEN,
+};
 use lexer::{Kind, LexError, Span, lex_spans};
-
-/// Deepest parenthesized or bracketed nesting accepted; MiniJinja's own parser stops at 150.
-pub(crate) const MAX_NESTING: usize = 200;
-/// Longest chain of unary, binary, postfix, or filter syntax accepted in one expression.
-pub(crate) const MAX_CHAIN: usize = 1024;
 
 /// A template the guard refuses, with the offending tag and the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,15 +147,27 @@ impl std::fmt::Display for GuardError {
 /// # Errors
 ///
 /// Returns a [`GuardError`] for a tag that uses a guarded operator in syntax
-/// the parser cannot read, or that nests or chains beyond the limits above.
+/// the parser cannot read, or whose nesting, counted from the root of the
+/// template, exceeds the limit above.
 pub(crate) fn guard_operators(source: &str) -> Result<Cow<'_, str>, GuardError> {
-    try_rewrite_tags(source, |kind, offset, tag| {
-        guard_tag(kind, tag).map_err(|reason| GuardError {
-            offset,
-            tag: shorten(tag),
-            reason,
-        })
-    })
+    let refused = |offset: usize, tag: &str, reason: String| GuardError {
+        offset,
+        tag: shorten(tag),
+        reason,
+    };
+    let mut blocks = depth::no_open_blocks();
+    let mut scanned = 0;
+    let guarded = try_rewrite_tags(source, |kind, offset, tag| {
+        scanned = offset + tag.len();
+        guard_tag(kind, tag, &mut blocks).map_err(|reason| refused(offset, tag, reason))
+    })?;
+    // A tag that starts after the last complete one has no end, and MiniJinja
+    // reads into it before it notices.
+    if let Some((kind, start)) = next_tag_start(source.as_bytes(), scanned) {
+        let tag = &source[start..];
+        check_unclosed_tag(kind, tag, &mut blocks).map_err(|reason| refused(start, tag, reason))?;
+    }
+    Ok(guarded)
 }
 
 /// Counts the line feeds in `text`, the line breaks MiniJinja counts for error locations.
@@ -160,44 +189,100 @@ fn shorten(tag: &str) -> String {
 }
 
 /// Rewrites one tag (delimiters included), or returns `None` to keep it verbatim.
-fn guard_tag(kind: TagKind, tag: &str) -> Result<Option<String>, String> {
+///
+/// `blocks` holds the statements open before the tag and is updated by it.
+fn guard_tag(kind: TagKind, tag: &str, blocks: &mut OpenBlocks) -> Result<Option<String>, String> {
     let (open_marker, body, close_marker) = statement_parts(tag);
-    let tokens = match lex(body) {
-        Ok(tokens) => tokens,
+    let used = blocks.used();
+    let (tokens, unread) = lex_prefix(body);
+    if let Some(reason) = unread {
         // MiniJinja's lexer fails on the same input, unless it only skipped a
         // guarded byte inside text this lexer misread; refuse those.
-        Err(reason) if body.contains(['+', '~', '*', ':']) => return Err(reason),
-        Err(_) => return Ok(None),
-    };
-    let mut parser = Parser {
-        source: body,
-        tokens: &tokens,
-        position: 0,
-        depth: 0,
-        rewrites: 0,
-    };
-    let parsed = match kind {
-        TagKind::Expression => parser.expression_tag(),
-        TagKind::Statement => parser.statement_tag(),
-    };
-    match parsed {
-        Ok(Some(text)) if parser.rewrites > 0 => {
-            // Keep the whitespace around the body, newlines included, so
-            // every later line keeps its number in error messages.
-            let inner = &tag[2 + open_marker.len()..tag.len() - 2 - close_marker.len()];
-            let leading = &inner[..inner.len() - inner.trim_start().len()];
-            let trailing = &inner[inner.trim_end().len()..];
-            Ok(Some(format!(
-                "{}{open_marker}{leading}{text}{trailing}{close_marker}{}",
-                &tag[..2],
-                &tag[tag.len() - 2..]
-            )))
+        if body.contains(['+', '~', '*', ':']) || !engine_rejects(&tokens, used, kind, tag) {
+            return Err(reason);
         }
-        Ok(_) => Ok(None),
-        Err(Refusal::Limit(reason)) => Err(reason),
-        Err(Refusal::Syntax(reason)) if tokens.iter().any(Token::needs_guard) => Err(reason),
-        Err(Refusal::Syntax(_)) => Ok(None),
+        return Ok(None);
     }
+    let mut parser = Parser::new(body, &tokens);
+    let text = match parser.tag(kind, blocks) {
+        Ok(text) => text,
+        Err(Refusal::Limit(reason)) => return Err(reason),
+        Err(Refusal::Syntax(reason)) => {
+            if tokens.iter().any(Token::needs_guard) || !engine_rejects(&tokens, used, kind, tag) {
+                return Err(reason);
+            }
+            return Ok(None);
+        }
+    };
+    let Some(text) = text.filter(|_| parser.rewrites > 0) else {
+        return Ok(None);
+    };
+    if parser.operand_not {
+        return Err("a variable named `not` cannot be an operand of a bounded operator".to_owned());
+    }
+    // Keep the whitespace around the body, newlines included, so every later
+    // line keeps its number in error messages.
+    let inner = &tag[2 + open_marker.len()..tag.len() - 2 - close_marker.len()];
+    let leading = &inner[..inner.len() - inner.trim_start().len()];
+    let trailing = &inner[inner.trim_end().len()..];
+    Ok(Some(format!(
+        "{}{open_marker}{leading}{text}{trailing}{close_marker}{}",
+        &tag[..2],
+        &tag[tag.len() - 2..]
+    )))
+}
+
+/// Refuses an unclosed tag that MiniJinja could not read safely up to the missing end.
+///
+/// `tag` runs from its opening delimiter to the end of the source. A tag this
+/// accepts is left for MiniJinja to report.
+fn check_unclosed_tag(kind: TagKind, tag: &str, blocks: &mut OpenBlocks) -> Result<(), String> {
+    let used = blocks.used();
+    let body = &tag[2..];
+    let body = body.strip_prefix(['-', '+']).unwrap_or(body);
+    let (tokens, _) = lex_prefix(body);
+    if let Err(Refusal::Limit(reason)) = Parser::new(body, &tokens).tag(kind, blocks) {
+        return Err(reason);
+    }
+    if reading_fits(&tokens, used) {
+        Ok(())
+    } else {
+        Err("the tag is not closed".to_owned())
+    }
+}
+
+/// Whether MiniJinja reports a syntax error for a tag this parser could not read.
+///
+/// The tag is compiled on its own, inside the block it needs, and only if any
+/// reading of its tokens fits the nesting limit. This makes the guard
+/// independent of its parser's coverage: a tag that MiniJinja accepts is never
+/// kept without having been read.
+fn engine_rejects(tokens: &[Token<'_>], used: usize, kind: TagKind, tag: &str) -> bool {
+    if !reading_fits(tokens, used) {
+        return false;
+    }
+    let keyword = tokens.first().map_or("", |token| token.text);
+    let sources = match kind {
+        TagKind::Expression => vec![tag.to_owned()],
+        TagKind::Statement if keyword == "elif" => {
+            vec![format!("{{% if true %}}{tag}{{% endif %}}")]
+        }
+        TagKind::Statement => vec![tag.to_owned(), format!("{tag}{{% end{keyword} %}}")],
+    };
+    let environment = Environment::new();
+    sources
+        .iter()
+        .all(|source| environment.template_from_str(source).is_err())
+}
+
+/// Whether MiniJinja can read any part of `tokens` and drop it again within the nesting limit.
+///
+/// Without a syntax tree to measure, every token counts for the recursion it
+/// can start in the parser or for its share of a chain, as if all of them were
+/// on one path. That also covers compiling the tag, should MiniJinja accept it.
+fn reading_fits(tokens: &[Token<'_>], used: usize) -> bool {
+    let weights = tokens.iter().map(Token::reading_weight).collect::<Vec<_>>();
+    depth::entered(used, depth::total_weight(&weights)).is_some()
 }
 
 // Lexing.
@@ -230,6 +315,15 @@ impl Token<'_> {
     fn needs_guard(&self) -> bool {
         self.is_guarded() || (self.kind == Kind::Symbol && matches!(self.text, "**" | ":"))
     }
+
+    /// Most stack any reading of this token costs MiniJinja (see [`depth`]).
+    fn reading_weight(&self) -> usize {
+        match (self.kind, self.text) {
+            (Kind::Symbol, "(" | "[" | "{") => BRACKET,
+            (Kind::Symbol, "-") | (Kind::Name, "not" | "else") => LINK,
+            _ => TOKEN,
+        }
+    }
 }
 
 /// Splits a tag body into tokens exactly as MiniJinja 2.19's block lexer does.
@@ -241,41 +335,61 @@ impl Token<'_> {
 /// the verified [`lex_spans`], which partitions the body into tokens of their
 /// kinds' lexical classes; every span boundary is an ASCII byte or the end,
 /// so each token's text is a valid `str` slice.
+#[cfg(test)]
 fn lex(body: &str) -> Result<Vec<Token<'_>>, String> {
-    let spans = lex_spans(body.as_bytes()).map_err(|error| match error {
-        LexError::UnterminatedString { start } => {
-            format!("unterminated string literal at byte {start}")
-        }
-        LexError::UnexpectedCharacter { start } => {
-            format!("unexpected character at byte {start}")
-        }
-    })?;
-    Ok(spans
-        .into_iter()
-        .map(|Span { kind, start, end }| Token {
-            kind,
-            text: &body[start..end],
+    match lex_prefix(body) {
+        (tokens, None) => Ok(tokens),
+        (_, Some(reason)) => Err(reason),
+    }
+}
+
+/// The tokens of `body` up to the first text that is none, and what is wrong with that text.
+///
+/// MiniJinja lexes while it parses, so it acts on the same tokens before it
+/// reports the same mistake (see [`lex_spans`]).
+fn lex_prefix(body: &str) -> (Vec<Token<'_>>, Option<String>) {
+    let tokens = |spans: Vec<Span>| {
+        spans
+            .into_iter()
+            .map(|Span { kind, start, end }| Token {
+                kind,
+                text: &body[start..end],
+                start,
+                end,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (start, reason) = match lex_spans(body.as_bytes()) {
+        Ok(spans) => return (tokens(spans), None),
+        Err(LexError::UnterminatedString { start }) => (
             start,
-            end,
-        })
-        .collect())
+            format!("unterminated string literal at byte {start}"),
+        ),
+        Err(LexError::UnexpectedCharacter { start }) => {
+            (start, format!("unexpected character at byte {start}"))
+        }
+    };
+    let before = lex_spans(&body.as_bytes()[..start]).unwrap_or_default();
+    (tokens(before), Some(reason))
 }
 
 // Parsing.
 
-/// An expression's source span and (possibly rewritten) text.
+/// An expression's source span, its (possibly rewritten) text, and its nesting.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Fragment {
+struct Fragment<'a> {
     /// Byte offset of the expression's first token.
     start: usize,
     /// Byte offset just past its last token.
     end: usize,
     /// The expression's text with every guarded operator rewritten.
     text: String,
+    /// Weight of the heaviest path inside the rewritten expression (see [`depth`]).
+    height: usize,
     /// Whether a trailing `| filter` would bind to the whole expression.
     unary: bool,
-    /// Whether the expression is a bare variable name (a keyword-argument key).
-    name: bool,
+    /// The variable's name if the expression is a bare one, in parentheses or not.
+    name: Option<&'a str>,
     /// Whether the text ends in a filter added by a slice rewrite, which must
     /// be parenthesized before postfix syntax or as a test argument.
     open_filter: bool,
@@ -301,8 +415,17 @@ impl<'a> Splice<'a> {
         }
     }
 
+    /// Continues the construct that begins with the parsed `first` part.
+    fn after(source: &'a str, first: &mut Fragment<'_>) -> Self {
+        Self {
+            source,
+            cursor: first.end,
+            text: std::mem::take(&mut first.text),
+        }
+    }
+
     /// Copies source up to `child` and then appends the child's rewritten text.
-    fn child(&mut self, child: &Fragment) {
+    fn child(&mut self, child: &Fragment<'_>) {
         self.text.push_str(&self.source[self.cursor..child.start]);
         self.text.push_str(&child.text);
         self.cursor = child.end;
@@ -328,47 +451,75 @@ impl<'a> Splice<'a> {
     }
 }
 
-/// Binary operators of one precedence level and, for guarded ones, their filter.
-type Level = &'static [(&'static str, Option<&'static str>)];
+/// How tightly an operator binds, loosest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Binding {
+    /// `or`.
+    Or,
+    /// `and`.
+    And,
+    /// Comparisons, `in`, and `not in`; `not` applies to everything from here on.
+    Comparison,
+    /// `+` and `-`.
+    Sum,
+    /// `~`.
+    Concat,
+    /// `*`, `/`, `//`, and `%`.
+    Product,
+    /// `**`.
+    Power,
+    /// Tighter than every binary operator.
+    Unary,
+}
 
-/// `or`.
-const OR: Level = &[("or", None)];
-/// `and`.
-const AND: Level = &[("and", None)];
-/// `+` (guarded) and `-`.
-const SUM: Level = &[("+", Some(sandbox::ADD_FILTER)), ("-", None)];
-/// `~` (guarded).
-const CONCAT: Level = &[("~", Some(sandbox::CONCAT_FILTER))];
-/// `*` (guarded), `/`, `//`, and `%`.
-const PRODUCT: Level = &[
-    ("*", Some(sandbox::MULTIPLY_FILTER)),
-    ("/", None),
-    ("//", None),
-    ("%", None),
-];
-/// `**`.
-const POWER: Level = &[("**", None)];
+impl Binding {
+    /// The next tighter level, which the right operand of a left-associative operator needs.
+    fn tighter(self) -> Self {
+        match self {
+            Self::Or => Self::And,
+            Self::And => Self::Comparison,
+            Self::Comparison => Self::Sum,
+            Self::Sum => Self::Concat,
+            Self::Concat => Self::Product,
+            Self::Product => Self::Power,
+            Self::Power | Self::Unary => Self::Unary,
+        }
+    }
+}
+
+/// A binary operator at the parser's position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Operator {
+    /// How tightly it binds.
+    binding: Binding,
+    /// The bounded filter that replaces it, if it is guarded.
+    filter: Option<&'static str>,
+    /// Syntax-tree nodes MiniJinja builds for it: `not in` is a `not` over an `in`.
+    nodes: usize,
+}
+
 /// The filter call appended to a splatted call argument (see `sandbox::SPLAT_FILTER`).
 ///
 /// An argument that already ends in it is left alone, so rewriting is idempotent.
 const SPLAT_SUFFIX: &str = "|__bounded_splat";
-/// Comparison symbols; `in` and `not in` are handled by name.
-const COMPARISONS: [&str; 6] = ["==", "!=", "<", "<=", ">", ">="];
 /// Names that are constants rather than variables.
 const CONSTANTS: [&str; 6] = ["true", "True", "false", "False", "none", "None"];
 
-/// A recursive-descent parser over one tag body that mirrors MiniJinja's grammar.
-struct Parser<'a> {
-    /// The tag body the tokens index into.
-    source: &'a str,
-    /// The body's tokens.
-    tokens: &'a [Token<'a>],
-    /// Index of the next unread token.
-    position: usize,
-    /// Current expression and primary nesting depth.
-    depth: usize,
-    /// Number of operators rewritten so far.
-    rewrites: usize,
+/// The statement a keyword opens until its `end` tag, and the weight of being inside it.
+fn block_statement(keyword: &str) -> Option<(Statement, usize)> {
+    let statement = match keyword {
+        "for" => Statement::For,
+        "if" => Statement::If,
+        "with" => Statement::With,
+        "set" => Statement::Set,
+        "macro" => Statement::Macro,
+        "call" => Statement::Call,
+        "filter" => Statement::Filter,
+        "autoescape" => Statement::AutoEscape,
+        "block" => return Some((Statement::Block, BLOCK)),
+        _ => return None,
+    };
+    Some((statement, STATEMENT))
 }
 
 /// Why a tag could not be parsed.
@@ -379,7 +530,7 @@ enum Refusal {
         /// Human-readable description of the unsupported construct.
         String,
     ),
-    /// Nesting or a chain past the limits; always refused, to protect MiniJinja's stack.
+    /// Nesting past the limit; always refused, to protect the native stack.
     Limit(
         /// Human-readable description naming the exceeded limit.
         String,
@@ -396,7 +547,74 @@ impl From<String> for Refusal {
 /// A parse step: the parsed construct or the reason it was refused.
 type Parse<T> = Result<T, Refusal>;
 
+/// The refusal of a path that weighs more than the limit.
+fn too_deep() -> Refusal {
+    Refusal::Limit(format!(
+        "its nesting needs more than {} KiB of native stack, the limit for one template",
+        STACK_LIMIT / 1024
+    ))
+}
+
+/// Stack in use inside a construct of `weight` (see [`depth::entered`]), or a refusal.
+fn enter(used: usize, weight: usize) -> Parse<usize> {
+    depth::entered(used, weight).ok_or_else(too_deep)
+}
+
+/// Height of a construct over `left` and `right`, each a height and its weight, or a refusal.
+///
+/// See [`depth::joined`].
+fn join(used: usize, left: (usize, usize), right: (usize, usize)) -> Parse<usize> {
+    depth::joined(used, left.0, left.1, right.0, right.1).ok_or_else(too_deep)
+}
+
+/// Opens a statement and returns the stack in use inside it, or a refusal.
+fn open(blocks: &mut OpenBlocks, statement: Statement, weight: usize) -> Parse<usize> {
+    if blocks.open(statement, weight) {
+        Ok(blocks.used())
+    } else {
+        Err(too_deep())
+    }
+}
+
+/// A recursive-descent parser over one tag body that mirrors MiniJinja's grammar.
+///
+/// Every method that reads an expression takes `used`, the native stack in
+/// use where the expression starts, and passes a larger value on to the parts
+/// inside it (see [`depth`]). Nothing is subtracted afterwards, so no level
+/// can be left uncounted. A method's own recursion spends less per level than
+/// the weight it adds.
+struct Parser<'a> {
+    /// The tag body the tokens index into.
+    source: &'a str,
+    /// The body's tokens.
+    tokens: &'a [Token<'a>],
+    /// Index of the next unread token.
+    position: usize,
+    /// Whether a `{% block %}` encloses the tag.
+    in_block: bool,
+    /// Number of operators rewritten so far.
+    rewrites: usize,
+    /// Whether a variable named `not` was read as an operand.
+    ///
+    /// MiniJinja reads `not` there as a name (`x * not(y)`), but a rewritten
+    /// operand is re-read inside filter arguments or parentheses, where `not`
+    /// is the operator, so such a tag cannot be rewritten faithfully.
+    operand_not: bool,
+}
+
 impl<'a> Parser<'a> {
+    /// A parser at the start of the tag body `source`, lexed into `tokens`.
+    fn new(source: &'a str, tokens: &'a [Token<'a>]) -> Self {
+        Self {
+            source,
+            tokens,
+            position: 0,
+            in_block: false,
+            rewrites: 0,
+            operand_not: false,
+        }
+    }
+
     // Token access.
 
     /// The next unread token.
@@ -419,6 +637,21 @@ impl<'a> Parser<'a> {
     fn at_name(&self, name: &str) -> bool {
         self.peek()
             .is_some_and(|token| token.kind == Kind::Name && token.text == name)
+    }
+
+    /// Whether another item of a comma-separated list follows, before which its comma is consumed.
+    ///
+    /// Otherwise the list's closing symbol `close` is consumed; it may follow
+    /// a trailing comma. `first` starts as true and becomes false.
+    fn next_item(&mut self, first: &mut bool, close: &str) -> Parse<bool> {
+        if self.eat_symbol(close) {
+            return Ok(false);
+        }
+        if std::mem::take(first) {
+            return Ok(true);
+        }
+        self.expect_symbol(",")?;
+        Ok(!self.eat_symbol(close))
     }
 
     /// Whether every token has been read.
@@ -451,7 +684,7 @@ impl<'a> Parser<'a> {
                 self.position += 1;
                 Ok(token)
             }
-            other => Err(self.unexpected(other, &format!("`{symbol}`")).into()),
+            _ => Err(self.unexpected(&format!("`{symbol}`"))),
         }
     }
 
@@ -462,24 +695,25 @@ impl<'a> Parser<'a> {
                 self.position += 1;
                 Ok(token)
             }
-            other => Err(self.unexpected(other, "a name").into()),
+            _ => Err(self.unexpected("a name")),
         }
     }
 
-    /// Describes an unexpected token (or the end of the tag).
-    fn unexpected(&self, found: Option<Token<'a>>, expected: &str) -> String {
-        match found {
+    /// Consumes the keyword `keyword` or reports what was found instead.
+    fn expect_keyword(&mut self, keyword: &str) -> Parse<()> {
+        if self.eat_name(keyword) {
+            Ok(())
+        } else {
+            Err(self.unexpected(&format!("`{keyword}`")))
+        }
+    }
+
+    /// The refusal of the next token (or of the end of the tag) where `expected` was needed.
+    fn unexpected(&self, expected: &str) -> Refusal {
+        Refusal::Syntax(match self.peek() {
             Some(token) => format!("expected {expected}, found `{}`", token.text),
             None => format!("expected {expected}, found the end of the tag"),
-        }
-    }
-
-    /// Requires that the whole body was read.
-    fn expect_end(&self) -> Parse<()> {
-        match self.peek() {
-            None => Ok(()),
-            found => Err(self.unexpected(found, "the end of the tag").into()),
-        }
+        })
     }
 
     /// Byte offset of the next token, or of the end of the body.
@@ -494,175 +728,174 @@ impl<'a> Parser<'a> {
             .map_or(0, |index| self.tokens[index].end)
     }
 
-    /// An unchanged fragment covering `start..end`.
-    fn verbatim(&self, start: usize, end: usize, unary: bool) -> Fragment {
+    /// An unchanged unary-level fragment without nested parts, covering `start..end`.
+    fn verbatim(&self, start: usize, end: usize) -> Fragment<'a> {
         Fragment {
             start,
             end,
             text: self.source[start..end].to_owned(),
-            unary,
-            name: false,
+            height: 0,
+            unary: true,
+            name: None,
             open_filter: false,
         }
     }
 
-    /// Enters one nesting level (an expression or a primary), refusing excessive depth.
-    fn enter(&mut self) -> Parse<()> {
-        self.depth += 1;
-        if self.depth > MAX_NESTING {
-            return Err(Refusal::Limit(format!(
-                "expressions nest more than {MAX_NESTING} levels"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Refuses a chain that has grown past [`MAX_CHAIN`] links.
-    fn check_chain(length: usize) -> Parse<()> {
-        if length > MAX_CHAIN {
-            return Err(Refusal::Limit(format!(
-                "an expression chains more than {MAX_CHAIN} operators"
-            )));
-        }
-        Ok(())
-    }
-
     // Tags.
 
-    /// Parses an expression tag: one expression and nothing else.
-    fn expression_tag(&mut self) -> Parse<Option<String>> {
-        let expression = self.expression()?;
-        self.expect_end()?;
-        Ok(Some(expression.text))
+    /// Parses a whole tag of `kind` inside the open statements `blocks`, and updates them.
+    ///
+    /// Returns the rewritten body, or `None` for a statement without
+    /// expressions.
+    fn tag(&mut self, kind: TagKind, blocks: &mut OpenBlocks) -> Parse<Option<String>> {
+        self.in_block = blocks.contains(Statement::Block);
+        let text = match kind {
+            TagKind::Expression => Some(self.expression(blocks.used())?.text),
+            TagKind::Statement => self.statement(blocks)?,
+        };
+        if text.is_some() && !self.at_end() {
+            return Err(self.unexpected("the end of the tag"));
+        }
+        Ok(text)
     }
 
     /// Parses a statement tag far enough to rewrite its expressions.
     ///
     /// Returns `None` for statements without expressions and for unknown
     /// keywords, which MiniJinja rejects while parsing.
-    fn statement_tag(&mut self) -> Parse<Option<String>> {
+    fn statement(&mut self, blocks: &mut OpenBlocks) -> Parse<Option<String>> {
         let Some(keyword) = self.peek().filter(|token| token.kind == Kind::Name) else {
-            return Err(self.unexpected(self.peek(), "a statement keyword").into());
+            return Err(self.unexpected("a statement keyword"));
         };
         self.position += 1;
+        if let Some((statement, _)) = keyword.text.strip_prefix("end").and_then(block_statement) {
+            blocks.close(statement);
+            return Ok(None);
+        }
+        // MiniJinja reads a statement's own expressions inside the statement.
+        let used = match block_statement(keyword.text) {
+            // Only a `set` without a value has a body.
+            Some((Statement::Set, _)) | None => enter(blocks.used(), STATEMENT)?,
+            Some((statement, weight)) => open(blocks, statement, weight)?,
+        };
         let mut splice = Splice::new(self.source, 0);
         match keyword.text {
             "for" => {
-                self.assignment_target(false)?;
-                if !self.eat_name("in") {
-                    return Err(self.unexpected(self.peek(), "`in`").into());
-                }
-                splice.child(&self.expression_without_conditional()?);
+                self.assignment_target(false, used)?;
+                self.expect_keyword("in")?;
+                splice.child(&self.operators(Binding::Or, used)?);
                 if self.eat_name("if") {
-                    splice.child(&self.expression()?);
+                    splice.child(&self.expression(used)?);
                 }
                 self.eat_name("recursive");
             }
-            "if" | "elif" => splice.child(&self.expression_without_conditional()?),
-            "set" => self.set_statement(&mut splice)?,
-            "with" => {
-                while !self.at_end() {
-                    if self.position > 1 {
-                        self.expect_symbol(",")?;
-                    }
-                    if self.eat_symbol("(") {
-                        self.assignment_target(false)?;
-                        self.expect_symbol(")")?;
-                    } else {
-                        self.expect_name()?;
-                    }
-                    self.expect_symbol("=")?;
-                    splice.child(&self.expression()?);
+            "if" => splice.child(&self.operators(Binding::Or, used)?),
+            "elif" => {
+                if !blocks.extend(BRANCH) {
+                    return Err(too_deep());
+                }
+                splice.child(&self.operators(Binding::Or, blocks.used())?);
+            }
+            "set" => {
+                if self.set_statement(&mut splice, used)? {
+                    open(blocks, Statement::Set, STATEMENT)?;
                 }
             }
+            "with" => self.with_statement(&mut splice, used)?,
             "macro" => {
                 self.expect_name()?;
                 self.expect_symbol("(")?;
-                self.macro_parameters(&mut splice)?;
+                self.macro_parameters(&mut splice, used)?;
             }
             "call" => {
                 if self.eat_symbol("(") {
-                    self.macro_parameters(&mut splice)?;
+                    self.macro_parameters(&mut splice, used)?;
                 }
-                splice.child(&self.expression()?);
+                splice.child(&self.expression(used)?);
             }
-            "filter" => self.filter_chain(&mut splice)?,
-            "do" | "autoescape" | "extends" => splice.child(&self.expression()?),
+            "filter" => self.filter_chain(&mut splice, used)?,
+            "do" | "autoescape" | "extends" => splice.child(&self.expression(used)?),
             "include" => {
-                splice.child(&self.expression()?);
+                splice.child(&self.expression(used)?);
                 self.context_marker();
                 if self.eat_name("ignore") {
-                    if !self.eat_name("missing") {
-                        return Err(self.unexpected(self.peek(), "`missing`").into());
-                    }
+                    self.expect_keyword("missing")?;
                     self.context_marker();
                 }
             }
             "import" => {
-                splice.child(&self.expression()?);
-                if !self.eat_name("as") {
-                    return Err(self.unexpected(self.peek(), "`as`").into());
-                }
-                splice.child(&self.expression()?);
+                splice.child(&self.expression(used)?);
+                self.expect_keyword("as")?;
+                splice.child(&self.expression(used)?);
                 self.context_marker();
             }
             "from" => {
-                splice.child(&self.expression()?);
-                if !self.eat_name("import") {
-                    return Err(self.unexpected(self.peek(), "`import`").into());
-                }
-                while !self.at_end() && !self.context_marker() {
-                    self.eat_symbol(",");
-                    self.expect_name()?;
-                    if self.eat_name("as") {
-                        self.expect_name()?;
-                    }
-                }
+                splice.child(&self.expression(used)?);
+                self.expect_keyword("import")?;
+                self.imported_names()?;
             }
             _ => return Ok(None),
         }
-        self.expect_end()?;
         Ok(Some(splice.finish(self.source.len())))
     }
 
-    /// Parses `set target = value[, value...]` or a block `set target [| filters]`.
-    fn set_statement(&mut self, splice: &mut Splice<'_>) -> Parse<()> {
-        self.assignment_target(true)?;
-        if self.at_end() {
-            return Ok(());
-        }
-        if self.eat_symbol("|") {
-            self.position -= 1;
-            return self.filter_chain(splice);
-        }
-        self.expect_symbol("=")?;
-        splice.child(&self.expression()?);
-        if self.eat_symbol(",") {
-            while !self.at_end() {
-                splice.child(&self.expression()?);
-                if !self.eat_symbol(",") {
-                    break;
-                }
+    /// Parses `target = value[, target = value...]` of a `with` statement.
+    fn with_statement(&mut self, splice: &mut Splice<'_>, used: usize) -> Parse<()> {
+        while !self.at_end() {
+            if self.position > 1 {
+                self.expect_symbol(",")?;
             }
+            if self.eat_symbol("(") {
+                self.assignment_target(false, enter(used, TARGET)?)?;
+                self.expect_symbol(")")?;
+            } else {
+                self.expect_name()?;
+            }
+            self.expect_symbol("=")?;
+            splice.child(&self.expression(used)?);
         }
         Ok(())
+    }
+
+    /// Parses `set target = value[, value...]`, or a `set target [| filters]` that opens a block.
+    ///
+    /// Returns whether the statement opens a block.
+    fn set_statement(&mut self, splice: &mut Splice<'_>, used: usize) -> Parse<bool> {
+        self.assignment_target(true, used)?;
+        if self.at_end() {
+            return Ok(true);
+        }
+        if self.at_symbol("|") {
+            self.filter_chain(splice, used)?;
+            return Ok(true);
+        }
+        self.expect_symbol("=")?;
+        // More than one value makes a tuple around them, one node.
+        let used = enter(used, LINK)?;
+        splice.child(&self.expression(used)?);
+        while self.eat_symbol(",") && !self.at_end() {
+            splice.child(&self.expression(used)?);
+        }
+        Ok(false)
     }
 
     /// Skips an assignment target: names (dotted for `set`), commas, and parenthesized groups.
     ///
     /// Elements are separated by commas; a trailing comma before `)`, `in`, or
     /// the end of the tag is accepted, as in a one-element tuple `(a,)`.
-    fn assignment_target(&mut self, dotted: bool) -> Parse<()> {
+    fn assignment_target(&mut self, dotted: bool, used: usize) -> Parse<()> {
         loop {
             if self.at_symbol(")") || self.at_end() || self.at_name("in") {
                 return Ok(());
             }
             if self.eat_symbol("(") {
-                self.assignment_target(dotted)?;
+                self.assignment_target(dotted, enter(used, TARGET)?)?;
                 self.expect_symbol(")")?;
             } else {
                 self.expect_name()?;
+                let mut inside = used;
                 while dotted && self.eat_symbol(".") {
+                    inside = enter(inside, LINK)?;
                     self.expect_name()?;
                 }
             }
@@ -676,41 +909,29 @@ impl<'a> Parser<'a> {
     ///
     /// Parameter lists, like every comma-separated list below, are flat: MiniJinja
     /// parses, compiles, and drops them iteratively, so their length is not capped.
-    fn macro_parameters(&mut self, splice: &mut Splice<'_>) -> Parse<()> {
+    fn macro_parameters(&mut self, splice: &mut Splice<'_>, used: usize) -> Parse<()> {
         let mut first = true;
-        loop {
-            if self.eat_symbol(")") {
-                return Ok(());
-            }
-            if !first {
-                self.expect_symbol(",")?;
-                if self.eat_symbol(")") {
-                    return Ok(());
-                }
-            }
+        while self.next_item(&mut first, ")")? {
             self.expect_name()?;
             if self.eat_symbol("=") {
-                splice.child(&self.expression()?);
+                splice.child(&self.expression(used)?);
             }
-            first = false;
         }
+        Ok(())
     }
 
     /// Parses a `{% filter %}` or block-`set` chain: `name(args) | name(args) ...`.
-    fn filter_chain(&mut self, splice: &mut Splice<'_>) -> Parse<()> {
-        let mut count = 0;
+    fn filter_chain(&mut self, splice: &mut Splice<'_>, used: usize) -> Parse<()> {
+        let mut height = 0;
+        let mut first = true;
         while !self.at_end() {
-            if count > 0 || self.at_symbol("|") {
+            if !first || self.at_symbol("|") {
                 self.expect_symbol("|")?;
             }
             self.dotted_name()?;
-            if self.at_symbol("(") {
-                for argument in self.call_arguments()? {
-                    splice.child(&argument);
-                }
-            }
-            count += 1;
-            Self::check_chain(count)?;
+            let arguments = self.optional_arguments(splice, used)?;
+            height = join(used, (height, LINK), (arguments, 0))?;
+            first = false;
         }
         Ok(())
     }
@@ -727,241 +948,242 @@ impl<'a> Parser<'a> {
         marker && context
     }
 
+    /// Skips the names of `from template import name [as name], ...`.
+    fn imported_names(&mut self) -> Parse<()> {
+        while !self.at_end() && !self.context_marker() {
+            self.eat_symbol(",");
+            self.expect_name()?;
+            if self.eat_name("as") {
+                self.expect_name()?;
+            }
+        }
+        Ok(())
+    }
+
     // Expressions, loosest first.
 
-    /// Parses a full expression, including the conditional form.
-    fn expression(&mut self) -> Parse<Fragment> {
-        self.enter()?;
-        let expression = self.conditional();
-        self.depth -= 1;
-        expression
-    }
-
-    /// Parses an expression without a top-level conditional (`parse_expr_noif`).
-    fn expression_without_conditional(&mut self) -> Parse<Fragment> {
-        self.binary(Self::conjunction, OR)
-    }
-
-    /// Parses an `and` chain over `not` expressions.
-    fn conjunction(&mut self) -> Parse<Fragment> {
-        self.binary(Self::not, AND)
-    }
-
-    /// Parses `a if b else c`, chained left to right like MiniJinja.
-    fn conditional(&mut self) -> Parse<Fragment> {
-        let first = self.expression_without_conditional()?;
-        if !self.at_name("if") {
-            return Ok(first);
+    /// Parses a full expression, including the conditional form `a if b else c`.
+    fn expression(&mut self, used: usize) -> Parse<Fragment<'a>> {
+        let first = self.operators(Binding::Or, used)?;
+        if self.at_name("if") {
+            self.conditional(first, used)
+        } else {
+            Ok(first)
         }
-        let start = first.start;
-        let mut splice = Splice::new(self.source, start);
-        splice.child(&first);
-        let mut links = 0;
+    }
+
+    /// Parses `if b else c` after `first`, chained left to right like MiniJinja.
+    ///
+    /// MiniJinja recurses at every `else`, so each alternative stands one link
+    /// deeper than the one before it. This loop enters them in source order and
+    /// then joins their heights from the last one outwards.
+    fn conditional(&mut self, mut first: Fragment<'a>, used: usize) -> Parse<Fragment<'a>> {
+        let mut splice = Splice::after(self.source, &mut first);
+        // The stack in use where the current alternative starts, and its height so far.
+        let mut here = used;
+        let mut height = first.height;
+        // The heights of what stands before each `else`, outermost first.
+        let mut before_else = Vec::new();
         while self.eat_name("if") {
-            splice.child(&self.expression_without_conditional()?);
+            let inside = enter(here, LINK)?;
+            let condition = self.operators(Binding::Or, inside)?;
+            splice.child(&condition);
+            height = join(here, (height, LINK), (condition.height, LINK))?;
             if self.eat_name("else") {
-                // MiniJinja recurses here without a depth guard; count the level.
-                self.enter()?;
-                let alternative = self.conditional();
-                self.depth -= 1;
-                splice.child(&alternative?);
+                before_else.push(height);
+                here = inside;
+                let alternative = self.operators(Binding::Or, here)?;
+                splice.child(&alternative);
+                height = alternative.height;
             }
-            links += 1;
-            Self::check_chain(links)?;
+        }
+        while let Some(before) = before_else.pop() {
+            here -= LINK;
+            height = join(here, (before, 0), (height, LINK))?;
         }
         let end = self.last_end();
         Ok(Fragment {
-            start,
             end,
             text: splice.finish(end),
+            height,
             unary: false,
-            name: false,
+            name: None,
             open_filter: false,
+            ..first
         })
     }
 
-    /// Parses a left-associative chain of one precedence level over `operand`.
+    /// Parses operands joined by left-associative operators that bind as tightly as `loosest`.
     ///
-    /// Guarded operators become filter calls on the accumulated left side
-    /// (parenthesized unless unary-level); other operators keep their source.
+    /// `not` is an operator only where a comparison may stand; elsewhere
+    /// MiniJinja reads it as a variable.
+    fn operators(&mut self, loosest: Binding, used: usize) -> Parse<Fragment<'a>> {
+        let mut left = if loosest <= Binding::Comparison && self.at_name("not") {
+            self.negation(used)?
+        } else {
+            self.unary(used)?
+        };
+        while let Some(operator) = self.operator(loosest)? {
+            left = self.binary(left, operator, used)?;
+        }
+        Ok(left)
+    }
+
+    /// Consumes a binary operator that binds at least as tightly as `loosest`, if one is next.
+    fn operator(&mut self, loosest: Binding) -> Parse<Option<Operator>> {
+        let Some(token) = self.peek() else {
+            return Ok(None);
+        };
+        let (binding, filter) = match (token.kind, token.text) {
+            (Kind::Name, "or") => (Binding::Or, None),
+            (Kind::Name, "and") => (Binding::And, None),
+            (Kind::Name, "in" | "not") => (Binding::Comparison, None),
+            (Kind::Symbol, "==" | "!=" | "<" | "<=" | ">" | ">=") => (Binding::Comparison, None),
+            (Kind::Symbol, "+") => (Binding::Sum, Some(sandbox::ADD_FILTER)),
+            (Kind::Symbol, "-") => (Binding::Sum, None),
+            (Kind::Symbol, "~") => (Binding::Concat, Some(sandbox::CONCAT_FILTER)),
+            (Kind::Symbol, "*") => (Binding::Product, Some(sandbox::MULTIPLY_FILTER)),
+            (Kind::Symbol, "/" | "//" | "%") => (Binding::Product, None),
+            (Kind::Symbol, "**") => (Binding::Power, None),
+            _ => return Ok(None),
+        };
+        if binding < loosest {
+            return Ok(None);
+        }
+        self.position += 1;
+        let negated = token.kind == Kind::Name && token.text == "not";
+        if negated {
+            self.expect_keyword("in")?;
+        }
+        Ok(Some(Operator {
+            binding,
+            filter,
+            nodes: if negated { 2 } else { 1 },
+        }))
+    }
+
+    /// Parses the right operand of `operator` and joins it with `left`.
+    ///
+    /// A guarded operator becomes a filter call on the left operand, which is
+    /// parenthesized unless it binds like one; other operators keep their
+    /// source.
     fn binary(
         &mut self,
-        operand: fn(&mut Self) -> Parse<Fragment>,
-        level: Level,
-    ) -> Parse<Fragment> {
-        let first = operand(self)?;
-        let start = first.start;
-        let mut text = first.text;
-        let mut unary = first.unary;
-        let mut name = first.name;
-        let mut end = first.end;
-        let mut links = 0;
-        while let Some(token) = self.peek() {
-            let Some(&(_, filter)) = level.iter().find(|(symbol, _)| {
-                token.text == *symbol && matches!(token.kind, Kind::Symbol | Kind::Name)
-            }) else {
-                break;
-            };
-            self.position += 1;
-            let right = operand(self)?;
-            links += 1;
-            Self::check_chain(links)?;
-            match filter {
-                Some(filter) => {
-                    let left = if unary { text } else { format!("({text})") };
-                    // The operator and the whitespace around it disappear;
-                    // their newlines move inside the filter call so later
-                    // lines keep their numbers.
-                    let newlines = "\n".repeat(newline_count(&self.source[end..right.start]));
-                    text = format!("{left}|{filter}({newlines}{})", right.text);
-                    unary = true;
-                    self.rewrites += 1;
-                }
-                None => {
-                    text.push_str(&self.source[end..right.start]);
-                    text.push_str(&right.text);
-                    unary = false;
-                }
+        mut left: Fragment<'a>,
+        operator: Operator,
+        used: usize,
+    ) -> Parse<Fragment<'a>> {
+        let weight = match operator.filter {
+            Some(_) => BRACKET,
+            None => operator.nodes * LINK,
+        };
+        let right = self.operators(operator.binding.tighter(), enter(used, weight)?)?;
+        let between = &self.source[left.end..right.start];
+        let left_weight = match operator.filter {
+            Some(filter) => {
+                // The operator and the whitespace around it disappear; their
+                // newlines move inside the filter call so later lines keep
+                // their numbers.
+                let newlines = "\n".repeat(newline_count(between));
+                let operand = left.text;
+                left.text = if left.unary {
+                    format!("{operand}|{filter}({newlines}{})", right.text)
+                } else {
+                    format!("({operand})|{filter}({newlines}{})", right.text)
+                };
+                self.rewrites += 1;
+                if left.unary { LINK } else { LINK + BRACKET }
             }
-            name = false;
-            end = right.end;
-        }
+            None => {
+                left.text.push_str(between);
+                left.text.push_str(&right.text);
+                weight
+            }
+        };
         Ok(Fragment {
-            start,
-            end,
-            text,
-            unary,
-            name,
+            end: right.end,
+            height: join(used, (left.height, left_weight), (right.height, weight))?,
+            unary: operator.filter.is_some(),
+            name: None,
             open_filter: false,
+            ..left
         })
     }
 
-    /// Parses `not ...`; MiniJinja reads consecutive `not`s recursively, so they are capped.
-    fn not(&mut self) -> Parse<Fragment> {
+    /// Parses one or more `not` and the comparison they apply to.
+    fn negation(&mut self, used: usize) -> Parse<Fragment<'a>> {
         let start = self.offset();
-        let mut count = 0;
+        let mut inside = used;
         while self.eat_name("not") {
-            count += 1;
-            Self::check_chain(count)?;
+            inside = enter(inside, LINK)?;
         }
-        let operand = self.comparison()?;
-        if count == 0 {
-            return Ok(operand);
-        }
+        let operand = self.operators(Binding::Comparison, inside)?;
         let mut splice = Splice::new(self.source, start);
         splice.child(&operand);
         Ok(Fragment {
             start,
-            end: operand.end,
             text: splice.finish(operand.end),
+            height: operand.height + (inside - used),
             unary: false,
-            name: false,
+            name: None,
             open_filter: false,
+            ..operand
         })
-    }
-
-    /// Parses comparisons, including `in` and `not in`, over sums.
-    fn comparison(&mut self) -> Parse<Fragment> {
-        let first = self.binary(Self::concatenation, SUM)?;
-        let start = first.start;
-        let mut splice = Splice::new(self.source, start);
-        splice.child(&first);
-        let mut end = first.end;
-        let mut links = 0;
-        loop {
-            if self.eat_name("not") {
-                if !self.eat_name("in") {
-                    return Err(self.unexpected(self.peek(), "`in`").into());
-                }
-            } else if !(self.eat_name("in")
-                || COMPARISONS.iter().any(|symbol| self.eat_symbol(symbol)))
-            {
-                break;
-            }
-            let right = self.binary(Self::concatenation, SUM)?;
-            splice.child(&right);
-            end = right.end;
-            links += 1;
-            Self::check_chain(links)?;
-        }
-        if links == 0 {
-            return Ok(first);
-        }
-        Ok(Fragment {
-            start,
-            end,
-            text: splice.finish(end),
-            unary: false,
-            name: false,
-            open_filter: false,
-        })
-    }
-
-    /// Parses a `~` chain over products.
-    fn concatenation(&mut self) -> Parse<Fragment> {
-        self.binary(Self::product, CONCAT)
-    }
-
-    /// Parses a `*`, `/`, `//`, `%` chain over powers.
-    fn product(&mut self) -> Parse<Fragment> {
-        self.binary(Self::power, PRODUCT)
-    }
-
-    /// Parses a `**` chain over unary expressions.
-    fn power(&mut self) -> Parse<Fragment> {
-        self.binary(Self::unary, POWER)
     }
 
     /// Parses unary minus, a primary, postfix syntax, then filters and tests.
-    fn unary(&mut self) -> Parse<Fragment> {
-        let operand = self.unary_postfix()?;
-        let start = operand.start;
-        let mut splice = Splice::new(self.source, start);
-        splice.child(&operand);
-        let mut links = 0;
-        let mut name = operand.name;
+    fn unary(&mut self, used: usize) -> Parse<Fragment<'a>> {
+        let mut operand = self.unary_postfix(used)?;
+        if !(self.at_symbol("|") || self.at_name("is")) {
+            return Ok(Fragment {
+                open_filter: false,
+                ..operand
+            });
+        }
+        let mut splice = Splice::after(self.source, &mut operand);
+        let mut height = operand.height;
         loop {
             if self.eat_symbol("|") {
                 self.dotted_name()?;
-                if self.at_symbol("(") {
-                    for argument in self.call_arguments()? {
-                        splice.child(&argument);
-                    }
-                }
+                let arguments = self.optional_arguments(&mut splice, used)?;
+                height = join(used, (height, LINK), (arguments, 0))?;
             } else if self.eat_name("is") {
-                self.eat_name("not");
+                // `is not` is a `not` over the test.
+                let weight = if self.eat_name("not") { 2 * LINK } else { LINK };
                 self.dotted_name()?;
-                if self.at_symbol("(") {
-                    for argument in self.call_arguments()? {
-                        splice.child(&argument);
-                    }
-                } else if self.starts_test_argument() {
-                    let argument = self.unary_postfix()?;
-                    if argument.open_filter {
-                        // `x is t y|f` would filter the test's result;
-                        // `x is t (y|f)` passes the one argument instead.
-                        let text = format!("({})", argument.text);
-                        splice.child(&Fragment { text, ..argument });
-                    } else {
-                        splice.child(&argument);
-                    }
-                }
+                let argument = self.test_argument(&mut splice, used)?;
+                height = join(used, (height, weight), (argument, weight - LINK))?;
             } else {
                 break;
             }
-            name = false;
-            links += 1;
-            Self::check_chain(links)?;
         }
         let end = self.last_end();
         Ok(Fragment {
-            start,
             end,
             text: splice.finish(end),
+            height,
             unary: true,
-            name,
+            name: None,
             open_filter: false,
+            ..operand
         })
+    }
+
+    /// Parses a test's argument, called or without parentheses, and returns its weight.
+    fn test_argument(&mut self, splice: &mut Splice<'_>, used: usize) -> Parse<usize> {
+        if self.at_symbol("(") || !self.starts_test_argument() {
+            return self.optional_arguments(splice, used);
+        }
+        let mut argument = self.unary_postfix(enter(used, LINK)?)?;
+        let mut weight = LINK;
+        if argument.open_filter {
+            // `x is t y|f` would filter the test's result;
+            // `x is t (y|f)` passes the one argument instead.
+            argument.text = format!("({})", argument.text);
+            weight += BRACKET;
+        }
+        splice.child(&argument);
+        join(used, (argument.height, weight), (0, 0))
     }
 
     /// Whether the next token starts MiniJinja's parenthesis-free test argument.
@@ -981,66 +1203,74 @@ impl<'a> Parser<'a> {
     /// Slices are rewritten into the bounded slice filter (see
     /// [`Self::subscript`]); a filter cannot take further postfix syntax, so
     /// the text so far is parenthesized before the next `.`, `[`, or `(`.
-    fn unary_postfix(&mut self) -> Parse<Fragment> {
+    fn unary_postfix(&mut self, used: usize) -> Parse<Fragment<'a>> {
         let start = self.offset();
-        let mut minus = 0;
+        let mut inside = used;
         while self.eat_symbol("-") {
-            minus += 1;
-            Self::check_chain(minus)?;
+            inside = enter(inside, LINK)?;
         }
-        let primary = self.primary()?;
-        let mut splice = Splice::new(self.source, start);
-        splice.child(&primary);
-        let mut name = primary.name && minus == 0;
-        let mut open_filter = false;
-        let mut links = 0;
+        let mut operand = self.primary(inside)?;
+        if operand.start != start {
+            let mut splice = Splice::new(self.source, start);
+            splice.child(&operand);
+            operand = Fragment {
+                start,
+                text: splice.finish(operand.end),
+                height: operand.height + (inside - used),
+                name: None,
+                ..operand
+            };
+        }
         while let Some(token) = self
             .peek()
             .filter(|token| token.kind == Kind::Symbol && matches!(token.text, "." | "[" | "("))
         {
-            if open_filter {
-                let text = splice.take(token.start);
-                splice.restart(format!("({text})"), token.start);
-                open_filter = false;
-            }
-            match token.text {
-                "." => {
-                    self.position += 1;
-                    match self.peek() {
-                        Some(token) if matches!(token.kind, Kind::Name | Kind::Integer) => {
-                            self.position += 1;
-                        }
-                        other => {
-                            return Err(self.unexpected(other, "an attribute or index").into());
-                        }
-                    }
-                }
-                "[" => {
-                    self.position += 1;
-                    open_filter = self.subscript(&mut splice, token)?;
-                }
-                _ => {
-                    for argument in self.call_arguments()? {
-                        splice.child(&argument);
-                    }
-                }
-            }
-            name = false;
-            links += 1;
-            Self::check_chain(links)?;
+            self.postfix(&mut operand, token, used)?;
         }
-        let end = self.last_end();
-        Ok(Fragment {
-            start,
-            end,
-            text: splice.finish(end),
-            unary: true,
-            name,
-            open_filter,
-        })
+        Ok(operand)
     }
 
-    /// Parses a subscript or slice after its `[` token `open`.
+    /// Parses one attribute, subscript, slice, or call, which starts with `token`, onto `operand`.
+    fn postfix(&mut self, operand: &mut Fragment<'a>, token: Token<'a>, used: usize) -> Parse<()> {
+        if operand.open_filter {
+            let between = &self.source[operand.end..token.start];
+            operand.text = format!("({}{between})", operand.text);
+            operand.end = token.start;
+            operand.height = join(used, (operand.height, BRACKET), (0, 0))?;
+            operand.open_filter = false;
+        }
+        if operand.name == Some("self") && self.in_block {
+            return Err(Refusal::Limit(
+                "`self` inside `{% block %}` could evaluate blocks without a limit on their nesting"
+                    .to_owned(),
+            ));
+        }
+        let mut splice = Splice::after(self.source, operand);
+        let inside = match token.text {
+            "." => {
+                self.position += 1;
+                match self.peek() {
+                    Some(token) if matches!(token.kind, Kind::Name | Kind::Integer) => {
+                        self.position += 1;
+                    }
+                    _ => return Err(self.unexpected("an attribute or index")),
+                }
+                0
+            }
+            "[" => {
+                self.position += 1;
+                self.subscript(&mut splice, operand, token, used)?
+            }
+            _ => self.call_arguments(&mut splice, used)?,
+        };
+        operand.height = join(used, (operand.height, LINK), (inside, 0))?;
+        operand.end = self.last_end();
+        operand.text = splice.finish(operand.end);
+        operand.name = None;
+        Ok(())
+    }
+
+    /// Parses a subscript or slice of `operand` after its `[` token `open`, and returns its weight.
     ///
     /// A subscript `value[index]` keeps its source. A slice
     /// `value[start:stop:step]` becomes
@@ -1048,29 +1278,38 @@ impl<'a> Parser<'a> {
     /// with `none` for an omitted bound (MiniJinja compiles an omitted bound
     /// as the constant `none`, so this is exact). Slicing a string copies it,
     /// and the engine has no hook for that. Line breaks inside the brackets
-    /// move inside the call. Returns whether the text now ends in the filter.
-    fn subscript(&mut self, splice: &mut Splice<'_>, open: Token<'a>) -> Parse<bool> {
-        let mut bounds: [Option<Fragment>; 3] = [None, None, None];
+    /// move inside the call, and the operand is marked as ending in a filter.
+    fn subscript(
+        &mut self,
+        splice: &mut Splice<'_>,
+        operand: &mut Fragment<'a>,
+        open: Token<'a>,
+        used: usize,
+    ) -> Parse<usize> {
+        let inside = enter(used, BRACKET)?;
+        let mut bounds: [Option<Fragment<'a>>; 3] = [None, None, None];
         if !self.at_symbol(":") {
-            bounds[0] = Some(self.expression()?);
+            bounds[0] = Some(self.expression(inside)?);
         }
         let slice = self.eat_symbol(":");
         if slice {
             if !self.at_symbol("]") && !self.at_symbol(":") {
-                bounds[1] = Some(self.expression()?);
+                bounds[1] = Some(self.expression(inside)?);
             }
             if self.eat_symbol(":") && !self.at_symbol("]") {
-                bounds[2] = Some(self.expression()?);
+                bounds[2] = Some(self.expression(inside)?);
             }
         }
         let close = self.expect_symbol("]")?;
+        let deepest = bounds.iter().flatten().map(|bound| bound.height).max();
+        let weight = BRACKET + deepest.unwrap_or(0);
         if !slice {
             if let Some(index) = &bounds[0] {
                 splice.child(index);
             }
-            return Ok(false);
+            return Ok(weight);
         }
-        let operand = splice.take(open.start);
+        let text = splice.take(open.start);
         let mut inner_newlines = 0;
         let arguments = bounds
             .iter()
@@ -1086,11 +1325,12 @@ impl<'a> Parser<'a> {
         let newlines =
             "\n".repeat(newline_count(&self.source[open.start..close.end]) - inner_newlines);
         splice.restart(
-            format!("{operand}|{}({arguments}{newlines})", sandbox::SLICE_FILTER),
+            format!("{text}|{}({arguments}{newlines})", sandbox::SLICE_FILTER),
             close.end,
         );
         self.rewrites += 1;
-        Ok(true)
+        operand.open_filter = true;
+        Ok(weight)
     }
 
     /// Parses a filter or test name: `name` or `name.name...`.
@@ -1106,155 +1346,146 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    /// Parses `(args)`, returning every argument expression (keys and splat markers excluded).
-    fn call_arguments(&mut self) -> Parse<Vec<Fragment>> {
-        self.expect_symbol("(")?;
-        let mut arguments = Vec::new();
-        loop {
-            if self.eat_symbol(")") {
-                return Ok(arguments);
-            }
-            if !arguments.is_empty() {
-                self.expect_symbol(",")?;
-                if self.eat_symbol(")") {
-                    return Ok(arguments);
-                }
-            }
-            // `**mapping` and `*sequence` splats: these stars are not products.
-            let splat = self.eat_symbol("**") || self.eat_symbol("*");
-            let argument = self.expression()?;
-            if !splat && argument.name && self.eat_symbol("=") {
-                arguments.push(self.expression_without_conditional()?);
-            } else if splat && !argument.text.ends_with(SPLAT_SUFFIX) {
-                // MiniJinja copies a splatted operand into the call's
-                // arguments; the bounded splat filter charges that copy.
-                let operand = if argument.unary {
-                    argument.text
-                } else {
-                    format!("({})", argument.text)
-                };
-                self.rewrites += 1;
-                arguments.push(Fragment {
-                    text: format!("{operand}{SPLAT_SUFFIX}"),
-                    unary: true,
-                    name: false,
-                    open_filter: false,
-                    ..argument
-                });
-            } else {
-                arguments.push(argument);
-            }
+    /// Parses `(args)` if present (see [`Self::call_arguments`]).
+    fn optional_arguments(&mut self, splice: &mut Splice<'_>, used: usize) -> Parse<usize> {
+        if self.at_symbol("(") {
+            self.call_arguments(splice, used)
+        } else {
+            Ok(0)
         }
+    }
+
+    /// Parses `(args)`, splices every argument, and returns the weight of the heaviest.
+    fn call_arguments(&mut self, splice: &mut Splice<'_>, used: usize) -> Parse<usize> {
+        let inside = enter(used, BRACKET)?;
+        self.expect_symbol("(")?;
+        let mut deepest = 0;
+        let mut first = true;
+        while self.next_item(&mut first, ")")? {
+            let argument = self.call_argument(inside)?;
+            splice.child(&argument);
+            deepest = deepest.max(argument.height);
+        }
+        Ok(BRACKET + deepest)
+    }
+
+    /// Parses one call argument: positional, `name=value`, `*sequence`, or `**mapping`.
+    ///
+    /// The fragment covers the value only; the source around it, a name or
+    /// stars included, is copied as written.
+    fn call_argument(&mut self, used: usize) -> Parse<Fragment<'a>> {
+        // `**mapping` and `*sequence` splats: these stars are not products.
+        let splat = self.eat_symbol("**") || self.eat_symbol("*");
+        let mut argument = self.expression(used)?;
+        if !splat && argument.name.is_some() && self.eat_symbol("=") {
+            return self.operators(Binding::Or, used);
+        }
+        if splat && !argument.text.ends_with(SPLAT_SUFFIX) {
+            // MiniJinja copies a splatted operand into the call's arguments;
+            // the bounded splat filter charges that copy.
+            let mut weight = LINK;
+            if !argument.unary {
+                argument.text = format!("({})", argument.text);
+                weight += BRACKET;
+            }
+            argument.text.push_str(SPLAT_SUFFIX);
+            argument.height = join(used, (argument.height, weight), (0, 0))?;
+            self.rewrites += 1;
+        }
+        Ok(argument)
     }
 
     /// Parses a primary: a literal, name, string run, group or tuple, list, or map.
-    fn primary(&mut self) -> Parse<Fragment> {
-        self.enter()?;
-        let primary = self.primary_inner();
-        self.depth -= 1;
-        primary
-    }
-
-    /// [`Self::primary`] inside one nesting level.
-    fn primary_inner(&mut self) -> Parse<Fragment> {
+    fn primary(&mut self, used: usize) -> Parse<Fragment<'a>> {
         let Some(token) = self.peek() else {
-            return Err(self.unexpected(None, "an expression").into());
+            return Err(self.unexpected("an expression"));
         };
-        self.position += 1;
-        let start = token.start;
         match (token.kind, token.text) {
-            // MiniJinja reads `not` in operand position (`x * not(y)`) as a
-            // variable, but a rewritten operand is re-read inside filter
-            // arguments or parentheses, where `not` is the operator; such a
-            // tag cannot be rewritten faithfully.
-            (Kind::Name, "not") => Err(Refusal::Syntax(
-                "a variable named `not` cannot be an operand of a bounded operator".to_owned(),
-            )),
-            (Kind::Name, text) => {
-                let mut fragment = self.verbatim(start, token.end, true);
-                fragment.name = !CONSTANTS.contains(&text);
-                Ok(fragment)
-            }
+            (Kind::Symbol, "(") => return self.group(used),
+            (Kind::Symbol, "[") => return self.items("]", false, used),
+            (Kind::Symbol, "{") => return self.items("}", true, used),
+            (Kind::Symbol, _) => return Err(self.unexpected("an expression")),
+            // Adjacent string literals form one constant.
             (Kind::String, _) => {
-                // Adjacent string literals form one constant.
                 while self.peek().is_some_and(|token| token.kind == Kind::String) {
                     self.position += 1;
                 }
-                Ok(self.verbatim(start, self.last_end(), true))
             }
-            (Kind::Integer | Kind::Float, _) => Ok(self.verbatim(start, token.end, true)),
-            (Kind::Symbol, "(") => self.group(start),
-            (Kind::Symbol, "[") => self.items(start, "]", false),
-            (Kind::Symbol, "{") => self.items(start, "}", true),
-            _ => Err(format!("expected an expression, found `{}`", token.text).into()),
+            (Kind::Name | Kind::Integer | Kind::Float, _) => self.position += 1,
         }
+        let mut fragment = self.verbatim(token.start, self.last_end());
+        if token.kind == Kind::Name {
+            self.operand_not |= token.text == "not";
+            fragment.name = Some(token.text).filter(|name| !CONSTANTS.contains(name));
+        }
+        Ok(fragment)
     }
 
-    /// Parses `()`, `(expr)`, or a tuple `(a, b, ...)` after its `(`.
-    fn group(&mut self, start: usize) -> Parse<Fragment> {
-        if self.eat_symbol(")") {
-            return Ok(self.verbatim(start, self.last_end(), true));
-        }
-        let first = self.expression()?;
+    /// Parses `()`, `(expr)`, or a tuple `(a, b, ...)`.
+    fn group(&mut self, used: usize) -> Parse<Fragment<'a>> {
+        let inside = enter(used, BRACKET)?;
+        let start = self.offset();
+        self.position += 1;
         let mut splice = Splice::new(self.source, start);
-        splice.child(&first);
-        let mut name = first.name;
-        if self.at_symbol(",") {
-            name = false;
-            loop {
-                if self.eat_symbol(")") {
-                    break;
-                }
-                self.expect_symbol(",")?;
-                if self.eat_symbol(")") {
-                    break;
-                }
-                splice.child(&self.expression()?);
-            }
-        } else {
-            self.expect_symbol(")")?;
+        if self.eat_symbol(")") {
+            return Ok(self.bracketed(splice, start, 0, None));
         }
-        let end = self.last_end();
-        Ok(Fragment {
-            start,
-            end,
-            text: splice.finish(end),
-            unary: true,
-            name,
-            open_filter: false,
-        })
+        let item = self.expression(inside)?;
+        splice.child(&item);
+        if !self.at_symbol(",") {
+            self.expect_symbol(")")?;
+            return Ok(self.bracketed(splice, start, item.height, item.name));
+        }
+        let mut deepest = item.height;
+        let mut first = false;
+        while self.next_item(&mut first, ")")? {
+            let item = self.expression(inside)?;
+            splice.child(&item);
+            deepest = deepest.max(item.height);
+        }
+        Ok(self.bracketed(splice, start, deepest, None))
     }
 
     /// Parses list items up to `]`, or map entries `key: value` up to `}`.
-    fn items(&mut self, start: usize, close: &str, map: bool) -> Parse<Fragment> {
+    fn items(&mut self, close: &str, map: bool, used: usize) -> Parse<Fragment<'a>> {
+        let inside = enter(used, BRACKET)?;
+        let start = self.offset();
+        self.position += 1;
         let mut splice = Splice::new(self.source, start);
+        let mut deepest = 0;
         let mut first = true;
-        loop {
-            if self.eat_symbol(close) {
-                break;
-            }
-            if !first {
-                self.expect_symbol(",")?;
-                if self.eat_symbol(close) {
-                    break;
-                }
-            }
-            splice.child(&self.expression()?);
+        while self.next_item(&mut first, close)? {
+            let item = self.expression(inside)?;
+            splice.child(&item);
+            deepest = deepest.max(item.height);
             if map {
                 self.expect_symbol(":")?;
-                splice.child(&self.expression()?);
+                let value = self.expression(inside)?;
+                splice.child(&value);
+                deepest = deepest.max(value.height);
             }
-            first = false;
         }
+        Ok(self.bracketed(splice, start, deepest, None))
+    }
+
+    /// The fragment of a bracketed construct from `start` to the last token read.
+    fn bracketed(
+        &self,
+        splice: Splice<'_>,
+        start: usize,
+        deepest: usize,
+        name: Option<&'a str>,
+    ) -> Fragment<'a> {
         let end = self.last_end();
-        Ok(Fragment {
+        Fragment {
             start,
             end,
             text: splice.finish(end),
+            height: BRACKET + deepest,
             unary: true,
-            name: false,
+            name,
             open_filter: false,
-        })
+        }
     }
 }
 

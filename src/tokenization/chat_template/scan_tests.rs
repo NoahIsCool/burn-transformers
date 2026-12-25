@@ -101,6 +101,23 @@ fn patterns_match_only_inside_the_text() {
     assert!(!starts_with_at(b"ab", 0, b"b"));
 }
 
+/// The start of a tag is found whether or not the tag closes, past everything the engine skips.
+#[test]
+fn unclosed_tags_are_found_where_they_start() {
+    for (source, expected) in [
+        ("text", None),
+        ("a {{ b", Some((TagKind::Expression, 2))),
+        ("a {% if (x %}", Some((TagKind::Statement, 2))),
+        ("{# {{ #}{{ (}}", Some((TagKind::Expression, 8))),
+        ("{% raw %}{{ {% endraw %}{%", Some((TagKind::Statement, 24))),
+        ("{# {{ x", None),
+        ("{% raw %}{{ x }}", None),
+    ] {
+        assert_eq!(next_tag_start(source.as_bytes(), 0), expected, "{source}");
+        assert_eq!(next_tag(source.as_bytes(), 0), None, "{source}");
+    }
+}
+
 /// Shortening never splits a character.
 #[test]
 fn boundaries_never_split_characters() {
@@ -123,6 +140,7 @@ proptest! {
                 TagKind::Expression => ("{{", "}}"),
                 TagKind::Statement => ("{%", "%}"),
             };
+            prop_assert_eq!(next_tag_start(bytes, position), Some((span.kind, span.start)));
             prop_assert!(source[span.start..].starts_with(opening));
             prop_assert!(source[..span.end].ends_with(closing));
             position = span.end;

@@ -76,6 +76,9 @@
 //!   scan position, opens with its kind's delimiter, closes with the matching
 //!   one, and ends inside the source, so the rewrite loop makes progress and
 //!   slices in bounds;
+//! - `next_tag_start` returns exactly where that tag starts, or, after the
+//!   last complete tag, where a tag starts that never closes
+//!   (`tag_start_scan`, `lemma_next_tag_is_the_started_tag`);
 //! - `find_tag_end` returns exactly the first closing delimiter at bracket
 //!   depth zero outside string literals (`tag_end_scan`), and `skip_string`
 //!   exactly the offset after the first unescaped closing quote, or the end
@@ -122,6 +125,23 @@
 //!   a point at most once and before any exponent (never with a radix
 //!   prefix), and at most one decimal exponent.
 //!
+//! and to `src/tokenization/chat_template/guard/depth.rs`, the native stack a
+//! template's nested syntax may use, against a binary syntax tree whose edges
+//! carry the bytes MiniJinja's recursion spends on them:
+//!
+//! - `entered` and `joined` add weights exactly and accept a sum exactly when
+//!   it is at most `STACK_LIMIT`, without overflow;
+//! - a traversal that enters every part with `entered` and joins what it
+//!   finds with `joined` accepts a tree exactly when its heaviest path fits
+//!   (`measured`), so every accepted tree is parsed, compiled, and dropped
+//!   within the limit (`lemma_height_bounds_stack`);
+//! - `OpenBlocks` holds exactly the sum of the open statements' weights,
+//!   never more than the limit: what an opening tag and its branches add, its
+//!   end tag releases, and no other tag releases anything; `contains` finds
+//!   exactly the open kinds;
+//! - `total_weight` is the exact weight of a tag that no parser understood,
+//!   whatever its tokens nest, up to saturation just past the limit.
+//!
 //! The sandbox's size and budget arithmetic in
 //! `src/tokenization/chat_template/limits.rs` is checked by
 //! `verus/robustness.rs`.
@@ -130,11 +150,13 @@
 //! truncation, and post-processing (the `tokenizers` crate), streamed
 //! decoding (`tokenizers::DecodeStream`), the Burn tensor constructors, that
 //! the reference models above match MiniJinja's own lexer (the Rust tests
-//! compare them with MiniJinja on example and generated templates), the
-//! guard's recursive parser and its nesting counters, the keyword-argument rewrite's lexer, the
-//! `format` filter's printf width scan, `strftime` and float formatting, and
-//! the MiniJinja engine itself. See `verus/README.md` for the method,
-//! toolchain, and command.
+//! compare them with MiniJinja on example and generated templates), that the
+//! guard's recursive parser enters every construct with its weight and that
+//! the weights cover MiniJinja's stack frames (the Rust tests run the deepest
+//! accepted templates on a small stack), the keyword-argument rewrite's
+//! lexer, the `format` filter's printf width scan, `strftime` and float
+//! formatting, and the MiniJinja engine itself. See `verus/README.md` for the
+//! method, toolchain, and command.
 
 #![allow(unused)]
 // Loop invariants are attributes on `while` expressions, which stable Rust
@@ -153,3 +175,5 @@ pub mod vocabulary;
 pub mod scan;
 #[path = "../src/tokenization/chat_template/guard/lexer.rs"]
 pub mod lexer;
+#[path = "../src/tokenization/chat_template/guard/depth.rs"]
+pub mod depth;

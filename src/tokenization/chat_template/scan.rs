@@ -31,6 +31,9 @@
 //!   its position, opens with the delimiter of its kind, closes with the
 //!   matching delimiter, and ends after the position, so a scan over the
 //!   source makes progress and every slice it takes is in bounds;
+//! - [`next_tag_start`] returns exactly the tag [`next_tag`] would return if
+//!   it closes (`tag_start_scan`, `lemma_next_tag_is_the_started_tag`), so
+//!   after the last complete tag it finds the one that never closes;
 //! - [`find_tag_end`] returns exactly the first closing delimiter at bracket
 //!   depth zero outside string literals (`tag_end_scan`), and
 //!   [`skip_string`] exactly the offset after the first unescaped closing
@@ -402,6 +405,45 @@ pub(crate) open spec fn next_tag_scan(bytes: Seq<u8>, search: int) -> Option<(Ta
     }
 }
 
+/// The next expression or statement tag at or after `search`, closed or not: its kind and start.
+///
+/// It skips what [`next_tag_scan`] skips; an unterminated comment or raw
+/// section leaves no tag (`None`).
+pub(crate) open spec fn tag_start_scan(bytes: Seq<u8>, search: int) -> Option<(TagKind, int)>
+    decreases bytes.len() + 1 - search via tag_start_scan_decreases
+{
+    match first_opening(bytes, search) {
+        None => None,
+        Some(start) => {
+            let body = start + 2;
+            if opening_at(bytes, start) == Some(TagOpening::Comment) {
+                match first_occurrence(bytes, body, comment_close_bytes()) {
+                    None => None,
+                    Some(close) => tag_start_scan(bytes, close + 2),
+                }
+            } else if opening_at(bytes, start) == Some(TagOpening::Statement) {
+                match basic_tag_scan(bytes, body, raw_name_bytes()) {
+                    Some(after) => match raw_end_scan(bytes, after) {
+                        None => None,
+                        Some(end) => tag_start_scan(bytes, end),
+                    },
+                    None => Some((TagKind::Statement, start)),
+                }
+            } else {
+                Some((TagKind::Expression, start))
+            }
+        },
+    }
+}
+
+/// The bytes that close a tag of `kind`.
+pub(crate) open spec fn close_bytes(kind: TagKind) -> Seq<u8> {
+    match kind {
+        TagKind::Expression => expression_close_bytes(),
+        TagKind::Statement => statement_close_bytes(),
+    }
+}
+
 /// A closed string ends after its scan position, inside the buffer, just past the closing quote.
 pub(crate) proof fn lemma_string_close_bounds(bytes: Seq<u8>, quote: u8, index: int)
     requires
@@ -589,12 +631,60 @@ pub(crate) proof fn tag_end_scan_decreases(bytes: Seq<u8>, closing: Seq<u8>, ind
 /// Termination of [`next_tag_scan`]: a skipped comment or raw section ends after the scan position.
 #[via_fn]
 pub(crate) proof fn next_tag_scan_decreases(bytes: Seq<u8>, search: int) {
+    lemma_skipped_section_bounds(bytes, search);
+}
+
+/// A comment or raw section that opens at or after `search` ends after it, inside the buffer.
+pub(crate) proof fn lemma_skipped_section_bounds(bytes: Seq<u8>, search: int)
+    ensures
+        first_opening(bytes, search) matches Some(start) ==> {
+            &&& first_occurrence(bytes, start + 2, comment_close_bytes()) matches Some(close)
+                ==> search < close + 2 <= bytes.len()
+            &&& basic_tag_scan(bytes, start + 2, raw_name_bytes()) matches Some(after)
+                ==> raw_end_scan(bytes, after) matches Some(end) ==> search < end <= bytes.len()
+        },
+{
     lemma_first_opening_bounds(bytes, search);
     if let Some(start) = first_opening(bytes, search) {
         lemma_first_occurrence_bounds(bytes, start + 2, comment_close_bytes());
         lemma_basic_tag_scan_bounds(bytes, start + 2, raw_name_bytes());
         if let Some(after) = basic_tag_scan(bytes, start + 2, raw_name_bytes()) {
             lemma_raw_end_scan_bounds(bytes, after);
+        }
+    }
+}
+
+/// Termination of [`tag_start_scan`], as for [`next_tag_scan`].
+#[via_fn]
+pub(crate) proof fn tag_start_scan_decreases(bytes: Seq<u8>, search: int) {
+    lemma_skipped_section_bounds(bytes, search);
+}
+
+/// The next complete tag is the next tag that starts, if it closes; otherwise the scan ends.
+pub(crate) proof fn lemma_next_tag_is_the_started_tag(bytes: Seq<u8>, search: int)
+    ensures
+        next_tag_scan(bytes, search) == match tag_start_scan(bytes, search) {
+            None => None::<(TagKind, int, int)>,
+            Some((kind, start)) => match tag_end_scan(bytes, close_bytes(kind), start + 2, 0) {
+                None => None,
+                Some(close) => Some((kind, start, close + 2)),
+            },
+        },
+    decreases bytes.len() + 1 - search,
+{
+    lemma_skipped_section_bounds(bytes, search);
+    if let Some(start) = first_opening(bytes, search) {
+        let body = start + 2;
+        if opening_at(bytes, start) == Some(TagOpening::Comment) {
+            if let Some(close) = first_occurrence(bytes, body, comment_close_bytes()) {
+                lemma_next_tag_is_the_started_tag(bytes, close + 2);
+            }
+        } else if opening_at(bytes, start) == Some(TagOpening::Statement) {
+            if let Some(after) = basic_tag_scan(bytes, body, raw_name_bytes()) {
+                if let Some(end) = raw_end_scan(bytes, after) {
+                    lemma_next_tag_is_the_started_tag(bytes, end);
+                }
+            }
         }
     }
 }
@@ -1002,18 +1092,12 @@ pub(crate) fn raw_section_end(bytes: &[u8], from: usize) -> Option<usize> {
     }
 }
 
-/// Finds the next expression or statement tag at or after `position`.
+/// Finds where the next expression or statement tag at or after `position` starts, closed or not.
 ///
 /// Template text is skipped, and so are `{# comments #}` and `{% raw %}`
-/// sections (through their `{% endraw %}`). An unterminated comment, raw
-/// section, or tag ends the scan (`None`): MiniJinja's parser then rejects
-/// the remainder itself. Verified: the result is exactly `next_tag_scan`,
-/// the reference model of MiniJinja's lexer, so no tag MiniJinja would parse
-/// is skipped and none it treats as data is returned; a returned span starts
-/// at or after `position`, opens with `{{` (expressions) or `{%`
-/// (statements), closes with the matching `}}` or `%}`, holds both
-/// delimiters (`start + 4 <= end`), and ends inside the buffer, so a scan
-/// that resumes at `end` makes progress.
+/// sections (through their `{% endraw %}`); an unterminated one leaves no tag
+/// (`None`). Verified: the result is exactly `tag_start_scan`, it starts at or
+/// after `position`, and it holds the opening delimiter of its kind.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(found =>
     requires
@@ -1021,33 +1105,27 @@ pub(crate) fn raw_section_end(bytes: &[u8], from: usize) -> Option<usize> {
         position <= bytes.len(),
     ensures
         match found {
-            Some(span) => next_tag_scan(bytes@, position as int) == Some(
-                (span.kind, span.start as int, span.end as int),
+            Some((kind, start)) => tag_start_scan(bytes@, position as int) == Some(
+                (kind, start as int),
             ),
-            None => next_tag_scan(bytes@, position as int).is_none(),
+            None => tag_start_scan(bytes@, position as int).is_none(),
         },
-        found matches Some(span) ==> {
-            &&& position <= span.start
-            &&& span.start + 4 <= span.end <= bytes.len()
-            &&& match span.kind {
-                TagKind::Expression => {
-                    &&& opening_at(bytes@, span.start as int) == Some(TagOpening::Expression)
-                    &&& occurs_at(bytes@, span.end - 2, expression_close_bytes())
-                },
-                TagKind::Statement => {
-                    &&& opening_at(bytes@, span.start as int) == Some(TagOpening::Statement)
-                    &&& occurs_at(bytes@, span.end - 2, statement_close_bytes())
-                },
-            }
+        found matches Some((kind, start)) ==> {
+            &&& position <= start
+            &&& start + 2 <= bytes.len()
+            &&& opening_at(bytes@, start as int) == Some(match kind {
+                TagKind::Expression => TagOpening::Expression,
+                TagKind::Statement => TagOpening::Statement,
+            })
         },
 ))]
-pub(crate) fn next_tag(bytes: &[u8], position: usize) -> Option<TagSpan> {
+pub(crate) fn next_tag_start(bytes: &[u8], position: usize) -> Option<(TagKind, usize)> {
     let mut search = position;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             position <= search <= bytes.len(),
             scannable(bytes@),
-            next_tag_scan(bytes@, search as int) == next_tag_scan(bytes@, position as int),
+            tag_start_scan(bytes@, search as int) == tag_start_scan(bytes@, position as int),
         decreases bytes.len() - search,
     ))]
     loop {
@@ -1073,40 +1151,75 @@ pub(crate) fn next_tag(bytes: &[u8], position: usize) -> Option<TagSpan> {
                 proof! {
                     assert(raw@ =~= raw_name_bytes());
                 }
-                if let Some(after) = basic_tag_end(bytes, body_start, raw) {
-                    // Like MiniJinja, copy everything up to the matching `{% endraw %}`.
-                    search = raw_section_end(bytes, after)?;
-                } else {
-                    let statement_close = [b'%', b'}'];
-                    let close = find_tag_end(bytes, body_start, &statement_close)?;
-                    #[cfg(verus_keep_ghost)]
-                    proof! {
-                        assert(statement_close@ =~= statement_close_bytes());
-                        assert(bytes@.subrange(close as int, close + 2) =~= statement_close_bytes());
-                    }
-                    return Some(TagSpan {
-                        kind: TagKind::Statement,
-                        start,
-                        end: close + 2,
-                    });
-                }
+                let Some(after) = basic_tag_end(bytes, body_start, raw) else {
+                    return Some((TagKind::Statement, start));
+                };
+                // Like MiniJinja, copy everything up to the matching `{% endraw %}`.
+                search = raw_section_end(bytes, after)?;
             }
-            TagOpening::Expression => {
-                let expression_close = [b'}', b'}'];
-                let close = find_tag_end(bytes, body_start, &expression_close)?;
-                #[cfg(verus_keep_ghost)]
-                proof! {
-                    assert(expression_close@ =~= expression_close_bytes());
-                    assert(bytes@.subrange(close as int, close + 2) =~= expression_close_bytes());
-                }
-                return Some(TagSpan {
-                    kind: TagKind::Expression,
-                    start,
-                    end: close + 2,
-                });
-            }
+            TagOpening::Expression => return Some((TagKind::Expression, start)),
         }
     }
+}
+
+/// Finds the next complete expression or statement tag at or after `position`.
+///
+/// This is the tag that starts next ([`next_tag_start`]) with its closing
+/// delimiter ([`find_tag_end`]). An unterminated comment, raw section, or tag
+/// ends the scan (`None`): MiniJinja's parser then rejects the remainder
+/// itself. Verified: the result is exactly `next_tag_scan`, the reference
+/// model of MiniJinja's lexer, so no tag MiniJinja would parse is skipped and
+/// none it treats as data is returned; a returned span starts at or after
+/// `position`, opens with `{{` (expressions) or `{%` (statements), closes
+/// with the matching `}}` or `%}`, holds both delimiters
+/// (`start + 4 <= end`), and ends inside the buffer, so a scan that resumes
+/// at `end` makes progress.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(found =>
+    requires
+        scannable(bytes@),
+        position <= bytes.len(),
+    ensures
+        match found {
+            Some(span) => next_tag_scan(bytes@, position as int) == Some(
+                (span.kind, span.start as int, span.end as int),
+            ),
+            None => next_tag_scan(bytes@, position as int).is_none(),
+        },
+        found matches Some(span) ==> {
+            &&& position <= span.start
+            &&& span.start + 4 <= span.end <= bytes.len()
+            &&& occurs_at(bytes@, span.end - 2, close_bytes(span.kind))
+            &&& opening_at(bytes@, span.start as int) == Some(match span.kind {
+                TagKind::Expression => TagOpening::Expression,
+                TagKind::Statement => TagOpening::Statement,
+            })
+        },
+))]
+pub(crate) fn next_tag(bytes: &[u8], position: usize) -> Option<TagSpan> {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_next_tag_is_the_started_tag(bytes@, position as int);
+    }
+    let (kind, start) = next_tag_start(bytes, position)?;
+    let closing = match kind {
+        TagKind::Expression => [b'}', b'}'],
+        TagKind::Statement => [b'%', b'}'],
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(closing@ =~= close_bytes(kind));
+    }
+    let close = find_tag_end(bytes, start + 2, &closing)?;
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(bytes@.subrange(close as int, close + 2) =~= close_bytes(kind));
+    }
+    Some(TagSpan {
+        kind,
+        start,
+        end: close + 2,
+    })
 }
 
 /// Widths of the leading and trailing whitespace-control markers of a tag's inner text.
