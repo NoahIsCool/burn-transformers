@@ -349,3 +349,7 @@ impl<S: LayerState, T: LayerState> LayerState for (S, T) {
         self.1.truncate(lengths)
     }
 }
+
+#[cfg(all(test, feature = "flex"))]
+#[path = "layer_tests.rs"]
+mod tests;

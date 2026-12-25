@@ -102,29 +102,32 @@ impl<B: Backend> TokenLayer for Identity<B> {
 
 /// The attentions of an extended model are those of its blocks, in calls without a token too.
 ///
-/// The added layer shows a pattern of its own, which is not one of them.
+/// The added layers show patterns of their own, which are not among them at any depth.
 #[test]
 fn attentions_are_those_of_the_original_blocks() {
+    /// Requires `expected` from every call of a model.
+    fn assert_returns<M: CausalLanguageModel<B>>(model: &M, expected: &Returned) {
+        let actual = call_everything(model, &with_attentions());
+        for ((logits, attentions), (expected_logits, expected)) in actual.iter().zip(expected) {
+            assert!(max_gap(logits, expected_logits) < 1e-5);
+            assert_eq!(attentions.len(), expected.len());
+            for (actual, expected) in attentions.iter().zip(expected) {
+                assert_eq!(actual.0, expected.0);
+                assert!(max_gap(&actual.1, &expected.1) < 1e-5);
+            }
+        }
+    }
+    let place = Layer::decoder(0).residual_post();
     for variant in [LlamaVariant::Llama, LlamaVariant::Mistral] {
         let model = tiny_model(variant, 41);
         let expected = call_everything(&model, &with_attentions());
-        let empty = ExtendedModel::<B, _, Identity<B>>::new(model.clone());
-        let mut extended = empty.clone();
-        extended
-            .insert(Layer::decoder(0).residual_post(), Identity::NEW)
-            .unwrap();
-        for model in [empty, extended] {
-            let actual = call_everything(&model, &with_attentions());
-            for ((logits, attentions), (expected_logits, expected)) in actual.iter().zip(&expected)
-            {
-                assert!(max_gap(logits, expected_logits) < 1e-5);
-                assert_eq!(attentions.len(), expected.len());
-                for (actual, expected) in attentions.iter().zip(expected) {
-                    assert_eq!(actual.0, expected.0);
-                    assert!(max_gap(&actual.1, &expected.1) < 1e-5);
-                }
-            }
-        }
+        let mut extended = ExtendedModel::<B, _, Identity<B>>::new(model);
+        assert_returns(&extended, &expected);
+        extended.insert(place.clone(), Identity::NEW).unwrap();
+        assert_returns(&extended, &expected);
+        let mut nested = ExtendedModel::new(extended);
+        nested.insert(place.clone(), Identity::NEW).unwrap();
+        assert_returns(&nested, &expected);
     }
 }
 
@@ -316,9 +319,10 @@ fn a_layer_receives_the_activation_as_the_model_computed_it() {
     }
 }
 
-/// Gradients of a layer that divides by the length of its result.
 #[cfg(feature = "autodiff")]
 mod normalizing {
+    //! Gradients of a layer that divides by the length of its result.
+
     use burn::{backend::Autodiff, module::AutodiffModule};
 
     use super::*;
@@ -609,6 +613,39 @@ fn a_wrapper_cannot_hide_a_failed_attention() {
     let text = input(ints([[3, 17, 8, 25, 4], [12, 5, 30, 9, 6]]), None, None);
     let complete = original.forward(text, &options).unwrap();
     assert!(max_gap(&host(continued.logits), &host(complete.logits)) < 1e-5);
+}
+
+/// The layers hear of a rollback only when the cache can follow it and every row is long enough.
+#[test]
+fn a_refused_rollback_reaches_no_layer() {
+    // Mistral's ring has dropped what a return from five tokens to four would need.
+    for (variant, refused) in [
+        (LlamaVariant::Mistral, &[4, 4][..]),
+        (LlamaVariant::Llama, &[6, 5]),
+        (LlamaVariant::Llama, &[4]),
+    ] {
+        let mut model = ExtendedModel::new(tiny_model(variant, 47));
+        model
+            .insert(Layer::decoder(0).residual_post(), Counting::NEW)
+            .unwrap();
+        let cache = CacheConfig::new(2, 8).unwrap();
+        let mut state = model
+            .new_decode_state_for(cache, &Default::default())
+            .unwrap();
+        let prompt = ints([[3, 17, 8, 25, 11], [12, 5, 30, 9, 21]]);
+        let prompt = input(prompt, None, None);
+        model
+            .prefill(prompt, &mut state, &ForwardOptions::default())
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(state.lengths(), [5, 5]);
+            assert_eq!(state.layers(), [Count(vec![5, 5])]);
+            assert!(state.truncate(refused).is_err(), "{variant:?}: {refused:?}");
+        }
+        state.truncate(&[5, 0]).unwrap();
+        assert_eq!(state.lengths(), [5, 0]);
+        assert_eq!(state.layers(), [Count(vec![5, 0])]);
+    }
 }
 
 /// A state works only with the layers it was allocated for, also with none.

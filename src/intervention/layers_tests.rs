@@ -136,10 +136,22 @@ fn catalog() -> Vec<PointInfo> {
 
 /// Evaluates the block with its points and its replaceable computations.
 fn block(hidden: Tensor<Cpu, 3>, hooks: &mut Hooks<'_, Cpu>) -> Result<Tensor<Cpu, 3>> {
+    counted_block(hidden, hooks, &Cell::new(0))
+}
+
+/// Evaluates [`block`] and counts in `calls` how often its feed-forward runs.
+fn counted_block(
+    hidden: Tensor<Cpu, 3>,
+    hooks: &mut Hooks<'_, Cpu>,
+    calls: &Cell<usize>,
+) -> Result<Tensor<Cpu, 3>> {
     let hidden = hooks.apply(BLOCK.residual_pre(), hidden)?;
     let output = hooks.around(BLOCK.block(), hidden, |hidden, hooks| {
         let input = hooks.apply(BLOCK.mlp_input(), hidden.clone())?;
-        let output = hooks.around(BLOCK.mlp(), input, |input, _| Ok(input * 2.0))?;
+        let output = hooks.around(BLOCK.mlp(), input, |input, _| {
+            calls.set(calls.get() + 1);
+            Ok(input * 2.0)
+        })?;
         Ok(hidden + hooks.apply(BLOCK.mlp_output(), output)?)
     })?;
     hooks.apply(BLOCK.residual_post(), output)
@@ -242,6 +254,38 @@ fn layers_at_a_component_run_from_the_outermost_group() {
     assert_eq!(read(hooks.get(&result).unwrap()), [100.0; 2]);
 }
 
+/// The model's own part runs once in a wrapper, and not at all when a layer replaces it.
+#[test]
+fn a_replaced_computation_is_never_called() {
+    let calls = Cell::new(0);
+    let count = |layers: Vec<LayerSlot<Cpu>>| {
+        calls.set(0);
+        let result = Hooks::new().with_layers(group(layers), |hooks| {
+            hooks.run(catalog(), |hooks| {
+                counted_block(ones([1, 1, 2]), hooks, &calls)
+            })
+        });
+        (read(result.unwrap()), calls.get())
+    };
+    let replacing = |component| {
+        slot(added(0), Place::Replacing(component), |hidden, _| {
+            Ok(hidden * 5.0)
+        })
+    };
+    let wrapping = |index, component| {
+        slot(added(index), Place::Wrapping(component), |hidden, step| {
+            step.original(hidden)
+        })
+    };
+    // One plus twice one; the feed-forward or the whole block gives five times one instead.
+    assert_eq!(count(vec![identity(0)]), (vec![3.0; 2], 1));
+    assert_eq!(count(vec![wrapping(0, BLOCK.mlp())]), (vec![3.0; 2], 1));
+    assert_eq!(count(vec![replacing(BLOCK.mlp())]), (vec![6.0; 2], 0));
+    assert_eq!(count(vec![replacing(BLOCK.block())]), (vec![5.0; 2], 0));
+    let both = vec![replacing(BLOCK.mlp()), wrapping(1, BLOCK.mlp())];
+    assert_eq!(count(both), (vec![6.0; 2], 0));
+}
+
 /// Actions at a point see the model's activation, and actions at a layer's points the layer's.
 #[test]
 fn actions_apply_to_the_points_of_a_layer() {
@@ -262,6 +306,26 @@ fn actions_apply_to_the_points_of_a_layer() {
     // ((2 · 2) · 10 + 5) + 1, and the block adds its input of one.
     assert_eq!(read(hooks.get(&output).unwrap()), [46.0; 2]);
     assert_eq!(read(result), [47.0; 2]);
+}
+
+/// A point keeps the invariant that the model promises for it after every layer, as after an edit.
+#[test]
+fn a_layer_keeps_the_invariant_of_its_point() {
+    let point = BLOCK.mlp_output();
+    let shifting = |index, by: f32| {
+        slot(added(index), after(BLOCK.mlp_output()), move |hidden, _| {
+            Ok(hidden + by)
+        })
+    };
+    let layers = group(vec![shifting(0, -3.0), shifting(1, 2.0)]);
+    let output = Hooks::new().with_layers(layers, |hooks| {
+        hooks.run(catalog(), |hooks| {
+            let rectified = |states: Tensor<Cpu, 3>| Ok(states.clamp_min(0.0));
+            hooks.apply_constrained(point, ones([1, 1, 2]), rectified)
+        })
+    });
+    // One less three is rectified to zero before the second layer adds two.
+    assert_eq!(read(output.unwrap()), [2.0; 2]);
 }
 
 // Tokens.
@@ -730,6 +794,53 @@ fn points_of_an_encoder_layer_follow_the_encoder_text() {
     assert_eq!(read(hooks.get(&seen).unwrap()), [1.0, 0.0, 0.0, 0.0]);
 }
 
+/// An attention inside a layer gives back the keys of the attention around it.
+#[test]
+fn keys_return_after_an_attention_in_a_layer() {
+    let [around, inside] = [BLOCK, added(0)].map(|layer| layer.self_attention().pattern());
+    let keys = |positions: Vec<i64>| {
+        let positions = Tensor::<Cpu, 1, Int>::from_data(&positions[..], &Default::default());
+        KeyAxis::stored(positions.unsqueeze(), None)
+    };
+    let emitted = inside.clone();
+    let layer = listing(
+        added(0),
+        after(BLOCK.mlp_output()),
+        vec![inside.info()],
+        move |hidden, step| {
+            let pattern = Tensor::ones([1, 1, 1, 1], &Default::default());
+            step.hooks().with_keys(
+                || Ok(keys(vec![2])),
+                |hooks| hooks.apply(emitted.clone(), pattern),
+            )?;
+            Ok(hidden)
+        },
+    );
+    let mut hooks = Hooks::new();
+    let captures = [&around, &inside].map(|point| hooks.capture(point.clone()));
+    let points = || vec![BLOCK.mlp_output().info(), around.info()];
+    // The third token of a row reads a ring that holds its key before the two older ones.
+    let layout = || Ok(PassLayout::dense(1, &[2]));
+    hooks
+        .with_layers(group(vec![layer]), |hooks| {
+            hooks.run_pass(points, layout, |hooks| {
+                hooks.with_keys(
+                    || Ok(keys(vec![2, 0, 1])),
+                    |hooks| {
+                        hooks.apply(BLOCK.mlp_output(), ones([1, 1, 2]))?;
+                        let pattern = [[[[0.5, 0.125, 0.375]]]];
+                        let pattern = Tensor::from_data(pattern, &Default::default());
+                        hooks.apply(around.clone(), pattern)
+                    },
+                )
+            })
+        })
+        .unwrap();
+    let [around, inside] = captures.map(|capture| read(hooks.get(&capture).unwrap()));
+    assert_eq!(around, [0.125, 0.375, 0.5]);
+    assert_eq!(inside, [0.0, 0.0, 1.0]);
+}
+
 /// A layer that emits a point without listing it hears of that, also when nobody reads the point.
 #[test]
 fn a_layer_lists_the_points_that_it_emits() {
@@ -1071,4 +1182,10 @@ fn calls_without_a_token_run_no_layer() {
         })
         .unwrap();
     assert_eq!(*columns.borrow(), [(2, 3)]);
+    // They count for the layers alone too, where no action would notice.
+    let beyond = Hooks::new().run_passes(catalog(), SequencePlan::new(3), |hooks| {
+        hooks.with_layers(idle(), |hooks| hooks.skip_columns(4))
+    });
+    let error = message(beyond);
+    assert!(error.contains("exceeds the planned 3"), "{error}");
 }

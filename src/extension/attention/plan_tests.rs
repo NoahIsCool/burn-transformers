@@ -111,12 +111,21 @@ fn a_wider_window_is_refused() {
 /// What one step of a random history does to three rows.
 #[derive(Clone, Debug)]
 enum Event {
-    /// A pass whose slots hold a token where the flag is set.
-    Pass(Vec<[bool; 3]>),
-    /// A return of every row by some tokens.
-    Back([usize; 3]),
+    /// A pass.
+    Pass(
+        /// Which of the three rows hold a token, for every slot.
+        Vec<[bool; 3]>,
+    ),
+    /// A return to an earlier length.
+    Back(
+        /// How many of its latest tokens every row gives up, if it has as many.
+        [usize; 3],
+    ),
     /// New places for the rows.
-    Reorder([usize; 3]),
+    Reorder(
+        /// Which row each row continues.
+        [usize; 3],
+    ),
 }
 
 /// Draws a step.

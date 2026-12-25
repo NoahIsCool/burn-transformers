@@ -72,30 +72,37 @@ fn an_inserted_layer_equals_an_edit() {
 }
 
 /// A wrapper changes the input and the output of the computation that it runs.
+///
+/// Both families normalize the output of a branch, inside the wrapped computation.
 #[test]
 fn a_wrapped_computation_equals_edits_of_its_input_and_output() {
-    let tokens = ints([[3, 17, 8, 25], [12, 5, 30, 9]]);
-    let layer = Layer::decoder(1);
-    for (component, input, output) in [
-        (layer.mlp(), layer.mlp_input(), layer.mlp_output()),
-        (
-            layer.attention(),
-            layer.attention_input(),
-            layer.attention_output(),
-        ),
-    ] {
-        let mut model = extend(LlamaVariant::Olmo2, 3);
-        model.wrap(component, around(5)).unwrap();
-        let Probe::Around(wrapper) = &model.layers()[0] else {
-            unreachable!("the layer that was added");
-        };
-        let mut hooks = Hooks::new();
-        hooks.edit(input, |hidden| hidden * wrapper.scale.val().unsqueeze());
-        hooks.edit(output, |hidden| hidden + wrapper.bias.val().unsqueeze());
-        let expected = hooked_logits(model.model(), tokens.clone(), &mut hooks);
-        let actual = logits(&model, tokens.clone());
-        assert!(max_gap(&actual, &expected) < 1e-6, "{component}");
+    /// Compares a wrapper with edits, at the MLP and at the attention of a block.
+    fn assert_equal<M: HookedCausalLanguageModel<B> + ModuleDisplay>(original: &M) {
+        let tokens = ints([[3, 17, 8, 25], [12, 5, 30, 9]]);
+        let layer = Layer::decoder(1);
+        for (component, input, output) in [
+            (layer.mlp(), layer.mlp_input(), layer.mlp_output()),
+            (
+                layer.attention(),
+                layer.attention_input(),
+                layer.attention_output(),
+            ),
+        ] {
+            let mut model = ExtendedModel::new(original.clone());
+            model.wrap(component, around(5)).unwrap();
+            let Probe::Around(wrapper) = &model.layers()[0] else {
+                unreachable!("the layer that was added");
+            };
+            let mut hooks = Hooks::new();
+            hooks.edit(input, |hidden| hidden * wrapper.scale.val().unsqueeze());
+            hooks.edit(output, |hidden| hidden + wrapper.bias.val().unsqueeze());
+            let expected = hooked_logits(original, tokens.clone(), &mut hooks);
+            let gap = max_gap(&logits(&model, tokens.clone()), &expected);
+            assert!(gap < 1e-6, "{component}: {gap:e}");
+        }
     }
+    assert_equal(&tiny_model(LlamaVariant::Olmo2, 3));
+    assert_equal(&gemma::tiny_model(GemmaVariant::Gemma2, 3));
 }
 
 /// A replacement computes from the component's input, and nothing else of the component runs.
@@ -311,29 +318,45 @@ fn generation_conforms() {
 }
 
 /// The stages of an extended model add up to its stateless pass.
+///
+/// A recurrence runs in every stage, so each of them has to know the padding of the text,
+/// in front as well as behind.
 #[test]
 fn stages_run_the_layers_of_their_blocks() {
     let mut model = extend(LlamaVariant::Llama, 12);
-    model
-        .insert(Stack::Decoder.embedding(), low_rank(3))
-        .unwrap();
+    let place = Stack::Decoder.embedding();
+    let edited = model.insert(place.clone(), low_rank(3)).unwrap();
+    let traced = model.insert(place, trace(4)).unwrap();
+    assert!(model.layer(edited).is_some());
     add_everywhere(&mut model);
-    let tokens = input(
-        ints([[0, 17, 8, 25], [12, 5, 30, 9]]),
-        Some(mask([[false, true, true, true], [true; 4]])),
-        None,
-    );
     let options = ForwardOptions {
         hidden_states: true,
         ..ForwardOptions::default()
     };
-    let complete = model.forward(tokens.clone(), &options).unwrap();
-    let state = model.embed(tokens).unwrap();
-    let state = model.run_layers(state, 0..1).unwrap();
-    let state = model.run_layers(state, 1..model.num_layers()).unwrap();
-    let state = model.normalize(state).unwrap();
-    let expected = complete.final_hidden_state.unwrap();
-    assert!(max_gap(&host(state.hidden), &host(expected)) < 1e-6);
+    for valid in [
+        [[false, true, true, true], [true; 4]],
+        [[true, true, false, false], [true; 4]],
+    ] {
+        let tokens = input(
+            ints([[3, 17, 8, 25], [12, 5, 30, 9]]),
+            Some(mask(valid)),
+            None,
+        );
+        let mut hooks = Hooks::new();
+        let embedded = hooks.capture(traced.output());
+        let complete = model
+            .forward_with_hooks(tokens.clone(), &options, &mut hooks)
+            .unwrap();
+        // The library zeroes the result of a layer at padding, so all entries are defined.
+        let state = model.embed(tokens).unwrap();
+        let embedded = host(hooks.get(&embedded).unwrap());
+        assert!(max_gap(&host(state.hidden.clone()), &embedded) < 1e-6);
+        let state = model.run_layers(state, 0..1).unwrap();
+        let state = model.run_layers(state, 1..model.num_layers()).unwrap();
+        let state = model.normalize(state).unwrap();
+        let expected = host(complete.final_hidden_state.unwrap());
+        assert!(max_gap(&host(state.hidden), &expected) < 1e-6);
+    }
 }
 
 // Tokens as a layer sees them.
@@ -497,7 +520,7 @@ fn a_state_belongs_to_its_layers() {
 
 // Precision, parameters, and training.
 
-/// A layer computes in the type of its parameters, whatever the model's is.
+/// A layer computes in the type of its first parameter, whatever the model's is.
 #[test]
 fn a_layer_keeps_its_own_precision() {
     /// Requires its input in double precision and returns it.
@@ -505,6 +528,8 @@ fn a_layer_keeps_its_own_precision() {
     struct Double<B: Backend> {
         /// A double-precision parameter.
         weight: Param<Tensor<B, 1>>,
+        /// A parameter in half precision, which decides nothing.
+        rest: Param<Tensor<B, 1>>,
     }
     impl<B: Backend> TokenLayer for Double<B> {
         /// Any backend.
@@ -517,6 +542,7 @@ fn a_layer_keeps_its_own_precision() {
             step: &mut LayerStep<'_, '_, B>,
         ) -> Result<Tensor<B, 3>> {
             assert_eq!(hidden.dtype(), DType::F64);
+            assert_eq!(self.rest.val().dtype(), DType::F16);
             let output = step.original(hidden * self.weight.val().unsqueeze())?;
             assert_eq!(output.dtype(), DType::F64);
             Ok(output)
@@ -524,9 +550,13 @@ fn a_layer_keeps_its_own_precision() {
     }
     let tokens = ints([[3, 17, 8]]);
     let mut model = ExtendedModel::new(tiny_model(LlamaVariant::Llama, 16));
-    let one = Tensor::<B, 1>::ones([1], &Default::default()).cast(DType::F64);
+    let one = |dtype: DType| {
+        let one = Tensor::<B, 1>::ones([1], &Default::default());
+        Param::from_tensor(one.cast(dtype))
+    };
     let layer = Double {
-        weight: Param::from_tensor(one),
+        weight: one(DType::F64),
+        rest: one(DType::F16),
     };
     model.wrap(Layer::decoder(1).mlp(), layer).unwrap();
     assert_eq!(
@@ -536,13 +566,18 @@ fn a_layer_keeps_its_own_precision() {
 }
 
 /// A recurrent layer continues its state in the type of its parameters, whatever that is.
+///
+/// A cached pass may hand the layer a state that differs in the last F32 bit, which can
+/// round to the next 16-bit number, so the tolerance is a few of its steps.
 #[test]
 fn a_state_has_the_precision_of_its_layer() {
     let options = ForwardOptions {
         logits: crate::LogitsSelection::All,
         ..ForwardOptions::default()
     };
-    for (dtype, tolerance) in [(DType::F16, 5e-3), (DType::BF16, 5e-2), (DType::F64, 2e-5)] {
+    for dtype in [DType::F16, DType::BF16, DType::F64] {
+        let step = dtype.finfo().unwrap().epsilon as f32;
+        let tolerance = (4.0 * step).max(1e-5);
         let mut model = extend(LlamaVariant::Llama, 26);
         let gain = values::<B, 1>(1, [WIDTH]).val().cast(dtype);
         let layer = Probe::Trace(Trace {
@@ -566,6 +601,29 @@ fn a_state_has_the_precision_of_its_layer() {
         let cached = [host(prompt.logits), host(rest.logits)].concat();
         let gap = max_gap(&cached, &host(complete.logits));
         assert!(gap < tolerance, "{dtype:?}: {gap}");
+    }
+}
+
+/// Whatever copies or maps an extended model keeps the layers at their places.
+#[test]
+fn copies_of_a_model_keep_its_layers() {
+    let device = Default::default();
+    let tokens = ints([[3, 17, 8, 25]]);
+    let mut model = extend(LlamaVariant::Llama, 28);
+    let added = add_everywhere(&mut model);
+    let places = HookedModel::added_layers(&model);
+    let expected = logits(&model, tokens.clone());
+    for copy in [
+        model.clone().map_model(Module::no_grad),
+        model.clone().no_grad(),
+        model.clone().fork(&device),
+        model.clone().to_device(&device),
+    ] {
+        assert_eq!(HookedModel::added_layers(&copy), places);
+        for layer in &added {
+            assert!(copy.layer(*layer).is_some(), "{layer}");
+        }
+        assert!(max_gap(&logits(&copy, tokens.clone()), &expected) < 1e-5);
     }
 }
 
@@ -687,8 +745,12 @@ enum Fault {
     Skips,
     /// Runs the original computation on fewer tokens.
     ShortensOriginal,
-    /// Emits a point of the model instead of its own.
+    /// Lists a point of the model instead of its own.
     BorrowsPoint,
+    /// Lists a point twice.
+    RepeatsPoint,
+    /// Lists its result, which the library adds itself.
+    ListsOutput,
 }
 
 /// A layer with one fault.
@@ -715,10 +777,12 @@ impl<B: Backend> TokenLayer for Faulty<B> {
     /// Any backend.
     type Backend = B;
 
-    /// Lists a point of the model for the last fault.
-    fn activation_points(&self, _layer: Layer) -> Vec<PointInfo> {
+    /// Lists what the last three faults list.
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         match self.fault {
             Fault::BorrowsPoint => vec![Layer::decoder(0).mlp_output().info()],
+            Fault::RepeatsPoint => vec![latents(layer).info(); 2],
+            Fault::ListsOutput => vec![layer.output().info()],
             _ => Vec::new(),
         }
     }
@@ -738,7 +802,7 @@ impl<B: Backend> TokenLayer for Faulty<B> {
                 step.original(once)
             }
             Fault::ShortensOriginal => step.original(hidden.narrow(1, 0, tokens - 1)),
-            Fault::Skips | Fault::BorrowsPoint => Ok(hidden),
+            _ => Ok(hidden),
         }
     }
 }
@@ -795,14 +859,72 @@ fn only_a_wrapper_has_an_original() {
     }
 }
 
-/// A layer's points must carry its own address, so that two layers never share one.
+/// A layer's points must carry its own address and be different from each other, so that
+/// every name stands for one activation.
 #[test]
 fn points_must_belong_to_the_layer() {
     let mut model = ExtendedModel::new(tiny_model(LlamaVariant::Llama, 24));
-    let borrowed = Faulty::new(Fault::BorrowsPoint);
-    let refused = error(model.insert(Layer::decoder(1).mlp_output(), borrowed));
-    assert!(refused.contains("decoder.added.0"), "{refused}");
-    assert!(HookedModel::added_layers(&model).is_empty());
+    for (fault, expected) in [
+        (Fault::BorrowsPoint, "decoder.added.0"),
+        (Fault::RepeatsPoint, "decoder.added.0.latents"),
+        (Fault::ListsOutput, "decoder.added.0.output"),
+    ] {
+        let place = Layer::decoder(1).mlp_output();
+        let refused = error(model.insert(place, Faulty::new(fault)));
+        assert!(refused.contains(expected), "{fault:?}: {refused}");
+        assert!(HookedModel::added_layers(&model).is_empty());
+    }
+}
+
+/// The catalog lists a wrapper's own points behind those of the computation that it runs.
+#[test]
+fn a_wrappers_points_follow_the_computation_in_the_catalog() {
+    /// Emits a point before it runs the original computation.
+    #[derive(Module, Debug)]
+    struct Early<B: Backend> {
+        /// Keeps the backend; the layer has no parameters.
+        backend: core::marker::PhantomData<B>,
+    }
+    impl<B: Backend> TokenLayer for Early<B> {
+        /// Any backend.
+        type Backend = B;
+
+        /// Lists the input that the layer shows.
+        fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+            vec![latents(layer).info()]
+        }
+
+        /// Shows its input and runs the computation.
+        fn forward(
+            &self,
+            hidden: Tensor<B, 3>,
+            step: &mut LayerStep<'_, '_, B>,
+        ) -> Result<Tensor<B, 3>> {
+            let hidden = step.apply(latents(step.layer()), hidden)?;
+            step.original(hidden)
+        }
+    }
+    let mlp = Layer::decoder(1).mlp();
+    let mut model = ExtendedModel::new(tiny_model(LlamaVariant::Llama, 29));
+    let early = Early {
+        backend: core::marker::PhantomData,
+    };
+    let layer = model.wrap(mlp, early).unwrap();
+    let names = |points: &[PointInfo]| {
+        let names = points.iter().map(|point| point.name.clone());
+        names.collect::<Vec<_>>()
+    };
+    let catalog = names(&HookedModel::activation_points(&model).unwrap());
+    let place = |point: &PointInfo| catalog.iter().position(|name| *name == point.name);
+    let inside = place(&Layer::decoder(1).mlp_activation().info()).unwrap();
+    let [early, output, result] = [
+        latents(layer).info(),
+        layer.output().info(),
+        mlp.output().info(),
+    ]
+    .map(|point| place(&point).unwrap());
+    assert!(inside < early);
+    assert_eq!([output, result], [early + 1, early + 2]);
 }
 
 /// Parts, addresses, and mutable access lead to the same layers.
@@ -819,6 +941,15 @@ fn layers_are_found_by_address() {
         added
     );
     assert_eq!(places[2].place, Place::Wrapping(Layer::decoder(1).mlp()));
+
+    // Addresses go on counting in a model around this one, which holds only its own layers.
+    let mut nested = ExtendedModel::<B, _, Probe<B>>::new(model.clone());
+    let place = Layer::decoder(0).residual_post();
+    let outer = nested.insert(place, around(7)).unwrap();
+    assert!(matches!(nested.layer(outer), Some(Probe::Around(_))));
+    assert!(added.iter().all(|&layer| nested.layer(layer).is_none()));
+    assert!(nested.model().layer(outer).is_none());
+
     let (original, layers) = model.into_parts();
     assert_eq!(layers.len(), 6);
     assert!(HookedModel::added_layers(&original).is_empty());

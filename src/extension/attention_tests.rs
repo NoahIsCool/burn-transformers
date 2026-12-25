@@ -15,7 +15,7 @@ use proptest::{prelude::*, sample::Index};
 
 use super::*;
 use crate::{
-    DecodeInput, ForwardOptions, LogitsSelection,
+    CausalLmInput, DecodeInput, ForwardOptions, LogitsSelection,
     architecture::{CausalLanguageModel, DecodeState, HookedModel, StagedModel},
     attention::GroupedQueryAttentionConfig,
     experiment::{AttentionPolicy, HiddenTransform, RotaryAttention},
@@ -238,6 +238,36 @@ fn copies_compute_in_half_precision() {
     }
 }
 
+/// OLMo 2 rotates in F32 and rounds once, which a copy with F16 parameters has to ask for.
+#[test]
+fn the_rotation_has_a_type_of_its_own() {
+    /// Captures the rotated queries at `point`.
+    fn queries<M>(model: &M, point: Point<4>) -> Vec<f32>
+    where
+        M: HookedModel<B, Input = CausalLmInput<B>>,
+    {
+        let mut hooks = Hooks::new();
+        let queries = hooks.capture(point);
+        let text = input(ints(TOKENS), None, None);
+        model
+            .forward_with_hooks(text, &all_tokens(), &mut hooks)
+            .unwrap();
+        host(hooks.get(&queries).unwrap().cast(DType::F32))
+    }
+    let model = tiny_model(LlamaVariant::Olmo2, 62).map(&mut Cast(DType::F16));
+    let attention = Layer::decoder(0).attention();
+    let expected = queries(&model, Layer::decoder(0).self_attention().query());
+    let copied = |rotation| {
+        let mut copy = copied(&model, 0);
+        copy.attention.rotary_dtype = rotation;
+        let mut copies = ExtendedModel::new(model.clone());
+        let address = copies.replace(attention, copy).unwrap();
+        queries(&copies, address.self_attention().query())
+    };
+    assert_eq!(copied(Some(FloatDType::F32)), expected);
+    assert_ne!(copied(None), expected, "F16 rounds the angles as well");
+}
+
 /// Gemma's attentions can be copied too: Gemma 2 caps its scores, and Gemma 3 rotates by layer.
 #[test]
 fn copies_compute_gemma_passes() {
@@ -407,12 +437,23 @@ fn copies_follow_the_policies_of_a_stage() {
 /// One call of a generation with two rows.
 #[derive(Clone, Debug)]
 enum Call {
-    /// Columns of new tokens, `None` where a row has none, and positions of the caller's own.
-    Pass([Vec<Option<i64>>; 2], Option<Vec<i64>>),
-    /// Which row each row continues.
-    Reorder([usize; 2]),
-    /// How many of its latest tokens every row forgets, if it has as many.
-    Forget([usize; 2]),
+    /// A pass.
+    Pass(
+        /// The columns of new tokens, `None` where a row has none.
+        [Vec<Option<i64>>; 2],
+        /// Positions of the caller's own, row after row, if there are any.
+        Option<Vec<i64>>,
+    ),
+    /// New places for the rows.
+    Reorder(
+        /// Which row each row continues.
+        [usize; 2],
+    ),
+    /// A return to an earlier length.
+    Forget(
+        /// How many of its latest tokens every row forgets, if it has as many.
+        [usize; 2],
+    ),
     /// Both rows start anew.
     Reset,
 }
@@ -950,6 +991,31 @@ fn a_state_needs_one_entry_per_row() {
     state.reorder(&[1, 1]).unwrap();
 }
 
+/// The type of the keys stays for a generation, and a reset ends it.
+#[test]
+fn a_reset_state_takes_keys_of_another_type() {
+    let model = tiny_model(LlamaVariant::Llama, 77);
+    let layer = copied(&model, 1).attention;
+    let mut copies: Alone = ExtendedModel::new(model);
+    copies
+        .replace(Layer::decoder(1).attention(), layer)
+        .unwrap();
+    let cache = CacheConfig::new(2, 8).unwrap();
+    let mut state = copies
+        .new_decode_state_for(cache, &Default::default())
+        .unwrap();
+    let prompt = || input(ints(TOKENS), None, None);
+    copies.prefill(prompt(), &mut state, &all_tokens()).unwrap();
+    for layer in copies.layers_mut() {
+        *layer = layer.clone().map(&mut Cast(DType::F16));
+    }
+    let step = DecodeInput::new(ints([[1], [2]]));
+    let message = error(copies.decode(step, &mut state, &all_tokens()));
+    assert!(message.contains("as in the passes before"), "{message}");
+    state.reset().unwrap();
+    copies.prefill(prompt(), &mut state, &all_tokens()).unwrap();
+}
+
 /// A row goes back as far as its next token still finds its window, and all rows or none do.
 #[test]
 fn a_window_limits_the_way_back() {
@@ -989,9 +1055,10 @@ fn a_window_limits_the_way_back() {
     assert!(max_gap(&restarted[..VOCABULARY], &first[..VOCABULARY]) < 1e-5);
 }
 
-/// Copies learn like any other layer, and gradients pass through their states.
 #[cfg(feature = "autodiff")]
 mod training {
+    //! Copies learn like any other layer, and gradients pass through their states.
+
     use burn::{
         backend::Autodiff,
         module::{AutodiffModule, Module},
@@ -999,7 +1066,7 @@ mod training {
     };
 
     use super::*;
-    use crate::{CausalLmInput, models::shared::hook_conformance::assert_cached_gradients_conform};
+    use crate::models::shared::hook_conformance::assert_cached_gradients_conform;
 
     /// The differentiable backend.
     type Ad = Autodiff<B>;

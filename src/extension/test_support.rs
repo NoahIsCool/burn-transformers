@@ -8,7 +8,7 @@ use burn::{
 use super::{ExtendedModel, LayerState, LayerStep, SequenceLayer};
 use crate::{
     ForwardOptions, Result,
-    architecture::{CausalLanguageModel, HookedCausalLanguageModel},
+    architecture::{CausalLanguageModel, HookedCausalLanguageModel, tensor_bool_values},
     cache::CacheConfig,
     intervention::{Axis, Hooks, Layer, Point, PointInfo, Stack},
     models::{
@@ -29,11 +29,20 @@ pub(super) const WIDTH: usize = 16;
 #[derive(Module, Debug)]
 pub(super) enum Probe<B: Backend> {
     /// `h + W(R h)` through three latent channels, which are a point of the layer.
-    LowRank(LowRank<B>),
+    LowRank(
+        /// The two matrices.
+        LowRank<B>,
+    ),
     /// Runs the wrapped computation on a scaled input and adds a bias to its result.
-    Around(Around<B>),
+    Around(
+        /// The scale and the bias.
+        Around<B>,
+    ),
     /// Adds an exponential average of the row's earlier states.
-    Trace(Trace<B>),
+    Trace(
+        /// The weight of the average.
+        Trace<B>,
+    ),
 }
 
 /// Parameters of a low-rank edit.
@@ -204,6 +213,83 @@ fn trace_average<B: Backend>(
         state.0 = average;
     }
     Tensor::cat(averages, 1)
+}
+
+/// Numbers of tokens, one per row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Count(
+    /// The numbers.
+    pub(super) Vec<usize>,
+);
+
+impl LayerState for Count {
+    /// Starts every row anew.
+    fn reset(&mut self) -> Result<()> {
+        self.0.fill(0);
+        Ok(())
+    }
+
+    /// Moves the numbers.
+    fn reorder(&mut self, rows: &[usize]) -> Result<()> {
+        self.0 = rows.iter().map(|&row| self.0[row]).collect();
+        Ok(())
+    }
+
+    /// Goes back, and panics for lengths that the library should have refused.
+    fn truncate(&mut self, lengths: &[usize]) -> Result<()> {
+        assert_eq!(lengths.len(), self.0.len(), "one length per row");
+        for (count, &length) in self.0.iter_mut().zip(lengths) {
+            assert!(length <= *count, "no row has {length} tokens");
+            *count = length;
+        }
+        Ok(())
+    }
+}
+
+/// Returns its input and counts the tokens of every row in cached passes.
+#[derive(Module, Debug)]
+pub(super) struct Counting<B: Backend> {
+    /// Keeps the backend; the layer has no parameters.
+    backend: core::marker::PhantomData<B>,
+}
+
+impl<B: Backend> Counting<B> {
+    /// The only value.
+    pub(super) const NEW: Self = Self {
+        backend: core::marker::PhantomData,
+    };
+}
+
+impl<B: Backend> SequenceLayer for Counting<B> {
+    /// Any backend.
+    type Backend = B;
+    /// The numbers so far.
+    type State = Count;
+
+    /// Starts at zero.
+    fn new_state(&self, cache: &CacheConfig, _device: &B::Device) -> Result<Count> {
+        Ok(Count(vec![0; cache.sequence_count()]))
+    }
+
+    /// Adds the tokens of the pass.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        state: Option<&mut Count>,
+        step: &mut LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let [rows, slots, _] = hidden.dims();
+        let valid = match step.valid() {
+            Some(valid) => tensor_bool_values(valid.clone(), "tokens to count")?,
+            None => vec![true; rows * slots],
+        };
+        if let Some(Count(counts)) = state {
+            for (count, row) in counts.iter_mut().zip(valid.chunks(slots)) {
+                *count += row.iter().filter(|&&token| token).count();
+            }
+        }
+        Ok(hidden)
+    }
 }
 
 // Texts and helpers.

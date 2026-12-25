@@ -285,9 +285,10 @@ fn pending_parameters_are_drawn_once() {
 
 // Training.
 
-/// Copied weights train like independent weights of the same values.
 #[cfg(feature = "autodiff")]
 mod training {
+    //! Copied weights train like independent weights of the same values.
+
     use burn::{
         backend::Autodiff,
         module::{AutodiffModule, ModuleMapper},
