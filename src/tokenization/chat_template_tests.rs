@@ -1053,8 +1053,9 @@ fn typed(kind: Type, depth: u32) -> BoxedStrategy<String> {
             (sequence(), small(), small())
                 .prop_map(|(operand, start, stop)| format!("{}[{start}:{stop}]", atom(operand)))
                 .boxed(),
+            // MiniJinja miscounts the items of a reversed empty list, or panics.
             sequence()
-                .prop_map(|operand| format!("{}[::-1]", atom(operand)))
+                .prop_map(|operand| format!("({} or [1])[::-1]", atom(operand)))
                 .boxed(),
             sequence()
                 .prop_map(|operand| format!("{} | list", atom(operand)))
@@ -1150,10 +1151,16 @@ fn typed(kind: Type, depth: u32) -> BoxedStrategy<String> {
     pick(options)
 }
 
+/// An empty block, which makes the guard check a value's nesting at every place.
+///
+/// Its analysis of where values can nest does not follow blocks (see
+/// `guard::values`), so it then treats every place alike.
+const CHECKED: &str = "{% block checked %}{% endblock %}";
+
 /// Strategy for a template of one to four lines, each a statement or expression tag.
 ///
 /// Every line holds one construct, so a failing line has the same number with
-/// and without the guard.
+/// and without the guard. Half of the templates open with [`CHECKED`].
 fn typed_template() -> impl Strategy<Value = String> {
     let any = || {
         pick(vec![
@@ -1165,11 +1172,39 @@ fn typed_template() -> impl Strategy<Value = String> {
         ])
     };
     let line = pick(vec![
+        any()
+            .prop_map(|value| format!("{{% block b %}}{{{{ {value} }}}}{{% endblock %}}"))
+            .boxed(),
+        (any(), any())
+            .prop_map(|(argument, value)| {
+                format!(
+                    "{{% macro mc(p) %}}<{{{{ caller(p) }}}}>{{% endmacro %}}{{% call(z) mc({argument}) %}}{{{{ z }}}}{{{{ {value} }}}}{{% endcall %}}"
+                )
+            })
+            .boxed(),
+        typed(Type::Sequence, 2)
+            .prop_map(|items| {
+                format!(
+                    "{{% for i in ({items}) recursive %}}{{% if i is sequence and i is not string and i is not mapping %}}({{{{ loop(i) }}}}){{% else %}}{{{{ loop.depth }}}}{{{{ i }}}}{{% endif %}}{{% endfor %}}"
+                )
+            })
+            .boxed(),
+        // MiniJinja gives a macro the variables that its expressions read, not
+        // the namespace that it only assigns to.
+        any()
+            .prop_map(|value| {
+                format!(
+                    "{{% macro md(p) %}}{{% if q.v == 0 %}}{{% set q.v = p %}}{{% endif %}}{{% endmacro %}}{{% set q = namespace(v=0) %}}{{% do md({value}) %}}{{{{ q.v }}}}"
+                )
+            })
+            .boxed(),
         any().prop_map(|value| format!("{{{{ {value} }}}}")).boxed(),
         any().prop_map(|value| format!("{{% set y = {value} %}}{{{{ y }}}}")).boxed(),
         (typed(Type::Sequence, 2), typed(Type::Boolean, 1))
             .prop_map(|(items, test)| {
-                format!("{{% for i in ({items}) if {test} %}}{{{{ i }}}},{{% endfor %}}")
+                format!(
+                    "{{% for i in ({items}) if {test} %}}{{{{ i }}}},{{% else %}}-{{% endfor %}}"
+                )
             })
             .boxed(),
         (typed(Type::Boolean, 2), any())
@@ -1206,7 +1241,9 @@ fn typed_template() -> impl Strategy<Value = String> {
             })
             .boxed(),
     ]);
-    prop::collection::vec(line, 1..=4).prop_map(|lines| lines.join("\n"))
+    let opening = prop::sample::select(vec!["", CHECKED]);
+    (opening, prop::collection::vec(line, 1..=4))
+        .prop_map(|(opening, lines)| format!("{opening}{}", lines.join("\n")))
 }
 
 proptest! {
@@ -1223,9 +1260,11 @@ proptest! {
     fn typed_templates_match_minijinja(source in typed_template()) {
         let context = json!({"x": 3, "s": "q", "l": [1, 2, 3], "m": {"a": 1, "b": [1, 2]}});
         let guarded = render_template(&source, &context, Some(0));
-        // Plain MiniJinja panics on `n is divisibleby 0`; the sandbox reports an error.
+        // Plain MiniJinja panics on `n is divisibleby 0`, which the sandbox reports as an
+        // error, and on some slices of text with a negative step, which are empty.
         let Ok(plain) = std::panic::catch_unwind(|| render_unguarded(&source, &context)) else {
-            prop_assert!(guarded.is_err(), "{}: plain MiniJinja panicked", source);
+            let sliced = source.contains(":-");
+            prop_assert!(guarded.is_err() || sliced, "{}: plain MiniJinja panicked", source);
             return Ok(());
         };
         match (&guarded, &plain) {
@@ -1242,7 +1281,7 @@ proptest! {
     }
 }
 
-/// Representative template idioms render identically with and without the guard.
+/// Representative template idioms render identically with and without the guard and its checks.
 #[test]
 fn official_template_idioms_render_like_minijinja() {
     let context = json!({
@@ -1269,5 +1308,8 @@ fn official_template_idioms_render_like_minijinja() {
         let plain = render_unguarded(source, &context)
             .unwrap_or_else(|error| panic!("{source}: {error:#}"));
         assert_eq!(guarded, plain, "{source}");
+        let checked = render_template(&format!("{CHECKED}{source}"), &context, Some(0))
+            .unwrap_or_else(|error| panic!("{source}: {error:#}"));
+        assert_eq!(checked, plain, "{source}");
     }
 }

@@ -35,13 +35,24 @@
 //!    bounds the rendered prompt and every value built by `+`, `~`, `*`,
 //!    printing, and the size-controlled builtins (findings CHAT-1..3, fixed),
 //!    so the growth fragments below use large counts.
+//! 7. **Native stack.** Everything runs on a thread with [`RENDER_STACK`]
+//!    bytes of stack, half of what Rust gives a spawned thread. MiniJinja
+//!    parses, compiles, prints, compares, and drops by native recursion, and an
+//!    overflow aborts the process, which `catch_unwind` cannot stop. The
+//!    renderer refuses constructs and values that nest too deeply, so the
+//!    generator repeats every nesting construct ([`NESTINGS`]) up to 2,047
+//!    times and builds nested values in loops (finding CHAT-8, fixed).
+//!    MiniJinja's jumps, captures, and macros can also run something else than
+//!    the template says, which no limit on its text sees, so the generator puts
+//!    statements inside each other ([`STATEMENTS`]) with `loop(...)`, `break`,
+//!    `caller`, and stores in them (findings CHAT-14 and CHAT-15, fixed).
 //!
 //! Hangs and memory blow-ups beyond these limits surface as libFuzzer timeouts
 //! or RSS-limit failures.
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, panic, thread,
     time::{Duration, Instant},
 };
 
@@ -58,6 +69,11 @@ pub const RENDER_TIME_LIMIT: Duration = Duration::from_secs(2);
 /// any template from a real checkpoint so that amplification (string doubling,
 /// repetition, padding methods) is reported as a finding.
 pub const OUTPUT_BYTE_LIMIT: usize = 64 * 1024 * 1024;
+/// Stack of the thread that loads, renders, and encodes.
+///
+/// The renderer promises to stay within a fixed part of the 2 MiB that Rust
+/// gives a spawned thread, in optimized and unoptimized builds.
+pub const RENDER_STACK: usize = 1024 * 1024;
 
 /// Word-level fixture tokenizer: `<unk>`=0, `<pad>`=1, `<bos>`=2, `<eos>`=3, `hello`=4, `world`=5.
 ///
@@ -174,6 +190,168 @@ const FRAGMENTS: &[&str] = &[
     "'",
     "\"",
     "é漢🙂",
+    "{% for i in range(5000) %}{% set ns.l = [ns.l] %}{% endfor %}",
+    "{% for i in range(5000) %}{% set ns.l = {'l': ns.l, i: 1} %}{% endfor %}",
+    "{% for i in range(5000) %}{% set ns.l = ns.l[1:] %}{% endfor %}",
+    "{% for i in range(5000) %}{% set ns.l = ns.l | zip(ns.l) %}{% endfor %}",
+    "{% for i in range(5000) %}{% set ns.l = ns.l | list | batch(1) | list %}{% endfor %}",
+    "{% for i in range(5000) %}{% set ns.l = namespace(l=ns.l) %}{% endfor %}",
+    "{% set ns.l = [ns.l, messages, tools] %}{{ ns.l == [ns.l] }}{{ ns.l | tojson | length }}",
+    "{% set ns.l = {'l': ns.l}.items() | list %}{{ ns.l | string | length }}{{ ns.l in [ns.l] }}",
+    "{{ [ns] == [ns] }}{{ {'n': ns} }}{{ [ns.l, ns.l] | unique | sort | first }}",
+    "{% for a in [ns.l] recursive %}{{ loop.changed(a) }}{{ loop([[a]]) }}{% endfor %}",
+    "{{ ('%(a)9999d' * 5000) | format({'a': 1}) }}",
+    "{{ loop([ns.l]) }}",
+    "{% do loop([a]) %}",
+    "{% do ns.l %}",
+    "{% break %}",
+    "{% continue %}",
+    "{% set ns.l = [ns.l] %}",
+    "{% set ns.l = [x] %}",
+    "{% set ns.l = [a] %}",
+    "{% set ns.l = 0 %}",
+    "{{ ns.l }}",
+    "{{ ns.l == [ns.l] }}",
+    "{{ [ns.l, ns.l] | sort | length }}",
+    "{{ ns.l | tojson | length }}",
+    "{{ m([ns.l]) }}",
+    "{{ caller([ns.l]) }}",
+    "{{ m(**{'caller': ns.l}) }}",
+    "{% set ns.f = m %}",
+    "{% set ns.l = ns.f([ns.l]) %}",
+    "{% set ns.l = loop %}",
+    "{{ loop.cycle(*ns.l) }}",
+    "{% if loop.cycle() %}{% endif %}",
+    "{% set d = dict %}",
+    "{% from [] import dict as d %}",
+    "{% set ns.l = d(l=ns.l) %}",
+    "{{ self.b() }}",
+    "{{ [1] | select(ns.l) | list }}",
+];
+
+/// Statements that enclose others, each with its end tag.
+///
+/// MiniJinja compiles `loop(...)`, `break`, and `continue` to jumps that do not
+/// look at what they cross, keeps captures and variables of these statements
+/// on stacks, and runs blocks, macros, and call blocks apart from the text
+/// around them. The generator closes what it opened, so most of the templates
+/// it writes with this table compile.
+const STATEMENTS: [(&str, &str); 15] = [
+    ("{% block b %}", "{% endblock %}"),
+    ("{% for a in range(5000) recursive %}", "{% endfor %}"),
+    ("{% for a in [ns.l, [1]] recursive %}", "{% endfor %}"),
+    ("{% for a in range(300) %}", "{% endfor %}"),
+    ("{% for a in [] %}{% else %}", "{% endfor %}"),
+    ("{% if ns.l %}", "{% endif %}"),
+    ("{% with a = ns.l %}", "{% endwith %}"),
+    ("{% set a %}", "{% endset %}"),
+    ("{% filter upper %}", "{% endfilter %}"),
+    ("{% autoescape true %}", "{% endautoescape %}"),
+    ("{% macro m(x) %}", "{% endmacro %}"),
+    ("{% macro n(x) %}", "{% endmacro %}"),
+    ("{% call(x) m(ns.l) %}", "{% endcall %}"),
+    ("{% call n(a) %}", "{% endcall %}"),
+    ("{% block c %}", "{% endblock %}"),
+];
+
+/// A construct that can hold itself, written to any depth.
+struct Nesting {
+    /// Text in front of the outermost level.
+    before: &'static str,
+    /// Text that opens one level.
+    open: &'static str,
+    /// Text of the innermost level.
+    core: &'static str,
+    /// Text that closes one level.
+    close: &'static str,
+    /// Text after the outermost level.
+    after: &'static str,
+}
+
+impl Nesting {
+    /// Writes `depth` levels; an open construct is cut after its innermost level.
+    fn write(&self, depth: usize, closed: bool) -> String {
+        let mut text = [self.before, &self.open.repeat(depth), self.core].concat();
+        if closed {
+            text.push_str(&self.close.repeat(depth));
+            text.push_str(self.after);
+        }
+        text
+    }
+}
+
+/// Shorthand for the entries of [`NESTINGS`].
+const fn nesting(
+    before: &'static str,
+    open: &'static str,
+    core: &'static str,
+    close: &'static str,
+    after: &'static str,
+) -> Nesting {
+    Nesting {
+        before,
+        open,
+        core,
+        close,
+        after,
+    }
+}
+
+/// Every construct through which MiniJinja's parser, code generator, or destructor recurses.
+///
+/// The last entries nest values instead of syntax, one level per statement.
+/// All of them end with an error or a short text at every depth.
+const NESTINGS: &[Nesting] = &[
+    nesting("{{ ", "(", "1", ")", " }}"),
+    nesting("{{ ", "(1, ", "1", ")", " }}"),
+    nesting("{{ ", "[", "1", "]", " }}"),
+    nesting("{{ ", "{'k': ", "1", "}", " }}"),
+    nesting("{{ ", "dict(k=", "1", ")", " }}"),
+    nesting("{{ ", "dict(**", "{}", ")", " }}"),
+    nesting("{{ ", "ns.l[", "0", "]", " }}"),
+    nesting("{{ ", "ns.l[:", "0", "]", " }}"),
+    nesting("{{ ", "1 | default(", "1", ")", " }}"),
+    nesting("{{ ", "1 is eq(", "1", ")", " }}"),
+    nesting("{{ ", "-", "1", "", " }}"),
+    nesting("{{ ", "not ", "1", "", " }}"),
+    nesting("{{ ", "1 if ns.l else ", "1", "", " }}"),
+    nesting("{{ 1", " + 1", "", "", " }}"),
+    nesting("{{ 1", " ~ 1 and 1", "", "", " }}"),
+    nesting("{{ 1", " | string", "", "", " }}"),
+    nesting("{{ ns", ".l[0]", "", "", " }}"),
+    nesting("{{ ns.l", "()", "", "", " }}"),
+    nesting("{{ 1", " is not true", "", "", " }}"),
+    nesting("", "{% if 1 %}", "x", "{% endif %}", ""),
+    nesting("{% if 0 %}", "{% elif 0 %}", "{% endif %}", "", ""),
+    nesting("", "{% for a in [1] %}", "x", "{% endfor %}", ""),
+    nesting("", "{% with a = 1 %}", "x", "{% endwith %}", ""),
+    nesting("", "{% set a %}", "x", "{% endset %}", ""),
+    nesting("", "{% filter upper %}", "x", "{% endfilter %}", ""),
+    nesting("", "{% macro m() %}", "x", "{% endmacro %}", ""),
+    nesting("", "{% call ns.l() %}", "x", "{% endcall %}", ""),
+    nesting("{% set ", "(", "a", ",)", " = 1 %}"),
+    nesting("{% set x = 1 %}", "{% set x = [x] %}", "{{ x }}", "", ""),
+    nesting(
+        "{% set x = 1 %}",
+        "{% set x = {'k': x} %}",
+        "{{ x == x }}",
+        "",
+        "",
+    ),
+    nesting(
+        "{% set x = [1] %}",
+        "{% set x = x[0:] %}",
+        "{{ x | tojson }}",
+        "",
+        "",
+    ),
+    nesting(
+        "{% set x = 1 %}",
+        "{% set x = [x] | zip([x]) %}",
+        "{{ x | list }}",
+        "",
+        "",
+    ),
 ];
 
 /// Named message fields an extra key must not shadow.
@@ -266,20 +444,43 @@ const TEXTS: &[&str] = &[
     "\u{0}\u{7f}",
 ];
 
-/// Decodes `count` fragments into a template, mixing table entries with raw input text.
+/// Decodes `count` fragments into a template, mixing table entries, nests, and raw input text.
+///
+/// Statements of [`STATEMENTS`] that are still open at the end are closed.
 fn template(bytes: &mut Bytes<'_>, count: usize) -> String {
     let mut text = String::new();
+    let mut open = Vec::new();
     for _ in 0..count {
         let selector = bytes.byte();
-        if selector < 224 {
+        if selector < FIRST_STATEMENT {
             text.push_str(FRAGMENTS[usize::from(selector) % FRAGMENTS.len()]);
+        } else if selector < FIRST_NESTING {
+            let index = usize::from(selector - FIRST_STATEMENT) % (STATEMENTS.len() + 1);
+            if let Some((start, end)) = STATEMENTS.get(index) {
+                text.push_str(start);
+                open.push(*end);
+            } else if let Some(end) = open.pop() {
+                text.push_str(end);
+            }
+        } else if selector < FIRST_RAW {
+            let nesting = &NESTINGS[usize::from(selector - FIRST_NESTING)];
+            let depth = u16::from_le_bytes([bytes.byte(), bytes.byte()]);
+            text.push_str(&nesting.write(usize::from(depth % 2048), depth < 0x8000));
         } else {
-            let length = usize::from(selector - 224) + 1;
+            let length = usize::from(selector - FIRST_RAW) + 1;
             text.push_str(&String::from_utf8_lossy(bytes.take(length)));
         }
     }
+    text.extend(open.into_iter().rev());
     text
 }
+
+/// First fragment selector that opens a statement of [`STATEMENTS`] or closes the innermost one.
+const FIRST_STATEMENT: u8 = 160;
+/// First fragment selector that writes a nest from [`NESTINGS`].
+const FIRST_NESTING: u8 = 192;
+/// First fragment selector that copies raw input bytes.
+const FIRST_RAW: u8 = FIRST_NESTING + NESTINGS.len() as u8;
 
 /// Decodes message content: text, a block list, or a non-text JSON value.
 fn content(bytes: &mut Bytes<'_>) -> Value {
@@ -620,7 +821,12 @@ fn check(problem: &Problem) {
     }
     match &rendered {
         Ok(prompt) => assert!(prompt.len() <= OUTPUT_BYTE_LIMIT),
-        Err(error) => assert!(matches!(error, Error::Tokenizer(_)), "{error:?}"),
+        Err(error) => {
+            assert!(matches!(error, Error::Tokenizer(_)), "{error:?}");
+            // The renderer catches panics of MiniJinja, which a build that aborts cannot.
+            // Under libFuzzer, whose hook aborts, none gets this far.
+            assert!(!error.to_string().contains("engine panicked"), "{error}");
+        }
     }
     let again = tokenizer.render_chat(&problem.messages, &problem.options);
     assert!(
@@ -662,12 +868,35 @@ fn check(problem: &Problem) {
 /// template's fragment count (0..=23)
 /// and fragments, the tool template's count (1..=8) and fragments, up to three
 /// messages, then the template name, documents, thinking value, and pinned time.
-/// A fragment selector of at least 224 copies the next `selector - 223` raw
-/// bytes (lossy UTF-8) into the template instead of a table entry.
+/// A fragment selector of 160..=191 opens a statement of [`STATEMENTS`], or
+/// closes the innermost open one if `selector % 16` is 15; what is still open
+/// at the end of the template is closed there.
+/// A fragment selector of 192..=223 writes an entry of [`NESTINGS`] with the
+/// depth `n % 2048` for the next two bytes `n` (little endian), without its
+/// closing text if `n` is at least 32,768. A selector of at least 224 copies
+/// the next `selector - 223` raw bytes (lossy UTF-8) into the template instead
+/// of a table entry.
 pub fn exercise(input: &[u8]) {
     let mut bytes = Bytes::new(input);
     let problem = decode(&mut bytes);
-    check(&problem);
+    check_on_small_stack(&problem);
+}
+
+/// Runs [`check`] on a thread with [`RENDER_STACK`] bytes of stack.
+///
+/// A failed check panics here as well. A stack overflow aborts the process,
+/// which libFuzzer reports as a crash together with the input.
+fn check_on_small_stack(problem: &Problem) {
+    let checked = thread::scope(|scope| {
+        thread::Builder::new()
+            .stack_size(RENDER_STACK)
+            .spawn_scoped(scope, || check(problem))
+            .expect("start the rendering thread")
+            .join()
+    });
+    if let Err(failure) = checked {
+        panic::resume_unwind(failure);
+    }
 }
 
 #[cfg(test)]

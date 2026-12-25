@@ -18,7 +18,7 @@ fn problem(template: &str) -> Problem {
 
 /// Renders `template` and returns the result, after the harness checks pass.
 fn render(problem: &Problem) -> transformers::Result<String> {
-    check(problem);
+    check_on_small_stack(problem);
     let directory = write_fixture(problem);
     LocalTokenizer::from_directory(directory.path())
         .expect("fixture loads")
@@ -288,8 +288,30 @@ fn committed_seeds_pass() {
         &include_bytes!("../seeds/chat_templates/conventional")[..],
         &include_bytes!("../seeds/chat_templates/tool-template")[..],
         &include_bytes!("../seeds/chat_templates/raw-bytes")[..],
+        &include_bytes!("../seeds/chat_templates/nested-syntax")[..],
+        &include_bytes!("../seeds/chat_templates/nested-values")[..],
     ] {
         exercise(seed);
+    }
+    // Each of these overflowed the stack or made MiniJinja panic (CHAT-14 and
+    // CHAT-15), and is now refused for the reason that it was written for.
+    for (seed, reason) in [
+        (
+            &include_bytes!("../seeds/chat_templates/misplaced-loop")[..],
+            "`loop(...)` must stand in the body of a loop",
+        ),
+        (
+            &include_bytes!("../seeds/chat_templates/renamed-dict")[..],
+            "cannot load other templates",
+        ),
+        (
+            &include_bytes!("../seeds/chat_templates/misplaced-break")[..],
+            "only `if` may stand between",
+        ),
+    ] {
+        let refused = decode(&mut Bytes::new(seed));
+        let error = render(&refused).expect_err(reason).to_string();
+        assert!(error.contains(reason), "{error}");
     }
     exercise(&[]);
     exercise(&[255; 64]);
@@ -311,6 +333,204 @@ fn render_unchecked(template: &str) -> (transformers::Result<String>, Duration) 
     let started = Instant::now();
     let rendered = tokenizer.render_chat(&problem.messages, &problem.options);
     (rendered, started.elapsed())
+}
+
+/// CHAT-8 (fixed): a small template overflowed the native stack and killed the process.
+///
+/// MiniJinja's parser guards some recursions with a counter that allows more
+/// levels than a 2 MiB stack holds in an unoptimized build, and others
+/// (keyword arguments, `elif`, assignment targets, dropping long chains) not
+/// at all; values nested in a loop overflowed it when they were printed,
+/// compared, or dropped. Every depth now ends in a text or an ordinary error.
+#[test]
+fn nested_constructs_never_overflow_the_stack() {
+    for (index, nesting) in NESTINGS.iter().enumerate() {
+        for depth in [0, 1, 8, 30, 45, 200, 450, 2047] {
+            for closed in [true, false] {
+                let template = nesting.write(depth, closed);
+                check_on_small_stack(&problem(&template));
+            }
+        }
+        // The deepest one is refused, except slices: a slice of a slice is one view.
+        let rendered = render(&problem(&nesting.write(2047, true)));
+        if nesting.open.contains("x[0:]") {
+            assert_eq!(rendered.expect("slices stay flat"), "[1]");
+        } else {
+            let error = rendered.expect_err("the deepest form").to_string();
+            assert!(error.contains("nest"), "form {index}: {error}");
+        }
+    }
+}
+
+/// The nested values of the fragment table are refused or stay flat, alone and combined.
+#[test]
+fn nested_value_fragments_never_overflow_the_stack() {
+    let start = "{% set ns = namespace(l=[1]) %}";
+    let growth = FRAGMENTS
+        .iter()
+        .filter(|fragment| fragment.contains("range(5000)"))
+        .collect::<Vec<_>>();
+    assert_eq!(growth.len(), 6);
+    let uses = FRAGMENTS
+        .iter()
+        .filter(|fragment| fragment.contains("ns.l"))
+        .collect::<Vec<_>>();
+    for first in &growth {
+        check_on_small_stack(&problem(&format!("{start}{first}{{{{ ns.l | string }}}}")));
+        for second in &uses {
+            check_on_small_stack(&problem(&format!("{start}{first}{second}")));
+        }
+    }
+}
+
+/// CHAT-14 (fixed): a template could run, or hand a value on, in a way the guard did not follow.
+///
+/// The guard finds the places where a value could nest without a bound before
+/// a template runs, which holds only if MiniJinja runs what the template says.
+/// `loop(...)` jumps to a position in the instruction list that is running,
+/// and in a `{% block %}` that is another list than the loop's: 160 bytes of
+/// template stored one level more per iteration behind the check, and the
+/// comparison at the end overflowed the stack. The others took an operand that
+/// `else` or `{% do %}` had left behind, or went through `caller`, a function
+/// under another name, a macro in another macro, or MiniJinja's own printing.
+#[test]
+fn misplaced_jumps_and_values_never_overflow_the_stack() {
+    let start = "{% set n = namespace() %}{% set n.a = n %}{% set ns = namespace(x=0, q=0) %}";
+    let deep = "deeper than 208 levels";
+    let namespace = "a value that holds a namespace";
+    for (body, reason) in [
+        (
+            "{% for a in range(8000) recursive %}{% block b %}{{ loop([ns.x]) }}{% set ns.x = 0 %}{% endblock %}{% endfor %}{{ ns.x == [ns.x] }}",
+            "`loop(...)` must stand in the body of a loop",
+        ),
+        (
+            "{% macro m(p, q) %}{{ ns.q }}{% set ns.x = p %}{% endmacro %}{% macro f(s, t) %}{% endmacro %}{% for a in range(8000) recursive %}{{ m(0, f([ns.x], loop([]))) }}{% else %}e{% endfor %}",
+            "cannot have an `else` part",
+        ),
+        (
+            "{% macro m() %}{{ ns.q }}{% set ns.x = [caller] %}{% endmacro %}{% for i in range(8000) %}{{ m(**{'caller': ns.x}) }}{% endfor %}",
+            deep,
+        ),
+        (
+            "{% set d = dict %}{% for i in range(8000) %}{% set ns.x = d(k=ns.x) %}{% endfor %}",
+            deep,
+        ),
+        (
+            "{% from [] import dict as d %}{% for i in range(8000) %}{% set ns.x = d(k=ns.x) %}{% endfor %}",
+            "cannot load other templates",
+        ),
+        (
+            "{% macro outer() %}{% set y = [ns.x] %}{% macro inner() %}{{ y }}{{ ns.q }}{% endmacro %}{% set ns.f = inner %}{% endmacro %}{% for i in range(8000) %}{{ outer() }}{% macro other() %}{{ ns.q }}{% set ns.x = y %}{% endmacro %}{{ ns.f() }}{% endfor %}",
+            "a macro is used as a value",
+        ),
+        ("{% set r = raise_exception %}{{ r(n) }}", namespace),
+        (
+            "{% for i in [1] %}{% call loop.cycle([n][0:]) %}{% endcall %}{% endfor %}",
+            namespace,
+        ),
+    ] {
+        let error = render(&problem(&format!("{start}{body}")))
+            .expect_err(body)
+            .to_string();
+        assert!(error.contains(reason), "{body}: {error}");
+    }
+    // `{% do %}` leaves nothing for the call around the loop.
+    let kept = "{% macro m(p, q) %}{{ ns.q }}{% set ns.x = p %}{% endmacro %}{% for a in range(3) recursive %}{% if a == 'd' %}{% do dict(k=[ns.x]) %}{% else %}{{ m(0, loop(['d'])) }}{% endif %}{% endfor %}|{{ ns.x }}";
+    assert_eq!(
+        render(&problem(&format!("{start}{kept}"))).expect(kept),
+        "000|0"
+    );
+}
+
+/// Every statement of the generator inside every other, with each jump and store in it.
+///
+/// Whatever stands inside a loop or a block runs as written or is refused.
+#[test]
+fn nested_statements_never_overflow_the_stack() {
+    let start = "{% set ns = namespace(l=[1]) %}{% macro m(x) %}{{ caller(x) }}{% endmacro %}{% macro n(x) %}{{ x }}{% endmacro %}";
+    let first = FRAGMENTS
+        .iter()
+        .position(|fragment| *fragment == "{{ loop([ns.l]) }}")
+        .expect("the first jump");
+    let jumps = &FRAGMENTS[first..];
+    assert_eq!(jumps.len(), 26);
+    for (outer, outer_end) in STATEMENTS.iter().filter(|(open, _)| open.contains("for a")) {
+        for (inner, inner_end) in &STATEMENTS {
+            // All jumps and stores of the table, a few at a time, in two orders.
+            for step in [1, 7] {
+                for index in (0..jumps.len()).step_by(4) {
+                    let body = (0..4)
+                        .map(|offset| jumps[(index + offset * step) % jumps.len()])
+                        .collect::<String>();
+                    check_on_small_stack(&problem(&format!(
+                        "{start}{outer}{inner}{body}{inner_end}{outer_end}{{{{ ns.l == [ns.l] }}}}"
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// The generator closes the statements that it opens, the innermost first.
+#[test]
+fn generated_statements_are_closed() {
+    // A recursive loop, a block, `loop(...)`, the end of the block, and a store.
+    let written = template(&mut Bytes::new(&[161, 160, 108, 175, 113]), 5);
+    assert_eq!(
+        written,
+        "{% for a in range(5000) recursive %}{% block b %}{{ loop([ns.l]) }}{% endblock %}{% set ns.l = [ns.l] %}{% endfor %}"
+    );
+    // Nothing is open here, so the end of the innermost statement is empty.
+    assert_eq!(template(&mut Bytes::new(&[191, 175]), 2), "");
+}
+
+/// CHAT-12, CHAT-13, and CHAT-15 (fixed): MiniJinja panicked, which only a build that unwinds survives.
+///
+/// Its lexer could not report a mistake after 65,535 characters in a line,
+/// `''[::-1]` read past the end of the text, and `range` overflowed for
+/// extreme numbers. `loop.cycle()` divided by its number of arguments, and
+/// `break` inside `with` in a macro left variables behind that the end of the
+/// macro did not expect.
+#[test]
+fn engine_panics_never_happen() {
+    let line = "x".repeat(65_535);
+    for mistake in [
+        "{{ $ }}",
+        "{{ 1_ }}",
+        "{{ 'a }}",
+        "{{ a",
+        "{# a",
+        "{% raw %}",
+    ] {
+        let error = render(&problem(&format!("{line}{mistake}")))
+            .expect_err(mistake)
+            .to_string();
+        assert!(error.contains("cannot be bounded"), "{mistake}: {error}");
+    }
+    let extremes = "{{ range(0, -9223372036854775807, -9223372036854775807) | list }}";
+    for (template, text) in [
+        ("[{{ ''[::-1] }}{{ 'ab'[0:1:-1] }}]", "[]"),
+        (extremes, "[0]"),
+    ] {
+        assert_eq!(render(&problem(template)).expect(template), text);
+    }
+    for (template, reason) in [
+        (
+            "{% for a in [1] %}{{ loop.cycle() }}{% endfor %}",
+            "`cycle` needs an argument",
+        ),
+        (
+            "{% for a in [1] %}{{ loop.cycle(*[]) }}{% endfor %}",
+            "`cycle` needs an argument",
+        ),
+        (
+            "{% macro m() %}{% for a in [1] %}{% with b = 1 %}{% break %}{% endwith %}{% endfor %}{% endmacro %}{{ m() }}",
+            "only `if` may stand between",
+        ),
+    ] {
+        let error = render(&problem(template)).expect_err(template).to_string();
+        assert!(error.contains(reason), "{template}: {error}");
+    }
 }
 
 /// CHAT-1 (fixed): string repetition by a huge count panicked inside the renderer.

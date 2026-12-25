@@ -315,7 +315,7 @@ PROPTEST_CASES=20000 cargo test --locked --release \
 
 **Verus.** Every harness must verify with the pinned release, and each
 harness's verified count must equal the one recorded in the
-[harness table](verus/README.md#harnesses): 26 harnesses, 3,092 verified,
+[harness table](verus/README.md#harnesses): 26 harnesses, 3,278 verified,
 0 errors. The gate checks the prover version, runs every harness
 with `--no-cheating`, compares the counts, and writes `verus.json` with the
 per-harness counts and the SHA-256 of every harness and included source.

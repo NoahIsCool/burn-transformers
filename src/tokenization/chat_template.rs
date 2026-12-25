@@ -37,20 +37,37 @@
 //! Templates are untrusted programs: a checkpoint can ship any template. Each
 //! render is bounded as follows.
 //!
-//! - **Capabilities.** The environment has no loader, so `include`,
-//!   `import`, and `extends` fail; the only globals are `raise_exception`,
-//!   `strftime_now`, and MiniJinja's `range`, `dict`, and `namespace`
-//!   (MiniJinja's `debug()`, which prints the whole engine state without a
-//!   limit and which Hugging Face's environment lacks, is removed).
+//! - **Capabilities.** The environment has no loader, and `include`,
+//!   `import`, `from`, and `extends` are refused; the only globals are
+//!   `raise_exception`, `strftime_now`, and MiniJinja's `range`, `dict`, and
+//!   `namespace` (MiniJinja's `debug()`, which prints the whole engine state
+//!   without a limit and which Hugging Face's environment lacks, is removed).
 //! - **Instructions.** At most 250 000 units of fuel (one per VM
 //!   instruction); macro and call recursion at most 64 levels; `range` at most
 //!   100 000 items (MiniJinja's own limit).
-//! - **Parsing.** The `guard` module refuses expressions nested deeper than
-//!   200 levels or chaining more than 1 024 operators (unary, binary,
-//!   comparison, conditional, postfix, or filter), which would otherwise
-//!   overflow MiniJinja's recursive parser, code generator, or syntax-tree
-//!   destructor (a native stack overflow aborts the process). Flat lists
-//!   (literal items, call arguments, macro parameters) are not limited.
+//! - **Nesting.** MiniJinja parses, compiles, and drops a template by native
+//!   recursion, and a stack overflow aborts the process. The `guard` module
+//!   therefore weighs every path through a template's syntax in bytes of
+//!   stack and refuses a path over 960 KiB, less than half of a spawned
+//!   thread's stack even in an unoptimized build. That is about 40 nested
+//!   brackets, 80 nested statements, 310 `elif` branches, or 426 chained
+//!   operators, or any mixture that weighs as much. Flat lists (literal
+//!   items, call arguments, macro parameters) are not limited.
+//! - **Jumps.** The limits above and below hold for what a template says, so
+//!   MiniJinja has to run just that. It compiles `loop(...)`, `break`, and
+//!   `continue` to jumps that do not look at what they cross. The `guard`
+//!   module refuses one that would leave a `{% block %}`, macro, or capture,
+//!   and lists there what else MiniJinja would not run as written.
+//! - **Nested values.** MiniJinja also compares, prints, and drops values by
+//!   native recursion, one level per list or map inside another. Before a
+//!   template runs, the `guard` module finds every place where a loop or macro
+//!   could nest a value once more each time (`{% set x = [x] %}`) and adds a
+//!   check there, which refuses a value nested deeper than 208 levels. A
+//!   template whose values cannot grow like that is compiled without checks.
+//!   One with a construct that this search does not follow (`{% block %}`,
+//!   `{% call %}`, a `recursive` loop, macros inside macros) is checked
+//!   wherever it stores or uses a value. A print stops at 256 levels. The
+//!   context may nest 136 levels, eight more than `serde_json` parses.
 //! - **Output.** The rendered prompt streams into a buffer of at most
 //!   `1 MiB + 4c` bytes, where `c` is the size of the template context
 //!   (`messages`, `tools`, ...) serialized as JSON; the write that crosses it
@@ -78,22 +95,28 @@
 //!     `startingwith`/`endingwith` tests);
 //!   - the builtins that copy their input (`list`, `sort`, `unique`, `map`,
 //!     `select`, `reject`, `selectattr`, `rejectattr`, `dictsort`, `groupby`,
-//!     `reverse`, `lines`), the `dict()` and `namespace()` functions, and
+//!     `zip`, `reverse`, `lines`), the `dict()` and `namespace()` functions, and
 //!     `strftime_now`, whose format is checked against its largest possible
-//!     expansion before it is formatted.
+//!     expansion before it is formatted;
+//!   - the text of a value that is no string where a string belongs: the name
+//!     of an attribute or test (`selectattr(x)`, `select(x)`, `groupby(x)`)
+//!     and the message of `raise_exception`.
 //!
 //!   Checks happen before the value is built, except for string slices,
-//!   which the engine builds (at most one input-sized copy) before the
-//!   result is charged. Sequence slices, `split`, `items`, and `zip` are
-//!   lazy views that copy nothing.
+//!   which are built (at most one input-sized copy) before the result is
+//!   charged. Slices of lists, and reversed lists, are views, and
+//!   `split` and `items` compute their items on demand; none of them copies
+//!   anything.
 //! - **Panics.** A panic inside MiniJinja is caught and reported as a
-//!   rendering error; it never unwinds into the caller. MiniJinja's own
-//!   `divisibleby` test panics on an integer divisor of zero, so it is
-//!   replaced by a checked version that reports the error Jinja2 raises.
-//!   Some negative-step slices of empty or short values still panic inside
-//!   MiniJinja (`''[::-1]`); those become rendering errors, not crashes.
-//! - **Cycles.** Namespaces are MiniJinja's only mutable values, so a
-//!   template can make one reference itself (`{% set ns.me = ns %}`), and the
+//!   rendering error; it never unwinds into the caller. A build whose panics
+//!   abort cannot catch them, so the known ones cannot happen: the
+//!   `divisibleby` test reports an integer divisor of zero as Jinja2 does,
+//!   `''[::-1]` is empty, `range` counts without overflow, and the `guard`
+//!   module refuses `loop.cycle()` without an argument, jumps that leave a
+//!   scope open, and mistakes in lines longer than MiniJinja can count
+//!   (65 535 characters).
+//! - **Cycles.** Namespaces are the only values a template can change, so it
+//!   can make one reference itself (`{% set ns.me = ns %}`), and the
 //!   cycle would outlive the render and leak everything it reaches. Every
 //!   namespace a render creates is recorded (and charged to the budget, since
 //!   the record keeps it alive), and its attributes that can hold a
@@ -108,7 +131,8 @@
 //!   iteration while allocating a constant). Printing such a value is bounded
 //!   as above, but `==`, `<`, `in`, `sort`, `unique`, `min`, `max`, and
 //!   `dictsort` compare element by element and can take time exponential in
-//!   the number of instructions.
+//!   the number of instructions. `x in 'text'` prints an `x` that is no
+//!   string, and the memory for that text is not limited either.
 //! - **Literal text replayed into captures.** Template text inside a loop is
 //!   appended to a `{% set %}` block, macro result, or `caller()` without a
 //!   print, so a capture can grow by the template's size per instruction (at
@@ -132,15 +156,18 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use minijinja::{Environment, Error, ErrorKind, UndefinedBehavior, Value};
+use minijinja::{Environment, Error, ErrorKind, State, UndefinedBehavior, Value};
 
 use super::{calendar, catalog::universal_newlines, pycompat};
 
+mod formats;
 mod guard;
+mod keywords;
 mod limits;
 pub(crate) mod sandbox;
 mod scan;
 
+use keywords::Item;
 use sandbox::{BoundedOutput, CycleBreaker, NamespaceRegistry, RenderBudget, RenderLimits};
 use scan::{
     TagKind, TagOpening, TagSpan, basic_tag_end, find_pattern, find_tag_end, marker_widths,
@@ -149,7 +176,7 @@ use scan::{
 
 /// Instruction budget limiting each chat-template evaluation.
 const CHAT_TEMPLATE_FUEL: u64 = 250_000;
-/// Maximum template call depth, bounding macro and include-like recursion.
+/// Maximum call depth of macros, call blocks, blocks, and recursive loops.
 const CHAT_TEMPLATE_RECURSION_LIMIT: usize = 64;
 
 /// Renders one checkpoint template with Hugging Face's environment semantics.
@@ -168,6 +195,8 @@ pub(crate) fn render_template(
     context: &serde_json::Value,
     fixed_time: Option<i64>,
 ) -> Result<String, Error> {
+    // Sizing the context recurses into it as well.
+    sandbox::check_context(context)?;
     let limits = RenderLimits::for_context(context);
     render_template_with(source, context, fixed_time, limits, |_| {})
 }
@@ -210,6 +239,7 @@ fn render_bounded(
     limits: RenderLimits,
     extend: impl FnOnce(&mut Environment<'_>),
 ) -> Result<String, Error> {
+    sandbox::check_context(context)?;
     // Jinja2 rejoins the source's lines with `\n` before lexing; MiniJinja
     // keeps raw `\r\n` and `\r` in text, tags, and literals.
     let source = universal_newlines(source);
@@ -233,7 +263,15 @@ fn render_bounded(
     pycompat::install(&mut environment, &budget);
     sandbox::install(&mut environment, &budget);
     sandbox::install_namespace_registry(&mut environment, &registry, &budget);
-    environment.add_function("raise_exception", raise_exception);
+    let shared = Arc::clone(&budget);
+    environment.set_formatter(move |out, state, value| {
+        sandbox::check_printed(state, value)?;
+        pycompat::python_formatter(out, state, value, &shared)
+    });
+    let shared = Arc::clone(&budget);
+    environment.add_function("raise_exception", move |state: &State<'_, '_>, message| {
+        raise_exception(state, &message, &shared)
+    });
     let shared = Arc::clone(&budget);
     environment.add_function("strftime_now", move |format: &str| {
         strftime_now(format, fixed_time, &shared)
@@ -258,7 +296,12 @@ fn render_bounded(
 }
 
 /// Implements Hugging Face's `raise_exception(message)` template global.
-fn raise_exception(message: String) -> Result<Value, Error> {
+fn raise_exception(
+    state: &State<'_, '_>,
+    message: &Value,
+    budget: &RenderBudget,
+) -> Result<Value, Error> {
+    let message = sandbox::message_text(budget, state, message)?;
     Err(Error::new(ErrorKind::InvalidOperation, message))
 }
 
@@ -297,10 +340,10 @@ fn rewrite_tags(
 /// the verified [`next_tag`]: every span lies inside the source, starts at or
 /// after the previous one's end, and is delimited by ASCII bytes, so every
 /// slice below is in bounds and on character boundaries.
-fn try_rewrite_tags<E>(
-    source: &str,
-    mut rewrite: impl FnMut(TagKind, usize, &str) -> Result<Option<String>, E>,
-) -> Result<Cow<'_, str>, E> {
+fn try_rewrite_tags<'a, E>(
+    source: &'a str,
+    mut rewrite: impl FnMut(TagKind, usize, &'a str) -> Result<Option<String>, E>,
+) -> Result<Cow<'a, str>, E> {
     let mut rewritten = String::new();
     // Bytes of `source` already copied into `rewritten`; zero until the first change.
     let mut copied = 0;
@@ -511,31 +554,39 @@ fn lex(body: &str) -> Vec<(Lexeme<'_>, usize, usize)> {
     lexemes
 }
 
+/// What `lexeme` means for finding keyword-argument values (see [`keywords`]).
+fn keyword_item(lexeme: Lexeme<'_>) -> Item {
+    match lexeme {
+        Lexeme::Word("if") => Item::If,
+        Lexeme::Word(_) => Item::Word,
+        Lexeme::Punct(b'(') => Item::Parenthesis,
+        Lexeme::Punct(b'[' | b'{') => Item::Bracket,
+        Lexeme::Punct(b')' | b']' | b'}') => Item::Close,
+        Lexeme::Punct(b',') => Item::Comma,
+        Lexeme::Punct(b'=') => Item::Assign,
+        Lexeme::Punct(_) | Lexeme::Operator | Lexeme::Literal => Item::Other,
+    }
+}
+
 /// Wraps every conditional keyword-argument value in one tag body.
+///
+/// The verified [`keywords::conditional_ends`] finds the values in one pass
+/// over the lexemes, so the time is that of sorting at most two insertions
+/// per keyword argument.
 fn wrap_conditional_keyword_values(body: &str) -> Cow<'_, str> {
     let lexemes = lex(body);
-    // Byte offsets receiving an opening or closing parenthesis.
+    let items = lexemes
+        .iter()
+        .map(|&(lexeme, _, _)| keyword_item(lexeme))
+        .collect::<Vec<_>>();
+    // Byte offsets receiving an opening or closing parenthesis. No offset
+    // receives both: a value that starts where another one ends is empty.
     let mut insertions = Vec::new();
-    let mut brackets = Vec::new();
-    for (position, (lexeme, _, _)) in lexemes.iter().enumerate() {
-        match lexeme {
-            Lexeme::Punct(open @ (b'(' | b'[' | b'{')) => brackets.push(*open),
-            Lexeme::Punct(b')' | b']' | b'}') => {
-                brackets.pop();
-            }
-            Lexeme::Punct(b'=')
-                if brackets.last() == Some(&b'(')
-                    && position > 0
-                    && matches!(lexemes[position - 1].0, Lexeme::Word(_)) =>
-            {
-                if let Some((value_start, value_end)) =
-                    conditional_value_span(&lexemes, position + 1)
-                {
-                    insertions.push((value_start, '('));
-                    insertions.push((value_end, ')'));
-                }
-            }
-            _ => {}
+    for (&(_, start, _), &end) in lexemes.iter().zip(&keywords::conditional_ends(&items)) {
+        // Zero marks an item that starts no conditional value.
+        if end > 0 {
+            insertions.push((start, '('));
+            insertions.push((lexemes[end - 1].2, ')'));
         }
     }
     if insertions.is_empty() {
@@ -551,32 +602,6 @@ fn wrap_conditional_keyword_values(body: &str) -> Cow<'_, str> {
     }
     wrapped.push_str(&body[copied..]);
     Cow::Owned(wrapped)
-}
-
-/// Returns the byte span of a keyword value starting at lexeme `first` if it is conditional.
-fn conditional_value_span(
-    lexemes: &[(Lexeme<'_>, usize, usize)],
-    first: usize,
-) -> Option<(usize, usize)> {
-    let mut depth = 0_usize;
-    let mut conditional = false;
-    let mut last = None;
-    for (lexeme, _, end) in &lexemes[first..] {
-        match lexeme {
-            Lexeme::Punct(b'(' | b'[' | b'{') => depth += 1,
-            Lexeme::Punct(b')' | b']' | b'}') if depth == 0 => break,
-            Lexeme::Punct(b')' | b']' | b'}') => depth -= 1,
-            Lexeme::Punct(b',') if depth == 0 => break,
-            Lexeme::Word("if") if depth == 0 => conditional = true,
-            _ => {}
-        }
-        last = Some(*end);
-    }
-    let start = lexemes.get(first)?.1;
-    match (conditional, last) {
-        (true, Some(end)) => Some((start, end)),
-        _ => None,
-    }
 }
 
 // `strftime_now`.
@@ -704,13 +729,9 @@ fn push_directive(
     unpadded: bool,
     civil: &calendar::CivilTime,
 ) -> Result<(), Error> {
-    // Calendar fields are proven in range, so these indices cannot fail.
-    let weekday = WEEKDAYS[usize::try_from(civil.weekday).unwrap_or(0)];
-    let month = MONTHS[usize::try_from(civil.month - 1).unwrap_or(0)];
-    let twelve_hour = match civil.hour % 12 {
-        0 => 12,
-        hour => hour,
-    };
+    // Verified: rows inside the tables, for any calendar fields.
+    let (weekday, month) = formats::name_rows(civil.weekday, civil.month);
+    let (weekday, month) = (WEEKDAYS[weekday], MONTHS[month]);
     let number = |value: i64, width: usize| {
         if unpadded {
             value.to_string()
@@ -739,7 +760,7 @@ fn push_directive(
         'e' => format!("{:>2}", civil.day),
         'F' => format!("{:04}-{:02}-{:02}", civil.year, civil.month, civil.day),
         'H' => number(civil.hour, 2),
-        'I' => number(twelve_hour, 2),
+        'I' => number(formats::twelve_hour(civil.hour), 2),
         'j' => number(civil.day_of_year, 3),
         'm' => number(civil.month, 2),
         'M' => number(civil.minute, 2),
@@ -750,7 +771,7 @@ fn push_directive(
         't' => "\t".to_owned(),
         'T' | 'X' => format!("{:02}:{:02}:{:02}", civil.hour, civil.minute, civil.second),
         'u' => (civil.weekday + 1).to_string(),
-        'w' => ((civil.weekday + 1) % 7).to_string(),
+        'w' => formats::sunday_first(civil.weekday).to_string(),
         'y' => number(civil.year % 100, 2),
         'Y' => number(civil.year, 4),
         'z' => "+0000".to_owned(),
