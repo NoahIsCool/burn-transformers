@@ -116,11 +116,29 @@
 //!
 //! The extended model is an ordinary module. Freeze the original parameters with
 //! [`map_model`](ExtendedModel::map_model) and Burn's `no_grad`, and only the added
-//! layers train. Save them without the model through
-//! [`layers`](ExtendedModel::layers).
+//! layers train.
+//!
+//! A layer may start as a copy: a transcoder with the weights of the MLP that it
+//! replaces, or one adapter at two places. Its parameters become its own when it
+//! joins the model, so it trains by itself. Burn would not do that alone. Copies
+//! share the identifier by which Burn knows a parameter, and its optimizers give a
+//! gradient to the first owner of an identifier, here the model. A copy therefore
+//! gets new identifiers. It stays trainable or frozen as it was, so copy a
+//! weight before you freeze the model.
+//!
+//! # Saving and loading
+//!
+//! A record of the [`layers`](ExtendedModel::layers) holds their parameters and
+//! nothing else, and so does a record of the whole extended model. It knows neither
+//! the places nor fields marked `#[module(skip)]`. Before you load one, add the
+//! same layers at the same places in the same order;
+//! [`load_layers`](ExtendedModel::load_layers) shows how.
 
 mod layer;
+mod parameters;
 mod run;
+#[cfg(all(test, feature = "flex"))]
+mod test_support;
 
 use core::{iter::Peekable, marker::PhantomData};
 use std::vec::IntoIter;
@@ -135,6 +153,8 @@ use crate::{
     architecture::HookedModel,
     intervention::{AddedLayer, Axis, Component, Layer, Place, Point, PointInfo, Stack},
 };
+
+use parameters::OwnParameters;
 
 pub use crate::intervention::LayerStep;
 pub use layer::{LayerState, SequenceLayer, TokenLayer};
@@ -187,15 +207,138 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
 
     /// The added layers in the order they were added.
     ///
-    /// Save them without the model by recording a copy, `model.layers().to_vec()`.
+    /// Save them without the model through the record of a copy,
+    /// `model.layers().to_vec().into_record()`. [`Self::load_layers`] loads it.
     #[must_use]
     pub fn layers(&self) -> &[L] {
         &self.layers
     }
 
-    /// Mutable access to the added layers, for example to load saved ones.
+    /// Mutable access to the added layers, for example to change a setting of one.
     pub fn layers_mut(&mut self) -> &mut [L] {
         &mut self.layers
+    }
+
+    /// Gives the added layers the parameters of a record of [`Self::layers`].
+    ///
+    /// The record holds parameters only. Build the model as it was when the record
+    /// was made: add the same layers at the same places in the same order, then load.
+    /// Layers of equal shapes in another order load without an error and compute
+    /// something else.
+    ///
+    /// ```
+    /// # use burn::{
+    /// #     module::ModuleDisplay, nn::{Linear, LinearConfig}, tensor::{Tensor, backend::Backend},
+    /// # };
+    /// # use transformers::{
+    /// #     CausalLanguageModel, CausalLmInput, ForwardOptions, HookedCausalLanguageModel,
+    /// #     extension::{LayerStep, TokenLayer},
+    /// #     models::llama::{LlamaFamilyConfig, LlamaForCausalLm, LlamaVariant},
+    /// # };
+    /// use std::path::PathBuf;
+    /// use burn::{module::Module, record::{DefaultRecorder, Recorder}};
+    /// use transformers::{extension::ExtendedModel, intervention::Layer};
+    /// # #[derive(Module, Debug)]
+    /// # struct Edit<B: Backend> {
+    /// #     weight: Linear<B>,
+    /// # }
+    /// # impl<B: Backend> Edit<B> {
+    /// #     fn new(device: &B::Device) -> Self {
+    /// #         Self { weight: LinearConfig::new(16, 16).init(device) }
+    /// #     }
+    /// # }
+    /// # impl<B: Backend> TokenLayer for Edit<B> {
+    /// #     type Backend = B;
+    /// #     fn forward(
+    /// #         &self, hidden: Tensor<B, 3>, _: &mut LayerStep<'_, '_, B>,
+    /// #     ) -> transformers::Result<Tensor<B, 3>> {
+    /// #         Ok(hidden.clone() + self.weight.forward(hidden))
+    /// #     }
+    /// # }
+    ///
+    /// /// Puts two edits into `model`; saving and loading both start from this.
+    /// fn extend<B: Backend, M>(
+    ///     model: M,
+    ///     device: &B::Device,
+    /// ) -> transformers::Result<ExtendedModel<B, M, Edit<B>>>
+    /// # where M: HookedCausalLanguageModel<B> + ModuleDisplay,
+    /// {
+    ///     let mut model = ExtendedModel::new(model);
+    ///     model.insert(Layer::decoder(0).residual_post(), Edit::new(device))?;
+    ///     model.insert(Layer::decoder(1).mlp_output(), Edit::new(device))?;
+    ///     Ok(model)
+    /// }
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # type B = burn::backend::Flex;
+    /// # let device = Default::default();
+    /// # let config = LlamaFamilyConfig {
+    /// #     vocab_size: 32, hidden_size: 16, intermediate_size: 24, num_hidden_layers: 2,
+    /// #     num_attention_heads: 4, num_key_value_heads: 2, head_dim: 4,
+    /// #     pad_token_id: None, bos_token_id: None, eos_token_id: None,
+    /// #     ..LlamaFamilyConfig::new(LlamaVariant::Llama)
+    /// # };
+    /// # let original = LlamaForCausalLm::<B>::init(config, &device)?.fork(&device);
+    /// # let trained = extend(original.clone(), &device)?;
+    /// # let folder = tempfile::tempdir()?;
+    /// # let file: PathBuf = folder.path().join("edits");
+    /// // After training.
+    /// let recorder = DefaultRecorder::new();
+    /// recorder.record(trained.layers().to_vec().into_record(), file.clone())?;
+    ///
+    /// // In another program, with the same checkpoint as `original`.
+    /// let mut restored = extend(original, &device)?;
+    /// restored.load_layers(recorder.load(file, &device)?)?;
+    /// # let tokens = Tensor::from_data([[1, 2, 3]], &device);
+    /// # let logits = |model: &ExtendedModel<B, _, _>| {
+    /// #     let input = CausalLmInput::new(tokens.clone());
+    /// #     Ok::<_, transformers::Error>(model.forward(input, &ForwardOptions::default())?.logits)
+    /// # };
+    /// # let (expected, actual) = (logits(&trained)?, logits(&restored)?);
+    /// # let tolerance = burn::tensor::Tolerance::absolute(1e-5);
+    /// # expected.into_data().assert_approx_eq::<f32>(&actual.into_data(), tolerance);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Every parameter keeps the floating-point type it has in this model. A layer
+    /// keeps the identifiers of the record, under which an optimizer stores its
+    /// state, unless the model or an earlier layer has them already.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] and changes nothing when the record holds
+    /// another number of layers, or when it lacks a parameter of a layer or has it in
+    /// another shape. Burn leaves out a parameter that only the record has.
+    ///
+    /// # Panics
+    ///
+    /// Burn panics when a layer is an enum and the record holds another variant, or
+    /// when a layer holds a list and the record's list has another length.
+    pub fn load_layers(&mut self, record: Vec<L::Record>) -> Result<()> {
+        const REMEDY: &str =
+            "add the same layers at the same places in the same order before loading them";
+        if record.len() != self.layers.len() {
+            return Err(Error::configuration(
+                "extension.layers",
+                format!(
+                    "the record holds {} layers and this model {}; {REMEDY}",
+                    record.len(),
+                    self.layers.len()
+                ),
+            ));
+        }
+        let mut own = OwnParameters::beside(&self.model);
+        let layers = self.layers.iter().zip(&self.places).zip(record);
+        self.layers = layers
+            .map(|((layer, added), record)| {
+                let layer = parameters::load(layer, record).map_err(|difference| {
+                    Error::configuration(added.layer.to_string(), format!("{difference}; {REMEDY}"))
+                })?;
+                Ok(own.claim(layer))
+            })
+            .collect::<Result<_>>()?;
+        Ok(())
     }
 
     /// The added layer at `address`, if this model holds it.
@@ -351,7 +494,9 @@ where
                 ));
             }
         }
-        self.layers.push(layer);
+        let mut parameters = OwnParameters::beside(&self.model);
+        self.layers.visit(&mut parameters);
+        self.layers.push(parameters.claim(layer));
         self.places.push(AddedLayer {
             layer: address,
             place,
