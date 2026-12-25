@@ -6,10 +6,9 @@
 //!
 //! with weight `W: [I, O]`, optional bias `b: [O]`, and one low-rank term per
 //! attached adapter `a` ([`LowRank`], `D_a: [I, r_a]`, `U_a: [r_a, O]`, scale
-//! `s_a`, strength `g_a`), added in attachment order.
-//! [`operations::linear`](crate::operations::linear) evaluates it. A batch may
-//! give each of its rows its own weight for every adapter; the module `rows`
-//! explains how.
+//! `s_a`, strength `g_a`), added in attachment order. [`operations::linear`]
+//! evaluates it. A batch may give each of its rows its own weight for every
+//! adapter; the module `rows` explains how.
 //!
 //! # Without adapters
 //!
@@ -24,8 +23,7 @@
 //! activation dtype. Factors must already have that dtype and the weight's
 //! device: evaluation reports a mismatch instead of converting on every call. A
 //! frozen base with trainable factors is the usual LoRA training setup, but Burn
-//! 0.21 cannot differentiate through a *packed* base (see
-//! [`operations`](crate::operations)).
+//! 0.21 cannot differentiate through a *packed* base (see [`operations`]).
 //!
 //! # Loading base weights
 //!
@@ -42,10 +40,9 @@
 //! either they add each adapter's products themselves, or they call
 //! [`Projection::effective_weight`], or [`Projection::dense_weight`] where a packed
 //! weight has to be unpacked. Both include the adapters. A kernel that reads the
-//! field takes its numbers from [`operations::unpack`](crate::operations::unpack),
-//! because GPUs can neither slice nor correctly convert a packed weight in Burn 0.21.
-//! Reading the field for its shape, dtype or device is fine: adapters change none of
-//! them.
+//! field takes its numbers from [`operations::unpack`], because GPUs can neither
+//! slice nor correctly convert a packed weight in Burn 0.21. Reading the field for
+//! its shape, dtype or device is fine: adapters change none of them.
 //!
 //! # Burn integration
 //!
@@ -89,9 +86,9 @@ const CONTAINER: &str = "Struct:Linear";
 
 /// A linear map `y = x W + b + Σ_a s_a g_a (x D_a) U_a` with optional adapters.
 ///
-/// Evaluate it with [`operations::linear`](crate::operations::linear). Convert
-/// Burn's module with [`From`] and back with [`Projection::into_linear`]. See the
-/// [module documentation](self) for the contracts.
+/// Evaluate it with [`operations::linear`]. Convert Burn's module with [`From`]
+/// and back with [`Projection::into_linear`]. See the [module documentation](self)
+/// for the contracts.
 #[derive(Clone, Debug)]
 pub struct Projection<B: Backend> {
     /// Matrix `W`, `[input, output]`, dense or packed Q4/Q8.
@@ -139,10 +136,9 @@ impl<B: Backend> Projection<B> {
     ///
     /// Without an active adapter this is the stored weight itself, whether dense
     /// or packed, with no tensor operation. Otherwise every call forms one dense
-    /// `[input, output]` product per active adapter, so prefer
-    /// [`operations::linear`](crate::operations::linear) wherever a product with
-    /// activations is enough. Factors are converted to the weight's dtype.
-    /// Gradients flow to the weight and to the factors.
+    /// `[input, output]` product per active adapter, so prefer [`operations::linear`]
+    /// wherever a product with activations is enough. Factors are converted to the
+    /// weight's dtype. Gradients flow to the weight and to the factors.
     ///
     /// # Errors
     ///
