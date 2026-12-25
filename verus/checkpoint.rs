@@ -235,7 +235,8 @@
 //! - `src/checkpoint/quantization/burnpack/inventory.rs`: `key_fault` accepts exactly the
 //!   files that store every tensor of their manifest and nothing else but the manifest
 //!   itself (`lemma_accepted_names_agree`), and reports a missing tensor before an
-//!   unexpected one; `holds` finds a name in a sorted list exactly when it is there;
+//!   unexpected one, in one pass over both sorted lists: `seek` finds a name exactly when
+//!   it is in the list, although it looks only from the previous name's position on;
 //! - `src/checkpoint/quantization/manifest/records.rs`: `metadata_fault` accepts exactly
 //!   the entries whose counts and layout are those of the shape, which `canonical_counts`
 //!   derives, and names the first field that differs; `block_fault` accepts exactly the

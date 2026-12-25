@@ -1,7 +1,5 @@
 //! Comparison of stored and recorded tensor names against sets of strings.
 
-use std::collections::BTreeSet;
-
 use proptest::prelude::*;
 
 use super::*;
@@ -65,19 +63,23 @@ proptest! {
         prop_assert_eq!(fault(&stored, &recorded), expected);
     }
 
-    /// The search finds exactly the names of a list, also when some repeat.
+    /// One pass finds exactly the names of a list, also when names repeat on either side.
     #[test]
-    fn sorted_lists_are_searched_completely(
+    fn searches_that_go_on_find_every_name(
         names in proptest::collection::vec("[a-c]{0,3}", 0..12),
-        wanted in "[a-c]{0,3}",
+        wanted in proptest::collection::vec("[a-c]{0,3}", 0..12),
     ) {
-        let mut names = names;
+        let (mut names, mut wanted) = (names, wanted);
         names.sort();
+        wanted.sort();
         let bytes: Vec<_> = names.iter().map(String::as_bytes).collect();
-        prop_assert_eq!(holds(&bytes, wanted.as_bytes()), names.contains(&wanted));
-        let distinct: BTreeSet<_> = names.iter().collect();
-        for name in distinct {
-            prop_assert!(holds(&bytes, name.as_bytes()));
+        let mut at = 0;
+        for name in &wanted {
+            let (next, found) = seek(&bytes, at, name.as_bytes());
+            prop_assert_eq!(found, names.contains(name));
+            // The same position as that of a search from the beginning.
+            prop_assert_eq!(next, names.partition_point(|other| other < name));
+            at = next;
         }
     }
 }

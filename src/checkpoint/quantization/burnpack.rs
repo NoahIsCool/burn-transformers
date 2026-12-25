@@ -1538,8 +1538,8 @@ fn validate_key_sets(keys: &[String], manifest: &BurnpackQuantizationManifest) -
     let names: Vec<_> = manifest.tensors.keys().collect();
     let stored: Vec<_> = keys.iter().map(String::as_bytes).collect();
     let recorded: Vec<_> = names.iter().map(|name| name.as_bytes()).collect();
-    // Verified: `None` exactly when the file stores the manifest's tensors, the manifest
-    // itself, and nothing else.
+    // Verified: `None` exactly when the file stores every tensor of the manifest and nothing
+    // else but the manifest itself.
     let (name, reason) = match key_fault(&stored, &recorded, BURNPACK_MANIFEST_TENSOR.as_bytes()) {
         None => return Ok(()),
         Some(KeyFault::Missing { index }) => (

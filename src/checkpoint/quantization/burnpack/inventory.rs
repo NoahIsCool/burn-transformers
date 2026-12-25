@@ -5,12 +5,14 @@
 //! from an untrusted file, and either may name a tensor that the other lacks.
 //!
 //! The names are compared as bytes. Both lists are in byte order, which is also the order
-//! of `String`, so each lookup is a binary search. Verus checks this exact file through
-//! `verus/checkpoint.rs`.
+//! of `String`. The names of one list are therefore looked up in the other one in a single
+//! pass over both, each search going on where the previous one ended. Verus checks this
+//! exact file through `verus/checkpoint.rs`.
 //!
 //! # Verified properties
 //!
-//! - [`holds`] finds a name exactly when the list contains it.
+//! - [`seek`] finds a name exactly when the list contains it, although it looks only at
+//!   the names from its start on.
 //! - [`key_fault`] accepts exactly the files that store every recorded tensor and nothing
 //!   else but the reserved name. It reports the first recorded name that the file lacks
 //!   before the first stored name that the manifest lacks.
@@ -77,6 +79,44 @@ pub(super) open spec fn all_expected(
         ==> (#[trigger] stored[i])@ == reserved || occurs(recorded, stored[i]@)
 }
 
+/// Specification: the first `count` of `names` come before the name at `index` of `wanted`.
+///
+/// This lets the search for that name start at `count`. Past the end of `wanted` there is
+/// nothing left to look for.
+pub(super) open spec fn all_before(
+    names: Seq<&[u8]>,
+    count: int,
+    wanted: Seq<&[u8]>,
+    index: int,
+) -> bool {
+    index < wanted.len()
+        ==> forall|i: int| 0 <= i < count ==> precedes((#[trigger] names[i])@, wanted[index]@)
+}
+
+/// A search that starts where the one for the previous name ended misses nothing.
+proof fn lemma_later_names_keep_the_start(
+    names: Seq<&[u8]>,
+    count: int,
+    wanted: Seq<&[u8]>,
+    index: int,
+)
+    requires
+        in_order(wanted),
+        0 <= index < wanted.len(),
+        all_before(names, count, wanted, index),
+    ensures
+        all_before(names, count, wanted, index + 1),
+{
+    if index + 1 < wanted.len() {
+        let (name, later) = (wanted[index]@, wanted[index + 1]@);
+        assert forall|i: int| 0 <= i < count implies precedes((#[trigger] names[i])@, later) by {
+            if name != later {
+                lemma_byte_order_is_transitive(names[i]@, name, later);
+            }
+        }
+    }
+}
+
 /// The stored names of an accepted artifact are the recorded ones and maybe the reserved one.
 ///
 /// The premises are the postcondition of [`key_fault`] for `None`.
@@ -105,85 +145,58 @@ pub(super) proof fn lemma_accepted_names_agree(
 
 } // verus!
 
-/// Returns whether `names`, which must be in byte order, contains `wanted`.
+/// Looks for `wanted` in `names` from position `start` on.
 ///
-/// Verified: true exactly when some name equals `wanted`.
+/// The names must be in byte order, and those before `start` must all come before `wanted`.
+/// Returns the first position whose name does not come before `wanted`, and whether the
+/// name there is `wanted`. A search for the same or a later name can start at that position.
+///
+/// Verified: the position is as described, and the flag is true exactly when some name of
+/// the whole list equals `wanted`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(found =>
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires
         in_order(names@),
+        start <= names@.len(),
+        forall|i: int| 0 <= i < start ==> precedes((#[trigger] names@[i])@, wanted@),
     ensures
-        found == occurs(names@, wanted@),
+        start <= result.0 <= names@.len(),
+        forall|i: int| 0 <= i < result.0 ==> precedes((#[trigger] names@[i])@, wanted@),
+        result.0 < names@.len() ==> !precedes(names@[result.0 as int]@, wanted@),
+        result.1 == occurs(names@, wanted@),
 ))]
-fn holds(names: &[&[u8]], wanted: &[u8]) -> bool {
-    let mut low = 0;
-    let mut high = names.len();
+fn seek(names: &[&[u8]], start: usize, wanted: &[u8]) -> (usize, bool) {
+    let mut at = start;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
-            low <= high <= names@.len(),
-            in_order(names@),
-            forall|i: int| 0 <= i < low ==> precedes((#[trigger] names@[i])@, wanted@),
-            forall|i: int| high <= i < names@.len()
-                ==> precedes(wanted@, (#[trigger] names@[i])@),
-        decreases high - low,
+            start <= at <= names@.len(),
+            forall|i: int| 0 <= i < at ==> precedes((#[trigger] names@[i])@, wanted@),
+        decreases names@.len() - at,
     ))]
-    while low < high {
-        let middle = low + (high - low) / 2;
-        let name = names[middle];
-        if equals(name, wanted) {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert(names@[middle as int]@ == wanted@);
-            }
-            return true;
-        }
-        if comes_before(name, wanted) {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert forall|i: int| 0 <= i <= middle implies precedes(
-                    (#[trigger] names@[i])@,
-                    wanted@,
-                ) by {
-                    if i < middle && names@[i]@ != names@[middle as int]@ {
-                        lemma_byte_order_is_transitive(
-                            names@[i]@,
-                            names@[middle as int]@,
-                            wanted@,
-                        );
-                    }
-                }
-            }
-            low = middle + 1;
-        } else {
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert forall|i: int| middle <= i < names@.len() implies precedes(
-                    wanted@,
-                    (#[trigger] names@[i])@,
-                ) by {
-                    if middle < i && names@[middle as int]@ != names@[i]@ {
-                        lemma_byte_order_is_transitive(
-                            wanted@,
-                            names@[middle as int]@,
-                            names@[i]@,
-                        );
-                    }
-                }
-            }
-            high = middle;
-        }
+    while at < names.len() && comes_before(names[at], wanted) {
+        at += 1;
     }
+    let found = at < names.len() && equals(names[at], wanted);
     #[cfg(verus_keep_ghost)]
     proof! {
-        assert forall|i: int| 0 <= i < names@.len() implies (#[trigger] names@[i])@ != wanted@ by {
-            if i < low {
-                lemma_byte_order_is_strict(names@[i]@, wanted@);
-            } else {
-                lemma_byte_order_is_strict(wanted@, names@[i]@);
+        if found {
+            assert(names@[at as int]@ == wanted@);
+        } else {
+            assert forall|i: int| 0 <= i < names@.len()
+                implies (#[trigger] names@[i])@ != wanted@ by {
+                if i < at {
+                    lemma_byte_order_is_strict(names@[i]@, wanted@);
+                } else {
+                    let next = names@[at as int]@;
+                    if i > at && next != names@[i]@ {
+                        lemma_byte_order_is_transitive(wanted@, next, names@[i]@);
+                    }
+                    lemma_byte_order_is_strict(wanted@, names@[i]@);
+                }
             }
         }
     }
-    false
+    (at, found)
 }
 
 /// Returns the first difference between the `stored` and the `recorded` tensor names.
@@ -221,32 +234,52 @@ fn holds(names: &[&[u8]], wanted: &[u8]) -> bool {
 ))]
 pub(super) fn key_fault(stored: &[&[u8]], recorded: &[&[u8]], reserved: &[u8]) -> Option<KeyFault> {
     let mut index = 0;
+    let mut at = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             index <= recorded@.len(),
+            at <= stored@.len(),
             in_order(stored@),
+            in_order(recorded@),
             all_stored(stored@, recorded@, index as int),
+            all_before(stored@, at as int, recorded@, index as int),
         decreases recorded@.len() - index,
     ))]
     while index < recorded.len() {
-        if !holds(stored, recorded[index]) {
+        let (next, found) = seek(stored, at, recorded[index]);
+        if !found {
             return Some(KeyFault::Missing { index });
         }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_later_names_keep_the_start(stored@, next as int, recorded@, index as int);
+        }
+        at = next;
         index += 1;
     }
     let mut index = 0;
+    let mut at = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             index <= stored@.len(),
+            at <= recorded@.len(),
+            in_order(stored@),
             in_order(recorded@),
             all_stored(stored@, recorded@, recorded@.len() as int),
             all_expected(stored@, recorded@, reserved@, index as int),
+            all_before(recorded@, at as int, stored@, index as int),
         decreases stored@.len() - index,
     ))]
     while index < stored.len() {
-        if !equals(stored[index], reserved) && !holds(recorded, stored[index]) {
+        let (next, found) = seek(recorded, at, stored[index]);
+        if !found && !equals(stored[index], reserved) {
             return Some(KeyFault::Unexpected { index });
         }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_later_names_keep_the_start(recorded@, next as int, stored@, index as int);
+        }
+        at = next;
         index += 1;
     }
     None
