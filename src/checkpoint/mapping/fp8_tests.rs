@@ -288,6 +288,72 @@ fn the_dtype_policy_starts_from_bf16() {
     );
 }
 
+/// Weights beside the matrices become BF16 as well, unless one of them already is.
+#[test]
+fn other_weights_become_bf16_if_none_of_them_is() {
+    let (bf16, f32, half) = (TensorDType::BF16, TensorDType::F32, TensorDType::F16);
+    // The scales are in BF16, which says nothing about the weights.
+    let fp8 = Matrix::random(3, [5, 7], Some([2, 3]), bf16).stored("a.weight");
+    let sibling = Matrix::random(4, [5, 7], Some([2, 3]), bf16);
+    let deepseek_v4 = [
+        sibling.stored_codes("a.weight"),
+        sibling.stored_scales("a.scale"),
+    ];
+    let planned = |matrix: Stored, scales: Option<Stored>, others: [TensorDType; 2], policy_| {
+        let [embedding, norm] = others;
+        let mut tensors = vec![
+            matrix,
+            Stored::floats("embedding", embedding, &[2, 7], &[0.5; 14]),
+            Stored::floats("norm", norm, &[7], &[1.0; 7]),
+            Stored::floats("bias", f32, &[2], &[0.25; 2]),
+        ];
+        tensors.extend(scales);
+        let (_root, manifest) = discover(&[tensors], Some([2, 3]));
+        let names = ["a.weight", "embedding", "norm", "bias"];
+        let shapes = [vec![5, 7], vec![2, 7], vec![7], vec![2]];
+        let mut mapping = MappingPlan::new();
+        let mut expected = Vec::new();
+        for (name, shape) in names.iter().zip(shapes) {
+            mapping.map(*name, *name);
+            expected.push(ExpectedTensor::new(*name, shape));
+        }
+        // The architecture reads this one in F32 whatever the others are.
+        expected[3].dtype = Some(f32);
+        let plan = build_load_plan(&manifest, &expected, &mapping, &policy(policy_)).unwrap();
+        let dtype = |name| {
+            let mut found = plan.tensors.iter().filter(|tensor| tensor.target == name);
+            found.next().unwrap().dtype
+        };
+        let converted: Vec<_> = (plan.report.dtype_converted.iter())
+            .map(|conversion| conversion.target.clone())
+            .collect();
+        (names.map(dtype), converted)
+    };
+    let both = ["embedding".to_owned(), "norm".to_owned()];
+    for [codes, scales] in [fp8.clone(), deepseek_v4] {
+        let auto = |others| {
+            planned(
+                codes.clone(),
+                Some(scales.clone()),
+                others,
+                DTypePolicy::Auto,
+            )
+        };
+        assert_eq!(auto([f32, f32]), ([bf16, bf16, bf16, f32], both.to_vec()));
+        assert_eq!(auto([half, f32]), ([bf16, bf16, bf16, f32], both.to_vec()));
+        // Some weight is in BF16, so the others are in F32 on purpose.
+        assert_eq!(auto([bf16, f32]), ([bf16, bf16, f32, f32], vec![]));
+        assert_eq!(auto([f32, bf16]), ([bf16, f32, bf16, f32], vec![]));
+    }
+    // Only the automatic policy decides for the caller, and only beside FP8 matrices.
+    let [codes, scales] = fp8;
+    let preserved = planned(codes, Some(scales), [f32, f32], DTypePolicy::Preserve);
+    assert_eq!(preserved, ([bf16, f32, f32, f32], vec![]));
+    let twin = sibling.twin("a.weight");
+    let plain = planned(twin, None, [f32, f32], DTypePolicy::Auto);
+    assert_eq!(plain, ([f32; 4], vec![]));
+}
+
 /// The report sums up the decoded matrices, each once, and lists no dtype conversion.
 #[test]
 fn reports_count_every_decoded_matrix_once() {

@@ -10,7 +10,7 @@
 //!
 //! | Matrix | Scales | Used by |
 //! | --- | --- | --- |
-//! | `<name>` | `<name>_scale_inv` | DeepSeek-V3, V3.1, V3.2, and R1, and the `-FP8` editions of Qwen and GLM |
+//! | `<name>` | `<name>_scale_inv` | DeepSeek-V3, V3.1, V3.2, and R1, Kimi K2, MiniMax-M2, and the `-FP8` editions of Qwen |
 //! | `<stem>.weight` | `<stem>.scale` | DeepSeek-V4 |
 //!
 //! Under both names they are the factors by which the codes are multiplied. A checkpoint
@@ -19,6 +19,20 @@
 //! The scales are consumed with their matrix, so they are neither missing nor unexpected.
 //! Scales whose matrix is absent or not stored as FP8 belong to nothing and stay unexpected
 //! tensors.
+//!
+//! # The weights beside the matrices
+//!
+//! Under [`DTypePolicy::Auto`](super::DTypePolicy::Auto) a matrix becomes BF16, and every
+//! other weight keeps its stored dtype. Published checkpoints store those weights in one of
+//! two ways, which [`lacks_bf16`] tells apart:
+//!
+//! - Most have BF16 embeddings, and F32 only for vectors that the model reads in F32 whatever
+//!   its dtype is: the correction biases of DeepSeek-V3's experts, the norms of V3.1-Terminus,
+//!   the decay rates of Qwen3.5. Those must stay as they are.
+//! - `Qwen3-30B-A3B-FP8` and `Qwen3-235B-A22B-FP8` have nothing in BF16: the embedding, the
+//!   routers, the norms, and the output matrix are all in F32. An F32 embedding makes F32
+//!   activations, which no BF16 matrix can be multiplied by. Every weight becomes BF16 then,
+//!   as in the editions of these models without FP8.
 
 use super::{
     CheckpointError, CheckpointManifest, PlannedFp8, PlannedSource, Result, TensorDType,
@@ -104,6 +118,24 @@ pub(super) fn find_scales<'a>(
         },
     };
     Err(invalid(tensor, reason))
+}
+
+/// Whether the checkpoint has FP8 matrices and none of its other weights is in BF16.
+///
+/// The scales of the matrices are not weights, so their dtype does not count.
+pub(super) fn lacks_bf16(manifest: &CheckpointManifest) -> bool {
+    let is_fp8 = |name: &str| {
+        (manifest.tensors.get(name)).is_some_and(|tensor| tensor.dtype == TensorDType::F8_E4M3)
+    };
+    let is_scales = |name: &str| {
+        name.strip_suffix("_scale_inv").is_some_and(is_fp8)
+            || (name.strip_suffix(".scale")).is_some_and(|stem| is_fp8(&format!("{stem}.weight")))
+    };
+    let mut tensors = manifest.tensors.values();
+    tensors
+        .clone()
+        .any(|tensor| tensor.dtype == TensorDType::F8_E4M3)
+        && !tensors.any(|tensor| tensor.dtype == TensorDType::BF16 && !is_scales(&tensor.name))
 }
 
 /// Builds the error for a matrix that cannot be decoded.

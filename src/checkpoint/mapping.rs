@@ -1487,15 +1487,17 @@ fn ensure_shape(target: &str, expected: &[u64], observed: &[u64]) -> Result<()> 
     Ok(())
 }
 
-/// Gives the weights of a GGUF model one dtype under the automatic policy.
+/// Gives the weights one dtype under the automatic policy if the stored ones cannot be used together.
 ///
-/// Its tensors are stored in different types, which must not become the dtypes
-/// of parameters that are used together.
+/// The tensors of a GGUF model are stored in different types, which must not become the
+/// dtypes of parameters that are used together. The same holds for FP8 matrices, which
+/// become BF16, if none of the weights beside them is in BF16 ([`fp8::lacks_bf16`]).
 fn effective_dtype_policy(manifest: &CheckpointManifest, policy: DTypePolicy) -> DTypePolicy {
     match (&manifest.source, policy) {
         (ArtifactSource::Gguf { import, .. }, DTypePolicy::Auto) => {
             DTypePolicy::Cast(import.record().weight_dtype)
         }
+        (_, DTypePolicy::Auto) if fp8::lacks_bf16(manifest) => DTypePolicy::Cast(TensorDType::BF16),
         _ => policy,
     }
 }

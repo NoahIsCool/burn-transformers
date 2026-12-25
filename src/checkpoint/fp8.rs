@@ -2,8 +2,8 @@
 //!
 //! # Format
 //!
-//! DeepSeek-V3, V3.1, and R1, Kimi K2, MiniMax, and the `-FP8` editions of Qwen, GLM, and
-//! other families store a weight matrix of `R` rows and `C` columns as two tensors:
+//! DeepSeek-V3, V3.1, and R1, Kimi K2, MiniMax-M2, and the `-FP8` editions of Qwen store a
+//! weight matrix of `R` rows and `C` columns as two tensors:
 //!
 //! * the *codes* `X`, `F8_E4M3 [R, C]`: one byte `s eeee mmm` per weight. It stands for
 //!   `(-1)^s · 2^-6 · m/8` when `e = 0` and for `(-1)^s · 2^(e - 7) · (1 + m/8)` otherwise.

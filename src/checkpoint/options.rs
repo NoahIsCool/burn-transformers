@@ -153,6 +153,11 @@ pub enum DTypePolicy {
     /// weights all get one dtype: F16 or BF16 if most of them are stored so,
     /// and otherwise F32, which holds the values of quantized blocks exactly
     /// ([`super::GgufRecord::weight_dtype`]).
+    ///
+    /// A matrix stored as FP8 becomes BF16 ([`super::PlannedSource::fp8`]). If
+    /// a checkpoint with such matrices stores none of its other weights in
+    /// BF16, as two editions of Qwen3-MoE do, those become BF16 too, since the
+    /// model uses them together. The report lists them as converted.
     #[default]
     Auto,
     /// Never convert checkpoint dtypes.
