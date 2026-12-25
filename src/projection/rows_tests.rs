@@ -1,7 +1,7 @@
 //! Weights per batch row: values, regrouped inputs, and refusals.
 
 use burn::{
-    backend::{Autodiff, Flex},
+    backend::Flex,
     module::Param,
     nn::LinearLayout,
     tensor::{DType, Int, Tensor, TensorData},
@@ -342,10 +342,11 @@ fn views_do_not_draw_other_random_values() {
 }
 
 /// Weights survive device moves and changes between training and inference backends.
+#[cfg(feature = "autodiff")]
 #[test]
 fn weights_follow_their_adapter_across_backends() {
     /// The test backend with gradients.
-    type Train = Autodiff<B>;
+    type Train = burn::backend::Autodiff<B>;
     let device = Default::default();
     let mut training = plain::<Train>([4, 3], false);
     let mut attached = adapter::<Train>("style", [4, 2, 3], 1.0, 0.0);
