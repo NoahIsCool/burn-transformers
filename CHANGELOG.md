@@ -560,6 +560,8 @@ code written against unreleased sources.
   bounded attention validates its full masks.
 - Sampling thresholds are scaled by the realized probability total, so the
   selected index always has positive mass.
+- A configuration error about a value of the wrong type names the key, for
+  example `` `hidden_size`: invalid type: string "2048", expected usize ``.
 - RoPE: YaRN's wide correction ranges follow Transformers' `d - 1` clamp;
   YaRN accepts equal `beta_fast` and `beta_slow`, as the Kimi K2 models state
   them, in configurations and in composed models, with the frequencies of
