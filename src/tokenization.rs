@@ -721,13 +721,24 @@ impl LocalTokenizer {
     /// Face's `transformers`. Supported are the vocabularies `gpt2` (byte
     /// tokens), `llama` (`SentencePiece`), and `gemma4`.
     ///
+    /// Two properties of added tokens get lost in the conversion:
+    ///
+    /// - The flags `lstrip`, `rstrip`, `single_word`, and `normalized`. Here
+    ///   such a token is found wherever its exact text occurs, and the spaces
+    ///   around it stay. If the original sets one of the flags, some texts get
+    ///   other token IDs, and the file does not show it.
+    /// - Which of them are special. Converters mark all tokens that look like
+    ///   `<|this|>`, so that decoding without special tokens leaves out a few
+    ///   that the original keeps.
+    ///
     /// If the folder of the file also contains a `tokenizer.json` that has the
-    /// same tokens, this original encodes and decodes instead. It is exact
-    /// where a GGUF file is not: converters mark all tokens that look like
-    /// `<|this|>` as special, so that decoding without special tokens leaves
-    /// out a few that the original keeps. The special tokens and the chat
-    /// templates always come from the GGUF file. [`Self::source`] tells which
-    /// file was used.
+    /// same tokens, this original encodes and decodes instead, and nothing gets
+    /// lost. The special tokens and the chat templates always come from the
+    /// GGUF file. [`Self::source`] tells which file was used.
+    ///
+    /// Decoding never removes the spaces before punctuation, which a file
+    /// requests with `tokenizer.ggml.clean_spaces` and a `tokenizer_config.json`
+    /// with `clean_up_tokenization_spaces`.
     ///
     /// Without that original, the flags of the file decide whether a BOS or EOS
     /// token surrounds every text, as they do in llama.cpp. Some files ask for a

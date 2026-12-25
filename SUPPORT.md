@@ -122,11 +122,14 @@ half-precision runs of the Llama-family and Gemma gates. No real-checkpoint
 gate has been recorded on CUDA, so no checkpoint is validated there.
 
 [GGUF files](EXPERIMENTS.md#load-a-gguf-file) are third-party conversions in this
-sense. The import recovers the tensors and settings of the original checkpoint,
-and is tested with files that llama.cpp's own converter wrote. That makes the
-import exact, but no quantized file a supported checkpoint: what a block type
-lost stays lost. Architectures, block types, tokenizers, and settings without
-import rules are errors, never approximations.
+sense. The import recovers the tensors of the original checkpoint and the
+settings that the file holds, and is tested with files that llama.cpp's own
+converter wrote. That makes no file a supported checkpoint. What a block type
+lost stays lost, and what the converter dropped has to be assumed: the load
+report lists every such setting with its value (`GgufRecord::assumed`), for
+example that no sliding window limits the attention. An architecture, a block
+type, a splitting rule, or a stated setting without import rules is an error,
+never an approximation.
 
 Gemma 3 is not supported in F16, and the crate says so instead of returning
 NaN. The measured Gemma 3 checkpoints (gemma-3-4b-it, 12b-it, and 27b-it)

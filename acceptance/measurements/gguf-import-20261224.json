@@ -681,6 +681,34 @@
    "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
   }
  ],
+ "llama_cpp_default_path": {
+  "what": "logits of llama.cpp's default path for the CPU, which rounds activations to 8 bits, against those of scripts/llama_cpp_logits.cpp, which computes in F32 and is the reference of the comparisons above",
+  "how": "the same program without its values for use_extra_bufts, type_k, type_v, and flash_attn_type",
+  "date_utc": "2026-12-25",
+  "host": "macos",
+  "file": "smollm-q4_0.gguf",
+  "file_sha256": "76ca5e3b849042a6731175810c7e082398bd5f58e8c50fca0a09181270c1e024",
+  "sequences": [
+   {
+    "text": "The harbor lay quiet under a thin fog, and the first boats of the morning slipped out past the breakwater while gulls circled over the empty market stalls and waited for the nets.",
+    "positions": 36,
+    "largest_difference": 1.191797,
+    "mean_difference": 0.166005
+   },
+   {
+    "text": "In 1905 a clerk at a patent office wrote four papers. One of them explained why light knocks electrons out of metal, another one why pollen grains dance in water, and nobody noticed.",
+    "positions": 36,
+    "largest_difference": 1.009726,
+    "mean_difference": 0.142059
+   },
+   {
+    "text": "def mean(values):\n    total = 0.0\n    for value in values:\n        total += value\n    return total / len(values)\n\nprint(mean([1, 2, 3]))\n",
+    "positions": 36,
+    "largest_difference": 1.258843,
+    "mean_difference": 0.17507
+   }
+  ]
+ },
  "tokenizers": {
   "test": "a_real_tokenizer_agrees_with_its_original",
   "texts": "25 samples and 10,000 random texts of ASCII, accents, CJK, emoji, whitespace runs, digits, code, and special tokens",

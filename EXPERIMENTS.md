@@ -89,32 +89,46 @@ fn load_gguf() -> Result<LoadedModel<AutoCausalLm<Flex>>> {
         for storage in &origin.storage {
             println!("{} tensors in {}", storage.tensors, storage.tensor_type);
         }
+        // Settings that the file does not hold, with the values used instead.
+        println!("assumed: {:?}", origin.assumed);
     }
     Ok(loaded)
 }
 ```
 
-You get the model that the SafeTensors checkpoint gives you: the same type,
-parameter names, and activation points, so every experiment in this guide runs
-unchanged. The import reverses what the converter did, such as reordered query
-and key rows, shifted Gemma norms, and merged experts. Configuration, tokenizer,
-chat template, and defaults for sampling also come from the file. The
+You get a model of the same type as from the SafeTensors checkpoint, with the
+same parameter names and activation points, so every experiment in this guide
+runs unchanged. The import reverses what the converter did, such as reordered
+query and key rows, shifted Gemma norms, and merged experts. Configuration,
+tokenizer, chat template, and defaults for sampling also come from the file. The
 documentation of `checkpoint::gguf` lists the architectures and block types; a
 feature that the model here cannot represent is an error that names it.
 
-Keep three things in mind:
+Keep five things in mind:
 
 - **Quantized weights are other weights.** Blocks are decoded exactly, but they
   are not the published numbers, and activations differ from those of the
   original checkpoint. For statements about the published model use SafeTensors,
   or a file whose report lists only `f32`, `f16`, or `bf16`.
+- **Files leave settings out.** llama.cpp's converter drops what llama.cpp takes
+  for granted, for example the activation function, or that a Mistral, Qwen, or
+  SmolLM3 model only attends to a sliding window. The import assumes the same
+  values and lists them in `assumed`. Compare them with the `config.json` of the
+  original: Mistral 7B v0.1 attends to the last 4,096 tokens, but its import to
+  all, so for longer texts they are different models.
 - **Nothing stays packed.** The decoded model needs the memory of the original:
   in F32 about seven times the size of a 4-bit file. Set `dtype_policy` in
   `AutoLoadOptions::checkpoint` to `DTypePolicy::Cast(TensorDType::F16)` to halve
   that on a backend that computes in F16.
-- **Splitting rules are only named in the file.** If their name is unknown, the
-  error says so. Put the original `tokenizer.json` next to the file, or set
+- **The tokenizer is rebuilt.** A file only names the rules that split a text. If
+  the name is unknown, the error says so. The flags `lstrip`, `rstrip`,
+  `single_word`, and `normalized` of added tokens are not in the file at all, so
+  a tokenizer that uses them gives other token IDs for some texts. In both cases
+  put the original `tokenizer.json` next to the file, or set
   `load_tokenizer: false` and pass token IDs.
+- **Generation may stop earlier.** It ends at every token that ends it in
+  llama.cpp. These can be more than the original names, among them `</s>` where a
+  vocabulary has that text. `generation` in `AutoLoadOptions` replaces them.
 
 To see what a file contains without loading it, run
 `cargo run --release --example gguf_inspect -- MODEL.gguf`.

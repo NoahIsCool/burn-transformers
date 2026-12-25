@@ -68,6 +68,8 @@ class GgufImportRecordTests(unittest.TestCase):
         quoted = float(re.search(r"differ from llama\.cpp's by at most `([\d.e-]+)`", self.section)[1])
         self.assertLessEqual(largest, quoted)
         self.assertLess(quoted, 1.02 * largest)
+        self.assertEqual({entry["positions"] for entry in quantized}, {36})
+        self.assertIn("in one sequence of 36 tokens, if llama.cpp computes in F32", self.section)
         files = self.record["tokenizers"]["files"]
         self.assertEqual({entry["different_ids"] for entry in files}, {0})
         self.assertEqual({entry["texts"] for entry in files}, {10025})
@@ -78,6 +80,17 @@ class GgufImportRecordTests(unittest.TestCase):
         published = self.record["inventories"]["published"]["files"]
         refused = [entry for entry in published if entry.get("refused")]
         self.assertIn(f"{len(published) - len(refused)} of {len(published)} published files", self.section)
+
+    def test_the_reference_is_not_the_default_path_of_llama_cpp(self):
+        """The guide says how far that path is from the one that was compared."""
+        path = self.record["llama_cpp_default_path"]
+        self.assertIn(path["host"], self.record["runs"])
+        self.assertIn(path["file_sha256"], [entry["file_sha256"] for entry in self.record["logits"]])
+        self.assertEqual({entry["positions"] for entry in path["sequences"]}, {36})
+        largest = max(entry["largest_difference"] for entry in path["sequences"])
+        quoted = float(re.search(r"its own F32 mode by up to `([\d.]+)` in three sequences", self.section)[1])
+        self.assertEqual(len(path["sequences"]), 3)
+        self.assertEqual(quoted, round(largest, 2))
 
     def test_loading_rates_follow_from_the_times(self):
         """A file of two gigabytes loads in a few seconds."""

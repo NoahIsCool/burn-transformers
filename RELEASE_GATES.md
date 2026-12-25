@@ -540,6 +540,8 @@ python3 -I scripts/generate_gguf_block_goldens.py --gguf-py LLAMA_CPP/gguf-py \
     --output tests/fixtures/gguf_blocks.json --check
 python3 -I scripts/generate_gguf_model_goldens.py --llama-cpp LLAMA_CPP \
     --output tests/fixtures/gguf_models --check
+python3 -I scripts/generate_gguf_model_goldens.py --llama-cpp LLAMA_CPP \
+    --output tests/fixtures/gguf_models --sweep
 python3 -I scripts/generate_gguf_tokenizer_goldens.py --llama-cpp LLAMA_CPP --check
 ```
 
