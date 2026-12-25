@@ -1349,6 +1349,47 @@ fn cycle_preflight_reports_each_rejection_exactly() {
     assert!(!full.tensor_state().has_active_transaction());
 }
 
+/// A lead token outside the vocabulary and a misshapen hidden state are reported
+/// exactly, the lead token first, before any cache changes.
+#[test]
+fn cycle_preflight_names_the_lead_token_and_the_hidden_shape() {
+    let device = Default::default();
+    let model = zero_model(&device);
+    let (mut state, hidden) = aligned_state(&model, &device);
+    let mut decoder = NemotronHSpeculativeDecoder::<TestBackend>::new(
+        NemotronHSpeculativeConfig::default(),
+        model.config().vocab_size,
+        &device,
+    )
+    .unwrap();
+    let width = model.config().hidden_size;
+    let narrow = hidden.narrow(2, 0, width - 1);
+    for (lead, tensor, expected, actual) in [
+        (
+            32,
+            "nemotron_h.mtp.lead_token",
+            "a token in 0..32".to_owned(),
+            "32".to_owned(),
+        ),
+        (
+            31,
+            "nemotron_h.mtp.target_hidden_before_lead",
+            format!("[1, 1, {width}]"),
+            format!("[1, 1, {}]", width - 1),
+        ),
+    ] {
+        let error = decoder
+            .speculate(&model, lead, narrow.clone(), &[2, 3], 2, &mut state)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            Error::shape(tensor, expected, actual).to_string()
+        );
+    }
+    assert_eq!(state.tensor_state().lengths(), &[2]);
+    assert_eq!(state.tensor_state().mtp_lengths(), Some([1].as_slice()));
+}
+
 /// The decoder exposes its validated configuration unchanged.
 #[test]
 fn decoder_exposes_its_validated_configuration() {

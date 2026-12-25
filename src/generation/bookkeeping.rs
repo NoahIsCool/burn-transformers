@@ -463,6 +463,43 @@ pub(crate) struct FrontierPlan {
     pub(crate) selected: Vec<usize>,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// `plan` holds the finished ranks below `beams` and the `beams` best live ranks, both in order.
+///
+/// `finalized[i]` is the `i`-th finished rank and `selected[i]` the `i`-th
+/// unfinished one, and each list is as long as its ranks and `beams` allow.
+pub(crate) open spec fn frontier_split_correct(
+    plan: FrontierPlan,
+    finished: Seq<bool>,
+    beams: usize,
+) -> bool {
+    let width = if beams <= finished.len() { beams as int } else { finished.len() as int };
+    let live = count_matching(finished, false, 0, finished.len() as int);
+    &&& plan.finalized.len() == count_matching(finished, true, 0, width)
+    &&& forall|i: int| 0 <= i < plan.finalized.len() ==> {
+        let rank = #[trigger] plan.finalized@[i];
+        &&& rank < beams
+        &&& rank < finished.len()
+        &&& finished[rank as int]
+        &&& count_matching(finished, true, 0, rank as int) == i
+    }
+    &&& forall|i: int, j: int| 0 <= i < j < plan.finalized.len()
+        ==> plan.finalized@[i] < plan.finalized@[j]
+    &&& plan.selected.len() == if beams <= live { beams as int } else { live as int }
+    &&& forall|i: int| 0 <= i < plan.selected.len() ==> {
+        let rank = #[trigger] plan.selected@[i];
+        &&& rank < finished.len()
+        &&& !finished[rank as int]
+        &&& count_matching(finished, false, 0, rank as int) == i
+    }
+    &&& forall|i: int, j: int| 0 <= i < j < plan.selected.len()
+        ==> plan.selected@[i] < plan.selected@[j]
+}
+
+} // verus!
+
 /// Splits a ranked candidate frontier into finalized and live successors.
 ///
 /// `finished[r]` says whether the rank-`r` candidate ends its hypothesis (EOS,
@@ -477,34 +514,7 @@ pub(crate) struct FrontierPlan {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(plan =>
     ensures
-        plan.finalized.len() == count_matching(
-            finished@,
-            true,
-            0,
-            if beams <= finished.len() { beams as int } else { finished.len() as int },
-        ),
-        forall|i: int| 0 <= i < plan.finalized.len() ==> {
-            let rank = #[trigger] plan.finalized@[i];
-            &&& rank < beams
-            &&& rank < finished.len()
-            &&& finished@[rank as int]
-            &&& count_matching(finished@, true, 0, rank as int) == i
-        },
-        forall|i: int, j: int| 0 <= i < j < plan.finalized.len()
-            ==> plan.finalized@[i] < plan.finalized@[j],
-        plan.selected.len() == if beams <= count_matching(finished@, false, 0, finished.len() as int) {
-            beams as int
-        } else {
-            count_matching(finished@, false, 0, finished.len() as int) as int
-        },
-        forall|i: int| 0 <= i < plan.selected.len() ==> {
-            let rank = #[trigger] plan.selected@[i];
-            &&& rank < finished.len()
-            &&& !finished@[rank as int]
-            &&& count_matching(finished@, false, 0, rank as int) == i
-        },
-        forall|i: int, j: int| 0 <= i < j < plan.selected.len()
-            ==> plan.selected@[i] < plan.selected@[j],
+        frontier_split_correct(plan, finished@, beams),
 ))]
 pub(crate) fn partition_frontier(finished: &[bool], beams: usize) -> FrontierPlan {
     let mut finalized: Vec<usize> = Vec::new();
@@ -850,7 +860,9 @@ pub(crate) fn prompt_lookup_span(
 /// [`prompt_lookup_span`] defines it. The proof shows the result is the draft
 /// of the *largest* matching size in the range: every larger size in the range
 /// has no draft, and `None` means no size in the range has one. An empty range
-/// (`max(min_ngram, 1) > max_ngram`) yields `None`.
+/// (`max(min_ngram, 1) > max_ngram`) yields `None`. Sizes beyond the history
+/// have no earlier match and are skipped, so `usize::MAX` may stand for "no
+/// upper limit".
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(draft =>
     ensures
@@ -881,7 +893,7 @@ pub(crate) fn prompt_lookup_draft_span(
     max_tokens: usize,
 ) -> Option<(usize, usize, usize)> {
     let lowest = min_ngram.max(1);
-    let mut ngram = max_ngram;
+    let mut ngram = max_ngram.min(history.len());
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             lowest == if min_ngram == 0 { 1 } else { min_ngram },
@@ -933,6 +945,36 @@ pub struct SpeculativeCommit {
     pub draft_cache_tokens: usize,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// `commit` holds the counts that [`speculative_commit`] documents for a possible outcome.
+pub open spec fn cycle_commit_correct(
+    drafted: int,
+    outcome: SpeculativeOutcome,
+    commit: SpeculativeCommit,
+) -> bool {
+    &&& commit.draft_cache_tokens == commit.target_cache_tokens
+    &&& commit.emitted_tokens == commit.target_cache_tokens + 1
+    &&& 1 <= commit.target_cache_tokens <= drafted + 1
+    &&& match outcome {
+        SpeculativeOutcome::Rejected { accepted } => {
+            &&& accepted < drafted
+            &&& commit.target_cache_tokens == accepted + 1
+        },
+        SpeculativeOutcome::AcceptedEndOfSequence { accepted } => {
+            &&& 1 <= accepted <= drafted
+            &&& commit.target_cache_tokens == accepted
+        },
+        SpeculativeOutcome::AllAccepted => {
+            &&& drafted >= 1
+            &&& commit.target_cache_tokens == drafted + 1
+        },
+    }
+}
+
+} // verus!
+
 /// Computes the accepted prefix a speculative cycle may publish.
 ///
 /// With `a` accepted proposals out of `d`:
@@ -950,25 +992,7 @@ pub struct SpeculativeCommit {
 #[cfg_attr(verus_keep_ghost, verus_spec(commit =>
     ensures
         match commit {
-            Some(commit) => {
-                &&& commit.draft_cache_tokens == commit.target_cache_tokens
-                &&& commit.emitted_tokens == commit.target_cache_tokens + 1
-                &&& 1 <= commit.target_cache_tokens <= drafted + 1
-                &&& match outcome {
-                    SpeculativeOutcome::Rejected { accepted } => {
-                        &&& accepted < drafted
-                        &&& commit.target_cache_tokens == accepted + 1
-                    },
-                    SpeculativeOutcome::AcceptedEndOfSequence { accepted } => {
-                        &&& 1 <= accepted <= drafted
-                        &&& commit.target_cache_tokens == accepted
-                    },
-                    SpeculativeOutcome::AllAccepted => {
-                        &&& drafted >= 1
-                        &&& commit.target_cache_tokens == drafted + 1
-                    },
-                }
-            },
+            Some(commit) => cycle_commit_correct(drafted as int, outcome, commit),
             None => match outcome {
                 SpeculativeOutcome::Rejected { accepted } =>
                     accepted >= drafted || accepted + 2 > usize::MAX,

@@ -2,7 +2,7 @@
 
 use proptest::prelude::*;
 
-use super::{SplitMix64, interior_unit_f32, splitmix64, unit_f64};
+use super::{SplitMix64, interior_unit_f32, splitmix64, top_bits, unit_f64};
 
 /// Classic state-incrementing SplitMix64, as previously copied into the speculative decoders.
 struct SequentialReference {
@@ -126,5 +126,14 @@ proptest! {
         prop_assert!(interior > 0.0 && interior < 1.0);
         let unit = unit_f64(bits);
         prop_assert!((0.0..1.0).contains(&unit));
+    }
+
+    /// The leading bits number the equal-width bucket that holds the draw.
+    #[test]
+    fn leading_bits_number_equal_buckets(bits in any::<u64>(), count in 1_u32..=64) {
+        let width = 1_u128 << (64 - count);
+        let bucket = top_bits(bits, count);
+        prop_assert_eq!(u128::from(bucket), u128::from(bits) / width);
+        prop_assert!(u128::from(bucket) < 1_u128 << count);
     }
 }

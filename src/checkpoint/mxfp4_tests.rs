@@ -435,6 +435,68 @@ fn table_index_and_coordinates_are_inverse_bijections() {
     }
 }
 
+/// The encoder is asked once for every pair, in table order, and each answer lands at its index.
+#[test]
+fn the_table_holds_the_encoders_answer_for_every_pair() {
+    let mut asked = Vec::new();
+    let table = Mxfp4Table::<8>::new(|bits| {
+        asked.push(bits);
+        bits.to_ne_bytes()
+    });
+    assert_eq!(asked.len(), TABLE_ENTRIES);
+    for scale in 0..=u8::MAX {
+        for code in 0..16 {
+            let bits = exact_value_bits(scale, code);
+            assert_eq!(asked[16 * usize::from(scale) + usize::from(code)], bits);
+            assert_eq!(table.get(scale, code), bits.to_ne_bytes());
+        }
+    }
+}
+
+/// Only the geometry's own lengths are accepted, and an overflowing output never is.
+#[test]
+fn payload_lengths_match_only_their_geometry() {
+    let geometry = geometry(2, 3, 4);
+    let (blocks, scales, values) = (2 * 3 * 4 * 16, 2 * 3 * 4, 2 * 3 * 4 * 32);
+    for width in [1, 2, 4, 8] {
+        for (extra_blocks, extra_scales, extra_output) in
+            [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]
+        {
+            assert_eq!(
+                payload_matches(
+                    geometry,
+                    blocks + extra_blocks,
+                    scales + extra_scales,
+                    values * width + extra_output,
+                    width
+                ),
+                (extra_blocks, extra_scales, extra_output) == (0, 0, 0)
+            );
+        }
+    }
+    // 768 · (usize::MAX / 768 + 1) wraps to a small number, which must not match.
+    let width = usize::MAX / values + 1;
+    let wrapped = values.wrapping_mul(width);
+    assert!(!payload_matches(geometry, blocks, scales, wrapped, width));
+}
+
+/// A write replaces exactly its own bytes.
+#[test]
+fn writing_a_value_leaves_its_neighbors_alone() {
+    for offset in 0..=5 {
+        let mut output = [9_u8; 7];
+        write_value(&mut output, offset, [1, 2]);
+        let expected: Vec<u8> = (0..7)
+            .map(|index| match index {
+                _ if index == offset => 1,
+                _ if index == offset + 1 => 2,
+                _ => 9,
+            })
+            .collect();
+        assert_eq!(output.as_slice(), expected);
+    }
+}
+
 /// The decode partition pins its thread count and covers every unit once.
 #[test]
 fn decode_partition_covers_every_unit_with_at_most_the_planned_threads() {
@@ -624,6 +686,41 @@ fn parallel_decode_matches_the_element_wise_reference() {
         &naive_decode(&blocks, &scales, geometry),
         "parallel",
     );
+}
+
+/// A run of units that starts and ends anywhere decodes like its part of the whole tensor.
+#[test]
+fn every_run_of_units_matches_the_element_wise_reference() {
+    let geometry = geometry(2, 3, 3);
+    let blocks: Vec<u8> = (0..geometry.block_bytes())
+        .map(|index| (index * 37 + 11) as u8)
+        .collect();
+    let scales: Vec<u8> = (0..geometry.scale_count())
+        .map(|index| 120 + index as u8)
+        .collect();
+    let whole = naive_decode(&blocks, &scales, geometry);
+    let table = Mxfp4Table::<8>::new(u64::to_ne_bytes);
+    let units = geometry.experts * geometry.groups;
+    let unit_values = 32 * geometry.rows;
+    for first in 0..=units {
+        for end in first..=units {
+            let mut part = vec![0; (end - first) * unit_values * 8];
+            decode_units(
+                &blocks,
+                &scales,
+                geometry,
+                &table,
+                first,
+                unit_values * 8,
+                &mut part,
+            );
+            assert_same_values(
+                &as_f64(&part),
+                &whole[first * unit_values..end * unit_values],
+                &format!("units {first}..{end}"),
+            );
+        }
+    }
 }
 
 proptest! {

@@ -8,14 +8,46 @@
 //!   dimension with an exact declaration count, so a singly declared axis
 //!   resolves to its unique dimension. `unit_range` never overflows (at
 //!   `usize::MAX` it yields an empty range that validation rejects);
-//!   `first_ill_formed_slice` accepts exactly selections that name distinct,
-//!   singly declared axes with nonempty ranges, and otherwise names the
-//!   first ill-formed slice; and `selection_ranges` expands
-//!   each per-dimension range to exactly the requested one (or the whole
-//!   extent when unselected) inside the emitted tensor's extents, so slicing
-//!   cannot go out of bounds or silently select the wrong elements. In an
-//!   accepted selection each requested range is the only one naming its
-//!   dimension (`lemma_well_formed_slice_is_selected`).
+//!   and `first_ill_formed_slice` accepts exactly selections that name
+//!   distinct, singly declared axes with nonempty ranges, and otherwise names
+//!   the first ill-formed slice.
+//! - `src/intervention/block.rs`: what one action covers. `covered_columns`
+//!   decides exactly which selections a planned sequence can serve. `pass_block`
+//!   gives one range per dimension inside the emitted tensor, so slicing cannot
+//!   go out of bounds, and an element lies in the block if and only if the action
+//!   selects it on every axis (`lemma_block_is_the_selection`), where a growing
+//!   axis counts columns of the sequence; a pass without a selected element is
+//!   recognized, and the first slice that no pass could hold is named.
+//!   `donor_range` lies inside the donor exactly when it is accepted, and gives
+//!   each column the element at which a capture stores it
+//!   (`lemma_replay_returns_each_column`). Consecutive passes hold each column
+//!   exactly once (`lemma_one_pass_holds_each_column`).
+//! - `src/intervention/window.rs`: selections over a sequence that several
+//!   passes process. `window_part` is exactly the part of a selection that one
+//!   pass holds, `is_due` never skips a pass that holds a selected token whose
+//!   selected keys a causal attention could read, and `is_plannable` and
+//!   `joined_columns` decide exactly which selections a sequence can reach and
+//!   has reached. `join_steps` accepts exactly nonempty, increasing, disjoint
+//!   parts, tiles the capture with them from left to right, and leaves a gap
+//!   exactly where no part has a column (`lemma_gap_holds_no_part`).
+//!   `split_axis` keeps the element count and the row-major order
+//!   (`lemma_split_keeps_elements`, `lemma_split_keeps_order`).
+//! - `src/intervention/slots.rs`: the slots of a cached pass that skips or
+//!   compacts padding. `slot_grid` accepts exactly the rectangular grids whose
+//!   rows name strictly increasing input columns, names the first slot that
+//!   breaks that rule, and drops a grid exactly when every slot holds its own
+//!   column. Then a column has at most one slot (`lemma_columns_have_one_slot`),
+//!   so writing the columns back undoes reading them, and an edit reaches the
+//!   token of its column and never padding (`lemma_restore_undoes_expose`,
+//!   `lemma_edits_reach_their_tokens`). `length_after`, `longest_after`, and
+//!   `other_length` count exactly the tokens that a pass adds to each row.
+//! - `src/intervention/records.rs`: the source column of every cached token of a
+//!   sequence. `SequenceRecords::begin` accepts exactly the passes that fit the
+//!   plan and continue the recorded cache, names the first reason otherwise,
+//!   and a refused pass changes nothing. The columns of a row increase strictly
+//!   (`lemma_pass_extends_in_order`), `is_shifted` tells exactly whether one
+//!   differs from its position, and a table that `still_lists` accepts after
+//!   each pass lists every recorded column (`lemma_accepted_table_stays_right`).
 //! - `src/experiment/bounds.rs`: positional extents (`extent_after`,
 //!   `max + 1` without overflow), position/label range checks
 //!   (`range_within`), the exact classification of a position readback
@@ -61,6 +93,18 @@
 
 #[path = "../src/intervention/selection.rs"]
 pub mod selection;
+
+#[path = "../src/intervention/window.rs"]
+pub mod window;
+
+#[path = "../src/intervention/block.rs"]
+pub mod block;
+
+#[path = "../src/intervention/slots.rs"]
+pub mod slots;
+
+#[path = "../src/intervention/records.rs"]
+pub mod records;
 
 #[path = "../src/experiment/bounds.rs"]
 pub mod bounds;

@@ -80,6 +80,14 @@ pub open spec fn limits_admissible(limits: Option<ChunkLimits>) -> bool {
     }
 }
 
+/// One call may evaluate `rows` rows of `row` elements each under `limits`.
+pub open spec fn within_limits(limits: Option<ChunkLimits>, row: int, rows: int) -> bool {
+    match limits {
+        Some(limits) => rows <= limits.max_query_tokens && row * rows <= limits.max_score_elements,
+        None => true,
+    }
+}
+
 /// Every axis of a `[batch, heads, query, key]` score plane is non-empty.
 pub open spec fn axes_nonempty(
     batch: int,
@@ -88,6 +96,26 @@ pub open spec fn axes_nonempty(
     key_bound: int,
 ) -> bool {
     batch >= 1 && heads >= 1 && query_sequence >= 1 && key_bound >= 1
+}
+
+/// A plan exists: usable limits, no empty axis, and a smallest plane that they and `usize` admit.
+///
+/// Under limits the smallest plane is one row; unbounded execution has only the
+/// complete plane.
+pub open spec fn plannable(
+    batch: usize,
+    heads: usize,
+    query_sequence: usize,
+    key_bound: usize,
+    limits: Option<ChunkLimits>,
+) -> bool {
+    let row = batch * heads * key_bound;
+    &&& limits_admissible(limits)
+    &&& axes_nonempty(batch as int, heads as int, query_sequence as int, key_bound as int)
+    &&& match limits {
+        Some(limits) => row <= limits.max_score_elements,
+        None => row * query_sequence <= usize::MAX,
+    }
 }
 
 /// The complete contract of [`plan_query_chunks`], shared with the lemmas that compose plans.
@@ -270,6 +298,28 @@ proof fn lemma_chunk_bounds(size: int, count: int, rows: int, index: int)
 /// Absolute chunk index of `position` for chunks of `chunk` positions.
 pub open spec fn chunk_of(position: int, chunk: int) -> int {
     position / chunk
+}
+
+/// Width of the frame that stands for chunks of `chunk` positions on a span that crosses a boundary.
+pub open spec fn frame_width(chunk: int, span: int) -> int {
+    if chunk < span {
+        chunk
+    } else {
+        span
+    }
+}
+
+/// Phase of that frame when `key_start` positions precede the span.
+///
+/// Chunks narrower than the span keep the start's own phase. A wider chunk
+/// crosses one boundary, `chunk - key_start % chunk` positions into the span,
+/// and the phase puts the frame's boundary there.
+pub open spec fn frame_phase(chunk: int, key_start: int, span: int) -> int {
+    if chunk < span {
+        key_start % chunk
+    } else {
+        span - (chunk - key_start % chunk)
+    }
 }
 
 /// A local position below the first boundary keeps the start's chunk index.
@@ -556,6 +606,80 @@ pub proof fn lemma_planned_chunk_fits_one_call(
     }
 }
 
+/// Planning succeeds exactly for the shapes and limits that are [`plannable`].
+pub proof fn lemma_plans_exist_exactly_when_plannable(
+    batch: usize,
+    heads: usize,
+    query_sequence: usize,
+    key_bound: usize,
+    limits: Option<ChunkLimits>,
+    result: Result<ChunkGeometry, ChunkPlanError>,
+)
+    requires
+        chunk_plan_contract(batch, heads, query_sequence, key_bound, limits, result),
+    ensures
+        result is Ok <==> plannable(batch, heads, query_sequence, key_bound, limits),
+{
+    let row = batch * heads * key_bound;
+    if axes_nonempty(batch as int, heads as int, query_sequence as int, key_bound as int) {
+        lemma_positive_products(batch as int, heads as int, key_bound as int);
+        assert(row <= row * query_sequence) by (nonlinear_arith)
+            requires query_sequence >= 1, row >= 1;
+        if let Ok(plan) = result {
+            assert(row <= row * plan.query_chunk_size) by (nonlinear_arith)
+                requires plan.query_chunk_size >= 1, row >= 1;
+        }
+    }
+}
+
+/// A plan is one call exactly when all its rows together respect both limits.
+///
+/// The checks of a concrete chunk therefore refuse exactly the chunks that
+/// have too many rows or too many score elements.
+pub proof fn lemma_one_call_iff_within_limits(
+    batch: usize,
+    heads: usize,
+    query_sequence: usize,
+    key_bound: usize,
+    limits: Option<ChunkLimits>,
+    plan: ChunkGeometry,
+)
+    requires
+        chunk_plan_contract(batch, heads, query_sequence, key_bound, limits, Ok(plan)),
+    ensures
+        plan.chunk_count == 1 <==> within_limits(
+            limits,
+            batch * heads * key_bound,
+            query_sequence as int,
+        ),
+{
+    let row = batch * heads * key_bound;
+    let rows = query_sequence as int;
+    let size = plan.query_chunk_size as int;
+    let count = plan.chunk_count as int;
+    lemma_positive_products(batch as int, heads as int, key_bound as int);
+    // One chunk is as long as the rows, and a chunk as long as the rows is the only one.
+    assert(count == 1 <==> size == rows) by (nonlinear_arith)
+        requires
+            count >= 1,
+            1 <= size <= rows,
+            (count - 1) * size < rows,
+            rows <= count * size,
+    ;
+    if let Some(bounds) = limits {
+        let max = bounds.max_score_elements as int;
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(max, row);
+        vstd::arithmetic::div_mod::lemma_mod_pos_bound(max, row);
+        // `rows <= floor(max / row)` and `row * rows <= max` are the same bound.
+        assert(rows <= max / row <==> row * rows <= max) by (nonlinear_arith)
+            requires
+                row >= 1,
+                max == row * (max / row) + max % row,
+                0 <= max % row < row,
+        ;
+    }
+}
+
 } // verus!
 
 /// Hard limits of a bounded (query-chunked) attention plan.
@@ -603,6 +727,30 @@ pub enum ChunkPlanError {
     PeakOverflow,
 }
 
+/// Names the first limit that is zero, or `None` for limits that admit a chunk.
+///
+/// Verified: `None` exactly for admissible limits, and the row limit is
+/// reported before the element limit.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(fault =>
+    ensures
+        fault is None <==> limits_admissible(limits),
+        fault == Some(ChunkPlanError::ZeroMaxQueryTokens)
+            <==> limits is Some && limits->Some_0.max_query_tokens == 0,
+        fault == Some(ChunkPlanError::ZeroMaxScoreElements)
+            <==> limits is Some && limits->Some_0.max_query_tokens >= 1
+                && limits->Some_0.max_score_elements == 0,
+))]
+pub const fn limit_fault(limits: Option<ChunkLimits>) -> Option<ChunkPlanError> {
+    match limits {
+        Some(limits) if limits.max_query_tokens == 0 => Some(ChunkPlanError::ZeroMaxQueryTokens),
+        Some(limits) if limits.max_score_elements == 0 => {
+            Some(ChunkPlanError::ZeroMaxScoreElements)
+        }
+        _ => None,
+    }
+}
+
 /// Plans query chunks whose score planes respect `limits` (`None` = one chunk).
 ///
 /// Bounded plans take the largest chunk allowed by both limits and the query
@@ -620,13 +768,8 @@ pub fn plan_query_chunks(
     key_bound: usize,
     limits: Option<ChunkLimits>,
 ) -> Result<ChunkGeometry, ChunkPlanError> {
-    if let Some(limits) = limits {
-        if limits.max_query_tokens == 0 {
-            return Err(ChunkPlanError::ZeroMaxQueryTokens);
-        }
-        if limits.max_score_elements == 0 {
-            return Err(ChunkPlanError::ZeroMaxScoreElements);
-        }
+    if let Some(fault) = limit_fault(limits) {
+        return Err(fault);
     }
     if batch == 0 || heads == 0 || query_sequence == 0 || key_bound == 0 {
         return Err(ChunkPlanError::EmptyAxis);
@@ -843,6 +986,8 @@ pub fn windowed_key_bound(query_cap: usize, window: usize, key_sequence: usize) 
         result is None <==> chunk_of(key_start + (span - 1), chunk as int) == key_start / chunk,
         match result {
             Some(frame) => {
+                &&& frame.0 == frame_width(chunk as int, span as int)
+                &&& frame.1 == frame_phase(chunk as int, key_start as int, span as int)
                 &&& 1 <= frame.0 <= span
                 &&& frame.1 < frame.0
                 // The last local position lies past the first frame boundary.

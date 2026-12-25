@@ -15,6 +15,10 @@
 //! present in the expected inventory. For original tied T5 it aliases
 //! `shared.weight`; T5 v1.1, FLAN, and UL2 instead map an independently stored
 //! `lm_head.weight` through the same explicit layout conversion.
+//!
+//! Which tensors a configuration expects, and in which order, is decided by
+//! the private `inventory` module, which Verus verifies in place through
+//! `verus/t5_gpt.rs`; this module gives every entry its names and shape.
 
 use std::path::Path;
 
@@ -229,19 +233,36 @@ impl T5Config {
     /// grows linearly with `num_layers` plus the decoder depth.
     fn contract_for(&self, dimensions: Dimensions) -> T5CheckpointContract {
         let mut builder = ContractBuilder::new(self.index_aliases());
-
-        builder.tensor("shared.weight", vec![dimensions.vocab, dimensions.model]);
-        builder.stack("encoder", self.num_layers, false, self, &dimensions);
-        builder.stack("decoder", self.decoder_layers(), true, self, &dimensions);
-
-        if self.tie_word_embeddings {
-            builder.expected.push(ExpectedTensor::new(
-                "lm_head.weight",
-                vec![dimensions.vocab, dimensions.model],
-            ));
-            builder.mappings.alias("shared.weight", "lm_head.weight");
-        } else {
-            builder.linear("lm_head.weight", dimensions.model, dimensions.vocab);
+        for entry in inventory(
+            self.num_layers,
+            self.decoder_layers(),
+            self.feed_forward_proj.is_gated(),
+            self.tie_word_embeddings,
+        ) {
+            match entry {
+                Entry::Embedding => {
+                    builder.tensor("shared.weight", vec![dimensions.vocab, dimensions.model]);
+                }
+                Entry::Block {
+                    stack,
+                    block,
+                    tensor,
+                } => builder.block_tensor(stack, block, tensor, &dimensions),
+                Entry::Norm(stack) => builder.tensor(
+                    format!("{}.final_layer_norm.weight", namespace(stack)),
+                    vec![dimensions.model],
+                ),
+                Entry::Head(HeadStorage::Embedding) => {
+                    builder.expected.push(ExpectedTensor::new(
+                        "lm_head.weight",
+                        vec![dimensions.vocab, dimensions.model],
+                    ));
+                    builder.mappings.alias("shared.weight", "lm_head.weight");
+                }
+                Entry::Head(HeadStorage::Own) => {
+                    builder.linear("lm_head.weight", dimensions.model, dimensions.vocab);
+                }
+            }
         }
         builder.finish()
     }
@@ -267,6 +288,10 @@ mod dimensions; // Verified attention width and sublayer numbering of the tensor
 
 pub(super) use dimensions::feed_forward_sublayer;
 use dimensions::{DimensionInputs, Dimensions, checkpoint_dimensions};
+
+mod inventory; // Verified list of expected tensors, its order, and its length.
+
+use inventory::{BlockTensor, Entry, FeedForwardMatrix, HeadStorage, Projection, Stack, inventory};
 
 impl TryFrom<&T5Config> for Dimensions {
     /// Configuration diagnostic for an unrepresentable attention width.
@@ -345,110 +370,79 @@ impl ContractBuilder {
         self.mappings.transpose_2d(&name, &name);
     }
 
-    /// Adds every block and final normalization for one encoder or decoder stack.
-    fn stack(
+    /// Adds one tensor of block `block` of `stack` under its official name.
+    ///
+    /// Projections map `[output, input]` storage into Burn's `[input, output]`
+    /// order; the norms and the `[buckets, heads]` table keep their axes.
+    fn block_tensor(
         &mut self,
-        stack: &str,
-        depth: usize,
-        decoder: bool,
-        config: &T5Config,
+        stack: Stack,
+        block: usize,
+        tensor: BlockTensor,
         dimensions: &Dimensions,
     ) {
-        for index in 0..depth {
-            self.self_attention(stack, index, dimensions);
-            if index == 0 {
-                self.tensor(
-                    format!("{stack}.block.0.layer.0.SelfAttention.relative_attention_bias.weight"),
-                    vec![dimensions.buckets, dimensions.heads],
-                );
+        let prefix = format!("{}.block.{block}.layer", namespace(stack));
+        let feed_forward = feed_forward_sublayer(stack == Stack::Decoder);
+        match tensor {
+            BlockTensor::SelfAttention(projection) => {
+                self.attention(&format!("{prefix}.0.SelfAttention"), projection, dimensions);
             }
-            self.tensor(
-                format!("{stack}.block.{index}.layer.0.layer_norm.weight"),
+            BlockTensor::RelativeBias => self.tensor(
+                format!("{prefix}.0.SelfAttention.relative_attention_bias.weight"),
+                vec![dimensions.buckets, dimensions.heads],
+            ),
+            BlockTensor::SelfAttentionNorm => self.tensor(
+                format!("{prefix}.0.layer_norm.weight"),
                 vec![dimensions.model],
-            );
-
-            if decoder {
-                self.cross_attention(stack, index, dimensions);
-            }
-            let feed_forward_layer = feed_forward_sublayer(decoder);
-            self.feed_forward(stack, index, feed_forward_layer, config, dimensions);
-        }
-        self.tensor(
-            format!("{stack}.final_layer_norm.weight"),
-            vec![dimensions.model],
-        );
-    }
-
-    /// Adds Q/K/V/O matrices for a stack's self-attention layer.
-    fn self_attention(&mut self, stack: &str, index: usize, dimensions: &Dimensions) {
-        self.attention(
-            &format!("{stack}.block.{index}.layer.0.SelfAttention"),
-            dimensions,
-        );
-    }
-
-    /// Adds decoder cross-attention matrices and its scale-only norm.
-    fn cross_attention(&mut self, stack: &str, index: usize, dimensions: &Dimensions) {
-        self.attention(
-            &format!("{stack}.block.{index}.layer.1.EncDecAttention"),
-            dimensions,
-        );
-        self.tensor(
-            format!("{stack}.block.{index}.layer.1.layer_norm.weight"),
-            vec![dimensions.model],
-        );
-    }
-
-    /// Adds one attention module in Burn's runtime `[input, output]` matrix order.
-    fn attention(&mut self, prefix: &str, dimensions: &Dimensions) {
-        for projection in ["q", "k", "v"] {
-            self.linear(
-                format!("{prefix}.{projection}.weight"),
-                dimensions.model,
-                dimensions.attention,
-            );
-        }
-        self.linear(
-            format!("{prefix}.o.weight"),
-            dimensions.attention,
-            dimensions.model,
-        );
-    }
-
-    /// Adds the dense or gated feed-forward matrices and pre-FFN normalization.
-    fn feed_forward(
-        &mut self,
-        stack: &str,
-        index: usize,
-        layer: usize,
-        config: &T5Config,
-        dimensions: &Dimensions,
-    ) {
-        let prefix = format!("{stack}.block.{index}.layer.{layer}.DenseReluDense");
-        if config.feed_forward_proj.is_gated() {
-            for input in ["wi_0", "wi_1"] {
-                self.linear(
-                    format!("{prefix}.{input}.weight"),
-                    dimensions.model,
-                    dimensions.feed_forward,
+            ),
+            BlockTensor::CrossAttention(projection) => {
+                self.attention(
+                    &format!("{prefix}.1.EncDecAttention"),
+                    projection,
+                    dimensions,
                 );
             }
-        } else {
-            self.linear(
-                format!("{prefix}.wi.weight"),
-                dimensions.model,
-                dimensions.feed_forward,
-            );
+            BlockTensor::CrossAttentionNorm => self.tensor(
+                format!("{prefix}.1.layer_norm.weight"),
+                vec![dimensions.model],
+            ),
+            BlockTensor::FeedForward(matrix) => {
+                let (name, input, output) = match matrix {
+                    FeedForwardMatrix::Input => ("wi", dimensions.model, dimensions.feed_forward),
+                    FeedForwardMatrix::Gate => ("wi_0", dimensions.model, dimensions.feed_forward),
+                    FeedForwardMatrix::Value => ("wi_1", dimensions.model, dimensions.feed_forward),
+                    FeedForwardMatrix::Output => ("wo", dimensions.feed_forward, dimensions.model),
+                };
+                self.linear(
+                    format!("{prefix}.{feed_forward}.DenseReluDense.{name}.weight"),
+                    input,
+                    output,
+                );
+            }
+            BlockTensor::FeedForwardNorm => self.tensor(
+                format!("{prefix}.{feed_forward}.layer_norm.weight"),
+                vec![dimensions.model],
+            ),
         }
-        self.linear(
-            format!("{prefix}.wo.weight"),
-            dimensions.feed_forward,
-            dimensions.model,
-        );
-        self.tensor(
-            format!("{stack}.block.{index}.layer.{layer}.layer_norm.weight"),
-            vec![dimensions.model],
-        );
+    }
+
+    /// Adds one matrix of the attention module at `prefix`.
+    fn attention(&mut self, prefix: &str, projection: Projection, dimensions: &Dimensions) {
+        let (name, input, output) = match projection {
+            Projection::Query => ("q", dimensions.model, dimensions.attention),
+            Projection::Key => ("k", dimensions.model, dimensions.attention),
+            Projection::Value => ("v", dimensions.model, dimensions.attention),
+            Projection::Output => ("o", dimensions.attention, dimensions.model),
+        };
+        self.linear(format!("{prefix}.{name}.weight"), input, output);
+    }
+}
+
+/// Returns the checkpoint namespace of one stack.
+const fn namespace(stack: Stack) -> &'static str {
+    match stack {
+        Stack::Encoder => "encoder",
+        Stack::Decoder => "decoder",
     }
 }
 

@@ -126,6 +126,56 @@ fn official_contract_cardinality_and_shapes_are_exact() {
     );
 }
 
+/// One biased layer lists every parameter name, in order, with its own source name.
+#[test]
+fn contract_names_every_parameter_of_a_biased_layer_in_order() {
+    let config = MuseGlimmerTextConfig {
+        num_hidden_layers: 1,
+        head_dim: 10,
+        attention_bias: true,
+        ..tiny_config()
+    };
+    let contract = config
+        .checkpoint_contract(MuseGlimmerCheckpointOptions::default())
+        .unwrap();
+    // Two query heads and one key/value head of width 10.
+    let expected = [
+        ("embed_tokens.weight", vec![32, 8]),
+        ("layers.0.input_layernorm.weight", vec![8]),
+        ("layers.0.post_attention_layernorm.weight", vec![8]),
+        ("layers.0.pre_feedforward_layernorm.weight", vec![8]),
+        ("layers.0.post_feedforward_layernorm.weight", vec![8]),
+        ("layers.0.self_attn.q_proj.weight", vec![20, 8]),
+        ("layers.0.self_attn.k_proj.weight", vec![10, 8]),
+        ("layers.0.self_attn.v_proj.weight", vec![10, 8]),
+        ("layers.0.self_attn.gate_proj.weight", vec![20, 8]),
+        ("layers.0.self_attn.o_proj.weight", vec![8, 20]),
+        ("layers.0.self_attn.q_proj.bias", vec![20]),
+        ("layers.0.self_attn.k_proj.bias", vec![10]),
+        ("layers.0.self_attn.v_proj.bias", vec![10]),
+        ("layers.0.self_attn.o_proj.bias", vec![8]),
+        ("layers.0.mlp.gate_proj.weight", vec![12, 8]),
+        ("layers.0.mlp.up_proj.weight", vec![12, 8]),
+        ("layers.0.mlp.down_proj.weight", vec![8, 12]),
+        ("norm.weight", vec![8]),
+    ];
+    let mut tensors = expected
+        .iter()
+        .map(|(name, shape)| ExpectedTensor::new(format!("model.{name}"), shape.clone()))
+        .collect::<Vec<_>>();
+    let mut mappings = MappingPlan::new();
+    for (name, _) in &expected {
+        mappings.map(
+            format!("model.language_model.{name}"),
+            format!("model.{name}"),
+        );
+    }
+    tensors.push(ExpectedTensor::new("lm_head.weight", vec![32, 8]));
+    mappings.map("lm_head.weight", "lm_head.weight");
+    assert_eq!(contract.expected_tensors(), tensors);
+    assert_eq!(contract.mappings(), &mappings);
+}
+
 /// Multimodal planning consumes language tensors and audits visual exceptions.
 #[test]
 fn strict_multimodal_plan_allowlists_only_visual_namespaces() {

@@ -10,25 +10,23 @@
 //! [`LanguageNamespace::TextOnly`], and a name set with neither or both is an
 //! error. No filename or configuration heuristics are involved.
 //!
+//! The pass over all names and the decision are the Verus-checked
+//! [`sightings::layout_of`].
+//!
 //! Families whose official releases use more namespaces (Gemma's original
 //! multimodal release, for example) keep their own detector.
 
+mod sightings;
+
 use super::{CheckpointError, CheckpointManifest, Result};
+pub(crate) use sightings::LanguageNamespace;
+use sightings::{NamespaceFault, layout_of};
 
 /// Prefix of every language tensor in a multimodal (wrapped) checkpoint.
 const WRAPPED_PREFIX: &str = "model.language_model.";
 
 /// Token embedding that identifies a standalone text checkpoint.
 const TEXT_ONLY_EMBEDDING: &str = "model.embed_tokens.weight";
-
-/// Parameter namespace holding a checkpoint's language model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LanguageNamespace {
-    /// Released multimodal layout: `model.language_model.*`.
-    Wrapped,
-    /// Standalone text layout: `model.embed_tokens.weight` and siblings.
-    TextOnly,
-}
 
 impl LanguageNamespace {
     /// Classifies a validated tensor-name set into exactly one language namespace.
@@ -44,18 +42,17 @@ impl LanguageNamespace {
         names: impl IntoIterator<Item = &'a str>,
         family: &'static str,
     ) -> Result<Self> {
-        let mut wrapped = false;
-        let mut text_only = false;
-        for name in names {
-            wrapped |= name.starts_with(WRAPPED_PREFIX);
-            text_only |= name == TEXT_ONLY_EMBEDDING;
-        }
-        match (wrapped, text_only) {
-            (true, false) => Ok(Self::Wrapped),
-            (false, true) => Ok(Self::TextOnly),
-            (false, false) => Err(CheckpointError::LanguageNamespaceNotFound { family }),
-            (true, true) => Err(CheckpointError::AmbiguousLanguageNamespace { family }),
-        }
+        let names: Vec<_> = names.into_iter().map(str::as_bytes).collect();
+        // Verified: decides exactly by which of the two layouts occur in `names`.
+        layout_of(
+            &names,
+            WRAPPED_PREFIX.as_bytes(),
+            TEXT_ONLY_EMBEDDING.as_bytes(),
+        )
+        .map_err(|fault| match fault {
+            NamespaceFault::Neither => CheckpointError::LanguageNamespaceNotFound { family },
+            NamespaceFault::Both => CheckpointError::AmbiguousLanguageNamespace { family },
+        })
     }
 
     /// Classifies the complete tensor inventory of a discovered checkpoint.

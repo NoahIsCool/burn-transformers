@@ -121,6 +121,7 @@ use std::ops::{Bound, Range, RangeBounds};
 
 use crate::{Error, Result};
 
+mod block;
 mod capture;
 mod emission;
 mod engine;
@@ -128,8 +129,10 @@ mod entry;
 mod pass;
 #[cfg(test)]
 pub(crate) mod random_actions;
+mod records;
 mod selection;
 mod sequence;
+mod slots;
 mod validity;
 mod window;
 

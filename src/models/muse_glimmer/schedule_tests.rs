@@ -113,6 +113,42 @@ proptest! {
     }
 }
 
+proptest! {
+    /// Chunks of any sizes give every query all keys inside its window.
+    ///
+    /// Positions count from the first fresh entry, so the ring holds
+    /// `-history..0`, here rotated by an arbitrary number of slots.
+    #[test]
+    fn successive_ring_chunks_hold_every_visible_key(
+        history in 0_i64..12,
+        window in 1_i64..14,
+        sizes in proptest::collection::vec(1_usize..6, 1..6),
+        rotation in 0_i64..12,
+    ) {
+        let queries = sizes.iter().sum::<usize>();
+        let mut start = 0;
+        for rows in sizes {
+            let end = start + rows;
+            let (lo, hi) =
+                ring_chunk_keys(history as usize, start, end, window as usize).unwrap();
+            for query in start as i64..end as i64 {
+                for position in (-history..queries as i64)
+                    .filter(|position| (query - window + 1..=query).contains(position))
+                {
+                    let column = if position < 0 {
+                        (position + history + rotation) % history
+                    } else {
+                        history + position
+                    };
+                    prop_assert!((lo..hi).contains(&(column as usize)));
+                }
+            }
+            start = end;
+        }
+        prop_assert_eq!(start, queries);
+    }
+}
+
 /// Planning bounds clamp to `K` and saturate instead of wrapping.
 #[test]
 fn planning_bounds_follow_each_rule() {

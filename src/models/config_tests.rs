@@ -636,6 +636,56 @@ fn proportional_validators_accept_the_same_configs() {
     assert!(error.reason.contains("(0, 1]"), "{error}");
 }
 
+/// A head too wide for `f64` keeps its exact width, so an odd one is still refused.
+///
+/// `f64` holds every integer only up to `2^53`; multiplying `2^53 + 1` by a
+/// factor of one rounded the width to an even number and accepted it.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn odd_heads_beyond_exact_floating_point_are_refused() {
+    let odd = (1_usize << 53) + 1;
+    for factor in [None, Some(1.0)] {
+        let rope = RopeParameters {
+            partial_rotary_factor: factor,
+            ..RopeParameters::default()
+        };
+        let error = rope.validate_for("test", odd, 128, None).unwrap_err();
+        assert_eq!(error.field, "head_dim");
+        assert!(error.reason.contains("must be even"), "{error}");
+        rope.validate_for("test", odd + 1, 128, None).unwrap();
+        // The translator refuses the same width at the same field.
+        let context = |head_dim| rope::RopeContext::new("test", head_dim, 128);
+        let error = rope.to_rope_config(&context(odd)).unwrap_err();
+        assert!(error.to_string().contains("test.head_dim"), "{error}");
+        let exact = rope.to_rope_config(&context(odd + 1)).unwrap();
+        assert_eq!(exact.rotary_dimension(), odd + 1);
+    }
+}
+
+/// An even head too wide for `f64` rotates all of its channels.
+///
+/// `f64` holds only every fourth integer above `2^54`. It rounded `2^54 + 2`
+/// down, which left two channels unrotated, and `2^54 + 6` up, which was
+/// refused as wider than the head itself. `usize::MAX - 1` became `2^64`,
+/// whose conversion back saturates at `usize::MAX` and was refused as odd.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn even_heads_beyond_exact_floating_point_rotate_completely() {
+    for even in [(1_usize << 54) + 2, (1 << 54) + 6, usize::MAX - 1] {
+        for factor in [None, Some(1.0)] {
+            let rope = RopeParameters {
+                partial_rotary_factor: factor,
+                ..RopeParameters::default()
+            };
+            rope.validate_for("test", even, 128, None).unwrap();
+            let exact = rope
+                .to_rope_config(&rope::RopeContext::new("test", even, 128))
+                .unwrap();
+            assert_eq!(exact.rotary_dimension(), even);
+        }
+    }
+}
+
 /// Every `validate_for` rejection names the field that violates its invariant.
 #[test]
 fn rope_validation_rejections_name_their_fields() {
@@ -1033,6 +1083,76 @@ fn absurd_layer_and_expert_counts_are_rejected_in_every_family() {
                 }
             }
         }
+    }
+}
+
+/// Embedding and feed-forward matrices beyond `usize` are contextual errors, their neighbours are not.
+///
+/// Regression: the Llama, Gemma, and gpt-oss validators checked every extent
+/// and the attention products, but neither `vocab_size · hidden_size` nor
+/// (Llama and Gemma) `hidden_size · intermediate_size`, so a hostile
+/// configuration passed validation and failed only when Burn materialized
+/// the parameter.
+#[test]
+fn unrepresentable_matrices_are_rejected_at_their_field() {
+    let families = [
+        "llama3",
+        "llama-bias-tied",
+        "mistral-sliding",
+        "qwen2",
+        "qwen3",
+        "smollm3",
+        "olmo2",
+        "gemma2",
+        "gemma3-text",
+        "gpt_oss",
+    ];
+    let cases = count_cases()
+        .into_iter()
+        .filter(|case| families.contains(&case.name))
+        .collect::<Vec<_>>();
+    assert_eq!(cases.len(), families.len());
+    for case in cases {
+        let outcome = |fields: &[(&str, usize)]| {
+            let mut document: serde_json::Value = serde_json::from_str(&case.json).unwrap();
+            for &(field, value) in fields {
+                text_object(&mut document).insert(field.into(), value.into());
+            }
+            match (case.parse)(&document.to_string()) {
+                Ok(()) => None,
+                Err(ConfigLoadError::Validation(error)) => Some(error.field),
+                Err(other) => panic!("{}: {other}", case.name),
+            }
+        };
+        let document: serde_json::Value = serde_json::from_str(&case.json).unwrap();
+        let hidden = document["hidden_size"].as_u64().unwrap() as usize;
+        // The last representable embedding table, and one row more.
+        assert_eq!(
+            outcome(&[("vocab_size", usize::MAX / hidden)]),
+            None,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            outcome(&[("vocab_size", usize::MAX / hidden + 1)]),
+            Some("vocab_size"),
+            "{}",
+            case.name
+        );
+        // Both axes are plausible on their own; only their product overflows.
+        let wide = ("hidden_size", 1 << 30);
+        assert_eq!(
+            outcome(&[("vocab_size", 1 << 40), wide]),
+            Some("vocab_size"),
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            outcome(&[("intermediate_size", 1 << 40), wide]),
+            Some("intermediate_size"),
+            "{}",
+            case.name
+        );
     }
 }
 

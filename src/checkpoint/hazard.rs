@@ -63,10 +63,16 @@
 //! with such a plan can run [`check_range_hazards`] itself. Refusing is a
 //! default policy for experiments that cannot use the result, not a
 //! numerical fix: nothing is clamped or widened.
+//!
+//! The order of the ranges and the search for the first matching declaration live in the
+//! Verus-checked [`range`] module.
+
+mod range;
 
 use serde::{Deserialize, Serialize};
 
 use super::{CheckpointError, LoadPlan, Result, TensorDType};
+use range::{first_match, wider_dtypes};
 
 /// A dtype whose finite range a family's published checkpoints are measured to exceed.
 ///
@@ -181,18 +187,8 @@ impl RangeHazard {
     /// take such a dtype.
     #[must_use]
     pub fn alternatives(self) -> Vec<TensorDType> {
-        let Some(limit) = largest_finite(self.dtype) else {
-            return Vec::new();
-        };
-        let wider = |dtype: &TensorDType| largest_finite(*dtype).is_some_and(|value| value > limit);
-        let mut alternatives: Vec<TensorDType> = [TensorDType::F32, TensorDType::BF16]
-            .into_iter()
-            .filter(wider)
-            .collect();
-        if alternatives.is_empty() && wider(&TensorDType::F64) {
-            alternatives.push(TensorDType::F64);
-        }
-        alternatives
+        // Verified: exactly the list described above, by the formats' largest finite values.
+        wider_dtypes(self.dtype)
     }
 }
 
@@ -246,26 +242,29 @@ pub fn check_range_hazards(
 ) -> Result<()> {
     match policy {
         RangeHazardPolicy::Accept => Ok(()),
-        RangeHazardPolicy::Refuse => hazards.iter().try_for_each(|hazard| {
-            let mut planned = plan
-                .tensors
-                .iter()
-                .filter(|tensor| hazard.applies_to(tensor.dtype));
-            match planned.next() {
-                Some(first) => Err(CheckpointError::RangeHazard {
-                    hazard: *hazard,
-                    target: first.target.clone(),
-                    parameters: 1 + planned.count(),
+        RangeHazardPolicy::Refuse => {
+            let planned: Vec<_> = plan.tensors.iter().map(|tensor| tensor.dtype).collect();
+            let declared: Vec<_> = hazards.iter().map(|hazard| hazard.dtype).collect();
+            // Verified: the first declaration that a planned tensor meets, with its first
+            // tensor and the exact number of them.
+            match first_match(&planned, &declared) {
+                Some(found) => Err(CheckpointError::RangeHazard {
+                    hazard: hazards[found.hazard],
+                    target: plan.tensors[found.first].target.clone(),
+                    parameters: found.parameters,
                 }),
                 None => Ok(()),
             }
-        }),
+        }
     }
 }
 
 /// Returns the largest finite magnitude of a castable float, `(2 - 2^-m) · 2^(2^(e-1) - 1)`.
 ///
 /// `None` for every dtype the loader cannot cast ([`TensorDType::is_castable_float`]).
+/// The check itself uses the table of wider pairs in [`range`], whose proof compares the
+/// same values as exact integers. This function is the floating-point reference for the tests.
+#[cfg(test)]
 fn largest_finite(dtype: TensorDType) -> Option<f64> {
     match dtype {
         TensorDType::F16 => Some(65_504.0),

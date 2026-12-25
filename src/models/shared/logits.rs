@@ -12,12 +12,20 @@
 //!
 //! Every path copies hidden values without arithmetic, so selection is exact
 //! in every dtype and differentiable through Burn's gather/select backward.
+//!
+//! Which path reads which column is decided by functions that Verus verifies
+//! in place through `verus/models.rs`: the private `columns` module for
+//! stateless calls and [`plan::plan_last_selection`] for stateful ones.
 
 use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
 
 use crate::{Error, LogitsSelection, Result, architecture::TokenMask, layout};
 
 use super::plan::{self, LastSelection};
+
+mod columns; // Verified choice of the tensor program that reads the requested columns.
+
+use columns::{ColumnRead, Request, column_read};
 
 /// Name used in errors for invalid explicit selections.
 const SELECTION_NAME: &str = "forward_options.logits.positions";
@@ -62,10 +70,15 @@ pub(crate) fn select_hidden<B: Backend>(
 ) -> Result<Tensor<B, 3>> {
     let [batch, sequence, width] = hidden.dims();
     validate_logits_selection(selection, sequence)?;
-    match (selection, mask) {
-        (LogitsSelection::All, _) => Ok(hidden),
-        (LogitsSelection::Last, None) => Ok(hidden.narrow(1, sequence - 1, 1)),
-        (LogitsSelection::Last, Some(mask)) => {
+    let request = match selection {
+        LogitsSelection::All => Request::All,
+        LogitsSelection::Last => Request::Last,
+        LogitsSelection::Positions(positions) => Request::Positions(positions),
+    };
+    match column_read(request, mask, sequence) {
+        ColumnRead::Every => Ok(hidden),
+        ColumnRead::Shared(column) => Ok(hidden.narrow(1, column, 1)),
+        ColumnRead::GreatestValid(mask) => {
             let columns = super::input::physical_columns::<B>(batch, sequence, &hidden.device())?;
             // Padding scores -1, so the argmax is the greatest valid column.
             let last = columns
@@ -74,7 +87,7 @@ pub(crate) fn select_hidden<B: Backend>(
             let last = layout::insert_axis::<_, 2, 3, _>(last, 2).expand([batch, 1, width]);
             Ok(hidden.gather(1, last))
         }
-        (LogitsSelection::Positions(positions), _) => select_columns(hidden, positions),
+        ColumnRead::Listed(positions) => select_columns(hidden, positions),
     }
 }
 

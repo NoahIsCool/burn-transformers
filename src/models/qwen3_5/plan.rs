@@ -34,8 +34,10 @@
 //!   after a target truncation, which keeps the invariant `target = MTP + 1`;
 //! * [`first_staging_overflow`] — the transactional staging preflight;
 //! * [`append_end`] — the cache end of an MTP append and its capacity check;
-//! * [`staging_requirement`] and [`speculative_cycle_plan`] — the staging
-//!   capacity and cache-alignment preflights of a speculative cycle;
+//! * [`staging_requirement`] — the staging capacity of a decode state for
+//!   speculative cycles;
+//! * [`speculative_cycle_plan`] — the cache-alignment preflight of a cycle,
+//!   whose request the shared `staged_tokens` checks before it;
 //! * [`call_rotary_context`], [`first_context_above`], and
 //!   [`first_token_at_or_above`] — the rotary context of a batched call, the
 //!   first active row a context-dependent rotary policy cannot cache, and the
@@ -918,8 +920,10 @@ pub(crate) enum StagingFault {
 
 /// Returns the staging capacity `K + 1` one MTP cycle needs, if `available` holds it.
 ///
-/// A cycle stages the lead token plus up to `K = max_draft_tokens` drafts in
-/// the target cache and at most `K + 1` accepted pairs in the MTP cache.
+/// A new speculative decode state reserves it; `available` is then the cache
+/// capacity. A cycle stages the lead token plus up to `K = max_draft_tokens`
+/// drafts in the target cache and at most `K + 1` accepted pairs in the MTP
+/// cache.
 /// Proved: `Ok(r)` exactly when `K + 1` is representable and at most
 /// `available`, with `r = K + 1`; each error names its precise reason.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -969,11 +973,11 @@ pub(crate) enum CycleFault {
 /// Checks a speculative cycle's cursors and returns the target length after staging.
 ///
 /// `target` and `mtp` are the committed per-row lengths, `history` the
-/// number of tokens before the lead, and `required` the staging capacity of
-/// [`staging_requirement`]. Proved: `Ok(t)` exactly when the state is batch
-/// one, `target = MTP + 1`, the history matches the target cursor, and
-/// `t = target + required <= capacity`; each error names the first failing
-/// condition in that order.
+/// number of tokens before the lead, and `required` the number of tokens that
+/// the cycle stages at most, as the shared `staged_tokens` returns it. Proved:
+/// `Ok(t)` exactly when the state is batch one, `target = MTP + 1`, the
+/// history matches the target cursor, and `t = target + required <= capacity`;
+/// each error names the first failing condition in that order.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(plan =>
     ensures

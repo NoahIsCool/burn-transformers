@@ -34,14 +34,30 @@
 //! family replaces them by zero ([`PaddedPositions::ZeroFill`]) so padding
 //! sentinels are inert. Positions are inspected only under a bound `P_max`;
 //! the rotary context extent `1 + max p` then comes from the same readback.
+//!
+//! # Verified decisions
+//!
+//! Verus verifies the host decisions of this module in place through
+//! `verus/models.rs`: which layout rule fails first
+//! ([`super::checks::layout`]), which tensor program computes the numbering
+//! above for a given combination of positions, mask, and policy (the private
+//! `policy` module), which registered value check fails first, and the
+//! context extent and padding summary of a readback.
 
 use burn::tensor::{Int, Tensor, backend::Backend};
 
 use crate::{CausalLmInput, Error, Result, architecture::TokenMask};
 
 use super::checks::{
-    DeferredChecks, RangeId, Readout, RowCountId, ensure_grid, ensure_nonempty, ensure_same_device,
+    DeferredChecks, RangeId, Readout, RowCountId, device_error, empty_grid_error, ensure_grid,
+    grid_error,
+    layout::{InputTensor, LayoutFault, Placement, layout_fault},
 };
+
+mod policy; // Verified choice of the tensor program that numbers a call's positions.
+
+pub(crate) use policy::{ImplicitPositions, PaddedPositions};
+use policy::{PositionSource, position_source};
 
 /// Logical tensor names that appear in a family's input errors.
 ///
@@ -54,26 +70,6 @@ pub(crate) struct InputNames<'a> {
     pub(crate) token_mask: &'a str,
     /// Name of the `[batch, sequence]` explicit position tensor.
     pub(crate) position_ids: &'a str,
-}
-
-/// Numbering used when the caller omits `position_ids`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ImplicitPositions {
-    /// `p[b, t] = Σ_{u <= t} m[b, u] - 1` at valid tokens and `0` at padding.
-    ValidTokenOrdinals,
-    /// `p[b, t] = t` for every column, including padding.
-    PhysicalColumns,
-    /// No positions are materialized; explicit positions are still validated.
-    Unused,
-}
-
-/// Treatment of caller-supplied positions at padded columns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PaddedPositions {
-    /// Keep the caller's values; they are validated like any other position.
-    Keep,
-    /// Replace padded values by `0` before validation, so sentinels are inert.
-    ZeroFill,
 }
 
 /// Complete stateless input contract of one family entry point.
@@ -242,8 +238,7 @@ pub(crate) fn defer_input<'a, B: Backend>(
 ) -> Result<DeferredInput<'a, B>> {
     let names = contract.names;
     let [batch, sequence] = input.token_ids.dims();
-    ensure_nonempty(batch, sequence, names.token_ids)?;
-    validate_layout(input, batch, sequence, device, names, contract.owner)?;
+    validate_layout(input, device, names, contract.owner)?;
     let positions = resolve_positions(
         input,
         batch,
@@ -278,25 +273,45 @@ pub(crate) fn defer_input<'a, B: Backend>(
     })
 }
 
-/// Checks devices and `[batch, sequence]` extents of the mask and positions.
+/// Checks the token grid, and devices and extents of the mask and positions.
+///
+/// The verified [`layout_fault`] names the first violated rule; this function
+/// only turns it into the error of [`super::checks`].
 fn validate_layout<B: Backend>(
     input: &CausalLmInput<B>,
-    batch: usize,
-    sequence: usize,
     device: &B::Device,
     names: InputNames<'_>,
     owner: &str,
 ) -> Result<()> {
-    ensure_same_device(names.token_ids, &input.token_ids.device(), device, owner)?;
-    if let Some(mask) = &input.token_mask {
-        ensure_same_device(names.token_mask, &mask.as_tensor().device(), device, owner)?;
-        ensure_grid(mask.as_tensor().dims(), batch, sequence, names.token_mask)?;
+    let placement = |dims: [usize; 2], actual: B::Device| Placement {
+        dims,
+        on_device: actual == *device,
+    };
+    let [batch, sequence] = input.token_ids.dims();
+    let fault = layout_fault(
+        placement([batch, sequence], input.token_ids.device()),
+        input
+            .token_mask
+            .as_ref()
+            .map(|mask| placement(mask.as_tensor().dims(), mask.as_tensor().device())),
+        input
+            .position_ids
+            .as_ref()
+            .map(|positions| placement(positions.dims(), positions.device())),
+    );
+    let name = |tensor| match tensor {
+        InputTensor::TokenIds => names.token_ids,
+        InputTensor::TokenMask => names.token_mask,
+        InputTensor::PositionIds => names.position_ids,
+    };
+    match fault {
+        None => Ok(()),
+        Some(LayoutFault::Empty) => Err(empty_grid_error(batch, sequence, names.token_ids)),
+        Some(LayoutFault::Device(tensor)) => Err(device_error(name(tensor), owner)),
+        Some(LayoutFault::Grid(tensor, actual)) => {
+            Err(grid_error(actual, batch, sequence, name(tensor)))
+        }
     }
-    if let Some(positions) = &input.position_ids {
-        ensure_same_device(names.position_ids, &positions.device(), device, owner)?;
-        ensure_grid(positions.dims(), batch, sequence, names.position_ids)?;
-    }
-    Ok(())
 }
 
 /// Resolves explicit positions or derives the family's implicit numbering.
@@ -315,24 +330,26 @@ pub(crate) fn resolve_positions<B: Backend>(
     implicit: ImplicitPositions,
     padded: PaddedPositions,
 ) -> Result<Option<Tensor<B, 2, Int>>> {
-    if let Some(explicit) = &input.position_ids {
-        return Ok(Some(match (padded, &input.token_mask) {
-            (PaddedPositions::ZeroFill, Some(mask)) => explicit
+    let source = position_source(
+        input.position_ids.as_ref(),
+        input.token_mask.as_ref(),
+        implicit,
+        padded,
+    );
+    Ok(match source {
+        PositionSource::Explicit(positions) => Some(positions.clone()),
+        PositionSource::ZeroFilled(positions, mask) => Some(
+            positions
                 .clone()
                 .mask_fill(mask.as_tensor().clone().bool_not(), 0),
-            _ => explicit.clone(),
-        }));
-    }
-    Ok(match (implicit, &input.token_mask) {
-        (ImplicitPositions::ValidTokenOrdinals, Some(mask)) => Some(valid_token_ordinals(mask)),
-        (ImplicitPositions::ValidTokenOrdinals, None) | (ImplicitPositions::PhysicalColumns, _) => {
-            Some(physical_columns(
-                batch,
-                sequence,
-                &input.token_ids.device(),
-            )?)
-        }
-        (ImplicitPositions::Unused, _) => None,
+        ),
+        PositionSource::ValidTokenOrdinals(mask) => Some(valid_token_ordinals(mask)),
+        PositionSource::PhysicalColumns => Some(physical_columns(
+            batch,
+            sequence,
+            &input.token_ids.device(),
+        )?),
+        PositionSource::Absent => None,
     })
 }
 

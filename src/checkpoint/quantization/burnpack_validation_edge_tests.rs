@@ -1,7 +1,9 @@
 //! Test-only fixtures for burnpack.rs; excluded from non-test compiler inputs.
 
 use super::*;
-use crate::checkpoint::quantization::{QuantizationGroupSize, SymmetricQuantization};
+use crate::checkpoint::quantization::{
+    BurnpackShardProvenance, PackedValueLayout, QuantizationGroupSize, SymmetricQuantization,
+};
 
 /// Path validation resolves parent aliases without creating the requested artifact.
 #[test]
@@ -539,4 +541,277 @@ fn checkpoint_standards_decoder_rejects_authenticated_invalid_scales_and_codes()
         assert_eq!(failure.stats.payload_bytes, bytes.len() as u64);
         assert!(failure.stats.peak_owned_payload_bytes >= bytes.len() as u64 + 8);
     }
+}
+
+/// A missing tensor is reported before an unexpected one, each with its own name and reason.
+#[test]
+fn inventory_differences_name_the_tensor_and_the_direction() {
+    let missing = "manifest key is missing from Burnpack tensor map";
+    let unexpected = "Burnpack tensor is absent from quantization manifest";
+    let (metadata, _) = packed_fixture();
+    let mut manifest = BurnpackQuantizationManifest::new_legacy_v1();
+    manifest.insert("b.weight", metadata.clone()).unwrap();
+    manifest.insert("d.weight", metadata).unwrap();
+    for (stored, difference) in [
+        (&["b.weight", "d.weight"][..], None),
+        (&[], Some(("b.weight", missing))),
+        (&["a.weight", "b.weight"], Some(("d.weight", missing))),
+        (
+            &["b.weight", "c.weight", "d.weight", "e.weight"],
+            Some(("c.weight", unexpected)),
+        ),
+        (
+            &["b.weight", "d.weight", "z.weight"],
+            Some(("z.weight", unexpected)),
+        ),
+    ] {
+        let mut keys: Vec<_> = stored.iter().map(|name| (*name).to_owned()).collect();
+        keys.push(BURNPACK_MANIFEST_TENSOR.to_owned());
+        keys.sort();
+        match (validate_key_sets(&keys, &manifest), difference) {
+            (Ok(()), None) => {}
+            (
+                Err(QuantizationError::InvalidArtifactTensor { name, reason }),
+                Some((expected_name, expected_reason)),
+            ) => {
+                assert_eq!((&*name, &*reason), (expected_name, expected_reason));
+            }
+            (result, _) => panic!("unexpected verdict for {stored:?}: {result:?}"),
+        }
+    }
+}
+
+/// A payload that is not the expected byte vector is described with both values.
+#[test]
+fn payload_descriptor_errors_quote_the_stored_and_the_expected_value() {
+    let mut wrong_storage_length = TensorData::new(vec![1_u8, 2], [2]);
+    wrong_storage_length.shape = Shape::new([4]);
+    for (data, expected_reason) in [
+        (
+            TensorData::new(vec![1_f32], [1]),
+            "physical dtype is F32, expected U8",
+        ),
+        (
+            TensorData::new(vec![1_u8, 2, 3, 4], [2, 2]),
+            "physical shape is [2, 2], expected [4]",
+        ),
+        (
+            wrong_storage_length,
+            "physical payload has 2 bytes, expected 4",
+        ),
+    ] {
+        assert!(matches!(
+            validate_u8_payload_descriptor("layer.weight", &data, 4),
+            Err(QuantizationError::InvalidArtifactTensor { name, reason })
+                if name == "layer.weight" && reason == expected_reason
+        ));
+    }
+}
+
+/// Consistent counts whose sum exceeds `u64` are refused before anything is read.
+#[test]
+fn payload_lengths_beyond_u64_are_refused() {
+    let (mut metadata, _) = packed_fixture();
+    metadata.scale_bytes += 4;
+    assert!(matches!(
+        payload_len_usize(&metadata),
+        Err(QuantizationError::InvalidMetadata { reason })
+            if reason == "scale_bytes 12 does not match expected 8"
+    ));
+    metadata.shape = vec![u64::MAX];
+    metadata.scheme = SymmetricQuantization::Q8;
+    metadata.packed_value_layout = PackedValueLayout::SignedI8TwosComplement;
+    metadata.num_elements = u64::MAX;
+    metadata.group_count = u64::MAX.div_ceil(32);
+    metadata.packed_value_bytes = u64::MAX;
+    metadata.scale_bytes = 4 * u64::MAX.div_ceil(32);
+    metadata.validate().unwrap();
+    assert!(matches!(
+        payload_len_usize(&metadata),
+        Err(QuantizationError::ByteLengthOverflow {
+            context: "manifest tensor payload length"
+        })
+    ));
+}
+
+/// A staging file of another length than committed is refused with both lengths, unchanged.
+#[test]
+fn changed_staging_files_are_refused_with_both_lengths() {
+    let weight = || {
+        let (metadata, bytes) = packed_fixture();
+        decode_payload("weight", metadata, &bytes)
+            .unwrap_or_else(|failure| panic!("{}", failure.error))
+            .0
+    };
+    for grow in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let mut session =
+            QuantizedBurnpackSession::new(directory.path().join("weights.bpk")).unwrap();
+        session.append_quantized("a.weight", weight()).unwrap();
+        let before = session.stats();
+        let committed = before.staged_payload_bytes;
+        let changed = if grow { committed + 1 } else { committed - 1 };
+        session.truncate_staging_for_test(changed);
+        assert!(matches!(
+            session.append_quantized("b.weight", weight()),
+            Err(QuantizationError::StagingCorrupted { expected, actual })
+                if expected == committed && actual == changed
+        ));
+        assert_eq!(session.stats(), before);
+        assert_eq!(session.staging_len_for_test(), changed);
+        assert_eq!(session.manifest.tensors.len(), 1);
+    }
+}
+
+/// Every refused append quotes the value that it asked for and the limit that it breaks.
+#[test]
+fn append_limits_quote_the_attempted_value_and_the_limit() {
+    let (metadata, bytes) = packed_fixture();
+    let payload = bytes.len() as u64;
+    let entry = manifest_entry_estimate("a.weight", &metadata).unwrap();
+    let staged = BurnpackStagingStats {
+        tensor_count: 3,
+        staged_payload_bytes: 500,
+        largest_payload_bytes: payload - 1,
+        estimated_manifest_bytes: 900,
+    };
+    // The next append reaches each of these limits exactly.
+    let reached = BurnpackSessionLimits {
+        max_tensors: 4,
+        max_staged_bytes: 500 + payload,
+        max_tensor_payload_bytes: payload,
+        max_manifest_bytes: (900 + entry) as usize,
+        max_tensor_name_bytes: 8,
+    };
+    let admit = |limits: BurnpackSessionLimits, stats: BurnpackStagingStats| {
+        admitted_totals(&limits, stats, "a.weight", &metadata, payload)
+    };
+    assert_eq!(
+        admit(reached, staged).unwrap(),
+        BurnpackStagingStats {
+            tensor_count: 4,
+            staged_payload_bytes: 500 + payload,
+            largest_payload_bytes: payload,
+            estimated_manifest_bytes: 900 + entry,
+        }
+    );
+    let mut fewer = [reached; 4];
+    fewer[0].max_tensors -= 1;
+    fewer[1].max_tensor_payload_bytes -= 1;
+    fewer[2].max_staged_bytes -= 1;
+    fewer[3].max_manifest_bytes -= 1;
+    for (limits, expected_kind, expected_attempt) in [
+        (fewer[0], "tensor count", 4),
+        (fewer[1], "tensor payload", payload),
+        (fewer[2], "staged payload", 500 + payload),
+        (fewer[3], "estimated manifest", 900 + entry),
+    ] {
+        assert!(matches!(
+            admit(limits, staged),
+            Err(QuantizationError::SessionLimitExceeded { kind, attempted, limit })
+                if kind == expected_kind
+                    && attempted == expected_attempt
+                    && limit == expected_attempt - 1
+        ));
+    }
+
+    let unlimited = BurnpackSessionLimits {
+        max_tensors: usize::MAX,
+        max_staged_bytes: u64::MAX,
+        max_tensor_payload_bytes: u64::MAX,
+        max_manifest_bytes: usize::MAX,
+        max_tensor_name_bytes: usize::MAX,
+    };
+    let mut full = [staged; 3];
+    full[0].tensor_count = usize::MAX;
+    full[1].staged_payload_bytes = u64::MAX;
+    full[2].estimated_manifest_bytes = u64::MAX;
+    for (stats, expected) in [
+        (full[0], "staged tensor count"),
+        (full[1], "total staged payload length"),
+        (full[2], "manifest size estimate"),
+    ] {
+        assert!(matches!(
+            admit(unlimited, stats),
+            Err(QuantizationError::ByteLengthOverflow { context }) if context == expected
+        ));
+    }
+}
+
+/// Each entry is charged its size in the bound manifest plus eight bytes.
+///
+/// The estimate indents all lines of the metadata, although its first one follows the name,
+/// and rounds the digest line up from 92 to 96 bytes.
+#[test]
+fn entry_estimates_follow_the_bound_manifest() {
+    let (metadata, _) = packed_fixture();
+    let mut bound = metadata.clone();
+    bound.payload_sha256 = Some("0".repeat(64));
+    let mut manifest = BurnpackQuantizationManifest::new_legacy_v1();
+    manifest.tensors.insert("a.weight".into(), bound.clone());
+    for name in ["b.weight", "layers.\"quoted\\name\".\u{e9}\u{1}"] {
+        let before = serde_json::to_vec_pretty(&manifest).unwrap().len() as u64;
+        manifest.tensors.insert(name.into(), bound.clone());
+        let after = serde_json::to_vec_pretty(&manifest).unwrap().len() as u64;
+        assert_eq!(
+            manifest_entry_estimate(name, &metadata).unwrap(),
+            after - before + 8
+        );
+    }
+}
+
+/// Provenance is charged a fixed base, 512 bytes for each shard, and six for each path byte.
+#[test]
+fn provenance_estimates_cover_every_shard() {
+    let mut provenance = BurnpackProvenance {
+        load_plan_sha256: "1".repeat(64),
+        checkpoint_shards: BTreeMap::new(),
+    };
+    let mut expected = MANIFEST_PROVENANCE_BASE_OVERHEAD;
+    for path in ["a.safetensors", "nested/\u{1}\"b\".safetensors"] {
+        provenance.checkpoint_shards.insert(
+            path.into(),
+            BurnpackShardProvenance {
+                file_bytes: u64::MAX,
+                sha256: "2".repeat(64),
+            },
+        );
+        expected += 512 + 6 * path.len() as u64;
+        assert_eq!(estimated_provenance_bytes(&provenance).unwrap(), expected);
+        assert!(serde_json::to_vec_pretty(&provenance).unwrap().len() as u64 <= expected);
+    }
+}
+
+/// A payload that the staging file does not keep is never committed.
+#[cfg(unix)]
+#[test]
+fn appends_that_do_not_grow_the_staging_file_are_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut session = QuantizedBurnpackSession::new(directory.path().join("lost.bpk")).unwrap();
+    // The null device accepts every write and stays empty.
+    let null = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
+        .unwrap();
+    session.staging_file = Some(null);
+    let before = session.stats();
+    let (metadata, bytes) = packed_fixture();
+    let (weight, _) = decode_payload("q.weight", metadata, &bytes)
+        .unwrap_or_else(|failure| panic!("{}", failure.error));
+    match session.append_quantized("q.weight", weight) {
+        // Linux cannot truncate the device, so the failed rollback replaces the refusal.
+        Err(QuantizationError::ArtifactIo {
+            operation: "roll back quantization staging file",
+            ..
+        }) => {}
+        Err(QuantizationError::StagingCorrupted {
+            expected,
+            actual: 0,
+        }) if cfg!(not(target_os = "linux")) => assert_eq!(expected, bytes.len() as u64),
+        result => panic!("unexpected result: {result:?}"),
+    }
+    assert_eq!(session.stats(), before);
+    assert!(session.entries.is_empty());
+    assert!(session.manifest.tensors.is_empty());
 }

@@ -57,6 +57,27 @@ pub open spec fn ends_within(baselines: Seq<usize>, counts: Seq<usize>, extent: 
     &&& forall|b: int| 0 <= b < counts.len() ==> baselines[b] + counts[b] <= extent
 }
 
+/// Block row that gathers entry `k` from column `gather[k]` of a rectangular row.
+pub open spec fn gathered(rectangular: Seq<int>, gather: Seq<usize>) -> Seq<int> {
+    Seq::new(gather.len(), |k: int| rectangular[gather[k] as int])
+}
+
+/// Rectangular row that reads entry `scatter[c]` of `block` followed by a zero entry.
+pub open spec fn scattered(block: Seq<int>, scatter: Seq<usize>) -> Seq<int> {
+    Seq::new(
+        scatter.len(),
+        |c: int| if scatter[c] < block.len() { block[scatter[c] as int] } else { 0 },
+    )
+}
+
+/// The rectangular row with zero at every column outside `columns`.
+pub open spec fn zero_padded(rectangular: Seq<int>, columns: Seq<usize>) -> Seq<int> {
+    Seq::new(
+        rectangular.len(),
+        |c: int| if columns.contains(c as usize) { rectangular[c] } else { 0 },
+    )
+}
+
 /// Keys `0..L_b + j + 1` that query `j` of row `b` needs (its causal prefix).
 pub open spec fn key_need(baselines: Seq<usize>, b: int, j: int) -> int {
     baselines[b] + j + 1
@@ -118,7 +139,8 @@ pub(crate) struct RowMaps {
 /// padding entries (`BlockLayout::compact_inert`), and every other consumer
 /// masks them. Column `c_k` scatters entry `k`, and every other column
 /// scatters the zero row `T`. Proved: exactly these gather and scatter
-/// entries, including the padding gathers.
+/// entries, including the padding gathers, and that gathering a row and
+/// scattering it again keeps every valid column and zeroes all others.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(maps =>
     requires
@@ -136,6 +158,9 @@ pub(crate) struct RowMaps {
         forall|c: int| 0 <= c < sequence ==> maps.scatter@[c] <= block,
         forall|c: int| 0 <= c < sequence && maps.scatter@[c] < block
             ==> maps.scatter@[c] < columns.len() && columns@[maps.scatter@[c] as int] == c,
+        forall|row: Seq<int>| row.len() == sequence ==>
+            #[trigger] scattered(gathered(row, maps.gather@), maps.scatter@)
+                == zero_padded(row, columns@),
 ))]
 pub(crate) fn row_maps(columns: &[usize], sequence: usize, block: usize) -> RowMaps {
     let filler = if columns.is_empty() { 0 } else { columns[0] };
@@ -204,6 +229,21 @@ pub(crate) fn row_maps(columns: &[usize], sequence: usize, block: usize) -> RowM
         // Every valid column lies below `sequence`, so all were consumed.
         if next < columns.len() {
             assert(columns@[next as int] < sequence);
+        }
+        assert forall|row: Seq<int>| row.len() == sequence implies
+            #[trigger] scattered(gathered(row, gather@), scatter@)
+                == zero_padded(row, columns@) by {
+            let restored = scattered(gathered(row, gather@), scatter@);
+            assert forall|c: int| 0 <= c < sequence implies
+                #[trigger] restored[c] == zero_padded(row, columns@)[c] by {
+                if columns@.contains(c as usize) {
+                    let k = choose|k: int| 0 <= k < columns.len() && columns@[k] == c as usize;
+                    assert(scatter@[columns@[k] as int] == k);
+                } else if scatter@[c] < block {
+                    assert(columns@[scatter@[c] as int] == c as usize);
+                }
+            }
+            assert(restored =~= zero_padded(row, columns@));
         }
     }
     RowMaps { gather, scatter }
@@ -625,6 +665,34 @@ pub(crate) fn clamp_limits(limits: &[usize], keys: usize) -> Vec<usize> {
         index += 1;
     }
     clamped
+}
+
+/// Returns the key-prefix limits of a block's queries for one cache read of `keys` keys.
+///
+/// `limits` are the block's [`key_limits`] over slot order. Keys read in slot
+/// order (`positional`) keep these limits, clamped to the read; keys in ring
+/// order can lie anywhere in the read, so every query keeps all of them.
+/// Proved: one limit per query, each `min(λ_i, keys)` or `keys`, so a limit
+/// never drops a returned key below `λ_i`; and nondecreasing limits in
+/// `1..=keys`, as the chunk planner requires, whenever `keys >= 1`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(read =>
+    requires
+        forall|i: int| 0 <= i < limits.len() ==> #[trigger] limits@[i] >= 1,
+        forall|i: int, j: int| 0 <= i <= j < limits.len() ==> limits@[i] <= limits@[j],
+    ensures
+        read.len() == limits.len(),
+        forall|i: int| 0 <= i < limits.len() ==> #[trigger] read@[i]
+            == (if positional && limits@[i] < keys { limits@[i] } else { keys }),
+        forall|i: int, j: int| 0 <= i <= j < limits.len() ==> read@[i] <= read@[j],
+        keys >= 1 ==> forall|i: int| 0 <= i < limits.len() ==> 1 <= #[trigger] read@[i] <= keys,
+))]
+pub(crate) fn read_limits(limits: &[usize], keys: usize, positional: bool) -> Vec<usize> {
+    if positional {
+        clamp_limits(limits, keys)
+    } else {
+        vec![keys; limits.len()]
+    }
 }
 
 /// Rotary contexts of one batched call (see [`rotary_contexts`]).

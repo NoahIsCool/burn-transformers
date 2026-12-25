@@ -44,7 +44,9 @@
 //! paths, and the modular models build their modules from the very same
 //! translations, so a spec that validates can be constructed. A property test
 //! checks validation against direct construction of each component in both
-//! directions.
+//! directions. The integer rules ([`super::constraints`]) and the rules for
+//! options that depend on one another (the private `choices` module) are
+//! verified by Verus.
 //!
 //! `validate` checks that a spec is well formed. One well-formed variant,
 //! [`ResidualTopology::Gated`], is describable but not executable by the
@@ -66,6 +68,13 @@
 //! | multi-token-prediction heads | Qwen3.5, Nemotron-H |
 //! | a learned residual gate ([`ResidualTopology::Gated`]) | none; its gate is unspecified |
 
+mod choices;
+
+pub use self::choices::ScoreScale;
+use self::choices::{
+    GateChoice, OptionFacts, OptionFault, StackPairFault, delta_net_matrices_fit, gate_choice,
+    mamba2_matrices_fit, matrix_fits, option_fault, stack_pair_fault,
+};
 use super::constraints::{
     ExpertCheck, HeadCheck, MlaCheck, StackCheck, attention_heads, cross_projection_fits,
     delta_net_heads, expert_counts, mamba2_dimensions, mla_dimensions, mla_qk_head_dim,
@@ -84,7 +93,7 @@ use crate::{
     position::{
         DynamicNtkScaling, LinearRopeScaling, Llama3RopeScaling, LongRopeScaling,
         ProportionalRopeScaling, RopeConfig, RopeConfigError, RopeScaling as RuntimeRopeScaling,
-        T5BucketError, T5RelativePositionBuckets, YarnConfig,
+        T5BucketError, T5RelativePositionBiasConfig, T5RelativePositionBuckets, YarnConfig,
     },
 };
 
@@ -353,11 +362,32 @@ impl PositionEncodingSpec {
     /// Delegates to the shared constructors used at initialization:
     /// [`Self::rope_config`] for RoPE over `head_dim` channels and
     /// [`Self::t5_buckets`] for T5 relative buckets. Errors name the spec field
-    /// below `field`, such as `layers[0].mixer.position.rotary_dim`.
+    /// below `field`, such as `layers[0].mixer.position.rotary_dim`. The size of
+    /// a T5 table also depends on the number of heads, so [`AttentionSpec::validate`]
+    /// and [`MixerSpec::validate`] check it.
     pub fn validate(&self, head_dim: usize, field: &str) -> Result<()> {
         self.rope_config_at(head_dim, field)?;
         self.t5_buckets_at(field)?;
         Ok(())
+    }
+
+    /// Validates the size of a T5 bias table of `heads` attention heads.
+    ///
+    /// The shared bias configuration, which also builds the `[buckets, heads]`
+    /// table, checks that `i64` holds the bucket IDs and that `usize` counts the
+    /// elements. The other encodings have no table.
+    fn validate_sizes(&self, heads: usize, field: &str) -> Result<()> {
+        let Some(buckets) = self.t5_buckets_at(field)? else {
+            return Ok(());
+        };
+        T5RelativePositionBiasConfig::new(
+            heads,
+            buckets.num_buckets(),
+            buckets.max_distance(),
+            buckets.is_bidirectional(),
+        )
+        .validate()
+        .map_err(|error| Error::configuration(format!("{field}.buckets"), reason_of(error)))
     }
 
     /// Builds the shared RoPE policy for heads of `head_dim` channels.
@@ -461,34 +491,6 @@ fn rope_error_field(error: &RopeConfigError) -> &'static str {
 // Attention
 // ---------------------------------------------------------------------------
 
-/// Multiplier `s` applied to query-key dot products before the softmax.
-///
-/// Attention computes `softmax(s * q.k + bias)`. The Transformer convention is
-/// `s = 1/sqrt(d_qk)`; T5 uses `s = 1` and folds `1/sqrt(d)` into its query
-/// initialization; Gemma uses `query_pre_attn_scalar^(-1/2)`; DeepSeek YaRN
-/// multiplies `1/sqrt(d_qk)` by `mscale^2`. Making the choice explicit keeps a
-/// position-encoding experiment from silently changing the softmax temperature.
-#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ScoreScale {
-    /// The legacy inference, kept so earlier serialized specs build unchanged.
-    ///
-    /// Grouped-query attention uses `s = 1` with [`PositionEncodingSpec::T5RelativeBias`]
-    /// and `1/sqrt(head_dim)` otherwise; MLA always uses `1/sqrt(d_qk)`.
-    /// Prefer an explicit variant in new specs.
-    #[default]
-    Auto,
-    /// `s = 1/sqrt(d_qk)`, where `d_qk` is the query-key width per head.
-    InverseSqrtHeadDim,
-    /// `s = 1`: raw dot products, as in T5 and mT5.
-    Unscaled,
-    /// An explicit finite positive multiplier.
-    Fixed {
-        /// The multiplier `s`.
-        value: f64,
-    },
-}
-
 impl ScoreScale {
     /// Rejects a non-positive or non-finite fixed multiplier.
     pub fn validate(self, field: &str) -> Result<()> {
@@ -500,20 +502,6 @@ impl ScoreScale {
                 ))
             }
             _ => Ok(()),
-        }
-    }
-
-    /// Returns the grouped-query `scale` override; `None` keeps the kernel's `1/sqrt(head_dim)`.
-    ///
-    /// `t5_relative_bias` resolves [`Self::Auto`] to the legacy unscaled logits.
-    /// Returning `None` for the conventional scale preserves fused-kernel eligibility.
-    #[must_use]
-    pub const fn grouped_query_scale(self, t5_relative_bias: bool) -> Option<f64> {
-        match self {
-            Self::Auto if t5_relative_bias => Some(1.0),
-            Self::Auto | Self::InverseSqrtHeadDim => None,
-            Self::Unscaled => Some(1.0),
-            Self::Fixed { value } => Some(value),
         }
     }
 
@@ -608,40 +596,43 @@ impl AttentionOptions {
     /// without `output_gate`, would be silently ignored, so both are errors.
     /// Learned sinks with a soft cap are rejected here, at the spec level:
     /// the shared kernel accepts that pair only under an eager precision mode
-    /// that modular construction never selects.
+    /// that modular construction never selects. The Verus-verified
+    /// [`option_fault`] finds the first of these.
     fn validate_against(&self, attention: &AttentionSpec, field: &str) -> Result<()> {
         self.connectivity.validate().map_err(|error| {
             Error::configuration(format!("{field}.connectivity"), reason_of(error))
         })?;
         self.score_scale.validate(&format!("{field}.score_scale"))?;
-        if self
-            .logit_softcap
-            .is_some_and(|cap| !(cap.is_finite() && cap > 0.0))
-        {
-            return Err(Error::configuration(
-                format!("{field}.logit_softcap"),
+        let fault = option_fault(OptionFacts {
+            softcap: self.logit_softcap.is_some(),
+            softcap_in_range: self
+                .logit_softcap
+                .is_some_and(|cap| cap.is_finite() && cap > 0.0),
+            sinks: self.attention_sinks,
+            full_width_norm: self.query_key_norm_scope == QueryKeyNormScope::FullWidth,
+            query_key_norm: attention.query_key_norm,
+            silu_gate: self.output_gate_activation == OutputGateActivation::Silu,
+            output_gate: attention.output_gate,
+        });
+        let (option, reason) = match fault {
+            None => return Ok(()),
+            Some(OptionFault::SoftcapRange) => (
+                "logit_softcap",
                 "must be finite and greater than zero when present",
-            ));
-        }
-        if self.attention_sinks && self.logit_softcap.is_some() {
-            return Err(Error::configuration(
-                format!("{field}.attention_sinks"),
+            ),
+            Some(OptionFault::CappedSinks) => (
+                "attention_sinks",
                 "modular attention cannot combine learned sinks with a logit soft cap: its backend-default kernels would also cap the sink logit",
-            ));
-        }
-        if self.query_key_norm_scope == QueryKeyNormScope::FullWidth && !attention.query_key_norm {
-            return Err(Error::configuration(
-                format!("{field}.query_key_norm_scope"),
+            ),
+            Some(OptionFault::UnusedNormScope) => (
+                "query_key_norm_scope",
                 "a full-width scope requires query_key_norm",
-            ));
-        }
-        if self.output_gate_activation == OutputGateActivation::Silu && !attention.output_gate {
-            return Err(Error::configuration(
-                format!("{field}.output_gate_activation"),
-                "a SiLU gate requires output_gate",
-            ));
-        }
-        Ok(())
+            ),
+            Some(OptionFault::UnusedGateActivation) => {
+                ("output_gate_activation", "a SiLU gate requires output_gate")
+            }
+        };
+        Err(Error::configuration(format!("{field}.{option}"), reason))
     }
 }
 
@@ -674,7 +665,14 @@ impl AttentionSpec {
     /// Width-independent form of the check [`DecoderSpec::validate`] performs at
     /// the stack's residual width.
     pub fn validate(&self, field: &str) -> Result<()> {
-        self.validate_in_block(field, 1, &AttentionOptions::default(), VALIDATION_NORM)
+        self.validate_in_block(field, 1, &AttentionOptions::default(), VALIDATION_NORM)?;
+        self.validate_sizes(field)
+    }
+
+    /// Validates the size of a T5 bias table; the shared configuration bounds the projections.
+    fn validate_sizes(&self, field: &str) -> Result<()> {
+        self.position
+            .validate_sizes(self.query_heads, &format!("{field}.position"))
     }
 
     /// Validates spec invariants, options, the shared projection config, and the position encoding.
@@ -736,10 +734,11 @@ impl AttentionSpec {
             config = config.with_query_key_norm(norm.epsilon(), options.query_key_norm_scope);
             config.query_key_norm_zero_centered = norm.is_zero_centered();
         }
-        config.output_gate = match (self.output_gate, options.output_gate_activation) {
-            (false, _) => AttentionOutputGate::None,
-            (true, OutputGateActivation::Sigmoid) => AttentionOutputGate::Sigmoid,
-            (true, OutputGateActivation::Silu) => AttentionOutputGate::Silu,
+        let silu = options.output_gate_activation == OutputGateActivation::Silu;
+        config.output_gate = match gate_choice(self.output_gate, silu) {
+            GateChoice::None => AttentionOutputGate::None,
+            GateChoice::Sigmoid => AttentionOutputGate::Sigmoid,
+            GateChoice::Silu => AttentionOutputGate::Silu,
         };
         config.scale = options
             .score_scale
@@ -1112,12 +1111,16 @@ impl MixerSpec {
     ///
     /// Each executable mixer is also checked by its shared component
     /// configuration (grouped-query attention, MLA, or Gated DeltaNet), so a
-    /// mixer that validates can be constructed. This width-independent form
-    /// uses residual width one; [`DecoderSpec::validate`] repeats the component
-    /// checks at the stack's real width and mixer normalization, which also
-    /// bounds projection sizes.
+    /// mixer that validates can be constructed; only a Mamba-2 kernel below two
+    /// is left to construction (see [`Self::Mamba2`]). This width-independent
+    /// form uses residual width one; [`DecoderSpec::validate`] repeats the
+    /// component checks at the stack's real width and mixer normalization, which
+    /// also bounds projection sizes. The shared attention configurations check
+    /// that `usize` counts the elements of their projections; for a T5 bias
+    /// table and the matrices of the recurrent mixers that is checked last.
     pub fn validate(&self, field: &str) -> Result<()> {
-        self.validate_in_block(field, 1, VALIDATION_NORM)
+        self.validate_in_block(field, 1, VALIDATION_NORM)?;
+        self.validate_sizes(field, 1)
     }
 
     /// Returns the topology and options of any grouped-query attention form.
@@ -1281,6 +1284,58 @@ impl MixerSpec {
                 Ok(())
             }
         }
+    }
+
+    /// Validates the sizes that the shared configurations of [`Self::validate_in_block`] do not bound.
+    ///
+    /// These are the table of a T5 bias, and the projections and the convolution
+    /// of a recurrent mixer in a block of `hidden_size` channels.
+    fn validate_sizes(&self, field: &str, hidden_size: usize) -> Result<()> {
+        let matrices_fit = match self {
+            Self::Attention(spec) => return spec.validate_sizes(field),
+            Self::SlidingAttention(SlidingWindowSpec { attention, .. })
+            | Self::AttentionWithOptions { attention, .. } => {
+                return attention.validate_sizes(&format!("{field}.attention"));
+            }
+            Self::Mla(spec) => {
+                return spec
+                    .position
+                    .validate_sizes(spec.query_heads, &format!("{field}.position"));
+            }
+            // Differential attention refuses a T5 bias.
+            Self::DifferentialAttention(_) => true,
+            Self::DeltaNet {
+                key_heads,
+                value_heads,
+                key_head_dim,
+                value_head_dim,
+                convolution_kernel,
+            } => delta_net_matrices_fit(
+                hidden_size,
+                *key_heads,
+                *value_heads,
+                *key_head_dim,
+                *value_head_dim,
+                *convolution_kernel,
+            ),
+            Self::Mamba2(spec) => mamba2_matrices_fit(
+                hidden_size,
+                spec.heads,
+                spec.head_dim,
+                spec.state_dim,
+                spec.group_size,
+                spec.convolution_kernel,
+            ),
+        };
+        if matrices_fit {
+            return Ok(());
+        }
+        Err(Error::configuration(
+            field,
+            format!(
+                "at a residual width of {hidden_size}, a projection or the convolution has more elements than usize counts"
+            ),
+        ))
     }
 }
 
@@ -1534,6 +1589,30 @@ impl FeedForwardSpec {
         }
     }
 
+    /// Validates that `usize` counts the elements of the dense projections.
+    ///
+    /// The shared sparse configuration bounds the matrices of the experts. A
+    /// projection from residual width one always fits, so [`Self::validate`]
+    /// need not ask.
+    fn validate_sizes(&self, field: &str, hidden_size: usize) -> Result<()> {
+        let intermediate_size = match self {
+            Self::Dense(spec) | Self::Ungated(spec) => spec.intermediate_size,
+            Self::ClampedSwiGlu(spec) => spec.intermediate_size,
+            Self::MixtureOfExperts(_) | Self::ClampedMixtureOfExperts { .. } | Self::None => {
+                return Ok(());
+            }
+        };
+        if matrix_fits(hidden_size, intermediate_size) {
+            return Ok(());
+        }
+        Err(Error::configuration(
+            format!("{field}.intermediate_size"),
+            format!(
+                "a projection of {hidden_size} by {intermediate_size} has more elements than usize counts"
+            ),
+        ))
+    }
+
     /// The sparse experts of either expert variant, or `None` for dense and absent branches.
     #[must_use]
     pub const fn experts(&self) -> Option<&MixtureOfExpertsSpec> {
@@ -1629,8 +1708,16 @@ impl DecoderLayerSpec {
     ///
     /// Errors name fields below `field`, for example `layer.mixer.attention`
     /// for a standalone block or `layers[3].mixer.attention` inside a stack.
-    /// The mixer is validated with this block's own mixer normalization.
+    /// A matrix that is too large is reported only when every rule holds.
     pub(crate) fn validate_at(&self, field: &str, hidden_size: usize) -> Result<()> {
+        self.validate_rules(field, hidden_size)?;
+        self.validate_sizes(field, hidden_size)
+    }
+
+    /// Validates everything but the sizes of [`Self::validate_sizes`].
+    ///
+    /// The mixer is validated with this block's own mixer normalization.
+    fn validate_rules(&self, field: &str, hidden_size: usize) -> Result<()> {
         self.mixer_norm.validate(&format!("{field}.mixer_norm"))?;
         self.feed_forward_norm
             .validate(&format!("{field}.feed_forward_norm"))?;
@@ -1638,6 +1725,14 @@ impl DecoderLayerSpec {
             .validate_in_block(&format!("{field}.mixer"), hidden_size, self.mixer_norm)?;
         self.feed_forward
             .validate_in_block(&format!("{field}.feed_forward"), hidden_size)
+    }
+
+    /// Validates that the matrices that no shared configuration bounds can be formed.
+    fn validate_sizes(&self, field: &str, hidden_size: usize) -> Result<()> {
+        self.mixer
+            .validate_sizes(&format!("{field}.mixer"), hidden_size)?;
+        self.feed_forward
+            .validate_sizes(&format!("{field}.feed_forward"), hidden_size)
     }
 }
 
@@ -1747,7 +1842,18 @@ pub struct DecoderSpec {
 
 impl DecoderSpec {
     /// Validates global dimensions, the readout multipliers, and every layer specification.
+    ///
+    /// Once every rule holds, the matrices of the layers and then the embedding
+    /// table are checked to have no more elements than `usize` counts. Burn
+    /// creates parameters lazily, so the count would otherwise overflow only
+    /// when a parameter is first read.
     pub fn validate(&self) -> Result<()> {
+        self.validate_rules()?;
+        self.validate_sizes()
+    }
+
+    /// Validates everything but the sizes of [`Self::validate_sizes`].
+    fn validate_rules(&self) -> Result<()> {
         let failure = match stack_dimensions(
             self.vocabulary_size,
             self.hidden_size,
@@ -1776,9 +1882,26 @@ impl DecoderSpec {
             }
         }
         for (index, layer) in self.layers.iter().enumerate() {
-            layer.validate_at(&format!("layers[{index}]"), self.hidden_size)?;
+            layer.validate_rules(&format!("layers[{index}]"), self.hidden_size)?;
         }
         Ok(())
+    }
+
+    /// Validates that the matrices that no shared configuration bounds can be formed.
+    fn validate_sizes(&self) -> Result<()> {
+        for (index, layer) in self.layers.iter().enumerate() {
+            layer.validate_sizes(&format!("layers[{index}]"), self.hidden_size)?;
+        }
+        if matrix_fits(self.vocabulary_size, self.hidden_size) {
+            return Ok(());
+        }
+        Err(Error::configuration(
+            "vocabulary_size",
+            format!(
+                "the embedding matrix of {} rows and {} columns has more elements than usize counts",
+                self.vocabulary_size, self.hidden_size
+            ),
+        ))
     }
 }
 
@@ -1810,26 +1933,39 @@ impl Seq2SeqSpec {
     ///
     /// The encoder stack has no vocabulary readout, so an encoder
     /// `final_logit_softcap` would be ignored and is rejected.
+    ///
+    /// As in [`DecoderSpec::validate`], a matrix that is too large is reported
+    /// only when every rule of both stacks and of the pair holds.
     pub fn validate(&self) -> Result<()> {
-        self.encoder.validate()?;
-        self.decoder.validate()?;
-        if self.encoder.final_logit_softcap.is_some() {
-            return Err(Error::configuration(
-                "encoder.final_logit_softcap",
-                "the encoder stack has no vocabulary readout; cap the decoder's logits instead",
-            ));
-        }
-        if self.encoder.hidden_size != self.decoder.hidden_size {
-            return Err(Error::configuration(
-                "decoder.hidden_size",
-                "must equal encoder.hidden_size",
-            ));
+        self.encoder.validate_rules()?;
+        self.decoder.validate_rules()?;
+        let fault = stack_pair_fault(
+            self.encoder.final_logit_softcap.is_some(),
+            self.encoder.hidden_size,
+            self.decoder.hidden_size,
+        );
+        match fault {
+            Some(StackPairFault::CappedEncoder) => {
+                return Err(Error::configuration(
+                    "encoder.final_logit_softcap",
+                    "the encoder stack has no vocabulary readout; cap the decoder's logits instead",
+                ));
+            }
+            Some(StackPairFault::WidthMismatch) => {
+                return Err(Error::configuration(
+                    "decoder.hidden_size",
+                    "must equal encoder.hidden_size",
+                ));
+            }
+            None => {}
         }
         self.cross_attention().validate_fields(
             "cross_attention",
             "cross_attention_options",
             self.decoder.hidden_size,
-        )
+        )?;
+        self.encoder.validate_sizes()?;
+        self.decoder.validate_sizes()
     }
 
     /// The cross-attention branch shared by every decoder block.

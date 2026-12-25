@@ -1031,6 +1031,39 @@ fn a_source_layer_may_back_only_one_recipe_block() {
     );
 }
 
+/// The first block whose source is missing or already used is named with its rule.
+#[test]
+fn the_first_unusable_source_layer_is_named() {
+    let directory = tempfile::tempdir().unwrap();
+    fixture(directory.path(), &tiny_config(), false);
+    let recipe = Qwen3_5BackboneRecipe::from_local_config(directory.path()).unwrap();
+    assert_eq!(recipe.layers.len(), 2);
+    for (sources, first) in [
+        (vec![Some(2), Some(0), Some(0)], 0),
+        (vec![None, Some(0), Some(0), Some(2)], 2),
+        (vec![Some(1), None, None, Some(2), Some(1)], 3),
+    ] {
+        let mut edited = recipe.clone();
+        edited.layers = sources
+            .into_iter()
+            .map(|source_layer| Qwen3_5LayerRecipe {
+                source_layer,
+                ..recipe.layers[0].clone()
+            })
+            .collect();
+        let error = edited
+            .load_pretrained::<B>(directory.path(), &Default::default(), &Default::default())
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Configuration { field, reason }
+                if *field == format!("qwen.recipe.layers.{first}.source_layer")
+                && reason == "source index must be in range and selected only once; \
+                    None selects new initialization"),
+            "{error}"
+        );
+    }
+}
+
 /// A requested F16 checkpoint dtype also selects F16 for newly initialized owners.
 #[test]
 fn reinitialized_parameters_follow_a_requested_half_precision_dtype() {

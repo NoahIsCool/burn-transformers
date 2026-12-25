@@ -566,7 +566,13 @@ code written against unreleased sources.
 - Attention: bottom-right causal alignment for non-square causal calls on
   autotuned CubeCL flash kernels; `i32` position wraparound in connectivity
   masks; sliding windows wider than the key span no longer exclude every key;
-  bounded attention validates its full masks.
+  bounded attention validates its full masks. A causal mask with more queries
+  than keys returns a configuration error on a device whose default integers
+  are unsigned; its leading rows have negative positions, and Burn panicked
+  while converting them. With a key mask, more keys than the device's default
+  integers can count, such as 128 with `i8`, return a configuration error too;
+  the running count behind their positions overflowed inside Burn in every row
+  without padding.
 - Sampling thresholds are scaled by the realized probability total, so the
   selected index always has positive mass.
 - A configuration error about a value of the wrong type names the key, for
@@ -703,12 +709,21 @@ code written against unreleased sources.
   sliding windows in encoder stacks are rejected; earlier block records still
   load; range contexts are validated once.
 - Generation: seq2seq loads report generation constraints beam search ignores.
+  `prompt_lookup_draft` tries only n-gram sizes that fit the history; it used
+  to count down from `max_ngram`, which for a bound like `usize::MAX` never
+  ended.
 - Tokenization: content is truncated before special tokens; chat-template tags
   are scanned like MiniJinja's lexer.
 - Checkpoints: alias collisions are detected regardless of order; an index
   naming only the single file loads; provenance hashing stops at the first
   failing shard within a fixed buffer budget; element counts multiply left to
   right like SafeTensors; packed installs validate before probing.
+- MXFP4 scales stored as `F8_E8M0` load, to the same values as `U8` scales. The
+  planner accepted them, as documented, but the loader refused every such plan
+  with `UnsupportedRuntimeDType`, because Burn has no tensor of that dtype. The
+  decoder reads the bytes itself and needs none. Declared duplicates, whose
+  bytes are only compared, need no Burn dtype any more either. The pinned
+  gpt-oss checkpoints store `U8` scales and were not affected.
 - Checkpoint loads install execution groups of at least 1 GiB (vocabulary
   matrices, and at F32 some per-layer tensors such as gpt-oss's decoded expert
   weights) before the source-ordered schedule. Installing them last had raised
@@ -749,10 +764,17 @@ code written against unreleased sources.
   `MAX_LAYERS`, routed-expert counts above `MAX_EXPERTS`, and, for Qwen3-MoE,
   DeepSeek-V2, and Nemotron-H, per-expert inventories above
   `MAX_CHECKPOINT_TENSORS` fail validation; `gemma::MAX_LAYERS` re-exports
-  `MAX_LAYERS`, so its value drops from 2^20 to 2^18. Qwen3-MoE validation,
-  contract building, and model initialization process `mlp_only_layers` in
-  `O(L + M)` instead of `O(L · M)` (a 2^16-block override list validated in
-  0.01 s instead of 5.9 s in debug).
+  `MAX_LAYERS`, so its value drops from 2^20 to 2^18. The Llama family, Gemma,
+  gpt-oss, and the modular `DecoderSpec` reject embedding and feed-forward
+  matrices whose element count exceeds `usize`, and `DecoderSpec` rejects such
+  DeltaNet and Mamba-2 matrices; these configurations used to pass validation,
+  and the count overflowed only when a parameter was first read. `DecoderSpec`
+  validation also refuses the oversized T5 bias tables that only `init` refused.
+  RoPE settings judge a fully rotated `head_dim` above 2^53 by its exact value;
+  rounding it to `f64` used to accept odd widths and to refuse or shorten even
+  ones. Qwen3-MoE validation, contract building, and model initialization
+  process `mlp_only_layers` in `O(L + M)` instead of `O(L · M)` (a 2^16-block
+  override list validated in 0.01 s instead of 5.9 s in debug).
 - Configs written by Transformers 5, which spell infinity as
   `{"__float__": "Infinity"}` (for example Nemotron-H's `time_step_limit`),
   load; a tagged `-Infinity` or `NaN`, or an unknown tag, is rejected with its
@@ -857,7 +879,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 26 Verus harnesses (2,108 verified, 0 errors, over 89 source files) prove
+- 26 Verus harnesses (3,056 verified, 0 errors, over 134 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE

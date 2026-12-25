@@ -51,6 +51,32 @@
 //! their head counts agree, and `positions_within` accepts staged positions
 //! exactly when they lie in the evaluated context.
 //!
+//! `src/models/t5/checkpoint/inventory.rs` is the ordered tensor list of the
+//! T5 checkpoint contract. For every pair of depths `E` and `D`, dense or gated
+//! network (`g = 1`), and tie, `inventory` is exactly the shared embedding,
+//! the encoder's blocks (`block_list`, `push_block`, `push_stack`) and norm,
+//! the decoder's, and the head: `4 + E (8 + g) + [E > 0] + D (13 + g) +
+//! [D > 0]` entries, none repeated. Each nonempty stack owns one
+//! relative-position table, in block zero, and only a tied head reads another
+//! entry's storage.
+//!
+//! Three more files hold decisions of the T5 model:
+//!
+//! - `src/models/t5/model/recipe/range_bias.rs`: `range_biases` (with
+//!   `slot_of`) lists the learned-bias owners that a staged range of layers
+//!   uses, each once and in order of first use, and gives every layer the
+//!   position of its own owner; the plan ends before the first layer without
+//!   a registered owner. With the owners of `bias_owners`, every planned owner
+//!   registers a table (`lemma_planned_owners_register_tables`).
+//!   `largest_displacement` is the attained bound `E - 1` of the distance
+//!   between two positions in `0..E`;
+//! - `src/models/t5/model/block/topology.rs`: `block_fault` lets a block run
+//!   exactly when encoder states, the cross-attention module, and causality
+//!   are all present or all absent, and names the first disagreement;
+//! - `src/models/t5/generation/tokens.rs`: `single_token` and `token_list`
+//!   convert configured token IDs to `u32` without loss, or name an empty
+//!   list, a list where one token is wanted, or the first ID that is too large.
+//!
 //! For the GPT families it verifies `src/models/gpt2/extents.rs`
 //! (`first_invalid_extent`: the first extent outside `1..=i32::MAX`;
 //! `intermediate_width`: GPT-2's MLP width rule `n_inner` or `4 d`; and
@@ -78,6 +104,18 @@ pub mod packing;
 
 #[path = "../src/models/t5/buckets.rs"]
 pub mod buckets;
+
+#[path = "../src/models/t5/checkpoint/inventory.rs"]
+pub mod t5_inventory;
+
+#[path = "../src/models/t5/model/recipe/range_bias.rs"]
+pub mod t5_range_bias;
+
+#[path = "../src/models/t5/model/block/topology.rs"]
+pub mod t5_block_topology;
+
+#[path = "../src/models/t5/generation/tokens.rs"]
+pub mod t5_tokens;
 
 #[path = "../src/models/gpt2/extents.rs"]
 pub mod extents;

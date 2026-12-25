@@ -40,10 +40,22 @@
 //!   [`SplitMix64::position`] reports that counter, and
 //!   [`SplitMix64::next_u64`] returns the draw at its position and advances the
 //!   position by exactly one. Composed, the `k`-th draw of
-//!   `SplitMix64::new(seed)` is `splitmix64(seed, k)`.
+//!   `SplitMix64::new(seed)` is `splitmix64(seed, k)`;
 //!
-//! The float conversions are not covered; the Rust tests check them.
+//! - the bits that a conversion keeps form a bucket below `2^23` or `2^53`, and
+//!   every bucket belongs to equally many raw draws ([`top_bits`]); the F32
+//!   midpoint has a numerator that fits the significand, so it is exact and
+//!   never zero or one (`lemma_midpoints_fit_the_significand`).
+//!
+//! The float operations of the conversions are not covered; the Rust tests
+//! check them.
 
+#[cfg(verus_keep_ghost)]
+use vstd::arithmetic::power2::{
+    lemma_pow2_adds, lemma_pow2_pos, lemma2_to64, lemma2_to64_rest, pow2,
+};
+#[cfg(verus_keep_ghost)]
+use vstd::bits::lemma_u64_shr_is_div;
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
@@ -216,6 +228,58 @@ pub proof fn lemma_counter_step_adds_gamma(seed: u64, index: u64)
     vstd::arithmetic::div_mod::lemma_small_mod(seed as nat, word() as nat);
 }
 
+/// Shifting out the low bits divides by a power of two.
+proof fn lemma_bucket_width(bits: u64, count: u32)
+    requires
+        0 < count <= 64,
+    ensures
+        ({
+            let bucket = bits >> ((64 - count) as u32);
+            let width = pow2((64 - count) as nat);
+            bucket < pow2(count as nat) && bucket * width <= bits < (bucket + 1) * width
+        }),
+{
+    let shift = (64 - count) as u64;
+    let bucket = bits >> shift;
+    let width = pow2(shift as nat) as int;
+    assert(bits >> ((64 - count) as u32) == bits >> ((64 - count) as u64)) by (bit_vector)
+        requires
+            0 < count <= 64,
+    ;
+    lemma_u64_shr_is_div(bits, shift);
+    lemma_pow2_pos(shift as nat);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(bits as int, width);
+    vstd::arithmetic::div_mod::lemma_mod_pos_bound(bits as int, width);
+    assert(bucket * width <= bits < (bucket + 1) * width) by (nonlinear_arith)
+        requires
+            bits == width * bucket + bits as int % width,
+            0 <= bits as int % width < width,
+    ;
+    lemma2_to64();
+    lemma2_to64_rest();
+    lemma_pow2_adds(shift as nat, count as nat);
+    assert(bucket < pow2(count as nat)) by (nonlinear_arith)
+        requires
+            bucket * width <= bits,
+            bits < width * pow2(count as nat),
+            width > 0,
+    ;
+}
+
+/// The midpoint of an F32 bucket is an odd multiple of `2^-24` below one.
+///
+/// `(bucket + 1/2) / 2^23 = (2 bucket + 1) / 2^24`, and the numerator lies in
+/// `1..2^24`, so 24 significant bits hold it: no rounding can move the uniform
+/// to zero or one.
+pub proof fn lemma_midpoints_fit_the_significand(bucket: int)
+    requires
+        0 <= bucket < pow2(23),
+    ensures
+        0 < 2 * bucket + 1 < pow2(24),
+{
+    lemma2_to64();
+}
+
 } // verus!
 
 /// Returns output `index` of the SplitMix64 stream seeded with `seed`.
@@ -236,13 +300,35 @@ pub(crate) fn splitmix64(seed: u64, index: u64) -> u64 {
     value ^ (value >> 31)
 }
 
+/// Returns the `count` most significant bits of `bits` as an integer.
+///
+/// Verified: the value is `floor(bits / 2^(64 - count))`. It is below
+/// `2^count`, and every value belongs to exactly `2^(64 - count)` consecutive
+/// raw draws, so uniform raw bits select uniform buckets.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(bucket =>
+    requires
+        0 < count <= 64,
+    ensures
+        bucket < pow2(count as nat),
+        bucket * pow2((64 - count) as nat) <= bits < (bucket + 1) * pow2((64 - count) as nat),
+))]
+const fn top_bits(bits: u64, count: u32) -> u64 {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_bucket_width(bits, count);
+    }
+    bits >> (64 - count)
+}
+
 /// Maps mixed bits to an F32 uniform strictly inside `(0, 1)`.
 ///
 /// The upper 23 bits select one of `2^23` equal-width intervals and the value
 /// is that interval's midpoint, so the smallest output is `2^-24` and the
-/// largest is `1 - 2^-24`; both are exact in F32.
+/// largest is `1 - 2^-24`; both are exact in F32
+/// (`lemma_midpoints_fit_the_significand`).
 pub(crate) fn interior_unit_f32(bits: u64) -> f32 {
-    let bucket = bits >> 41;
+    let bucket = top_bits(bits, 23);
     ((bucket as f64 + 0.5) / ((1_u64 << 23) as f64)) as f32
 }
 
@@ -251,7 +337,7 @@ pub(crate) fn interior_unit_f32(bits: u64) -> f32 {
 /// The largest output is `1 - 2^-53`, so `u * total < total` for any positive
 /// finite F64 `total`: an inverse-CDF scan always stops inside the support.
 pub(crate) fn unit_f64(bits: u64) -> f64 {
-    ((bits >> 11) as f64) * (1.0 / ((1_u64 << 53) as f64))
+    (top_bits(bits, 53) as f64) * (1.0 / ((1_u64 << 53) as f64))
 }
 
 /// Sequential, copyable SplitMix64 stream used for host-side random decisions.
