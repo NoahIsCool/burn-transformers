@@ -18,7 +18,6 @@ use std::path::Path;
 
 use burn::{
     module::Param,
-    nn::Linear,
     tensor::{Tensor, TensorData, backend::Backend},
 };
 use thiserror::Error;
@@ -30,6 +29,7 @@ use crate::{
         execute_local_load_plan, install_packed_parameter,
     },
     normalization::RmsNorm,
+    projection::Projection,
 };
 
 use super::{
@@ -544,7 +544,7 @@ fn install_layer_tensor<B: Backend>(
 /// Installs the weight of a Burn linear layer through its layout mapper.
 fn install_linear_weight<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     data: TensorData,
 ) -> Result<(), Qwen3_5LoadError> {
     install(target, &mut linear.weight, data)
@@ -553,7 +553,7 @@ fn install_linear_weight<B: Backend>(
 /// Installs a configured Burn linear bias or reports a topology disagreement.
 fn install_linear_bias<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     data: TensorData,
 ) -> Result<(), Qwen3_5LoadError> {
     let bias = linear

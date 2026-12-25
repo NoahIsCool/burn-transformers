@@ -34,9 +34,7 @@
 
 use burn::{
     module::{Initializer, Module},
-    nn::{
-        Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig, LinearLayout,
-    },
+    nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, LinearConfig, LinearLayout},
     tensor::{Tensor, backend::Backend},
 };
 
@@ -50,6 +48,7 @@ use crate::{
     feed_forward::DenseFeedForward,
     intervention::{Hooks, Layer, PointInfo, Stack},
     operations,
+    projection::Projection,
 };
 
 use super::Gpt2Config;
@@ -92,7 +91,7 @@ pub struct Gpt2Block<B: Backend> {
 /// Weights draw `N(0, std^2)` and the bias is zero, as in Hugging Face
 /// `GPT2PreTrainedModel._init_weights`. Both parameters stay lazy until first
 /// use, so a checkpoint load replaces them without sampling.
-fn linear<B: Backend>(input: usize, output: usize, std: f64, device: &B::Device) -> Linear<B> {
+fn linear<B: Backend>(input: usize, output: usize, std: f64, device: &B::Device) -> Projection<B> {
     let mut projection = operations::init_linear(
         &LinearConfig::new(input, output)
             .with_bias(true)

@@ -8,8 +8,13 @@ use burn::tensor::TensorData;
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 
 use super::*;
-use crate::models::llama::model::test_support::{B, tiny_model};
+use crate::cache::CacheConfig;
+use crate::models::llama::model::test_support::{
+    B, assert_close, host, input, ints, max_gap, tiny_model,
+};
 use crate::models::llama::{LlamaFamilyConfig, LlamaVariant};
+use crate::projection::test_support::adapter;
+use crate::{CausalLanguageModel, DecodeInput, ForwardOptions, LogitsSelection};
 
 /// Returns a committed tiny-golden fixture directory.
 fn fixture(case: &str) -> PathBuf {
@@ -216,6 +221,86 @@ fn load_checkpoint_with_default_options_matches_load_checkpoint() {
         .unwrap();
     assert!(explicit.report.is_strictly_valid());
     assert_eq!(explicit.report, detected.report);
+}
+
+/// Every projection of a model, in execution order.
+fn projections(model: &mut LlamaForCausalLm<B>) -> Vec<&mut Projection<B>> {
+    let mut projections = Vec::new();
+    for layer in &mut model.model.layers {
+        let (attention, mlp) = (&mut layer.self_attn, &mut layer.mlp);
+        projections.extend([
+            &mut attention.q_proj,
+            &mut attention.k_proj,
+            &mut attention.v_proj,
+            &mut attention.o_proj,
+            &mut mlp.gate_proj,
+            &mut mlp.up_proj,
+            &mut mlp.down_proj,
+        ]);
+    }
+    projections.extend(model.lm_head.as_mut());
+    projections
+}
+
+/// Adapters stay attached when a checkpoint replaces the weights below them, and then act
+/// like merged weights in the stateless and the cached graph.
+///
+/// `x W + s (x D) U` and `x (W + s D U)` differ only by rounding, as cached and stateless
+/// logits do, so the tolerance is the one of the model's cache parity tests.
+#[test]
+fn adapters_stay_attached_to_loaded_base_weights() {
+    let root = fixture("qwen3");
+    let loaded = |mut model: LlamaForCausalLm<B>| {
+        let outcome = model.load_checkpoint(&root, &LoadOptions::default());
+        assert!(outcome.unwrap().report.is_strictly_valid());
+        model
+    };
+    let mut adapted = graph(&root);
+    for (index, projection) in projections(&mut adapted).into_iter().enumerate() {
+        let [input, output] = projection.weight.val().dims();
+        let style = adapter("style", [input, 2, output], 0.05, index as f32);
+        projection.adapters.push(style);
+    }
+    let mut adapted = loaded(adapted);
+    let plain = loaded(graph(&root));
+    let mut merged = plain.clone();
+    for (merged, adapted) in projections(&mut merged)
+        .into_iter()
+        .zip(projections(&mut adapted))
+    {
+        assert!(adapted.is_adapted());
+        merged.weight = Param::from_tensor(adapted.effective_weight().unwrap());
+    }
+
+    let options = ForwardOptions {
+        logits: LogitsSelection::All,
+        ..ForwardOptions::default()
+    };
+    let logits = |model: &LlamaForCausalLm<B>| {
+        let tokens = input(ints([[3, 17, 8, 25, 11]]), None, None);
+        model.forward(tokens, &options).unwrap().logits
+    };
+    let expected = logits(&merged);
+    assert_close(logits(&adapted), expected.clone(), 2e-5, "stateless");
+    let change = max_gap(&host(logits(&plain)), &host(expected.clone()));
+    assert!(change > 0.1, "the adapters change the logits by {change}");
+
+    let cache = CacheConfig::new(1, 8).unwrap();
+    let mut state = adapted
+        .new_decode_state(cache, 1, &Default::default())
+        .unwrap();
+    let prompt = input(ints([[3, 17, 8]]), None, None);
+    adapted.prefill(prompt, &mut state, &options).unwrap();
+    for (column, token) in [(3, 25), (4, 11)] {
+        let step = DecodeInput {
+            token_ids: ints([[token]]),
+            position_ids: None,
+            token_mask: None,
+        };
+        let step = adapted.decode(step, &mut state, &options).unwrap();
+        let expected = expected.clone().narrow(1, column, 1);
+        assert_close(step.logits, expected, 2e-5, "cached");
+    }
 }
 
 /// Packed sidecar payloads install exactly the artifact, never a requantized approximation.

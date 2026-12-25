@@ -1930,7 +1930,7 @@ fn failing_output_projection_preserves_caller_state() {
     let device = Default::default();
     let config = GatedDeltaNetConfig::new(4, 1, 2, 2, 2);
     let mut mixer = config.init::<TestBackend>(&device).unwrap();
-    mixer.out_proj = LinearConfig::new(3, 4).init(&device);
+    mixer.out_proj = LinearConfig::new(3, 4).init(&device).into();
     mixer.out_proj.weight = Param::from_tensor(Tensor::ones([3, 4], &device));
     for call in stateful_calls() {
         assert_failure_preserves_state(

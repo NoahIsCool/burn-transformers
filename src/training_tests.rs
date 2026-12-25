@@ -136,6 +136,7 @@ mod autodiff {
     use crate::{
         intervention::{Hooks, Layer},
         operations,
+        projection::Projection,
     };
     use burn::{
         backend::Autodiff,
@@ -652,7 +653,7 @@ mod autodiff {
     #[derive(Module, Debug)]
     struct ColumnModel<B: Backend> {
         /// Runtime input-by-output weight saved through Burn's column-layout record mapper.
-        projection: Linear<B>,
+        projection: Projection<B>,
     }
 
     impl<B: Backend> ColumnModel<B> {

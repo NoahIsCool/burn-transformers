@@ -1,7 +1,7 @@
 //! The strict SafeTensors contract of a Gemma 2 or Gemma 3 text checkpoint.
 //!
-//! Every projection is stored row-major `[out_features, in_features]`;
-//! Burn's column-layout [`burn::nn::Linear`] consumes that layout directly.
+//! Every projection is stored row-major `[out_features, in_features]`; a
+//! column-layout [`Projection`](crate::projection::Projection) consumes that layout directly.
 //! The contract lists every tensor the executable graph owns, with its exact
 //! shape, so loading fails before the first payload read on any missing,
 //! unexpected, or misshapen tensor. With `d = hidden_size`,

@@ -1,0 +1,507 @@
+//! The linear map used by every model: one matrix, an optional bias, and adapters.
+//!
+//! A [`Projection`] maps activation rows `x: [.., I]` to
+//!
+//! `y = x W + b + Σ_a s_a (x D_a) U_a`,
+//!
+//! with weight `W: [I, O]`, optional bias `b: [O]`, and one low-rank term per
+//! attached adapter `a` ([`LowRank`], `D_a: [I, r_a]`, `U_a: [r_a, O]`), added in
+//! attachment order. [`operations::linear`](crate::operations::linear) evaluates
+//! it.
+//!
+//! # Without adapters
+//!
+//! A plain projection is Burn's [`Linear`]: the same parameters, initialization,
+//! layout mappers and records, and the same single matrix product. Attaching no
+//! adapter costs one empty-slice test on the host and no tensor operation.
+//!
+//! # With adapters
+//!
+//! The base product is unchanged, so a packed Q4/Q8 weight keeps its packed
+//! kernel and is never dequantized; the low-rank terms run beside it in the
+//! activation dtype. Factors must already have that dtype and the weight's
+//! device: evaluation reports a mismatch instead of converting on every call. A
+//! frozen base with trainable factors is the usual LoRA training setup, but Burn
+//! 0.21 cannot differentiate through a *packed* base (see
+//! [`operations`](crate::operations)).
+//!
+//! # Loading base weights
+//!
+//! A family's checkpoint loader writes `W` and `b` into the existing projection:
+//! adapters stay attached and then adapt the loaded weights. A Burn record instead
+//! describes the whole projection, so [`Module::load_record`] leaves exactly the
+//! adapters of the record attached.
+//!
+//! # Code that needs the matrix
+//!
+//! A few kernels use `W` itself rather than a product with it, for example the
+//! absorbed decode of multi-head latent attention, which splits it by head. They
+//! must call [`Projection::effective_weight`], which includes the adapters, and
+//! never read [`Projection::weight`] for its values. Reading that field for its
+//! shape, dtype or device is fine: adapters change none of them.
+//!
+//! # Burn integration
+//!
+//! Visitors see `weight` and `bias` inside a container called `Struct:Linear`,
+//! exactly as for Burn's module. Parameter paths, initialization policies and
+//! `burn-store` adapters, which recognize linear weights by that name, therefore
+//! need no special case. Adapters appear as `adapters.<index>.down` and
+//! `adapters.<index>.up`, and only when attached.
+
+mod low_rank;
+mod record;
+#[cfg(test)]
+pub(crate) mod test_support;
+
+use core::fmt;
+
+use burn::{
+    module::{
+        AutodiffModule, Content, Devices, DisplaySettings, HasAutodiffModule, Module,
+        ModuleDisplay, ModuleDisplayDefault, ModuleMapper, ModuleVisitor, Param,
+    },
+    nn::Linear,
+    tensor::{
+        DType, Tensor,
+        backend::{AutodiffBackend, Backend},
+    },
+};
+
+use crate::{Error, Result};
+
+pub use low_rank::{LowRank, LowRankItem};
+pub use record::{ProjectionRecord, ProjectionRecordItem};
+
+/// Container name under which Burn's visitors see a projection's fields.
+///
+/// Initialization policies and `burn-store` adapters recognize linear weights by
+/// the name of Burn's own module, so a projection reports that name.
+const CONTAINER: &str = "Struct:Linear";
+
+/// A linear map `y = x W + b + Σ_a s_a (x D_a) U_a` with optional adapters.
+///
+/// Evaluate it with [`operations::linear`](crate::operations::linear). Convert
+/// Burn's module with [`From`] and back with [`Projection::into_linear`]. See the
+/// [module documentation](self) for the contracts.
+#[derive(Clone, Debug)]
+pub struct Projection<B: Backend> {
+    /// Matrix `W`, `[input, output]`, dense or packed Q4/Q8.
+    ///
+    /// Read it for shape, dtype and device only; its values miss the adapters
+    /// (use [`Self::effective_weight`]).
+    pub weight: Param<Tensor<B, 2>>,
+    /// Optional bias `b`, `[output]`.
+    pub bias: Option<Param<Tensor<B, 1>>>,
+    /// Attached adapters in attachment order; empty for a plain projection.
+    pub adapters: Vec<LowRank<B>>,
+}
+
+impl<B: Backend> Projection<B> {
+    /// Creates a plain projection from an `[input, output]` weight and an `[output]` bias.
+    ///
+    /// Shapes are checked where the projection is evaluated.
+    #[must_use]
+    pub fn new(weight: Param<Tensor<B, 2>>, bias: Option<Param<Tensor<B, 1>>>) -> Self {
+        Self {
+            weight,
+            bias,
+            adapters: Vec::new(),
+        }
+    }
+
+    /// Returns whether any attached adapter contributes to the output.
+    ///
+    /// `false` means that `weight` and `bias` alone define the map, so a fast path
+    /// may read just those. Adapters disabled by a zero scale do not count.
+    #[must_use]
+    pub fn is_adapted(&self) -> bool {
+        ProjectionRef::from(self).is_adapted()
+    }
+
+    /// Returns the matrix this projection applies, `W + Σ_a s_a D_a U_a`.
+    ///
+    /// Without an active adapter this is the stored weight itself, whether dense
+    /// or packed, with no tensor operation. Otherwise every call forms one dense
+    /// `[input, output]` product per active adapter, so prefer
+    /// [`operations::linear`](crate::operations::linear) wherever a product with
+    /// activations is enough. Factors are converted to the weight's dtype.
+    /// Gradients flow to the weight and to the factors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BackendCapability`] when an adapter is active on a packed
+    /// weight, which has no dense form to add to, and the shape, device and scale
+    /// errors of [`LowRank::new`] for an adapter that does not fit the weight.
+    pub fn effective_weight(&self) -> Result<Tensor<B, 2>> {
+        ProjectionRef::from(self).merge_into(self.weight.val())
+    }
+
+    /// Converts a projection without adapters into Burn's linear module.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] naming the attached adapters, active or
+    /// not, because Burn's module cannot represent them.
+    pub fn into_linear(self) -> Result<Linear<B>> {
+        if !self.adapters.is_empty() {
+            let names: Vec<_> = self
+                .adapters
+                .iter()
+                .map(|adapter| adapter.name.as_str())
+                .collect();
+            return Err(Error::configuration(
+                "projection.adapters",
+                format!(
+                    "Burn's Linear cannot hold the attached adapters ({}); remove them first",
+                    names.join(", ")
+                ),
+            ));
+        }
+        Ok(Linear {
+            weight: self.weight,
+            bias: self.bias,
+        })
+    }
+}
+
+impl<B: Backend> From<Linear<B>> for Projection<B> {
+    /// Moves the parameters over unchanged, including lazy ones, their ids and mappers.
+    fn from(linear: Linear<B>) -> Self {
+        Self::new(linear.weight, linear.bias)
+    }
+}
+
+/// Borrowed operands of a linear map, from a [`Projection`] or Burn's [`Linear`].
+///
+/// Functions that evaluate a projection take `impl Into<ProjectionRef>`, so
+/// modules built on Burn's `Linear` can call them without converting. Borrowing
+/// matters for a lazy module: cloning one before its first use would draw a
+/// second, different set of random weights.
+#[derive(Debug)]
+pub struct ProjectionRef<'a, B: Backend> {
+    /// Matrix `W`, `[input, output]`, dense or packed.
+    pub(crate) weight: &'a Param<Tensor<B, 2>>,
+    /// Optional bias `[output]`.
+    pub(crate) bias: Option<&'a Param<Tensor<B, 1>>>,
+    /// Attached adapters in attachment order.
+    adapters: &'a [LowRank<B>],
+}
+
+impl<'a, B: Backend> From<&'a Projection<B>> for ProjectionRef<'a, B> {
+    /// Borrows the weight, the bias and every attached adapter.
+    fn from(projection: &'a Projection<B>) -> Self {
+        Self {
+            weight: &projection.weight,
+            bias: projection.bias.as_ref(),
+            adapters: &projection.adapters,
+        }
+    }
+}
+
+impl<'a, B: Backend> From<&'a Linear<B>> for ProjectionRef<'a, B> {
+    /// Borrows the weight and the bias; Burn's module has no adapters.
+    fn from(linear: &'a Linear<B>) -> Self {
+        Self {
+            weight: &linear.weight,
+            bias: linear.bias.as_ref(),
+            adapters: &[],
+        }
+    }
+}
+
+impl<B: Backend> ProjectionRef<'_, B> {
+    /// Returns whether any adapter contributes to the output.
+    pub(crate) fn is_adapted(&self) -> bool {
+        self.active_adapters().next().is_some()
+    }
+
+    /// Checks every active adapter against `[rows, input]` activations.
+    ///
+    /// `output` is the weight's output width. Reads nothing without an active
+    /// adapter; runs before the base product so that a bad adapter fails early.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the adapter and factor for a non-finite scale, a
+    /// shape that does not fit `[input, output]`, another device, or a dtype
+    /// other than the activations'.
+    pub(crate) fn validate_adapters(
+        &self,
+        activations: &Tensor<B, 2>,
+        output: usize,
+    ) -> Result<()> {
+        for adapter in self.active_adapters() {
+            let [_, input] = activations.dims();
+            adapter.validate([input, output], &activations.device())?;
+            adapter.validate_dtype(activations.dtype())?;
+        }
+        Ok(())
+    }
+
+    /// Adds `Σ_a s_a (x D_a) U_a` to the base `output`, `[rows, output]`.
+    ///
+    /// `activations` is `x`, `[rows, input]`, accepted by [`Self::validate_adapters`].
+    pub(crate) fn add_adapters(
+        &self,
+        output: Tensor<B, 2>,
+        activations: Tensor<B, 2>,
+    ) -> Tensor<B, 2> {
+        self.active_adapters().fold(output, |output, adapter| {
+            output + adapter.term(activations.clone())
+        })
+    }
+
+    /// Returns [`Projection::effective_weight`] evaluated in `dtype`.
+    ///
+    /// The weight and the factors are converted before they are combined, so no
+    /// precision is lost to a narrower stored dtype. A packed weight is
+    /// dequantized by that conversion.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Projection::effective_weight`].
+    pub(crate) fn effective_weight_in(&self, dtype: DType) -> Result<Tensor<B, 2>> {
+        self.merge_into(self.weight.val().cast(dtype))
+    }
+
+    /// Adds every active adapter's dense update to `weight`, in `weight`'s dtype.
+    fn merge_into(&self, weight: Tensor<B, 2>) -> Result<Tensor<B, 2>> {
+        let mut merged = weight;
+        for adapter in self.active_adapters() {
+            if matches!(merged.dtype(), DType::QFloat(_)) {
+                return Err(Error::BackendCapability(format!(
+                    "adapter {} is attached to a packed {:?} weight, whose matrix cannot be combined with it; only products with activations (operations::linear) support this pair",
+                    adapter.name,
+                    merged.dtype()
+                )));
+            }
+            adapter.validate(merged.dims(), &merged.device())?;
+            let delta = adapter.delta(merged.dtype());
+            merged = merged + delta;
+        }
+        Ok(merged)
+    }
+
+    /// Iterates over the adapters whose scale is not zero, in attachment order.
+    fn active_adapters(&self) -> impl Iterator<Item = &LowRank<B>> {
+        self.adapters.iter().filter(|adapter| adapter.is_active())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Burn module implementation
+//
+// Written by hand because `#[derive(Module)]` would name the container after this
+// type and always store an adapter list. For a plain projection every method below
+// does what the derive generates for Burn's `Linear`.
+// ---------------------------------------------------------------------------
+
+/// Visits one field the way `#[derive(Module)]` does.
+fn visit_field<B: Backend, M: Module<B>, V: ModuleVisitor<B>>(
+    name: &str,
+    container: &str,
+    field: &M,
+    visitor: &mut V,
+) {
+    visitor.enter_module(name, container);
+    field.visit(visitor);
+    visitor.exit_module(name, container);
+}
+
+/// Maps one field the way `#[derive(Module)]` does.
+fn map_field<B: Backend, M: Module<B>, F: ModuleMapper<B>>(
+    name: &str,
+    container: &str,
+    field: M,
+    mapper: &mut F,
+) -> M {
+    mapper.enter_module(name, container);
+    let field = field.map(mapper);
+    mapper.exit_module(name, container);
+    field
+}
+
+impl<B: Backend> Module<B> for Projection<B> {
+    /// Burn's `LinearRecord` with an adapter list.
+    type Record = ProjectionRecord<B>;
+
+    /// Appends the devices of the weight, the bias and the adapter factors.
+    ///
+    /// Like Burn's modules, this draws the values of lazy parameters.
+    fn collect_devices(&self, devices: Devices<B>) -> Devices<B> {
+        let devices = self.weight.collect_devices(devices);
+        let devices = self.bias.collect_devices(devices);
+        self.adapters.collect_devices(devices)
+    }
+
+    /// Copies every parameter to `device` as a new autodiff leaf.
+    fn fork(self, device: &B::Device) -> Self {
+        Self {
+            weight: self.weight.fork(device),
+            bias: self.bias.fork(device),
+            adapters: self.adapters.fork(device),
+        }
+    }
+
+    /// Moves every parameter to `device` within the current autodiff graph.
+    fn to_device(self, device: &B::Device) -> Self {
+        Self {
+            weight: self.weight.to_device(device),
+            bias: self.bias.to_device(device),
+            adapters: self.adapters.to_device(device),
+        }
+    }
+
+    /// Visits `weight`, `bias` and, only if some are attached, `adapters`.
+    fn visit<Visitor: ModuleVisitor<B>>(&self, visitor: &mut Visitor) {
+        visit_field("weight", CONTAINER, &self.weight, visitor);
+        visit_field("bias", CONTAINER, &self.bias, visitor);
+        if !self.adapters.is_empty() {
+            visit_field("adapters", CONTAINER, &self.adapters, visitor);
+        }
+    }
+
+    /// Maps the parameters in the order of [`Self::visit`].
+    fn map<Mapper: ModuleMapper<B>>(self, mapper: &mut Mapper) -> Self {
+        Self {
+            weight: map_field("weight", CONTAINER, self.weight, mapper),
+            bias: map_field("bias", CONTAINER, self.bias, mapper),
+            adapters: if self.adapters.is_empty() {
+                self.adapters
+            } else {
+                map_field("adapters", CONTAINER, self.adapters, mapper)
+            },
+        }
+    }
+
+    /// Restores the saved weight, bias and adapters.
+    ///
+    /// Weight and bias load as in Burn's `Linear`. The record alone decides which
+    /// adapters are attached afterwards: loading an adapted record into a plain
+    /// projection attaches its adapters, and loading a plain record detaches any.
+    /// To put adapters on saved base weights, load first and attach second. A
+    /// saved adapter replaces an attached one of the same name in place, keeping
+    /// that one's device and gradient policy; any other moves to the weight's
+    /// device.
+    fn load_record(self, record: Self::Record) -> Self {
+        let device = self.weight.lazy_device();
+        let mut attached = self.adapters;
+        let adapters = record
+            .adapters
+            .into_iter()
+            .map(|saved| {
+                match attached
+                    .iter()
+                    .position(|adapter| adapter.name == saved.name)
+                {
+                    Some(index) => attached.remove(index).load_record(saved),
+                    None => saved.fork(&device),
+                }
+            })
+            .collect();
+        Self {
+            weight: self.weight.load_record(record.weight),
+            bias: self.bias.load_record(record.bias),
+            adapters,
+        }
+    }
+
+    /// Moves every parameter, with the adapters' scales and names, into a record.
+    fn into_record(self) -> Self::Record {
+        ProjectionRecord {
+            weight: self.weight.into_record(),
+            bias: self.bias.into_record(),
+            adapters: self.adapters.into_record(),
+        }
+    }
+}
+
+impl<B: AutodiffBackend> AutodiffModule<B> for Projection<B> {
+    /// The same projection on the backend without gradient tracking.
+    type InnerModule = Projection<B::InnerBackend>;
+
+    /// Returns the inference projection, adapters included.
+    fn valid(&self) -> Self::InnerModule {
+        Projection {
+            weight: self.weight.valid(),
+            bias: self.bias.valid(),
+            adapters: self.adapters.valid(),
+        }
+    }
+
+    /// Lifts an inference projection back, restoring each parameter's gradient policy.
+    fn from_inner(module: Self::InnerModule) -> Self {
+        Self {
+            weight: AutodiffModule::from_inner(module.weight),
+            bias: AutodiffModule::from_inner(module.bias),
+            adapters: AutodiffModule::from_inner(module.adapters),
+        }
+    }
+}
+
+impl<B: AutodiffBackend> HasAutodiffModule<B> for Projection<B::InnerBackend> {
+    /// The projection on the backend that tracks gradients.
+    type TrainModule = Projection<B>;
+}
+
+impl<B: Backend> fmt::Display for Projection<B> {
+    /// Writes the one-line summary of [`ModuleDisplay::custom_content`].
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&ModuleDisplay::format(self, DisplaySettings::default()))
+    }
+}
+
+impl<B: Backend> ModuleDisplayDefault for Projection<B> {
+    /// Lists every field, for displays that ask for all attributes.
+    fn content(&self, content: Content) -> Option<Content> {
+        content
+            .set_top_level_type("Projection")
+            .add("weight", &self.weight)
+            .add("bias", &self.bias)
+            .add("adapters", &self.adapters)
+            .optional()
+    }
+
+    /// Counts the entries of the weight, the bias and the adapter factors.
+    fn num_params(&self) -> usize {
+        Module::num_params(self)
+    }
+}
+
+impl<B: Backend> ModuleDisplay for Projection<B> {
+    /// Keeps the summary on one line, like Burn's `Linear`.
+    fn custom_settings(&self) -> Option<DisplaySettings> {
+        DisplaySettings::new()
+            .with_new_line_after_attribute(false)
+            .optional()
+    }
+
+    /// Lists the fields that Burn's `Linear` shows, then any adapters by name.
+    fn custom_content(&self, content: Content) -> Option<Content> {
+        let [d_input, d_output] = self.weight.shape().dims();
+        let content = content
+            .add("d_input", &d_input)
+            .add("d_output", &d_output)
+            .add("bias", &self.bias.is_some());
+        if self.adapters.is_empty() {
+            return content.optional();
+        }
+        let adapters: Vec<_> = self
+            .adapters
+            .iter()
+            .map(|adapter| {
+                format!(
+                    "{} (rank {}, scale {})",
+                    adapter.name,
+                    adapter.rank(),
+                    adapter.scale
+                )
+            })
+            .collect();
+        content.add("adapters", &adapters.join(", ")).optional()
+    }
+}
+
+#[cfg(test)]
+#[path = "projection_tests.rs"]
+mod tests;

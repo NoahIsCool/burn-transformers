@@ -17,7 +17,7 @@
 
 use burn::{
     module::Module,
-    nn::{Linear, LinearConfig, LinearLayout},
+    nn::{LinearConfig, LinearLayout},
     tensor::{Int, Tensor, backend::Backend},
 };
 
@@ -25,6 +25,7 @@ use crate::{
     Error, Result,
     normalization::{RmsNorm, RmsNormConfig},
     operations,
+    projection::Projection,
 };
 
 use super::{Qwen3_5DecoderLayer, Qwen3_5LayerType, Qwen3_5TextConfig};
@@ -52,7 +53,7 @@ pub struct Qwen3_5MtpPrediction<B: Backend> {
 #[derive(Module, Debug)]
 pub struct Qwen3_5Mtp<B: Backend> {
     /// Concatenation projection `W_c : R^(2H) -> R^H`.
-    pub fc: Linear<B>,
+    pub fc: Projection<B>,
     /// Full-attention prediction blocks.
     pub layers: Vec<Qwen3_5DecoderLayer<B>>,
     /// Final zero-centered RMS normalization.

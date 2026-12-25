@@ -46,7 +46,6 @@ use transformers::{
 #[cfg(feature = "metal")]
 use burn::{
     backend::Metal,
-    nn::Linear,
     tensor::{DType, Int, Tensor, TensorData, backend::Backend},
 };
 #[cfg(feature = "metal")]
@@ -57,6 +56,7 @@ use transformers::{
         AutoCausalDecodeState,
         deepseek_v2::{DeepseekV2DecodeState, DeepseekV2ForCausalLm, MlaExecutionPath},
     },
+    projection::Projection,
 };
 
 /// Immutable upstream repository certified by both gates.
@@ -660,7 +660,7 @@ fn fnv1a64_f32(values: &[f32]) -> u64 {
 
 /// Verifies one installed Metal linear and returns its physical parameter count.
 #[cfg(feature = "metal")]
-fn assert_linear_f16(label: &str, linear: &Linear<Metal>) -> usize {
+fn assert_linear_f16(label: &str, linear: &Projection<Metal>) -> usize {
     assert_eq!(
         linear.weight.val().dtype(),
         DType::F16,
