@@ -238,6 +238,7 @@ fn shared_mla_runs_in_encoder_decoder_and_exposes_compressed_activations() {
         position: PositionEncodingSpec::None,
         score_scale: ScoreScale::Auto,
         connectivity: AttentionConnectivity::Global,
+        latent_norm_epsilon: None,
     });
     let model = ModularSeq2SeqLm::<B>::init(
         Seq2SeqSpec {

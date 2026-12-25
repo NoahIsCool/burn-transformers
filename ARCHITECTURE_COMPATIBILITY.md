@@ -128,7 +128,12 @@ ragged rows, and greedy continuations at an F32 tolerance of `1e-5`:
 | [`tiny_goldens_llama`](tests/tiny_goldens_llama.rs) | `llama3`, `llama-bias-tied`, `qwen2`, `qwen3`, `mistral-sliding`, `smollm3`, `olmo2` | `7.2e-7` |
 | [`tiny_goldens_gemma`](tests/tiny_goldens_gemma.rs) | `gemma2` (soft caps, alternating windows), `gemma3-text` (Q/K norm, per-type RoPE), plus a saturated attention soft cap | `1.5e-6` |
 | [`tiny_goldens_gpt_oss`](tests/tiny_goldens_gpt_oss.rs) | `gpt-oss` (sinks, sliding/full, YaRN, router, clamped SwiGLU), plus the load-balancing loss | about `1e-6` |
-| [`tiny_goldens_deepseek`](tests/tiny_goldens_deepseek.rs) | `deepseek-v3` (latent queries, YaRN, groups of experts), `deepseek-v3-pruned` (mostly negative scores of experts), `moonlight` (direct queries, one group) | `9.3e-7` |
+| [`tiny_goldens_deepseek`](tests/tiny_goldens_deepseek.rs) | `deepseek-v2`, `deepseek-v3` (latent queries, YaRN, groups of experts), `deepseek-v3-dense` (no experts, YaRN with an empty correction range), `deepseek-v3-narrow-ramp` (YaRN of Kimi K2), `deepseek-v3-pruned` (biased attention, mostly negative scores of experts), `moonlight` (direct queries, one group) | `9.3e-7` |
+
+`deepseek-v3-pruned` is not compared with the released Transformers. Version
+5.2.0 gives the experts of pruned groups the score zero, DeepSeek's own code
+minus infinity. The generator replaces this constant and records it in the
+golden.
 
 Shared components carry their own reference goldens in their unit tests: the
 router against Transformers' Mixtral, Qwen3-MoE, DeepSeek-V2/V3, and gpt-oss
@@ -203,7 +208,7 @@ loads or computes the right logits.
 | Qwen3.5 / Qwen3.8 dense hybrid | [Qwen3.8-27B `config.json`](https://huggingface.co/Qwen/Qwen3.8-27B/blob/1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0/config.json), [Qwen3.5-27B](https://huggingface.co/Qwen/Qwen3.5-27B/blob/feea018b31f89dc0950e61da42577a7a4ab09169/config.json) | Inner text config remains `qwen3_5_text` for Qwen3.8 | Direct or nested `text_config`; `rope_scaling` alias; `Qwen38TextConfig` Rust alias | Explicit or interval-derived GDN versus full-attention schedule, gated-Q projection, GQA, linear head/state widths, convolution, multimodal RoPE sectioning, and MTP depth/embedding policy |
 | Qwen3 MoE | [Qwen3-30B-A3B](https://huggingface.co/Qwen/Qwen3-30B-A3B/blob/ad44e777bcd18fa416d9da3bd8f70d33ebb85d39/config.json) | `qwen3_moe` | Direct or any supported text wrapper; `num_local_experts` and `rope_scaling` aliases | GQA/head dimensions, dense-versus-MoE cadence, dense overrides, expert width/count/top-k, router normalization, RoPE, and optional sliding window |
 | DeepSeek-V2 / V2-Lite | [DeepSeek-V2-Lite](https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite/blob/604d5664dddd88a0433dbae533b7fe9472482de0/config.json) | `deepseek_v2` | Direct or `text_config`, `language_config`, or `llm_config`; old/new RoPE key aliases; nullable Q LoRA rank and routing groups | MLA Q/K content and rotary widths, independent V width, Q/KV latent ranks, dense prefix and MoE cadence, grouped top-k capacity, shared/routed experts, and YaRN constraints |
-| DeepSeek-V3 / Moonlight | [DeepSeek-V3](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/config.json), [Moonlight-16B-A3B](https://huggingface.co/moonshotai/Moonlight-16B-A3B/blob/476b36a473d4467f94469414bef6cee75c9c8172/config.json) | `deepseek_v3` | As above, with DeepSeek-V3's values for absent keys; also Transformers 5's names `num_local_experts` and `num_mtp_layers` | As above; also sigmoid scores with `noaux_tc` groups of at least two experts, one key/value head per query head, experts in every layer after the dense prefix, and YaRN magnitudes that both reference codes compute alike |
+| DeepSeek-V3 / Moonlight | [DeepSeek-V3](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/config.json), [Moonlight-16B-A3B](https://huggingface.co/moonshotai/Moonlight-16B-A3B/blob/476b36a473d4467f94469414bef6cee75c9c8172/config.json) | `deepseek_v3` | As above, with DeepSeek-V3's values for absent keys; also the names `num_local_experts` of Transformers 5.2.0 and `num_mtp_layers` of its main branch (`f49b28ca`) | As above; also the settings that [the two reference codes read alike](#deepseek-v3-settings-that-are-refused) |
 | Muse Glimmer text decoder | [Muse-Glimmer-30B](https://huggingface.co/meta-models/Muse-Glimmer-30B/blob/a4e59da52a7bc87ae7251dd5545c0dd437c44b68/config.json), [Transformers attention reference](https://github.com/huggingface/transformers/blob/cfa309cfa34b5497a32fd50af49aa97aac94c054/src/transformers/models/muse_glimmer/modeling_muse_glimmer.py) | Inner `muse_glimmer_text` | Nested `text_config` or direct text config; `hidden_act` and `rope_scaling` aliases; top-level or nested `rope_theta` | GQA, explicit or backward-derived sliding/full schedule, per-layer RoPE/NoPE, sliding window, QK scaling, FP32 softmax for half inputs, post norms, and final-logit scaling/softcap |
 | T5 / T5 v1.1 / FLAN-T5 | [FLAN-T5-XL](https://huggingface.co/google/flan-t5-xl/blob/8772db7a7a11f7b08e6be7d7088f7a7fd4813bc5/config.json), [pinned upstream T5 schema](https://github.com/huggingface/transformers/blob/cfa309cfa34b5497a32fd50af49aa97aac94c054/src/transformers/models/t5/configuration_t5.py) | `t5` | Canonical names plus `hidden_size`, `head_dim`, `intermediate_size`, and standard head/depth aliases | Independent residual and attention-inner widths, asymmetric encoder/decoder depth, relative-position buckets/range, dense versus gated FFN layout, output-scaling flag, and decoder start/token IDs |
 | UL2 | [Google UL2](https://huggingface.co/google/ul2/blob/71c34c5c6e3e54c5bf2cee360c3edfaa42acc1b3/config.json) | `t5` | `Ul2Config` Rust alias; accepts historic derived `dense_act_fn` and `is_gated_act` | T5 encoder-decoder topology plus gated-SiLU FFN consistency |
@@ -211,6 +216,41 @@ loads or computes the right logits.
 | Llama family | [SmolLM-135M](https://huggingface.co/HuggingFaceTB/SmolLM-135M/blob/1d461723eec654e65efdc40cf49301c89c0c92f4/config.json), [Qwen3-4B](https://huggingface.co/Qwen/Qwen3-4B/blob/531c80e289d6cff3a7cd8c0db8110231d23a6f7a/config.json), [SmolLM3-3B](https://huggingface.co/HuggingFaceTB/SmolLM3-3B/blob/1fa6fa281b5c635c89171a2b53769609cc1199c6/config.json), [Qwen2-7B](https://huggingface.co/Qwen/Qwen2-7B/blob/453ed1575b739b5b03ce3758b23befdb0967f40e/config.json); Transformers 5.2.0 `configuration_*.py` | `llama`, `mistral`, `qwen2`, `qwen3`, `smollm3`, `olmo2` | One superset schema whose absent fields take the checkpoint's own `model_type` defaults; `rope_scaling` and `rope_parameters` through the shared RoPE translator | GQA and `head_dim`, attention/MLP bias or Q/K/V-only bias, per-head (Qwen3) or full-width (OLMo 2) Q/K RMSNorm, post-sublayer norms, every Hugging Face RoPE type, Mistral and Qwen sliding-window schedules (`sliding_window`, `use_sliding_window`, `max_window_layers`, `layer_types`), SmolLM3 NoPE layers, tied heads; `quantization_config` is rejected |
 | Gemma 2 / Gemma 3 text | [gemma-3-4b-it](https://huggingface.co/google/gemma-3-4b-it/blob/093f9f388b31de276ce2de164bdc2081324b9767/config.json); Transformers 5.2.0 `configuration_gemma2.py` / `configuration_gemma3.py` | `gemma2`, `gemma3_text`; multimodal `gemma3` through `text_config` | Gemma 3 RoPE mappings exactly as Transformers 5.2 `save_pretrained` writes them, including inert `rope_type`/`rope_theta` keys beside per-layer-type objects | Sandwich norms, `query_pre_attn_scalar`, attention and final soft caps (rejected where the reference never applies them), `sliding_window_pattern` or `layer_types` schedules, separate local/global RoPE bases with scaling on global layers, per-head Q/K norm (Gemma 3) |
 | gpt-oss | [gpt-oss-20b](https://huggingface.co/openai/gpt-oss-20b/blob/6cee5e81ee83917806bbde320786a8fb61efebee/config.json); Transformers 5.2.0 `configuration_gpt_oss.py` | `gpt_oss` | Dense or MXFP4 (`quantization_config.quant_method = "mxfp4"`) expert weights | GQA with learned sinks and biased projections, `layer_types` sliding/full schedule, YaRN with `truncate` (legacy `rope_scaling` accepted), expert count and top-k, biased router; `swiglu_limit` and `hidden_act` must equal the values the reference hard-codes (`7.0`, `silu`) |
+
+### DeepSeek-V3 settings that are refused
+
+DeepSeek-V3 has two reference implementations: DeepSeek's own
+`modeling_deepseek.py` (at `e815299b`) and the `deepseek_v3` classes of
+Transformers 5.2.0. The family follows Transformers. It refuses a setting if a
+file in DeepSeek's published form could state it and DeepSeek's code would
+compute something else, or if no reference can run it. The error names the key.
+
+| Refused | Reason |
+| --- | --- |
+| RoPE of the type `llama3`, `longrope`, or `proportional` | DeepSeek's code knows only `linear`, `dynamic`, and `yarn` |
+| YaRN with `truncate: false` | DeepSeek's code always rounds the range in which it blends frequencies |
+| YaRN with an `attention_factor` other than the amplitude that DeepSeek's code computes from `mscale` and `mscale_all_dim` | Transformers uses `attention_factor`, and DeepSeek's code does not read it |
+| YaRN without `attention_factor` whose `mscale` or `mscale_all_dim` is absent or 0, except for the pair 1 and 0, which DeepSeek's code assumes for absent keys | The two codes compute different amplitudes |
+| `head_dim` other than `qk_rope_head_dim`, `qk_head_dim` other than the sum of its two parts, `partial_rotary_factor` other than 1, and a top-level `original_max_position_embeddings` other than that of the YaRN mapping | Transformers prefers these keys, and DeepSeek's code does not read them |
+| `rope_theta: null` without a base in the RoPE mapping | Neither code can run it |
+| `rope_interleave: false` or `null` | Transformers would rotate other pairs of channels |
+| `num_experts_per_tok: 1` with `norm_topk_prob: true` | Transformers divides the only weight by itself, and DeepSeek's code leaves it. Both read `norm_topk_prob: false` alike |
+| `moe_layer_freq` other than 1 | Transformers does not read it |
+| `scoring_func` other than `sigmoid`, `topk_method` other than `noaux_tc` | Transformers does not read them, and DeepSeek's code cannot run them |
+| `num_key_value_heads` other than `num_attention_heads` | Transformers would repeat keys and values that latent attention already has for every head |
+| Groups of one expert | Both codes rank a group by its two best scores |
+
+The settings of the experts are checked only if a layer has experts.
+
+Only Transformers can run a file in its own form, and the crate follows it
+there: the names `rope_parameters`, `rope_type`, `num_local_experts`, and
+`num_mtp_layers`, and a RoPE base inside the mapping. Inside the mapping a
+`null` counts as an absent key.
+
+The same rules hold for a `deepseek_v2` file whose experts are scored by
+`sigmoid` and selected by `noaux_tc`. No reference for DeepSeek-V2 runs such a
+file: DeepSeek's V2 code knows only softmax scores, and the V2 class of
+Transformers ignores the key. The crate computes what the V3 class computes.
 
 ## Loader behavior
 
@@ -307,10 +347,15 @@ unless the file states more, a RoPE without scaling and a YaRN magnitude without
 | `qwen3moe` | stacked experts | – | no sliding window; normalized expert weights |
 | `gemma2`, `gemma3` | norm scales stored as `1 + w` | – | which layers are global; `query_pre_attn_scalar`: the head width, but `hidden_size / heads` in the 27B models; causal attention in `gemma2` |
 | `gpt-oss` | experts' gate and up projections separated, all expert matrices transposed, experts stacked | – | which layers are global; an unrounded YaRN range, unless the file says otherwise |
-| `deepseek2` | expansion of the key/value latent separated and its key half transposed, stacked experts | – | `mscale` equal to `mscale_all_dim`; how several groups share the experts |
+| `deepseek2` | expansion of the key/value latent separated and its key half transposed, stacked experts | `deepseek_v3` from sigmoid scores and a selection bias, else `deepseek_v2`; `attention_bias` from a stored bias | `mscale` equal to `mscale_all_dim`; how several groups share the experts |
 | `qwen35` | value heads of the delta nets renumbered, projections with the same input joined, draft blocks after the model's own | – | – |
 | `nemotron_h`, `nemotron_h_moe` | reordered queries and keys, `A_log` stored as `-exp`, stacked experts, both draft layers in one block | the kind of every block from its widths | – |
 | `muse-glimmer` | reordered queries and keys, norm scales stored as `1 + w` | `qk_scale_factor` from the constant norms of queries and keys | `post_norm_eps`; one RoPE base for all sliding layers |
+
+A `deepseek2` file with YaRN and a stored magnitude of zero is refused. DeepSeek's
+code then scales the rotary tables by a `mscale` that the converter drops, and
+llama.cpp scales the softmax, too, which no original does. In a file whose blocks
+are all dense, the entries about experts have no effect.
 
 Where the original states another value, the import computes something else, and
 nothing in the file shows it. `GgufRecord::assumed` therefore lists every assumed
@@ -438,11 +483,11 @@ This is evidence for the import. It adds no supported checkpoint.
   39 GiB in F16/BF16; there is no packed MXFP4 execution. On Flex, batched
   decoding of wide MoE layers is not faster than row-by-row decoding.
 - Three model decode states support speculative transactions, through two
-  interfaces. DeepSeek-V2 implements `cache::TransactionalCache` (`mark`, one
+  interfaces. DeepSeek implements `cache::TransactionalCache` (`mark`, one
   uniform `commit_prefix`, `rollback`). Qwen3.5 and Nemotron-H instead expose
   inherent `mark`, `commit_prefixes(mark, target, mtp)`, and `rollback`,
   because their MTP head commits its own prefix; generic code bounded on
-  `TransactionalCache` therefore reaches only DeepSeek-V2. The Llama-family,
+  `TransactionalCache` therefore reaches only DeepSeek. The Llama-family,
   Gemma, gpt-oss, Qwen3-MoE, Muse Glimmer, T5, and modular decode states have
   no transactions; they roll back with `truncate`, which a sliding ring
   supports only within its window.

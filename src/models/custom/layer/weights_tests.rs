@@ -163,6 +163,7 @@ fn mixers_without_heads_are_named() {
         value_head_dim: 4,
         key_value_lora_rank: 5,
         query_lora_rank: None,
+        latent_norm_epsilon: None,
         position: PositionEncodingSpec::Rope {
             theta: 10_000.0,
             rotary_dim: 2,

@@ -24,7 +24,7 @@ use std::{collections::BTreeMap, fs, iter, path::Path};
 
 use burn::{
     backend::Flex,
-    tensor::{Int, Tensor, TensorData},
+    tensor::{DType, Int, Tensor, TensorData},
 };
 use safetensors::{Dtype, tensor::TensorView};
 use serde_json::Value;
@@ -47,7 +47,7 @@ mod base64;
 type Cpu = Flex<f32, i32>;
 
 /// Every fixture and the architecture that its file names.
-const CASES: [(&str, &str); 17] = [
+const CASES: [(&str, &str); 18] = [
     ("llama3", "llama"),
     ("llama-fused", "llama"),
     ("mistral-split", "llama"),
@@ -62,6 +62,7 @@ const CASES: [(&str, &str); 17] = [
     ("qwen35", "qwen35"),
     ("deepseek-v2", "deepseek2"),
     ("deepseek-v3", "deepseek2"),
+    ("deepseek-dense", "deepseek2"),
     ("nemotron-h", "nemotron_h"),
     ("nemotron-h-moe", "nemotron_h_moe"),
     ("muse-glimmer", "muse-glimmer"),
@@ -499,6 +500,54 @@ fn imported_models_reproduce_the_original_logits() {
         .flat_map(|(case, _)| deviations(case, Golden::read(case)))
         .collect();
     assert!(deviations.is_empty(), "{deviations:#?}");
+}
+
+/// The bias that selects the experts of DeepSeek-V3 stays exact beside F16 weights.
+///
+/// The converter stores vectors in F32 and matrices in F16. An import gives
+/// the weights the type of the matrices, which rounded this bias, too.
+#[test]
+fn the_correction_bias_of_an_import_is_not_rounded() {
+    let mut golden = Golden::read("deepseek-v3");
+    let (_, content) = &mut golden.files[0];
+    let limits = ArtifactLimits::default();
+    let header = GgufHeader::read(&content[..], content.len() as u64, &limits).unwrap();
+    let mut biases = Vec::new();
+    for tensor in header.tensors() {
+        if !tensor.name.ends_with(".exp_probs_b.bias") {
+            continue;
+        }
+        assert_eq!(tensor.tensor_type, GgufTensorType::F32);
+        // F16 holds none of the thirds.
+        let values: Vec<_> = (0..tensor.shape[0])
+            .map(|expert| (3 * expert + 1) as f32 / 48.0)
+            .collect();
+        let start = tensor.file_offset as usize;
+        content[start..start + 4 * values.len()].copy_from_slice(&bytes(&values));
+        biases.push(values);
+    }
+    assert!(!biases.is_empty());
+
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join(golden.write_gguf(folder.path()));
+    let options = AutoLoadOptions {
+        load_tokenizer: false,
+        ..AutoLoadOptions::default()
+    };
+    let imported = AutoCausalLm::<Cpu>::load_local(path, &options, &Default::default()).unwrap();
+    let AutoCausalLm::DeepseekV2(model) = imported.model() else {
+        panic!("another family");
+    };
+    let mixtures = model.model.layers.iter();
+    let mixtures = mixtures.filter_map(|layer| layer.sparse_mlp.as_ref());
+    let found: Vec<_> = mixtures
+        .map(|mixture| {
+            assert_eq!(mixture.routed.router.weight.dtype(), DType::F16);
+            let bias = mixture.routed.correction_bias.as_ref().unwrap();
+            bias.val().into_data().to_vec::<f32>().unwrap()
+        })
+        .collect();
+    assert_eq!(found, biases);
 }
 
 /// Applies a change to the settings of the text model, descending into objects.

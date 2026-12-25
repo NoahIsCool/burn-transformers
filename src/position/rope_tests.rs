@@ -240,13 +240,8 @@ fn yarn_rejects_all_invalid_attention_and_beta_values() {
             })
         ));
     }
-    assert_eq!(
-        yarn.with_betas(1.0, 1.0),
-        Err(RopeConfigError::InvalidYarnBetaOrder {
-            beta_fast: 1.0,
-            beta_slow: 1.0,
-        })
-    );
+    let equal = yarn.with_betas(1.0, 1.0).expect("equal bounds");
+    assert_eq!((equal.beta_fast(), equal.beta_slow()), (1.0, 1.0));
     assert_eq!(
         yarn.with_betas(1.0, 2.0),
         Err(RopeConfigError::InvalidYarnBetaOrder {
