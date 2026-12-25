@@ -3,7 +3,10 @@
 //! load-balancing objective, eager attention, hooks, staged execution, and
 //! gradients.
 
-use burn::tensor::{Tensor, TensorData};
+use burn::{
+    module::{ModuleVisitor, Param},
+    tensor::{Tensor, TensorData},
+};
 
 use super::test_support::{
     B, VOCABULARY, assert_close, host, input, ints, mask, max_gap, model_from, tiny_config,
@@ -18,6 +21,7 @@ use crate::{
     LogitsSelection,
     architecture::{HookedModel, StagedModel},
     experiment::AttentionPolicy,
+    intervention::{Axis, Stack},
     models::shared::expert_conformance::{assert_experts_conform, padded},
     moe::host::{HostExpert, HostRouter, HostScoring, SparseLayer},
 };
@@ -256,18 +260,9 @@ fn invalid_inputs_are_rejected() {
             .forward(input(ints([[1, 2]]), None, Some(ints([[0, 64]]))), &options)
             .is_err()
     );
-    // Attention capture needs the eager graph.
-    let capture = ForwardOptions {
-        attentions: true,
-        ..ForwardOptions::default()
-    };
-    assert!(matches!(
-        model.forward(input(ints([[1, 2]]), None, None), &capture),
-        Err(Error::BackendCapability(_))
-    ));
 }
 
-/// The eager sink graph equals the fused one and returns sink-discounted patterns.
+/// The eager sink graph equals the fused one, and both return sink-discounted patterns.
 #[test]
 fn eager_attention_matches_fused_attention() {
     let fused = tiny_model(13);
@@ -297,6 +292,14 @@ fn eager_attention_matches_fused_attention() {
         "eager vs fused",
     );
     assert_eq!(output.attentions.len(), 3);
+    // A fused model materializes the patterns that a call asks for.
+    let requested = fused
+        .forward(input(ints(TOKENS), Some(mask(VALID)), None), &options)
+        .unwrap();
+    assert_eq!(requested.attentions.len(), 3);
+    for (fused, eager) in requested.attentions.into_iter().zip(&output.attentions) {
+        assert_close(fused, eager.clone(), TOLERANCE, "requested patterns");
+    }
     // The sliding layer sees at most three keys; sinks keep every row below one.
     let pattern = host(output.attentions[0].clone());
     for (row, chunk) in pattern.chunks(8).enumerate() {
@@ -411,21 +414,96 @@ fn tied_models_project_with_the_embedding() {
     assert_close(output.logits, expected, 1e-5 * scale, "tied head");
 }
 
-/// Hooks expose every listed point; captures and edits act on the forward pass.
+/// The catalog lists every point of a block, in the documented order and with its extents.
+#[test]
+fn the_catalog_names_every_point() {
+    let block = [
+        "residual.pre",
+        "attention_norm.scale",
+        "attention.input",
+        "attention.query_input",
+        "attention.key_input",
+        "attention.value_input",
+        "attention.query",
+        "attention.key",
+        "attention.value",
+        "attention.scores",
+        "attention.pattern",
+        "attention.sink_probability",
+        "attention.head_context",
+        "attention.head_output",
+        "attention.output",
+        "residual.mid",
+        "mlp_norm.scale",
+        "mlp.input",
+        "mlp.router_logits",
+        "mlp.expert_ids",
+        "mlp.router_weights",
+        "mlp.expert_neurons",
+        "mlp.expert_outputs",
+        "mlp.output",
+        "residual.post",
+    ];
+    let mut expected = vec!["decoder.embedding".to_string()];
+    for layer in 0..3 {
+        expected.extend(block.map(|point| format!("decoder.layers.{layer}.{point}")));
+    }
+    expected.extend(["decoder.final_norm_scale", "decoder.final_norm"].map(String::from));
+    // The catalog does not depend on the kernel that attention prefers.
+    for mode in [
+        AttentionPrecisionMode::BackendDefault,
+        AttentionPrecisionMode::EagerFp32Softmax,
+    ] {
+        let model = tiny_model(19).with_attention_precision(mode);
+        let points = HookedModel::activation_points(&model).unwrap();
+        let names = points.iter().map(|point| point.name.clone());
+        assert_eq!(names.collect::<Vec<_>>(), expected);
+        // Every extent is stated but those of the text.
+        for point in &points {
+            for axis in &point.axes {
+                let text = matches!(axis, Axis::Batch | Axis::Token | Axis::Query | Axis::Key);
+                assert_eq!(point.size(*axis).is_none(), text, "{point:?}");
+            }
+        }
+        let layers = model.model.layers.iter().enumerate();
+        let layers = layers.flat_map(|(index, layer)| layer.activation_points(index));
+        assert_eq!(layers.collect::<Vec<_>>(), points[1..points.len() - 2]);
+    }
+}
+
+/// Listing the points draws none of the weights, which a file may still give.
+#[test]
+fn the_catalog_leaves_a_model_uninitialized() {
+    /// Counts the parameters that hold a tensor.
+    struct Drawn(
+        /// Their number so far.
+        usize,
+    );
+    impl ModuleVisitor<B> for Drawn {
+        /// Notes whether one parameter was drawn.
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+            self.0 += usize::from(param.is_initialized());
+        }
+    }
+    let model = GptOssForCausalLm::<B>::init(tiny_config(), &Default::default()).unwrap();
+    let drawn = || {
+        let mut drawn = Drawn(0);
+        model.visit(&mut drawn);
+        drawn.0
+    };
+    let before = drawn();
+    assert_eq!(model.activation_points().len(), 1 + 3 * 25 + 2);
+    assert_eq!(drawn(), before);
+    model
+        .forward(input(ints(TOKENS), None, None), &all_logits())
+        .unwrap();
+    assert!(drawn() > before, "a pass needs the weights");
+}
+
+/// Captures and edits act on the forward pass, and router captures are its diagnostics.
 #[test]
 fn hooks_capture_and_edit_listed_points() {
     let model = tiny_model(19);
-    let points = HookedModel::activation_points(&model).unwrap();
-    assert_eq!(points.first().unwrap().name, "decoder.embedding");
-    assert_eq!(points.last().unwrap().name, "decoder.final_norm");
-    // 1 + 3 · 15 + 1 points: no score/pattern points under fused attention.
-    assert_eq!(points.len(), 2 + 3 * 15);
-    let names: Vec<&str> = points.iter().map(|point| point.name.as_str()).collect();
-    assert!(names.contains(&"decoder.layers.1.mlp.router_logits"));
-    assert!(names.contains(&"decoder.layers.1.mlp.router_weights"));
-    let eager = tiny_model(19).with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
-    assert_eq!(eager.activation_points().len(), 2 + 3 * 17);
-
     // Captured router logits equal the diagnostics of an unhooked pass.
     let mut hooks = Hooks::new();
     let capture = hooks.capture(Layer::decoder(2).router_logits());
@@ -709,8 +787,6 @@ fn every_point_propagates_edit_failures() {
     use crate::models::shared::test_support::{
         assert_edit_failures_propagate, assert_staged_edit_failures_propagate,
     };
-    let model = tiny_model(41)
-        .with_attention_precision(crate::attention::AttentionPrecisionMode::EagerFp32Softmax);
     let padded = || {
         input(
             ints([[1, 2, 3], [4, 5, 0]]),
@@ -718,11 +794,17 @@ fn every_point_propagates_edit_failures() {
             None,
         )
     };
-    let points = HookedModel::activation_points(&model).unwrap();
-    assert_edit_failures_propagate(&points, |hooks| {
-        HookedModel::forward_with_hooks(&model, padded(), &ForwardOptions::default(), hooks)
-    });
-    assert_staged_edit_failures_propagate(&model, &padded(), &points);
+    for mode in [
+        AttentionPrecisionMode::BackendDefault,
+        AttentionPrecisionMode::EagerFp32Softmax,
+    ] {
+        let model = tiny_model(41).with_attention_precision(mode);
+        let points = HookedModel::activation_points(&model).unwrap();
+        assert_edit_failures_propagate(&points, |hooks| {
+            HookedModel::forward_with_hooks(&model, padded(), &ForwardOptions::default(), hooks)
+        });
+        assert_staged_edit_failures_propagate(&model, &padded(), &points);
+    }
 }
 
 /// Hooked passes validate empty grids and logits positions; staged policies must broadcast.

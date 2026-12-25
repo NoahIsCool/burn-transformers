@@ -35,7 +35,8 @@ use crate::{
     position::RotaryAngles,
 };
 
-use super::{GptOssModel, LayerKeys};
+use super::GptOssModel;
+use crate::models::shared::routed_decoder::LayerKeys;
 
 /// The exclusions, bias, and causality of one layer's attention call.
 #[derive(Debug, Clone)]
@@ -125,8 +126,8 @@ impl<B: Backend> LayerKeys<B> for SequenceKeys<B> {
     }
 
     /// Returns the caller's mask.
-    fn token_mask(&self) -> Option<TokenMask<B>> {
-        self.token_mask.clone()
+    fn token_mask(&self) -> Option<&TokenMask<B>> {
+        self.token_mask.as_ref()
     }
 
     /// Attends over the call's own keys with layer `layer`'s visibility.

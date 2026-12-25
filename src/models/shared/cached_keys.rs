@@ -39,8 +39,10 @@
 //! passes `clean_tail` and saves the masked copy.
 //!
 //! A padding slot may see no key at all. Backends disagree about a softmax over nothing,
-//! so the output of such slots is zeroed, unless learned sinks give every query some
-//! probability mass anyway.
+//! so the output of such slots is zeroed. Learned sinks give every query some probability
+//! mass, so with them it stays as it is in a pass without hooks. In a pass with hooks it
+//! is zeroed all the same: actions can make values infinite and then repair what the
+//! tokens read from them, but no action reaches padding, and a router refuses it.
 
 use core::num::NonZeroUsize;
 
@@ -72,13 +74,6 @@ pub(crate) enum CacheSlot {
         usize,
     ),
     /// The layer lives in the sliding-ring group.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "only gpt-oss has rings, and its cached passes follow"
-        )
-    )]
     Ring(
         /// Layer index inside the group.
         usize,
@@ -430,7 +425,7 @@ impl<B: Backend> LayerKeys<B> for CachedKeys<'_, B> {
                 attention.attend_cached_with_hooks(projection, mask, None, causal, points, hooks)
             },
         )?;
-        Ok(if attention.sinks.is_none() {
+        Ok(if attention.sinks.is_none() || hooks.has_work() {
             self.batch.zero_padding(output)
         } else {
             output

@@ -1,27 +1,35 @@
 //! Activation hooks and staged execution of the stateless graph.
 //!
 //! [`GptOssForCausalLm`] implements [`HookedModel`] and [`StagedModel`]. Both
-//! run the same block code as [`GptOssForCausalLm::forward`]; hooks observe
-//! or edit the points listed by [`GptOssForCausalLm::activation_points`]:
+//! run the same block code as [`GptOssForCausalLm::forward`]. Hooks observe
+//! or edit the points listed by [`GptOssForCausalLm::activation_points`], which
+//! cached passes emit as well:
 //!
 //! ```text
 //! decoder.embedding
-//! per layer l: residual.pre, attention.input, attention.{query, key, value},
-//!              [attention.{scores, pattern} under eager attention],
-//!              attention.head_context, attention.output, mlp.input,
-//!              mlp.router_logits, mlp.expert_ids, mlp.router_weights,
-//!              mlp.expert_neurons, mlp.expert_outputs, mlp.output, residual.post
-//! decoder.final_norm
+//! per layer l: residual.pre, attention_norm.scale, attention.input,
+//!              attention.{query_input, key_input, value_input, query, key, value,
+//!              scores, pattern, sink_probability, head_context, head_output},
+//!              attention.output, residual.mid, mlp_norm.scale, mlp.input,
+//!              mlp.{router_logits, expert_ids, router_weights, expert_neurons,
+//!              expert_outputs}, mlp.output, residual.post
+//! decoder.final_norm_scale, decoder.final_norm
 //! ```
 //!
-//! Queries and keys are observed after rotation; keys and values keep their
-//! native KV heads. Under eager attention the pattern excludes the dropped
-//! sink column, so its rows sum to `1 - p_sink`. The points between
-//! `mlp.input` and `mlp.output` are those of every sparse layer (see
-//! [`Layer::router_logits`]). Edits of the `[batch, token, E]` scores change
-//! which experts run; the neurons are the outputs of the clamped unit. With
-//! padding, entries of padded columns read zero at every point, and edits
-//! cannot revive them.
+//! Queries and keys are observed after rotation. Keys and values keep their
+//! native KV heads. The pattern leaves out the column of the learned sink, so its
+//! rows sum to `1 - p_sink`, and `attention.sink_probability` shows the missing
+//! part, which no action can edit. The points between `mlp.input` and `mlp.output`
+//! are those of every sparse layer (see [`Layer::router_logits`]). Edits of the
+//! `[batch, token, E]` scores change which experts run, and the neurons are the
+//! outputs of the clamped unit.
+//!
+//! With padding, every point that an action reads is zero in padded columns, and edits
+//! cannot revive them. Elsewhere a padded column keeps what the model computed.
+//!
+//! Added layers can replace or wrap every block, its attention, and its experts. Where
+//! one runs in place of a router there are no router scores: that layer's diagnostics
+//! are empty, and the auxiliary loss covers the other layers.
 //!
 //! Staged execution exchanges [`HiddenState`] values: `embed` validates the
 //! input once and records positions, the evaluated rotary context, and the
@@ -33,25 +41,32 @@
 
 use core::ops::Range;
 
-use burn::tensor::{Bool, Tensor, backend::Backend};
+use burn::tensor::backend::Backend;
 
 use crate::{
     CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
     architecture::{HookedModel, StagedModel},
-    attention::AttentionPrecisionMode,
     experiment::{ExecutionContext, HiddenState},
-    intervention::{AttentionPoints, Hooks, Layer, PointInfo, PointValidity, Stack},
-    layout,
-    models::shared::validate_input,
+    intervention::{Component, Hooks, Layer, PointInfo, Stack},
+    models::{
+        llama::model::graph::decoder_components,
+        shared::{
+            padding::padding_validity, patterns::reject_nested_attentions,
+            routed_decoder::RoutedLayer, validate_input,
+        },
+    },
 };
 
 use super::{GptOssForCausalLm, INPUT_NAMES, sequence::SequenceKeys};
 
 impl<B: Backend> GptOssForCausalLm<B> {
-    /// Lists every activation point of a complete stateless pass, in emission order.
+    /// Lists every activation point of a pass, in emission order.
+    ///
+    /// Complete and cached passes emit the same ones. Every entry states the extents that
+    /// the model fixes.
     #[must_use]
     pub fn activation_points(&self) -> Vec<PointInfo> {
-        self.model.activation_points()
+        self.model.stack().activation_points()
     }
 
     /// Runs the stateless forward pass inside one hook scope.
@@ -59,6 +74,8 @@ impl<B: Backend> GptOssForCausalLm<B> {
     /// Captures and edits act on the points of [`Self::activation_points`];
     /// edits change every later computation and the returned logits. With a
     /// token mask, padded entries of every point that they read are zero and stay zero.
+    /// For cached passes see
+    /// [`HookedCausalLanguageModel`](crate::architecture::HookedCausalLanguageModel).
     ///
     /// # Errors
     ///
@@ -70,104 +87,13 @@ impl<B: Backend> GptOssForCausalLm<B> {
         options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<CausalLmOutput<B>> {
-        let validity =
-            self.padding_validity(input.token_mask.as_ref().map(|mask| mask.as_tensor()))?;
-        let validity = hooks.requested_validity(validity);
+        let device = self.model.embed_tokens.weight.lazy_device();
+        let mask = input.token_mask.as_ref();
+        let validity = padding_validity(|| self.activation_points(), mask, &device, hooks)?;
         hooks.run_with_validity(self.activation_points(), validity, |hooks| {
-            if options.attentions {
-                return Err(Error::BackendCapability(
-                    "request attention probabilities through the attention.pattern hook point inside a hooked pass".into(),
-                ));
-            }
-            let backbone = self.model.forward(
-                &input,
-                options.hidden_states,
-                self.retains_router_logits(options),
-                hooks,
-            )?;
-            self.finish(input, options, backbone)
+            reject_nested_attentions(options)?;
+            self.run(input, options, hooks)
         })
-    }
-
-    /// Runs the stateless pass and returns every layer's attention probabilities.
-    ///
-    /// Probabilities are `[batch, H, token, token]` patterns captured at the
-    /// `attention.pattern` points, which exist only under eager attention.
-    pub(super) fn forward_capturing_attentions(
-        &self,
-        input: CausalLmInput<B>,
-        options: &ForwardOptions,
-    ) -> Result<CausalLmOutput<B>> {
-        let eager = self.model.layers.iter().all(|layer| {
-            layer.self_attn.precision_mode == AttentionPrecisionMode::EagerFp32Softmax
-        });
-        if !eager {
-            return Err(Error::BackendCapability(
-                "gpt-oss attention probabilities require with_attention_precision(EagerFp32Softmax); fused kernels do not materialize them".into(),
-            ));
-        }
-        let mut hooks = Hooks::new();
-        let captures = (0..self.model.layers.len())
-            .map(|index| hooks.capture(Layer::decoder(index).self_attention().pattern()))
-            .collect::<Vec<_>>();
-        let options = ForwardOptions {
-            attentions: false,
-            ..options.clone()
-        };
-        let mut output = self.forward_with_hooks(input, &options, &mut hooks)?;
-        output.attentions = captures
-            .iter()
-            .map(|capture| hooks.get(capture))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(output)
-    }
-
-    /// Builds zeroing validity masks for every point of a padded batch.
-    ///
-    /// Hidden and router points use `[batch, token, 1]`; queries and head
-    /// contexts `[batch, 1, token, 1]`; keys and values likewise over key
-    /// tokens; and eager score/pattern planes `[batch, 1, query, key]`. A
-    /// malformed mask yields no validity so input validation reports it
-    /// inside the scope.
-    fn padding_validity(&self, mask: Option<&Tensor<B, 2, Bool>>) -> Result<Vec<PointValidity<B>>> {
-        let Some(mask) = mask else {
-            return Ok(Vec::new());
-        };
-        let [batch, tokens] = mask.dims();
-        if batch == 0
-            || tokens == 0
-            || mask.device() != self.model.embed_tokens.weight.lazy_device()
-        {
-            return Ok(Vec::new());
-        }
-        let valid = mask.clone().int().bool();
-        let hidden = layout::insert_axis(valid.clone(), 2);
-        let heads = layout::reshape(valid.clone(), [batch, 1, tokens, 1]);
-        let plane = heads
-            .clone()
-            .bool_and(layout::reshape(valid, [batch, 1, 1, tokens]));
-        let mut validity = vec![
-            PointValidity::new(Stack::Decoder.embedding(), hidden.clone())?,
-            PointValidity::new(Stack::Decoder.final_norm(), hidden.clone())?,
-        ];
-        for (index, layer) in self.model.layers.iter().enumerate() {
-            let point = Layer::decoder(index);
-            for hidden_point in [
-                point.residual_pre(),
-                point.attention_input(),
-                point.attention_output(),
-                point.mlp_input(),
-                point.router_logits(),
-                point.router_weights(),
-                point.mlp_output(),
-                point.residual_post(),
-            ] {
-                validity.push(PointValidity::new(hidden_point, hidden.clone())?);
-            }
-            let eager = layer.self_attn.precision_mode == AttentionPrecisionMode::EagerFp32Softmax;
-            attention_validity(&mut validity, point.self_attention(), &heads, &plane, eager)?;
-        }
-        Ok(validity)
     }
 
     /// Embeds tokens into a raw state before layer zero, in a scope of the embedding point.
@@ -180,14 +106,12 @@ impl<B: Backend> GptOssForCausalLm<B> {
         input: CausalLmInput<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.embedding().info()], |hooks| {
+        let stack = self.model.stack();
+        hooks.run(vec![stack.embedding_point()], |hooks| {
             let device = self.model.embed_tokens.weight.lazy_device();
             let validated = validate_input(&input, &device, &self.model.input_contract())?;
             let positions = validated.require_positions(INPUT_NAMES.position_ids)?;
-            let hidden = hooks.apply(
-                Stack::Decoder.embedding(),
-                self.model.embed_tokens.forward(input.token_ids),
-            )?;
+            let hidden = stack.embed(input.token_ids, hooks)?;
             let context = ExecutionContext {
                 positions,
                 token_mask: input.token_mask,
@@ -221,7 +145,7 @@ impl<B: Backend> GptOssForCausalLm<B> {
         let points = range
             .clone()
             .filter_map(|index| self.model.layers.get(index).map(|layer| (index, layer)))
-            .flat_map(|(index, layer)| layer.activation_points(index))
+            .flat_map(|(index, layer)| layer.points(index))
             .collect();
         hooks.run(points, |hooks| {
             self.validate_staged_state(&state)?;
@@ -249,16 +173,15 @@ impl<B: Backend> GptOssForCausalLm<B> {
                 context.positions.dims(),
             )?;
             for index in range.clone() {
-                let (hidden, _) =
-                    self.model.layers[index].forward(state.hidden, index, &mut keys, hooks)?;
-                state.hidden = hidden;
+                (state.hidden, _) =
+                    self.model.layers[index].run(state.hidden, index, &mut keys, hooks)?;
             }
             state.next_layer = range.end;
             Ok(state)
         })
     }
 
-    /// Applies the final norm once, in a scope of the final-norm point.
+    /// Applies the final norm once, in a scope of its divisor and its result.
     ///
     /// # Errors
     ///
@@ -268,7 +191,8 @@ impl<B: Backend> GptOssForCausalLm<B> {
         mut state: HiddenState<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.final_norm().info()], |hooks| {
+        let stack = self.model.stack();
+        hooks.run(stack.final_points().to_vec(), |hooks| {
             self.validate_staged_state(&state)?;
             if state.normalized {
                 return Err(Error::configuration(
@@ -276,10 +200,7 @@ impl<B: Backend> GptOssForCausalLm<B> {
                     "final normalization has already been applied",
                 ));
             }
-            state.hidden = hooks.apply(
-                Stack::Decoder.final_norm(),
-                self.model.norm.forward(state.hidden),
-            )?;
+            state.hidden = stack.normalize(state.hidden, hooks)?;
             state.normalized = true;
             Ok(state)
         })
@@ -332,29 +253,6 @@ impl<B: Backend> GptOssForCausalLm<B> {
     }
 }
 
-/// Adds validity masks for one layer's attention points.
-fn attention_validity<B: Backend>(
-    validity: &mut Vec<PointValidity<B>>,
-    points: AttentionPoints,
-    heads: &Tensor<B, 4, Bool>,
-    plane: &Tensor<B, 4, Bool>,
-    eager: bool,
-) -> Result<()> {
-    validity.extend([
-        PointValidity::new(points.query(), heads.clone())?,
-        PointValidity::new(points.key(), heads.clone())?,
-        PointValidity::new(points.value(), heads.clone())?,
-        PointValidity::new(points.head_context(), heads.clone())?,
-    ]);
-    if eager {
-        validity.extend([
-            PointValidity::new(points.scores(), plane.clone())?,
-            PointValidity::new(points.pattern(), plane.clone())?,
-        ]);
-    }
-    Ok(())
-}
-
 impl<B: Backend> HookedModel<B> for GptOssForCausalLm<B> {
     /// Token IDs, optional mask, and optional positions.
     type Input = CausalLmInput<B>;
@@ -364,6 +262,11 @@ impl<B: Backend> HookedModel<B> for GptOssForCausalLm<B> {
     /// Delegates to [`GptOssForCausalLm::activation_points`].
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         Ok(GptOssForCausalLm::activation_points(self))
+    }
+
+    /// Lists every block and its attention and expert branches.
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(decoder_components(self.model.layers.len()))
     }
 
     /// Delegates to [`GptOssForCausalLm::forward_with_hooks`].
