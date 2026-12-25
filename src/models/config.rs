@@ -12,10 +12,13 @@
 //! the surrounding config fields ([`RopeContext`]) into the executable
 //! [`crate::position::RopeConfig`], so every family shares one precedence policy.
 //!
-//! The integer verdicts behind these checks (multimodal RoPE sections, head
-//! divisibility, token-ID ranges, the trained context and its precedence, and
-//! the lexer of the legacy `Infinity` normalization) live in the private
-//! `plan` module, which Verus verifies in place through `verus/config.rs`.
+//! The integer verdicts behind these checks live in two private modules, which
+//! Verus verifies in place through `verus/config.rs`: `geometry` decides
+//! whether a decoder's declared extents, their matrices, and the length of its
+//! checkpoint contract are usable, and `plan` holds the rules for single
+//! fields (multimodal RoPE sections, head divisibility, token-ID ranges, the
+//! trained context and its precedence, and the lexer of the legacy `Infinity`
+//! normalization).
 //!
 //! Counts read from an untrusted `config.json` are bounded before anything
 //! proportional to them is allocated, so that no family describes a
@@ -24,6 +27,7 @@
 //! contract), [`MAX_EXPERTS`] per MoE layer, and, for checkpoint layouts with
 //! one tensor set per routed expert, the exact size of the whole contract.
 
+mod geometry;
 mod plan;
 pub mod rope;
 
@@ -34,6 +38,9 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use geometry::{
+    GeometryFault, InventoryFault, MatrixFault, geometry_fault, inventory_fault, matrix_fault,
+};
 use plan::{
     CountFault, DivisibilityFault, INFINITY_TOKEN_LENGTH, MropeSectionFault, TokenIdFault,
     count_fault, divisibility_fault, infinity_token_starts, mrope_section_fault,
@@ -947,19 +954,123 @@ pub(crate) fn expert_count(
     bounded_count(architecture, field, value, MAX_EXPERTS, "experts")
 }
 
+/// The extents of one dense decoder, checked together before anything is sized by them.
+///
+/// The verdict is the Verus-verified `geometry_fault`. After
+/// [`Self::validate`] succeeds, every listed extent is positive, the depth is
+/// at most [`MAX_LAYERS`] and the expert count at most [`MAX_EXPERTS`], so a
+/// table with one entry per layer or expert is bounded, and each key/value
+/// head serves the same positive number of query heads.
+pub(crate) struct DecoderGeometry<'a> {
+    /// Sizes that must be positive, with their serialized names, in check order.
+    pub(crate) extents: &'a [(&'static str, usize)],
+    /// `num_hidden_layers`.
+    pub(crate) layers: usize,
+    /// `num_local_experts`, for a decoder that routes to experts.
+    pub(crate) experts: Option<usize>,
+    /// `num_attention_heads`.
+    pub(crate) query_heads: usize,
+    /// `num_key_value_heads`, which must divide the query heads.
+    pub(crate) key_value_heads: usize,
+}
+
+impl DecoderGeometry<'_> {
+    /// Rejects extents that cannot describe a decoder, naming the first offending field.
+    ///
+    /// The order is: the first zero extent, the layer bound, the expert bound,
+    /// and the head grouping (query heads before key/value heads).
+    pub(crate) fn validate(&self, architecture: &'static str) -> Result<(), ConfigError> {
+        let values = self
+            .extents
+            .iter()
+            .map(|&(_, value)| value)
+            .collect::<Vec<_>>();
+        let fault = geometry_fault(
+            &values,
+            self.layers,
+            MAX_LAYERS,
+            self.experts,
+            MAX_EXPERTS,
+            self.query_heads,
+            self.key_value_heads,
+        );
+        match fault {
+            None => Ok(()),
+            Some(GeometryFault::Zero { index }) => Err(ConfigError::new(
+                architecture,
+                self.extents[index].0,
+                "must be nonzero",
+            )),
+            Some(GeometryFault::Layers(fault)) => Err(count_error(
+                architecture,
+                "num_hidden_layers",
+                self.layers,
+                MAX_LAYERS,
+                "layers",
+                fault,
+            )),
+            Some(GeometryFault::Experts { count, fault }) => Err(count_error(
+                architecture,
+                "num_local_experts",
+                count,
+                MAX_EXPERTS,
+                "experts",
+                fault,
+            )),
+            Some(GeometryFault::Heads(fault)) => Err(divisibility_error(
+                architecture,
+                "num_attention_heads",
+                "num_key_value_heads",
+                fault,
+            )),
+        }
+    }
+}
+
+/// Validates that the embedding table and the feed-forward projections can be formed.
+///
+/// The verdict is the Verus-verified `matrix_fault`: `vocab_size · hidden_size`
+/// and `hidden_size · intermediate_size` must both fit `usize`. The attention
+/// projections are checked by the shared attention configuration.
+pub(crate) fn decoder_matrices(
+    architecture: &'static str,
+    vocab_size: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+) -> Result<(), ConfigError> {
+    match matrix_fault(vocab_size, hidden_size, intermediate_size) {
+        None => Ok(()),
+        Some(MatrixFault::Embedding) => Err(ConfigError::new(
+            architecture,
+            "vocab_size",
+            format!(
+                "the embedding matrix of {vocab_size} rows and {hidden_size} columns has more elements than usize counts"
+            ),
+        )),
+        Some(MatrixFault::FeedForward) => Err(ConfigError::new(
+            architecture,
+            "intermediate_size",
+            format!(
+                "a feed-forward matrix of {hidden_size} by {intermediate_size} has more elements than usize counts"
+            ),
+        )),
+    }
+}
+
 /// Validates the size of a complete checkpoint contract.
 ///
 /// `count` is the exact number of tensors the family's contract lists, or
 /// `None` when that number overflows `usize`; either way an inventory beyond
 /// [`MAX_CHECKPOINT_TENSORS`] is reported at `field`, the count that drives it.
+/// The verdict is the Verus-verified `inventory_fault`.
 pub(crate) fn checkpoint_tensor_count(
     architecture: &'static str,
     field: &'static str,
     count: Option<usize>,
 ) -> Result<(), ConfigError> {
-    match count {
-        Some(count) if count <= MAX_CHECKPOINT_TENSORS => Ok(()),
-        Some(count) => Err(ConfigError::new(
+    match inventory_fault(count, MAX_CHECKPOINT_TENSORS) {
+        None => Ok(()),
+        Some(InventoryFault::AboveMaximum { count }) => Err(ConfigError::new(
             architecture,
             field,
             format!(
@@ -967,7 +1078,7 @@ pub(crate) fn checkpoint_tensor_count(
                  {MAX_CHECKPOINT_TENSORS}-tensor artifact limit"
             ),
         )),
-        None => Err(ConfigError::new(
+        Some(InventoryFault::Overflow) => Err(ConfigError::new(
             architecture,
             field,
             format!(
@@ -991,12 +1102,34 @@ fn bounded_count(
 ) -> Result<(), ConfigError> {
     match count_fault(value, maximum) {
         None => Ok(()),
-        Some(CountFault::Zero) => Err(ConfigError::new(architecture, field, "must be nonzero")),
-        Some(CountFault::AboveMaximum) => Err(ConfigError::new(
+        Some(fault) => Err(count_error(
+            architecture,
+            field,
+            value,
+            maximum,
+            unit,
+            fault,
+        )),
+    }
+}
+
+/// Words a rejected bounded count, in units of `unit` (`layers`, `experts`).
+fn count_error(
+    architecture: &'static str,
+    field: &'static str,
+    value: usize,
+    maximum: usize,
+    unit: &str,
+    fault: CountFault,
+) -> ConfigError {
+    match fault {
+        // The message matches `nonzero`.
+        CountFault::Zero => ConfigError::new(architecture, field, "must be nonzero"),
+        CountFault::AboveMaximum => ConfigError::new(
             architecture,
             field,
             format!("{value} exceeds the supported maximum of {maximum} {unit}"),
-        )),
+        ),
     }
 }
 
@@ -1047,22 +1180,35 @@ pub(crate) fn divisible(
 ) -> Result<(), ConfigError> {
     match divisibility_fault(numerator, denominator) {
         None => Ok(()),
-        // The verified fault names the zero count; the message matches `nonzero`.
-        Some(DivisibilityFault::ZeroNumerator) => Err(ConfigError::new(
+        Some(fault) => Err(divisibility_error(
             architecture,
             numerator_field,
-            "must be nonzero",
-        )),
-        Some(DivisibilityFault::ZeroDenominator) => Err(ConfigError::new(
-            architecture,
             denominator_field,
-            "must be nonzero",
+            fault,
         )),
-        Some(DivisibilityFault::Indivisible) => Err(ConfigError::new(
+    }
+}
+
+/// Words a rejected grouping of `numerator_field` by `denominator_field`.
+fn divisibility_error(
+    architecture: &'static str,
+    numerator_field: &'static str,
+    denominator_field: &'static str,
+    fault: DivisibilityFault,
+) -> ConfigError {
+    match fault {
+        // The verified fault names the zero count; the message matches `nonzero`.
+        DivisibilityFault::ZeroNumerator => {
+            ConfigError::new(architecture, numerator_field, "must be nonzero")
+        }
+        DivisibilityFault::ZeroDenominator => {
+            ConfigError::new(architecture, denominator_field, "must be nonzero")
+        }
+        DivisibilityFault::Indivisible => ConfigError::new(
             architecture,
             numerator_field,
             format!("must be divisible by {denominator_field}"),
-        )),
+        ),
     }
 }
 

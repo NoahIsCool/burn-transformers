@@ -90,8 +90,8 @@ use crate::{
     feed_forward::GatedFeedForwardConfig,
     models::{
         config::{
-            ConfigError, PartialRotary, RopeContext, RopeParameterSet, RopeParameters,
-            RopeParametersByLayerType, divisible, layer_count, nonzero, positive_finite,
+            ConfigError, DecoderGeometry, PartialRotary, RopeContext, RopeParameterSet,
+            RopeParameters, RopeParametersByLayerType, decoder_matrices, positive_finite,
         },
         llama::{RotaryPrecision, model::graph::RotarySchedule},
         shared::scaling::round_to_dtype,
@@ -225,6 +225,12 @@ impl GemmaArchitecture {
             .attention_config()
             .validate()
             .map_err(|error| ConfigError::new(family, "attention", error.to_string()))?;
+        decoder_matrices(
+            family,
+            config.vocab_size,
+            config.hidden_size,
+            config.intermediate_size,
+        )?;
         Ok(architecture)
     }
 
@@ -335,26 +341,26 @@ impl GemmaArchitecture {
 pub use crate::models::config::MAX_LAYERS;
 
 /// Checks the positive extents, the layer bound, grouped-query divisibility, and scalars.
+///
+/// The integer rules and their order are the Verus-verified verdict behind
+/// [`DecoderGeometry::validate`].
 fn validate_geometry(config: &GemmaConfig, family: &'static str) -> Result<(), ConfigError> {
-    for (field, value) in [
-        ("vocab_size", config.vocab_size),
-        ("hidden_size", config.hidden_size),
-        ("intermediate_size", config.intermediate_size),
-        ("num_hidden_layers", config.num_hidden_layers),
-        ("head_dim", config.head_dim),
-        ("max_position_embeddings", config.max_position_embeddings),
-        ("sliding_window", config.sliding_window),
-    ] {
-        nonzero(family, field, value)?;
+    DecoderGeometry {
+        extents: &[
+            ("vocab_size", config.vocab_size),
+            ("hidden_size", config.hidden_size),
+            ("intermediate_size", config.intermediate_size),
+            ("num_hidden_layers", config.num_hidden_layers),
+            ("head_dim", config.head_dim),
+            ("max_position_embeddings", config.max_position_embeddings),
+            ("sliding_window", config.sliding_window),
+        ],
+        layers: config.num_hidden_layers,
+        experts: None,
+        query_heads: config.num_attention_heads,
+        key_value_heads: config.num_key_value_heads,
     }
-    layer_count(family, "num_hidden_layers", config.num_hidden_layers)?;
-    divisible(
-        family,
-        "num_attention_heads",
-        config.num_attention_heads,
-        "num_key_value_heads",
-        config.num_key_value_heads,
-    )?;
+    .validate(family)?;
     positive_finite(family, "rms_norm_eps", config.rms_norm_eps)?;
     positive_finite(
         family,

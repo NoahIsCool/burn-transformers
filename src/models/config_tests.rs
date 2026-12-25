@@ -1019,6 +1019,76 @@ fn absurd_layer_and_expert_counts_are_rejected_in_every_family() {
     }
 }
 
+/// Embedding and feed-forward matrices beyond `usize` are contextual errors, their neighbours are not.
+///
+/// Regression: the Llama, Gemma, and gpt-oss validators checked every extent
+/// and the attention products, but neither `vocab_size · hidden_size` nor
+/// (Llama and Gemma) `hidden_size · intermediate_size`, so a hostile
+/// configuration passed validation and failed only when Burn materialized
+/// the parameter.
+#[test]
+fn unrepresentable_matrices_are_rejected_at_their_field() {
+    let families = [
+        "llama3",
+        "llama-bias-tied",
+        "mistral-sliding",
+        "qwen2",
+        "qwen3",
+        "smollm3",
+        "olmo2",
+        "gemma2",
+        "gemma3-text",
+        "gpt_oss",
+    ];
+    let cases = count_cases()
+        .into_iter()
+        .filter(|case| families.contains(&case.name))
+        .collect::<Vec<_>>();
+    assert_eq!(cases.len(), families.len());
+    for case in cases {
+        let outcome = |fields: &[(&str, usize)]| {
+            let mut document: serde_json::Value = serde_json::from_str(&case.json).unwrap();
+            for &(field, value) in fields {
+                text_object(&mut document).insert(field.into(), value.into());
+            }
+            match (case.parse)(&document.to_string()) {
+                Ok(()) => None,
+                Err(ConfigLoadError::Validation(error)) => Some(error.field),
+                Err(other) => panic!("{}: {other}", case.name),
+            }
+        };
+        let document: serde_json::Value = serde_json::from_str(&case.json).unwrap();
+        let hidden = document["hidden_size"].as_u64().unwrap() as usize;
+        // The last representable embedding table, and one row more.
+        assert_eq!(
+            outcome(&[("vocab_size", usize::MAX / hidden)]),
+            None,
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            outcome(&[("vocab_size", usize::MAX / hidden + 1)]),
+            Some("vocab_size"),
+            "{}",
+            case.name
+        );
+        // Both axes are plausible on their own; only their product overflows.
+        let wide = ("hidden_size", 1 << 30);
+        assert_eq!(
+            outcome(&[("vocab_size", 1 << 40), wide]),
+            Some("vocab_size"),
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            outcome(&[("intermediate_size", 1 << 40), wide]),
+            Some("intermediate_size"),
+            "{}",
+            case.name
+        );
+    }
+}
+
 /// Dense families accept exactly [`MAX_LAYERS`] layers, so the bound is not off by one.
 #[test]
 fn dense_families_accept_exactly_the_layer_bound() {

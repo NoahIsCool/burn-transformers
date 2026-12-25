@@ -1,7 +1,22 @@
 //! Verus harness for the integer cores of model-configuration validation.
 //!
 //! Verifies, in place, the specifications attached to
-//! `src/models/config/plan.rs`:
+//! `src/models/config/geometry.rs`, the verdicts on the extents that a
+//! decoder declares:
+//!
+//! * `geometry_fault`: accepted exactly when every listed extent is positive,
+//!   the depth and an optional expert count lie in `1..=maximum`, and the
+//!   query heads form equal, non-empty groups over the key/value heads;
+//!   otherwise the first zero extent, then the depth, then the experts, then
+//!   the head grouping is reported;
+//! * `matrix_fault`: accepted exactly when `V · H` and `H · I` fit `usize`, so
+//!   (`lemma_token_row_in_table`) every token ID below `V` reads one whole row
+//!   inside the embedding table without overflow;
+//! * `inventory_fault`: together with `moe_inventory` a checkpoint contract is
+//!   accepted exactly when its true length is within the tensor limit
+//!   (`lemma_inventory_verdict_is_exact`);
+//!
+//! and to `src/models/config/plan.rs`:
 //!
 //! * `mrope_section_fault`: multimodal RoPE sections are accepted exactly when
 //!   they are non-empty, positive, and `2 * sum(sections)` equals the rotary
@@ -47,3 +62,6 @@
 
 #[path = "../src/models/config/plan.rs"]
 pub mod plan;
+
+#[path = "../src/models/config/geometry.rs"]
+pub mod geometry;
