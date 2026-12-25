@@ -44,8 +44,10 @@
 //! - `table_index` returns `16 · scale + code mod 16`, below the 4096-entry
 //!   decode table, and `table_coordinates` inverts it on `0..4096`
 //!   (`code < 16` and `16 · scale + code == index`), so the two are a
-//!   bijection between table entries and `(scale, code)` pairs and filling
-//!   the table in index order visits every pair exactly once.
+//!   bijection between table entries and `(scale, code)` pairs.
+//!   `exact_encodings` lists the 4096 exact encodings in that order, entry
+//!   `16 · scale + code` being `value_bits(scale, code)`, and
+//!   `Mxfp4Table::get` reads the entry of its pair in bounds.
 //! - `decode_partition` splits the `E · G` decode units (one per expert and
 //!   block group) over threads for a `W`-byte target scalar: the thread
 //!   count is exactly 1 below `PARALLEL_MIN_VALUES` (`2^20`) decoded values
@@ -70,6 +72,17 @@
 //!   `lemma_value_slots_injective` proves that distinct `(column, row)` pairs
 //!   occupy distinct elements `column · R + row`, so every unit element is
 //!   written exactly once.
+//! - `payload_matches` accepts the block, scale, and output lengths exactly
+//!   when they are `16 · E · R · G`, `E · R · G`, and `E · R · 32 G · W`, a
+//!   product beyond `usize` being a mismatch.
+//! - `decode_unit`, the table-lookup kernel, leaves element `column · R + row`
+//!   of its unit holding the table entry of the row's scale and the column's
+//!   nibble, for all `32 · R` elements (`is_decoded`): `write_value` changes
+//!   exactly the `W` bytes of one slot (`is_written`), and
+//!   `lemma_two_columns_decoded` keeps every element decoded earlier.
+//!   `lemma_decoded_units_form_the_tensor` assembles the units: the value of
+//!   `(e, c, r)` lies at `transposed_offset(e, c, r)` and is the table entry of
+//!   its own block's scale and its own code.
 //!
 //! It also verifies `src/models/gpt_oss/architecture/rules.rs`, which decides
 //! what a serialized configuration means and which of its faults is reported:
@@ -127,10 +140,10 @@
 //!   loader's split equals the reference's `gate_up[e, :, ::2]` and
 //!   `gate_up[e, :, 1::2]` byte for byte.
 //!
-//! Not proved here, and ordinary Rust: the byte copies of the table-lookup
-//! kernel (`decode_unit` and `Mxfp4Table`), the scoped threads of
-//! `decode_transposed` that run the verified partition, and the dtype
-//! encoders that round each exact binary64 value. They are covered by
+//! Not proved here, and ordinary Rust: the scoped threads of
+//! `decode_transposed`, which cut the output into the verified partition's
+//! slices, and the dtype encoders that round each exact binary64 value into the
+//! table. They are covered by
 //! `src/checkpoint/mxfp4_tests.rs`, which checks every `(scale, code)` pair
 //! and a seeded multi-expert tensor bit for bit against Transformers (and,
 //! in an opt-in ignored test, the pinned checkpoint's expert tensors). The

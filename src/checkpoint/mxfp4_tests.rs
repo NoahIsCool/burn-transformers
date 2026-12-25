@@ -435,6 +435,65 @@ fn table_index_and_coordinates_are_inverse_bijections() {
     }
 }
 
+/// The table is filled from the exact encodings of all pairs, each at its own index.
+#[test]
+fn exact_encodings_hold_every_pair_at_its_index() {
+    let encodings = exact_encodings();
+    assert_eq!(encodings.len(), TABLE_ENTRIES);
+    let table = Mxfp4Table::<8>::new(u64::to_ne_bytes);
+    for scale in 0..=u8::MAX {
+        for code in 0..16 {
+            let bits = exact_value_bits(scale, code);
+            assert_eq!(encodings[16 * usize::from(scale) + usize::from(code)], bits);
+            assert_eq!(table.get(scale, code), bits.to_ne_bytes());
+        }
+    }
+}
+
+/// Only the geometry's own lengths are accepted, and an overflowing output never is.
+#[test]
+fn payload_lengths_match_only_their_geometry() {
+    let geometry = geometry(2, 3, 4);
+    let (blocks, scales, values) = (2 * 3 * 4 * 16, 2 * 3 * 4, 2 * 3 * 4 * 32);
+    for width in [1, 2, 4, 8] {
+        for (extra_blocks, extra_scales, extra_output) in
+            [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (1, 1, 1)]
+        {
+            assert_eq!(
+                payload_matches(
+                    geometry,
+                    blocks + extra_blocks,
+                    scales + extra_scales,
+                    values * width + extra_output,
+                    width
+                ),
+                (extra_blocks, extra_scales, extra_output) == (0, 0, 0)
+            );
+        }
+    }
+    // 768 · (usize::MAX / 768 + 1) wraps to a small number, which must not match.
+    let width = usize::MAX / values + 1;
+    let wrapped = values.wrapping_mul(width);
+    assert!(!payload_matches(geometry, blocks, scales, wrapped, width));
+}
+
+/// A write replaces exactly its own bytes.
+#[test]
+fn writing_a_value_leaves_its_neighbors_alone() {
+    for offset in 0..=5 {
+        let mut output = [9_u8; 7];
+        write_value(&mut output, offset, [1, 2]);
+        let expected: Vec<u8> = (0..7)
+            .map(|index| match index {
+                _ if index == offset => 1,
+                _ if index == offset + 1 => 2,
+                _ => 9,
+            })
+            .collect();
+        assert_eq!(output.as_slice(), expected);
+    }
+}
+
 /// The decode partition pins its thread count and covers every unit once.
 #[test]
 fn decode_partition_covers_every_unit_with_at_most_the_planned_threads() {

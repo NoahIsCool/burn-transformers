@@ -47,16 +47,19 @@
 //!
 //! # Verification
 //!
-//! The integer core of this module (shape validation with overflow-free
-//! extents and an exact classification of every rejected shape, the block,
-//! scale, and value counts, block and scale offsets, the transposed output
-//! offset, the decode table's index bijection, the thread partition of the
-//! decode into whole units, each unit's coordinates and output slice, the
-//! in-bounds and non-overlapping byte slots of every decoded value, the
-//! nibble split, and the exact binary64 encoding of a decoded value) has
-//! no crate or Burn dependencies and is verified in place by Verus through
-//! `verus/gpt_oss.rs`. The byte copies of the table-lookup kernel and the
-//! dtype encoders are ordinary Rust, tested bit for bit against Transformers
+//! This module has no crate or Burn dependencies, and Verus verifies it in
+//! place through `verus/gpt_oss.rs`: shape validation with overflow-free
+//! extents and an exact classification of every rejected shape; the block,
+//! scale, and value counts and the payload lengths they require; block, scale,
+//! and transposed output offsets; the exact binary64 encoding of every decoded
+//! value and its table entry; the thread partition of the decode into whole
+//! units; and the table-lookup kernel itself. The kernel writes, for every row
+//! and column of its unit, the table entry of the block's scale and the
+//! column's nibble and nothing else, and units decoded this way form the
+//! transposed tensor (`lemma_decoded_units_form_the_tensor`).
+//!
+//! The dtype encoders that fill the table and the scoped threads that hand each
+//! unit its slice are ordinary Rust, tested bit for bit against Transformers
 //! over every `(scale, code)` pair and on a seeded multi-expert tensor.
 
 #[cfg(verus_keep_ghost)]
@@ -466,6 +469,27 @@ pub(crate) const fn fp4_codes(byte: u8) -> (u8, u8) {
     (byte % 16, byte / 16)
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Specification: the binary64 encoding of `fp4(code) · 2^(scale - 127)`, or the special codes'.
+pub(crate) open spec fn value_bits(scale: int, code: int) -> int {
+    let sign = (code / 8) * SIGN_BIT;
+    let magnitude = code % 8;
+    if scale == 255 {
+        if magnitude == 0 { CANONICAL_NAN_BITS as int } else { sign + INFINITY_BITS }
+    } else if magnitude == 0 {
+        sign
+    } else if magnitude == 1 {
+        sign + (scale + EXPONENT_OFFSET) * EXPONENT_UNIT
+    } else {
+        sign + (magnitude / 2 + scale + EXPONENT_OFFSET) * EXPONENT_UNIT
+            + (code % 2) * HALF_FRACTION
+    }
+}
+
+} // verus!
+
 /// Returns the binary64 encoding of the decoded value of `code` under `scale`.
 ///
 /// With magnitude code `m = code mod 8` and exponent `e = scale - 127`:
@@ -483,6 +507,7 @@ pub(crate) const fn fp4_codes(byte: u8) -> (u8, u8) {
     requires
         code < 16,
     ensures
+        bits == value_bits(scale as int, code as int),
         scale == 255 && code % 8 == 0 ==> bits == CANONICAL_NAN_BITS,
         scale == 255 && code % 8 != 0 ==> bits == (code / 8) as u64 * SIGN_BIT + INFINITY_BITS,
         scale < 255 && code % 8 == 0 ==> bits == (code / 8) as u64 * SIGN_BIT,
@@ -650,10 +675,44 @@ const fn table_coordinates(index: usize) -> (u8, u8) {
     ((index / FP4_CODES) as u8, (index % FP4_CODES) as u8)
 }
 
+/// Returns the binary64 encodings of all decoded values in table order.
+///
+/// Verified: [`TABLE_ENTRIES`] encodings, entry `16 · scale + code` being the
+/// one of `code` under `scale` for every pair.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(encodings =>
+    ensures
+        encodings.len() == TABLE_ENTRIES,
+        forall|scale: int, code: int| 0 <= scale < 256 && 0 <= code < 16 ==>
+            encodings@[16 * scale + code] == #[trigger] value_bits(scale, code),
+))]
+fn exact_encodings() -> Vec<u64> {
+    let mut encodings: Vec<u64> = Vec::with_capacity(TABLE_ENTRIES);
+    // Entry `i` holds pair `table_coordinates(i)`: scales outer, codes inner.
+    let mut index: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            index <= TABLE_ENTRIES,
+            encodings.len() == index,
+            forall|scale: int, code: int|
+                0 <= scale < 256 && 0 <= code < 16 && 16 * scale + code < index ==>
+                    encodings@[16 * scale + code] == #[trigger] value_bits(scale, code),
+        decreases TABLE_ENTRIES - index,
+    ))]
+    while index < TABLE_ENTRIES {
+        let (scale, code) = table_coordinates(index);
+        encodings.push(exact_value_bits(scale, code));
+        index += 1;
+    }
+    encodings
+}
+
 /// A decode table: the target encoding of every `(scale, code)` pair.
 ///
 /// Entry `16 · scale + code` holds the native-endian bytes of the decoded
 /// value of `code` under `scale` in a `W`-byte target dtype.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mxfp4Table<const W: usize> {
     /// [`TABLE_ENTRIES`] encodings indexed `16 · scale + code`.
@@ -666,22 +725,45 @@ impl<const W: usize> Mxfp4Table<W> {
     /// `encode` receives [`exact_value_bits`] and returns the target dtype's
     /// native-endian bytes: the identity for F64, a cast for F32 (exact up to
     /// overflow), and one round-to-nearest-even step for BF16 and F16.
-    pub(crate) fn new(mut encode: impl FnMut(u64) -> [u8; W]) -> Self {
-        let mut entries = Vec::with_capacity(TABLE_ENTRIES);
-        // Entry `i` holds pair `table_coordinates(i)`: scales outer, codes inner.
-        for index in 0..TABLE_ENTRIES {
-            let (scale, code) = table_coordinates(index);
-            entries.push(encode(exact_value_bits(scale, code)));
+    pub(crate) fn new(encode: impl FnMut(u64) -> [u8; W]) -> Self {
+        Self {
+            entries: exact_encodings().into_iter().map(encode).collect(),
         }
-        Self { entries }
     }
 
     /// Returns the encoding of `code` under `scale`.
+    ///
+    /// Verified: entry `16 · scale + code`, which every table has.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(encoding =>
+        requires
+            self.is_full(),
+            code < 16,
+        ensures
+            encoding == self.encoding_of(scale as int, code as int),
+    ))]
     #[must_use]
     pub(crate) fn get(&self, scale: u8, code: u8) -> [u8; W] {
         self.entries[table_index(scale, code)]
     }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+impl<const W: usize> Mxfp4Table<W> {
+    /// The table has one entry per `(scale, code)` pair, as [`Mxfp4Table::new`] builds it.
+    pub(crate) closed spec fn is_full(&self) -> bool {
+        self.entries@.len() == TABLE_ENTRIES
+    }
+
+    /// The entry of `code` under `scale`.
+    pub(crate) closed spec fn encoding_of(&self, scale: int, code: int) -> [u8; W] {
+        self.entries@[16 * scale + code]
+    }
+}
+
+} // verus!
 
 /// How [`decode_transposed`] splits its `E · G` independent units over threads.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -820,6 +902,7 @@ pub(crate) fn decode_partition(
         coordinates.0 < geometry.experts,
         coordinates.1 < geometry.groups,
         unit == coordinates.0 * geometry.groups + coordinates.1,
+        coordinates.0 == unit / geometry.groups && coordinates.1 == unit % geometry.groups,
         forall|j: int, r: int| 0 <= j < 32 && 0 <= r < geometry.rows ==>
             (coordinates.0 * geometry.columns + 32 * coordinates.1 + j) * geometry.rows + r
                 == #[trigger] unit_element(geometry.rows as int, unit as int, j, r),
@@ -1032,6 +1115,37 @@ proof fn lemma_chunk_cover(units: int, threads: int, k: int)
 
 } // verus!
 
+/// Returns whether the payload lengths are those of `geometry` in a `width`-byte target.
+///
+/// Verified: exactly when there are sixteen bytes and one scale per block and
+/// `width` output bytes per value, a product beyond `usize` included as a
+/// mismatch. Accepted lengths satisfy what [`decode_partition`] and
+/// [`decode_unit`] require of them.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(matches =>
+    requires
+        describes(geometry),
+    ensures
+        matches == (blocks == geometry.experts * geometry.rows * geometry.groups * 16
+            && scales == geometry.experts * geometry.rows * geometry.groups
+            && output == geometry.experts * geometry.rows * geometry.columns * width),
+))]
+fn payload_matches(
+    geometry: Mxfp4Geometry,
+    blocks: usize,
+    scales: usize,
+    output: usize,
+    width: usize,
+) -> bool {
+    if blocks != geometry.block_bytes() || scales != geometry.scale_count() {
+        return false;
+    }
+    match geometry.values().checked_mul(width) {
+        Some(bytes) => bytes == output,
+        None => false,
+    }
+}
+
 /// Decodes a validated blocks/scales pair into Transformers' `[E, 32 G, R]` layout.
 ///
 /// `blocks` holds `geometry.block_bytes()` bytes, `scales` `geometry.scale_count()`
@@ -1054,15 +1168,11 @@ pub(crate) fn decode_transposed<const W: usize>(
     table: &Mxfp4Table<W>,
     output: &mut [u8],
 ) -> Result<(), Mxfp4ShapeError> {
-    let values = geometry.values();
-    if blocks.len() != geometry.block_bytes()
-        || scales.len() != geometry.scale_count()
-        || values.checked_mul(W) != Some(output.len())
-    {
+    if !payload_matches(geometry, blocks.len(), scales.len(), output.len(), W) {
         return Err(Mxfp4ShapeError::Overflow);
     }
     // The partition stays on one thread below the threshold, so skip the system query there.
-    let available = if values < PARALLEL_MIN_VALUES {
+    let available = if geometry.values() < PARALLEL_MIN_VALUES {
         1
     } else {
         std::thread::available_parallelism().map_or(1, usize::from)
@@ -1088,6 +1198,272 @@ pub(crate) fn decode_transposed<const W: usize>(
     Ok(())
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Specification: the FP4 code of `column` in the 16-byte block at `start`.
+///
+/// Even columns lie in low nibbles, odd ones in high nibbles.
+pub(crate) open spec fn packed_code(blocks: Seq<u8>, start: int, column: int) -> int {
+    let byte = blocks[start + column / 2] as int;
+    if column % 2 == 0 { byte % 16 } else { byte / 16 }
+}
+
+/// Specification: element `column · R + row` of a unit's output holds the decoded value.
+///
+/// The value is the table entry of the scale of block `g` of row `row` of
+/// expert `e` and of the code of `column` in that block, for `unit = e · G + g`.
+pub(crate) open spec fn is_decoded<const W: usize>(
+    output: Seq<u8>,
+    blocks: Seq<u8>,
+    scales: Seq<u8>,
+    geometry: Mxfp4Geometry,
+    table: &Mxfp4Table<W>,
+    unit: int,
+    row: int,
+    column: int,
+) -> bool {
+    let expert = unit / (geometry.groups as int);
+    let group = unit % (geometry.groups as int);
+    let block = (expert * geometry.rows + row) * geometry.groups + group;
+    let slot = (column * geometry.rows + row) * W;
+    output.subrange(slot, slot + W)
+        == table.encoding_of(scales[block] as int, packed_code(blocks, block * 16, column))@
+}
+
+/// Once every unit is decoded, the output is the transposed tensor.
+///
+/// `unit` owns the bytes `[unit · 32 R · W, (unit + 1) · 32 R · W)`. The value of
+/// row `row` at decoded column `column` of expert `expert` then lies at element
+/// `(expert · 32 G + column) · R + row`, the offset `transposed_offset`, and is
+/// the table entry of its block's scale and its own code.
+pub(crate) proof fn lemma_decoded_units_form_the_tensor<const W: usize>(
+    output: Seq<u8>,
+    blocks: Seq<u8>,
+    scales: Seq<u8>,
+    geometry: Mxfp4Geometry,
+    table: &Mxfp4Table<W>,
+    expert: int,
+    column: int,
+    row: int,
+)
+    requires
+        describes(geometry),
+        W >= 1,
+        output.len() == geometry.experts * geometry.rows * geometry.columns * W,
+        0 <= expert < geometry.experts,
+        0 <= column < geometry.columns,
+        0 <= row < geometry.rows,
+        ({
+            let unit = expert * geometry.groups + column / 32;
+            let bytes = 32 * geometry.rows * W;
+            is_decoded(output.subrange(unit * bytes, unit * bytes + bytes), blocks, scales,
+                geometry, table, unit, row, column % 32)
+        }),
+    ensures
+        ({
+            let slot = ((expert * geometry.columns + column) * geometry.rows + row) * W;
+            let block = (expert * geometry.rows + row) * geometry.groups + column / 32;
+            &&& 0 <= slot && slot + W <= output.len()
+            &&& output.subrange(slot, slot + W)
+                == table.encoding_of(scales[block] as int, packed_code(blocks, block * 16, column % 32))@
+        }),
+{
+    let rows = geometry.rows as int;
+    let groups = geometry.groups as int;
+    let width = W as int;
+    let group = column / 32;
+    let inner = column % 32;
+    let unit = expert * groups + group;
+    let bytes = 32 * geometry.rows * W;
+    let element = inner * rows + row;
+    let slot = ((expert * geometry.columns + column) * geometry.rows + row) * W;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(unit, groups, expert, group);
+    lemma_element_in_unit(rows, row, inner, width);
+    assert(expert * groups + groups <= geometry.experts * groups) by (nonlinear_arith)
+        requires expert + 1 <= geometry.experts, groups >= 0;
+    assert(geometry.experts * groups * bytes == output.len()) by (nonlinear_arith)
+        requires
+            geometry.columns == 32 * groups,
+            bytes == 32 * geometry.rows * W,
+            output.len() == geometry.experts * geometry.rows * geometry.columns * W,
+    ;
+    assert(unit * bytes + bytes <= geometry.experts * groups * bytes) by (nonlinear_arith)
+        requires unit + 1 <= geometry.experts * groups, bytes >= 0;
+    assert(0 <= unit * bytes) by (nonlinear_arith)
+        requires unit == expert * groups + group, expert >= 0, groups >= 0, group >= 0, bytes >= 0;
+    assert(slot == unit * bytes + element * width) by (nonlinear_arith)
+        requires
+            slot == ((expert * geometry.columns + column) * geometry.rows + row) * W,
+            geometry.columns == 32 * groups,
+            column == 32 * group + inner,
+            unit == expert * groups + group,
+            bytes == 32 * geometry.rows * W,
+            element == inner * rows + row,
+            rows == geometry.rows,
+            width == W,
+    ;
+    assert(output.subrange(unit * bytes, unit * bytes + bytes)
+        .subrange(element * width, element * width + width) =~= output.subrange(slot, slot + W));
+}
+
+/// Specification: `after` is `before` with `value` at `[offset, offset + value.len())`.
+pub(crate) open spec fn is_written(
+    before: Seq<u8>,
+    after: Seq<u8>,
+    offset: int,
+    value: Seq<u8>,
+) -> bool {
+    &&& after.len() == before.len()
+    &&& after.subrange(offset, offset + value.len()) == value
+    &&& forall|index: int| 0 <= index < before.len()
+        && !(offset <= index < offset + value.len()) ==> after[index] == #[trigger] before[index]
+}
+
+/// Writing element `written` of `width` bytes leaves every other element alone.
+proof fn lemma_other_elements_survive(
+    before: Seq<u8>,
+    after: Seq<u8>,
+    written: int,
+    other: int,
+    width: int,
+    value: Seq<u8>,
+)
+    requires
+        width >= 1,
+        value.len() == width,
+        is_written(before, after, written * width, value),
+        0 <= other,
+        other * width + width <= before.len(),
+        other != written,
+    ensures
+        after.subrange(other * width, other * width + width)
+            == before.subrange(other * width, other * width + width),
+{
+    assert(other * width >= 0) by (nonlinear_arith) requires other >= 0, width >= 1;
+    if other < written {
+        assert(other * width + width <= written * width) by (nonlinear_arith)
+            requires other + 1 <= written, width >= 1;
+    } else {
+        assert(written * width + width <= other * width) by (nonlinear_arith)
+            requires written + 1 <= other, width >= 1;
+    }
+    assert(after.subrange(other * width, other * width + width)
+        =~= before.subrange(other * width, other * width + width));
+}
+
+/// Element `column · R + row` of a unit lies inside its `32 · R` elements of `width` bytes.
+proof fn lemma_element_in_unit(rows: int, row: int, column: int, width: int)
+    requires
+        0 <= row < rows,
+        0 <= column < 32,
+        width >= 1,
+    ensures
+        0 <= column * rows + row < 32 * rows,
+        0 <= (column * rows + row) * width,
+        (column * rows + row) * width + width <= 32 * rows * width,
+{
+    assert(0 <= column * rows + row < 32 * rows) by (nonlinear_arith)
+        requires 0 <= row < rows, 0 <= column < 32;
+    assert(0 <= (column * rows + row) * width) by (nonlinear_arith)
+        requires 0 <= column * rows + row, width >= 1;
+    assert((column * rows + row) * width + width <= 32 * rows * width) by (nonlinear_arith)
+        requires column * rows + row + 1 <= 32 * rows, width >= 1;
+}
+
+/// Writing the two codes of byte `byte_index` decodes two columns and keeps all earlier elements.
+proof fn lemma_two_columns_decoded<const W: usize>(
+    before: Seq<u8>,
+    between: Seq<u8>,
+    after: Seq<u8>,
+    blocks: Seq<u8>,
+    scales: Seq<u8>,
+    geometry: Mxfp4Geometry,
+    table: &Mxfp4Table<W>,
+    unit: int,
+    row: int,
+    byte_index: int,
+)
+    requires
+        describes(geometry),
+        W >= 1,
+        0 <= row < geometry.rows,
+        0 <= byte_index < 16,
+        before.len() == 32 * geometry.rows * W,
+        ({
+            let expert = unit / (geometry.groups as int);
+            let group = unit % (geometry.groups as int);
+            let block = (expert * geometry.rows + row) * geometry.groups + group;
+            let byte = blocks[block * 16 + byte_index] as int;
+            let scale = scales[block] as int;
+            &&& is_written(before, between, (2 * byte_index * geometry.rows + row) * W,
+                    table.encoding_of(scale, byte % 16)@)
+            &&& is_written(between, after, ((2 * byte_index + 1) * geometry.rows + row) * W,
+                    table.encoding_of(scale, byte / 16)@)
+        }),
+    ensures
+        after.len() == before.len(),
+        is_decoded(after, blocks, scales, geometry, table, unit, row, 2 * byte_index),
+        is_decoded(after, blocks, scales, geometry, table, unit, row, 2 * byte_index + 1),
+        forall|other: int, column: int|
+            0 <= other < geometry.rows && 0 <= column < 32
+                && (other != row || column < 2 * byte_index)
+                && is_decoded(before, blocks, scales, geometry, table, unit, other, column) ==>
+                #[trigger] is_decoded(after, blocks, scales, geometry, table, unit, other, column),
+{
+    let rows = geometry.rows as int;
+    let width = W as int;
+    let expert = unit / (geometry.groups as int);
+    let group = unit % (geometry.groups as int);
+    let block = (expert * geometry.rows + row) * geometry.groups + group;
+    let byte = blocks[block * 16 + byte_index] as int;
+    let scale = scales[block] as int;
+    let low = table.encoding_of(scale, byte % 16)@;
+    let high = table.encoding_of(scale, byte / 16)@;
+    let even = 2 * byte_index * rows + row;
+    let odd = (2 * byte_index + 1) * rows + row;
+    lemma_element_in_unit(rows, row, 2 * byte_index, width);
+    lemma_element_in_unit(rows, row, 2 * byte_index + 1, width);
+    assert(odd == even + rows) by (nonlinear_arith)
+        requires odd == (2 * byte_index + 1) * rows + row, even == 2 * byte_index * rows + row;
+    lemma_other_elements_survive(between, after, odd, even, width, high);
+    assert forall|other: int, column: int|
+        0 <= other < rows && 0 <= column < 32
+            && (other != row || column < 2 * byte_index)
+            && is_decoded(before, blocks, scales, geometry, table, unit, other, column) implies
+            #[trigger] is_decoded(after, blocks, scales, geometry, table, unit, other, column)
+    by {
+        let element = column * rows + other;
+        lemma_element_in_unit(rows, other, column, width);
+        if element == even {
+            lemma_value_slots_injective(rows, (column, other), (2 * byte_index, row));
+        }
+        if element == odd {
+            lemma_value_slots_injective(rows, (column, other), (2 * byte_index + 1, row));
+        }
+        lemma_other_elements_survive(before, between, even, element, width, low);
+        lemma_other_elements_survive(between, after, odd, element, width, high);
+    }
+}
+
+} // verus!
+
+/// Writes the bytes of one decoded value at byte `offset`.
+///
+/// Verified: `output[offset..offset + W]` then holds `value` and every other
+/// byte is unchanged.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        offset + W <= old(output).len(),
+    ensures
+        is_written(old(output)@, final(output)@, offset as int, value@),
+))]
+fn write_value<const W: usize>(output: &mut [u8], offset: usize, value: [u8; W]) {
+    output[offset..offset + W].copy_from_slice(&value);
+}
+
 /// Decodes unit `unit = e · G + g`: block `g` of every row of expert `e`.
 ///
 /// `output` is the unit's `[32, R]` slice of the transposed tensor: decoded
@@ -1097,6 +1473,24 @@ pub(crate) fn decode_transposed<const W: usize>(
 /// chunk. [`unit_value_bytes`] places the two values of byte `b` of row `r`
 /// at elements `2 b · R + r` and `(2 b + 1) · R + r`, proved in bounds and
 /// disjoint for `r < R`, which the row loop guarantees.
+///
+/// Verified: afterwards the unit's `32 · R` elements hold, for every row and
+/// column, the table entry of the row's scale and the column's packed code.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        describes(geometry),
+        W >= 1,
+        unit < geometry.experts * geometry.groups,
+        blocks.len() == geometry.experts * geometry.rows * geometry.groups * 16,
+        scales.len() == geometry.experts * geometry.rows * geometry.groups,
+        table.is_full(),
+        old(output).len() == 32 * geometry.rows * W,
+    ensures
+        final(output).len() == old(output).len(),
+        forall|row: int, column: int| 0 <= row < geometry.rows && 0 <= column < 32 ==>
+            #[trigger] is_decoded(final(output)@, blocks@, scales@, geometry, table, unit as int, row, column),
+))]
 fn decode_unit<const W: usize>(
     blocks: &[u8],
     scales: &[u8],
@@ -1107,16 +1501,91 @@ fn decode_unit<const W: usize>(
 ) {
     let (expert, group) = unit_coordinates(geometry, unit);
     let rows = geometry.rows;
-    for row in 0..rows {
-        let scale = scales[scale_offset(geometry, expert, row, group)];
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(1 <= rows * W && 32 * (rows * W) == 32 * rows * W) by (nonlinear_arith)
+            requires rows >= 1, W >= 1;
+        assert(geometry.experts * geometry.rows * geometry.columns
+            == 32 * (geometry.experts * geometry.rows * geometry.groups)) by (nonlinear_arith)
+            requires geometry.columns == 32 * geometry.groups;
+    }
+    let mut row: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            describes(geometry),
+            W >= 1,
+            rows == geometry.rows,
+            row <= rows,
+            expert < geometry.experts && group < geometry.groups,
+            expert == unit / geometry.groups && group == unit % geometry.groups,
+            blocks.len() == geometry.experts * geometry.rows * geometry.groups * 16,
+            scales.len() == geometry.experts * geometry.rows * geometry.groups,
+            table.is_full(),
+            output.len() == 32 * rows * W,
+            output.len() == old(output).len(),
+            forall|done: int, column: int| 0 <= done < row && 0 <= column < 32 ==>
+                #[trigger] is_decoded(output@, blocks@, scales@, geometry, table, unit as int, done, column),
+        decreases rows - row,
+    ))]
+    while row < rows {
+        let index = scale_offset(geometry, expert, row, group);
+        let scale = scales[index];
         let start = block_offset(geometry, expert, row, group);
-        for (byte_index, &byte) in blocks[start..start + BLOCK_BYTES].iter().enumerate() {
-            let (low, high) = fp4_codes(byte);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(geometry.experts * geometry.rows * geometry.columns
+                == 32 * (geometry.experts * geometry.rows * geometry.groups)) by (nonlinear_arith)
+                requires geometry.columns == 32 * geometry.groups;
+        }
+        let block = &blocks[start..start + BLOCK_BYTES];
+        let mut byte_index: usize = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                describes(geometry),
+                W >= 1,
+                rows == geometry.rows,
+                row < rows,
+                expert < geometry.experts && group < geometry.groups,
+                expert == unit / geometry.groups && group == unit % geometry.groups,
+                table.is_full(),
+                output.len() == 32 * rows * W,
+                output.len() == old(output).len(),
+                index == (expert * geometry.rows + row) * geometry.groups + group,
+                scale == scales@[index as int],
+                start == index * 16,
+                start + 16 <= blocks.len(),
+                block@ == blocks@.subrange(start as int, start + 16),
+                byte_index <= BLOCK_BYTES,
+                forall|done: int, column: int| 0 <= done < row && 0 <= column < 32 ==>
+                    #[trigger] is_decoded(output@, blocks@, scales@, geometry, table, unit as int, done, column),
+                forall|column: int| 0 <= column < 2 * byte_index ==>
+                    #[trigger] is_decoded(output@, blocks@, scales@, geometry, table, unit as int, row as int, column),
+            decreases BLOCK_BYTES - byte_index,
+        ))]
+        while byte_index < BLOCK_BYTES {
+            let (low, high) = fp4_codes(block[byte_index]);
             // Verified in-bounds, non-overlapping slots of columns `2 b` and `2 b + 1`.
             let (even, odd) = unit_value_bytes(rows, row, byte_index, W);
-            output[even..even + W].copy_from_slice(&table.get(scale, low));
-            output[odd..odd + W].copy_from_slice(&table.get(scale, high));
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost before = output@;
+            }
+            write_value(output, even, table.get(scale, low));
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost between = output@;
+            }
+            write_value(output, odd, table.get(scale, high));
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_two_columns_decoded(
+                    before, between, output@, blocks@, scales@, geometry, table,
+                    unit as int, row as int, byte_index as int,
+                );
+            }
+            byte_index += 1;
         }
+        row += 1;
     }
 }
 
