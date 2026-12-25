@@ -62,6 +62,18 @@ impl Verdict {
     }
 }
 
+/// One cycle of a generation.
+#[cfg(verus_keep_ghost)]
+#[verus_verify]
+pub struct Cycle {
+    /// What the drafter proposed.
+    pub proposals: Seq<u32>,
+    /// How verification ended.
+    pub outcome: SpeculativeOutcome,
+    /// What `speculative_commit` returned for this end.
+    pub commit: SpeculativeCommit,
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 
@@ -252,16 +264,6 @@ proof fn lemma_greedy_decoding_resumes(
         let token = choice((history + start) + rest);
         assert((start + rest).push(token) =~= start + rest.push(token));
     }
-}
-
-/// One cycle of a generation.
-pub struct Cycle {
-    /// What the drafter proposed.
-    pub proposals: Seq<u32>,
-    /// How verification ended.
-    pub outcome: SpeculativeOutcome,
-    /// What `speculative_commit` returned for this end.
-    pub commit: SpeculativeCommit,
 }
 
 /// Tokens that a generation publishes after `prompt`; every cycle reads what was published before.

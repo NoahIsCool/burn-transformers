@@ -211,6 +211,7 @@ fn rows_before_the_first_key_see_nothing() {
 /// A decode step sees the keys that its token's row of a full pass sees, if the cache still holds them.
 #[test]
 fn cached_steps_see_what_the_full_pass_sees() {
+    /// Length of the full pass.
     const TOKENS: usize = 9;
     for rule in rules_up_to(5) {
         let full = plan_positions(rule, true, false, TOKENS, TOKENS, 0).unwrap();

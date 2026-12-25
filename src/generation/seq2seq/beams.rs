@@ -205,6 +205,24 @@ pub(super) enum EncoderFault {
     ),
 }
 
+/// What a whole search planned: the plan of every step and the successors behind it.
+#[cfg(verus_keep_ghost)]
+#[verus_verify]
+pub(super) struct PlannedSearch {
+    /// Plan of each step.
+    pub(super) plans: Seq<StepPlan>,
+    /// Live successors of every source at each step.
+    pub(super) successors: Seq<Seq<Vec<Successor>>>,
+    /// Independent encoder rows.
+    pub(super) sources: int,
+    /// Beam width.
+    pub(super) beams: int,
+    /// PAD token of idle rows.
+    pub(super) pad: u32,
+    /// Whether the request supplies explicit positions.
+    pub(super) has_positions: bool,
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 
@@ -641,22 +659,6 @@ pub(super) proof fn lemma_cached_rows_hold_their_hypotheses(
     )[row] == cached[row] by {
         assert(row_is_planned(plan, row, beams, pad, successors));
     }
-}
-
-/// What a whole search planned: the plan of every step and the successors behind it.
-pub(super) struct PlannedSearch {
-    /// Plan of each step.
-    pub(super) plans: Seq<StepPlan>,
-    /// Live successors of every source at each step.
-    pub(super) successors: Seq<Seq<Vec<Successor>>>,
-    /// Independent encoder rows.
-    pub(super) sources: int,
-    /// Beam width.
-    pub(super) beams: int,
-    /// PAD token of idle rows.
-    pub(super) pad: u32,
-    /// Whether the request supplies explicit positions.
-    pub(super) has_positions: bool,
 }
 
 impl PlannedSearch {

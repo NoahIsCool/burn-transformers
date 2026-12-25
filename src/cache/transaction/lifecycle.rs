@@ -189,10 +189,9 @@ fn same_lengths(left: &[usize], right: &[usize]) -> bool {
     true
 }
 
-#[cfg(verus_keep_ghost)]
-verus! {
-
 /// The tokens of one ring bank, one entry of every list per batch row.
+#[cfg(verus_keep_ghost)]
+#[verus_verify]
 pub struct Bank<T> {
     /// Committed slots of each row's ring.
     pub rings: Seq<Seq<T>>,
@@ -201,6 +200,54 @@ pub struct Bank<T> {
     /// Proposals of the active transaction in the order they were appended.
     pub staged: Seq<Seq<T>>,
 }
+
+/// One accepted call on a bank, with the tokens, counts, and plans of its rows.
+#[cfg(verus_keep_ghost)]
+#[verus_verify]
+pub enum Step<T> {
+    /// Appends each row's chunk outside a transaction.
+    Append {
+        /// New tokens of each row.
+        chunks: Seq<Seq<T>>,
+        /// Their number per row, as the ledger receives it.
+        counts: Seq<usize>,
+        /// Ring writes of each row.
+        plans: Seq<RingWritePlan>,
+    },
+    /// Begins a transaction.
+    Begin,
+    /// Appends each row's chunk inside a transaction.
+    Propose {
+        /// Proposed tokens of each row.
+        chunks: Seq<Seq<T>>,
+        /// Their number per row, as the ledger receives it.
+        counts: Seq<usize>,
+    },
+    /// Keeps a prefix of each row's proposals and ends the transaction.
+    Commit {
+        /// Length of the prefix per row.
+        accepted: Seq<usize>,
+        /// Ring writes of each row's prefix.
+        plans: Seq<RingWritePlan>,
+    },
+    /// Drops all proposals and ends the transaction.
+    RollBack,
+    /// Shortens each row to a requested length.
+    Truncate {
+        /// Remaining length per row.
+        requested: Seq<usize>,
+    },
+    /// Gives each row the state of a source row.
+    Reorder {
+        /// Source row per row.
+        sources: Seq<usize>,
+    },
+    /// Empties every row.
+    Reset,
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
 
 impl<T> Bank<T> {
     /// Row `row` stores what the ledger says it stores.
@@ -625,49 +672,6 @@ pub(crate) proof fn lemma_reset_keeps_agreement<T>(
         assert(bank.row_agrees(before, row));
         assert(after.committed_view()[row] == 0);
     }
-}
-
-/// One accepted call on a bank, with the tokens, counts, and plans of its rows.
-pub enum Step<T> {
-    /// Appends each row's chunk outside a transaction.
-    Append {
-        /// New tokens of each row.
-        chunks: Seq<Seq<T>>,
-        /// Their number per row, as the ledger receives it.
-        counts: Seq<usize>,
-        /// Ring writes of each row.
-        plans: Seq<RingWritePlan>,
-    },
-    /// Begins a transaction.
-    Begin,
-    /// Appends each row's chunk inside a transaction.
-    Propose {
-        /// Proposed tokens of each row.
-        chunks: Seq<Seq<T>>,
-        /// Their number per row, as the ledger receives it.
-        counts: Seq<usize>,
-    },
-    /// Keeps a prefix of each row's proposals and ends the transaction.
-    Commit {
-        /// Length of the prefix per row.
-        accepted: Seq<usize>,
-        /// Ring writes of each row's prefix.
-        plans: Seq<RingWritePlan>,
-    },
-    /// Drops all proposals and ends the transaction.
-    RollBack,
-    /// Shortens each row to a requested length.
-    Truncate {
-        /// Remaining length per row.
-        requested: Seq<usize>,
-    },
-    /// Gives each row the state of a source row.
-    Reorder {
-        /// Source row per row.
-        sources: Seq<usize>,
-    },
-    /// Empties every row.
-    Reset,
 }
 
 impl<T> Step<T> {
