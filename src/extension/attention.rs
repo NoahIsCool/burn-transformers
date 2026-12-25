@@ -32,10 +32,11 @@
 //! its padding, so the joined axis is as long as the longest row, and slots beyond the
 //! end of a shorter one are zero and masked.
 //!
-//! The points of an attention are the same in both cases. Queries, keys, and values are
-//! emitted before the state stores them, so an edit is what every later token attends
-//! to. Scores and patterns are emitted in the scope of [`Hooks::with_keys`], through
-//! which hooks address a key by its token instead of by its slot.
+//! The points of an attention are the same in both cases. What each head reads, and the
+//! queries, keys, and values made of it, are emitted before the state stores them, so an
+//! edit is what every later token attends to. Scores and patterns are emitted in the
+//! scope of [`Hooks::with_keys`], through which hooks address a key by its token instead
+//! of by its slot.
 //!
 //! [`Hooks::with_keys`]: crate::intervention::Hooks::with_keys
 
@@ -339,7 +340,9 @@ impl<B: Backend> SequenceLayer for AttentionLayer<B> {
         step: &mut LayerStep<'_, '_, B>,
     ) -> Result<Tensor<B, 3>> {
         let points = step.layer().self_attention();
-        let projection = self.attention.project_self(hidden)?;
+        let projection = self
+            .attention
+            .project_self_with_hooks(hidden, points, step.hooks())?;
         let projection = self.rotate(projection, state.is_some(), step)?;
         let projection = projection.with_hooks(points, step.hooks())?;
         KeyValueState::join(state, projection, self.window, step)?.attend(&self.attention, step)

@@ -648,7 +648,7 @@ fn layouts_follow_composed_specifications() {
     assert_eq!(
         layout(1),
         BlockLayout {
-            output_norm: OutputNorm::AfterPoint,
+            output_norm: OutputNorm::BeforePoint,
             mlp: MlpForm::Plain,
             heads: HeadForm::Gated,
             ..base
@@ -666,20 +666,15 @@ fn layouts_follow_composed_specifications() {
     assert!(BlockLayout::from_spec(&spec, 3).is_err());
 
     // The specification resolves names layer by layer.
-    let post_norm = |layer| spec.published_site(PublishedSite::AttentionContribution(layer));
-    assert!(post_norm(0).is_ok());
-    assert!(
-        post_norm(1)
-            .unwrap_err()
-            .to_string()
-            .contains("before the output")
-    );
-    assert!(
-        post_norm(3)
-            .unwrap_err()
-            .to_string()
-            .contains("the model has 3")
-    );
+    let contribution = |layer| spec.published_site(PublishedSite::AttentionContribution(layer));
+    let module = |layer| spec.published_site(PublishedSite::AttentionModule(layer));
+    let refused = |site: Result<_>| site.map(|_: ActivationSite| ()).unwrap_err().to_string();
+    assert_eq!(contribution(0).unwrap(), module(0).unwrap());
+    assert!(contribution(1).is_ok());
+    assert!(refused(module(1)).contains("after the output"));
+    assert!(module(2).is_ok());
+    assert!(refused(contribution(2)).contains("before the output"));
+    assert!(refused(contribution(3)).contains("the model has 3"));
     let embedding = spec.published_site(PublishedSite::TokenEmbedding).unwrap();
     assert_eq!(embedding, Stack::Decoder.embedding().into());
     // A single layout stands for every layer.
