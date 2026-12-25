@@ -368,6 +368,27 @@ fn published_geometries_agree_with_exact_integer_arithmetic() {
     }
 }
 
+/// Tables too large for exact `f64` ratios still map every distance into the right part.
+///
+/// On 64-bit hosts `M / E` rounds to one here, so the logarithm divides by zero.
+#[test]
+fn geometries_beyond_exact_f64_ratios_give_valid_indices() {
+    let per_direction = 1_usize << (usize::BITS - 3);
+    let max_exact = per_direction / 2;
+    let causal = T5RelativePositionBuckets::new(per_direction, max_exact + 1, false)
+        .expect("valid geometry");
+    let bidirectional = T5RelativePositionBuckets::new(2 * per_direction, max_exact + 1, true)
+        .expect("valid geometry");
+    for distance in [max_exact, max_exact + 1, 2 * max_exact, usize::MAX] {
+        let shared = max_exact..per_direction;
+        assert!(shared.contains(&causal.bucket_for_positions(distance, 0)));
+        assert_eq!(causal.bucket_for_positions(0, distance), 0);
+        assert!(shared.contains(&bidirectional.bucket_for_positions(distance, 0)));
+        let future = bidirectional.bucket_for_positions(0, distance);
+        assert!(shared.contains(&(future - per_direction)));
+    }
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(128))]
 

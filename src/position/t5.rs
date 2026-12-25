@@ -337,9 +337,12 @@ impl T5RelativePositionBuckets {
     ///
     /// `E = B/2` is the exact-region size, `B` the per-direction bucket count,
     /// and `M > E` the saturation distance. [`logarithmic_region`] asks only
-    /// for distances `d >= E >= 1`, so both logarithms are finite, the second
-    /// is positive, and the quotient is not negative; the cast saturates on
-    /// overflow and [`combine_bucket`] clips it.
+    /// for distances `d >= E >= 1`. While `E < 2^53`, `M/E` stays above one
+    /// after rounding and `d/E` does not fall below one, so the quotient is
+    /// finite and not negative. A larger `E`, which no real table reaches, can
+    /// round `M/E` to one and make the quotient infinite or NaN. The cast
+    /// saturates and turns NaN into zero, and [`combine_bucket`] clips the
+    /// offset, so every configuration gets a valid table index.
     fn logarithmic_offset(self, distance: u64, region: LogarithmicRegion) -> usize {
         let distance_ratio = distance as f64 / region.max_exact as f64;
         let max_ratio = self.max_distance as f64 / region.max_exact as f64;

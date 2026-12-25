@@ -54,9 +54,10 @@
 //!   non-zero trained context; `RopeScaling::is_context_dependent`,
 //!   `RopeScaling::cached_context_limit`, and
 //!   `RopeScaling::leaves_trained_context` agree that dynamic NTK and LongRoPE
-//!   keep the trained frequencies exactly up to their trained context and that
-//!   every other policy keeps them always, so a cache whose length stays
-//!   within the limit never mixes keys of two frequency sets;
+//!   use the trained frequencies up to their trained context and select others
+//!   for every longer one, and that every other policy always uses the trained
+//!   ones, so a cache whose length stays within the limit never mixes keys of
+//!   two frequency sets;
 //! * `src/position/rope_scaling.rs`: `long_rope_frequency_count` accepts
 //!   exactly equal table lengths in `1..=MAX_LONG_ROPE_FREQUENCIES` (the bound
 //!   behind the inline-table slices); `LongRopeScaling::factors_for_context`

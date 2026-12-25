@@ -66,10 +66,11 @@
 //! exactly the width each scaling policy requires (dynamic NTK above two,
 //! LongRoPE one factor per pair, proportional RoPE the whole head);
 //! [`validate_original_context`] accepts exactly a non-zero trained context; and
-//! no context up to [`RopeScaling::cached_context_limit`] leaves the trained
-//! frequencies while every longer one does, so a cache may grow exactly to that
-//! limit without rotating its keys again. Floating-point validation (theta, factors, amplitudes, betas) is covered by
-//! the unit tests.
+//! every context up to [`RopeScaling::cached_context_limit`] uses the trained
+//! frequencies, while every longer one selects others (a stretched base or the
+//! long table), so a cache that stays within the limit never has to rotate its
+//! keys again. Floating-point validation (theta, factors, amplitudes, betas) is
+//! covered by the unit tests.
 
 use core::fmt;
 
@@ -463,7 +464,8 @@ impl RopeScaling {
     /// keys. `None` means the policy never invalidates cached keys.
     ///
     /// Verified: contexts up to the limit all use the trained frequencies, every
-    /// longer context leaves them, and without a limit none does.
+    /// longer context selects others (dynamic NTK a stretched base, LongRoPE the
+    /// long table), and without a limit every context uses the trained ones.
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(limit =>
         ensures
