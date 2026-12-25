@@ -178,3 +178,89 @@ fn plane_audit_tracks_the_largest_plane() {
     );
     assert_eq!(plane_audit::largest(), 30);
 }
+
+/// Marks the re-executed test binary that runs the unsigned default-integer child.
+const UNSIGNED_DEFAULT_CHILD: &str = "TRANSFORMERS_MASK_UNSIGNED_DEFAULT_CHILD";
+
+/// Masks stay causal, or fail with context, when the device's default integers are unsigned.
+///
+/// With more queries than keys the leading rows have negative positions, and
+/// Burn panicked when it converted their offset to the unsigned dtype.
+/// Default dtypes are per device, process-global, and settable only once, so
+/// the check runs in a fresh child process of this test binary.
+#[test]
+fn unsigned_default_integers_never_expose_later_keys() {
+    let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "attention::mask::tests::unsigned_default_integer_child",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(UNSIGNED_DEFAULT_CHILD, "1")
+        .output()
+        .expect("spawn child test process");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Child half of [`unsigned_default_integers_never_expose_later_keys`].
+#[test]
+#[ignore = "runs in a fresh process spawned by unsigned_default_integers_never_expose_later_keys"]
+fn unsigned_default_integer_child() {
+    use crate::attention::{AttentionConnectivity, MaskGeometry};
+
+    if std::env::var_os(UNSIGNED_DEFAULT_CHILD).is_none() {
+        return;
+    }
+    let device = Default::default();
+    burn::tensor::set_default_dtypes::<TestBackend>(
+        &device,
+        DType::F32,
+        burn::tensor::IntDType::U32,
+    )
+    .expect("fresh process has no tensors yet");
+    for queries in 1..=5 {
+        for keys in 1..=5 {
+            let plane = bottom_right_causal_plane::<TestBackend>(queries, keys, &device);
+            if queries > keys {
+                let error = plane.unwrap_err();
+                assert!(error.to_string().contains("attention.positions"), "{error}");
+                continue;
+            }
+            let expected = (0..queries)
+                .flat_map(|query| (0..keys).map(move |key| key > query + keys - queries))
+                .collect::<Vec<_>>();
+            assert_eq!(bools(plane.unwrap()), expected, "q={queries} k={keys}");
+        }
+    }
+    let geometry = MaskGeometry::new(1, 1, 3, 2);
+    let error = AttentionConnectivity::Global
+        .exclusion_mask::<TestBackend>(true, geometry, None, None, &device)
+        .unwrap_err();
+    assert!(error.to_string().contains("attention.positions"), "{error}");
+    // Ordinals subtract one from a running count, also in front of the first
+    // valid token, where the count is still zero.
+    let valid = [false, false, true, true, true];
+    let mask = TokenMask::new(Tensor::<TestBackend, 2, Bool>::from_bool(
+        [valid].into(),
+        &device,
+    ));
+    let window = AttentionConnectivity::SlidingWindow { window: 2 };
+    let geometry = MaskGeometry::new(1, 1, 5, 5);
+    let plane = window
+        .exclusion_mask(true, geometry, Some(&mask), Some(&mask), &device)
+        .unwrap()
+        .unwrap();
+    let expected = (0..5_usize)
+        .flat_map(|query| {
+            (0..5_usize)
+                .map(move |key| !valid[query] || !valid[key] || window.excludes(true, query, key))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(bools(plane), expected);
+}

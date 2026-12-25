@@ -501,7 +501,10 @@ code written against unreleased sources.
 - Attention: bottom-right causal alignment for non-square causal calls on
   autotuned CubeCL flash kernels; `i32` position wraparound in connectivity
   masks; sliding windows wider than the key span no longer exclude every key;
-  bounded attention validates its full masks.
+  bounded attention validates its full masks. A causal mask with more queries
+  than keys returns a configuration error on a device whose default integers
+  are unsigned; its leading rows have negative positions, and Burn panicked
+  while converting them.
 - Sampling thresholds are scaled by the realized probability total, so the
   selected index always has positive mass.
 - RoPE: YaRN's wide correction ranges follow Transformers' `d - 1` clamp;
