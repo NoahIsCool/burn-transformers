@@ -64,6 +64,8 @@ pub(crate) mod decoder_plan;
 #[cfg(test)]
 pub(crate) mod expert_conformance;
 #[cfg(test)]
+pub(crate) mod extension_conformance;
+#[cfg(test)]
 pub(crate) mod hook_conformance;
 pub(crate) mod input;
 pub(crate) mod load_audit;

@@ -90,6 +90,8 @@ use crate::models::{
 
 mod decode;
 mod sequence;
+#[cfg(test)]
+mod test_support;
 mod weights;
 
 pub use decode::Qwen3MoeDecodeState;

@@ -860,7 +860,7 @@ causal_registry! {
         config: Qwen3MoeConfig,
         state: Qwen3MoeDecodeState,
         experiments: supported,
-        cached_hooks: pending,
+        cached_hooks: supported,
     },
     // OpenAI gpt-oss sparse decoder with attention sinks and MXFP4 experts.
     GptOss {

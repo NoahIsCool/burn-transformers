@@ -454,3 +454,7 @@ fn cache_layout<B: Backend>(model: &Qwen3MoeForCausalLm<B>) -> Result<CacheLayou
 #[cfg(test)]
 #[path = "decode_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hooked_decode_tests.rs"]
+mod hooked_tests;
