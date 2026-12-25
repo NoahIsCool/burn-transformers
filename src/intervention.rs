@@ -160,6 +160,7 @@ mod engine;
 mod entry;
 mod layers;
 mod pass;
+mod progress;
 #[cfg(test)]
 pub(crate) mod random_actions;
 mod records;

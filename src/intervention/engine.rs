@@ -23,6 +23,9 @@
 //!    the model continues, as something downstream of the point does.
 //!
 //! Nothing happens for points that no action or layer requests.
+//!
+//! Which pass may begin, which actions it owes an activation, and whether results
+//! may be read afterwards is decided by the verified account in `progress.rs`.
 
 use std::{
     borrow::Cow,
@@ -42,6 +45,7 @@ use super::{
     emission::{AxisConversion, Emission, Frame},
     entry::{Action, CaptureState, Entry, range_text},
     layers::LayerGroup,
+    progress::{Progress, Refusal, open_progress},
     sequence::Sequence,
     window::{OPEN_END, is_due},
 };
@@ -130,20 +134,14 @@ static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
 
 /// State of the execution that registered actions currently belong to.
 struct Scope<B: Backend> {
-    /// Registration count fixed by preflight to detect mid-run additions.
-    registered: usize,
+    /// Which passes ran, what they owed the actions, and whether results may be read.
+    progress: Progress,
     /// The sequence that several passes process, or `None` for a single pass.
     sequence: Option<Sequence<B>>,
-    /// Whether a model pass is executing.
-    executing: bool,
-    /// Zero-based number of the executing pass, or of the next one.
-    pass: usize,
     /// Token layout of the executing pass; `None` when tensors have the input's own layout.
     layout: Option<PassLayout<B>>,
     /// Keys read by the executing attention of a cached pass.
     keys: Option<KeyAxis<B>>,
-    /// Whether a pass failed, after which the sequence cannot continue.
-    failed: bool,
 }
 
 /// Scoped, ordered activation actions. Create one collection per experiment run policy.
@@ -822,9 +820,6 @@ impl<B: Backend> Hooks<'_, B> {
         sequence.begin(&layout)?;
         let output = self.execute(Some(layout), forward)?;
         self.between_passes()?.advance(columns)?;
-        if let Some(scope) = &mut self.scope {
-            scope.pass += 1;
-        }
         Ok(output)
     }
 
@@ -1026,13 +1021,10 @@ impl<B: Backend> Hooks<'_, B> {
         }
         self.validity = validity;
         self.scope = Some(Scope {
-            registered: self.entries.len(),
+            progress: open_progress(self.entries.len(), sequence.is_some()),
             sequence,
-            executing: false,
-            pass: 0,
             layout: None,
             keys: None,
-            failed: false,
         });
         Ok(())
     }
@@ -1050,30 +1042,33 @@ impl<B: Backend> Hooks<'_, B> {
         let mut single = true;
         if let Some(scope) = &mut self.scope {
             single = scope.sequence.is_none();
-            scope.executing = true;
+            if let Some(refusal) = scope.progress.begin() {
+                return Err(refused(refusal));
+            }
             scope.layout = layout;
-            for entry in &mut self.entries {
-                entry.visited = false;
-                entry.expected = scope.holds(entry) && (single || entry.token.is_some());
+            for (action, entry) in self.entries.iter().enumerate() {
+                if scope.holds(entry) && (single || entry.token.is_some()) {
+                    scope.progress.expect(action);
+                }
             }
         }
         let result = forward(self).and_then(|output| {
             self.check_registration_count()?;
-            let missed = |entry: &&Entry<'_, B>| entry.expected && !entry.visited;
-            if let Some(entry) = self.entries.iter().find(missed) {
-                return Err(unvisited(&entry.point));
+            let progress = self.scope.as_ref().map(|scope| &scope.progress);
+            if let Some(missed) = progress.and_then(Progress::missed) {
+                return Err(unvisited(&self.entries[missed].point));
             }
             self.check_layers_ran()?;
             Ok(output)
         });
         self.mark_layers_served();
+        let mut counts = false;
         if let Some(scope) = &mut self.scope {
-            scope.executing = false;
+            counts = scope.progress.end(result.is_ok());
             scope.layout = None;
             scope.keys = None;
-            scope.failed |= result.is_err();
         }
-        if single && result.is_err() {
+        if single && !counts {
             self.abandon();
         }
         result
@@ -1097,14 +1092,14 @@ impl<B: Backend> Hooks<'_, B> {
         let Some(scope) = &self.scope else {
             return Ok(());
         };
-        if scope.failed {
+        if !scope.progress.is_complete() {
             return Err(Error::configuration(
                 "hooks.scope",
                 "a pass of this sequence failed; its results are incomplete",
             ));
         }
         let total = scope.sequence.as_ref().map(Sequence::offset);
-        for entry in &mut self.entries {
+        for (action, entry) in self.entries.iter_mut().enumerate() {
             let missed = total.and_then(|total| Some((total, entry.unreached(total)?)));
             if let Some((total, (axis, range))) = missed {
                 self.unreached.push(Unreached {
@@ -1123,7 +1118,7 @@ impl<B: Backend> Hooks<'_, B> {
             }
             // Every pass has checked the tokens of the sequence. A point of the
             // source needs only one pass that emits it.
-            if entry.token.is_none() && !entry.seen && scope.pass > 0 {
+            if entry.token.is_none() && scope.progress.was_left_out(action) {
                 return Err(unvisited(&entry.point));
             }
             let plan = total.map_or_else(JoinPlan::default, |total| entry.join_plan(total));
@@ -1161,7 +1156,7 @@ impl<B: Backend> Hooks<'_, B> {
         if self
             .scope
             .as_ref()
-            .is_some_and(|scope| self.entries.len() != scope.registered)
+            .is_some_and(|scope| self.entries.len() != scope.progress.actions())
         {
             Err(Error::configuration(
                 "hooks.scope",
@@ -1174,29 +1169,32 @@ impl<B: Backend> Hooks<'_, B> {
 
     /// Returns the open sequence, whose previous pass must have ended without failure.
     fn between_passes(&mut self) -> Result<&mut Sequence<B>> {
-        let reason = match &mut self.scope {
-            Some(Scope {
-                sequence: Some(sequence),
-                executing: false,
-                failed: false,
-                ..
-            }) => return Ok(sequence),
-            Some(scope) if scope.sequence.is_none() || scope.executing => {
-                "nested hook scopes are unsupported"
-            }
-            Some(_) => "an earlier pass of this sequence failed; start a new sequence",
-            None => {
-                "without a token there is no activation to act on; only a sequence processed inside Hooks::run_passes may contain such a pass"
-            }
+        let Some(scope) = &mut self.scope else {
+            return Err(Error::configuration(
+                "hooks.scope",
+                "without a token there is no activation to act on; only a sequence processed inside Hooks::run_passes may contain such a pass",
+            ));
         };
-        Err(Error::configuration("hooks.scope", reason))
+        match (&mut scope.sequence, scope.progress.refusal()) {
+            (Some(sequence), None) => Ok(sequence),
+            (_, refusal) => Err(refused(refusal.unwrap_or(Refusal::Nested))),
+        }
     }
+}
+
+/// Reports why the open scope cannot begin another pass.
+fn refused(refusal: Refusal) -> Error {
+    let reason = match refusal {
+        Refusal::Nested => "nested hook scopes are unsupported",
+        Refusal::Failed => "an earlier pass of this sequence failed; start a new sequence",
+    };
+    Error::configuration("hooks.scope", reason)
 }
 
 /// Returns the scope whose pass is running, the only place that may emit activations.
 fn executing<B: Backend>(scope: Option<&Scope<B>>) -> Result<&Scope<B>> {
     scope
-        .filter(|scope| scope.executing)
+        .filter(|scope| scope.progress.is_running())
         .ok_or_else(|| Error::configuration("hooks.scope", "emit activations inside Hooks::run"))
 }
 
@@ -1295,11 +1293,17 @@ impl<B: Backend> Hooks<'_, B> {
         for entry in &mut self.entries {
             if takes_part(entry) {
                 emission.apply(entry, constraint)?;
-                entry.visited = true;
-                entry.seen = true;
             }
         }
-        Ok(emission.stored)
+        let stored = emission.stored;
+        if let Some(scope) = &mut self.scope {
+            for (action, entry) in self.entries.iter().enumerate() {
+                if takes_part(entry) {
+                    scope.progress.visit(action);
+                }
+            }
+        }
+        Ok(stored)
     }
 
     /// Tell the shape of a point that this pass leaves out.
@@ -1453,7 +1457,7 @@ impl<B: Backend> Scope<B> {
         Frame {
             sequence: self.sequence.is_some(),
             offset: self.sequence.as_ref().map_or(0, Sequence::offset),
-            pass: self.pass,
+            pass: self.progress.finished(),
             columns: self.layout.as_ref().map_or(0, PassLayout::columns),
             tokens: None,
             keys: None,
