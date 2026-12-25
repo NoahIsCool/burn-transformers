@@ -1,4 +1,7 @@
-//! Tests of the calls of an extended model: which of them reach the added layers, and what they refuse.
+//! Tests of the calls of an extended model: which of them reach the added layers, what the
+//! layers receive, and what the calls refuse.
+
+use std::sync::{Arc, Mutex};
 
 use burn::{
     module::Module,
@@ -200,6 +203,216 @@ fn attentions_are_refused_where_a_layer_replaces_one() {
         .forward(input(tokens(), None, None), &with_attentions())
         .unwrap();
     assert_eq!(output.attentions.len(), 3);
+}
+
+// Padding.
+
+/// Inputs of a [`Recorder`], one flattened tensor per pass.
+type Inputs = Arc<Mutex<Vec<Vec<f32>>>>;
+
+/// Returns its input and keeps a copy.
+#[derive(Module, Debug)]
+struct Recorder<B: Backend> {
+    /// The inputs so far, shared by every copy of the layer.
+    #[module(skip)]
+    seen: Inputs,
+    /// Keeps the backend; the layer has no parameters.
+    backend: core::marker::PhantomData<B>,
+}
+
+impl<B: Backend> TokenLayer for Recorder<B> {
+    /// Any backend.
+    type Backend = B;
+
+    /// Records the states of the pass.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        _step: &mut LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let states = hidden.clone().into_data().to_vec().unwrap();
+        self.seen.lock().unwrap().push(states);
+        Ok(hidden)
+    }
+}
+
+/// Two rows of four columns: two tokens behind padding, and three in front of it.
+fn padded_text<B: Backend>() -> CausalLmInput<B> {
+    let device = Default::default();
+    let valid = [[false, false, true, true], [true, true, true, false]];
+    CausalLmInput {
+        token_mask: Some(crate::TokenMask::new(Tensor::from_data(valid, &device))),
+        ..CausalLmInput::new(Tensor::from_data([[0, 0, 8, 25], [12, 5, 30, 0]], &device))
+    }
+}
+
+/// Splits `[2, 4, 16]` states of [`padded_text`] into those of tokens and those of padding.
+fn tokens_and_padding(states: &[f32]) -> [Vec<f32>; 2] {
+    let real = [2, 3, 4, 5, 6];
+    let pick = |wanted: bool| {
+        let columns = states.chunks(WIDTH).enumerate();
+        let columns = columns.filter(|(column, _)| real.contains(column) == wanted);
+        columns.flat_map(|(_, states)| states.to_vec()).collect()
+    };
+    [pick(true), pick(false)]
+}
+
+/// A layer receives what the model computed, at padding too, unless something zeroed it.
+#[test]
+fn a_layer_receives_the_activation_as_the_model_computed_it() {
+    let place = Layer::decoder(1).mlp_output();
+    let seen = Inputs::default();
+    let mut model = ExtendedModel::new(tiny_model(LlamaVariant::Llama, 44));
+    let recorder = Recorder {
+        seen: Arc::clone(&seen),
+        backend: core::marker::PhantomData,
+    };
+    model.insert(place.clone(), recorder.clone()).unwrap();
+    let options = ForwardOptions::default();
+    let last = || {
+        let mut seen = seen.lock().unwrap();
+        let states = seen.pop().expect("the layer ran");
+        assert!(seen.is_empty(), "once per pass");
+        tokens_and_padding(&states)
+    };
+
+    model.forward(padded_text(), &options).unwrap();
+    let [tokens, padding] = last();
+    let states = padding.chunks(WIDTH);
+    assert!(
+        states
+            .map(|state| max_gap(state, &[0.0; WIDTH]))
+            .all(|gap| gap > 1e-4)
+    );
+    // A staged run hands over the same states, and so does a pass with an action behind.
+    let state = model.embed(padded_text()).unwrap();
+    model.run_layers(state, 0..model.num_layers()).unwrap();
+    let staged = last();
+    let mut hooks = Hooks::new();
+    hooks.capture(Layer::decoder(2).residual_pre());
+    model
+        .forward_with_hooks(padded_text(), &options, &mut hooks)
+        .unwrap();
+    for [other_tokens, other_padding] in [staged, last()] {
+        assert!(max_gap(&other_tokens, &tokens) < 1e-5);
+        assert!(max_gap(&other_padding, &padding) < 1e-5);
+    }
+
+    // An action at the place reads zero there, and the layer behind it does too.
+    hooks.capture(place.clone());
+    model
+        .forward_with_hooks(padded_text(), &options, &mut hooks)
+        .unwrap();
+    let read_first = last();
+    // So does a layer behind another one.
+    let mut first = ExtendedModel::new(model.model().clone());
+    first.insert(place.clone(), Identity::NEW).unwrap();
+    let mut second = ExtendedModel::new(first);
+    second.insert(place, recorder).unwrap();
+    second.forward(padded_text(), &options).unwrap();
+    for [other_tokens, other_padding] in [read_first, last()] {
+        assert!(max_gap(&other_tokens, &tokens) < 1e-5);
+        assert!(other_padding.iter().all(|&value| value == 0.0));
+    }
+}
+
+/// Gradients of a layer that divides by the length of its result.
+#[cfg(feature = "autodiff")]
+mod normalizing {
+    use burn::{backend::Autodiff, module::AutodiffModule};
+
+    use super::*;
+
+    /// The differentiable test backend.
+    type Ad = Autodiff<B>;
+
+    /// Adds the direction of `W h` to `h`.
+    #[derive(Module, Debug)]
+    struct Direction<B: Backend> {
+        /// The matrix `W`, `[16, 16]`.
+        weight: Param<Tensor<B, 2>>,
+        /// Least square of a length, if the layer guards it.
+        #[module(skip)]
+        least: Option<f64>,
+    }
+
+    impl<B: Backend> TokenLayer for Direction<B> {
+        /// Any backend.
+        type Backend = B;
+
+        /// Computes `h + h W / |h W|`.
+        fn forward(
+            &self,
+            hidden: Tensor<B, 3>,
+            _step: &mut LayerStep<'_, '_, B>,
+        ) -> Result<Tensor<B, 3>> {
+            let image = hidden.clone().matmul(self.weight.val().unsqueeze());
+            let squares = image.clone().powi_scalar(2).sum_dim(2);
+            let squares = match self.least {
+                Some(least) => squares.clamp_min(least),
+                None => squares,
+            };
+            Ok(hidden + image / squares.sqrt())
+        }
+    }
+
+    /// Returns the gradient of `W` for the mean square of the final states at real tokens.
+    ///
+    /// `states` runs the model over a padded batch and returns its final states.
+    fn gradient(
+        least: Option<f64>,
+        states: impl FnOnce(
+            &ExtendedModel<Ad, crate::models::llama::LlamaForCausalLm<Ad>, Direction<Ad>>,
+        ) -> Tensor<Ad, 3>,
+    ) -> Vec<f32> {
+        let model = tiny_model(LlamaVariant::Llama, 45);
+        let model = crate::models::llama::LlamaForCausalLm::<Ad>::from_inner(model).no_grad();
+        let mut model = ExtendedModel::new(model);
+        let layer = Direction {
+            weight: values(3, [WIDTH, WIDTH]),
+            least,
+        };
+        model
+            .insert(Layer::decoder(1).residual_post(), layer)
+            .unwrap();
+        let states = states(&model);
+        let real = padded_text::<Ad>().token_mask.unwrap().into_tensor();
+        let real = real.float().unsqueeze_dim::<3>(2);
+        let gradients = (states * real).powi_scalar(2).mean().backward();
+        let weight = model.layers()[0].weight.val();
+        let gradient = weight.grad(&gradients).expect("a gradient of the layer");
+        host(gradient)
+    }
+
+    /// Padding does not make a gradient infinite, and a staged run trains like a complete pass.
+    #[test]
+    fn a_padded_batch_trains_a_layer_that_normalizes() {
+        let options = ForwardOptions {
+            hidden_states: true,
+            ..ForwardOptions::default()
+        };
+        let complete = gradient(None, |model| {
+            let output = model.forward(padded_text(), &options).unwrap();
+            output.final_hidden_state.unwrap()
+        });
+        assert!(complete.iter().all(|value| value.is_finite()));
+        assert!(max_gap(&complete, &vec![0.0; complete.len()]) > 1e-6);
+        let staged = gradient(None, |model| {
+            let state = model.embed(padded_text()).unwrap();
+            let state = model.run_layers(state, 0..model.num_layers()).unwrap();
+            model.normalize(state).unwrap().hidden
+        });
+        assert!(max_gap(&complete, &staged) < 1e-6);
+
+        // An action at the layer's place makes padding zero. The advised bound helps there.
+        let guarded = gradient(Some(1e-12), |model| {
+            let mut hooks = Hooks::new();
+            hooks.capture(Layer::decoder(1).residual_post());
+            let output = model.forward_with_hooks(padded_text(), &options, &mut hooks);
+            output.unwrap().final_hidden_state.unwrap()
+        });
+        assert!(max_gap(&complete, &guarded) < 1e-6);
+    }
 }
 
 // Decode states.

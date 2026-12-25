@@ -151,7 +151,9 @@ pub struct Hooks<'a, B: Backend> {
     /// Registered actions in the exact order that execution must apply them.
     entries: Vec<Entry<'a, B>>,
     /// Execution-scoped validity masks, applied even when no action is registered.
-    validity: Vec<PointValidity<B>>,
+    ///
+    /// An added layer appends those of its own points while it runs.
+    pub(super) validity: Vec<PointValidity<B>>,
     /// The active execution scope, if any.
     scope: Option<Scope<B>>,
     /// Actions of the latest sequence whose selected columns were not all processed.
@@ -194,6 +196,18 @@ impl<'a, B: Backend> Hooks<'a, B> {
         self.entries
             .iter()
             .any(|entry| entry.point == point && self.is_active(entry))
+    }
+
+    /// Keeps the masks of those points that an action reads.
+    ///
+    /// Elsewhere the padding may hold what the model computed: nobody looks at it, and
+    /// an added layer receives its input as the model without hooks would pass it on.
+    pub(crate) fn requested_validity(
+        &self,
+        mut validity: Vec<PointValidity<B>>,
+    ) -> Vec<PointValidity<B>> {
+        validity.retain(|mask| self.is_requested(mask.point.clone()));
+        validity
     }
 
     /// Whether the executing pass holds any of the entry's selected columns.

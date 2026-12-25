@@ -29,12 +29,17 @@
 //! * A complete pass runs every layer exactly once.
 //! * A layer returns the shape and device it received; its result takes the
 //!   model's floating-point type and is zero wherever no token is.
+//! * What a layer receives at padding is whatever the model computed there. It is
+//!   zero only where an action read the activation first, or where another layer
+//!   returned it.
 //! * A layer is detached while it runs, so it never applies to its own points,
 //!   while actions and other layers do.
 
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend};
 
-use super::{Axis, Component, Hooks, Layer, Point, PointInfo, Stack};
+use super::{
+    Axis, Component, Hooks, Layer, Padding, Point, PointInfo, PointValidity, SourceAxes, Stack,
+};
 use crate::{
     Error, Result, TokenMask, architecture::tensor_bool_values, attention::valid_token_ordinals,
     experiment::ExecutionContext,
@@ -273,9 +278,12 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// Emits a point of the layer's own, so that hooks can observe and edit it.
     ///
     /// List the point in the layer's `activation_points`, and name it with
-    /// [`Layer::point`] or an accessor of [`Self::layer`]. Entries of padding
-    /// become zero, as at the built-in points, when the point has a batch and a
-    /// token axis.
+    /// [`Layer::point`] or an accessor of [`Self::layer`].
+    ///
+    /// Captures and edits see zero at padding, whatever `tensor` holds there, and
+    /// cannot change it. For that the point needs the axis [`Axis::Batch`] first
+    /// and then [`Axis::Token`], or [`Axis::Query`] and [`Axis::Key`], over the
+    /// tokens of the pass. Without a capture or an edit the tensor returns unchanged.
     ///
     /// # Errors
     ///
@@ -285,22 +293,23 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
         point: Point<D>,
         tensor: Tensor<B, D>,
     ) -> Result<Tensor<B, D>> {
-        let valid = self.valid.as_ref();
-        emit_masked(self.hooks, point, tensor, valid)
+        self.hooks.apply(point, tensor)
     }
 
     /// The hooks of the call, for shared operations that emit points themselves.
     ///
     /// Give such an operation the points of [`Self::layer`], for example
-    /// `step.layer().self_attention()`.
+    /// `step.layer().self_attention()`, and list them like the points of
+    /// [`Self::apply`]. Their padding then reads zero in the same way.
     pub fn hooks(&mut self) -> &mut Hooks<'h, B> {
         self.hooks
     }
 
     /// Which `[batch, token]` positions of the input hold a token; `None` when all do.
     ///
-    /// The others are padding. The library zeroes a layer's result there, so only
-    /// layers that combine several tokens need the mask.
+    /// The others are padding. Their states may hold anything, and the library zeroes
+    /// the layer's result there, so only layers that combine several tokens need the
+    /// mask.
     #[must_use]
     pub fn valid(&self) -> Option<&Tensor<B, 2, Bool>> {
         self.valid.as_ref()
@@ -387,42 +396,54 @@ pub(crate) fn convert<B: Backend>(tensor: Tensor<B, 3>, dtype: DType) -> Tensor<
     }
 }
 
-/// Emits a point after zeroing its padding, and keeps the padding zero after every edit.
-fn emit_masked<B: Backend, const D: usize>(
+/// Emits a layer's result, whose padding is zero and stays zero after every edit.
+fn emit_output<B: Backend>(
     hooks: &mut Hooks<'_, B>,
-    point: Point<D>,
-    tensor: Tensor<B, D>,
-    valid: Option<&Tensor<B, 2, Bool>>,
-) -> Result<Tensor<B, D>> {
-    let padding =
-        valid.and_then(|valid| padding_of(valid.clone(), &point.info.axes, tensor.dims()));
-    let Some(padding) = padding else {
-        return hooks.apply(point, tensor);
+    point: Point<3>,
+    output: Tensor<B, 3>,
+    valid: Option<Tensor<B, 2, Bool>>,
+) -> Result<Tensor<B, 3>> {
+    let Some(valid) = valid else {
+        return hooks.apply(point, output);
     };
-    let zeroed = tensor.mask_fill(padding.clone(), 0.0);
-    hooks.apply_constrained(point, zeroed, |edited| {
+    let padding = valid.bool_not().unsqueeze_dim::<3>(2).expand(output.dims());
+    let output = output.mask_fill(padding.clone(), 0.0);
+    hooks.apply_constrained(point, output, |edited| {
         Ok(edited.mask_fill(padding.clone(), 0.0))
     })
 }
 
-/// Expands `[batch, slot]` validity to the padding entries of a tensor with the given axes.
+/// Describes `point`, which a layer of `stack` emits, by the axes over the layer's own tokens.
 ///
-/// Returns `None` for a tensor that does not hold one entry per batch row and slot.
-fn padding_of<B: Backend, const D: usize>(
-    valid: Tensor<B, 2, Bool>,
-    axes: &[Axis],
-    dims: [usize; D],
-) -> Option<Tensor<B, D, Bool>> {
-    let [rows, slots] = valid.dims();
-    let batch = axes.iter().position(|axis| *axis == Axis::Batch)?;
-    let token = axes.iter().position(|axis| *axis == Axis::Token)?;
-    if batch > token || dims[batch] != rows || dims[token] != slots {
-        return None;
+/// Every token axis of the result indexes the text that the layer runs over:
+///
+/// ```text
+/// layer in the decoder   source: none   tokens, queries, and keys
+///                        source: keys   tokens and queries; the keys are the encoder's
+///                        source: all    nothing
+/// layer in the encoder   any            tokens, queries, and keys
+/// ```
+///
+/// Returns `None` for a point without such an axis, which has no padding.
+fn over_own_tokens(point: &PointInfo, stack: Stack) -> Option<PointInfo> {
+    let foreign = |axis: &Axis| match (stack, point.source) {
+        (Stack::Encoder, _) | (Stack::Decoder, SourceAxes::None) => false,
+        (Stack::Decoder, SourceAxes::Keys) => *axis == Axis::Key,
+        (Stack::Decoder, SourceAxes::All) => true,
+    };
+    let mut own = point.clone();
+    own.source = SourceAxes::None;
+    let mut tokens = false;
+    for axis in &mut own.axes {
+        if axis.follows_tokens() || *axis == Axis::Key {
+            if foreign(axis) {
+                *axis = Axis::Channel;
+            } else {
+                tokens = true;
+            }
+        }
     }
-    let mut shape = [1; D];
-    shape[batch] = rows;
-    shape[token] = slots;
-    Some(valid.bool_not().reshape(shape).expand(dims))
+    tokens.then_some(own)
 }
 
 // The engine's side.
@@ -662,7 +683,7 @@ impl<'a, B: Backend> Hooks<'a, B> {
                 Error::intervention_caused_by(&point.info.name, "the added layer failed", error)
             }
         })?;
-        emit_masked(self, point, output, valid.as_ref())
+        emit_output(self, point, output, valid)
     }
 
     /// Computes one detached layer and returns its checked result with the pass's validity.
@@ -691,6 +712,9 @@ impl<'a, B: Backend> Hooks<'a, B> {
                 format!("the activation {shape:?} does not hold one state per token of the pass"),
             ));
         }
+        let padding = self.padding_at(&slot.points, layer.stack(), valid.as_ref())?;
+        let declared = self.validity.len();
+        self.validity.extend(padding);
         let mut step = LayerStep {
             layer,
             // Reborrowing shortens the closure's lifetime to that of the step.
@@ -705,7 +729,9 @@ impl<'a, B: Backend> Hooks<'a, B> {
             device: device.clone(),
             hooks: self,
         };
-        let output = slot.runner.run(hidden, &mut step)?;
+        let output = slot.runner.run(hidden, &mut step);
+        self.validity.truncate(declared);
+        let output = output?;
         if output.dims() != shape || output.device() != device {
             return Err(Error::intervention(
                 name(),
@@ -716,6 +742,35 @@ impl<'a, B: Backend> Hooks<'a, B> {
             ));
         }
         Ok((convert(output, dtype), valid))
+    }
+
+    /// Describes the padding of the `points` that a layer of `stack` emits while it runs.
+    ///
+    /// The engine then zeroes them however the layer emits them, also inside a shared
+    /// operation that knows nothing about padding. As at the model's own points, only
+    /// what an action reads needs a mask. A cached pass over the decoder's text needs
+    /// none: its layout says which slots are padding.
+    fn padding_at(
+        &self,
+        points: &[PointInfo],
+        stack: Stack,
+        valid: Option<&Tensor<B, 2, Bool>>,
+    ) -> Result<Vec<PointValidity<B>>> {
+        let laid_out = stack == Stack::Decoder && self.executing_layout().is_some();
+        let Some(valid) = valid.filter(|_| !laid_out) else {
+            return Ok(Vec::new());
+        };
+        let padding = Padding::new(valid.clone());
+        points
+            .iter()
+            .filter(|point| self.is_requested((*point).clone()))
+            .filter_map(|point| Some((point, over_own_tokens(point, stack)?)))
+            .map(|(point, own)| {
+                let mut validity = padding.validity(own)?;
+                validity.point = point.clone();
+                Ok(validity)
+            })
+            .collect()
     }
 
     /// Returns which slots of the executing pass hold a token of `stack`, and its rows' tokens.

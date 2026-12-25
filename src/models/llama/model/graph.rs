@@ -278,8 +278,7 @@ pub(crate) trait DecoderBlock<B: Backend> {
 /// ```
 ///
 /// `attention.output` and `mlp.output` are the branches added to the
-/// residual stream, after any output norm. Every hidden-width point among
-/// them is listed in [`HIDDEN_POINTS`].
+/// residual stream, after any output norm.
 pub(crate) fn decoder_block_points(index: usize) -> Vec<PointInfo> {
     let layer = Layer::decoder(index);
     let mut points = vec![layer.residual_pre().info(), layer.attention_input().info()];
@@ -304,18 +303,6 @@ pub(crate) fn decoder_components(layers: usize) -> Vec<Component> {
 pub(crate) fn attention_patterns(layers: usize) -> impl Iterator<Item = Point<4>> {
     (0..layers).map(|index| Layer::decoder(index).self_attention().pattern())
 }
-
-/// Every `[batch, token, width]` point of a block listed by [`decoder_block_points`].
-pub(crate) const HIDDEN_POINTS: [fn(Layer) -> Point<3>; 8] = [
-    Layer::residual_pre,
-    Layer::attention_input,
-    Layer::attention_output,
-    Layer::mlp_input,
-    Layer::mlp_pre_activation,
-    Layer::mlp_activation,
-    Layer::mlp_output,
-    Layer::residual_post,
-];
 
 // The decoder.
 

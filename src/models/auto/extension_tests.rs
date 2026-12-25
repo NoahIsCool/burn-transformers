@@ -5,6 +5,8 @@
 //! them: wrapping changes nothing, an inserted layer computes what an edit computes,
 //! and a family that cannot run layers in cached passes says so before a prompt is read.
 
+use std::sync::{Arc, Mutex};
+
 use burn::module::{Module, ModuleDisplay};
 
 use super::*;
@@ -14,7 +16,7 @@ use crate::{
     extension::{ExtendedModel, LayerStep, TokenLayer},
     generate_causal,
     generation::generate_causal_with_hooks,
-    intervention::{Axis, Point},
+    intervention::{Axis, Point, PointInfo},
     models::{
         gpt_neox::{GptNeoXConfig, GptNeoXForCausalLm},
         gpt2::{Gpt2Config, Gpt2ForCausalLm},
@@ -497,4 +499,115 @@ fn layers_of_t5_see_the_text_of_their_own_stack() {
     });
     assert_eq!(encoder, [0.0, 1.0, 2.0, 1.0, 0.0, 0.0]);
     assert_eq!(decoder, [1.0, 2.0, 3.0, 1.0, 2.0, 0.0]);
+}
+
+// Padding.
+
+/// What a [`Witness`] saw of one pass: its input, and the points that need masks or actions.
+type Seen = (Vec<f32>, Vec<PointInfo>);
+
+/// Returns its input and notes what it saw.
+#[derive(Module, Debug)]
+struct Witness<B: Backend> {
+    /// The points of the model.
+    #[module(skip)]
+    catalog: Vec<PointInfo>,
+    /// One entry per pass, shared by every copy of the layer.
+    #[module(skip)]
+    seen: Arc<Mutex<Vec<Seen>>>,
+    /// Keeps the backend; the layer has no parameters.
+    backend: core::marker::PhantomData<B>,
+}
+
+impl<B: Backend> TokenLayer for Witness<B> {
+    /// Any backend.
+    type Backend = B;
+
+    /// Notes the states and the points.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        step: &mut LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let states = hidden.clone().into_data().to_vec().unwrap();
+        let catalog = self.catalog.iter().cloned();
+        let needed = catalog.filter(|point| step.hooks().needs_point(point.clone()));
+        let needed = needed.collect();
+        self.seen.lock().unwrap().push((states, needed));
+        Ok(hidden)
+    }
+}
+
+/// A model with a [`Witness`], and the notes of the latter.
+type Watched<M> = (
+    ExtendedModel<TestBackend, M, Witness<TestBackend>>,
+    Arc<Mutex<Vec<Seen>>>,
+);
+
+/// Puts a [`Witness`] after `place`.
+fn watched<M>(model: M, place: Point<3>) -> Watched<M>
+where
+    M: HookedModel<TestBackend> + Module<TestBackend> + ModuleDisplay,
+    M::Input: MaskedInput<TestBackend>,
+{
+    let seen = Arc::default();
+    let witness = Witness {
+        catalog: model.activation_points().unwrap(),
+        seen: Arc::clone(&seen),
+        backend: core::marker::PhantomData,
+    };
+    let mut model = ExtendedModel::new(model);
+    model.insert(place, witness).unwrap();
+    (model, seen)
+}
+
+/// A padded pass masks only what an action reads, and a layer gets what the model computed.
+#[test]
+fn padding_costs_nothing_without_an_action_in_any_family() {
+    let input = || {
+        padded(
+            [[0, 7, 8, 5], [12, 5, 0, 0]],
+            [[false, true, true, true], [true, true, false, false]],
+        )
+    };
+    let options = ForwardOptions::default();
+    let read = Layer::decoder(0).residual_pre();
+    let place = Layer::decoder(0).residual_post();
+    for (family, model) in families() {
+        let name = family.model_type();
+        let (model, seen) = watched(model, place.clone());
+        let last = || seen.lock().unwrap().pop().expect(name);
+        model.forward(input(), &options).unwrap();
+        let (complete, needed) = last();
+        assert_eq!(needed, [], "{name}");
+        // A staged run hands over the same states, those of padding included.
+        let state = model.embed(input()).unwrap();
+        model.run_layers(state, 0..1).unwrap();
+        let (staged, needed) = last();
+        assert_eq!(needed, [], "{name}");
+        let gap = crate::models::shared::test_support::max_gap(&complete, &staged);
+        assert!(gap < 1e-5, "{name}: {gap}");
+
+        let mut hooks = Hooks::new();
+        hooks.capture(&read);
+        model
+            .forward_with_hooks(input(), &options, &mut hooks)
+            .unwrap();
+        assert_eq!(last().1, [read.info()], "{name}");
+    }
+
+    let model = T5ForConditionalGeneration::init(tiny_t5(), &Default::default()).unwrap();
+    let (model, seen) = watched(AutoSeq2SeqLm::from(model), place);
+    let mut hooks = Hooks::new();
+    for expected in [vec![], vec![read.info()]] {
+        let input = Seq2SeqInput {
+            encoder: input(),
+            decoder: input(),
+        };
+        model
+            .forward_with_hooks(input, &options, &mut hooks)
+            .unwrap();
+        assert_eq!(seen.lock().unwrap().pop().expect("t5").1, expected);
+        hooks.capture(&read);
+    }
 }

@@ -41,7 +41,10 @@ pub trait TokenLayer: Module<<Self as TokenLayer>::Backend> + ModuleDisplay + 's
     /// Maps the `[batch, token, channel]` states at the layer's place to their replacement.
     ///
     /// The result has the same shape. Entries of padding (see [`LayerStep::valid`])
-    /// may hold anything; the library zeroes them afterwards.
+    /// may hold anything, in `hidden` as in the result, which the library zeroes there.
+    /// They may be zero too, and then the gradient of a norm is not a number, even
+    /// though nothing depends on the result. A layer that trains therefore keeps a norm
+    /// away from zero before it divides by it: `squares.clamp_min(1e-12).sqrt()`.
     ///
     /// # Errors
     ///
@@ -176,6 +179,10 @@ pub trait SequenceLayer:
     /// Rows may hold different numbers of tokens: [`LayerStep::valid`] says which
     /// entries are real, and a finished row has none, which must not change its
     /// state. When the pass fails, the library drops the changed state.
+    ///
+    /// The other entries are padding and may hold anything, zeros included. As in
+    /// [`TokenLayer::forward`], a layer that trains keeps a norm away from zero before
+    /// it divides by it.
     ///
     /// # Errors
     ///

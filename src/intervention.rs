@@ -151,6 +151,7 @@ pub(crate) use layers::{CallTokens, LayerGroup, LayerSlot, RunLayer, convert};
 pub use pass::{KeyAxis, PassLayout, Site};
 use selection::unit_range;
 pub use sequence::SequencePlan;
+pub(crate) use validity::Padding;
 pub use validity::PointValidity;
 use window::OPEN_END;
 
