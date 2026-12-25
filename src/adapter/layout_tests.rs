@@ -481,6 +481,50 @@ fn documented_module_names_exist() {
     }
 }
 
+/// Embeddings and norms are refused with the reason under every naming scheme.
+#[test]
+fn modules_without_a_projection_are_refused_with_the_reason() {
+    for (name, prefixes, modules) in [
+        (
+            "Gemma 3",
+            &["model.", "model.language_model.", "language_model.model."][..],
+            ["embed_tokens", "layers.1.self_attn.q_norm"],
+        ),
+        (
+            "Qwen3.5",
+            &["model.", "model.language_model."],
+            ["embed_tokens", "norm"],
+        ),
+        (
+            "Muse Glimmer",
+            &["model.", "model.language_model."],
+            ["embed_tokens", "norm"],
+        ),
+        ("GPT-2", &["", "transformer."], ["wte", "h.1.ln_2"]),
+        (
+            "Nemotron-H",
+            &["backbone.", "model."],
+            ["embeddings", "norm_f"],
+        ),
+        ("Qwen3-MoE", &["model."], ["embed_tokens", "norm"]),
+    ] {
+        let layout = family(name).targets().adapter_layout().unwrap();
+        for module in prefixes
+            .iter()
+            .flat_map(|prefix| modules.map(|module| format!("{prefix}{module}")))
+        {
+            let error = layout.resolve(&module).unwrap_err().to_string();
+            assert!(
+                error.contains(&module) && error.contains("the model has no projection for it"),
+                "{name}: {error}"
+            );
+        }
+        // Another prefix is only an unknown name.
+        let error = layout.resolve("other.embed_tokens").unwrap_err();
+        assert!(error.to_string().contains("no such module"), "{error}");
+    }
+}
+
 /// A vocabulary head that shares the embedding is refused with the reason.
 #[test]
 fn a_tied_head_is_refused_with_the_reason() {

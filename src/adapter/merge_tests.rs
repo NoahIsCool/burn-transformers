@@ -391,7 +391,7 @@ fn only_unique_attached_adapters_are_merged() {
     assert!(error.to_string().contains("two terms"), "{error}");
 }
 
-/// The parameter keeps its id, its mapper and whether it is trained.
+/// The parameter keeps its id and its mapper.
 #[test]
 fn a_merged_parameter_keeps_its_identity() {
     use burn::nn::{LinearConfig, LinearLayout};
@@ -401,17 +401,14 @@ fn a_merged_parameter_keeps_its_identity() {
         let linear = config.init::<B>(&device);
         // Materialize the lazy weight so that clones below share its values.
         let _ = linear.weight.val();
-        let mut model = Chain::new(vec![Projection::from(linear)]).no_grad();
+        let mut model = Chain::new(vec![Projection::from(linear)]);
         let names = model.adapter_layout().unwrap();
         model.attach(&full_set("a", &names, 2, 0.7, 0.0)).unwrap();
-        let (id, trainable) = (
-            model.layers[0].weight.id,
-            model.layers[0].weight.is_require_grad(),
-        );
+        let id = model.layers[0].weight.id;
         let expected = model.layers[0].effective_weight().unwrap();
         model.merge("a", BaseWeights::Discard).unwrap();
         let weight = &model.layers[0].weight;
-        assert_eq!((weight.id, weight.is_require_grad()), (id, trainable));
+        assert_eq!(weight.id, id);
         let deviation = (weight.val() - expected).abs().max().into_scalar();
         assert!(deviation <= 1e-6, "{deviation}");
         // Saving applies the layout's mapper; the record must still be transposed.
@@ -422,6 +419,62 @@ fn a_merged_parameter_keeps_its_identity() {
             [6, 5]
         };
         assert_eq!(saved, dims);
+    }
+}
+
+#[cfg(feature = "autodiff")]
+mod training {
+    //! What a merge keeps on the backend that trains.
+
+    use burn::{
+        backend::Autodiff,
+        nn::{LinearConfig, LinearLayout},
+    };
+
+    use super::*;
+
+    /// Differentiable CPU backend.
+    type Ad = Autodiff<B>;
+
+    /// Merges and unmerges in both ways; `check` sees the model after every step.
+    fn every_step(layer: Projection<Ad>, trainable: bool, check: impl Fn(&Projection<Ad>, &str)) {
+        for kept in [BaseWeights::Keep, BaseWeights::Discard] {
+            let mut model = Chain::new(vec![layer.clone()]);
+            if !trainable {
+                model = model.no_grad();
+            }
+            check(&model.layers[0], "before");
+            let names = model.adapter_layout().unwrap();
+            model.attach(&full_set("a", &names, 2, 0.7, 0.0)).unwrap();
+            let merged = model.merge("a", kept).unwrap();
+            check(&model.layers[0], "merged");
+            model.unmerge(&merged).unwrap();
+            check(&model.layers[0], "unmerged");
+        }
+    }
+
+    /// A trained weight stays trainable, and a frozen one frozen.
+    #[test]
+    fn a_merged_weight_is_trained_as_before() {
+        for trainable in [true, false] {
+            every_step(plain([6, 5], false), trainable, |layer, step| {
+                assert_eq!(layer.weight.is_require_grad(), trainable, "{step}");
+                assert_eq!(layer.weight.val().is_require_grad(), trainable, "{step}");
+            });
+        }
+    }
+
+    /// A weight stays in the order `[output, input]` where the loader keeps it.
+    #[test]
+    fn a_merged_weight_keeps_its_storage_order() {
+        for (layout, strides) in [(LinearLayout::Row, [5, 1]), (LinearLayout::Col, [1, 6])] {
+            let config = LinearConfig::new(6, 5).with_bias(false).with_layout(layout);
+            let layer = Projection::from(config.init::<Ad>(&Default::default()));
+            every_step(layer, true, |layer, step| {
+                let weight = layer.weight.val().inner().into_primitive().tensor();
+                assert_eq!(weight.layout().strides(), strides, "{step}");
+            });
+        }
     }
 }
 

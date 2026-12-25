@@ -363,6 +363,31 @@ fn run_causal<M: CausalLanguageModel<TestBackend>>(model: &M, token_ids: Tokens)
     Ok(model.forward(tokens(token_ids), &all_logits())?.logits)
 }
 
+/// Runs a causal model without a cache, and then its next-token head.
+///
+/// `head` predicts from the tokens `x_(t+1)` and the final hidden states `h_t`. Its
+/// logits follow those of the model along the sequence, so whatever a test compares, it
+/// compares for the head as well.
+fn run_with_head<M: CausalLanguageModel<TestBackend>>(
+    model: &M,
+    token_ids: Tokens,
+    head: impl Fn(&M, Tokens, Tensor<TestBackend, 3>) -> Result<Logits>,
+) -> Result<Logits> {
+    let options = ForwardOptions {
+        hidden_states: true,
+        ..all_logits()
+    };
+    let output = model.forward(tokens(token_ids.clone()), &options)?;
+    let hidden = output.final_hidden_state.expect("requested hidden states");
+    let pairs = token_ids.dims()[1] - 1;
+    let predicted = head(
+        model,
+        columns(&token_ids, 1, pairs),
+        hidden.narrow(1, 0, pairs),
+    )?;
+    Ok(Tensor::cat(vec![output.logits, predicted], 1))
+}
+
 /// Runs a causal model with a cache: a prompt, then one token at a time.
 fn decode_causal<M: CausalLanguageModel<TestBackend>>(
     model: &M,
@@ -448,6 +473,19 @@ macro_rules! checkpoint {
 fn causal<M>(
     name: &'static str,
     model: M,
+    checkpoint: (Option<Describe<M>>, Load<M>),
+) -> Box<dyn Family>
+where
+    M: CausalLanguageModel<TestBackend> + AdapterTargets<TestBackend> + 'static,
+{
+    causal_run_by(run_causal::<M>, name, model, checkpoint)
+}
+
+/// Wraps a causal model whose stateless pass is `run`.
+fn causal_run_by<M>(
+    run: fn(&M, Tokens) -> Result<Logits>,
+    name: &'static str,
+    model: M,
     (contract, load): (Option<Describe<M>>, Load<M>),
 ) -> Box<dyn Family>
 where
@@ -456,7 +494,7 @@ where
     loaded(Tiny {
         name,
         model,
-        run: run_causal::<M>,
+        run,
         decode: Some(decode_causal::<M>),
         contract,
         load,
@@ -493,7 +531,8 @@ pub(crate) fn families() -> Vec<Box<dyn Family>> {
         muse_glimmer(),
     ];
     families.extend(t5());
-    families.extend([custom_causal(), custom_seq2seq()]);
+    families.extend(custom_causal());
+    families.push(custom_seq2seq());
     families
 }
 
@@ -724,7 +763,7 @@ fn qwen3_moe() -> Box<dyn Family> {
     )
 }
 
-/// Qwen3.5 with one linear and one full attention layer.
+/// Qwen3.5 with one linear and one full attention layer and a next-token head.
 fn qwen3_5() -> Box<dyn Family> {
     let config = Qwen3_5TextConfig {
         vocab_size: 32,
@@ -745,10 +784,19 @@ fn qwen3_5() -> Box<dyn Family> {
         linear_value_head_dim: 5,
         linear_num_key_heads: 2,
         linear_num_value_heads: 2,
-        mtp_num_hidden_layers: 0,
+        mtp_num_hidden_layers: 1,
         ..Qwen3_5TextConfig::default()
     };
-    causal(
+    let run = |model: &Qwen3_5ForCausalLm<TestBackend>, token_ids| {
+        run_with_head(model, token_ids, |model, token_ids, hidden| {
+            let [batch, sequence] = token_ids.dims();
+            let positions = Tensor::arange(0..sequence as i64, &token_ids.device());
+            let positions = positions.reshape([1, sequence]).expand([batch, sequence]);
+            Ok(model.forward_mtp(token_ids, hidden, positions, 0)?.logits)
+        })
+    };
+    causal_run_by(
+        run,
         "Qwen3.5",
         Qwen3_5ForCausalLm::init(config, &Default::default()).expect("tiny Qwen3.5"),
         checkpoint!(
@@ -757,7 +805,7 @@ fn qwen3_5() -> Box<dyn Family> {
                 .config()
                 .checkpoint_contract(Qwen3_5CheckpointOptions {
                     source: Qwen3_5CheckpointSource::TextOnly,
-                    include_mtp: false,
+                    include_mtp: true,
                 })
                 .expect("contract")
         ),
@@ -798,7 +846,15 @@ fn nemotron_h() -> Box<dyn Family> {
         num_nextn_predict_layers: 1,
         ..NemotronHConfig::default()
     };
-    causal(
+    let run = |model: &NemotronHForCausalLm<TestBackend>, token_ids| {
+        run_with_head(
+            model,
+            token_ids,
+            NemotronHForCausalLm::predict_next_token_logits,
+        )
+    };
+    causal_run_by(
+        run,
         "Nemotron-H",
         NemotronHForCausalLm::init(config, &Default::default()).expect("tiny Nemotron-H"),
         checkpoint!(
@@ -962,9 +1018,12 @@ fn experts(shared_expert_gate: bool) -> MixtureOfExpertsSpec {
     }
 }
 
-/// A custom decoder with every mixer and every feed-forward layer.
-fn custom_causal() -> Box<dyn Family> {
-    let spec = stack(vec![
+/// Two custom decoders that together have every mixer and every feed-forward layer.
+///
+/// Mamba-2 has a model of its own. It always scans 256 tokens, which takes more time than
+/// everything else together.
+fn custom_causal() -> [Box<dyn Family>; 2] {
+    let layers = vec![
         block(
             MixerSpec::Attention(attention(rotary(6))),
             FeedForwardSpec::Dense(DENSE),
@@ -1011,31 +1070,37 @@ fn custom_causal() -> Box<dyn Family> {
                 up_offset: 0.0,
             }),
         ),
-        block(
-            MixerSpec::Mamba2(Mamba2Spec {
-                heads: 4,
-                head_dim: 4,
-                state_dim: 3,
-                convolution_kernel: 3,
-                group_size: 2,
-            }),
-            FeedForwardSpec::ClampedMixtureOfExperts {
-                experts: experts(false),
-                limit: 7.0,
-                alpha: 1.702,
-                up_offset: 1.0,
-            },
-        ),
-    ]);
-    let model = ModularCausalLm::init(spec, &Default::default()).expect("tiny custom decoder");
-    Box::new(Tiny {
-        name: "custom decoder",
-        model: deterministic_parameters(model, 7),
-        run: run_causal,
-        decode: Some(decode_causal),
-        contract: None,
-        load: |_, _| panic!("custom models have no foreign checkpoint"),
-    })
+    ];
+    let recurrent = vec![block(
+        MixerSpec::Mamba2(Mamba2Spec {
+            heads: 4,
+            head_dim: 4,
+            state_dim: 3,
+            convolution_kernel: 3,
+            group_size: 2,
+        }),
+        FeedForwardSpec::ClampedMixtureOfExperts {
+            experts: experts(false),
+            limit: 7.0,
+            alpha: 1.702,
+            up_offset: 1.0,
+        },
+    )];
+    let model = |name, layers| -> Box<dyn Family> {
+        let model = ModularCausalLm::init(stack(layers), &Default::default()).expect(name);
+        Box::new(Tiny {
+            name,
+            model: deterministic_parameters(model, 7),
+            run: run_causal,
+            decode: Some(decode_causal),
+            contract: None,
+            load: |_, _| panic!("custom models have no foreign checkpoint"),
+        })
+    };
+    [
+        model("custom decoder", layers),
+        model("custom Mamba-2 decoder", recurrent),
+    ]
 }
 
 /// A custom encoder-decoder with cross-attention.
