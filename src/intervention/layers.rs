@@ -34,6 +34,8 @@
 //!   returned it.
 //! * A layer is detached while it runs, so it never applies to its own points,
 //!   while actions and other layers do.
+//! * A pass whose layer met an error in the computation it wraps fails, whatever
+//!   the layer returns, so that a cache never keeps a pass that was half computed.
 
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend};
 
@@ -203,7 +205,9 @@ type Original<'s, 'h, B> = dyn FnMut(Tensor<B, 3>, &mut Hooks<'h, B>) -> Result<
 /// One pass of an added layer: its address, its tokens, and the computation it wraps.
 ///
 /// The library passes it to [`TokenLayer::forward`](crate::extension::TokenLayer::forward)
-/// and [`SequenceLayer::forward`](crate::extension::SequenceLayer::forward).
+/// and [`SequenceLayer::forward`](crate::extension::SequenceLayer::forward). When
+/// [`Self::original`] or [`Self::apply`] returns an error, the pass fails, even if the
+/// layer goes on and returns a result.
 pub struct LayerStep<'s, 'h, B: Backend> {
     /// Address of the running layer.
     layer: Layer,
@@ -221,6 +225,8 @@ pub struct LayerStep<'s, 'h, B: Backend> {
     rows: Option<Vec<RowTokens>>,
     /// Device of the activation.
     device: B::Device,
+    /// The first error that the layer met, in words.
+    failure: Option<String>,
 }
 
 /// Tokens of one row around a cached pass.
@@ -251,8 +257,24 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// # Errors
     ///
     /// Returns [`Error::Intervention`] when the layer wraps no computation, already
-    /// ran it, or passes another shape, and the errors of the computation.
+    /// ran it, or passes another shape, and the errors of the computation. The pass
+    /// then fails and leaves a decode state as it was: a layer that catches the error
+    /// cannot finish the pass without the computation.
     pub fn original(&mut self, input: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+        let output = self.run_original(input);
+        self.noting(output)
+    }
+
+    /// Keeps the first error, which fails the pass even if the layer drops it.
+    fn noting<T>(&mut self, result: Result<T>) -> Result<T> {
+        if let Err(error) = &result {
+            self.failure.get_or_insert_with(|| error.to_string());
+        }
+        result
+    }
+
+    /// Runs the wrapped computation in the model's floating-point type.
+    fn run_original(&mut self, input: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
         let name = || self.layer.output().info.name;
         let Some(original) = &mut self.original else {
             return Err(Error::intervention(
@@ -293,7 +315,8 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
         point: Point<D>,
         tensor: Tensor<B, D>,
     ) -> Result<Tensor<B, D>> {
-        self.hooks.apply(point, tensor)
+        let result = self.hooks.apply(point, tensor);
+        self.noting(result)
     }
 
     /// The hooks of the call, for shared operations that emit points themselves.
@@ -727,11 +750,19 @@ impl<'a, B: Backend> Hooks<'a, B> {
             valid: valid.clone(),
             rows,
             device: device.clone(),
+            failure: None,
             hooks: self,
         };
         let output = slot.runner.run(hidden, &mut step);
+        let failure = step.failure.take();
         self.validity.truncate(declared);
         let output = output?;
+        if let Some(failure) = failure {
+            return Err(Error::intervention(
+                name(),
+                format!("the layer went on after an error, which the pass cannot: {failure}"),
+            ));
+        }
         if output.dims() != shape || output.device() != device {
             return Err(Error::intervention(
                 name(),

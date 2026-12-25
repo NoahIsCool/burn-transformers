@@ -417,6 +417,68 @@ mod normalizing {
 
 // Decode states.
 
+/// Runs the computation that it wraps, and returns its input when that fails.
+#[derive(Module, Debug)]
+struct Fallback<B: Backend> {
+    /// Keeps the backend; the layer has no parameters.
+    backend: core::marker::PhantomData<B>,
+}
+
+impl<B: Backend> TokenLayer for Fallback<B> {
+    /// Any backend.
+    type Backend = B;
+
+    /// Hides an error of the original computation.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        step: &mut LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        Ok(step.original(hidden.clone()).unwrap_or(hidden))
+    }
+}
+
+/// A pass that failed inside a wrapped computation changes no decode state, whatever the wrapper does.
+#[test]
+fn a_wrapper_cannot_hide_a_failed_attention() {
+    let layer = Layer::decoder(1);
+    let original = tiny_model(LlamaVariant::Llama, 46);
+    let mut model = ExtendedModel::new(original.clone());
+    let fallback = Fallback {
+        backend: core::marker::PhantomData,
+    };
+    model.wrap(layer.attention(), fallback).unwrap();
+    let options = ForwardOptions::default();
+    let cache = CacheConfig::new(2, 8).unwrap();
+    let mut state = model
+        .new_decode_state_for(cache, &Default::default())
+        .unwrap();
+    let step = || DecodeInput::new(ints([[4], [6]]));
+    model
+        .prefill(input(tokens(), None, None), &mut state, &options)
+        .unwrap();
+
+    let mut failing = Hooks::new();
+    failing.try_edit(layer.self_attention().key(), |_| {
+        Err(Error::Generation("no such head".into()))
+    });
+    let results = [
+        model.forward_with_hooks(input(tokens(), None, None), &options, &mut failing),
+        model.decode_with_hooks(step(), &mut state, &options, &mut failing),
+    ];
+    for result in results {
+        let refused = error(result);
+        assert!(refused.contains("no such head"), "{refused}");
+    }
+    assert_eq!(state.lengths(), [4, 4]);
+
+    // The same step without the failing edit continues as if nothing had happened.
+    let continued = model.decode(step(), &mut state, &options).unwrap();
+    let text = input(ints([[3, 17, 8, 25, 4], [12, 5, 30, 9, 6]]), None, None);
+    let complete = original.forward(text, &options).unwrap();
+    assert!(max_gap(&host(continued.logits), &host(complete.logits)) < 1e-5);
+}
+
 /// A state works only with the layers it was allocated for, also with none.
 #[test]
 fn a_state_of_other_layers_is_refused_by_every_call() {

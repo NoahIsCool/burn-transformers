@@ -742,6 +742,55 @@ fn places_must_be_reached_exactly_once() {
     assert!(error.contains("twice in one pass"), "{error}");
 }
 
+/// A layer that drops an error and returns a result fails the pass with the error's words.
+#[test]
+fn a_layer_cannot_hide_an_error() {
+    /// Runs the block, whose feed-forward cannot be computed, with `layer` in place.
+    fn run_broken(layer: LayerSlot<Cpu>, hooks: &mut Hooks<'_, Cpu>) -> Result<Tensor<Cpu, 3>> {
+        hooks.with_layers(group(vec![layer]), |hooks| {
+            hooks.run(catalog(), |hooks| {
+                let input = hooks.apply(BLOCK.mlp_input(), ones([1, 2, 1]))?;
+                let output = hooks.around(BLOCK.mlp(), input, |_, _| {
+                    Err(Error::Cache("the ring is torn".into()))
+                })?;
+                hooks.apply(BLOCK.mlp_output(), output)
+            })
+        })
+    }
+    let wrapper = slot(added(0), Place::Wrapping(BLOCK.mlp()), |hidden, step| {
+        let output = step.original(hidden.clone());
+        assert!(output.is_err());
+        // The second error does not replace the first one.
+        assert!(step.original(hidden.clone()).is_err());
+        Ok(output.unwrap_or(hidden))
+    });
+    let failed = run_broken(wrapper, &mut Hooks::new());
+    assert!(matches!(&failed, Err(Error::Intervention { .. })));
+    let error = message(failed);
+    for part in [
+        "decoder.added.0",
+        "went on after an error",
+        "the ring is torn",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+
+    // An error of an action at one of the layer's points is not lost either.
+    let emits = slot(added(0), after(BLOCK.mlp_input()), |hidden, step| {
+        let latent = step.apply(latents(step.layer()), hidden.clone());
+        Ok(latent.unwrap_or(hidden))
+    });
+    let mut hooks = Hooks::new();
+    hooks.try_edit(latents(added(0)), |_| {
+        Err(Error::Generation("no such feature".into()))
+    });
+    let error = message(run(group(vec![emits]), ones([1, 2, 1]), &mut hooks));
+    assert!(error.contains("no such feature"), "{error}");
+    // The next pass starts without it.
+    let steady = slot(added(0), after(BLOCK.mlp_input()), |hidden, _| Ok(hidden));
+    assert!(run(group(vec![steady]), ones([1, 2, 1]), &mut Hooks::new()).is_ok());
+}
+
 /// An activation without one state per token cannot serve a layer of a padded call.
 #[test]
 fn activations_must_hold_one_state_per_token() {
