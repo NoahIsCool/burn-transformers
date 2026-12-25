@@ -107,7 +107,7 @@ use burn::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, Result, architecture::TokenMask, delta_net::softplus, division::ceil_div_usize,
+    Error, Result, architecture::TokenMask, delta_net::softplus, division::ceil_div_usize, layout,
     operations, projection::Projection,
 };
 
@@ -1173,8 +1173,9 @@ fn zero_invalid<B: Backend>(
 ) -> Tensor<B, 3> {
     match invalid {
         Some(invalid) => {
+            let invalid = layout::insert_axis::<_, 2, 3, _>(invalid.clone(), 2);
             let shape = values.dims();
-            values.mask_fill(invalid.clone().unsqueeze_dim::<3>(2).expand(shape), 0.0)
+            values.mask_fill(invalid.expand(shape), 0.0)
         }
         None => values,
     }
@@ -1262,9 +1263,8 @@ fn recurrent_scan_with<B: Backend>(
         let b_t = heads_from_groups(b.clone().narrow(1, token, 1).squeeze_dim::<3>(1), heads);
         let c_t = heads_from_groups(c.clone().narrow(1, token, 1).squeeze_dim::<3>(1), heads);
         let dt_t = dt.clone().narrow(1, token, 1).squeeze_dim::<2>(1);
-        let decay = (dt_t.clone().cast(DType::F32) * a.clone())
-            .exp()
-            .reshape([batch, heads, 1, 1]);
+        let decay = (dt_t.clone().cast(DType::F32) * a.clone()).exp();
+        let decay = layout::reshape(decay, [batch, heads, 1, 1]);
         let update = input_update(dt_t, b_t, x_t.clone(), outer_product_as_matmul);
         let next_state = state * decay + update.cast(DType::F32);
 
@@ -1331,12 +1331,12 @@ fn input_update<B: Backend>(
     let state_size = b_t.dims()[2];
     if outer_product_as_matmul {
         let discretized_b =
-            (dt_t.reshape([batch, heads, 1]) * b_t).reshape([batch * heads, 1, state_size]);
+            (layout::insert_axis(dt_t, 2) * b_t).reshape([batch * heads, 1, state_size]);
         x_t.reshape([batch * heads, head_dim, 1])
             .matmul(discretized_b)
             .reshape([batch, heads, head_dim, state_size])
     } else {
-        let discretized_b = dt_t.reshape([batch, heads, 1, 1]) * b_t.unsqueeze_dim::<4>(2);
+        let discretized_b = layout::reshape(dt_t, [batch, heads, 1, 1]) * b_t.unsqueeze_dim::<4>(2);
         discretized_b * x_t.unsqueeze_dim::<4>(3)
     }
 }
@@ -1424,17 +1424,23 @@ pub(crate) fn chunked_scan_with_budget<B: Backend>(
     } in blocks
     {
         let operands = BlockOperands {
-            x: pad_time(x.clone().narrow(2, start, width), padding)
-                .reshape([batch, heads, count, chunk_size, head_dim]),
+            x: layout::reshape(
+                pad_time(x.clone().narrow(2, start, width), padding),
+                [batch, heads, count, chunk_size, head_dim],
+            ),
             dt: pad_time(
-                dt.clone().narrow(2, start, width).unsqueeze_dim::<4>(3),
+                layout::insert_axis(dt.clone().narrow(2, start, width), 3),
                 padding,
             )
             .reshape([batch, heads, count, chunk_size]),
-            b: pad_time(b.clone().narrow(2, start, width), padding)
-                .reshape([batch, groups, count, chunk_size, state_size]),
-            c: pad_time(c.clone().narrow(2, start, width), padding)
-                .reshape([batch, groups, count, chunk_size, state_size]),
+            b: layout::reshape(
+                pad_time(b.clone().narrow(2, start, width), padding),
+                [batch, groups, count, chunk_size, state_size],
+            ),
+            c: layout::reshape(
+                pad_time(c.clone().narrow(2, start, width), padding),
+                [batch, groups, count, chunk_size, state_size],
+            ),
         };
         let x_block = operands.x.clone();
         let (output, next) = scan_block(operands, a.clone(), state, &masks)?;
@@ -1512,13 +1518,14 @@ fn scan_block<B: Backend>(
     let weighted = (transitions.reshape([batch, groups, per_group, chunks, width, width])
         * content.unsqueeze_dim::<6>(2))
     .reshape([batch, heads, chunks, width, width]);
-    let input = x * dt.unsqueeze_dim::<5>(4);
+    // Every tensor below that gains an axis ends in the chunk width, which can be one.
+    let input = x * layout::insert_axis::<_, 4, 5, _>(dt, 4);
     let diagonal = weighted.matmul(input.clone());
 
     // Chunk-local states from zero: [b, h, c, p, n].
     let totals = cumulative.clone().narrow(3, width - 1, 1);
     let to_end = (totals.clone() - cumulative.clone()).exp();
-    let local = (input * to_end.unsqueeze_dim::<5>(4))
+    let local = (input * layout::insert_axis::<_, 4, 5, _>(to_end, 4))
         .reshape([batch, groups, per_group, chunks, width, head_dim])
         .swap_dims(4, 5)
         .matmul(b.unsqueeze_dim::<6>(2))
@@ -1553,10 +1560,10 @@ fn scan_block<B: Backend>(
 
     // Outputs carried from each chunk's entry state: [b, h, c, l, p].
     let off_diagonal = entry
-        .matmul(c.swap_dims(3, 4).unsqueeze_dim::<6>(2))
+        .matmul(layout::insert_axis(c.swap_dims(3, 4), 2))
         .reshape([batch, heads, chunks, head_dim, width])
         .swap_dims(3, 4)
-        * cumulative.exp().unsqueeze_dim::<5>(4);
+        * layout::insert_axis::<_, 4, 5, _>(cumulative.exp(), 4);
     Ok((diagonal + off_diagonal, terminal))
 }
 
@@ -1644,15 +1651,18 @@ impl<B: Backend> SegmentMasks<B> {
         };
         if !flattened {
             let square = [1, 1, 1, width, width];
-            let terms = log_decay.unsqueeze_dim::<5>(4) * table(&self.inside).reshape(square);
+            let terms = layout::insert_axis::<_, 4, 5, _>(log_decay, 4)
+                * table(&self.inside).reshape(square);
             return (terms.cumsum(3) + table(&self.future_bias).reshape(square)).exp();
         }
         // Reshaping the expanded `[.., w, 1 -> w]` view materializes it; Flex
         // collapses that copy to a 2-D `[b·h·c·w, w]` tiled copy with a
         // stride-zero column, several times faster than `repeat_dim`'s
         // one-element chunks.
-        let terms =
-            log_decay.unsqueeze_dim::<5>(4).expand(shape).reshape(flat) * table(&self.inside);
+        let terms = layout::insert_axis::<_, 4, 5, _>(log_decay, 4)
+            .expand(shape)
+            .reshape(flat)
+            * table(&self.inside);
         (terms.reshape(shape).cumsum(3).reshape(flat) + table(&self.future_bias))
             .exp()
             .reshape(shape)

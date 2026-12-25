@@ -40,6 +40,7 @@ use crate::{
     attention::AttentionPrecisionMode,
     experiment::{ExecutionContext, HiddenState},
     intervention::{AttentionPoints, Hooks, Layer, PointInfo, PointValidity, Stack},
+    layout,
     models::shared::validate_input,
 };
 
@@ -138,9 +139,11 @@ impl<B: Backend> GptOssForCausalLm<B> {
             return Ok(Vec::new());
         }
         let valid = mask.clone().int().bool();
-        let hidden = valid.clone().unsqueeze_dim::<3>(2);
-        let heads = valid.clone().reshape([batch, 1, tokens, 1]);
-        let plane = heads.clone().bool_and(valid.reshape([batch, 1, 1, tokens]));
+        let hidden = layout::insert_axis(valid.clone(), 2);
+        let heads = layout::reshape(valid.clone(), [batch, 1, tokens, 1]);
+        let plane = heads
+            .clone()
+            .bool_and(layout::reshape(valid, [batch, 1, 1, tokens]));
         let mut validity = vec![
             PointValidity::new(Stack::Decoder.embedding(), hidden.clone())?,
             PointValidity::new(Stack::Decoder.final_norm(), hidden.clone())?,

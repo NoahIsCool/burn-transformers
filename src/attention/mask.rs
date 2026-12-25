@@ -19,7 +19,7 @@
 use burn::tensor::{Bool, DType, Int, Tensor, backend::Backend, get_device_settings};
 
 use super::geometry::broadcast_shape;
-use crate::{Error, Result, architecture::TokenMask};
+use crate::{Error, Result, architecture::TokenMask, layout};
 
 /// Builds the bottom-right causal exclusion `key > query + (K - Q)` as `[1, 1, Q, K]`.
 ///
@@ -93,14 +93,15 @@ pub(crate) fn padding_plane<B: Backend>(
     let plane = [batch, 1, query_sequence, key_sequence];
     let query_invalid = query_mask
         .map(|mask| {
-            invalid_tokens(mask, "query_mask", batch, query_sequence)
-                .map(|invalid| invalid.reshape([batch, 1, query_sequence, 1]).expand(plane))
+            invalid_tokens(mask, "query_mask", batch, query_sequence).map(|invalid| {
+                layout::reshape(invalid, [batch, 1, query_sequence, 1]).expand(plane)
+            })
         })
         .transpose()?;
     let key_invalid = key_mask
         .map(|mask| {
             invalid_tokens(mask, "key_mask", batch, key_sequence)
-                .map(|invalid| invalid.reshape([batch, 1, 1, key_sequence]).expand(plane))
+                .map(|invalid| layout::reshape(invalid, [batch, 1, 1, key_sequence]).expand(plane))
         })
         .transpose()?;
     Ok(union_exclusions(query_invalid, key_invalid))

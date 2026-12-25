@@ -933,6 +933,58 @@ fn grouped_block_scan_matches_sequential_and_recurrent_oracles() {
     }
 }
 
+/// Checks the chunked scan of a device backend against Flex, one chunk of two tokens per block.
+///
+/// An odd number of tokens leaves one for the last block, whose step sizes are a view that
+/// ends in an extent of one. Burn's CubeCL backends read such a view wrongly after
+/// `unsqueeze_dim` (see `layout::insert_axis`). The scan also reshapes transposed tensors, so
+/// CubeCL's CPU backend cannot run this (`docs/upstream/15-cubecl-cpu-reshape-copy.md`).
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+fn assert_blocks_of_one_token_match_flex<B: Backend>() {
+    /// Runs the scan with the smallest budget, and returns its outputs and its last state.
+    fn scan<B: Backend>(tokens: usize) -> [TensorData; 2] {
+        /// Copies a Flex tensor to another backend.
+        fn copy<B: Backend, const D: usize>(tensor: Tensor<TestBackend, D>) -> Tensor<B, D> {
+            Tensor::from_data(tensor.into_data(), &Default::default())
+        }
+        let (x, b, c, dt, a, d, initial) = scan_operands(2, tokens, 4, 2);
+        let (output, state) = chunked_scan_with_budget::<B>(
+            copy(x),
+            copy(b),
+            copy(c),
+            copy(dt),
+            copy(a),
+            copy(d),
+            copy(initial),
+            2,
+            1,
+        )
+        .unwrap();
+        [output.into_data(), state.into_data()]
+    }
+    for tokens in [1, 3, 5] {
+        for (actual, expected) in scan::<B>(tokens).iter().zip(scan::<TestBackend>(tokens)) {
+            actual.assert_approx_eq::<f32>(&expected, Tolerance::absolute(1e-6));
+        }
+    }
+}
+
+/// The last block of the chunked scan may hold a single token on Metal.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires a Metal device"]
+fn metal_blocks_of_one_token_match_flex() {
+    assert_blocks_of_one_token_match_flex::<burn::backend::Metal>();
+}
+
+/// The last block of the chunked scan may hold a single token on CUDA.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_blocks_of_one_token_match_flex() {
+    assert_blocks_of_one_token_match_flex::<burn::backend::Cuda>();
+}
+
 /// A single-chunk prompt keeps the former scan's arithmetic for its outputs.
 #[test]
 fn single_chunk_outputs_match_the_former_scan_closely() {

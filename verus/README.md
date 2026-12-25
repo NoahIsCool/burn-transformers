@@ -95,9 +95,11 @@ Rules that follow from Verus's semantics:
 
 - Crate items without `verus_verify` are outside the proof: Verus ignores
   them, and verified code cannot call them; standard-library calls need a
-  `vstd` specification. Keep verified cores free of Burn
-  tensors, floating point, I/O, and allocator-dependent behavior; put such
-  work in thin unverified wrappers around a verified core.
+  `vstd` specification. Keep verified cores free of floating point, I/O, and
+  allocator-dependent behavior; put such work in thin unverified wrappers
+  around a verified core. The same holds for Burn tensors, except in
+  functions that only move elements, such as splitting heads: those can be
+  proved from [what the proofs assume about Burn](#what-the-proofs-assume-about-burn).
 - Verus checks every machine-integer operation for overflow and underflow
   and every slice index for bounds, so a verified body is also a proof that
   its arithmetic and indexing never panic.
@@ -138,10 +140,10 @@ shared and re-verified by every harness that includes them:
 module documentation lists its verified functions, their postconditions,
 and what remains covered only by Rust tests.
 
-The 25 harnesses include 88 distinct source files, which are exactly the
+The 26 harnesses include 89 distinct source files, which are exactly the
 files under `src/` that contain Verus-only code (`verus_keep_ghost`). The
-counts are the "verified" totals Verus reported for each harness on source
-revision `889a7ea` with the release recorded below: **2,035 verified, 0 errors**.
+counts are the "verified" totals that Verus reports for each harness of this
+source tree with the release recorded below: **2,107 verified, 0 errors**.
 `scripts/check_release.py --gate verus` fails when a harness reports a
 different count, so update this table with the proofs.
 
@@ -170,14 +172,16 @@ different count, so update this table with the proofs.
 | `qwen.rs` | `src/models/shared/block_plan.rs`, `src/models/qwen3_5/plan.rs`, `src/models/qwen3_moe/plan.rs` | 88 | The hybrid DeltaNet/attention schedule has exactly `⌊L / interval⌋` full-attention layers; per-family cache slots are dense; the compact right-padded row plan, slot validity, and slot positions are exact; MTP cursors after truncation and speculative-cycle preflights are exact; the Qwen3-MoE sparse-layer predicate is exact. |
 | `robustness.rs` | `src/tokenization/chat_template/limits.rs` | 19 | Every sandbox limit is its formula or saturates; the render budget's counter never exceeds its budget or wraps; the text allowance accepts exactly the reservations that succeed; repetition sizes, copy charges, replacement and indentation bounds, the bounded-buffer write check, and cleanup fuel are exact. |
 | `t5_gpt.rs` | `src/models/t5/model/packing.rs`, `src/models/t5/buckets.rs`, `src/models/gpt2/extents.rs`, `src/models/gpt_neox/widths.rs` | 70 | Batched T5 compaction and scatter gathers equal their formulas and stay in bounds; every block slot's causal visibility and bias position are exact; `groups_preserved` characterizes the beam reorders that may leave encoder state in place; bucket geometry, relative-bias owners, GPT-2 extents, and GPT-NeoX widths are exact. |
+| `tensors.rs` | `src/layout.rs` | 72 | Given the contracts in `verus/assumed/burn.rs`: reading a block returns exactly the selected elements, and writing one replaces exactly those; reshaping, or adding a dimension anywhere, keeps the row-major order, and never asks Burn for a reshape that its CubeCL backends compute wrongly; channel `h · w + c` lands at head `h`, channel `c`, and joining the heads undoes the split; query head `h` reads shared head `⌊h / n⌋`. |
 | `tokenization.rs` | `src/tokenization/{calendar,layout,vocabulary}.rs`, `src/tokenization/pycompat/decimal.rs`, `src/tokenization/chat_template/scan.rs`, `src/tokenization/chat_template/guard/lexer.rs` | 166 | Truncation budgets, padding splits, masks, and row-major flattening are exact; calendar fields equal Python's `datetime` for years 1-9999; special-token IDs reconcile exactly; the integer core of Python's `round` is exact; the chat-template tag scanner equals a reference model of MiniJinja's lexer, and the guard lexer's tokenization is the body's unique one. |
 | `transfer.rs` | `src/transfer/plan.rs` | 19 | Target resolution follows the documented rule precedence; target ties are accepted exactly when consistent; the fan-out check names the smallest path reaching two tie classes; class leaders identify entries exactly by class. |
 
 ## Rules for proof code
 
-Proof code must not trust anything Verus has not checked. The
-`verus_harness` integration test rejects these constructs in harnesses and in
-every included source file:
+Proof code must not trust anything Verus has not checked, with
+[one exception](#what-the-proofs-assume-about-burn). The `verus_harness`
+integration test rejects these constructs in harnesses and in every included
+source file:
 
 | Rejected | Why |
 | --- | --- |
@@ -202,6 +206,44 @@ contract now states the literal's shape, and `stacked_layout` now states
 that `rows * columns` fits `usize`. Mutants never enter the repository; the
 committed harnesses include only the real sources.
 
+## What the proofs assume about Burn
+
+Burn's kernels run on many devices, in unsafe or generated code, so Verus
+cannot check them. Code that calls them can only be proved from assumptions,
+and all of these stand in [`assumed/burn.rs`](assumed/burn.rs): contracts,
+without a proof, of the operations `dims`, `reshape`, `swap_dims`, `slice`,
+`slice_assign`, and `expand`, and two terms that describe a tensor, its extents
+and its element at an index. They say where elements go. They say nothing about
+rounding, data types, devices, or gradients. Only `tensors.rs` uses them.
+
+Three checks keep them honest:
+
+- `scripts/verus_assumptions.py` proves the harness from that file. It then
+  repeats the run with `--no-cheating`, which must reject exactly the
+  assumptions in that file, and all of them. So the prover itself lists what is
+  assumed, and neither the harness nor the crate's sources can add to it.
+- `tests/burn_contracts.rs` checks every contract against Burn itself, element
+  by element, on random shapes, arguments, and memory layouts. The ordinary
+  suite does so on Flex. Builds with the feature `metal`, `cuda`, or `rocm` do
+  so on that backend.
+- The `verus_harness` test allows `external_body` in that one file and nowhere
+  else.
+
+A contract covers only the calls that the proofs need. That is how a defect
+came to light: Burn 0.21's CubeCL backends return other elements when a view
+that ends in an extent of one, such as one column of a matrix, gains a
+dimension anywhere but in front. The contract of `reshape` excludes this case,
+so a function that can run into it does not verify. `layout::reshape` and
+`layout::insert_axis` are right for every tensor.
+
+The contracts do not hold on CubeCL's CPU backend, which the crate uses for
+tests only: Burn 0.21 copies some reshaped views wrongly there
+([upstream report 15](../docs/upstream/15-cubecl-cpu-reshape-copy.md)).
+
+To use another operation of Burn in a proof, state its contract in
+`assumed/burn.rs`, as narrow as the proof allows, and add its test to
+`tests/burn_contracts.rs`.
+
 ## Running
 
 Verus releases pin their own Rust toolchain and ship Z3. With the release
@@ -211,12 +253,16 @@ from the repository root:
 
 ```sh
 for harness in verus/*.rs; do
-  "$VERUS" --crate-type lib --no-cheating --triggers-mode silent "$harness" || exit 1
+  case "$harness" in
+    verus/tensors.rs) python3 scripts/verus_assumptions.py --verus "$VERUS" "$harness" ;;
+    *) "$VERUS" --crate-type lib --no-cheating --triggers-mode silent "$harness" ;;
+  esac || exit 1
 done
 ```
 
 `VERUS` is the `verus` binary from the release archive. Each harness prints
-one `verification results:: N verified, 0 errors` line. Verification
+one `verification results:: N verified, 0 errors` line, and `tensors.rs` also
+prints one line per assumption about Burn. Verification
 performs no Cargo build, downloads nothing, and writes no target directory.
 The whole loop takes 35 to 55 seconds on an Apple M3 Max, depending on
 concurrent load; a single harness can be run alone while working on its
@@ -228,11 +274,11 @@ The release gate runs the same loop and records the evidence:
 VERUS=/path/to/verus python3 scripts/check_release.py --gate verus
 ```
 
-It checks that `$VERUS` is the pinned release, runs every harness with the
-flags above, requires each harness's `N verified, 0 errors` to match the
-table above, and writes the per-harness counts, the total, and the SHA-256
-of every harness and included source to `verus.json` in its evidence
-directory. CI runs this gate on every push and pull request that changes
+It checks that `$VERUS` is the pinned release, runs every harness as above,
+requires each harness's `N verified, 0 errors` to match the table above, and
+writes the per-harness counts, the total, the assumptions about Burn, and the
+SHA-256 of every harness, included source, and assumption file to `verus.json`
+in its evidence directory. CI runs this gate on every push and pull request that changes
 `src/`, `verus/`, or the gate itself.
 
 Without Verus installed, `cargo test --locked --test verus_harness` still
@@ -255,7 +301,8 @@ the runtime behavior that remains covered only by tests. A proof covers
 the integer and indexing logic of the annotated body for all admissible
 inputs. It does not cover Burn tensor kernels, floating-point numerics,
 allocation failure, or unannotated callers; those remain the
-responsibility of the Rust test suite. Where a proof states that a
+responsibility of the Rust test suite. The proofs in `tensors.rs` hold as far
+as [the assumptions about Burn](#what-the-proofs-assume-about-burn) do. Where a proof states that a
 function equals a reference formula or model (a Python `datetime` helper,
 MiniJinja's lexer, a Transformers schedule), the correspondence between
 that model and the external implementation is checked by the Rust tests,

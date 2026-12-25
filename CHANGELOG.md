@@ -508,6 +508,25 @@ code written against unreleased sources.
 
 ### Fixed
 
+- Wrong results on GPUs from reshaped views. When a view (a slice, or a
+  transposed or expanded tensor) ends in an extent of one and gains a dimension
+  anywhere but in front, Burn 0.21's CubeCL backends read other elements of the
+  buffer, or memory beyond it. The places that can meet such a view, found by a
+  review of the code and a search over the test suite, now go through
+  `src/layout.rs`, whose functions are proved right for every tensor. The defect
+  was measured on Metal; CUDA and ROCm share the code
+  ([docs/upstream/19](docs/upstream/19-cubecl-reshape-unit-axis.md)).
+  - Every family with a key-value cache: a batch in which no row has more than
+    one token yet, and the tokens are not in the same column, such as one-token
+    prompts padded to a fixed width. Rows after the first read a wrong key
+    position. The logits of a tiny Llama were off by `0.83` at a scale of
+    `1.3`, and those of a tiny Gemma 2 by `3.2` at `25.6`.
+  - Mamba-2: a prompt of one token, and a longer one whose last scan block
+    holds one token. Nemotron-H then stopped with "non-finite router score",
+    and composed decoders returned slightly wrong logits.
+  - Attention chunks with a single query row, in multi-head latent attention
+    and in connectivity masks, and the masked delta rule over one token. A
+    search for such views found these; no wrong result was observed.
 - Attention: bottom-right causal alignment for non-square causal calls on
   autotuned CubeCL flash kernels; `i32` position wraparound in connectivity
   masks; sliding windows wider than the key span no longer exclude every key;
@@ -776,7 +795,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 25 Verus harnesses (2,035 verified, 0 errors, over 88 source files) prove
+- 26 Verus harnesses (2,107 verified, 0 errors, over 89 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE
@@ -786,6 +805,13 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   family's batching and cache-slot plans, including the configuration count
   bounds and exact per-expert checkpoint inventories and one shared ceiling
   division. See [verus/README.md](verus/README.md).
+- Functions that move elements of tensors are proved too: reading and writing
+  the block that a hook selects, reshaping, and splitting, joining, and
+  repeating attention heads (`src/layout.rs`). These proofs assume what six
+  Burn operations do. The assumptions stand in one file,
+  `verus/assumed/burn.rs`; the prover lists them in every gate run, and
+  `tests/burn_contracts.rs` checks them against Burn on Flex and on the GPU
+  backends.
 - CI runs the proofs on every push and pull request that changes `src/` or
   `verus/`, through the new `scripts/check_release.py --gate verus`. The gate
   pins the prover release, fails when a harness's count differs from the table
@@ -813,11 +839,18 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   every executable family on Metal or CUDA with Flex's exact parameters and
   compares stateless, ragged, and cached prefill-plus-decode logits; each
   device is probed for F32 or TF32 matrix inputs and held to the matching
-  bound. Its delta-rule case also runs, not ignored, on Burn's CubeCL CPU
-  backend (`--features cpu`), which reproduces the DeltaNet reshape defect,
-  and a unit test pins Burn 0.21's reshape decisions behind the workaround.
-  Its deviation measure, which the real-checkpoint gates now share, fails
-  NaN and infinite values instead of ignoring them.
+  bound. Every causal model reads three batches through its cache: one with
+  rows of different lengths, one after a prompt of one token, and one whose
+  prompt has one token per row in different columns. The kernels of the delta
+  rule and of Mamba-2 have cases of their own. That of the delta rule also
+  runs, not ignored, on Burn's CubeCL CPU backend (`--features cpu`), which
+  reshapes like the GPU backends. The suite's deviation measure, which the
+  real-checkpoint gates now share, fails NaN and infinite values instead of
+  ignoring them.
+- `tests/burn_contracts.rs` compares the Burn operations that proofs rely on
+  with their stated contracts, element by element, on Flex and on each GPU
+  backend that is enabled, and pins which reshapes Burn 0.21's CubeCL backends
+  get wrong.
 - The CubeCL CPU backend (`--features cpu`) now runs every family of the
   parity suite and the three tiny-golden suites, held to the F32 bounds after
   a matrix-precision probe; the family and golden cases are ignored for their
