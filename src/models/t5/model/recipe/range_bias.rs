@@ -60,10 +60,11 @@ pub(super) open spec fn serves(plan: RangeBiases, sources: Seq<usize>, start: in
         ==> #[trigger] introduced(plan.slots@, table)
 }
 
-/// Every planned owner registers a table, if `sources` makes each owner its own owner.
+/// Every planned owner is a layer that registers a table, if every entry of
+/// `sources` is a layer and owns itself.
 ///
 /// A recipe registers a table exactly at the layers that own themselves, and
-/// `bias_owners` proves that every owner does. So a range of an encoder that a
+/// `bias_owners` proves both conditions. So a range of an encoder that a
 /// recipe built never asks for a table that does not exist.
 pub(super) proof fn lemma_planned_owners_register_tables(
     plan: RangeBiases,
@@ -74,18 +75,24 @@ pub(super) proof fn lemma_planned_owners_register_tables(
         0 <= start,
         start + plan.slots.len() <= sources.len(),
         serves(plan, sources, start),
-        forall|i: int| 0 <= i < sources.len()
-            ==> sources[#[trigger] sources[i] as int] == sources[i],
+        forall|i: int| 0 <= i < sources.len() ==> {
+            &&& #[trigger] sources[i] < sources.len()
+            &&& sources[sources[i] as int] == sources[i]
+        },
     ensures
-        forall|table: int| 0 <= table < plan.owners.len()
-            ==> sources[#[trigger] plan.owners@[table] as int] == plan.owners@[table],
+        forall|table: int| 0 <= table < plan.owners.len() ==> {
+            &&& #[trigger] plan.owners@[table] < sources.len()
+            &&& sources[plan.owners@[table] as int] == plan.owners@[table]
+        },
 {
-    assert forall|table: int| 0 <= table < plan.owners.len() implies
-        sources[#[trigger] plan.owners@[table] as int] == plan.owners@[table] by {
+    assert forall|table: int| 0 <= table < plan.owners.len() implies {
+        &&& #[trigger] plan.owners@[table] < sources.len()
+        &&& sources[plan.owners@[table] as int] == plan.owners@[table]
+    } by {
         assert(introduced(plan.slots@, table));
         let i = choose|i: int| #[trigger] introduces(plan.slots@, i, table);
         assert(plan.slots@[i] == table);
-        assert(sources[sources[start + i] as int] == sources[start + i]);
+        assert(plan.owners@[table] == sources[start + i]);
     }
 }
 
