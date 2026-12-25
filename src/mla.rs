@@ -28,9 +28,18 @@
 //!
 //! Latents use `[batch, token, rank]`; content queries use
 //! `[batch, head, query_token, content_channel]`, and the shared rotary key has one
-//! head. Expanded score/pattern hooks require the reference path; absorbed decode
-//! prioritizes compact cached storage. Projection components share dtype/device,
-//! with F32 softmax normalization and explicit exclusion masks for padded rows.
+//! head. Projection components share dtype/device, with F32 softmax normalization
+//! and explicit exclusion masks for padded rows.
+//!
+//! # Hooks
+//!
+//! Both paths compute scores, probabilities, and one context per head, so both emit every
+//! attention point ([`MultiLatentAttention::activation_points`]). Absorbed decode forms no
+//! keys and values; an action that reads them gets those of the pass's own tokens, which
+//! are expanded for it, and the step stays absorbed. An action that *changes* a key or a
+//! value, or what one key or value head reads, asks for something no latent expresses. Such
+//! a call uses the expanded keys and values in the reference equations. The private
+//! `expansion` module has the equations for single heads.
 //!
 //! # Bounded reference attention
 //!
@@ -40,8 +49,10 @@
 //! mask, which lets the reference path evaluate synchronized query chunks under
 //! an [`AttentionExecutionPolicy`]: every chunk still sees its complete causal
 //! key prefix (an exact storage bound, not an approximation), and keys past the
-//! chunk's last visible position are never scored.
+//! chunk's last visible position are never scored. A request for the scores or the
+//! probabilities evaluates one complete plane instead.
 
+mod expansion;
 mod geometry;
 
 use core::ops::Range;
@@ -49,16 +60,18 @@ use core::ops::Range;
 use burn::{
     module::Module,
     nn::{LinearConfig, LinearLayout},
-    tensor::{Bool, Int, Tensor, backend::Backend},
+    tensor::{Bool, DType, Int, Tensor, backend::Backend},
 };
 
 use crate::{
     Error, Result,
     attention::{
         AttentionExecutionPolicy, bottom_right_causal_mask, causal_mask_needed,
-        eager_probabilities, union_exclusions, zero_excluded,
+        eager_probabilities,
+        heads::{emit_head_inputs, emit_head_outputs},
+        union_exclusions, zero_excluded,
     },
-    intervention::{AttentionPoints, Hooks, PointInfo},
+    intervention::{AttentionPoints, Axis, Hooks, PointInfo},
     layout,
     normalization::{RmsNorm, RmsNormConfig},
     operations,
@@ -68,6 +81,8 @@ use crate::{
     },
     projection::Projection,
 };
+pub use expansion::MlaHeadChanges;
+pub(crate) use expansion::{ExpandedKeys, MlaHistory};
 use geometry::{
     MlaAxis, MlaAxisFault, MlaHeads, MlaMatrix, MlaWidthFault, MlaWidths, VisibilityFault,
     broadcasts_over, chunk_key_end, compressed_width, expanded_width, mla_axis_fault, mla_widths,
@@ -288,6 +303,11 @@ pub struct MlaProjection<B: Backend> {
     /// [`MultiLatentAttention::project`] and rotated only once
     /// [`MlaProjection::with_rotary`] has been applied.
     pub rotated_key: Tensor<B, 4>,
+    /// What edited head inputs change in the keys and values of single heads.
+    ///
+    /// Empty unless an action changed what one head reads. A projection that is
+    /// assembled by hand uses [`MlaHeadChanges::default`].
+    pub head_changes: MlaHeadChanges<B>,
 }
 
 impl<B: Backend> MlaProjection<B> {
@@ -296,7 +316,8 @@ impl<B: Backend> MlaProjection<B> {
     /// This supports cross-attention with different query and source lengths.
     /// Omitting this operation gives ordinary unrotated attention; an additive
     /// relative-position bias can instead be supplied to attention. Content
-    /// channels and the compressed KV latent are unchanged.
+    /// channels and the compressed KV latent are unchanged. The keys' positional
+    /// changes in [`Self::head_changes`] rotate with the shared key.
     pub fn with_rotary(
         mut self,
         query_positions: Tensor<B, 2, Int>,
@@ -308,17 +329,29 @@ impl<B: Backend> MlaProjection<B> {
         let key_angles = rotary_angles(rope, key_positions, evaluated_context)?;
         self.query_rotary = apply_rotary_to(self.query_rotary, &query_angles)?;
         self.rotated_key = apply_rotary_to(self.rotated_key, &key_angles)?;
+        self.head_changes = self.head_changes.rotated(&key_angles)?;
         Ok(self)
     }
-}
 
-/// Attention output and optional probability diagnostics.
-#[derive(Clone, Debug)]
-pub(crate) struct MlaMixOutput<B: Backend> {
-    /// Output-projected attention mixture in residual-stream layout.
-    pub(crate) hidden_state: Tensor<B, 3>,
-    /// Softmax probabilities retained only when diagnostics request them.
-    pub(crate) probabilities: Option<Tensor<B, 4>>,
+    /// Rotates queries and keys of the same tokens with one table, in one joint pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns a shape error for tables of other tokens or another rotary width.
+    pub(crate) fn with_angles(mut self, angles: &RotaryAngles<B>) -> Result<Self> {
+        (self.query_rotary, self.rotated_key) =
+            apply_rotary(self.query_rotary, self.rotated_key, angles)?;
+        self.head_changes = self.head_changes.rotated(angles)?;
+        Ok(self)
+    }
+
+    /// Joins the channels of the queries, `[batch, head, query, content + rotary]`.
+    fn query(&self) -> Tensor<B, 4> {
+        Tensor::cat(
+            vec![self.query_content.clone(), self.query_rotary.clone()],
+            3,
+        )
+    }
 }
 
 /// Trainable multi-head latent-attention module.
@@ -370,11 +403,20 @@ impl<B: Backend> MultiLatentAttention<B> {
         )
     }
 
-    /// Projects states while exposing an optional normalized query bottleneck.
+    /// Projects states and emits what every head reads and the optional query bottleneck.
     ///
     /// Run this inside the same [`Hooks::run`] scope as [`Self::attend_with_hooks`].
-    /// The query-latent callback runs before the query up-projection; the KV
-    /// latent callback belongs to attention, immediately before K/V expansion.
+    /// It emits [`AttentionPoints::query_input`], [`AttentionPoints::key_input`], and
+    /// [`AttentionPoints::value_input`], and then [`AttentionPoints::query_latent`],
+    /// before the query up-projection. The KV latent belongs to attention, immediately
+    /// before K/V expansion.
+    ///
+    /// Every head reads the same state, so the three inputs repeat it. The latents
+    /// belong to all heads: an edited input changes the queries, the keys, or the
+    /// values of its head, as if this head had computed latents of its own, and leaves
+    /// [`MlaProjection::normalized_latent`] as it is. The changes of keys and values
+    /// are in [`MlaProjection::head_changes`]. Unedited heads and tokens keep their
+    /// numbers bit for bit.
     pub fn project_with_hooks(
         &self,
         query_hidden: Tensor<B, 3>,
@@ -406,32 +448,14 @@ impl<B: Backend> MultiLatentAttention<B> {
                 "query and source must share dtype and device",
             ));
         }
-        let query = match (
-            &self.q_proj,
-            &self.q_a_proj,
-            &self.q_a_layernorm,
-            &self.q_b_proj,
-        ) {
-            (Some(direct), None, None, None) => operations::linear(query_hidden, direct)?,
-            (None, Some(down), Some(norm), Some(up)) => {
-                let latent = norm.forward(operations::linear(query_hidden, down)?);
-                let latent = hooks.apply(points.query_latent(), latent)?;
-                operations::linear(latent, up)?
-            }
-            _ => {
-                return Err(Error::Checkpoint(
-                    "MLA query projection topology disagrees with q_lora_rank".into(),
-                ));
-            }
-        };
-        let query = query
-            .reshape([
-                batch,
-                query_sequence,
-                self.config.num_heads,
-                self.config.qk_head_dim()?,
-            ])
-            .swap_dims(1, 2);
+        let heads = self.config.num_heads;
+        let mut head_inputs =
+            |hidden: &Tensor<B, 3>, point| emit_head_inputs(hidden.clone(), heads, point, hooks);
+        let query_inputs = head_inputs(&query_hidden, points.query_input())?;
+        let key_inputs = head_inputs(&key_value_hidden, points.key_input())?;
+        let value_inputs = head_inputs(&key_value_hidden, points.value_input())?;
+        let query = self.project_queries(query_hidden, query_inputs, points, hooks)?;
+        let query = layout::split_heads(query, heads);
         let query_content = query.clone().narrow(3, 0, self.config.qk_nope_head_dim);
         // Checkpoints interleave each rotary pair's real and imaginary parts;
         // the shared split-half rotation needs them in two contiguous halves.
@@ -444,26 +468,25 @@ impl<B: Backend> MultiLatentAttention<B> {
         let normalized_latent =
             self.kv_a_layernorm
                 .forward(compressed.clone().narrow(2, 0, self.config.kv_lora_rank));
-        let rotated_key = interleaved_to_split_half(
-            compressed
-                .narrow(2, self.config.kv_lora_rank, self.config.qk_rope_head_dim)
-                .reshape([batch, key_sequence, 1, self.config.qk_rope_head_dim])
-                .swap_dims(1, 2),
-        )?;
+        let rotary_key =
+            compressed.narrow(2, self.config.kv_lora_rank, self.config.qk_rope_head_dim);
+        let rotated_key = interleaved_to_split_half(layout::insert_axis(rotary_key, 1))?;
         Ok(MlaProjection {
             query_content,
             query_rotary,
             normalized_latent,
             rotated_key,
+            head_changes: self.head_changes(key_inputs, value_inputs)?,
         })
     }
 
-    /// Lists points emitted by projection followed by attention.
+    /// Lists points emitted by projection followed by attention, in emission order.
     ///
     /// The latent has axes `[batch, source_token, latent_channel]`; it is emitted
     /// before expansion, so modifying it changes both expanded keys and values.
-    /// MLA uses an explicit F32-softmax reference graph and supports all six
-    /// standard attention points without a precision-mode switch.
+    /// Both paths support every point without a precision-mode switch, because
+    /// both take the softmax of explicit scores. The entries state the head
+    /// count and the widths.
     pub fn activation_points(&self, points: AttentionPoints) -> Vec<PointInfo> {
         let mut catalog = self.projection_points(points);
         catalog.extend(self.attention_points(points));
@@ -472,21 +495,48 @@ impl<B: Backend> MultiLatentAttention<B> {
 
     /// Lists points visited by [`Self::project_with_hooks`] alone.
     ///
-    /// Direct-query configurations have no low-rank query bottleneck and return
-    /// an empty catalog. Its absence is explicit rather than a synthetic tensor.
+    /// They are what every head reads and, if the queries have a low-rank
+    /// bottleneck, its latent. A direct query has no such point.
     pub fn projection_points(&self, points: AttentionPoints) -> Vec<PointInfo> {
-        if self.config.q_lora_rank.is_some() {
-            vec![points.query_latent().info()]
-        } else {
-            Vec::new()
+        let hidden = self.config.hidden_size;
+        let mut catalog: Vec<_> = [
+            points.query_input(),
+            points.key_input(),
+            points.value_input(),
+        ]
+        .into_iter()
+        .map(|point| self.sized(point.info(), Some(hidden)))
+        .collect();
+        if let Some(rank) = self.config.q_lora_rank {
+            catalog.push(points.query_latent().with_channels(rank));
         }
+        catalog
     }
 
     /// Lists points visited by [`Self::attend_with_hooks`] alone.
     pub fn attention_points(&self, points: AttentionPoints) -> Vec<PointInfo> {
-        let mut catalog = vec![points.kv_latent().info()];
-        catalog.extend(points.all());
-        catalog
+        let config = &self.config;
+        let matched = config.qk_nope_head_dim + config.qk_rope_head_dim;
+        let sized = |point: PointInfo, width| self.sized(point, width);
+        vec![
+            points.kv_latent().with_channels(config.kv_lora_rank),
+            sized(points.query().info(), Some(matched)),
+            sized(points.key().info(), Some(matched)),
+            sized(points.value().info(), Some(config.value_head_dim)),
+            sized(points.scores().info(), None),
+            sized(points.pattern().info(), None),
+            sized(points.head_context().info(), Some(config.value_head_dim)),
+            sized(points.head_output().info(), Some(config.hidden_size)),
+        ]
+    }
+
+    /// States the head count and, for a point with channels, their number.
+    fn sized(&self, point: PointInfo, channels: Option<usize>) -> PointInfo {
+        let point = point.with_size(Axis::Head, self.config.num_heads);
+        match channels {
+            Some(channels) => point.with_size(Axis::Channel, channels),
+            None => point,
+        }
     }
 
     /// Evaluates stateless MLA, optionally excluding future query-to-key links.
@@ -517,11 +567,12 @@ impl<B: Backend> MultiLatentAttention<B> {
     ///
     /// Emit this operation inside the caller's [`Hooks::run`] scope. The latent
     /// callback runs before its K/V expansion. Q/K/V callbacks receive expanded
-    /// heads (Q/K combine content and positional channels). Scores follow scaling
-    /// and precede additive bias and exclusions. Pattern edits need not remain
-    /// normalized; exclusions are restored before every subsequent capture.
-    /// Head context precedes the output projection and has `value_head_dim`
-    /// channels. Captures alone preserve this explicit reference graph.
+    /// heads (Q/K combine content and positional channels), including what an
+    /// edited head input changed. Scores follow scaling and precede additive bias
+    /// and exclusions. Pattern edits need not remain normalized; exclusions are
+    /// restored before every subsequent capture. Head context precedes the output
+    /// projection and has `value_head_dim` channels; what each head adds to the
+    /// output follows it. Captures alone preserve this explicit reference graph.
     pub fn attend_with_hooks(
         &self,
         projection: MlaProjection<B>,
@@ -534,25 +585,9 @@ impl<B: Backend> MultiLatentAttention<B> {
         self.validate_projection(&projection, mask.as_ref(), bias.as_ref())?;
         let [batch, heads, query_sequence, _] = projection.query_content.dims();
         let key_sequence = projection.normalized_latent.dims()[1];
-        let latent = hooks.apply(points.kv_latent(), projection.normalized_latent)?;
-        let (content_keys, values) = self.expand_latents(latent)?;
-        let rotary_keys = projection.rotated_key.expand([
-            batch,
-            heads,
-            key_sequence,
-            self.config.qk_rope_head_dim,
-        ]);
-        let query = hooks.apply(
-            points.query(),
-            Tensor::cat(vec![projection.query_content, projection.query_rotary], 3),
-        )?;
-        let keys = hooks.apply(
-            points.key(),
-            Tensor::cat(vec![content_keys, rotary_keys], 3),
-        )?;
-        let values = hooks.apply(points.value(), values)?;
-        let scores = query.matmul(keys.swap_dims(2, 3)) * self.config.softmax_scale;
-        let scores = hooks.apply(points.scores(), scores)?;
+        let emitted = self.emit_projection(projection, points, hooks)?;
+        let keys = self.expanded(emitted.own_history())?;
+        let query = emitted.projection.query();
         // One query row aligned with the final key sees every key, so causality
         // is a no-op there and needs no mask.
         // Verified (`causal_mask_needed`): `query_sequence >= 1` here, so this is `Q > 1`.
@@ -562,23 +597,56 @@ impl<B: Backend> MultiLatentAttention<B> {
                 heads,
                 query_sequence,
                 key_sequence,
-                &scores.device(),
+                &query.device(),
             )?)
         } else {
             None
         };
         let exclusion = union_exclusions(mask, causal_mask);
-        let pattern = eager_probabilities(scores, exclusion.as_ref(), bias, None);
-        let pattern = hooks.apply_constrained(points.pattern(), pattern, |pattern| {
-            Ok(zero_excluded(pattern, exclusion.as_ref()))
-        })?;
-        let context = hooks.apply(points.head_context(), pattern.matmul(values))?;
-        let context = context.swap_dims(1, 2).reshape([
-            batch,
-            query_sequence,
-            heads * self.config.value_head_dim,
-        ]);
-        operations::linear(context, &self.o_proj)
+        let context =
+            self.complete_contexts(query, keys, exclusion.as_ref(), bias, points, hooks)?;
+        self.project_contexts(context, points, hooks)
+    }
+
+    /// Returns the keys and values of a history, expanding its latents if it has no others.
+    fn expanded(&self, history: MlaHistory<B>) -> Result<ExpandedKeys<B>> {
+        match history {
+            MlaHistory::Latents { latents, rotary } => {
+                self.expand_keys(latents, rotary, &MlaHeadChanges::default())
+            }
+            MlaHistory::Expanded(expanded) => Ok(expanded),
+        }
+    }
+
+    /// Evaluates the head contexts on one complete score plane, whose scores and pattern it emits.
+    ///
+    /// `query` is `[batch, head, query, content + rotary]` and `exclusion`, if any,
+    /// `[batch, head, query, key]` with `true == excluded`.
+    fn complete_contexts(
+        &self,
+        query: Tensor<B, 4>,
+        ExpandedKeys { keys, values }: ExpandedKeys<B>,
+        exclusion: Option<&Tensor<B, 4, Bool>>,
+        bias: Option<Tensor<B, 4>>,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 4>> {
+        let scores = query.matmul(keys.swap_dims(2, 3)) * self.config.softmax_scale;
+        Ok(emit_probabilities(scores, exclusion, bias, points, hooks)?.matmul(values))
+    }
+
+    /// Emits the head contexts, projects them, and emits what every head adds to the output.
+    ///
+    /// `context` is `[batch, head, query, value]`; returns `[batch, query, hidden]`.
+    fn project_contexts(
+        &self,
+        context: Tensor<B, 4>,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let context = hooks.apply(points.head_context(), context)?;
+        let output = operations::linear(layout::join_heads(context.clone()), &self.o_proj)?;
+        emit_head_outputs(&self.o_proj, context, output, points.head_output(), hooks)
     }
 
     /// Checks latent/query geometry and shared device/dtype before MLA tensor operations.
@@ -634,6 +702,28 @@ impl<B: Backend> MultiLatentAttention<B> {
                 "mla.projection",
                 "all components must share dtype and device",
             ));
+        }
+        let changes = &projection.head_changes;
+        for (name, change, width) in [
+            ("content_key", &changes.content_key, layout.content),
+            ("rotary_key", &changes.rotary_key, layout.rotary),
+            ("value", &changes.value, self.config.value_head_dim),
+        ] {
+            let Some(change) = change else { continue };
+            let expected = [batch, heads, keys, width];
+            if change.dims() != expected || change.dtype() != DType::F32 {
+                return Err(Error::shape(
+                    "mla.head_changes",
+                    format!("{name} {expected:?} in F32"),
+                    format!("{:?} in {:?}", change.dims(), change.dtype()),
+                ));
+            }
+            if change.device() != device {
+                return Err(Error::configuration(
+                    "mla.head_changes",
+                    format!("{name} must share the query device"),
+                ));
+            }
         }
         if let Some(mask) = mask {
             if mask.dims() != shape {
@@ -716,11 +806,9 @@ impl<B: Backend> MultiLatentAttention<B> {
         )
     }
 
-    /// [`Self::project_with_angles`] that also emits the optional query-latent point.
+    /// [`Self::project_with_angles`] that also emits the points of [`Self::project_with_hooks`].
     ///
-    /// Call inside the caller's [`Hooks::run`] scope, as for
-    /// [`Self::project_with_hooks`]; the query latent is emitted before the
-    /// query up-projection and the rotation.
+    /// Call inside the caller's [`Hooks::run`] scope. The points come before the rotation.
     pub(crate) fn project_with_angles_and_hooks(
         &self,
         hidden: Tensor<B, 3>,
@@ -731,14 +819,8 @@ impl<B: Backend> MultiLatentAttention<B> {
         self.validate_self_input(&hidden)?;
         // Self-attention projection shares `project`'s code; one joint rotation
         // then applies the same positions to the queries and the shared key.
-        let projection = self.project_with_hooks(hidden.clone(), hidden, points, hooks)?;
-        let (query_rotary, rotated_key) =
-            apply_rotary(projection.query_rotary, projection.rotated_key, angles)?;
-        Ok(MlaProjection {
-            query_rotary,
-            rotated_key,
-            ..projection
-        })
+        self.project_with_hooks(hidden.clone(), hidden, points, hooks)?
+            .with_angles(angles)
     }
 
     /// Requires a non-empty `[batch, sequence, hidden_size]` self-attention input.
@@ -754,62 +836,10 @@ impl<B: Backend> MultiLatentAttention<B> {
         Ok(())
     }
 
-    /// Runs the reference unabsorbed path, expanding all historical K/V heads.
-    pub(crate) fn mix_unabsorbed(
-        &self,
-        projection: &MlaProjection<B>,
-        all_latents: Tensor<B, 3>,
-        all_rotary_keys: Tensor<B, 4>,
-        mask: Option<Tensor<B, 4, Bool>>,
-        retain_probabilities: bool,
-    ) -> Result<MlaMixOutput<B>> {
-        let [batch, heads, query_sequence, _] = projection.query_content.dims();
-        let [latent_batch, key_sequence, latent_width] = all_latents.dims();
-        if latent_batch != batch
-            || latent_width != self.config.kv_lora_rank
-            || all_rotary_keys.dims() != [batch, 1, key_sequence, self.config.qk_rope_head_dim]
-        {
-            return Err(Error::shape(
-                "mla.unabsorbed_history",
-                format!(
-                    "latents [{batch}, key_sequence, {}], rotary [{batch}, 1, key_sequence, {}]",
-                    self.config.kv_lora_rank, self.config.qk_rope_head_dim
-                ),
-                format!(
-                    "latents={:?}, rotary={:?}",
-                    all_latents.dims(),
-                    all_rotary_keys.dims()
-                ),
-            ));
-        }
-        let (content_keys, values) = self.expand_latents(all_latents)?;
-        let rotary_keys =
-            all_rotary_keys.expand([batch, heads, key_sequence, self.config.qk_rope_head_dim]);
-        let query = Tensor::cat(
-            vec![
-                projection.query_content.clone(),
-                projection.query_rotary.clone(),
-            ],
-            3,
-        );
-        let keys = Tensor::cat(vec![content_keys, rotary_keys], 3);
-        let logits = query.matmul(keys.swap_dims(2, 3)) * self.config.softmax_scale;
-        let probabilities = attention_probabilities(logits, mask)?;
-        let mixed = probabilities
-            .clone()
-            .matmul(values)
-            .swap_dims(1, 2)
-            .reshape([batch, query_sequence, heads * self.config.value_head_dim]);
-        Ok(MlaMixOutput {
-            hidden_state: operations::linear(mixed, &self.o_proj)?,
-            probabilities: retain_probabilities.then_some(probabilities),
-        })
-    }
-
     /// Runs the reference path in synchronized query chunks bounded by `policy`.
     ///
-    /// Mathematically identical to [`Self::mix_unabsorbed`] with the full mask
-    /// of [`PositionalVisibility::exclusion`]: the expanded keys `[batch, head, key,
+    /// Mathematically identical to one complete plane with the mask of
+    /// [`PositionalVisibility::exclusion`]: the expanded keys `[batch, head, key,
     /// qk]` and values are formed once, then query rows `rows` attend only to
     /// the key prefix `0..visibility.key_end(rows)` (keys beyond it are
     /// causally invisible to every row of the chunk), so each score, mask, and
@@ -820,62 +850,61 @@ impl<B: Backend> MultiLatentAttention<B> {
     /// values, no false bound; see [`AttentionExecutionPolicy::effective_on`]);
     /// this keeps training on long sequences working with the default policy.
     ///
-    /// `all_latents` is `[batch, key, rank]` and `all_rotary_keys`
-    /// `[batch, 1, key, rotary]` (already rotated).
+    /// An action that reads or changes the scores or the pattern needs their
+    /// complete plane, over every key of `history`. Otherwise the chunks stay, and
+    /// hooks only learn the shape of the two planes.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Shape`] for inconsistent history or visibility
     /// extents, [`Error::Configuration`] for a policy with a zero limit (on
-    /// every backend), the policy's planning errors, and a backend error when
-    /// a chunk synchronization fails.
-    pub(crate) fn mix_unabsorbed_bounded(
+    /// every backend), the policy's planning errors, a backend error when a
+    /// chunk synchronization fails, and the errors of the registered actions.
+    pub(crate) fn mix_unabsorbed(
         &self,
         projection: &MlaProjection<B>,
-        all_latents: Tensor<B, 3>,
-        all_rotary_keys: Tensor<B, 4>,
+        history: MlaHistory<B>,
         visibility: &PositionalVisibility<B>,
         policy: AttentionExecutionPolicy,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
         let [batch, heads, query_sequence, _] = projection.query_content.dims();
-        let [latent_batch, key_sequence, latent_width] = all_latents.dims();
-        if latent_batch != batch
-            || latent_width != self.config.kv_lora_rank
-            || all_rotary_keys.dims() != [batch, 1, key_sequence, self.config.qk_rope_head_dim]
-        {
-            return Err(Error::shape(
-                "mla.unabsorbed_history",
-                format!(
-                    "latents [{batch}, key_sequence, {}], rotary [{batch}, 1, key_sequence, {}]",
-                    self.config.kv_lora_rank, self.config.qk_rope_head_dim
-                ),
-                format!(
-                    "latents={:?}, rotary={:?}",
-                    all_latents.dims(),
-                    all_rotary_keys.dims()
-                ),
-            ));
-        }
+        let key_sequence = self.validate_history(batch, &history)?;
         visibility.validate(batch, query_sequence, key_sequence)?;
-        let (content_keys, values) = self.expand_latents(all_latents)?;
-        let rotary_keys =
-            all_rotary_keys.expand([batch, heads, key_sequence, self.config.qk_rope_head_dim]);
-        let query = Tensor::cat(
-            vec![
-                projection.query_content.clone(),
-                projection.query_rotary.clone(),
-            ],
-            3,
-        );
-        let keys = Tensor::cat(vec![content_keys, rotary_keys], 3);
+        let keys = self.expanded(history)?;
+        let query = projection.query();
+        // Validating first keeps an invalid policy an error on every backend.
+        policy.validate()?;
+        let planes = [points.scores(), points.pattern()];
+        let context = if planes.iter().any(|point| hooks.needs_point(point.info())) {
+            let exclusion = visibility.exclusion(batch, heads, 0..query_sequence, 0..key_sequence);
+            self.complete_contexts(query, keys, Some(&exclusion), None, points, hooks)?
+        } else {
+            for point in planes {
+                let shape = [batch, heads, query_sequence, key_sequence];
+                hooks.skip_point(point, shape, query.dtype(), &query.device())?;
+            }
+            self.bounded_contexts(&query, &keys, visibility, policy)?
+        };
+        self.project_contexts(context, points, hooks)
+    }
+
+    /// Evaluates the head contexts of [`Self::mix_unabsorbed`] chunk by chunk.
+    fn bounded_contexts(
+        &self,
+        query: &Tensor<B, 4>,
+        ExpandedKeys { keys, values }: &ExpandedKeys<B>,
+        visibility: &PositionalVisibility<B>,
+        policy: AttentionExecutionPolicy,
+    ) -> Result<Tensor<B, 4>> {
+        let [batch, heads, query_sequence, _] = query.dims();
         // An autodiff tape keeps every chunk's planes alive until backward, so
         // chunking would cost synchronizations without bounding memory; the
-        // shared rule evaluates one unbounded call there. Validating first
-        // keeps an invalid policy an error on every backend.
+        // shared rule evaluates one unbounded call there.
         let device = query.device();
-        policy.validate()?;
         let policy = policy.effective_on::<B>(&device);
-        let plan = policy.plan(batch, heads, query_sequence, key_sequence)?;
+        let plan = policy.plan(batch, heads, query_sequence, keys.dims()[2])?;
         let chunked = plan.chunk_count() > 1;
         let mut contexts = Vec::with_capacity(plan.chunk_count());
         for rows in plan.query_ranges() {
@@ -897,12 +926,57 @@ impl<B: Backend> MultiLatentAttention<B> {
                 B::memory_cleanup(&device);
             }
         }
-        let mixed = Tensor::cat(contexts, 2).swap_dims(1, 2).reshape([
-            batch,
-            query_sequence,
-            heads * self.config.value_head_dim,
-        ]);
-        operations::linear(mixed, &self.o_proj)
+        Ok(Tensor::cat(contexts, 2))
+    }
+
+    /// Requires a history of this layer's widths and returns its number of keys.
+    fn validate_history(&self, batch: usize, history: &MlaHistory<B>) -> Result<usize> {
+        let config = &self.config;
+        let (heads, rotary) = (config.num_heads, config.qk_rope_head_dim);
+        let mismatch = |expected: String, actual: String| {
+            Err(Error::shape("mla.unabsorbed_history", expected, actual))
+        };
+        match history {
+            MlaHistory::Latents {
+                latents,
+                rotary: rotary_keys,
+            } => {
+                let [latent_batch, keys, rank] = latents.dims();
+                if latent_batch != batch
+                    || rank != config.kv_lora_rank
+                    || rotary_keys.dims() != [batch, 1, keys, rotary]
+                {
+                    return mismatch(
+                        format!(
+                            "latents [{batch}, key_sequence, {}], rotary [{batch}, 1, key_sequence, {rotary}]",
+                            config.kv_lora_rank
+                        ),
+                        format!(
+                            "latents={:?}, rotary={:?}",
+                            latents.dims(),
+                            rotary_keys.dims()
+                        ),
+                    );
+                }
+                Ok(keys)
+            }
+            MlaHistory::Expanded(ExpandedKeys { keys, values }) => {
+                let count = keys.dims()[2];
+                let width = config.qk_nope_head_dim + rotary;
+                if keys.dims() != [batch, heads, count, width]
+                    || values.dims() != [batch, heads, count, config.value_head_dim]
+                {
+                    return mismatch(
+                        format!(
+                            "keys [{batch}, {heads}, key_sequence, {width}], values [{batch}, {heads}, key_sequence, {}]",
+                            config.value_head_dim
+                        ),
+                        format!("keys={:?}, values={:?}", keys.dims(), values.dims()),
+                    );
+                }
+                Ok(count)
+            }
+        }
     }
 
     /// Runs the absorbed path over compressed history without expanded K/V tensors.
@@ -910,14 +984,25 @@ impl<B: Backend> MultiLatentAttention<B> {
     /// `all_latents` is `[batch, key, rank]` and `all_rotary_keys` is
     /// `[batch, 1, key, rotary]`. Heads fold into GEMM rows, so each cached
     /// scalar is read once per call regardless of the head count.
+    ///
+    /// The scores, the probabilities, the head contexts, and what every head adds to
+    /// the output exist here as well and are emitted; the equations do not depend on
+    /// whether an action reads them. Keys and values belong to
+    /// [`Self::emit_projection`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Shape`] for a history, a mask, or an expansion weight that does
+    /// not fit, and the errors of the registered actions.
     pub(crate) fn mix_absorbed(
         &self,
         projection: &MlaProjection<B>,
         all_latents: Tensor<B, 3>,
         all_rotary_keys: Tensor<B, 4>,
         mask: Option<Tensor<B, 4, Bool>>,
-        retain_probabilities: bool,
-    ) -> Result<MlaMixOutput<B>> {
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
         let [batch, heads, query_sequence, content_width] = projection.query_content.dims();
         let [latent_batch, key_sequence, latent_width] = all_latents.dims();
         if latent_batch != batch
@@ -937,8 +1022,21 @@ impl<B: Backend> MultiLatentAttention<B> {
                 ),
             ));
         }
+        let plane = [batch, heads, query_sequence, key_sequence];
+        if let Some(mask) = &mask
+            && mask.dims() != plane
+        {
+            return Err(Error::shape(
+                "mla.attention_mask",
+                format!("{plane:?}"),
+                format!("{:?}", mask.dims()),
+            ));
+        }
         let per_head = self.config.qk_nope_head_dim + self.config.value_head_dim;
-        let weight = self.kv_b_proj.effective_weight()?;
+        // Dense weights are used as they are; a packed one is unpacked for the call.
+        let weight = self
+            .kv_b_proj
+            .dense_weight(projection.query_content.dtype())?;
         if weight.dims() != [self.config.kv_lora_rank, heads * per_head] {
             return Err(Error::shape(
                 "mla.kv_b_proj.weight",
@@ -953,16 +1051,16 @@ impl<B: Backend> MultiLatentAttention<B> {
         // Per-head factors of the KV-B expansion, as zero-copy views of its
         // weight (including any adapter): W^K_h is [content, rank] and W^V_h is
         // [rank, value].
-        let per_head_weight = weight.reshape([rank, heads, per_head]).swap_dims(0, 1);
+        let per_head_weight = layout::reshape(weight, [rank, heads, per_head]).swap_dims(0, 1);
         let key_weight = per_head_weight
             .clone()
             .narrow(2, 0, content)
             .swap_dims(1, 2)
-            .unsqueeze_dim::<4>(0)
+            .unsqueeze::<4>()
             .expand([batch, heads, content, rank]);
         let value_weight = per_head_weight
             .narrow(2, content, value_width)
-            .unsqueeze_dim::<4>(0)
+            .unsqueeze::<4>()
             .expand([batch, heads, rank, value_width]);
         // Absorb W^K into the content queries: q^C_h W^K_h is [b, h, q, rank].
         let absorbed_query = projection.query_content.clone().matmul(key_weight);
@@ -981,27 +1079,21 @@ impl<B: Backend> MultiLatentAttention<B> {
                     .reshape([batch, key_sequence, rotary])
                     .swap_dims(1, 2),
             );
-        let logits = ((content_logits + rotary_logits) * self.config.softmax_scale).reshape([
-            batch,
-            heads,
-            query_sequence,
-            key_sequence,
-        ]);
-        let probabilities = attention_probabilities(logits, mask)?;
+        let logits = (content_logits + rotary_logits) * self.config.softmax_scale;
+        let probabilities = emit_probabilities(
+            layout::reshape(logits, plane),
+            mask.as_ref(),
+            None,
+            points,
+            hooks,
+        )?;
         // sum_t p_t c_t for every head, again as one folded GEMM over the cache.
         let aggregated_latent = probabilities
-            .clone()
             .reshape([batch, rows, key_sequence])
-            .matmul(all_latents)
-            .reshape([batch, heads, query_sequence, rank]);
-        let mixed = aggregated_latent
-            .matmul(value_weight)
-            .swap_dims(1, 2)
-            .reshape([batch, query_sequence, heads * value_width]);
-        Ok(MlaMixOutput {
-            hidden_state: operations::linear(mixed, &self.o_proj)?,
-            probabilities: retain_probabilities.then_some(probabilities),
-        })
+            .matmul(all_latents);
+        let aggregated_latent =
+            layout::reshape(aggregated_latent, [batch, heads, query_sequence, rank]);
+        self.project_contexts(aggregated_latent.matmul(value_weight), points, hooks)
     }
 
     /// Expands normalized latent vectors into ordinary per-head content K/V.
@@ -1015,9 +1107,15 @@ impl<B: Backend> MultiLatentAttention<B> {
             ));
         }
         let per_head = self.config.qk_nope_head_dim + self.config.value_head_dim;
-        let expanded = operations::linear(latents, &self.kv_b_proj)?
-            .reshape([batch, sequence, self.config.num_heads, per_head])
-            .swap_dims(1, 2);
+        let expanded = operations::linear(latents, &self.kv_b_proj)?;
+        if expanded.dims() != [batch, sequence, self.config.num_heads * per_head] {
+            return Err(Error::shape(
+                "mla.kv_b_proj.weight",
+                format!("{} output channels", self.config.num_heads * per_head),
+                format!("{:?}", expanded.dims()),
+            ));
+        }
+        let expanded = layout::split_heads(expanded, self.config.num_heads);
         Ok((
             expanded.clone().narrow(3, 0, self.config.qk_nope_head_dim),
             expanded.narrow(3, self.config.qk_nope_head_dim, self.config.value_head_dim),
@@ -1321,26 +1419,30 @@ fn mla_width_error(fault: MlaWidthFault) -> Error {
     }
 }
 
-/// Applies a `true == excluded` mask and the shared FP32 softmax.
+/// Emits scores, turns them into probabilities, and emits those.
 ///
-/// Excluded logits become `-inf` in the input dtype, which the shared softmax
-/// maps to exact zeros; rows without any visible key become zero rows.
-fn attention_probabilities<B: Backend>(
-    logits: Tensor<B, 4>,
-    mask: Option<Tensor<B, 4, Bool>>,
+/// `scores` are scaled `[batch, head, query, key]` in the layer's dtype, before `bias`.
+/// Links that `exclusion` marks (`true == excluded`) become `-inf` in the input dtype,
+/// which the shared F32 softmax maps to exact zeros; rows without any visible key become
+/// zero rows. The links are zeroed again after every edit of the pattern.
+fn emit_probabilities<B: Backend>(
+    scores: Tensor<B, 4>,
+    exclusion: Option<&Tensor<B, 4, Bool>>,
+    bias: Option<Tensor<B, 4>>,
+    points: AttentionPoints,
+    hooks: &mut Hooks<'_, B>,
 ) -> Result<Tensor<B, 4>> {
-    if let Some(mask) = &mask
-        && mask.dims() != logits.dims()
-    {
-        return Err(Error::shape(
-            "mla.attention_mask",
-            format!("{:?}", logits.dims()),
-            format!("{:?}", mask.dims()),
-        ));
-    }
-    Ok(eager_probabilities(logits, mask.as_ref(), None, None))
+    let scores = hooks.apply(points.scores(), scores)?;
+    let pattern = eager_probabilities(scores, exclusion, bias, None);
+    hooks.apply_constrained(points.pattern(), pattern, |pattern| {
+        Ok(zero_excluded(pattern, exclusion))
+    })
 }
 
 #[cfg(test)]
 #[path = "mla_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "mla/hooks_tests.rs"]
+mod hooks_tests;

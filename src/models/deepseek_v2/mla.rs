@@ -2,5 +2,5 @@
 //!
 //! New experiments can import the same parameter modules from [`crate::mla`].
 
-pub(crate) use crate::mla::MlaMixOutput;
+pub(crate) use crate::mla::MlaHistory;
 pub use crate::mla::*;

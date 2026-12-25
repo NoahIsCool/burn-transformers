@@ -283,9 +283,7 @@ impl<B: Backend> ModularMla<B> {
             hooks,
         )?;
         if let Some(rope) = self.rope {
-            let angles = pass.rotary_angles(rope)?;
-            (projection.query_rotary, projection.rotated_key) =
-                apply_rotary(projection.query_rotary, projection.rotated_key, &angles)?;
+            projection = projection.with_angles(&pass.rotary_angles(rope)?)?;
         }
         let position_bias = self
             .relative_bias

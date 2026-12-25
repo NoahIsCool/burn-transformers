@@ -46,7 +46,7 @@ use crate::{
         CacheConfig, KvCacheStorage, NativeKvCacheSpec, TensorCacheError, TensorCacheMark,
         TensorDecodeState, TransactionalCache,
     },
-    intervention::Layer,
+    intervention::{Hooks, Layer},
     models::shared::{
         EmptyRows, StatefulContract, StatefulRows,
         block::BlockLayout,
@@ -57,7 +57,7 @@ use crate::{
     position::{RotaryAngles, RotaryFrequencies, rotary_angles_from_frequencies},
 };
 
-use super::{DeepseekV2ForCausalLm, INPUT_NAMES, ROUTER_DTYPE, router_diagnostics};
+use super::{DeepseekV2ForCausalLm, INPUT_NAMES, MlaHistory, ROUTER_DTYPE, router_diagnostics};
 use crate::models::deepseek_v2::plan::{LatentBytes, LatentFault, latent_cache_bytes};
 
 /// Owner named when an input tensor is on another device than the cache.
@@ -483,21 +483,30 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
                 .narrow(2, rank, rope_width)
                 .reshape([batch, keys, 1, rope_width])
                 .swap_dims(1, 2);
+            let points = Layer::decoder(index).self_attention();
             let attended = match path {
-                MlaExecutionPath::ReferenceUnabsorbed => layer.self_attn.mix_unabsorbed_bounded(
+                MlaExecutionPath::ReferenceUnabsorbed => layer.self_attn.mix_unabsorbed(
                     &projection,
-                    all_latents,
-                    all_rotary,
+                    MlaHistory::Latents {
+                        latents: all_latents,
+                        rotary: all_rotary,
+                    },
                     visibility,
                     self.model.execution_policy,
+                    points,
+                    &mut Hooks::new(),
                 )?,
                 MlaExecutionPath::AbsorbedDecode => {
                     let heads = layer.self_attn.config.num_heads;
                     let exclusion = visibility.exclusion(batch, heads, 0..block, 0..keys);
-                    layer
-                        .self_attn
-                        .mix_absorbed(&projection, all_latents, all_rotary, Some(exclusion), false)?
-                        .hidden_state
+                    layer.self_attn.mix_absorbed(
+                        &projection,
+                        all_latents,
+                        all_rotary,
+                        Some(exclusion),
+                        points,
+                        &mut Hooks::new(),
+                    )?
                 }
             };
             let output =

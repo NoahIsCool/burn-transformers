@@ -54,7 +54,7 @@ use crate::{
 use super::{
     DeepseekV2Config,
     mla::{
-        MlaMixOutput, MlaProjection, MultiLatentAttention, MultiLatentAttentionConfig,
+        MlaHistory, MlaProjection, MultiLatentAttention, MultiLatentAttentionConfig,
         PositionalVisibility,
     },
 };
@@ -287,29 +287,26 @@ impl<B: Backend> DeepseekV2DecoderLayer<B> {
                 let projection = self
                     .self_attn
                     .project_with_angles(normalized, inputs.angles)?;
-                if inputs.retain_attention {
-                    let exclusion = full_exclusion(&projection, inputs.visibility);
-                    let MlaMixOutput {
-                        hidden_state,
-                        probabilities,
-                    } = self.self_attn.mix_unabsorbed(
+                let history = MlaHistory::Latents {
+                    latents: projection.normalized_latent.clone(),
+                    rotary: projection.rotated_key.clone(),
+                };
+                let mut hooks = Hooks::new();
+                let pattern = inputs
+                    .retain_attention
+                    .then(|| hooks.capture(points.pattern()));
+                let attended = hooks.run(self.self_attn.attention_points(points), |hooks| {
+                    self.self_attn.mix_unabsorbed(
                         &projection,
-                        projection.normalized_latent.clone(),
-                        projection.rotated_key.clone(),
-                        Some(exclusion),
-                        true,
-                    )?;
-                    (hidden_state, probabilities)
-                } else {
-                    let attended = self.self_attn.mix_unabsorbed_bounded(
-                        &projection,
-                        projection.normalized_latent.clone(),
-                        projection.rotated_key.clone(),
+                        history,
                         inputs.visibility,
                         inputs.policy,
-                    )?;
-                    (attended, None)
-                }
+                        points,
+                        hooks,
+                    )
+                })?;
+                let pattern = pattern.map(|pattern| hooks.get(&pattern)).transpose()?;
+                (attended, pattern)
             }
         };
         self.finish_block(
