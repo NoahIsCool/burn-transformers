@@ -7,7 +7,9 @@ Hardware acceptance and fuzz campaigns remain separate, serialized workflows.
 
 The ``verus`` gate runs every proof harness with the pinned Verus release named
 by the ``VERUS`` environment variable and requires each harness's verified
-count to equal the one recorded in ``verus/README.md``.
+count to equal the one recorded in ``verus/README.md``. A harness for code that
+calls Burn is proved by ``scripts/verus_assumptions.py`` instead, which also
+makes the prover list what the proofs assume about Burn.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ import tomllib
 from coverage_provenance import capture_sources, fingerprint_file, require_same_sources
 from coverage_binding import prepare_capture, validate_capture, read_json, require_identity
 import package_contents
+import verus_assumptions
 
 
 CRATE = Path(__file__).resolve().parents[1]
@@ -360,7 +363,7 @@ def guide_doctests(markdown: str) -> tuple[str, int]:
     return "\n".join(output), compiled
 
 
-GUIDES = ("README.md", "EXPERIMENTS.md", "TRAINING.md", "V0_2_INTERFACE.md")
+GUIDES = ("README.md", "EXPERIMENTS.md", "DICTIONARIES.md", "TRAINING.md", "V0_2_INTERFACE.md")
 BOOK = "book/src"
 REPOSITORY_FILES = "https://github.com/NoahIsCool/burn-transformers/blob/main/"
 
@@ -588,12 +591,17 @@ def require_pinned_verus(version_output: str) -> None:
 
 
 def capture_verus_inputs(crate: Path) -> dict:
-    """Fingerprint every harness and each source it includes (SHA-256, bytes, lines)."""
+    """Fingerprint every harness and each source it includes (SHA-256, bytes, lines).
+
+    A harness that is proved from assumptions about Burn also names their file.
+    """
 
     return {harness.name: {
         "harness": fingerprint_file(harness),
         "sources": {source: fingerprint_file(crate / source) for source in verus_included_sources(harness)},
-    } for harness in verus_harnesses(crate)}
+    } | ({
+        "assumptions": {verus_assumptions.ASSUMPTIONS: fingerprint_file(crate / verus_assumptions.ASSUMPTIONS)},
+    } if harness.name in verus_assumptions.HARNESSES else {}) for harness in verus_harnesses(crate)}
 
 
 def start_verus_evidence(crate: Path) -> dict:
@@ -603,7 +611,7 @@ def start_verus_evidence(crate: Path) -> dict:
     names = [harness.name for harness in verus_harnesses(crate)]
     if sorted(recorded) != names:
         raise ValueError(f"verus/README.md lists {sorted(recorded)}, but verus/ holds {names}")
-    return {"recorded": recorded, "recorded_total": total, "measured": {},
+    return {"recorded": recorded, "recorded_total": total, "measured": {}, "assumptions": {},
             "inputs_before": capture_verus_inputs(crate)}
 
 
@@ -620,7 +628,12 @@ def record_verus_step(state: dict, command: list[str], log: str) -> dict:
         raise ValueError(f"{name}: Verus verified {verified} items, but verus/README.md records {recorded}; "
                          "update its harness table and total")
     state["measured"][name] = verified
-    return {"harness": name, "verified": verified}
+    if name not in verus_assumptions.HARNESSES:
+        return {"harness": name, "verified": verified}
+    assumptions = state["assumptions"][name] = verus_assumptions.listed_assumptions(log)
+    if not assumptions:
+        raise ValueError(f"{name}: the run lists no assumption about Burn")
+    return {"harness": name, "verified": verified, "assumptions": assumptions}
 
 
 def finish_verus_evidence(state: dict, crate: Path) -> dict:
@@ -635,7 +648,8 @@ def finish_verus_evidence(state: dict, crate: Path) -> dict:
     if total != state["recorded_total"]:
         raise ValueError(f"Verus verified {total} items, but verus/README.md records {state['recorded_total']}")
     return {"schema_version": 1, "verus_version": VERUS_VERSION, "flags": list(VERUS_FLAGS),
-            "harnesses": state["measured"], "verified": total, "errors": 0, "inputs": after}
+            "harnesses": state["measured"], "verified": total, "errors": 0,
+            "assumptions": state["assumptions"], "inputs": after}
 
 
 def command_plan(gate: str, output: Path, toolchain: str, msrv: str, offline: bool,
@@ -735,8 +749,11 @@ def command_plan(gate: str, output: Path, toolchain: str, msrv: str, offline: bo
         if not verus:
             raise ValueError("the verus gate needs the VERUS environment variable to name the pinned "
                              f"Verus {VERUS_VERSION} executable (see verus/README.md)")
+        prove_tensors = [sys.executable, str(CRATE / "scripts/verus_assumptions.py"), "--verus", verus]
         return [[verus, "--version"]] + [
-            [verus, *VERUS_FLAGS, str(harness)] for harness in verus_harnesses(CRATE)
+            [*prove_tensors, str(harness)] if harness.name in verus_assumptions.HARNESSES
+            else [verus, *VERUS_FLAGS, str(harness)]
+            for harness in verus_harnesses(CRATE)
         ]
     raise ValueError(f"unknown gate: {gate}")
 
@@ -795,37 +812,16 @@ def require_msrv(toolchain: str) -> None:
         raise ValueError(f"MSRV alias {toolchain!r} resolves to {' '.join(version)}, not rustc 1.92.0")
 
 
-# Committed tiny random-weight goldens that the packaged tests read. They are
-# reference fixtures, not checkpoints: one directory per case, each file a
-# regular file no larger than the cap, so real weights still fail the listing.
-TINY_GOLDEN_FIXTURES = Path("tests/fixtures/tiny_goldens")
-TINY_GOLDEN_MAX_BYTES = 1024 * 1024
-
-
-def is_tiny_golden_fixture(path: Path, root: Path) -> bool:
-    """Whether a listed weight file is a committed tiny golden the archive's tests read.
-
-    Only ``tests/fixtures/tiny_goldens/<case>/<name>.safetensors`` qualifies,
-    and only as a regular file (not a symlink) of at most
-    ``TINY_GOLDEN_MAX_BYTES`` below ``root``.
-    """
-
-    candidate = root / path
-    return (path.suffix == ".safetensors" and path.parent.parent == TINY_GOLDEN_FIXTURES
-            and not candidate.is_symlink() and candidate.is_file()
-            and candidate.stat().st_size <= TINY_GOLDEN_MAX_BYTES)
-
-
-def validate_package_listing(listing: str, root: Path = CRATE) -> int:
+def validate_package_listing(listing: str) -> int:
     """Fail before packaging if Cargo follows an artifact path or includes weights.
 
     Cargo's slash-free include patterns match at any depth, even below a local
     symlink. Check its actual listing instead of assuming `.gitignore` prevails
     over an explicit package include. Compiler metadata warnings are not paths.
-    Weight files are rejected except the tiny golden fixtures under ``root``
-    that the packaged tests read (see ``is_tiny_golden_fixture``), and so is
-    repository-only evidence: unpublished acceptance campaign directories and
-    recorded mechanistic-study outputs (see ``package_contents.py``).
+    Every weight file is rejected, and so are repository-only files:
+    unpublished acceptance campaign directories, recorded mechanistic-study
+    outputs, and the tiny test models with the tests that load them (see
+    ``package_contents.py``).
     """
 
     allowed_files = {"Cargo.toml", "Cargo.toml.orig", "Cargo.lock", "deny.toml",
@@ -840,10 +836,12 @@ def validate_package_listing(listing: str, root: Path = CRATE) -> int:
             raise ValueError(f"unsafe package entry: {raw}")
         if path.parts[:2] == ("scripts", "coverage-layout"):
             raise ValueError(f"repository-only standalone audit tool in runtime package: {raw}")
-        if path.parts[0] == "verus" and (len(path.parts) != 2 or not (path.suffix == ".rs" or path.name == "README.md")):
+        if (path.parts[0] == "verus" and raw != verus_assumptions.ASSUMPTIONS
+                and (len(path.parts) != 2 or not (path.suffix == ".rs" or path.name == "README.md"))):
             raise ValueError(f"unexpected entry below verus/: {raw}")
-        if (path.suffix.lower() in {".safetensors", ".bin", ".pt", ".pth", ".bpk", ".gguf", ".pyc", ".pyo"}
-                and not is_tiny_golden_fixture(path, root)):
+        if package_contents.is_model_test(path):
+            raise ValueError(f"repository-only test models in source package: {raw}")
+        if path.suffix.lower() in {".safetensors", ".bin", ".pt", ".pth", ".bpk", ".gguf", ".pyc", ".pyo"}:
             raise ValueError(f"runtime artifact in source package: {raw}")
         if ((path.parts[0] == "acceptance" and not package_contents.is_published_evidence(path))
                 or package_contents.is_example_output(path)):

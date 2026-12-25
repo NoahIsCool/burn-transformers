@@ -1,4 +1,4 @@
-"""Which repository evidence the published crate carries.
+"""Which repository evidence and test models the published crate carries.
 
 crates.io limits an upload to 10 MiB compressed, and the repository's complete
 measurement history is several times that. The ``include`` list in
@@ -16,10 +16,16 @@ measurement history is several times that. The ``include`` list in
   figures, ``result.json`` records, and captured ``evidence/`` and
   ``results/`` runs. Their programs, protocols, fixtures and tests are
   published.
+* Repository-only as well: the tiny models with random weights, which hardly
+  compress. These are the GGUF files below ``tests/fixtures/gguf_models/`` and
+  the weights and reference outputs below ``tests/fixtures/tiny_goldens/``,
+  together with the integration tests that load them (``MODEL_TESTS``). The
+  configurations of the tiny goldens are published, because the unit tests in
+  ``src/`` read them, and so are the smaller tokenizer fixtures.
 
 ``scripts/check_release.py`` rejects a package listing that contains
-repository-only evidence. The record tests in ``scripts/tests`` read such
-evidence through ``scripts/tests/repository_evidence.py``, which skips them in
+repository-only files. The tests in ``scripts/tests`` read such files
+through ``scripts/tests/repository_evidence.py``, which skips them in
 the extracted archive (identified by :func:`is_packaged_archive`) and lets
 them fail in a Git checkout when a file is missing.
 """
@@ -40,6 +46,25 @@ EXAMPLE_FIGURE_SUFFIXES = frozenset({".png", ".svg"})
 
 # Captured run directories inside one mechanistic study.
 EXAMPLE_RUN_DIRECTORIES = frozenset({"evidence", "results"})
+
+# Models that llama.cpp's converter wrote.
+GGUF_MODELS = ("tests", "fixtures", "gguf_models")
+
+# One folder per tiny golden, and the files in it that only MODEL_TESTS read.
+TINY_GOLDENS = ("tests", "fixtures", "tiny_goldens")
+TINY_GOLDEN_MODEL_FILES = frozenset({"golden.json", "model.safetensors"})
+
+# The integration tests that load one of these models, and their shared code.
+MODEL_TESTS = frozenset({
+    "tests/gguf_models.rs",
+    "tests/sparse_dictionary_backends.rs",
+    "tests/sparse_dictionary_goldens.rs",
+    "tests/sparse_dictionary_models.rs",
+    "tests/support/tiny_goldens.rs",
+    "tests/tiny_goldens_gemma.rs",
+    "tests/tiny_goldens_gpt_oss.rs",
+    "tests/tiny_goldens_llama.rs",
+})
 
 
 def is_published_evidence(path: PurePath) -> bool:
@@ -76,6 +101,19 @@ def is_example_output(path: PurePath) -> bool:
             or path.name == "result.json"
             or path.name.endswith(".result.json")
             or (len(parts) > 4 and parts[3] in EXAMPLE_RUN_DIRECTORIES))
+
+
+def is_model_test(path: PurePath) -> bool:
+    """Whether a repository-relative path is a repository-only test model or a test that loads one.
+
+    The folders of the models count as well. Of the tiny goldens only the
+    configurations are published.
+    """
+
+    parts = path.parts
+    return (parts[:3] == GGUF_MODELS
+            or (parts[:3] == TINY_GOLDENS and path.name != "config.json")
+            or path.as_posix() in MODEL_TESTS)
 
 
 def is_packaged_archive(root: Path) -> bool:

@@ -17,6 +17,10 @@ it learned, and then covers each part of the library.
   on a model loaded from disk, and on your own compositions; `StagedModel`
   splits a causal stack into resumable stages (T5 exposes it on `T5Encoder`,
   modular encoder-decoder models on their encoder and decoder stage views).
+- **Sparse dictionaries.** Attach published sparse autoencoders and transcoders
+  (SAELens, Gemma Scope, `sparsify`, Llama Scope, circuit-tracer) or your own to
+  any activation: read features, splice reconstructions, ablate, steer, and
+  train ([guide](DICTIONARIES.md)).
 - **Shared, model-independent mechanisms.** Grouped-query, latent, sliding,
   chunked-local, differential, and sink attention; every Hugging Face RoPE
   rule; Gated DeltaNet and Mamba-2 mixers; dense, gated, clamped, and sparse
@@ -26,7 +30,7 @@ it learned, and then covers each part of the library.
   score-bounded long-context attention (Muse Glimmer, DeepSeek-V2, and custom
   code), and packed Q4/Q8 matmuls on Metal.
 - **Verified where it matters.** More than 2,500 tests, reference goldens generated
-  with Hugging Face Transformers, property tests, twelve fuzz targets, and 25
+  with Hugging Face Transformers, property tests, fifteen fuzz targets, and 26
   Verus harnesses that prove the cache, planning, decoding, and checkpoint
   arithmetic overflow-free and in bounds.
 
@@ -350,7 +354,7 @@ mechanism's equations, reference, and implementation.
 | Feed-forward | SwiGLU/GeGLU, ungated, ReLU², and clamped SwiGLU; sparse experts with one router covering softmax or sigmoid scoring, top-k before or after scoring, group-limited selection, correction bias, renormalization, and shared experts, dispatched in memory-bounded expert blocks. |
 | State | Preallocated KV, ring, latent, recurrent, and cross-attention caches outside the parameters; atomic multi-layer step writes; transactional speculative staging ([used by](TRANSFORMER_INNOVATIONS.md#innovation-transactional-cache) DeepSeek-V2, Qwen3.5, and Nemotron-H); reorder, truncate, and reset. |
 | Generation | Greedy, temperature, top-k, top-p, min-p, repetition/presence/frequency penalties, logit bias, `min_new_tokens`, no-repeat n-grams, stop sequences, streaming callbacks, cache-aware beam search, and lossless speculative verification. |
-| Artifacts | Strict local SafeTensors discovery and streaming, exact dtype casts, exact MXFP4 decoding, native Q4/Q8 Burnpack sidecars, local tokenizers, and sandboxed chat templates with Hugging Face semantics. |
+| Artifacts | Strict local SafeTensors discovery and streaming, models in the Hugging Face cache by name, [GGUF files](EXPERIMENTS.md#load-a-gguf-file) of llama.cpp with their tokenizers, exact dtype casts, exact decoding of MXFP4 and GGUF blocks, native Q4/Q8 Burnpack sidecars, local tokenizers, and sandboxed chat templates with Hugging Face semantics. |
 
 ### Performance
 
@@ -434,11 +438,14 @@ clone. A manifest that should keep the dependency key `transformers` writes
 The runtime never contacts a model hub, executes remote Python, or downloads
 missing files. A model directory must contain `config.json` and either
 `model.safetensors` or a SafeTensors index with all of its shards;
-`tokenizer.json` and its metadata are needed only for tokenization. Discovery
-rejects escaping shard paths and symlinks, duplicates, mapping collisions,
-unsupported dtypes, invalid byte ranges, missing shards, and shape mismatches
-before any parameter changes. Special-token declarations must resolve to the
-tokenizer's vocabulary.
+`tokenizer.json` and its metadata are needed only for tokenization. `HubCache`
+finds the directory of a model that is already in the Hugging Face cache, and a
+`.gguf` file can take the place of the directory (see
+[Load a model you already have](EXPERIMENTS.md#load-a-model-you-already-have)).
+Discovery rejects escaping shard paths and symlinks, duplicates, mapping
+collisions, unsupported dtypes, invalid byte ranges, missing shards, and shape
+mismatches before any parameter changes. Special-token declarations must resolve
+to the tokenizer's vocabulary.
 
 `AutoLoadOptions` controls the strict checkpoint policy, tokenizer attachment,
 generation defaults, provenance metadata, Qwen MTP loading, and an optional
@@ -581,8 +588,8 @@ packed MXFP4 execution yet.
 ## Non-goals
 
 - Vision or audio towers, even when their tensors are present in a checkpoint.
-- GGUF, AWQ, GPTQ, external FP8 formats, or importing third-party quantized
-  artifacts.
+- AWQ, GPTQ, external FP8 formats, or packed execution of third-party quantized
+  artifacts. GGUF files are decoded to the load dtype.
 - A separate trainer, optimizer, or dataset framework. Experiments use native
   Burn training; packed quantized autodiff remains unsupported in Burn 0.21.
 - A CLI, HTTP server, continuous batching, tensor/model parallelism, or
@@ -598,6 +605,7 @@ packed MXFP4 execution yet.
 | [The burn-transformers Book](https://noahiscool.github.io/burn-transformers/) ([source](book/src/SUMMARY.md)) | The place to start: a guided first study, one page per building block, checkpoint studies, and troubleshooting. |
 | [API reference](https://noahiscool.github.io/burn-transformers/api/transformers/index.html) | Every public item, built from `main`. |
 | [EXPERIMENTS.md](EXPERIMENTS.md) | Capturing, editing, and patching activations; staged execution; attention policies; custom modules and specs. |
+| [DICTIONARIES.md](DICTIONARIES.md) | Sparse autoencoders and transcoders: attaching and steering, activation names, published formats, and training. |
 | [TRAINING.md](TRAINING.md) | Native Burn training, initialization policies, freezing, losses, and records. |
 | [examples/README.md](examples/README.md) | Runnable examples and the paper reproductions with their measured results. |
 | [ARCHITECTURE_COMPATIBILITY.md](ARCHITECTURE_COMPATIBILITY.md) | Model status: what is implemented, validated, and supported, with every evidence link. |

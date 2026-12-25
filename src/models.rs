@@ -6,6 +6,7 @@
 //! [`config`], while each architecture validates its own stronger invariants.
 
 mod auto;
+mod block_layouts; // Structure of each family's blocks, for published dictionaries.
 pub mod config;
 pub mod custom;
 pub mod deepseek_v2;

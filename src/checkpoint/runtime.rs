@@ -41,6 +41,7 @@ pub use packed_install::{
     PackedInstall, PackedLayoutPolicy, install_packed_parameter, packed_layout_is_exact,
 };
 use schedule::execution_group_indices;
+pub(super) use source::reopen_error;
 pub use source::{LocalShardSource, SourceStats, SourceTensor, TensorSource};
 #[cfg(test)]
 pub(super) use transform::dequantize_mxfp4;

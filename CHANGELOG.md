@@ -63,6 +63,16 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   equal one stateless hooked pass over it. Implemented by the Llama family and
   Gemma, and dispatched by `AutoCausalLm`
   (`AutoCausalConfig::supports_cached_hooks`).
+- Sparse dictionaries (`dictionary`, guide: [DICTIONARIES.md](DICTIONARIES.md)):
+  `SparseAutoencoder`, `Transcoder`, and `CrossLayerTranscoder` as Burn modules
+  with ReLU, gated, JumpReLU, TopK, GroupMax, and BatchTopK features and their
+  training losses. `dictionary::load` reads the files of SAELens, Gemma Scope 1
+  and 2, `sparsify`, Llama Scope, and circuit-tracer strictly, and
+  `BlockLayouts` finds the activation of each causal family that a published
+  name means. `AttachedDictionary` and `AttachedCrossLayerTranscoder` capture
+  features, replace activations by reconstructions with or without the error,
+  ablate, and steer, in stateless and cached passes and with padding. Published
+  weights have not been run yet. Example: `sparse_dictionary`.
 - Selections accept open ranges, `tokens(range)`, and `keys(range)`;
   `Hooks::edit_at`/`observe_at` pass the `Site` of each call,
   `Hooks::replace` writes a saved activation back, and `Hooks::unreached`
@@ -184,6 +194,16 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `CausalLanguageModel::new_decode_state_for` and
   `Seq2SeqLanguageModel::new_decode_state_for` size a decode state from its
   `CacheConfig` alone.
+- Hugging Face cache: `load_local` opens a snapshot folder of the cache, whose
+  files are links into `blobs`, and `checkpoint::HubCache` finds it by the name
+  of the model without a network. Every reader follows the same rule: a link may
+  lead into the `blobs` of the same model, and to nothing else outside of the
+  folder.
+- GGUF: `AutoCausalLm::load_local` also loads a GGUF file, split or not, for 14
+  architectures and 17 block types, with its tokenizer, chat template, and
+  defaults for sampling (`checkpoint::gguf`). `LoadReport::gguf` tells the origin
+  of the weights and names every setting that the file does not hold and the
+  import had to assume. Example: `gguf_inspect`.
 - Errors: `Error::CacheConfig` and `Error::Rope`, so `?` works on
   `CacheConfig::new` and `RopeConfig::new`; `Error::CheckpointPlan`, with a
   `From<CheckpointError>` conversion, for discovery and planning failures, and
@@ -507,6 +527,34 @@ code written against unreleased sources.
 
 ### Fixed
 
+- Wrong results on GPUs from reshaped views. When a view (a slice, or a
+  transposed or expanded tensor) ends in an extent of one and gains a dimension
+  anywhere but in front, Burn 0.21's CubeCL backends read other elements of the
+  buffer, or memory beyond it. The places that can meet such a view, found by a
+  review of the code and a search over the test suite, now go through
+  `src/layout.rs`, whose functions are proved right for every tensor. The defect
+  was measured on Metal; CUDA and ROCm share the code
+  ([docs/upstream/19](docs/upstream/19-cubecl-reshape-unit-axis.md)).
+  - Every family with a key-value cache: a batch in which no row has more than
+    one token yet, and the tokens are not in the same column, such as one-token
+    prompts padded to a fixed width. Rows after the first read a wrong key
+    position. The logits of a tiny Llama were off by `0.83` at a scale of
+    `1.3`, and those of a tiny Gemma 2 by `3.2` at `25.6`.
+  - Mamba-2: a prompt of one token, and some longer ones whose last scan block
+    holds one token. Nemotron-H then stopped with "non-finite router score",
+    and composed decoders returned slightly wrong logits.
+  - Attention chunks with a single query row, in multi-head latent attention
+    and in connectivity masks, and the masked delta rule over one token. A
+    search for such views found these; no wrong result was observed.
+- CUDA: four calls worked on a tensor without elements. Burn 0.21 answers that
+  with an error on this backend, often only when some other tensor is read
+  later ([docs/upstream/20](docs/upstream/20-cubecl-cuda-empty-tensors.md)).
+  ROCm has a similar check and was not run.
+  - Every call of the gated delta rule with a convolution of width one.
+  - `LogitsProcessor::process` without a history.
+  - Attention probabilities of a cached Llama or Gemma call in which no row has
+    a token, before anything is cached.
+  - The speculative decoder of Nemotron-H, when it reads an empty selection.
 - Attention: bottom-right causal alignment for non-square causal calls on
   autotuned CubeCL flash kernels; `i32` position wraparound in connectivity
   masks; sliding windows wider than the key span no longer exclude every key;
@@ -721,14 +769,17 @@ code written against unreleased sources.
 - Chat templates: the renderer reads `\r\n` and `\r` in template source as
   `\n`, as Jinja2 does, and keeps the newline right after `{% raw %}`, which
   Jinja2 does not trim and MiniJinja did.
+- `Qwen3_5BackboneRecipe` reads `config.json` under the same rule for links as
+  `load_local`. It followed a link to any file, and a named pipe in place of the
+  file blocked it forever.
 - Packaging: the source archive now includes `verus/*.rs` and
   `verus/README.md`, which `tests/verus_harness.rs` reads, so `cargo test`
   passes from the extracted archive (all three Verus structure tests failed
-  there before). The package gate now runs the archive's test suite. Its
-  listing check had rejected the committed tiny-golden `.safetensors`
-  fixtures as weights since they were added, so the gate failed before
-  packaging; it now admits them (regular files of at most 1 MiB under
-  `tests/fixtures/tiny_goldens/<case>/`) and still rejects any other weight.
+  there before). The package gate now runs the archive's test suite. The tiny
+  test models (`tests/fixtures/tiny_goldens`, `tests/fixtures/gguf_models`) and
+  the integration tests that load them are only in the repository, because
+  random weights hardly compress; the unit tests of the loaders write their own
+  small checkpoints, so they also run from the archive.
 - Dependencies: the lockfiles take the fixes for ten RustSec advisories that
   CI reported on December 21 (`serde_json`, `url`, `rustls-webpki`,
   `webpki-roots`, `rustix`, `tokio`, `quinn-udp`, and `zstd-sys`) and replace
@@ -785,7 +836,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 25 Verus harnesses (2,035 verified, 0 errors, over 88 source files) prove
+- 26 Verus harnesses (2,108 verified, 0 errors, over 89 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE
@@ -795,6 +846,13 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   family's batching and cache-slot plans, including the configuration count
   bounds and exact per-expert checkpoint inventories and one shared ceiling
   division. See [verus/README.md](verus/README.md).
+- Functions that move elements of tensors are proved too: reading and writing
+  the block that a hook selects, reshaping, and splitting, joining, and
+  repeating attention heads (`src/layout.rs`). These proofs assume what six
+  Burn operations do. The assumptions stand in one file,
+  `verus/assumed/burn.rs`; the prover lists them in every gate run, and
+  `tests/burn_contracts.rs` checks them against Burn on Flex and on the GPU
+  backends.
 - CI runs the proofs on every push and pull request that changes `src/` or
   `verus/`, through the new `scripts/check_release.py --gate verus`. The gate
   pins the prover release, fails when a harness's count differs from the table
@@ -822,11 +880,18 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   every executable family on Metal or CUDA with Flex's exact parameters and
   compares stateless, ragged, and cached prefill-plus-decode logits; each
   device is probed for F32 or TF32 matrix inputs and held to the matching
-  bound. Its delta-rule case also runs, not ignored, on Burn's CubeCL CPU
-  backend (`--features cpu`), which reproduces the DeltaNet reshape defect,
-  and a unit test pins Burn 0.21's reshape decisions behind the workaround.
-  Its deviation measure, which the real-checkpoint gates now share, fails
-  NaN and infinite values instead of ignoring them.
+  bound. Every causal model reads three batches through its cache: one with
+  rows of different lengths, one after a prompt of one token, and one whose
+  prompt has one token per row in different columns. The kernels of the delta
+  rule and of Mamba-2 have cases of their own. That of the delta rule also
+  runs, not ignored, on Burn's CubeCL CPU backend (`--features cpu`), which
+  reshapes like the GPU backends. The suite's deviation measure, which the
+  real-checkpoint gates now share, fails NaN and infinite values instead of
+  ignoring them.
+- `tests/burn_contracts.rs` compares the Burn operations that proofs rely on
+  with their stated contracts, element by element, on Flex and on each GPU
+  backend that is enabled, and pins which reshapes Burn 0.21's CubeCL backends
+  get wrong.
 - The CubeCL CPU backend (`--features cpu`) now runs every family of the
   parity suite and the three tiny-golden suites, held to the F32 bounds after
   a matrix-precision probe; the family and golden cases are ignored for their
@@ -837,10 +902,11 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   defect and is an expected failure in CI; this backend is validated for
   testing, not supported for inference
   ([SUPPORT.md](SUPPORT.md#cubecl-cpu-backend-validation)).
-- Twelve fuzz targets (new: logits processing, chat templates, RoPE
-  parameters, SafeTensors headers, attention connectivity, modular specs, and
-  the MTP bank of cache transactions) and property suites for generation,
-  RoPE, and connectivity; open findings are kept as ignored reproducers.
+- Fifteen fuzz targets (new: logits processing, chat templates, RoPE
+  parameters, SafeTensors headers, GGUF headers and imports, attention
+  connectivity, modular specs, dictionary files, and the MTP bank of cache
+  transactions) and property suites for generation, RoPE, and connectivity;
+  open findings are kept as ignored reproducers.
 - Ignored real-checkpoint gates for the Llama family, Gemma (including a
   long-context bundle), and gpt-oss, on Flex, Metal, and CUDA (FLAN-T5-small's
   release gate gained a CUDA variant too), and artifact-gated tokenizer and

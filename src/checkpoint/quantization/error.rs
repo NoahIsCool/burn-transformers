@@ -127,6 +127,14 @@ pub enum QuantizationError {
         /// Stable explanation of the violated provenance invariant.
         reason: String,
     },
+    /// The checkpoint is a GGUF model, to which a sidecar cannot be bound.
+    #[error(
+        "`{file}` is a GGUF model, but only SafeTensors checkpoints can have a Burnpack sidecar"
+    )]
+    GgufCheckpoint {
+        /// Root-relative name of the selected file.
+        file: String,
+    },
     /// The sidecar was produced from a different architecture load plan.
     #[error("Burnpack load-plan SHA-256 mismatch: expected {expected}, computed {actual}")]
     LoadPlanProvenanceMismatch {

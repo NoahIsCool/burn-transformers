@@ -61,6 +61,9 @@ pub struct ModelSourceMetadata {
     repository: Option<String>,
     /// Optional immutable upstream commit or content revision.
     revision: Option<String>,
+    /// File in the directory that alone contains the model, such as a GGUF file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
 }
 
 impl ModelSourceMetadata {
@@ -82,6 +85,7 @@ impl ModelSourceMetadata {
             model_type,
             repository: None,
             revision: None,
+            file: None,
         })
     }
 
@@ -94,6 +98,15 @@ impl ModelSourceMetadata {
     /// Attaches a non-empty immutable revision identifier.
     pub fn with_revision(mut self, revision: impl Into<String>) -> Result<Self> {
         self.revision = Some(validate_label("revision", revision.into())?);
+        Ok(self)
+    }
+
+    /// Records the one file in the directory that contains the model.
+    ///
+    /// A folder of GGUF files usually holds several variants of a model, so its
+    /// path does not say which one was loaded.
+    pub fn with_file(mut self, file: impl Into<String>) -> Result<Self> {
+        self.file = Some(validate_label("file", file.into())?);
         Ok(self)
     }
 
@@ -115,6 +128,14 @@ impl ModelSourceMetadata {
     /// Returns the immutable upstream revision when recorded.
     pub fn revision(&self) -> Option<&str> {
         self.revision.as_deref()
+    }
+
+    /// Returns the name of the GGUF file that the model was loaded from.
+    ///
+    /// It is relative to [`Self::root`], and names the selected part of a split
+    /// model. Models loaded from a SafeTensors folder return `None`.
+    pub fn file(&self) -> Option<&str> {
+        self.file.as_deref()
     }
 }
 
@@ -193,7 +214,7 @@ pub struct LoadedModelParts<M> {
     pub source: ModelSourceMetadata,
     /// Finalized tensor-level load accounting.
     pub load_report: LoadReport,
-    /// SafeTensors plan-execution counters, when the loader retained them.
+    /// Counters of the load plan's execution, when the loader retained them.
     pub execution_stats: Option<ExecutionStats>,
     /// Burnpack preflight, decode, and provenance counters of a quantized load.
     pub quantized_load_audit: Option<QuantizedLoadAudit>,
@@ -221,7 +242,7 @@ pub struct LoadedModel<M> {
     source: ModelSourceMetadata,
     /// Finalized accounting of all checkpoint tensor dispositions.
     load_report: LoadReport,
-    /// SafeTensors execution counters when supplied by the loader.
+    /// Execution counters of the load plan when supplied by the loader.
     execution_stats: Option<ExecutionStats>,
     /// Additional Burnpack validation and provenance work when applicable.
     quantized_load_audit: Option<QuantizedLoadAudit>,
@@ -448,9 +469,10 @@ impl<M> LoadedModel<M> {
     /// Returns checkpoint generation settings that were present but not applied.
     ///
     /// Keys are `generation_config.json` field names such as `num_beams` or
-    /// `typical_p`. The loader checks a fixed list of settings that change the
-    /// output; an empty map means that the file sets none of them to a value
-    /// that is not applied, or that the load used
+    /// `typical_p`, or entries of a GGUF file such as `general.sampling.mirostat`.
+    /// Of `generation_config.json`, the loader checks a fixed list of settings
+    /// that change the output; an empty map means that the file sets none of
+    /// them to a value that is not applied, or that the load used
     /// [`AutoLoadOptions::generation`](crate::AutoLoadOptions::generation)
     /// instead of the file. The list leaves out `max_new_tokens` and
     /// `early_stopping`, which T5's beam search takes from its options,

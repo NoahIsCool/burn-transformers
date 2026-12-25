@@ -40,6 +40,7 @@ use crate::{
             Qwen3_5CheckpointOptions, Qwen3_5CheckpointSource, Qwen3_5LayerType, Qwen3_5TextConfig,
         },
         qwen3_moe::{Qwen3MoeCheckpointOptions, Qwen3MoeConfig},
+        shared::tiny_checkpoints::{stored_tensors, tiny_checkpoint},
         t5::T5FeedForwardProjection,
     },
 };
@@ -54,42 +55,10 @@ type TestBackend = Flex<f32, i32>;
 /// automatic-loader fixtures use untied embeddings so every logical target
 /// is represented by one physical `Map` operation.
 fn write_contract_checkpoint(root: &Path, expected: &[ExpectedTensor], mappings: &MappingPlan) {
-    let mut tensors = Vec::new();
-    for operation in mappings.operations() {
-        match operation {
-            TensorOperation::Map {
-                source,
-                target,
-                transform,
-            } => {
-                let target_shape = expected
-                    .iter()
-                    .find(|tensor| tensor.name == *target)
-                    .unwrap_or_else(|| panic!("mapping target `{target}` must be expected"))
-                    .shape
-                    .clone();
-                let source_shape = match transform {
-                    TensorTransform::Identity => target_shape,
-                    TensorTransform::Transpose2d => {
-                        assert_eq!(target_shape.len(), 2, "transpose fixture must be rank two");
-                        vec![target_shape[1], target_shape[0]]
-                    }
-                };
-                tensors.push((source.clone(), source_shape));
-            }
-            TensorOperation::Alias { .. } => {}
-            TensorOperation::Split { .. }
-            | TensorOperation::Concatenate { .. }
-            | TensorOperation::DequantizeMxfp4 { .. } => {
-                panic!("automatic family fixture supports map and alias contracts only")
-            }
-        }
-    }
-
     let mut offset = 0_u64;
     let mut header = Map::new();
-    for (name, shape) in tensors {
-        let elements = shape.iter().copied().product::<u64>();
+    for (name, shape) in stored_tensors(expected, mappings) {
+        let elements = shape.iter().map(|extent| *extent as u64).product::<u64>();
         let end = offset
             .checked_add(elements.checked_mul(4).expect("fixture byte size"))
             .expect("fixture data offset");
@@ -933,47 +902,12 @@ fn packed_certification_names_registered_families() {
     }
 }
 
-/// Required config reading rejects missing files and non-directory roots.
+/// Generation defaults are optional, limited in size, and a regular file.
 #[test]
-fn required_config_is_bounded_and_regular() {
-    let root = tempfile::tempdir().expect("temporary model root");
-    assert!(read_required_config(root.path()).is_err());
-    let file = root.path().join("not-a-directory");
-    std::fs::write(&file, b"{}").expect("fixture file");
-    assert!(read_required_config(&file).is_err());
-    std::fs::create_dir(root.path().join("config.json")).expect("fixture directory");
-    assert!(read_required_config(root.path()).is_err());
-}
-
-/// Fixed local artifacts preserve exact size limits and contextual I/O errors.
-#[test]
-fn contained_artifacts_enforce_boundaries_and_requiredness() {
+fn generation_defaults_are_bounded_and_regular() {
     let directory = tempfile::tempdir().expect("temporary artifact root");
     let root = directory.path().canonicalize().expect("canonical root");
-    assert_eq!(
-        contained_regular_file(&root, "absent.json", 2, false).unwrap(),
-        None
-    );
-    let error = contained_regular_file(&root, "absent.json", 2, true).unwrap_err();
-    assert!(matches!(error, Error::Io { path, source }
-        if path == root.join("absent.json") && source.kind() == std::io::ErrorKind::NotFound));
-
-    let path = root.join("config.json");
-    std::fs::write(&path, b"{}").expect("bounded fixture");
-    assert_eq!(
-        contained_regular_file(&root, "config.json", 2, true).unwrap(),
-        Some(path.clone())
-    );
-    assert_eq!(
-        read_required_config(&root).unwrap(),
-        (root.clone(), "{}".into())
-    );
-    assert!(
-        matches!(contained_regular_file(&root, "config.json", 1, true).unwrap_err(),
-        Error::Artifact { path: actual, reason }
-        if actual == path && reason == "config.json exceeds the 1-byte limit")
-    );
-
+    assert!(read_generation_config(&root).unwrap().is_none());
     let generation_path = root.join("generation_config.json");
     File::create(&generation_path)
         .unwrap()
@@ -982,30 +916,7 @@ fn contained_artifacts_enforce_boundaries_and_requiredness() {
     assert!(matches!(read_generation_config(&root).unwrap_err(),
         Error::Artifact { path: actual, reason }
         if actual == generation_path && reason == format!("generation_config.json exceeds the {MAX_GENERATION_CONFIG_BYTES}-byte limit")));
-    File::create(&path)
-        .unwrap()
-        .set_len(MAX_CONFIG_BYTES + 1)
-        .unwrap();
-    assert!(matches!(read_required_config(&root).unwrap_err(),
-        Error::Artifact { path: actual, reason }
-        if actual == path && reason == format!("config.json exceeds the {MAX_CONFIG_BYTES}-byte limit")));
-}
-
-/// Artifact type and text decoding errors identify the actual offending path.
-#[test]
-fn required_config_preserves_artifact_type_and_encoding_errors() {
-    let directory = tempfile::tempdir().expect("temporary artifact root");
-    let root = directory.path().canonicalize().expect("canonical root");
-    let missing = root.join("missing-root");
-    assert!(matches!(read_required_config(&missing).unwrap_err(),
-        Error::Io { path, source } if path == missing && source.kind() == std::io::ErrorKind::NotFound));
-    let config_path = root.join("config.json");
-    std::fs::write(&config_path, [0xff]).unwrap();
-    assert!(matches!(read_required_config(&root).unwrap_err(),
-        Error::Io { path, source } if path == config_path && source.kind() == std::io::ErrorKind::InvalidData));
-    assert!(matches!(read_required_config(&config_path).unwrap_err(),
-        Error::Artifact { path, reason } if path == config_path && reason == "model source root must be a directory"));
-    let generation_path = root.join("generation_config.json");
+    std::fs::remove_file(&generation_path).unwrap();
     std::fs::create_dir(&generation_path).unwrap();
     assert!(matches!(read_generation_config(&root).unwrap_err(),
         Error::Artifact { path, reason } if path == generation_path && reason == "generation_config.json must be a regular file"));
@@ -1028,7 +939,7 @@ fn automatic_metadata_resolves_symlinks_without_escaping_model_root() {
         Some(config)
     );
     assert_eq!(
-        read_required_config(&root).unwrap(),
+        read_local_config(&root).unwrap(),
         (root.clone(), "{}".into())
     );
 
@@ -2275,7 +2186,7 @@ fn unsupported_generation_settings_are_reported_not_dropped() {
     .unwrap();
     let resolved = resolve_generation_defaults(
         GenerationConsumer::Causal,
-        root.path(),
+        DefaultsSource::Folder(root.path()),
         None,
         None,
         64,
@@ -2301,7 +2212,7 @@ fn unsupported_generation_settings_are_reported_not_dropped() {
     .unwrap();
     let resolved = resolve_generation_defaults(
         GenerationConsumer::Causal,
-        root.path(),
+        DefaultsSource::Folder(root.path()),
         None,
         None,
         64,
@@ -2317,7 +2228,7 @@ fn unsupported_generation_settings_are_reported_not_dropped() {
     let explicit = GenerationConfig::default();
     let resolved = resolve_generation_defaults(
         GenerationConsumer::Causal,
-        root.path(),
+        DefaultsSource::Folder(root.path()),
         None,
         None,
         64,
@@ -2342,7 +2253,7 @@ fn generation_constraints_follow_hugging_face_processors() {
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
         resolve_generation_defaults(
             GenerationConsumer::Causal,
-            root.path(),
+            DefaultsSource::Folder(root.path()),
             None,
             None,
             64,
@@ -2440,8 +2351,15 @@ fn seq2seq_defaults_report_processor_constraints_that_beam_search_ignores() {
     let path = root.path().join("generation_config.json");
     let resolve = |consumer, json: serde_json::Value| {
         std::fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
-        resolve_generation_defaults(consumer, root.path(), None, None, 64, None)
-            .unwrap_or_else(|error| panic!("{json}: {error}"))
+        resolve_generation_defaults(
+            consumer,
+            DefaultsSource::Folder(root.path()),
+            None,
+            None,
+            64,
+            None,
+        )
+        .unwrap_or_else(|error| panic!("{json}: {error}"))
     };
     let declared = json!({
         "do_sample": true,
@@ -2518,7 +2436,15 @@ fn seq2seq_defaults_report_sampling_and_repetition_penalty() {
     });
     std::fs::write(&path, serde_json::to_vec(&declared).unwrap()).unwrap();
     let resolve = |consumer| {
-        resolve_generation_defaults(consumer, root.path(), None, None, 64, None).unwrap()
+        resolve_generation_defaults(
+            consumer,
+            DefaultsSource::Folder(root.path()),
+            None,
+            None,
+            64,
+            None,
+        )
+        .unwrap()
     };
     let seq2seq = resolve(GenerationConsumer::Seq2SeqBeamSearch);
     let neutral = GenerationConfig::default();
@@ -2652,7 +2578,6 @@ fn automatic_loads_attach_unsupported_generation_settings() {
 /// Every Llama-family `model_type` loads strictly through the one registry entry.
 #[test]
 fn llama_family_aliases_load_through_one_registry_entry() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_goldens");
     for (case, model_type) in [
         ("llama3", "llama"),
         ("mistral-sliding", "mistral"),
@@ -2661,8 +2586,9 @@ fn llama_family_aliases_load_through_one_registry_entry() {
         ("smollm3", "smollm3"),
         ("olmo2", "olmo2"),
     ] {
+        let root = tiny_checkpoint(case);
         let loaded = AutoCausalLm::<TestBackend>::load_local(
-            fixtures.join(case),
+            &*root,
             &fixture_options("fixture/tiny-goldens", case),
             &Default::default(),
         )
@@ -2875,7 +2801,7 @@ fn nemotron_applies_pinned_accounting_only_with_complete_provenance() {
 fn tokenizers_beyond_the_model_vocabulary_fail_the_bundle() {
     use tokenizers::{Tokenizer, models::wordlevel::WordLevel};
 
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_goldens/llama3");
+    let fixture = tiny_checkpoint("llama3");
     let root = tempfile::tempdir().expect("temporary model root");
     for file in ["config.json", "model.safetensors"] {
         std::fs::copy(fixture.join(file), root.path().join(file)).unwrap();
@@ -2942,4 +2868,176 @@ fn checkpoints_load_with_a_special_token_that_has_no_row() {
     assert_eq!(encode("w95").unwrap().token_ids(), &[vec![95]]);
     let error = encode("<image>").unwrap_err().to_string();
     assert!(error.contains("`<image>` with ID 96"), "{error}");
+}
+
+/// Turns a plain model folder into a Hugging Face cache snapshot of the same files.
+///
+/// Every file, at any depth, moves to `blobs/<name-derived hash>` and leaves a
+/// relative link in the snapshot, as `huggingface_hub` stores a download.
+#[cfg(unix)]
+fn cache_model_folder(hub: &Path, repository: &str, commit: &str, model: &Path) {
+    let folder = hub.join(format!("models--{}", repository.replace('/', "--")));
+    let snapshot = folder.join("snapshots").join(commit);
+    std::fs::create_dir_all(folder.join("blobs")).unwrap();
+    std::fs::create_dir_all(folder.join("refs")).unwrap();
+    std::fs::write(folder.join("refs/main"), commit).unwrap();
+    let mut pending = vec![model.to_path_buf()];
+    let mut count = 0_usize;
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let relative = path.strip_prefix(model).unwrap();
+            let blob = format!("{count:040x}");
+            count += 1;
+            std::fs::copy(&path, folder.join("blobs").join(&blob)).unwrap();
+            let link = snapshot.join(relative);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let climb = "../".repeat(relative.components().count() + 1);
+            std::os::unix::fs::symlink(format!("{climb}blobs/{blob}"), link).unwrap();
+        }
+    }
+}
+
+/// A model loads from the Hugging Face cache in place, exactly as from a copied folder.
+///
+/// Every reader is exercised through links: configuration, generation
+/// defaults, shard index, shard, tokenizer, tokenizer configuration, and both
+/// chat-template locations.
+#[cfg(unix)]
+#[test]
+fn a_hugging_face_cache_snapshot_loads_in_place() {
+    use crate::checkpoint::HubCache;
+
+    let directory = tempfile::tempdir().expect("temporary folders");
+    let plain = directory.path().join("plain");
+    std::fs::create_dir_all(plain.join("additional_chat_templates")).unwrap();
+    let fixture = tiny_checkpoint("llama3");
+    for file in ["config.json", "model.safetensors"] {
+        std::fs::copy(fixture.join(file), plain.join(file)).unwrap();
+    }
+    let (weight_map, physical) = reshard_contract_checkpoint(&plain);
+    write_shard_index(&plain, &weight_map, physical);
+    std::fs::write(
+        plain.join("generation_config.json"),
+        br#"{"max_new_tokens": 7}"#,
+    )
+    .unwrap();
+    #[cfg(feature = "tokenizers")]
+    {
+        use tokenizers::{Tokenizer, models::wordlevel::WordLevel};
+        let model = WordLevel::builder()
+            .vocab([("unknown".to_owned(), 0_u32), ("a".to_owned(), 1_u32)].into())
+            .unk_token("unknown".into())
+            .build()
+            .expect("word-level tokenizer");
+        Tokenizer::new(model)
+            .save(plain.join("tokenizer.json"), false)
+            .expect("save tokenizer fixture");
+        std::fs::write(
+            plain.join("tokenizer_config.json"),
+            br#"{"tokenizer_class": "Cached"}"#,
+        )
+        .unwrap();
+        std::fs::write(plain.join("chat_template.jinja"), "A").unwrap();
+        std::fs::write(plain.join("additional_chat_templates/rag.jinja"), "B").unwrap();
+    }
+    let commit = "218ffd83d2a3c0915d824c9c413270f462f2554a";
+    let hub = directory.path().join("hub");
+    cache_model_folder(&hub, "org/tiny", commit, &plain);
+
+    let load = |root: &Path, options: &AutoLoadOptions| {
+        AutoCausalLm::<TestBackend>::load_local(root, options, &Default::default())
+            .unwrap_or_else(|error| panic!("{}: {error}", root.display()))
+    };
+    let logits = |loaded: &LoadedModel<AutoCausalLm<TestBackend>>| {
+        let input = CausalLmInput {
+            token_ids: Tensor::<TestBackend, 2, Int>::from_ints([[3, 4, 5]], &Default::default()),
+            token_mask: None,
+            position_ids: None,
+        };
+        let output = loaded.model().forward(input, &ForwardOptions::default());
+        output.unwrap().logits.into_data()
+    };
+    let snapshot = HubCache::at(&hub).snapshot("org/tiny", None).unwrap();
+    let cached = AutoCausalLm::<TestBackend>::load_local(
+        &snapshot,
+        &AutoLoadOptions::default(),
+        &Default::default(),
+    )
+    .expect("a cache snapshot loads in place");
+    let copied = load(&plain, &AutoLoadOptions::default());
+    logits(&cached).assert_eq(&logits(&copied), true);
+    assert_eq!(cached.load_report(), copied.load_report());
+    assert_eq!(cached.execution_stats(), copied.execution_stats());
+    assert_eq!(cached.generation_defaults(), copied.generation_defaults());
+    assert_eq!(cached.generation_defaults().max_new_tokens, 7);
+    #[cfg(feature = "tokenizers")]
+    {
+        let metadata = cached.tokenizer().expect("cached tokenizer").metadata();
+        assert_eq!(metadata.tokenizer_class.as_deref(), Some("Cached"));
+        assert_eq!(metadata.chat_templates["default"], "A");
+        assert_eq!(metadata.chat_templates["rag"], "B");
+        assert_eq!(metadata, copied.tokenizer().unwrap().metadata());
+    }
+
+    // The cache folders name the source, unless the caller does.
+    assert_eq!(cached.source().repository(), Some("org/tiny"));
+    assert_eq!(cached.source().revision(), Some(commit));
+    assert_eq!(copied.source().repository(), None);
+    for (repository, revision) in [(Some("me/other"), None), (None, Some("v1"))] {
+        let options = AutoLoadOptions {
+            repository: repository.map(str::to_owned),
+            revision: revision.map(str::to_owned),
+            ..AutoLoadOptions::default()
+        };
+        let named = load(snapshot.path(), &options);
+        assert_eq!(named.source().repository(), repository);
+        assert_eq!(named.source().revision(), revision);
+    }
+
+    // The same blobs seen from another repository's snapshot stay refused.
+    let foreign = hub.join("models--org--thief/snapshots").join(commit);
+    std::fs::create_dir_all(&foreign).unwrap();
+    for file in ["config.json", "generation_config.json"] {
+        let blob = snapshot.path().join(file).canonicalize().unwrap();
+        std::os::unix::fs::symlink(&blob, foreign.join(file)).unwrap();
+        let error = AutoCausalLm::<TestBackend>::load_local(
+            &foreign,
+            &AutoLoadOptions::default(),
+            &Default::default(),
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::Artifact { path, reason }
+                if *path == blob && reason.contains("config.json resolves outside")),
+            "{error}"
+        );
+        // Replace the refused link so that the next reader is reached.
+        std::fs::remove_file(foreign.join(file)).unwrap();
+        std::fs::copy(&blob, foreign.join(file)).unwrap();
+    }
+}
+
+/// Only a folder with the cache layout supplies a source identity.
+#[test]
+fn snapshot_identity_fills_options_only_when_both_labels_are_open() {
+    let open = AutoLoadOptions::default();
+    let snapshot = Path::new("/hub/models--org--tiny/snapshots/abc");
+    let filled = with_snapshot_identity(snapshot, &open);
+    assert_eq!(filled.repository.as_deref(), Some("org/tiny"));
+    assert_eq!(filled.revision.as_deref(), Some("abc"));
+    for root in ["/plain/folder", "/hub/models--a--b--c/snapshots/abc"] {
+        let unchanged = with_snapshot_identity(Path::new(root), &open);
+        assert!(matches!(unchanged, Cow::Borrowed(_)), "{root}");
+        assert_eq!(unchanged.repository, None);
+    }
+    let named = fixture_options("me/other", "v1");
+    let kept = with_snapshot_identity(snapshot, &named);
+    assert_eq!(kept.repository.as_deref(), Some("me/other"));
+    assert_eq!(kept.revision.as_deref(), Some("v1"));
 }

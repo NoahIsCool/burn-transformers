@@ -137,6 +137,16 @@ NVIDIA's runtime packages for Python do not suffice: with those of CUDA 12.1 on
 an RTX 3090, the first matrix product that used tensor cores stopped with
 `cannot open source file "crt/mma.h"`.
 
+[GGUF files](EXPERIMENTS.md#load-a-gguf-file) are third-party conversions in this
+sense. The import recovers the tensors of the original checkpoint and the
+settings that the file holds, and is tested with files that llama.cpp's own
+converter wrote. That makes no file a supported checkpoint. What a block type
+lost stays lost, and what the converter dropped has to be assumed: the load
+report lists every such setting with its value (`GgufRecord::assumed`), for
+example that no sliding window limits the attention. An architecture, a block
+type, a splitting rule, or a stated setting without import rules is an error,
+never an approximation.
+
 Gemma 3 is not supported in F16, and the crate says so instead of returning
 NaN. The measured Gemma 3 checkpoints (gemma-3-4b-it, 12b-it, and 27b-it)
 overflow F16 in Transformers as well: in gemma-3-4b-it the residual addition
@@ -149,11 +159,11 @@ with `CheckpointError::RangeHazard` (through `AutoCausalLm::load_local`,
 unmeasured sizes (such as 1B and 270M) and fine-tunes. Load these checkpoints
 in F32, or in BF16 on a backend that can store it (Burn 0.21's Metal backend
 cannot). Packed Q4/Q8 weights with F32 activations would keep the residual
-stream in F32 as well (llama.cpp reportedly does so for 4-bit GGUF files;
-neither llama.cpp nor GGUF has been measured here), but this crate's
-automatic packed path is not certified for Gemma: the refusal says so
-instead of offering it, and `AutoCausalLm::load_local` rejects a quantized
-Burnpack sidecar for Gemma with `Error::BackendCapability`. Setting
+stream in F32 as well (llama.cpp reportedly does so for 4-bit GGUF files, which
+has not been measured here), but this crate's automatic packed path is not
+certified for Gemma: the refusal says so instead of offering it, and
+`AutoCausalLm::load_local` rejects a quantized Burnpack sidecar for Gemma with
+`Error::BackendCapability`. Setting
 `LoadOptions::range_hazards` to `RangeHazardPolicy::Accept` is the explicit
 opt-in for experiments that need the faithful F16 graph (studying the
 overflow, truncated stacks, interventions); its logits are expected to be

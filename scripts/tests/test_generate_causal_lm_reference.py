@@ -16,6 +16,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from repository_evidence import repository_evidence
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "generate_causal_lm_reference.py"
 SPEC = importlib.util.spec_from_file_location("generate_causal_lm_reference", SCRIPT)
@@ -380,6 +382,12 @@ class ReferenceGeneratorTests(unittest.TestCase):
 @unittest.skipUnless(HAS_TORCH, "needs PyTorch and Transformers")
 class ModelLoadingTests(unittest.TestCase):
     """Check that loaded references compute what plain Transformers inference computes."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Skips the class in the published crate, which omits the tiny models."""
+
+        repository_evidence(QWEN2_FIXTURE / "model.safetensors")
 
     def test_parameter_cast_leaves_buffers_and_integers_alone(self) -> None:
         """Floating parameters change dtype exactly; buffers and integer parameters keep theirs."""
@@ -771,6 +779,12 @@ class GraphAndDecodeArgumentTests(unittest.TestCase):
 class GraphAndDecodeModelTests(unittest.TestCase):
     """Check other graphs and the decode self-consistency record on the tiny fixtures."""
 
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Skips the class in the published crate, which omits the tiny models."""
+
+        repository_evidence(QWEN2_FIXTURE / "model.safetensors")
+
     def test_sdpa_graph_is_selected_and_agrees_with_eager_within_f32_rounding(self) -> None:
         """`attention` reaches Transformers; on the CPU in F32 both graphs agree to rounding."""
 
@@ -992,6 +1006,12 @@ class HalfPrecisionAndPromptDecodeArgumentTests(unittest.TestCase):
 @unittest.skipUnless(HAS_TORCH, "needs PyTorch and Transformers")
 class HalfPrecisionAndPromptDecodeModelTests(unittest.TestCase):
     """Check float16 evaluations, prompt-decode records, non-finite records, and unchanged default outputs."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Skips the class in the published crate, which omits the tiny models."""
+
+        repository_evidence(QWEN2_FIXTURE / "model.safetensors")
 
     def test_float16_references_hold_f16_parameters_and_stay_within_f16_rounding(self) -> None:
         """F16 runs on the CPU (and MPS when present) keep F32 rotary tables and stay near F32.

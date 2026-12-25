@@ -15,7 +15,7 @@
 
 use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
 
-use crate::{Error, LogitsSelection, Result, architecture::TokenMask};
+use crate::{Error, LogitsSelection, Result, architecture::TokenMask, layout};
 
 use super::plan::{self, LastSelection};
 
@@ -70,9 +70,8 @@ pub(crate) fn select_hidden<B: Backend>(
             // Padding scores -1, so the argmax is the greatest valid column.
             let last = columns
                 .mask_fill(mask.as_tensor().clone().bool_not(), -1)
-                .argmax(1)
-                .unsqueeze_dim::<3>(2)
-                .expand([batch, 1, width]);
+                .argmax(1);
+            let last = layout::insert_axis::<_, 2, 3, _>(last, 2).expand([batch, 1, width]);
             Ok(hidden.gather(1, last))
         }
         (LogitsSelection::Positions(positions), _) => select_columns(hidden, positions),

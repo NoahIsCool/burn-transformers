@@ -32,7 +32,8 @@
 # that touches src/, verus/, the structural test, the release gate, or this
 # workflow, and on manual and scheduled runs. It caches the pinned prover
 # release and runs `scripts/check_release.py --gate verus`, which also requires
-# each harness's verified count to match verus/README.md. The 25 harnesses
+# each harness's verified count to match verus/README.md, and that the proofs
+# assume nothing beyond verus/assumed/burn.rs. The 26 harnesses
 # take 35 to 55 seconds on the development Mac.
 
 name: CI
@@ -226,7 +227,7 @@ jobs:
         env:
           SKIPPED: >-
             cpu_nemotron_h_matches_flex cpu_modular_causal_matches_flex
-            cpu_reshaped_strided_views_match_flex
+            cpu_mamba2_kernels_match_flex cpu_reshaped_strided_views_match_flex
           EXPECTED_FAILURES: cpu_deepseek_v2_matches_flex
         run: |
           set -uo pipefail
@@ -330,11 +331,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The docs.rs feature set from Cargo.toml's package.metadata.
       - run: cargo doc --locked --no-deps --no-default-features --features std,flex,tokenizers,chat-templates
-      # Compiles the Rust blocks of README.md, EXPERIMENTS.md, TRAINING.md,
-      # V0_2_INTERFACE.md, and the book as doctests against this crate, and
-      # checks the book's includes and its links within the book and into this
-      # repository. The code that the book includes from examples/ is compiled
-      # and tested by the `examples` job. book.yml publishes the book.
+      # Compiles the Rust blocks of README.md, EXPERIMENTS.md, DICTIONARIES.md,
+      # TRAINING.md, V0_2_INTERFACE.md, and the book as doctests against this
+      # crate, and checks the book's includes and its links within the book and
+      # into this repository. The code that the book includes from examples/ is
+      # compiled and tested by the `examples` job. book.yml publishes the book.
       - name: Guide snippets
         run: python3 scripts/check_release.py --gate guides
       # nullglob: when an earlier step failed, the gate wrote no log to show.
@@ -384,6 +385,7 @@ jobs:
           run mla_encoder_decoder -- --train
           run qwen_prefix -- --random
           run train_qwen_adapter
+          run sparse_dictionary
           run burn_training -- "$RUNNER_TEMP/burn_training"
           run grokking_train -- --steps 10 --output "$RUNNER_TEMP/grokking"
           run clock_and_pizza_train -- --smoke --output "$RUNNER_TEMP/clock_and_pizza"
@@ -556,7 +558,7 @@ jobs:
           verus=true
           if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
             if git diff --quiet "$base" "$GITHUB_SHA" -- src verus tests/verus_harness.rs \
-              scripts/check_release.py .github/workflows/ci.yml; then
+              scripts/check_release.py scripts/verus_assumptions.py .github/workflows/ci.yml; then
               verus=false
             fi
           fi
@@ -600,7 +602,8 @@ jobs:
           echo "$VERUS_SHA256  $RUNNER_TEMP/$VERUS_ARCHIVE" | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/$VERUS_ARCHIVE" -d ~/verus-release
       # The gate checks the prover version, runs every harness with
-      # --no-cheating, and compares each count with verus/README.md.
+      # --no-cheating, and compares each count with verus/README.md. For
+      # verus/tensors.rs the prover also lists what is assumed about Burn.
       - name: Verify every harness
         run: |
           verus="$(find ~/verus-release -type f -name verus -perm -u+x | head -n 1)"

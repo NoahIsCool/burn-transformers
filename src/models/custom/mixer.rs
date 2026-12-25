@@ -59,6 +59,7 @@ use crate::{
     },
     delta_net::GatedDeltaNet,
     intervention::{AttentionPoints, Hooks, Layer, PointInfo},
+    layout,
     mamba2::{Mamba2, Mamba2Config, Mamba2Mode, TimeStepClamp, TimeStepLimits},
     mla::MultiLatentAttention,
     position::{RopeConfig, T5RelativePositionBias, T5RelativePositionBiasConfig, apply_rotary},
@@ -537,14 +538,8 @@ pub(super) fn zero_padded_queries<B: Backend>(
 ) -> Tensor<B, 3> {
     match mask {
         Some(mask) => {
-            let dtype = output.dtype();
-            output
-                * mask
-                    .as_tensor()
-                    .clone()
-                    .float()
-                    .cast(dtype)
-                    .unsqueeze_dim(2)
+            let valid = mask.as_tensor().clone().float().cast(output.dtype());
+            output * layout::insert_axis::<_, 2, 3, _>(valid, 2)
         }
         None => output,
     }

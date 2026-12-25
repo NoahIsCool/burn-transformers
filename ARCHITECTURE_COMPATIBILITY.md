@@ -286,6 +286,71 @@ difference. The tokenization module documentation lists the others and the
 deliberate differences for artifacts it treats as unsafe or malformed. This is
 tokenizer/template parity evidence, not checkpoint support.
 
+### GGUF files
+
+`checkpoint::gguf` imports the files of llama.cpp's converter, pinned to its
+commit `f863e4313525bee97d44bd79749cb347f129d511`. The metadata become the
+`config.json` of the original checkpoint, and the stored tensors its tensors,
+with their names, shapes, and order of elements. Family validation and the
+strict load plan then apply as they do to a SafeTensors checkpoint. The converter
+also changes tensors, and it drops settings that llama.cpp takes for granted.
+This is what the rules in `src/checkpoint/gguf/architecture/` undo besides
+renaming, what they derive from other parts of the file, and what they can only
+assume. For every architecture they also assume the activation function and,
+unless the file states more, a RoPE without scaling and a YaRN magnitude without
+`mscale`:
+
+| `general.architecture` | Undone | Derived | Assumed |
+| --- | --- | --- | --- |
+| `llama` | rows of queries and keys reordered for llama.cpp's RoPE | Llama 3's RoPE parameters from `rope_freqs.weight`, or `longrope` with exactly its factors | no sliding window, which Mistral models can have |
+| `qwen2`, `qwen3` | – | – | no sliding window |
+| `olmo2` | – | – | – |
+| `smollm3` | reordered queries and keys | – | no sliding window; NoPE in every fourth layer, unless the file has a pattern |
+| `qwen3moe` | stacked experts | – | no sliding window; normalized expert weights |
+| `gemma2`, `gemma3` | norm scales stored as `1 + w` | – | which layers are global; `query_pre_attn_scalar`: the head width, but `hidden_size / heads` in the 27B models; causal attention in `gemma2` |
+| `gpt-oss` | experts' gate and up projections separated, all expert matrices transposed, experts stacked | – | which layers are global; an unrounded YaRN range, unless the file says otherwise |
+| `deepseek2` | expansion of the key/value latent separated and its key half transposed, stacked experts | – | `mscale` equal to `mscale_all_dim`; how several groups share the experts |
+| `qwen35` | value heads of the delta nets renumbered, projections with the same input joined, draft blocks after the model's own | – | – |
+| `nemotron_h`, `nemotron_h_moe` | reordered queries and keys, `A_log` stored as `-exp`, stacked experts, both draft layers in one block | the kind of every block from its widths | – |
+| `muse-glimmer` | reordered queries and keys, norm scales stored as `1 + w` | `qk_scale_factor` from the constant norms of queries and keys | `post_norm_eps`; one RoPE base for all sliding layers |
+
+Where the original states another value, the import computes something else, and
+nothing in the file shows it. `GgufRecord::assumed` therefore lists every assumed
+setting of a model with its value. A test compares these lists with what the
+converter dropped from its configurations, and
+`scripts/generate_gguf_model_goldens.py --sweep` finds that by changing every
+setting of these configurations, one at a time. Of the dropped changes, only
+dynamic NTK scaling makes no difference here: it starts beyond the trained
+context, and this crate goes no further. Gemma 3's converter also cuts the rows
+of the embedding that belong to no token, so an import can have a smaller
+`vocab_size` than its original.
+
+The converter's tiny random models of all these architectures come back tensor
+by tensor in the ordinary test run, with the logits of their originals. A
+[separate record](acceptance/measurements/gguf-import-20261224.json) holds the
+comparisons with real files:
+
+- F32 and F16 files of SmolLM-135M and F16 files of Qwen3.5-0.8B and
+  gemma-2-2b-it give the logits of the original checkpoint in the same dtype,
+  bit for bit.
+- A Q4_0 file of SmolLM-135M and files of Qwen3.5-0.8B in 14 types, which are
+  all that the import decodes besides F32, F16, and F64, give logits that differ
+  from llama.cpp's by at most `7.2e-5` in one sequence of 36 tokens, if llama.cpp
+  computes in F32 ([scripts/llama_cpp_logits.cpp](scripts/llama_cpp_logits.cpp)).
+  In three more sequences of 36 tokens, the Q4_0 file of SmolLM-135M stays within
+  `9.8e-5`. llama.cpp's ordinary path for the CPU rounds the activations to 8
+  bits and is no such reference: for the same file it differs from its own F32
+  mode by up to `1.26` in these three sequences.
+- The tokenizers of 24 files give the token IDs that a `tokenizer.json` of the
+  same tokenizer gives, for all of 10,025 texts. 14 of these files are published
+  ones of Gemma 2, Llama 3.2, Qwen3, Qwen3.5, DeepSeek-V2, and Muse Glimmer.
+- The import plans 37 of 41 published files whose headers were read. The others
+  hold draft or vision models of architectures that it refuses by name. Of seven
+  more, among them files of gpt-oss-120b and Gemma 3 27B, it plans six; the
+  seventh holds a vision model.
+
+This is evidence for the import. It adds no supported checkpoint.
+
 ## Known gaps and non-claims
 
 - A schema match alone still does not prove checkpoint compatibility. The strict
@@ -383,6 +448,10 @@ tokenizer/template parity evidence, not checkpoint support.
   Gemma, gpt-oss, Qwen3-MoE, Muse Glimmer, T5, and modular decode states have
   no transactions; they roll back with `truncate`, which a sliding ring
   supports only within its window.
-- Multimodal execution, tensor/expert parallelism, external GGUF/AWQ/GPTQ/FP8
+- GGUF files are decoded to the load dtype; no GGUF block type is executed
+  packed. Architectures and splitting rules without an entry in the tables of
+  `checkpoint::gguf`, and the block types that its documentation does not list,
+  are errors.
+- Multimodal execution, tensor/expert parallelism, external AWQ/GPTQ/FP8
   formats, server/distributed execution, and a separate training framework
   remain out of scope; training uses native Burn (see [TRAINING.md](TRAINING.md)).

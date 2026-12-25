@@ -933,6 +933,77 @@ fn grouped_block_scan_matches_sequential_and_recurrent_oracles() {
     }
 }
 
+/// Checks the chunked scan of a device backend against Flex, one chunk of two tokens per block.
+///
+/// An odd number of tokens leaves one for the last block, so that the slice with its step sizes
+/// ends in an extent of one. Burn's CubeCL backends read such a slice wrongly after
+/// `unsqueeze_dim` (see `layout::insert_axis`), unless they copy it: with 1 and 33 tokens, whose
+/// last block begins at a multiple of 512 bytes, the slice stays a view on Metal and CUDA, and
+/// outputs of a magnitude of one were off by up to `0.13` and `0.1`; with 3 tokens it is copied.
+/// The scan also reshapes transposed tensors, so CubeCL's CPU backend cannot run this
+/// (`docs/upstream/15-cubecl-cpu-reshape-copy.md`).
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+fn assert_blocks_of_one_token_match_flex<B: Backend>(tolerance: f32) {
+    use crate::models::shared::test_support::max_gap;
+
+    /// Runs the scan with the smallest budget, and returns its outputs and its last state.
+    fn scan<B: Backend>(tokens: usize) -> [TensorData; 2] {
+        /// Copies a Flex tensor to another backend.
+        fn copy<B: Backend, const D: usize>(tensor: Tensor<TestBackend, D>) -> Tensor<B, D> {
+            Tensor::from_data(tensor.into_data(), &Default::default())
+        }
+        let (x, b, c, dt, a, d, initial) = scan_operands(2, tokens, 4, 2);
+        let (output, state) = chunked_scan_with_budget::<B>(
+            copy(x),
+            copy(b),
+            copy(c),
+            copy(dt),
+            copy(a),
+            copy(d),
+            copy(initial),
+            2,
+            1,
+        )
+        .unwrap();
+        [output.into_data(), state.into_data()]
+    }
+    for tokens in [1, 3, 33] {
+        let results = scan::<B>(tokens)
+            .into_iter()
+            .zip(scan::<TestBackend>(tokens));
+        for (name, (actual, expected)) in ["output", "state"].into_iter().zip(results) {
+            let [actual, expected] =
+                [actual, expected].map(|values| values.convert::<f32>().to_vec::<f32>().unwrap());
+            let gap = max_gap(&actual, &expected);
+            println!("{tokens} tokens: the {name} deviates by at most {gap:.2e}");
+            assert!(
+                gap <= tolerance,
+                "{tokens} tokens: the {name} deviates by {gap}"
+            );
+        }
+    }
+}
+
+/// The last block of the chunked scan may hold a single token on Metal.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires a Metal device"]
+fn metal_blocks_of_one_token_match_flex() {
+    assert_blocks_of_one_token_match_flex::<burn::backend::Metal>(1e-6);
+}
+
+/// The last block of the chunked scan may hold a single token on CUDA.
+///
+/// Most NVIDIA GPUs round the factors of an F32 matrix product to the 11 significant bits of
+/// TF32. The outputs, of magnitude one, then deviate by up to a few times 1e-4 (at most 5.9e-4 on
+/// an RTX 3090).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_blocks_of_one_token_match_flex() {
+    assert_blocks_of_one_token_match_flex::<burn::backend::Cuda>(2e-3);
+}
+
 /// A single-chunk prompt keeps the former scan's arithmetic for its outputs.
 #[test]
 fn single_chunk_outputs_match_the_former_scan_closely() {

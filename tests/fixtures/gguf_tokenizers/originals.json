@@ -1,0 +1,2675 @@
+{
+ "smollm": {
+  "source": "HuggingFaceTB/SmolLM-135M",
+  "commit": "1d461723eec654e65efdc40cf49301c89c0c92f4",
+  "architecture": "LlamaForCausalLM",
+  "pre": "smollm",
+  "roles": {
+   "bos_token": "<|endoftext|>",
+   "eos_token": "<|endoftext|>",
+   "unk_token": "<|endoftext|>"
+  },
+  "settings": {},
+  "added_tokens": [
+   {
+    "content": "<|endoftext|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|im_start|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|im_end|>",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Digits",
+      "individual_digits": true
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": true
+     }
+    ]
+   },
+   "post_processor": null,
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": false
+  }
+ },
+ "gpt-2": {
+  "source": "openai-community/gpt2",
+  "commit": "607a30d783dfa663caf39e06633721c8d4cfcd7e",
+  "architecture": "GPT2LMHeadModel",
+  "pre": "gpt-2",
+  "roles": {},
+  "settings": {},
+  "added_tokens": [
+   {
+    "content": "<|endoftext|>",
+    "special": true,
+    "normalized": true
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": true
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": false
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true
+   }
+  },
+  "model": {
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": "",
+   "end_of_word_suffix": "",
+   "fuse_unk": false
+  }
+ },
+ "qwen2": {
+  "source": "Qwen/Qwen2.5-7B-Instruct",
+  "commit": "a09a35458c702b33eeacc393d103063234e8bc28",
+  "architecture": "Qwen2ForCausalLM",
+  "pre": "qwen2",
+  "roles": {
+   "eos_token": "<|im_end|>",
+   "pad_token": "<|endoftext|>"
+  },
+  "settings": {
+   "add_bos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<|endoftext|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|im_start|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|im_end|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|object_ref_start|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<tool_call>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "</tool_call>",
+    "special": false,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": {
+    "type": "NFC"
+   },
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": false,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": false
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": false
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": "",
+   "end_of_word_suffix": "",
+   "fuse_unk": false,
+   "byte_fallback": false
+  }
+ },
+ "deepseek-r1-qwen": {
+  "source": "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+  "commit": "ad9f0ae0864d7fbcd1cd905e3c6c5b069cc8b562",
+  "architecture": "Qwen2ForCausalLM",
+  "pre": "deepseek-r1-qwen",
+  "roles": {
+   "bos_token": "<｜begin▁of▁sentence｜>",
+   "eos_token": "<｜end▁of▁sentence｜>",
+   "pad_token": "<｜end▁of▁sentence｜>"
+  },
+  "settings": {
+   "add_bos_token": true,
+   "add_eos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<｜end▁of▁sentence｜>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<｜User｜>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<｜Assistant｜>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<｜begin▁of▁sentence｜>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|quad_start|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|quad_end|>",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": {
+    "type": "NFC"
+   },
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": false,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": false
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": false
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": "",
+   "end_of_word_suffix": "",
+   "fuse_unk": false,
+   "byte_fallback": false
+  }
+ },
+ "qwen35": {
+  "source": "Qwen/Qwen3.5-0.8B",
+  "commit": "2fc06364715b967f1860aea9cf38778875588b17",
+  "architecture": "Qwen3_5ForCausalLM",
+  "pre": "qwen35",
+  "roles": {
+   "eos_token": "<|im_end|>",
+   "pad_token": "<|endoftext|>"
+  },
+  "settings": {
+   "add_bos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<|endoftext|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|im_start|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|im_end|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|object_ref_start|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<tool_call>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "</tool_call>",
+    "special": false,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": {
+    "type": "NFC"
+   },
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": false,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": false
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": false
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": "",
+   "end_of_word_suffix": "",
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": false
+  }
+ },
+ "qwen4": {
+  "source": "Qwen/Qwen4-35B-A3B",
+  "commit": "c93e56b88723044caa5fb44d752795e41f7a0cc8",
+  "architecture": "Qwen4ForCausalLM",
+  "pre": "qwen4",
+  "roles": {
+   "eos_token": "<|im_end|>",
+   "pad_token": "<|endoftext|>"
+  },
+  "settings": {
+   "add_bos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<|endoftext|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|im_start|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|im_end|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|object_ref_start|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|fim_prefix|>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<|fim_middle|>",
+    "special": false,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": false,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": false
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": false,
+    "trim_offsets": false,
+    "use_regex": false
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": "",
+   "end_of_word_suffix": "",
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": true
+  }
+ },
+ "llama-bpe": {
+  "source": "unsloth/Llama-3.2-1B-Instruct",
+  "commit": "5a8abab4a5d6f164389b1079fb721cfab8d7126c",
+  "architecture": "LlamaForCausalLM",
+  "pre": "llama-bpe",
+  "roles": {
+   "bos_token": "<|begin_of_text|>",
+   "eos_token": "<|eot_id|>",
+   "pad_token": "<|finetune_right_pad_id|>"
+  },
+  "settings": {
+   "add_bos_token": true
+  },
+  "added_tokens": [
+   {
+    "content": "<|begin_of_text|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|end_of_text|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|reserved_special_token_0|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|finetune_right_pad_id|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|eot_id|>",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "Sequence",
+    "processors": [
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": true,
+      "trim_offsets": false,
+      "use_regex": true
+     },
+     {
+      "type": "TemplateProcessing",
+      "single": [
+       {
+        "SpecialToken": {
+         "id": "<|begin_of_text|>",
+         "type_id": 0
+        }
+       },
+       {
+        "Sequence": {
+         "id": "A",
+         "type_id": 0
+        }
+       }
+      ],
+      "pair": [
+       {
+        "SpecialToken": {
+         "id": "<|begin_of_text|>",
+         "type_id": 0
+        }
+       },
+       {
+        "Sequence": {
+         "id": "A",
+         "type_id": 0
+        }
+       },
+       {
+        "SpecialToken": {
+         "id": "<|begin_of_text|>",
+         "type_id": 1
+        }
+       },
+       {
+        "Sequence": {
+         "id": "B",
+         "type_id": 1
+        }
+       }
+      ],
+      "special_tokens": {
+       "<|begin_of_text|>": {
+        "id": "<|begin_of_text|>",
+        "ids": [
+         128000
+        ],
+        "tokens": [
+         "<|begin_of_text|>"
+        ]
+       }
+      }
+     }
+    ]
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": true
+  }
+ },
+ "smollm3": {
+  "source": "HuggingFaceTB/SmolLM3-3B",
+  "commit": "fcdab600285a1a9288ed2b08a38e2499bb9cca79",
+  "architecture": "SmolLM3ForCausalLM",
+  "pre": "smaug-bpe",
+  "roles": {
+   "eos_token": "<|im_end|>",
+   "pad_token": "<|im_end|>"
+  },
+  "settings": {},
+  "added_tokens": [
+   {
+    "content": "<|begin_of_text|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|end_of_text|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<think>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "</think>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<|im_end|>",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     }
+    ],
+    "pair": [
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "B",
+       "type_id": 1
+      }
+     }
+    ],
+    "special_tokens": {}
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": true
+  }
+ },
+ "smaug-bpe": {
+  "source": "abacusai/Smaug-Llama-3-70B-Instruct",
+  "commit": "8f558d6211b9d8f1712b80df40c5b65bea0b56ea",
+  "architecture": "LlamaForCausalLM",
+  "pre": "smaug-bpe",
+  "roles": {
+   "bos_token": "<|begin_of_text|>",
+   "eos_token": "<|end_of_text|>",
+   "pad_token": "<|end_of_text|>"
+  },
+  "settings": {},
+  "added_tokens": [
+   {
+    "content": "<|begin_of_text|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|end_of_text|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|reserved_special_token_0|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|reserved_special_token_1|>",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": false,
+    "use_regex": true
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": false
+  }
+ },
+ "glm4": {
+  "source": "zai-org/GLM-4.7-Flash",
+  "commit": "7dd20894a642a0aa287e9827cb1a1f7f91386b67",
+  "architecture": "Glm4MoeLiteForCausalLM",
+  "pre": "glm4",
+  "roles": {
+   "eos_token": "<|endoftext|>",
+   "pad_token": "<|endoftext|>"
+  },
+  "settings": {},
+  "added_tokens": [
+   {
+    "content": "<|endoftext|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "[MASK]",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "[gMASK]",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<sop>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|user|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|observation|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|code_prefix|>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<|code_middle|>",
+    "special": false,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": false,
+    "use_regex": true
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": true
+  }
+ },
+ "dbrx": {
+  "source": "allenai/OLMo-2-0425-1B-Instruct",
+  "commit": "48d788eca847d4d7548f375ad03d3c9312f6139e",
+  "architecture": "Olmo2ForCausalLM",
+  "pre": "dbrx",
+  "roles": {
+   "bos_token": "<|endoftext|>",
+   "eos_token": "<|endoftext|>",
+   "unk_token": "<|endoftext|>",
+   "pad_token": "<|pad|>"
+  },
+  "settings": {},
+  "added_tokens": [
+   {
+    "content": "<|extra_id_0|>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<|endoftext|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|fim_prefix|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|fim_middle|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "|||PHONE_NUMBER|||",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<|pad|>",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Removed",
+      "invert": true
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": null,
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": "",
+   "end_of_word_suffix": "",
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": false
+  }
+ },
+ "gpt-4o": {
+  "source": "openai/gpt-oss-20b",
+  "commit": "6cee5e81ee83917806bbde320786a8fb61efebee",
+  "architecture": "GptOssForCausalLM",
+  "pre": "gpt-4o",
+  "roles": {
+   "bos_token": "<|startoftext|>",
+   "eos_token": "<|return|>",
+   "pad_token": "<|endoftext|>"
+  },
+  "settings": {},
+  "added_tokens": [
+   {
+    "content": "<|startoftext|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|endoftext|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|reserved_200000|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|reserved_200001|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|return|>",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": false,
+    "use_regex": true
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": true
+  }
+ },
+ "inkling2": {
+  "source": "meta-models/Muse-Glimmer-1.5-30B",
+  "commit": "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa",
+  "architecture": "MuseGlimmerForConditionalGeneration",
+  "pre": "inkling2",
+  "roles": {
+   "bos_token": "<|begin_of_text|>",
+   "eos_token": "<|end_of_text|>",
+   "pad_token": "<|finetune_right_pad|>"
+  },
+  "settings": {},
+  "added_tokens": [
+   {
+    "content": "<|begin_of_text|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|end_of_text|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|reserved_special_token_2|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|reserved_special_token_3|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|finetune_right_pad|>",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+     {
+      "SpecialToken": {
+       "id": "<|begin_of_text|>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     }
+    ],
+    "pair": [
+     {
+      "SpecialToken": {
+       "id": "<|begin_of_text|>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     },
+     {
+      "SpecialToken": {
+       "id": "<|begin_of_text|>",
+       "type_id": 1
+      }
+     },
+     {
+      "Sequence": {
+       "id": "B",
+       "type_id": 1
+      }
+     }
+    ],
+    "special_tokens": {
+     "<|begin_of_text|>": {
+      "id": "<|begin_of_text|>",
+      "ids": [
+       200000
+      ],
+      "tokens": [
+       "<|begin_of_text|>"
+      ]
+     }
+    }
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": true
+  }
+ },
+ "nemotron": {
+  "source": "unsloth/Nemotron-3-Nano-30B-A3B",
+  "commit": "2cea3c74d09568ab80edcffec2dc2383f661a610",
+  "architecture": "NemotronHForCausalLM",
+  "pre": "pixtral",
+  "roles": {
+   "bos_token": "<s>",
+   "eos_token": "<|im_end|>",
+   "unk_token": "<unk>"
+  },
+  "settings": {
+   "add_bos_token": false,
+   "add_eos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<unk>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<s>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "</s>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "[INST]",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|im_end|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<think>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "</think>",
+    "special": false,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": false,
+    "use_regex": true
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": true
+  }
+ },
+ "tekken": {
+  "source": "mistralai/Mistral-Nemo-Instruct-2407",
+  "commit": "04d8a90549d23fc6bd7f642064003592df51e9b3",
+  "architecture": "MistralForCausalLM",
+  "pre": "tekken",
+  "roles": {
+   "bos_token": "<s>",
+   "eos_token": "</s>",
+   "unk_token": "<unk>"
+  },
+  "settings": {
+   "add_bos_token": true,
+   "add_eos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<unk>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<s>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "</s>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "[INST]",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "[/INST]",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+     {
+      "SpecialToken": {
+       "id": "<s>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     }
+    ],
+    "pair": [
+     {
+      "SpecialToken": {
+       "id": "<s>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     },
+     {
+      "SpecialToken": {
+       "id": "<s>",
+       "type_id": 1
+      }
+     },
+     {
+      "Sequence": {
+       "id": "B",
+       "type_id": 1
+      }
+     }
+    ],
+    "special_tokens": {
+     "</s>": {
+      "id": "</s>",
+      "ids": [
+       2
+      ],
+      "tokens": [
+       "</s>"
+      ]
+     },
+     "<s>": {
+      "id": "<s>",
+      "ids": [
+       1
+      ],
+      "tokens": [
+       "<s>"
+      ]
+     }
+    }
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": true
+  }
+ },
+ "deepseek-llm": {
+  "source": "deepseek-ai/DeepSeek-V2-Lite",
+  "commit": "604d5664dddd88a0433dbae533b7fe9472482de0",
+  "architecture": "DeepseekV2ForCausalLM",
+  "pre": "deepseek-llm",
+  "roles": {
+   "bos_token": "<｜begin▁of▁sentence｜>",
+   "eos_token": "<｜end▁of▁sentence｜>",
+   "pad_token": "<｜end▁of▁sentence｜>"
+  },
+  "settings": {
+   "add_bos_token": true,
+   "add_eos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<｜begin▁of▁sentence｜>",
+    "special": true,
+    "normalized": true
+   },
+   {
+    "content": "<｜end▁of▁sentence｜>",
+    "special": true,
+    "normalized": true
+   }
+  ],
+  "pipeline": {
+   "normalizer": {
+    "type": "Sequence",
+    "normalizers": []
+   },
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "[\r\n]"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "\\s?[A-Za-zµÀ-ÖØ-öø-ƺƼ-ƿǄ-ʓʕ-ʯͰ-ͳͶͷͻ-ͽͿΆΈ-ΊΌΎ-ΡΣ-ϵϷ-ҁҊ-ԯԱ-ՖႠ-ჅᎠ-Ᏽᏸ-ᏽᲐ-ᲺᲽ-Ჿᴀ-ᴫᵫ-ᵷᵹ-ᶚḀ-ἕἘ-Ἕἠ-ὅὈ-Ὅὐ-ὗὙὛὝὟ-ώᾀ-ᾴᾶ-ᾼιῂ-ῄῆ-ῌῐ-ΐῖ-Ίῠ-Ῥῲ-ῴῶ-ῼℂℇℊ-ℓℕℙ-ℝℤΩℨK-ℭℯ-ℴℹℼ-ℿⅅ-ⅉⅎↃↄⰀ-ⱻⱾ-ⳤⳫ-ⳮⳲⳳꙀ-ꙭꚀ-ꚛꜢ-ꝯꝱ-ꞇꞋ-ꞎꭰ-ꮿﬀ-ﬆﬓ-ﬗＡ-Ｚａ-ｚ𐐀-𐑏𐒰-𐓓𐓘-𐓻𐲀-𐲲𐳀-𐳲𑢠-𑣟𞤀-𞥃]+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "\\s?[!-/:-~！-／：-～‘-‟　-。]+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "\\s+$"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "[一-龥ࠀ-一가-퟿]+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "Digits",
+      "individual_digits": true
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": false,
+    "use_regex": true
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false
+  }
+ },
+ "deepseek-coder": {
+  "source": "deepseek-ai/deepseek-coder-6.7b-base",
+  "commit": "ce2207a8bfef3ee92bd7dd4cc31c52cfa0046912",
+  "architecture": "LlamaForCausalLM",
+  "pre": "deepseek-coder",
+  "roles": {
+   "bos_token": "<｜begin▁of▁sentence｜>",
+   "eos_token": "<｜end▁of▁sentence｜>",
+   "pad_token": "<｜end▁of▁sentence｜>"
+  },
+  "settings": {
+   "add_bos_token": true,
+   "add_eos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "õ",
+    "special": false,
+    "normalized": true
+   },
+   {
+    "content": "÷",
+    "special": false,
+    "normalized": true
+   },
+   {
+    "content": "<｜begin▁of▁sentence｜>",
+    "special": true,
+    "normalized": true
+   },
+   {
+    "content": "<｜end▁of▁sentence｜>",
+    "special": true,
+    "normalized": true
+   }
+  ],
+  "pipeline": {
+   "normalizer": {
+    "type": "Sequence",
+    "normalizers": []
+   },
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "[\r\n]"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "\\s?\\p{L}+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "\\s?\\p{P}+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "[一-龥ࠀ-一가-퟿]+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "Digits",
+      "individual_digits": true
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": false,
+    "use_regex": true
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false
+  }
+ },
+ "deepseek-v3": {
+  "source": "deepseek-ai/DeepSeek-V3",
+  "commit": "e815299b0bcbac849fa540c768ef21845365c9eb",
+  "architecture": "DeepseekV3ForCausalLM",
+  "pre": "deepseek-v3",
+  "roles": {
+   "bos_token": "<｜begin▁of▁sentence｜>",
+   "eos_token": "<｜end▁of▁sentence｜>",
+   "pad_token": "<｜end▁of▁sentence｜>"
+  },
+  "settings": {
+   "add_bos_token": true,
+   "add_eos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<｜begin▁of▁sentence｜>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<｜end▁of▁sentence｜>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<｜▁pad▁｜>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<｜place▁holder▁no▁0｜>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<｜fim▁hole｜>",
+    "special": false,
+    "normalized": true
+   },
+   {
+    "content": "<｜fim▁begin｜>",
+    "special": false,
+    "normalized": true
+   },
+   {
+    "content": "<|EOT|>",
+    "special": true,
+    "normalized": true
+   }
+  ],
+  "pipeline": {
+   "normalizer": {
+    "type": "Sequence",
+    "normalizers": []
+   },
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "\\p{N}{1,3}"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "[一-龥぀-ゟ゠-ヿ]+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": false,
+    "use_regex": true
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false
+  }
+ },
+ "falcon3": {
+  "source": "tiiuae/Falcon3-7B-Base",
+  "commit": "bf3d7ed586cb22a921520e2d681a9d3d7642cde8",
+  "architecture": "LlamaForCausalLM",
+  "pre": "falcon3",
+  "roles": {
+   "eos_token": "<|endoftext|>"
+  },
+  "settings": {},
+  "added_tokens": [
+   {
+    "content": ">>TITLE<<",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": ">>ABSTRACT<<",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|endoftext|>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "Ċ",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "ĉ",
+    "special": false,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Punctuation",
+      "behavior": "Contiguous"
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": true
+     },
+     {
+      "type": "Digits",
+      "individual_digits": true
+     }
+    ]
+   },
+   "post_processor": null,
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": false
+  }
+ },
+ "seed-coder": {
+  "source": "ByteDance-Seed/Seed-Coder-8B-Base",
+  "commit": "049f843238b40ea67671836204f3d8585a679327",
+  "architecture": "LlamaForCausalLM",
+  "pre": "seed-coder",
+  "roles": {
+   "bos_token": "<[begin▁of▁sentence]>",
+   "eos_token": "<[end▁of▁sentence]>",
+   "pad_token": "<[PAD▁TOKEN]>"
+  },
+  "settings": {},
+  "added_tokens": [
+   {
+    "content": "<[begin▁of▁sentence]>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<[PAD▁TOKEN]>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<[end▁of▁sentence]>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<[UNK_never_used_51bce0c785ca2f68081bfa7d91973934]>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<[CLS_never_used_51bce0c785ca2f68081bfa7d91973934]>",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": {
+    "type": "NFC"
+   },
+   "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+     {
+      "type": "Split",
+      "pattern": {
+       "Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1}| ?[^\\s\\p{L}\\p{N}\r\n]+|\\s*[\r\n]+|\\s+(?!\\S)|\\s+"
+      },
+      "behavior": "Isolated",
+      "invert": false
+     },
+     {
+      "type": "ByteLevel",
+      "add_prefix_space": false,
+      "trim_offsets": true,
+      "use_regex": false
+     }
+    ]
+   },
+   "post_processor": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": false,
+    "use_regex": true
+   },
+   "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": null,
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": false,
+   "byte_fallback": false,
+   "ignore_merges": false
+  }
+ },
+ "llama-2": {
+  "source": "unsloth/llama-2-7b-chat",
+  "commit": "a6d63d7c9ac31fd7e6d31e66ee0d1c784a489fcf",
+  "architecture": "LlamaForCausalLM",
+  "pre": "default",
+  "roles": {
+   "bos_token": "<s>",
+   "eos_token": "</s>",
+   "unk_token": "<unk>",
+   "pad_token": "<unk>"
+  },
+  "settings": {
+   "add_bos_token": true,
+   "add_eos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<unk>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<s>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "</s>",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": {
+    "type": "Sequence",
+    "normalizers": [
+     {
+      "type": "Prepend",
+      "prepend": "▁"
+     },
+     {
+      "type": "Replace",
+      "pattern": {
+       "String": " "
+      },
+      "content": "▁"
+     }
+    ]
+   },
+   "pre_tokenizer": null,
+   "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+     {
+      "SpecialToken": {
+       "id": "<s>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     }
+    ],
+    "pair": [
+     {
+      "SpecialToken": {
+       "id": "<s>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     },
+     {
+      "SpecialToken": {
+       "id": "<s>",
+       "type_id": 1
+      }
+     },
+     {
+      "Sequence": {
+       "id": "B",
+       "type_id": 1
+      }
+     }
+    ],
+    "special_tokens": {
+     "<s>": {
+      "id": "<s>",
+      "ids": [
+       1
+      ],
+      "tokens": [
+       "<s>"
+      ]
+     }
+    }
+   },
+   "decoder": {
+    "type": "Sequence",
+    "decoders": [
+     {
+      "type": "Replace",
+      "pattern": {
+       "String": "▁"
+      },
+      "content": " "
+     },
+     {
+      "type": "ByteFallback"
+     },
+     {
+      "type": "Fuse"
+     },
+     {
+      "type": "Strip",
+      "content": " ",
+      "start": 1,
+      "stop": 0
+     }
+    ]
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": "<unk>",
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": true,
+   "byte_fallback": true,
+   "ignore_merges": false
+  }
+ },
+ "mistral-v0.3": {
+  "source": "unsloth/mistral-7b-instruct-v0.3",
+  "commit": "60b99dcbc7f853b7cd18472a607e8d045b96f03e",
+  "architecture": "MistralForCausalLM",
+  "pre": "default",
+  "roles": {
+   "bos_token": "<s>",
+   "eos_token": "</s>",
+   "unk_token": "<unk>",
+   "pad_token": "[control_768]"
+  },
+  "settings": {
+   "add_bos_token": true,
+   "add_eos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<unk>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<s>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "</s>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "[INST]",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "[/INST]",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "[control_768]",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": null,
+   "pre_tokenizer": {
+    "type": "Metaspace",
+    "replacement": "▁",
+    "prepend_scheme": "first",
+    "split": false
+   },
+   "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+     {
+      "SpecialToken": {
+       "id": "<s>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     }
+    ],
+    "pair": [
+     {
+      "SpecialToken": {
+       "id": "<s>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     },
+     {
+      "SpecialToken": {
+       "id": "<s>",
+       "type_id": 1
+      }
+     },
+     {
+      "Sequence": {
+       "id": "B",
+       "type_id": 1
+      }
+     }
+    ],
+    "special_tokens": {
+     "<s>": {
+      "id": "<s>",
+      "ids": [
+       1
+      ],
+      "tokens": [
+       "<s>"
+      ]
+     }
+    }
+   },
+   "decoder": {
+    "type": "Sequence",
+    "decoders": [
+     {
+      "type": "Replace",
+      "pattern": {
+       "String": "▁"
+      },
+      "content": " "
+     },
+     {
+      "type": "ByteFallback"
+     },
+     {
+      "type": "Fuse"
+     },
+     {
+      "type": "Strip",
+      "content": " ",
+      "start": 1,
+      "stop": 0
+     }
+    ]
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": "<unk>",
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": true,
+   "byte_fallback": true,
+   "ignore_merges": false
+  }
+ },
+ "gemma-2": {
+  "source": "unsloth/gemma-2-2b-it",
+  "commit": "457f2e15bf550c227ce6ad86e2ec108d3e42c106",
+  "architecture": "Gemma2ForCausalLM",
+  "pre": "default",
+  "roles": {
+   "bos_token": "<bos>",
+   "eos_token": "<eos>",
+   "unk_token": "<unk>",
+   "pad_token": "<pad>"
+  },
+  "settings": {
+   "add_bos_token": true,
+   "add_eos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<pad>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<eos>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<bos>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<unk>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<mask>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<2mass>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<start_of_turn>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<end_of_turn>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "\n\n",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "▁▁",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "▁▁▁",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<table>",
+    "special": false,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": {
+    "type": "Replace",
+    "pattern": {
+     "String": " "
+    },
+    "content": "▁"
+   },
+   "pre_tokenizer": {
+    "type": "Split",
+    "pattern": {
+     "String": " "
+    },
+    "behavior": "MergedWithPrevious",
+    "invert": false
+   },
+   "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+     {
+      "SpecialToken": {
+       "id": "<bos>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     }
+    ],
+    "pair": [
+     {
+      "SpecialToken": {
+       "id": "<bos>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     },
+     {
+      "SpecialToken": {
+       "id": "<bos>",
+       "type_id": 1
+      }
+     },
+     {
+      "Sequence": {
+       "id": "B",
+       "type_id": 1
+      }
+     }
+    ],
+    "special_tokens": {
+     "<bos>": {
+      "id": "<bos>",
+      "ids": [
+       2
+      ],
+      "tokens": [
+       "<bos>"
+      ]
+     }
+    }
+   },
+   "decoder": {
+    "type": "Sequence",
+    "decoders": [
+     {
+      "type": "Replace",
+      "pattern": {
+       "String": "▁"
+      },
+      "content": " "
+     },
+     {
+      "type": "ByteFallback"
+     },
+     {
+      "type": "Fuse"
+     }
+    ]
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": "<unk>",
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": true,
+   "byte_fallback": true,
+   "ignore_merges": false
+  }
+ },
+ "gemma-3": {
+  "source": "unsloth/gemma-3-4b-it",
+  "commit": "bf46152c47f5dd20b896357cb51abc4c03b8ee8c",
+  "architecture": "Gemma3ForCausalLM",
+  "pre": "default",
+  "roles": {
+   "bos_token": "<bos>",
+   "eos_token": "<end_of_turn>",
+   "unk_token": "<unk>",
+   "pad_token": "<pad>"
+  },
+  "settings": {
+   "add_bos_token": true,
+   "add_eos_token": false
+  },
+  "added_tokens": [
+   {
+    "content": "<pad>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<eos>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<bos>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<unk>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<mask>",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "[multimodal]",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<start_of_turn>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<end_of_turn>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "\n\n",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "▁▁",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "▁▁▁",
+    "special": false,
+    "normalized": false
+   },
+   {
+    "content": "<table>",
+    "special": false,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": {
+    "type": "Replace",
+    "pattern": {
+     "String": " "
+    },
+    "content": "▁"
+   },
+   "pre_tokenizer": {
+    "type": "Split",
+    "pattern": {
+     "String": " "
+    },
+    "behavior": "MergedWithPrevious",
+    "invert": false
+   },
+   "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+     {
+      "SpecialToken": {
+       "id": "<bos>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     }
+    ],
+    "pair": [
+     {
+      "SpecialToken": {
+       "id": "<bos>",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     },
+     {
+      "SpecialToken": {
+       "id": "<bos>",
+       "type_id": 1
+      }
+     },
+     {
+      "Sequence": {
+       "id": "B",
+       "type_id": 1
+      }
+     }
+    ],
+    "special_tokens": {
+     "<bos>": {
+      "id": "<bos>",
+      "ids": [
+       2
+      ],
+      "tokens": [
+       "<bos>"
+      ]
+     }
+    }
+   },
+   "decoder": {
+    "type": "Sequence",
+    "decoders": [
+     {
+      "type": "Replace",
+      "pattern": {
+       "String": "▁"
+      },
+      "content": " "
+     },
+     {
+      "type": "ByteFallback"
+     },
+     {
+      "type": "Fuse"
+     }
+    ]
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": "<unk>",
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": true,
+   "byte_fallback": true,
+   "ignore_merges": false
+  }
+ },
+ "gemma-4": {
+  "source": "google/gemma-4-E4B-it",
+  "commit": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+  "architecture": "Gemma4ForCausalLM",
+  "pre": "gemma4",
+  "roles": {
+   "bos_token": "<bos>",
+   "eos_token": "<eos>",
+   "unk_token": "<unk>",
+   "pad_token": "<pad>"
+  },
+  "settings": {},
+  "added_tokens": [
+   {
+    "content": "<pad>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<eos>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<bos>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<unk>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<mask>",
+    "special": true,
+    "normalized": false
+   },
+   {
+    "content": "<|tool>",
+    "special": true,
+    "normalized": false
+   }
+  ],
+  "pipeline": {
+   "normalizer": {
+    "type": "Replace",
+    "pattern": {
+     "String": " "
+    },
+    "content": "▁"
+   },
+   "pre_tokenizer": {
+    "type": "Split",
+    "pattern": {
+     "String": " "
+    },
+    "behavior": "MergedWithPrevious",
+    "invert": false
+   },
+   "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     }
+    ],
+    "pair": [
+     {
+      "Sequence": {
+       "id": "A",
+       "type_id": 0
+      }
+     },
+     {
+      "Sequence": {
+       "id": "B",
+       "type_id": 1
+      }
+     }
+    ],
+    "special_tokens": {}
+   },
+   "decoder": {
+    "type": "Sequence",
+    "decoders": [
+     {
+      "type": "Replace",
+      "pattern": {
+       "String": "▁"
+      },
+      "content": " "
+     },
+     {
+      "type": "ByteFallback"
+     },
+     {
+      "type": "Fuse"
+     }
+    ]
+   }
+  },
+  "model": {
+   "type": "BPE",
+   "dropout": null,
+   "unk_token": "<unk>",
+   "continuing_subword_prefix": null,
+   "end_of_word_suffix": null,
+   "fuse_unk": true,
+   "byte_fallback": true,
+   "ignore_merges": false
+  }
+ }
+}

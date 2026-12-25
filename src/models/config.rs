@@ -23,7 +23,11 @@
 //! limit: [`MAX_LAYERS`] per stack (sized for the densest per-layer
 //! contract), [`MAX_EXPERTS`] per MoE layer, and, for checkpoint layouts with
 //! one tensor set per routed expert, the exact size of the whole contract.
+//!
+//! The private `local` module reads the `config.json` of a model folder for
+//! every loader.
 
+pub(crate) mod local;
 mod plan;
 pub mod rope;
 

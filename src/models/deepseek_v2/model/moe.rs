@@ -63,6 +63,7 @@ use crate::{
     architecture::{RouterDiagnostics, TokenMask},
     feed_forward::{GatedFeedForward, GatedFeedForwardConfig},
     intervention::{Hooks, Layer, PointInfo},
+    layout,
     moe::{
         ExpertSelection, GroupLimitedSelection, GroupScore, PrunedExpertScore,
         RenormalizationDenominator, RoutedExpertPrecision, RouterConfig, RouterProjectionPrecision,
@@ -447,16 +448,12 @@ pub(super) fn auxiliary_loss<B: Backend>(
     let (assignments, probabilities) = match invalid {
         Some(invalid) => (
             assignments.mask_fill(
-                invalid
-                    .clone()
-                    .reshape([batch, sequence, 1, 1])
+                layout::reshape(invalid.clone(), [batch, sequence, 1, 1])
                     .expand([batch, sequence, top_k, experts]),
                 0.0,
             ),
             probabilities.mask_fill(
-                invalid
-                    .reshape([batch, sequence, 1])
-                    .expand([batch, sequence, experts]),
+                layout::reshape(invalid, [batch, sequence, 1]).expand([batch, sequence, experts]),
                 0.0,
             ),
         ),

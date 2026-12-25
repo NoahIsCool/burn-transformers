@@ -85,14 +85,16 @@ use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
     fs,
-    io::Read,
     path::{Path, PathBuf},
 };
 
 use serde_json::Value;
 
-use super::{MAX_METADATA_BYTES, contained_file};
-use crate::{Error, Result};
+use super::MAX_METADATA_BYTES;
+use crate::{
+    Error, Result,
+    checkpoint::containment::{contained_regular_file, read_resolved, resolve_contained},
+};
 
 /// Name of the template a scalar config entry or `chat_template.jinja` defines.
 const DEFAULT_TEMPLATE: &str = "default";
@@ -204,7 +206,7 @@ fn template_file(root: &Path, relative: &str, maximum_bytes: u64) -> Result<Opti
     // Like `os.path.isfile`, `Path::is_file` follows symlinks and is false
     // whenever `stat` fails.
     if root.join(relative).is_file() {
-        contained_file(root, relative, true, maximum_bytes)
+        contained_regular_file(root, relative, maximum_bytes, true)
     } else {
         Ok(None)
     }
@@ -219,21 +221,13 @@ fn template_file(root: &Path, relative: &str, maximum_bytes: u64) -> Result<Opti
 /// entries may end in `.jinja`, counting entries later skipped, so that the
 /// number of paths probed stays bounded too.
 fn additional_template_entries(root: &Path, maximum: usize) -> Result<Vec<OsString>> {
-    let candidate = root.join(ADDITIONAL_TEMPLATE_DIRECTORY);
     // Like `Path.is_dir()`, `Path::is_dir` follows symlinks and is false when
     // `stat` fails.
-    if !candidate.is_dir() {
+    if !root.join(ADDITIONAL_TEMPLATE_DIRECTORY).is_dir() {
         return Ok(Vec::new());
     }
-    let directory = candidate
-        .canonicalize()
-        .map_err(|source| Error::io(&candidate, source))?;
-    if !directory.starts_with(root) {
-        return Err(Error::Artifact {
-            path: candidate,
-            reason: "artifact symlink escapes the canonical tokenizer root".into(),
-        });
-    }
+    let directory = resolve_contained(root, ADDITIONAL_TEMPLATE_DIRECTORY)
+        .map_err(|error| error.into_error(ADDITIONAL_TEMPLATE_DIRECTORY))?;
     let entries = fs::read_dir(&directory).map_err(|source| Error::io(&directory, source))?;
     let mut file_names = Vec::new();
     for entry in entries {
@@ -293,11 +287,7 @@ fn classify_file_name(file_name: &OsStr) -> TemplateFileName<'_> {
 /// cannot exceed the budget. Returns the UTF-8 text with Python's universal
 /// newlines applied.
 fn read_template_file(path: &Path, remaining_bytes: &mut u64, total_bytes: u64) -> Result<String> {
-    let file = fs::File::open(path).map_err(|source| Error::io(path, source))?;
-    let mut bytes = Vec::new();
-    file.take(remaining_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|source| Error::io(path, source))?;
+    let bytes = read_resolved(path, *remaining_bytes).map_err(|source| Error::io(path, source))?;
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     *remaining_bytes = remaining_bytes
         .checked_sub(size)
@@ -389,6 +379,22 @@ pub(super) fn parse_chat_templates(value: Option<&Value>) -> Result<BTreeMap<Str
             return Err(Error::Tokenizer(
                 "chat_template must be a string, named array, or string map".into(),
             ));
+        }
+    }
+    Ok(templates)
+}
+
+/// Collects chat templates that come with their names, as in GGUF files.
+///
+/// An empty text means that there is no template, which is how llama.cpp reads
+/// it.
+pub(super) fn named_templates<'a>(
+    entries: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<BTreeMap<String, String>> {
+    let mut templates = BTreeMap::new();
+    for (name, template) in entries {
+        if !template.is_empty() {
+            insert_template(&mut templates, name, template)?;
         }
     }
     Ok(templates)
