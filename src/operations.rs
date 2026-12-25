@@ -535,7 +535,7 @@ fn region_runs<const D: usize>(
 /// Burn 0.21's backward pass appends a unit axis to the gradient of the
 /// output, `[batch, channels, 1]`. If that is a view, as behind a `swap_dims`,
 /// it loses its strides on CubeCL backends, because it already ends in one
-/// element (see `delta_net::trailing_unit_axis`), and the input of a one-token
+/// element (see `layout::reshape`), and the input of a one-token
 /// text received a wrong gradient.
 pub(crate) fn depthwise_conv1d<B: Backend>(
     input: Tensor<B, 3>,

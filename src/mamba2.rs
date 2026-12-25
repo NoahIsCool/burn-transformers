@@ -1937,10 +1937,13 @@ fn scan_block<B: Backend>(
     // Outputs carried from each chunk's entry state: [b, h, c, l, p].
     let carried = entry.matmul(across_group(c.swap_dims(3, 4)));
     let carried = if width == 1 {
-        // The product is `[.., p, 1]`, and `[.., 1, p]` has the same order. A swap would make its
-        // gradient a view that ends in one element, which CubeCL backends reshape wrongly in the
-        // backward pass (see `layout::reshape`).
-        carried.reshape([batch, heads, chunks, 1, head_dim])
+        // The product is `[.., p, 1]`, and `[.., 1, p]` has the same order. After a swap, or with
+        // `p = 1`, its gradient could be a view that ends in one element, which CubeCL backends
+        // reshape wrongly in the backward pass (see `layout::reshape`). On the way through one
+        // axis the gradient is copied in its order, and the product not at all.
+        carried
+            .flatten::<1>(0, 5)
+            .reshape([batch, heads, chunks, 1, head_dim])
     } else {
         carried
             .reshape([batch, heads, chunks, head_dim, width])
