@@ -239,11 +239,12 @@ update the table in the same commit.
 `masks_positions`, `cache_transactions`, `generation`,
 `experiment_interfaces`, `logits_processing`, `chat_templates`,
 `rope_parameters`, `safetensors_headers`, `gguf_headers`, `gguf_imports`,
-`attention_connectivity`, and `modular_specs`. No campaign has been recorded for
-the two GGUF targets yet. The campaigns recorded in [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md)
-for the seven targets added or extended after v0.1 ran without a sanitizer,
-because the nightly AddressSanitizer runtime deadlocks on macOS 27; their
-sanitizer requirement stays open until they run on a host where it works.
+`attention_connectivity`, and `modular_specs`. The two GGUF targets have run with
+AddressSanitizer, on Linux. The campaigns recorded in
+[fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) for the seven targets added or extended
+after v0.1 ran without a sanitizer, because the nightly AddressSanitizer runtime
+deadlocks on macOS 27; their sanitizer requirement stays open until they run on a
+host where it works.
 Open findings are kept as ignored reproducers
 (`cargo test --manifest-path fuzz/Cargo.toml --lib -- --ignored`).
 
