@@ -93,7 +93,17 @@
 //!   for the two language layouts, so that a pass over all names, in any order, ends with
 //!   exactly the layouts that occur (`lemma_nothing_seen`, `lemma_observe_extends`);
 //!   `verdict` decides for a layout exactly when it occurred alone and tells a checkpoint
-//!   with neither from one with both.
+//!   with neither from one with both;
+//! - `src/checkpoint/budget/offer.rs`: `offered_sources` is the number of tensors plus
+//!   aliases, limited to `usize::MAX`, and the limit never changes whether a requirement
+//!   is met (`lemma_the_limit_never_changes_a_verdict`);
+//! - `src/checkpoint/hazard/range.rs`: `range_exceeds` holds exactly when both dtypes are
+//!   castable and the first one's largest finite value is strictly larger, computed as the
+//!   exact integers `(2^(m+1) - 1) * 2^(bias - m)` (`lemma_ranges_are_ordered`);
+//!   `wider_dtypes` offers exactly the wider alternatives in their documented order; and
+//!   `first_match` finds a declared hazard exactly when a planned tensor takes its dtype,
+//!   with the first such declaration, its first tensor, and the exact number of tensors
+//!   (`first_and_count`).
 //!
 //! # Planning and execution
 //!
@@ -247,6 +257,12 @@ pub mod lexical;
 
 #[path = "../src/checkpoint/namespace/sightings.rs"]
 pub mod sightings;
+
+#[path = "../src/checkpoint/budget/offer.rs"]
+pub mod offer;
+
+#[path = "../src/checkpoint/hazard/range.rs"]
+pub mod range;
 
 #[path = "../src/checkpoint/runtime/permutation.rs"]
 pub mod permutation;
