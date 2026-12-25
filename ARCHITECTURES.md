@@ -36,7 +36,7 @@ annotated `v0.21.0` tag at `546cacb55fe00168854d19bdf0a5d79bd8060e03`.
 | Qwen3.5 bring-up | `Qwen/Qwen3.5-0.8B` | `2fc06364715b967f1860aea9cf38778875588b17` | Same configuration family used to validate parsing, tokenizer integration, and checkpoint mapping before the 27B run | Strict sharded SafeTensors |
 | Qwen3 MoE | `Qwen/Qwen3-30B-A3B` | `ad44e777bcd18fa416d9da3bd8f70d33ebb85d39` | GQA and Q/K normalization; 128 routed experts; top-8 routing; no shared expert | Strict sharded SafeTensors; selected-expert dispatch must remain sparse |
 | DeepSeek V2 | `deepseek-ai/DeepSeek-V2-Lite` | `604d5664dddd88a0433dbae533b7fe9472482de0` | Multi-head latent attention; compressed latent decode cache; YaRN; top-6 routed and two shared experts | Strict sharded SafeTensors; remote Python is never executed |
-| DeepSeek V3 | `deepseek-ai/DeepSeek-V3` | `e815299b0bcbac849fa540c768ef21845365c9eb` | The graph of V2 with latent queries; 256 experts in eight groups, sigmoid scores, and a correction bias that only selects | Strict sharded SafeTensors in BF16, F16, or F32; the draft layer is skipped by name; the published FP8 storage is not read yet |
+| DeepSeek V3 | `deepseek-ai/DeepSeek-V3` | `e815299b0bcbac849fa540c768ef21845365c9eb` | The graph of V2 with latent queries; 256 experts in eight groups, sigmoid scores, and a correction bias that only selects | Strict sharded SafeTensors in BF16, F16, F32, or the published FP8 storage, decoded at load; the draft layer is skipped by name |
 | Moonlight | `moonshotai/Moonlight-16B-A3B` | `476b36a473d4467f94469414bef6cee75c9c8172` | DeepSeek V3 with direct queries, plain RoPE, and one group of 64 experts | Strict sharded SafeTensors; the 27 stored tensors of rotary frequencies are skipped by name |
 | Muse Glimmer | `meta-models/Muse-Glimmer-30B` | `a4e59da52a7bc87ae7251dd5545c0dd437c44b68` | Three sliding-window RoPE blocks per full NoPE block; sandwich norms; query scaling; attention gates; final logit softcap | Load the text tower only and report visual tensors explicitly |
 | T5 / FLAN bring-up | `google/flan-t5-small` | `0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab` | Bidirectional encoder; causal decoder; cross attention; bucketed relative bias; shared encoder/decoder embeddings; untied LM head; gated feed-forward | Single-file official SafeTensors |
@@ -87,6 +87,7 @@ mathematics. Reusable implementations are separated into these domains:
   not reimplement input checking or batching.
 - **Artifacts:** local-only configuration/tokenizer discovery, strict sharded
   SafeTensors loading, exact streaming dtype conversion, exact MXFP4 decoding,
+  decoding of FP8 matrices with block scales (Verus-verified core),
   Burn-native quantization, and provenance-bearing Burnpack persistence.
 
 ## Qwen3.8 tensor contract

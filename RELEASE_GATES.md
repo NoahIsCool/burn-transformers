@@ -84,9 +84,11 @@ envelope derivation tests are skipped without NumPy, which CI installs.
 
 **Tiny reference goldens** run inside `cargo test`:
 `tiny_goldens_llama` (seven Llama-family cases), `tiny_goldens_gemma`,
-`tiny_goldens_gpt_oss`, and `tiny_goldens_deepseek` (three DeepSeek-V3 cases),
-each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32 tolerance of `1e-5`.
-The same checks run, ignored, on Metal and CUDA, and all but DeepSeek's on
+`tiny_goldens_gpt_oss`, `tiny_goldens_deepseek` (three DeepSeek-V3 cases), and
+`tiny_goldens_fp8` (DeepSeek-V3, Qwen3, and Qwen3-MoE stored in FP8), each
+against Transformers 5.2.0 / PyTorch 2.10.0 at an F32 tolerance of `1e-5`. The
+FP8 cases run on Flex only, since their matrices are decoded on the host. The
+other checks also run, ignored, on Metal and CUDA, and all but DeepSeek's on
 Burn's CubeCL CPU backend ("CubeCL CPU parity" below):
 
 ```sh
@@ -123,6 +125,22 @@ deliberately, with those exact package versions:
 ```sh
 python3 -I scripts/generate_tiny_goldens.py --output tests/fixtures/tiny_goldens [--case NAME ...]
 ```
+
+**Published FP8 checkpoints.** No published FP8 weights have been run. Without
+them, the complete load plan of a checkpoint can be checked: every name, shape,
+and dtype, the grids of scales, and the total size.
+
+```sh
+TRANSFORMERS_FP8_HEADERS_DIR=/path/to/headers cargo test --locked --lib \
+  published_checkpoints_are_planned -- --ignored --nocapture
+```
+
+The folder has one folder for each checkpoint. That holds the published
+`config.json` and index and, for each shard, a file `<shard>.header` with its
+first `8 + n` bytes, where `n` is the little-endian number in the first eight.
+HTTP range requests fetch them without the weights. The
+[status page](ARCHITECTURE_COMPATIBILITY.md#fp8-checkpoints) lists the planned
+checkpoints with their revisions.
 
 **Accelerator parity.** `tests/backend_parity.rs` installs the seeded
 parameters of a tiny model of every executable family (T5, GPT-2, GPT-NeoX,
@@ -285,17 +303,17 @@ CI runs the same gate on every push and pull request that changes `src/`,
 `verus/`, the gate, or the workflow. A proof change that alters a count must
 update the table in the same commit.
 
-**Fuzzing.** Run bounded campaigns for all fifteen targets listed in
+**Fuzzing.** Run bounded campaigns for all sixteen targets listed in
 [fuzz/README.md](fuzz/README.md): `configuration`, `index_artifacts`,
 `dictionary_files`, `masks_positions`, `cache_transactions`, `generation`,
 `experiment_interfaces`, `logits_processing`, `chat_templates`,
-`rope_parameters`, `safetensors_headers`, `gguf_headers`, `gguf_imports`,
-`attention_connectivity`, and `modular_specs`.
-[fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) records them. `dictionary_files` and the
-two GGUF targets ran with AddressSanitizer on Linux. The other seven targets
-added or extended after v0.1 ran without a sanitizer, because the nightly
-AddressSanitizer runtime deadlocks on macOS 27; their sanitizer requirement
-stays open until they run on a host where it works. Open findings are kept as
+`rope_parameters`, `safetensors_headers`, `fp8_matrices`, `gguf_headers`,
+`gguf_imports`, `attention_connectivity`, and `modular_specs`.
+[fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) records them. `dictionary_files`,
+`fp8_matrices`, and the two GGUF targets ran with AddressSanitizer on Linux. The
+other seven targets added or extended after v0.1 ran without a sanitizer,
+because the nightly AddressSanitizer runtime deadlocks on macOS 27; their
+sanitizer requirement stays open until they run on a host where it works. Open findings are kept as
 ignored reproducers
 (`cargo test --manifest-path fuzz/Cargo.toml --lib -- --ignored`).
 
@@ -2317,8 +2335,8 @@ it is useful locally but is not a substitute for that final connected audit.
 - Execute bounded sanitizer fuzz campaigns for every fuzz target: configuration,
   shard indexes, sparse-dictionary files, masks/positions, cache transactions,
   generation, experiment interfaces, logits processing, chat templates, RoPE
-  parameters, SafeTensors headers, GGUF headers and imports, attention
-  connectivity, and modular specs. Preserve minimized bugs as ordinary
+  parameters, SafeTensors headers, FP8 matrices, GGUF headers and imports,
+  attention connectivity, and modular specs. Preserve minimized bugs as ordinary
   regression tests; finite campaigns are not exhaustive proofs.
 - Replay authenticated Qwen and FLAN official full-vector references on their
   declared backend/precision, 32 exact stable greedy decisions, cached versus
