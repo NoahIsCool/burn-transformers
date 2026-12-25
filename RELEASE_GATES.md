@@ -543,13 +543,28 @@ python3 -I scripts/generate_gguf_tokenizer_goldens.py --llama-cpp LLAMA_CPP --ch
 ```
 
 `tests/gguf_models.rs` and `tests/gguf_tokenizers.rs` compare the imports with
-them in the ordinary test run. The ignored tests of `tests/gguf_artifacts.rs`
-compare real files with the checkpoints they were converted from; the module
-documentation lists their environment variables:
+them in the ordinary test run. Ignored tests need real files, which environment
+variables name:
+
+| Test | Variables | Requirement |
+| --- | --- | --- |
+| `f32_files_reproduce_the_original_logits_exactly` | `TRANSFORMERS_GGUF_ORIGINAL_DIR`, `TRANSFORMERS_GGUF_F32` | logits bitwise equal to those of the original checkpoint |
+| `f16_files_equal_the_original_in_half_precision` | `TRANSFORMERS_GGUF_ORIGINAL_DIR`, `TRANSFORMERS_GGUF_F16` | logits bitwise equal to those of the original cast to F16 |
+| `quantized_files_reproduce_the_logits_of_llama_cpp` | `TRANSFORMERS_GGUF_QUANTIZED`, `TRANSFORMERS_GGUF_LLAMA_CPP_LOGITS` | logits within `1e-3`, the F32 bound for real checkpoints on Flex |
+| `loading_times_are_reported` | `TRANSFORMERS_GGUF_TIMED` | prints the time to load a file |
+| `a_real_tokenizer_agrees_with_its_original` | `TRANSFORMERS_GGUF_FILE`, `TRANSFORMERS_GGUF_ORIGINAL_DIR` | token IDs equal to those of the original `tokenizer.json` |
+| `real_files_are_accounted_for` | `TRANSFORMERS_GGUF_FOLDER` | every file below the folder has a strict load plan and a tokenizer, or an architecture that is not supported |
 
 ```sh
-cargo test --release --locked --features tokenizers --test gguf_artifacts -- --ignored --nocapture
+cargo test --release --locked --features tokenizers --test gguf_artifacts \
+    --test gguf_tokenizers -- --ignored --nocapture TEST
+cargo test --release --locked --features tokenizers --lib \
+    real_files_are_accounted_for -- --ignored --nocapture
 ```
+
+`scripts/llama_cpp_logits.cpp` writes the reference of the third test. It is
+compiled against a local llama.cpp at the pinned commit; the command and the
+conditions that make llama.cpp compute in F32 are in its header.
 
 ### Replays required after the polish cycle
 
