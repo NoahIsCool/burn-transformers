@@ -30,6 +30,8 @@ fn expert_widths_have_a_default() {
     let config = configured(&stated).unwrap().config;
     assert_eq!(config["moe_intermediate_size"], 5);
     assert_eq!(config["norm_topk_prob"], false);
+    let unstated = tiny().u32("qwen3moe.expert_gating_func", 0);
+    assert!(configured(&unstated).is_ok());
 }
 
 /// Other router functions and scaled weights are refused.
@@ -38,7 +40,11 @@ fn other_routers_are_refused() {
     for (builder, expected) in [
         (
             tiny().u32("qwen3moe.expert_gating_func", 2),
-            "router scores other than softmax",
+            "sigmoid router scores",
+        ),
+        (
+            tiny().u32("qwen3moe.expert_gating_func", 3),
+            "neither softmax nor sigmoid",
         ),
         (
             tiny().f32("qwen3moe.expert_weights_scale", 2.0),

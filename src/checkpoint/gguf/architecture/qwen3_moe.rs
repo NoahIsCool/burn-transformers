@@ -4,7 +4,9 @@ use serde_json::json;
 
 use super::{
     Architecture, Configured, Fields, Rule,
-    decoder::{Decoder, expert_scale, experts as expert_count, object, rope_parameters},
+    decoder::{
+        Decoder, Gating, expert_scale, experts as expert_count, gating, object, rope_parameters,
+    },
     expert_pairs, experts,
     llama::{ENDS, NORMS, PLAIN_QUERY_KEY, QUERY_KEY_NORMS, VALUE_OUTPUT, attention_bias},
     rule, same,
@@ -76,7 +78,9 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         Some(width) => width,
         None => feed_forward.checked_div(used).unwrap_or(0),
     };
-    fields.only_count("expert_gating_func", 1, "router scores other than softmax")?;
+    if gating(fields)? == Some(Gating::Sigmoid) {
+        return Err(fields.unsupported("sigmoid router scores"));
+    }
     let scale = expert_scale(fields)?;
     if scale != 1.0 {
         return Err(fields.unsupported(format!("expert weights scaled by {scale}")));
