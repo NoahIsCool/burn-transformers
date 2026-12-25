@@ -84,10 +84,13 @@ envelope derivation tests are skipped without NumPy, which CI installs.
 
 **Tiny reference goldens** run inside `cargo test`:
 `tiny_goldens_llama` (seven Llama-family cases), `tiny_goldens_gemma`,
-`tiny_goldens_gpt_oss`, and `tiny_goldens_deepseek` (three DeepSeek-V3 cases),
-each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32 tolerance of `1e-5`.
-The same checks run, ignored, on Metal and CUDA, and all but DeepSeek's on
-Burn's CubeCL CPU backend ("CubeCL CPU parity" below):
+`tiny_goldens_gpt_oss`, and `tiny_goldens_deepseek` (one DeepSeek-V2 and five
+DeepSeek-V3 cases), each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32
+tolerance of `1e-5`. For `deepseek-v3-pruned` the generator gives the experts of
+pruned groups the score of DeepSeek's own code, minus infinity instead of zero,
+and records that in the golden. The same checks run, ignored, on Metal and
+CUDA, and all but DeepSeek's on Burn's CubeCL CPU backend ("CubeCL CPU parity"
+below):
 
 ```sh
 cargo test --locked --features metal --test tiny_goldens_llama --test tiny_goldens_gemma \
@@ -113,7 +116,7 @@ exceeds twice the largest allowance a reference within the bound could have
 which forces the reference's token, and skipped as a tie otherwise. At least
 two of each case's six steps must be compared on every backend. Flex compares
 all six of every case (smallest margin `9.4e-4`); under the TF32 bound the
-threshold stays below `0.054`, which Flex's margins clear at four to six
+threshold stays below `0.056`, which Flex's margins clear at four to six
 steps per case. On CUDA ([CUDA campaign](#cuda-campaign-december-24)) the
 largest deviations are `2.9e-3` for logits and `1.3e-2` for an `olmo2` hidden
 state of magnitude `7.8` on an L40S, which uses TF32, and `1.1e-6` and

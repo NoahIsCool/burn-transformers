@@ -857,6 +857,7 @@ fn unavailable_or_ambiguous_components_are_rejected() {
         },
         score_scale: ScoreScale::Auto,
         connectivity: AttentionConnectivity::Global,
+        latent_norm_epsilon: None,
     });
     let error = ModularCausalLm::<TestBackend>::init(decoder(vec![layer(mla)]), &device)
         .expect_err("MLA rotary dimension exceeds its rotary channel width");
@@ -1367,6 +1368,7 @@ fn seq2seq_rejects_directionally_invalid_encoder_mixers() {
         position: PositionEncodingSpec::None,
         score_scale: ScoreScale::Auto,
         connectivity: AttentionConnectivity::SlidingWindow { window: 2 },
+        latent_norm_epsilon: None,
     };
     for mixer in [
         MixerSpec::AttentionWithOptions {
@@ -1435,6 +1437,7 @@ fn local_connectivity_limits_the_last_token_to_its_visible_keys() {
         position: rope.clone(),
         score_scale: ScoreScale::Auto,
         connectivity: AttentionConnectivity::SlidingWindow { window: 2 },
+        latent_norm_epsilon: None,
     });
     let chunked = MixerSpec::AttentionWithOptions {
         attention: AttentionSpec {
@@ -1708,6 +1711,7 @@ fn every_mechanism_keeps_parameters_trainable() {
         },
         score_scale: ScoreScale::Unscaled,
         connectivity: AttentionConnectivity::SlidingWindow { window: 2 },
+        latent_norm_epsilon: None,
     }));
     mla.feed_forward = FeedForwardSpec::MixtureOfExperts(MixtureOfExpertsSpec {
         routed_experts: 2,
