@@ -142,6 +142,10 @@
 //!   draft cache one token less; `lemma_greedy_cycle_is_lossless`: greedy
 //!   cycles emit what decoding one token at a time emits.
 //!
+//! It verifies `src/models/shared/staging.rs`: `overridden_layers` refuses the
+//! attention overrides of a staged stack exactly when one of them addresses no
+//! layer of the stack, and otherwise marks exactly the addressed layers.
+//!
 //! See `verus/README.md` for the method, toolchain, and command.
 //!
 //! The planning files are dependency-free, so each is included as a single
@@ -194,6 +198,9 @@ pub mod generation {
 
 #[path = "../src/models/shared/speculation.rs"]
 pub mod speculation;
+
+#[path = "../src/models/shared/staging.rs"]
+pub mod staging;
 
 #[path = "../src/models/shared/checks/readback.rs"]
 pub mod readback;

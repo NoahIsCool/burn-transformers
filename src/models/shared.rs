@@ -58,6 +58,7 @@ pub(crate) mod plan;
 pub(crate) mod rows;
 pub(crate) mod scaling;
 pub(crate) mod speculation;
+pub(crate) mod staging;
 #[cfg(test)]
 pub(crate) mod test_support;
 

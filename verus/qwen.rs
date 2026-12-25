@@ -55,6 +55,12 @@
 //! repeated and at most `7 + 15 (D + F + M)`. An `mtp.` entry exists exactly
 //! for a loaded stage, and only a tied head reads another entry's storage.
 //!
+//! `src/models/qwen3_5/recipe/sources.rs` decides which checkpoint layers the
+//! blocks of an edited backbone may reuse: `first_unusable_source` returns the
+//! first block whose layer does not exist or was taken by an earlier block. If
+//! there is none, reusing blocks read distinct, existing layers
+//! (`lemma_usable_sources_are_distinct`).
+//!
 //! The planning files are dependency-free, so they are included as plain
 //! modules; the shared ragged-block plan (`src/models/shared/block_plan.rs`,
 //! whose `row_maps` and `increasing_below` the Qwen3.5 plan reuses) is
@@ -92,6 +98,9 @@ pub mod qwen3_5_plan;
 
 #[path = "../src/models/qwen3_5/checkpoint/inventory.rs"]
 pub mod qwen3_5_inventory;
+
+#[path = "../src/models/qwen3_5/recipe/sources.rs"]
+pub mod qwen3_5_sources;
 
 #[path = "../src/models/qwen3_moe/plan.rs"]
 pub mod qwen3_moe_plan;
