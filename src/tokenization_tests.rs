@@ -292,6 +292,21 @@ fn a_token_that_the_tokenizer_adds_itself_needs_a_row() {
     assert_eq!(bind(&directory, 2), Ok(()));
 }
 
+/// A tokenizer that fits completely loads as before, even if its post-processor cannot run.
+#[test]
+fn a_tokenizer_that_fits_is_not_examined_further() {
+    // The template asks for a second text, so encoding a single one panics.
+    let directory = fixture_with(base_config(), |tokenizer| {
+        let template = TemplateProcessing::builder()
+            .try_single("$A $B")
+            .expect("template")
+            .build()
+            .expect("post-processor");
+        tokenizer.with_post_processor(Some(template));
+    });
+    assert_eq!(bind(&directory, 6), Ok(()));
+}
+
 /// Tokens of ordinary text and special tokens with a role still need a row, as does any model.
 #[test]
 fn a_tokenizer_of_another_model_is_still_refused() {
