@@ -57,6 +57,7 @@ pub(crate) mod logits;
 pub(crate) mod plan;
 pub(crate) mod rows;
 pub(crate) mod scaling;
+pub(crate) mod speculation;
 #[cfg(test)]
 pub(crate) mod test_support;
 

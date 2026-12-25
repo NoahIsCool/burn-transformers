@@ -16,14 +16,20 @@
 //!    rejection by a draw from the normalized residual `(p_i - q_{i+1})_+`
 //!    (the shared [`SpeculativeVerifier`]), which preserves the target
 //!    marginal exactly. If every draft is accepted, `p_d` supplies a bonus;
-//! 3. **publishes** the accepted prefix chosen by [`speculative_commit`]: `t`
-//!    target tokens (the lead and the accepted non-EOS drafts) and the `t`
+//! 3. **publishes** the accepted prefix chosen by
+//!    [`speculative_commit`](crate::generation::speculative::speculative_commit):
+//!    `t` target tokens (the lead and the accepted non-EOS drafts) and the `t`
 //!    MTP pairs `(y_i, h^target_{i-1})` rebuilt from the verification pass's
 //!    hidden states, so the auxiliary cache matches a fresh
 //!    [`NemotronHForCausalLm::prefill_mtp_cache`] over the same prefix.
 //!
 //! A cycle therefore costs one target pass and `d` MTP passes for `t + 1`
 //! emitted tokens, instead of one target pass per token.
+//!
+//! The host decisions of a cycle, which are the order of its input checks, the
+//! drafts that are judged, the emitted tokens, and `t`, belong to the verified
+//! [`speculation`](crate::models::shared::speculation) bookkeeping. This file
+//! runs the model, the logits processors, and the cache transaction around it.
 //!
 //! # Determinism and atomicity
 //!
@@ -62,9 +68,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, GenerationConfig, LogitsProcessor, Result, SamplingStrategy,
-    generation::speculative::{
-        SpeculativeOutcome, SpeculativeVerifier, Verdict, normalized_probabilities,
-        speculative_commit,
+    generation::speculative::{SpeculativeVerifier, Verdict, normalized_probabilities},
+    models::shared::speculation::{
+        CycleRequest, RequestFault, Settled, Step, begin_verification, is_listed, staged_tokens,
     },
 };
 
@@ -367,17 +373,13 @@ impl<B: Backend> NemotronHSpeculativeDecoder<B> {
             &histories,
             &vec![cycle.prompt_length; evaluated],
         )?;
-        let (outcome, last) = self.judge(
+        let settled = self.judge(
             processed,
+            cycle.lead_token,
             &sequence[base + 1..base + 1 + drafted],
             &probabilities,
         )?;
-        let commit = speculative_commit(drafted, outcome).ok_or_else(|| {
-            Error::Generation(
-                "Nemotron-H speculative outcome is inconsistent with its draft".into(),
-            )
-        })?;
-        let kept = commit.target_cache_tokens;
+        let kept = settled.commit.target_cache_tokens;
 
         // MTP pair `i` of the kept prefix is `(y_i, h^target before y_i)`.
         let pair_hidden = if kept > 1 {
@@ -404,24 +406,18 @@ impl<B: Backend> NemotronHSpeculativeDecoder<B> {
             state,
         )?;
 
-        let mut token_ids = sequence[base..base + kept].to_vec();
-        token_ids.push(last);
-        let terminated = self.is_eos(last);
         Ok(PendingCycle {
             output: NemotronHSpeculativeOutput {
-                token_ids,
+                token_ids: settled.token_ids,
                 drafted_tokens: drafted,
-                accepted_draft_tokens: match outcome {
-                    SpeculativeOutcome::Rejected { accepted }
-                    | SpeculativeOutcome::AcceptedEndOfSequence { accepted } => accepted,
-                    SpeculativeOutcome::AllAccepted => drafted,
-                },
-                all_drafts_accepted: outcome == SpeculativeOutcome::AllAccepted,
-                terminated,
-                continuation_hidden_state: (!terminated).then(|| hidden.narrow(1, kept - 1, 1)),
+                accepted_draft_tokens: settled.accepted,
+                all_drafts_accepted: settled.all_accepted,
+                terminated: settled.terminated,
+                continuation_hidden_state: (!settled.terminated)
+                    .then(|| hidden.narrow(1, kept - 1, 1)),
             },
             target_cache_tokens: kept,
-            mtp_cache_tokens: commit.draft_cache_tokens,
+            mtp_cache_tokens: settled.commit.draft_cache_tokens,
         })
     }
 
@@ -464,59 +460,72 @@ impl<B: Backend> NemotronHSpeculativeDecoder<B> {
         Ok(probabilities)
     }
 
-    /// Applies the acceptance rule to every draft in order.
+    /// Judges the drafts in order and settles the cycle.
     ///
     /// `processed` holds the target's processed logits after the lead and each
-    /// evaluated draft. Returns the outcome and the final emitted token: the
-    /// correction of the first rejection, an accepted EOS draft, or the bonus
-    /// drawn from the last row when every draft is accepted.
+    /// evaluated draft. The verified [`begin_verification`] bookkeeping asks for
+    /// one verdict at a time and stops after the first rejection, whose
+    /// correction it emits, or an accepted EOS; if every draft is accepted
+    /// without one, it asks for the bonus from the last row. Verdicts draw
+    /// random numbers, so only those are computed.
     fn judge(
         &mut self,
         processed: Tensor<B, 2>,
+        lead: u32,
         proposals: &[u32],
         probabilities: &[Option<Vec<f64>>],
-    ) -> Result<(SpeculativeOutcome, u32)> {
+    ) -> Result<Settled> {
         let greedy_choices = match self.config.generation.strategy {
             // One device argmax and one readback cover every verified row.
             SamplingStrategy::Greedy => Some(tokens(self.target.select(processed.clone())?)?),
             SamplingStrategy::Sample => None,
         };
-        for (index, (&proposal, draft)) in proposals.iter().zip(probabilities).enumerate() {
-            let verdict = match &greedy_choices {
-                Some(choices) => Verdict::greedy(proposal, choices[index]),
-                None => {
-                    let target = normalized_probabilities(processed.clone().narrow(0, index, 1))?;
-                    let draft = draft.as_deref().ok_or_else(|| {
-                        Error::Generation(
-                            "Nemotron-H stochastic verification lost its draft distribution".into(),
-                        )
-                    })?;
-                    self.verifier.verify(proposal, &target, draft)?
+        let drafted = proposals.len();
+        let mut verification =
+            begin_verification(lead, proposals, &self.config.generation.eos_token_ids);
+        loop {
+            match verification.step() {
+                Step::Judge(index) => {
+                    let proposal = proposals[index];
+                    let verdict = match &greedy_choices {
+                        Some(choices) => Verdict::greedy(proposal, choices[index]),
+                        None => {
+                            let target =
+                                normalized_probabilities(processed.clone().narrow(0, index, 1))?;
+                            let draft = probabilities
+                                .get(index)
+                                .and_then(|draft| draft.as_deref())
+                                .ok_or_else(|| {
+                                    Error::Generation(
+                                        "Nemotron-H stochastic verification lost its draft distribution"
+                                            .into(),
+                                    )
+                                })?;
+                            self.verifier.verify(proposal, &target, draft)?
+                        }
+                    };
+                    match verdict {
+                        Verdict::Accepted => verification.accept(),
+                        Verdict::Rejected { correction } => verification.close(correction),
+                    }
                 }
-            };
-            match verdict {
-                Verdict::Rejected { correction } => {
-                    return Ok((SpeculativeOutcome::Rejected { accepted: index }, correction));
-                }
-                Verdict::Accepted if self.is_eos(proposal) => {
-                    return Ok((
-                        SpeculativeOutcome::AcceptedEndOfSequence {
-                            accepted: index + 1,
-                        },
-                        proposal,
-                    ));
-                }
-                Verdict::Accepted => {}
+                Step::Bonus => verification.close(match &greedy_choices {
+                    Some(choices) => *choices.get(drafted).ok_or_else(|| {
+                        Error::Generation("Nemotron-H verification omitted the bonus row".into())
+                    })?,
+                    None => first_token(
+                        self.target
+                            .select(processed.clone().narrow(0, drafted, 1))?,
+                    )?,
+                }),
+                Step::Done => break,
             }
         }
-        let drafted = proposals.len();
-        let bonus = match greedy_choices {
-            Some(choices) => *choices.get(drafted).ok_or_else(|| {
-                Error::Generation("Nemotron-H verification omitted the bonus row".into())
-            })?,
-            None => first_token(self.target.select(processed.narrow(0, drafted, 1))?)?,
-        };
-        Ok((SpeculativeOutcome::AllAccepted, bonus))
+        verification.settle().ok_or_else(|| {
+            Error::Generation(
+                "Nemotron-H speculative outcome is inconsistent with its draft".into(),
+            )
+        })
     }
 
     /// Checks batch, shift alignment, vocabulary, history, shape, and free capacity.
@@ -545,40 +554,44 @@ impl<B: Backend> NemotronHSpeculativeDecoder<B> {
                 "Nemotron-H speculative hidden state must use the decode-state device".into(),
             ));
         }
-        check_prompt_length(history_before_lead, prompt_length)?;
-        if history_before_lead
-            .iter()
-            .any(|&token| token as usize >= model.config().vocab_size)
-        {
-            return Err(Error::shape(
+        let vocabulary = model.config().vocab_size;
+        // Verified: the first violated rule of the request, or the `K + 1`
+        // tokens that the cycle stages at most.
+        let required_staging = staged_tokens(&CycleRequest {
+            history: history_before_lead,
+            prompt_length,
+            lead: lead_token,
+            vocabulary,
+            hidden_shape: hidden.dims(),
+            hidden_size: model.config().hidden_size,
+            max_drafts: self.config.max_draft_tokens,
+            staging: state.staging_capacity(),
+        })
+        .map_err(|fault| match fault {
+            RequestFault::PromptLength => prompt_length_error(history_before_lead, prompt_length),
+            RequestFault::HistoryToken => Error::shape(
                 "nemotron_h.speculative.history",
-                format!("token values in 0..{}", model.config().vocab_size),
+                format!("token values in 0..{vocabulary}"),
                 "an out-of-vocabulary token",
-            ));
-        }
-        if lead_token as usize >= model.config().vocab_size {
-            return Err(Error::shape(
+            ),
+            RequestFault::LeadToken => Error::shape(
                 "nemotron_h.mtp.lead_token",
-                format!("a token in 0..{}", model.config().vocab_size),
+                format!("a token in 0..{vocabulary}"),
                 lead_token.to_string(),
-            ));
-        }
-        if hidden.dims() != [1, 1, model.config().hidden_size] {
-            return Err(Error::shape(
+            ),
+            RequestFault::HiddenShape => Error::shape(
                 "nemotron_h.mtp.target_hidden_before_lead",
                 format!("[1, 1, {}]", model.config().hidden_size),
                 format!("{:?}", hidden.dims()),
-            ));
-        }
-        let required_staging = self.config.max_draft_tokens.checked_add(1).ok_or_else(|| {
-            Error::Generation("Nemotron-H MTP proposal capacity overflows usize".into())
-        })?;
-        if state.staging_capacity() < required_staging {
-            return Err(Error::Generation(format!(
-                "Nemotron-H decode-state staging capacity {} is below required {required_staging}",
+            ),
+            RequestFault::StagingOverflow => {
+                Error::Generation("Nemotron-H MTP proposal capacity overflows usize".into())
+            }
+            RequestFault::Staging { required } => Error::Generation(format!(
+                "Nemotron-H decode-state staging capacity {} is below required {required}",
                 state.staging_capacity()
-            )));
-        }
+            )),
+        })?;
         let target = state.tensor_state().lengths();
         let mtp = state.tensor_state().mtp_lengths().ok_or_else(|| {
             Error::Cache("Nemotron-H speculative state has no independent MTP cursor".into())
@@ -609,7 +622,7 @@ impl<B: Backend> NemotronHSpeculativeDecoder<B> {
 
     /// Returns whether a token terminates ordinary generation.
     fn is_eos(&self, token: u32) -> bool {
-        self.config.generation.eos_token_ids.contains(&token)
+        is_listed(&self.config.generation.eos_token_ids, token)
     }
 }
 
@@ -638,13 +651,18 @@ struct PendingCycle<B: Backend> {
 /// Requires the prompt to be a prefix of the history.
 fn check_prompt_length(history: &[u32], prompt_length: usize) -> Result<()> {
     if prompt_length > history.len() {
-        return Err(Error::shape(
-            "nemotron_h.speculative.prompt_length",
-            format!("at most the {} history tokens", history.len()),
-            prompt_length.to_string(),
-        ));
+        return Err(prompt_length_error(history, prompt_length));
     }
     Ok(())
+}
+
+/// Reports a prompt that is longer than the history.
+fn prompt_length_error(history: &[u32], prompt_length: usize) -> Error {
+    Error::shape(
+        "nemotron_h.speculative.prompt_length",
+        format!("at most the {} history tokens", history.len()),
+        prompt_length.to_string(),
+    )
 }
 
 /// Reads selected token IDs `[n]` with checked signed-to-unsigned conversion.

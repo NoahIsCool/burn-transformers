@@ -120,6 +120,28 @@
 //!   first maximum of the scores `m[t] ? t : -1` is the row's last valid
 //!   column (column `0` of a row without a valid token).
 //!
+//! It verifies `src/models/shared/speculation.rs`, the host decisions of a
+//! speculative-decoding cycle that Qwen3.5 and Nemotron-H share:
+//!
+//! - `staged_tokens` (with `within_vocabulary`) returns the first violated
+//!   rule of a cycle's request in the order prompt length, history
+//!   vocabulary, lead vocabulary, hidden-state shape, `K + 1` overflow, and
+//!   staging capacity, or exactly `K + 1`;
+//! - `begin_verification`, `step`, `accept`, and `close` judge the drafts in
+//!   order, each at most once, stop after the first rejection or accepted
+//!   end-of-sequence token, and ask for a bonus token exactly when every
+//!   draft was accepted without one;
+//! - `settle` emits exactly the lead, the accepted drafts, and the target's
+//!   own token if there is one. The accepted-prefix arithmetic of
+//!   `src/generation/bookkeeping.rs` (whose home harness is
+//!   `verus/generation.rs`; it is re-verified here) never refuses the outcome
+//!   of a settled cycle with drafts, both caches keep all emitted tokens but
+//!   the last, and those are a prefix of the staged tokens;
+//! - `lemma_cycles_chain`: across cycles no token is emitted twice or skipped,
+//!   the target cache again holds exactly the caller's next history, and the
+//!   draft cache one token less; `lemma_greedy_cycle_is_lossless`: greedy
+//!   cycles emit what decoding one token at a time emits.
+//!
 //! See `verus/README.md` for the method, toolchain, and command.
 //!
 //! The planning files are dependency-free, so each is included as a single
@@ -158,6 +180,20 @@ pub mod models {
         pub use crate::plan;
     }
 }
+
+#[path = "../src/generation/bookkeeping.rs"]
+pub mod bookkeeping;
+
+/// Mirrors the crate path of the commit arithmetic that the speculative cycle uses.
+pub mod generation {
+    /// Family-independent pieces of speculative decoding.
+    pub mod speculative {
+        pub use crate::bookkeeping::{SpeculativeCommit, SpeculativeOutcome, speculative_commit};
+    }
+}
+
+#[path = "../src/models/shared/speculation.rs"]
+pub mod speculation;
 
 #[path = "../src/models/shared/checks/readback.rs"]
 pub mod readback;
