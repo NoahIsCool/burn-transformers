@@ -99,14 +99,17 @@
 //!
 //! # Which models take layers
 //!
-//! Every model that implements [`HookedModel`] does. What the layers can do depends
-//! on its family:
+//! Every model of this crate that implements [`HookedModel`] does. A model of your own
+//! also needs an input that implements [`MaskedInput`](crate::architecture::MaskedInput),
+//! which tells the layers where the tokens and the padding are. What the layers can do
+//! depends on the family:
 //!
 //! | Model | Layers run in | You can |
 //! |---|---|---|
 //! | Llama family, Gemma | complete, staged, and cached passes | insert, replace, wrap |
 //! | other decoder-only models | complete and staged passes | insert |
 //! | encoder-decoder models | complete passes, in both stacks | insert |
+//! | [`T5Encoder`](crate::models::t5::T5Encoder), an encoder alone | complete and staged passes | insert |
 //!
 //! Text is generated in cached passes. [`HookedModel::components`] lists what a model
 //! lets you replace or wrap.
@@ -258,7 +261,9 @@
 //! share the identifier by which Burn knows a parameter, and its optimizers give a
 //! gradient to the first owner of an identifier, here the model. A copy therefore
 //! gets new identifiers. It stays trainable or frozen as it was, so copy a
-//! weight before you freeze the model.
+//! weight before you freeze the model. A layer that you exchange later gets the same
+//! treatment from [`set_layer`](ExtendedModel::set_layer), but not when you assign it
+//! through [`layers_mut`](ExtendedModel::layers_mut).
 //!
 //! # Saving and loading
 //!
@@ -268,6 +273,12 @@
 //! add the same layers at the same places in the same order;
 //! [`load_layers`](ExtendedModel::load_layers) shows how. To let a program check that,
 //! write `format!("{:?}", model.added_layers())` beside the record and compare it first.
+//!
+//! In a training program, save and load the layers of the model that trains, not of the
+//! copy that Burn's [`valid`](burn::module::AutodiffModule::valid) makes for evaluation.
+//! The attentions and MLPs of this crate store their matrices transposed, and Burn 0.21
+//! forgets that in the copy. A record that one of the two saved gives the other wrong
+//! weights, without an error if the matrices are square.
 
 mod attention;
 mod layer;
@@ -339,7 +350,8 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
     ///
     /// When the original model is an extended model too, add further layers to the
     /// outer one: a layer added in here would take an address that is in use, and
-    /// every later pass fails.
+    /// every later pass fails. To give the model weights of an added layer, use
+    /// [`Self::map_model`], which keeps the parameters of the two apart.
     pub const fn model_mut(&mut self) -> &mut M {
         &mut self.model
     }
@@ -347,7 +359,9 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
     /// The added layers in the order they were added.
     ///
     /// Save them without the model through the record of a copy,
-    /// `model.layers().to_vec().into_record()`. [`Self::load_layers`] loads it.
+    /// `model.layers().to_vec().into_record()`. [`Self::load_layers`] loads it. During
+    /// training, `model` is the one that trains and not its `valid()` form
+    /// ([more](self#saving-and-loading)).
     #[must_use]
     pub fn layers(&self) -> &[L] {
         &self.layers
@@ -355,10 +369,98 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
 
     /// Mutable access to the added layers, for example to change a setting of one.
     ///
-    /// To compare the model with and without a layer, give the layer a field
-    /// `#[module(skip)] enabled: bool` that lets it return its input, or the result of
-    /// [`LayerStep::original`], unchanged. Set here, it switches the layer off and on
-    /// again, and every address stays as it is.
+    /// To exchange a whole layer, use [`Self::set_layer`]. A copy of model weights that
+    /// is assigned here instead shares its parameters with the model, and training
+    /// changes the model in the place of the layer.
+    /// [`validate_trainable_module`](crate::training::validate_trainable_module)
+    /// reports that.
+    ///
+    /// # Switching a layer off
+    ///
+    /// A field of the layer can switch it off and on again, while every address stays as
+    /// it is. An [inserted](Self::insert) layer that is off returns its input. A layer in
+    /// the place of a computation needs the original one for that, so
+    /// [wrap](Self::wrap) the computation instead of replacing it, run
+    /// [`LayerStep::original`] in every pass, and return its result when the layer is off:
+    ///
+    /// ```
+    /// use burn::{
+    ///     module::{Module, ModuleDisplay}, nn::Linear,
+    ///     tensor::{Tensor, activation::relu, backend::Backend},
+    /// };
+    /// use transformers::{
+    ///     CausalLanguageModel, CausalLmInput, ForwardOptions, HookedCausalLanguageModel, Result,
+    ///     extension::{ExtendedModel, LayerStep, TokenLayer},
+    ///     intervention::Layer,
+    /// };
+    ///
+    /// /// Stands in for an MLP while it is on.
+    /// #[derive(Module, Debug)]
+    /// struct Transcoder<B: Backend> {
+    ///     encoder: Linear<B>,
+    ///     decoder: Linear<B>,
+    ///     #[module(skip)]
+    ///     on: bool,
+    /// }
+    ///
+    /// impl<B: Backend> TokenLayer for Transcoder<B> {
+    ///     type Backend = B;
+    ///
+    ///     fn forward(
+    ///         &self,
+    ///         hidden: Tensor<B, 3>,
+    ///         step: &mut LayerStep<'_, '_, B>,
+    ///     ) -> Result<Tensor<B, 3>> {
+    ///         let original = step.original(hidden.clone())?;
+    ///         if !self.on {
+    ///             return Ok(original);
+    ///         }
+    ///         Ok(self.decoder.forward(relu(self.encoder.forward(hidden))))
+    ///     }
+    /// }
+    ///
+    /// /// Returns the logits with the transcoder and those without it.
+    /// fn compared<B: Backend, M>(
+    ///     model: M,
+    ///     transcoder: Transcoder<B>,
+    ///     input: CausalLmInput<B>,
+    /// ) -> Result<[Tensor<B, 3>; 2]>
+    /// where
+    ///     M: HookedCausalLanguageModel<B> + ModuleDisplay,
+    /// {
+    ///     let options = ForwardOptions::default();
+    ///     let mut model = ExtendedModel::new(model);
+    ///     model.wrap(Layer::decoder(1).mlp(), transcoder)?;
+    ///     let with = model.forward(input.clone(), &options)?;
+    ///     model.layers_mut()[0].on = false;
+    ///     let without = model.forward(input, &options)?;
+    ///     Ok([with.logits, without.logits])
+    /// }
+    /// # use burn::nn::LinearConfig;
+    /// # use transformers::models::llama::{LlamaFamilyConfig, LlamaForCausalLm, LlamaVariant};
+    /// # type B = burn::backend::Flex;
+    /// # let config = LlamaFamilyConfig {
+    /// #     vocab_size: 32, hidden_size: 16, intermediate_size: 24, num_hidden_layers: 2,
+    /// #     num_attention_heads: 4, num_key_value_heads: 2, head_dim: 4,
+    /// #     pad_token_id: None, bos_token_id: None, eos_token_id: None,
+    /// #     ..LlamaFamilyConfig::new(LlamaVariant::Llama)
+    /// # };
+    /// # let device = Default::default();
+    /// # let model = LlamaForCausalLm::<B>::init(config, &device)?.fork(&device);
+    /// # let transcoder = Transcoder {
+    /// #     encoder: LinearConfig::new(16, 8).init(&device),
+    /// #     decoder: LinearConfig::new(8, 16).init(&device),
+    /// #     on: true,
+    /// # };
+    /// # let input = CausalLmInput::new(Tensor::from_data([[1, 2, 3]], &device));
+    /// # let original = model.forward(input.clone(), &ForwardOptions::default())?.logits;
+    /// # let [with, without] = compared(model, transcoder, input)?;
+    /// # assert_eq!(without.into_data(), original.clone().into_data());
+    /// # assert_ne!(with.into_data(), original.into_data());
+    /// # Ok::<(), transformers::Error>(())
+    /// ```
+    ///
+    /// Without a switch, [`Self::model`] computes without all added layers.
     pub fn layers_mut(&mut self) -> &mut [L] {
         &mut self.layers
     }
@@ -368,7 +470,8 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
     /// The record holds parameters only. Build the model as it was when the record
     /// was made: add the same layers at the same places in the same order, then load.
     /// Layers of equal shapes in another order load without an error and compute
-    /// something else.
+    /// something else, and so may a record that was saved or is loaded in the
+    /// [`valid()` form](self#saving-and-loading) of a model in training.
     ///
     /// ```
     /// # use burn::{
@@ -460,16 +563,14 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
     /// Burn panics when a layer is an enum and the record holds another variant, or
     /// when a layer holds a list and the record's list has another length.
     pub fn load_layers(&mut self, record: Vec<L::Record>) -> Result<()> {
-        /// What to do about a record of other layers.
-        const REMEDY: &str =
-            "add the same layers at the same places in the same order before loading them";
         if record.len() != self.layers.len() {
             return Err(Error::configuration(
                 "extension.layers",
                 format!(
-                    "the record holds {} layers and this model {}; {REMEDY}",
+                    "the record holds {} layers and this model {}; {}",
                     record.len(),
-                    self.layers.len()
+                    self.layers.len(),
+                    parameters::SAME_LAYERS
                 ),
             ));
         }
@@ -477,9 +578,8 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
         let layers = self.layers.iter().zip(&self.places).zip(record);
         self.layers = layers
             .map(|((layer, added), record)| {
-                let layer = parameters::load(layer, record).map_err(|difference| {
-                    Error::configuration(added.layer.to_string(), format!("{difference}; {REMEDY}"))
-                })?;
+                let layer = parameters::load(layer, record)
+                    .map_err(|reason| Error::configuration(added.layer.to_string(), reason))?;
                 Ok(own.claim(layer))
             })
             .collect::<Result<_>>()?;
@@ -489,22 +589,28 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
     /// The added layer at `address`, if this model holds it.
     #[must_use]
     pub fn layer(&self, address: Layer) -> Option<&L> {
-        let index = self
-            .places
-            .iter()
-            .position(|added| added.layer == address)?;
-        self.layers.get(index)
+        self.layers.get(self.index_of(address)?)
+    }
+
+    /// Returns the index of the added layer at `address`, if this model holds it.
+    fn index_of(&self, address: Layer) -> Option<usize> {
+        self.places.iter().position(|added| added.layer == address)
     }
 
     /// Changes the original model and keeps the added layers and their places.
     ///
     /// Freeze every original parameter with `extended.map_model(Module::no_grad)`.
-    /// The result of `map` must emit the same activations as before.
+    /// The result of `map` must emit the same activations as before. If it holds a
+    /// parameter of an added layer, that layer gets one of its own with the same values,
+    /// as when it joined.
     #[must_use]
     pub fn map_model<N: Module<B>>(self, map: impl FnOnce(M) -> N) -> ExtendedModel<B, N, L> {
+        let model = map(self.model);
+        let mut own = OwnParameters::beside(&model);
+        let layers = self.layers.into_iter();
         ExtendedModel {
-            model: map(self.model),
-            layers: self.layers,
+            layers: layers.map(|layer| own.separate(layer)).collect(),
+            model,
             places: self.places,
             backend: PhantomData,
         }
@@ -513,7 +619,7 @@ impl<B: Backend, M: Module<B>, L: Module<B>> ExtendedModel<B, M, L> {
     /// Separates the original model from the added layers, whose places are given up.
     ///
     /// Layers that you add to a model again get new addresses, in the new order.
-    /// [`Self::layers_mut`] says how to switch one off without that.
+    /// [`Self::layers_mut`] shows how to switch one off without that.
     #[must_use]
     pub fn into_parts(self) -> (M, Vec<L>) {
         (self.model, self.layers)
@@ -630,6 +736,79 @@ where
         self.check_offered(component)?;
         self.add(component.layer().stack(), Place::Wrapping(component), layer)
     }
+
+    /// Puts another layer in the place of the added layer at `address` and returns the old one.
+    ///
+    /// The address and the place stay. Like a layer that joins the model, the new one gets
+    /// parameters of its own, also when it is a copy of a part of the model
+    /// ([more](self#training)). A changed copy of the old layer keeps those that it has, so
+    /// an optimizer goes on with them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] and changes nothing when this model holds no layer
+    /// at `address`, when the new layer's own points are not named after it, or when
+    /// another layer runs after a point that the new layer does not have.
+    pub fn set_layer(&mut self, address: Layer, layer: L) -> Result<L>
+    where
+        L: SequenceLayer<Backend = B>,
+    {
+        let index = self.index_of(address).ok_or_else(|| {
+            Error::configuration(
+                address.to_string(),
+                "this model holds no added layer at this address; inspect added_layers()",
+            )
+        })?;
+        let points = own_points(&layer, address)?;
+        let lost = |point: &PointInfo| {
+            address.owns(point) && !points.contains(point) && *point != address.output().info()
+        };
+        for added in self.all_layers() {
+            if let Place::After(point) = &added.place
+                && lost(point)
+            {
+                return Err(Error::configuration(
+                    &point.name,
+                    format!(
+                        "{} runs after this activation, which the new layer does not have",
+                        added.layer
+                    ),
+                ));
+            }
+        }
+        let mut own = OwnParameters::beside(&self.model);
+        for (other, layer) in self.layers.iter().enumerate() {
+            if other != index {
+                layer.visit(&mut own);
+            }
+        }
+        Ok(core::mem::replace(
+            &mut self.layers[index],
+            own.claim(layer),
+        ))
+    }
+}
+
+/// Lists the points that `layer` emits by itself at `address`.
+///
+/// # Errors
+///
+/// Returns [`Error::Configuration`] for a point that is not named after the address, that
+/// is listed twice, or that is the layer's output, which the library emits.
+fn own_points<L: SequenceLayer>(layer: &L, address: Layer) -> Result<Vec<PointInfo>> {
+    let points = SequenceLayer::activation_points(layer, address);
+    for (index, point) in points.iter().enumerate() {
+        let unique = !points[..index].contains(point) && *point != address.output().info();
+        if !address.owns(point) || !unique {
+            return Err(Error::configuration(
+                &point.name,
+                format!(
+                    "an added layer needs different points under its own address {address}; create them with Layer::point"
+                ),
+            ));
+        }
+    }
+    Ok(points)
 }
 
 // Places, addresses, and the catalog.
@@ -641,33 +820,25 @@ where
 {
     /// Requires that the model runs `component` where layers can take it over.
     fn check_offered(&self, component: Component) -> Result<()> {
-        if self.offered_components()?.contains(&component) {
+        let offered = self.offered_components()?;
+        if offered.contains(&component) {
             return Ok(());
         }
-        Err(Error::configuration(
-            component.to_string(),
-            "the model offers no such computation; inspect components()",
-        ))
+        let reason = if offered.is_empty() {
+            "layers cannot replace or wrap a computation of this model yet; insert the layer after one of its activation_points() instead"
+        } else {
+            "the model offers no such computation; inspect components()"
+        };
+        Err(Error::configuration(component.to_string(), reason))
     }
 
     /// Stores a layer under the next free address of `stack`.
     fn add(&mut self, stack: Stack, place: Place, layer: L) -> Result<Layer> {
         let address = stack.added(self.all_layers().len());
-        let points = SequenceLayer::activation_points(&layer, address);
-        for (index, point) in points.iter().enumerate() {
-            let unique = !points[..index].contains(point) && *point != address.output().info();
-            if !address.owns(point) || !unique {
-                return Err(Error::configuration(
-                    &point.name,
-                    format!(
-                        "an added layer needs different points under its own address {address}; create them with Layer::point"
-                    ),
-                ));
-            }
-        }
-        let mut parameters = OwnParameters::beside(&self.model);
-        self.layers.visit(&mut parameters);
-        self.layers.push(parameters.claim(layer));
+        own_points(&layer, address)?;
+        let mut own = OwnParameters::beside(&self.model);
+        self.layers.visit(&mut own);
+        self.layers.push(own.claim(layer));
         self.places.push(AddedLayer {
             layer: address,
             place,

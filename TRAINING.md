@@ -97,11 +97,16 @@ model.insert(Layer::decoder(0).residual_post(), adapter)?;
 A layer may start as a copy of a part of the model, such as the weights of the
 MLP that it replaces. Its parameters become its own when it joins the model, and
 it trains without changing the original. Copy them before you freeze the model: a
-copy of a frozen parameter is frozen.
+copy of a frozen parameter is frozen. To exchange a layer later, call
+`model.set_layer(address, layer)`, which treats a copy in the same way. A copy that you
+assign through `model.layers_mut()` keeps sharing its parameters with the model, and
+training then changes the model in the place of the layer.
 
 `model.layers().to_vec().into_record()` holds the added layers without the model.
 It holds parameters only, so to continue from a saved file, add the same layers at
-the same places in the same order and then call `model.load_layers(record)`.
+the same places in the same order and then call `model.load_layers(record)`. Save and
+load the layers of the model that trains, not of its `valid()` form
+([why](#evaluation-and-records)).
 
 Build a fresh forward graph for every update. After computing your scalar loss,
 the update is standard Burn:

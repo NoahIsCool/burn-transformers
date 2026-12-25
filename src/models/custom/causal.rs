@@ -278,7 +278,7 @@ impl<B: Backend> ModularCausalLm<B> {
             .context
             .layer_attention
             .iter()
-            .any(|(layer, _)| layer.stack() != Stack::Decoder || layer.index() >= self.layers.len())
+            .any(|(layer, _)| !layer.is_built_in(Stack::Decoder, self.layers.len()))
         {
             return Err(Error::configuration(
                 "custom.execution.layer_attention",

@@ -570,7 +570,11 @@ fn staged_misuse_is_rejected() {
         .context
         .with_cross_attention(AttentionPolicy::bidirectional());
     refusal(crossed, 0..1, "gpt_oss.execution.cross_attention");
-    for layer in [Layer::decoder(3), Layer::encoder(0)] {
+    for layer in [
+        Layer::decoder(3),
+        Layer::encoder(0),
+        Stack::Decoder.added(0),
+    ] {
         let mut overridden = state.clone();
         overridden.context = overridden
             .context
