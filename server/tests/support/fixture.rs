@@ -1,20 +1,30 @@
-//! A tiny model directory and tokenizers that need no download.
+//! Tiny models and tokenizers that need no download.
 //!
-//! The weights are the library's committed Llama 3 golden checkpoint (four
-//! layers, 96 tokens, random values). It has no tokenizer, so one is written
-//! beside it: three special tokens and 93 single bytes, most of them printable
-//! ASCII characters. One character is therefore one token, and the two bytes
-//! of `é` are two tokens, so that answers contain incomplete characters.
+//! The weights of the model directory are the library's committed Llama 3
+//! golden checkpoint (four layers, 96 tokens, random values). It has no
+//! tokenizer, so one is written beside it: three special tokens and 93 single
+//! bytes, most of them printable ASCII characters. One character is therefore
+//! one token, and the two bytes of `é` are two tokens, so that answers contain
+//! incomplete characters.
+//!
+//! The GGUF file is another tiny model of the library's fixtures, which
+//! llama.cpp's own converter wrote (two layers, 48 tokens, random values).
 //!
 //! Both the unit tests of the package and its integration tests include this
 //! file, and neither uses all of it.
 #![allow(dead_code)]
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 use transformers::LocalTokenizer;
+
+#[path = "../../../tests/support/base64.rs"]
+mod base64;
 
 /// Special tokens; their positions are their IDs, as in the checkpoint's configuration.
 const SPECIAL: [&str; 3] = ["<pad>", "<s>", "</s>"];
@@ -139,4 +149,50 @@ pub fn model_directory() -> TempDir {
     write_json(&directory.path().join("config.json"), &configuration);
     write_tokenizer(directory.path(), &model_bytes());
     directory
+}
+
+/// Writes a GGUF model into a directory and returns its path.
+pub fn gguf_file(directory: &Path) -> PathBuf {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/fixtures/gguf_models/llama3.json");
+    let fixture = fs::read_to_string(fixture).expect("read the GGUF fixture");
+    let fixture: Value = serde_json::from_str(&fixture).expect("the GGUF fixture is JSON");
+    let content = fixture["files"]["llama3.gguf"].as_str().expect("the file");
+    let path = directory.join("tiny.F16.gguf");
+    fs::write(&path, base64::decode(content)).expect("write the GGUF file");
+    path
+}
+
+/// Commit of the snapshot in [`hub_cache`].
+pub const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// Creates a Hugging Face cache with the model `tiny/llama` and returns its snapshot, too.
+///
+/// As in a real cache, the snapshot consists of links to files that are named
+/// after their content. It holds the files of the model directory and the GGUF
+/// model.
+#[cfg(unix)]
+pub fn hub_cache() -> (TempDir, PathBuf) {
+    let model = model_directory();
+    gguf_file(model.path());
+    let cache = TempDir::new().expect("temporary directory");
+    let repository = cache.path().join("models--tiny--llama");
+    let snapshot = repository.join("snapshots").join(COMMIT);
+    for folder in [
+        &snapshot,
+        &repository.join("blobs"),
+        &repository.join("refs"),
+    ] {
+        fs::create_dir_all(folder).expect("create a cache folder");
+    }
+    fs::write(repository.join("refs/main"), COMMIT).expect("write the reference");
+    let files = fs::read_dir(model.path()).expect("list the model directory");
+    for (number, file) in files.enumerate() {
+        let file = file.expect("a file of the model");
+        let blob = format!("{number:064x}");
+        fs::copy(file.path(), repository.join("blobs").join(&blob)).expect("store a file");
+        let target = Path::new("../../blobs").join(blob);
+        std::os::unix::fs::symlink(target, snapshot.join(file.file_name())).expect("link a file");
+    }
+    (cache, snapshot)
 }

@@ -1,15 +1,18 @@
-//! The model directory: weights for the engine, and the rest for the API.
+//! The model: weights for the engine, and the rest for the API.
 
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use burn::tensor::backend::Backend;
+use serde_json::Value;
 use transformers::{
-    AutoCausalLm, AutoLoadOptions, GenerationConfig, LocalTokenizer, SamplingStrategy,
-    checkpoint::LoadOptions, serving::DeviceWatch,
+    AutoCausalLm, AutoLoadOptions, GenerationConfig, LocalTokenizer, ModelSourceMetadata,
+    SamplingStrategy,
+    checkpoint::{HubCache, LoadOptions},
+    serving::DeviceWatch,
 };
 
 use crate::{Options, ServerError};
@@ -51,18 +54,19 @@ impl Model {
     }
 }
 
-/// Loads weights and tokenizer from the directory that the options name.
+/// Loads the weights and the tokenizer of the model that the options name.
 ///
 /// # Errors
 ///
-/// Returns an error for a directory without a complete supported model, and
-/// for options that do not fit the model.
+/// Returns an error if there is no such model, if it is incomplete or not
+/// supported, and for options that do not fit it.
 pub fn load<B: Backend>(
     options: &Options,
     device: &B::Device,
 ) -> Result<(AutoCausalLm<B>, Model), ServerError> {
     let failed = |context: String| move |source| ServerError::Model { context, source };
-    let directory = options.model.display();
+    let path = locate(&options.model)?;
+    let place = path.display();
     // Before the weights, which take long, so that a wrong path is known at once.
     let template = match &options.chat_template {
         Some(path) => Some((path.display(), read_template(path)?)),
@@ -76,26 +80,32 @@ pub fn load<B: Backend>(
         ..AutoLoadOptions::default()
     };
     let mut watch = DeviceWatch::<B>::start(device);
-    let parts = AutoCausalLm::<B>::load_local(&options.model, &load_options, device)
+    let parts = AutoCausalLm::<B>::load_local(&path, &load_options, device)
         .and_then(|model| {
             // A GPU backend does not say by itself that the weights do not fit.
             watch.finish("take in the weights")?;
             Ok(model)
         })
-        .map_err(failed(format!("cannot load the model in {directory}")))?
+        .map_err(failed(format!("cannot load the model in {place}")))?
         .into_named_parts();
     for (setting, value) in &parts.unsupported_generation_settings {
-        tracing::warn!(%setting, %value, "generation_config.json asks for something this server does not do");
+        tracing::warn!(%setting, %value, "the model's defaults ask for something this server does not do");
+    }
+    if let Some(gguf) = &parts.load_report.gguf {
+        let assumed: Value = gguf.assumed.clone().into_iter().collect();
+        tracing::info!(%assumed, "the GGUF file does not state all settings of its model");
     }
     let weights = parts.model;
     let vocabulary_size = weights.config().vocabulary_size();
-    let mut tokenizer = parts
-        .tokenizer
-        .ok_or_else(|| ServerError::Options(format!("{directory} has no tokenizer.json")))?;
+    let mut tokenizer = parts.tokenizer.ok_or_else(|| {
+        ServerError::Options(format!(
+            "the model in {place} has no tokenizer (tokenizer.json, or the tokens of a GGUF file)"
+        ))
+    })?;
     tokenizer
         .validate_model_vocabulary(vocabulary_size)
         .map_err(failed(format!(
-            "the tokenizer in {directory} does not fit the model"
+            "the tokenizer in {place} does not fit the model"
         )))?;
     if let Some((path, source)) = &template {
         tokenizer
@@ -110,7 +120,7 @@ pub fn load<B: Backend>(
         name: options
             .model_name
             .clone()
-            .unwrap_or_else(|| directory_name(&options.model)),
+            .unwrap_or_else(|| default_name(&path, &parts.source)),
         created: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs()),
@@ -122,6 +132,7 @@ pub fn load<B: Backend>(
     };
     tracing::info!(
         name = model.name,
+        revision = parts.source.revision(),
         family = weights.config().model_type(),
         context,
         maximum,
@@ -130,6 +141,34 @@ pub fn load<B: Backend>(
         "loaded the model"
     );
     Ok((weights, model))
+}
+
+/// Finds the model that the command line names.
+///
+/// That is a path, or `org/name` or `org/name@revision` in the Hugging Face
+/// cache. Whatever exists as a path is not looked up there.
+///
+/// # Errors
+///
+/// Returns an error if the model is neither here nor there.
+fn locate(model: &Path) -> Result<PathBuf, ServerError> {
+    if model.exists() {
+        return Ok(model.to_owned());
+    }
+    let name = model.to_string_lossy();
+    let (repository, revision) = match name.split_once('@') {
+        Some((repository, revision)) => (repository, Some(revision)),
+        None => (&*name, None),
+    };
+    HubCache::from_env()
+        .and_then(|cache| cache.snapshot(repository, revision))
+        .map(|snapshot| snapshot.path().to_owned())
+        .map_err(|source| ServerError::Model {
+            context: format!(
+                "there is no file or folder {name}, and no such model in the Hugging Face cache"
+            ),
+            source,
+        })
 }
 
 /// Reads a chat template file of a sensible size.
@@ -147,13 +186,19 @@ fn read_template(path: &Path) -> Result<String, ServerError> {
     fs::read_to_string(path).map_err(failed)
 }
 
-/// Returns the last part of the directory's real path.
-fn directory_name(directory: &Path) -> String {
-    // The model was loaded from here, so the path exists.
-    let path = directory
-        .canonicalize()
-        .unwrap_or_else(|_| directory.to_owned());
-    path.file_name().map_or_else(
+/// Names a model that was loaded from `path`.
+///
+/// A file names itself, because its folder or repository may hold several
+/// variants of the model. The Hugging Face cache names its folders by commits,
+/// so there the repository is the name.
+fn default_name(path: &Path, source: &ModelSourceMetadata) -> String {
+    let name = match source.repository() {
+        _ if path.is_file() => path.file_stem(),
+        Some(repository) => return repository.to_owned(),
+        // The real path has a last part even if the folder was given as `.`.
+        None => source.root().file_name(),
+    };
+    name.map_or_else(
         || "model".into(),
         |name| name.to_string_lossy().into_owned(),
     )

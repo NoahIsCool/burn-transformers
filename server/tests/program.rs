@@ -39,13 +39,14 @@ impl Drop for Program {
 }
 
 impl Program {
-    /// Starts the program.
-    fn start(arguments: &[&str], key: Option<&str>) -> Self {
+    /// Starts the program with some variables in its environment.
+    fn start<'a>(
+        arguments: &[&str],
+        variables: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_transformers-server"));
-        command.args(arguments).env_remove(KEY_VARIABLE);
-        if let Some(key) = key {
-            command.env(KEY_VARIABLE, key);
-        }
+        command.args(arguments);
+        command.env_remove(KEY_VARIABLE).envs(variables);
         let mut process = command.stderr(Stdio::piped()).spawn().unwrap();
         let log = BufReader::new(process.stderr.take().unwrap());
         Self {
@@ -96,7 +97,7 @@ async fn the_program_serves_and_stops() {
     let directory = fixture::model_directory();
     let path = directory.path().to_str().unwrap();
     let arguments = [path, "--address=127.0.0.1:0", "--log=debug"];
-    let mut program = Program::start(&arguments, Some("open-sesame"));
+    let mut program = Program::start(&arguments, [(KEY_VARIABLE, "open-sesame")]);
     let address = program.address();
     let body = json!({"prompt": "PRIVATE WORDS", "max_tokens": 40, "ignore_eos": true});
     let headers = [
@@ -124,7 +125,7 @@ async fn the_program_serves_and_stops() {
 async fn a_second_signal_ends_the_program_at_once() {
     let directory = fixture::model_directory();
     let path = directory.path().to_str().unwrap();
-    let mut program = Program::start(&[path, "--address=127.0.0.1:0", "--grace=3600"], None);
+    let mut program = Program::start(&[path, "--address=127.0.0.1:0", "--grace=3600"], []);
     let address = program.address();
     let body = json!({
         "prompt": "x", "max_tokens": fixture::POSITIONS / 3, "ignore_eos": true, "stream": true,
@@ -142,6 +143,31 @@ async fn a_second_signal_ends_the_program_at_once() {
     assert_eq!(status.code(), Some(1), "{log}");
 }
 
+/// A model in the Hugging Face cache is found by its name.
+#[tokio::test]
+async fn cached_models_are_found_by_name() {
+    let (cache, _) = fixture::hub_cache();
+    let cache = [("HF_HUB_CACHE", cache.path().to_str().unwrap())];
+    let of_commit = format!("tiny/llama@{}", fixture::COMMIT);
+    for name in ["tiny/llama", "tiny/llama@main", &of_commit] {
+        let mut program = Program::start(&[name, "--address=127.0.0.1:0"], cache);
+        let models = client::get(program.address(), "/v1/models").await;
+        assert_eq!(models.json().await["data"][0]["id"], "tiny/llama");
+        program.signal("-TERM");
+        let (status, log) = program.end();
+        assert!(status.success(), "{log}");
+        assert!(log.contains(fixture::COMMIT), "{log}");
+    }
+    for (name, explanation) in [
+        ("tiny/other", "hf download tiny/other"),
+        ("tiny/llama@v2", "revision `v2`"),
+    ] {
+        let (status, log) = Program::start(&[name, "--address=127.0.0.1:0"], cache).end();
+        assert_eq!(status.code(), Some(1), "{log}");
+        assert!(log.contains(explanation), "{log}");
+    }
+}
+
 /// Unusable options end the program with an explanation.
 #[test]
 fn unusable_options_are_explained() {
@@ -153,7 +179,12 @@ fn unusable_options_are_explained() {
     let beyond = format!("--context={}", fixture::POSITIONS + 1);
     let limit = format!("max_position_embeddings {}", fixture::POSITIONS);
     for (arguments, key, code, explanation) in [
-        (&["/no/such/model", free][..], None, 1, "/no/such/model"),
+        (
+            &["/no/such/model", free][..],
+            None,
+            1,
+            "there is no file or folder /no/such/model",
+        ),
         (&["/no/such/model", &taken], None, 1, "cannot listen on"),
         (&["/no/such/model", free], Some("a b"), 1, "API key"),
         (
@@ -166,8 +197,9 @@ fn unusable_options_are_explained() {
         (&["/no/such/model", "--slots=many"], None, 2, "--slots"),
         // A longer context than the model was trained for would give nonsense.
         (&[path, free, &beyond], None, 1, &limit),
-        (&[], None, 2, "DIRECTORY"),
+        (&[], None, 2, "MODEL"),
     ] {
+        let key = key.map(|key| (KEY_VARIABLE, key));
         let (status, log) = Program::start(arguments, key).end();
         assert_eq!(status.code(), Some(code), "{arguments:?}: {log}");
         assert!(log.contains(explanation), "{arguments:?}: {log}");

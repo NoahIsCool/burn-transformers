@@ -15,7 +15,10 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
 use transformers::{
     AutoCausalLm, AutoLoadOptions, CausalGenerationRequest, CausalLmInput, ChatMessage,
     ChatTemplateOptions, FinishReason, ForwardOptions, GeneratedSequence, GenerationConfig,
-    LocalTokenizer, LogitsSelection, SamplingStrategy, cache::CacheConfig, generate_causal,
+    LocalTokenizer, LogitsSelection, SamplingStrategy,
+    cache::CacheConfig,
+    checkpoint::{DTypePolicy, LoadOptions, TensorDType},
+    generate_causal,
 };
 use transformers_server::{Options, ServerError, Service, access::ApiKey};
 
@@ -29,8 +32,6 @@ use client::{Reply, get, post, send, send_json, soon};
 /// Backend of the reference, the same as the server's.
 type TestBackend = Flex<f32, i32>;
 
-/// Tokens of the fixture's vocabulary.
-const VOCABULARY: usize = 96;
 /// Largest accepted difference between scores computed in a batch and alone;
 /// the F32 tolerance of the library's tiny golden fixtures.
 const TOLERANCE: f32 = 1e-4;
@@ -66,10 +67,16 @@ impl Answer {
 }
 
 impl Reference {
-    /// Loads the model.
-    fn load(directory: &Path) -> Self {
-        let options = AutoLoadOptions::default();
-        let loaded = AutoCausalLm::load_local(directory, &options, &Default::default());
+    /// Loads the model in F32, as the server does by default.
+    fn load(model: &Path) -> Self {
+        let options = AutoLoadOptions {
+            checkpoint: LoadOptions {
+                dtype_policy: DTypePolicy::Cast(TensorDType::F32),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let loaded = AutoCausalLm::load_local(model, &options, &Default::default());
         let parts = loaded.unwrap().into_named_parts();
         Self {
             model: parts.model,
@@ -97,7 +104,7 @@ impl Reference {
             cache: CacheConfig::new(1, prompt.len() + generation.max_new_tokens).unwrap(),
             generation,
             prefill_chunk_size: None,
-            vocabulary_size: VOCABULARY,
+            vocabulary_size: self.model.config().vocabulary_size(),
         };
         let output = generate_causal(&self.model, request).unwrap();
         let sequence = output.sequences.into_iter().next().unwrap();
@@ -125,7 +132,7 @@ impl Reference {
         let output = self.model.forward(Self::input(&tokens), &options).unwrap();
         let scores: Vec<f32> = output.logits.into_data().to_vec().unwrap();
         let decisive = scores
-            .chunks(VOCABULARY)
+            .chunks(self.model.config().vocabulary_size())
             .skip(prompt_tokens.len() - 1)
             .all(|scores| {
                 let mut scores = scores.to_vec();
@@ -163,18 +170,24 @@ impl Server {
         Self::with_key(flags, None).await
     }
 
-    /// Starts a server on a free port.
+    /// Starts a server for the model directory.
     async fn with_key(flags: &[&str], key: Option<&str>) -> Self {
+        let directory = fixture::model_directory();
+        Self::serving(directory.path(), flags, key).await
+    }
+
+    /// Starts a server for a model on a free port.
+    async fn serving(model: &Path, flags: &[&str], key: Option<&str>) -> Self {
+        let model = model.to_owned();
         let key = key.map(|key| ApiKey::new(key).unwrap());
         let mut arguments = vec!["transformers-server".to_owned()];
         arguments.extend(flags.iter().map(|&flag| flag.to_owned()));
         arguments.push("--model-name=tiny".to_owned());
         let (service, grace, reference) = tokio::task::spawn_blocking(move || {
-            let directory = fixture::model_directory();
-            arguments.push(directory.path().to_str().unwrap().to_owned());
+            arguments.push(model.to_str().unwrap().to_owned());
             let options = Options::parse_from(arguments);
             let service = Service::start(&options, key).unwrap();
-            let reference = Reference::load(directory.path());
+            let reference = Reference::load(&model);
             (service, options.grace_period(), reference)
         })
         .await
@@ -319,6 +332,27 @@ async fn completions_are_those_of_the_library() {
             assert_eq!(server.complete(body).await["choices"], answer["choices"]);
         }
     }
+}
+
+/// A GGUF file is served with the tokens and the settings that it contains.
+#[tokio::test]
+async fn gguf_files_are_served_like_folders() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let path = fixture::gguf_file(directory.path());
+    let server = Server::serving(&path, &[], None).await;
+    let mut texts = 0;
+    for prompt in ["the cat", "a b c", "in the end", "1, 2, 3,", "the the a"] {
+        let Some(expected) = server.reference.decisive_answer(prompt, 24) else {
+            continue;
+        };
+        let body = json!({"prompt": prompt, "max_tokens": 24, "temperature": 0});
+        let answer = server.complete(body).await;
+        let choice = &answer["choices"][0];
+        assert_eq!(choice["text"], json!(expected.text), "{prompt}");
+        assert_eq!(choice["finish_reason"], expected.finish_reason());
+        texts += usize::from(!expected.text.is_empty());
+    }
+    assert!(texts >= 3, "only {texts} prompts are good fixtures");
 }
 
 /// A conversation is answered as the text that the chat template makes of it.

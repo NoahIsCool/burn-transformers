@@ -15,11 +15,16 @@ use crate::{Backend, ServerError};
 #[derive(Debug, Clone, PartialEq, Parser)]
 #[command(name = "transformers-server", version)]
 pub struct Options {
-    /// Directory with config.json, SafeTensors weights, and tokenizer.json.
-    #[arg(value_name = "DIRECTORY")]
+    /// Model folder, GGUF file, or name of a model in the Hugging Face cache.
+    ///
+    /// A folder has config.json, SafeTensors weights, and tokenizer.json. A
+    /// GGUF file contains all of that itself. A name is `org/name`, or
+    /// `org/name@revision`. Nothing is downloaded.
+    #[arg(value_name = "MODEL")]
     pub model: PathBuf,
 
-    /// Name of the model in requests and answers [default: the directory's name].
+    /// Name of the model in requests and answers [default: that of the file,
+    /// the repository in the Hugging Face cache, or the folder].
     #[arg(long, value_name = "NAME")]
     pub model_name: Option<String>,
 

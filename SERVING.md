@@ -15,15 +15,27 @@ every Rust block in this guide, see EXPERIMENTS.md. -->
 ## Start the server
 
 The server is a package of its own in [`server/`](server), so the library does
-not depend on an HTTP stack. It loads one directory with `config.json`,
-SafeTensors weights, and `tokenizer.json`:
+not depend on an HTTP stack. It serves one model that is already on this
+machine:
 
 ```sh
 cargo build --release --locked --manifest-path server/Cargo.toml
+# A folder with config.json, SafeTensors weights, and tokenizer.json
 server/target/release/transformers-server models/SmolLM-135M --model-name smollm
+# A GGUF file
+server/target/release/transformers-server models/SmolLM3-Q4_K_M.gguf
+# A model in the Hugging Face cache; org/name@revision selects a version
+server/target/release/transformers-server HuggingFaceTB/SmolLM-135M
 ```
 
-That build computes on the processor. For a GPU, choose the backend when
+A GGUF file brings its settings, tokenizer, and chat template along. Its
+quantized weights are decoded, so in the default F32 they need about seven times
+the size of a 4-bit file. At the start, the log lists the settings that the file
+leaves out and the values that the server assumes; compare them with the
+original model's `config.json`.
+[Load a GGUF file](EXPERIMENTS.md#load-a-gguf-file) has the details.
+
+The build above computes on the processor. For a GPU, choose the backend when
 building; `--backend` selects one if a build has several:
 
 ```sh
