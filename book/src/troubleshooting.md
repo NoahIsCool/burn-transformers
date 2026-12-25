@@ -23,6 +23,17 @@ commands.
 
 Enable the `tokenizers` feature. Chat functions also need `chat-templates`.
 
+**`cannot open source file "crt/mma.h"` on an NVIDIA GPU**
+
+The program compiles GPU kernels while it runs and cannot find the CUDA headers. Install
+a CUDA toolkit and set `CUDA_PATH` to its folder. The driver and NVIDIA's Python packages
+do not contain all of them.
+
+**An error about `__nv_bfloat16` on an NVIDIA GPU**
+
+GPUs older than Ampere cannot multiply BF16 matrices with Burn 0.21. Load the checkpoint
+in [F32 or F16](./checkpoints/index.md#loading).
+
 ## Hooks
 
 **"activation point is unavailable on this execution path"**

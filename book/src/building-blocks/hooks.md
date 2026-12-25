@@ -221,7 +221,10 @@ for capture in &captures {
 ```
 
 This keeps every activation in memory. For a large model, capture less, or use
-`observe` to reduce each activation to a number as it appears.
+`observe` to reduce each activation to a number as it appears. Attention scores and
+patterns grow with the square of the text. To leave them out of a long one, add
+`.filter(|point| !point.axes.contains(&Axis::Key))` after `.into_iter()`, with `Axis`
+from `transformers::intervention`.
 
 ## Rules to remember
 

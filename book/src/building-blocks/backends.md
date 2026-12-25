@@ -18,11 +18,23 @@ type CpuTraining = Autodiff<Cpu>;
 | --- | --- | --- | --- |
 | CPU | `flex` (default) | `Flex<f32, i32>` | The reference for all ordinary tests |
 | Apple GPU | `metal` | `burn::backend::Metal` | Used for the recorded GPU results |
-| NVIDIA GPU | `cuda` | `burn::backend::Cuda` | Compiles; no checkpoint validated |
-| AMD GPU | `rocm` | `burn::backend::Rocm` | Compiles; no checkpoint validated |
+| NVIDIA GPU | `cuda` | `burn::backend::Cuda` | [First recorded runs](#nvidia-gpus); no checkpoint supported |
+| AMD GPU | `rocm` | `burn::backend::Rocm` | Compiles; never run |
 
 There is also a `cpu` feature for Burn's CubeCL CPU backend. It exists for
 testing, and with Burn 0.21 it computes some models incorrectly. Use `flex`.
+
+## NVIDIA GPUs
+
+- **Install a CUDA toolkit.** The driver alone is not enough. Kernels are compiled while
+  your program runs, with the headers in `$CUDA_PATH/include` (by default
+  `/usr/local/cuda/include`).
+- **BF16 weights need an Ampere GPU or newer** (compute capability 8.0). Load F32 or F16
+  on older ones.
+- **Results so far:** nine checkpoints were checked on an L40S, a V100, or both. All F32
+  checks passed. Four checks with 16-bit weights failed. The
+  [record](https://github.com/NoahIsCool/burn-transformers/blob/main/RELEASE_GATES.md#cuda-campaign-december-24)
+  explains each failure.
 
 ## Choosing features
 

@@ -9,7 +9,8 @@
 4. **Read back rarely.** On a GPU, one `into_scalar()` inside a loop can cost more
    than the computation.
 5. **Turn off what you do not use.** `EagerFp32Softmax` stores full attention
-   patterns. Use it for the runs in which you read them.
+   patterns, and so does a hook on `.scores()` or `.pattern()` for its layer. Keep them
+   to the runs in which you read patterns.
 
 ## Memory
 

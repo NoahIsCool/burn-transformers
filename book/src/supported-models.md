@@ -40,8 +40,9 @@ GPT-NeoX (Pythia) exist as study models without cached generation and are
 weights to tests on tiny models only. Mistral, OLMo 2, and Gemma 2, for example, have no
 recorded run with real weights. The
 [model status page](https://github.com/NoahIsCool/burn-transformers/blob/main/ARCHITECTURE_COMPATIBILITY.md)
-says which applies to each checkpoint and links the evidence. No checkpoint has been
-validated on CUDA or ROCm.
+says which applies to each checkpoint and links the evidence. On
+[NVIDIA GPUs](./building-blocks/backends.md#nvidia-gpus) there are first recorded runs
+but no supported checkpoint. Nothing has run on AMD GPUs.
 
 If a result matters, compare a few logits with the original implementation first.
 

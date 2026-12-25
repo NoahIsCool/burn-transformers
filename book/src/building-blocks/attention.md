@@ -3,12 +3,17 @@
 ## Reading scores and patterns
 
 Attention patterns take memory proportional to the square of the sequence length,
-and fast kernels never store them. The library therefore gives you a choice, the
-*precision mode*:
+and fast kernels never store them. A layer therefore keeps its pattern only when you
+want it:
+
+- **Checkpoints of the Llama family and Gemma** need no setting. Hook `.scores()` or
+  `.pattern()`, and the layers you asked for compute them in that run.
+- **Models you build, and most other checkpoints,** need a setting first, the
+  *precision mode*:
 
 | Mode | Pattern available to hooks | Speed and memory |
 | --- | --- | --- |
-| `BackendDefault` | No | Whatever the backend does best |
+| `BackendDefault` | Only in the Llama family and Gemma | Whatever the backend does best |
 | `EagerFp32Softmax` | Yes | Stores one `[batch, head, query, key]` tensor per layer |
 
 On a model you built, switch it with one call:
@@ -29,13 +34,15 @@ always provides patterns. `DifferentialAttention`, `DeltaNet`, and `Mamba2` neve
 
 > The two modes run different kernels, so results can differ: in the last digits with
 > F32 weights, and visibly with 16-bit weights. Compare an edited run with an unedited
-> run in the **same** mode.
+> run in the **same** mode. In the Llama family and Gemma, a hook on the scores or the
+> pattern changes that layer's kernel as well, so give both runs one.
 
 ### Patterns of a loaded checkpoint
 
-[`load_local`](../checkpoints/index.md#loading) returns a bundle of model, tokenizer,
-and generation defaults. Take it apart, then switch the model. That is an
-`AutoCausalLm`, an enum over the families:
+The table below says which families need the setting. For those, take apart the bundle
+of model, tokenizer, and generation defaults that
+[`load_local`](../checkpoints/index.md#loading) returns. Then switch the model, an
+`AutoCausalLm`, which is an enum over the families:
 
 ```rust
 # use burn::tensor::backend::Backend;
@@ -51,8 +58,7 @@ fn readable<B: Backend>(
     let LoadedModelParts { model, tokenizer, .. } = loaded.into_named_parts();
     let mode = AttentionPrecisionMode::EagerFp32Softmax;
     let model = match model {
-        AutoCausalLm::Llama(llama) => AutoCausalLm::Llama(llama.with_attention_precision(mode)),
-        AutoCausalLm::Gemma(gemma) => AutoCausalLm::Gemma(gemma.with_attention_precision(mode)),
+        AutoCausalLm::GptOss(gpt) => AutoCausalLm::GptOss(gpt.with_attention_precision(mode)),
         AutoCausalLm::Qwen3_5(mut qwen) => {
             for layer in &mut qwen.model.layers {
                 // DeltaNet blocks have no attention and therefore no pattern.
@@ -70,7 +76,8 @@ fn readable<B: Backend>(
 
 | Family | Patterns |
 | --- | --- |
-| Llama (also Mistral, Qwen2, Qwen3, SmolLM3, OLMo 2), Gemma, gpt-oss | After `with_attention_precision` on the model |
+| Llama (also Mistral, Qwen2, Qwen3, SmolLM3, OLMo 2), Gemma | Always |
+| gpt-oss | After `with_attention_precision` on the model |
 | Qwen3.5, Qwen3-MoE, Nemotron-H, T5 | After setting `precision_mode` on each attention layer |
 | DeepSeek-V2 | Always |
 | GPT-2, GPT-NeoX | Always, unless you switch them to `BackendDefault` |

@@ -95,8 +95,8 @@ These differences matter when you compare numbers:
 ## Asking the model
 
 Not every model has every point. A block without a feed-forward layer has no
-neurons, and a fused attention kernel never stores its pattern. Ask for the
-catalog instead of guessing:
+neurons, and many models offer attention patterns only after you change a setting.
+Ask for the catalog instead of guessing:
 
 ```rust
 # use burn::tensor::backend::Backend;
@@ -113,7 +113,7 @@ fn list_points<B: Backend, M: HookedModel<B>>(model: &M) -> Result<()> {
 A hook on a point that is not in the catalog fails before the model runs. You
 never get an empty result by mistake.
 
-> **`.pattern()` missing?** Usually the model is using a fused attention kernel. See
+> **`.pattern()` missing?** Usually the model needs the setting described under
 > [Attention](./attention.md#reading-scores-and-patterns). Muse Glimmer, differential
 > attention, DeltaNet, and Mamba-2 never offer a pattern.
 
