@@ -10,13 +10,13 @@ use std::cell::RefCell;
 
 use burn::{
     module::{Module, Param, list_param_ids},
-    tensor::{DType, Int, Tensor, backend::Backend},
+    tensor::{DType, Tensor, backend::Backend},
 };
 use proptest::{prelude::*, sample::Index};
 
 use super::{test_support::*, *};
 use crate::{
-    CausalLmInput, DecodeInput, ForwardOptions,
+    DecodeInput, ForwardOptions,
     architecture::{
         CausalLanguageModel, DecodeState, HookedCausalLanguageModel, MaskedInput, StagedModel,
     },
@@ -25,7 +25,7 @@ use crate::{
     models::{
         gemma::{GemmaVariant, model::test_support as gemma},
         llama::{
-            LlamaForCausalLm, LlamaVariant,
+            LlamaVariant,
             model::test_support::{B, VOCABULARY, host, input, ints, mask, max_gap, tiny_model},
         },
         shared::hook_conformance::{
@@ -757,7 +757,9 @@ fn copies_of_a_model_keep_its_layers() {
 #[cfg(feature = "autodiff")]
 #[test]
 fn only_the_added_layers_train() {
-    use burn::{backend::Autodiff, module::AutodiffModule, optim::GradientsParams};
+    use burn::{backend::Autodiff, module::AutodiffModule, optim::GradientsParams, tensor::Int};
+
+    use crate::{CausalLmInput, models::llama::LlamaForCausalLm};
 
     /// The differentiable test backend.
     type Ad = Autodiff<B>;
