@@ -6,7 +6,7 @@
 //!
 //! | point | axes | value |
 //! | --- | --- | --- |
-//! | [`Layer::router_logits`] | `[batch, token, expert]` | scores `z` that the router ranks |
+//! | [`Layer::router_logits`] | `[batch, token, expert]` | the router's scores `z`, before softmax or sigmoid |
 //! | [`Layer::expert_ids`] | `[batch, token, slot]` | the experts `e_j` it chose, best first |
 //! | [`Layer::router_weights`] | `[batch, token, slot]` | their mixture weights `w_j` |
 //! | [`Layer::expert_neurons`] | `[batch, token, slot, channel]` | `n_j`, which the output projection of `e_j` reads |
@@ -27,9 +27,9 @@
 //! accumulates the very rows it would have accumulated anyway, in the same order, and
 //! every bit of its output stays.
 //!
-//! A column of padding holds no token and runs no expert as far as a consumer can tell:
-//! its IDs, neurons, and outputs read zero and take no edit. What the model computes for
-//! padding on the side, and never reads, stays as it was.
+//! A column of padding holds no token, so its IDs, neurons, and outputs read zero and take
+//! no edit. The layer still runs experts for it, as it does without hooks; no token reads
+//! what they add.
 
 use burn::tensor::{Bool, DType, FloatDType, Int, Tensor, TensorData, backend::Backend};
 

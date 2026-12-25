@@ -245,8 +245,8 @@ impl<B: Backend> Qwen3MoeDecoderLayer<B> {
 
     /// Runs the routed or dense feed-forward branch and returns sparse router logits.
     ///
-    /// `hooks` see the points of `layer`; `token_mask` marks the tokens of the pass,
-    /// because padding runs no expert that they could show.
+    /// `hooks` see the points of `layer`. `token_mask` marks the tokens of the pass; at
+    /// the others, which are padding, the points of the experts read zero.
     pub(super) fn feed_forward(
         &self,
         normalized: Tensor<B, 3>,

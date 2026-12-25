@@ -239,8 +239,8 @@ impl<B: Backend> DeepseekV2Moe<B> {
     /// Editing [`Layer::router_logits`] changes which experts run and their
     /// weights; [`Layer::routed_output`] and [`Layer::shared_output`] are the
     /// two branch outputs before they are added. `token_mask` marks the tokens
-    /// of `input`; padding runs no expert that the points could show. Call
-    /// inside the caller's [`Hooks::run`] scope.
+    /// of `input`; at the others, which are padding, the points of the experts
+    /// read zero. Call inside the caller's [`Hooks::run`] scope.
     ///
     /// # Errors
     ///

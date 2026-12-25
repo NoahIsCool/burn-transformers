@@ -249,8 +249,8 @@ impl<B: Backend> ModularFeedForward<B> {
     /// Evaluates the branch and returns sparse-routing state only for an expert layer.
     ///
     /// An absent branch contributes zeros; blocks skip it (and its norms) entirely.
-    /// `token_mask` marks the tokens of the pass; padding runs no expert that `hooks`
-    /// could see.
+    /// `token_mask` marks the tokens of the pass; at the others, which are padding, the
+    /// points of the experts read zero.
     pub(super) fn forward(
         &self,
         hidden: Tensor<B, 3>,

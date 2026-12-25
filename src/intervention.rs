@@ -95,7 +95,7 @@
 //!
 //! | accessor | axes after batch and token | value |
 //! | --- | --- | --- |
-//! | [`Layer::router_logits`] | expert | the scores that the router ranks |
+//! | [`Layer::router_logits`] | expert | the router's scores, before softmax or sigmoid |
 //! | [`Layer::expert_ids`] | slot | which experts run; read-only |
 //! | [`Layer::router_weights`] | slot | their mixture weights |
 //! | [`Layer::expert_neurons`] | slot, channel | what each expert's output projection reads |
@@ -743,6 +743,11 @@ impl Layer {
     /// gpt-oss, DeepSeek-V2/V3, Nemotron-H, and composed models emit it, and so they do
     /// with [`Self::expert_ids`], [`Self::router_weights`], [`Self::expert_neurons`],
     /// and [`Self::expert_outputs`]. Dense layers have none of these points.
+    ///
+    /// Most routers rank the scores themselves. DeepSeek-V3 and Nemotron-H rank
+    /// `sigmoid(z) + b`, where a fixed bias `b` for each expert evens out how often the
+    /// experts run and stays out of their weights. A very low score gives an expert the
+    /// weight zero there, but its bias may still win it a slot.
     pub fn router_logits(self) -> Point<3> {
         self.point(
             "mlp.router_logits",
@@ -776,7 +781,7 @@ impl Layer {
     /// ```
     ///
     /// The point is read-only, because the scores decide: to run other experts, edit
-    /// [`Self::router_logits`]. Padding runs no expert and reads zero.
+    /// [`Self::router_logits`]. Padding reads zero, which is also the ID of an expert.
     pub fn expert_ids(self) -> Point<3> {
         self.point(
             "mlp.expert_ids",
@@ -805,8 +810,8 @@ impl Layer {
     /// neuron only if they run the same expert.
     ///
     /// Computed only on request, because it is `K` times as large as the neurons of a
-    /// dense MLP of the same width. Padding runs no expert: it reads zero and takes no
-    /// edit.
+    /// dense MLP of the same width. Padding reads zero and takes no edit. All experts of
+    /// the layer must have the same number of neurons, as in every family listed here.
     pub fn expert_neurons(self) -> Point<4> {
         self.point("mlp.expert_neurons", PER_SLOT)
     }
