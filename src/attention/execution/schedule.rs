@@ -19,7 +19,8 @@
 //!   ([`AttentionExecutionPlan::query_range`]), and that chunk exists
 //!   (`lemma_every_row_has_a_chunk`): the chunks evaluate every row exactly once.
 //! - [`fits_one_call`] accepts a concrete chunk exactly when its rows respect
-//!   the token limit and its whole plane respects the element limit.
+//!   the token limit and its whole plane respects the element limit, and it
+//!   returns the planner's error exactly for a chunk that has no plan.
 //! - [`sliding_window_key_range`] is exactly the union of its rows' visible keys.
 
 use core::ops::Range;
@@ -29,8 +30,8 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use crate::attention::plan::{
-    ChunkGeometry, axes_nonempty, chunk_plan_contract, chunks_cover,
-    lemma_one_call_iff_within_limits, query_cap, query_chunk_range_contract,
+    ChunkGeometry, chunk_plan_contract, chunks_cover, lemma_one_call_iff_within_limits,
+    lemma_plans_exist_exactly_when_plannable, plannable, query_cap, query_chunk_range_contract,
     window_key_range_contract, within_limits,
 };
 
@@ -304,21 +305,17 @@ pub fn plan_execution(
 
 /// Whether one call may evaluate `query_sequence` rows of `key_sequence` keys under `policy`.
 ///
-/// Verified: `Ok(true)` exactly when the rows are at most `max_query_tokens`
-/// and the whole plane, `batch * heads * keys * rows`, holds at most
-/// `max_score_elements`; unbounded execution takes every plane that `usize`
-/// can count. A shape that cannot be planned at all is the planner's error.
+/// Verified: the result is `Ok` exactly for a shape that can be planned, and
+/// otherwise the planner's error. It is then `true` exactly when the rows are at
+/// most `max_query_tokens` and the whole plane, `batch * heads * keys * rows`,
+/// holds at most `max_score_elements`; unbounded execution takes every plane
+/// that `usize` can count.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
         match result {
             Ok(fits) => {
-                &&& axes_nonempty(
-                    batch as int,
-                    heads as int,
-                    query_sequence as int,
-                    key_sequence as int,
-                )
+                &&& plannable(batch, heads, query_sequence, key_sequence, policy_limits(policy))
                 &&& fits == within_limits(
                     policy_limits(policy),
                     batch * heads * key_sequence,
@@ -345,6 +342,14 @@ pub fn fits_one_call(
     let plan = plan_execution(policy, batch, heads, query_sequence, key_sequence)?;
     #[cfg(verus_keep_ghost)]
     proof! {
+        lemma_plans_exist_exactly_when_plannable(
+            batch,
+            heads,
+            query_sequence,
+            key_sequence,
+            policy_limits(policy),
+            Ok(plan.geometry()),
+        );
         lemma_one_call_iff_within_limits(
             batch,
             heads,

@@ -33,9 +33,10 @@
 //!   hypothesis began in a row of the same source
 //!   (`lemma_every_search_keeps_hypotheses_with_their_source`), so the encoder
 //!   rows never need to be gathered;
-//! - a source stops at the length limit, without a successor, or when its
-//!   early-stopping rule says so, and equal scores are ranked by parent slot
-//!   and then token, the order of the flattened `[K, V]` score matrix;
+//! - a source stops at the length limit, without a successor, when its pool of
+//!   finished hypotheses is final, or when its early-stopping rule says so, and
+//!   equal scores are ranked by parent slot and then token, the order of the
+//!   flattened `[K, V]` score matrix;
 //! - the configuration, the cache size, and the shapes of an encoder output are
 //!   refused exactly if a rule is broken, and the first broken one is named.
 //!
@@ -1246,6 +1247,7 @@ pub(super) fn config_fault(
             Ok(rows) => {
                 &&& rows == sources * beams
                 &&& rows == cache_rows
+                &&& fed_back_tokens(max_new_tokens as int) <= cache_capacity
                 &&& forall|source: int| 0 <= source < prompt_lengths.len() ==>
                     #[trigger] prompt_lengths[source] + fed_back_tokens(max_new_tokens as int)
                         <= cache_capacity

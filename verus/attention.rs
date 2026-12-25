@@ -55,14 +55,17 @@
 //!   (a type invariant), and `query_range` puts row `r` into chunk
 //!   `floor(r / c)` and into no other one, which always exists
 //!   (`lemma_every_row_has_a_chunk`); `maximum_query_tokens` is the row cap;
-//!   `fits_one_call` accepts a concrete chunk exactly within both limits; and
-//!   `sliding_window_key_range` is the exact union for its range type.
+//!   `fits_one_call` accepts a concrete chunk exactly within both limits, and
+//!   fails exactly for one that has no plan; and `sliding_window_key_range` is
+//!   the exact union for its range type.
 //! - `src/attention/plan.rs`: `plan_query_chunks` satisfies
 //!   `chunk_plan_contract`: an exact peak score size, both limits respected,
 //!   the largest chunk they admit, `ceil(Q / c)` chunks that cover the rows,
 //!   and each error exactly when every earlier check passed (`limit_fault`
-//!   names the first zero limit); a plan is one call exactly when all its rows
-//!   respect both limits (`lemma_one_call_iff_within_limits`);
+//!   names the first zero limit); a plan exists exactly for usable limits,
+//!   non-empty axes, and a smallest plane that they admit
+//!   (`lemma_plans_exist_exactly_when_plannable`), and it is one call exactly
+//!   when all its rows respect both limits (`lemma_one_call_iff_within_limits`);
 //!   `query_chunk_range` returns ranges that partition the query rows in
 //!   order; `sliding_window_key_range` returns exactly the union of its rows'
 //!   visible keys, at most `rows + W - 1` wide; `capped_query_rows` is

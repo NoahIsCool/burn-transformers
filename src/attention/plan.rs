@@ -98,6 +98,26 @@ pub open spec fn axes_nonempty(
     batch >= 1 && heads >= 1 && query_sequence >= 1 && key_bound >= 1
 }
 
+/// A plan exists: usable limits, no empty axis, and a smallest plane that they and `usize` admit.
+///
+/// Under limits the smallest plane is one row; unbounded execution has only the
+/// complete plane.
+pub open spec fn plannable(
+    batch: usize,
+    heads: usize,
+    query_sequence: usize,
+    key_bound: usize,
+    limits: Option<ChunkLimits>,
+) -> bool {
+    let row = batch * heads * key_bound;
+    &&& limits_admissible(limits)
+    &&& axes_nonempty(batch as int, heads as int, query_sequence as int, key_bound as int)
+    &&& match limits {
+        Some(limits) => row <= limits.max_score_elements,
+        None => row * query_sequence <= usize::MAX,
+    }
+}
+
 /// The complete contract of [`plan_query_chunks`], shared with the lemmas that compose plans.
 ///
 /// A successful plan takes the largest admissible chunk, reports its exact
@@ -583,6 +603,32 @@ pub proof fn lemma_planned_chunk_fits_one_call(
                 count >= 1,
                 (count - 1) * rows < rows,
                 rows >= 1;
+    }
+}
+
+/// Planning succeeds exactly for the shapes and limits that are [`plannable`].
+pub proof fn lemma_plans_exist_exactly_when_plannable(
+    batch: usize,
+    heads: usize,
+    query_sequence: usize,
+    key_bound: usize,
+    limits: Option<ChunkLimits>,
+    result: Result<ChunkGeometry, ChunkPlanError>,
+)
+    requires
+        chunk_plan_contract(batch, heads, query_sequence, key_bound, limits, result),
+    ensures
+        result is Ok <==> plannable(batch, heads, query_sequence, key_bound, limits),
+{
+    let row = batch * heads * key_bound;
+    if axes_nonempty(batch as int, heads as int, query_sequence as int, key_bound as int) {
+        lemma_positive_products(batch as int, heads as int, key_bound as int);
+        assert(row <= row * query_sequence) by (nonlinear_arith)
+            requires query_sequence >= 1, row >= 1;
+        if let Ok(plan) = result {
+            assert(row <= row * plan.query_chunk_size) by (nonlinear_arith)
+                requires plan.query_chunk_size >= 1, row >= 1;
+        }
     }
 }
 

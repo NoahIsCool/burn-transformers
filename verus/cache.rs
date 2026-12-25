@@ -17,8 +17,10 @@
 //!   written, mirrored, or read (`lemma_slot_after_offset` handles the single
 //!   wrap). Writes keep exactly the newest `min(n, capacity)` tokens; mirrored
 //!   writes and staged commits cover exactly the retained suffix; reads
-//!   partition the retained window in chronological order; and every planner
-//!   fails exactly when its overflow or bound condition holds.
+//!   partition the retained window in chronological order, in one slice unless
+//!   it crosses the ring's end; staging offsets always begin at zero (a type
+//!   invariant); and every planner fails exactly when its overflow or bound
+//!   condition holds.
 //! * `src/cache/lengths.rs`: the length ledger behind every decode state and
 //!   speculative transaction. `committed <= working <= capacity` is a type
 //!   invariant, so it holds for every ledger that exists. Each transition

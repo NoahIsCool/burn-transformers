@@ -21,10 +21,10 @@
 //! slot exactly once. Mirrored writes cover the same retained suffix as the
 //! standard plan, stay below `2 * capacity` with the mirror exactly one
 //! capacity after the primary, a mirrored read's offset `j` reads the slot of
-//! position `start + j`, and a staged commit succeeds exactly for a staged,
-//! representable prefix and plans only that prefix. Staging plans, sliding
-//! window starts (`max(0, L - W)`), and window-capacity validation of reads
-//! are exact. Every error is returned exactly when its condition holds.
+//! position `start + j`, and a staged commit succeeds exactly for a staged
+//! prefix and plans only that prefix. Staging plans, sliding window starts
+//! (`max(0, L - W)`), and window-capacity validation of reads are exact. Every
+//! error is returned exactly when its condition holds.
 //! Tensor copies driven by these plans remain covered by the cache test suite.
 
 use core::fmt;
@@ -145,7 +145,8 @@ pub open spec fn window_start(length: int, window: int) -> int {
 
 /// `segments` read positions `start..end` in order, position `p` from slot `p mod capacity`.
 ///
-/// There are at most two of them, each non-empty and inside the ring.
+/// Each is non-empty and inside the ring. There is a second one only if the run
+/// crosses the end of the ring, so a run that does not is one slice.
 pub open(crate) spec fn reads_in_order(
     segments: Seq<RingReadSegment>,
     start: int,
@@ -157,6 +158,8 @@ pub open(crate) spec fn reads_in_order(
     &&& segments.len() >= 1 ==> segments[0].absolute.start == start
     &&& segments.len() >= 1 ==> segments[segments.len() - 1].absolute.end == end
     &&& segments.len() == 2 ==> segments[1].absolute.start == segments[0].absolute.end
+    &&& segments.len() == 2 ==> segments[0].physical.end == capacity
+    &&& segments.len() == 2 ==> segments[1].physical.start == 0
     &&& forall|i: int| #![auto] 0 <= i < segments.len() ==> {
         &&& segments[i].absolute.start < segments[i].absolute.end
         &&& segments[i].physical.start < segments[i].physical.end
@@ -277,6 +280,14 @@ impl MirroredRingReadPlan {
 }
 
 impl StagedRingTransactionPlan {
+    /// Proposals have consecutive positions and take the offsets from zero in their buffer.
+    #[verifier::type_invariant]
+    pub closed spec fn offsets_follow_positions(self) -> bool {
+        &&& self.staged_positions.start <= self.staged_positions.end
+        &&& self.staged_input.start == 0
+        &&& self.staged_input.end == self.staged_positions.end - self.staged_positions.start
+    }
+
     /// First absolute position of the proposals and one past the last.
     pub closed spec fn positions_view(self) -> (int, int) {
         (self.staged_positions.start as int, self.staged_positions.end as int)
@@ -374,9 +385,11 @@ pub struct RingWritePlan {
 /// This staging rule is necessary once a ring is full. Writing proposal
 /// position `p` directly to `p mod capacity` may destroy committed position
 /// `p - capacity`; restoring only a logical length cannot reconstruct it.
+// The prover gives a derived `Clone` no meaning, so it cannot see that a copy of
+// both ranges keeps their invariant.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
 pub struct StagedRingTransactionPlan {
     /// Absolute proposal positions held outside committed storage.
     staged_positions: Range<usize>,
@@ -406,14 +419,15 @@ impl StagedRingTransactionPlan {
     /// # Errors
     ///
     /// Returns [`RingPlanError::CommitPrefixExceedsStaged`] if `accepted_tokens`
-    /// is longer than the proposal, or propagates ring position errors.
+    /// is longer than the proposal. A staged prefix has no other error, since
+    /// staging has already checked its positions.
     ///
-    /// Verified: the commit succeeds exactly for a staged prefix whose end is
-    /// representable, and then plans exactly that prefix. The segments cover
-    /// the newest `min(accepted, capacity)` accepted entries in order, all
-    /// inside `[0, accepted)` and hence inside the staging buffer, and proposal
-    /// `j` lands in slot `(staged_start + j) mod capacity`. Rejected proposals
-    /// are never planned, so rollback needs no ring write at all.
+    /// Verified: the commit succeeds exactly for a staged prefix, and then
+    /// plans exactly that prefix. The segments cover the newest
+    /// `min(accepted, capacity)` accepted entries in order, all inside
+    /// `[0, accepted)` and hence inside the staging buffer, and proposal `j`
+    /// lands in slot `(staged_start + j) mod capacity`. Rejected proposals are
+    /// never planned, so rollback needs no ring write at all.
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
         ensures
@@ -424,13 +438,19 @@ impl StagedRingTransactionPlan {
                 capacity@,
                 result,
             ),
+            self.offsets_view() == (0int, self.positions_view().1 - self.positions_view().0),
+            result is Ok <==> accepted_tokens <= self.offsets_view().1,
     ))]
     pub fn commit_prefix(
         &self,
         accepted_tokens: usize,
         capacity: NonZeroUsize,
     ) -> Result<RingWritePlan, RingPlanError> {
-        // Staging offsets begin at zero, so their end is the proposal's length.
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
+        // Staging offsets begin at zero (verified), so their end is the proposal's length.
         let staged = self.staged_input.end;
         if accepted_tokens > staged {
             return Err(RingPlanError::CommitPrefixExceedsStaged {
@@ -780,9 +800,9 @@ pub fn plan_ring_read(
 /// Verified core of [`plan_ring_read`] over raw, positive widths.
 ///
 /// The plan exists exactly when `window <= capacity`. It then retains the
-/// absolute window `[max(0, L - window), L)` and reads it in at most two
-/// chronological slices that partition it in order, with position `p` read
-/// from physical slot `p mod capacity`.
+/// absolute window `[max(0, L - window), L)` and reads it in chronological
+/// slices that partition it in order, with position `p` read from physical slot
+/// `p mod capacity`: one slice, or two if the window crosses the ring's end.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires
