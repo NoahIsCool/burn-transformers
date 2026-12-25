@@ -167,6 +167,31 @@ pub(crate) struct RingAssignment {
     pub(crate) window: usize,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// `plan` keeps the sliding layers in a ring of their shared window, if that is below the capacity.
+///
+/// The ring's window is `W` exactly when `0 < W < capacity`, and zero
+/// otherwise. A ring with a window holds exactly the sliding layers; without
+/// one it holds none.
+pub(crate) open spec fn assigns_ring(
+    sliding: Seq<bool>,
+    window: Option<usize>,
+    capacity: usize,
+    plan: RingAssignment,
+) -> bool {
+    &&& plan.window == match window {
+        Some(width) => if 0 < width && width < capacity { width } else { 0usize },
+        None => 0usize,
+    }
+    &&& plan.in_ring@.len() == sliding.len()
+    &&& forall|l: int| 0 <= l < sliding.len() ==>
+        #[trigger] plan.in_ring@[l] == (plan.window > 0 && sliding[l])
+}
+
+} // verus!
+
 /// Assigns the sliding layers to the ring when their shared window is below the capacity.
 ///
 /// `sliding[l]` says whether layer `l` slides; `window` is the window every
@@ -178,13 +203,7 @@ pub(crate) struct RingAssignment {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(plan =>
     ensures
-        plan.window == match window {
-            Some(width) => if 0 < width && width < capacity { width } else { 0usize },
-            None => 0usize,
-        },
-        plan.in_ring.len() == sliding.len(),
-        forall|l: int| 0 <= l < sliding.len() ==>
-            #[trigger] plan.in_ring@[l] == (plan.window > 0 && sliding@[l]),
+        assigns_ring(sliding@, window, capacity, plan),
 ))]
 pub(crate) fn ring_assignment(
     sliding: &[bool],

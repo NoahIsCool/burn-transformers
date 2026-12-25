@@ -96,6 +96,10 @@
 //!   depth and empty beyond it, so an absurd layer count allocates nothing;
 //!   with any positive window it is always accepted
 //!   (`lemma_default_schedule_is_served`);
+//! - `lemma_cache_keeps_every_window` joins `layer_windows` with
+//!   `ring_assignment`: a layer in the cache's ring has exactly the ring's
+//!   window, and a layer in full storage is global or has a window of at least
+//!   the capacity, so no cached key is lost or shown beyond its window;
 //! - `unsupported_setting` is the first setting that differs from what the
 //!   reference hard-codes;
 //!

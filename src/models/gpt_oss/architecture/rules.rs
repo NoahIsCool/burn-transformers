@@ -21,12 +21,16 @@
 //! layer that cannot be served. The default schedule alternates from a sliding
 //! layer, always describes a valid schedule when a window is configured
 //! (`lemma_default_schedule_is_served`), and has no entry at all beyond the
-//! supported depth, so an absurd layer count allocates nothing.
+//! supported depth, so an absurd layer count allocates nothing. The decode
+//! cache keeps every layer of an accepted schedule with its own window at every
+//! capacity (`lemma_cache_keeps_every_window`).
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 use crate::models::gpt_oss::plan::default_schedule;
+#[cfg(verus_keep_ghost)]
+use crate::models::gpt_oss::plan::{RingAssignment, assigns_ring};
 
 // Settings that the reference hard-codes.
 
@@ -192,6 +196,63 @@ pub(crate) proof fn lemma_default_schedule_is_served(
     ensures
         describes_schedule(layers, Some(window), layer_types),
 {
+}
+
+/// `shared` is the window of some sliding layer, or `None` when no layer slides.
+///
+/// This is what a search for the first sliding layer finds.
+pub(crate) open spec fn is_shared_window(
+    windows: Seq<Option<usize>>,
+    shared: Option<usize>,
+) -> bool {
+    match shared {
+        Some(_) => windows.contains(shared),
+        None => forall|l: int| 0 <= l < windows.len() ==> #[trigger] windows[l] is None,
+    }
+}
+
+/// The decode cache keeps every layer of an accepted schedule with its own window.
+///
+/// `windows` is what `layer_windows` returns for the kinds `layer_types`. The
+/// cache plans with the flags `sliding` and with the window of any one sliding
+/// layer, because they all share the configured one. A layer that
+/// `ring_assignment` puts in the ring then has exactly the ring's window. A
+/// layer in full storage is global, or its window is at least the capacity and
+/// so never excludes a cached key.
+pub(crate) proof fn lemma_cache_keeps_every_window(
+    layer_types: Seq<Option<bool>>,
+    window: Option<usize>,
+    windows: Seq<Option<usize>>,
+    sliding: Seq<bool>,
+    shared: Option<usize>,
+    capacity: usize,
+    plan: RingAssignment,
+    layer: int,
+)
+    requires
+        windows.len() == layer_types.len(),
+        forall|l: int| 0 <= l < windows.len() ==>
+            #[trigger] windows[l] == window_of(layer_types[l], window),
+        forall|l: int| 0 <= l < windows.len() ==> #[trigger] windows[l] != Some(0usize),
+        sliding.len() == windows.len(),
+        forall|l: int| 0 <= l < windows.len() ==>
+            #[trigger] sliding[l] == (windows[l] is Some),
+        is_shared_window(windows, shared),
+        assigns_ring(sliding, shared, capacity, plan),
+        0 <= layer < windows.len(),
+    ensures
+        plan.in_ring@[layer] ==> windows[layer] == Some(plan.window),
+        !plan.in_ring@[layer] ==> windows[layer] is None || windows[layer]->Some_0 >= capacity,
+{
+    assert(sliding[layer] == (windows[layer] is Some));
+    if windows[layer] is Some {
+        // Some layer slides, so the search found one; both have the configured window.
+        assert(shared is Some);
+        let found = choose|l: int| 0 <= l < windows.len() && windows[l] == shared;
+        assert(windows[found] == window_of(layer_types[found], window));
+        assert(windows[layer] == window_of(layer_types[layer], window));
+        assert(windows[layer] == shared);
+    }
 }
 
 } // verus!
