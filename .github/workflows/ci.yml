@@ -164,7 +164,7 @@ jobs:
     env:
       # The `cpu` modules of backend_parity and of three tiny-golden suites,
       # and the CubeCL CPU lib tests of the router, experts, and recurrent mixers,
-      # which also compare gradients (`autodiff`).
+      # which also compare gradients (`autodiff`), and of the decode states.
       CPU_TESTS: >-
         --no-default-features --features std,flex,cpu,autodiff
         --lib --test backend_parity --test tiny_goldens_llama --test tiny_goldens_gemma

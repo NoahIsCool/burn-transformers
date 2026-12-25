@@ -1529,6 +1529,7 @@ mod accelerators {
     //! ```text
     //! cargo test --locked --features metal --lib model_tests::accelerators -- --ignored --test-threads 1
     //! cargo test --locked --features cuda --lib model_tests::accelerators -- --ignored --test-threads 1
+    //! cargo test --locked --no-default-features --features std,flex,cpu --lib model_tests::accelerators -- --ignored
     //! ```
     //!
     //! Every comparison reads the device, so there are fewer cases than on

@@ -332,6 +332,25 @@ all tests passed, with relative deviations of at most `2.0e-7` for dictionaries
 by themselves and `4.9e-7` inside the model, and the formats within `1.7e-6` of
 their reference values.
 
+**Decode states on accelerators.** `src/cache/tensor/state_model_tests.rs`
+sends small decode states through random histories of steps, transactions,
+forks, row copies, clears, and reorders, and compares everything that can be
+read from them with a plain model of the contents. The numbers must be equal,
+on every backend. Flex runs these histories in every `cargo test`. The GPU
+backends and CubeCL CPU read the device for each comparison, so there the test
+is ignored by default and takes 12 histories of each of its two kinds;
+`PROPTEST_CASES` sets another number:
+
+```sh
+cargo test --locked --features metal --lib model_tests::accelerators -- --ignored --test-threads 1
+cargo test --locked --features cuda --lib model_tests::accelerators -- --ignored --test-threads 1
+```
+
+On 2026-12-24, 400 histories of each kind passed on CUDA (GeForce RTX 3090,
+driver 595.58, in 86 s) and on CubeCL CPU (Apple M3 Max, in 177 s next to other
+work), both with debug builds and F32. Metal has not been run. The
+CubeCL CPU selection above includes the test.
+
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:
 

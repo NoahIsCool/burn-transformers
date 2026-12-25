@@ -48,12 +48,13 @@ so pointing those variables at another LLVM has no effect.
 
 No library code depends on `cpu`; it gates tests only: the CubeCL CPU
 validation below (`cpu` modules in `tests/backend_parity.rs`, the three
-`tests/tiny_goldens_*.rs` suites, and four unit test files of the library:
+`tests/tiny_goldens_*.rs` suites, and five unit test files of the library:
 `src/moe/router_tests.rs`, `src/moe/hooks_tests.rs`, `src/delta_net_tests.rs`,
-and `src/mamba2_tests.rs`), and three test reports that record whether it is
-enabled (`cfg!(feature = "cpu")` in `tests/muse_glimmer_artifacts.rs`,
-`tests/qwen35_benchmarks.rs`, and `tests/support/benchmark_identity.rs`). On
-such a host, omit the feature: lint with
+`src/mamba2_tests.rs`, and `src/cache/tensor/state_model_tests.rs`), and three
+test reports that record whether it is enabled (`cfg!(feature = "cpu")` in
+`tests/muse_glimmer_artifacts.rs`, `tests/qwen35_benchmarks.rs`, and
+`tests/support/benchmark_identity.rs`). On such a host, omit the feature:
+lint with
 `--no-default-features --features std,flex,cuda,rocm,tokenizers,chat-templates,autodiff,train`,
 which compiles the same crate code, or build inside a container with a newer
 userland (Singularity or Apptainer with an Ubuntu 22.04 image, for example).
@@ -84,7 +85,11 @@ What was validated, on an Apple M3 Max (macOS 27, Burn 0.21.0, tracel-llvm
   magnitude` (largest deviations `2.3e-6` for logits and `5.7e-6` for hidden
   states), and every case's six greedy steps are decisive and match;
 - the MoE router's top-k returns in-range, distinct expert IDs for NaN and
-  `-inf` scores on this backend, which shares Metal's reduction kernels.
+  `-inf` scores on this backend, which shares Metal's reduction kernels;
+- decode states follow a plain model of their contents exactly through 400
+  random histories of each of two kinds, made of steps, transactions, forks,
+  row copies, clears, and reorders, so their writes stay inside their rows and
+  never reach a fork (`src/cache/tensor/state_model_tests.rs`, F32).
 
 Not validated: Burn 0.21's CubeCL CPU backend copies a reshape of a transposed
 or expanded view at the wrong coordinates (fixed in Burn 0.22;
