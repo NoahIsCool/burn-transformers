@@ -296,7 +296,10 @@ fn host<const D: usize>(tensor: Tensor<TestBackend, D>) -> Vec<f32> {
     tensor.into_data().convert::<f32>().to_vec().unwrap()
 }
 
-/// Asserts elementwise agreement wherever `relevant` holds.
+/// Asserts agreement wherever `relevant` holds.
+///
+/// The limit is relative to the largest of these values. Every number of a hidden state is a
+/// sum over terms of that size, so it carries their rounding errors, however small it is.
 fn assert_agrees(
     context: &str,
     actual: &[f32],
@@ -305,11 +308,14 @@ fn assert_agrees(
     relevant: impl Fn(usize) -> bool,
 ) {
     assert_eq!(actual.len(), expected.len(), "{context}: size");
+    let largest = (0..expected.len())
+        .filter(|&index| relevant(index))
+        .fold(1.0_f32, |largest, index| largest.max(expected[index].abs()));
     for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
         let gap = (actual - expected).abs();
         assert!(
-            !relevant(index) || gap <= tolerance * expected.abs().max(1.0),
-            "{context}: element {index} is {actual}, expected {expected}"
+            !relevant(index) || gap <= tolerance * largest,
+            "{context}: element {index} is {actual}, expected {expected}, with values up to {largest}"
         );
     }
 }
@@ -519,7 +525,7 @@ pub(crate) fn assert_cached_hooks_conform<M: HookedCausalLanguageModel<TestBacke
 }
 
 /// Every pass emits every point of the catalog once, in the catalog's order.
-fn assert_catalog_order<M: HookedCausalLanguageModel<TestBackend>>(
+pub(crate) fn assert_catalog_order<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
     catalog: &[PointInfo],

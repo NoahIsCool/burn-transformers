@@ -31,10 +31,11 @@ describes the held-out tasks, gradients, and reload controls. The
 [Qwen guide](training/qwen_adapter.md) also covers loading a real local prefix;
 its eight-example fixture measures training accuracy only.
 
-For an introduction to tensor selection and intervention without training:
+For an introduction to tensor selection, intervention, and layers of your own:
 
 ```sh
 cargo run --release --locked --example activation_workbench
+cargo run --release --locked --features autodiff --example added_layers
 cargo run --release --locked --example qwen_prefix -- --random
 ```
 
@@ -44,6 +45,10 @@ attention. It then runs one family-generic experiment, written once against
 the `HookedModel` and `StagedModel` traits (an activation cache of every point,
 a residual ablation, and staged clean-to-corrupted patching), on a modular
 decoder, GPT-2, and a Llama-family model selected by `AutoCausalLm`.
+[added_layers.rs](added_layers.rs) trains a transcoder on an MLP's captured
+inputs and outputs, puts it in the MLP's place, clamps one of its features while
+the model generates text, and then runs both to measure the effect of one feature
+on the unchanged model.
 [qwen_prefix.rs](qwen_prefix.rs) demonstrates block selection and optional
 local weight loading. Their random task outputs are not learned results.
 

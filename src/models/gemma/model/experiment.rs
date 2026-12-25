@@ -31,8 +31,8 @@ use crate::{
     CausalLmInput, CausalLmOutput, ForwardOptions, Result,
     architecture::{HookedModel, StagedModel},
     experiment::HiddenState,
-    intervention::{Hooks, PointInfo, Stack},
-    models::llama::model::engine,
+    intervention::{Component, Hooks, PointInfo, Stack},
+    models::llama::model::{engine, graph::decoder_components},
 };
 
 use super::GemmaForCausalLm;
@@ -113,6 +113,11 @@ impl<B: Backend> HookedModel<B> for GemmaForCausalLm<B> {
     /// Delegates to [`GemmaForCausalLm::activation_points`].
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         Ok(GemmaForCausalLm::activation_points(self))
+    }
+
+    /// Lists every block and its attention and MLP branches.
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(decoder_components(self.model.layers.len()))
     }
 
     /// Delegates to [`GemmaForCausalLm::forward_with_hooks`].

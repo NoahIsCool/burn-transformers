@@ -16,11 +16,13 @@
 //!    addresses above, and an edit is converted back (see `pass.rs`).
 //! 3. An edit re-applies validity and the point's own constraint
 //!    (see `emission.rs`).
-//! 4. *Settled* actions ([`Selection::settled`]) do the same after all others,
-//!    whenever they were registered. They read the value with which the model
-//!    continues, as something downstream of the point does.
+//! 4. Layers that an extended model added at the point run on the result
+//!    (see `layers.rs`).
+//! 5. *Settled* actions ([`Selection::settled`]) do the same as the others after
+//!    all of that, whenever they were registered. They read the value with which
+//!    the model continues, as something downstream of the point does.
 //!
-//! Nothing happens for points that no action requests.
+//! Nothing happens for points that no action or layer requests.
 
 use std::{
     borrow::Cow,
@@ -39,6 +41,7 @@ use super::{
     capture::{Finished, JoinPlan, Placement, Saved},
     emission::{AxisConversion, Emission, Frame},
     entry::{Action, CaptureState, Entry, range_text},
+    layers::LayerGroup,
     sequence::Sequence,
     window::{OPEN_END, is_due},
 };
@@ -151,11 +154,15 @@ pub struct Hooks<'a, B: Backend> {
     /// Registered actions in the exact order that execution must apply them.
     entries: Vec<Entry<'a, B>>,
     /// Execution-scoped validity masks, applied even when no action is registered.
-    validity: Vec<PointValidity<B>>,
+    ///
+    /// An added layer appends those of its own points while it runs.
+    pub(super) validity: Vec<PointValidity<B>>,
     /// The active execution scope, if any.
     scope: Option<Scope<B>>,
     /// Actions of the latest sequence whose selected columns were not all processed.
     unreached: Vec<Unreached>,
+    /// Layers added to the model that is running, outermost extended model first.
+    pub(super) layers: Vec<LayerGroup<B>>,
 }
 
 impl<B: Backend> Default for Hooks<'_, B> {
@@ -175,6 +182,7 @@ impl<'a, B: Backend> Hooks<'a, B> {
             validity: Vec::new(),
             scope: None,
             unreached: Vec::new(),
+            layers: Vec::new(),
         }
     }
 
@@ -193,31 +201,52 @@ impl<'a, B: Backend> Hooks<'a, B> {
             .any(|entry| entry.point == point && self.is_active(entry))
     }
 
+    /// Keeps the masks of those points that an action reads.
+    ///
+    /// Elsewhere the padding may hold what the model computed: nobody looks at it, and
+    /// an added layer receives its input as the model without hooks would pass it on.
+    pub(crate) fn requested_validity(
+        &self,
+        mut validity: Vec<PointValidity<B>>,
+    ) -> Vec<PointValidity<B>> {
+        validity.retain(|mask| self.is_requested(mask.point.clone()));
+        validity
+    }
+
     /// Whether the executing pass holds any of the entry's selected columns.
     fn is_active(&self, entry: &Entry<'_, B>) -> bool {
         self.scope.as_ref().is_none_or(|scope| scope.holds(entry))
     }
 
-    /// Whether execution must visit a point for an action or scoped validity.
+    /// Whether execution must visit a point for an action, scoped validity, or an added layer.
     ///
     /// Model and kernel dispatch should use this predicate when skipping an
     /// intermediate would also skip a declared validity invariant. A kernel that
     /// skips one calls [`Self::skip_point`] instead of [`Self::apply`].
     pub fn needs_point(&self, point: PointInfo) -> bool {
-        self.validity.iter().any(|mask| mask.point == point) || self.is_requested(point)
+        self.validity.iter().any(|mask| mask.point == point)
+            || self.holds_layer(&point)
+            || self.is_requested(point)
     }
 
-    /// Whether this scope has registered actions or active validity invariants.
-    /// Unlike [`Self::is_empty`], this includes execution-only validity masks.
+    /// Whether this scope has registered actions, active validity invariants, or added layers.
+    /// Unlike [`Self::is_empty`], this includes work that no experiment registered.
     pub fn has_work(&self) -> bool {
-        !self.entries.is_empty() || !self.validity.is_empty()
+        !self.entries.is_empty() || !self.validity.is_empty() || !self.layers.is_empty()
+    }
+
+    /// Returns the layout of the executing cached pass.
+    pub(super) fn executing_layout(&self) -> Option<&PassLayout<B>> {
+        self.scope.as_ref()?.layout.as_ref()
     }
 
     /// Capture the selected tensor on its device, detached from the gradient graph.
     ///
     /// A point emitted repeatedly in one pass retains the latest value;
     /// model-provided points occur once per pass. Over a generation
-    /// ([`Self::run_passes`]) the capture grows to every selected token.
+    /// ([`Self::run_passes`]) the capture grows to every selected token. A point
+    /// [without a token axis](super::Layer::point) keeps the value of the latest pass
+    /// instead.
     pub fn capture<const D: usize>(&mut self, selection: impl Into<Selection<D>>) -> Capture<D> {
         self.capture_impl(selection.into(), true)
     }
@@ -602,18 +631,22 @@ impl<B: Backend> Hooks<'_, B> {
     ///
     /// Models call this from their cached forward pass. Outside another scope it
     /// is a scope of its own, like [`Self::run`]; inside [`Self::run_passes`] it
-    /// is the next pass of the sequence. `points` lists the pass's catalog and
-    /// `layout` describes how it stores tokens; both are evaluated only when an
-    /// action is registered, so passes without hooks pay nothing.
+    /// is the next pass of the sequence. `points` lists the pass's catalog, which
+    /// registered actions are checked against, and `layout` describes how the pass
+    /// stores tokens, which added layers need to know as well. Without an action
+    /// `points` is not evaluated, and without actions and
+    /// [added layers](crate::extension) neither is `layout`, so that a plain pass
+    /// pays nothing.
     ///
     /// This attention of a custom model gives every token the mean of its row so
     /// far. Its cache keeps one slot per column, padding included:
     ///
     /// ```
-    /// use burn::{backend::Flex, tensor::{Int, Tensor, TensorData}};
+    /// use burn::{backend::Flex, tensor::{Bool, Int, Tensor, TensorData}};
     /// use transformers::{
     ///     Result,
     ///     intervention::{Hooks, KeyAxis, Layer, PassLayout, SequencePlan},
+    ///     operations::insert_axis,
     /// };
     ///
     /// type B = Flex;
@@ -660,12 +693,13 @@ impl<B: Backend> Hooks<'_, B> {
     ///             let keys = || Ok(KeyAxis::stored(stored.clone(), Some(holds_token.clone())));
     ///             let output = hooks.with_keys(keys, |hooks| {
     ///                 // A query reads the keys up to its own position.
-    ///                 let allowed = stored.clone().unsqueeze_dim::<3>(1).float()
-    ///                     - new.clone().unsqueeze_dim::<3>(2).float();
-    ///                 let allowed = allowed.lower_equal_elem(0.0).float()
-    ///                     * holds_token.clone().unsqueeze_dim::<3>(1).float();
+    ///                 let keys: Tensor<B, 3, Int> = insert_axis(stored.clone(), 1);
+    ///                 let queries = insert_axis(new.clone(), 2);
+    ///                 let real: Tensor<B, 3, Bool> = insert_axis(holds_token.clone(), 1);
+    ///                 let allowed = (keys.float() - queries.float()).lower_equal_elem(0.0);
+    ///                 let allowed = allowed.bool_and(real).float();
     ///                 let count = allowed.clone().sum_dim(2).clamp_min(1.0);
-    ///                 let pattern = (allowed / count).unsqueeze_dim::<4>(1);
+    ///                 let pattern = insert_axis(allowed / count, 1);
     ///                 let pattern = hooks.apply(points.pattern(), pattern)?;
     ///                 Ok(pattern.matmul(values).reshape([batch, columns, channels]))
     ///             })?;
@@ -715,13 +749,19 @@ impl<B: Backend> Hooks<'_, B> {
         layout: impl FnOnce() -> Result<PassLayout<B>>,
         forward: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
-        if self.entries.is_empty() {
+        if self.entries.is_empty() && self.layers.is_empty() {
             return forward(self);
         }
         if self.scope.is_some() {
             return self.next_pass(layout, forward);
         }
-        self.open(&points(), Vec::new(), None)?;
+        // The catalog only serves to check registered actions.
+        let points = if self.entries.is_empty() {
+            Vec::new()
+        } else {
+            points()
+        };
+        self.open(&points, Vec::new(), None)?;
         let layout = match layout() {
             Ok(layout) => layout,
             Err(error) => {
@@ -761,6 +801,8 @@ impl<B: Backend> Hooks<'_, B> {
     /// (padding included) and then one column per generated token. Each pass
     /// applies the part of every selection it holds, and afterwards a capture
     /// holds what one stateless pass over the complete text would have captured.
+    /// Only a point [without a token axis](super::Layer::point) keeps the value of the
+    /// latest pass.
     ///
     /// Attention keys are addressed by column too. The pattern is zero wherever a
     /// query may not attend: at later keys, at padding, and at keys that a sliding
@@ -834,16 +876,18 @@ impl<B: Backend> Hooks<'_, B> {
 
     /// Counts columns of a sequence in which no row holds a token, instead of running a pass.
     ///
-    /// Captures read zero there. Call it inside [`Self::run_passes`], between
-    /// passes; without registered actions it does nothing.
+    /// Captures read zero there, and added layers do not run. Call it inside
+    /// [`Self::run_passes`], between passes. Outside, only a pass without registered
+    /// actions may be skipped, and nothing is counted then.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Configuration`] outside [`Self::run_passes`], where the
-    /// registered actions would have nothing to act on, during a pass, after a
+    /// Returns [`Error::Configuration`] outside [`Self::run_passes`] when actions are
+    /// registered, which would have nothing to act on, and inside during a pass, after a
     /// failed one, or for columns beyond the plan.
     pub fn skip_columns(&mut self, columns: usize) -> Result<()> {
-        if self.entries.is_empty() {
+        self.mark_layers_served();
+        if self.entries.is_empty() && (self.layers.is_empty() || self.scope.is_none()) {
             return Ok(());
         }
         self.between_passes()?.advance(columns)
@@ -866,12 +910,13 @@ impl<B: Backend> Hooks<'_, B> {
             return attend(self);
         }
         let keys = keys()?;
-        if let Some(scope) = &mut self.scope {
-            scope.keys = Some(keys);
-        }
+        let outer = self
+            .scope
+            .as_mut()
+            .and_then(|scope| scope.keys.replace(keys));
         let result = attend(self);
         if let Some(scope) = &mut self.scope {
-            scope.keys = None;
+            scope.keys = outer;
         }
         result
     }
@@ -918,13 +963,16 @@ impl<B: Backend> Hooks<'_, B> {
                 ));
             }
         }
-        for entry in &mut self.entries {
-            if !points.contains(&entry.point) {
+        for entry in &self.entries {
+            self.check_not_replaced(&entry.point)?;
+            if !points.contains(&entry.point) && !self.emitted_by_layer(&entry.point) {
                 return Err(Error::configuration(
                     &entry.point.name,
                     "activation point is unavailable on this execution path; inspect activation_points()",
                 ));
             }
+        }
+        for entry in &mut self.entries {
             if entry.point.axes.is_empty() {
                 return Err(Error::configuration(
                     &entry.point.name,
@@ -970,11 +1018,13 @@ impl<B: Backend> Hooks<'_, B> {
         let result = forward(self).and_then(|output| {
             self.check_registration_count()?;
             let missed = |entry: &&Entry<'_, B>| entry.expected && !entry.visited;
-            match self.entries.iter().find(missed) {
-                Some(entry) => Err(unvisited(&entry.point)),
-                None => Ok(output),
+            if let Some(entry) = self.entries.iter().find(missed) {
+                return Err(unvisited(&entry.point));
             }
+            self.check_layers_ran()?;
+            Ok(output)
         });
+        self.mark_layers_served();
         if let Some(scope) = &mut self.scope {
             scope.executing = false;
             scope.layout = None;
@@ -1134,7 +1184,7 @@ impl<B: Backend> Hooks<'_, B> {
     /// full tensor after any selected slice has been assigned back; it must
     /// preserve shape, dtype, and device. The incoming tensor must already obey
     /// the invariant. Detached captures alone do not invoke the constraint; those of
-    /// [`Self::capture_with_grad`] do.
+    /// [`Self::capture_with_grad`] do, and so does every added layer behind the point.
     ///
     /// In a cached pass the constraint sees the tensor as execution stores it.
     pub fn apply_constrained<const D: usize>(
@@ -1146,17 +1196,17 @@ impl<B: Backend> Hooks<'_, B> {
         self.emit(point, tensor, None, constraint)
     }
 
-    /// Applies validity, every matching action, and then the settled ones to one activation.
+    /// Applies validity, every matching action, the added layers, and then the settled actions to one activation.
     ///
     /// `read_only` is the reason why the point takes no edits, if it does not.
-    fn emit<const D: usize>(
+    pub(super) fn emit<const D: usize>(
         &mut self,
         point: Point<D>,
         tensor: Tensor<B, D>,
         read_only: Option<&'static str>,
         mut constraint: impl FnMut(Tensor<B, D>) -> Result<Tensor<B, D>>,
     ) -> Result<Tensor<B, D>> {
-        if self.entries.is_empty() && self.validity.is_empty() {
+        if !self.has_work() {
             return Ok(tensor);
         }
         self.check_registration_count()?;
@@ -1167,6 +1217,7 @@ impl<B: Backend> Hooks<'_, B> {
             None => tensor,
         };
         let stored = self.act(&point, stored, false, read_only, &mut constraint)?;
+        let stored = self.run_layers_after(&point, stored, &mut constraint)?;
         self.act(&point, stored, true, read_only, &mut constraint)
     }
 

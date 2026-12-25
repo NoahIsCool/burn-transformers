@@ -109,6 +109,13 @@
 //! on inference Flex in F32 as one elementwise product and one sequential
 //! middle-axis sum, which reproduces the Flex kernel's accumulation order bit
 //! for bit; every other case is Burn's `conv1d`.
+//!
+//! # Adding a dimension
+//!
+//! [`insert_axis`] is Burn's `unsqueeze_dim` for every tensor and backend. With
+//! Burn 0.21, `unsqueeze_dim` and `reshape` can read the wrong elements on a GPU
+//! when they add a dimension to a tensor whose last dimension is one, as the mask
+//! of a single new token has.
 
 use core::ops::Range;
 
@@ -116,14 +123,52 @@ use burn::{
     module::Param,
     nn::{LinearConfig, LinearLayout},
     tensor::{
-        DType, Tensor, TensorCreationOptions, backend::Backend, module::conv1d, ops::ConvOptions,
+        BasicOps, DType, Tensor, TensorCreationOptions, backend::Backend, module::conv1d,
+        ops::ConvOptions,
     },
 };
 
 use crate::{
-    Error, Result,
+    Error, Result, layout,
     projection::{Projection, ProjectionRef},
 };
+
+/// Adds a dimension of extent one at position `axis` of any tensor.
+///
+/// The result has the `E = D + 1` dimensions of `tensor` and the new one, and the
+/// same elements. Prefer this function to Burn's `unsqueeze_dim` in code that may run
+/// on a GPU: Burn 0.21's CubeCL backends (Metal, CUDA, ROCm) read the wrong elements,
+/// without an error, when a view or a tensor with padded rows whose last dimension is
+/// one gains a dimension behind the first. In cached generation that is an everyday case,
+/// because the `[batch, token]` mask of one new token per row has that shape
+/// (`docs/upstream/19-cubecl-reshape-unit-axis.md` in the repository).
+///
+/// ```
+/// use burn::{backend::Flex, tensor::{Bool, Tensor}};
+/// use transformers::operations::insert_axis;
+///
+/// // One new token in each of three rows; the last row has ended.
+/// let valid = Tensor::<Flex, 2, Bool>::from_bool([[true], [true], [false]].into(), &Default::default());
+/// let hidden = Tensor::<Flex, 3>::ones([3, 1, 4], &Default::default());
+/// let padding: Tensor<Flex, 3, Bool> = insert_axis(valid.bool_not(), 2);
+/// let hidden = hidden.mask_fill(padding.expand([3, 1, 4]), 0.0);
+/// assert_eq!(hidden.sum().into_scalar(), 8.0);
+/// ```
+///
+/// # Panics
+///
+/// Panics unless `E` is `D + 1` and `axis` is at most `D`.
+#[must_use]
+pub fn insert_axis<B: Backend, const D: usize, const E: usize, K: BasicOps<B>>(
+    tensor: Tensor<B, D, K>,
+    axis: usize,
+) -> Tensor<B, E, K> {
+    assert!(
+        E == D + 1 && axis <= D,
+        "a new dimension at {axis} does not turn {D} dimensions into {E}"
+    );
+    layout::insert_axis(tensor, axis)
+}
 
 /// Creates a tensor of zeros. Its shape may have an empty dimension.
 ///

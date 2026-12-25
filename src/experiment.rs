@@ -268,7 +268,7 @@ impl<B: Backend> ExecutionContext<B> {
     }
 
     /// Assembles a context without validation; callers establish the position invariant.
-    fn unchecked(
+    pub(crate) fn unchecked(
         positions: Tensor<B, 2, Int>,
         token_mask: Option<TokenMask<B>>,
         evaluated_context: usize,
@@ -302,6 +302,9 @@ impl<B: Backend> ExecutionContext<B> {
     }
 
     /// Override one layer; a repeated address replaces its earlier policy.
+    ///
+    /// The address is that of a block, or the one that an
+    /// [`ExtendedModel`](crate::extension::ExtendedModel) gave to a layer added to it.
     pub fn with_layer_attention(mut self, layer: Layer, policy: AttentionPolicy<B>) -> Self {
         self.layer_attention
             .retain(|(existing, _)| *existing != layer);
@@ -462,7 +465,7 @@ impl<B: Backend> ExecutionContext<B> {
 }
 
 /// Returns the most recently registered policy for `layer`, if any.
-fn latest_override<B: Backend>(
+pub(crate) fn latest_override<B: Backend>(
     overrides: &[(Layer, AttentionPolicy<B>)],
     layer: Layer,
 ) -> Option<AttentionPolicy<B>> {

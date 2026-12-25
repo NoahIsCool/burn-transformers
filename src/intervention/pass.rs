@@ -39,7 +39,9 @@ use core::{cell::OnceCell, ops::Range};
 
 use burn::tensor::{Bool, IndexingUpdateOp, Int, Tensor, TensorData, backend::Backend};
 
-use super::slots::{GridFault, SlotGrid, longest_after, other_length, slot_grid};
+use super::slots::{
+    GridFault, SlotGrid, added_tokens, longest_after, other_length, slot_grid, token_slots,
+};
 use crate::{Error, Result, layout};
 
 /// Where a callback's activation lies in the sequence it belongs to.
@@ -184,9 +186,26 @@ impl<B: Backend> PassLayout<B> {
         self.slots.as_ref().map(|slots| &slots.grid)
     }
 
+    /// Returns the number of slots that every row has, with or without a token.
+    pub(super) fn slots_per_row(&self) -> usize {
+        self.slots
+            .as_ref()
+            .map_or(self.columns, |slots| slots.grid.per_row())
+    }
+
     /// Returns the number of rows.
     pub(super) fn rows(&self) -> usize {
         self.lengths.len()
+    }
+
+    /// Returns the number of tokens that the pass adds to every row.
+    pub(super) fn new_tokens(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.rows()).map(|row| added_tokens(self.columns, self.grid(), row))
+    }
+
+    /// Returns the slots of a row that hold a token, in the order of the text.
+    pub(super) fn token_slots(&self, row: usize) -> Vec<usize> {
+        token_slots(self.columns, self.grid(), row)
     }
 
     /// Returns the largest number of tokens any row has in the cache after the pass.
@@ -194,6 +213,21 @@ impl<B: Backend> PassLayout<B> {
     /// It is the extent of the key axis that actions address in a single pass.
     pub(super) fn context(&self) -> usize {
         longest_after(&self.lengths, self.columns, self.grid())
+    }
+
+    /// Returns which `[batch, slot]` entries hold a token, or `None` when all do.
+    pub(super) fn occupied(&self) -> Option<Tensor<B, 2, Bool>> {
+        self.tokens()?.valid.clone()
+    }
+
+    /// Moves a value of every `[batch, column]` token to the slot that holds the token.
+    ///
+    /// The slots without a token get some value of their row.
+    pub(super) fn to_slots(&self, columns: Tensor<B, 2, Int>) -> Tensor<B, 2, Int> {
+        match self.tokens().and_then(|view| view.coordinates.clone()) {
+            Some(coordinates) => columns.gather(1, coordinates),
+            None => columns,
+        }
     }
 
     /// Returns the conversion of slots to columns, or `None` when they agree.

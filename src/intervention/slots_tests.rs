@@ -92,6 +92,18 @@ fn rows_grow_by_their_tokens() {
     assert_eq!(length_after(usize::MAX - 1, 3, None, 0), usize::MAX);
 }
 
+/// The slots of a row's tokens are listed by their number in the row, not by their column.
+#[test]
+fn token_slots_are_listed_per_row() {
+    let grid = grid(3, &[Some(1), None, None, Some(2), None, None], 3);
+    let grid = Some(&grid);
+    let listed = [0, 1, 2].map(|row| token_slots(3, grid, row));
+    assert_eq!(listed, [vec![0], vec![1], vec![]]);
+    assert_eq!([0, 1, 2].map(|row| added_tokens(3, grid, row)), [1, 1, 0]);
+    assert_eq!(token_slots(3, None, 1), [0, 1, 2]);
+    assert_eq!(added_tokens(3, None, 1), 3);
+}
+
 proptest! {
     /// A grid is accepted exactly when every row names strictly increasing columns, by definition.
     #[test]
@@ -130,6 +142,12 @@ proptest! {
                 prop_assert_eq!(longest_after(&lengths, columns, Some(&grid)), *after.iter().max().unwrap());
                 let other = after.iter().copied().enumerate().find(|&(_, length)| length != 2);
                 prop_assert_eq!(other_length(&lengths, columns, Some(&grid), 2), other);
+                for (row, slots) in slots.chunks(per_row).enumerate() {
+                    let occupied = slots.iter().enumerate().filter(|(_, column)| column.is_some());
+                    let occupied = occupied.map(|(slot, _)| slot).collect::<Vec<_>>();
+                    prop_assert_eq!(added_tokens(columns, Some(&grid), row), occupied.len());
+                    prop_assert_eq!(token_slots(columns, Some(&grid), row), occupied);
+                }
             }
         }
     }

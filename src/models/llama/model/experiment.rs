@@ -13,9 +13,10 @@
 //! ```
 //!
 //! Queries and keys are observed after Q/K normalization and rotation; keys
-//! and values keep their native KV heads. With padding, every point carries
-//! a validity mask so padded entries read as zero and edits cannot revive
-//! them (and a padded value can never reach a valid query).
+//! and values keep their native KV heads. With padding, every point that an
+//! action reads carries a validity mask, so padded entries read as zero and
+//! edits cannot revive them (and a padded value can never reach a valid query).
+//! Elsewhere padding keeps what the model computed, as in a pass without hooks.
 //!
 //! Staged execution exchanges [`HiddenState`] values: `embed` validates the
 //! input once and records positions, the evaluated rotary context, and the
@@ -41,14 +42,13 @@ use crate::{
     CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
     architecture::{HookedModel, StagedModel},
     experiment::{ExecutionContext, HiddenState},
-    intervention::{Hooks, Layer, PointInfo, PointValidity, Stack},
-    layout,
-    models::shared::validate_input,
+    intervention::{Component, Hooks, Layer, Padding, PointInfo, PointValidity, Stack},
+    models::shared::{patterns::with_attention_patterns, validate_input},
 };
 
 use super::{
     LlamaForCausalLm,
-    graph::{DecoderBlock, DecoderGraph, HIDDEN_POINTS, attention_patterns},
+    graph::{DecoderBlock, DecoderGraph, attention_patterns, decoder_components},
     sequence::{SequenceKeys, backbone, finish},
 };
 
@@ -63,7 +63,8 @@ impl<B: Backend> LlamaForCausalLm<B> {
     ///
     /// Captures and edits act on the points of [`Self::activation_points`];
     /// edits change every later computation and the returned logits. With a
-    /// token mask, padded entries of every point are zero and stay zero.
+    /// token mask, padded entries of every point that they read are zero and stay
+    /// zero.
     ///
     /// # Errors
     ///
@@ -135,7 +136,8 @@ pub(crate) fn forward<B: Backend, G: DecoderGraph<B>>(
     options: &ForwardOptions,
 ) -> Result<CausalLmOutput<B>> {
     if options.attentions {
-        return with_attention_patterns::<B, G>(graph, options, |options, hooks| {
+        let patterns = attention_patterns(graph.blocks().len());
+        return with_attention_patterns(patterns, options, |options, hooks| {
             forward_with_hooks(graph, input, options, hooks)
         });
     }
@@ -189,44 +191,12 @@ pub(crate) fn reject_nested_attentions(options: &ForwardOptions) -> Result<()> {
     Ok(())
 }
 
-/// Runs `pass` with captures of every layer's pattern and returns them in the output.
+/// Declares the padding of the points that an action reads.
 ///
-/// `pass` receives the options without `attentions` and the collection that
-/// holds the captures. A stateless pass returns `[batch, H, token, token]`
-/// probabilities, a cached one `[batch, H, token, position]` over the cache
-/// positions of the longest row, oldest first.
-///
-/// # Errors
-///
-/// Returns the errors of `pass`.
-pub(crate) fn with_attention_patterns<B: Backend, G: DecoderGraph<B>>(
-    graph: &G,
-    options: &ForwardOptions,
-    pass: impl FnOnce(&ForwardOptions, &mut Hooks<'_, B>) -> Result<CausalLmOutput<B>>,
-) -> Result<CausalLmOutput<B>> {
-    let mut hooks = Hooks::new();
-    let captures = attention_patterns(graph.blocks().len())
-        .map(|point| hooks.capture(point))
-        .collect::<Vec<_>>();
-    let options = ForwardOptions {
-        attentions: false,
-        ..options.clone()
-    };
-    let mut output = pass(&options, &mut hooks)?;
-    output.attentions = captures
-        .iter()
-        .map(|capture| hooks.get(capture))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(output)
-}
-
-/// Builds zeroing validity masks for the points of a padded batch.
-///
-/// Hidden points use `[batch, token, 1]`; queries and head contexts
-/// `[batch, 1, token, 1]`; keys and values likewise over key tokens; and
-/// score/pattern planes `[batch, 1, query, key]`. The planes are declared only
-/// where `hooks` requests them, because a declared mask makes attention
-/// materialize the plane. A malformed mask yields no validity so input
+/// Their axes say which entries belong to a padded token, and for an attention matrix
+/// to a padded query or key. The other points keep what the model computed: a mask
+/// costs time, makes attention materialize a matrix that nobody reads, and would hand
+/// an added layer exact zeros. A malformed mask declares nothing, so that input
 /// validation reports it inside the scope.
 fn padding_validity<B: Backend, G: DecoderGraph<B>>(
     graph: &G,
@@ -236,41 +206,15 @@ fn padding_validity<B: Backend, G: DecoderGraph<B>>(
     let Some(mask) = mask else {
         return Ok(Vec::new());
     };
-    let [batch, tokens] = mask.dims();
-    if batch == 0 || tokens == 0 || mask.device() != graph.parameter_device() {
+    if hooks.is_empty() || mask.dims().contains(&0) || mask.device() != graph.parameter_device() {
         return Ok(Vec::new());
     }
-    let valid = mask.clone().int().bool();
-    let hidden = layout::insert_axis(valid.clone(), 2);
-    let heads = layout::reshape(valid.clone(), [batch, 1, tokens, 1]);
-    let plane = heads
-        .clone()
-        .bool_and(layout::reshape(valid, [batch, 1, 1, tokens]));
-    let mut validity = vec![
-        PointValidity::new(Stack::Decoder.embedding(), hidden.clone())?,
-        PointValidity::new(Stack::Decoder.final_norm(), hidden.clone())?,
-    ];
-    for index in 0..graph.blocks().len() {
-        let layer = Layer::decoder(index);
-        for hidden_point in HIDDEN_POINTS {
-            validity.push(PointValidity::new(hidden_point(layer), hidden.clone())?);
-        }
-        let attention = layer.self_attention();
-        for point in [
-            attention.query(),
-            attention.key(),
-            attention.value(),
-            attention.head_context(),
-        ] {
-            validity.push(PointValidity::new(point, heads.clone())?);
-        }
-        for point in [attention.scores(), attention.pattern()] {
-            if hooks.is_requested(point.info()) {
-                validity.push(PointValidity::new(point, plane.clone())?);
-            }
-        }
-    }
-    Ok(validity)
+    let padding = Padding::new(mask.clone().int().bool());
+    activation_points(graph)
+        .into_iter()
+        .filter(|point| hooks.is_requested(point.clone()))
+        .map(|point| padding.validity(point))
+        .collect()
 }
 
 // The shared staged entry points.
@@ -419,7 +363,7 @@ fn validate_staged_state<B: Backend, G: DecoderGraph<B>>(
         .context
         .layer_attention
         .iter()
-        .any(|(layer, _)| layer.stack() != Stack::Decoder || layer.index() >= layers)
+        .any(|(layer, _)| !layer.is_built_in(Stack::Decoder, layers))
     {
         return Err(Error::configuration(
             labels.field("execution.layer_attention"),
@@ -447,6 +391,11 @@ impl<B: Backend> HookedModel<B> for LlamaForCausalLm<B> {
     /// Delegates to [`LlamaForCausalLm::activation_points`].
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         Ok(LlamaForCausalLm::activation_points(self))
+    }
+
+    /// Lists every block and its attention and MLP branches.
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(decoder_components(self.model.layers.len()))
     }
 
     /// Delegates to [`LlamaForCausalLm::forward_with_hooks`].

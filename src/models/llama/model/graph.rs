@@ -46,7 +46,7 @@ use crate::{
     Error, Result,
     attention::{AttentionConnectivity, AttentionProjection, GroupedQueryAttention},
     feed_forward::mlp_hook_points,
-    intervention::{AttentionPoints, Hooks, Layer, Point, PointInfo},
+    intervention::{AttentionPoints, Component, Hooks, Layer, Point, PointInfo},
     models::shared::{InputContract, InputNames, ensure_same_device},
     operations,
     position::{
@@ -250,7 +250,8 @@ pub(crate) trait DecoderBlock<B: Backend> {
     /// Runs block `index` on `[batch, token, d]` states, emitting its hook points.
     ///
     /// Points are emitted in [`Self::block_points`] order; with empty
-    /// hooks every emission is a no-op.
+    /// hooks every emission is a no-op. The block and its two branches run
+    /// through [`Hooks::around`], as [`decoder_components`] promises.
     fn forward<K: LayerKeys<B>>(
         &self,
         hidden: Tensor<B, 3>,
@@ -277,8 +278,7 @@ pub(crate) trait DecoderBlock<B: Backend> {
 /// ```
 ///
 /// `attention.output` and `mlp.output` are the branches added to the
-/// residual stream, after any output norm. Every hidden-width point among
-/// them is listed in [`HIDDEN_POINTS`].
+/// residual stream, after any output norm.
 pub(crate) fn decoder_block_points(index: usize) -> Vec<PointInfo> {
     let layer = Layer::decoder(index);
     let mut points = vec![layer.residual_pre().info(), layer.attention_input().info()];
@@ -289,22 +289,20 @@ pub(crate) fn decoder_block_points(index: usize) -> Vec<PointInfo> {
     points
 }
 
+/// Lists the computations of `layers` decoder blocks that an added layer can replace.
+///
+/// Every block runs itself and its two branches through [`Hooks::around`].
+pub(crate) fn decoder_components(layers: usize) -> Vec<Component> {
+    (0..layers)
+        .map(Layer::decoder)
+        .flat_map(|layer| [layer.block(), layer.attention(), layer.mlp()])
+        .collect()
+}
+
 /// Returns the attention pattern point of every decoder layer, in order.
 pub(crate) fn attention_patterns(layers: usize) -> impl Iterator<Item = Point<4>> {
     (0..layers).map(|index| Layer::decoder(index).self_attention().pattern())
 }
-
-/// Every `[batch, token, width]` point of a block listed by [`decoder_block_points`].
-pub(crate) const HIDDEN_POINTS: [fn(Layer) -> Point<3>; 8] = [
-    Layer::residual_pre,
-    Layer::attention_input,
-    Layer::attention_output,
-    Layer::mlp_input,
-    Layer::mlp_pre_activation,
-    Layer::mlp_activation,
-    Layer::mlp_output,
-    Layer::residual_post,
-];
 
 // The decoder.
 

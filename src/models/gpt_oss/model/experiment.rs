@@ -57,7 +57,7 @@ impl<B: Backend> GptOssForCausalLm<B> {
     ///
     /// Captures and edits act on the points of [`Self::activation_points`];
     /// edits change every later computation and the returned logits. With a
-    /// token mask, padded entries of every point are zero and stay zero.
+    /// token mask, padded entries of every point that they read are zero and stay zero.
     ///
     /// # Errors
     ///
@@ -71,6 +71,7 @@ impl<B: Backend> GptOssForCausalLm<B> {
     ) -> Result<CausalLmOutput<B>> {
         let validity =
             self.padding_validity(input.token_mask.as_ref().map(|mask| mask.as_tensor()))?;
+        let validity = hooks.requested_validity(validity);
         hooks.run_with_validity(self.activation_points(), validity, |hooks| {
             if options.attentions {
                 return Err(Error::BackendCapability(
@@ -309,9 +310,13 @@ impl<B: Backend> GptOssForCausalLm<B> {
                 "gpt-oss is decoder-only and has no cross-attention",
             ));
         }
-        if state.context.layer_attention.iter().any(|(layer, _)| {
-            layer.stack() != Stack::Decoder || layer.index() >= self.model.layers.len()
-        }) {
+        let blocks = self.model.layers.len();
+        if state
+            .context
+            .layer_attention
+            .iter()
+            .any(|(layer, _)| !layer.is_built_in(Stack::Decoder, blocks))
+        {
             return Err(Error::configuration(
                 "gpt_oss.execution.layer_attention",
                 "attention overrides must address existing decoder layers",

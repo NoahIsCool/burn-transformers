@@ -26,6 +26,7 @@ For architecture changes, start with these complete examples:
 
 | Experiment | What to change |
 | --- | --- |
+| [Added layers](examples/added_layers.rs) | Put your own trained layer in the place of a model's MLP, and edit its features during generation. |
 | [T5 classifier](examples/t5_classifier.rs) | Per-layer heads and MLP widths, a module between stages, and a masked pooling head. |
 | [Qwen prefix](examples/qwen_prefix.rs) | Select pretrained blocks, inspect their neurons, and replace the vocabulary head. |
 | [Custom composition](examples/custom_composition.rs) | Replace attention with your own sequence mixer, omit normalization, and connect different residual widths. |
@@ -375,6 +376,10 @@ token on its own.
 - Generation may stop before it reaches a selected column. That is not an
   error: `hooks.unreached()` lists such actions, and reading a capture that
   names a column beyond the end is an error of `hooks.get`.
+- A capture joins the passes along the token axis. A point without one, such as a
+  mean per row that a [layer of yours](#add-layers-to-a-loaded-model) emits, keeps
+  only the value of the latest pass. Emit a value per token and summarize the
+  capture instead.
 - Padding reads zero, and so do attention patterns wherever a query may not
   attend. *Scores* have a defined value only where it may: a pass also scores
   those of its keys that its mask then hides, and reads zero for keys that only
@@ -396,6 +401,14 @@ reports it per family; other families return `Error::BackendCapability` and
 offer the stateless `forward_with_hooks`.
 
 ## Insert your own processing
+
+A model can run your computation in two ways. An edit lasts as long as its
+`Hooks`; use it to try something. An added layer belongs to the model: its
+parameters train, save, and move with it, its activations are hook points, and
+it runs in every complete pass. In the Llama family and Gemma it also runs while
+the model generates text with its cache.
+
+### Edit with a module of your own
 
 An edit can borrow an ordinary Burn module:
 
@@ -430,6 +443,185 @@ patch, or to read the gradient of a loss at that activation
 learning, freezing, and model/optimizer record round trips. Keep a shared weight
 in one registered owner when optimizing; duplicate parameter fields do not
 remain tied under Burn 0.21 optimizers.
+
+### Add layers to a loaded model
+
+Sparse autoencoders, transcoders, adapters, and new mixers are layers that you
+want to keep. Implement `TokenLayer` for a module that treats every token on its
+own (a complete first layer is at the top of the Rust documentation of
+`transformers::extension`):
+
+<!-- doctest-context transcoder-layer
+use burn::{
+    module::Module,
+    nn::Linear,
+    tensor::{Tensor, activation::relu, backend::Backend},
+};
+use transformers::{
+    Result,
+    extension::{LayerStep, TokenLayer},
+    intervention::{Axis, Layer, Point, PointInfo},
+};
+
+__FRAGMENT__
+-->
+<!-- doctest transcoder-layer -->
+```rust
+/// Computes an MLP's output from its input through sparse features.
+#[derive(Module, Debug)]
+struct Transcoder<B: Backend> {
+    encoder: Linear<B>,
+    decoder: Linear<B>,
+}
+
+/// The features, `[batch, token, feature]`, of the transcoder at `layer`.
+fn features(layer: Layer) -> Point<3> {
+    layer.point("features", [Axis::Batch, Axis::Token, Axis::Channel])
+}
+
+impl<B: Backend> TokenLayer for Transcoder<B> {
+    type Backend = B;
+
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        vec![features(layer).info()]
+    }
+
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        step: &mut LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let active = relu(self.encoder.forward(hidden));
+        let active = step.apply(features(step.layer()), active)?; // hooks act here
+        Ok(self.decoder.forward(active))
+    }
+}
+```
+
+Then wrap the model in `ExtendedModel` and give the layer its place. The returned
+address names the layer's points:
+
+<!-- doctest-context extended-model
+use burn::{module::ModuleDisplay, tensor::backend::Backend};
+use transformers::{
+    CausalGenerationRequest, HookedCausalLanguageModel, Result,
+    extension::{ExtendedModel, TokenLayer},
+    generation::generate_causal_with_hooks,
+    intervention::{Axis, Hooks, Layer, Point},
+};
+
+fn features(layer: Layer) -> Point<3> {
+    layer.point("features", [Axis::Batch, Axis::Token, Axis::Channel])
+}
+
+fn fragment<B: Backend, M, T>(
+    model: M,
+    transcoder: T,
+    request: CausalGenerationRequest<B>,
+) -> Result<()>
+where
+    M: HookedCausalLanguageModel<B> + ModuleDisplay,
+    T: TokenLayer<Backend = B>,
+{
+    __FRAGMENT__
+    println!("{:?}", output.sequences[0].token_ids);
+    Ok(())
+}
+-->
+<!-- doctest extended-model -->
+```rust
+let mut model = ExtendedModel::new(model);
+let address = model.replace(Layer::decoder(1).mlp(), transcoder)?;
+
+let mut hooks = Hooks::new();
+hooks.edit(features(address).channels(7..8), |feature| feature.full_like(40.0));
+let output = generate_causal_with_hooks(&model, request, &mut hooks)?;
+```
+
+| Method | The layer runs | Typical use |
+| --- | --- | --- |
+| `insert(point, layer)` | after any `[batch, token, channel]` activation; the model reads its result | sparse autoencoder, adapter, learned steering |
+| `replace(component, layer)` | instead of an attention, an MLP, or a block | transcoder, another mixer |
+| `wrap(component, layer)` | around one, which it runs itself with `step.original(input)` | adding a transcoder's error back, gating, comparison |
+
+What works depends on the family of the model:
+
+| Model | Layers run in | You can |
+| --- | --- | --- |
+| Llama family, Gemma | complete, staged, and cached passes | insert, replace, wrap |
+| other decoder-only models | complete and staged passes | insert |
+| encoder-decoder models | complete passes, in both stacks | insert |
+| `T5Encoder`, an encoder alone | complete and staged passes | insert |
+
+`HookedModel::components()` lists what can be replaced or wrapped:
+`Layer::attention()`, `Layer::mlp()`, and `Layer::block()` of every block.
+
+Text is generated in cached passes, so with a layer only the Llama family and Gemma
+generate any. An extended `AutoCausalLm` of another family refuses to create a decode
+state (`Error::BackendCapability`) once it has a layer. Without `AutoCausalLm`, the
+extended model of such a family, for example of a `GptOssForCausalLm`, does not
+implement `CausalLanguageModel` at all. An extended encoder-decoder model has no
+`Seq2SeqLanguageModel` and no beam search yet.
+
+Good to know when you write a layer:
+
+- **Earlier tokens.** A layer that looks at them implements `SequenceLayer` and
+  names the state that carries them from one cached pass to the next. Its Rust
+  documentation has a complete recurrence. `extension::AttentionLayer` is a ready
+  attention with optional rotary positions and, in a decoder, a sliding window.
+  `KeyValueState` keeps the keys and values of an attention with a kernel of your
+  own.
+- **Padding.** The states of padding may hold anything, zeros included, and the
+  library zeroes your result there. A layer that combines tokens reads the mask
+  from `step.valid()` and sets padding to zero before it adds tokens up. A weight of
+  zero is not enough: a state divided by its norm is undefined at a state of zero, and
+  `0 · NaN` is NaN. `step.original` and `KeyValueState` take care of that themselves.
+  If such a layer trains, keep the norm away from zero, because the gradient of a zero
+  norm is not a number.
+- **Adding a dimension.** Turn a `[batch, token]` mask into `[batch, token, 1]`
+  with `operations::insert_axis`. Burn 0.21's own `unsqueeze_dim` can read wrong
+  elements on a GPU, without an error, when the last dimension is one, as in every
+  pass with one new token.
+- **Measurements.** Give a value that your result does not depend on to
+  `step.observe`: hooks can read it, and an edit, which would change nothing, is an
+  error.
+- **Catalog.** Points inside a replaced computation leave the catalog, and the
+  layer's own join it. Those of a wrapping layer are listed after the points of the
+  computation that it runs, whenever it emits them.
+- **Several kinds of layers.** One extended model holds layers of one type. For more,
+  derive `Module` for an enum of them, or extend the extended model again.
+- **Connections.** A layer gets the activation at its own place. Two hooks can carry
+  a tensor from a point of one layer to a point of a later one in the same pass, as a
+  cross-layer transcoder needs; `transformers::extension` shows how.
+- **Switching off.** Give the layer a field `#[module(skip)] on: bool` and set it
+  through `model.layers_mut()`; every address stays. An inserted layer that is off
+  returns its input. A layer in the place of a computation needs the original one for
+  that: add it with `wrap` instead of `replace`, call `step.original(input)` in every
+  pass, and return its result when the layer is off. A layer that emits no points while
+  it is off lists none then either, so that the catalog stays right.
+
+And when you use the model:
+
+- `loaded.map_model(ExtendedModel::new)` extends a loaded checkpoint and keeps its
+  tokenizer and generation defaults.
+- To train only the added layers, freeze the rest with
+  `model.map_model(|model| model.no_grad())`
+  ([training guide](TRAINING.md#own-parameters-borrow-them-in-hooks)).
+- `model.set_layer(address, layer)` puts another layer in the place of an added one,
+  whose address stays, and returns the old one. The new layer may be a copy of model
+  weights: like a layer that joins the model, it gets parameters of its own. One that
+  you assign through `model.layers_mut()` does not.
+- A saved record holds parameters, but neither the places of the layers nor their
+  `#[module(skip)]` fields. Add the same layers at the same places in the same order,
+  then call `model.load_layers(record)`; layers of equal shapes in another order load
+  without an error and compute something else. `model.added_layers()` lists the places;
+  store it as text beside the record to compare them. In a training program, save and
+  load the layers of the model that trains, not of its `valid()` form
+  ([why](TRAINING.md#evaluation-and-records)).
+
+[added_layers.rs](examples/added_layers.rs) trains a transcoder on captured
+activations, puts it in the MLP's place, clamps a feature during generation, and
+wraps the MLP to measure one feature's effect on the unchanged model.
 
 ## Gradients at an activation
 
@@ -673,7 +865,10 @@ gpt-oss, Qwen, DeepSeek, Muse, Nemotron-H, T5, and custom models do (MLA and
 Muse layers with an override evaluate one full score plane). Recurrent mixers
 (DeltaNet, Mamba-2) reject non-default policies before callbacks run; dense
 and MoE blocks mix no tokens and ignore them. Staged GPT-2 and GPT-NeoX reject
-attention policies.
+attention policies. A [layer of your own](#add-layers-to-a-loaded-model) can have a
+policy too, in every family: give `with_layer_attention` the address that `insert`,
+`replace`, or `wrap` returned. `AttentionLayer` honors it, and any other layer reads it
+with `LayerStep::attention_policy`.
 
 Custom full-attention models support `forward_bidirectional` and
 `forward_bidirectional_with_hooks`. Padding remains excluded; future tokens
@@ -896,6 +1091,9 @@ over one uncommitted history slot), so `generate_causal` with
 
 ## Extend the computation
 
+This section is about models that you compose yourself. To change a loaded one,
+[add layers to it](#add-layers-to-a-loaded-model).
+
 Implement `HiddenTransform<B>` on an ordinary `#[derive(Module)]` type to define
 your own sequence mixer or feed-forward computation. `ResidualBlock` composes
 the two with explicit normalization, including `without_normalization`.
@@ -940,6 +1138,13 @@ scopes are rejected. Custom attention or other processing can be ordinary Rust
 and Burn tensor operations, as in the grokking model. Hooks do not require a
 graph language or checkpoint naming convention.
 
+An `ExtendedModel` runs added layers in your model as well, once the model implements
+`HookedModel` and its input `architecture::MaskedInput`. That trait tells the layers
+which slots hold a token and, if the caller chose any, the positions of the tokens;
+`CausalLmInput` and `Seq2SeqInput` implement it. To let layers replace or wrap a
+computation, surround it with `Hooks::around` and list it in
+`HookedModel::components`.
+
 ### Cached decoding for your own modules
 
 A model of your own keeps its cache as it likes, and takes hooks in cached passes
@@ -980,7 +1185,9 @@ prefix arithmetic, and `prompt_lookup_draft` for draft-model-free speculation.
 ## Current boundaries
 
 Hooks run in the cached passes of the Llama family and Gemma; in every other
-family they run in stateless passes over the complete text. Changed
+family they run in stateless passes over the complete text. The same holds for
+added layers ([by family](#add-layers-to-a-loaded-model)), and only those two
+families let a layer replace or wrap a computation. Changed
 bidirectional computation requires a fresh full-sequence execution. Recurrent
 architectures keep their explicit capability restrictions. Inside a Nemotron-H transaction, multi-token steps
 follow token-by-token decode semantics, which can differ from a multi-token
