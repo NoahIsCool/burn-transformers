@@ -842,7 +842,7 @@ causal_registry! {
         config: NemotronHConfig,
         state: NemotronHDecodeState,
         experiments: supported,
-        cached_hooks: pending,
+        cached_hooks: supported,
     },
     // Qwen3.5/Qwen3.8 gated-DeltaNet and full-attention hybrid decoder.
     Qwen3_5 {
@@ -851,7 +851,7 @@ causal_registry! {
         config: Qwen3_5TextConfig,
         state: Qwen3_5DecodeState,
         experiments: supported,
-        cached_hooks: pending,
+        cached_hooks: supported,
     },
     // Qwen3 decoder with token-routed sparse SwiGLU experts.
     Qwen3Moe {
