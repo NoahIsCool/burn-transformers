@@ -74,9 +74,10 @@
 //! are `8.4e-7` for logits and `1.7e-6` for hidden states. A CUDA GPU that
 //! rounds F32 matrix inputs to TF32 (compute capability 8.0 or newer) is held
 //! to the TF32 bound of `tests/support/backend_numerics.rs`, `1e-2` plus
-//! `1e-2` of the compared set's largest magnitude; an older GPU multiplies in
-//! F32 and meets the accelerator F32 tolerance. The bound is chosen by probing
-//! the device.
+//! `1e-2` of the compared set's largest magnitude; on an NVIDIA RTX 3090 the
+//! largest deviations over the six cases are `2.7e-3` for logits and `6.3e-3`
+//! for hidden states. An older GPU multiplies in F32 and meets the accelerator
+//! F32 tolerance. The bound is chosen by probing the device.
 
 #![cfg(feature = "flex")]
 

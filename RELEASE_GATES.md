@@ -116,7 +116,7 @@ exceeds twice the largest allowance a reference within the bound could have
 which forces the reference's token, and skipped as a tie otherwise. At least
 two of each case's six steps must be compared on every backend. Flex compares
 all six of every case (smallest margin `9.4e-4`); under the TF32 bound the
-threshold stays below `0.054`, which Flex's margins clear at four to six
+threshold stays below `0.056`, which Flex's margins clear at four to six
 steps per case. On CUDA ([CUDA campaign](#cuda-campaign-december-24)) the
 largest deviations are `2.9e-3` for logits and `1.3e-2` for an `olmo2` hidden
 state of magnitude `7.8` on an L40S, which uses TF32, and `1.1e-6` and
