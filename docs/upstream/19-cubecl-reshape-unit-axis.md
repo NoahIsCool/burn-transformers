@@ -9,7 +9,7 @@
 | Related upstream issues | burn#5071. No open issue about the panic was found (`gh search issues`, "reshape empty tensor panic index out of bounds"). |
 | Repro | [`repros/cubecl-reshape-unit-axis`](repros/cubecl-reshape-unit-axis) |
 | Patch | [`patches/19-cubecl-reshape-unit-axis.patch`](patches/19-cubecl-reshape-unit-axis.patch) for 0.21.0 (burn#5071 and the guard for views without elements); [`patches/v0.22.0/19-reshape-empty-view.patch`](patches/v0.22.0/19-reshape-empty-view.patch) (the guard alone) |
-| Patch verified | Yes, on an Apple M3 Max. With the patched burn-std 0.21.0 the repro's 5 of 6 wrong cases → 0 of 6. On the host, the 265,756 reshapes of small views contain no wrong one with either patch (0.21.0: 978 wrong and 2,145 panics before; 0.22.0: 2,145 panics before). |
+| Patch verified | Yes. With the patched burn-std 0.21.0 the repro's wrong cases go from 5 of 8 → 0 on an Apple M3 Max (Metal), and from 6 of 8 → 0 on an NVIDIA RTX 3090. On the host, the 265,756 reshapes of small views contain no wrong one with either patch (0.21.0: 978 wrong and 2,145 panics before; 0.22.0: 2,145 panics before). |
 | Workarounds an upstream fix removes | With 0.22.0: the detour in `layout::reshape` (`src/layout.rs`), which can then call Burn's `reshape` for every tensor with elements. With a fix of the panic: nothing in the crate, which gives no views without elements new dimensions. `tests/burn_contracts.rs` pins both decisions (`cubecl_misreads_a_view_that_ends_in_one`) and fails when Burn is upgraded, as a reminder. |
 
 ## Issue draft for the panic (still present on `main`)
@@ -81,36 +81,54 @@ A reshape is wrong exactly when all of these hold:
 
 Reshapes that keep or reduce the number of dimensions are right.
 
-### Actual behavior (Apple M3 Max, Metal)
+On CUDA and ROCm, ordinary tensors meet condition 2 as well. CubeCL pads the rows of new
+tensors there (`PitchedMemoryLayoutPolicy`, `cubecl-runtime-0.10.0/src/allocator.rs`): unless the
+last dimension has one element, a row takes the next power of two of bytes, at least 16, or the
+next multiple of 512 bytes. A matrix `[2, 3]` of `f32` has the strides `[4, 1]`. The first added
+dimension at its end is right, because the last extent is still 3. The result `[2, 3, 1]` meets
+condition 3, so that a second added dimension is wrong, without any transposed or sliced tensor.
+Both dimensions in one step are right.
+
+### Actual behavior (Apple M3 Max, Metal; NVIDIA GeForce RTX 3090, CUDA)
+
+The two GPUs return the same values for every case but the last matrix, whose rows only CUDA
+pads.
 
 ```text
 [1, 3] transposed, read as it is (control):
-  metal [1.0, 2.0, 3.0]
+  gpu   [1.0, 2.0, 3.0]
   flex  [1.0, 2.0, 3.0]
 [1, 3] transposed, then unsqueeze_dim(2):
-  metal [1.0, 0.0, 0.0]   <-- wrong
+  gpu   [1.0, 0.0, 0.0]   <-- wrong
   flex  [1.0, 2.0, 3.0]
 [1, 3] transposed, then unsqueeze_dim(1):
-  metal [1.0, 0.0, 0.0]   <-- wrong
+  gpu   [1.0, 0.0, 0.0]   <-- wrong
   flex  [1.0, 2.0, 3.0]
 [1, 1] expanded to [2, 1], then reshape to [2, 1, 1]:
-  metal [1.0, 0.0]   <-- wrong
+  gpu   [1.0, 0.0]   <-- wrong
   flex  [1.0, 1.0]
 [2, 1, 4] with swapped dimensions, then unsqueeze_dim(3):
-  metal [1.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]   <-- wrong
+  gpu   [1.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]   <-- wrong
   flex  [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+[2, 3] as uploaded, then unsqueeze_dim(2):
+  gpu   [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+  flex  [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
+[2, 3] as uploaded, then unsqueeze_dim(2) and unsqueeze_dim(3):
+  gpu   [1.0, 2.0, 3.0, 0.0, 4.0, 5.0]   <-- wrong         (CUDA; Metal is right)
+  flex  [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
 [0, 2] transposed, then reshape to [2, 0, 3]:
-  metal panics   <-- wrong
+  gpu   panics   <-- wrong
   flex  works
-5 of 6 cases are wrong on Metal
+6 of 8 cases are wrong                                     (Metal: 5 of 8)
 ```
 
 The zeros lie outside the tensor's elements: the kernel reads whatever the buffer holds
-there.
+there, padding included.
 
 ### Environment
 
-burn 0.21.0, burn-std 0.21.0, cubecl 0.10.0, Rust 1.99.1, Apple M3 Max, macOS 27.
+burn 0.21.0, burn-std 0.21.0, cubecl 0.10.0. Metal: Rust 1.99.1, Apple M3 Max, macOS 27. CUDA: Rust
+1.95.0, NVIDIA GeForce RTX 3090, CUDA 12.4 (`--no-default-features --features cuda`).
 
 ## Notes for this crate
 
@@ -125,16 +143,25 @@ burn 0.21.0, burn-std 0.21.0, cubecl 0.10.0, Rust 1.99.1, Apple M3 Max, macOS 27
     logits of the tiny Llama were then off by `0.83` at a scale of `1.3`, and those of Gemma 2
     by `3.2` at `25.6`;
   - the step sizes of Mamba-2's chunked scan, when a block of the scan holds one token: with
-    two heads, outputs were off by `0.92` at a scale of `1.0`. A Nemotron-H prompt of one
-    token failed on Metal ("non-finite router score"), and composed decoders with a Mamba-2
-    mixer deviated by `3.8e-5` instead of `3.0e-7`;
+    two heads, outputs were off by `0.92` at a scale of `1.0`. This happens for a prompt of
+    one token and, depending on alignment (see below), for longer ones whose last block holds
+    one token: in the crate's test of the scan with 17 and 33 tokens, but not with 3. A
+    Nemotron-H prompt of one token failed on Metal ("non-finite router score"), and composed
+    decoders with a Mamba-2 mixer deviated by up to `2.5e-4` instead of `3.0e-7`;
   - the query positions of an attention chunk with a single query row, in multi-head latent
     attention (`mla.rs`) and in `AttentionConnectivity::exclusion_mask` (found by the search,
     not observed on a device);
   - the factors of a masked delta rule over one token (found by the search as well).
 - CubeCL keeps a slice as a view only when its start and end fall on the memory alignment
-  (256 bytes on Metal), so some of these depended on positions and lengths. That is why
-  ordinary parity tests missed them.
+  (256 bytes on Metal, 512 on CUDA), so some of these depended on positions and lengths. That is
+  why ordinary parity tests missed them.
+- With the crate's code before the fix, 5 of the 11 parity tests failed on Metal, and 3 of 11 on
+  an RTX 3090: Mamba-2's scan, with the same `0.92`, and the two tests of Llama and Gemma, which
+  stopped earlier for another reason ([report 20](20-cubecl-cuda-empty-tensors.md)). Nemotron-H
+  worked there, but its cached logits deviated by `8.3e-3` instead of `5.9e-4` at a scale of
+  `0.81`.
+- The search was repeated with simulated padded rows, as on CUDA. It finds no such reshape in the
+  library any more.
 - Every place in the crate that adds a dimension to a view whose last extent can be one now
   calls `layout::reshape` or `layout::insert_axis` (`src/layout.rs`). For such a view they put
   the new dimensions in front, which is right for every view (condition 4), and then swap them
@@ -145,3 +172,4 @@ burn 0.21.0, burn-std 0.21.0, cubecl 0.10.0, Rust 1.99.1, Apple M3 Max, macOS 27
 - `tests/backend_parity.rs` now decodes batches after a prompt of one token and after prompts
   whose rows hold one token each in different columns, passes the inputs as slices that stay
   views, and compares Mamba-2's kernels with one, three, and five tokens.
+  `src/mamba2_tests.rs` compares the scan with 1, 3, and 33 tokens.

@@ -6,10 +6,18 @@
 //! dimension even when that one has a single element. Such a dimension is never stepped along,
 //! so its stride can be anything, but the next real dimension of the new shape inherits it.
 //!
-//! Each case runs on Metal and on Flex, whose reshape keeps strides only for contiguous
-//! tensors. The last case, a view without elements, panics instead; Burn 0.22 still does so.
+//! On CUDA and ROCm an ordinary matrix can be such a view after one step, because CubeCL pads the
+//! rows of new tensors there: two steps that each add a dimension are enough.
+//!
+//! Each case runs on the GPU (Metal, or CUDA with that feature) and on Flex, whose reshape keeps
+//! strides only for contiguous tensors. The last case, a view without elements, panics instead;
+//! Burn 0.22 still does so.
 
-use burn::backend::{Flex, Metal};
+#[cfg(feature = "cuda")]
+use burn::backend::Cuda as Gpu;
+use burn::backend::Flex;
+#[cfg(not(feature = "cuda"))]
+use burn::backend::Metal as Gpu;
 use burn::tensor::{Tensor, TensorData, backend::Backend};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -56,6 +64,19 @@ fn cases<B: Backend>() -> Vec<(&'static str, Vec<f32>)> {
             "[2, 1, 4] with swapped dimensions, then unsqueeze_dim(3)",
             host(steps.unsqueeze_dim::<4>(3)),
         ),
+        // CUDA pads the rows of three values to four.
+        (
+            "[2, 3] as uploaded, then unsqueeze_dim(2)",
+            host(counted::<B>(2, 3).unsqueeze_dim::<3>(2)),
+        ),
+        (
+            "[2, 3] as uploaded, then unsqueeze_dim(2) and unsqueeze_dim(3)",
+            host(
+                counted::<B>(2, 3)
+                    .unsqueeze_dim::<3>(2)
+                    .unsqueeze_dim::<4>(3),
+            ),
+        ),
     ]
 }
 
@@ -72,24 +93,21 @@ fn empty_view_gains_a_dimension<B: Backend>() -> bool {
 /// Runs every case on both backends and prints how many were wrong.
 fn main() {
     let mut wrong = 0;
-    for ((name, metal), (_, flex)) in cases::<Metal>().into_iter().zip(cases::<Flex>()) {
-        let mark = if metal == flex { "" } else { "   <-- wrong" };
-        println!("{name}:\n  metal {metal:?}{mark}\n  flex  {flex:?}");
-        wrong += usize::from(metal != flex);
+    for ((name, gpu), (_, flex)) in cases::<Gpu>().into_iter().zip(cases::<Flex>()) {
+        let mark = if gpu == flex { "" } else { "   <-- wrong" };
+        println!("{name}:\n  gpu   {gpu:?}{mark}\n  flex  {flex:?}");
+        wrong += usize::from(gpu != flex);
     }
     std::panic::set_hook(Box::new(|_| {}));
-    let (metal, flex) = (
-        empty_view_gains_a_dimension::<Metal>(),
+    let (gpu, flex) = (
+        empty_view_gains_a_dimension::<Gpu>(),
         empty_view_gains_a_dimension::<Flex>(),
     );
     println!("[0, 2] transposed, then reshape to [2, 0, 3]:");
     println!(
-        "  metal {}",
-        if metal { "works" } else { "panics   <-- wrong" }
+        "  gpu   {}",
+        if gpu { "works" } else { "panics   <-- wrong" }
     );
     println!("  flex  {}", if flex { "works" } else { "panics" });
-    println!(
-        "{} of 6 cases are wrong on Metal",
-        wrong + usize::from(metal != flex)
-    );
+    println!("{} of 8 cases are wrong", wrong + usize::from(gpu != flex));
 }

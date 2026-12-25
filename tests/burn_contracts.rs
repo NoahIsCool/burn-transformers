@@ -794,6 +794,27 @@ fn cubecl_misreads_a_view_that_ends_in_one() {
     assert_eq!(offsets(&to, &new), [0, 1]);
 }
 
+/// Two steps that each add a dimension are enough where CubeCL pads the rows of new tensors.
+///
+/// CUDA and ROCm give a row of three F32 values the space of four, so that a matrix `[2, 3]`
+/// has the strides `[4, 1]`. The first added dimension is right, but the result ends in an
+/// extent of one, and the second one reads other elements. Both at once are right.
+#[test]
+fn cubecl_misreads_a_padded_matrix_after_two_steps() {
+    let reshape = |from: &[usize], strides: &[usize], to: &[usize]| {
+        kept_view(from, strides, to).expect("a reshape in place")
+    };
+    let expected = [0, 1, 2, 4, 5, 6];
+    assert_eq!(offsets(&[2, 3], &[4, 1]), expected);
+    let first = reshape(&[2, 3], &[4, 1], &[2, 3, 1]);
+    assert_eq!(offsets(&[2, 3, 1], &first), expected);
+    assert!(!model::reshapes(&[2, 3, 1], &[2, 3, 1, 1]));
+    let second = reshape(&[2, 3, 1], &first, &[2, 3, 1, 1]);
+    assert_eq!(offsets(&[2, 3, 1, 1], &second), [0, 1, 2, 3, 4, 5]);
+    let both = reshape(&[2, 3], &[4, 1], &[2, 3, 1, 1]);
+    assert_eq!(offsets(&[2, 3, 1, 1], &both), expected);
+}
+
 /// `reshape` reads a zero as the old extent, which is why its contract excludes most zeros.
 #[test]
 fn reshape_does_not_take_every_zero_literally() {

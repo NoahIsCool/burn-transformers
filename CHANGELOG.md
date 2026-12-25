@@ -511,12 +511,21 @@ code written against unreleased sources.
     prompts padded to a fixed width. Rows after the first read a wrong key
     position. The logits of a tiny Llama were off by `0.83` at a scale of
     `1.3`, and those of a tiny Gemma 2 by `3.2` at `25.6`.
-  - Mamba-2: a prompt of one token, and a longer one whose last scan block
+  - Mamba-2: a prompt of one token, and some longer ones whose last scan block
     holds one token. Nemotron-H then stopped with "non-finite router score",
     and composed decoders returned slightly wrong logits.
   - Attention chunks with a single query row, in multi-head latent attention
     and in connectivity masks, and the masked delta rule over one token. A
     search for such views found these; no wrong result was observed.
+- CUDA: four calls worked on a tensor without elements. Burn 0.21 answers that
+  with an error on this backend, often only when some other tensor is read
+  later ([docs/upstream/20](docs/upstream/20-cubecl-cuda-empty-tensors.md)).
+  ROCm has a similar check and was not run.
+  - Every call of the gated delta rule with a convolution of width one.
+  - `LogitsProcessor::process` without a history.
+  - Attention probabilities of a cached Llama or Gemma call in which no row has
+    a token, before anything is cached.
+  - The speculative decoder of Nemotron-H, when it reads an empty selection.
 - Attention: bottom-right causal alignment for non-square causal calls on
   autotuned CubeCL flash kernels; `i32` position wraparound in connectivity
   masks; sliding windows wider than the key span no longer exclude every key;
@@ -785,7 +794,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 26 Verus harnesses (2,107 verified, 0 errors, over 89 source files) prove
+- 26 Verus harnesses (2,108 verified, 0 errors, over 89 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE

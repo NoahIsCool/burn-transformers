@@ -163,7 +163,8 @@ pub mod tensor {
     ///
     /// Burn 0.21's CubeCL backends (CUDA, Metal, ROCm, and others) keep the memory of a view
     /// and compute new strides for it. If the last extent is one, those strides are wrong.
-    /// `crate::layout::reshape` avoids that.
+    /// `crate::layout::reshape` avoids that. On CUDA and ROCm the same holds for most new
+    /// tensors, because CubeCL pads their rows.
     pub open spec fn extendable(shape: Seq<usize>) -> bool {
         shape.last() != 1 || elements(shape) == 1
     }

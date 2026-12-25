@@ -241,7 +241,8 @@ fn place_units<B: Backend, const D: usize, K: BasicOps<B>>(
 /// extent can be one. Burn 0.21's CubeCL backends reshape a view (a slice, or a transposed or
 /// expanded tensor) by computing new strides, and `burn_std::tensor::split_strides` never
 /// gets past a last dimension of extent one: the result reads other elements of the buffer,
-/// or beyond its end (`docs/upstream/19-cubecl-reshape-unit-axis.md`).
+/// or beyond its end (`docs/upstream/19-cubecl-reshape-unit-axis.md`). CUDA and ROCm treat most
+/// new tensors like views as well, because CubeCL pads their rows.
 ///
 /// Two reshapes are right for every view: one that only puts dimensions of extent one in
 /// front, and one that keeps the number of dimensions. So such a tensor first gets its new
