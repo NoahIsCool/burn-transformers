@@ -12,18 +12,25 @@ This offline maintainer tool makes the reference bundle of
   the first prompt, first with the adapter attached and then with it merged.
 
 The adapter is only a test object. It learns the four sentences by heart, which changes
-logits by many thousand times the tolerance of the comparison.
+logits by many thousand times the F32 tolerance of the comparison.
+
+With ``--half-precision`` it also evaluates the model in BF16 and F16, without the
+adapter, with it attached and with it merged, on the CPU and on MPS, each with eager and
+SDPA attention. Only the largest and the mean deviations from the F32 logits are kept.
+They bound a half-precision run of the Rust library by the rule of
+``tests/support/half_precision_calibration.rs``.
 
 The bundle holds ``adapter/`` with PEFT's two files, one raw little-endian F32 file
 ``<condition>-<prompt>.f32le`` of shape ``[tokens, vocabulary]`` per condition and
 prompt, and ``reference.json`` with the prompts, the greedy tokens with their top-2
-margins, how far each prompt's logits are from those of the base model, the training
-options with the first and last loss, and SHA-256 digests of all inputs and outputs.
-It is written to a hidden folder and renamed when complete.
+margins, how far each prompt's logits are from those of the base model, the deviations
+of the half-precision graphs, the training options with the first and last loss, and
+SHA-256 digests of all inputs and outputs. It is written to a hidden folder and renamed
+when complete.
 
 Usage::
 
-    python3 -I scripts/generate_lora_reference.py \\
+    python3 -I scripts/generate_lora_reference.py [--half-precision] \\
         --model-dir /path/to/checkpoint --output /path/to/bundle \\
         --repository HuggingFaceTB/SmolLM-135M --revision <commit>
 """
@@ -49,6 +56,8 @@ MANIFEST = "reference.json"
 ADAPTER = "adapter"
 #: Evaluations of the adapter, in the order in which they are made.
 CONDITIONS = ("attached", "merged")
+#: Dtypes of ``--half-precision``, by their names in checkpoints and in PyTorch.
+HALF_PRECISION = {"BF16": "bfloat16", "F16": "float16"}
 #: Training text. The first sentence answers the first prompt in an unusual way.
 SENTENCES = (
     "The capital of France is where the river Seine meets a great many bridges.",
@@ -66,12 +75,16 @@ def load_sibling(name: str) -> ModuleType:
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
+    # Data classes look up the module that defines them.
+    sys.modules[name] = module
     spec.loader.exec_module(module)
     return module
 
 
 #: Loading, evaluation and serialization shared with the references without adapters.
 CAUSAL = load_sibling("generate_causal_lm_reference")
+#: Loading of adapters into half-precision models and their deviations.
+GOLDENS = load_sibling("generate_lora_goldens")
 
 
 def adapter_options(arguments: argparse.Namespace) -> dict[str, Any]:
@@ -145,20 +158,55 @@ def attach(base: Any, folder: Path) -> Any:
     return model
 
 
-def evaluate(model: Any, condition: str, prompts: list[dict[str, Any]], steps: int, staging: Path) -> list[Any]:
-    """Write the logits of every prompt, complete the prompts' records, and return the greedy steps."""
+def prompt_logits(model: Any, prompts: list[dict[str, Any]]) -> list[Any]:
+    """Return the F32 logits ``[tokens, vocabulary]`` of every prompt."""
+
+    return [CAUSAL.prompt_logits(model, prompt["token_ids"]) for prompt in prompts]
+
+
+def record_logits(
+    condition: str, prompts: list[dict[str, Any]], logits: list[Any], base: list[Any], staging: Path
+) -> None:
+    """Write the logits of one condition and complete the prompts' records."""
 
     for index, prompt in enumerate(prompts):
-        logits = CAUSAL.prompt_logits(model, prompt["token_ids"])
         name = f"{condition}-{index}.f32le"
-        (staging / name).write_bytes(CAUSAL.tensor_f32le(logits))
-        prompt["logits_shape"] = list(logits.shape)
+        (staging / name).write_bytes(CAUSAL.tensor_f32le(logits[index]))
+        prompt["logits_shape"] = list(logits[index].shape)
         prompt[condition] = {
             "logits_file": name,
             "logits_sha256": CAUSAL.sha256_file(staging / name),
-            "largest_change": float((logits.double() - prompt["base_logits"].double()).abs().max()),
+            "largest_change": float((logits[index].double() - base[index].double()).abs().max()),
         }
-    return CAUSAL.greedy_continuation(model, prompts[0]["token_ids"], steps)
+
+
+def half_precision_deviations(
+    model_dir: Path, staging: Path, prompts: list[dict[str, Any]], reference: dict[str, list[Any]]
+) -> dict[str, Any]:
+    """Measure how far the official half-precision graphs are from the F32 logits.
+
+    The result has the layout of ``deviations`` in the files of ``generate_lora_goldens.py``,
+    by dtype, condition and graph, with one entry for each prompt.
+    """
+
+    import torch
+
+    measured: dict[str, Any] = {}
+    for name, dtype in HALF_PRECISION.items():
+        by_condition = measured[name] = {condition: {} for condition in reference}
+        for device in CAUSAL.DEVICES:
+            for attention in CAUSAL.ATTENTION_IMPLEMENTATIONS:
+                model = CAUSAL.load_causal_lm(model_dir, dtype, attention=attention, device=device)
+                for condition, expected in reference.items():
+                    if condition == "attached":
+                        model = GOLDENS.adapted_model(model, staging, [ADAPTER])
+                    elif condition == "merged":
+                        model = model.merge_and_unload()
+                    by_condition[condition][f"{device}-{attention}"] = [
+                        GOLDENS.deviations(actual[None], truth[None], torch.ones(1, len(truth)))[0]
+                        for actual, truth in zip(prompt_logits(model, prompts), expected, strict=True)
+                    ]
+    return measured
 
 
 def build_bundle(arguments: argparse.Namespace, staging: Path) -> dict[str, Any]:
@@ -170,13 +218,11 @@ def build_bundle(arguments: argparse.Namespace, staging: Path) -> dict[str, Any]
 
     model_dir = arguments.model_dir.resolve(strict=True)
     tokenizer, base = CAUSAL.load_model(model_dir)
-    prompts: list[dict[str, Any]] = []
-    for text in arguments.prompts:
-        token_ids = tokenizer(text)["input_ids"]
-        prompts.append(
-            {"text": text, "token_ids": token_ids, "base_logits": CAUSAL.prompt_logits(base, token_ids)}
-        )
+    prompts: list[dict[str, Any]] = [
+        {"text": text, "token_ids": tokenizer(text)["input_ids"]} for text in arguments.prompts
+    ]
     first = prompts[0]["token_ids"]
+    logits = {"base": prompt_logits(base, prompts)}
     greedy = {"base": CAUSAL.greedy_continuation(base, first, arguments.greedy_tokens)}
 
     trained, losses = train(base, tokenizer, arguments)
@@ -185,9 +231,12 @@ def build_bundle(arguments: argparse.Namespace, staging: Path) -> dict[str, Any]
     for condition in CONDITIONS:
         if condition == "merged":
             model = model.merge_and_unload()
-        greedy[condition] = evaluate(model, condition, prompts, arguments.greedy_tokens, staging)
-    for prompt in prompts:
-        del prompt["base_logits"]
+        logits[condition] = prompt_logits(model, prompts)
+        record_logits(condition, prompts, logits[condition], logits["base"], staging)
+        greedy[condition] = CAUSAL.greedy_continuation(model, first, arguments.greedy_tokens)
+    deviations = {}
+    if arguments.half_precision:
+        deviations = half_precision_deviations(model_dir, staging, prompts, logits)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -221,6 +270,7 @@ def build_bundle(arguments: argparse.Namespace, staging: Path) -> dict[str, Any]
         },
         "prompts": prompts,
         "greedy": {"prompt_index": 0, **greedy},
+        "deviations": deviations,
     }
 
 
@@ -246,6 +296,11 @@ def parse_arguments(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--greedy-tokens", type=int, default=CAUSAL.DEFAULT_GREEDY_TOKENS)
     parser.add_argument(
         "--prompt", dest="prompts", action="append", help="prompt text (repeatable); three fixed ones by default"
+    )
+    parser.add_argument(
+        "--half-precision",
+        action="store_true",
+        help="also measure the official BF16 and F16 graphs, which needs a Mac with MPS",
     )
     arguments = parser.parse_args(argv)
     for name in ("rank", "alpha", "steps", "greedy_tokens"):
