@@ -12,6 +12,7 @@
 //! | the order in which a pass emits its points | the catalog |
 //! | the extents that the catalog states | every axis that does not depend on the input |
 //! | captures of every point, with fused and with materialized attention | captures of the stateless pass |
+//! | captures in a column without a token, beside a capture of each kind | the shape and dtype of the stateless pass, and zeros |
 //! | an edit at each kind of point, limited to some tokens | the same edit in the stateless pass |
 //! | attention knockout by key and head, and replayed activations | the same actions in the stateless pass |
 //! | a failing edit at every point | a cache that never saw the failed call |
@@ -460,6 +461,44 @@ fn read_all(hooks: &TestHooks<'_>, captures: &[DynamicCapture]) -> Vec<Captured>
         .collect()
 }
 
+/// Reads a capture of some columns of one point.
+type ColumnReader = Box<dyn Fn(&TestHooks<'_>) -> Captured>;
+
+/// Captures the tokens `columns` of a point of any rank.
+fn capture_columns(
+    hooks: &mut TestHooks<'_>,
+    point: &PointInfo,
+    columns: Range<usize>,
+) -> ColumnReader {
+    /// Captures them at a point of known rank.
+    fn typed<const D: usize>(
+        hooks: &mut TestHooks<'_>,
+        point: PointInfo,
+        columns: Range<usize>,
+    ) -> ColumnReader {
+        let typed = Point::<D>::try_from(point.clone()).expect("catalog point has this rank");
+        let capture = hooks.capture(typed.tokens(columns));
+        Box::new(move |hooks| {
+            let values = hooks.get(&capture);
+            let values = values.unwrap_or_else(|error| panic!("{}: {error}", point.name));
+            Captured {
+                point: point.clone(),
+                shape: values.dims().to_vec(),
+                dtype: values.dtype(),
+                values: host(values),
+            }
+        })
+    }
+    let point = point.clone();
+    match point.rank() {
+        2 => typed::<2>(hooks, point, columns),
+        3 => typed::<3>(hooks, point, columns),
+        4 => typed::<4>(hooks, point, columns),
+        5 => typed::<5>(hooks, point, columns),
+        rank => panic!("no token point has rank {rank}: {}", point.name),
+    }
+}
+
 /// Returns the attention pattern of every block of a catalog that attends, in block order.
 fn pattern_points(catalog: &[PointInfo]) -> Vec<Point<4>> {
     let patterns = catalog.iter();
@@ -590,6 +629,7 @@ pub(crate) fn assert_cached_hooks_conform<M: HookedCausalLanguageModel<TestBacke
     assert_extents_are_stated(&catalog);
     assert_catalog_order(model, case, &catalog);
     assert_captures_conform(model, case, &catalog);
+    assert_columns_without_a_token_conform(model, case, &catalog);
     assert_edits_conform(model, case, &catalog);
     assert_failures_leave_the_cache(model, case, &catalog);
     let untracked = catalog.into_iter().filter(|point| !follows_tokens(point));
@@ -680,6 +720,57 @@ fn assert_captures_conform<M: HookedCausalLanguageModel<TestBackend>>(
             hooks.unreached().is_empty(),
             "{context}: every column was processed"
         );
+    }
+}
+
+/// Captures in a column where no row holds a token have the stateless shape and read zero.
+///
+/// The model never processes such a column, so the passes before it have to tell the shape of
+/// every point there. They compute one other point at a time. A kernel that leaves the rest
+/// out calls [`Hooks::skip_point`] for it.
+fn assert_columns_without_a_token_conform<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    case: &HookCase,
+    catalog: &[PointInfo],
+) {
+    let last = case.columns();
+    let ends = case.passes().into_iter().map(|columns| columns.end);
+    let mut case = HookCase {
+        ends: Some(ends.chain([last + 1]).collect()),
+        ..case.clone()
+    };
+    for row in &mut case.rows {
+        row.push(None);
+    }
+    let points = catalog.iter().filter(|point| follows_tokens(point));
+    let points = points.collect::<Vec<_>>();
+    let capture_last = |hooks: &mut TestHooks<'_>| {
+        let captures = points.iter();
+        let captures = captures.map(|point| capture_columns(hooks, point, last..last + 1));
+        captures.collect::<Vec<_>>()
+    };
+    let mut reference = Hooks::new();
+    let expected = capture_last(&mut reference);
+    let _output = stateless(model, &case, &mut reference).unwrap();
+    let expected = expected.iter().map(|capture| capture(&reference));
+    let expected = expected.collect::<Vec<_>>();
+    for beside in one_of_each_kind(catalog) {
+        let mut hooks = Hooks::new();
+        if follows_tokens(&beside) {
+            let _reader = capture_columns(&mut hooks, &beside, 0..last);
+        } else {
+            hooks.capture_dynamic(beside.clone());
+        }
+        let captures = capture_last(&mut hooks);
+        let _outputs = in_passes(model, &case, &mut hooks).unwrap();
+        for (capture, expected) in captures.iter().zip(&expected) {
+            let actual = capture(&hooks);
+            let context = format!("{} beside {}", actual.point.name, beside.name);
+            assert_eq!(actual.shape, expected.shape, "{context}: shape");
+            assert_eq!(actual.dtype, expected.dtype, "{context}: dtype");
+            let blank = actual.values.iter().all(|value| *value == 0.0);
+            assert!(blank, "{context}: a column without a token reads zero");
+        }
     }
 }
 
