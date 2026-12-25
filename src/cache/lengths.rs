@@ -90,18 +90,24 @@ impl LengthTransition {
     }
 
     /// Returns the affected sequence index.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(sequence => ensures sequence == self.sequence_view()))]
     #[must_use]
     pub const fn sequence(self) -> usize {
         self.sequence
     }
 
     /// Returns the logical length before the mutation.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(previous => ensures previous == self.previous_view()))]
     #[must_use]
     pub const fn previous(self) -> usize {
         self.previous
     }
 
     /// Returns the logical length after the mutation.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(current => ensures current == self.current_view()))]
     #[must_use]
     pub const fn current(self) -> usize {
         self.current
@@ -719,6 +725,10 @@ verus! {
 
 impl LengthLedger {
     /// The ledger invariant: bounded committed lengths and a bracketed cursor.
+    ///
+    /// As a type invariant it holds for every ledger that exists, so code
+    /// outside the proofs owes the functions below no precondition for it.
+    #[verifier::type_invariant]
     pub closed spec fn well_formed(&self) -> bool {
         &&& within_capacity(self.committed@, self.capacity)
         &&& match self.working {
@@ -749,6 +759,92 @@ impl LengthLedger {
     pub closed spec fn capacity_view(&self) -> usize {
         self.capacity
     }
+
+    /// `next` moves the cursor by `counts`: tentatively in a transaction, else for good.
+    pub(crate) open spec fn advances_to(&self, counts: Seq<usize>, next: &LengthLedger) -> bool {
+        &&& next.active() == self.active()
+        &&& next.capacity_view() == self.capacity_view()
+        &&& counts.len() == self.cursor_view().len()
+        &&& next.cursor_view().len() == self.cursor_view().len()
+        &&& forall|i: int| 0 <= i < counts.len() ==>
+            #[trigger] next.cursor_view()[i] == self.cursor_view()[i] + counts[i]
+        &&& self.active() ==> next.committed_view() == self.committed_view()
+    }
+
+    /// `next` starts a transaction without any proposal.
+    pub(crate) open spec fn begins_as(&self, next: &LengthLedger) -> bool {
+        &&& !self.active()
+        &&& next.active()
+        &&& next.capacity_view() == self.capacity_view()
+        &&& next.committed_view() == self.committed_view()
+        &&& next.cursor_view() == self.committed_view()
+    }
+
+    /// `next` ends the transaction and keeps `accepted[i]` proposals of row `i`.
+    pub(crate) open spec fn commits_to(&self, accepted: Seq<usize>, next: &LengthLedger) -> bool {
+        &&& self.active()
+        &&& !next.active()
+        &&& next.capacity_view() == self.capacity_view()
+        &&& accepted.len() == self.committed_view().len()
+        &&& next.committed_view().len() == self.committed_view().len()
+        &&& forall|i: int| 0 <= i < accepted.len() ==> {
+            &&& #[trigger] next.committed_view()[i] == self.committed_view()[i] + accepted[i]
+            &&& next.committed_view()[i] <= self.cursor_view()[i]
+        }
+    }
+
+    /// `next` ends the transaction and keeps no proposal.
+    pub(crate) open spec fn rolls_back_to(&self, next: &LengthLedger) -> bool {
+        &&& self.active()
+        &&& !next.active()
+        &&& next.capacity_view() == self.capacity_view()
+        &&& next.committed_view() == self.committed_view()
+    }
+
+    /// `next` has the committed lengths `requested`, none longer than before.
+    pub(crate) open spec fn truncates_to(&self, requested: Seq<usize>, next: &LengthLedger) -> bool {
+        &&& !self.active()
+        &&& !next.active()
+        &&& next.capacity_view() == self.capacity_view()
+        &&& next.committed_view() == requested
+        &&& requested.len() == self.committed_view().len()
+        &&& forall|i: int| 0 <= i < requested.len() ==>
+            #[trigger] requested[i] <= self.committed_view()[i]
+    }
+
+    /// Row `i` of `next` has the committed length of row `sources[i]`.
+    pub(crate) open spec fn reorders_to(&self, sources: Seq<usize>, next: &LengthLedger) -> bool {
+        &&& !self.active()
+        &&& !next.active()
+        &&& next.capacity_view() == self.capacity_view()
+        &&& sources.len() == self.committed_view().len()
+        &&& next.committed_view().len() == self.committed_view().len()
+        &&& forall|i: int| 0 <= i < sources.len() ==> {
+            &&& #[trigger] sources[i] < self.committed_view().len()
+            &&& next.committed_view()[i] == self.committed_view()[sources[i] as int]
+        }
+    }
+
+    /// `next` has as many rows, all of length zero.
+    pub(crate) open spec fn resets_to(&self, next: &LengthLedger) -> bool {
+        &&& !self.active()
+        &&& !next.active()
+        &&& next.capacity_view() == self.capacity_view()
+        &&& next.committed_view().len() == self.committed_view().len()
+        &&& forall|i: int| 0 <= i < next.committed_view().len() ==>
+            #[trigger] next.committed_view()[i] == 0
+    }
+
+    /// What the invariant means for one row, stated on the public views.
+    pub(crate) proof fn lemma_row_is_bracketed(tracked &self, row: int)
+        ensures
+            self.cursor_view().len() == self.committed_view().len(),
+            !self.active() ==> self.cursor_view() == self.committed_view(),
+            0 <= row < self.committed_view().len() ==> self.committed_view()[row]
+                <= self.cursor_view()[row] <= self.capacity_view(),
+    {
+        use_type_invariant(self);
+    }
 }
 
 } // verus!
@@ -760,7 +856,6 @@ impl LengthLedger {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(ledger =>
     ensures
-        ledger.well_formed(),
         !ledger.active(),
         ledger.capacity_view() == capacity,
         ledger.committed_view().len() == sequence_count,
@@ -782,7 +877,6 @@ fn empty_ledger(capacity: usize, sequence_count: usize) -> LengthLedger {
     ensures
         result.is_ok() == within_capacity(lengths@, capacity),
         result matches Ok(ledger) ==> {
-            &&& ledger.well_formed()
             &&& !ledger.active()
             &&& ledger.capacity_view() == capacity
             &&& ledger.committed_view() == lengths@
@@ -847,25 +941,19 @@ impl LengthLedger {
     /// rejection carries the same first-row diagnostic as `advanced_lengths`.
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-        requires
-            self.well_formed(),
         ensures
             result.is_ok() == (counts.len() == self.cursor_view().len()
                 && forall|i: int| 0 <= i < counts.len() ==>
                     #[trigger] self.cursor_view()[i] + counts[i] <= self.capacity_view()),
-            result matches Ok(next) ==> {
-                &&& next.well_formed()
-                &&& next.active() == self.active()
-                &&& next.capacity_view() == self.capacity_view()
-                &&& next.cursor_view().len() == self.cursor_view().len()
-                &&& forall|i: int| 0 <= i < counts.len() ==>
-                    #[trigger] next.cursor_view()[i] == self.cursor_view()[i] + counts[i]
-                &&& self.active() ==> next.committed_view() == self.committed_view()
-            },
+            result matches Ok(next) ==> self.advances_to(counts@, &next),
             result matches Err(violation) ==> advance_violation_exact(self.cursor_view(), counts@,
                 self.capacity_view(), violation),
     ))]
     pub(crate) fn advanced(&self, counts: &[usize]) -> Result<Self, LengthViolation> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         match &self.working {
             Some(working) => {
                 let next = advanced_lengths(working, counts, self.capacity)?;
@@ -889,21 +977,17 @@ impl LengthLedger {
     /// Begins a transaction whose working cursor starts at the committed lengths.
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-        requires
-            self.well_formed(),
         ensures
             result.is_ok() == !self.active(),
             self.active() ==> result == Err::<Self, LengthViolation>(
                 LengthViolation::TransactionActive),
-            result matches Ok(next) ==> {
-                &&& next.well_formed()
-                &&& next.active()
-                &&& next.capacity_view() == self.capacity_view()
-                &&& next.committed_view() == self.committed_view()
-                &&& next.cursor_view() == self.committed_view()
-            },
+            result matches Ok(next) ==> self.begins_as(&next),
     ))]
     pub(crate) fn begun(&self) -> Result<Self, LengthViolation> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         if self.working.is_some() {
             return Err(LengthViolation::TransactionActive);
         }
@@ -921,8 +1005,6 @@ impl LengthLedger {
     /// proposed, exactly as `committed_prefix_lengths` does.
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-        requires
-            self.well_formed(),
         ensures
             result.is_ok() == (self.active()
                 && accepted.len() == self.committed_view().len()
@@ -932,19 +1014,13 @@ impl LengthLedger {
                 LengthViolation::TransactionInactive),
             result matches Err(violation) ==> (self.active() ==> prefix_violation_exact(
                 self.committed_view(), self.cursor_view(), accepted@, violation)),
-            result matches Ok(next) ==> {
-                &&& next.well_formed()
-                &&& !next.active()
-                &&& next.capacity_view() == self.capacity_view()
-                &&& next.committed_view().len() == self.committed_view().len()
-                &&& forall|i: int| 0 <= i < accepted.len() ==> {
-                    &&& #[trigger] next.committed_view()[i]
-                        == self.committed_view()[i] + accepted[i]
-                    &&& next.committed_view()[i] <= self.cursor_view()[i]
-                }
-            },
+            result matches Ok(next) ==> self.commits_to(accepted@, &next),
     ))]
     pub(crate) fn committed_prefix(&self, accepted: &[usize]) -> Result<Self, LengthViolation> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         let working = match &self.working {
             Some(working) => working,
             None => return Err(LengthViolation::TransactionInactive),
@@ -960,20 +1036,17 @@ impl LengthLedger {
     /// Ends the transaction and discards every proposal.
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-        requires
-            self.well_formed(),
         ensures
             result.is_ok() == self.active(),
             !self.active() ==> result == Err::<Self, LengthViolation>(
                 LengthViolation::TransactionInactive),
-            result matches Ok(next) ==> {
-                &&& next.well_formed()
-                &&& !next.active()
-                &&& next.capacity_view() == self.capacity_view()
-                &&& next.committed_view() == self.committed_view()
-            },
+            result matches Ok(next) ==> self.rolls_back_to(&next),
     ))]
     pub(crate) fn rolled_back(&self) -> Result<Self, LengthViolation> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         if self.working.is_none() {
             return Err(LengthViolation::TransactionInactive);
         }
@@ -991,8 +1064,6 @@ impl LengthLedger {
     /// `validate_rewind` does.
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-        requires
-            self.well_formed(),
         ensures
             result.is_ok() == (!self.active()
                 && requested.len() == self.committed_view().len()
@@ -1002,14 +1073,13 @@ impl LengthLedger {
                 LengthViolation::TransactionActive),
             result matches Err(violation) ==> (!self.active() ==> rewind_violation_exact(
                 self.committed_view(), requested@, violation)),
-            result matches Ok(next) ==> {
-                &&& next.well_formed()
-                &&& !next.active()
-                &&& next.capacity_view() == self.capacity_view()
-                &&& next.committed_view() == requested@
-            },
+            result matches Ok(next) ==> self.truncates_to(requested@, &next),
     ))]
     pub(crate) fn truncated(&self, requested: &[usize]) -> Result<Self, LengthViolation> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         if self.working.is_some() {
             return Err(LengthViolation::TransactionActive);
         }
@@ -1028,8 +1098,6 @@ impl LengthLedger {
     /// `reordered_lengths` does.
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-        requires
-            self.well_formed(),
         ensures
             result.is_ok() == (!self.active()
                 && indices.len() == self.committed_view().len()
@@ -1039,17 +1107,13 @@ impl LengthLedger {
                 LengthViolation::TransactionActive),
             result matches Err(violation) ==> (!self.active() ==> reorder_violation_exact(
                 self.committed_view(), indices@, violation)),
-            result matches Ok(next) ==> {
-                &&& next.well_formed()
-                &&& !next.active()
-                &&& next.capacity_view() == self.capacity_view()
-                &&& next.committed_view().len() == self.committed_view().len()
-                &&& forall|i: int| 0 <= i < indices.len() ==>
-                    #[trigger] next.committed_view()[i]
-                        == self.committed_view()[indices[i] as int]
-            },
+            result matches Ok(next) ==> self.reorders_to(indices@, &next),
     ))]
     pub(crate) fn reordered(&self, indices: &[usize]) -> Result<Self, LengthViolation> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         if self.working.is_some() {
             return Err(LengthViolation::TransactionActive);
         }
@@ -1064,22 +1128,17 @@ impl LengthLedger {
     /// Returns every committed row to length zero outside a transaction.
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-        requires
-            self.well_formed(),
         ensures
             result.is_ok() == !self.active(),
             self.active() ==> result == Err::<Self, LengthViolation>(
                 LengthViolation::TransactionActive),
-            result matches Ok(next) ==> {
-                &&& next.well_formed()
-                &&& !next.active()
-                &&& next.capacity_view() == self.capacity_view()
-                &&& next.committed_view().len() == self.committed_view().len()
-                &&& forall|i: int| 0 <= i < next.committed_view().len() ==>
-                    #[trigger] next.committed_view()[i] == 0
-            },
+            result matches Ok(next) ==> self.resets_to(&next),
     ))]
     pub(crate) fn reset(&self) -> Result<Self, LengthViolation> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         if self.working.is_some() {
             return Err(LengthViolation::TransactionActive);
         }
@@ -1097,12 +1156,15 @@ impl LengthLedger {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(remaining =>
         requires
-            self.well_formed(),
             sequence < self.committed_view().len(),
         ensures
             remaining == self.capacity_view() - self.cursor_view()[sequence as int],
     ))]
     pub(crate) fn remaining(&self, sequence: usize) -> usize {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         match &self.working {
             Some(working) => self.capacity - working[sequence],
             None => self.capacity - self.committed[sequence],
@@ -1116,7 +1178,6 @@ impl LengthLedger {
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(proposal =>
         requires
-            self.well_formed(),
             sequence < self.committed_view().len(),
         ensures
             proposal == self.cursor_view()[sequence as int]
@@ -1124,6 +1185,10 @@ impl LengthLedger {
             !self.active() ==> proposal == 0,
     ))]
     pub(crate) fn proposal(&self, sequence: usize) -> usize {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         match &self.working {
             Some(working) => working[sequence] - self.committed[sequence],
             None => 0,
@@ -1131,16 +1196,25 @@ impl LengthLedger {
     }
 
     /// Borrows committed lengths, which only `committed_prefix` changes mid-transaction.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(lengths => ensures lengths@ == self.committed_view()))]
     pub(crate) fn committed(&self) -> &[usize] {
-        &self.committed
+        self.committed.as_slice()
     }
 
     /// Borrows the working cursor, equal to the committed lengths outside a transaction.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(lengths => ensures lengths@ == self.cursor_view()))]
     pub(crate) fn working(&self) -> &[usize] {
-        self.working.as_deref().unwrap_or(&self.committed)
+        match &self.working {
+            Some(working) => working.as_slice(),
+            None => self.committed.as_slice(),
+        }
     }
 
     /// Returns whether a speculative transaction is active.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(active => ensures active == self.active()))]
     pub(crate) const fn is_active(&self) -> bool {
         self.working.is_some()
     }
@@ -1151,8 +1225,6 @@ impl LengthLedger {
     /// underflow because the ledger invariant brackets the working cursor.
     #[cfg_attr(verus_keep_ghost, verus_verify)]
     #[cfg_attr(verus_keep_ghost, verus_spec(proposals =>
-        requires
-            self.well_formed(),
         ensures
             proposals.len() == self.committed_view().len(),
             forall|i: int| 0 <= i < proposals.len() ==>
@@ -1161,6 +1233,10 @@ impl LengthLedger {
                 #[trigger] proposals[i] == 0,
     ))]
     pub(crate) fn proposals(&self) -> Vec<usize> {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
         match &self.working {
             Some(working) => proposal_lengths(&self.committed, working),
             None => proposal_lengths(&self.committed, &self.committed),

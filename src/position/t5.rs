@@ -30,12 +30,23 @@
 //!   distances map to `direction_offset + distance`, and the logarithmic
 //!   region is `min(E + offset, B - 1)`; `lemma_bucket_monotone` shows that
 //!   within one direction buckets never decrease with distance whenever the
-//!   proposed offsets do not.
+//!   proposed offsets do not;
+//! * [`logarithmic_region`] asks for the logarithm exactly when the reference
+//!   formula reads it, with `d >= E >= 1` and at least one logarithmic bucket,
+//!   and `lemma_logarithm_is_only_read_beyond_the_exact_region` shows that no
+//!   other displacement depends on it;
+//! * a bucket depends only on the displacement, so the row of one anchor query
+//!   holds the bucket of every `(query, key)` pair at any query offset
+//!   (`lemma_anchor_row_serves_every_pair`). The learned bias relies on this
+//!   when it evaluates `Q + K - 1` buckets instead of `Q·K`.
 
 use core::fmt;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
+
+#[cfg(verus_keep_ghost)]
+use super::index_plan::spec_relative_table_index;
 
 #[cfg(verus_keep_ghost)]
 verus! {
@@ -141,6 +152,86 @@ pub open spec fn spec_abs(value: int) -> int {
     }
 }
 
+/// Bucket of a signed key-minus-query displacement.
+///
+/// `propose` gives the offset that the logarithm proposes for a distance. The
+/// floating-point value is a function of the distance, whatever it is.
+pub open spec fn displacement_bucket(
+    num_buckets: int,
+    bidirectional: bool,
+    propose: spec_fn(int) -> int,
+    displacement: int,
+) -> int {
+    let distance = spec_abs(displacement);
+    spec_bucket(num_buckets, bidirectional, displacement > 0, distance, propose(distance))
+}
+
+/// The reference formula reads the logarithm for this displacement.
+pub open spec fn needs_logarithm(
+    num_buckets: int,
+    bidirectional: bool,
+    key_is_future: bool,
+    distance: int,
+) -> bool {
+    let max_exact = spec_buckets_per_direction(num_buckets, bidirectional) / 2;
+    distance >= max_exact && (bidirectional || !key_is_future)
+}
+
+/// Displacements in the exact region, and causal future keys, do not depend on the logarithm.
+pub proof fn lemma_logarithm_is_only_read_beyond_the_exact_region(
+    num_buckets: int,
+    bidirectional: bool,
+    key_is_future: bool,
+    distance: int,
+    offset: int,
+    other_offset: int,
+)
+    requires
+        if bidirectional {
+            num_buckets >= 4
+        } else {
+            num_buckets >= 2
+        },
+        distance >= 0,
+        !needs_logarithm(num_buckets, bidirectional, key_is_future, distance),
+    ensures
+        spec_bucket(num_buckets, bidirectional, key_is_future, distance, offset) == spec_bucket(
+            num_buckets,
+            bidirectional,
+            key_is_future,
+            distance,
+            other_offset,
+        ),
+{
+}
+
+/// The row of one anchor query holds the bucket of every `(query, key)` pair.
+///
+/// The bias table is that row: entry `t` is the bucket of the block's last
+/// query, at absolute position `offset + query_length - 1`, for key position
+/// `t`. The pair reads the entry `spec_relative_table_index`, which has the
+/// pair's own displacement `key - (offset + query)`, and a bucket depends on
+/// nothing else. This holds for every offset, so a cached decoding step reads
+/// the same buckets as the full forward pass.
+pub proof fn lemma_anchor_row_serves_every_pair(
+    num_buckets: int,
+    bidirectional: bool,
+    propose: spec_fn(int) -> int,
+    offset: int,
+    query_length: int,
+    query: int,
+    key: int,
+)
+    ensures
+        ({
+            let anchor = offset + query_length - 1;
+            let entry = spec_relative_table_index(query, key, query_length);
+            displacement_bucket(num_buckets, bidirectional, propose, entry - anchor)
+                == displacement_bucket(num_buckets, bidirectional, propose, key - (offset + query))
+        }),
+{
+}
+
 } // verus!
 
 /// Validated T5 relative-position bucketing parameters.
@@ -223,18 +314,16 @@ impl T5RelativePositionBuckets {
     /// Unsigned distances avoid signed-minimum overflow. Causal future keys map to
     /// zero; distant keys saturate at the last bucket after host F64 logarithms.
     fn bucket_parts(self, key_is_future: bool, distance: u64) -> usize {
-        let buckets_per_direction = if self.bidirectional {
-            self.num_buckets / 2
-        } else {
-            self.num_buckets
+        let region = logarithmic_region(
+            self.num_buckets,
+            self.bidirectional,
+            key_is_future,
+            distance,
+        );
+        let logarithmic_offset = match region {
+            Some(region) => self.logarithmic_offset(distance, region),
+            None => 0,
         };
-        // Causal future keys use distance zero, so they never need a logarithm.
-        let effective_distance = if !self.bidirectional && key_is_future {
-            0
-        } else {
-            distance
-        };
-        let logarithmic_offset = self.logarithmic_offset(effective_distance, buckets_per_direction);
         combine_bucket(
             self.num_buckets,
             self.bidirectional,
@@ -247,19 +336,77 @@ impl T5RelativePositionBuckets {
     /// Proposes the logarithmic-region offset `floor(log(d/E) / log(M/E) * (B-E))`.
     ///
     /// `E = B/2` is the exact-region size, `B` the per-direction bucket count,
-    /// and `M` the saturation distance. Only distances `d >= E` consult this
-    /// value; the cast saturates on overflow and [`combine_bucket`] clips it.
-    fn logarithmic_offset(self, distance: u64, buckets_per_direction: usize) -> usize {
-        let max_exact = buckets_per_direction / 2;
-        if distance < max_exact as u64 {
-            return 0;
-        }
-        let distance_ratio = distance as f64 / max_exact as f64;
-        let max_ratio = self.max_distance as f64 / max_exact as f64;
+    /// and `M > E` the saturation distance. [`logarithmic_region`] asks only
+    /// for distances `d >= E >= 1`. While `E < 2^53`, `M/E` stays above one
+    /// after rounding and `d/E` does not fall below one, so the quotient is
+    /// finite and not negative. A larger `E`, which no real table reaches, can
+    /// round `M/E` to one and make the quotient infinite or NaN. The cast
+    /// saturates and turns NaN into zero, and [`combine_bucket`] clips the
+    /// offset, so every configuration gets a valid table index.
+    fn logarithmic_offset(self, distance: u64, region: LogarithmicRegion) -> usize {
+        let distance_ratio = distance as f64 / region.max_exact as f64;
+        let max_ratio = self.max_distance as f64 / region.max_exact as f64;
         let logarithmic_fraction = distance_ratio.ln() / max_ratio.ln();
-        let logarithmic_buckets = buckets_per_direction - max_exact;
-        (logarithmic_fraction * logarithmic_buckets as f64) as usize
+        (logarithmic_fraction * region.buckets as f64) as usize
     }
+}
+
+/// Split of one direction's buckets that the logarithm of a distance refers to.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LogarithmicRegion {
+    /// Distances with a bucket of their own, `E = B / 2`; the region starts at distance `E`.
+    max_exact: usize,
+    /// Buckets shared by all larger distances, `B - E`.
+    buckets: usize,
+}
+
+/// Decides whether a displacement needs a logarithm, and for which split of its direction.
+///
+/// Verified: `None` exactly if the reference formula does not read the
+/// logarithm, that is for distances below `E` and for causal future keys, which
+/// count as distance zero. Otherwise `max_exact` is `E >= 1`, `buckets` is
+/// `B - E >= 1`, and the distance is at least `E`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(region =>
+    requires
+        bidirectional ==> num_buckets >= 4 && num_buckets % 2 == 0,
+        !bidirectional ==> num_buckets >= 2,
+    ensures
+        region is Some == needs_logarithm(
+            num_buckets as int,
+            bidirectional,
+            key_is_future,
+            distance as int,
+        ),
+        region matches Some(region) ==> {
+            let per_direction = spec_buckets_per_direction(num_buckets as int, bidirectional);
+            &&& region.max_exact == per_direction / 2
+            &&& region.buckets == per_direction - region.max_exact
+            &&& region.max_exact >= 1
+            &&& region.buckets >= 1
+            &&& distance >= region.max_exact
+        },
+))]
+fn logarithmic_region(
+    num_buckets: usize,
+    bidirectional: bool,
+    key_is_future: bool,
+    distance: u64,
+) -> Option<LogarithmicRegion> {
+    let buckets_per_direction = if bidirectional {
+        num_buckets / 2
+    } else {
+        num_buckets
+    };
+    let max_exact = buckets_per_direction / 2;
+    if distance < max_exact as u64 || (!bidirectional && key_is_future) {
+        return None;
+    }
+    Some(LogarithmicRegion {
+        max_exact,
+        buckets: buckets_per_direction - max_exact,
+    })
 }
 
 /// Validates a bucket geometry and builds the mapping, or reports the first failed check.

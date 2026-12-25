@@ -3,6 +3,8 @@
 //! The proofs run outside Cargo (see `verus/README.md`); these tests compare
 //! each core with the expression it replaced in `history.rs`.
 
+use std::collections::HashMap;
+
 use proptest::prelude::*;
 
 use super::{completed_ngram_prefix, insert_follower, ngram_lookup_start};
@@ -56,5 +58,32 @@ proptest! {
             }
             prop_assert_eq!(&followers, &expected);
         }
+    }
+
+    /// The list under the lookup key holds exactly the tokens that would repeat an n-gram.
+    #[test]
+    fn recorded_followers_are_exactly_the_repeating_tokens(
+        history in proptest::collection::vec(0_u32..4, 0..24),
+        size in 1_usize..5,
+    ) {
+        let mut index: HashMap<Vec<u32>, Vec<u32>> = HashMap::new();
+        for length in 1..=history.len() {
+            if let Some((start, end)) = completed_ngram_prefix(length, size) {
+                let followers = index.entry(history[start..end].to_vec()).or_default();
+                insert_follower(followers, history[length - 1]);
+            }
+        }
+        let banned: Vec<u32> = ngram_lookup_start(history.len(), size)
+            .and_then(|start| index.get(&history[start..]).cloned())
+            .unwrap_or_default();
+        let repeating: Vec<u32> = (0..4)
+            .filter(|&token| {
+                let mut next = history.clone();
+                next.push(token);
+                next.len() >= size
+                    && history.windows(size).any(|gram| gram == &next[next.len() - size..])
+            })
+            .collect();
+        prop_assert_eq!(banned, repeating);
     }
 }

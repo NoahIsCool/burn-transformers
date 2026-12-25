@@ -18,6 +18,13 @@
 //! mask. [`DeferredChecks::mask_columns`] appends the flattened mask to the
 //! same transfer, so validation and row planning still cost one
 //! synchronization; the copy moves `B·S` integers instead of a few scalars.
+//!
+//! Two parts need neither tensors nor error texts and are verified in place by
+//! Verus through `verus/models.rs`: the private `readback` module keeps the
+//! bookkeeping between the registered tensors and the host values (which
+//! slots a handle owns, which check fails first), and [`layout`] decides which
+//! layout rule of a causal input is violated first. This module adds the
+//! tensors and the error texts.
 
 use burn::tensor::{DType, Int, Tensor, backend::Backend};
 
@@ -25,53 +32,11 @@ use crate::{Error, Result, architecture::TokenMask};
 
 use super::plan;
 
-/// Handle to a `[minimum, maximum]` pair recorded by [`DeferredChecks`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RangeId(
-    /// Readback slot of the minimum; the maximum occupies the next slot.
-    usize,
-);
+pub(super) mod layout; // Verified order of the grid and device rules of a causal input.
+mod readback; // Verified slots, predicates, and handle reads of the fused readback.
 
-/// Handle to the smallest per-row valid-token count recorded by [`DeferredChecks`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RowCountId(
-    /// Readback slot of the smallest per-row count.
-    usize,
-);
-
-/// Handle to a whole `[batch, sequence]` mask recorded by [`DeferredChecks::mask_columns`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct MaskId {
-    /// Readback slot of the first flag; the mask occupies `batch * sequence` slots.
-    slot: usize,
-    /// Number of mask rows `B`.
-    batch: usize,
-    /// Number of mask columns `S`.
-    sequence: usize,
-}
-
-/// One host predicate evaluated after the fused readback.
-#[derive(Debug)]
-enum Check<'a> {
-    /// Requires `0 <= minimum` and `maximum < limit` for slots `slot, slot + 1`.
-    Range {
-        /// Logical tensor name reported on failure.
-        name: &'a str,
-        /// Human-readable quantity, such as `token` or `position`.
-        quantity: &'static str,
-        /// Exclusive upper bound.
-        limit: usize,
-        /// Index of the minimum; the maximum immediately follows it.
-        slot: usize,
-    },
-    /// Requires the smallest per-row valid count in `slot` to be positive.
-    NonEmptyRows {
-        /// Logical mask name reported on failure.
-        name: &'a str,
-        /// Index of the smallest per-row valid-token count.
-        slot: usize,
-    },
-}
+use readback::{Check, CheckList, empty_list};
+pub(crate) use readback::{MaskId, RangeId, Readout, RowCountId};
 
 /// Range and occupancy checks resolved by a single device-to-host readback.
 ///
@@ -82,10 +47,9 @@ pub(crate) struct DeferredChecks<'a, B: Backend> {
     /// Flattened integer tensors (scalar reductions and whole masks) read
     /// together by [`Self::run`], in registration order.
     tensors: Vec<Tensor<B, 1, Int>>,
-    /// Total element count of `tensors`, which is also the next free slot.
-    slots: usize,
-    /// Host predicates over the readback, in error-precedence order.
-    checks: Vec<Check<'a>>,
+    /// Slots of `tensors` in the readback and the host predicates over them,
+    /// in error-precedence order.
+    checks: CheckList<'a>,
 }
 
 impl<'a, B: Backend> DeferredChecks<'a, B> {
@@ -93,17 +57,8 @@ impl<'a, B: Backend> DeferredChecks<'a, B> {
     pub(crate) const fn new() -> Self {
         Self {
             tensors: Vec::new(),
-            slots: 0,
-            checks: Vec::new(),
+            checks: empty_list(),
         }
-    }
-
-    /// Appends a flattened tensor to the readback and returns its first slot.
-    fn push(&mut self, tensor: Tensor<B, 1, Int>) -> usize {
-        let slot = self.slots;
-        self.slots += tensor.dims()[0];
-        self.tensors.push(tensor);
-        slot
     }
 
     /// Requires every value to lie in `0..limit` and records the observed range.
@@ -119,15 +74,9 @@ impl<'a, B: Backend> DeferredChecks<'a, B> {
         quantity: &'static str,
     ) -> RangeId {
         // `Tensor::min`/`max` reduce every axis to a `[1]` tensor without a host read.
-        let slot = self.push(values.clone().min());
-        self.push(values.clone().max());
-        self.checks.push(Check::Range {
-            name,
-            quantity,
-            limit,
-            slot,
-        });
-        RangeId(slot)
+        self.tensors.push(values.clone().min());
+        self.tensors.push(values.clone().max());
+        self.checks.range(name, quantity, limit)
     }
 
     /// Requires every mask row to contain a valid token and records the smallest count.
@@ -136,9 +85,9 @@ impl<'a, B: Backend> DeferredChecks<'a, B> {
     /// one valid token in every row", actual: "a fully masked row" }`.
     pub(crate) fn row_counts(&mut self, mask: &TokenMask<B>, name: &'a str) -> RowCountId {
         // Σ_t m[b, t] is row b's valid-token count; its minimum detects empty rows.
-        let slot = self.push(mask.as_tensor().clone().int().sum_dim(1).min());
-        self.checks.push(Check::NonEmptyRows { name, slot });
-        RowCountId(slot)
+        self.tensors
+            .push(mask.as_tensor().clone().int().sum_dim(1).min());
+        self.checks.nonempty_rows(name)
     }
 
     /// Reads the whole mask back with the checks, so the caller can plan rows on the host.
@@ -148,12 +97,9 @@ impl<'a, B: Backend> DeferredChecks<'a, B> {
     /// row's valid columns.
     pub(crate) fn mask_columns(&mut self, mask: &TokenMask<B>) -> MaskId {
         let [batch, sequence] = mask.as_tensor().dims();
-        let flags = mask.as_tensor().clone().int().reshape([batch * sequence]);
-        MaskId {
-            slot: self.push(flags),
-            batch,
-            sequence,
-        }
+        self.tensors
+            .push(mask.as_tensor().clone().int().reshape([batch * sequence]));
+        self.checks.mask(batch, sequence)
     }
 
     /// Reads every registered tensor in one transfer and evaluates the predicates in order.
@@ -166,45 +112,14 @@ impl<'a, B: Backend> DeferredChecks<'a, B> {
         let readout = Readout {
             values: read_int_tensors(self.tensors, label)?,
         };
-        for check in &self.checks {
-            readout.evaluate(check)?;
+        match self.checks.first_failed(&readout) {
+            Some(check) => Err(readout.failure(check)),
+            None => Ok(readout),
         }
-        Ok(readout)
     }
-}
-
-/// Host copy of the tensors registered on a [`DeferredChecks`].
-///
-/// Its length equals the number of registered elements, so every handle
-/// issued by the same check list addresses present values.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Readout {
-    /// Registered values, flattened in registration order.
-    values: Vec<i64>,
 }
 
 impl Readout {
-    /// Returns the observed `(minimum, maximum)` recorded under `id`.
-    pub(crate) fn range(&self, id: RangeId) -> (i64, i64) {
-        (self.values[id.0], self.values[id.0 + 1])
-    }
-
-    /// Returns the smallest per-row valid-token count recorded under `id`.
-    pub(crate) fn min_row_count(&self, id: RowCountId) -> i64 {
-        self.values[id.0]
-    }
-
-    /// Lists each row's valid columns `c_0 < … < c_{n-1}` of the mask recorded under `id`.
-    ///
-    /// A zero-width mask yields `B` empty rows.
-    pub(crate) fn valid_columns(&self, id: MaskId) -> Vec<Vec<usize>> {
-        let flags = self.values[id.slot..id.slot + id.batch * id.sequence]
-            .iter()
-            .map(|&flag| flag != 0)
-            .collect::<Vec<_>>();
-        plan::row_valid_columns(Some(&flags), id.batch, id.sequence)
-    }
-
     /// Converts the maximum recorded under `id` into the context extent `max + 1`.
     ///
     /// # Errors
@@ -221,8 +136,8 @@ impl Readout {
         })
     }
 
-    /// Evaluates one registered predicate against the host values.
-    fn evaluate(&self, check: &Check<'_>) -> Result<()> {
+    /// Builds the error of a registered predicate that the host values violate.
+    fn failure(&self, check: &Check<'_>) -> Error {
         match *check {
             Check::Range {
                 name,
@@ -231,23 +146,13 @@ impl Readout {
                 slot,
             } => {
                 let (minimum, maximum) = self.range(RangeId(slot));
-                if plan::range_within(minimum, maximum, limit) {
-                    Ok(())
-                } else {
-                    Err(range_error(name, quantity, limit, minimum, maximum))
-                }
+                range_error(name, quantity, limit, minimum, maximum)
             }
-            Check::NonEmptyRows { name, slot } => {
-                if self.min_row_count(RowCountId(slot)) > 0 {
-                    Ok(())
-                } else {
-                    Err(Error::shape(
-                        name,
-                        "at least one valid token in every row",
-                        "a fully masked row",
-                    ))
-                }
-            }
+            Check::NonEmptyRows { name, .. } => Error::shape(
+                name,
+                "at least one valid token in every row",
+                "a fully masked row",
+            ),
         }
     }
 }
@@ -322,20 +227,14 @@ pub(crate) fn ensure_same_device<D: PartialEq>(
     if actual == expected {
         Ok(())
     } else {
-        Err(Error::BackendCapability(format!(
-            "{name} and {owner} are on different devices"
-        )))
+        Err(device_error(name, owner))
     }
 }
 
 /// Rejects an empty `[batch, sequence]` extent before embedding or reductions.
 pub(crate) fn ensure_nonempty(batch: usize, sequence: usize, name: &str) -> Result<()> {
-    if batch == 0 || sequence == 0 {
-        return Err(Error::shape(
-            name,
-            "non-empty [batch, sequence]",
-            format!("[{batch}, {sequence}]"),
-        ));
+    if layout::empty_grid(batch, sequence) {
+        return Err(empty_grid_error(batch, sequence, name));
     }
     Ok(())
 }
@@ -347,14 +246,33 @@ pub(crate) fn ensure_grid(
     sequence: usize,
     name: &str,
 ) -> Result<()> {
-    if actual != [batch, sequence] {
-        return Err(Error::shape(
-            name,
-            format!("[{batch}, {sequence}]"),
-            format!("{actual:?}"),
-        ));
+    if !layout::same_grid(actual, batch, sequence) {
+        return Err(grid_error(actual, batch, sequence, name));
     }
     Ok(())
+}
+
+/// Builds the shared error for a tensor on another device than its owner.
+pub(super) fn device_error(name: &str, owner: &str) -> Error {
+    Error::BackendCapability(format!("{name} and {owner} are on different devices"))
+}
+
+/// Builds the shared error for a `[batch, sequence]` extent without a cell.
+pub(super) fn empty_grid_error(batch: usize, sequence: usize, name: &str) -> Error {
+    Error::shape(
+        name,
+        "non-empty [batch, sequence]",
+        format!("[{batch}, {sequence}]"),
+    )
+}
+
+/// Builds the shared error for a tensor that does not match the token grid.
+pub(super) fn grid_error(actual: [usize; 2], batch: usize, sequence: usize, name: &str) -> Error {
+    Error::shape(
+        name,
+        format!("[{batch}, {sequence}]"),
+        format!("{actual:?}"),
+    )
 }
 
 #[cfg(test)]

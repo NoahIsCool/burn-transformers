@@ -18,7 +18,10 @@
 //! number of tensors, so the bound proves nothing when one is configured and
 //! the check is skipped.
 
+mod offer;
+
 use super::{CheckpointError, CheckpointManifest, LoadOptions, Result};
+use offer::offered_sources;
 
 /// Rejects a checkpoint that cannot provide `required` distinct source tensors.
 ///
@@ -39,10 +42,8 @@ pub(crate) fn require_source_tensors(
     if !options.allow_missing.is_empty() {
         return Ok(());
     }
-    let available = manifest
-        .tensors
-        .len()
-        .saturating_add(manifest.index_aliases.len());
+    // Verified: comparing with this count decides exactly like comparing with the true sum.
+    let available = offered_sources(manifest.tensors.len(), manifest.index_aliases.len());
     tensor_budget(required, available)
 }
 

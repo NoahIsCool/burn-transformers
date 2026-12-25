@@ -23,11 +23,11 @@ use burn::tensor::{Tensor, backend::Backend};
 
 use super::{
     PointValidity, Site,
+    block::{GrowingAxis, donor_range, pass_block},
     capture::{Geometry, Part, Placement, Saved, Span},
     entry::{Action, Entry, range_text},
     pass::AxisView,
-    selection::{ResolvedSlice, selection_ranges},
-    window::{OPEN_END, close_range, split_axis, window_part},
+    window::split_axis,
 };
 use crate::{Error, Result, layout};
 
@@ -162,16 +162,19 @@ impl<B: Backend> Frame<'_, B> {
 
     /// Returns the axes of a selection that grow with the sequence.
     ///
-    /// Each comes with the selected columns and the column of the activation's
-    /// first index there. A single pass holds complete axes, so none grows.
-    fn growing<'e>(&self, entry: &'e Entry<'_, B>) -> Vec<(usize, &'e Range<usize>, usize)> {
+    /// A single pass holds complete axes, so none grows.
+    fn growing(&self, entry: &Entry<'_, B>) -> Vec<GrowingAxis> {
         if !self.sequence {
             return Vec::new();
         }
-        let tokens = entry
-            .token
-            .map(|token| (token, &entry.columns, self.offset));
-        let keys = entry.key.map(|key| (key, &entry.keys, 0));
+        let axis = |dimension, selected: &Range<usize>, first| GrowingAxis {
+            dimension,
+            selected: selected.clone(),
+            first,
+        };
+        let tokens = entry.token;
+        let tokens = tokens.map(|token| axis(token, &entry.columns, self.offset));
+        let keys = entry.key.map(|key| axis(key, &entry.keys, 0));
         tokens.into_iter().chain(keys).collect()
     }
 
@@ -188,45 +191,14 @@ impl<B: Backend> Frame<'_, B> {
         entry: &Entry<'_, B>,
         shape: [usize; D],
     ) -> Result<Selected<D>> {
-        let extent = |dimension: usize| shape.get(dimension).copied().unwrap_or(0);
-        let growing = self.growing(entry);
-        let slices = entry
-            .resolved
-            .iter()
-            .map(|slice| {
-                let dimension = slice.dimension;
-                let grows = growing.iter().any(|(growing, ..)| *growing == dimension);
-                ResolvedSlice {
-                    dimension,
-                    occurrences: slice.occurrences,
-                    range: if grows {
-                        0..extent(dimension)
-                    } else {
-                        close_range(&slice.range, extent(dimension))
-                    },
-                }
-            })
-            .collect::<Vec<_>>();
-        let ranges = selection_ranges(&shape, &slices)
+        let block = pass_block(&shape, &entry.resolved, &self.growing(entry))
             .map_err(|index| outside_activation(entry, index, &shape))?;
-        let mut ranges: [Range<usize>; D] = ranges.try_into().map_err(|_| {
+        let ranges: [Range<usize>; D] = block.ranges.try_into().map_err(|_| {
             Error::intervention(
                 &entry.point.name,
                 "selection rank differs from the activation",
             )
         })?;
-        let mut extents = ranges
-            .iter()
-            .map(ExactSizeIterator::len)
-            .collect::<Vec<_>>();
-        let mut present = true;
-        for (dimension, selected, first) in growing {
-            extents[dimension] = 0;
-            match window_part(selected, first, extent(dimension)) {
-                Some(part) => ranges[dimension] = part,
-                None => present = false,
-            }
-        }
         let first = if entry.token.is_some() {
             self.offset
         } else {
@@ -241,13 +213,10 @@ impl<B: Backend> Frame<'_, B> {
             columns,
         };
         Ok(Selected {
-            extents,
-            block: present.then(|| Block {
-                whole: ranges
-                    .iter()
-                    .zip(&shape)
-                    .all(|(range, extent)| *range == (0..*extent)),
+            extents: block.extents,
+            block: block.present.then_some(Block {
                 ranges,
+                whole: block.whole,
                 site,
             }),
         })
@@ -315,19 +284,19 @@ impl<B: Backend> Frame<'_, B> {
         if donor.shape.len() != D {
             return Ok(part);
         }
-        for (dimension, selected, first) in self.growing(entry) {
-            let held = &block.ranges[dimension];
-            let wanted = first + held.start - selected.start..first + held.end - selected.start;
+        for axis in self.growing(entry) {
+            let dimension = axis.dimension;
             let [outer, extent, inner] = split_axis(&part.shape, dimension)
                 .ok_or_else(|| Error::intervention(&entry.point.name, "donor shape overflows"))?;
-            let complete = selected.end == OPEN_END || extent == selected.end - selected.start;
-            if !complete || wanted.end > extent {
-                let axis = entry.point.axes[dimension];
+            let held = &block.ranges[dimension];
+            let (wanted, supplied) = donor_range(&axis.selected, axis.first, held, extent);
+            if !supplied {
                 return Err(Error::intervention(
                     &entry.point.name,
                     format!(
-                        "the replacement has extent {extent} on its {axis:?} axis, but this pass needs its {wanted:?}, and the whole selection is {}",
-                        range_text(selected)
+                        "the replacement has extent {extent} on its {:?} axis, but this pass needs its {wanted:?}, and the whole selection is {}",
+                        entry.point.axes[dimension],
+                        range_text(&axis.selected)
                     ),
                 ));
             }

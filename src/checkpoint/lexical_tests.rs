@@ -301,3 +301,37 @@ fn equal_at_matches_only_in_bounds_windows() {
         }
     }
 }
+
+/// Artifact keys are checked for being empty, then reserved, then too long.
+#[test]
+fn artifact_keys_report_their_first_broken_rule() {
+    let reserved = b"__manifest__";
+    let violation = |name: &[u8], limit| tensor_name_violation(name, reserved, limit);
+    assert_eq!(violation(b"q.weight", 8), None);
+    assert_eq!(violation(b"q.weight", 7), Some(NameViolation::TooLong));
+    assert_eq!(violation(b"", 0), Some(NameViolation::Empty));
+    // The reserved key is named even when it is also too long.
+    assert_eq!(violation(reserved, 3), Some(NameViolation::Reserved));
+    for near_miss in [&b"__manifest_"[..], b"__manifest__x", b"x__manifest__"] {
+        assert_eq!(violation(near_miss, 64), None);
+    }
+    // An empty reserved key never shadows the rule for empty names.
+    assert_eq!(
+        tensor_name_violation(b"", b"", 1),
+        Some(NameViolation::Empty)
+    );
+}
+
+proptest! {
+    /// Byte equality and prefix tests agree with the standard library's.
+    #[test]
+    fn byte_comparisons_match_the_standard_library(
+        first in proptest::collection::vec(0_u8..3, 0..6),
+        second in proptest::collection::vec(0_u8..3, 0..6),
+    ) {
+        prop_assert_eq!(equals(&first, &second), first == second);
+        prop_assert_eq!(starts_with(&first, &second), first.starts_with(&second));
+        prop_assert!(equals(&first, &first) && starts_with(&first, &first));
+        prop_assert_eq!(comes_before(&first, &second), first < second);
+    }
+}

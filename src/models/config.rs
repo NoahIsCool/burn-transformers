@@ -12,10 +12,15 @@
 //! the surrounding config fields ([`RopeContext`]) into the executable
 //! [`crate::position::RopeConfig`], so every family shares one precedence policy.
 //!
-//! The integer verdicts behind these checks (multimodal RoPE sections, head
-//! divisibility, token-ID ranges, the trained context and its precedence, and
-//! the lexer of the legacy `Infinity` normalization) live in the private
-//! `plan` module, which Verus verifies in place through `verus/config.rs`.
+//! The integer verdicts behind these checks live in two private modules, which
+//! Verus verifies in place through `verus/config.rs`: `geometry` decides
+//! whether a decoder's declared extents, their matrices, and the length of its
+//! checkpoint contract are usable, and `plan` holds the rules for single
+//! fields (multimodal RoPE sections, head divisibility, token-ID ranges, the
+//! trained context and its precedence, and the lexer of the legacy `Infinity`
+//! normalization). The private `rules` module of [`rope`] decides which rule a
+//! RoPE mapping violates first, and `defaults` resolves the extents that a
+//! document leaves out; the latter is verified through `verus/llama.rs`.
 //!
 //! Counts read from an untrusted `config.json` are bounded before anything
 //! proportional to them is allocated, so that no family describes a
@@ -27,6 +32,8 @@
 //! The private `local` module reads the `config.json` of a model folder for
 //! every loader.
 
+mod defaults;
+mod geometry;
 pub(crate) mod local;
 mod plan;
 pub mod rope;
@@ -38,13 +45,21 @@ use serde::de::value::{MapAccessDeserializer, MapDeserializer};
 use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub(crate) use defaults::{ExtentDefaults, ModelExtents, StatedExtents, resolve_extents};
+use geometry::{
+    GeometryFault, InventoryFault, MatrixFault, geometry_fault, inventory_fault, matrix_fault,
+};
 use plan::{
     CountFault, DivisibilityFault, INFINITY_TOKEN_LENGTH, MropeSectionFault, TokenIdFault,
-    count_fault, divisibility_fault, infinity_token_starts, mrope_section_fault,
-    original_context_fits, token_id_fault,
+    count_fault, divisibility_fault, infinity_token_starts, token_id_fault,
 };
 pub(crate) use plan::{MoeInventory, moe_inventory};
+use rope::rules::{
+    Disagreement, FactorTable, OnConflict, ParameterFacts, ParameterFault, Scalar, resolve_sources,
+    rotary_width,
+};
 
+pub use rope::rules::RopeType;
 pub use rope::{
     DEFAULT_ROPE_THETA, DynamicNtkContext, MropeHandling, PartialRotary, RopeContext,
     RopeParameterSet, RopeParametersByLayerType, SoftmaxMscale, UnusedRopeFields,
@@ -383,37 +398,6 @@ impl TokenIds {
     }
 }
 
-/// Rotary-position-embedding algorithm encoded by Hugging Face configs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum RopeType {
-    /// Original geometric-frequency RoPE.
-    #[default]
-    #[serde(rename = "default")]
-    Default,
-    /// Uniform frequency scaling.
-    #[serde(rename = "linear")]
-    Linear,
-    /// Dynamic NTK scaling.
-    ///
-    /// It rescales only passes longer than the trained context; the built-in
-    /// families refuse such positions, so for them it is inert (see the
-    /// [`rope`] module documentation).
-    #[serde(rename = "dynamic")]
-    Dynamic,
-    /// YaRN interpolation/extrapolation.
-    #[serde(rename = "yarn")]
-    Yarn,
-    /// Phi-style per-frequency long-context scaling.
-    #[serde(rename = "longrope")]
-    LongRope,
-    /// Llama 3 low/high-frequency interpolation.
-    #[serde(rename = "llama3")]
-    Llama3,
-    /// Context-proportional RoPE used by newer experimental checkpoints.
-    #[serde(rename = "proportional")]
-    Proportional,
-}
-
 /// Superset of RoPE fields used by the supported model families.
 ///
 /// Deserialization accepts the current `rope_type` key, the legacy `type` key,
@@ -650,22 +634,38 @@ impl TryFrom<RopeParametersMapping> for RopeParameters {
 ///
 /// Either key alone is authoritative, equal keys are accepted, absent keys mean
 /// [`RopeType::Default`], and disagreeing keys are an error naming both values.
+/// The choice is the Verus-verified [`resolve_sources`].
 fn resolve_rope_type(
     current: Option<RopeType>,
     legacy: Option<RopeType>,
 ) -> Result<RopeType, String> {
-    match (current, legacy) {
-        (Some(current), Some(legacy)) if current != legacy => Err(format!(
+    match resolve_sources(current, legacy, current == legacy, OnConflict::Report) {
+        Ok(stated) => Ok(stated.unwrap_or_default()),
+        Err(Disagreement { first, second }) => Err(format!(
             "rope_type \"{}\" conflicts with legacy type \"{}\"; a re-saved config must carry one algorithm",
-            current.as_str(),
-            legacy.as_str()
+            first.as_str(),
+            second.as_str()
         )),
-        (current, legacy) => Ok(current.or(legacy).unwrap_or_default()),
     }
 }
 
 impl RopeParameters {
     /// Validates RoPE dimensions and the fields required by each scaling variant.
+    ///
+    /// The Verus-verified `rotary_width` decides which rule is violated
+    /// first. An accepted mapping rotates an even number of at least two
+    /// channels that fits the head, and multimodal sections, when present,
+    /// cover them. LongRoPE has one factor per rotated pair in both tables, and
+    /// YaRN, LongRoPE, and Llama 3 have a trained context in
+    /// `1..=max_position_embeddings`.
+    ///
+    /// This is a range check, not the translation: fields that the algorithm
+    /// never reads and sources that disagree are reported by
+    /// [`Self::to_rope_config`].
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ConfigError`] at the field to repair.
     pub fn validate_for(
         &self,
         architecture: &'static str,
@@ -673,195 +673,173 @@ impl RopeParameters {
         max_position_embeddings: usize,
         fallback_theta: Option<f64>,
     ) -> Result<(), ConfigError> {
-        nonzero(architecture, "head_dim", head_dim)?;
         let theta = self.rope_theta.or(fallback_theta).unwrap_or(10_000.0);
-        // A base below one makes `theta^(-2i/d)` grow with `i` and can
-        // overflow the `f32` frequency table (`RopeConfig::new` agrees).
-        if !(theta.is_finite() && theta >= 1.0) {
-            return Err(ConfigError::new(
-                architecture,
-                "rope_theta",
-                "must be finite and at least one",
-            ));
-        }
-
-        let factor = self.partial_rotary_factor.unwrap_or(1.0);
-        let proportional = self.rope_type == RopeType::Proportional;
-        if proportional {
-            // Proportional RoPE reads the factor as the fraction of pairs that
-            // keep a nonzero frequency; zero (every pair unrotated) is valid,
-            // as in Transformers 5.8.0 and `ProportionalRopeScaling`.
-            if !(factor.is_finite() && (0.0..=1.0).contains(&factor)) {
-                return Err(ConfigError::new(
-                    architecture,
-                    "partial_rotary_factor",
-                    "must be finite and in [0, 1] for proportional RoPE",
-                ));
-            }
-        } else if !(factor.is_finite() && 0.0 < factor && factor <= 1.0) {
-            return Err(ConfigError::new(
-                architecture,
-                "partial_rotary_factor",
-                "must be finite and in (0, 1]",
-            ));
-        }
-        let rotary_width = if proportional {
-            // Proportional RoPE rotates the whole head in split-half pairs and
-            // reads the factor only as the fraction of leading pairs that keep
-            // a nonzero frequency, `floor(factor * head_dim / 2)`, so the
-            // product need not be an integral channel count.
-            if !head_dim.is_multiple_of(2) {
-                return Err(ConfigError::new(
-                    architecture,
-                    "head_dim",
-                    "proportional RoPE rotates whole-head channel pairs, so head_dim must be even",
-                ));
-            }
-            head_dim
-        } else {
-            let rotary_width = head_dim as f64 * factor;
-            let rounded_rotary_width = rotary_width.round();
-            if (rotary_width - rounded_rotary_width).abs() > 1e-9 || rotary_width < 2.0 {
-                return Err(ConfigError::new(
-                    architecture,
-                    rotary_width_field(rotary_width, head_dim),
-                    "head_dim * factor must be an integer of at least two channels",
-                ));
-            }
-            rounded_rotary_width as usize
+        let partial = self.partial_rotary_factor.unwrap_or(1.0);
+        // Proportional RoPE reads the factor as the fraction of pairs that
+        // keep a nonzero frequency; zero (every pair unrotated) is valid, as
+        // in Transformers 5.8.0 and `ProportionalRopeScaling`.
+        let smallest_partial =
+            partial > 0.0 || (partial == 0.0 && self.rope_type == RopeType::Proportional);
+        // YaRN specifies each correction bound independently and uses 32/1
+        // when a side is absent. Resolving those defaults here reports a
+        // malformed one-sided override now rather than at model startup.
+        let fast = self.beta_fast.unwrap_or(32.0);
+        let slow = self.beta_slow.unwrap_or(1.0);
+        let is_positive = |value: f64| value.is_finite() && value > 0.0;
+        let is_extension = |value: f64| value.is_finite() && value >= 1.0;
+        let facts = ParameterFacts {
+            head_dim,
+            max_position_embeddings,
+            rope_type: self.rope_type,
+            // A base below one makes `theta^(-2i/d)` grow with `i` and can
+            // overflow the `f32` frequency table (`RopeConfig::new` agrees).
+            theta: is_extension(theta),
+            partial_factor: partial.is_finite() && smallest_partial && partial <= 1.0,
+            selected: rotated_channels(head_dim, partial),
+            sections: self.mrope_section.as_deref(),
+            factor: Scalar::checked(self.factor, is_extension),
+            original: self.original_max_position_embeddings,
+            beta_fast: is_positive(fast),
+            beta_slow: is_positive(slow),
+            beta_order: fast >= slow,
+            short_table: FactorTable::checked(self.short_factor.as_deref()),
+            long_table: FactorTable::checked(self.long_factor.as_deref()),
+            low_band: Scalar::checked(self.low_freq_factor, is_positive),
+            high_band: Scalar::checked(self.high_freq_factor, is_positive),
+            band_order: match (self.low_freq_factor, self.high_freq_factor) {
+                (Some(low), Some(high)) => high > low,
+                _ => false,
+            },
         };
-        if !rotary_width.is_multiple_of(2) {
-            return Err(ConfigError::new(
-                architecture,
-                rotary_width_field(rotary_width as f64, head_dim),
-                "RoPE rotates channel pairs, so the effective width must be even",
-            ));
-        }
+        rotary_width(facts).map(drop).map_err(|fault| {
+            // Proportional RoPE and a factor of one rotate the whole head.
+            let whole = self.rope_type == RopeType::Proportional || partial == 1.0;
+            let (field, reason) = self.parameter_fault(fault, whole);
+            ConfigError::new(architecture, field, reason)
+        })
+    }
 
-        if let Some(sections) = &self.mrope_section {
-            match mrope_section_fault(sections, rotary_width) {
-                Some(MropeSectionFault::EmptyOrZero) => {
-                    return Err(ConfigError::new(
-                        architecture,
-                        "mrope_section",
-                        "sections must be non-empty and contain only positive widths",
-                    ));
-                }
-                Some(MropeSectionFault::WidthMismatch) => {
-                    return Err(ConfigError::new(
-                        architecture,
-                        "mrope_section",
-                        "twice the complex-pair section sum must equal the rotary width",
-                    ));
-                }
-                None => {}
+    /// Returns the field to repair and the reason for a violated rule.
+    ///
+    /// `whole` says that the mapping rotates the whole head, which is then
+    /// repaired through `head_dim`, matching the shared translator.
+    fn parameter_fault(&self, fault: ParameterFault, whole: bool) -> (&'static str, String) {
+        /// Reason for a value that must be positive.
+        const POSITIVE: &str = "must be finite and greater than zero";
+        /// Reason for an absent value of an extrapolating algorithm.
+        const REQUIRED: &str = "is required by the selected scaling algorithm";
+        /// Reason for a rotated width that leaves one channel without a partner.
+        const EVEN: &str = "RoPE rotates channel pairs, so the effective width must be even";
+        let proportional = self.rope_type == RopeType::Proportional;
+        let (field, reason) = match fault {
+            ParameterFault::ZeroHead => ("head_dim", "must be nonzero"),
+            ParameterFault::Theta => ("rope_theta", "must be finite and at least one"),
+            ParameterFault::PartialFactor if proportional => (
+                "partial_rotary_factor",
+                "must be finite and in [0, 1] for proportional RoPE",
+            ),
+            ParameterFault::PartialFactor => {
+                ("partial_rotary_factor", "must be finite and in (0, 1]")
             }
-        }
-
-        match self.rope_type {
-            RopeType::Default => {}
-            RopeType::Linear | RopeType::Dynamic => {
-                scaling_factor(architecture, self.factor)?;
+            ParameterFault::Selection => (
+                if whole {
+                    "head_dim"
+                } else {
+                    "partial_rotary_factor"
+                },
+                "head_dim * factor must be an integer of at least two channels",
+            ),
+            ParameterFault::OddHead if proportional => (
+                "head_dim",
+                "proportional RoPE rotates whole-head channel pairs, so head_dim must be even",
+            ),
+            ParameterFault::OddHead => ("head_dim", EVEN),
+            ParameterFault::OddPrefix => ("partial_rotary_factor", EVEN),
+            ParameterFault::Sections(MropeSectionFault::EmptyOrZero) => (
+                "mrope_section",
+                "sections must be non-empty and contain only positive widths",
+            ),
+            ParameterFault::Sections(MropeSectionFault::WidthMismatch) => (
+                "mrope_section",
+                "twice the complex-pair section sum must equal the rotary width",
+            ),
+            ParameterFault::MissingFactor => ("rope.factor", REQUIRED),
+            ParameterFault::Factor => ("rope.factor", "must be finite and at least one"),
+            ParameterFault::MissingOriginal => ("rope.original_max_position_embeddings", REQUIRED),
+            ParameterFault::Original => (
+                "rope.original_max_position_embeddings",
+                "must be nonzero and no larger than max_position_embeddings",
+            ),
+            ParameterFault::BetaFast => ("beta_fast", POSITIVE),
+            ParameterFault::BetaSlow => ("beta_slow", POSITIVE),
+            ParameterFault::BetaOrder => ("beta_fast", "must be at least beta_slow"),
+            ParameterFault::MissingShortTable => ("short_factor", "is required for longrope"),
+            ParameterFault::MissingLongTable => ("long_factor", "is required for longrope"),
+            ParameterFault::ShortTable { pairs } => return ("short_factor", table_reason(pairs)),
+            ParameterFault::LongTable { pairs } => return ("long_factor", table_reason(pairs)),
+            ParameterFault::MissingLowBand => ("low_freq_factor", "is required for llama3 RoPE"),
+            ParameterFault::MissingHighBand => ("high_freq_factor", "is required for llama3 RoPE"),
+            ParameterFault::LowBand => ("low_freq_factor", POSITIVE),
+            ParameterFault::HighBand => ("high_freq_factor", POSITIVE),
+            ParameterFault::BandOrder => {
+                ("high_freq_factor", "must be greater than low_freq_factor")
             }
-            // Transformers 5.8.0 defaults the proportional position divisor to one.
-            RopeType::Proportional => {
-                if self.factor.is_some() {
-                    scaling_factor(architecture, self.factor)?;
-                }
-            }
-            RopeType::Yarn => {
-                scaling_factor(architecture, self.factor)?;
-                original_context(architecture, self, max_position_embeddings)?;
-                // YaRN specifies each correction bound independently and uses
-                // 32/1 when a side is absent. Resolve those defaults before
-                // validation so malformed one-sided overrides fail during
-                // architecture validation rather than delayed model startup.
-                let fast = self.beta_fast.unwrap_or(32.0);
-                let slow = self.beta_slow.unwrap_or(1.0);
-                positive_finite(architecture, "beta_fast", fast)?;
-                positive_finite(architecture, "beta_slow", slow)?;
-                if fast < slow {
-                    return Err(ConfigError::new(
-                        architecture,
-                        "beta_fast",
-                        "must be at least beta_slow",
-                    ));
-                }
-            }
-            RopeType::LongRope => {
-                original_context(architecture, self, max_position_embeddings)?;
-                let expected = rotary_width / 2;
-                for (field, values) in [
-                    ("short_factor", self.short_factor.as_ref()),
-                    ("long_factor", self.long_factor.as_ref()),
-                ] {
-                    let values = values.ok_or_else(|| {
-                        ConfigError::new(architecture, field, "is required for longrope")
-                    })?;
-                    // Factors divide `f32` frequencies, so each must round to an
-                    // `f32` that keeps every angle `p * omega / r` finite (see
-                    // `LongRopeScaling::MIN_FACTOR`).
-                    let minimum = crate::position::LongRopeScaling::MIN_FACTOR;
-                    if values.len() != expected
-                        || values.iter().any(|&value| {
-                            let rounded = value as f32;
-                            !(rounded.is_finite() && rounded >= minimum)
-                        })
-                    {
-                        return Err(ConfigError::new(
-                            architecture,
-                            field,
-                            format!(
-                                "must contain {expected} factors that round to f32 values in {minimum:e}..={:e} (2^-64 to f32::MAX)",
-                                f32::MAX
-                            ),
-                        ));
-                    }
-                }
-            }
-            RopeType::Llama3 => {
-                scaling_factor(architecture, self.factor)?;
-                original_context(architecture, self, max_position_embeddings)?;
-                let low = self.low_freq_factor.ok_or_else(|| {
-                    ConfigError::new(
-                        architecture,
-                        "low_freq_factor",
-                        "is required for llama3 RoPE",
-                    )
-                })?;
-                let high = self.high_freq_factor.ok_or_else(|| {
-                    ConfigError::new(
-                        architecture,
-                        "high_freq_factor",
-                        "is required for llama3 RoPE",
-                    )
-                })?;
-                positive_finite(architecture, "low_freq_factor", low)?;
-                positive_finite(architecture, "high_freq_factor", high)?;
-                if high <= low {
-                    return Err(ConfigError::new(
-                        architecture,
-                        "high_freq_factor",
-                        "must be greater than low_freq_factor",
-                    ));
-                }
-            }
-        }
-        Ok(())
+        };
+        (field, reason.to_owned())
     }
 }
 
-/// Names the field to repair when the rotary width `head_dim * partial_rotary_factor` is invalid.
+/// Returns the channels that `factor` rotates in a head of `head_dim` channels.
 ///
-/// `rotary_width` is the exact product. A whole-head rotation (the product
-/// equals `head_dim`, so the factor is one) is repaired through `head_dim`,
-/// matching the shared translator's mapping of `RopeConfigError`; anything
-/// else, including a non-integral product, through `partial_rotary_factor`.
-fn rotary_width_field(rotary_width: f64, head_dim: usize) -> &'static str {
-    if rotary_width == head_dim as f64 {
-        "head_dim"
-    } else {
-        "partial_rotary_factor"
+/// The product must be an integer up to `1e-9` and at least two. A factor of
+/// one selects the head's own width: `f64` holds every integer only up to
+/// `2^53`, so multiplying would round a wider head and could accept an odd one.
+fn rotated_channels(head_dim: usize, factor: f64) -> Option<usize> {
+    if factor == 1.0 {
+        return Some(head_dim);
+    }
+    let product = head_dim as f64 * factor;
+    let rounded = product.round();
+    ((product - rounded).abs() <= 1e-9 && product >= 2.0).then_some(rounded as usize)
+}
+
+/// Words why a LongRoPE table does not serve `pairs` rotated pairs.
+fn table_reason(pairs: usize) -> String {
+    format!(
+        "must contain {pairs} factors that round to f32 values in {:e}..={:e} (2^-64 to f32::MAX)",
+        crate::position::LongRopeScaling::MIN_FACTOR,
+        f32::MAX
+    )
+}
+
+impl Scalar {
+    /// Judges an optional floating-point field by `accepts`.
+    fn checked(value: Option<f64>, accepts: impl Fn(f64) -> bool) -> Self {
+        match value {
+            None => Self::Absent,
+            Some(value) if accepts(value) => Self::Accepted,
+            Some(_) => Self::Rejected,
+        }
+    }
+}
+
+impl FactorTable {
+    /// Measures an optional LongRoPE table.
+    ///
+    /// Factors divide `f32` frequencies, so each must round to an `f32` that
+    /// keeps every angle `p * omega / r` finite (see
+    /// [`LongRopeScaling::MIN_FACTOR`](crate::position::LongRopeScaling::MIN_FACTOR)).
+    fn checked(table: Option<&[f64]>) -> Self {
+        match table {
+            None => Self::Absent,
+            Some(factors) => Self::Present {
+                entries: factors.len(),
+                representable: factors.iter().all(|&factor| {
+                    let rounded = factor as f32;
+                    rounded.is_finite() && rounded >= crate::position::LongRopeScaling::MIN_FACTOR
+                }),
+            },
+        }
     }
 }
 
@@ -917,10 +895,11 @@ pub const MAX_CHECKPOINT_TENSORS: usize = 10_000_000;
 /// Measured for every family by the configuration tests
 /// (`every_dense_contract_fits_the_artifact_limit_at_the_layer_bound`):
 /// Llama-family layouts list 9 tensors per layer (16 with every projection
-/// bias), Gemma 11 to 13, GPT-NeoX and Muse 12, GPT-2 16, gpt-oss 17, T5 23
-/// (one encoder and one decoder layer), and Qwen3.5 up to 25 (one decoder
-/// and one multi-token-prediction layer). Thirty-two leaves headroom for new
-/// optional tensors; the test fails if a contract outgrows it.
+/// bias), Gemma 11 to 13, GPT-NeoX and Muse 12 (Muse 16 with projection
+/// biases), GPT-2 16, gpt-oss 17, T5 23 (one encoder and one decoder layer),
+/// and Qwen3.5 up to 25 (one decoder and one multi-token-prediction layer; 30
+/// with projection biases). Thirty-two leaves headroom for new optional
+/// tensors; the test fails if a contract outgrows it.
 const MAX_TENSORS_PER_LAYER: usize = 32;
 
 /// The largest accepted layer count of one stack, `2^18` (262,144).
@@ -982,19 +961,140 @@ pub(crate) fn expert_count(
     bounded_count(architecture, field, value, MAX_EXPERTS, "experts")
 }
 
+/// The extents of one decoder, checked together before anything is sized by them.
+///
+/// The verdict is the Verus-verified `geometry_fault`. After
+/// [`Self::validate`] succeeds, every listed extent is positive, the depth is
+/// at most [`MAX_LAYERS`] and the expert count at most [`MAX_EXPERTS`], so a
+/// table with one entry per layer or expert is bounded, and each key/value
+/// head serves the same positive number of query heads.
+pub(crate) struct DecoderGeometry<'a> {
+    /// Sizes that must be positive, with their serialized names, in check order.
+    pub(crate) extents: &'a [(&'static str, usize)],
+    /// `num_hidden_layers`.
+    pub(crate) layers: usize,
+    /// `num_local_experts`, for a decoder that routes to experts.
+    pub(crate) experts: Option<usize>,
+    /// `num_attention_heads`.
+    pub(crate) query_heads: usize,
+    /// `num_key_value_heads`, which must divide the query heads.
+    pub(crate) key_value_heads: usize,
+}
+
+impl DecoderGeometry<'_> {
+    /// Rejects extents that cannot describe a decoder, naming the first offending field.
+    ///
+    /// The order is: the first zero extent, the layer bound, the expert bound,
+    /// and the head grouping (query heads before key/value heads).
+    pub(crate) fn validate(&self, architecture: &'static str) -> Result<(), ConfigError> {
+        let values = self
+            .extents
+            .iter()
+            .map(|&(_, value)| value)
+            .collect::<Vec<_>>();
+        let fault = geometry_fault(
+            &values,
+            self.layers,
+            MAX_LAYERS,
+            self.experts,
+            MAX_EXPERTS,
+            self.query_heads,
+            self.key_value_heads,
+        );
+        match fault {
+            None => Ok(()),
+            Some(GeometryFault::Zero { index }) => Err(ConfigError::new(
+                architecture,
+                self.extents[index].0,
+                "must be nonzero",
+            )),
+            Some(GeometryFault::Layers(fault)) => Err(count_error(
+                architecture,
+                "num_hidden_layers",
+                self.layers,
+                MAX_LAYERS,
+                "layers",
+                fault,
+            )),
+            Some(GeometryFault::Experts { count, fault }) => Err(count_error(
+                architecture,
+                "num_local_experts",
+                count,
+                MAX_EXPERTS,
+                "experts",
+                fault,
+            )),
+            Some(GeometryFault::Heads(fault)) => Err(divisibility_error(
+                architecture,
+                "num_attention_heads",
+                "num_key_value_heads",
+                fault,
+            )),
+        }
+    }
+}
+
+/// Reads each serialized `layer_types` entry as its sliding flag, `None` for an unknown name.
+///
+/// Transformers names two kinds of decoder layer: `sliding_attention`, whose
+/// queries see a window of the newest keys, and `full_attention`, whose queries
+/// see every earlier key. What follows from the flags, and which fault comes
+/// first, is decided by the families' Verus-verified schedule rules.
+pub(crate) fn sliding_layer_flags(types: &[String]) -> Vec<Option<bool>> {
+    types
+        .iter()
+        .map(|kind| match kind.as_str() {
+            "sliding_attention" => Some(true),
+            "full_attention" => Some(false),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Validates that the embedding table and the feed-forward projections can be formed.
+///
+/// The verdict is the Verus-verified `matrix_fault`: `vocab_size · hidden_size`
+/// and `hidden_size · intermediate_size` must both fit `usize`. The attention
+/// projections are checked by the shared attention configuration.
+pub(crate) fn decoder_matrices(
+    architecture: &'static str,
+    vocab_size: usize,
+    hidden_size: usize,
+    intermediate_size: usize,
+) -> Result<(), ConfigError> {
+    match matrix_fault(vocab_size, hidden_size, intermediate_size) {
+        None => Ok(()),
+        Some(MatrixFault::Embedding) => Err(ConfigError::new(
+            architecture,
+            "vocab_size",
+            format!(
+                "the embedding matrix of {vocab_size} rows and {hidden_size} columns has more elements than usize counts"
+            ),
+        )),
+        Some(MatrixFault::FeedForward) => Err(ConfigError::new(
+            architecture,
+            "intermediate_size",
+            format!(
+                "a feed-forward matrix of {hidden_size} by {intermediate_size} has more elements than usize counts"
+            ),
+        )),
+    }
+}
+
 /// Validates the size of a complete checkpoint contract.
 ///
 /// `count` is the exact number of tensors the family's contract lists, or
 /// `None` when that number overflows `usize`; either way an inventory beyond
 /// [`MAX_CHECKPOINT_TENSORS`] is reported at `field`, the count that drives it.
+/// The verdict is the Verus-verified `inventory_fault`.
 pub(crate) fn checkpoint_tensor_count(
     architecture: &'static str,
     field: &'static str,
     count: Option<usize>,
 ) -> Result<(), ConfigError> {
-    match count {
-        Some(count) if count <= MAX_CHECKPOINT_TENSORS => Ok(()),
-        Some(count) => Err(ConfigError::new(
+    match inventory_fault(count, MAX_CHECKPOINT_TENSORS) {
+        None => Ok(()),
+        Some(InventoryFault::AboveMaximum { count }) => Err(ConfigError::new(
             architecture,
             field,
             format!(
@@ -1002,7 +1102,7 @@ pub(crate) fn checkpoint_tensor_count(
                  {MAX_CHECKPOINT_TENSORS}-tensor artifact limit"
             ),
         )),
-        None => Err(ConfigError::new(
+        Some(InventoryFault::Overflow) => Err(ConfigError::new(
             architecture,
             field,
             format!(
@@ -1026,12 +1126,34 @@ fn bounded_count(
 ) -> Result<(), ConfigError> {
     match count_fault(value, maximum) {
         None => Ok(()),
-        Some(CountFault::Zero) => Err(ConfigError::new(architecture, field, "must be nonzero")),
-        Some(CountFault::AboveMaximum) => Err(ConfigError::new(
+        Some(fault) => Err(count_error(
+            architecture,
+            field,
+            value,
+            maximum,
+            unit,
+            fault,
+        )),
+    }
+}
+
+/// Words a rejected bounded count, in units of `unit` (`layers`, `experts`).
+fn count_error(
+    architecture: &'static str,
+    field: &'static str,
+    value: usize,
+    maximum: usize,
+    unit: &str,
+    fault: CountFault,
+) -> ConfigError {
+    match fault {
+        // The message matches `nonzero`.
+        CountFault::Zero => ConfigError::new(architecture, field, "must be nonzero"),
+        CountFault::AboveMaximum => ConfigError::new(
             architecture,
             field,
             format!("{value} exceeds the supported maximum of {maximum} {unit}"),
-        )),
+        ),
     }
 }
 
@@ -1082,22 +1204,35 @@ pub(crate) fn divisible(
 ) -> Result<(), ConfigError> {
     match divisibility_fault(numerator, denominator) {
         None => Ok(()),
-        // The verified fault names the zero count; the message matches `nonzero`.
-        Some(DivisibilityFault::ZeroNumerator) => Err(ConfigError::new(
+        Some(fault) => Err(divisibility_error(
             architecture,
             numerator_field,
-            "must be nonzero",
-        )),
-        Some(DivisibilityFault::ZeroDenominator) => Err(ConfigError::new(
-            architecture,
             denominator_field,
-            "must be nonzero",
+            fault,
         )),
-        Some(DivisibilityFault::Indivisible) => Err(ConfigError::new(
+    }
+}
+
+/// Words a rejected grouping of `numerator_field` by `denominator_field`.
+fn divisibility_error(
+    architecture: &'static str,
+    numerator_field: &'static str,
+    denominator_field: &'static str,
+    fault: DivisibilityFault,
+) -> ConfigError {
+    match fault {
+        // The verified fault names the zero count; the message matches `nonzero`.
+        DivisibilityFault::ZeroNumerator => {
+            ConfigError::new(architecture, numerator_field, "must be nonzero")
+        }
+        DivisibilityFault::ZeroDenominator => {
+            ConfigError::new(architecture, denominator_field, "must be nonzero")
+        }
+        DivisibilityFault::Indivisible => ConfigError::new(
             architecture,
             numerator_field,
             format!("must be divisible by {denominator_field}"),
-        )),
+        ),
     }
 }
 
@@ -1148,50 +1283,6 @@ pub(crate) fn model_type(
             "model_type",
             format!("expected one of {allowed:?}, found {actual:?}"),
         ))
-    }
-}
-
-/// Validates the scale shared by linear, dynamic, proportional, and YaRN RoPE.
-fn scaling_factor(architecture: &'static str, factor: Option<f64>) -> Result<(), ConfigError> {
-    let factor = factor.ok_or_else(|| {
-        ConfigError::new(
-            architecture,
-            "rope.factor",
-            "is required by the selected scaling algorithm",
-        )
-    })?;
-    if factor.is_finite() && factor >= 1.0 {
-        Ok(())
-    } else {
-        Err(ConfigError::new(
-            architecture,
-            "rope.factor",
-            "must be finite and at least one",
-        ))
-    }
-}
-
-/// Validates the unscaled context length used by extrapolating RoPE variants.
-fn original_context(
-    architecture: &'static str,
-    rope: &RopeParameters,
-    max_position_embeddings: usize,
-) -> Result<(), ConfigError> {
-    let original = rope.original_max_position_embeddings.ok_or_else(|| {
-        ConfigError::new(
-            architecture,
-            "rope.original_max_position_embeddings",
-            "is required by the selected scaling algorithm",
-        )
-    })?;
-    if !original_context_fits(original, max_position_embeddings) {
-        Err(ConfigError::new(
-            architecture,
-            "rope.original_max_position_embeddings",
-            "must be nonzero and no larger than max_position_embeddings",
-        ))
-    } else {
-        Ok(())
     }
 }
 

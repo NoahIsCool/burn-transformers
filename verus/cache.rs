@@ -2,29 +2,36 @@
 //!
 //! Verifies, in place, the specifications attached to:
 //!
+//! * `src/cache/config.rs`: a cache configuration exists exactly for positive
+//!   sequence counts and capacities (`checked_config`) and a window with
+//!   `0 < window <= capacity` (`with_sliding_window`, a type invariant); the
+//!   first violated rule is reported, and the accessors return what was set.
 //! * `src/cache/ring.rs`: standard and mirrored ring write and read planning
-//!   (`plan_ring_write_slots`, `mirrored_write_slots`, `ring_read_slots`,
-//!   `mirrored_read_slots`, and their splitters `write_segments` and
-//!   `read_segments`), staging plans (`staged_transaction_slots`),
-//!   sliding-window starts (`sliding_window_start`, exactly
-//!   `max(0, length - window)`), and staged-commit planning
-//!   (`commit_prefix_slots`), including the slot invariant
-//!   `slot(p) = p mod capacity` for every token written, mirrored, or read
-//!   (`lemma_slot_after_offset` handles the single wrap). Writes keep exactly
-//!   the newest `min(n, capacity)` tokens; mirrored writes and staged commits
-//!   cover exactly the retained suffix; reads partition the retained window in
-//!   chronological order; and every planner fails exactly when its overflow or
-//!   bound condition holds.
+//!   (`plan_ring_write`, `plan_mirrored_ring_write`, `plan_ring_read`,
+//!   `plan_mirrored_ring_read`, their cores over plain integers, and the
+//!   splitters `write_segments` and `read_segments`), staging plans
+//!   (`plan_staged_ring_transaction`), sliding-window ranges
+//!   (`sliding_window_range`, exactly `[max(0, length - window), length)`), and
+//!   staged-commit planning (`StagedRingTransactionPlan::commit_prefix`),
+//!   including the slot invariant `slot(p) = p mod capacity` for every token
+//!   written, mirrored, or read (`lemma_slot_after_offset` handles the single
+//!   wrap). Writes keep exactly the newest `min(n, capacity)` tokens; mirrored
+//!   writes and staged commits cover exactly the retained suffix; reads
+//!   partition the retained window in chronological order, in one slice unless
+//!   it crosses the ring's end; staging offsets always begin at zero (a type
+//!   invariant); and every planner fails exactly when its overflow or bound
+//!   condition holds.
 //! * `src/cache/lengths.rs`: the length ledger behind every decode state and
-//!   speculative transaction. Each transition (`advanced`, `begun`,
-//!   `committed_prefix`, `rolled_back`, `truncated`, `reordered`, `reset`)
-//!   preserves `committed <= working <= capacity`, computes its documented
-//!   formula without overflow, and is rejected exactly when its rule is
-//!   violated. Every rejection, from a free validator (`advanced_lengths`,
-//!   `validate_rewind`, `committed_prefix_lengths`, `reordered_lengths`) or a
-//!   ledger transition, names the first offending row with its exact operands
-//!   or the blocking transaction state. Constructors (`empty_ledger`,
-//!   `ledger_from_lengths`, `zero_lengths`, `copy_lengths`), proposal lengths
+//!   speculative transaction. `committed <= working <= capacity` is a type
+//!   invariant, so it holds for every ledger that exists. Each transition
+//!   (`advanced`, `begun`, `committed_prefix`, `rolled_back`, `truncated`,
+//!   `reordered`, `reset`) computes its documented formula without overflow
+//!   and is rejected exactly when its rule is violated. Every rejection, from a
+//!   free validator (`advanced_lengths`, `validate_rewind`,
+//!   `committed_prefix_lengths`, `reordered_lengths`) or a ledger transition,
+//!   names the first offending row with its exact operands or the blocking
+//!   transaction state. Constructors (`empty_ledger`, `ledger_from_lengths`,
+//!   `zero_lengths`, `copy_lengths`), accessors, proposal lengths
 //!   (`proposal_lengths`, `proposal`, `proposals`), remaining capacities
 //!   (`remaining`), per-row transitions (`length_transitions`), and appended
 //!   ranges (`appended_range`, `[min(previous, current), current)`) are exact.
@@ -36,9 +43,29 @@
 //!   read into committed and staged parts (`ring_working_window`); and the
 //!   absolute position held by each ring slot in a batched slot-order read
 //!   (`ring_slot_position`, the newest `p < length` with `p mod W == slot`).
+//!   On token level: executing a write plan appends exactly its inputs to the
+//!   row's history (`lemma_append_extends_the_history`), and executing a read
+//!   plan returns the newest `min(L, window)` tokens in order
+//!   (`lemma_read_returns_the_newest_tokens`), also for doubled rings; a safe
+//!   rewind leaves the shorter history and an unsafe one would show a dropped
+//!   token; proposals written straight into a full ring would destroy a visible
+//!   token; and a speculative read joins history and proposals.
+//! * `src/cache/transaction/lifecycle.rs`: `check_finishing_mark` accepts a
+//!   mark exactly if the active transaction issued it and its baseline still
+//!   equals the committed lengths, and reports a missing transaction first; an
+//!   issued mark stays valid until its transaction ends
+//!   (`lemma_issued_marks_stay_valid`). A model of a whole bank (rings, token
+//!   histories, and staged proposals per row) agrees with the ledger when it is
+//!   created and after every append, begin, proposal, commit, rollback, safe
+//!   truncation, reorder, and reset (`lemma_*_keeps_agreement`), hence after
+//!   every sequence of them (`lemma_every_sequence_keeps_agreement`). Each row
+//!   therefore reads its own accepted tokens and nothing else
+//!   (`lemma_agreeing_banks_read_their_history`,
+//!   `lemma_agreeing_banks_read_their_proposals`).
 //! * `src/cache/rows.rs`: `row_runs` (with `run_end`) groups batch rows into
-//!   runs that share one tensor assignment; runs are ordered, disjoint, carry
-//!   their rows' parameters, and cover exactly the rows with new tokens.
+//!   runs that share one tensor assignment; runs are ordered, disjoint, as
+//!   long as possible, carry their rows' parameters, and cover exactly the rows
+//!   with new tokens.
 //! * `src/cache/tensor/plan.rs`: integer planning shared by the tensor
 //!   caches. Allocation scalar counts (`tensor_elements`, `repeated_elements`)
 //!   are exact running products checked against overflow, the portable `i32`
@@ -119,9 +146,9 @@
 //!   (`set_positions`) are exact.
 //!
 //! Not proved here: the unannotated code that calls these cores. That is the
-//! capacity and retention validation in `src/cache/config.rs`, allocation
-//! identities (`identity.rs`), the length and transaction facades
-//! (`state.rs`, `transaction.rs`), the allocation geometry checks
+//! allocation identities of marks and states (`transaction.rs`,
+//! `identity.rs`), the length and transaction facades that publish a planned
+//! ledger (`state.rs`, `transaction.rs`), the allocation geometry checks
 //! (`tensor/allocation.rs`), and the Burn tensor storage of the native-KV,
 //! latent, and recurrent caches with its device gathers, scatters, slices,
 //! and masks (`tensor.rs`, `tensor/kv.rs`, `tensor/kv/batch.rs`,
@@ -134,6 +161,8 @@
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 #![allow(unused)]
 
+#[path = "../src/cache/config.rs"]
+pub mod config;
 #[path = "../src/cache/lengths.rs"]
 pub mod lengths;
 #[path = "../src/cache/retention.rs"]
@@ -142,6 +171,8 @@ pub mod retention;
 pub mod ring;
 #[path = "../src/cache/rows.rs"]
 pub mod rows;
+#[path = "../src/cache/transaction/lifecycle.rs"]
+pub mod lifecycle;
 #[path = "../src/cache/tensor/plan.rs"]
 pub mod tensor_plan;
 #[path = "../src/cache/tensor/recurrent/plan.rs"]

@@ -13,9 +13,10 @@
 //! # Verified behavior
 //!
 //! `verus/cache.rs` proves that the runs are non-empty, ordered, and
-//! disjoint, that every row in a run carries the run's parameters, and that
-//! the runs cover exactly the rows with `n_b > 0`; rows with no new tokens are
-//! never written.
+//! disjoint, that every row in a run carries the run's parameters, that no run
+//! could be longer (so equal neighbours never cost a second assignment), and
+//! that the runs cover exactly the rows with `n_b > 0`; rows with no new tokens
+//! are never written.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -44,7 +45,22 @@ pub(crate) open spec fn covered(runs: Seq<RowRun>, row: int) -> bool {
     exists|i: int| 0 <= i < runs.len() && runs[i].first_row <= row < #[trigger] runs[i].end_row
 }
 
-/// Run `run` is non-empty, inside the batch, and every row carries its parameters.
+/// Row `row`, if the batch has it, needs a different assignment than row `first_row`.
+pub(crate) open spec fn breaks_run(
+    starts: Seq<usize>,
+    columns: Seq<usize>,
+    counts: Seq<usize>,
+    first_row: int,
+    row: int,
+) -> bool {
+    row < counts.len() ==> {
+        ||| starts[row] != starts[first_row]
+        ||| columns[row] != columns[first_row]
+        ||| counts[row] != counts[first_row]
+    }
+}
+
+/// Run `run` is non-empty and maximal, inside the batch, and every row carries its parameters.
 pub(crate) open spec fn consistent(
     run: RowRun,
     starts: Seq<usize>,
@@ -56,6 +72,7 @@ pub(crate) open spec fn consistent(
     &&& forall|row: int| run.first_row <= row < run.end_row ==> #[trigger] starts[row] == run.start
     &&& forall|row: int| run.first_row <= row < run.end_row ==> #[trigger] columns[row] == run.column
     &&& forall|row: int| run.first_row <= row < run.end_row ==> #[trigger] counts[row] == run.count
+    &&& breaks_run(starts, columns, counts, run.first_row as int, run.end_row as int)
 }
 
 } // verus!
@@ -72,6 +89,7 @@ pub(crate) open spec fn consistent(
         forall|r: int| first_row <= r < end ==> #[trigger] starts[r] == starts[first_row as int],
         forall|r: int| first_row <= r < end ==> #[trigger] columns[r] == columns[first_row as int],
         forall|r: int| first_row <= r < end ==> #[trigger] counts[r] == counts[first_row as int],
+        breaks_run(starts@, columns@, counts@, first_row as int, end as int),
 ))]
 fn run_end(starts: &[usize], columns: &[usize], counts: &[usize], first_row: usize) -> usize {
     let mut end = first_row + 1;

@@ -64,10 +64,13 @@
 //! `rotary / 2` complex pairs and leaves a `head - rotary` suffix) and
 //! otherwise reports the first failed check; [`check_scaling_width`] adds
 //! exactly the width each scaling policy requires (dynamic NTK above two,
-//! LongRoPE one factor per pair, proportional RoPE the whole head); and
-//! [`validate_original_context`] accepts exactly a non-zero trained context.
-//! Floating-point validation (theta, factors, amplitudes, betas) is covered by
-//! the unit tests.
+//! LongRoPE one factor per pair, proportional RoPE the whole head);
+//! [`validate_original_context`] accepts exactly a non-zero trained context; and
+//! every context up to [`RopeScaling::cached_context_limit`] uses the trained
+//! frequencies, while every longer one selects others (a stretched base or the
+//! long table), so a cache that stays within the limit never has to rotate its
+//! keys again. Floating-point validation (theta, factors, amplitudes, betas) is
+//! covered by the unit tests.
 
 use core::fmt;
 
@@ -86,6 +89,7 @@ const DEFAULT_YARN_BETA_SLOW: f64 = 1.0;
 /// Linear scaling evaluates the original rotary frequencies at
 /// `position / factor`. A factor of one is the identity; larger factors stretch
 /// the trained position interval over a longer context.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LinearRopeScaling {
     /// Finite position divisor, at least one.
@@ -116,6 +120,7 @@ impl LinearRopeScaling {
 /// Dynamic NTK scaling increases the RoPE base after the sequence exceeds its
 /// trained context. Its exponent contains `dimension / (dimension - 2)`, so
 /// [`RopeConfig`] additionally rejects rotary dimensions of two or less.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DynamicNtkScaling {
     /// Finite context-extension multiplier, at least one.
@@ -123,6 +128,18 @@ pub struct DynamicNtkScaling {
     /// Positive trained context length before dynamic base scaling begins.
     original_max_position_embeddings: usize,
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+impl DynamicNtkScaling {
+    /// Trained context up to which the base stays unchanged, for specifications.
+    pub closed spec fn trained_context(self) -> usize {
+        self.original_max_position_embeddings
+    }
+}
+
+} // verus!
 
 impl DynamicNtkScaling {
     /// Creates dynamic-NTK scaling parameters.
@@ -150,6 +167,11 @@ impl DynamicNtkScaling {
     }
 
     /// Returns the maximum position used during pretraining.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(context =>
+        ensures
+            context == self.trained_context(),
+    ))]
     #[must_use]
     pub const fn original_max_position_embeddings(self) -> usize {
         self.original_max_position_embeddings
@@ -178,6 +200,7 @@ impl DynamicNtkScaling {
 /// `low = high`, the reference moves `high` up by `0.001`, and so does this
 /// crate: every index up to `low` keeps its frequency, and every later index is
 /// interpolated.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct YarnConfig {
     /// Finite requested context-extension multiplier, at least one.
@@ -331,14 +354,16 @@ impl YarnConfig {
 ///
 /// The LongRoPE variant stores its factor tables inline so that this enum and
 /// [`RopeConfig`] remain `Copy`; see [`LongRopeScaling`].
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(not(verus_keep_ghost), derive(Default))]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(
     clippy::large_enum_variant,
     reason = "RopeConfig is Copy and passed by value per layer; boxing LongRoPE tables would remove Copy"
 )]
 pub enum RopeScaling {
     /// Uses the checkpoint's original positions and frequency base.
-    #[default]
+    #[cfg_attr(not(verus_keep_ghost), default)]
     None,
     /// Divides absolute positions by a constant extension factor.
     Linear(
@@ -372,12 +397,65 @@ pub enum RopeScaling {
     ),
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+impl RopeScaling {
+    /// Trained context of a policy whose frequencies depend on the evaluated context.
+    pub open(crate) spec fn trained_context(self) -> Option<usize> {
+        match self {
+            RopeScaling::DynamicNtk(dynamic) => Some(dynamic.trained_context()),
+            RopeScaling::LongRope(long) => Some(long.trained_context()),
+            _ => None,
+        }
+    }
+
+    /// What the frequencies depend on besides the policy's parameters.
+    ///
+    /// `None` is the trained regime. Beyond the trained context, dynamic NTK
+    /// stretches its base with every further position, while LongRoPE has one
+    /// other table for all longer contexts.
+    pub open(crate) spec fn frequency_regime(self, evaluated_context: usize) -> Option<usize> {
+        match self {
+            RopeScaling::DynamicNtk(dynamic) => if evaluated_context > dynamic.trained_context() {
+                Some(evaluated_context)
+            } else {
+                None
+            },
+            RopeScaling::LongRope(long) => if evaluated_context > long.trained_context() {
+                Some(usize::MAX)
+            } else {
+                None
+            },
+            _ => None,
+        }
+    }
+
+    /// The width that this policy requires of a rotary prefix.
+    pub open(crate) spec fn width_fits(self, head_dimension: usize, rotary_dimension: usize) -> bool {
+        match self {
+            RopeScaling::DynamicNtk(_) => rotary_dimension > 2,
+            RopeScaling::LongRope(long) => long.pairs() == rotary_dimension / 2,
+            RopeScaling::Proportional(_) => rotary_dimension == head_dimension,
+            _ => true,
+        }
+    }
+}
+
+} // verus!
+
 impl RopeScaling {
     /// Returns whether frequencies depend on the evaluated context.
     ///
     /// Only dynamic NTK and LongRoPE do. For every other policy any non-zero
     /// `evaluated_context` yields identical tables, so callers can skip
     /// computing the largest position (often a device-to-host read).
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(dependent =>
+        ensures
+            dependent == self.trained_context() is Some,
+            !dependent ==> forall|context: usize| #[trigger] self.frequency_regime(context) is None,
+    ))]
     #[must_use]
     pub const fn is_context_dependent(&self) -> bool {
         matches!(self, Self::DynamicNtk(_) | Self::LongRope(_))
@@ -390,6 +468,24 @@ impl RopeScaling {
     /// those frequencies once the context exceeds its original training length,
     /// so a cache must not be extended past this limit without re-rotating
     /// keys. `None` means the policy never invalidates cached keys.
+    ///
+    /// Verified: contexts up to the limit all use the trained frequencies, every
+    /// longer context selects others (dynamic NTK a stretched base, LongRoPE the
+    /// long table), and without a limit every context uses the trained ones.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(limit =>
+        ensures
+            limit == self.trained_context(),
+            match limit {
+                Some(limit) => {
+                    &&& forall|context: usize| context <= limit
+                        ==> #[trigger] self.frequency_regime(context) is None
+                    &&& forall|context: usize| context > limit
+                        ==> #[trigger] self.frequency_regime(context) is Some
+                },
+                None => forall|context: usize| #[trigger] self.frequency_regime(context) is None,
+            },
+    ))]
     #[must_use]
     pub const fn cached_context_limit(&self) -> Option<usize> {
         match self {
@@ -403,7 +499,28 @@ impl RopeScaling {
         }
     }
 
+    /// Returns whether an evaluated context leaves the frequencies of the trained context.
+    ///
+    /// Verified: true exactly beyond [`Self::cached_context_limit`].
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(changed =>
+        ensures
+            changed == self.frequency_regime(evaluated_context) is Some,
+    ))]
+    pub(super) const fn leaves_trained_context(&self, evaluated_context: usize) -> bool {
+        match self.cached_context_limit() {
+            Some(limit) => evaluated_context > limit,
+            None => false,
+        }
+    }
+
     /// Returns the integer width requirement this policy adds to the rotary dimension.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(rule =>
+        ensures
+            forall|head: usize, rotary: usize| #[trigger] width_rule_holds(rule, head, rotary)
+                <==> self.width_fits(head, rotary),
+    ))]
     const fn width_rule(&self) -> ScalingWidthRule {
         match self {
             Self::DynamicNtk(_) => ScalingWidthRule::DynamicNtk,
@@ -696,6 +813,25 @@ enum ScalingWidthRule {
     FullHead,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// A rotary width of a head satisfies a policy's rule.
+spec fn width_rule_holds(
+    rule: ScalingWidthRule,
+    head_dimension: usize,
+    rotary_dimension: usize,
+) -> bool {
+    match rule {
+        ScalingWidthRule::Unconstrained => true,
+        ScalingWidthRule::DynamicNtk => rotary_dimension > 2,
+        ScalingWidthRule::LongRope { factor_count } => factor_count == rotary_dimension / 2,
+        ScalingWidthRule::FullHead => rotary_dimension == head_dimension,
+    }
+}
+
+} // verus!
+
 /// Checks the width requirement of a scaling policy after [`validate_dimensions`].
 ///
 /// Verified: `Ok` exactly when the rule holds (no requirement, `rotary > 2`,
@@ -705,12 +841,7 @@ enum ScalingWidthRule {
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     ensures
         match result {
-            Ok(()) => match rule {
-                ScalingWidthRule::Unconstrained => true,
-                ScalingWidthRule::DynamicNtk => rotary_dimension > 2,
-                ScalingWidthRule::LongRope { factor_count } => factor_count == rotary_dimension / 2,
-                ScalingWidthRule::FullHead => rotary_dimension == head_dimension,
-            },
+            Ok(()) => width_rule_holds(rule, head_dimension, rotary_dimension),
             Err(RopeConfigError::DynamicNtkDimensionTooSmall { rotary_dimension: rotary }) => {
                 &&& rule == ScalingWidthRule::DynamicNtk
                 &&& rotary_dimension <= 2

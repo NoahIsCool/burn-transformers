@@ -109,17 +109,32 @@
 //! compile until it is either resolved for every algorithm or listed as an
 //! algorithm-specific field.
 //!
+//! Which of two stated values wins, which fields are read, and which unread one
+//! is reported first are decided by the private `rules` module, and the trained
+//! context by `plan`; Verus verifies both in place through `verus/config.rs`.
+//! This module supplies the serialized values, orders the other checks, does
+//! the floating-point arithmetic, and words the errors.
+//!
 //! All arithmetic is host `f64`; the position module rounds frequencies to
 //! `f32` once. Formulas follow Transformers 5.2.0 `modeling_rope_utils.py`
 //! (proportional RoPE: 5.8.0) and DeepSeek-V2-Lite `modeling_deepseek.py` at
 //! revision `604d5664dddd88a0433dbae533b7fe9472482de0`.
+
+pub(super) mod rules;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::plan::{OriginalContextFault, resolve_original_context};
+use self::rules::{
+    AlgorithmField, AmplitudeField, AmplitudeFields, AmplitudeSource, Disagreement, FIELD_COUNT,
+    HeadRotation, MagnitudeKey, MappingShape, MropeField, OnConflict, YarnTruncation,
+    conflicting_original, corrects_softmax, first_unread_field, first_unread_mrope_field,
+    head_rotation, mapping_shape, resolve_sources, yarn_amplitude_source, yarn_truncation,
+};
+pub use self::rules::{SoftmaxMscale, YarnMscaleConvention};
+use super::plan::{OriginalContextFault, original_context_fits, resolve_original_context};
 use super::{RopeParameters, RopeType};
 use crate::position::{
     DynamicNtkScaling, LinearRopeScaling, Llama3RopeScaling, LongRopeScaling,
@@ -150,44 +165,6 @@ pub fn yarn_mscale(scale: f64, multiplier: f64) -> f64 {
 // ---------------------------------------------------------------------------
 // Translation options.
 // ---------------------------------------------------------------------------
-
-/// How YaRN derives its cosine/sine amplitude from `mscale` fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum YarnMscaleConvention {
-    /// Transformers `_compute_yarn_parameters`: explicit `attention_factor`,
-    /// else `m(f, mscale) / m(f, mscale_all_dim)` when both are nonzero, else
-    /// `m(f, 1)`. A `mscale` this rule would not read is an unused field, and
-    /// so is a `mscale_all_dim` that neither this rule nor a declared
-    /// [`SoftmaxMscale::MscaleAllDimSquared`] correction reads.
-    #[default]
-    HuggingFace,
-    /// DeepSeek's reference `DeepseekV2YarnRotaryEmbedding`:
-    /// `m(f, mscale ?? 1) / m(f, mscale_all_dim ?? 0)` whenever either key is
-    /// present. That reference has no `attention_factor`, so supplying it
-    /// together with a `mscale` key is an unused field.
-    DeepSeekReference,
-}
-
-/// Whether the family's attention multiplies its softmax scale by `m(f, mscale_all_dim)^2`.
-///
-/// This is an attention-side convention, but it decides whether
-/// `mscale_all_dim` is a read field, so the translator needs it to keep the
-/// unused-field policy exact. See the module's softmax-correction section.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SoftmaxMscale {
-    /// The softmax scale is the plain `1/sqrt(d_qk)`, as in every Transformers
-    /// family except `deepseek_v3` (5.2's `deepseek_v2` included).
-    /// `mscale_all_dim` is then read only where the YaRN amplitude reads it, and
-    /// [`RopeParameters::softmax_scale_multiplier`] is always one.
-    #[default]
-    Unscaled,
-    /// DeepSeek's reference attention and Transformers' `deepseek_v3`: for
-    /// every non-default `rope_type` with a nonzero `mscale_all_dim`, the
-    /// softmax scale is multiplied by `m(f, mscale_all_dim)^2`. The translator
-    /// then treats `mscale_all_dim` as read by every scaled algorithm and
-    /// validates the multiplier, which requires an explicit `factor`.
-    MscaleAllDimSquared,
-}
 
 /// Which trained context `L` dynamic NTK compares the evaluated context against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -521,41 +498,9 @@ impl Scope<'_> {
     }
 }
 
-/// Fields of [`RopeParameters`] that only some algorithms read.
-///
-/// `rope_type`, `rope_theta`, and `partial_rotary_factor` apply to every
-/// algorithm and are resolved separately.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AlgorithmField {
-    /// `factor`.
-    Factor,
-    /// `original_max_position_embeddings`.
-    OriginalMaxPositionEmbeddings,
-    /// `attention_factor`.
-    AttentionFactor,
-    /// `beta_fast`.
-    BetaFast,
-    /// `beta_slow`.
-    BetaSlow,
-    /// `mscale`.
-    Mscale,
-    /// `mscale_all_dim`.
-    MscaleAllDim,
-    /// `truncate`.
-    Truncate,
-    /// `short_factor`.
-    ShortFactor,
-    /// `long_factor`.
-    LongFactor,
-    /// `low_freq_factor`.
-    LowFreqFactor,
-    /// `high_freq_factor`.
-    HighFreqFactor,
-}
-
 impl AlgorithmField {
     /// Every algorithm-specific field, in serialized-schema order.
-    const ALL: [Self; 12] = [
+    const ALL: [Self; FIELD_COUNT] = [
         Self::Factor,
         Self::OriginalMaxPositionEmbeddings,
         Self::AttentionFactor,
@@ -630,78 +575,59 @@ impl AlgorithmField {
             Self::HighFreqFactor => high_freq_factor.is_some(),
         }
     }
-
-    /// Returns whether `rope_type` may read this field (Transformers' required and optional keys).
-    ///
-    /// `softmax` adds `mscale_all_dim` to every scaled algorithm when the
-    /// family's softmax scale reads it. YaRN's `mscale`/`mscale_all_dim` are
-    /// read only in some combinations; `yarn_amplitude` rejects the others.
-    const fn is_read_by(self, rope_type: RopeType, softmax: SoftmaxMscale) -> bool {
-        if matches!(self, Self::MscaleAllDim)
-            && matches!(softmax, SoftmaxMscale::MscaleAllDimSquared)
-            && !matches!(rope_type, RopeType::Default)
-        {
-            return true;
-        }
-        match rope_type {
-            RopeType::Default => false,
-            RopeType::Linear | RopeType::Proportional => matches!(self, Self::Factor),
-            // `original_max_position_embeddings` is checked against the
-            // dynamic-NTK context rule separately.
-            RopeType::Dynamic => matches!(self, Self::Factor | Self::OriginalMaxPositionEmbeddings),
-            RopeType::Yarn => matches!(
-                self,
-                Self::Factor
-                    | Self::OriginalMaxPositionEmbeddings
-                    | Self::AttentionFactor
-                    | Self::BetaFast
-                    | Self::BetaSlow
-                    | Self::Mscale
-                    | Self::MscaleAllDim
-                    | Self::Truncate
-            ),
-            RopeType::LongRope => matches!(
-                self,
-                Self::Factor
-                    | Self::OriginalMaxPositionEmbeddings
-                    | Self::AttentionFactor
-                    | Self::ShortFactor
-                    | Self::LongFactor
-            ),
-            RopeType::Llama3 => matches!(
-                self,
-                Self::Factor
-                    | Self::OriginalMaxPositionEmbeddings
-                    | Self::LowFreqFactor
-                    | Self::HighFreqFactor
-            ),
-        }
-    }
 }
 
 /// Resolves a value that may be serialized both nested and at the top level.
 ///
 /// Equal values or a single source are accepted. Disagreeing values are an
-/// error under [`UnusedRopeFields::Reject`]; under `Ignore`, `nested_wins`
-/// selects Transformers' choice for that field.
+/// error under [`UnusedRopeFields::Reject`]; under `Ignore`, `ignored` selects
+/// Transformers' choice for that field. The choice is the Verus-verified
+/// [`resolve_sources`].
 fn resolve_duplicate<T: PartialEq + Copy + std::fmt::Display>(
     scope: &Scope<'_>,
     field: &str,
     nested: Option<T>,
     top_level: Option<T>,
-    nested_wins: bool,
+    ignored: OnConflict,
 ) -> Result<Option<T>> {
-    match (nested, top_level) {
-        (Some(nested), Some(top_level)) if nested != top_level => {
-            scope.unused(
+    let on_conflict = match scope.context.unused_fields {
+        UnusedRopeFields::Reject => OnConflict::Report,
+        UnusedRopeFields::Ignore => ignored,
+    };
+    resolve_sources(nested, top_level, nested == top_level, on_conflict).map_err(
+        |Disagreement { first, second }| {
+            scope.unused_error(
                 field,
-                &format!(
-                    "rope_parameters value {nested} disagrees with top-level value {top_level}"
-                ),
-            )?;
-            Ok(Some(if nested_wins { nested } else { top_level }))
-        }
-        (nested, top_level) => Ok(nested.or(top_level)),
+                &format!("rope_parameters value {first} disagrees with top-level value {second}"),
+            )
+        },
+    )
+}
+
+/// Returns how a mapping states one of YaRN's magnitude keys.
+fn magnitude_key(value: Option<f64>) -> MagnitudeKey {
+    match value {
+        None => MagnitudeKey::Absent,
+        Some(0.0) => MagnitudeKey::Zero,
+        Some(_) => MagnitudeKey::Nonzero,
+    }
+}
+
+/// Returns the channels that `factor` rotates in a head of `head_dim > 0` channels.
+///
+/// A factor of one selects the head's own width. Multiplying instead would
+/// round a width above `2^53`, where `f64` no longer holds every integer, and
+/// so accept an odd one.
+fn selected_channels(head_dim: usize, factor: f64) -> std::result::Result<usize, RopeConfigError> {
+    if factor != 1.0 {
+        return rotary_dimension_from_partial_factor(head_dim, factor);
+    }
+    if head_dim.is_multiple_of(2) {
+        Ok(head_dim)
+    } else {
+        Err(RopeConfigError::OddRotaryDimension {
+            rotary_dimension: head_dim,
+        })
     }
 }
 
@@ -769,14 +695,15 @@ impl RopeParameters {
 
 /// Computes [`RopeParameters::softmax_scale_multiplier`] with errors at `scope`.
 fn softmax_scale_multiplier(parameters: &RopeParameters, scope: &Scope<'_>) -> Result<f64> {
-    if scope.context.softmax_mscale == SoftmaxMscale::Unscaled
-        || parameters.rope_type == RopeType::Default
-    {
-        return Ok(1.0);
-    }
     // The references test `if mscale_all_dim:`, so an absent or zero value
     // leaves the softmax scale unchanged.
-    let Some(multiplier) = parameters.mscale_all_dim.filter(|value| *value != 0.0) else {
+    let Some(multiplier) = parameters.mscale_all_dim.filter(|_| {
+        corrects_softmax(
+            scope.context.softmax_mscale,
+            parameters.rope_type,
+            magnitude_key(parameters.mscale_all_dim),
+        )
+    }) else {
         return Ok(1.0);
     };
     let factor = parameters.factor.ok_or_else(|| {
@@ -837,26 +764,9 @@ fn translate(parameters: &RopeParameters, scope: &Scope<'_>) -> Result<RopeConfi
         return Err(scope.context_error("max_position_embeddings", "must be nonzero"));
     }
     let rope_type = parameters.rope_type;
-    for field in AlgorithmField::ALL {
-        if field.is_present(parameters) && !field.is_read_by(rope_type, context.softmax_mscale) {
-            scope.unused(
-                field.name(),
-                &format!("is not read by {} RoPE", rope_type.as_str()),
-            )?;
-        }
-    }
-    if context.mrope == MropeHandling::Reject {
-        for (field, present) in [
-            ("mrope_section", parameters.mrope_section.is_some()),
-            ("mrope_interleaved", parameters.mrope_interleaved.is_some()),
-        ] {
-            if present {
-                scope.unused(
-                    field,
-                    "describes multimodal position axes the caller does not consume (see MropeHandling)",
-                )?;
-            }
-        }
+    // Transformers ignores every unread field, so `Ignore` needs no search.
+    if context.unused_fields == UnusedRopeFields::Reject {
+        reject_unread_fields(parameters, scope)?;
     }
 
     let theta = match context.layer_rope_theta {
@@ -866,7 +776,7 @@ fn translate(parameters: &RopeParameters, scope: &Scope<'_>) -> Result<RopeConfi
             "rope_theta",
             parameters.rope_theta,
             context.rope_theta,
-            true,
+            OnConflict::KeepFirst,
         )?
         .unwrap_or(context.default_rope_theta),
     };
@@ -875,7 +785,7 @@ fn translate(parameters: &RopeParameters, scope: &Scope<'_>) -> Result<RopeConfi
         "partial_rotary_factor",
         parameters.partial_rotary_factor,
         context.partial_rotary_factor,
-        false,
+        OnConflict::KeepSecond,
     )?
     .unwrap_or(1.0);
     // Only algorithms with a trained context read the original length, so its
@@ -911,21 +821,27 @@ fn translate(parameters: &RopeParameters, scope: &Scope<'_>) -> Result<RopeConfi
         })
     };
 
-    let rotary_dimension = if rope_type == RopeType::Proportional {
-        // Proportional RoPE always spans the head; `partial` is its pair fraction.
-        context.head_dim
-    } else if context.partial_rotary == PartialRotary::FullHeadOnly && partial != 1.0 {
-        scope.unused(
-            "partial_rotary_factor",
-            &format!(
-                "is {partial}, but {} attention rotates whole heads",
-                context.architecture
-            ),
-        )?;
-        context.head_dim
-    } else {
-        rotary_dimension_from_partial_factor(context.head_dim, partial)
-            .map_err(|error| scope.rope_error(error))?
+    let rotation = head_rotation(
+        rope_type,
+        context.partial_rotary == PartialRotary::FullHeadOnly,
+        partial == 1.0,
+    );
+    let rotary_dimension = match rotation {
+        HeadRotation::Whole { unread_factor } => {
+            if unread_factor {
+                scope.unused(
+                    "partial_rotary_factor",
+                    &format!(
+                        "is {partial}, but {} attention rotates whole heads",
+                        context.architecture
+                    ),
+                )?;
+            }
+            context.head_dim
+        }
+        HeadRotation::Selected => {
+            selected_channels(context.head_dim, partial).map_err(|error| scope.rope_error(error))?
+        }
     };
 
     let scaling = match rope_type {
@@ -941,9 +857,10 @@ fn translate(parameters: &RopeParameters, scope: &Scope<'_>) -> Result<RopeConfi
                 DynamicNtkContext::MaxPositionEmbeddings => {
                     // A top-level original context is a config attribute (Phi-3
                     // always has one), so only the nested key counts as unused.
-                    if let Some(original) = parameters.original_max_position_embeddings
-                        && original != context.max_position_embeddings
-                    {
+                    if let Some(original) = conflicting_original(
+                        parameters.original_max_position_embeddings,
+                        context.max_position_embeddings,
+                    ) {
                         scope.unused(
                             "original_max_position_embeddings",
                             &format!(
@@ -973,7 +890,7 @@ fn translate(parameters: &RopeParameters, scope: &Scope<'_>) -> Result<RopeConfi
             // Phi-3 omits `factor` and extends `max_position_embeddings` instead.
             let factor = match parameters.factor {
                 Some(factor) => factor,
-                None if original > context.max_position_embeddings => {
+                None if !original_context_fits(original, context.max_position_embeddings) => {
                     return Err(scope.error(
                         "original_max_position_embeddings",
                         format!(
@@ -1015,6 +932,35 @@ fn translate(parameters: &RopeParameters, scope: &Scope<'_>) -> Result<RopeConfi
     Ok(config)
 }
 
+/// Reports the first field that the mapping states and nothing reads.
+///
+/// The Verus-verified [`first_unread_field`] and [`first_unread_mrope_field`]
+/// find it, the algorithm's fields in schema order before the multimodal ones.
+fn reject_unread_fields(parameters: &RopeParameters, scope: &Scope<'_>) -> Result<()> {
+    let rope_type = parameters.rope_type;
+    let stated = AlgorithmField::ALL.map(|field| field.is_present(parameters));
+    if let Some(field) = first_unread_field(&stated, rope_type, scope.context.softmax_mscale) {
+        return Err(scope.unused_error(
+            field.name(),
+            &format!("is not read by {} RoPE", rope_type.as_str()),
+        ));
+    }
+    let multimodal = first_unread_mrope_field(
+        parameters.mrope_section.is_some(),
+        parameters.mrope_interleaved.is_some(),
+        scope.context.mrope == MropeHandling::TextPositions,
+    );
+    let field = match multimodal {
+        None => return Ok(()),
+        Some(MropeField::Section) => "mrope_section",
+        Some(MropeField::Interleaved) => "mrope_interleaved",
+    };
+    Err(scope.unused_error(
+        field,
+        "describes multimodal position axes the caller does not consume (see MropeHandling)",
+    ))
+}
+
 /// Builds YaRN scaling: factor, original context, amplitude, betas, and truncation.
 fn yarn_scaling(
     parameters: &RopeParameters,
@@ -1036,99 +982,73 @@ fn yarn_scaling(
     yarn = yarn
         .with_beta_overrides(parameters.beta_fast, parameters.beta_slow)
         .map_err(|error| scope.rope_error(error))?;
-    let truncate = match parameters.truncate {
+    let YarnTruncation { truncate, unread } =
+        yarn_truncation(parameters.truncate, scope.per_layer_type);
+    if unread {
         // Transformers 5.2 reads `truncate` from the outer mapping only, so a
         // per-layer-type value never reaches its YaRN implementation.
-        Some(false) if scope.per_layer_type => {
-            scope.unused(
-                "truncate",
-                "is inside a per-layer-type mapping, where Transformers 5.2 never reads it",
-            )?;
-            true
-        }
-        truncate => truncate.unwrap_or(true),
-    };
+        scope.unused(
+            "truncate",
+            "is inside a per-layer-type mapping, where Transformers 5.2 never reads it",
+        )?;
+    }
     Ok(yarn.with_truncate(truncate))
 }
 
 /// Resolves the YaRN amplitude and the field it came from.
 ///
 /// `None` keeps [`YarnConfig`]'s default `m(f, 1)`; see the module docs for
-/// both conventions.
+/// both conventions. The source and the first key that it leaves unread are
+/// the Verus-verified [`yarn_amplitude_source`].
 fn yarn_amplitude(
     parameters: &RopeParameters,
     scope: &Scope<'_>,
     factor: f64,
 ) -> Result<Option<(f64, &'static str)>> {
-    let ratio = |mscale: f64, mscale_all_dim: f64| {
-        yarn_mscale(factor, mscale) / yarn_mscale(factor, mscale_all_dim)
-    };
-    match scope.context.mscale_convention {
-        YarnMscaleConvention::HuggingFace => {
-            // `mscale_all_dim` the amplitude does not read is still read by a
-            // softmax correction the family declared.
-            let unread_all_dim = |reason: &str| -> Result<()> {
-                if parameters.mscale_all_dim.is_some()
-                    && scope.context.softmax_mscale == SoftmaxMscale::Unscaled
-                {
-                    scope.unused(
-                        "mscale_all_dim",
-                        &format!(
-                            "{reason}, and this family's softmax scale does not read it (see SoftmaxMscale and YarnMscaleConvention::DeepSeekReference)"
-                        ),
-                    )?;
-                }
-                Ok(())
-            };
-            if let Some(attention_factor) = parameters.attention_factor {
-                if parameters.mscale.is_some() {
-                    scope.unused("mscale", "is overridden by attention_factor")?;
-                }
-                unread_all_dim("is overridden by attention_factor in the YaRN amplitude")?;
-                return Ok(Some((attention_factor, "attention_factor")));
-            }
-            match (parameters.mscale, parameters.mscale_all_dim) {
-                (Some(mscale), Some(all)) if mscale != 0.0 && all != 0.0 => {
-                    Ok(Some((ratio(mscale, all), "mscale")))
-                }
-                (Some(_), _) => {
-                    scope.unused(
-                        "mscale",
-                        "is read by the Hugging Face YaRN amplitude only together with a nonzero mscale_all_dim (see YarnMscaleConvention::DeepSeekReference)",
-                    )?;
-                    // Reached only under `Ignore`, where an unread
-                    // `mscale_all_dim` is ignored as well.
-                    Ok(None)
-                }
-                (None, _) => {
-                    unread_all_dim(
-                        "is read by the Hugging Face YaRN amplitude only together with a nonzero mscale",
-                    )?;
-                    Ok(None)
-                }
-            }
-        }
-        YarnMscaleConvention::DeepSeekReference => {
-            if parameters.mscale.is_none() && parameters.mscale_all_dim.is_none() {
-                return Ok(parameters
-                    .attention_factor
-                    .map(|attention_factor| (attention_factor, "attention_factor")));
-            }
-            if parameters.attention_factor.is_some() {
-                scope.unused(
-                    "attention_factor",
-                    "is not read by the DeepSeek reference, which derives the amplitude from mscale and mscale_all_dim",
-                )?;
-            }
-            Ok(Some((
-                ratio(
-                    parameters.mscale.unwrap_or(1.0),
-                    parameters.mscale_all_dim.unwrap_or(0.0),
-                ),
+    let (source, unread) = yarn_amplitude_source(
+        scope.context.mscale_convention,
+        AmplitudeFields {
+            attention_factor: parameters.attention_factor.is_some(),
+            mscale: magnitude_key(parameters.mscale),
+            mscale_all_dim: magnitude_key(parameters.mscale_all_dim),
+        },
+        scope.context.softmax_mscale,
+    );
+    if let Some(field) = unread {
+        let overridden = source == AmplitudeSource::AttentionFactor;
+        let (field, reason) = match field {
+            AmplitudeField::Mscale if overridden => ("mscale", "is overridden by attention_factor"),
+            AmplitudeField::Mscale => (
                 "mscale",
-            )))
-        }
+                "is read by the Hugging Face YaRN amplitude only together with a nonzero mscale_all_dim (see YarnMscaleConvention::DeepSeekReference)",
+            ),
+            AmplitudeField::MscaleAllDim if overridden => (
+                "mscale_all_dim",
+                "is overridden by attention_factor in the YaRN amplitude, and this family's softmax scale does not read it (see SoftmaxMscale and YarnMscaleConvention::DeepSeekReference)",
+            ),
+            AmplitudeField::MscaleAllDim => (
+                "mscale_all_dim",
+                "is read by the Hugging Face YaRN amplitude only together with a nonzero mscale, and this family's softmax scale does not read it (see SoftmaxMscale and YarnMscaleConvention::DeepSeekReference)",
+            ),
+            AmplitudeField::AttentionFactor => (
+                "attention_factor",
+                "is not read by the DeepSeek reference, which derives the amplitude from mscale and mscale_all_dim",
+            ),
+        };
+        scope.unused(field, reason)?;
     }
+    Ok(match source {
+        AmplitudeSource::Default => None,
+        AmplitudeSource::AttentionFactor => parameters
+            .attention_factor
+            .map(|attention_factor| (attention_factor, "attention_factor")),
+        // Only DeepSeek's reference takes the ratio with one key absent.
+        AmplitudeSource::MagnitudeRatio => Some((
+            yarn_mscale(factor, parameters.mscale.unwrap_or(1.0))
+                / yarn_mscale(factor, parameters.mscale_all_dim.unwrap_or(0.0)),
+            "mscale",
+        )),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1290,27 +1210,31 @@ impl RopeParameterSet {
     /// `["yarn"]`, strings, and numbers fail with a type error instead of
     /// being read as positional fields.
     fn from_json_value(value: serde_json::Value) -> std::result::Result<Self, String> {
-        match value {
-            serde_json::Value::Object(map)
-                if !map.is_empty() && map.values().all(serde_json::Value::is_object) =>
-            {
-                map.into_iter()
-                    .map(|(layer_type, entry)| {
-                        serde_json::from_value(entry)
-                            .map(|parameters| (layer_type.clone(), parameters))
-                            .map_err(|error| format!("rope_parameters.{layer_type}: {error}"))
-                    })
-                    .collect::<std::result::Result<BTreeMap<_, _>, _>>()
-                    .map(|map| Self::ByLayerType(RopeParametersByLayerType(map)))
-            }
-            serde_json::Value::Object(map) if map.values().any(serde_json::Value::is_object) => {
+        let shape = match &value {
+            serde_json::Value::Object(map) => mapping_shape(
+                map.len(),
+                map.values().filter(|entry| entry.is_object()).count(),
+            ),
+            _ => MappingShape::Uniform,
+        };
+        match (shape, value) {
+            (MappingShape::ByLayerType, serde_json::Value::Object(map)) => map
+                .into_iter()
+                .map(|(layer_type, entry)| {
+                    serde_json::from_value(entry)
+                        .map(|parameters| (layer_type.clone(), parameters))
+                        .map_err(|error| format!("rope_parameters.{layer_type}: {error}"))
+                })
+                .collect::<std::result::Result<BTreeMap<_, _>, _>>()
+                .map(|map| Self::ByLayerType(RopeParametersByLayerType(map))),
+            (MappingShape::Mixed, serde_json::Value::Object(map)) => {
                 let (objects, scalars): (Vec<&String>, Vec<&String>) =
                     map.keys().partition(|key| map[key.as_str()].is_object());
                 Err(format!(
                     "rope_parameters mixes per-layer-type objects {objects:?} with flat RoPE fields {scalars:?}"
                 ))
             }
-            flat => serde_json::from_value(flat)
+            (_, flat) => serde_json::from_value(flat)
                 .map(Self::Uniform)
                 .map_err(|error| error.to_string()),
         }

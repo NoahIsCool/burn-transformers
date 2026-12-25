@@ -98,11 +98,9 @@ pub fn inverse_frequencies(config: RopeConfig, evaluated_context: usize) -> Resu
         RopeScaling::None => frequencies.collect(),
         RopeScaling::Linear(linear) => frequencies.map(|omega| omega / linear.factor()).collect(),
         RopeScaling::DynamicNtk(dynamic) => {
-            let original = dynamic.original_max_position_embeddings();
-            if evaluated_context <= original {
-                frequencies.collect()
-            } else {
+            if config.scaling().leaves_trained_context(evaluated_context) {
                 // Grow the base so the longest wavelength covers the new context.
+                let original = dynamic.original_max_position_embeddings();
                 let context_ratio = evaluated_context as f64 / original as f64;
                 let stretch = dynamic.factor() * context_ratio - (dynamic.factor() - 1.0);
                 let exponent = dimension as f64 / (dimension as f64 - 2.0);
@@ -110,6 +108,8 @@ pub fn inverse_frequencies(config: RopeConfig, evaluated_context: usize) -> Resu
                 (0..dimension / 2)
                     .map(|index| base_frequency(base, index, dimension))
                     .collect()
+            } else {
+                frequencies.collect()
             }
         }
         RopeScaling::Yarn(yarn) => yarn_frequencies(yarn, theta, dimension),

@@ -21,7 +21,10 @@
 //!   prefix start the next recorded token will use, present exactly when
 //!   `length + 1 >= n`;
 //! - inserting a follower keeps the list strictly increasing and its set of
-//!   elements becomes exactly the old set plus the token.
+//!   elements becomes exactly the old set plus the token;
+//! - together, the list read before the next token holds exactly the tokens that
+//!   would complete an n-gram already present in the row
+//!   (`lemma_lookup_bans_exactly_the_repeats`).
 //!
 //! The hash map and the scatter that bans the tokens stay unverified; the
 //! Rust test suite covers them.
@@ -35,6 +38,116 @@ verus! {
 /// Every element of `values` is smaller than every later element.
 pub open spec fn strictly_increasing(values: Seq<u32>) -> bool {
     forall|i: int, j: int| 0 <= i < j < values.len() ==> values[i] < values[j]
+}
+
+/// `gram` occurs in `history` at position `start`.
+pub open spec fn occurs_at(history: Seq<u32>, gram: Seq<u32>, start: int) -> bool {
+    &&& 0 <= start <= history.len() - gram.len()
+    &&& history.subrange(start, start + gram.len()) == gram
+}
+
+/// `gram` occurs somewhere in `history`.
+pub open spec fn occurs(history: Seq<u32>, gram: Seq<u32>) -> bool {
+    exists|start: int| occurs_at(history, gram, start)
+}
+
+/// Followers listed under `prefix` once every token of `history` has been recorded.
+///
+/// Token `t` arriving as number `length` is listed under the prefix range that
+/// [`completed_ngram_prefix`] returns for `length`, if there is one.
+pub open spec fn recorded_followers(history: Seq<u32>, size: int, prefix: Seq<u32>) -> Set<u32>
+    decreases history.len(),
+{
+    if history.len() == 0 {
+        Set::empty()
+    } else {
+        let length = history.len() as int;
+        let earlier = recorded_followers(history.drop_last(), size, prefix);
+        if length >= size && history.subrange(length - size, length - 1) == prefix {
+            earlier.insert(history.last())
+        } else {
+            earlier
+        }
+    }
+}
+
+/// The index lists under a prefix exactly the tokens that followed it somewhere.
+proof fn lemma_recorded_followers_completed_an_ngram(
+    history: Seq<u32>,
+    size: int,
+    prefix: Seq<u32>,
+    token: u32,
+)
+    requires
+        size > 0,
+        prefix.len() == size - 1,
+    ensures
+        recorded_followers(history, size, prefix).contains(token) <==> occurs(
+            history,
+            prefix.push(token),
+        ),
+    decreases history.len(),
+{
+    let gram = prefix.push(token);
+    let length = history.len() as int;
+    if length > 0 {
+        let earlier = history.drop_last();
+        lemma_recorded_followers_completed_an_ngram(earlier, size, prefix, token);
+        // An occurrence in the shorter history is one in the longer history.
+        if occurs(earlier, gram) {
+            let start = choose|start: int| occurs_at(earlier, gram, start);
+            assert(history.subrange(start, start + size) =~= earlier.subrange(start, start + size));
+            assert(occurs_at(history, gram, start));
+        }
+        // The newest token completes the n-gram that starts `size` tokens before the end.
+        if length >= size {
+            let newest = history.subrange(length - size, length);
+            assert(newest =~= history.subrange(length - size, length - 1).push(history.last()));
+            if history.subrange(length - size, length - 1) == prefix && token == history.last() {
+                assert(occurs_at(history, gram, length - size));
+            }
+            if newest == gram {
+                assert(newest.drop_last() =~= prefix);
+                assert(newest.last() == token);
+                assert(history.subrange(length - size, length - 1) =~= prefix);
+            }
+        }
+        // Every other occurrence ends before the newest token.
+        if occurs(history, gram) {
+            let start = choose|start: int| occurs_at(history, gram, start);
+            if start < length - size {
+                assert(earlier.subrange(start, start + size) =~= history.subrange(
+                    start,
+                    start + size,
+                ));
+                assert(occurs_at(earlier, gram, start));
+            }
+        }
+    }
+}
+
+/// The next token is banned exactly if the n-gram that it would complete already occurs.
+///
+/// `start` is the value of [`ngram_lookup_start`] for a history that can
+/// complete an n-gram; the list under that key is what the constraint bans.
+pub proof fn lemma_lookup_bans_exactly_the_repeats(
+    history: Seq<u32>,
+    size: int,
+    start: int,
+    token: u32,
+)
+    requires
+        size > 0,
+        0 <= start,
+        start == history.len() + 1 - size,
+    ensures
+        recorded_followers(history, size, history.subrange(start, history.len() as int)).contains(
+            token,
+        ) <==> occurs(history, history.push(token).subrange(start, start + size)),
+{
+    let key = history.subrange(start, history.len() as int);
+    lemma_recorded_followers_completed_an_ngram(history, size, key, token);
+    assert(history.push(token).subrange(start, start + size) =~= key.push(token));
 }
 
 } // verus!

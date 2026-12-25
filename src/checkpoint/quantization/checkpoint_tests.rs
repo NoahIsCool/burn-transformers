@@ -4,10 +4,10 @@ use std::{fs::File, io::Write, path::Path};
 
 use serde_json::{Map, Value, json};
 
-use super::super::SymmetricQuantization;
+use super::super::{SourceFloatDType, SymmetricQuantization};
 use super::*;
 use crate::checkpoint::{
-    ArtifactSelection, ExpectedTensor, LoadOptions, MappingPlan, build_load_plan,
+    ArtifactSelection, ExpectedTensor, LoadOptions, MappingPlan, TensorDType, build_load_plan,
     discover_checkpoint, gguf::test_support::tiny_decoder,
 };
 
@@ -791,6 +791,53 @@ fn unaligned_matrices_follow_the_configured_policy() {
     assert_eq!(failure.execution.source_reads, 0);
     assert!(failure.provenance.pre_execution.is_none());
     assert!(!output.exists());
+}
+
+/// Matrices that stay unpacked cost nothing of the planned limits; packed ones still do.
+#[test]
+fn excluded_matrices_are_left_out_of_the_planned_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let (manifest, plan) = mixed_alignment_plan(root.path());
+    let convert = |name: &str, limits| {
+        quantize_local_checkpoint_to_burnpack(
+            &manifest,
+            &plan,
+            root.path().join(name),
+            QuantizedCheckpointOptions {
+                limits,
+                unaligned: UnalignedMatrixPolicy::Exclude,
+                ..QuantizedCheckpointOptions::default()
+            },
+        )
+    };
+    let outcome = convert(
+        "one.bpk",
+        BurnpackSessionLimits {
+            max_tensors: 1,
+            ..BurnpackSessionLimits::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.artifact.tensor_count, 1);
+
+    // 128 one-byte codes and two four-byte scales are one byte too many.
+    let failure = convert(
+        "none.bpk",
+        BurnpackSessionLimits {
+            max_tensor_payload_bytes: 135,
+            ..BurnpackSessionLimits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &failure.cause,
+        CheckpointQuantizationFailureCause::Quantization(QuantizationError::SessionLimitExceeded {
+            kind: "tensor payload",
+            attempted: 136,
+            limit: 135
+        })
+    ));
+    assert_eq!(failure.execution.source_reads, 0);
 }
 
 /// Flips one payload bit of the only shard while keeping its length and header.

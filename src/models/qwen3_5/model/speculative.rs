@@ -17,17 +17,22 @@
 //!    from the normalized residual `(p_i - q_i)_+`
 //!    ([`SpeculativeVerifier`]), so the output distribution is exactly the
 //!    target's. If every draft is accepted, `p_K` yields one bonus token.
-//! 3. **Commit.** [`speculative_commit`] gives the accepted target prefix `c`.
-//!    The MTP layer is re-run over the `c` committed pairs
-//!    `(x_(L+j), h_(L-1+j))`, `j < c`, all built from *target* hidden states,
-//!    and both prefixes are committed atomically, keeping the invariant
-//!    `target length = MTP length + 1`.
+//! 3. **Commit.** [`speculative_commit`](crate::generation::speculative::speculative_commit)
+//!    gives the accepted target prefix `c`. The MTP layer is re-run over the
+//!    `c` committed pairs `(x_(L+j), h_(L-1+j))`, `j < c`, all built from
+//!    *target* hidden states, and both prefixes are committed atomically,
+//!    keeping the invariant `target length = MTP length + 1`.
 //!
 //! Step 3 follows the pinned vLLM speculator, whose drafter is always
 //! prefilled over verified tokens with the target's hidden states; the MTP
 //! history of accepted drafts therefore never contains the approximations
 //! `m_j` the head was not trained on. Any error restores both caches and every
 //! random stream.
+//!
+//! The host decisions of a cycle, which are the order of its input checks, the
+//! drafts that are judged, the emitted tokens, and `c`, belong to the verified
+//! [`speculation`](crate::models::shared::speculation) bookkeeping. This file
+//! runs the model, the logits processors, and the cache transactions around it.
 //!
 //! # Logits processing
 //!
@@ -50,16 +55,17 @@ use crate::{
     generation::{
         SplitMix64,
         speculative::{
-            SpeculativeOutcome, SpeculativeVerifier, Verdict, normalized_probabilities,
-            sample_weights, speculative_commit,
+            SpeculativeCommit, SpeculativeVerifier, Verdict, normalized_probabilities,
+            sample_weights,
         },
+    },
+    models::shared::speculation::{
+        CycleRequest, RequestFault, Step, begin_verification, is_listed, staged_tokens,
     },
 };
 
 use super::{Qwen3_5DecodeState, Qwen3_5ForCausalLm, decode::StatefulPhase};
-use crate::models::qwen3_5::plan::{
-    CycleFault, StagingFault, first_token_at_or_above, speculative_cycle_plan, staging_requirement,
-};
+use crate::models::qwen3_5::plan::{CycleFault, speculative_cycle_plan};
 
 /// XOR domain separating the draft sampling stream from target token sampling.
 const DRAFT_SEED_DOMAIN: u64 = 0x4452_4146_545f_5157;
@@ -382,10 +388,7 @@ impl<B: Backend> Qwen3_5SpeculativeDecoder<B> {
         cycle: &Cycle<'_, B>,
         drafts: &Drafts,
         state: &mut Qwen3_5DecodeState<B>,
-    ) -> Result<(
-        Qwen3_5SpeculativeOutput<B>,
-        crate::generation::speculative::SpeculativeCommit,
-    )> {
+    ) -> Result<(Qwen3_5SpeculativeOutput<B>, SpeculativeCommit)> {
         let device = cycle.target_hidden_before_lead.device();
         let drafted = drafts.tokens.len();
         if drafted == 0 {
@@ -432,55 +435,48 @@ impl<B: Backend> Qwen3_5SpeculativeDecoder<B> {
         };
         let row = |index: usize| processed.clone().narrow(0, index, 1);
 
-        let mut emitted = vec![cycle.lead_token];
-        let mut outcome = SpeculativeOutcome::AllAccepted;
-        for (index, &proposal) in drafts.tokens.iter().enumerate() {
-            let verdict = match &greedy_choices {
-                Some(choices) => Verdict::greedy(proposal, choices[index]),
-                None => {
-                    let target = normalized_probabilities(row(index))?;
-                    let draft = drafts.distributions.get(index).ok_or_else(|| {
-                        Error::Generation(
-                            "Qwen stochastic verification lost its draft distribution".into(),
-                        )
-                    })?;
-                    self.verifier.verify(proposal, &target, draft)?
-                }
-            };
-            match verdict {
-                Verdict::Accepted => {
-                    emitted.push(proposal);
-                    if self.is_eos(proposal) {
-                        outcome = SpeculativeOutcome::AcceptedEndOfSequence {
-                            accepted: index + 1,
-                        };
-                        break;
+        // Verified bookkeeping: drafts are judged in order until the first
+        // rejection or accepted EOS, and the target's own token, a correction
+        // or the bonus, closes the cycle. A verdict draws random numbers, so
+        // only the ones that the bookkeeping asks for are computed.
+        let mut verification = begin_verification(
+            cycle.lead_token,
+            &drafts.tokens,
+            &self.config.generation.eos_token_ids,
+        );
+        loop {
+            match verification.step() {
+                Step::Judge(index) => {
+                    let proposal = drafts.tokens[index];
+                    let verdict = match &greedy_choices {
+                        Some(choices) => Verdict::greedy(proposal, choices[index]),
+                        None => {
+                            let target = normalized_probabilities(row(index))?;
+                            let draft = drafts.distributions.get(index).ok_or_else(|| {
+                                Error::Generation(
+                                    "Qwen stochastic verification lost its draft distribution"
+                                        .into(),
+                                )
+                            })?;
+                            self.verifier.verify(proposal, &target, draft)?
+                        }
+                    };
+                    match verdict {
+                        Verdict::Accepted => verification.accept(),
+                        Verdict::Rejected { correction } => verification.close(correction),
                     }
                 }
-                Verdict::Rejected { correction } => {
-                    emitted.push(correction);
-                    outcome = SpeculativeOutcome::Rejected { accepted: index };
-                    break;
-                }
+                Step::Bonus => verification.close(match &greedy_choices {
+                    Some(choices) => choices[drafted],
+                    None => single_token(self.target.select(row(drafted))?)?,
+                }),
+                Step::Done => break,
             }
         }
-        if outcome == SpeculativeOutcome::AllAccepted {
-            let bonus = match &greedy_choices {
-                Some(choices) => choices[drafted],
-                None => single_token(self.target.select(row(drafted))?)?,
-            };
-            emitted.push(bonus);
-        }
-        let commit = speculative_commit(drafted, outcome).ok_or_else(|| {
+        let settled = verification.settle().ok_or_else(|| {
             Error::Generation("speculative outcome is inconsistent with the drafts".into())
         })?;
-        if emitted.len() != commit.emitted_tokens {
-            return Err(Error::Generation(format!(
-                "speculative cycle emitted {} tokens, expected {}",
-                emitted.len(),
-                commit.emitted_tokens
-            )));
-        }
+        let commit = settled.commit;
         // Re-run the MTP layer over the committed pairs (x_(L+j), h_(L-1+j)),
         // whose hidden states all come from the target.
         let accepted_pairs = commit.draft_cache_tokens;
@@ -496,20 +492,14 @@ impl<B: Backend> Qwen3_5SpeculativeDecoder<B> {
             )
         };
         model.forward_mtp_host_tokens(&verified[..accepted_pairs], pair_hidden, 0, state)?;
-        let terminated = emitted.last().is_some_and(|&token| self.is_eos(token));
-        let accepted_draft_tokens = match outcome {
-            SpeculativeOutcome::Rejected { accepted }
-            | SpeculativeOutcome::AcceptedEndOfSequence { accepted } => accepted,
-            SpeculativeOutcome::AllAccepted => drafted,
-        };
         let output = Qwen3_5SpeculativeOutput {
-            token_ids: emitted,
+            token_ids: settled.token_ids,
             drafted_tokens: drafted,
-            accepted_draft_tokens,
-            all_drafts_accepted: outcome == SpeculativeOutcome::AllAccepted,
-            terminated,
+            accepted_draft_tokens: settled.accepted,
+            all_drafts_accepted: settled.all_accepted,
+            terminated: settled.terminated,
             // The last committed target position precedes the last emitted token.
-            continuation_hidden_state: (!terminated)
+            continuation_hidden_state: (!settled.terminated)
                 .then(|| target_hidden.narrow(1, commit.target_cache_tokens - 1, 1)),
         };
         Ok((output, commit))
@@ -541,44 +531,44 @@ impl<B: Backend> Qwen3_5SpeculativeDecoder<B> {
                 "Qwen speculative hidden state must use the decode-state device".into(),
             ));
         }
-        check_prompt_length(history_before_lead, prompt_length)?;
-        if first_token_at_or_above(history_before_lead, model.config().vocab_size).is_some() {
-            return Err(Error::shape(
+        let vocabulary = model.config().vocab_size;
+        // Verified: the first violated rule of the request, or the `K + 1`
+        // tokens that the cycle stages at most.
+        let required_staging = staged_tokens(&CycleRequest {
+            history: history_before_lead,
+            prompt_length,
+            lead: lead_token,
+            vocabulary,
+            hidden_shape: hidden.dims(),
+            hidden_size: model.config().hidden_size,
+            max_drafts: self.config.max_draft_tokens,
+            staging: state.staging_capacity(),
+        })
+        .map_err(|fault| match fault {
+            RequestFault::PromptLength => prompt_length_error(history_before_lead, prompt_length),
+            RequestFault::HistoryToken => Error::shape(
                 "qwen.speculative.history",
-                format!("token values in 0..{}", model.config().vocab_size),
+                format!("token values in 0..{vocabulary}"),
                 "an out-of-vocabulary token",
-            ));
-        }
-        if lead_token as usize >= model.config().vocab_size {
-            return Err(Error::shape(
+            ),
+            RequestFault::LeadToken => Error::shape(
                 "qwen.mtp.lead_token",
-                format!("a token in 0..{}", model.config().vocab_size),
+                format!("a token in 0..{vocabulary}"),
                 lead_token.to_string(),
-            ));
-        }
-        if hidden.dims() != [1, 1, model.config().hidden_size] {
-            return Err(Error::shape(
+            ),
+            RequestFault::HiddenShape => Error::shape(
                 "qwen.mtp.target_hidden_before_lead",
                 format!("[1, 1, {}]", model.config().hidden_size),
                 format!("{:?}", hidden.dims()),
-            ));
-        }
-        // Verified: the cycle stages exactly `K + 1` tokens, within the state's staging.
-        let required_staging =
-            match staging_requirement(self.config.max_draft_tokens, state.staging_capacity()) {
-                Ok(required) => required,
-                Err(StagingFault::Overflow) => {
-                    return Err(Error::Generation(
-                        "Qwen MTP proposal capacity overflows usize".into(),
-                    ));
-                }
-                Err(StagingFault::ExceedsAvailable { required }) => {
-                    return Err(Error::Generation(format!(
-                        "decode state staging capacity {} is below required {required}",
-                        state.staging_capacity()
-                    )));
-                }
-            };
+            ),
+            RequestFault::StagingOverflow => {
+                Error::Generation("Qwen MTP proposal capacity overflows usize".into())
+            }
+            RequestFault::Staging { required } => Error::Generation(format!(
+                "decode state staging capacity {} is below required {required}",
+                state.staging_capacity()
+            )),
+        })?;
         let target = state.tensor_state().lengths();
         let mtp = state.tensor_state().mtp_lengths().ok_or_else(|| {
             Error::Cache("Qwen speculative state has no independent MTP cursor".into())
@@ -613,7 +603,7 @@ impl<B: Backend> Qwen3_5SpeculativeDecoder<B> {
 
     /// Returns whether a token terminates ordinary generation.
     fn is_eos(&self, token: u32) -> bool {
-        self.config.generation.eos_token_ids.contains(&token)
+        is_listed(&self.config.generation.eos_token_ids, token)
     }
 }
 
@@ -640,13 +630,18 @@ struct Drafts {
 /// Rejects a prompt length beyond the supplied history.
 fn check_prompt_length(history: &[u32], prompt_length: usize) -> Result<()> {
     if prompt_length > history.len() {
-        return Err(Error::shape(
-            "qwen.speculative.prompt_length",
-            format!("at most the {} history tokens", history.len()),
-            prompt_length.to_string(),
-        ));
+        return Err(prompt_length_error(history, prompt_length));
     }
     Ok(())
+}
+
+/// Reports a prompt length beyond the supplied history.
+fn prompt_length_error(history: &[u32], prompt_length: usize) -> Error {
+    Error::shape(
+        "qwen.speculative.prompt_length",
+        format!("at most the {} history tokens", history.len()),
+        prompt_length.to_string(),
+    )
 }
 
 /// Creates a `[1, n]` token tensor after portable integer conversion.

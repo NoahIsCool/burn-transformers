@@ -20,6 +20,10 @@ use crate::{
 };
 
 use super::T5ForConditionalGeneration;
+use tokens::{TokenFault, single_token, token_list};
+
+/// Verified conversion of configured token IDs.
+mod tokens;
 
 /// Family-level T5 beam controls; token IDs come from the loaded checkpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -78,18 +82,13 @@ pub fn generate_t5_beam_search<B: Backend>(
         .ok_or_else(|| Error::Generation("T5 config has no decoder_start_token_id".into()))?;
     let decoder_start = token_to_u32(decoder_start, "decoder_start_token_id")?;
     let pad_token_id = one_token(config.pad_token_id.as_ref(), "pad_token_id")?;
-    let eos_token_ids = config
-        .eos_token_id
-        .as_ref()
-        .ok_or_else(|| Error::Generation("T5 config has no eos_token_id".into()))?
-        .iter()
-        .map(|token| token_to_u32(token, "eos_token_id"))
-        .collect::<Result<Vec<_>>>()?;
-    if eos_token_ids.is_empty() {
-        return Err(Error::Generation(
-            "T5 config eos_token_id list must not be empty".into(),
-        ));
-    }
+    let eos_token_ids = configured(config.eos_token_id.as_ref(), "eos_token_id")?;
+    let eos_token_ids = token_list(&eos_token_ids).map_err(|fault| match fault {
+        TokenFault::Empty => {
+            Error::Generation("T5 config eos_token_id list must not be empty".into())
+        }
+        fault => token_error(fault, "eos_token_id"),
+    })?;
     let search = BeamSearchConfig {
         max_new_tokens: options.max_new_tokens,
         num_beams: options.num_beams,
@@ -131,26 +130,29 @@ pub fn generate_t5_beam_search<B: Backend>(
 
 /// Extracts one unambiguous scalar token ID from a configuration field.
 fn one_token(tokens: Option<&TokenIds>, field: &str) -> Result<u32> {
-    let mut values = tokens
-        .ok_or_else(|| Error::Generation(format!("T5 config has no {field}")))?
-        .iter();
-    let token = values
-        .next()
-        .ok_or_else(|| Error::Generation(format!("T5 config {field} list is empty")))?;
-    if values.next().is_some() {
-        return Err(Error::Generation(format!(
-            "T5 config {field} must contain exactly one token"
-        )));
-    }
-    token_to_u32(token, field)
+    single_token(&configured(tokens, field)?).map_err(|fault| token_error(fault, field))
 }
 
 /// Narrows a validated model token ID to the public generation domain.
 fn token_to_u32(token: usize, field: &str) -> Result<u32> {
-    u32::try_from(token).map_err(|_| {
-        Error::Generation(format!(
-            "T5 config {field} token {token} exceeds the u32 token-ID domain"
-        ))
+    single_token(&[token]).map_err(|fault| token_error(fault, field))
+}
+
+/// Returns the token IDs of a configuration field that must be present.
+fn configured(tokens: Option<&TokenIds>, field: &str) -> Result<Vec<usize>> {
+    tokens
+        .map(|tokens| tokens.iter().collect())
+        .ok_or_else(|| Error::Generation(format!("T5 config has no {field}")))
+}
+
+/// Names the configuration field whose token IDs generation cannot use.
+fn token_error(fault: TokenFault, field: &str) -> Error {
+    Error::Generation(match fault {
+        TokenFault::Empty => format!("T5 config {field} list is empty"),
+        TokenFault::Several => format!("T5 config {field} must contain exactly one token"),
+        TokenFault::TooLarge(token) => {
+            format!("T5 config {field} token {token} exceeds the u32 token-ID domain")
+        }
     })
 }
 

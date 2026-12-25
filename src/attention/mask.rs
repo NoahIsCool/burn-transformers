@@ -14,7 +14,9 @@
 //! Position vectors use the device's default integer dtype, which is often
 //! `i32` (Flex, typical CubeCL setups). Every builder therefore checks the
 //! largest value it forms against that dtype ([`ensure_positions_fit`]) before
-//! allocating, instead of letting a backend wrap it silently.
+//! allocating, instead of letting a backend wrap it silently. Rows before the
+//! first key have negative positions, which an unsigned dtype cannot hold
+//! either ([`ensure_offset_fits`]).
 
 use burn::tensor::{Bool, DType, Int, Tensor, backend::Backend, get_device_settings};
 
@@ -118,6 +120,7 @@ pub(crate) fn aligned_query_positions<B: Backend>(
     let offset = keys - queries;
     // Values span `K - Q ..= K - 1`; arange itself forms `0 ..= Q - 1` (verified peak).
     ensure_positions_fit::<B>(device, super::rules::aligned_position_peak(queries, keys))?;
+    ensure_offset_fits::<B>(device, offset)?;
     Ok((Tensor::<B, 1, Int>::arange(0..queries, device) + offset).reshape([1, query_sequence]))
 }
 
@@ -179,6 +182,25 @@ pub(crate) fn ensure_positions_fit<B: Backend>(device: &B::Device, peak: i64) ->
             "attention.positions",
             format!(
                 "position arithmetic reaches {peak}, beyond the backend integer dtype {dtype:?} (max {limit})"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects a negative first position on a device whose default integers are unsigned.
+///
+/// Burn converts the offset to the dtype of the positions before it adds it,
+/// and panics if an unsigned dtype cannot represent it. A signed dtype holds
+/// `-n` whenever it holds `n`, so there the peak alone decides
+/// ([`ensure_positions_fit`]).
+fn ensure_offset_fits<B: Backend>(device: &B::Device, offset: i64) -> Result<()> {
+    let dtype = DType::from(get_device_settings::<B>(device).int_dtype);
+    if offset < 0 && matches!(dtype, DType::U64 | DType::U32 | DType::U16 | DType::U8) {
+        return Err(Error::configuration(
+            "attention.positions",
+            format!(
+                "position arithmetic reaches {offset}, below the unsigned backend integer dtype {dtype:?}"
             ),
         ));
     }

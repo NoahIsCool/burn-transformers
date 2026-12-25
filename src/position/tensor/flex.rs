@@ -29,7 +29,8 @@
 //! written as contiguous `[batch, heads, sequence, width]` storage, the same
 //! layout that formulation produces. The kernel reads every operand through
 //! its strides, so it needs no copy of a strided view and no per-head tables:
-//! one pass over the operand replaces several.
+//! one pass over the operand replaces several. The access through strides and
+//! the pairing of channels are verified with Verus in [`rows`].
 
 use burn::{
     backend::flex::FlexTensor,
@@ -37,6 +38,10 @@ use burn::{
 };
 
 use crate::operations;
+
+mod rows;
+
+use rows::{StridedRows, rotation_partner};
 
 /// Element arithmetic of one Flex dtype, rounded exactly like Flex's elementwise kernels.
 trait RotaryScalar: Element + Copy {
@@ -126,46 +131,19 @@ impl RotaryScalar for bf16 {
     }
 }
 
-/// A rank-four Flex tensor's typed buffer with its non-negative strides and offset.
-struct StridedRows<'a, E> {
-    /// The whole host buffer, indexed through `offset` and `strides`.
-    storage: &'a [E],
-    /// Element strides of `[batch, heads, sequence, channel]`.
-    strides: [usize; 4],
-    /// Element offset of index `[0, 0, 0, 0]`.
-    offset: usize,
-}
-
-impl<'a, E: RotaryScalar> StridedRows<'a, E> {
-    /// Views `tensor`, or `None` for a negative stride (a flipped view) or another rank.
-    fn new(tensor: &'a FlexTensor) -> Option<Self> {
-        let layout = tensor.layout();
-        let signed: [isize; 4] = layout.strides().try_into().ok()?;
-        let mut strides = [0_usize; 4];
-        for (stride, signed) in strides.iter_mut().zip(signed) {
-            *stride = usize::try_from(signed).ok()?;
-        }
-        Some(Self {
-            storage: E::storage(tensor),
-            strides,
-            offset: layout.start_offset(),
-        })
+/// Views the rows of `tensor`, or `None` for a negative stride (a flipped view) or another rank.
+fn strided_rows<E: RotaryScalar>(tensor: &FlexTensor) -> Option<StridedRows<'_, E>> {
+    let layout = tensor.layout();
+    let signed: [isize; 4] = layout.strides().try_into().ok()?;
+    let mut strides = [0_usize; 4];
+    for (stride, signed) in strides.iter_mut().zip(signed) {
+        *stride = usize::try_from(signed).ok()?;
     }
-
-    /// Storage index of channel zero of row `(batch, head, token)`.
-    fn row_start(&self, batch: usize, head: usize, token: usize) -> usize {
-        self.offset + batch * self.strides[0] + head * self.strides[1] + token * self.strides[2]
-    }
-
-    /// Channel `channel` of the row starting at `start`.
-    fn at(&self, start: usize, channel: usize) -> E {
-        self.storage[start + channel * self.strides[3]]
-    }
-
-    /// The row starting at `start` as a slice of `length` channels, when channels are adjacent.
-    fn contiguous_row(&self, start: usize, length: usize) -> Option<&'a [E]> {
-        (self.strides[3] == 1).then(|| &self.storage[start..start + length])
-    }
+    Some(StridedRows {
+        storage: E::storage(tensor),
+        strides,
+        offset: layout.start_offset(),
+    })
 }
 
 /// Rotates every row of a Flex operand; returns contiguous `[batch, heads, sequence, width]` values.
@@ -183,9 +161,9 @@ fn rotate_rows<E: RotaryScalar>(
 ) -> Option<Vec<E>> {
     let [batch, heads, sequence, width] = shape;
     let half = rotary / 2;
-    let input = StridedRows::<E>::new(input)?;
-    let cosine = StridedRows::<E>::new(cosine)?;
-    let sine = StridedRows::<E>::new(sine)?;
+    let input = strided_rows::<E>(input)?;
+    let cosine = strided_rows::<E>(cosine)?;
+    let sine = strided_rows::<E>(sine)?;
     let mut output = Vec::with_capacity(batch * heads * sequence * width);
     for b in 0..batch {
         for h in 0..heads {
@@ -219,11 +197,9 @@ fn rotate_rows<E: RotaryScalar>(
                     output.extend_from_slice(&x[rotary..]);
                 } else {
                     for j in 0..rotary {
-                        let partner = if j < half {
-                            E::neg(input.at(row, j + half))
-                        } else {
-                            input.at(row, j - half)
-                        };
+                        let (partner, negated) = rotation_partner(j, half);
+                        let partner = input.at(row, partner);
+                        let partner = if negated { E::neg(partner) } else { partner };
                         output.push(E::add(
                             E::mul(input.at(row, j), cosine.at(cosine_row, j)),
                             E::mul(partner, sine.at(sine_row, j)),

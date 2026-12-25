@@ -4,7 +4,10 @@ use burn::tensor::{bf16, f16};
 
 use super::super::convert::{ConvertInPlace, TransposeInto};
 use super::*;
-use crate::checkpoint::{LoadReport, MemoryEstimate};
+use crate::checkpoint::{
+    DTypePolicy, ExpectedTensor, IndexTensorAlias, LoadOptions, LoadReport, MappingPlan,
+    MemoryEstimate, TensorSink, build_load_plan, discover_checkpoint, execute_local_load_plan,
+};
 
 /// Supplies immutable synthetic payloads while counting actual materializations.
 struct FixtureSource {
@@ -728,6 +731,218 @@ fn mxfp4_materialization_rejects_unvalidated_work_items() {
             .iter()
             .all(|value| value.to_bits() == 0)
     );
+}
+
+/// An MXFP4 plan states the dtypes that it decodes when any of the three is another one.
+#[test]
+fn mxfp4_plans_state_the_dtypes_that_they_decode() {
+    let item = |[blocks, scales, dtype]: [TensorDType; 3]| {
+        plan(PlannedTensor {
+            target: "experts".into(),
+            sources: vec![
+                descriptor("blocks", &[1, 1, 1, 16], blocks),
+                descriptor("scales", &[1, 1, 1], scales),
+            ],
+            transform: PlannedTransform::DequantizeMxfp4,
+            shape: vec![1, 32, 1],
+            dtype,
+        })
+    };
+    use TensorDType::{BF16, F16, F32, F64, I8, I32, U8};
+    for dtype in [F16, BF16, F32, F64] {
+        validate_plan(&item([U8, U8, dtype])).unwrap();
+    }
+    for wrong in [[I8, U8, F32], [U8, I8, F32], [U8, U8, I32]] {
+        assert!(matches!(
+            validate_plan(&item(wrong)),
+            Err(CheckpointError::InvalidMapping { message })
+                if message == "MXFP4 target `experts` decodes U8 blocks and U8/F8_E8M0 scales \
+                               into F16, BF16, F32, or F64"
+        ));
+    }
+}
+
+/// A read counter that overflows is named; a read whose bytes do not fit stays counted.
+#[test]
+fn overflowing_read_counters_are_named() {
+    let planned = descriptor("weight", &[2], TensorDType::F32);
+    let mut source = FixtureSource {
+        payloads: vec![float_payload("weight", &[2], TensorDType::F32, &[1.0, 2.0])],
+        reads: 0,
+    };
+    let stats = |reads, bytes, largest| ExecutionStats {
+        source_reads: reads,
+        source_payload_bytes: bytes,
+        largest_source_payload_bytes: largest,
+        ..ExecutionStats::default()
+    };
+    for (before, expected, after) in [
+        (
+            stats(u64::MAX, u64::MAX, 0),
+            "counting source reads",
+            stats(u64::MAX, u64::MAX, 0),
+        ),
+        (
+            stats(3, u64::MAX - 7, 0),
+            "summing source payload reads",
+            stats(4, u64::MAX - 7, 0),
+        ),
+    ] {
+        let mut stats = before;
+        assert!(matches!(
+            read_verified(&mut source, &planned, &mut stats),
+            Err(CheckpointError::ArithmeticOverflow { context }) if context == expected
+        ));
+        assert_eq!(stats, after);
+    }
+    let mut full = stats(u64::MAX - 1, u64::MAX - 8, 0);
+    read_verified(&mut source, &planned, &mut full).unwrap();
+    assert_eq!(full, stats(u64::MAX, u64::MAX, 8));
+    assert_eq!(source.reads, 3);
+}
+
+/// Keeps the tensors that a plan installs, in order.
+#[derive(Default)]
+struct InstalledTensors(
+    /// Payloads in the order in which the sink received them.
+    Vec<TensorData>,
+);
+
+impl TensorSink for InstalledTensors {
+    /// Installing never fails.
+    type Error = std::convert::Infallible;
+
+    /// Keeps one tensor.
+    fn write_tensor(
+        &mut self,
+        _target: &str,
+        data: TensorData,
+    ) -> std::result::Result<(), Self::Error> {
+        self.0.push(data);
+        Ok(())
+    }
+
+    /// Ignores aliases; the fixtures plan none.
+    fn alias_tensor(
+        &mut self,
+        _target: &str,
+        _source_target: &str,
+    ) -> std::result::Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// Loads a checkpoint file with two MXFP4 rows of 32 values whose scales are stored as `scales`.
+///
+/// With `duplicate` the file also stores a declared copy of the scales, which the loader
+/// compares with them before it installs anything.
+fn load_mxfp4(scales: TensorDType, duplicate: bool, dtype: TensorDType) -> TensorData {
+    let mut header = serde_json::json!({
+        "w_blocks": {"dtype": "U8", "shape": [1, 2, 1, 16], "data_offsets": [0, 32]},
+        "w_scales": {"dtype": scales.to_string(), "shape": [1, 2, 1], "data_offsets": [32, 34]},
+    });
+    let mut options = LoadOptions {
+        dtype_policy: DTypePolicy::Cast(dtype),
+        ..LoadOptions::default()
+    };
+    if duplicate {
+        header["w_scales_copy"] = header["w_scales"].clone();
+        header["w_scales_copy"]["data_offsets"] = serde_json::json!([34, 36]);
+        options.index_aliases = vec![IndexTensorAlias::new("w_scales_copy", "w_scales")];
+    }
+    let mut header = header.to_string();
+    while !header.len().is_multiple_of(8) {
+        header.push(' ');
+    }
+    let mut file = (header.len() as u64).to_le_bytes().to_vec();
+    file.extend(header.into_bytes());
+    file.extend((0..32_u8).map(|byte| byte.wrapping_mul(37)));
+    for _ in 0..=usize::from(duplicate) {
+        // Factors 2^(126 - 127) and 2^(129 - 127).
+        file.extend([126, 129]);
+    }
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("model.safetensors"), file).unwrap();
+
+    let manifest = discover_checkpoint(directory.path(), &options).unwrap();
+    let mut mappings = MappingPlan::new();
+    mappings.dequantize_mxfp4("w_blocks", "w_scales", "w");
+    let expected = [ExpectedTensor::new("w", vec![1, 32, 2])];
+    let plan = build_load_plan(&manifest, &expected, &mappings, &options).unwrap();
+    assert_eq!(plan.tensors[0].sources[1].dtype, scales);
+    let mut sink = InstalledTensors::default();
+    let outcome = execute_local_load_plan(&manifest, &plan, &mut sink)
+        .unwrap_or_else(|failure| panic!("{scales} scales into {dtype}: {failure}"));
+    assert_eq!(outcome.stats.equivalences_verified, usize::from(duplicate));
+    sink.0.pop().unwrap()
+}
+
+/// F8_E8M0 scales are the same bytes as U8 scales, so both files load to the same values.
+#[test]
+fn mxfp4_scales_stored_as_e8m0_load_like_u8_scales() {
+    for dtype in [
+        TensorDType::F16,
+        TensorDType::BF16,
+        TensorDType::F32,
+        TensorDType::F64,
+    ] {
+        let loaded = load_mxfp4(TensorDType::F8_E8M0, false, dtype);
+        assert_eq!(loaded, load_mxfp4(TensorDType::U8, false, dtype), "{dtype}");
+        assert_eq!(loaded.shape.as_slice(), [1, 32, 2]);
+    }
+    // Byte 1 of each row packs columns 2 (low nibble) and 3 (high nibble): 0x25 in row 0 is
+    // 3 and 1 times 1/2; 17 * 37 = 0x75 (mod 256) in row 1 is 3 and 6 times 4.
+    let values = load_mxfp4(TensorDType::F8_E8M0, false, TensorDType::F32);
+    assert_eq!(
+        values.as_slice::<f32>().unwrap()[4..8],
+        [1.5, 12.0, 0.5, 24.0]
+    );
+}
+
+/// Declared duplicates are compared by their bytes, also when Burn lacks their dtype.
+#[test]
+fn declared_duplicates_need_no_dtype_that_burn_can_hold() {
+    let [with_copy, alone] =
+        [true, false].map(|copy| load_mxfp4(TensorDType::F8_E8M0, copy, TensorDType::BF16));
+    assert_eq!(with_copy, alone);
+}
+
+/// An MXFP4 plan names the dtypes that the decoder reads, also for sources that Burn lacks.
+#[test]
+fn mxfp4_sources_are_judged_by_the_decoder_and_not_by_burn() {
+    let item = |blocks, scales| PlannedTensor {
+        target: "experts".into(),
+        sources: vec![
+            descriptor("blocks", &[1, 1, 1, 16], blocks),
+            descriptor("scales", &[1, 1, 1], scales),
+        ],
+        transform: PlannedTransform::DequantizeMxfp4,
+        shape: vec![1, 32, 1],
+        dtype: TensorDType::F32,
+    };
+    validate_plan(&plan(item(TensorDType::U8, TensorDType::F8_E8M0))).unwrap();
+    for (blocks, scales) in [
+        (TensorDType::F8_E8M0, TensorDType::U8),
+        (TensorDType::U8, TensorDType::F8_E4M3),
+        (TensorDType::C64, TensorDType::F8_E8M0),
+    ] {
+        assert_mapping_error(
+            &plan(item(blocks, scales)),
+            "decodes U8 blocks and U8/F8_E8M0 scales into F16, BF16, F32, or F64",
+        );
+    }
+
+    // Every other transform installs its source's scalars, which Burn must be able to hold.
+    let mut copied = item(TensorDType::U8, TensorDType::F8_E8M0);
+    copied.sources.remove(0);
+    copied.transform = PlannedTransform::Identity;
+    copied.shape = vec![1, 1, 1];
+    assert!(matches!(
+        validate_plan(&plan(copied)),
+        Err(CheckpointError::UnsupportedRuntimeDType {
+            dtype: TensorDType::F8_E8M0
+        })
+    ));
 }
 
 /// Axis views map each layout failure to the diagnostic of its cause.

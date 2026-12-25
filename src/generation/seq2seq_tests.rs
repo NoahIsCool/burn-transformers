@@ -639,6 +639,70 @@ fn beam_configuration_rejects_invalid_values() {
     );
 }
 
+/// Every broken rule keeps its own message, and the first broken one wins.
+#[test]
+fn beam_configuration_errors_name_the_first_broken_rule() {
+    let broken = BeamSearchConfig {
+        max_new_tokens: 3,
+        num_beams: 2,
+        num_return_sequences: 1,
+        eos_token_ids: vec![4, 9, 5],
+        ..BeamSearchConfig::default()
+    };
+    let message = |config: &BeamSearchConfig, vocabulary: usize| {
+        config
+            .validate(vocabulary)
+            .expect_err("a rule is broken")
+            .to_string()
+    };
+    let mut expected = vec![(
+        broken.clone(),
+        "beam-search EOS token 9 is outside vocabulary size 5",
+    )];
+    let mut config = broken;
+    let mut breaks = |change: fn(&mut BeamSearchConfig), text: &'static str| {
+        change(&mut config);
+        expected.push((config.clone(), text));
+    };
+    breaks(
+        |config| config.pad_token_id = 5,
+        "beam-search PAD token 5 is outside vocabulary size 5",
+    );
+    breaks(
+        |config| config.length_penalty = 800.0,
+        "beam-search length_penalty 800 is not numerically representable through length 3",
+    );
+    breaks(
+        |config| config.length_penalty = f64::INFINITY,
+        "beam-search length_penalty must be finite, found inf",
+    );
+    breaks(
+        |config| config.num_return_sequences = 3,
+        "beam-search num_return_sequences must be in 1..=2, found 3",
+    );
+    breaks(
+        |config| config.num_beams = 6,
+        "beam-search num_beams 6 exceeds vocabulary size 5",
+    );
+    breaks(
+        |config| config.num_beams = 0,
+        "beam-search num_beams must be greater than zero",
+    );
+    breaks(
+        |config| config.max_new_tokens = 0,
+        "beam-search max_new_tokens must be greater than zero",
+    );
+    for (config, text) in &expected {
+        let message = message(config, 5);
+        assert!(
+            message.ends_with(text),
+            "{message:?} does not end with {text:?}"
+        );
+    }
+    let message = message(&expected[expected.len() - 1].0, 0);
+    assert!(message.ends_with("beam-search vocabulary_size must be greater than zero"));
+}
+
 /// Score ties are resolved by ascending token ID and remain reproducible.
 #[test]
 fn one_step_stable_ties_return_tokens_in_id_order() {

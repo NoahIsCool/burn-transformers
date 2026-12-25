@@ -34,8 +34,10 @@
 //! `verus/position.rs`: [`long_rope_frequency_count`] accepts exactly equal
 //! table lengths in `1..=MAX_LONG_ROPE_FREQUENCIES` (the invariant that keeps
 //! [`LongRopeScaling::short_factors`] and [`LongRopeScaling::long_factors`]
-//! inside their inline arrays), and [`clamp_rotated_pairs`] bounds the
-//! proportional pair count by `head_dimension / 2`.
+//! inside their inline arrays), [`LongRopeScaling::factors_for_context`] returns
+//! one factor per pair from the short table exactly up to the trained context,
+//! and [`clamp_rotated_pairs`] bounds the proportional pair count by
+//! `head_dimension / 2`.
 
 use core::fmt;
 
@@ -61,6 +63,7 @@ pub const MAX_LONG_ROPE_FREQUENCIES: usize = 128;
 /// frequency, wavelengths longer than `original / low_freq_factor` are divided
 /// by `factor`, and the band between them interpolates linearly in
 /// `original / wavelength`. The cosine/sine amplitude stays one.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Llama3RopeScaling {
     /// Finite division applied to low-frequency pairs, at least one.
@@ -161,6 +164,7 @@ impl Llama3RopeScaling {
 /// it. Because the selected table depends on the context, cached decoding that
 /// crosses the boundary would leave earlier keys rotated with the other table;
 /// see [`super::RopeScaling::cached_context_limit`].
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, PartialEq)]
 pub struct LongRopeScaling {
     /// Short-context factors; only the first `frequency_count` entries are meaningful.
@@ -176,6 +180,41 @@ pub struct LongRopeScaling {
     /// Positive multiplier applied to the cosine and sine tables.
     attention_factor: f64,
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+impl LongRopeScaling {
+    /// Trained context up to which the short table applies, for specifications.
+    pub closed spec fn trained_context(self) -> usize {
+        self.original_max_position_embeddings
+    }
+
+    /// Complex pairs that both tables describe, for specifications.
+    pub closed spec fn pairs(self) -> usize {
+        self.frequency_count
+    }
+
+    /// Both tables fit their inline arrays.
+    ///
+    /// [`LongRopeScaling::new`] takes the count from the verified
+    /// [`long_rope_frequency_count`], so every constructed value satisfies this.
+    pub closed spec fn tables_fit(self) -> bool {
+        self.frequency_count <= MAX_LONG_ROPE_FREQUENCIES
+    }
+
+    /// Factors up to the trained context, one per pair, for specifications.
+    pub closed spec fn short_table(self) -> Seq<f32> {
+        self.short_factors@.take(self.frequency_count as int)
+    }
+
+    /// Factors beyond the trained context, one per pair, for specifications.
+    pub closed spec fn long_table(self) -> Seq<f32> {
+        self.long_factors@.take(self.frequency_count as int)
+    }
+}
+
+} // verus!
 
 impl LongRopeScaling {
     /// Smallest accepted factor, `2^-64` (about `5.4e-20`), after rounding to `f32`.
@@ -245,24 +284,50 @@ impl LongRopeScaling {
     }
 
     /// Returns the factors used while the evaluated context is at most the original context.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(factors =>
+        requires
+            self.tables_fit(),
+        ensures
+            factors@ == self.short_table(),
+            factors.len() == self.pairs(),
+    ))]
     #[must_use]
     pub fn short_factors(&self) -> &[f32] {
         &self.short_factors[..self.frequency_count]
     }
 
     /// Returns the factors used once the evaluated context exceeds the original context.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(factors =>
+        requires
+            self.tables_fit(),
+        ensures
+            factors@ == self.long_table(),
+            factors.len() == self.pairs(),
+    ))]
     #[must_use]
     pub fn long_factors(&self) -> &[f32] {
         &self.long_factors[..self.frequency_count]
     }
 
     /// Returns the number of complex pairs, which must equal `rotary_dimension / 2`.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(count =>
+        ensures
+            count == self.pairs(),
+    ))]
     #[must_use]
     pub const fn frequency_count(&self) -> usize {
         self.frequency_count
     }
 
     /// Returns the pretraining context separating the short and long tables.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(context =>
+        ensures
+            context == self.trained_context(),
+    ))]
     #[must_use]
     pub const fn original_max_position_embeddings(&self) -> usize {
         self.original_max_position_embeddings
@@ -283,7 +348,16 @@ impl LongRopeScaling {
     /// Selects the factor table for an evaluated context (largest position plus one).
     ///
     /// The reference switches strictly after the original context:
-    /// `context > original` selects the long table.
+    /// `context > original` selects the long table (verified with Verus).
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(factors =>
+        requires
+            self.tables_fit(),
+        ensures
+            evaluated_context <= self.trained_context() ==> factors@ == self.short_table(),
+            evaluated_context > self.trained_context() ==> factors@ == self.long_table(),
+            factors.len() == self.pairs(),
+    ))]
     #[must_use]
     pub fn factors_for_context(&self, evaluated_context: usize) -> &[f32] {
         if evaluated_context > self.original_max_position_embeddings {
@@ -365,6 +439,7 @@ fn default_long_rope_attention_factor(factor: f64, original_max_position_embeddi
 /// unrotated channels are interleaved with rotated ones rather than forming a
 /// contiguous suffix; [`super::RopeConfig`] accordingly requires the rotary
 /// width to equal the full head.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProportionalRopeScaling {
     /// Fraction of complex pairs that rotate, in `[0, 1]`.
