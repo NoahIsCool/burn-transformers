@@ -330,12 +330,13 @@ TRANSFORMERS_LORA_DIR=MODEL_DIR TRANSFORMERS_LORA_REFERENCE_DIR=BUNDLE_DIR cargo
   --test lora_artifacts -- --ignored --nocapture --test-threads 1
 ```
 
-Logits may differ by `1e-3`, as for the Llama family. On SmolLM-135M (weights
-SHA-256 `c7a387d6fe81ca6d...`), with rank 8 on `q_proj`, `v_proj`, and
-`down_proj` of all 30 layers, Flex deviates by at most `2.0e-4` on three
-prompts, and all 32 greedy tokens match without, with, and with the merged
-adapter (2026-12-24, Apple M3 Max, a debug build whose numeric crates were
-optimized). There is no half-precision or accelerator run of this gate yet.
+Logits may differ by `1e-3`, as for the Llama family. The gate passes on Flex for
+SmolLM-135M (weights SHA-256 `c7a387d6fe81ca6d...`) with rank 8 on `q_proj`,
+`v_proj`, and `down_proj` of all 30 layers (2026-12-24). On three prompts the
+logits deviate by at most `2.0e-4` on an Apple M3 Max (a debug build whose
+numeric crates were optimized) and by `3.9e-4` on an Intel Core i9-10900KF. All
+32 greedy tokens match on both, without, with, and with the merged adapter.
+There is no half-precision or accelerator run of this gate yet.
 
 The Gemma long-context bundle and the gpt-oss truncated bundles are described
 in each test's module documentation, which also records the measured results.
