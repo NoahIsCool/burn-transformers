@@ -66,11 +66,8 @@ fn main() -> Result<()> {
     let model = ModularCausalLm::<B>::init(two_blocks(), &device)?;
 
     // One sequence of four token IDs, [batch, token].
-    let input = CausalLmInput {
-        token_ids: Tensor::from_data(TensorData::from([[3_i32, 1, 4, 1]]), &device),
-        token_mask: None,
-        position_ids: None,
-    };
+    let ids = TensorData::from([[3_i32, 1, 4, 1]]);
+    let input = CausalLmInput::new(Tensor::from_data(ids, &device));
 
     let mut hooks = Hooks::new();
     let residual = hooks.capture(Layer::decoder(0).residual_post());

@@ -13,11 +13,8 @@ mod tiny;
 fn the_last_row_is_the_models_own_prediction() {
     let device = Default::default();
     let model: ModularCausalLm<Cpu> = tiny::model(3, &device);
-    let input = CausalLmInput {
-        token_ids: Tensor::from_data(TensorData::from([[3_i32, 1, 4, 1, 5]]), &device),
-        token_mask: None,
-        position_ids: None,
-    };
+    let ids = TensorData::from([[3_i32, 1, 4, 1, 5]]);
+    let input = CausalLmInput::new(Tensor::from_data(ids, &device));
     let lens = logit_lens(&model, input.clone(), 4).unwrap();
     assert_eq!(lens.len(), 3);
 

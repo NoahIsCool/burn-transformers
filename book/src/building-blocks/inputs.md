@@ -90,11 +90,8 @@ fn pad_left<B: Backend>(rows: &[Vec<u32>], device: &B::Device) -> CausalLmInput<
     }
     let shape = [rows.len(), width];
     let valid = Tensor::<B, 2, Bool>::from_data(TensorData::new(valid, shape), device);
-    CausalLmInput {
-        token_ids: Tensor::from_data(TensorData::new(ids, shape), device),
-        token_mask: Some(TokenMask::new(valid)),
-        position_ids: None,
-    }
+    let ids = Tensor::from_data(TensorData::new(ids, shape), device);
+    CausalLmInput::new(ids).with_mask(TokenMask::new(valid))
 }
 ```
 

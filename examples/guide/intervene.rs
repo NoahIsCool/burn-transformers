@@ -83,11 +83,7 @@ fn predict<B: Backend>(
     device: &B::Device,
 ) -> Result<i32> {
     let prompt = TensorData::new(prompt.to_vec(), [1, prompt.len()]);
-    let input = CausalLmInput {
-        token_ids: Tensor::from_data(prompt, device),
-        token_mask: None,
-        position_ids: None,
-    };
+    let input = CausalLmInput::new(Tensor::from_data(prompt, device));
     // The default options return logits for the last position only.
     let output = model.forward_with_hooks(input, &ForwardOptions::default(), hooks)?;
     let next = output.logits.reshape([VOCABULARY]).argmax(0);

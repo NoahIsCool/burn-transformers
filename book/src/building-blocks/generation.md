@@ -130,8 +130,7 @@ fn greedy<B: Backend, M: CausalLanguageModel<B>>(
     for _ in 0..steps {
         let next = logits.argmax(2).squeeze_dim::<2>(2); // [batch, 1]
         tokens = Tensor::cat(vec![tokens, next.clone()], 1);
-        let input = DecodeInput { token_ids: next, position_ids: None, token_mask: None };
-        logits = model.decode(input, &mut state, &options)?.logits;
+        logits = model.decode(DecodeInput::new(next), &mut state, &options)?.logits;
     }
     Ok(tokens)
 }

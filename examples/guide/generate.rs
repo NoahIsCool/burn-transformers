@@ -34,11 +34,7 @@ pub fn continuations<B: Backend>(
     let output = generate_causal(
         model,
         CausalGenerationRequest {
-            prompt: CausalLmInput {
-                token_ids: Tensor::from_data(prompt, device),
-                token_mask: None,
-                position_ids: None,
-            },
+            prompt: CausalLmInput::new(Tensor::from_data(prompt, device)),
             cache: CacheConfig::new(rows, PROMPT + NEW_TOKENS)?,
             generation: GenerationConfig {
                 max_new_tokens: NEW_TOKENS,

@@ -23,8 +23,8 @@ seed gives the same sequences on every backend.
 ## From rows to tensors
 
 A causal model takes a `CausalLmInput`: token IDs with axes `[batch, token]`, and
-optionally a mask and explicit positions. These rows have no padding, so both are
-`None`.
+optionally a mask and explicit positions. These rows have no padding, so the token IDs
+are enough.
 
 ```rust,ignore
 {{#include ../../../examples/guide/data.rs:tensors}}

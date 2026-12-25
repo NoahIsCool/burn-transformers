@@ -57,11 +57,7 @@ impl RepeatedBatch {
 impl RepeatedBatch {
     /// Model input `[batch, TOKENS]`: every token except each row's last.
     pub fn input<B: Backend>(&self, device: &B::Device) -> CausalLmInput<B> {
-        CausalLmInput {
-            token_ids: self.ids(device).narrow(1, 0, TOKENS),
-            token_mask: None,   // every token is real
-            position_ids: None, // positions count from zero
-        }
+        CausalLmInput::new(self.ids(device).narrow(1, 0, TOKENS))
     }
 
     /// Next-token targets `[batch, TOKENS]`: every token except each row's first.
