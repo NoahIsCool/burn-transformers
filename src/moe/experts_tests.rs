@@ -29,7 +29,10 @@ fn states(dtype: DType) -> Tensor<Flex, 2> {
 }
 
 /// Converts every parameter to one dtype.
-struct Cast(DType);
+struct Cast(
+    /// The dtype after the conversion.
+    DType,
+);
 
 impl<B: Backend> ModuleMapper<B> for Cast {
     /// Casts one parameter.

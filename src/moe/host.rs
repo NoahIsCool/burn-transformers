@@ -32,6 +32,13 @@ impl Host {
         Self { shape, values }
     }
 
+    /// Reads row-major elements of a shape known at run time.
+    pub(crate) fn reshaped<B: Backend>(values: Tensor<B, 1>, shape: Vec<usize>) -> Self {
+        let values = Self::read(values).values;
+        assert_eq!(values.len(), shape.iter().product::<usize>());
+        Self { shape, values }
+    }
+
     /// Returns the elements below one index of the leading axes.
     pub(crate) fn at(&self, leading: &[usize]) -> &[f32] {
         let mut start = 0;
@@ -55,7 +62,7 @@ impl Host {
 }
 
 /// Widens host numbers.
-fn wide(values: &[f32]) -> Vec<f64> {
+pub(crate) fn wide(values: &[f32]) -> Vec<f64> {
     values.iter().map(|&value| f64::from(value)).collect()
 }
 

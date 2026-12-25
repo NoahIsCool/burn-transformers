@@ -1148,6 +1148,7 @@ fn an_edit_counts_only_where_it_applies() {
 /// A derived value can be read like any activation, but nothing can be written to it.
 #[test]
 fn read_only_points_are_measured_and_never_changed() {
+    /// Why the summary takes no edits.
     const REASON: &str = "the summary follows from the hidden states; edit those";
     let run = |hooks: &mut Hooks<'_, Cpu>| {
         hooks.run(catalog(), |hooks| {

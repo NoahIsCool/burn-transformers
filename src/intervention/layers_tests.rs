@@ -496,6 +496,7 @@ fn places_must_be_reached_exactly_once() {
 /// A layer cannot follow a value that the model derives and never reads.
 #[test]
 fn layers_after_a_read_only_point_are_refused() {
+    /// Why the point takes no layer.
     const REASON: &str = "nothing reads the output's copy";
     let mut hooks = Hooks::<Cpu>::new();
     let refused = hooks.with_layers(group(vec![identity(0)]), |hooks| {

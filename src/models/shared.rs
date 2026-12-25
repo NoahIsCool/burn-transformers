@@ -57,6 +57,8 @@ pub(crate) mod hook_conformance;
 pub(crate) mod input;
 pub(crate) mod load_audit;
 pub(crate) mod logits;
+#[cfg(test)]
+pub(crate) mod mixer_host;
 pub(crate) mod patterns;
 pub(crate) mod plan;
 pub(crate) mod rows;

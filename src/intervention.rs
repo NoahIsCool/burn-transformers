@@ -107,6 +107,14 @@
 //! score, and [`Axis::EXPERT_SLOT`] selects slots. `activation_points()` lists exactly
 //! what a model emits.
 //!
+//! # Points inside a recurrent mixer
+//!
+//! Gated DeltaNet and Mamba-2 keep one matrix per head instead of the keys and values of
+//! all earlier tokens. [`Layer::recurrence`] names what each token writes into it, what it
+//! lets decay, and what it reads: `Layer::decoder(3).recurrence().decay()` is the factor by
+//! which each head keeps its memory at every token. [`RecurrencePoints`] lists the points
+//! with their equations, and says which edit does what.
+//!
 //! # Layers of your own
 //!
 //! Hooks are temporary: they belong to one experiment, not to the model. To make a
@@ -152,6 +160,7 @@ mod layers;
 mod pass;
 #[cfg(test)]
 pub(crate) mod random_actions;
+mod recurrence;
 mod selection;
 mod sequence;
 mod validity;
@@ -161,6 +170,8 @@ pub use engine::{Capture, DynamicActivation, DynamicCapture, Hooks, Unreached};
 pub use layers::{AddedLayer, LayerStep, Place};
 pub(crate) use layers::{CallTokens, LayerGroup, LayerSlot, RunLayer, convert};
 pub use pass::{KeyAxis, PassLayout, Site};
+pub use recurrence::RecurrencePoints;
+pub(crate) use recurrence::{RecurrenceHooks, show as show_recurrence};
 use selection::unit_range;
 pub use sequence::SequencePlan;
 pub use validity::PointValidity;
@@ -849,6 +860,13 @@ impl Layer {
             layer: self,
             cross: true,
         }
+    }
+    /// Address what this layer's recurrent mixer writes, forgets, and reads.
+    ///
+    /// Gated DeltaNet and Mamba-2 emit these points instead of those of
+    /// [`Self::self_attention`].
+    pub const fn recurrence(self) -> RecurrencePoints {
+        RecurrencePoints::new(self)
     }
 }
 

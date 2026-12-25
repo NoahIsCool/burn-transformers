@@ -8,11 +8,11 @@ use burn::{
 use crate::architecture::TokenMask;
 
 use super::{
-    CHUNKS_PER_BLOCK, ChunkBlock, ChunkOperands, DeltaNetMode, DeltaRuleConfig, DeltaRuleInput,
-    GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetState, PreparedDeltaRule, block_chunk_ranges,
-    causal_decay_matrix, chunked_gated_delta_rule, mask_hidden, prefers_recurrence,
-    recurrent_gated_delta_rule, recurrent_gated_delta_rule_with_snapshots, softplus,
-    trailing_unit_axis, unit_lower_inverse,
+    CHUNKS_PER_BLOCK, ChunkBlock, ChunkOperands, Decay, DeltaNetMode, DeltaRuleConfig,
+    DeltaRuleInput, GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetState, PreparedDeltaRule,
+    block_chunk_ranges, causal_decay_matrix, chunked_gated_delta_rule, mask_hidden,
+    prefers_recurrence, recurrent_gated_delta_rule, recurrent_gated_delta_rule_with_snapshots,
+    softplus, trailing_unit_axis, unit_lower_inverse,
 };
 
 /// Deterministic F32 CPU backend for recurrent and chunked delta-rule comparisons.
@@ -585,14 +585,14 @@ fn legacy_chunked(
     let head_major = |tensor: &Tensor<TestBackend, 4>| tensor.clone().swap_dims(1, 2);
     let head_scalars = |tensor: &Tensor<TestBackend, 3>| tensor.clone().swap_dims(1, 2);
     let (query_all, key_all, value_all) = (
-        head_major(&prepared.query),
+        head_major(&prepared.scaled_query()),
         head_major(&prepared.key),
         head_major(&prepared.value),
     );
-    let (beta_all, decay_all) = (
-        head_scalars(&prepared.beta),
-        head_scalars(&prepared.log_decay),
-    );
+    let Decay::Logarithm(log_decay) = &prepared.decay else {
+        panic!("nothing edited the decay");
+    };
+    let (beta_all, decay_all) = (head_scalars(&prepared.beta), head_scalars(log_decay));
     let [batch, heads, sequence, key_width] = query_all.dims();
     let value_width = value_all.dims()[3];
     let mut state = prepared
@@ -730,14 +730,14 @@ fn short_prompts_and_partial_tails_run_unpadded() {
     };
     let prepared = PreparedDeltaRule::new(long_fixture(10), config.qk_l2_epsilon).unwrap();
     let operands = ChunkOperands::new(&prepared, config.chunk_size);
-    assert_eq!((operands.chunk, operands.chunks), (10, 1));
+    assert_eq!((operands.key.dims()[2], operands.chunks), (10, 1));
     let block = ChunkBlock::new(&operands, 0..1);
     assert_eq!(block.attention.dims(), [1, 1, 2, 10, 10]);
     assert_eq!(block.transformed_value.dims(), [1, 1, 2, 10, 3]);
     assert_eq!(block.chunk_decay.dims(), [1, 1, 2, 1, 1]);
     // Several chunks share one padded `C`.
     let operands = ChunkOperands::new(&prepared, 4);
-    assert_eq!((operands.chunk, operands.chunks), (4, 3));
+    assert_eq!((operands.key.dims()[2], operands.chunks), (4, 3));
     let block = ChunkBlock::new(&operands, 0..3);
     assert_eq!(block.attention.dims(), [3, 1, 2, 4, 4]);
 

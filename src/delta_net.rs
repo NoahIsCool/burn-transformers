@@ -42,6 +42,20 @@
 //! convolution taps or history, so a padded row produces the same valid
 //! outputs and state as its compacted, unpadded form.
 //!
+//! # Looking inside
+//!
+//! [`GatedDeltaNet::forward_with_hooks`] and its relatives show what each token asks for,
+//! writes, forgets, and reads to [`Hooks`], and take edits of it: `q_t`, `k_t`, `v_t`,
+//! `exp(g_t)`, `beta_t`, `y_t`, and the output gate. [`RecurrencePoints`] describes them and
+//! what an edit of each one does.
+//!
+//! The rule consumes `g_t`, not the decay `exp(g_t)`. A pass that only looks at the decays
+//! computes with the `g_t` it has. An edited decay is not turned back into a logarithm, which
+//! zero does not have: the recurrence multiplies by it, and the chunked algorithm multiplies
+//! the decays between two tokens where it otherwise adds their logarithms (`decay` submodule).
+//!
+//! # Planning
+//!
 //! The integer planning behind both paths (chunk width and count, padding,
 //! balanced chunk blocks, the doubling-inverse levels, projection widths and
 //! the query/key/value channel layout, geometry checks, and the
@@ -64,12 +78,18 @@ use burn::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, Result, architecture::TokenMask, normalization::RmsNormConfig, operations,
+    Error, Result,
+    architecture::TokenMask,
+    intervention::{Hooks, PointInfo, RecurrenceHooks, RecurrencePoints, show_recurrence},
+    normalization::RmsNormConfig,
+    operations,
     projection::Projection,
 };
 
+pub(crate) mod decay;
 pub(crate) mod plan;
 
+use decay::{ChunkProducts, Decay};
 use plan::{
     ChunkPlan, DeltaGeometryViolation, InverseLevel, MixerLayout, ProjectionWidths,
     block_chunk_ranges, check_delta_geometry, chunk_plan, head_repetitions, inverse_levels,
@@ -392,6 +412,16 @@ pub enum DeltaNetMode {
     ChunkedPrefill,
 }
 
+impl DeltaNetMode {
+    /// Returns the kernel that evaluates a call in this mode.
+    const fn kernel(self) -> RuleKernel {
+        match self {
+            Self::Recurrent => RuleKernel::Recurrent,
+            Self::ChunkedPrefill => RuleKernel::Prefill,
+        }
+    }
+}
+
 /// External convolution and matrix state for one Gated DeltaNet layer.
 #[derive(Clone, Debug)]
 pub struct GatedDeltaNetState<B: Backend> {
@@ -590,11 +620,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         state: &mut GatedDeltaNetState<B>,
         mode: DeltaNetMode,
     ) -> Result<Tensor<B, 3>> {
-        let kernel = match mode {
-            DeltaNetMode::Recurrent => RuleKernel::Recurrent,
-            DeltaNetMode::ChunkedPrefill => RuleKernel::Prefill,
-        };
-        let (output, _) = self.mix(hidden, token_mask, state, kernel)?;
+        let (output, _) = self.mix(hidden, token_mask, state, mode.kernel(), None)?;
         Ok(output)
     }
 
@@ -619,20 +645,134 @@ impl<B: Backend> GatedDeltaNet<B> {
         token_mask: Option<&TokenMask<B>>,
         state: &mut GatedDeltaNetState<B>,
     ) -> Result<(Tensor<B, 3>, GatedDeltaNetSnapshots<B>)> {
-        let (output, snapshots) = self.mix(hidden, token_mask, state, RuleKernel::Snapshots)?;
-        let snapshots = snapshots.ok_or_else(|| {
-            Error::configuration("delta_net.snapshots", "snapshot kernel returned no states")
-        })?;
-        Ok((output, snapshots))
+        let (output, snapshots) =
+            self.mix(hidden, token_mask, state, RuleKernel::Snapshots, None)?;
+        Ok((output, recorded(snapshots)?))
+    }
+
+    /// Lists what the methods with hooks emit at `points`, in emission order.
+    ///
+    /// [`query`](RecurrencePoints::query), [`key`](RecurrencePoints::key),
+    /// [`value`](RecurrencePoints::value), [`decay`](RecurrencePoints::decay),
+    /// [`write_strength`](RecurrencePoints::write_strength),
+    /// [`head_output`](RecurrencePoints::head_output), and
+    /// [`output_gate`](RecurrencePoints::output_gate).
+    #[must_use]
+    pub fn activation_points(&self, points: RecurrencePoints) -> Vec<PointInfo> {
+        vec![
+            points.query().info(),
+            points.key().info(),
+            points.value().info(),
+            points.decay().info(),
+            points.write_strength().info(),
+            points.head_output().info(),
+            points.output_gate().info(),
+        ]
+    }
+
+    /// Evaluates a segment like [`Self::forward`] while emitting the points of its recurrence.
+    ///
+    /// Every algorithm emits them once for the whole segment, `[batch, head, token, ..]`.
+    /// Captures leave each bit of the result as it is, and padding reads zero. Call it inside
+    /// the caller's [`Hooks::run`] scope:
+    ///
+    /// ```
+    /// use burn::{backend::Flex, tensor::{Distribution, Tensor}};
+    /// use transformers::{
+    ///     delta_net::GatedDeltaNetConfig,
+    ///     intervention::{Hooks, Layer},
+    /// };
+    ///
+    /// // Residual width 16; two key heads of width 4 and two value heads of width 8.
+    /// let device = Default::default();
+    /// let mixer = GatedDeltaNetConfig::new(16, 2, 2, 4, 8).init::<Flex>(&device)?;
+    /// let hidden = Tensor::random([1, 5, 16], Distribution::Default, &device);
+    ///
+    /// let state = Layer::decoder(0).recurrence();
+    /// let mut hooks = Hooks::new();
+    /// let decays = hooks.capture(state.decay());
+    /// // Token 2 no longer writes into the state.
+    /// hooks.edit(state.write_strength().token(2), |strength| strength.zeros_like());
+    /// let output = hooks.run(mixer.activation_points(state), |hooks| {
+    ///     mixer.forward_with_hooks(hidden, None, state, hooks)
+    /// })?;
+    /// assert_eq!(output.dims(), [1, 5, 16]);
+    /// assert_eq!(hooks.get(&decays)?.dims(), [1, 2, 5]);
+    /// # Ok::<(), transformers::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward`] and of [`Hooks::apply`].
+    pub fn forward_with_hooks(
+        &self,
+        hidden: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
+        points: RecurrencePoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let batch = hidden.dims()[0];
+        let mut state = GatedDeltaNetState::zeros(&self.config(), batch, &hidden.device())?;
+        let mode = DeltaNetMode::ChunkedPrefill;
+        self.forward_with_state_and_hooks(hidden, token_mask, &mut state, mode, points, hooks)
+    }
+
+    /// Evaluates a segment like [`Self::forward_with_state`] while emitting the points of its
+    /// recurrence.
+    ///
+    /// The new state is the one that edits leave behind, so an edit of one token reaches
+    /// every later call that continues from this state. See [`Self::forward_with_hooks`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward_with_state`] and of [`Hooks::apply`]. On any
+    /// error `state` is left exactly as supplied.
+    pub fn forward_with_state_and_hooks(
+        &self,
+        hidden: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
+        state: &mut GatedDeltaNetState<B>,
+        mode: DeltaNetMode,
+        points: RecurrencePoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let hooks = Some((points, hooks));
+        let (output, _) = self.mix(hidden, token_mask, state, mode.kernel(), hooks)?;
+        Ok(output)
+    }
+
+    /// Evaluates a segment like [`Self::forward_with_snapshots`] while emitting the points of
+    /// its recurrence.
+    ///
+    /// Snapshots hold what edits leave behind. See [`Self::forward_with_state_and_hooks`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward_with_state_and_hooks`].
+    pub fn forward_with_snapshots_and_hooks(
+        &self,
+        hidden: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
+        state: &mut GatedDeltaNetState<B>,
+        points: RecurrencePoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<(Tensor<B, 3>, GatedDeltaNetSnapshots<B>)> {
+        let hooks = Some((points, hooks));
+        let (output, snapshots) =
+            self.mix(hidden, token_mask, state, RuleKernel::Snapshots, hooks)?;
+        Ok((output, recorded(snapshots)?))
     }
 
     /// Shared mixer body: projections, causal convolution, delta rule, gated norm, output.
+    ///
+    /// `hooks` see the points of [`Self::activation_points`].
     fn mix(
         &self,
         hidden: Tensor<B, 3>,
         token_mask: Option<&TokenMask<B>>,
         state: &mut GatedDeltaNetState<B>,
         kernel: RuleKernel,
+        hooks: Option<(RecurrencePoints, &mut Hooks<'_, B>)>,
     ) -> Result<(Tensor<B, 3>, Option<GatedDeltaNetSnapshots<B>>)> {
         let [batch, sequence, hidden_size] = hidden.dims();
         let expected_hidden = self.hidden_size;
@@ -723,6 +863,9 @@ impl<B: Backend> GatedDeltaNet<B> {
             .reshape([1, 1, self.value_heads]);
         // g = -exp(A_log) * softplus(a + dt_bias), with PyTorch's overflow-safe softplus.
         let log_decay = -(decay_rate * softplus(a + time_bias));
+        let mut hooks = hooks.map(|(points, hooks)| {
+            RecurrenceHooks::new(points, mask.clone(), log_decay.device(), hooks)
+        });
         let rule_input = DeltaRuleInput {
             query,
             key,
@@ -732,35 +875,35 @@ impl<B: Backend> GatedDeltaNet<B> {
             initial_state: Some(state.recurrent.clone()),
             token_mask: mask,
         };
+        self.rule_config.validate()?;
+        let rule =
+            PreparedDeltaRule::new(rule_input, self.rule_config.qk_l2_epsilon)?.show(&mut hooks)?;
         // The recurrent state passed `validate_state`, so its element count fits.
         let state_elements =
             plan::state_elements(self.value_heads, self.key_head_dim, self.value_head_dim);
         let (values, final_state, snapshots) = match kernel {
             RuleKernel::Prefill if !prefers_recurrence(sequence, state_elements) => {
-                let output = chunked_gated_delta_rule(rule_input, self.rule_config)?;
-                (output.values, output.final_state, None)
+                let (values, final_state) = rule.chunked(self.rule_config.chunk_size);
+                (values, final_state, None)
             }
             RuleKernel::Prefill | RuleKernel::Recurrent => {
-                let output = recurrent_gated_delta_rule(rule_input, self.rule_config)?;
-                (output.values, output.final_state, None)
+                let (values, final_state, _) = rule.recurrence(false);
+                (values, final_state, None)
             }
             RuleKernel::Snapshots => {
-                let output =
-                    recurrent_gated_delta_rule_with_snapshots(rule_input, self.rule_config)?;
-                let [rows, tokens, heads, key_dim, value_dim] = output.states.dims();
-                let final_state = output
-                    .states
-                    .clone()
-                    .narrow(1, tokens - 1, 1)
-                    .reshape([rows, heads, key_dim, value_dim]);
+                let (values, final_state, states) = rule.recurrence(true);
                 let snapshots = convolution_snapshots.map(|convolution| GatedDeltaNetSnapshots {
-                    recurrent: output.states,
+                    // One state per token, in token order.
+                    recurrent: Tensor::stack(states, 1),
                     convolution,
                 });
-                (output.values, final_state, snapshots)
+                (values, final_state, snapshots)
             }
         };
-        let gated = gated_delta_norm(values, z, &self.norm);
+        let values = show_recurrence(&mut hooks, RecurrencePoints::head_output, values)?;
+        let gate = activation::silu(z.cast(DType::F32));
+        let gate = show_recurrence(&mut hooks, RecurrencePoints::output_gate, gate)?;
+        let gated = gated_delta_norm(values, gate, &self.norm);
         let output = operations::linear(
             gated.reshape([batch, sequence, value_width]),
             &self.out_proj,
@@ -1005,12 +1148,22 @@ fn mask_hidden<B: Backend>(
             .unsqueeze_dim::<3>(2)
 }
 
+/// Returns the snapshots that the snapshot kernel recorded.
+fn recorded<B: Backend>(
+    snapshots: Option<GatedDeltaNetSnapshots<B>>,
+) -> Result<GatedDeltaNetSnapshots<B>> {
+    snapshots.ok_or_else(|| {
+        Error::configuration("delta_net.snapshots", "snapshot kernel returned no states")
+    })
+}
+
 /// Applies Qwen's output RMSNorm before its SiLU gate with exact cast points.
 ///
-/// The reference implementation computes variance in FP32, casts the normalized
-/// value back to the activation dtype before multiplying the learned scale, then
-/// promotes the product for the FP32 SiLU gate and finally restores the activation
-/// dtype. These intermediate roundings are observable in F16 acceptance logits.
+/// `gate` is the activated gate, `SiLU(z)` in FP32. The reference implementation
+/// computes variance in FP32, casts the normalized value back to the activation
+/// dtype before multiplying the learned scale, then promotes the product for the
+/// FP32 SiLU gate and finally restores the activation dtype. These intermediate
+/// roundings are observable in F16 acceptance logits.
 fn gated_delta_norm<B: Backend>(
     values: Tensor<B, 4>,
     gate: Tensor<B, 4>,
@@ -1021,7 +1174,7 @@ fn gated_delta_norm<B: Backend>(
     let denominator = (values.clone().square().mean_dim(3) + norm.epsilon).sqrt();
     let normalized = (values / denominator).cast(dtype);
     let weighted = normalized * norm.weight.val().cast(dtype).unsqueeze();
-    (weighted.cast(DType::F32) * activation::silu(gate.cast(DType::F32))).cast(dtype)
+    (weighted.cast(DType::F32) * gate).cast(dtype)
 }
 
 /// Repeats normalized key heads into contiguous value-head groups.
@@ -1139,28 +1292,10 @@ pub fn chunked_gated_delta_rule<B: Backend>(
 ) -> Result<DeltaRuleOutput<B>> {
     config.validate()?;
     let prepared = PreparedDeltaRule::new(input, config.qk_l2_epsilon)?;
-    let [batch, sequence, heads, _] = prepared.query.dims();
-    let value_width = prepared.value.dims()[3];
-    let operands = ChunkOperands::new(&prepared, config.chunk_size);
-    // The scan keeps a leading unit chunk axis so every product stays rank 5
-    // and no per-chunk reshape (a copy for offset views) is needed.
-    let mut state = prepared.initial_state_or_zeros().unsqueeze_dim::<5>(0);
-    let ranges = block_chunk_ranges(operands.chunks, CHUNKS_PER_BLOCK);
-    let mut outputs = Vec::with_capacity(operands.chunks);
-    for chunks in ranges {
-        state = ChunkBlock::new(&operands, chunks).scan(state, &mut outputs);
-    }
-    let [_, _, _, key_width, _] = state.dims();
-    let padded = operands.padded;
-    // [chunks, batch, heads, C, value] -> [batch, chunks * C, heads, value].
-    let values = Tensor::cat(outputs, 0)
-        .permute([1, 0, 3, 2, 4])
-        .reshape([batch, padded, heads, value_width])
-        .narrow(1, 0, sequence)
-        .cast(prepared.output_dtype);
+    let (values, final_state) = prepared.chunked(config.chunk_size);
     Ok(DeltaRuleOutput {
         values,
-        final_state: state.reshape([batch, heads, key_width, value_width]),
+        final_state,
     })
 }
 
@@ -1185,10 +1320,8 @@ struct ChunkOperands<B: Backend> {
     value: Tensor<B, 5>,
     /// Masked update strengths `[chunks, batch, C, heads, 1]`.
     beta: Tensor<B, 5>,
-    /// Masked log decays `[chunks, batch, C, heads, 1]`.
-    log_decay: Tensor<B, 5>,
-    /// Chunk width `C = min(chunk_size, sequence)`.
-    chunk: usize,
+    /// Decays `[chunks, batch, C, heads, 1]`, the identity at padding.
+    decay: Decay<B, 5>,
     /// Number of chunks `ceil(sequence / C)`.
     chunks: usize,
     /// Zero-padded token count `chunks * C`, less than one chunk above the sequence.
@@ -1204,14 +1337,16 @@ impl<B: Backend> ChunkOperands<B> {
     fn new(prepared: &PreparedDeltaRule<B>, chunk_size: usize) -> Self {
         let sequence = prepared.query.dims()[1];
         let plan = chunk_plan(sequence, chunk_size);
-        let arrange = |tensor: Tensor<B, 4>| chunk_major(tensor, plan);
+        let arrange = |tensor: Tensor<B, 4>| chunk_major(tensor, 0.0, plan);
         Self {
-            query: arrange(prepared.query.clone()),
+            query: arrange(prepared.scaled_query()),
             key: arrange(prepared.key.clone()),
             value: arrange(prepared.value.clone()),
             beta: arrange(trailing_unit_axis(prepared.beta.clone())),
-            log_decay: arrange(trailing_unit_axis(prepared.log_decay.clone())),
-            chunk: plan.chunk,
+            decay: prepared
+                .decay
+                .clone()
+                .map(|entries, identity| chunk_major(trailing_unit_axis(entries), identity, plan)),
             chunks: plan.chunks,
             padded: plan.padded,
         }
@@ -1220,12 +1355,12 @@ impl<B: Backend> ChunkOperands<B> {
 
 /// Converts token-major `[batch, sequence, heads, d]` into dense `[chunks, batch, C, heads, d]`.
 ///
-/// The token axis is zero-padded to `chunks * C` and split into
+/// The token axis is padded with `fill` to `chunks * C` and split into
 /// `[chunks, C]`, a view of dense storage. Moving `chunks` in front of
 /// `batch` is the identity for one row; otherwise the final reshape, which
 /// merges the swapped axes and therefore cannot be a view, materializes it as
 /// one 2-D transpose of `[batch, chunks]` blocks.
-fn chunk_major<B: Backend>(tokens: Tensor<B, 4>, plan: ChunkPlan) -> Tensor<B, 5> {
+fn chunk_major<B: Backend>(tokens: Tensor<B, 4>, fill: f64, plan: ChunkPlan) -> Tensor<B, 5> {
     let [batch, sequence, heads, depth] = tokens.dims();
     let ChunkPlan {
         chunk,
@@ -1235,8 +1370,9 @@ fn chunk_major<B: Backend>(tokens: Tensor<B, 4>, plan: ChunkPlan) -> Tensor<B, 5
     let tokens = if padded == sequence {
         tokens
     } else {
-        let padding = Tensor::zeros(
+        let padding = Tensor::full(
             [batch, padded - sequence, heads, depth],
+            fill,
             (&tokens.device(), tokens.dtype()),
         );
         Tensor::cat(vec![tokens, padding], 1)
@@ -1284,27 +1420,26 @@ impl<B: Backend> ChunkBlock<B> {
         let key = block(&operands.key);
         let value = block(&operands.value);
         let beta = block(&operands.beta);
-        // Cumulative log decay G within each chunk, [n, b, C, h, 1].
-        let cumulative = block(&operands.log_decay).cumsum(2);
-        let decay_to_start = cumulative.clone().exp();
-        let final_decay = cumulative.clone().narrow(2, operands.chunk - 1, 1);
-        let decay_to_end = (final_decay.clone() - cumulative.clone()).exp();
-        let decay_matrix = causal_decay_matrix(heads_major(cumulative));
+        let ChunkDecays {
+            from_start,
+            to_end,
+            between,
+            total,
+        } = ChunkDecays::new(operands.decay.clone().map(|decay, _| block(&decay)));
 
         let key_beta = key.clone() * beta.clone();
         let key_columns = heads_major(key.clone()).swap_dims(3, 4);
-        let strict = (heads_major(key_beta.clone()).matmul(key_columns.clone())
-            * decay_matrix.clone())
-        .tril(-1);
+        let strict =
+            (heads_major(key_beta.clone()).matmul(key_columns.clone()) * between.clone()).tril(-1);
         let transform = unit_lower_inverse(strict);
-        let attention = (heads_major(query.clone()).matmul(key_columns) * decay_matrix).tril(0);
+        let attention = (heads_major(query.clone()).matmul(key_columns) * between).tril(0);
         Self {
             transformed_value: transform.clone().matmul(heads_major(value * beta)),
-            cumulative_key: transform.matmul(heads_major(key_beta * decay_to_start.clone())),
-            decayed_query: heads_major(query * decay_to_start),
+            cumulative_key: transform.matmul(heads_major(key_beta * from_start.clone())),
+            decayed_query: heads_major(query * from_start),
             attention,
-            decayed_key: heads_major(key * decay_to_end),
-            chunk_decay: heads_major(final_decay).exp(),
+            decayed_key: heads_major(key * to_end),
+            chunk_decay: total,
         }
     }
 
@@ -1330,6 +1465,57 @@ impl<B: Backend> ChunkBlock<B> {
                     .matmul(corrected);
         }
         state
+    }
+}
+
+/// What the tokens of every chunk leave of the state, in the forms that [`ChunkBlock`] reads.
+///
+/// `G_i` is the sum of the logarithms `g` from the start of the chunk to token `i`.
+struct ChunkDecays<B: Backend> {
+    /// `exp(G)`: from before the chunk to each token, `[chunks, batch, C, heads, 1]`.
+    from_start: Tensor<B, 5>,
+    /// `exp(G_last - G)`: from each token to the end of the chunk, `[chunks, batch, C, heads, 1]`.
+    to_end: Tensor<B, 5>,
+    /// `D_ij = exp(G_i - G_j)` for `i >= j`, else zero, `[chunks, batch, heads, C, C]`.
+    between: Tensor<B, 5>,
+    /// `exp(G_last)`: across the whole chunk, `[chunks, batch, heads, 1, 1]`.
+    total: Tensor<B, 5>,
+}
+
+impl<B: Backend> ChunkDecays<B> {
+    /// Joins the `[chunks, batch, C, heads, 1]` decays of consecutive tokens.
+    ///
+    /// Logarithms are added and factors, which an experiment set, multiplied.
+    fn new(decay: Decay<B, 5>) -> Self {
+        match decay {
+            Decay::Logarithm(logarithm) => {
+                let last = logarithm.dims()[2] - 1;
+                let cumulative = logarithm.cumsum(2);
+                let total = cumulative.clone().narrow(2, last, 1);
+                Self {
+                    from_start: cumulative.clone().exp(),
+                    to_end: (total.clone() - cumulative.clone()).exp(),
+                    between: causal_decay_matrix(heads_major(cumulative)),
+                    total: heads_major(total).exp(),
+                }
+            }
+            Decay::Factor(factor) => {
+                let last = factor.dims()[2] - 1;
+                // `[chunks, batch, heads, C]`, and back to `[chunks, batch, C, heads, 1]`. The
+                // unit axis is prepended and moved to the end; see `trailing_unit_axis`.
+                let products = ChunkProducts::new(factor.squeeze_dim::<4>(4).swap_dims(2, 3));
+                let token_minor = |products: Tensor<B, 4>| {
+                    products.unsqueeze_dim::<5>(0).permute([1, 2, 4, 3, 0])
+                };
+                let from_start = token_minor(products.from_start);
+                Self {
+                    total: heads_major(from_start.clone().narrow(2, last, 1)),
+                    from_start,
+                    to_end: token_minor(products.to_end),
+                    between: products.between,
+                }
+            }
+        }
     }
 }
 
@@ -1499,14 +1685,14 @@ fn unit_lower_inverse<B: Backend>(strict_lower: Tensor<B, 5>) -> Tensor<B, 5> {
 /// transposes: the recurrence slices one token at a time, and the chunked
 /// path rearranges everything once into chunk-major blocks.
 struct PreparedDeltaRule<B: Backend> {
-    /// L2-normalized queries scaled by `key_width^-1/2`, `[batch, sequence, heads, key_width]`.
+    /// L2-normalized queries `[batch, sequence, heads, key_width]`.
     query: Tensor<B, 4>,
     /// Normalized keys with the same token-major layout as queries.
     key: Tensor<B, 4>,
     /// Values `[batch, sequence, heads, value_width]`.
     value: Tensor<B, 4>,
-    /// Per-head logarithmic state decay `[batch, sequence, heads]`, zero at padding.
-    log_decay: Tensor<B, 3>,
+    /// Per-head state decay `[batch, sequence, heads]`, the identity at padding.
+    decay: Decay<B, 3>,
     /// Per-head update strengths `[batch, sequence, heads]`, zero at padding.
     beta: Tensor<B, 3>,
     /// Optional incoming FP32 state `[batch, heads, key_width, value_width]`.
@@ -1577,8 +1763,7 @@ impl<B: Backend> PreparedDeltaRule<B> {
 
         let output_dtype = input.query.dtype();
         let device = input.query.device();
-        let mut query =
-            l2_normalize(input.query.cast(DType::F32), epsilon) / (key_width as f64).sqrt();
+        let mut query = l2_normalize(input.query.cast(DType::F32), epsilon);
         let mut key = l2_normalize(input.key.cast(DType::F32), epsilon);
         let mut value = input.value.cast(DType::F32);
         let mut log_decay = input.log_decay.cast(DType::F32);
@@ -1602,12 +1787,32 @@ impl<B: Backend> PreparedDeltaRule<B> {
             query,
             key,
             value,
-            log_decay,
+            decay: Decay::Logarithm(log_decay),
             beta,
             initial_state: input.initial_state.map(|state| state.cast(DType::F32)),
             output_dtype,
             device,
         })
+    }
+
+    /// Shows the operands to the hooks, if there are any, and carries on with what they return.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Hooks::apply`].
+    fn show(mut self, hooks: &mut Option<RecurrenceHooks<'_, '_, B>>) -> Result<Self> {
+        self.query = show_recurrence(hooks, RecurrencePoints::query, self.query)?;
+        self.key = show_recurrence(hooks, RecurrencePoints::key, self.key)?;
+        self.value = show_recurrence(hooks, RecurrencePoints::value, self.value)?;
+        self.decay = self.decay.show(hooks)?;
+        self.beta = show_recurrence(hooks, RecurrencePoints::write_strength, self.beta)?;
+        Ok(self)
+    }
+
+    /// Returns the queries as a read uses them, `q_t / sqrt(d_k)`.
+    fn scaled_query(&self) -> Tensor<B, 4> {
+        let key_width = self.query.dims()[3];
+        self.query.clone() / (key_width as f64).sqrt()
     }
 
     /// Returns the incoming FP32 state, or zeros `[batch, heads, key_width, value_width]`.
@@ -1620,6 +1825,36 @@ impl<B: Backend> PreparedDeltaRule<B> {
                 (&self.device, DType::F32),
             )
         })
+    }
+
+    /// Runs the blockwise-parallel algorithm of [`chunked_gated_delta_rule`].
+    ///
+    /// Returns token-major values `[batch, sequence, heads, value_width]` in the
+    /// input dtype and the final FP32 state.
+    fn chunked(&self, chunk_size: usize) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        let [batch, sequence, heads, _] = self.query.dims();
+        let value_width = self.value.dims()[3];
+        let operands = ChunkOperands::new(self, chunk_size);
+        // The scan keeps a leading unit chunk axis so every product stays rank 5
+        // and no per-chunk reshape (a copy for offset views) is needed.
+        let mut state = self.initial_state_or_zeros().unsqueeze_dim::<5>(0);
+        let ranges = block_chunk_ranges(operands.chunks, CHUNKS_PER_BLOCK);
+        let mut outputs = Vec::with_capacity(operands.chunks);
+        for chunks in ranges {
+            state = ChunkBlock::new(&operands, chunks).scan(state, &mut outputs);
+        }
+        let [_, _, _, key_width, _] = state.dims();
+        let padded = operands.padded;
+        // [chunks, batch, heads, C, value] -> [batch, chunks * C, heads, value].
+        let values = Tensor::cat(outputs, 0)
+            .permute([1, 0, 3, 2, 4])
+            .reshape([batch, padded, heads, value_width])
+            .narrow(1, 0, sequence)
+            .cast(self.output_dtype);
+        (
+            values,
+            state.reshape([batch, heads, key_width, value_width]),
+        )
     }
 
     /// Runs the exact token-by-token recurrence of the module documentation.
@@ -1639,13 +1874,14 @@ impl<B: Backend> PreparedDeltaRule<B> {
         // The per-head scalars as `[batch, sequence, heads, 1]`, so that
         // `token` yields one token's `[batch, heads, 1, 1]` factors.
         let beta = trailing_unit_axis(self.beta.clone());
-        let log_decay = trailing_unit_axis(self.log_decay.clone());
+        let decay = self.decay.clone().map(|decay, _| trailing_unit_axis(decay));
+        let query = self.scaled_query();
         for index in 0..sequence {
-            let query = token(&self.query, index);
+            let query = token(&query, index);
             let key = token(&self.key, index);
             let value = token(&self.value, index);
             let beta = token(&beta, index);
-            let decay = token(&log_decay, index).exp();
+            let decay = decay.clone().map(|decay, _| token(&decay, index)).factor();
 
             state = state * decay;
             let retrieved = key.clone().matmul(state.clone());
@@ -1684,7 +1920,7 @@ impl<B: Backend> PreparedDeltaRule<B> {
 /// `cubecl_reshape_decisions_justify_the_trailing_unit_axis_workaround`
 /// (`delta_net_tests.rs`) pins both CubeCL reshape decisions on the CPU, so a
 /// Burn upgrade that changes either one fails `cargo test`.
-fn trailing_unit_axis<B: Backend>(tensor: Tensor<B, 3>) -> Tensor<B, 4> {
+pub(crate) fn trailing_unit_axis<B: Backend>(tensor: Tensor<B, 3>) -> Tensor<B, 4> {
     tensor.unsqueeze_dim::<4>(0).permute([1, 2, 3, 0])
 }
 
@@ -1706,6 +1942,9 @@ fn validate_rank3_shape(tensor: &str, actual: [usize; 3], expected: [usize; 3]) 
         ))
     }
 }
+
+#[cfg(test)]
+mod hooks_tests;
 
 #[cfg(test)]
 #[path = "delta_net_tests.rs"]

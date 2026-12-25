@@ -388,7 +388,7 @@ pub(crate) fn convert<B: Backend>(tensor: Tensor<B, 3>, dtype: DType) -> Tensor<
 }
 
 /// Emits a point after zeroing its padding, and keeps the padding zero after every edit.
-fn emit_masked<B: Backend, const D: usize>(
+pub(super) fn emit_masked<B: Backend, const D: usize>(
     hooks: &mut Hooks<'_, B>,
     point: Point<D>,
     tensor: Tensor<B, D>,
