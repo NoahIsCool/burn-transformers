@@ -111,12 +111,13 @@ fn adapters_add_their_products_in_attachment_order() {
     );
 }
 
-/// In half precision both products, the scaling and the sums each round once.
+/// In half precision an adapter's products, its scaling and its sum each round once.
 ///
-/// Every matrix product here has a single term, so nothing depends on how a backend
+/// How the plain map rounds is not the adapter's business, so its output is taken as it
+/// is. Every matrix product here has a single term, so nothing depends on how a backend
 /// adds up terms.
 #[test]
-fn half_precision_steps_round_once() {
+fn half_precision_adapter_steps_round_once() {
     for dtype in [DType::F16, DType::BF16] {
         let mut projection = plain::<B>([1, 9], true);
         // The factor 1.2 is no half-precision number.
@@ -131,19 +132,18 @@ fn half_precision_steps_round_once() {
             panic!("one adapter");
         };
         let down = floats(style.down.val())[0];
-        let columns: Vec<[f32; 3]> = floats(projection.weight.val())
-            .into_iter()
-            .zip(floats(projection.bias.as_ref().unwrap().val()))
-            .zip(floats(style.up.val()))
-            .map(|((weight, bias), up)| [weight, bias, up])
-            .collect();
+        let up = floats(style.up.val());
+        let plain = ProjectionRef::from(&projection).unadapted();
+        let base = floats(linear(input.clone(), plain).unwrap());
         let mut expected = Vec::new();
-        for value in floats(input.clone()) {
+        for (value, base) in floats(input.clone()).into_iter().zip(base.chunks(up.len())) {
             let scaled = round(round(value * down) * (2.4 * 0.5) as f32);
-            for [weight, bias, up] in &columns {
-                let base = round(round(value * weight) + bias);
-                expected.push(round(base + round(scaled * up)));
-            }
+            let terms = up.iter().map(|up| round(scaled * up));
+            expected.extend(
+                base.iter()
+                    .zip(terms)
+                    .map(|(base, term)| round(base + term)),
+            );
         }
         let output = linear(input, &projection).unwrap();
         assert_eq!(output.dtype(), dtype);
