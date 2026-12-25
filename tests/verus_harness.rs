@@ -8,6 +8,8 @@
 //! * proof code uses no trusted escape hatch, including the ones that
 //!   `--no-cheating` still accepts (`exec_allows_no_decreases_clause`,
 //!   `verifier::external`, and the crate's own `verus_verify(external)`);
+//! * what the proofs assume about Burn stands in one file, `verus/assumed/burn.rs`,
+//!   which assumes contracts of functions and nothing else;
 //! * every source file compiled under `verus_keep_ghost` is checked by some
 //!   harness;
 //! * the proof-surface figures the documentation quotes (harness count,
@@ -429,6 +431,26 @@ fn proofs_do_not_use_trusted_escape_hatches() {
             );
         }
     }
+}
+
+/// Everything that the proofs assume stands in one file, as contracts of unproved functions.
+///
+/// `scripts/verus_assumptions.py` makes the prover list these functions, and
+/// `tests/burn_contracts.rs` checks each of them against the real Burn.
+#[test]
+fn assumptions_stand_in_one_file() {
+    let directory = repository_root().join("verus/assumed");
+    let files = fs::read_dir(&directory)
+        .expect("read verus/assumed")
+        .map(|entry| entry.expect("read verus/assumed entry").file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(files, ["burn.rs"]);
+    let text = fs::read_to_string(directory.join("burn.rs")).expect("read the assumptions");
+    assert_eq!(
+        escape_hatches(&text),
+        ["external_body"],
+        "the assumptions may only be contracts of functions without a proof"
+    );
 }
 
 /// The scanner reports every trusted construct, in each attribute spelling.

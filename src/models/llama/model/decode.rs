@@ -108,6 +108,7 @@ use crate::{
         EmptyRows, StatefulContract, StatefulRows, prepare_stateful_rows,
         select_hidden_with_last_columns, validate_logits_selection,
     },
+    operations,
     position::RotaryAngles,
 };
 
@@ -879,7 +880,7 @@ fn inactive_attentions<B: Backend, G: DecoderGraph<B>>(
         positions,
     ];
     let place = (&graph.parameter_device(), graph.activation_dtype());
-    vec![Tensor::zeros(shape, place); graph.blocks().len()]
+    vec![operations::zeros(shape, place); graph.blocks().len()]
 }
 
 /// Restores requested states to the caller's columns and projects logits.

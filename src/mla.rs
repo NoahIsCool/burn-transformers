@@ -59,6 +59,7 @@ use crate::{
         eager_probabilities, union_exclusions, zero_excluded,
     },
     intervention::{AttentionPoints, Hooks, PointInfo},
+    layout,
     normalization::{RmsNorm, RmsNormConfig},
     operations,
     position::{
@@ -1256,10 +1257,10 @@ impl<B: Backend> PositionalVisibility<B> {
             .clone()
             .narrow(1, rows.start, rows.len());
         let query_rows = query.dims()[0];
-        let query = query.reshape([query_rows, 1, rows.len(), 1]).expand(plane);
+        let query = layout::reshape(query, [query_rows, 1, rows.len(), 1]).expand(plane);
         let key = self.key_positions.clone().narrow(1, keys.start, keys.len());
         let key_rows = key.dims()[0];
-        let key = key.reshape([key_rows, 1, 1, keys.len()]).expand(plane);
+        let key = layout::reshape(key, [key_rows, 1, 1, keys.len()]).expand(plane);
         let mut excluded = key.clone().greater(query.clone());
         if let Some(window) = self.window {
             // `key + W <= query`: only the `W` newest positions remain visible.
@@ -1267,24 +1268,14 @@ impl<B: Backend> PositionalVisibility<B> {
             excluded = excluded.bool_or(key.add_scalar(width).lower_equal(query));
         }
         if let Some(valid) = &self.key_valid {
-            excluded = excluded.bool_or(
-                valid
-                    .clone()
-                    .narrow(1, keys.start, keys.len())
-                    .bool_not()
-                    .reshape([batch, 1, 1, keys.len()])
-                    .expand(plane),
-            );
+            let invalid = valid.clone().narrow(1, keys.start, keys.len()).bool_not();
+            let invalid = layout::reshape(invalid, [batch, 1, 1, keys.len()]);
+            excluded = excluded.bool_or(invalid.expand(plane));
         }
         if let Some(valid) = &self.query_valid {
-            excluded = excluded.bool_or(
-                valid
-                    .clone()
-                    .narrow(1, rows.start, rows.len())
-                    .bool_not()
-                    .reshape([batch, 1, rows.len(), 1])
-                    .expand(plane),
-            );
+            let invalid = valid.clone().narrow(1, rows.start, rows.len()).bool_not();
+            let invalid = layout::reshape(invalid, [batch, 1, rows.len(), 1]);
+            excluded = excluded.bool_or(invalid.expand(plane));
         }
         excluded.expand([batch, heads, rows.len(), keys.len()])
     }

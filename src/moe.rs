@@ -37,7 +37,7 @@ use crate::{
     Error, Result,
     architecture::{Activation, TokenMask},
     feed_forward::{ClampedSwiGlu, GatedFeedForward, GatedFeedForwardConfig},
-    operations,
+    layout, operations,
     projection::Projection,
 };
 
@@ -647,17 +647,13 @@ pub fn load_balancing_loss<B: Backend>(
             let valid = mask.as_tensor().clone().cast(FloatDType::F32);
             let denominator = valid.clone().sum().clamp_min(1.0);
             let assignment_mean = (assignments
-                * valid
-                    .clone()
-                    .reshape([batch, sequence, 1, 1])
+                * layout::reshape(valid.clone(), [batch, sequence, 1, 1])
                     .expand([batch, sequence, selected, experts]))
             .reshape([tokens, selected, experts])
             .sum_dim(0)
                 / denominator.clone().reshape([1, 1, 1]);
             let probability_mean = (probabilities
-                * valid
-                    .reshape([batch, sequence, 1])
-                    .expand([batch, sequence, experts]))
+                * layout::reshape(valid, [batch, sequence, 1]).expand([batch, sequence, experts]))
             .reshape([tokens, experts])
             .sum_dim(0)
                 / denominator.reshape([1, 1]);

@@ -29,7 +29,9 @@ File, in this order (all still reproduce on 0.22.0):
    (`module::linear` with a transposed weight).
 7. [01](01-flex-slice-assign-copy.md) `scatter_nd` copies its destination (the
    `slice_assign` and `scatter` parts are fixed in 0.22.0).
-8. [06](06-gemm-layout-dependent-accumulation.md) gemm layout-independent accumulation, a
+8. [19](19-cubecl-reshape-unit-axis.md) `reshape` panics when a strided view without elements
+   gains dimensions (the wrong values of the same function are fixed in 0.22.0).
+9. [06](06-gemm-layout-dependent-accumulation.md) gemm layout-independent accumulation, a
    feature request to the separate `gemm` repository.
 
 Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-binary-fast-paths.md),
@@ -39,7 +41,8 @@ Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-bin
 [15](15-cubecl-cpu-reshape-copy.md) (source reading: cubecl#1671),
 [16](16-cubecl-max-reduction-negative-infinity.md) (source reading: cubek#457),
 [17](17-cubecl-cpu-x86-sigfpe.md) (the defect of 15),
-[18](18-cubecl-bf16-tensor-cores-before-ampere.md) (source reading: cubecl-cpp 0.11.0).
+[18](18-cubecl-bf16-tensor-cores-before-ampere.md) (source reading: cubecl-cpp 0.11.0),
+[20](20-cubecl-cuda-empty-tensors.md) (source reading: cubecl#1349 and cubecl#1660).
 
 ## Index
 
@@ -63,6 +66,8 @@ Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-bin
 | 16 | [`max_dim` of a row of `-inf` is `f32::MIN` on CubeCL](16-cubecl-max-reduction-negative-infinity.md) | cubek-reduce | **Correctness** | 0.21.0: 2 wrong values per backend on CubeCL CPU and Metal (and `argmax` -1); no patch (fixed upstream) | **Fixed in 0.22.0** (cubek#457, cubek-reduce 0.3.0; source reading) | finite ranking keys of `deterministic_top_k` in `moe/router.rs` |
 | 17 | [The DeepSeek-V2 parity case fails on x86-64](17-cubecl-cpu-x86-sigfpe.md) | cubecl-std (CPU runtime only) | **Correctness**, **Crash** | 0.21.0, CubeCL CPU on `ubuntu-latest`: SIGFPE in 7 of 7 runs on Ubuntu 24.04, logits off by up to 3.2e-2 in 12 of 12 on 26.04. Both reproduced on arm64 with a chosen stray word → 1.2e-7 | **Fixed in 0.22.0** (the defect of 15; source reading) | None; CI runs the case as an expected failure |
 | 18 | [BF16 tensor cores offered before compute capability 8.0](18-cubecl-bf16-tensor-cores-before-ampere.md) | cubecl-cpp (CUDA) | **Launch failure** | 0.21.0, Tesla V100: every BF16 matrix product fails to compile; no patch (fixed upstream) | **Fixed in 0.22.0** (cubecl-cpp 0.11.0; source reading) | `MatmulPrecision::cuda_half_products` in `tests/support/backend_numerics.rs` |
+| 19 | [Adding a dimension to a strided view reads wrong elements](19-cubecl-reshape-unit-axis.md) | burn-std (all CubeCL backends) | **Correctness**, **Crash** | 0.21.0, Metal: 5 of 8 reshapes wrong → 0; RTX 3090: 6 of 8 wrong → 0; every reshape of small views on the host: 978 wrong and 2,145 panics of 265,756 → 0. 0.22.0: the 2,145 panics → 0 | Wrong values **fixed in 0.22.0** (burn#5071; source comparison); panic for views without elements **open** | the detour of `layout::reshape` in `src/layout.rs` for tensors that end in an extent of one |
+| 20 | [CUDA fails on tensors without elements](20-cubecl-cuda-empty-tensors.md) | cubecl-cuda (cubecl-hip has the same check) | **Launch failure**, **Crash** | 0.21.0, RTX 3090: 8 of 13 cases fail, and one more aborts a debug build; no patch (fixed upstream) | **Fixed in 0.22.0** (cubecl#1349 and cubecl#1660, cubecl 0.11.0; source reading) | `operations::zeros`; the empty selection in `models/nemotron_h/model/speculative.rs`; the allocations in `tests/burn_contracts.rs` |
 
 Figures are single runs on a shared Apple M3 Max unless a range is given; small timings
 vary by about 20% between runs, and every before/after contrast held in every run.
@@ -101,6 +106,10 @@ reports:
 - cubek#406 (bottom-right causal mask, 05) and burn#5262 (Flex block-dim permutation, 14).
 - burn#4725 and burn#4659 (reshaping sub-byte and block-quantized tensors; not this crate's
   path, which never reshapes packed weights).
+- burn#5071 (19, merged before Burn 0.22.0), found on 2026-12-25 with `gh search prs`,
+  `split_strides`.
+- cubecl#1349 and cubecl#1660 (20, both merged before cubecl 0.11.0), found on 2026-12-25 with
+  `gh search prs`, `empty`, and by comparing the sources of the commits in between.
 - For reports 15 and 16, searched on 2026-10-17 (`gh search prs`, `perpendicular` in
   `tracel-ai/cubecl`, `infinity` in `tracel-ai/cubek`): cubecl#1670 / #1671 (15) and
   cubek#457 with burn#4814 (16), both merged before Burn 0.22.0.
@@ -120,7 +129,7 @@ reports:
   gemm repository root at 0.19.0, which is also gemm's `main`; the cubecl-std patch, 15,
   relative to the cubecl repository root at 0.10.0). Patches 02 and 03 apply unchanged to
   v0.22.0 and `main`.
-- `patches/v0.22.0/`: patches against v0.22.0 for the reports to file: 01, 10, 12, 13; the
+- `patches/v0.22.0/`: patches against v0.22.0 for the reports to file: 01, 10, 12, 13, 19; the
   `-main` variants of 01 and 12 carry the same changed lines rebased onto `main` at
   `df0812e` (10 and 13 apply to `main` as they are).
 

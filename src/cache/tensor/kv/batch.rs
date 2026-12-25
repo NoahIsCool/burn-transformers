@@ -947,10 +947,7 @@ impl<B: Backend> KvBatchSegment<B> {
             return self.values.clone();
         };
         let [batch, heads, keys, channels] = self.values.dims();
-        let invalid = valid
-            .clone()
-            .bool_not()
-            .reshape([batch, 1, keys, 1])
+        let invalid = crate::layout::reshape(valid.clone().bool_not(), [batch, 1, keys, 1])
             .expand([batch, heads, keys, channels]);
         self.values.clone().mask_fill(invalid, 0.0)
     }
@@ -1001,15 +998,11 @@ impl<B: Backend> KvBatchSegment<B> {
             });
         }
         let shape = [batch, 1, queries, keys];
-        let key = self
-            .positions
-            .clone()
-            .reshape([batch, 1, 1, keys])
-            .expand(shape);
-        let query = query_positions
-            .clone()
-            .reshape([batch, 1, queries, 1])
-            .expand(shape);
+        // One new token per row makes the positions one column, often a view
+        // (see `layout::reshape`).
+        let key = crate::layout::reshape(self.positions.clone(), [batch, 1, 1, keys]).expand(shape);
+        let query =
+            crate::layout::reshape(query_positions.clone(), [batch, 1, queries, 1]).expand(shape);
         let mut excluded = key.clone().greater(query.clone());
         if let Some(window) = window {
             // Compare the distance `query - key` with the window rather than
@@ -1024,13 +1017,8 @@ impl<B: Backend> KvBatchSegment<B> {
             }
         }
         if let Some(valid) = &self.valid {
-            excluded = excluded.bool_or(
-                valid
-                    .clone()
-                    .bool_not()
-                    .reshape([batch, 1, 1, keys])
-                    .expand(shape),
-            );
+            let invalid = crate::layout::reshape(valid.clone().bool_not(), [batch, 1, 1, keys]);
+            excluded = excluded.bool_or(invalid.expand(shape));
         }
         Ok(excluded.expand([batch, heads, queries, keys]))
     }
