@@ -2,7 +2,7 @@
 
 use burn::{
     backend::Flex,
-    module::Param,
+    module::{ModuleVisitor, Param},
     tensor::{Bool, DType, Int, Tensor, TensorData, Tolerance, backend::BackendTypes},
 };
 
@@ -11,8 +11,12 @@ use super::*;
 use crate::models::shared::expert_conformance::assert_expert_gradients_conform;
 use crate::{
     AutoCausalLm, CausalLanguageModel, DecodeInput, DecodeState, LogitsSelection,
+    architecture::HookedCausalLanguageModel,
+    attention::AttentionPrecisionMode,
     cache::CacheConfig,
     checkpoint::TensorSink,
+    experiment::AttentionPolicy,
+    intervention::Axis,
     models::{
         config::ModelConfig,
         qwen3_moe::Qwen3MoeCheckpointOptions,
@@ -1023,7 +1027,7 @@ fn sparse_public_contract_cached_preflight_errors_are_atomic() {
         .unwrap_err();
     assert_sparse_contract_shape(masked_error, "qwen3_moe.token_mask");
     let attention_error = model
-        .decode(
+        .decode_with_hooks(
             DecodeInput {
                 token_ids: Tensor::from_ints([[3]], &device),
                 token_mask: None,
@@ -1034,6 +1038,7 @@ fn sparse_public_contract_cached_preflight_errors_are_atomic() {
                 attentions: true,
                 ..Default::default()
             },
+            &mut Hooks::new(),
         )
         .unwrap_err();
     assert!(
@@ -1257,6 +1262,14 @@ fn experiment_input(device: &<TestBackend as BackendTypes>::Device) -> CausalLmI
     }
 }
 
+/// The rows of [`experiment_input`] without padding, which hooks would zero in what they read.
+fn dense_input(device: &<TestBackend as BackendTypes>::Device) -> CausalLmInput<TestBackend> {
+    CausalLmInput {
+        token_mask: None,
+        ..experiment_input(device)
+    }
+}
+
 /// Describes the sparse layers to the host oracle.
 fn sparse_layers<B: Backend>(model: &Qwen3MoeForCausalLm<B>) -> Vec<SparseLayer> {
     let layers = model.model.layers.iter().enumerate();
@@ -1314,7 +1327,7 @@ fn expert_gradients_conform() {
     assert_expert_gradients_conform(&model, Layer::decoder(1), &rows);
 }
 
-/// The catalog lists router points for sparse layers and gate points for dense ones, in order.
+/// The catalog lists every point of a dense and of a sparse block, in the documented order.
 #[test]
 fn activation_catalog_names_router_and_dense_points() {
     let (model, _) = experiment_model();
@@ -1323,23 +1336,86 @@ fn activation_catalog_names_router_and_dense_points() {
         .into_iter()
         .map(|point| point.name)
         .collect::<Vec<_>>();
-    assert_eq!(names.first().unwrap(), "decoder.embedding");
-    assert_eq!(names.last().unwrap(), "decoder.final_norm");
-    let listed = |point: &str| names.iter().any(|name| name == point);
-    assert!(listed("decoder.layers.0.mlp.pre_activation"));
-    assert!(!listed("decoder.layers.0.mlp.router_logits"));
-    for layer in [1, 2] {
-        let router = format!("decoder.layers.{layer}.mlp.router_logits");
-        let weights = format!("decoder.layers.{layer}.mlp.router_weights");
-        let input = names
+    let attention = [
+        "residual.pre",
+        "attention_norm.scale",
+        "attention.input",
+        "attention.query_input",
+        "attention.key_input",
+        "attention.value_input",
+        "attention.query",
+        "attention.key",
+        "attention.value",
+        "attention.scores",
+        "attention.pattern",
+        "attention.head_context",
+        "attention.head_output",
+        "attention.output",
+        "residual.mid",
+        "mlp_norm.scale",
+        "mlp.input",
+    ];
+    let dense = [
+        "mlp.pre_activation",
+        "mlp.activation",
+        "mlp.content",
+        "mlp.neurons",
+    ];
+    let sparse = [
+        "mlp.router_logits",
+        "mlp.expert_ids",
+        "mlp.router_weights",
+        "mlp.expert_neurons",
+        "mlp.expert_outputs",
+    ];
+    let mut expected = vec!["decoder.embedding".to_string()];
+    for (layer, mlp) in [&dense[..], &sparse, &sparse].into_iter().enumerate() {
+        let block = [&attention, mlp, &["mlp.output", "residual.post"]].concat();
+        let named = block
             .iter()
-            .position(|name| *name == format!("decoder.layers.{layer}.mlp.input"))
-            .unwrap();
-        assert_eq!(names[input + 1], router);
-        assert_eq!(names[input + 3], weights);
-        assert_eq!(Layer::decoder(layer).router_logits().info().name, router);
-        assert_eq!(Layer::decoder(layer).router_weights().info().name, weights);
+            .map(|point| format!("decoder.layers.{layer}.{point}"));
+        expected.extend(named);
     }
+    expected.extend(["decoder.final_norm_scale", "decoder.final_norm"].map(String::from));
+    assert_eq!(names, expected);
+
+    // Every extent is stated but those of the text.
+    for point in model.activation_points() {
+        for axis in &point.axes {
+            let text = matches!(axis, Axis::Batch | Axis::Token | Axis::Query | Axis::Key);
+            assert_eq!(point.size(*axis).is_none(), text, "{point:?}");
+        }
+    }
+}
+
+/// Listing the points of a sparse model draws none of its weights, which a file may still give.
+#[test]
+fn the_catalog_leaves_a_sparse_model_uninitialized() {
+    /// Counts the parameters that hold a tensor.
+    struct Drawn(
+        /// Their number so far.
+        usize,
+    );
+    impl ModuleVisitor<TestBackend> for Drawn {
+        /// Notes whether one parameter was drawn.
+        fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<TestBackend, D>>) {
+            self.0 += usize::from(param.is_initialized());
+        }
+    }
+    let model = Qwen3MoeForCausalLm::<TestBackend>::init(tiny_config(), &Default::default());
+    let model = model.unwrap();
+    let drawn = || {
+        let mut drawn = Drawn(0);
+        model.visit(&mut drawn);
+        drawn.0
+    };
+    let before = drawn();
+    assert_eq!(model.activation_points().len(), 1 + 2 * 24 + 2);
+    assert_eq!(drawn(), before);
+    model
+        .forward(dense_input(&Default::default()), &ForwardOptions::default())
+        .unwrap();
+    assert!(drawn() > before, "a pass needs the weights");
 }
 
 /// Capturing every point leaves logits, routers, and loss bit-identical to the plain forward.
@@ -1353,7 +1429,7 @@ fn observing_every_point_preserves_the_forward_exactly() {
         auxiliary_losses: true,
         ..Default::default()
     };
-    let plain = model.forward(experiment_input(&device), &options).unwrap();
+    let plain = model.forward(dense_input(&device), &options).unwrap();
     let mut hooks = crate::intervention::Hooks::new();
     let captures = model
         .activation_points()
@@ -1361,7 +1437,7 @@ fn observing_every_point_preserves_the_forward_exactly() {
         .map(|point| hooks.capture_dynamic(point))
         .collect::<Vec<_>>();
     let hooked = model
-        .forward_with_hooks(experiment_input(&device), &options, &mut hooks)
+        .forward_with_hooks(dense_input(&device), &options, &mut hooks)
         .unwrap();
     assert_eq!(plain.logits.to_data(), hooked.logits.to_data());
     for (left, right) in plain.routers.iter().zip(&hooked.routers) {
@@ -1590,20 +1666,15 @@ fn assert_hook_failure<T: core::fmt::Debug>(result: Result<T>, point: &PointInfo
 
 /// A failing callback at any catalog point aborts the fused and staged passes with its error.
 ///
-/// Every point of the dense and both routed blocks (including the eager
-/// scores and pattern of layer 1) is emitted on both execution paths, and the
-/// user's error is returned unchanged rather than swallowed or replaced.
+/// Every point of the dense and both routed blocks is emitted on both execution
+/// paths, under fused and under eager attention (layer 1), and the user's error is
+/// returned unchanged rather than swallowed or replaced.
 #[test]
 fn a_failing_edit_at_any_point_aborts_with_its_error() {
     let (mut model, device) = experiment_model();
     model.model.layers[1].self_attn.precision_mode = AttentionPrecisionMode::EagerFp32Softmax;
     let input = experiment_input(&device);
     let points = model.activation_points();
-    assert!(
-        points
-            .iter()
-            .any(|point| point.name == "decoder.layers.1.attention.pattern")
-    );
     for point in &points {
         let mut hooks = failing_hooks(point);
         assert_hook_failure(
@@ -1615,7 +1686,7 @@ fn a_failing_edit_at_any_point_aborts_with_its_error() {
         let mut hooks = failing_hooks(point);
         let staged = if *point == Stack::Decoder.embedding().info() {
             model.model.embed_with_hooks(&input, &mut hooks).map(|_| ())
-        } else if *point == Stack::Decoder.final_norm().info() {
+        } else if model.model.stack().final_points().contains(point) {
             let state = model.model.embed(&input).unwrap();
             let state = model.model.run_layers(state, 0..3).unwrap();
             model
@@ -1633,7 +1704,7 @@ fn a_failing_edit_at_any_point_aborts_with_its_error() {
     }
 }
 
-/// Eager-softmax blocks add score and pattern points whose rows are probability distributions.
+/// Fused and eager blocks emit the same scores and patterns, whose rows are distributions.
 ///
 /// The captured `[batch, heads, query, key]` pattern normalizes over keys for
 /// every query that sees at least one valid key: all four queries of the
@@ -1641,38 +1712,32 @@ fn a_failing_edit_at_any_point_aborts_with_its_error() {
 /// Those padded-row queries give the padded key exactly zero weight, and no
 /// query of either row attends to a strictly later key.
 #[test]
-fn eager_softmax_blocks_expose_scores_and_patterns() {
+fn fused_and_eager_blocks_expose_scores_and_patterns() {
     let (mut model, device) = experiment_model();
-    let fused_points = model.activation_points().len();
+    let fused_points = model.activation_points();
+    let observe = |model: &Qwen3MoeForCausalLm<TestBackend>| {
+        let points = Layer::decoder(2).self_attention();
+        let mut hooks = Hooks::new();
+        let scores = hooks.capture(points.scores());
+        let pattern = hooks.capture(points.pattern());
+        model
+            .forward_with_hooks(
+                experiment_input(&device),
+                &ForwardOptions::default(),
+                &mut hooks,
+            )
+            .unwrap();
+        [&scores, &pattern].map(|capture| hooks.get(capture).unwrap())
+    };
+    let [fused_scores, fused_pattern] = observe(&model);
     model.model.layers[2].self_attn.precision_mode = AttentionPrecisionMode::EagerFp32Softmax;
-    let names = model
-        .activation_points()
-        .into_iter()
-        .map(|point| point.name)
-        .collect::<Vec<_>>();
-    assert_eq!(names.len(), fused_points + 2);
-    let key = names
-        .iter()
-        .position(|name| name == "decoder.layers.2.attention.key")
-        .unwrap();
-    assert_eq!(
-        names[key + 2..key + 5],
-        [
-            "decoder.layers.2.attention.scores".to_string(),
-            "decoder.layers.2.attention.pattern".to_string(),
-            "decoder.layers.2.attention.head_context".to_string(),
-        ]
-    );
-    let mut hooks = Hooks::new();
-    let pattern = hooks.capture(Layer::decoder(2).self_attention().pattern());
-    model
-        .forward_with_hooks(
-            experiment_input(&device),
-            &ForwardOptions::default(),
-            &mut hooks,
-        )
-        .unwrap();
-    let pattern = hooks.get(&pattern).unwrap();
+    assert_eq!(model.activation_points(), fused_points);
+    let [scores, pattern] = observe(&model);
+    for (fused, eager) in [(fused_scores, scores), (fused_pattern, pattern.clone())] {
+        fused
+            .into_data()
+            .assert_approx_eq::<f32>(&eager.into_data(), Tolerance::absolute(1e-6));
+    }
     assert_eq!(pattern.dims(), [2, 2, 4, 4]);
     // Row 0 has a padded first column: its first query attends to nothing
     // valid, so it is the only query without a normalization requirement.
@@ -1821,7 +1886,7 @@ fn initialization_rejects_attention_dropout() {
 #[test]
 fn hooked_backbone_matches_the_plain_backbone() {
     let (model, device) = experiment_model();
-    let input = experiment_input(&device);
+    let input = dense_input(&device);
     let plain = model.model.forward(&input, true, true).unwrap();
     let mut hooks = Hooks::new();
     let residual = hooks.capture(Layer::decoder(2).residual_post());
@@ -1925,27 +1990,39 @@ fn staged_execution_rejects_invalid_states_and_policies() {
     );
 }
 
-/// Attention-probability capture is unavailable on the fused stateless paths.
+/// A plain pass returns the patterns that hooks capture; a hooked one refers to them instead.
 #[test]
-fn attention_probability_capture_is_rejected() {
+fn attention_probabilities_are_the_captured_patterns() {
     let (model, device) = experiment_model();
     let options = ForwardOptions {
         attentions: true,
         ..Default::default()
     };
-    let plain = model
-        .forward(experiment_input(&device), &options)
-        .expect_err("fused attention returns no probabilities");
+    let output = model.forward(experiment_input(&device), &options).unwrap();
+    let mut hooks = Hooks::new();
+    let patterns: Vec<_> = attention_patterns(3)
+        .map(|pattern| hooks.capture(pattern))
+        .collect();
     let hooked = model
-        .forward_with_hooks(experiment_input(&device), &options, &mut Hooks::new())
-        .expect_err("hooked attention returns no probabilities");
-    for error in [plain, hooked] {
-        assert!(matches!(error, Error::BackendCapability(_)));
-        assert!(
-            error.to_string().contains("attention-probability"),
-            "{error}"
+        .forward_with_hooks(
+            experiment_input(&device),
+            &ForwardOptions::default(),
+            &mut hooks,
+        )
+        .unwrap();
+    assert_eq!(output.logits.into_data(), hooked.logits.into_data());
+    assert_eq!(output.attentions.len(), 3);
+    for (attention, pattern) in output.attentions.into_iter().zip(&patterns) {
+        assert_eq!(
+            attention.into_data(),
+            hooks.get(pattern).unwrap().into_data()
         );
     }
+    let error = model
+        .forward_with_hooks(experiment_input(&device), &options, &mut Hooks::new())
+        .expect_err("a hooked pass captures patterns at their point");
+    assert!(matches!(error, Error::BackendCapability(_)));
+    assert!(error.to_string().contains("attention.pattern"), "{error}");
 }
 
 /// The generic hooked and staged traits delegate to the family methods.
