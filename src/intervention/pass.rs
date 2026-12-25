@@ -39,7 +39,7 @@ use core::{cell::OnceCell, ops::Range};
 
 use burn::tensor::{Bool, IndexingUpdateOp, Int, Tensor, TensorData, backend::Backend};
 
-use super::window::{misplaced_slot, occupied_slots};
+use super::slots::{GridFault, SlotGrid, longest_after, other_length, slot_grid};
 use crate::{Error, Result, layout};
 
 /// Where a callback's activation lies in the sequence it belongs to.
@@ -89,12 +89,8 @@ pub struct PassLayout<B: Backend> {
 /// Execution slots of a pass that skips or moves input columns.
 #[derive(Clone, Debug)]
 struct Slots<B: Backend> {
-    /// Row-major `[batch, per_row]` input column of every slot; `None` holds no token.
-    columns: Vec<Option<usize>>,
-    /// Slots of each row.
-    per_row: usize,
-    /// Whether every occupied slot `i` holds column `i`, so that nothing moves.
-    in_place: bool,
+    /// Input column of every slot.
+    grid: SlotGrid,
     /// Device of the activations.
     device: B::Device,
     /// The same slots as tensors, uploaded when an action first needs them.
@@ -147,39 +143,25 @@ impl<B: Backend> PassLayout<B> {
         lengths: &[usize],
         device: &B::Device,
     ) -> Result<Self> {
-        let batch = lengths.len();
-        if batch == 0 || slots.is_empty() || !slots.len().is_multiple_of(batch) || columns == 0 {
-            return Err(Error::shape(
+        let (batch, count) = (lengths.len(), slots.len());
+        let grid = slot_grid(columns, slots, batch).map_err(|fault| match fault {
+            GridFault::Shape => Error::shape(
                 "hooks.pass.layout",
                 format!("a non-empty [{batch}, slots] grid over at least one column"),
-                format!("{} slots over {columns} columns", slots.len()),
-            ));
-        }
-        let per_row = slots.len() / batch;
-        for (row, slots) in slots.chunks(per_row).enumerate() {
-            if let Some(slot) = misplaced_slot(slots, columns) {
-                return Err(Error::configuration(
-                    "hooks.pass.layout",
-                    format!(
-                        "slot {slot} of row {row} names column {:?}; the tokens of a row need strictly increasing columns below {columns}",
-                        slots[slot]
-                    ),
-                ));
-            }
-        }
-        let in_place = per_row == columns
-            && slots
-                .iter()
-                .enumerate()
-                .all(|(slot, column)| column.is_none_or(|column| column == slot % per_row));
-        let dense = in_place && slots.iter().all(Option::is_some);
+                format!("{count} slots over {columns} columns"),
+            ),
+            GridFault::Order { row, slot, column } => Error::configuration(
+                "hooks.pass.layout",
+                format!(
+                    "slot {slot} of row {row} names column {column}; the tokens of a row need strictly increasing columns below {columns}"
+                ),
+            ),
+        })?;
         Ok(Self {
             columns,
             lengths: lengths.to_vec(),
-            slots: (!dense).then(|| Slots {
-                columns: slots,
-                per_row,
-                in_place,
+            slots: grid.map(|grid| Slots {
+                grid,
                 device: device.clone(),
                 view: OnceCell::new(),
             }),
@@ -197,11 +179,9 @@ impl<B: Backend> PassLayout<B> {
         &self.lengths
     }
 
-    /// Returns the slots of one row, or `None` when they are its columns.
-    pub(super) fn row_slots(&self, row: usize) -> Option<&[Option<usize>]> {
-        self.slots
-            .as_ref()
-            .map(|slots| &slots.columns[row * slots.per_row..(row + 1) * slots.per_row])
+    /// Returns the column of every slot, or `None` when slot `i` holds column `i` in every row.
+    pub(super) fn grid(&self) -> Option<&SlotGrid> {
+        self.slots.as_ref().map(|slots| &slots.grid)
     }
 
     /// Returns the number of rows.
@@ -209,32 +189,25 @@ impl<B: Backend> PassLayout<B> {
         self.lengths.len()
     }
 
-    /// Returns the number of tokens every row has in the cache after the pass.
-    fn lengths_after(&self) -> impl Iterator<Item = usize> + '_ {
-        let lengths = self.lengths.iter().enumerate();
-        lengths
-            .map(|(row, length)| length + self.row_slots(row).map_or(self.columns, occupied_slots))
-    }
-
     /// Returns the largest number of tokens any row has in the cache after the pass.
     ///
     /// It is the extent of the key axis that actions address in a single pass.
     pub(super) fn context(&self) -> usize {
-        self.lengths_after().max().unwrap_or(0)
+        longest_after(&self.lengths, self.columns, self.grid())
     }
 
     /// Returns the conversion of slots to columns, or `None` when they agree.
     pub(super) fn tokens(&self) -> Option<&AxisView<B>> {
         self.slots.as_ref().map(|slots| {
             slots.view.get_or_init(|| {
-                let grid = [self.lengths.len(), slots.per_row];
-                let coordinates = (!slots.in_place).then(|| {
-                    let columns = slots.columns.iter();
+                let grid = [self.lengths.len(), slots.grid.per_row()];
+                let coordinates = (!slots.grid.is_in_place()).then(|| {
+                    let columns = slots.grid.slots().iter();
                     let columns = columns.map(|column| column.unwrap_or(0) as i64);
                     let columns = columns.collect::<Vec<_>>();
                     Tensor::from_data(TensorData::new(columns, grid), &slots.device)
                 });
-                let occupied = slots.columns.iter().map(Option::is_some);
+                let occupied = slots.grid.slots().iter().map(Option::is_some);
                 let occupied = occupied.collect::<Vec<_>>();
                 let valid = occupied
                     .contains(&false)
@@ -325,8 +298,7 @@ impl<B: Backend> KeyAxis<B> {
         if !matches!(self.0, Keys::Dense) {
             return Ok(());
         }
-        let mut lengths = layout.lengths_after().enumerate();
-        match lengths.find(|(_, length)| *length != slots) {
+        match other_length(&layout.lengths, layout.columns, layout.grid(), slots) {
             Some((row, length)) => Err(Error::shape(
                 "hooks.pass.keys",
                 format!("{length} dense keys, one per cached token of row {row}"),
