@@ -336,6 +336,10 @@ milestones above or the advertised checkpoint support:
   modular models); T5 and modular seq2seq models stage through their encoder
   and decoder views. Both are dispatched by `AutoCausalLm` (`AutoSeq2SeqLm`
   dispatches hooks) and forwarded by `LoadedModel`. The workbench runs one generic experiment on three families.
+- **Sparse dictionaries.** Published autoencoders, transcoders, and cross-layer
+  transcoders load from local files, attach to the activation that their files
+  name, and work as hooks in every causal family; training uses native Burn
+  ([DICTIONARIES.md](DICTIONARIES.md)). Running published weights is open.
 - **New families.** The dense-decoder Llama family (`llama`, `mistral`,
   `qwen2`, `qwen3`, `smollm3`, `olmo2`), Gemma 2/3 text, and gpt-oss, each with
   tiny Transformers goldens and real-checkpoint gates that passed on Flex and
@@ -353,7 +357,7 @@ milestones above or the advertised checkpoint support:
 - **Batched cached execution.** Every family decodes ragged batches in one
   pass per step through atomic cache step writes.
 - **Verification.** 25 Verus harnesses (2,035 verified, 0 errors at
-  `889a7ea`), checked in CI on every source change, and twelve fuzz targets.
+  `889a7ea`), checked in CI on every source change, and thirteen fuzz targets.
 
 Open work carried forward: hooks in the cached passes of the families whose
 registry entry says `cached_hooks: pending`, T5 staged views on the

@@ -54,6 +54,16 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   equal one stateless hooked pass over it. Implemented by the Llama family and
   Gemma, and dispatched by `AutoCausalLm`
   (`AutoCausalConfig::supports_cached_hooks`).
+- Sparse dictionaries (`dictionary`, guide: [DICTIONARIES.md](DICTIONARIES.md)):
+  `SparseAutoencoder`, `Transcoder`, and `CrossLayerTranscoder` as Burn modules
+  with ReLU, gated, JumpReLU, TopK, GroupMax, and BatchTopK features and their
+  training losses. `dictionary::load` reads the files of SAELens, Gemma Scope 1
+  and 2, `sparsify`, Llama Scope, and circuit-tracer strictly, and
+  `BlockLayouts` finds the activation of each causal family that a published
+  name means. `AttachedDictionary` and `AttachedCrossLayerTranscoder` capture
+  features, replace activations by reconstructions with or without the error,
+  ablate, and steer, in stateless and cached passes and with padding. Published
+  weights have not been run yet. Example: `sparse_dictionary`.
 - Selections accept open ranges, `tokens(range)`, and `keys(range)`;
   `Hooks::edit_at`/`observe_at` pass the `Site` of each call,
   `Hooks::replace` writes a saved activation back, and `Hooks::unreached`
@@ -818,10 +828,11 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   defect and is an expected failure in CI; this backend is validated for
   testing, not supported for inference
   ([SUPPORT.md](SUPPORT.md#cubecl-cpu-backend-validation)).
-- Twelve fuzz targets (new: logits processing, chat templates, RoPE
-  parameters, SafeTensors headers, attention connectivity, modular specs, and
-  the MTP bank of cache transactions) and property suites for generation,
-  RoPE, and connectivity; open findings are kept as ignored reproducers.
+- Thirteen fuzz targets (new: logits processing, chat templates, RoPE
+  parameters, SafeTensors headers, attention connectivity, modular specs,
+  dictionary files, and the MTP bank of cache transactions) and property suites
+  for generation, RoPE, and connectivity; open findings are kept as ignored
+  reproducers.
 - Ignored real-checkpoint gates for the Llama family, Gemma (including a
   long-context bundle), and gpt-oss, on Flex, Metal, and CUDA (FLAN-T5-small's
   release gate gained a CUDA variant too), and artifact-gated tokenizer and

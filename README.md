@@ -13,6 +13,10 @@ real-checkpoint gates.
   on a model loaded from disk, and on your own compositions; `StagedModel`
   splits a causal stack into resumable stages (T5 and modular encoder-decoder
   models expose it on their encoder and decoder stage views).
+- **Sparse dictionaries.** Attach published sparse autoencoders and transcoders
+  (SAELens, Gemma Scope, `sparsify`, Llama Scope, circuit-tracer) or your own to
+  any activation: read features, splice reconstructions, ablate, steer, and
+  train ([guide](DICTIONARIES.md)).
 - **Shared, model-independent mechanisms.** Grouped-query, latent, sliding,
   chunked-local, differential, and sink attention; every Hugging Face RoPE
   rule; Gated DeltaNet and Mamba-2 mixers; dense, gated, clamped, and sparse
@@ -22,7 +26,7 @@ real-checkpoint gates.
   score-bounded long-context attention (Muse Glimmer, DeepSeek-V2, and custom
   code), and packed Q4/Q8 matmuls on Metal.
 - **Verified where it matters.** More than 2,500 tests, reference goldens generated
-  with Hugging Face Transformers, property tests, twelve fuzz targets, and 25
+  with Hugging Face Transformers, property tests, thirteen fuzz targets, and 25
   Verus harnesses that prove the cache, planning, decoding, and checkpoint
   arithmetic overflow-free and in bounds.
 
@@ -587,6 +591,7 @@ packed MXFP4 execution yet.
 | Read | For |
 | --- | --- |
 | [EXPERIMENTS.md](EXPERIMENTS.md) | Capturing, editing, and patching activations; staged execution; attention policies; custom modules and specs. |
+| [DICTIONARIES.md](DICTIONARIES.md) | Sparse autoencoders and transcoders: attaching and steering, activation names, published formats, and training. |
 | [TRAINING.md](TRAINING.md) | Native Burn training, initialization policies, freezing, losses, and records. |
 | [examples/README.md](examples/README.md) | Runnable examples and the paper reproductions with their measured results. |
 | [ARCHITECTURE_COMPATIBILITY.md](ARCHITECTURE_COMPATIBILITY.md) | Model status: what is implemented, validated, and supported, with every evidence link. |
