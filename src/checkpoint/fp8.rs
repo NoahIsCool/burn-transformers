@@ -30,6 +30,9 @@
 //!   exact, so its BF16 rounding is again the same value; only an F32 target keeps more
 //!   digits here.
 //!
+//! No product leaves F32, because larger scales are refused. A product beyond the largest
+//! finite value of F16 or BF16 becomes infinite, as any cast to these dtypes makes it.
+//!
 //! Decoding is only that. The official kernels of these models also round the *activations*
 //! to eight bits. This crate does not, so its logits are those of the BF16 copy that
 //! DeepSeek's converter writes and not those of an 8-bit kernel.

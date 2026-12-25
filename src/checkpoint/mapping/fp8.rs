@@ -10,11 +10,16 @@
 //!
 //! | Matrix | Scales | Used by |
 //! | --- | --- | --- |
-//! | `<name>` | `<name>_scale_inv` | DeepSeek-V3, V3.1, V3.2, and R1, Kimi K2, MiniMax-M2, and the `-FP8` editions of Qwen |
+//! | `<name>` | `<name>_scale_inv` | DeepSeek-V3, V3.1, V3.2, and R1, Kimi K2, MiniMax-M2, and the `-FP8` editions of Qwen3 and Qwen3.5 |
 //! | `<stem>.weight` | `<stem>.scale` | DeepSeek-V4 |
 //!
 //! Under both names they are the factors by which the codes are multiplied. A checkpoint
 //! that has both for one matrix is refused, since nothing says which one counts.
+//!
+//! A third name is not known here: in the FP8 edition of Qwen4, `ngram_embedding.weight_scale`
+//! is one factor for all shards of the n-gram table (`ngram_embedding.shard_0.weight` and so
+//! on). A family that reads this table needs a rule for it, and gets the error about missing
+//! scales until then.
 //!
 //! The scales are consumed with their matrix, so they are neither missing nor unexpected.
 //! Scales whose matrix is absent or not stored as FP8 belong to nothing and stay unexpected

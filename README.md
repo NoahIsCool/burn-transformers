@@ -566,6 +566,11 @@ load from the original SafeTensors. Automatic packed loading is enabled for
 [status page](ARCHITECTURE_COMPATIBILITY.md#quantized-checkpoints) records
 their evidence. No quantized profile is advertised.
 
+Pack and load with the same `DTypePolicy::Cast`, to F32 or, on Metal, to F16. A
+sidecar records the dtypes of the plan that it was made from and is refused with
+others. Packed matrices do not run with BF16 activations, which
+`DTypePolicy::Auto` gives for most checkpoints.
+
 Every packed projection is installed as exactly the artifact's values. On
 Metal it stays packed QFloat. On Burn Flex 0.21, whose quantized transpose
 would re-block the weights, the packed Qwen3.5, Qwen3-MoE, and Muse

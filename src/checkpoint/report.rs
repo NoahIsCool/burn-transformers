@@ -64,16 +64,15 @@ pub struct GgufStorageRecord {
     pub bytes: u64,
 }
 
-/// Matrices that were stored as FP8 and decoded for the model.
+/// Matrices of a checkpoint that are stored as FP8 and decoded for the model.
 ///
 /// Every weight of such a matrix is one `F8_E4M3` byte times the scale of its block. The
-/// product is rounded once to F32 and that value once to the parameter's dtype, so the model
-/// holds the values of the BF16 copy that DeepSeek's converter writes, and not the bytes of
-/// the checkpoint. Decoding is no dtype conversion: [`LoadReport::dtype_converted`] does not
-/// list these matrices.
+/// product is rounded once to F32 and that value once to the parameter's dtype. In BF16 the
+/// model holds the values of the copy that DeepSeek's converter writes. Decoding is no dtype
+/// conversion: [`LoadReport::dtype_converted`] does not list these matrices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fp8Record {
-    /// Number of decoded matrices. One that is split into several parameters counts once.
+    /// Number of matrices. One that is split into several parameters counts once.
     pub matrices: u64,
     /// Number of weights in them.
     pub elements: u64,
@@ -257,7 +256,10 @@ pub struct LoadReport {
     /// Origin of the weights if they were imported from GGUF.
     #[serde(default)]
     pub gguf: Option<GgufRecord>,
-    /// Matrices that were decoded from FP8, if the model uses any.
+    /// Matrices that the model uses and the checkpoint stores as FP8, if there are any.
+    ///
+    /// The plan counts them before any is decoded. A load with packed weights takes the
+    /// matrices that it finds in the packed file from there, and decodes only the others.
     #[serde(default)]
     pub fp8: Option<Fp8Record>,
 }

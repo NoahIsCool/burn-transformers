@@ -164,6 +164,10 @@ pub enum DTypePolicy {
     ///
     /// Planning fails with [`super::CheckpointError::DTypeMismatch`] when the
     /// contract pins a dtype the checkpoint does not store.
+    ///
+    /// A matrix stored as FP8 counts as BF16, but the weights beside it keep
+    /// their dtype. A model with an F32 embedding and such matrices loads, and
+    /// then fails in its forward pass. [`Self::Auto`] gives it one dtype.
     Preserve,
     /// Convert dtype-generic real floating-point tensors to the selected dtype.
     ///

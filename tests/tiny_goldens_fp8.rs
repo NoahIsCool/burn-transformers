@@ -315,13 +315,18 @@ fn packed_weights_of_an_fp8_checkpoint_match_transformers() {
         // Four layers with four projections and two matrices for each of six experts, and the head.
         assert_eq!(packed.unwrap().report.quantized.len(), 4 * (4 + 2 * 6) + 1);
 
-        let options = AutoLoadOptions {
-            checkpoint: options.clone(),
-            quantized_burnpack: Some(file.into()),
-            ..load_options()
+        let load = |policy| {
+            let options = AutoLoadOptions {
+                checkpoint: weights(policy),
+                quantized_burnpack: Some(file.clone().into()),
+                ..load_options()
+            };
+            AutoCausalLm::<B>::load_local(root.path(), &options, &Default::default())
         };
-        let loaded = AutoCausalLm::<B>::load_local(root.path(), &options, &Default::default());
-        let loaded = loaded.unwrap();
+        // The packed file belongs to a plan with F32 weights.
+        let refused = load(DTypePolicy::Auto).err().unwrap().to_string();
+        assert!(refused.contains("load-plan SHA-256 mismatch"), "{refused}");
+        let loaded = load(DTypePolicy::Cast(TensorDType::F32)).unwrap();
         // Only the down projections were still decoded from FP8.
         let execution = loaded.execution_stats().unwrap();
         assert_eq!(
