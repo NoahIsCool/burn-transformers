@@ -4,7 +4,10 @@ use minijinja::context;
 use serde_json::json;
 
 use super::*;
-use crate::tokenization::chat_template::sandbox::{RenderBudget, install as install_sandbox};
+use crate::tokenization::chat_template::{
+    guard::VALUE_NESTING,
+    sandbox::{RenderBudget, install as install_sandbox},
+};
 
 /// A value of `levels` containers, each built by `wrap` around the one before.
 fn nested(levels: usize, wrap: impl Fn(Value) -> Value) -> Value {
@@ -137,16 +140,70 @@ fn namespaces_are_stored_but_not_descended_into() {
     assert_eq!(render(source, Value::UNDEFINED).as_deref(), Ok("[1]"));
 }
 
-/// Both checks refuse a `loop`, which keeps items nothing outside can see.
+/// A `loop` may be stored, but neither in a container nor where an operation descends into it.
 #[test]
-fn loops_are_refused() {
-    for filter in [NESTING_FILTER, OPERAND_FILTER] {
-        for expression in ["loop", "[loop]"] {
-            let source =
-                format!("{{% for i in [1] %}}{{% set w = {expression}|{filter} %}}{{% endfor %}}");
-            let error = render(&source, Value::UNDEFINED).unwrap_err();
-            assert!(error.contains("`loop` is used as a value"), "{error}");
-        }
+fn loops_are_stored_alone_or_refused() {
+    let use_of = |expression: &str, filter: &str| {
+        let source = format!(
+            "{{% for i in [7] %}}{{% set w = {expression}|{filter} %}}{{{{ w.index }}}}{{% endfor %}}"
+        );
+        render(&source, Value::UNDEFINED)
+    };
+    assert_eq!(use_of("loop", NESTING_FILTER).as_deref(), Ok("1"));
+    for (expression, filter) in [
+        ("loop", OPERAND_FILTER),
+        ("[loop]", NESTING_FILTER),
+        ("[loop]", OPERAND_FILTER),
+        ("{'a': [1, loop]}", NESTING_FILTER),
+        ("([loop]|reverse)", NESTING_FILTER),
+        ("dict(a=loop)", NESTING_FILTER),
+    ] {
+        let error = use_of(expression, filter).unwrap_err();
+        assert!(
+            error.contains("`loop` is used as a value"),
+            "{expression}: {error}"
+        );
+    }
+}
+
+/// Only what goes to MiniJinja's own `Display` is checked before it is printed.
+#[test]
+fn printing_is_checked_where_the_engine_prints() {
+    /// Renders `{{ print(v) }}` with a function that passes its argument to `check`.
+    fn printed(
+        check: fn(&State<'_, '_>, &Value) -> Result<(), Error>,
+        v: Value,
+    ) -> Result<String, String> {
+        let mut environment = environment();
+        environment.add_function("print", move |state: &State<'_, '_>, value: Value| {
+            check(state, &value).map(|()| "ok")
+        });
+        environment
+            .render_str("{{ print(v) }}", context! { v })
+            .map_err(|error| error.to_string())
+    }
+    let lazy = |value: Value| Value::make_iterable(move || std::iter::once(value.clone()));
+    let shallow = nested(VALUE_NESTING - 1, list);
+    let deep = nested(VALUE_NESTING, list);
+    for value in [
+        Value::from("x"),
+        Value::from(1),
+        Value::UNDEFINED,
+        Value::from(()),
+    ] {
+        assert_eq!(printed(check_printed, value.clone()).as_deref(), Ok("ok"));
+        assert_eq!(printed(check_displayed, value).as_deref(), Ok("ok"));
+    }
+    // `pycompat` prints lists and maps, and stops by itself.
+    for value in [list(deep.clone()), context! { k => deep.clone() }] {
+        assert_eq!(printed(check_printed, value.clone()).as_deref(), Ok("ok"));
+        let error = printed(check_displayed, value).unwrap_err();
+        assert!(error.contains("deeper than 208 levels"), "{error}");
+    }
+    for check in [check_printed, check_displayed] {
+        assert_eq!(printed(check, lazy(shallow.clone())).as_deref(), Ok("ok"));
+        let error = printed(check, lazy(deep.clone())).unwrap_err();
+        assert!(error.contains("deeper than 208 levels"), "{error}");
     }
 }
 
@@ -178,11 +235,7 @@ fn engine_types_keep_their_names() {
 /// Shared containers are measured once, so a value with 2^200 paths costs 200 steps.
 #[test]
 fn shared_parts_are_measured_once() {
-    let mut measured = Measured {
-        shapes: HashMap::new(),
-        visits: 0,
-        limit: 500,
-    };
+    let mut measured = Measured::new(500, VALUE_NESTING);
     let shared = nested(200, |value| Value::from(vec![value.clone(), value]));
     let shape = measured.shape(&shared).expect("a shallow value");
     assert_eq!(shape.depth, 200);
@@ -198,11 +251,7 @@ fn shared_parts_are_measured_once() {
 /// Values that compute their items cannot keep the walk busy.
 #[test]
 fn inspecting_items_is_limited() {
-    let mut measured = Measured {
-        shapes: HashMap::new(),
-        visits: 0,
-        limit: 1_000,
-    };
+    let mut measured = Measured::new(1_000, VALUE_NESTING);
     let endless = Value::make_iterable(|| 0u64..);
     let error = measured.shape(&endless).unwrap_err().to_string();
     assert!(error.contains("took more than 1000 steps"), "{error}");

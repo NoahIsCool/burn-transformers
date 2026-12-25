@@ -300,6 +300,7 @@ fn printing_builtins_are_bounded() {
     assert_limited(&format!("{doubled}{{{{ d }}}}"), SMALL);
     assert_limited(&format!("{doubled}{{{{ d | join('') }}}}"), SMALL);
     assert_limited(&format!("{doubled}{{{{ d ~ '' }}}}"), SMALL);
+    assert_limited(&format!("{doubled}{{{{ raise_exception(d) }}}}"), SMALL);
     let cases = [
         (
             "{{ 'aB' | upper }}|{{ 3 | lower }}|{{ 'a b' | title }}|{{ 'aB' | capitalize }}",

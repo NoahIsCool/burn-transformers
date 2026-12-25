@@ -69,9 +69,9 @@ mod nesting; // Run-time checks of how deep values nest.
 mod slices; // Index arithmetic of slices (Verus-verified).
 
 pub(crate) use super::limits::RenderLimits;
-use super::{formats, limits, scan};
+use super::{formats, guard::VALUE_NESTING, limits, scan};
 use containers::is_sequence;
-pub(crate) use nesting::check_context;
+pub(crate) use nesting::{check_context, check_printed, install_nesting_checks};
 
 /// Filter that implements `left + right` (see [`bounded_add`]).
 pub(crate) const ADD_FILTER: &str = "__bounded_add";
@@ -357,6 +357,19 @@ fn optional_text_argument<'a>(
     value
         .map(|value| text_argument(budget, value, operation))
         .transpose()
+}
+
+/// The text of the message that a template ends its own render with, within the budget.
+///
+/// MiniJinja would print whatever it is given as its `String` argument, with
+/// no limit on the text or on the native stack.
+pub(crate) fn message_text(
+    budget: &RenderBudget,
+    state: &State<'_, '_>,
+    message: &Value,
+) -> Result<String, Error> {
+    nesting::check_displayed(state, message)?;
+    text_argument(budget, message, "the message of raise_exception()").map(Cow::into_owned)
 }
 
 // Bounded operators.
@@ -677,7 +690,7 @@ pub(crate) fn install(environment: &mut Environment<'_>, budget: &Arc<RenderBudg
     install_text_filters(environment, budget);
     install_sized_filters(environment, budget);
     install_copying_builtins(environment, budget);
-    nesting::install(environment, budget.limits());
+    install_nesting_checks(environment, budget.limits(), VALUE_NESTING);
     environment.add_test("divisibleby", is_divisible_by);
     environment.add_function("range", range);
 }

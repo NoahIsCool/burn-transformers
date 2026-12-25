@@ -143,8 +143,14 @@ fn statements_rewrite_their_expressions() {
             "{% set x | replace('a', 'b'|__bounded_mul(3)) %}",
         ),
         (
+            "{%- for m in messages + extra if m.role ~ 'x' -%}",
+            "{%- for m in messages|__bounded_add(extra) if m.role|__bounded_concat('x') -%}",
+        ),
+        // Every place is checked in a template with a recursive loop or a call block.
+        (
             "{%- for m in messages + extra if m.role ~ 'x' recursive -%}",
-            "{%- for m in messages|__bounded_add(extra) if m.role|__bounded_concat('x') recursive -%}",
+            "{%- for m in messages|__bounded_add(extra)|__bounded_nesting \
+             if m.role|__bounded_operand|__bounded_concat('x') recursive -%}",
         ),
         (
             "{% for (k, v) in items * 2 %}",
@@ -162,29 +168,26 @@ fn statements_rewrite_their_expressions() {
         ),
         (
             "{% call(u) m(u + 1) %}",
-            "{% call(u) m(u|__bounded_add(1)) %}",
+            "{% call(u) m(u|__bounded_add(1)|__bounded_nesting) %}",
         ),
         (
             "{% filter replace('a', 'b' ~ 'c') | upper %}",
             "{% filter replace('a', 'b'|__bounded_concat('c')) | upper %}",
         ),
-        ("{% do f(a * b) %}", "{% do f(a|__bounded_mul(b)) %}"),
         (
-            "{% include 'a' ~ b ignore missing with context %}",
-            "{% include 'a'|__bounded_concat(b) ignore missing with context %}",
+            "{% do f(a * b) %}",
+            "{% if f(a|__bounded_mul(b)) %}{% endif %}",
+        ),
+        ("{% do f(a) %}", "{% if f(a) %}{% endif %}"),
+        (
+            "{% do a if b else c %}",
+            "{% if (a if b else c) %}{% endif %}",
         ),
         (
-            "{% import 'a' ~ b as m without context %}",
-            "{% import 'a'|__bounded_concat(b) as m without context %}",
+            "{%- do x[1:] -%}",
+            "{%- if x|__bounded_slice(1, none, none) %}{% endif -%}",
         ),
-        (
-            "{% from 'a' ~ b import x as y, z with context %}",
-            "{% from 'a'|__bounded_concat(b) import x as y, z with context %}",
-        ),
-        (
-            "{% extends 'a' * 2 %}",
-            "{% extends 'a'|__bounded_mul(2) %}",
-        ),
+        ("{% do\n x\n %}", "{% if\n x %}{% endif\n %}"),
         (
             "{% autoescape a + b %}",
             "{% autoescape a|__bounded_add(b) %}",
@@ -676,6 +679,121 @@ fn self_is_refused_inside_blocks() {
     assert_eq!(text, "xx");
 }
 
+/// The reason `source` is refused for; the refusal names its last tag.
+fn refused(source: &str) -> String {
+    let error = guard_operators(source).expect_err(source);
+    let last = source.rfind("{%").max(source.rfind("{{")).unwrap();
+    assert_eq!(error.offset, last, "{source}: {error}");
+    error.reason
+}
+
+/// There is no other template, and an `import` can panic inside MiniJinja or rename a function.
+#[test]
+fn statements_that_load_templates_are_refused() {
+    for source in [
+        "{% include 'a' %}",
+        "{% include 'a' ~ b ignore missing with context %}",
+        "{% include [] %}",
+        "{% import 'a' as m without context %}",
+        // MiniJinja calls its target unreachable and panics.
+        "{% import [] as 1 %}",
+        "{% import [] as x[0] %}",
+        "{% if false %}{% import 'a' as -x %}",
+        // MiniJinja finds no template in an empty list, and then takes the name from this one.
+        "{% from [] import dict as d %}",
+        "{% from 'a' import x as y, z with context %}",
+        "{% extends 'a' %}",
+        "{%- extends -%}",
+        "{% for i in x %}{% include i %}",
+    ] {
+        let reason = refused(source);
+        assert_eq!(
+            reason, "a chat template cannot load other templates",
+            "{source}"
+        );
+    }
+    // As names they are ordinary ones.
+    let source = "{% set include, extends = 1, 2 %}{{ include + extends }}{# {% import %} #}";
+    assert!(guard_operators(source).is_ok());
+}
+
+/// A `do` runs its expression and leaves nothing behind for the next call.
+#[test]
+fn do_runs_its_expression_and_nothing_else() {
+    let render = |source: &str| {
+        let context = serde_json::json!({ "x": [1, 2] });
+        super::super::render_template(source, &context, Some(0)).map_err(|error| error.to_string())
+    };
+    for (source, text) in [
+        ("a {%- do x -%} b", "ab"),
+        (
+            "{% set ns = namespace(n=0) %}{% macro m() %}{% set ns.n = ns.n + 1 %}{% endmacro %}\
+          {% do m() %}{% do m() or m() %}{% do not m() %}{{ ns.n }}",
+            "4",
+        ),
+        (
+            "{% for i in x %}{% do i %}{% do [i, i] %}{{ [0, i]|join('-') }}{% endfor %}",
+            "0-10-2",
+        ),
+        ("{% do dict(a=1) if x else 2 %}{{ [3]|first }}", "3"),
+        // MiniJinja kept the map, and `m` got it in place of the 0.
+        (
+            "{% set ns = namespace(n=0) %}{% macro m(p, q) %}{% set ns.n = p %}{{ ns.n }}{% endmacro %}\
+             {% for i in x recursive %}{% if i == 'd' %}{% do dict(k=1) %}{% else %}{{ m(0, loop(['d'])) }}{% endif %}{% endfor %}",
+            "00",
+        ),
+        // Jinja2 evaluates any expression, MiniJinja by itself only a call.
+        ("{% do 1 + 1 %}{% do 'a' ~ 'b' %}{% do x[1:] %}ok", "ok"),
+    ] {
+        assert_eq!(render(source).as_deref(), Ok(text), "{source}");
+    }
+    let error = render("{% do raise_exception('stop') %}").unwrap_err();
+    assert!(error.contains("stop"), "{error}");
+    // Lines keep their numbers.
+    let error = render("{%\n do\n [1,\n 2] -%}\n{{ nothing.a.b }}").unwrap_err();
+    assert!(error.contains("<string>:5"), "{error}");
+    for source in ["{% do %}", "{% do a b %}", "{% do a = b %}"] {
+        let error = render(source).unwrap_err();
+        assert!(error.contains("syntax error"), "{source}: {error}");
+    }
+}
+
+/// `loop.cycle` divides by the number of its arguments, which must not be zero.
+#[test]
+fn cycle_needs_an_argument() {
+    for source in [
+        "{% for i in x %}{{ loop.cycle() }}",
+        "{% for i in x %}{{ loop.cycle(*y) }}",
+        "{% for i in x %}{{ loop.cycle(*y, *y) }}",
+        "{% for i in x %}{% set l = loop %}{{ l.cycle() }}",
+        "{% for i in x %}{{ [loop][0].cycle(*[]) }}",
+        "{% for i in x %}{{ (loop|default(1)).cycle(\n) }}",
+    ] {
+        let reason = refused(source);
+        assert!(
+            reason.starts_with("`cycle` needs an argument"),
+            "{source}: {reason}"
+        );
+    }
+    for (call, expected) in [
+        ("loop.cycle(1)", "111"),
+        ("loop.cycle(1, 2)", "121"),
+        ("loop.cycle(*x, 1)", "ab1"),
+        ("loop.cycle(1, *x)", "1ab"),
+        ("loop.cycle(a=1).a", "111"),
+        ("loop.cycle(**{})", "{}{}{}"),
+        ("loop.cycle", ""),
+    ] {
+        let source = format!("{{% for i in range(3) %}}{{{{ {call} }}}}{{% endfor %}}");
+        let context = serde_json::json!({ "x": ["a", "b"] });
+        let rendered = super::super::render_template(&source, &context, Some(0));
+        match rendered {
+            Ok(text) => assert_eq!(text, expected, "{source}"),
+            Err(error) => assert!(expected.is_empty(), "{source}: {error}"),
+        }
+    }
+}
+
 /// A tag MiniJinja reads but this parser does not is refused, never kept.
 #[test]
 fn tags_only_the_engine_reads_are_refused() {
@@ -1079,7 +1197,7 @@ fn parse_expression(body: &str) -> Result<(), Refusal> {
     let tokens = lex(body).map_err(Refusal::Syntax)?;
     let mut values = Values::new(Vec::new());
     Parser::new(body, &tokens, &mut values)
-        .tag(TagKind::Expression, &mut depth::no_open_blocks())
+        .tag(TagKind::Expression, &mut no_open_blocks())
         .map(drop)
 }
 
@@ -1156,14 +1274,9 @@ proptest! {
 #[test]
 fn uncommon_statement_shapes_rewrite_their_expressions() {
     let cases = [
-        ("{% call m(u + 1) %}", "{% call m(u|__bounded_add(1)) %}"),
         (
-            "{% include 'a' ~ b %}",
-            "{% include 'a'|__bounded_concat(b) %}",
-        ),
-        (
-            "{% from 'a' ~ b import x %}",
-            "{% from 'a'|__bounded_concat(b) import x %}",
+            "{% call m(u + 1) %}",
+            "{% call m(u|__bounded_add(1)|__bounded_nesting) %}",
         ),
         (
             "{% set a, b = c * 2, %}",
@@ -1204,11 +1317,13 @@ fn malformed_statements_with_guarded_operators_are_refused() {
     for source in [
         "{% (a + b) %}",
         "{% for x of a + b %}",
-        "{% include 'a' ~ b ignore x %}",
-        "{% include 'a' ~ b with x %}",
-        "{% include 'a' ~ b with 1 %}",
-        "{% import 'a' ~ b %}",
-        "{% from 'a' ~ b %}",
+        "{% for x in a + b recursive if x %}",
+        "{% set x a + b %}",
+        "{% with x a + b %}",
+        "{% macro m(a + b) %}",
+        "{% call(u) m(a + b) c %}",
+        "{% do a + b c %}",
+        "{% autoescape a + b c %}",
         "{% filter a.('x' ~ y) %}",
     ] {
         let error = guard_operators(source).expect_err(source);

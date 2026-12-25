@@ -5,7 +5,8 @@
 //! what a variable, namespace attribute, or argument can hold, and how much
 //! deeper a filter or call nests its operands. The places that store a value
 //! or descend into it are *sites*. [`Values::deep_sites`] solves the flows and
-//! tells which sites may get a value past the nesting limit.
+//! tells which sites may get a value past the nesting limit, or names all of
+//! them if the template does something that the flows do not follow.
 //!
 //! # What nests
 //!
@@ -20,24 +21,19 @@
 //! | `x\|groupby(name)` | `x` + 2 |
 //! | `namespace(...)` | the deepest attribute of any namespace + 1 |
 //! | a loop's `loop` | what it iterates over + 1 |
-//! | a macro used as a value | 2 |
 //!
 //! A filter or method that no value has ends the render, as does `dict(...)`
 //! of a sum, which is never a map. Nothing of theirs needs a bound.
 //!
 //! # Variables
 //!
-//! A `for` loop, `with` block, macro, or `{% call %}` block has variables of
-//! its own, which end with it. A read looks for the name there, then in the
-//! scopes around, then in the template's context. There is one cell per scope
-//! and name. Statements may run in any order as far as the analysis knows, so
-//! the cell of a scope also takes whatever the scopes around it can hold under
-//! that name, and the outermost one the context's values.
-//!
-//! A macro sees the variables around its declaration, wherever it is called.
-//! A `{% block %}` that `self.name()` runs and a `recursive` loop that
-//! `loop(...)` runs again see those of the calling place instead. In a
-//! template with either, all variables of one name are one.
+//! A `for` loop, `with` block, or macro has variables of its own, which end
+//! with it. A read looks for the name there, then in the scopes around, then
+//! in the template's context. There is one cell per scope and name. Statements
+//! may run in any order as far as the analysis knows, so the cell of a scope
+//! also takes whatever the scopes around it can hold under that name, and the
+//! outermost one the context's values. A macro sees the variables around its
+//! declaration, wherever it is called.
 //!
 //! # Namespaces
 //!
@@ -53,19 +49,45 @@
 //! of the macros called `m`, by position or name. A macro returns text, and
 //! the sandbox ends a render at ten calls inside each other, so an argument
 //! that a macro hands on to itself, one level deeper each time, stays bounded
-//! (see [`calls`](super::calls)). If the template uses a macro, `caller`, or
-//! `loop` as a value, or keeps a call's keyword arguments as a map, any
-//! argument may reach any parameter. If it uses `dict` or `namespace` as a
-//! value, calls no longer show which of them build containers, and every site
-//! gets a check. A name that a statement before in the same or an enclosing
-//! body has assigned is no such use (see [`Values::variable`]).
+//! (see [`calls`](super::calls)).
+//!
+//! # What the flows do not follow
+//!
+//! Some constructs run a part of the template among other variables than
+//! those it stands among, or call something without its name:
+//!
+//! - a `{% block %}`, which `self.name()` runs with the variables of the place
+//!   that calls it, and a `recursive` loop, which `loop(...)` runs so again;
+//! - a `{% call %}` block, and every mention of `caller`: that is whatever the
+//!   calling place passes in, as a block, by name, or in a map;
+//! - a macro or call block inside another one;
+//! - a macro, `dict`, or `namespace` that is used as a value, because it may be
+//!   called by another name;
+//! - keyword arguments that a function returns as a map, because a macro reads
+//!   them as keywords again.
+//!
+//! In a template with any of them every site gets a check, and no bound is
+//! computed. No published template needs that. The checks alone then keep
+//! every stored value within the limit, provided that MiniJinja runs what the
+//! template says. Two combinations break that and are refused
+//! ([`Values::misplaced`]): with `loop` as a value, any place could repeat a
+//! recursive loop, also one from which MiniJinja cannot (see
+//! [`blocks`](super::blocks)); and MiniJinja numbers the macros that a macro
+//! declares within one call of it, so elsewhere the number of such a macro
+//! means another one, or none.
+//!
+//! A name is used as a value where its value is stored, passed on, or put into
+//! a list or map, unless a statement before it in the same or an enclosing
+//! body has assigned something else to it (see [`Values::variable`]). Calling
+//! it or one of its methods, printing it, asking a test about it, and looping
+//! over its items are no such uses.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     super::{CHAT_TEMPLATE_RECURSION_LIMIT, sandbox},
+    blocks::Statement,
     calls::{Scope, exceeds_in_calls, unroll},
-    depth::Statement,
     flow::{Bound, CONTEXT_NESTING, FLAT, Flows, exceeds, inner, no_flows, wrapped},
 };
 
@@ -73,12 +95,11 @@ use super::{
 ///
 /// MiniJinja counts four levels for a call and two for the variables it sees.
 const NESTED_CALLS: usize = CHAT_TEMPLATE_RECURSION_LIMIT / 6;
-/// Most flows that are copied for each of those calls, 4 MiB; with more, every deep place gets a check.
+/// Most flows, 4 MiB, that the copies for all of those calls may have together.
 ///
-/// The published templates that need the copies have at most 1,487.
+/// With more, every deep place gets a check. Three of 146 published templates
+/// need the copies, at most 1,133 flows.
 const UNROLLED_FLOWS: usize = 131_072;
-/// Levels of a macro that is used as a value: a map with the list of its parameters.
-const MACRO: usize = 2;
 /// The functions that build containers.
 const CONSTRUCTORS: [&str; 2] = ["dict", "namespace"];
 /// Most levels `map('map', ..., 'groupby')` adds with the `map`s the sandbox lets nest.
@@ -104,15 +125,21 @@ pub(super) struct Body<'a> {
     scope: usize,
     /// Variables that hold an assigned value wherever the parser stands in this body.
     assigned: BTreeSet<&'a str>,
-    /// Whether it can run without the statements around it, as a macro does.
-    detached: bool,
+    /// The statement it belongs to; none for the template and for an `elif` or `else` part.
+    statement: Option<Statement>,
 }
 
-/// The variable `caller`, which every macro has.
-const CALLER: Variable<'static> = Variable {
-    name: "caller",
-    scope: 0,
-};
+impl Body<'_> {
+    /// Whether it is that of a macro or call block, which declares macros in a list of its own.
+    fn is_macro(&self) -> bool {
+        matches!(self.statement, Some(Statement::Macro | Statement::Call))
+    }
+
+    /// Whether it can run without the statements around it, as a macro or a block does.
+    fn is_detached(&self) -> bool {
+        self.is_macro() || self.statement == Some(Statement::Block)
+    }
+}
 
 /// What a cell stands for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -155,8 +182,6 @@ enum Place<'a> {
         /// Which argument.
         Slot<'a>,
     ),
-    /// Arguments of every call that may reach any macro.
-    AnyArguments,
     /// The `loop` objects.
     Loop,
 }
@@ -170,20 +195,6 @@ enum Slot<'a> {
     Named(&'a str),
     /// One from a splat, whose position or name only the running template knows.
     Any,
-}
-
-/// What a call calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Callee<'a> {
-    /// `name(...)`: a macro, a global function, or a recursive loop.
-    Function(
-        /// The name that is called.
-        &'a str,
-    ),
-    /// `value.name(...)`, or a value that is called.
-    Method,
-    /// `value|name(...)` or `value is name(...)`, which cannot reach a macro.
-    Engine,
 }
 
 /// Bounds of the arguments of one call.
@@ -201,6 +212,8 @@ pub(super) struct Arguments<'a> {
     pub(super) attribute: bool,
     /// Whether a positional argument is a sum, which is never a map.
     pub(super) sum: bool,
+    /// Whether there is an argument at all, however long the splatted lists are.
+    pub(super) certain: bool,
 }
 
 /// The arguments of a call without any.
@@ -211,6 +224,7 @@ pub(super) const NO_ARGUMENTS: Arguments<'static> = Arguments {
     literal: None,
     attribute: false,
     sum: false,
+    certain: false,
 };
 
 /// The name of one argument.
@@ -238,21 +252,22 @@ pub(super) struct Values<'a> {
     cells: BTreeMap<Place<'a>, usize>,
     /// Variables the template assigns `namespace(...)` to.
     namespaces: BTreeSet<Variable<'a>>,
-    /// Names of the template's macros, `caller` and `loop` included.
+    /// Names of the template's macros, and `caller`.
     macros: BTreeSet<&'a str>,
-    /// Names whose value is used where it may be a macro or function of that name.
+    /// Names used as a value where that may be a macro, `loop`, or function of that name.
     used: BTreeSet<&'a str>,
-    /// Whether a value may be a map of keyword arguments, which a macro reads as such again.
-    keywords_kept: bool,
+    /// Whether one of them is a macro.
+    macro_used: bool,
+    /// Whether a macro or call block stands inside another one.
+    nested_macros: bool,
+    /// Whether a loop is `recursive`.
+    recursive: bool,
+    /// Whether the template does anything that the flows do not follow.
+    untracked: bool,
     /// For each scope, the one around it.
     scopes: Vec<usize>,
     /// The bodies around the tag being read, innermost last.
     bodies: Vec<Body<'a>>,
-    /// Whether a body can run inside others than those it stands in.
-    ///
-    /// `self.name()` runs a `{% block %}` and `loop(...)` a recursive loop with
-    /// the variables of the place that calls them.
-    moving: bool,
     /// Most levels of a value that comes with the template's context.
     context: usize,
     /// Bound of the value at every place that may need a check, in source order.
@@ -271,12 +286,14 @@ impl<'a> Values<'a> {
             flows: no_flows(),
             cells: BTreeMap::new(),
             namespaces: BTreeSet::new(),
-            macros: BTreeSet::from(["caller", "loop"]),
+            macros: BTreeSet::from(["caller"]),
             used: BTreeSet::new(),
-            keywords_kept: false,
+            macro_used: false,
+            nested_macros: false,
+            recursive: false,
+            untracked: false,
             scopes: vec![0],
             bodies: vec![Body::default()],
-            moving: false,
             context: CONTEXT_NESTING,
             sites: Vec::new(),
             deep,
@@ -323,16 +340,21 @@ impl<'a> Values<'a> {
             }
             _ => around,
         };
-        let block = matches!(statement, Statement::Block);
-        self.moving |= block;
-        if matches!(statement, Statement::Call) {
-            self.store(levels(MACRO), Place::Assigned(CALLER));
-        }
-        self.enter(Body {
+        let body = Body {
             scope,
             assigned: BTreeSet::new(),
-            detached: block || matches!(statement, Statement::Macro | Statement::Call),
-        });
+            statement: Some(statement),
+        };
+        self.nested_macros |= body.is_macro() && self.bodies.iter().any(Body::is_macro);
+        self.untracked |=
+            self.nested_macros || matches!(statement, Statement::Block | Statement::Call);
+        self.enter(body);
+    }
+
+    /// Records that the loop whose body starts here is `recursive`.
+    pub(super) fn repeat(&mut self) {
+        self.recursive = true;
+        self.untracked = true;
     }
 
     /// Records that the parser stands in `body` again.
@@ -392,7 +414,7 @@ impl<'a> Values<'a> {
             if body.assigned.contains(name) {
                 return true;
             }
-            if body.detached {
+            if body.is_detached() {
                 break;
             }
         }
@@ -401,30 +423,35 @@ impl<'a> Values<'a> {
 
     // Reading.
 
-    /// Bound of a variable used on its own.
+    /// Records that an expression reads `name`, in whatever way.
+    pub(super) fn mention(&mut self, name: &str) {
+        self.untracked |= name == "caller";
+    }
+
+    /// Bound of a variable that is only looked at.
+    pub(super) fn examined(&mut self, name: &'a str) -> Bound {
+        self.held(Place::Read(self.local(name)))
+    }
+
+    /// Bound of a variable used as a value.
     ///
     /// It is a use of the macro or function of that name unless the template
     /// has assigned something else to it. MiniJinja assigns `caller` and
     /// `loop` itself.
     pub(super) fn variable(&mut self, name: &'a str) -> Bound {
         if ["caller", "loop"].contains(&name) || !self.is_assigned(name) {
-            self.used.insert(name);
+            self.take(name);
         }
-        self.held(Place::Read(self.local(name)))
+        self.examined(name)
     }
 
-    /// Bound of a variable one of whose methods is called.
+    /// Records that the macro, `loop`, or function called `name` may be used as a value.
     ///
-    /// `loop.index()` does not hand the loop on, so it is no use of `loop` as a
-    /// value (see [`Self::connect_calls`]).
-    pub(super) fn receiver(&mut self, name: &'a str) -> Bound {
-        if name == "loop" {
-            let assigned = self.held(Place::Assigned(self.local(name)));
-            let loops = self.held(Place::Loop);
-            self.either(assigned, loops)
-        } else {
-            self.variable(name)
-        }
+    /// Only a `recursive` loop can be called.
+    fn take(&mut self, name: &'a str) {
+        self.used.insert(name);
+        self.macro_used |= self.macros.contains(name);
+        self.untracked |= self.macro_used || CONSTRUCTORS.contains(&name);
     }
 
     /// Bound of `name.attribute`.
@@ -448,15 +475,6 @@ impl<'a> Values<'a> {
         inner(iterable)
     }
 
-    /// Bound of the values a `recursive` loop assigns to its target when `loop(...)` runs it again.
-    pub(super) fn repeated(&mut self) -> Bound {
-        self.moving = true;
-        let argument = self.held(Place::Argument("loop", Slot::Position(0)));
-        let splat = self.held(Place::Argument("loop", Slot::Any));
-        let iterable = self.either(argument, splat);
-        self.iterated(iterable)
-    }
-
     // Assigning.
 
     /// Records `name = value` for a variable, loop target, or parameter.
@@ -472,17 +490,6 @@ impl<'a> Values<'a> {
     /// Whether the template assigns `namespace(...)` to `variable` in a scope it can see.
     fn is_namespace(&self, variable: Variable<'a>) -> bool {
         let Variable { name, mut scope } = variable;
-        if self.moving {
-            let last = Variable {
-                name,
-                scope: usize::MAX,
-            };
-            return self
-                .namespaces
-                .range(Variable { name, scope: 0 }..=last)
-                .next()
-                .is_some();
-        }
         while !self.namespaces.contains(&Variable { name, scope }) {
             if scope == 0 {
                 return false;
@@ -498,12 +505,15 @@ impl<'a> Values<'a> {
     }
 
     /// Records a macro called `name`.
+    ///
+    /// The variable that holds it needs no bound for that: if a macro is used
+    /// as a value, every site gets a check.
     pub(super) fn define(&mut self, name: &'a str) {
         self.macros.insert(name);
-        self.assign(name, levels(MACRO));
         // In a loop, the variable may hold this macro at an earlier place.
-        if self.bodies.iter().any(|body| body.assigned.contains(name)) {
-            self.used.insert(name);
+        let assigned = self.bodies.iter().any(|body| body.assigned.contains(name));
+        if assigned || self.used.contains(name) {
+            self.take(name);
         }
     }
 
@@ -517,10 +527,13 @@ impl<'a> Values<'a> {
 
     // Calling.
 
-    /// Adds one argument, `value`, to the `arguments` of a call of `callee`.
+    /// Adds one argument, `value`, to the `arguments` of a call.
+    ///
+    /// `function` is the name in `name(...)`. Whatever is called in another
+    /// way cannot be a macro unless a macro is used as a value.
     pub(super) fn pass(
         &mut self,
-        callee: Callee<'a>,
+        function: Option<&'a str>,
         label: Label<'a>,
         value: Bound,
         arguments: &mut Arguments<'a>,
@@ -533,6 +546,8 @@ impl<'a> Values<'a> {
             (Label::Named(name), _) => Slot::Named(name),
             (Label::Positional | Label::Item | Label::Entry, _) => Slot::Any,
         };
+        // MiniJinja passes keywords on as one argument, even if there are none.
+        arguments.certain |= label != Label::Item;
         if matches!(label, Label::Positional | Label::Item) {
             arguments.positional = self.either(arguments.positional, value);
             arguments.next = arguments.next.filter(|_| label == Label::Positional);
@@ -543,25 +558,17 @@ impl<'a> Values<'a> {
                 None => value,
             });
         }
-        match callee {
-            Callee::Function(name) => {
-                self.store(value, Place::Argument(name, slot));
-                if name == "namespace" {
-                    match label {
-                        Label::Positional | Label::Item => {
-                            self.store(inner(value), Place::UnnamedAttribute);
-                        }
-                        Label::Named(attribute) => self.assign_attribute(attribute, value),
-                        Label::Entry => self.store(value, Place::UnnamedAttribute),
-                    }
+        if let Some(name) = function {
+            self.store(value, Place::Argument(name, slot));
+        }
+        if function == Some("namespace") {
+            match label {
+                Label::Positional | Label::Item => {
+                    self.store(inner(value), Place::UnnamedAttribute);
                 }
-                // The block of a `{% call %}` arrives as this argument, in whatever macro.
-                if label == Label::Named("caller") {
-                    self.store(value, Place::Assigned(CALLER));
-                }
+                Label::Named(attribute) => self.assign_attribute(attribute, value),
+                Label::Entry => self.store(value, Place::UnnamedAttribute),
             }
-            Callee::Method => self.store(value, Place::AnyArguments),
-            Callee::Engine => {}
         }
     }
 
@@ -576,15 +583,10 @@ impl<'a> Values<'a> {
     /// Bound of any one argument of a function that takes whatever comes.
     ///
     /// It gets the keyword arguments as a map at the end of the others, and
-    /// may return that map.
+    /// may return that map, which the flows do not follow.
     fn listed(&mut self, arguments: Arguments<'a>) -> Bound {
-        match arguments.named {
-            Some(named) => {
-                self.keywords_kept = true;
-                self.either(arguments.positional, wrapped(named, 1))
-            }
-            None => arguments.positional,
-        }
+        self.untracked |= arguments.named.is_some();
+        arguments.positional
     }
 
     /// Bound of `name(...)`.
@@ -776,19 +778,38 @@ impl<'a> Values<'a> {
         self.deep.get(index).copied().unwrap_or(false)
     }
 
+    /// What lets MiniJinja run a loop or macro in the wrong place, if anything does.
+    ///
+    /// See the module documentation. It can change with every tag.
+    pub(super) fn misplaced(&self) -> Option<&'static str> {
+        if self.recursive && self.used.contains("loop") {
+            Some(
+                "`loop` is used as a value in a template with a recursive loop, \
+                 which any place could then repeat",
+            )
+        } else if self.nested_macros && self.macro_used {
+            Some(
+                "a macro is used as a value in a template that declares macros or call blocks \
+                 inside others, so that a call could run the wrong one",
+            )
+        } else {
+            None
+        }
+    }
+
     /// Whether each place, in order, may take a value past the nesting limit; empty if none may.
     pub(super) fn deep_sites(mut self) -> Vec<bool> {
-        if self.hides_constructors() {
+        if self.untracked {
             return vec![true; self.sites.len()];
         }
-        let entangled = self.connect();
+        self.connect();
         let depths = self.flows.solve();
         let mut deep = self
             .sites
             .iter()
             .map(|&site| exceeds(site, &depths))
             .collect::<Vec<_>>();
-        if deep.contains(&true) && !entangled {
+        if deep.contains(&true) {
             self.bound_by_calls(&mut deep);
         }
         if deep.contains(&true) {
@@ -796,15 +817,6 @@ impl<'a> Values<'a> {
         } else {
             Vec::new()
         }
-    }
-
-    /// Whether a call of `dict` or `namespace` may not show their name.
-    ///
-    /// The template may have used one as a value, or run a loop inside a macro
-    /// that was given the loop, where assignments around the loop do not hold.
-    fn hides_constructors(&self) -> bool {
-        CONSTRUCTORS.iter().any(|name| self.used.contains(name))
-            || (self.moving && self.used.contains("loop"))
     }
 
     /// Clears the places in `deep` whose value only grows from one macro call to the next one inside it.
@@ -836,8 +848,7 @@ impl<'a> Values<'a> {
                 | Place::UnnamedAttribute
                 | Place::AnyAttribute
                 | Place::Loop => Scope::Shared,
-                // A recursive loop runs in the call that started it.
-                Place::Argument(name, _) if name != "loop" => Scope::Argument,
+                Place::Argument(..) => Scope::Argument,
                 _ => Scope::Local,
             };
         }
@@ -845,13 +856,10 @@ impl<'a> Values<'a> {
     }
 
     /// Adds the flows that only the whole template shows.
-    ///
-    /// Returns whether it hides which argument reaches which parameter.
-    fn connect(&mut self) -> bool {
+    fn connect(&mut self) {
         self.connect_variables();
         self.connect_namespaces();
         self.connect_loops();
-        self.connect_calls()
     }
 
     /// Every mentioned place.
@@ -860,16 +868,10 @@ impl<'a> Values<'a> {
     }
 
     /// Lets every read of a variable, and every scope that assigns one, see what the scopes around it assign.
-    ///
-    /// If bodies can run elsewhere, all variables of one name are one.
     fn connect_variables(&mut self) {
         for place in self.places() {
             match place {
                 Place::Assigned(Variable { scope: 0, .. }) => {}
-                Place::Assigned(Variable { name, .. }) if self.moving => {
-                    let assigned = self.held(place);
-                    self.store(assigned, Place::Assigned(Variable { name, scope: 0 }));
-                }
                 Place::Assigned(Variable { name, scope }) => {
                     let outside = self.visible(name, self.scopes[scope]);
                     self.store(outside, place);
@@ -889,8 +891,7 @@ impl<'a> Values<'a> {
     }
 
     /// Bound of what the nearest scope from `scope` outwards that assigns `name` lets it hold.
-    fn visible(&mut self, name: &'a str, scope: usize) -> Bound {
-        let mut scope = if self.moving { 0 } else { scope };
+    fn visible(&mut self, name: &'a str, mut scope: usize) -> Bound {
         while scope > 0
             && !self
                 .cells
@@ -946,25 +947,6 @@ impl<'a> Values<'a> {
             }
         }
     }
-
-    /// Lets every argument reach every parameter if the template hides which one it reaches.
-    ///
-    /// Returns whether it does: by using a macro as a value, or by keeping
-    /// keyword arguments as a map.
-    fn connect_calls(&mut self) -> bool {
-        if !self.keywords_kept && self.macros.is_disjoint(&self.used) {
-            return false;
-        }
-        let any = self.held(Place::AnyArguments);
-        for place in self.places() {
-            if let Place::Argument(..) = place {
-                let given = self.held(place);
-                self.store(given, Place::AnyArguments);
-                self.store(any, place);
-            }
-        }
-        true
-    }
 }
 
 /// Bound of a value of at most `levels` levels that holds nothing of the template's.
@@ -976,7 +958,7 @@ fn levels(levels: usize) -> Bound {
 ///
 /// Macros, `caller`, and `loop` return text, and `range` is a list of numbers.
 /// A template that may call a constructor by another name is checked
-/// everywhere (see [`Values::deep_sites`]).
+/// everywhere.
 pub(super) fn returned() -> Bound {
     levels(1)
 }

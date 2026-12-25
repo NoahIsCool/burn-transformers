@@ -37,11 +37,11 @@
 //! Templates are untrusted programs: a checkpoint can ship any template. Each
 //! render is bounded as follows.
 //!
-//! - **Capabilities.** The environment has no loader, so `include`,
-//!   `import`, and `extends` fail; the only globals are `raise_exception`,
-//!   `strftime_now`, and MiniJinja's `range`, `dict`, and `namespace`
-//!   (MiniJinja's `debug()`, which prints the whole engine state without a
-//!   limit and which Hugging Face's environment lacks, is removed).
+//! - **Capabilities.** The environment has no loader, and `include`,
+//!   `import`, `from`, and `extends` are refused; the only globals are
+//!   `raise_exception`, `strftime_now`, and MiniJinja's `range`, `dict`, and
+//!   `namespace` (MiniJinja's `debug()`, which prints the whole engine state
+//!   without a limit and which Hugging Face's environment lacks, is removed).
 //! - **Instructions.** At most 250 000 units of fuel (one per VM
 //!   instruction); macro and call recursion at most 64 levels; `range` at most
 //!   100 000 items (MiniJinja's own limit).
@@ -53,13 +53,21 @@
 //!   brackets, 80 nested statements, 310 `elif` branches, or 426 chained
 //!   operators, or any mixture that weighs as much. Flat lists (literal
 //!   items, call arguments, macro parameters) are not limited.
+//! - **Jumps.** The limits above and below hold for what a template says, so
+//!   MiniJinja has to run just that. It compiles `loop(...)`, `break`, and
+//!   `continue` to jumps that do not look at what they cross. The `guard`
+//!   module refuses one that would leave a `{% block %}`, macro, or capture,
+//!   and lists there what else MiniJinja would not run as written.
 //! - **Nested values.** MiniJinja also compares, prints, and drops values by
 //!   native recursion, one level per list or map inside another. Before a
 //!   template runs, the `guard` module finds every place where a loop or macro
 //!   could nest a value once more each time (`{% set x = [x] %}`) and adds a
 //!   check there, which refuses a value nested deeper than 208 levels. A
 //!   template whose values cannot grow like that is compiled without checks.
-//!   The context may nest 136 levels, eight more than `serde_json` parses.
+//!   One with a construct that this search does not follow (`{% block %}`,
+//!   `{% call %}`, a `recursive` loop, macros inside macros) is checked
+//!   wherever it stores or uses a value. A print stops at 256 levels. The
+//!   context may nest 136 levels, eight more than `serde_json` parses.
 //! - **Output.** The rendered prompt streams into a buffer of at most
 //!   `1 MiB + 4c` bytes, where `c` is the size of the template context
 //!   (`messages`, `tools`, ...) serialized as JSON; the write that crosses it
@@ -89,7 +97,10 @@
 //!     `select`, `reject`, `selectattr`, `rejectattr`, `dictsort`, `groupby`,
 //!     `zip`, `reverse`, `lines`), the `dict()` and `namespace()` functions, and
 //!     `strftime_now`, whose format is checked against its largest possible
-//!     expansion before it is formatted.
+//!     expansion before it is formatted;
+//!   - the text of a value that is no string where a string belongs: the name
+//!     of an attribute or test (`selectattr(x)`, `select(x)`, `groupby(x)`)
+//!     and the message of `raise_exception`.
 //!
 //!   Checks happen before the value is built, except for string slices,
 //!   which are built (at most one input-sized copy) before the result is
@@ -101,8 +112,9 @@
 //!   abort cannot catch them, so the known ones cannot happen: the
 //!   `divisibleby` test reports an integer divisor of zero as Jinja2 does,
 //!   `''[::-1]` is empty, `range` counts without overflow, and the `guard`
-//!   module reports mistakes in lines longer than MiniJinja can count (65 535
-//!   characters).
+//!   module refuses `loop.cycle()` without an argument, jumps that leave a
+//!   scope open, and mistakes in lines longer than MiniJinja can count
+//!   (65 535 characters).
 //! - **Cycles.** Namespaces are the only values a template can change, so it
 //!   can make one reference itself (`{% set ns.me = ns %}`), and the
 //!   cycle would outlive the render and leak everything it reaches. Every
@@ -119,7 +131,8 @@
 //!   iteration while allocating a constant). Printing such a value is bounded
 //!   as above, but `==`, `<`, `in`, `sort`, `unique`, `min`, `max`, and
 //!   `dictsort` compare element by element and can take time exponential in
-//!   the number of instructions.
+//!   the number of instructions. `x in 'text'` prints an `x` that is no
+//!   string, and the memory for that text is not limited either.
 //! - **Literal text replayed into captures.** Template text inside a loop is
 //!   appended to a `{% set %}` block, macro result, or `caller()` without a
 //!   print, so a capture can grow by the template's size per instruction (at
@@ -143,7 +156,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use minijinja::{Environment, Error, ErrorKind, UndefinedBehavior, Value};
+use minijinja::{Environment, Error, ErrorKind, State, UndefinedBehavior, Value};
 
 use super::{calendar, catalog::universal_newlines, pycompat};
 
@@ -163,7 +176,7 @@ use scan::{
 
 /// Instruction budget limiting each chat-template evaluation.
 const CHAT_TEMPLATE_FUEL: u64 = 250_000;
-/// Maximum template call depth, bounding macro and include-like recursion.
+/// Maximum call depth of macros, call blocks, blocks, and recursive loops.
 const CHAT_TEMPLATE_RECURSION_LIMIT: usize = 64;
 
 /// Renders one checkpoint template with Hugging Face's environment semantics.
@@ -250,7 +263,15 @@ fn render_bounded(
     pycompat::install(&mut environment, &budget);
     sandbox::install(&mut environment, &budget);
     sandbox::install_namespace_registry(&mut environment, &registry, &budget);
-    environment.add_function("raise_exception", raise_exception);
+    let shared = Arc::clone(&budget);
+    environment.set_formatter(move |out, state, value| {
+        sandbox::check_printed(state, value)?;
+        pycompat::python_formatter(out, state, value, &shared)
+    });
+    let shared = Arc::clone(&budget);
+    environment.add_function("raise_exception", move |state: &State<'_, '_>, message| {
+        raise_exception(state, &message, &shared)
+    });
     let shared = Arc::clone(&budget);
     environment.add_function("strftime_now", move |format: &str| {
         strftime_now(format, fixed_time, &shared)
@@ -275,7 +296,12 @@ fn render_bounded(
 }
 
 /// Implements Hugging Face's `raise_exception(message)` template global.
-fn raise_exception(message: String) -> Result<Value, Error> {
+fn raise_exception(
+    state: &State<'_, '_>,
+    message: &Value,
+    budget: &RenderBudget,
+) -> Result<Value, Error> {
+    let message = sandbox::message_text(budget, state, message)?;
     Err(Error::new(ErrorKind::InvalidOperation, message))
 }
 

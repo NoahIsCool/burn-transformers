@@ -137,12 +137,22 @@
 //!   finds with `joined` accepts a tree exactly when its heaviest path fits
 //!   (`measured`), so every accepted tree is parsed, compiled, and dropped
 //!   within the limit (`lemma_height_bounds_stack`);
+//! - `total_weight` is the exact weight of a tag that no parser understood,
+//!   whatever its tokens nest, up to saturation just past the limit.
+//!
+//! and to `src/tokenization/chat_template/guard/blocks.rs`, the statements that
+//! are open at a tag:
+//!
 //! - `OpenBlocks` holds exactly the sum of the open statements' weights,
 //!   never more than the limit: what an opening tag and its branches add, its
 //!   end tag releases, and no other tag releases anything; `contains` finds
 //!   exactly the open kinds;
-//! - `total_weight` is the exact weight of a tag that no parser understood,
-//!   whatever its tokens nest, up to saturation just past the limit.
+//! - `allows` holds exactly for the jumps (`loop(...)`, `break`, `continue`)
+//!   that reach the body of a loop past every body opened inside it
+//!   (`reaches_loop`): none crosses a macro, call block, or block, and none
+//!   that does not come back crosses a statement whose end tag gives
+//!   something back; `alternative` refuses exactly the `else` part of a
+//!   recursive loop.
 //!
 //! and to `src/tokenization/chat_template/guard/flow.rs`, how deep the values
 //! of a template can nest, as constraints between cells (a variable, an
@@ -232,6 +242,8 @@ pub mod scan;
 pub mod lexer;
 #[path = "../src/tokenization/chat_template/guard/depth.rs"]
 pub mod depth;
+#[path = "../src/tokenization/chat_template/guard/blocks.rs"]
+pub mod blocks;
 #[path = "../src/tokenization/chat_template/guard/flow.rs"]
 pub mod flow;
 #[path = "../src/tokenization/chat_template/guard/calls.rs"]

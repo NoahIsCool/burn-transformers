@@ -5,8 +5,11 @@
 //! A loop such as `{% for i in range(40000) %}{% set x = [x] %}{% endfor %}`
 //! therefore overflows the stack while the last `x` is dropped. The guard
 //! finds the places where that can happen before the template runs, and adds
-//! a run-time check to those places only (see `values`), so a template that
-//! cannot build deep values is compiled exactly as written.
+//! a run-time check to those places only, so a template that cannot build deep
+//! values is compiled exactly as written. The solution says nothing about a
+//! template that moves values in a way this model does not follow, for
+//! instance through a `{% block %}`; it gets a check at every place (see
+//! `values`).
 //!
 //! # Theory
 //!
@@ -49,18 +52,20 @@
 //!   expression for which [`exceeds`] is false never yields a value nested
 //!   deeper than [`VALUE_NESTING`] (`lemma_bounded_values_stay_shallow`).
 //!
-//! That the guard's parser emits a flow for every way a value moves is not
-//! part of the proof; the Rust tests compare the bounds with the values that
-//! generated templates really build.
+//! That the guard's parser emits a flow for every way a value moves, or calls
+//! the template one that this model does not follow, is not part of the proof;
+//! the Rust tests compare the bounds with the values that generated templates
+//! really build.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
-/// Most containers a value may nest when MiniJinja compares, prints, or drops it.
+/// Most containers a value may nest when it is stored, and when MiniJinja descends into it.
 ///
 /// Without optimization, a render that uses a value of this depth needs at
-/// most 374,247 bytes of stack, 1.8 KiB per level, and 678,175 bytes inside
-/// the deepest calls the sandbox lets run (see the table in [`depth`](super::depth)).
+/// most 374,391 bytes of stack, 1.8 KiB per level, and 678,191 bytes inside
+/// the deepest calls the sandbox lets run (see the table in [`depth`](super::depth),
+/// which also counts prints: they stop at 256 levels).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const VALUE_NESTING: usize = 208;
 /// Most containers the template context may nest.
@@ -77,8 +82,8 @@ const UNBOUNDED: usize = 209;
 ///
 /// A sweep evaluates each flow once and carries a value along every chain
 /// that stands in source order, so most templates need a few; one with a
-/// growing value needs 209. Of 146 published templates, the largest has 8,157
-/// flows and needs 17 sweeps, 138,669 evaluations.
+/// growing value needs 209. Of 146 published templates, the largest has 7,845
+/// flows and needs 17 sweeps, 133,365 evaluations.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const SOLVE_STEPS: usize = 4_194_304;
 

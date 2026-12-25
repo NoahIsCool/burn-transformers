@@ -6,8 +6,9 @@
 //! before that can happen. It measures every path from the root of the
 //! template to a leaf expression in one unit, bytes of native stack: each
 //! construct on the path adds the weight below, and a path may weigh at most
-//! [`STACK_LIMIT`]. Statements count until their end tag, so an expression
-//! inside ten nested loops starts with the weight of the ten loops.
+//! [`STACK_LIMIT`]. Statements count until their end tag (see
+//! [`blocks`](super::blocks)), so an expression inside ten nested loops starts
+//! with the weight of the ten loops.
 //!
 //! # Weights
 //!
@@ -40,20 +41,21 @@
 //! The most stack that any measured render needs, from the guard to the end
 //! of the template's last value, in bytes. The forms are the deepest accepted
 //! template of each of 46 constructs and mixtures; 25 operations on values of
-//! each of 12 kinds that nest as deep as allowed (see `flow`); and a
-//! comparison of two such values inside the deepest macros, call blocks,
-//! blocks, and recursive loops that the sandbox lets run.
+//! each of 12 kinds that nest as deep as allowed (see `flow`), and prints of
+//! values that hold themselves, which stop at 256 levels; and a comparison or
+//! print of such values inside the deepest macros, call blocks, blocks, and
+//! recursive loops that the sandbox lets run.
 //!
-//! | Build       | Platform               | Syntax  | Values  | Calls   |
-//! |-------------|------------------------|---------|---------|---------|
-//! | unoptimized | Linux x86-64, Rust 1.95 | 825,951 | 350,679 | 653,159 |
-//! | unoptimized | macOS arm64, Rust 1.99 | 893,591 | 374,247 | 678,175 |
+//! | Build       | Platform                | Syntax  | Values  | Calls   |
+//! |-------------|-------------------------|---------|---------|---------|
+//! | unoptimized | Linux x86-64, Rust 1.95 | 825,967 | 350,807 | 653,175 |
+//! | unoptimized | macOS arm64, Rust 1.99  | 893,607 | 378,639 | 687,199 |
 //! | optimized   | Linux x86-64, Rust 1.95 | 310,031 | 125,591 | 195,015 |
-//! | optimized   | macOS arm64, Rust 1.99 | 330,303 | 132,111 | 187,695 |
+//! | optimized   | macOS arm64, Rust 1.99  | 330,303 | 132,111 | 187,695 |
 //!
 //! A 2 MiB stack is thus at least 2.3 times what a render needs without
 //! optimization, and 6.3 times with it. Rust 1.92, the oldest supported
-//! release, and 1.97 need no more on Linux: at most 825,903 and 300,047 bytes.
+//! release, and 1.97 need no more on Linux: at most 825,919 and 300,047 bytes.
 //! The tests run the deepest templates on 1 MiB.
 //!
 //! # Verified behavior
@@ -69,9 +71,6 @@
 //!   weight (`height`), and never recurses past the limit itself; any phase
 //!   that spends at most the weight of each construct therefore stays within
 //!   the limit (`lemma_height_bounds_stack`);
-//! - [`OpenBlocks`] counts exactly the weights of the statements open at each
-//!   tag: an end tag that matches releases exactly what its opening tag and
-//!   its `elif` branches added, and one that does not match releases nothing;
 //! - [`total_weight`] is the exact weight of a tag that no parser understood,
 //!   whatever its tokens nest, up to saturation just past the limit.
 
@@ -94,8 +93,10 @@ pub(crate) const BRACKET: usize = 24_576;
 pub(crate) const STATEMENT: usize = 12_288;
 /// Weight of one open `{% block %}`, whose body MiniJinja also evaluates by recursion.
 ///
-/// Four statements' weight limits nested blocks to 20, which keeps their
-/// evaluation under a sixth of the budget.
+/// Blocks run inside each other only as deep as they stand inside each other:
+/// the guard refuses `self.name()` in a block, and `loop(...)` that would leave
+/// one (see [`blocks`](super::blocks)). Four statements' weight limits that to
+/// 20, which keeps their evaluation under a sixth of the budget.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const BLOCK: usize = 49_152;
 /// Weight of one `elif`, which MiniJinja nests inside the branch before it.
@@ -220,17 +221,6 @@ fn measured(tree: &Syntax, used: usize, Ghost(path): Ghost<nat>) -> (result: Opt
     }
 }
 
-/// Total weight of the open statements `blocks`.
-pub(crate) open spec fn open_weight(blocks: Seq<OpenBlock>) -> nat
-    decreases blocks.len(),
-{
-    if blocks.len() == 0 {
-        0
-    } else {
-        open_weight(blocks.drop_last()) + blocks.last().weight as nat
-    }
-}
-
 /// Sum of `weights`.
 pub(crate) open spec fn sum(weights: Seq<usize>) -> nat
     decreases weights.len(),
@@ -349,260 +339,6 @@ pub(crate) fn total_weight(weights: &[usize]) -> usize {
         assert(weights@.take(index as int) =~= weights@);
     }
     total
-}
-
-/// Statements that stay open until their end tag.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Statement {
-    /// `{% for %}`.
-    For,
-    /// `{% if %}` with its `elif` branches.
-    If,
-    /// `{% with %}`.
-    With,
-    /// `{% set name %}` without a value.
-    Set,
-    /// `{% macro %}`.
-    Macro,
-    /// `{% call %}`.
-    Call,
-    /// `{% filter %}`.
-    Filter,
-    /// `{% autoescape %}`.
-    AutoEscape,
-    /// `{% block %}`.
-    Block,
-}
-
-/// Whether two statement kinds are the same.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(same =>
-    ensures
-        same == (left == right),
-))]
-// Verus has no specification for the derived equality.
-fn same_statement(left: Statement, right: Statement) -> bool {
-    matches!(
-        (left, right),
-        (Statement::For, Statement::For)
-            | (Statement::If, Statement::If)
-            | (Statement::With, Statement::With)
-            | (Statement::Set, Statement::Set)
-            | (Statement::Macro, Statement::Macro)
-            | (Statement::Call, Statement::Call)
-            | (Statement::Filter, Statement::Filter)
-            | (Statement::AutoEscape, Statement::AutoEscape)
-            | (Statement::Block, Statement::Block)
-    )
-}
-
-/// One open statement and the weight it holds.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct OpenBlock {
-    /// What opened it, and so which end tag closes it.
-    pub(crate) kind: Statement,
-    /// Its own weight plus that of its `elif` branches so far.
-    pub(crate) weight: usize,
-}
-
-/// The statements open at one tag of a template, and their total weight.
-///
-/// Invariant (`counted`): the total is exactly the sum of the open
-/// statements' weights and within the limit.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct OpenBlocks {
-    /// Open statements, outermost first.
-    blocks: Vec<OpenBlock>,
-    /// Sum of their weights.
-    used: usize,
-}
-
-#[cfg(verus_keep_ghost)]
-verus! {
-
-impl OpenBlocks {
-    /// The open statements, outermost first.
-    pub(crate) closed spec fn blocks(&self) -> Seq<OpenBlock> {
-        self.blocks@
-    }
-
-    /// The invariant: the total is the exact weight of the open statements, within the limit.
-    pub(crate) closed spec fn counted(&self) -> bool {
-        &&& self.used == open_weight(self.blocks@)
-        &&& self.used <= STACK_LIMIT
-    }
-}
-
-} // verus!
-
-/// No open statement: the state at the start of a template.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(none =>
-    ensures
-        none.counted(),
-        none.blocks().len() == 0,
-))]
-pub(crate) fn no_open_blocks() -> OpenBlocks {
-    OpenBlocks {
-        blocks: Vec::new(),
-        used: 0,
-    }
-}
-
-impl OpenBlocks {
-    /// Total weight of the open statements, the stack in use around the next tag.
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    #[cfg_attr(verus_keep_ghost, verus_spec(used =>
-        requires
-            self.counted(),
-        ensures
-            used == open_weight(self.blocks()),
-            used <= STACK_LIMIT,
-    ))]
-    pub(crate) fn used(&self) -> usize {
-        self.used
-    }
-
-    /// Whether a statement of `kind` is open.
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    #[cfg_attr(verus_keep_ghost, verus_spec(found =>
-        ensures
-            found == exists|index: int| 0 <= index < self.blocks().len()
-                && (#[trigger] self.blocks()[index]).kind == kind,
-    ))]
-    pub(crate) fn contains(&self, kind: Statement) -> bool {
-        let mut index = 0;
-        #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant
-                index <= self.blocks.len(),
-                forall|earlier: int| 0 <= earlier < index
-                    ==> (#[trigger] self.blocks()[earlier]).kind != kind,
-            decreases self.blocks.len() - index,
-        ))]
-        while index < self.blocks.len() {
-            if same_statement(self.blocks[index].kind, kind) {
-                #[cfg(verus_keep_ghost)]
-                proof! {
-                    assert(self.blocks()[index as int].kind == kind);
-                }
-                return true;
-            }
-            index += 1;
-        }
-        false
-    }
-
-    /// Opens a statement of `weight`, or returns `false` (and changes nothing) if it does not fit.
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    #[cfg_attr(verus_keep_ghost, verus_spec(opened =>
-        requires
-            old(self).counted(),
-        ensures
-            final(self).counted(),
-            opened == (open_weight(old(self).blocks()) + weight <= STACK_LIMIT),
-            opened ==> final(self).blocks() == old(self).blocks().push(OpenBlock { kind, weight }),
-            !opened ==> final(self).blocks() == old(self).blocks(),
-    ))]
-    pub(crate) fn open(&mut self, kind: Statement, weight: usize) -> bool {
-        let Some(used) = entered(self.used, weight) else {
-            return false;
-        };
-        self.blocks.push(OpenBlock { kind, weight });
-        self.used = used;
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            assert(self.blocks@.drop_last() =~= old(self).blocks@);
-        }
-        true
-    }
-
-    /// Adds `weight` to the innermost open statement (an `elif` branch), if it fits.
-    ///
-    /// Without an open statement there is nothing to extend (MiniJinja
-    /// rejects the tag), and nothing changes.
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    #[cfg_attr(verus_keep_ghost, verus_spec(extended =>
-        requires
-            old(self).counted(),
-        ensures
-            final(self).counted(),
-            old(self).blocks().len() == 0 ==> extended && final(self).blocks() == old(self).blocks(),
-            old(self).blocks().len() > 0 ==> {
-                &&& extended == (open_weight(old(self).blocks()) + weight <= STACK_LIMIT)
-                &&& !extended ==> final(self).blocks() == old(self).blocks()
-                &&& extended ==> {
-                    &&& final(self).blocks().drop_last() == old(self).blocks().drop_last()
-                    &&& final(self).blocks().len() == old(self).blocks().len()
-                    &&& final(self).blocks().last().kind == old(self).blocks().last().kind
-                    &&& final(self).blocks().last().weight
-                        == old(self).blocks().last().weight + weight
-                }
-            },
-    ))]
-    pub(crate) fn extend(&mut self, weight: usize) -> bool {
-        let Some(block) = self.blocks.pop() else {
-            return true;
-        };
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            assert(self.blocks@ =~= old(self).blocks@.drop_last());
-        }
-        let Some(used) = entered(self.used, weight) else {
-            self.blocks.push(block);
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert(self.blocks@ =~= old(self).blocks@);
-            }
-            return false;
-        };
-        self.blocks.push(OpenBlock {
-            kind: block.kind,
-            weight: block.weight + weight,
-        });
-        self.used = used;
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            assert(self.blocks@.drop_last() =~= old(self).blocks@.drop_last());
-        }
-        true
-    }
-
-    /// Closes the innermost open statement if it is of `kind`, releasing exactly its weight.
-    ///
-    /// An end tag that does not match closes nothing: MiniJinja stops at it
-    /// with a syntax error, so what is open stays counted.
-    #[cfg_attr(verus_keep_ghost, verus_verify)]
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        requires
-            old(self).counted(),
-        ensures
-            final(self).counted(),
-            old(self).blocks().len() > 0 && old(self).blocks().last().kind == kind
-                ==> final(self).blocks() == old(self).blocks().drop_last(),
-            !(old(self).blocks().len() > 0 && old(self).blocks().last().kind == kind)
-                ==> final(self).blocks() == old(self).blocks(),
-    ))]
-    pub(crate) fn close(&mut self, kind: Statement) {
-        let Some(block) = self.blocks.pop() else {
-            return;
-        };
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            assert(self.blocks@ =~= old(self).blocks@.drop_last());
-        }
-        if same_statement(block.kind, kind) {
-            self.used -= block.weight;
-        } else {
-            self.blocks.push(block);
-            #[cfg(verus_keep_ghost)]
-            proof! {
-                assert(self.blocks@ =~= old(self).blocks@);
-            }
-        }
-    }
 }
 
 #[cfg(test)]

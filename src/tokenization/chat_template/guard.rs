@@ -20,6 +20,7 @@
 //! | `s[1:]`, `l[::-1]` | `s\|__bounded_slice(1, none, none)`, `l\|__bounded_slice(none, none, -1)` |
 //! | `s[1:].upper()`    | `(s\|__bounded_slice(1, none, none)).upper()`                             |
 //! | `f(*xs, **kw)`     | `f(*xs\|__bounded_splat, **kw\|__bounded_splat)`                          |
+//! | `{% do f(x) %}`    | `{% if f(x) %}{% endif %}` (see below)                                    |
 //!
 //! A filter binds tighter than every binary operator and as tightly as
 //! postfix syntax, so the left operand is parenthesized unless it already is
@@ -57,9 +58,10 @@
 //! positional, `name=value` (the value has no conditional), `*splat`, or
 //! `**splat`. Statement tags are parsed far enough to find their expressions:
 //! `for`, `if`, `elif`, `set` (including block `set` with a filter chain),
-//! `with`, `macro`, `call`, `filter`, `do`, `autoescape`, `include`,
-//! `import`, `from`, `extends`, and `block`; tags without expressions (`else`,
-//! `endfor`, `break`, ...) are kept verbatim.
+//! `with`, `macro`, `call`, `filter`, `do`, and `autoescape`; tags without
+//! expressions (`else`, `endfor`, `break`, `block`, ...) are kept verbatim.
+//! `include`, `import`, `from`, and `extends` are refused, because a chat
+//! template comes alone and has nothing to load.
 //!
 //! # Failure policy
 //!
@@ -79,6 +81,26 @@
 //! for overflow. The guard therefore refuses the mistakes of a template with
 //! such a line itself: text that is no token, a number MiniJinja cannot read,
 //! and a tag, comment, or raw section that is not closed.
+//!
+//! # Control flow
+//!
+//! The limits below rest on what the template says, so MiniJinja has to run
+//! what it says. It compiles a template to instructions with absolute jumps
+//! and one stack of operands, and a few constructs jump to a wrong place or
+//! leave something behind for a later one to use:
+//!
+//! - `loop(...)`, `break`, and `continue` do not look at what stands between
+//!   them and their loop, and the `else` part of a `recursive` loop leaves a
+//!   value on the operand stack (see [`blocks`]);
+//! - `{% do x %}` leaves the value of `x` there, which an `if` without a body
+//!   takes away;
+//! - a macro that is declared inside another one is known by a number that
+//!   means another macro elsewhere, and a loop that is handed on as a value can
+//!   be repeated anywhere (see [`values`]);
+//! - `loop.cycle()` without an argument panics.
+//!
+//! The guard refuses what could take such a path, except for `do`, which it
+//! rewrites.
 //!
 //! # Nesting limit
 //!
@@ -102,7 +124,8 @@
 //! unreadable or unclosed tag is handed on only if no reading of its tokens
 //! could exceed the limit. `self.name()` inside `{% block %}` is refused,
 //! because blocks that evaluate each other nest at run time, where the guard
-//! cannot count them.
+//! cannot count them. Macros, call blocks, and `recursive` loops nest at run
+//! time as well, up to MiniJinja's own recursion limit.
 //!
 //! # Nested values
 //!
@@ -115,22 +138,35 @@
 //! While it parses, the guard therefore records where every value goes (see
 //! [`values`]) and computes a bound of how deep it can nest (see [`flow`]). A
 //! macro that calls itself with a deeper argument has one, because the sandbox
-//! ends a render at ten calls inside each other (see [`calls`]). All of 146
-//! published templates have bounded values and are compiled as rewritten
-//! above. For any other template a second pass appends a check wherever a
-//! value without a bound (more than 208 levels, [`VALUE_NESTING`])
+//! ends a render at ten calls inside each other (see [`calls`]). If every value
+//! has a bound of at most 208 levels ([`VALUE_NESTING`]), the template is
+//! compiled as rewritten above. That is so for all of 146 published templates.
+//! For any other template a second pass appends a check wherever a value
+//! without such a bound
 //!
 //! - is stored: `{% set x = [x]|__bounded_nesting %}`, and likewise in
 //!   `with`, `for`, macro defaults, and call arguments; or
-//! - is descended into: `{{ x|__bounded_operand }}`, and likewise as an
-//!   operand of `~`, `in`, and most filters and tests, as the key of a map
-//!   (so a lookup compares its subscript with checked keys only), and on the
-//!   right of a comparison of two such values, which goes no deeper than the
-//!   shallower one.
+//! - is descended into: `x|__bounded_operand|sort`, and likewise as an operand
+//!   of `~`, `in`, and most filters and tests, as the key of a map (so a lookup
+//!   compares its subscript with checked keys only), and on the right of a
+//!   comparison of two such values, which goes no deeper than the shallower
+//!   one.
+//!
+//! The bounds are worth what the record of the values is worth. That record
+//! does not follow blocks, call blocks, `recursive` loops, macros inside
+//! macros, and functions under another name (see [`values`]), so a template
+//! with any of them gets a check at *every* such place, whatever the bounds
+//! say.
 //!
 //! A stored value is thus never deeper than the limit, and an expression adds
 //! at most its own brackets and filters before the next check. The checks
 //! (see `sandbox`) pass the value on unchanged or end the render with an error.
+//! A print needs none in the source: the renderer's formatter stops at 256
+//! levels, and itself checks the few values that it leaves to MiniJinja.
+//!
+//! That the record is complete is not proven. The tests compare it with what
+//! generated programs really build, and run generated programs that only the
+//! checks protect.
 
 use std::borrow::Cow;
 
@@ -146,19 +182,19 @@ use super::{
 };
 
 // Each documents itself with `//!`; an outer `///` here would change its link scope.
+mod blocks; // The open statements and the jumps that may cross them (Verus-verified).
 mod calls; // The same cells, told apart by how deep macros call each other (Verus-verified).
 mod depth; // Stack weight of nested syntax (Verus-verified).
 mod flow; // How deep values can nest, as flows between cells (Verus-verified).
 mod lexer; // Byte-level tag-body lexer mirroring MiniJinja (Verus-verified).
 mod values; // Which values a template moves where.
 
-use depth::{
-    BLOCK, BRACKET, BRANCH, LINK, OpenBlocks, STACK_LIMIT, STATEMENT, Statement, TARGET, TOKEN,
-};
+use blocks::{Jump, OpenBlocks, Statement, no_open_blocks};
+use depth::{BLOCK, BRACKET, BRANCH, LINK, STACK_LIMIT, STATEMENT, TARGET, TOKEN};
 use flow::{Bound, FLAT, inner, opened, wrapped};
 pub(crate) use flow::{CONTEXT_NESTING, VALUE_NESTING};
 use lexer::{Kind, LexError, Span, lex_spans};
-use values::{Arguments, Callee, Label, NO_ARGUMENTS, Values};
+use values::{Arguments, Label, NO_ARGUMENTS, Values};
 
 /// A template the guard refuses, with the offending tag and the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,16 +236,17 @@ impl std::fmt::Display for GuardError {
 /// of a mistake ends one column further.
 const LONGEST_LINE: usize = u16::MAX as usize;
 
-/// Rewrites every binary `+`, `~`, and `*` in `source` into a bounded filter call.
+/// Rewrites `source` so that MiniJinja can compile, run, and drop it within the limits above.
 ///
-/// Returns the source unchanged (borrowed) when it has none.
+/// Returns the source unchanged (borrowed) when it holds nothing to rewrite
+/// and no value that needs a check.
 ///
 /// # Errors
 ///
 /// Returns a [`GuardError`] for a tag that uses a guarded operator in syntax
 /// the parser cannot read, or whose nesting, counted from the root of the
-/// template, exceeds the limit above, and for a mistake MiniJinja's lexer
-/// could not report.
+/// template, exceeds the limit; for a construct that MiniJinja would not run
+/// as written; and for a mistake MiniJinja's lexer could not report.
 pub(crate) fn guard_operators(source: &str) -> Result<Cow<'_, str>, GuardError> {
     let (mut guarded, values) = guard_template(source, Values::new(Vec::new()))?;
     let deep = values.deep_sites();
@@ -269,7 +306,7 @@ fn guard_template<'a>(
     source: &'a str,
     mut values: Values<'a>,
 ) -> Result<(Cow<'a, str>, Values<'a>), GuardError> {
-    let mut blocks = depth::no_open_blocks();
+    let mut blocks = no_open_blocks();
     let mut scanned = 0;
     let guarded = try_rewrite_tags(source, |kind, offset, tag| {
         scanned = offset + tag.len();
@@ -541,7 +578,7 @@ struct Fragment<'a> {
     unary: bool,
     /// What its value can be.
     origin: Origin<'a>,
-    /// The strictest run-time check its value has passed.
+    /// The strictest run-time check its value has passed or, as a literal, does not need.
     checked: Option<Check>,
     /// Whether the text ends in a filter this module added, which must be
     /// parenthesized before postfix syntax or as a test argument.
@@ -835,9 +872,9 @@ enum Refusal {
         /// Human-readable description of the unsupported construct.
         String,
     ),
-    /// Nesting past the limit; always refused, to protect the native stack.
+    /// Nesting past the limit, or something MiniJinja would not run as written; always refused.
     Limit(
-        /// Human-readable description naming the exceeded limit.
+        /// Human-readable description naming the limit or the reason.
         String,
     ),
 }
@@ -860,6 +897,11 @@ fn too_deep() -> Refusal {
     ))
 }
 
+/// The refusal of a template for `reason`, whatever else its tag holds.
+fn forbidden(reason: &str) -> Refusal {
+    Refusal::Limit(reason.to_owned())
+}
+
 /// Stack in use inside a construct of `weight` (see [`depth::entered`]), or a refusal.
 fn enter(used: usize, weight: usize) -> Parse<usize> {
     depth::entered(used, weight).ok_or_else(too_deep)
@@ -870,6 +912,16 @@ fn enter(used: usize, weight: usize) -> Parse<usize> {
 /// See [`depth::joined`].
 fn join(used: usize, left: (usize, usize), right: (usize, usize)) -> Parse<usize> {
     depth::joined(used, left.0, left.1, right.0, right.1).ok_or_else(too_deep)
+}
+
+/// Puts `fragment` in parentheses unless it already is a unary-level expression, or refuses it.
+fn parenthesize(fragment: &mut Fragment<'_>, used: usize) -> Parse<()> {
+    if !fragment.unary {
+        fragment.text = format!("({})", fragment.text);
+        fragment.height = join(used, (fragment.height, BRACKET), (0, 0))?;
+        fragment.unary = true;
+    }
+    Ok(())
 }
 
 /// Opens a statement and returns the stack in use inside it, or a refusal.
@@ -899,6 +951,8 @@ struct Parser<'a, 't> {
     position: usize,
     /// Whether a `{% block %}` encloses the tag.
     in_block: bool,
+    /// Whether `loop(...)` reaches the body of a loop from here (see [`blocks`]).
+    in_loop: bool,
     /// Number of operators rewritten so far.
     rewrites: usize,
     /// Whether a variable named `not` was read as an operand.
@@ -918,6 +972,7 @@ impl<'a, 't> Parser<'a, 't> {
             values,
             position: 0,
             in_block: false,
+            in_loop: false,
             rewrites: 0,
             operand_not: false,
         }
@@ -1036,8 +1091,8 @@ impl<'a, 't> Parser<'a, 't> {
             .map_or(0, |index| self.tokens[index].end)
     }
 
-    /// An unchanged unary-level fragment without nested parts, covering `start..end`.
-    fn verbatim(&self, start: usize, end: usize) -> Fragment<'a> {
+    /// The fragment of a literal, `start..end` of the source.
+    fn literal(&self, start: usize, end: usize) -> Fragment<'a> {
         Fragment {
             start,
             end,
@@ -1045,14 +1100,14 @@ impl<'a, 't> Parser<'a, 't> {
             height: 0,
             unary: true,
             origin: Origin::Value(FLAT),
-            checked: None,
+            checked: Some(Check::Operand),
             open_filter: false,
         }
     }
 
     // Values.
 
-    /// Bound of how deep the value of `fragment` nests; a bare variable is read by this.
+    /// Bound of how deep the value of `fragment` nests, where it is stored or handed on.
     fn bound(&mut self, fragment: &Fragment<'a>) -> Bound {
         match fragment.origin {
             Origin::Name(name) => self.values.variable(name),
@@ -1060,9 +1115,19 @@ impl<'a, 't> Parser<'a, 't> {
         }
     }
 
+    /// Bound of how deep the value of `fragment` nests, where it is only looked at.
+    fn examined(&mut self, fragment: &Fragment<'a>) -> Bound {
+        match fragment.origin {
+            Origin::Name(name) => self.values.examined(name),
+            Origin::Namespace(bound) | Origin::Sum(bound) | Origin::Value(bound) => bound,
+        }
+    }
+
     /// Appends `check` to `fragment` if its value may nest too deeply and has not passed it yet.
+    ///
+    /// Whoever keeps the value then asks for its [`Self::bound`].
     fn check(&mut self, fragment: &mut Fragment<'a>, check: Check, used: usize) -> Parse<()> {
-        let bound = self.bound(fragment);
+        let bound = self.examined(fragment);
         if self.values.site(bound) {
             self.append_check(fragment, check, used)
         } else {
@@ -1080,15 +1145,9 @@ impl<'a, 't> Parser<'a, 't> {
         if fragment.checked >= Some(check) {
             return Ok(());
         }
-        let mut weight = LINK;
-        if !fragment.unary {
-            fragment.text = format!("({})", fragment.text);
-            fragment.unary = true;
-            weight += BRACKET;
-        }
+        parenthesize(fragment, used)?;
         fragment.text.push_str(check.suffix());
-        fragment.height = join(used, (fragment.height, weight), (0, 0))?;
-        fragment.origin = Origin::Value(self.bound(fragment));
+        fragment.height = join(used, (fragment.height, LINK), (0, 0))?;
         fragment.checked = Some(check);
         fragment.open_filter = true;
         self.rewrites += 1;
@@ -1149,14 +1208,15 @@ impl<'a, 't> Parser<'a, 't> {
     /// expressions.
     fn tag(&mut self, kind: TagKind, blocks: &mut OpenBlocks) -> Parse<Option<String>> {
         self.in_block = blocks.contains(Statement::Block);
+        self.in_loop = blocks.allows(Jump::Repeat);
         let text = match kind {
-            TagKind::Expression => {
-                let mut value = self.expression(blocks.used())?;
-                self.check(&mut value, Check::Operand, blocks.used())?;
-                Some(value.text)
-            }
+            // The renderer checks what it prints.
+            TagKind::Expression => Some(self.expression(blocks.used())?.text),
             TagKind::Statement => self.statement(blocks)?,
         };
+        if let Some(reason) = self.values.misplaced() {
+            return Err(forbidden(reason));
+        }
         if text.is_some() && !self.at_end() {
             return Err(self.unexpected("the end of the tag"));
         }
@@ -1192,7 +1252,7 @@ impl<'a, 't> Parser<'a, 't> {
                 let mut iterable = self.operators(Binding::Or, used)?;
                 self.check(&mut iterable, Check::Nesting, used)?;
                 splice.child(&iterable);
-                let iterable = self.bound(&iterable);
+                let iterable = self.examined(&iterable);
                 self.values.open(Statement::For);
                 let item = self.values.iterated(iterable);
                 self.assign(&targets, item);
@@ -1201,8 +1261,8 @@ impl<'a, 't> Parser<'a, 't> {
                     splice.child(&self.expression(used)?);
                 }
                 if self.eat_name("recursive") {
-                    let item = self.values.repeated();
-                    self.assign(&targets, item);
+                    blocks.recursive();
+                    self.values.repeat();
                 }
             }
             "if" => {
@@ -1217,7 +1277,23 @@ impl<'a, 't> Parser<'a, 't> {
                 splice.child(&self.operators(Binding::Or, blocks.used())?);
             }
             "else" => {
+                if !blocks.alternative() {
+                    return Err(forbidden(
+                        "a `recursive` loop cannot have an `else` part, because MiniJinja leaves a \
+                         value of it among the operands around `loop(...)`",
+                    ));
+                }
                 self.values.alternative();
+                return Ok(None);
+            }
+            "break" | "continue" => {
+                // Outside of any loop MiniJinja reports the mistake.
+                if blocks.contains(Statement::For) && !blocks.allows(Jump::Leave) {
+                    return Err(forbidden(
+                        "only `if` may stand between `break` or `continue` and its loop, because \
+                         MiniJinja does not end any other statement they leave",
+                    ));
+                }
                 return Ok(None);
             }
             "set" => {
@@ -1249,7 +1325,7 @@ impl<'a, 't> Parser<'a, 't> {
                 self.values.enter(body);
             }
             "filter" => {
-                self.filter_chain(Check::Operand, &mut splice, used)?;
+                self.filter_chain(&mut splice, used)?;
                 self.values.open(Statement::Filter);
             }
             "autoescape" => {
@@ -1260,25 +1336,18 @@ impl<'a, 't> Parser<'a, 't> {
                 self.values.open(Statement::Block);
                 return Ok(None);
             }
-            "do" | "extends" => splice.child(&self.expression(used)?),
-            "include" => {
-                splice.child(&self.expression(used)?);
-                self.context_marker();
-                if self.eat_name("ignore") {
-                    self.expect_keyword("missing")?;
-                    self.context_marker();
-                }
+            "do" => {
+                // MiniJinja leaves the value of a `do` among the operands; an `if` takes it,
+                // but reads no conditional expression of its own.
+                let mut value = self.expression(used)?;
+                parenthesize(&mut value, used)?;
+                splice.restart("if".to_owned(), keyword.end);
+                splice.child(&value);
+                splice.insert(value.end, " %}{% endif");
+                self.rewrites += 1;
             }
-            "import" => {
-                splice.child(&self.expression(used)?);
-                self.expect_keyword("as")?;
-                splice.child(&self.expression(used)?);
-                self.context_marker();
-            }
-            "from" => {
-                splice.child(&self.expression(used)?);
-                self.expect_keyword("import")?;
-                self.imported_names()?;
+            "extends" | "from" | "import" | "include" => {
+                return Err(forbidden("a chat template cannot load other templates"));
             }
             _ => return Ok(None),
         }
@@ -1322,8 +1391,13 @@ impl<'a, 't> Parser<'a, 't> {
             return Ok(true);
         }
         if self.at_symbol("|") {
-            let result = self.filter_chain(Check::Nesting, splice, used)?;
-            self.assign(&targets, result);
+            let result = self.filter_chain(splice, used)?;
+            if self.values.site(result.bound) && result.checked.is_none() {
+                splice.insert(self.last_end(), Check::Nesting.suffix());
+                self.rewrites += 1;
+                join(used, (result.height, LINK), (0, 0))?;
+            }
+            self.assign(&targets, result.bound);
             return Ok(true);
         }
         self.expect_symbol("=")?;
@@ -1399,6 +1473,7 @@ impl<'a, 't> Parser<'a, 't> {
 
     /// Parses the parameters of the macro or call block `owner` after `(`: names with optional defaults.
     ///
+    /// The defaults belong to the body, which no `loop(...)` can leave.
     /// Parameter lists, like every comma-separated list below, are flat: MiniJinja
     /// parses, compiles, and drops them iteratively, so their length is not capped.
     fn macro_parameters(
@@ -1407,6 +1482,7 @@ impl<'a, 't> Parser<'a, 't> {
         splice: &mut Splice<'_>,
         used: usize,
     ) -> Parse<()> {
+        let around = std::mem::take(&mut self.in_loop);
         let mut first = true;
         let mut parameters = Vec::new();
         while self.next_item(&mut first, ")")? {
@@ -1426,14 +1502,12 @@ impl<'a, 't> Parser<'a, 't> {
         }
         // A default is evaluated before the parameters to its left are assigned.
         self.assigned(&parameters);
+        self.in_loop = around;
         Ok(())
     }
 
-    /// Parses a `{% filter %}` or block-`set` chain: `name(args) | name(args) ...`.
-    ///
-    /// The chain applies to text. Its result gets the check `last` if need be,
-    /// and its bound is returned.
-    fn filter_chain(&mut self, last: Check, splice: &mut Splice<'_>, used: usize) -> Parse<Bound> {
+    /// Parses a `{% filter %}` or block-`set` chain, which applies to text: `name(args) | name(args) ...`.
+    fn filter_chain(&mut self, splice: &mut Splice<'_>, used: usize) -> Parse<Chain> {
         let mut value = Chain {
             height: 0,
             bound: FLAT,
@@ -1449,12 +1523,7 @@ impl<'a, 't> Parser<'a, 't> {
             value = self.filter(value, end, splice, used)?;
             first = false;
         }
-        if self.values.site(value.bound) && value.checked < Some(last) {
-            splice.insert(self.last_end(), last.suffix());
-            self.rewrites += 1;
-            join(used, (value.height, LINK), (0, 0))?;
-        }
-        Ok(value.bound)
+        Ok(value)
     }
 
     /// Parses one filter and applies it to `operand`, whose text ends at `end`.
@@ -1473,7 +1542,7 @@ impl<'a, 't> Parser<'a, 't> {
             operand.height
         };
         let check = descends.then_some(Check::Operand);
-        let (arguments, weight) = self.optional_arguments(Callee::Engine, check, splice, used)?;
+        let (arguments, weight) = self.optional_arguments(check, splice, used)?;
         Ok(Chain {
             height: join(used, (height, LINK), (weight, 0))?,
             bound: self.values.filter(name, operand.bound, arguments),
@@ -1501,30 +1570,6 @@ impl<'a, 't> Parser<'a, 't> {
         splice.insert(end, Check::Operand.suffix());
         self.rewrites += 1;
         join(used, (operand.height, LINK), (0, 0))
-    }
-
-    /// Consumes `with context` or `without context` if present.
-    fn context_marker(&mut self) -> bool {
-        let marker = self.at_name("with") || self.at_name("without");
-        let context = self
-            .peek_at(1)
-            .is_some_and(|token| token.kind == Kind::Name && token.text == "context");
-        if marker && context {
-            self.position += 2;
-        }
-        marker && context
-    }
-
-    /// Skips the names of `from template import name [as name], ...`.
-    fn imported_names(&mut self) -> Parse<()> {
-        while !self.at_end() && !self.context_marker() {
-            self.eat_symbol(",");
-            self.expect_name()?;
-            if self.eat_name("as") {
-                self.expect_name()?;
-            }
-        }
-        Ok(())
     }
 
     // Expressions, loosest first.
@@ -1705,7 +1750,7 @@ impl<'a, 't> Parser<'a, 't> {
             }
             Effect::Compare => {
                 // A comparison goes no deeper than the shallower side.
-                let (first, second) = (self.bound(left), self.bound(right));
+                let (first, second) = (self.examined(left), self.examined(right));
                 let deep = [self.values.site(first), self.values.site(second)];
                 if deep == [true; 2] && left.checked != Some(Check::Operand) {
                     self.append_check(right, Check::Operand, inside)?;
@@ -1742,7 +1787,12 @@ impl<'a, 't> Parser<'a, 't> {
         }
         let mut value = Chain {
             height: operand.height,
-            bound: self.bound(&operand),
+            // A test keeps nothing of its operand, and a filter may return it.
+            bound: if self.at_symbol("|") {
+                self.bound(&operand)
+            } else {
+                self.examined(&operand)
+            },
             checked: operand.checked,
         };
         let mut splice = Splice::after(self.source, &mut operand);
@@ -1797,7 +1847,7 @@ impl<'a, 't> Parser<'a, 't> {
         used: usize,
     ) -> Parse<usize> {
         if self.at_symbol("(") || !self.starts_test_argument() {
-            let (_, weight) = self.optional_arguments(Callee::Engine, check, splice, used)?;
+            let (_, weight) = self.optional_arguments(check, splice, used)?;
             return Ok(weight);
         }
         let inside = enter(used, LINK)?;
@@ -1868,9 +1918,8 @@ impl<'a, 't> Parser<'a, 't> {
             operand.open_filter = false;
         }
         if operand.origin == Origin::Name("self") && self.in_block {
-            return Err(Refusal::Limit(
-                "`self` inside `{% block %}` could evaluate blocks without a limit on their nesting"
-                    .to_owned(),
+            return Err(forbidden(
+                "`self` inside `{% block %}` could evaluate blocks without a limit on their nesting",
             ));
         }
         let mut splice = Splice::after(self.source, operand);
@@ -1928,11 +1977,17 @@ impl<'a, 't> Parser<'a, 't> {
         } else {
             Check::Nesting
         };
-        let (arguments, inside) = self.call_arguments(Callee::Method, Some(check), splice, used)?;
+        let (arguments, inside) = self.call_arguments(None, Some(check), splice, used)?;
+        if name.text == "cycle" && !arguments.certain {
+            return Err(forbidden(
+                "`cycle` needs an argument that is not a `*splat`, because MiniJinja panics if it \
+                 gets none",
+            ));
+        }
         let bound = match operand.origin {
             Origin::Name("self") => FLAT,
             Origin::Name(variable) => {
-                let receiver = self.values.receiver(variable);
+                let receiver = self.values.examined(variable);
                 self.values.method(name.text, receiver, arguments)
             }
             Origin::Namespace(receiver) | Origin::Sum(receiver) | Origin::Value(receiver) => {
@@ -1951,19 +2006,18 @@ impl<'a, 't> Parser<'a, 't> {
         operand: &Fragment<'a>,
         used: usize,
     ) -> Parse<(usize, Origin<'a>)> {
+        let check = Some(Check::Nesting);
         let Origin::Name(name) = operand.origin else {
-            let check = Some(Check::Nesting);
-            let (_, inside) = self.call_arguments(Callee::Method, check, splice, used)?;
+            let (_, inside) = self.call_arguments(None, check, splice, used)?;
             return Ok((inside, Origin::Value(values::returned())));
         };
-        let check = if name == "raise_exception" {
-            // It prints its argument.
-            Check::Operand
-        } else {
-            Check::Nesting
-        };
-        let callee = Callee::Function(name);
-        let (arguments, inside) = self.call_arguments(callee, Some(check), splice, used)?;
+        if name == "loop" && !self.in_loop {
+            return Err(forbidden(
+                "`loop(...)` must stand in the body of a loop and outside of any macro, call \
+                 block, or block in it, because MiniJinja would go on at the wrong place",
+            ));
+        }
+        let (arguments, inside) = self.call_arguments(Some(name), check, splice, used)?;
         let bound = self.values.call(name, arguments);
         let origin = if name == "namespace" {
             Origin::Namespace(bound)
@@ -2060,25 +2114,24 @@ impl<'a, 't> Parser<'a, 't> {
     /// Parses `(args)` if present (see [`Self::call_arguments`]).
     fn optional_arguments(
         &mut self,
-        callee: Callee<'a>,
         check: Option<Check>,
         splice: &mut Splice<'_>,
         used: usize,
     ) -> Parse<(Arguments<'a>, usize)> {
         if self.at_symbol("(") {
-            self.call_arguments(callee, check, splice, used)
+            self.call_arguments(None, check, splice, used)
         } else {
             Ok((NO_ARGUMENTS, 0))
         }
     }
 
-    /// Parses the `(args)` of a call of `callee` and splices every argument.
+    /// Parses the `(args)` of a call and splices every argument.
     ///
-    /// Each gets `check` if need be. Returns what the arguments hold and the
-    /// weight of the heaviest.
+    /// `function` is the name in `name(...)`. Each argument gets `check` if
+    /// need be. Returns what the arguments hold and the weight of the heaviest.
     fn call_arguments(
         &mut self,
-        callee: Callee<'a>,
+        function: Option<&'a str>,
         check: Option<Check>,
         splice: &mut Splice<'_>,
         used: usize,
@@ -2090,7 +2143,7 @@ impl<'a, 't> Parser<'a, 't> {
         let mut deepest = 0;
         let mut first = true;
         while self.next_item(&mut first, ")")? {
-            let height = self.call_argument(callee, check, splice, inside, &mut arguments)?;
+            let height = self.call_argument(function, check, splice, inside, &mut arguments)?;
             deepest = deepest.max(height);
             if self.position == start + 1 {
                 arguments.literal = string_literal(self.tokens[start]);
@@ -2106,7 +2159,7 @@ impl<'a, 't> Parser<'a, 't> {
     /// and returns the value's height.
     fn call_argument(
         &mut self,
-        callee: Callee<'a>,
+        function: Option<&'a str>,
         check: Option<Check>,
         splice: &mut Splice<'_>,
         used: usize,
@@ -2134,7 +2187,7 @@ impl<'a, 't> Parser<'a, 't> {
             self.charge_splat(&mut argument, used)?;
         }
         arguments.sum |= label == Label::Positional && matches!(argument.origin, Origin::Sum(_));
-        self.values.pass(callee, label, bound, arguments);
+        self.values.pass(function, label, bound, arguments);
         splice.child(&argument);
         Ok(argument.height)
     }
@@ -2147,13 +2200,9 @@ impl<'a, 't> Parser<'a, 't> {
         if argument.unary && argument.text.ends_with(SPLAT_SUFFIX) {
             return Ok(());
         }
-        let mut weight = LINK;
-        if !argument.unary {
-            argument.text = format!("({})", argument.text);
-            weight += BRACKET;
-        }
+        parenthesize(argument, used)?;
         argument.text.push_str(SPLAT_SUFFIX);
-        argument.height = join(used, (argument.height, weight), (0, 0))?;
+        argument.height = join(used, (argument.height, LINK), (0, 0))?;
         self.rewrites += 1;
         Ok(())
     }
@@ -2176,12 +2225,17 @@ impl<'a, 't> Parser<'a, 't> {
             }
             (Kind::Name | Kind::Integer | Kind::Float, _) => self.position += 1,
         }
-        let mut fragment = self.verbatim(token.start, self.last_end());
-        if token.kind == Kind::Name && !CONSTANTS.contains(&token.text) {
-            self.operand_not |= token.text == "not";
-            fragment.origin = Origin::Name(token.text);
+        let literal = self.literal(token.start, self.last_end());
+        if token.kind != Kind::Name || CONSTANTS.contains(&token.text) {
+            return Ok(literal);
         }
-        Ok(fragment)
+        self.operand_not |= token.text == "not";
+        self.values.mention(token.text);
+        Ok(Fragment {
+            origin: Origin::Name(token.text),
+            checked: None,
+            ..literal
+        })
     }
 
     /// Parses `()`, `(expr)`, or a tuple `(a, b, ...)`.

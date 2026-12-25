@@ -3,12 +3,16 @@
 //! MiniJinja compares, prints, and drops nested containers by native
 //! recursion without a limit. The guard finds the places of a template where
 //! a value may have become too deep (see `guard`) and sends the value through
-//! one of two filters there:
+//! one of two filters there. No other place is checked, so what follows
+//! applies to a template only where the guard has put a check:
 //!
 //! - `__bounded_nesting`, where a value is stored or passed on, refuses a
-//!   value that nests deeper than [`VALUE_NESTING`];
+//!   value that nests deeper than 208 levels (`guard::VALUE_NESTING`);
 //! - `__bounded_operand`, where an operation descends into a value, also
 //!   refuses a value that holds a namespace.
+//!
+//! What a template prints passes the second check if MiniJinja's own
+//! `Display` prints it ([`check_printed`]), in every template.
 //!
 //! # What counts
 //!
@@ -19,10 +23,13 @@
 //!   it, and may hold itself. Here it is one level whatever it holds:
 //!   dropping a value never drops a namespace, because the render's
 //!   `NamespaceRegistry` keeps every one of them until it has emptied them.
-//!   Printing or comparing does descend into it, hence the second filter.
+//!   Comparing does descend into it, hence the second filter.
 //! - A `loop` keeps the items it iterates over and the arguments of the last
-//!   `loop.changed(...)` where nothing outside can see them, so both filters
-//!   refuse it.
+//!   `loop.changed(...)` where nothing outside can see them. Both were checked
+//!   before it got them, so a `loop` itself nests at most two levels deeper
+//!   than the limit and may be stored. Any container around it is refused, and
+//!   so is an operand, which keeps loops out of the arguments of
+//!   `loop.changed(...)`: no loop can hold another one.
 //! - A macro keeps the variables it uses, but MiniJinja's own registry of
 //!   these closures outlives every value.
 //!
@@ -43,13 +50,11 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use minijinja::{Environment, Error, ErrorKind, Value, value::ValueKind};
+use minijinja::{Environment, Error, ErrorKind, State, Value, value::ValueKind};
 
 use super::{
-    super::guard::{CONTEXT_NESTING, VALUE_NESTING},
-    NESTING_FILTER, OPERAND_FILTER, RenderLimits,
-    containers::SliceView,
-    limit_error, limits,
+    super::guard::CONTEXT_NESTING, NESTING_FILTER, OPERAND_FILTER, RenderLimits,
+    containers::SliceView, limit_error, limits,
 };
 
 /// Items every render may inspect, whatever its limits.
@@ -89,10 +94,22 @@ struct Measured {
     visits: usize,
     /// Most items this render may inspect.
     limit: usize,
+    /// Most levels a value may nest.
+    levels: usize,
 }
 
 impl Measured {
-    /// The shape of `value`, or an error if it nests deeper than [`VALUE_NESTING`].
+    /// Nothing measured yet, for a render that may inspect `limit` items and nest `levels` levels.
+    fn new(limit: usize, levels: usize) -> Self {
+        Self {
+            shapes: HashMap::new(),
+            visits: 0,
+            limit,
+            levels,
+        }
+    }
+
+    /// The shape of `value`, or an error if it nests deeper than [`Self::levels`].
     fn shape(&mut self, value: &Value) -> Result<Shape, Error> {
         let mut open: Vec<Open> = Vec::new();
         let mut finished = self.enter(value, &mut open)?;
@@ -132,8 +149,7 @@ impl Measured {
         let Some(object) = value.as_object() else {
             return Ok(Some(LEAF));
         };
-        let name = object.type_name();
-        if name.ends_with("::Loop") {
+        if is_loop(value) {
             return Err(limit_error(
                 "`loop` is used as a value where its nesting cannot be checked".to_owned(),
             ));
@@ -144,7 +160,7 @@ impl Measured {
             .map(|view| Value::from_dyn_object(Arc::clone(view.base())));
         let container = base.as_ref().unwrap_or(value);
         let address = address(container);
-        let known = if name.ends_with("::Namespace") {
+        let known = if object.type_name().ends_with("::Namespace") {
             Some(Shape {
                 depth: 1,
                 namespace: true,
@@ -163,9 +179,10 @@ impl Measured {
             },
         };
         let depth = known.map_or(1, |shape| shape.depth);
-        if open.len() + depth > VALUE_NESTING {
+        if open.len() + depth > self.levels {
             return Err(limit_error(format!(
-                "a value nests lists and maps deeper than {VALUE_NESTING} levels"
+                "a value nests lists and maps deeper than {} levels",
+                self.levels
             )));
         }
         if let Some(items) = items {
@@ -177,6 +194,13 @@ impl Measured {
         }
         Ok(known)
     }
+}
+
+/// Whether `value` is a `loop`, whose type is private to MiniJinja.
+fn is_loop(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|object| object.type_name().ends_with("::Loop"))
 }
 
 /// The address of a list or map, which identifies it as long as it is alive.
@@ -204,24 +228,28 @@ fn items(value: &Value) -> Option<Box<dyn Iterator<Item = Value>>> {
     })))
 }
 
-/// Registers both checks for a render with `limits`.
+/// Registers both checks for a render with `limits` whose values may nest `levels` levels.
 ///
 /// The filters alone own what they remember, so it is dropped with the
 /// environment, while the `NamespaceRegistry` still holds every namespace.
-pub(super) fn install(environment: &mut Environment<'_>, limits: RenderLimits) {
-    let measured = Arc::new(Mutex::new(Measured {
-        shapes: HashMap::new(),
-        visits: 0,
-        limit: limits.total_bytes.max(LEAST_VISITS),
-    }));
+pub(crate) fn install_nesting_checks(
+    environment: &mut Environment<'_>,
+    limits: RenderLimits,
+    levels: usize,
+) {
+    let limit = limits.total_bytes.max(LEAST_VISITS);
+    let measured = Arc::new(Mutex::new(Measured::new(limit, levels)));
     for (name, operand) in [(NESTING_FILTER, false), (OPERAND_FILTER, true)] {
         let measured = Arc::clone(&measured);
         environment.add_filter(name, move |value: Value| -> Result<Value, Error> {
+            if !operand && is_loop(&value) {
+                return Ok(value);
+            }
             let mut measured = measured.lock().unwrap_or_else(PoisonError::into_inner);
             let shape = measured.shape(&value)?;
             if operand && shape.namespace {
                 return Err(limit_error(
-                    "a value that holds a namespace is printed, compared, or filtered where its \
+                    "a value that holds a namespace is compared, filtered, or printed where its \
                      nesting cannot be checked"
                         .to_owned(),
                 ));
@@ -229,6 +257,30 @@ pub(super) fn install(environment: &mut Environment<'_>, limits: RenderLimits) {
             Ok(value)
         });
     }
+}
+
+/// Refuses a value that MiniJinja's own `Display` cannot print within the native stack.
+///
+/// It recurses once per level, and forever into a namespace that holds itself.
+/// A string, number, or function has no levels.
+pub(crate) fn check_displayed(state: &State<'_, '_>, value: &Value) -> Result<(), Error> {
+    if value.as_object().is_none() {
+        return Ok(());
+    }
+    state
+        .apply_filter(OPERAND_FILTER, std::slice::from_ref(value))
+        .map(drop)
+}
+
+/// Refuses a value that no renderer may print within the native stack (see [`check_displayed`]).
+///
+/// `pycompat` prints lists and maps itself and stops after 256 levels. Only
+/// what computes its items (a slice, `x|zip`, `x|reverse`) goes to `Display`.
+pub(crate) fn check_printed(state: &State<'_, '_>, value: &Value) -> Result<(), Error> {
+    if matches!(value.kind(), ValueKind::Seq | ValueKind::Map) {
+        return Ok(());
+    }
+    check_displayed(state, value)
 }
 
 /// Refuses a template context that nests deeper than [`CONTEXT_NESTING`].
