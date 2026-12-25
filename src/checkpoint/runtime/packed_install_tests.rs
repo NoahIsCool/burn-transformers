@@ -207,10 +207,16 @@ fn metal_quantized_transpose_is_exact_and_stays_packed() {
 #[test]
 #[ignore = "requires a Metal-capable macOS host"]
 fn metal_dequantize_policy_rounds_once() {
-    use burn::{backend::Metal, tensor::f16};
+    use burn::{
+        backend::{Metal, wgpu::WgpuDevice},
+        tensor::f16,
+    };
 
     /// GPU backend with F16 as its own float type.
     type Half = Metal<f16, i32>;
+    // Burn fixes a device's float type at its first use in the process. No other test uses the
+    // GPU under this name, so an F32 test that ran before cannot decide it.
+    let device = WgpuDevice::IntegratedGpu(0);
     // F16 cannot hold scales of this size precisely.
     let values = (0..192).map(|index| 1e-3 * ((index as f32) * 0.37).sin());
     let weight = quantize_tensor_data(
@@ -230,7 +236,7 @@ fn metal_dequantize_policy_rounds_once() {
     let mut parameter = Param::uninitialized(
         ParamId::new(),
         |device, _| Tensor::<Half, 2>::zeros([3, 64], device),
-        Default::default(),
+        device,
         false,
         [3, 64].into(),
     )
