@@ -422,6 +422,20 @@ conditions:
 All requests get the same change. A change per request will be another
 `ModelVariant` of `Request`; none exists yet.
 
+### Serve a model with an adapter
+
+An attached [LoRA adapter](TRAINING.md#freeze-parameters-without-cutting-the-graph)
+is part of the model, so every request gets it
+([`tests/serving_hooks.rs`](tests/serving_hooks.rs)). Attach it before
+`Engine::new`: the engine reuses what earlier requests computed, so the model
+must not change while it lives. Do not set `RowScales`. They tell the rows of
+one batch which adapters to use, and the engine changes which request is in
+which row.
+
+For several adapters, run one engine for each. Copies of a model share its
+weights and differ only in their adapters. An adapter per request will be
+another `ModelVariant`, like a steering vector per request.
+
 ## Decode states that can be copied and saved
 
 Every decode state implements `DecodeState`, whose rows are independent

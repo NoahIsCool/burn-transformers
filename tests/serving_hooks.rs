@@ -1,4 +1,4 @@
-//! Serving a steered model: the wrapper of the guide, held to the guide's claims.
+//! Serving models that were changed: with hooks, and with an adapter.
 //!
 //! `transformers::serving::Engine` takes any `CausalLanguageModel`, also one
 //! that was written outside this crate. [`Steered`] is the wrapper that
@@ -8,12 +8,15 @@
 //! token alike keeps its meaning there, and so does one that selects attention
 //! keys, which are numbered by the request's own tokens. Each answer must
 //! therefore equal the one that `generate_causal_with_hooks` gives to its
-//! request alone.
+//! request alone. An attached adapter is part of the model's own calls, so the
+//! same holds for it without a wrapper.
 
 #![cfg(feature = "flex")]
 
 #[path = "support/deterministic_parameters.rs"]
 mod deterministic_parameters;
+#[path = "support/low_rank.rs"]
+mod low_rank;
 
 use std::collections::HashMap;
 
@@ -23,9 +26,11 @@ use burn::{
     tensor::{Int, Tensor, TensorData, backend::Backend},
 };
 use deterministic_parameters::deterministic_parameters;
+use low_rank::wave_adapter;
 use transformers::{
     AutoCausalLm, CausalGenerationRequest, CausalLanguageModel, CausalLmInput, CausalLmOutput,
     DecodeInput, ForwardOptions, GenerationConfig, LogitsSelection, Result, SplitMix64,
+    adapter::AdapterTargets,
     architecture::HookedCausalLanguageModel,
     cache::CacheConfig,
     generate_causal, generate_causal_with_hooks,
@@ -151,7 +156,10 @@ fn row(tokens: &[u32]) -> Tensor<TestBackend, 2, Int> {
 ///
 /// Its score must lead by more than twice the tolerance of the tiny models
 /// (`1e-4`), so that rounding cannot have decided it.
-fn assert_clear_choices(model: &Steered<TestBackend>, prompt: &[u32], answer: &[u32]) {
+fn assert_clear_choices<M>(model: &M, prompt: &[u32], answer: &[u32])
+where
+    M: CausalLanguageModel<TestBackend>,
+{
     let text = [prompt, answer].concat();
     let input = CausalLmInput::new(row(&text));
     let options = ForwardOptions {
@@ -175,27 +183,35 @@ fn assert_clear_choices(model: &Steered<TestBackend>, prompt: &[u32], answer: &[
     }
 }
 
-/// Every answer of a served steered model is the one that its request gets alone.
-#[test]
-fn a_steered_model_serves_what_it_generates_alone() {
-    let device = Default::default();
-    let model = AutoCausalLm::<TestBackend>::from_config_json(LLAMA, &device).unwrap();
-    let model = deterministic_parameters(model, SEED);
-    let mut words = SplitMix64::new(SEED);
-    let direction: Vec<f32> = (0..HIDDEN)
-        .map(|_| 0.5 - (words.next_u64() % 2) as f32)
-        .collect();
-    let steered = Steered {
-        model: model.clone(),
-        layer: 1,
-        direction: Tensor::from_data(TensorData::new(direction, [1, 1, HIDDEN]), &device),
-    };
+/// The tiny Llama 3.
+fn plain_model() -> AutoCausalLm<TestBackend> {
+    let model = AutoCausalLm::from_config_json(LLAMA, &Default::default()).unwrap();
+    deterministic_parameters(model, SEED)
+}
 
+/// The same request for `generate_causal`.
+fn alone(prompt: &[u32], generation: GenerationConfig) -> CausalGenerationRequest<TestBackend> {
+    CausalGenerationRequest {
+        prompt: CausalLmInput::new(row(prompt)),
+        cache: CacheConfig::new(1, CONTEXT).unwrap(),
+        generation,
+        prefill_chunk_size: None,
+        vocabulary_size: VOCABULARY,
+    }
+}
+
+/// Serves all requests at once and returns the prompt, settings, and answer of each.
+///
+/// The engine must have shared model calls between requests and reused prompts.
+fn serve<M>(model: &M) -> Vec<(Vec<u32>, GenerationConfig, Vec<u32>)>
+where
+    M: CausalLanguageModel<TestBackend>,
+{
     let mut config = EngineConfig::new(VOCABULARY, CONTEXT);
     config.slots = 3;
     config.prompt_tokens = 4;
     config.minimum_reuse = 2;
-    let mut engine = Engine::new(&steered, config, &device).unwrap();
+    let mut engine = Engine::new(model, config, &Default::default()).unwrap();
     let mut requests = Vec::new();
     for index in 0..REQUESTS {
         let generation = GenerationConfig {
@@ -223,25 +239,62 @@ fn a_steered_model_serves_what_it_generates_alone() {
         statistics.model_calls < statistics.generated_tokens,
         "no call was shared: {statistics:?}"
     );
+    requests
+        .into_iter()
+        .map(|(id, prompt, generation)| (prompt, generation, served.remove(&id).unwrap()))
+        .collect()
+}
 
+/// Every answer of a served steered model is the one that its request gets alone.
+#[test]
+fn a_steered_model_serves_what_it_generates_alone() {
+    let model = plain_model();
+    let mut words = SplitMix64::new(SEED);
+    let direction: Vec<f32> = (0..HIDDEN)
+        .map(|_| 0.5 - (words.next_u64() % 2) as f32)
+        .collect();
+    let direction = TensorData::new(direction, [1, 1, HIDDEN]);
+    let steered = Steered {
+        model: model.clone(),
+        layer: 1,
+        direction: Tensor::from_data(direction, &Default::default()),
+    };
     let mut changed = 0;
-    for (id, prompt, generation) in requests {
-        let request = CausalGenerationRequest {
-            prompt: CausalLmInput::new(row(&prompt)),
-            cache: CacheConfig::new(1, CONTEXT).unwrap(),
-            generation,
-            prefill_chunk_size: None,
-            vocabulary_size: VOCABULARY,
-        };
+    for (prompt, generation, served) in serve(&steered) {
+        let request = alone(&prompt, generation);
         let plain = generate_causal(&model, request.clone()).unwrap();
         let alone = generate_causal_with_hooks(&model, request, &mut steered.hooks()).unwrap();
-        let alone = &alone.sequences[0].token_ids;
-        assert_eq!(&served[&id], alone, "{prompt:?}");
-        assert_clear_choices(&steered, &prompt, alone);
-        changed += usize::from(alone != &plain.sequences[0].token_ids);
+        assert_eq!(served, alone.sequences[0].token_ids, "{prompt:?}");
+        assert_clear_choices(&steered, &prompt, &served);
+        changed += usize::from(served != plain.sequences[0].token_ids);
     }
     assert!(
         changed > REQUESTS / 2,
         "the vector changed {changed} answers"
+    );
+}
+
+/// Every answer of a served model with an adapter is the one that its request gets alone.
+///
+/// Reused prompts and rows that join late need the adapter, too, and it is in both.
+#[test]
+fn an_adapted_model_serves_what_it_generates_alone() {
+    let model = plain_model();
+    let mut adapted = model.clone();
+    let layout = adapted.adapter_layout().unwrap();
+    let adapter = wave_adapter("waves", &layout, 2, 0.05, 0.0, &Default::default());
+    adapted.attach(&adapter).unwrap();
+    let mut changed = 0;
+    for (prompt, generation, served) in serve(&adapted) {
+        let request = alone(&prompt, generation);
+        let plain = generate_causal(&model, request.clone()).unwrap();
+        let alone = generate_causal(&adapted, request).unwrap();
+        assert_eq!(served, alone.sequences[0].token_ids, "{prompt:?}");
+        assert_clear_choices(&adapted, &prompt, &served);
+        changed += usize::from(served != plain.sequences[0].token_ids);
+    }
+    assert!(
+        changed > REQUESTS / 2,
+        "the adapter changed {changed} answers"
     );
 }
