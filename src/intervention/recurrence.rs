@@ -85,8 +85,9 @@ const PER_STEP: [Axis; 3] = [Axis::Batch, Axis::Head, Axis::Token];
 /// ```
 ///
 /// [`GatedDeltaNet::activation_points`](crate::delta_net::GatedDeltaNet::activation_points)
-/// lists what that mixer emits. The module documentation of [`crate::delta_net`] and
-/// [`crate::mamba2`] defines the symbols.
+/// and [`Mamba2::activation_points`](crate::mamba2::Mamba2::activation_points) list what each
+/// mixer emits. The module documentation of [`crate::delta_net`] and [`crate::mamba2`]
+/// defines the symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RecurrencePoints {
     /// Layer whose mixer emits the points.

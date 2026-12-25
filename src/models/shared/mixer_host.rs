@@ -29,6 +29,7 @@ use super::test_support::{TestBackend, deterministic_parameters};
 use crate::{
     delta_net::{GatedDeltaNet, GatedDeltaNetConfig},
     intervention::{Hooks, Point, PointInfo},
+    mamba2::{Mamba2, Mamba2Config, Mamba2Mode},
     moe::host::{Host, HostLinear, assert_close, wide},
 };
 
@@ -65,6 +66,15 @@ pub(crate) fn delta_net<B: Backend>(config: GatedDeltaNetConfig, seed: u64) -> G
     let mixer = config.init(&Default::default()).unwrap();
     let mut mixer = deterministic_parameters::<B, _>(mixer.map(&mut Ramp), seed);
     // Taps of order one, however many channels the convolution has.
+    let scale = (mixer.convolution_channels as f64).sqrt();
+    mixer.conv1d.weight = mixer.conv1d.weight.map(|taps| taps * scale);
+    mixer
+}
+
+/// Initializes a mixer whose parameters all vary and depend on `seed` alone.
+pub(crate) fn mamba2<B: Backend>(config: &Mamba2Config, seed: u64) -> Mamba2<B> {
+    let mixer = config.init(&Default::default()).unwrap();
+    let mut mixer = deterministic_parameters::<B, _>(mixer.map(&mut Ramp), seed);
     let scale = (mixer.convolution_channels as f64).sqrt();
     mixer.conv1d.weight = mixer.conv1d.weight.map(|taps| taps * scale);
     mixer
@@ -341,6 +351,147 @@ impl HostMixer for HostDeltaNet {
             self.output.apply(&gated.collect::<Vec<_>>())
         };
         read.iter().zip(&gate).map(output).collect()
+    }
+}
+
+/// Mamba-2:
+///
+/// ```text
+/// S_t = exp(dt_t A) S_{t-1} + dt_t x_t B_t^T
+/// y_t = S_t C_t + D x_t
+/// o_t = W norm(y_t * silu(z_t))
+/// ```
+#[derive(Clone, Debug)]
+pub(crate) struct HostMamba2 {
+    /// Projection to `[z, x, B, C, dt]`.
+    input: HostLinear,
+    /// Convolution of `x`, `B`, and `C`.
+    convolution: HostConvolution,
+    /// The bias of the steps, one per head.
+    step_bias: Vec<f64>,
+    /// Bounds of the steps.
+    limits: [f64; 2],
+    /// The rates `A`, one per head.
+    rates: Vec<f64>,
+    /// The factors `D`, one per head.
+    skip: Vec<f64>,
+    /// Scale of the normalized output, one per channel.
+    scale: Vec<f64>,
+    /// Stabilizer of the output norm.
+    epsilon: f64,
+    /// Projection of all heads to the residual stream.
+    output: HostLinear,
+    /// Number and width of the heads.
+    heads: [usize; 2],
+    /// Number of groups that share `B` and `C`, and the width of these.
+    groups: [usize; 2],
+}
+
+impl HostMamba2 {
+    /// Reads the parameters and the bounds that apply to the steps in `mode`.
+    pub(crate) fn read<B: Backend>(mixer: &Mamba2<B>, mode: Mamba2Mode) -> Self {
+        let limits = mixer.time_step_clamp.for_mode(mode);
+        let upper = limits.and_then(|limits| limits.upper);
+        Self {
+            input: HostLinear::read(&mixer.in_proj),
+            convolution: HostConvolution::read(
+                mixer.conv1d.weight.val(),
+                mixer.conv1d.bias.as_ref().map(|bias| bias.val()),
+            ),
+            step_bias: vector(mixer.dt_bias.val()),
+            limits: [
+                limits.map_or(0.0, |limits| limits.lower),
+                upper.unwrap_or(f64::INFINITY),
+            ],
+            rates: vector(mixer.a_log.val()).iter().map(|a| -a.exp()).collect(),
+            skip: vector(mixer.d.val()),
+            scale: vector(mixer.norm.weight.val()),
+            epsilon: mixer.norm.epsilon,
+            output: HostLinear::read(&mixer.out_proj),
+            heads: [mixer.num_heads, mixer.head_dim],
+            groups: [mixer.groups, mixer.state_size],
+        }
+    }
+}
+
+impl HostMixer for HostMamba2 {
+    /// Lists the operands of the recurrence, what it returns, and the gate.
+    fn names(&self) -> &'static [&'static str] {
+        &[
+            "value",
+            "write",
+            "read",
+            "time_step",
+            "decay",
+            "head_output",
+            "output_gate",
+        ]
+    }
+
+    /// Walks through the tokens with one matrix `S` per head.
+    fn mix(&self, text: &[Vec<f64>], visit: &mut Visitor<'_>) -> Vec<Vec<f64>> {
+        let [count, width] = self.heads;
+        let [groups, coordinates] = self.groups;
+        let inner = count * width;
+        let steps = inner + inner + 2 * groups * coordinates;
+        let projected = text.iter().map(|x| self.input.apply(x)).collect::<Vec<_>>();
+        let operands = projected.iter().map(|p| p[inner..steps].to_vec());
+        let mixed = self.convolution.apply(&operands.collect::<Vec<_>>());
+
+        let mut value = heads(&mixed, 0, count, width);
+        visit("value", &mut value);
+        let mut write = heads(&mixed, inner, groups, coordinates);
+        visit("write", &mut write);
+        let mut read = heads(&mixed, inner + groups * coordinates, groups, coordinates);
+        visit("read", &mut read);
+        let mut step = per_head(text.len(), count, |token, head| {
+            let step = softplus(projected[token][steps + head] + self.step_bias[head]);
+            step.max(self.limits[0]).min(self.limits[1])
+        });
+        visit("time_step", &mut step);
+        let mut decay = per_head(text.len(), count, |token, head| {
+            (step[token][head][0] * self.rates[head]).exp()
+        });
+        visit("decay", &mut decay);
+
+        let mut states = vec![vec![vec![0.0; coordinates]; width]; count];
+        let mut output = Grid::new();
+        for token in 0..text.len() {
+            let own = states.iter_mut().enumerate().map(|(head, state)| {
+                let (x, group) = (&value[token][head], head * groups / count);
+                let (step, decay) = (step[token][head][0], decay[token][head][0]);
+                for (x, row) in x.iter().zip(state.iter_mut()) {
+                    for (entry, b) in row.iter_mut().zip(&write[token][group]) {
+                        *entry = decay * *entry + step * x * b;
+                    }
+                }
+                let stored = state.iter().map(|row| {
+                    let products = row.iter().zip(&read[token][group]).map(|(s, c)| s * c);
+                    products.sum::<f64>()
+                });
+                let direct = x.iter().map(|x| self.skip[head] * x);
+                stored.zip(direct).map(|(s, d)| s + d).collect()
+            });
+            output.push(own.collect());
+        }
+        visit("head_output", &mut output);
+        let mut gate = heads(&projected, 0, count, width);
+        gate.iter_mut()
+            .flatten()
+            .flatten()
+            .for_each(|z| *z = silu(*z));
+        visit("output_gate", &mut gate);
+
+        let mix = |(output, gate): (&Vec<Vec<f64>>, &Vec<Vec<f64>>)| {
+            let gated = output.concat().into_iter().zip(gate.concat());
+            let gated = gated.map(|(y, gate)| y * gate).collect::<Vec<_>>();
+            let normalized = gated.chunks_exact(inner / groups);
+            let normalized =
+                normalized.flat_map(|group| root_mean_square_norm(group, self.epsilon));
+            let scaled = normalized.zip(&self.scale).map(|(y, scale)| y * scale);
+            self.output.apply(&scaled.collect::<Vec<_>>())
+        };
+        output.iter().zip(&gate).map(mix).collect()
     }
 }
 

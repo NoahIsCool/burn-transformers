@@ -54,11 +54,11 @@
 //! # Batched rows
 //!
 //! [`Mamba2::forward_rows`] advances a right-padded batch whose rows differ in
-//! length and mode in one pass per mode: padding is an identity transition
-//! (`dt = 0`, zero inputs) and each row's convolution history is taken at its
-//! own end. [`Mamba2::forward_rows_with_snapshots`] additionally returns the
-//! state after every token, which lets a speculative verifier evaluate all
-//! drafted tokens in one pass and commit any accepted prefix.
+//! length and mode in one pass, with one scan per mode: padding is an identity
+//! transition (`dt = 0`, zero inputs) and each row's convolution history is
+//! taken at its own end. [`Mamba2::forward_rows_with_snapshots`] additionally
+//! returns the state after every token, which lets a speculative verifier
+//! evaluate all drafted tokens in one pass and commit any accepted prefix.
 //!
 //! # Precision
 //!
@@ -87,6 +87,18 @@
 //! returns a new [`Mamba2State`] instead of mutating its input, which lets an
 //! architecture publish all cache layers atomically.
 //!
+//! # Looking inside
+//!
+//! [`Mamba2::forward_with_hooks`] and its relatives show what each token writes, forgets, and
+//! reads to [`Hooks`], and take edits of it: `x_t`, `B_t`, `C_t`, `dt_t`, `exp(dt_t A)`, `y_t`,
+//! and the output gate. [`RecurrencePoints`] describes them and what an edit of each one does.
+//! They show the whole batch once, whether its rows run in one mode or in both.
+//!
+//! The scans derive the decay from the step. A pass that only looks at the decays still does,
+//! so it computes the same numbers. An edited decay takes the place of `exp(dt_t A)`: the
+//! recurrence multiplies by it, and the chunked scan multiplies the decays between two tokens
+//! where it otherwise adds `dt_u A`, because zero has no logarithm.
+//!
 //! # Verified planning
 //!
 //! The integer bookkeeping (projection widths and the channel slices of the
@@ -107,8 +119,16 @@ use burn::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, Result, architecture::TokenMask, delta_net::softplus, division::ceil_div_usize,
-    operations, projection::Projection,
+    Error, Result,
+    architecture::TokenMask,
+    delta_net::{
+        decay::{ChunkProducts, Decay, segment_products},
+        softplus, trailing_unit_axis,
+    },
+    division::ceil_div_usize,
+    intervention::{Hooks, PointInfo, RecurrenceHooks, RecurrencePoints, show_recurrence},
+    operations,
+    projection::Projection,
 };
 
 mod plan;
@@ -510,6 +530,15 @@ impl<B: Backend> GatedGroupRmsNorm<B> {
     /// Returns a configuration error for a non-positive epsilon and a shape
     /// error when the gate, grouping, or scale do not match `values`.
     pub fn forward(&self, values: Tensor<B, 3>, gate: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+        self.forward_activated(values, activation::silu(gate.cast(DType::F32)))
+    }
+
+    /// Computes [`Self::forward`] for a gate that already is `SiLU(gate)` in F32.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward`].
+    fn forward_activated(&self, values: Tensor<B, 3>, gate: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
         let [batch, sequence, width] = values.dims();
         if !self.epsilon.is_finite() || self.epsilon <= 0.0 {
             return Err(Error::configuration(
@@ -534,7 +563,7 @@ impl<B: Backend> GatedGroupRmsNorm<B> {
             }
         };
         let dtype = values.dtype();
-        let gated = values.cast(DType::F32) * activation::silu(gate.cast(DType::F32));
+        let gated = values.cast(DType::F32) * gate;
         let grouped = gated.reshape([batch, sequence, self.groups, group_width]);
         let inverse_rms = (grouped.clone().square().mean_dim(3) + self.epsilon)
             .sqrt()
@@ -653,6 +682,123 @@ impl<B: Backend> Mamba2<B> {
         state: &Mamba2State<B>,
         mode: Mamba2Mode,
     ) -> Result<(Tensor<B, 3>, Mamba2State<B>)> {
+        self.run_segment(hidden, token_mask, state, mode, None)
+    }
+
+    /// Lists what the methods with hooks emit at `points`, in emission order.
+    ///
+    /// [`value`](RecurrencePoints::value), [`write`](RecurrencePoints::write),
+    /// [`read`](RecurrencePoints::read), [`time_step`](RecurrencePoints::time_step),
+    /// [`decay`](RecurrencePoints::decay), [`head_output`](RecurrencePoints::head_output), and
+    /// [`output_gate`](RecurrencePoints::output_gate).
+    #[must_use]
+    pub fn activation_points(&self, points: RecurrencePoints) -> Vec<PointInfo> {
+        vec![
+            points.value().info(),
+            points.write().info(),
+            points.read().info(),
+            points.time_step().info(),
+            points.decay().info(),
+            points.head_output().info(),
+            points.output_gate().info(),
+        ]
+    }
+
+    /// Runs a segment like [`Self::forward`] while emitting the points of its recurrence.
+    ///
+    /// Both modes emit them once for the whole segment, `[batch, head, token, ..]`. Captures
+    /// leave each bit of the result as it is, and padding reads zero. Call it inside the
+    /// caller's [`Hooks::run`] scope:
+    ///
+    /// ```
+    /// use burn::{backend::Flex, tensor::{Distribution, Tensor}};
+    /// use transformers::{
+    ///     intervention::{Hooks, Layer},
+    ///     mamba2::{Mamba2Config, Mamba2Mode, TimeStepClamp},
+    /// };
+    ///
+    /// // Residual width 16; four heads of width 8 with eight state coordinates each.
+    /// let device = Default::default();
+    /// let mixer = Mamba2Config {
+    ///     hidden_size: 16,
+    ///     num_heads: 4,
+    ///     head_dim: 8,
+    ///     state_size: 8,
+    ///     groups: 2,
+    ///     convolution_kernel: 4,
+    ///     chunk_size: 64,
+    ///     time_step_clamp: TimeStepClamp::unclamped(),
+    ///     normalization_epsilon: 1e-5,
+    ///     projection_bias: false,
+    ///     convolution_bias: true,
+    /// }
+    /// .init::<Flex>(&device)?;
+    /// let hidden = Tensor::random([1, 5, 16], Distribution::Default, &device);
+    ///
+    /// let state = Layer::decoder(0).recurrence();
+    /// let mut hooks = Hooks::new();
+    /// let steps = hooks.capture(state.time_step());
+    /// // Token 3 no longer sees what the state held before it.
+    /// hooks.edit(state.decay().token(3), |decay| decay.zeros_like());
+    /// let output = hooks.run(mixer.activation_points(state), |hooks| {
+    ///     mixer.forward_with_hooks(hidden, None, Mamba2Mode::ChunkedPrefill, state, hooks)
+    /// })?;
+    /// assert_eq!(output.dims(), [1, 5, 16]);
+    /// assert_eq!(hooks.get(&steps)?.dims(), [1, 4, 5]);
+    /// # Ok::<(), transformers::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward`] and of [`Hooks::apply`].
+    pub fn forward_with_hooks(
+        &self,
+        hidden: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
+        mode: Mamba2Mode,
+        points: RecurrencePoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let state = Mamba2State::zeros(
+            &self.config(),
+            hidden.dims()[0],
+            hidden.dtype(),
+            &hidden.device(),
+        )?;
+        self.forward_with_state_and_hooks(hidden, token_mask, &state, mode, points, hooks)
+            .map(|(output, _)| output)
+    }
+
+    /// Runs a segment like [`Self::forward_with_state`] while emitting the points of its
+    /// recurrence.
+    ///
+    /// The returned state is the one that edits leave behind, so an edit of one token reaches
+    /// every later call that continues from it. See [`Self::forward_with_hooks`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward_with_state`] and of [`Hooks::apply`].
+    pub fn forward_with_state_and_hooks(
+        &self,
+        hidden: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
+        state: &Mamba2State<B>,
+        mode: Mamba2Mode,
+        points: RecurrencePoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<(Tensor<B, 3>, Mamba2State<B>)> {
+        self.run_segment(hidden, token_mask, state, mode, Some((points, hooks)))
+    }
+
+    /// Checks the mask of a segment whose rows run in one mode, and runs it.
+    fn run_segment(
+        &self,
+        hidden: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
+        state: &Mamba2State<B>,
+        mode: Mamba2Mode,
+        hooks: Option<(RecurrencePoints, &mut Hooks<'_, B>)>,
+    ) -> Result<(Tensor<B, 3>, Mamba2State<B>)> {
         let [batch, sequence, _] = self.validate_hidden(&hidden)?;
         let valid = match token_mask {
             Some(mask) => {
@@ -672,14 +818,15 @@ impl<B: Backend> Mamba2<B> {
             }
             None => None,
         };
-        let run = self.run(
+        let segment = Segment {
             hidden,
             valid,
             state,
-            mode,
-            &ConvolutionTail::Physical,
-            false,
-        )?;
+            modes: RowModes::uniform(mode),
+            tail: ConvolutionTail::Physical,
+            snapshots: false,
+        };
+        let run = self.run(segment, hooks)?;
         Ok((run.output, run.state))
     }
 
@@ -690,8 +837,8 @@ impl<B: Backend> Mamba2<B> {
     /// reaches the convolution history, whose last `K - 1` inputs are taken at
     /// each row's own end. A row with zero tokens keeps its state exactly and
     /// its outputs are unspecified. Rows are grouped by mode and each group
-    /// runs as one batch, so an ordinary decode step (every row recurrent) or
-    /// prefill (every row chunked) is a single mixer pass.
+    /// runs one scan, so an ordinary decode step (every row recurrent) or
+    /// prefill (every row chunked) needs only one.
     ///
     /// # Errors
     ///
@@ -704,54 +851,50 @@ impl<B: Backend> Mamba2<B> {
         rows: &[Mamba2Row],
         state: &Mamba2State<B>,
     ) -> Result<(Tensor<B, 3>, Mamba2State<B>)> {
+        self.run_rows(hidden, rows, state, None)
+    }
+
+    /// Advances rows like [`Self::forward_rows`] while emitting the points of their recurrence.
+    ///
+    /// The points show the whole batch, `[batch, head, token, ..]`, whichever mode a row runs
+    /// in, and zero behind the last token of a row. See [`Self::forward_with_state_and_hooks`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward_rows`] and of [`Hooks::apply`].
+    pub fn forward_rows_with_hooks(
+        &self,
+        hidden: Tensor<B, 3>,
+        rows: &[Mamba2Row],
+        state: &Mamba2State<B>,
+        points: RecurrencePoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<(Tensor<B, 3>, Mamba2State<B>)> {
+        self.run_rows(hidden, rows, state, Some((points, hooks)))
+    }
+
+    /// Checks right-padded rows, groups them by mode, and runs them.
+    fn run_rows(
+        &self,
+        hidden: Tensor<B, 3>,
+        rows: &[Mamba2Row],
+        state: &Mamba2State<B>,
+        hooks: Option<(RecurrencePoints, &mut Hooks<'_, B>)>,
+    ) -> Result<(Tensor<B, 3>, Mamba2State<B>)> {
         let [batch, sequence, _] = self.validate_hidden(&hidden)?;
         let counts = rows.iter().map(|row| row.tokens).collect::<Vec<_>>();
         validate_row_counts(&counts, batch, sequence)?;
-        let RowGroups { groups, restore } = mode_groups(rows);
         let device = hidden.device();
-        if let [(mode, _)] = groups.as_slice() {
-            let valid = right_padded_validity::<B>(&counts, sequence, &device);
-            let run = self.run(
-                hidden,
-                valid,
-                state,
-                *mode,
-                &ConvolutionTail::RowEnds(counts),
-                false,
-            )?;
-            return Ok((run.output, run.state));
-        }
-        let mut outputs = Vec::with_capacity(groups.len());
-        let mut matrices = Vec::with_capacity(groups.len());
-        let mut convolutions = Vec::with_capacity(groups.len());
-        for (mode, members) in groups {
-            let selector = row_selector::<B>(&members, &device)?;
-            let group_counts = members.iter().map(|&row| counts[row]).collect::<Vec<_>>();
-            let group_state = Mamba2State {
-                recurrent: state.recurrent.clone().select(0, selector.clone()),
-                convolution: state.convolution.clone().select(0, selector.clone()),
-            };
-            let run = self.run(
-                hidden.clone().select(0, selector),
-                right_padded_validity::<B>(&group_counts, sequence, &device),
-                &group_state,
-                mode,
-                &ConvolutionTail::RowEnds(group_counts),
-                false,
-            )?;
-            outputs.push(run.output);
-            matrices.push(run.state.recurrent);
-            convolutions.push(run.state.convolution);
-        }
-        // Batch row `b` sits at concatenated position `restore[b]`.
-        let restore = row_selector::<B>(&restore, &device)?;
-        Ok((
-            Tensor::cat(outputs, 0).select(0, restore.clone()),
-            Mamba2State {
-                recurrent: Tensor::cat(matrices, 0).select(0, restore.clone()),
-                convolution: Tensor::cat(convolutions, 0).select(0, restore),
-            },
-        ))
+        let segment = Segment {
+            hidden,
+            valid: right_padded_validity::<B>(&counts, sequence, &device),
+            state,
+            modes: RowModes::new(mode_groups(rows), &device)?,
+            tail: ConvolutionTail::RowEnds(counts),
+            snapshots: false,
+        };
+        let run = self.run(segment, hooks)?;
+        Ok((run.output, run.state))
     }
 
     /// Advances right-padded rows token by token and returns the state after every token.
@@ -772,17 +915,48 @@ impl<B: Backend> Mamba2<B> {
         token_counts: &[usize],
         state: &Mamba2State<B>,
     ) -> Result<(Tensor<B, 3>, Mamba2Snapshots<B>)> {
+        self.run_snapshots(hidden, token_counts, state, None)
+    }
+
+    /// Advances rows like [`Self::forward_rows_with_snapshots`] while emitting the points of
+    /// their recurrence.
+    ///
+    /// Snapshots hold what edits leave behind. See [`Self::forward_rows_with_hooks`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward_rows_with_hooks`].
+    pub fn forward_rows_with_snapshots_and_hooks(
+        &self,
+        hidden: Tensor<B, 3>,
+        token_counts: &[usize],
+        state: &Mamba2State<B>,
+        points: RecurrencePoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<(Tensor<B, 3>, Mamba2Snapshots<B>)> {
+        self.run_snapshots(hidden, token_counts, state, Some((points, hooks)))
+    }
+
+    /// Checks right-padded rows and runs them token by token, recording every state.
+    fn run_snapshots(
+        &self,
+        hidden: Tensor<B, 3>,
+        token_counts: &[usize],
+        state: &Mamba2State<B>,
+        hooks: Option<(RecurrencePoints, &mut Hooks<'_, B>)>,
+    ) -> Result<(Tensor<B, 3>, Mamba2Snapshots<B>)> {
         let [batch, sequence, _] = self.validate_hidden(&hidden)?;
         validate_row_counts(token_counts, batch, sequence)?;
         let valid = right_padded_validity::<B>(token_counts, sequence, &hidden.device());
-        let run = self.run(
+        let segment = Segment {
             hidden,
             valid,
             state,
-            Mamba2Mode::Recurrent,
-            &ConvolutionTail::RowEnds(token_counts.to_vec()),
-            true,
-        )?;
+            modes: RowModes::uniform(Mamba2Mode::Recurrent),
+            tail: ConvolutionTail::RowEnds(token_counts.to_vec()),
+            snapshots: true,
+        };
+        let run = self.run(segment, hooks)?;
         let snapshots = run.snapshots.ok_or_else(|| {
             Error::shape(
                 "mamba2.snapshots",
@@ -808,18 +982,22 @@ impl<B: Backend> Mamba2<B> {
 
     /// Shared core of every entry point: projection, convolution, scan, norm, and output.
     ///
-    /// `valid` is the `[batch, sequence]` semantic mask (`None` = all valid).
-    /// `tail` chooses which `K - 1` convolution inputs become the next history,
-    /// and `snapshots` (recurrent mode only) records the state after every token.
+    /// Only what depends on the execution mode, the clamp of the steps and the scan with its
+    /// rounding, runs once per group of rows. `hooks` see the points of
+    /// [`Self::activation_points`], which show the whole batch.
     fn run(
         &self,
-        hidden: Tensor<B, 3>,
-        valid: Option<Tensor<B, 2, Bool>>,
-        state: &Mamba2State<B>,
-        mode: Mamba2Mode,
-        tail: &ConvolutionTail,
-        snapshots: bool,
+        segment: Segment<'_, B>,
+        hooks: Option<(RecurrencePoints, &mut Hooks<'_, B>)>,
     ) -> Result<ScanRun<B>> {
+        let Segment {
+            hidden,
+            valid,
+            state,
+            modes,
+            tail,
+            snapshots,
+        } = segment;
         let [batch, sequence, _] = hidden.dims();
         let hidden_dtype = hidden.dtype();
         let device = hidden.device();
@@ -883,39 +1061,60 @@ impl<B: Backend> Mamba2<B> {
             self.state_size,
         ]);
 
-        let dt = zero_invalid(
-            discretization_steps(dt, self.dt_bias.val(), self.time_step_clamp.for_mode(mode)),
-            invalid.as_ref(),
-        );
-        let a = -self.a_log.val().cast(DType::F32).exp();
-        let (scan, recurrent, matrices) = match mode {
-            Mamba2Mode::Recurrent => recurrent_scan(
-                x,
-                b,
-                c,
-                dt,
-                a,
-                self.d.val(),
-                state.recurrent.clone(),
-                snapshots,
-            )?,
-            Mamba2Mode::ChunkedPrefill => {
-                let (scan, recurrent) = chunked_scan(
-                    x,
-                    b,
-                    c,
-                    dt,
-                    a,
-                    self.d.val().cast(DType::F32),
-                    state.recurrent.clone().cast(DType::F32),
-                    self.chunk_size,
-                )?;
-                (scan, recurrent, None)
-            }
-        };
-        let scan = scan.reshape([batch, sequence, intermediate]);
-        let normalized = self.norm.forward(scan, gate)?;
-        let output = operations::linear(normalized.cast(hidden_dtype), &self.out_proj)?;
+        let steps = modes.groups.iter().map(|(mode, rows)| {
+            let limits = self.time_step_clamp.for_mode(*mode);
+            discretization_steps(pick(rows, &dt), self.dt_bias.val(), limits)
+        });
+        let dt = zero_invalid(modes.join(steps.collect()), invalid.as_ref());
+        let rates = -self.a_log.val().cast(DType::F32).exp();
+
+        let mut hooks =
+            hooks.map(|(points, hooks)| RecurrenceHooks::new(points, valid, device, hooks));
+        let x = show_recurrence(&mut hooks, RecurrencePoints::value, x)?;
+        let b = show_recurrence(&mut hooks, RecurrencePoints::write, b)?;
+        let c = show_recurrence(&mut hooks, RecurrencePoints::read, c)?;
+        let dt = show_recurrence(&mut hooks, RecurrencePoints::time_step, dt)?;
+        let decay = StepDecay::Rates(rates).show(&dt, &mut hooks)?;
+
+        let mut scans = Vec::with_capacity(modes.groups.len());
+        let mut terminal = Vec::with_capacity(modes.groups.len());
+        let mut matrices = None;
+        for (mode, rows) in &modes.groups {
+            let (x, b, c) = (pick(rows, &x), pick(rows, &b), pick(rows, &c));
+            let (dt, decay) = (pick(rows, &dt), decay.pick(rows));
+            let initial = pick(rows, &state.recurrent);
+            let (scan, recurrent) = match mode {
+                Mamba2Mode::Recurrent => {
+                    let (scan, recurrent, recorded) =
+                        recurrent_scan(x, b, c, dt, decay, self.d.val(), initial, snapshots)?;
+                    matrices = recorded;
+                    (scan, recurrent)
+                }
+                Mamba2Mode::ChunkedPrefill => {
+                    let skip = self.d.val().cast(DType::F32);
+                    let initial = initial.cast(DType::F32);
+                    chunked_scan(x, b, c, dt, decay, skip, initial, self.chunk_size)?
+                }
+            };
+            scans.push(scan);
+            terminal.push(recurrent.cast(recurrent_dtype));
+        }
+        let scans = modes.show_scans(&mut hooks, scans)?;
+        let gate = activation::silu(gate.cast(DType::F32)).reshape([
+            batch,
+            sequence,
+            self.num_heads,
+            self.head_dim,
+        ]);
+        let gate = show_recurrence(&mut hooks, RecurrencePoints::output_gate, gate)?;
+        let gate = gate.reshape([batch, sequence, intermediate]);
+        let normalized = modes.groups.iter().zip(scans).map(|((_, rows), scan)| {
+            let scan = scan.flatten(2, 3);
+            let normalized = self.norm.forward_activated(scan, pick(rows, &gate))?;
+            Ok(normalized.cast(hidden_dtype))
+        });
+        let normalized = modes.join(normalized.collect::<Result<_>>()?);
+        let output = operations::linear(normalized, &self.out_proj)?;
         let width = self.convolution_kernel - 1;
         let snapshots = match matrices {
             Some(recurrent) => Some(Mamba2Snapshots {
@@ -927,7 +1126,7 @@ impl<B: Backend> Mamba2<B> {
         Ok(ScanRun {
             output,
             state: Mamba2State {
-                recurrent: recurrent.cast(recurrent_dtype),
+                recurrent: modes.join(terminal),
                 convolution: tail.select(joined, sequence, width)?,
             },
             snapshots,
@@ -988,6 +1187,22 @@ pub struct Mamba2Snapshots<B: Backend> {
     pub recurrent: Tensor<B, 5>,
     /// Convolution histories `[batch, tokens, channels, K - 1]`.
     pub convolution: Tensor<B, 4>,
+}
+
+/// One mixer pass: the tokens, the state before them, and how to run them.
+struct Segment<'a, B: Backend> {
+    /// Residual states `[batch, sequence, hidden_size]`.
+    hidden: Tensor<B, 3>,
+    /// Which `[batch, sequence]` columns hold a token; `None` when all do.
+    valid: Option<Tensor<B, 2, Bool>>,
+    /// State before the first token.
+    state: &'a Mamba2State<B>,
+    /// Execution mode of every row.
+    modes: RowModes<B>,
+    /// Which `K - 1` convolution inputs become the next history.
+    tail: ConvolutionTail,
+    /// Whether to record the state after every token, which only recurrent rows can.
+    snapshots: bool,
 }
 
 /// Output, terminal state, and optional per-token snapshots of one mixer pass.
@@ -1133,6 +1348,146 @@ fn mode_groups(rows: &[Mamba2Row]) -> RowGroups {
     RowGroups { groups, restore }
 }
 
+/// The rows of one pass by execution mode, and the way back to batch order.
+struct RowModes<B: Backend> {
+    /// The modes in use, each with its `[rows]` in the batch; `None` stands for all rows.
+    groups: Vec<(Mamba2Mode, RowSelector<B>)>,
+    /// Position of every batch row in the concatenated groups; `None` for a single group.
+    restore: RowSelector<B>,
+}
+
+/// Batch rows to select, or `None` for all of them in their order.
+type RowSelector<B> = Option<Tensor<B, 1, Int>>;
+
+/// Returns the selected rows of a batch-major tensor.
+fn pick<B: Backend, const D: usize>(rows: &RowSelector<B>, tensor: &Tensor<B, D>) -> Tensor<B, D> {
+    match rows {
+        Some(rows) => tensor.clone().select(0, rows.clone()),
+        None => tensor.clone(),
+    }
+}
+
+impl<B: Backend> RowModes<B> {
+    /// Runs every row in `mode`.
+    fn uniform(mode: Mamba2Mode) -> Self {
+        Self {
+            groups: vec![(mode, None)],
+            restore: None,
+        }
+    }
+
+    /// Uploads the row indices of `groups`; a single group needs none.
+    ///
+    /// # Errors
+    ///
+    /// Returns a configuration error for a row beyond the signed index range.
+    fn new(groups: RowGroups, device: &B::Device) -> Result<Self> {
+        let RowGroups { groups, restore } = groups;
+        if let [(mode, _)] = groups.as_slice() {
+            return Ok(Self::uniform(*mode));
+        }
+        let groups = groups
+            .into_iter()
+            .map(|(mode, members)| Ok((mode, Some(row_selector::<B>(&members, device)?))))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            groups,
+            restore: Some(row_selector::<B>(&restore, device)?),
+        })
+    }
+
+    /// Joins one batch-major tensor per group, all of one dtype, in batch order.
+    fn join<const D: usize>(&self, mut parts: Vec<Tensor<B, D>>) -> Tensor<B, D> {
+        if parts.len() == 1 {
+            // The only group is the batch; `cat` would copy it.
+            return parts.swap_remove(0);
+        }
+        pick(&self.restore, &Tensor::cat(parts, 0))
+    }
+
+    /// Shows what the heads of all rows read, one `[rows, token, head, channel]` scan per
+    /// group, and returns the scans to carry on with.
+    ///
+    /// The scans round to different dtypes in the two modes. F32 holds the values of both, so
+    /// a captured output has one dtype whatever the mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Hooks::apply`].
+    fn show_scans(
+        &self,
+        hooks: &mut Option<RecurrenceHooks<'_, '_, B>>,
+        scans: Vec<Tensor<B, 4>>,
+    ) -> Result<Vec<Tensor<B, 4>>> {
+        let (Some(hooks), Some(first)) = (hooks, scans.first()) else {
+            return Ok(scans);
+        };
+        let mut shape = first.dims();
+        shape[0] = scans.iter().map(|scan| scan.dims()[0]).sum();
+        let point = hooks.points().head_output();
+        let edited = hooks.show_derived(point, shape, DType::F32, || {
+            let shown = scans.iter().map(|scan| scan.clone().cast(DType::F32));
+            self.join(shown.collect())
+        })?;
+        let Some(edited) = edited else {
+            return Ok(scans);
+        };
+        let groups = self.groups.iter().zip(scans);
+        Ok(groups
+            .map(|((_, rows), scan)| pick(rows, &edited).cast(scan.dtype()))
+            .collect())
+    }
+}
+
+/// Where the scans take the decay of every token from.
+#[derive(Clone, Debug)]
+pub(crate) enum StepDecay<B: Backend> {
+    /// From the step: `exp(dt_t A)`.
+    Rates(
+        /// Continuous-time rates `A < 0`, `[heads]` in F32.
+        Tensor<B, 1>,
+    ),
+    /// From an experiment, whatever the step is.
+    Factors(
+        /// Factors `[batch, sequence, heads]` in F32, one at padding.
+        Tensor<B, 3>,
+    ),
+}
+
+impl<B: Backend> StepDecay<B> {
+    /// Shows the decays that follow from the `[batch, sequence, heads]` steps to the hooks, if
+    /// there are any, and returns where to take them from after any edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Hooks::apply`].
+    fn show(
+        self,
+        steps: &Tensor<B, 3>,
+        hooks: &mut Option<RecurrenceHooks<'_, '_, B>>,
+    ) -> Result<Self> {
+        let (Some(hooks), Self::Rates(rates)) = (hooks, &self) else {
+            return Ok(self);
+        };
+        let point = hooks.points().decay();
+        let edited = hooks.show_derived(point, steps.dims(), DType::F32, || {
+            (steps.clone().cast(DType::F32) * rates.clone().unsqueeze::<3>()).exp()
+        })?;
+        Ok(match edited {
+            Some(factors) => Self::Factors(hooks.fill_padding(factors, 1.0)),
+            None => self,
+        })
+    }
+
+    /// Restricts the decays to the selected batch rows.
+    fn pick(&self, rows: &RowSelector<B>) -> Self {
+        match self {
+            Self::Rates(rates) => Self::Rates(rates.clone()),
+            Self::Factors(factors) => Self::Factors(pick(rows, factors)),
+        }
+    }
+}
+
 /// Applies the learned discretization bias, the positive-step transform, and the clamp.
 ///
 /// The reference adds `dt_bias` and evaluates `softplus` while `dt` still has
@@ -1199,7 +1554,7 @@ fn heads_from_groups<B: Backend>(grouped: Tensor<B, 3>, heads: usize) -> Tensor<
 /// Executes the reference single-token selective-state update for every token.
 ///
 /// Inputs are `x [b, t, h, p]`, group-shared `b/c [b, t, g, n]`, `dt [b, t, h]`,
-/// F32 `a [h]`, `d [h]`, and state `[b, h, p, n]`. The decay and the
+/// the decay of every token, `d [h]`, and state `[b, h, p, n]`. The decay and the
 /// accumulated state are F32. The input-dependent update is formed as
 /// `(dt * B) * x` in the activation dtype, matching the reference's two
 /// rounding points, before promotion into the state addition. For the output,
@@ -1223,13 +1578,23 @@ pub(crate) fn recurrent_scan<B: Backend>(
     b: Tensor<B, 4>,
     c: Tensor<B, 4>,
     dt: Tensor<B, 3>,
-    a: Tensor<B, 1>,
+    decay: StepDecay<B>,
     d: Tensor<B, 1>,
     state: Tensor<B, 4>,
     collect: bool,
 ) -> Result<(Tensor<B, 4>, Tensor<B, 4>, Option<Tensor<B, 5>>)> {
     let outer_product_as_matmul = operations::is_inference_flex::<B>(&x.device());
-    recurrent_scan_with(x, b, c, dt, a, d, state, collect, outer_product_as_matmul)
+    recurrent_scan_with(
+        x,
+        b,
+        c,
+        dt,
+        decay,
+        d,
+        state,
+        collect,
+        outer_product_as_matmul,
+    )
 }
 
 /// [`recurrent_scan`] with an explicit choice of [`input_update`] form.
@@ -1242,7 +1607,7 @@ fn recurrent_scan_with<B: Backend>(
     b: Tensor<B, 4>,
     c: Tensor<B, 4>,
     dt: Tensor<B, 3>,
-    a: Tensor<B, 1>,
+    decay: StepDecay<B>,
     d: Tensor<B, 1>,
     state: Tensor<B, 4>,
     collect: bool,
@@ -1255,16 +1620,19 @@ fn recurrent_scan_with<B: Backend>(
     let mut state = state.cast(DType::F32);
     let mut outputs = Vec::with_capacity(sequence);
     let mut snapshots = Vec::with_capacity(if collect { sequence } else { 0 });
-    let a = a.reshape([1, heads]);
     let d = d.cast(activation_dtype).reshape([1, heads, 1]);
     for token in 0..sequence {
         let x_t = x.clone().narrow(1, token, 1).squeeze_dim::<3>(1);
         let b_t = heads_from_groups(b.clone().narrow(1, token, 1).squeeze_dim::<3>(1), heads);
         let c_t = heads_from_groups(c.clone().narrow(1, token, 1).squeeze_dim::<3>(1), heads);
         let dt_t = dt.clone().narrow(1, token, 1).squeeze_dim::<2>(1);
-        let decay = (dt_t.clone().cast(DType::F32) * a.clone())
-            .exp()
-            .reshape([batch, heads, 1, 1]);
+        let decay = match &decay {
+            StepDecay::Rates(a) => {
+                (dt_t.clone().cast(DType::F32) * a.clone().reshape([1, heads])).exp()
+            }
+            StepDecay::Factors(factors) => factors.clone().narrow(1, token, 1).squeeze_dim::<2>(1),
+        }
+        .reshape([batch, heads, 1, 1]);
         let update = input_update(dt_t, b_t, x_t.clone(), outer_product_as_matmul);
         let next_state = state * decay + update.cast(DType::F32);
 
@@ -1361,7 +1729,7 @@ pub(crate) const SCAN_BLOCK_ELEMENTS: usize = 1 << 24;
 /// Executes the SSD scan over blocks of chunks, carrying only terminal state between blocks.
 ///
 /// Inputs are `x [b, t, h, p]`, group-shared `b/c [b, t, g, n]`, `dt [b, t, h]`,
-/// F32 `a [h]`, F32 `d [h]`, and the F32 initial state `[b, h, p, n]`.
+/// the decay of every token, F32 `d [h]`, and the F32 initial state `[b, h, p, n]`.
 /// Returns F32 outputs `[b, t, h, p]` and the F32 terminal state. Chunk
 /// boundaries are at multiples of `chunk_size` from the segment start, as in
 /// the reference; see [`scan_block`] for the per-block algebra.
@@ -1371,12 +1739,22 @@ pub(crate) fn chunked_scan<B: Backend>(
     b: Tensor<B, 4>,
     c: Tensor<B, 4>,
     dt: Tensor<B, 3>,
-    a: Tensor<B, 1>,
+    decay: StepDecay<B>,
     d: Tensor<B, 1>,
     state: Tensor<B, 4>,
     chunk_size: usize,
 ) -> Result<(Tensor<B, 4>, Tensor<B, 4>)> {
-    chunked_scan_with_budget(x, b, c, dt, a, d, state, chunk_size, SCAN_BLOCK_ELEMENTS)
+    chunked_scan_with_budget(
+        x,
+        b,
+        c,
+        dt,
+        decay,
+        d,
+        state,
+        chunk_size,
+        SCAN_BLOCK_ELEMENTS,
+    )
 }
 
 /// [`chunked_scan`] with an explicit per-block score-plane budget.
@@ -1386,7 +1764,7 @@ pub(crate) fn chunked_scan_with_budget<B: Backend>(
     b: Tensor<B, 4>,
     c: Tensor<B, 4>,
     dt: Tensor<B, 3>,
-    a: Tensor<B, 1>,
+    decay: StepDecay<B>,
     d: Tensor<B, 1>,
     mut state: Tensor<B, 4>,
     chunk_size: usize,
@@ -1408,7 +1786,10 @@ pub(crate) fn chunked_scan_with_budget<B: Backend>(
     let dt = dt.cast(DType::F32).swap_dims(1, 2);
     let b = b.cast(DType::F32).swap_dims(1, 2);
     let c = c.cast(DType::F32).swap_dims(1, 2);
-    let a = a.reshape([1, heads, 1, 1]);
+    let decay = match decay {
+        StepDecay::Rates(a) => StepDecay::Rates(a),
+        StepDecay::Factors(factors) => StepDecay::Factors(factors.swap_dims(1, 2)),
+    };
     let d = d.reshape([1, heads, 1, 1]);
     let chunks = ceil_div_usize(sequence, chunk_size);
     // `clamp(budget / plane, 1, chunks)` chunks per block, by the verified planners.
@@ -1423,21 +1804,30 @@ pub(crate) fn chunked_scan_with_budget<B: Backend>(
         padding,
     } in blocks
     {
+        // One number per head and token, `[b, h, c, l]`.
+        let per_step = |numbers: &Tensor<B, 3>, fill: f64| {
+            let numbers = trailing_unit_axis(numbers.clone().narrow(2, start, width));
+            pad_time(numbers, padding, fill).reshape([batch, heads, count, chunk_size])
+        };
+        let dt = per_step(&dt, 0.0);
+        let decay = match &decay {
+            StepDecay::Rates(a) => {
+                Decay::Logarithm(dt.clone() * a.clone().reshape([1, heads, 1, 1]))
+            }
+            StepDecay::Factors(factors) => Decay::Factor(per_step(factors, 1.0)),
+        };
         let operands = BlockOperands {
-            x: pad_time(x.clone().narrow(2, start, width), padding)
+            x: pad_time(x.clone().narrow(2, start, width), padding, 0.0)
                 .reshape([batch, heads, count, chunk_size, head_dim]),
-            dt: pad_time(
-                dt.clone().narrow(2, start, width).unsqueeze_dim::<4>(3),
-                padding,
-            )
-            .reshape([batch, heads, count, chunk_size]),
-            b: pad_time(b.clone().narrow(2, start, width), padding)
+            dt,
+            decay,
+            b: pad_time(b.clone().narrow(2, start, width), padding, 0.0)
                 .reshape([batch, groups, count, chunk_size, state_size]),
-            c: pad_time(c.clone().narrow(2, start, width), padding)
+            c: pad_time(c.clone().narrow(2, start, width), padding, 0.0)
                 .reshape([batch, groups, count, chunk_size, state_size]),
         };
         let x_block = operands.x.clone();
-        let (output, next) = scan_block(operands, a.clone(), state, &masks)?;
+        let (output, next) = scan_block(operands, state, &masks)?;
         // `width + padding == count * chunk_size`, the block's padded length.
         let output = (output + x_block * d.clone().unsqueeze_dim::<5>(4))
             .reshape([batch, heads, width + padding, head_dim])
@@ -1448,20 +1838,22 @@ pub(crate) fn chunked_scan_with_budget<B: Backend>(
     Ok((Tensor::cat(outputs, 2).swap_dims(1, 2), state))
 }
 
-/// Appends `padding` zero steps along the time axis (dimension 2) of a head- or group-major tensor.
+/// Appends `padding` steps of `fill` along the time axis, dimension 2 of a head- or
+/// group-major tensor.
 ///
-/// Zero `x`, `B`, `C`, and `dt` are exact identity transitions: they leave the
-/// state unchanged and their outputs are discarded.
-fn pad_time<B: Backend>(tensor: Tensor<B, 4>, padding: usize) -> Tensor<B, 4> {
+/// Zero `x`, `B`, `C`, and `dt`, and a decay factor of one, are exact identity
+/// transitions: they leave the state unchanged and their outputs are discarded.
+fn pad_time<B: Backend>(tensor: Tensor<B, 4>, padding: usize, fill: f64) -> Tensor<B, 4> {
     if padding == 0 {
         return tensor;
     }
     let [batch, heads, _, width] = tensor.dims();
-    let zeros = Tensor::zeros(
+    let steps = Tensor::full(
         [batch, heads, padding, width],
+        fill,
         (&tensor.device(), tensor.dtype()),
     );
-    Tensor::cat(vec![tensor, zeros], 2)
+    Tensor::cat(vec![tensor, steps], 2)
 }
 
 /// One block of `c` whole chunks of width `l`, head- or group-major, in F32.
@@ -1470,6 +1862,8 @@ struct BlockOperands<B: Backend> {
     x: Tensor<B, 5>,
     /// Discretization steps `[b, h, c, l]`.
     dt: Tensor<B, 4>,
+    /// Decays `[b, h, c, l]`.
+    decay: Decay<B, 4>,
     /// Group-shared input projections `[b, g, c, l, n]`.
     b: Tensor<B, 5>,
     /// Group-shared output projections `[b, g, c, l, n]`.
@@ -1495,18 +1889,20 @@ struct BlockOperands<B: Backend> {
 /// them across the heads of their group instead of copying them per head.
 fn scan_block<B: Backend>(
     operands: BlockOperands<B>,
-    a: Tensor<B, 4>,
     initial: Tensor<B, 4>,
     masks: &SegmentMasks<B>,
 ) -> Result<(Tensor<B, 5>, Tensor<B, 4>)> {
-    let BlockOperands { x, dt, b, c } = operands;
+    let BlockOperands { x, dt, decay, b, c } = operands;
     let [batch, heads, chunks, width, head_dim] = x.dims();
     let [_, groups, _, _, state_size] = b.dims();
     // `chunked_scan_with_budget` checked that the groups split the heads.
     let per_group = heads_per_group(heads, groups);
-    let log_decay = dt.clone() * a;
-    let cumulative = log_decay.clone().cumsum(3);
-    let transitions = masks.transitions(log_decay);
+    let BlockDecays {
+        transitions,
+        from_start,
+        to_end,
+        carry,
+    } = BlockDecays::new(decay, masks);
     // C_t · B_s for every target/source pair, once per group: [b, g, c, l, l].
     let content = c.clone().matmul(b.clone().swap_dims(3, 4));
     let weighted = (transitions.reshape([batch, groups, per_group, chunks, width, width])
@@ -1516,8 +1912,6 @@ fn scan_block<B: Backend>(
     let diagonal = weighted.matmul(input.clone());
 
     // Chunk-local states from zero: [b, h, c, p, n].
-    let totals = cumulative.clone().narrow(3, width - 1, 1);
-    let to_end = (totals.clone() - cumulative.clone()).exp();
     let local = (input * to_end.unsqueeze_dim::<5>(4))
         .reshape([batch, groups, per_group, chunks, width, head_dim])
         .swap_dims(4, 5)
@@ -1525,17 +1919,6 @@ fn scan_block<B: Backend>(
         .reshape([batch, heads, chunks, head_dim * state_size]);
 
     // Chunk-entry states from the segmented chunk decays: [b, h, c + 1, p * n].
-    let chunk_decay = Tensor::cat(
-        vec![
-            Tensor::zeros([batch, heads, 1], (&totals.device(), DType::F32)),
-            totals.reshape([batch, heads, chunks]),
-        ],
-        2,
-    )
-    .reshape([batch, heads, 1, chunks + 1]);
-    let carry = SegmentMasks::new(chunks + 1, &chunk_decay.device())
-        .transitions(chunk_decay)
-        .reshape([batch, heads, chunks + 1, chunks + 1]);
     let states = carry.matmul(Tensor::cat(
         vec![
             initial.reshape([batch, heads, 1, head_dim * state_size]),
@@ -1556,8 +1939,76 @@ fn scan_block<B: Backend>(
         .matmul(c.swap_dims(3, 4).unsqueeze_dim::<6>(2))
         .reshape([batch, heads, chunks, head_dim, width])
         .swap_dims(3, 4)
-        * cumulative.exp().unsqueeze_dim::<5>(4);
+        * from_start.unsqueeze_dim::<5>(4);
     Ok((diagonal + off_diagonal, terminal))
+}
+
+/// What the tokens of every chunk leave of the state, in the forms that [`scan_block`] reads.
+///
+/// `cum_t` is the sum of `ld = dt A` from the start of the chunk to token `t`, and `D` its last
+/// entry.
+struct BlockDecays<B: Backend> {
+    /// `L[t, s]`: from token `s` to token `t` of a chunk, `[b, h, c, l, l]`.
+    transitions: Tensor<B, 5>,
+    /// `exp(cum_t)`: from before the chunk to token `t`, `[b, h, c, l]`.
+    from_start: Tensor<B, 4>,
+    /// `exp(D - cum_t)`: from token `t` to the end of the chunk, `[b, h, c, l]`.
+    to_end: Tensor<B, 4>,
+    /// The same as `transitions` for whole chunks behind the block's initial state,
+    /// `[b, h, c + 1, c + 1]`.
+    carry: Tensor<B, 4>,
+}
+
+impl<B: Backend> BlockDecays<B> {
+    /// Joins the `[b, h, c, l]` decays of consecutive tokens.
+    ///
+    /// Logarithms are added and factors, which an experiment set, multiplied. `masks` belong to
+    /// the chunk width `l`.
+    fn new(decay: Decay<B, 4>, masks: &SegmentMasks<B>) -> Self {
+        match decay {
+            Decay::Logarithm(log_decay) => {
+                let last = log_decay.dims()[3] - 1;
+                let cumulative = log_decay.clone().cumsum(3);
+                let totals = cumulative.clone().narrow(3, last, 1);
+                let chunks = behind_initial_state(totals.clone(), 0.0);
+                let carry = SegmentMasks::new(chunks.dims()[3], &chunks.device());
+                Self {
+                    transitions: masks.transitions(log_decay),
+                    from_start: cumulative.clone().exp(),
+                    to_end: (totals - cumulative).exp(),
+                    carry: carry.transitions(chunks).squeeze_dim(2),
+                }
+            }
+            Decay::Factor(factor) => {
+                let last = factor.dims()[3] - 1;
+                let products = ChunkProducts::new(factor);
+                let totals = products.from_start.clone().narrow(3, last, 1);
+                Self {
+                    transitions: products.between,
+                    from_start: products.from_start,
+                    to_end: products.to_end,
+                    carry: segment_products(behind_initial_state(totals, 1.0)).squeeze_dim(2),
+                }
+            }
+        }
+    }
+}
+
+/// Lines up the decays of whole chunks, `[b, h, c, 1]`, as the steps `[b, h, 1, c + 1]` of one
+/// sequence.
+///
+/// Its first step is `identity`: the initial state of the block stands where the first chunk's
+/// local state would stand, and nothing decays before it.
+fn behind_initial_state<B: Backend>(totals: Tensor<B, 4>, identity: f64) -> Tensor<B, 4> {
+    let [batch, heads, chunks, _] = totals.dims();
+    let place = (&totals.device(), totals.dtype());
+    let first = Tensor::full([batch, heads, 1], identity, place);
+    Tensor::cat(vec![first, totals.reshape([batch, heads, chunks])], 2).reshape([
+        batch,
+        heads,
+        1,
+        chunks + 1,
+    ])
 }
 
 /// Triangular tables for stable segmented sums over one chunk width, built once per scan.
@@ -1658,6 +2109,9 @@ impl<B: Backend> SegmentMasks<B> {
             .reshape(shape)
     }
 }
+
+#[cfg(test)]
+mod hooks_tests;
 
 #[cfg(test)]
 #[path = "mamba2_tests.rs"]
