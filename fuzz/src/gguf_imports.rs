@@ -30,7 +30,7 @@ use burn::{
 use serde_json::Value;
 use transformers::{
     AutoCausalLm, AutoLoadOptions, CausalLmInput, EncodeOptions, ForwardOptions, LocalTokenizer,
-    checkpoint::{ArtifactLimits, gguf::GgufModel},
+    checkpoint::{ArtifactLimits, DTypePolicy, LoadOptions, TensorDType, gguf::GgufModel},
 };
 
 use crate::{
@@ -372,10 +372,16 @@ enum Outcome {
     Computed,
 }
 
-/// Loads a model and runs it on a few tokens.
+/// Loads a model in F32, because Gemma 3 refuses F16, and runs it on a few tokens.
 fn run_model(path: &Path, tensors: u64) -> transformers::Result<()> {
     let device = Default::default();
-    let options = AutoLoadOptions::default();
+    let options = AutoLoadOptions {
+        checkpoint: LoadOptions {
+            dtype_policy: DTypePolicy::Cast(TensorDType::F32),
+            ..LoadOptions::default()
+        },
+        ..AutoLoadOptions::default()
+    };
     let loaded = AutoCausalLm::<Flex>::load_local(path, &options, &device)?;
     let record = loaded.load_report().gguf.as_ref().expect("a GGUF origin");
     let used: u64 = record.storage.iter().map(|storage| storage.tensors).sum();

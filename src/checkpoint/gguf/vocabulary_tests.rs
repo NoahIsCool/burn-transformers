@@ -160,9 +160,10 @@ fn some_ends_belong_to_the_answer() {
     assert_eq!(ends(&["</s>", "x"]), [0]);
 }
 
-/// What only the tokenizer reads.
 #[cfg(feature = "tokenizers")]
 mod tokenizer {
+    //! What only the tokenizer reads.
+
     use super::*;
 
     /// Every token needs a known type.

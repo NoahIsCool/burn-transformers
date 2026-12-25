@@ -24,10 +24,20 @@ pub(crate) const SCALAR_BYTES: [usize; 13] = [1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8
 /// A metadata value as a file stores it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Stored {
-    /// Number of the type and the bytes of a scalar or a string.
-    One(u32, Vec<u8>),
-    /// Number of the element type and the bytes of every element.
-    Many(u32, Vec<Vec<u8>>),
+    /// A scalar or a string.
+    One(
+        /// Number of the type.
+        u32,
+        /// Bytes of the value.
+        Vec<u8>,
+    ),
+    /// An array.
+    Many(
+        /// Number of the element type.
+        u32,
+        /// Bytes of every element.
+        Vec<Vec<u8>>,
+    ),
 }
 
 impl Stored {
