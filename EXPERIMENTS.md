@@ -911,9 +911,10 @@ hooks.edit(mamba.time_step().token(3), |step| step.zeros_like());
 | `decay = 0` | Everything before the token is gone from the state. |
 | both `write_strength = 0` and `decay = 1`; in Mamba-2 `time_step = 0` | The state passes the token as if it was not there. |
 
-A short causal convolution runs before the recurrence, and these points lie behind
-it. A token that an edit keeps out of the state still reaches the next few tokens
-through that convolution.
+A short causal convolution runs before the recurrence. Queries, keys, values, writes,
+and reads lie behind it; the decay, the write strength, the time step, and the output
+gate depend on their own token alone. A token that an edit keeps out of the state still
+reaches the next few tokens through that convolution.
 
 The points look the same whether the mixer runs token by token or in chunks. Padding
 reads zero at all of them and takes no edit. Capturing them changes no bit of the

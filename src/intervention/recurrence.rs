@@ -37,8 +37,10 @@
 //! DeltaNet later tokens also correct what they find under their key.
 //!
 //! The state is not the only way from one token to the next. A causal convolution before the
-//! recurrence mixes each token with the last few ones, and these points lie behind it. An edit
-//! that cuts the state at a token leaves the convolution in place.
+//! recurrence mixes each token with the last few ones. The queries, keys, values, writes, and
+//! reads lie behind it, while the decay, the write strength, the time step, and the output gate
+//! depend on their own token alone. An edit that cuts the state at a token leaves the
+//! convolution in place.
 //!
 //! # Edits
 //!

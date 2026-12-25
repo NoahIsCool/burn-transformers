@@ -397,7 +397,9 @@ number if that exceeds one.
 In F32, Qwen3-30B-A3B takes 122 GB and DeepSeek-V2-Lite 63 GB. Their tests accept a
 folder with only the first layers: a copy of `config.json` with a smaller
 `num_hidden_layers`, and one `model.safetensors` without the tensors of the other
-layers. On December 24, 2026, on x86-64 Linux, the largest deviations were:
+layers. On December 24, 2026, on x86-64 Linux, at commit `2ea2b3be` of the branch
+that added these points, with the revisions pinned in
+[ARCHITECTURES.md](ARCHITECTURES.md), the largest deviations were:
 
 | Checkpoint | Layers compared | Points | Largest deviation |
 | --- | --- | --- | --- |

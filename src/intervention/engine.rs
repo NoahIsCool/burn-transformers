@@ -296,7 +296,9 @@ impl<'a, B: Backend> Hooks<'a, B> {
     /// query to keys that it may not attend to. In a generation it equals that of
     /// one stateless pass.
     ///
-    /// On a backend without gradients this is [`Self::capture`].
+    /// The model treats the point as edited, also on a backend without gradients. It then
+    /// may take another numerical path than with [`Self::capture`], which can change the
+    /// last bits of its output.
     pub fn capture_with_grad<const D: usize>(
         &mut self,
         selection: impl Into<Selection<D>>,

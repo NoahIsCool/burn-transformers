@@ -172,6 +172,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `write_strength`, `head_output`, and `output_gate`. Qwen3.5, Nemotron-H, and
   composed models emit them. Every way to run `GatedDeltaNet` and `Mamba2` has a
   variant with hooks, stateful calls, ragged rows, and snapshots included.
+  `Mamba2::forward_rows` now projects all rows at once, so one-token passes that mix
+  modes can round differently than before.
 - `Hooks::apply_read_only` emits a derived point that takes no edits,
   `PointInfo::is_read_only` tells such points of a catalog apart, and
   `Hooks::is_edited` tells a kernel whether an activation may come back changed.
