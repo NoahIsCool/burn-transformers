@@ -18,7 +18,11 @@
 //! - a provenance shard key is canonical: every component is nonempty and
 //!   neither `.` nor `..` ([`canonical_components`]), and a digest is exactly 64
 //!   lowercase hexadecimal characters ([`is_lowercase_sha256`]); digests are
-//!   spelled that way by [`spell_lower_hex`].
+//!   spelled that way by [`spell_lower_hex`];
+//! - the key of an entry in a quantized artifact is nonempty, not the artifact's own
+//!   reserved key, and at most as long as the session allows
+//!   ([`tensor_name_violation`]); names are ordered by their bytes, as `String` orders
+//!   them ([`comes_before`]).
 //!
 //! The module has no crate, Burn, or allocator dependencies so that Verus can
 //! check it in place through `verus/checkpoint.rs`. Callers keep the
@@ -129,6 +133,69 @@ pub open spec fn canonical_decimal(digits: Seq<u8>) -> bool {
 /// Specification: every byte of `bytes[start..end]` is `value`.
 pub open spec fn all_equal(bytes: Seq<u8>, start: int, end: int, value: u8) -> bool {
     forall|i: int| start <= i < end ==> #[trigger] bytes[i] == value
+}
+
+/// Specification: `bytes` is `prefix` followed by any bytes.
+pub open spec fn begins_with(bytes: Seq<u8>, prefix: Seq<u8>) -> bool {
+    prefix.len() <= bytes.len() && bytes.subrange(0, prefix.len() as int) == prefix
+}
+
+/// Specification: byte `at` decides that `first` comes before `second`.
+///
+/// All bytes before it agree, and there `first` ends or has the smaller byte.
+pub open spec fn decided_at(first: Seq<u8>, second: Seq<u8>, at: int) -> bool {
+    &&& 0 <= at <= first.len()
+    &&& at < second.len()
+    &&& forall|i: int| 0 <= i < at ==> #[trigger] first[i] == second[i]
+    &&& (at == first.len() || first[at] < second[at])
+}
+
+/// Specification: `first` comes before `second` in the byte order of `str` and `[u8]`.
+pub open spec fn precedes(first: Seq<u8>, second: Seq<u8>) -> bool {
+    exists|at: int| #[trigger] decided_at(first, second, at)
+}
+
+/// Byte order never holds both ways, and never between equal strings.
+pub proof fn lemma_byte_order_is_strict(first: Seq<u8>, second: Seq<u8>)
+    requires
+        precedes(first, second),
+    ensures
+        !precedes(second, first),
+        first != second,
+{
+    let at = choose|at: int| #[trigger] decided_at(first, second, at);
+    assert forall|other: int| !#[trigger] decided_at(second, first, other) by {
+        if decided_at(second, first, other) {
+            if at < other {
+                assert(second[at] == first[at]);
+            } else if other < at {
+                assert(first[other] == second[other]);
+            }
+        }
+    }
+}
+
+/// Byte order is transitive.
+pub proof fn lemma_byte_order_is_transitive(first: Seq<u8>, second: Seq<u8>, third: Seq<u8>)
+    requires
+        precedes(first, second),
+        precedes(second, third),
+    ensures
+        precedes(first, third),
+{
+    let left = choose|at: int| #[trigger] decided_at(first, second, at);
+    let right = choose|at: int| #[trigger] decided_at(second, third, at);
+    let at = if left <= right { left } else { right };
+    assert forall|i: int| 0 <= i < at implies #[trigger] first[i] == third[i] by {
+        assert(first[i] == second[i]);
+        assert(second[i] == third[i]);
+    }
+    if right < left {
+        assert(first[right] == second[right]);
+    } else if left < right {
+        assert(second[left] == third[left]);
+    }
+    assert(decided_at(first, third, at));
 }
 
 /// Specification: every byte of `bytes[start..end]` is an ASCII digit.
@@ -559,6 +626,119 @@ pub(crate) fn decimal_layer_between(name: &[u8], prefix: &[u8], suffix: &[u8]) -
         }
     }
     end - start == 1 || name[start] != b'0'
+}
+
+/// First reason that a tensor name cannot be the key of an artifact entry.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NameViolation {
+    /// The name is empty.
+    Empty,
+    /// The name is the artifact's own reserved key.
+    Reserved,
+    /// The name has more bytes than the limit.
+    TooLong,
+}
+
+/// Returns the first rule that a tensor name breaks as the key of an artifact entry.
+///
+/// The rules apply in order: nonempty, not the `reserved` key, at most `limit` bytes.
+///
+/// Verified: `None` exactly when all three hold, and otherwise the first that does not.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(violation =>
+    ensures
+        match violation {
+            None => name@.len() > 0 && name@ != reserved@ && name@.len() <= limit,
+            Some(NameViolation::Empty) => name@.len() == 0,
+            Some(NameViolation::Reserved) => name@.len() > 0 && name@ == reserved@,
+            Some(NameViolation::TooLong) => name@.len() > 0 && name@ != reserved@
+                && name@.len() > limit,
+        }
+))]
+pub(crate) fn tensor_name_violation(
+    name: &[u8],
+    reserved: &[u8],
+    limit: usize,
+) -> Option<NameViolation> {
+    if name.is_empty() {
+        return Some(NameViolation::Empty);
+    }
+    if equals(name, reserved) {
+        return Some(NameViolation::Reserved);
+    }
+    if name.len() > limit {
+        return Some(NameViolation::TooLong);
+    }
+    None
+}
+
+/// Returns whether two byte strings are equal.
+///
+/// Verified: true exactly when they are.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(equal =>
+    ensures
+        equal == (first@ == second@),
+))]
+pub(crate) fn equals(first: &[u8], second: &[u8]) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(first@.subrange(0, first@.len() as int) =~= first@);
+    }
+    first.len() == second.len() && equal_at(first, 0, second)
+}
+
+/// Returns whether `bytes` begins with `prefix`, like `str::starts_with`.
+///
+/// Verified: true exactly when `bytes` is at least as long and its first bytes are the
+/// prefix.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(found =>
+    ensures
+        found == begins_with(bytes@, prefix@),
+))]
+pub(crate) fn starts_with(bytes: &[u8], prefix: &[u8]) -> bool {
+    equal_at(bytes, 0, prefix)
+}
+
+/// Returns whether `first` comes before `second` in byte order, like `first < second`.
+///
+/// This is also the order of `str` and `String`, which compare their UTF-8 bytes.
+///
+/// Verified: true exactly when it does; otherwise the two are equal or in the other order.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(before =>
+    ensures
+        before == precedes(first@, second@),
+        !before ==> first@ == second@ || precedes(second@, first@),
+))]
+pub(crate) fn comes_before(first: &[u8], second: &[u8]) -> bool {
+    let mut at = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            at <= first@.len(),
+            at <= second@.len(),
+            forall|i: int| 0 <= i < at ==> #[trigger] first@[i] == second@[i],
+        decreases first@.len() - at,
+    ))]
+    while at < first.len() && at < second.len() && first[at] == second[at] {
+        at += 1;
+    }
+    let before = at < second.len() && (at == first.len() || first[at] < second[at]);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        if before {
+            assert(decided_at(first@, second@, at as int));
+        } else if at < first@.len() {
+            assert(decided_at(second@, first@, at as int));
+            lemma_byte_order_is_strict(second@, first@);
+        } else {
+            assert(first@ =~= second@);
+            assert forall|other: int| !#[trigger] decided_at(first@, second@, other) by {}
+        }
+    }
+    before
 }
 
 /// Returns whether `bytes[offset..offset + expected.len()]` equals `expected`.

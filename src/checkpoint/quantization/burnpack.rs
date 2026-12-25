@@ -23,6 +23,11 @@
 //! compose those source-precision tensors with this independently versioned
 //! packed layout.
 
+mod inventory;
+mod reads;
+mod spool;
+mod totals;
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -49,6 +54,20 @@ use super::{
     staging::{
         BoundBreach, LimitViolation, TensorBreach, admit_tensor, bounded_add, first_limit_violation,
     },
+};
+use crate::checkpoint::lexical::{NameViolation, tensor_name_violation};
+
+use inventory::{KeyFault, key_fault};
+use reads::{
+    AuditOverflow, ByteVectorFault, ManifestVectorFault, OwnedBytesOverflow, PayloadLengthFault,
+    audit_after_read, audit_after_validation, byte_vector_fault, manifest_length, owned_bytes,
+    payload_length, scale_count,
+};
+pub(super) use reads::{BurnpackPayloadReadStats, BurnpackValidationAudit};
+use spool::{LengthMismatch, append_offset, check_append};
+pub use totals::{BurnpackSessionLimits, BurnpackStagingStats};
+use totals::{
+    ShardEstimateFault, entry_estimate, estimate_after_binding, shard_estimate, totals_after_append,
 };
 
 /// Reserved Burnpack U8 tensor containing the quantization manifest JSON.
@@ -119,42 +138,11 @@ const UPSTREAM_MAX_TENSOR_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 /// `tensors` braces) serializes to about 120 bytes; provenance is estimated
 /// separately when it is bound.
 const MANIFEST_BASE_ESTIMATE: u64 = 512;
-/// Pretty-printing indentation added to each line of an entry nested in `tensors`.
-const MANIFEST_ENTRY_INDENT: u64 = 4;
-/// Key indentation, `": "` separator, and trailing `",\n"` around one entry.
-const MANIFEST_ENTRY_FRAMING: u64 = 8;
-/// The v2 `"payload_sha256": "<64 hex digits>"` line bound later, with framing.
-const MANIFEST_DIGEST_LINE: u64 = 96;
 /// Fixed estimated bytes for checkpoint provenance metadata.
 const MANIFEST_PROVENANCE_BASE_OVERHEAD: u64 = 1024;
-/// Estimated fixed bytes for each provenance shard record.
-const MANIFEST_PROVENANCE_SHARD_OVERHEAD: u64 = 512;
-/// Worst-case JSON escaping expands one source byte to six ASCII bytes.
-const JSON_STRING_ESCAPE_FACTOR: u64 = 6;
 
 /// Process-local suffix counter; exclusive file creation resolves cross-process collisions.
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Resource limits for an incremental Burnpack conversion session.
-///
-/// Defaults stay within Burn Store 0.21's public reader bounds: 100,000 total
-/// tensors, 10 GiB per tensor on 64-bit hosts (2 GiB on 32-bit hosts), and a
-/// 100 GiB artifact. The session reserves one tensor slot for its manifest and
-/// extra artifact headroom for Burnpack metadata and 256-byte alignment. On a
-/// 32-bit host, total staging defaults to 3 GiB so offsets remain representable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BurnpackSessionLimits {
-    /// Maximum number of quantized model tensors, excluding the reserved manifest.
-    pub max_tensors: usize,
-    /// Maximum sum of model payload bytes staged on disk.
-    pub max_staged_bytes: u64,
-    /// Maximum packed-plus-scale bytes for one model tensor.
-    pub max_tensor_payload_bytes: u64,
-    /// Maximum serialized JSON bytes in the reserved manifest tensor.
-    pub max_manifest_bytes: usize,
-    /// Maximum UTF-8 bytes in one architecture-owned tensor name.
-    pub max_tensor_name_bytes: usize,
-}
 
 impl BurnpackSessionLimits {
     /// Validates limits against Burn Store 0.21's documented reader bounds.
@@ -188,19 +176,6 @@ impl Default for BurnpackSessionLimits {
             max_tensor_name_bytes: DEFAULT_MAX_TENSOR_NAME_BYTES,
         }
     }
-}
-
-/// Current bounded-resource accounting for a write session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct BurnpackStagingStats {
-    /// Number of quantized model tensors staged so far.
-    pub tensor_count: usize,
-    /// Sum of their packed-value and scale payload bytes.
-    pub staged_payload_bytes: u64,
-    /// Largest individual staged model payload.
-    pub largest_payload_bytes: u64,
-    /// Conservative upper estimate used to bound manifest serialization.
-    pub estimated_manifest_bytes: u64,
 }
 
 /// Metadata and staging range for one successfully appended tensor.
@@ -268,21 +243,6 @@ pub struct BurnpackValidationReport {
     pub payload_bytes: u64,
 }
 
-/// Detailed validation accounting used by audited packed-load entry points.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct BurnpackValidationAudit {
-    /// Payloads copied completely from mapped storage, including a failing payload.
-    pub tensor_reads: u64,
-    /// Payloads whose digest, structure, scales, and codes all validated.
-    pub tensors_validated: usize,
-    /// Sum of payload bytes copied, including a failing payload when fully copied.
-    pub payload_bytes: u64,
-    /// Largest individual payload copied completely from mapped storage.
-    pub largest_payload_bytes: u64,
-    /// Maximum simultaneous Rust-owned bytes used to decode one payload.
-    pub peak_owned_payload_bytes: u64,
-}
-
 /// Partial sequential-validation audit retained when one payload is invalid.
 #[derive(Debug)]
 pub(super) struct BurnpackValidationFailure {
@@ -290,17 +250,6 @@ pub(super) struct BurnpackValidationFailure {
     pub error: QuantizationError,
     /// Exact progress through and including any completely copied failing payload.
     pub audit: BurnpackValidationAudit,
-}
-
-/// Owned-buffer accounting for one packed payload read.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) struct BurnpackPayloadReadStats {
-    /// Whether the complete mapped payload reached owned memory.
-    pub tensor_reads: u64,
-    /// Complete mapped payload bytes copied into owned memory.
-    pub payload_bytes: u64,
-    /// Maximum simultaneous capacity of owned payload and scale vectors.
-    pub peak_owned_payload_bytes: u64,
 }
 
 /// Failed packed read paired with allocation and byte progress through the error.
@@ -465,11 +414,11 @@ impl QuantizedBurnpackSession {
         })?;
 
         self.manifest = candidate;
-        self.stats.estimated_manifest_bytes = self
-            .stats
-            .estimated_manifest_bytes
-            .max(bound_estimate)
-            .max(actual_manifest_bytes_u64);
+        self.stats.estimated_manifest_bytes = estimate_after_binding(
+            self.stats.estimated_manifest_bytes,
+            bound_estimate,
+            actual_manifest_bytes_u64,
+        );
         Ok(())
     }
 
@@ -512,8 +461,10 @@ impl QuantizedBurnpackSession {
     /// be placeholders; only lengths matter). The tensor count, each payload,
     /// the staged total, and the manifest estimate, including the per-entry
     /// digest lines and provenance, are summed exactly as the incremental checks
-    /// would, so a conversion that cannot fit fails before reading any source.
-    /// The session itself is not modified.
+    /// would, so a conversion that breaks one of these bounds fails before reading any
+    /// source. The manifest's own bytes count towards the staged total only once they are
+    /// known: a conversion whose payloads leave no room for them is refused when its
+    /// provenance is bound. The session itself is not modified.
     pub(crate) fn preflight_inventory<'a>(
         &self,
         planned: impl IntoIterator<Item = (&'a str, &'a QuantizedTensorMetadata)>,
@@ -527,11 +478,7 @@ impl QuantizedBurnpackSession {
                 .ok_or(QuantizationError::ByteLengthOverflow {
                     context: "preflight quantized tensor payload length",
                 })?;
-            let probe = Self::projection(self, projected);
-            let (staged, estimate) = probe.preflight_append(name, metadata, payload_bytes)?;
-            projected.tensor_count += 1;
-            projected.staged_payload_bytes = staged;
-            projected.estimated_manifest_bytes = estimate;
+            projected = admitted_totals(&self.limits, projected, name, metadata, payload_bytes)?;
         }
         bounded_add(
             projected.estimated_manifest_bytes,
@@ -547,14 +494,6 @@ impl QuantizedBurnpackSession {
             )
         })?;
         Ok(())
-    }
-
-    /// Borrows this session's limits with hypothetical staging counters.
-    fn projection(&self, stats: BurnpackStagingStats) -> LimitProjection<'_> {
-        LimitProjection {
-            limits: &self.limits,
-            stats,
-        }
     }
 
     /// Appends an already validated reference-quantized tensor to disk staging.
@@ -654,7 +593,7 @@ impl QuantizedBurnpackSession {
             .ok_or(QuantizationError::ByteLengthOverflow {
                 context: "quantized tensor payload length",
             })?;
-        let (next_staged, next_estimate) = self.preflight_append(name, &metadata, payload_bytes)?;
+        let next_stats = self.preflight_append(name, &metadata, payload_bytes)?;
         let offset = self.checked_staging_end()?;
 
         // Hash the staged bytes in the same pass that writes them.
@@ -682,26 +621,9 @@ impl QuantizedBurnpackSession {
             Ok(end) => end,
             Err(error) => return self.rollback_after(offset, error),
         };
-        let observed = match end.checked_sub(offset) {
-            Some(observed) => observed,
-            None => {
-                return self.rollback_after(
-                    offset,
-                    QuantizationError::StagingCorrupted {
-                        expected: offset,
-                        actual: end,
-                    },
-                );
-            }
-        };
-        if observed != payload_bytes {
-            return self.rollback_after(
-                offset,
-                QuantizationError::StagingCorrupted {
-                    expected: payload_bytes,
-                    actual: observed,
-                },
-            );
+        // Verified: only a file that grew by exactly the payload is committed (see `spool`).
+        if let Err(mismatch) = check_append(offset, payload_bytes, end) {
+            return self.rollback_after(offset, staging_corrupted(mismatch));
         }
 
         if let Err(error) = self.manifest.insert(name, metadata.clone()) {
@@ -715,10 +637,7 @@ impl QuantizedBurnpackSession {
                 payload_sha256,
             },
         );
-        self.stats.tensor_count += 1;
-        self.stats.staged_payload_bytes = next_staged;
-        self.stats.largest_payload_bytes = self.stats.largest_payload_bytes.max(payload_bytes);
-        self.stats.estimated_manifest_bytes = next_estimate;
+        self.stats = next_stats;
 
         Ok(StagedTensorSummary {
             name: name.to_owned(),
@@ -728,33 +647,38 @@ impl QuantizedBurnpackSession {
         })
     }
 
-    /// Checks prospective count, payload, staging, and manifest bounds before writing.
+    /// Checks every bound before writing and returns the counters after this append.
     fn preflight_append(
         &self,
         name: &str,
         metadata: &QuantizedTensorMetadata,
         payload_bytes: u64,
-    ) -> Result<(u64, u64)> {
-        self.projection(self.stats)
-            .preflight_append(name, metadata, payload_bytes)
+    ) -> Result<BurnpackStagingStats> {
+        admitted_totals(&self.limits, self.stats, name, metadata, payload_bytes)
     }
 
     /// Rejects empty, reserved, overlong, or already staged tensor names.
     fn validate_name(&self, name: &str) -> Result<()> {
-        if name.is_empty() {
-            return Err(QuantizationError::EmptyTensorName);
-        }
-        if name == BURNPACK_MANIFEST_TENSOR {
-            return Err(QuantizationError::ReservedTensorCollision {
-                name: name.to_owned(),
-            });
-        }
-        if name.len() > self.limits.max_tensor_name_bytes {
-            return Err(QuantizationError::SessionLimitExceeded {
-                kind: "tensor name",
-                attempted: name.len() as u64,
-                limit: self.limits.max_tensor_name_bytes as u64,
-            });
+        let violation = tensor_name_violation(
+            name.as_bytes(),
+            BURNPACK_MANIFEST_TENSOR.as_bytes(),
+            self.limits.max_tensor_name_bytes,
+        );
+        match violation {
+            Some(NameViolation::Empty) => return Err(QuantizationError::EmptyTensorName),
+            Some(NameViolation::Reserved) => {
+                return Err(QuantizationError::ReservedTensorCollision {
+                    name: name.to_owned(),
+                });
+            }
+            Some(NameViolation::TooLong) => {
+                return Err(QuantizationError::SessionLimitExceeded {
+                    kind: "tensor name",
+                    attempted: name.len() as u64,
+                    limit: self.limits.max_tensor_name_bytes as u64,
+                });
+            }
+            None => {}
         }
         if self.entries.contains_key(name) {
             return Err(QuantizationError::DuplicateManifestTensor {
@@ -806,12 +730,9 @@ impl QuantizedBurnpackSession {
 
     /// Requires the staging file length to match the last committed payload boundary.
     fn checked_staging_end(&mut self) -> Result<u64> {
-        let expected = self.stats.staged_payload_bytes;
-        let actual = self.staging_end()?;
-        if actual != expected {
-            return Err(QuantizationError::StagingCorrupted { expected, actual });
-        }
-        Ok(actual)
+        let committed = self.stats.staged_payload_bytes;
+        let end = self.staging_end()?;
+        append_offset(committed, end).map_err(staging_corrupted)
     }
 
     /// Seeks to the physical end of staging and returns its checked I/O result.
@@ -1218,7 +1139,7 @@ impl QuantizedBurnpackArtifact {
             }
             match read {
                 Ok((_weight, _)) => {
-                    let Some(tensors_validated) = audit.tensors_validated.checked_add(1) else {
+                    let Some(validated) = audit_after_validation(audit) else {
                         return Err(BurnpackValidationFailure {
                             error: QuantizationError::ByteLengthOverflow {
                                 context: "validated tensor count",
@@ -1226,7 +1147,7 @@ impl QuantizedBurnpackArtifact {
                             audit,
                         });
                     };
-                    audit.tensors_validated = tensors_validated;
+                    audit = validated;
                 }
                 Err(failure) => {
                     return Err(BurnpackValidationFailure {
@@ -1254,72 +1175,77 @@ fn packed_execution_support(manifest: &BurnpackQuantizationManifest) -> PackedEx
     }
 }
 
-/// Session limits paired with actual or hypothetical staging counters.
-struct LimitProjection<'a> {
-    /// Limits the session enforces.
-    limits: &'a BurnpackSessionLimits,
-    /// Counters after the tensors staged (or planned) so far.
+/// Checks one more tensor against every bound and returns the counters it leads to.
+///
+/// `stats` holds the counters of a session, or those of a planned inventory so far. The
+/// manifest estimate charges each entry its exact pretty-printed size plus the digest
+/// line bound later (see [`manifest_entry_estimate`]); final serialization is still
+/// checked against the actual byte limit.
+fn admitted_totals(
+    limits: &BurnpackSessionLimits,
     stats: BurnpackStagingStats,
+    name: &str,
+    metadata: &QuantizedTensorMetadata,
+    payload_bytes: u64,
+) -> Result<BurnpackStagingStats> {
+    // Verified: admitted counters stay within every limit (see `staging` and `totals`).
+    let admitted = admit_tensor(
+        stats.tensor_count,
+        stats.staged_payload_bytes,
+        payload_bytes,
+        limits.max_tensors,
+        limits.max_tensor_payload_bytes,
+        limits.max_staged_bytes,
+    )
+    .map_err(|breach| match breach {
+        TensorBreach::CountOverflow => QuantizationError::ByteLengthOverflow {
+            context: "staged tensor count",
+        },
+        TensorBreach::TooManyTensors { attempted } => QuantizationError::SessionLimitExceeded {
+            kind: "tensor count",
+            attempted: attempted as u64,
+            limit: limits.max_tensors as u64,
+        },
+        TensorBreach::PayloadTooLarge => QuantizationError::SessionLimitExceeded {
+            kind: "tensor payload",
+            attempted: payload_bytes,
+            limit: limits.max_tensor_payload_bytes,
+        },
+        TensorBreach::Staged(breach) => limit_breach(
+            breach,
+            "total staged payload length",
+            "staged payload",
+            limits.max_staged_bytes,
+        ),
+    })?;
+
+    let entry_cost = manifest_entry_estimate(name, metadata)?;
+    let next_estimate = bounded_add(
+        stats.estimated_manifest_bytes,
+        entry_cost,
+        limits.max_manifest_bytes as u64,
+    )
+    .map_err(|breach| {
+        limit_breach(
+            breach,
+            "manifest size estimate",
+            "estimated manifest",
+            limits.max_manifest_bytes as u64,
+        )
+    })?;
+    Ok(totals_after_append(
+        stats,
+        payload_bytes,
+        admitted.staged,
+        next_estimate,
+    ))
 }
 
-impl LimitProjection<'_> {
-    /// Checks prospective count, payload, staging, and manifest bounds before writing.
-    ///
-    /// The manifest estimate charges each entry its exact pretty-printed size
-    /// plus the digest line bound later (see [`manifest_entry_estimate`]); final
-    /// serialization is still checked against the actual byte limit.
-    fn preflight_append(
-        &self,
-        name: &str,
-        metadata: &QuantizedTensorMetadata,
-        payload_bytes: u64,
-    ) -> Result<(u64, u64)> {
-        // Verified: admitted counters stay within every limit (see `staging`).
-        let admitted = admit_tensor(
-            self.stats.tensor_count,
-            self.stats.staged_payload_bytes,
-            payload_bytes,
-            self.limits.max_tensors,
-            self.limits.max_tensor_payload_bytes,
-            self.limits.max_staged_bytes,
-        )
-        .map_err(|breach| match breach {
-            TensorBreach::CountOverflow => QuantizationError::ByteLengthOverflow {
-                context: "staged tensor count",
-            },
-            TensorBreach::TooManyTensors { attempted } => QuantizationError::SessionLimitExceeded {
-                kind: "tensor count",
-                attempted: attempted as u64,
-                limit: self.limits.max_tensors as u64,
-            },
-            TensorBreach::PayloadTooLarge => QuantizationError::SessionLimitExceeded {
-                kind: "tensor payload",
-                attempted: payload_bytes,
-                limit: self.limits.max_tensor_payload_bytes,
-            },
-            TensorBreach::Staged(breach) => limit_breach(
-                breach,
-                "total staged payload length",
-                "staged payload",
-                self.limits.max_staged_bytes,
-            ),
-        })?;
-
-        let entry_cost = manifest_entry_estimate(name, metadata)?;
-        let next_estimate = bounded_add(
-            self.stats.estimated_manifest_bytes,
-            entry_cost,
-            self.limits.max_manifest_bytes as u64,
-        )
-        .map_err(|breach| {
-            limit_breach(
-                breach,
-                "manifest size estimate",
-                "estimated manifest",
-                self.limits.max_manifest_bytes as u64,
-            )
-        })?;
-        Ok((admitted.staged, next_estimate))
+/// Maps a staging length mismatch to its corruption error.
+fn staging_corrupted(mismatch: LengthMismatch) -> QuantizationError {
+    QuantizationError::StagingCorrupted {
+        expected: mismatch.expected,
+        actual: mismatch.actual,
     }
 }
 
@@ -1346,7 +1272,7 @@ fn limit_breach(
 ///
 /// Inside the manifest's `tensors` map an entry is printed as
 /// `    "<escaped name>": <metadata>,` where every line of the standalone pretty
-/// metadata is indented [`MANIFEST_ENTRY_INDENT`] further. Version two adds one
+/// metadata is indented four spaces further. Version two adds one
 /// digest line per entry when provenance is bound. The name's JSON escaping is
 /// computed exactly rather than assumed to be worst case, so a long
 /// many-expert inventory is not rejected for a manifest it would never write.
@@ -1361,14 +1287,11 @@ fn manifest_entry_estimate(name: &str, metadata: &QuantizedTensorMetadata) -> Re
             context: "manifest entry estimate",
         })
     };
-    to_u64(lines)?
-        .checked_mul(MANIFEST_ENTRY_INDENT)
-        .and_then(|indent| indent.checked_add(to_u64(body.len()).ok()?))
-        .and_then(|bytes| bytes.checked_add(to_u64(key).ok()?))
-        .and_then(|bytes| bytes.checked_add(MANIFEST_ENTRY_FRAMING + MANIFEST_DIGEST_LINE))
-        .ok_or(QuantizationError::ByteLengthOverflow {
+    entry_estimate(to_u64(lines)?, to_u64(body.len())?, to_u64(key)?).ok_or(
+        QuantizationError::ByteLengthOverflow {
             context: "manifest entry estimate",
-        })
+        },
+    )
 }
 
 /// Conservatively estimates late-bound checkpoint provenance before JSON allocation.
@@ -1377,18 +1300,14 @@ fn estimated_provenance_bytes(provenance: &BurnpackProvenance) -> Result<u64> {
     provenance.checkpoint_shards.keys().try_fold(
         MANIFEST_PROVENANCE_BASE_OVERHEAD,
         |estimate, path| {
-            let escaped_path = u64::try_from(path.len())
-                .ok()
-                .and_then(|length| length.checked_mul(JSON_STRING_ESCAPE_FACTOR))
-                .ok_or(QuantizationError::ByteLengthOverflow {
-                    context: "escaped provenance shard path estimate",
-                })?;
-            estimate
-                .checked_add(MANIFEST_PROVENANCE_SHARD_OVERHEAD)
-                .and_then(|estimate| estimate.checked_add(escaped_path))
-                .ok_or(QuantizationError::ByteLengthOverflow {
-                    context: "checkpoint provenance manifest estimate",
-                })
+            shard_estimate(estimate, path.len() as u64).map_err(|fault| {
+                QuantizationError::ByteLengthOverflow {
+                    context: match fault {
+                        ShardEstimateFault::Path => "escaped provenance shard path estimate",
+                        ShardEstimateFault::Total => "checkpoint provenance manifest estimate",
+                    },
+                }
+            })
         },
     )
 }
@@ -1465,15 +1384,14 @@ fn decode_payload(
         }
     }
 
-    if !scale_len.is_multiple_of(4) {
+    let Some(scale_count) = scale_count(scale_len) else {
         return Err(read_failure(
             QuantizationError::InvalidMetadata {
                 reason: "scale byte count is not divisible by four".into(),
             },
             stats,
         ));
-    }
-    let scale_count = scale_len / 4;
+    };
     let mut scales = Vec::new();
     scales.try_reserve_exact(scale_count).map_err(|_| {
         read_failure(
@@ -1513,21 +1431,14 @@ fn read_failure(
 
 /// Counts simultaneous capacity of the payload byte vector and decoded scales.
 fn owned_payload_bytes(payload_capacity: usize, scale_capacity: usize) -> Result<u64> {
-    let payload =
-        u64::try_from(payload_capacity).map_err(|_| QuantizationError::ByteLengthOverflow {
-            context: "owned packed-payload capacity",
-        })?;
-    let scales = scale_capacity
-        .checked_mul(core::mem::size_of::<f32>())
-        .and_then(|bytes| u64::try_from(bytes).ok())
-        .ok_or(QuantizationError::ByteLengthOverflow {
-            context: "owned packed-scale capacity",
-        })?;
-    payload
-        .checked_add(scales)
-        .ok_or(QuantizationError::ByteLengthOverflow {
-            context: "owned packed decoder high-water mark",
-        })
+    owned_bytes(payload_capacity, scale_capacity).map_err(|overflow| {
+        QuantizationError::ByteLengthOverflow {
+            context: match overflow {
+                OwnedBytesOverflow::Scales => "owned packed-scale capacity",
+                OwnedBytesOverflow::Total => "owned packed decoder high-water mark",
+            },
+        }
+    })
 }
 
 /// Adds one audited payload read to a sequential validation report atomically.
@@ -1535,22 +1446,14 @@ fn record_validation_read(
     audit: &mut BurnpackValidationAudit,
     read: BurnpackPayloadReadStats,
 ) -> Result<()> {
-    let tensor_reads = audit.tensor_reads.checked_add(read.tensor_reads).ok_or(
+    *audit = audit_after_read(*audit, read).map_err(|overflow| {
         QuantizationError::ByteLengthOverflow {
-            context: "Burnpack validation tensor reads",
-        },
-    )?;
-    let payload_bytes = audit.payload_bytes.checked_add(read.payload_bytes).ok_or(
-        QuantizationError::ByteLengthOverflow {
-            context: "Burnpack validation payload bytes",
-        },
-    )?;
-    audit.tensor_reads = tensor_reads;
-    audit.payload_bytes = payload_bytes;
-    audit.largest_payload_bytes = audit.largest_payload_bytes.max(read.payload_bytes);
-    audit.peak_owned_payload_bytes = audit
-        .peak_owned_payload_bytes
-        .max(read.peak_owned_payload_bytes);
+            context: match overflow {
+                AuditOverflow::Reads => "Burnpack validation tensor reads",
+                AuditOverflow::Bytes => "Burnpack validation payload bytes",
+            },
+        }
+    })?;
     Ok(())
 }
 
@@ -1571,21 +1474,13 @@ fn validate_store_descriptors(
                 reason: "manifest key is missing from Burnpack tensor map".into(),
             })?;
         let expected = payload_len_usize(metadata)?;
-        if snapshot.dtype != DType::U8 {
-            return Err(QuantizationError::InvalidArtifactTensor {
-                name: name.clone(),
-                reason: format!("physical dtype is {:?}, expected U8", snapshot.dtype),
-            });
-        }
-        if snapshot.shape.as_slice() != [expected] {
-            return Err(QuantizationError::InvalidArtifactTensor {
-                name: name.clone(),
-                reason: format!(
-                    "physical shape is {:?}, expected [{expected}]",
-                    snapshot.shape.as_slice()
-                ),
-            });
-        }
+        validate_byte_vector(
+            name,
+            snapshot.dtype,
+            snapshot.shape.as_slice(),
+            None,
+            expected,
+        )?;
         let data = snapshot
             .to_data()
             .map_err(|error| QuantizationError::BurnStore {
@@ -1611,50 +1506,55 @@ fn validate_manifest_descriptor(
         .ok_or(QuantizationError::MissingManifestTensor {
             name: BURNPACK_MANIFEST_TENSOR,
         })?;
-    if snapshot.dtype != DType::U8 {
-        return Err(QuantizationError::InvalidArtifactTensor {
+    manifest_length(
+        snapshot.dtype == DType::U8,
+        snapshot.shape.as_slice(),
+        max_manifest_bytes,
+    )
+    .map_err(|fault| match fault {
+        ManifestVectorFault::Dtype => QuantizationError::InvalidArtifactTensor {
             name: BURNPACK_MANIFEST_TENSOR.into(),
             reason: format!("physical dtype is {:?}, expected U8", snapshot.dtype),
-        });
-    }
-    let [manifest_bytes] = snapshot.shape.as_slice() else {
-        return Err(QuantizationError::InvalidArtifactTensor {
+        },
+        ManifestVectorFault::Rank => QuantizationError::InvalidArtifactTensor {
             name: BURNPACK_MANIFEST_TENSOR.into(),
             reason: format!(
                 "physical shape is {:?}, expected one dimension",
                 snapshot.shape.as_slice()
             ),
-        });
-    };
-    if *manifest_bytes > max_manifest_bytes {
-        return Err(QuantizationError::SessionLimitExceeded {
+        },
+        ManifestVectorFault::TooLong { bytes } => QuantizationError::SessionLimitExceeded {
             kind: "manifest",
-            attempted: *manifest_bytes as u64,
+            attempted: bytes as u64,
             limit: max_manifest_bytes as u64,
-        });
-    }
-    Ok(*manifest_bytes)
+        },
+    })
 }
 
 /// Requires exact physical/manifest key agreement apart from the reserved metadata tensor.
+///
+/// `keys` must be sorted; the manifest's map is.
 fn validate_key_sets(keys: &[String], manifest: &BurnpackQuantizationManifest) -> Result<()> {
-    for name in manifest.tensors.keys() {
-        if keys.binary_search(name).is_err() {
-            return Err(QuantizationError::InvalidArtifactTensor {
-                name: name.clone(),
-                reason: "manifest key is missing from Burnpack tensor map".into(),
-            });
-        }
-    }
-    for name in keys {
-        if name != BURNPACK_MANIFEST_TENSOR && !manifest.tensors.contains_key(name) {
-            return Err(QuantizationError::InvalidArtifactTensor {
-                name: name.clone(),
-                reason: "Burnpack tensor is absent from quantization manifest".into(),
-            });
-        }
-    }
-    Ok(())
+    let names: Vec<_> = manifest.tensors.keys().collect();
+    let stored: Vec<_> = keys.iter().map(String::as_bytes).collect();
+    let recorded: Vec<_> = names.iter().map(|name| name.as_bytes()).collect();
+    // Verified: `None` exactly when the file stores the manifest's tensors, the manifest
+    // itself, and nothing else.
+    let (name, reason) = match key_fault(&stored, &recorded, BURNPACK_MANIFEST_TENSOR.as_bytes()) {
+        None => return Ok(()),
+        Some(KeyFault::Missing { index }) => (
+            names[index],
+            "manifest key is missing from Burnpack tensor map",
+        ),
+        Some(KeyFault::Unexpected { index }) => (
+            &keys[index],
+            "Burnpack tensor is absent from quantization manifest",
+        ),
+    };
+    Err(QuantizationError::InvalidArtifactTensor {
+        name: name.clone(),
+        reason: reason.into(),
+    })
 }
 
 /// Materializes one mapped snapshot and preserves lookup/read operation context.
@@ -1678,44 +1578,52 @@ fn materialize_store_tensor(store: &mut BurnpackStore, name: &str) -> Result<Opt
 
 /// Checks dtype, logical byte-vector shape, and actual storage length independently.
 fn validate_u8_payload_descriptor(name: &str, data: &TensorData, expected: usize) -> Result<()> {
-    if data.dtype != DType::U8 {
-        return Err(QuantizationError::InvalidArtifactTensor {
-            name: name.to_owned(),
-            reason: format!("physical dtype is {:?}, expected U8", data.dtype),
-        });
-    }
-    if data.shape.as_slice() != [expected] {
-        return Err(QuantizationError::InvalidArtifactTensor {
-            name: name.to_owned(),
-            reason: format!(
-                "physical shape is {:?}, expected [{expected}]",
-                data.shape.as_slice()
-            ),
-        });
-    }
-    if data.as_bytes().len() != expected {
-        return Err(QuantizationError::InvalidArtifactTensor {
-            name: name.to_owned(),
-            reason: format!(
-                "physical payload has {} bytes, expected {expected}",
-                data.as_bytes().len()
-            ),
-        });
-    }
-    Ok(())
+    validate_byte_vector(
+        name,
+        data.dtype,
+        data.shape.as_slice(),
+        Some(data.as_bytes().len()),
+        expected,
+    )
+}
+
+/// Requires a stored tensor to be the U8 vector of `expected` bytes its manifest names.
+///
+/// `data_bytes` is `None` while only the descriptor is known. The verified
+/// [`byte_vector_fault`] finds the first difference, which this maps to its error.
+fn validate_byte_vector(
+    name: &str,
+    dtype: DType,
+    shape: &[usize],
+    data_bytes: Option<usize>,
+    expected: usize,
+) -> Result<()> {
+    let reason = match byte_vector_fault(dtype == DType::U8, shape, data_bytes, expected) {
+        None => return Ok(()),
+        Some(ByteVectorFault::Dtype) => format!("physical dtype is {dtype:?}, expected U8"),
+        Some(ByteVectorFault::Shape) => {
+            format!("physical shape is {shape:?}, expected [{expected}]")
+        }
+        Some(ByteVectorFault::Length { bytes }) => {
+            format!("physical payload has {bytes} bytes, expected {expected}")
+        }
+    };
+    Err(QuantizationError::InvalidArtifactTensor {
+        name: name.to_owned(),
+        reason,
+    })
 }
 
 /// Validates portable metadata before converting its complete payload length to a host index.
 fn payload_len_usize(metadata: &QuantizedTensorMetadata) -> Result<usize> {
     metadata.validate()?;
-    let bytes = metadata
-        .packed_value_bytes
-        .checked_add(metadata.scale_bytes)
-        .ok_or(QuantizationError::ByteLengthOverflow {
-            context: "manifest tensor payload length",
-        })?;
-    usize::try_from(bytes).map_err(|_| QuantizationError::ByteLengthOverflow {
-        context: "manifest tensor payload host conversion",
+    payload_length(metadata.packed_value_bytes, metadata.scale_bytes).map_err(|fault| {
+        QuantizationError::ByteLengthOverflow {
+            context: match fault {
+                PayloadLengthFault::Overflow => "manifest tensor payload length",
+                PayloadLengthFault::Host => "manifest tensor payload host conversion",
+            },
+        }
     })
 }
 

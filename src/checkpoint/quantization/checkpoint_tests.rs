@@ -4,10 +4,10 @@ use std::{fs::File, io::Write, path::Path};
 
 use serde_json::{Map, Value, json};
 
-use super::super::SymmetricQuantization;
+use super::super::{SourceFloatDType, SymmetricQuantization};
 use super::*;
 use crate::checkpoint::{
-    ExpectedTensor, LoadOptions, MappingPlan, build_load_plan, discover_checkpoint,
+    ExpectedTensor, LoadOptions, MappingPlan, TensorDType, build_load_plan, discover_checkpoint,
 };
 
 /// Minimal input tensor for a standards-compliant SafeTensors fixture.

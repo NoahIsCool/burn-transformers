@@ -4,6 +4,13 @@
 //! occupy `N` Q8 bytes or `ceil(N / 2)` Q4 bytes, followed by `4 * ceil(N / G)`
 //! bytes of F32 scales. JSON maps must have unique decoded names, because silently
 //! replacing one tensor would make its payload and checkpoint identity ambiguous.
+//!
+//! The rules themselves live in two Verus-checked modules: [`records`] decides whether
+//! counts, block geometry, versions, and digests are consistent, and [`source`] names the
+//! quantizer's input formats.
+
+mod records;
+mod source;
 
 use std::collections::BTreeMap;
 
@@ -15,16 +22,18 @@ use crate::checkpoint::artifact::deserialize_unique_map;
 use super::{
     BurnpackProvenance, PackedValueLayout, QuantizationError, QuantizationGroupSize,
     QuantizedGroupLayout, QuantizedPayloadLayout, Result, ScaleLayout, SymmetricQuantization,
-    WeightQuantizationConfig,
-    counts::{block_scale_count, wire_counts},
-    provenance::validate_sha256,
+    WeightQuantizationConfig, config::packed_layout, provenance::validate_sha256,
 };
-
-/// Legacy Burnpack quantization format without checkpoint content provenance.
-pub const BURNPACK_QUANTIZATION_FORMAT_VERSION_V1: u32 = 1;
-
-/// Burnpack format carrying exact SHA-256 checkpoint and load-plan provenance.
-pub const BURNPACK_QUANTIZATION_FORMAT_VERSION_V2: u32 = 2;
+pub(super) use records::group_aligned;
+pub use records::{
+    BURNPACK_QUANTIZATION_FORMAT_VERSION_V1, BURNPACK_QUANTIZATION_FORMAT_VERSION_V2,
+};
+use records::{
+    BlockFault, DigestFault, FormatFault, MetadataFault, RecordedCounts, block_fault,
+    canonical_counts, digest_fault, format_fault, metadata_fault,
+};
+pub use source::SourceFloatDType;
+pub(super) use source::{source_float_dtype, source_tensor_dtype};
 
 /// Current architecture-aware Burnpack quantization format written after binding.
 pub const BURNPACK_QUANTIZATION_FORMAT_VERSION_CURRENT: u32 =
@@ -83,37 +92,7 @@ impl PackedExecutionSupport {
     }
 }
 
-/// Floating-point representation presented to the quantizer.
-///
-/// Architecture-aware conversion records the post-transform value. For example,
-/// a BF16 checkpoint loaded through `Cast(F16)` is recorded as F16. Legacy
-/// low-level writers record the dtype of the `TensorData` they receive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SourceFloatDType {
-    /// IEEE-754 half precision.
-    F16,
-    /// Brain floating point half precision.
-    Bf16,
-    /// IEEE-754 single precision.
-    F32,
-    /// Burn's single-precision storage with flexible compute precision.
-    Flex32,
-    /// IEEE-754 double precision, rounded to `f32` before quantization.
-    F64,
-}
-
 impl SourceFloatDType {
-    /// Returns the number of bytes occupied by one unpacked source value.
-    #[must_use]
-    pub const fn byte_width(self) -> usize {
-        match self {
-            Self::F16 | Self::Bf16 => 2,
-            Self::F32 | Self::Flex32 => 4,
-            Self::F64 => 8,
-        }
-    }
-
     /// Returns the corresponding Burn tensor dtype.
     #[must_use]
     pub const fn burn_dtype(self) -> DType {
@@ -205,17 +184,9 @@ impl QuantizedTensorMetadata {
             );
         }
 
-        let num_elements = checked_num_elements_u64(&shape_wire)?;
-        let group_size = config.group_size.get_u64();
         // Verified exact counts: `⌈n / G⌉` groups, `n` or `⌈n / 2⌉` code bytes, four scale bytes per group.
-        let counts = wire_counts(num_elements, group_size, config.scheme.code_width());
-        let group_count = counts.group_count;
-        let packed_value_bytes = counts.packed_value_bytes;
-        let scale_bytes = counts
-            .scale_bytes
-            .ok_or(QuantizationError::ByteLengthOverflow {
-                context: "scale payload length",
-            })?;
+        let counts = canonical_counts(&shape_wire, config.group_size, config.scheme)
+            .ok_or(QuantizationError::ShapeElementOverflow)?;
 
         Ok(Self {
             shape: shape_wire,
@@ -226,10 +197,10 @@ impl QuantizedTensorMetadata {
             packed_value_layout: packed_layout(config.scheme),
             scale_layout: ScaleLayout::F32LittleEndianPerGroup,
             payload_layout: QuantizedPayloadLayout::PackedValuesThenScales,
-            num_elements,
-            group_count,
-            packed_value_bytes,
-            scale_bytes,
+            num_elements: counts.elements,
+            group_count: counts.groups,
+            packed_value_bytes: counts.packed_bytes,
+            scale_bytes: counts.scale_bytes,
             payload_sha256: None,
         })
     }
@@ -251,45 +222,6 @@ impl QuantizedTensorMetadata {
 
     /// Validates all redundant counts and fixed layout discriminants.
     pub fn validate(&self) -> Result<()> {
-        let expected_elements = checked_num_elements_u64(&self.shape)?;
-        if self.num_elements != expected_elements {
-            return invalid_metadata(format!(
-                "num_elements {} does not match shape product {expected_elements}",
-                self.num_elements
-            ));
-        }
-
-        let group_size = self.group_size.get_u64();
-        let counts = wire_counts(expected_elements, group_size, self.scheme.code_width());
-        let expected_groups = counts.group_count;
-        if self.group_count != expected_groups {
-            return invalid_metadata(format!(
-                "group_count {} does not match expected {expected_groups}",
-                self.group_count
-            ));
-        }
-
-        let expected_packed = counts.packed_value_bytes;
-        if self.packed_value_bytes != expected_packed {
-            return invalid_metadata(format!(
-                "packed_value_bytes {} does not match expected {expected_packed}",
-                self.packed_value_bytes
-            ));
-        }
-
-        let expected_scale_bytes =
-            counts
-                .scale_bytes
-                .ok_or(QuantizationError::ByteLengthOverflow {
-                    context: "scale payload length",
-                })?;
-        if self.scale_bytes != expected_scale_bytes {
-            return invalid_metadata(format!(
-                "scale_bytes {} does not match expected {expected_scale_bytes}",
-                self.scale_bytes
-            ));
-        }
-
         // The group, scale, and payload vocabularies each have exactly one
         // variant, so deserialization has already fixed those discriminants.
         // These irrefutable patterns turn a future variant into a compile error
@@ -297,13 +229,59 @@ impl QuantizedTensorMetadata {
         let QuantizedGroupLayout::FlatRowMajorContiguous = self.group_layout;
         let ScaleLayout::F32LittleEndianPerGroup = self.scale_layout;
         let QuantizedPayloadLayout::PackedValuesThenScales = self.payload_layout;
-        if self.packed_value_layout != packed_layout(self.scheme) {
-            return invalid_metadata("packed-value layout does not match scheme");
+        // Verified: `None` exactly when every count and the packed layout follow from the shape.
+        let fault = metadata_fault(
+            &self.shape,
+            self.recorded_counts(),
+            self.group_size,
+            self.scheme,
+            self.packed_value_layout,
+        );
+        match fault {
+            None => {}
+            Some(MetadataFault::Shape) => return Err(QuantizationError::ShapeElementOverflow),
+            Some(MetadataFault::Elements { expected }) => {
+                return invalid_metadata(format!(
+                    "num_elements {} does not match shape product {expected}",
+                    self.num_elements
+                ));
+            }
+            Some(MetadataFault::Groups { expected }) => {
+                return invalid_metadata(format!(
+                    "group_count {} does not match expected {expected}",
+                    self.group_count
+                ));
+            }
+            Some(MetadataFault::PackedBytes { expected }) => {
+                return invalid_metadata(format!(
+                    "packed_value_bytes {} does not match expected {expected}",
+                    self.packed_value_bytes
+                ));
+            }
+            Some(MetadataFault::ScaleBytes { expected }) => {
+                return invalid_metadata(format!(
+                    "scale_bytes {} does not match expected {expected}",
+                    self.scale_bytes
+                ));
+            }
+            Some(MetadataFault::Layout) => {
+                return invalid_metadata("packed-value layout does not match scheme");
+            }
         }
         if let Some(digest) = &self.payload_sha256 {
             validate_sha256(digest, "packed tensor payload")?;
         }
         Ok(())
+    }
+
+    /// Collects the redundant counts that [`Self::validate`] checks against the shape.
+    fn recorded_counts(&self) -> RecordedCounts {
+        RecordedCounts {
+            elements: self.num_elements,
+            groups: self.group_count,
+            packed_bytes: self.packed_value_bytes,
+            scale_bytes: self.scale_bytes,
+        }
     }
 
     /// Converts the logical shape into host dimensions after validation.
@@ -334,45 +312,30 @@ impl QuantizedTensorMetadata {
     /// whole number of four Q8 or eight Q4 values.
     pub fn validate_burn_qfloat_layout(&self) -> Result<()> {
         let shape = self.host_shape()?;
-        let [rows, columns] = shape.as_slice() else {
-            return Err(QuantizationError::BurnQFloatIncompatible {
+        // Verified: `None` exactly for a group-aligned matrix with one scale per block. Its
+        // rows then fill whole packed `u32` words too, because group sizes are multiples of
+        // eight. After validation the last three faults need a host narrower than 64 bits.
+        match block_fault(&shape, self.group_size, self.group_count) {
+            None => Ok(()),
+            Some(BlockFault::Rank) => Err(QuantizationError::BurnQFloatIncompatible {
                 reason: format!("expected a rank-two matrix, found shape {shape:?}"),
-            });
-        };
-        let group_size = self.group_size.get();
-        if !columns.is_multiple_of(group_size) {
-            return Err(QuantizationError::BurnQFloatIncompatible {
-                reason: format!(
-                    "innermost dimension {columns} is not divisible by group size {group_size}"
-                ),
-            });
-        }
-        let values_per_u32 = match self.scheme {
-            SymmetricQuantization::Q8 => 4,
-            SymmetricQuantization::Q4 => 8,
-        };
-        if !columns.is_multiple_of(values_per_u32) {
-            return Err(QuantizationError::BurnQFloatIncompatible {
-                reason: format!(
-                    "innermost dimension {columns} is not divisible by packed-u32 width {values_per_u32}"
-                ),
-            });
-        }
-        // Verified: for a group-aligned width this equals the flat group count.
-        let expected_scales = block_scale_count(*rows, *columns, group_size)
-            .ok_or(QuantizationError::ShapeElementOverflow)?;
-        let actual_scales = usize::try_from(self.group_count).map_err(|_| {
-            QuantizationError::ByteLengthOverflow {
-                context: "Burn QFloat scale count conversion",
+            }),
+            Some(BlockFault::Columns { columns }) => {
+                Err(QuantizationError::BurnQFloatIncompatible {
+                    reason: format!(
+                        "innermost dimension {columns} is not divisible by group size {}",
+                        self.group_size.get()
+                    ),
+                })
             }
-        })?;
-        if actual_scales != expected_scales {
-            return Err(QuantizationError::ScaleCountMismatch {
-                expected: expected_scales,
-                actual: actual_scales,
-            });
+            Some(BlockFault::Blocks) => Err(QuantizationError::ShapeElementOverflow),
+            Some(BlockFault::Groups) => Err(QuantizationError::ByteLengthOverflow {
+                context: "Burn QFloat scale count conversion",
+            }),
+            Some(BlockFault::Scales { expected, actual }) => {
+                Err(QuantizationError::ScaleCountMismatch { expected, actual })
+            }
         }
-        Ok(())
     }
 
     /// Converts validated element, group, and packed-byte counts without truncation.
@@ -482,48 +445,45 @@ impl BurnpackQuantizationManifest {
 
     /// Validates the schema version and every tensor's redundant layout fields.
     pub fn validate(&self) -> Result<()> {
-        match (self.format_version, &self.provenance) {
-            (BURNPACK_QUANTIZATION_FORMAT_VERSION_V1, None) => {}
-            (BURNPACK_QUANTIZATION_FORMAT_VERSION_V1, Some(_)) => {
+        // Verified: provenance and payload digests exist exactly in version two.
+        match format_fault(self.format_version, self.provenance.is_some()) {
+            None => {}
+            Some(FormatFault::UnexpectedProvenance) => {
                 return Err(QuantizationError::InvalidProvenance {
                     reason: "format version one must not claim v2 provenance".into(),
                 });
             }
-            (BURNPACK_QUANTIZATION_FORMAT_VERSION_V2, Some(provenance)) => {
-                provenance.validate()?;
-            }
-            (BURNPACK_QUANTIZATION_FORMAT_VERSION_V2, None) => {
+            Some(FormatFault::MissingProvenance) => {
                 return Err(QuantizationError::InvalidProvenance {
                     reason: "format version two requires checkpoint and load-plan provenance"
                         .into(),
                 });
             }
-            (version, _) => {
-                return Err(QuantizationError::UnsupportedFormatVersion { version });
+            Some(FormatFault::UnknownVersion) => {
+                return Err(QuantizationError::UnsupportedFormatVersion {
+                    version: self.format_version,
+                });
             }
+        }
+        if let Some(provenance) = &self.provenance {
+            provenance.validate()?;
         }
         for (name, metadata) in &self.tensors {
             if name.is_empty() {
                 return Err(QuantizationError::EmptyTensorName);
             }
             metadata.validate()?;
-            match self.format_version {
-                BURNPACK_QUANTIZATION_FORMAT_VERSION_V1 if metadata.payload_sha256.is_some() => {
-                    return Err(QuantizationError::InvalidProvenance {
-                        reason: format!(
-                            "format version one tensor `{name}` must not claim a v2 payload digest"
-                        ),
-                    });
+            let reason = match digest_fault(self.format_version, metadata.payload_sha256.is_some())
+            {
+                None => continue,
+                Some(DigestFault::Unexpected) => {
+                    format!("format version one tensor `{name}` must not claim a v2 payload digest")
                 }
-                BURNPACK_QUANTIZATION_FORMAT_VERSION_V2 if metadata.payload_sha256.is_none() => {
-                    return Err(QuantizationError::InvalidProvenance {
-                        reason: format!(
-                            "format version two tensor `{name}` is missing its payload SHA-256"
-                        ),
-                    });
+                Some(DigestFault::Missing) => {
+                    format!("format version two tensor `{name}` is missing its payload SHA-256")
                 }
-                _ => {}
-            }
+            };
+            return Err(QuantizationError::InvalidProvenance { reason });
         }
         Ok(())
     }
@@ -553,19 +513,6 @@ impl Default for BurnpackQuantizationManifest {
     fn default() -> Self {
         Self::new_legacy_v1()
     }
-}
-
-/// Maps a precision to its sole canonical two's-complement byte layout.
-fn packed_layout(scheme: SymmetricQuantization) -> PackedValueLayout {
-    match scheme {
-        SymmetricQuantization::Q8 => PackedValueLayout::SignedI8TwosComplement,
-        SymmetricQuantization::Q4 => PackedValueLayout::SignedI4TwosComplementLowNibbleFirst,
-    }
-}
-
-/// Computes the logical element product, allowing reference scalars and empty axes.
-fn checked_num_elements_u64(shape: &[u64]) -> Result<u64> {
-    crate::checkpoint::layout::element_count(shape).ok_or(QuantizationError::ShapeElementOverflow)
 }
 
 /// Preserves a violated wire-format invariant as a contextual, non-panicking error.
