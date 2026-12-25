@@ -221,8 +221,9 @@ fn stated_size(path: &Path) -> Result<Option<Option<[u64; 2]>>> {
     };
     let text = std::str::from_utf8(&bytes).map_err(|error| invalid(error.to_string()))?;
     // Some published configurations contain the bare literal `Infinity`, which is not JSON.
-    let Settings::<RawConfig>(config) = serde_json::from_str(&normalize_positive_infinity(text))
-        .map_err(|error| classify_json_error(CONFIG_KIND, path, error))?;
+    let Settings(config): Settings<RawConfig> =
+        serde_json::from_str(&normalize_positive_infinity(text))
+            .map_err(|error| classify_json_error(CONFIG_KIND, path, error))?;
     let Some(value) = config
         .quantization_config
         .and_then(|Settings(quantization)| quantization.weight_block_size)
