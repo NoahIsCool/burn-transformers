@@ -667,11 +667,11 @@ code written against unreleased sources.
   DeltaNet and Mamba-2 matrices; these configurations used to pass validation,
   and the count overflowed only when a parameter was first read. `DecoderSpec`
   validation also refuses the oversized T5 bias tables that only `init` refused.
-  RoPE validation refuses an odd `head_dim` above 2^53, whose rotated width used
-  to be rounded to an even one. Qwen3-MoE validation, contract building, and
-  model initialization process `mlp_only_layers` in `O(L + M)` instead of
-  `O(L · M)` (a 2^16-block override list validated in 0.01 s instead of 5.9 s
-  in debug).
+  RoPE settings judge a fully rotated `head_dim` above 2^53 by its exact value;
+  rounding it to `f64` used to accept odd widths and to refuse or shorten even
+  ones. Qwen3-MoE validation, contract building, and model initialization
+  process `mlp_only_layers` in `O(L + M)` instead of `O(L · M)` (a 2^16-block
+  override list validated in 0.01 s instead of 5.9 s in debug).
 - Configs written by Transformers 5, which spell infinity as
   `{"__float__": "Infinity"}` (for example Nemotron-H's `time_step_limit`),
   load; a tagged `-Infinity` or `NaN`, or an unknown tag, is rejected with its

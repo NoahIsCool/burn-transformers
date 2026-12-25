@@ -860,7 +860,10 @@ pub(crate) enum ParameterFault {
     /// A strict prefix rotates and has an odd width.
     OddPrefix,
     /// The multimodal sections do not cover the rotated channels.
-    Sections(MropeSectionFault),
+    Sections(
+        /// The first rule of a section list that is violated.
+        MropeSectionFault,
+    ),
     /// The algorithm needs a scaling factor.
     MissingFactor,
     /// The scaling factor is out of range.

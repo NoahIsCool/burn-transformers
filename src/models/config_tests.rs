@@ -652,6 +652,30 @@ fn odd_heads_beyond_exact_floating_point_are_refused() {
     }
 }
 
+/// An even head too wide for `f64` rotates all of its channels.
+///
+/// `f64` holds only every fourth integer above `2^54`. It rounded `2^54 + 2`
+/// down, which left two channels unrotated, and `2^54 + 6` up, which was
+/// refused as wider than the head itself. `usize::MAX - 1` became `2^64`,
+/// whose conversion back saturates at `usize::MAX` and was refused as odd.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn even_heads_beyond_exact_floating_point_rotate_completely() {
+    for even in [(1_usize << 54) + 2, (1 << 54) + 6, usize::MAX - 1] {
+        for factor in [None, Some(1.0)] {
+            let rope = RopeParameters {
+                partial_rotary_factor: factor,
+                ..RopeParameters::default()
+            };
+            rope.validate_for("test", even, 128, None).unwrap();
+            let exact = rope
+                .to_rope_config(&rope::RopeContext::new("test", even, 128))
+                .unwrap();
+            assert_eq!(exact.rotary_dimension(), even);
+        }
+    }
+}
+
 /// Every `validate_for` rejection names the field that violates its invariant.
 #[test]
 fn rope_validation_rejections_name_their_fields() {

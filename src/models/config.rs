@@ -617,7 +617,7 @@ fn resolve_rope_type(
 impl RopeParameters {
     /// Validates RoPE dimensions and the fields required by each scaling variant.
     ///
-    /// The Verus-verified [`rotary_width`] decides which rule is violated
+    /// The Verus-verified `rotary_width` decides which rule is violated
     /// first. An accepted mapping rotates an even number of at least two
     /// channels that fits the head, its multimodal sections cover them, its
     /// LongRoPE tables have one factor per rotated pair, and its trained
