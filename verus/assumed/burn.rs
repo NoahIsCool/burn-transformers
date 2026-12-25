@@ -145,16 +145,12 @@ pub mod tensor {
         Seq::new(ranges.len(), |d: int| index[d] - ranges[d].start)
     }
 
-    /// Whether `reshape` takes every extent of `to` as it is written.
+    /// Whether `reshape` takes every extent as it is written.
     ///
     /// Burn reads its arguments as `isize`, and a zero as "the extent that the tensor has in
-    /// this dimension". So an extent of zero is only taken literally where the tensor also
-    /// has the extent zero.
-    pub open spec fn taken_literally(from: Seq<usize>, to: Seq<usize>) -> bool {
-        forall|d: int| 0 <= d < to.len() ==> {
-            ||| 0 < #[trigger] to[d] <= isize::MAX
-            ||| to[d] == 0 && d < from.len() && from[d] == 0
-        }
+    /// this dimension".
+    pub open spec fn taken_literally(to: Seq<usize>) -> bool {
+        forall|d: int| 0 <= d < to.len() ==> 0 < #[trigger] to[d] <= isize::MAX
     }
 
     /// Whether a tensor of this shape has no empty dimension.
@@ -166,11 +162,10 @@ pub mod tensor {
     /// view.
     ///
     /// Burn 0.21's CubeCL backends (CUDA, Metal, ROCm, and others) keep the memory of a view
-    /// and compute new strides for it. If the last extent is one, those strides are wrong,
-    /// and an empty view makes them panic. `crate::layout::reshape` avoids both.
+    /// and compute new strides for it. If the last extent is one, those strides are wrong.
+    /// `crate::layout::reshape` avoids that.
     pub open spec fn extendable(shape: Seq<usize>) -> bool {
-        &&& nonempty(shape)
-        &&& shape.last() != 1 || elements(shape) == 1
+        shape.last() != 1 || elements(shape) == 1
     }
 
     /// Whether `to` is `from` behind added dimensions of extent one, which keeps the strides
@@ -230,11 +225,17 @@ pub mod tensor {
         }
 
         /// Gives the same elements, in row-major order, another shape.
+        ///
+        /// A tensor without elements is left out. If it is a view, Burn 0.21's CubeCL backends
+        /// can panic (`docs/upstream/19-cubecl-reshape-unit-axis.md`), and where they copy it,
+        /// CUDA reports an error at the next read of any tensor
+        /// (`docs/upstream/20-cubecl-cuda-empty-tensors.md`).
         #[verifier::external_body]
         pub fn reshape<const D2: usize>(self, shape: [usize; D2]) -> (result: Tensor<B, D2, K>)
             requires
+                nonempty(self.shape()),
                 elements(shape@) == elements(self.shape()),
-                taken_literally(self.shape(), shape@),
+                taken_literally(shape@),
                 D2 <= D || extendable(self.shape()) || prepends(self.shape(), shape@),
             ensures
                 result.shape() == shape@,
