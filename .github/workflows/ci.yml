@@ -370,6 +370,7 @@ jobs:
           run() { cargo run --release --locked --no-default-features --features "$CPU_FEATURES" --example "$@"; }
           run activation_workbench
           run added_layers
+          run logit_attribution
           run attention_head_attribution
           run custom_composition
           run custom_composition -- --train

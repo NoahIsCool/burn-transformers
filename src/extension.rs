@@ -105,8 +105,10 @@
 //! | Model | Layers run in | You can |
 //! |---|---|---|
 //! | Llama family, Gemma | complete, staged, and cached passes | insert, replace, wrap |
+//! | [`ModularCausalLm`](crate::models::custom::ModularCausalLm) | complete and staged passes | insert, replace, wrap |
 //! | other decoder-only models | complete and staged passes | insert |
-//! | encoder-decoder models | complete passes, in both stacks | insert |
+//! | [`ModularSeq2SeqLm`](crate::models::custom::ModularSeq2SeqLm) | complete passes, in both stacks | insert, replace, wrap |
+//! | T5 | complete passes, in both stacks | insert |
 //!
 //! Text is generated in cached passes. [`HookedModel::components`] lists what a model
 //! lets you replace or wrap.

@@ -283,6 +283,9 @@ cargo run --release --locked --features autodiff --example t5_classifier -- --tr
   detached or differentiable captures, observers, ordered edits, clean-run
   patches, catalog-driven captures of every point, and custom points in your
   own modules. Failures name the point (`Error::Intervention`).
+- **Weights and logits by their role**: `ModelWeights` returns the matrices of every
+  head, neuron, and expert in one layout for all families, and `Readout` turns any
+  hidden state, or one head's part of it, into logits.
 - **Staged execution**: embed, run any block range, normalize, and resume,
   with positions, padding, and encoder context carried in `HiddenState`.
 - **Attention as a choice**: causal, bidirectional, or custom connectivity per
@@ -602,7 +605,7 @@ packed MXFP4 execution yet.
 
 | Read | For |
 | --- | --- |
-| [EXPERIMENTS.md](EXPERIMENTS.md) | Capturing, editing, and patching activations; staged execution; attention policies; custom modules and specs. |
+| [EXPERIMENTS.md](EXPERIMENTS.md) | Capturing, editing, and patching activations; reading weights and attributing logits; staged execution; attention policies; custom modules and specs. |
 | [DICTIONARIES.md](DICTIONARIES.md) | Sparse autoencoders and transcoders: attaching and steering, activation names, published formats, and training. |
 | [TRAINING.md](TRAINING.md) | Native Burn training, initialization policies, freezing, losses, and records. |
 | [examples/README.md](examples/README.md) | Runnable examples and the paper reproductions with their measured results. |

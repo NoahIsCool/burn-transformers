@@ -207,6 +207,10 @@ name = "llama_generate"
 required-features = ["std", "flex", "tokenizers"]
 
 [[example]]
+name = "logit_attribution"
+required-features = ["std", "flex", "tokenizers"]
+
+[[example]]
 name = "mla_encoder_decoder"
 required-features = ["std", "flex"]
 

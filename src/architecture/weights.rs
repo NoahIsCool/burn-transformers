@@ -64,19 +64,19 @@ impl<B: Backend> Copy for ComponentNorms<'_, B> {}
 /// activations, so weights and captures go together:
 ///
 /// ```
-/// use burn::tensor::{Tensor, backend::Backend};
+/// use burn::{backend::Flex, tensor::{Tensor, backend::Backend}};
 /// use transformers::{
-///     CausalLmInput, ForwardOptions,
+///     AutoCausalLm, CausalLmInput, ForwardOptions,
 ///     architecture::{HookedModel, ModelWeights},
 ///     intervention::{Hooks, Layer, Stack},
 /// };
 ///
-/// /// How much each head of `layer` raises token `a` over token `b`, `[batch, token, head]`.
+/// /// How much each head of `layer` raises token `a` over token `b`, `[batch, head, token]`.
 /// fn head_effects<B, M>(
 ///     model: &M,
 ///     input: CausalLmInput<B>,
 ///     layer: Layer,
-///     (a, b): (usize, usize),
+///     [a, b]: [usize; 2],
 /// ) -> transformers::Result<Tensor<B, 3>>
 /// where
 ///     B: Backend,
@@ -87,13 +87,32 @@ impl<B: Backend> Copy for ComponentNorms<'_, B> {}
 ///     let divisor = hooks.capture(Stack::Decoder.final_norm_scale());
 ///     model.forward_with_hooks(input, &ForwardOptions::default(), &mut hooks)?;
 ///     let logits = model.readout()?.token_logits(
-///         hooks.get(&heads)?,                       // [batch, token, head, channel]
-///         hooks.get(&divisor)?.unsqueeze_dim(2),    // [batch, token, 1, 1]
+///         hooks.get(&heads)?,                       // [batch, head, token, channel]
+///         hooks.get(&divisor)?.unsqueeze_dim(1),    // [batch, 1, token, 1]
 ///         &[a, b],
 ///     )?;
 ///     Ok((logits.clone().narrow(3, 0, 1) - logits.narrow(3, 1, 1)).squeeze_dim(3))
 /// }
+///
+/// # fn main() -> transformers::Result<()> {
+/// let device = Default::default();
+/// let model = AutoCausalLm::<Flex>::from_config_json(
+///     r#"{"model_type": "llama", "vocab_size": 32, "hidden_size": 16, "intermediate_size": 24,
+///         "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2}"#,
+///     &device,
+/// )?;
+/// let input = CausalLmInput::new(Tensor::from_ints([[3, 1, 4, 1, 5]], &device));
+/// let effects = head_effects(&model, input, Layer::decoder(1), [2, 7])?;
+/// assert_eq!(effects.dims(), [1, 4, 5]);
+/// # Ok(())
+/// # }
 /// ```
+///
+/// A family that normalizes what a branch adds to the residual stream, such as Gemma or
+/// OLMo 2, needs one step more: pass the heads through
+/// [`norms(layer.attention())`](Self::norms)`.output` first. The example
+/// `logit_attribution` does this and splits a head by its source tokens and an MLP into
+/// its neurons.
 ///
 /// Matrices are dense and include attached adapters. Those of a packed checkpoint are
 /// unpacked on every call, so keep what you need more than once.
