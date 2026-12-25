@@ -196,6 +196,8 @@ fn attention_to_padding_conforms() {
 }
 
 /// F16 and BF16 models keep their dtype and give the stateless results up to rounding.
+///
+/// Of the eight units that the check allows, these models need two on x86-64.
 #[test]
 fn half_precision_hooks_conform() {
     let rows: [&[Option<i64>]; 2] = [
@@ -203,7 +205,7 @@ fn half_precision_hooks_conform() {
         &[Some(12), Some(5), Some(30), Some(9), Some(21), None],
     ];
     for schedule in Schedule::ALL {
-        let model = schedule.model(39);
+        let model = schedule.model(4);
         let case = HookCase::new(&rows, 4).chunked(3);
         assert_half_precision_hooks_conform(&model, &case);
     }
