@@ -5,11 +5,12 @@
 //! execution, and predicts the whole outcome from the definition of the format:
 //!
 //! - **Refusals.** Loading must fail exactly if the block size in `config.json` is neither
-//!   `null` nor two positive integers, the index declares neither the stored bytes nor two
-//!   bytes for each element, or a matrix breaks a rule of [`Matrix::values`]: its scales are
-//!   missing or stored under both names, it has another rank or an empty axis, the scales
-//!   have an unsuitable dtype or do not form the grid of its blocks, a scale is negative or
-//!   gives an infinite product, or a code is NaN.
+//!   `null` nor two positive integers, the size for the whole model contradicts the one in its
+//!   `text_config`, the index declares neither the stored bytes nor two bytes for each
+//!   element, or a matrix breaks a rule of [`Matrix::values`]: its scales are missing or
+//!   stored under both names, it has another rank or an empty axis, the scales have an
+//!   unsuitable dtype or do not form the grid of its blocks, a scale is negative or gives an
+//!   infinite product, or a code is NaN.
 //! - **Values.** Otherwise every parameter must hold the value of each code times the scale
 //!   of its block, rounded to F32 and from there to its own dtype, also after a transposition
 //!   or a split. The oracle computes in `f64`, where these products are exact, and shares no
@@ -392,14 +393,26 @@ struct Case {
 impl Case {
     /// Decodes a case. Every byte string is one.
     fn decode(bytes: &mut Bytes<'_>) -> Self {
-        let stated = |value: &str| {
+        let settings = |value: &str| {
             let method = r#""quant_method":"fp8""#;
-            Some(format!(
-                r#"{{"quantization_config":{{{method},"weight_block_size":{value}}}}}"#
-            ))
+            format!(r#""quantization_config":{{{method},"weight_block_size":{value}}}"#)
         };
+        let stated = |value: &str| Some(format!("{{{}}}", settings(value)));
         let (config, block) = match bytes.byte() {
-            0..16 => (None, Some(Some(USUAL_BLOCK))),
+            0..8 => (None, Some(Some(USUAL_BLOCK))),
+            8..16 => {
+                // The language model inside a multimodal one states the size, alone, beside
+                // the same size for the whole model, or beside another one.
+                let size = [1 + bytes.below(9) as u64, 1 + bytes.below(9) as u64];
+                let text = settings(&json!(size).to_string());
+                let (whole, agree) = match bytes.below(3) {
+                    0 => (String::new(), true),
+                    1 => (format!("{text},"), true),
+                    _ => (settings("null") + ",", false),
+                };
+                let config = format!(r#"{{{whole}"text_config":{{{text}}}}}"#);
+                (Some(config), agree.then_some(Some(size)))
+            }
             16..24 => (Some("{}".into()), Some(Some(USUAL_BLOCK))),
             24..32 => (
                 Some(r#"{"quantization_config":{"quant_method":"fp8"}}"#.into()),
@@ -636,7 +649,7 @@ impl TensorSink for Parameters {
 
 /// Loads one generated checkpoint and compares the outcome with the prediction.
 ///
-/// The input holds, in this order: the block size (one or three bytes), the dtype policy,
+/// The input holds, in this order: the block size (one to four bytes), the dtype policy,
 /// whether there are two files and then the file of each tensor, the total size, the dtype of
 /// the vector, and the number of matrices. Each matrix follows with its extents, the rank of a
 /// single scale, a defect, one byte for each code, the dtype of the scales, four bytes for each

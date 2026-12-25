@@ -46,13 +46,14 @@ fn stored_scales_have_the_drawn_value() {
     }
 }
 
-/// Committed seeds keep their meaning: three checkpoints that load, and three that do not.
+/// Committed seeds keep their meaning: four checkpoints that load, and four that do not.
 #[test]
 fn committed_seeds_keep_their_meaning() {
     for seed in [
         &include_bytes!("../seeds/fp8_matrices/cut-off-blocks")[..],
         &include_bytes!("../seeds/fp8_matrices/one-scale")[..],
         &include_bytes!("../seeds/fp8_matrices/usual-blocks")[..],
+        &include_bytes!("../seeds/fp8_matrices/size-in-text-config")[..],
     ] {
         assert!(exercise(seed), "{seed:?}");
     }
@@ -60,6 +61,7 @@ fn committed_seeds_keep_their_meaning() {
         &include_bytes!("../seeds/fp8_matrices/nan-code")[..],
         &include_bytes!("../seeds/fp8_matrices/large-scale")[..],
         &include_bytes!("../seeds/fp8_matrices/two-names")[..],
+        &include_bytes!("../seeds/fp8_matrices/contradicting-sizes")[..],
     ] {
         assert!(!exercise(seed), "{seed:?}");
     }
@@ -74,7 +76,8 @@ fn pseudo_random_inputs_agree_with_the_oracle() {
     for input in crate::lcg_inputs(0x6670_3865, 1024, 640) {
         let accepted = exercise(&input);
         let kind = match input[0] {
-            0..32 => "not stated",
+            0..8 | 16..32 => "not stated",
+            8..16 => "in `text_config`",
             32..64 => "null",
             64..72 => "invalid",
             _ => "stated",
@@ -82,7 +85,7 @@ fn pseudo_random_inputs_agree_with_the_oracle() {
         *outcomes.entry((kind, accepted)).or_insert(0) += 1;
     }
     // An invalid size is always refused, and every other kind has both outcomes.
-    assert_eq!(outcomes.len(), 7, "{outcomes:?}");
+    assert_eq!(outcomes.len(), 9, "{outcomes:?}");
     assert!(!outcomes.contains_key(&("invalid", true)));
     let accepted: i32 = outcomes
         .iter()
