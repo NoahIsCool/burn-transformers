@@ -7,6 +7,8 @@ use burn::{
     tensor::{Int, Tensor, TensorData, Tolerance},
 };
 
+#[cfg(feature = "autodiff")]
+use super::test_support::packed_on_autodiff;
 use super::{
     test_support::{Cast, Trace, adapter, floats, matrix, packed, plain, rounded},
     *,
@@ -49,7 +51,7 @@ fn plain_projection_is_one_matrix_product_bit_for_bit() {
 #[test]
 fn adapters_run_beside_a_packed_weight() {
     for scheme in [SymmetricQuantization::Q4, SymmetricQuantization::Q8] {
-        let mut projection = Projection::new(Param::from_tensor(packed(64, 8, scheme)), None);
+        let mut projection = packed([64, 8], scheme, 0.3);
         let input = matrix::<B>(3, 64, 2.9);
         let base = linear(input.clone(), &projection).unwrap();
         let direct = input.clone().matmul(projection.weight.val());
@@ -271,6 +273,83 @@ fn effective_weight_is_the_stored_matrix_or_the_dense_sum() {
         let expected = down.matmul(adapter.up.val().cast(DType::F32));
         assert_eq!(adapter.delta(DType::F32).into_data(), expected.into_data());
     }
+}
+
+/// Dense numbers come from any stored form, and adapters are added in the asked dtype.
+#[test]
+fn dense_weight_converts_unpacks_and_includes_adapters() {
+    /// Exact `W + s D U` in F32 from numbers that were converted first.
+    fn sum(weight: Tensor<B, 2>, adapter: &LowRank<B>) -> Tensor<B, 2> {
+        let wide = |factor: &Param<Tensor<B, 2>>| factor.val().cast(DType::F32);
+        let down = wide(&adapter.down) * adapter.scale;
+        weight.cast(DType::F32) + down.matmul(wide(&adapter.up))
+    }
+    let style = adapter::<B>("style", [64, 4, 8], 0.5, 7.0);
+    let dense = plain([64, 8], false);
+    let half = dense.clone().map(&mut Cast(DType::F16));
+    let schemes = [SymmetricQuantization::Q4, SymmetricQuantization::Q8];
+    let packed = schemes.map(|scheme| packed([64, 8], scheme, 0.3));
+    for mut projection in [dense, half].into_iter().chain(packed) {
+        let stored = projection.weight.val();
+        let numbers = projection.dense_weight(DType::F32).unwrap();
+        assert_eq!(numbers.to_data(), stored.clone().cast(DType::F32).to_data());
+        // Packing changes a number by at most half a step of the coarser scheme.
+        let truth = matrix::<B>(8, 64, 0.3).transpose();
+        if matches!(stored.dtype(), DType::QFloat(_)) {
+            let error = (numbers - truth).abs().max().into_scalar();
+            assert!(error > 0.0 && error < 0.08, "{error}");
+        }
+        projection.adapters.push(style.clone());
+        let adapted = projection.dense_weight(DType::F32).unwrap();
+        assert_eq!(adapted.to_data(), sum(stored, &style).to_data());
+        let narrow = projection.dense_weight(DType::F16).unwrap();
+        assert_eq!(narrow.dtype(), DType::F16);
+        let error = (narrow.cast(DType::F32) - adapted).abs().max();
+        assert!(error.into_scalar() < 1e-2);
+
+        // One matrix cannot stand for rows with different scales.
+        projection.adapters[0].set_row_weights(&[1.0, 0.0]).unwrap();
+        let error = projection.dense_weight(DType::F32).unwrap_err().to_string();
+        assert!(error.contains("style"), "{error}");
+    }
+}
+
+/// Autodiff backends cannot unpack numbers, which is an error instead of a panic.
+#[cfg(feature = "autodiff")]
+#[test]
+fn packed_weights_are_not_unpacked_on_an_autodiff_backend() {
+    let projection = packed_on_autodiff([64, 8]);
+    let error = projection.dense_weight(DType::F32).unwrap_err();
+    assert!(matches!(error, Error::BackendCapability(_)), "{error}");
+    assert!(error.to_string().contains("inner backend"), "{error}");
+}
+
+/// Borrowed operands tell widths, bias and activation dtype, also of Burn's own module.
+#[test]
+fn borrowed_operands_describe_the_map() {
+    // A lazy matrix in column layout has the record's shape until it is drawn.
+    let lazy = LinearConfig::new(4, 3)
+        .with_layout(LinearLayout::Col)
+        .init::<B>(&Default::default());
+    assert_eq!(lazy.weight.lazy_shape().to_vec(), [3, 4]);
+    assert_eq!(ProjectionRef::from(&lazy).widths(), [4, 3]);
+    assert_eq!(Projection::from(lazy).widths(), [4, 3]);
+
+    let half = plain::<B>([4, 3], true).map(&mut Cast(DType::F16));
+    let borrowed = ProjectionRef::from(&half);
+    assert_eq!(
+        borrowed.bias().unwrap().into_data(),
+        half.bias.as_ref().unwrap().val().into_data()
+    );
+    assert_eq!(borrowed.activation_dtype(), Some(DType::F16));
+
+    // A packed matrix does not say in which dtype its products are computed.
+    let mut packed = packed::<B>([64, 3], SymmetricQuantization::Q8, 0.3);
+    assert!(ProjectionRef::from(&packed).bias().is_none());
+    assert_eq!(ProjectionRef::from(&packed).activation_dtype(), None);
+    packed.bias = half.bias;
+    let borrowed = ProjectionRef::from(&packed);
+    assert_eq!(borrowed.activation_dtype(), Some(DType::F16));
 }
 
 /// Conversions move lazy parameters, identities and layout mappers without touching them.

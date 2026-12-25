@@ -663,7 +663,7 @@ pub(crate) fn projection_shapes<B: Backend>(
 ) -> Result<BTreeMap<String, [usize; 2]>> {
     let mut shapes = BTreeMap::new();
     model.visit_projections(&ModulePath::root(), &mut |path, projection| {
-        shapes.insert(path.to_string(), projection.dims());
+        shapes.insert(path.to_string(), projection.widths());
         Ok(())
     })?;
     Ok(shapes)

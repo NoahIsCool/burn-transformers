@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     Error, Result,
-    projection::{LowRank, Projection},
+    projection::{LowRank, ProjectionRef},
 };
 
 /// What attaching an adapter did.
@@ -115,8 +115,10 @@ impl<B: Backend> Sites<B> {
             projections.insert(
                 path.to_string(),
                 Site {
-                    shape: projection.dims(),
-                    dtype: factor_dtype(projection, activation),
+                    shape: projection.widths(),
+                    dtype: ProjectionRef::from(projection)
+                        .activation_dtype()
+                        .unwrap_or(activation),
                     device: projection.weight.lazy_device(),
                 },
             );
@@ -124,13 +126,6 @@ impl<B: Backend> Sites<B> {
         })?;
         Ok(Self { projections, rows })
     }
-}
-
-/// Returns the dtype of factors beside a matrix: its own, or the activation dtype
-/// for a packed one.
-fn factor_dtype<B: Backend>(projection: &Projection<B>, activation: DType) -> DType {
-    let dtype = projection.weight.val().dtype();
-    if dtype.is_float() { dtype } else { activation }
 }
 
 /// Finished terms by the path of their projection.

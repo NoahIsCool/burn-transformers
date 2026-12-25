@@ -272,9 +272,7 @@ fn factors_are_converted_once_and_reported() {
 #[test]
 fn packed_weights_get_factors_in_the_activation_dtype() {
     for scheme in [SymmetricQuantization::Q4, SymmetricQuantization::Q8] {
-        let weight = packed::<B>(64, 8, scheme);
-        let projection = Projection::new(Param::from_tensor(weight), None);
-        let mut model = Chain::new(vec![projection]);
+        let mut model = Chain::new(vec![packed::<B>([64, 8], scheme, 0.3)]);
         let set = full_set("a", &model.adapter_layout().unwrap(), 2, 0.5, 0.0);
         assert!(model.attach(&set).unwrap().converted.is_empty());
         let input = matrix::<B>(3, 64, 0.7);

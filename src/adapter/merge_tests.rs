@@ -233,8 +233,7 @@ fn every_family_returns_from_a_merge() {
 fn packed_weights_are_not_merged() {
     for scheme in [SymmetricQuantization::Q4, SymmetricQuantization::Q8] {
         let dense = plain([64, 64], false);
-        let weight = Param::from_tensor(packed::<B>(64, 8, scheme));
-        let mut model = Chain::new(vec![dense, Projection::new(weight, None)]);
+        let mut model = Chain::<B>::new(vec![dense, packed([64, 8], scheme, 0.3)]);
         let layout = model.adapter_layout().unwrap();
         model.attach(&full_set("a", &layout, 2, 0.7, 0.0)).unwrap();
         let before = model.layers[0].weight.val().into_data();
@@ -322,7 +321,7 @@ fn unmerging_checks_the_model_first() {
     assert!(error(&mut shorter).contains("no projection layers.1"));
 
     let mut packed_model = model.clone();
-    packed_model.layers[0].weight = Param::from_tensor(packed(64, 8, SymmetricQuantization::Q8));
+    packed_model.layers[0] = packed([64, 8], SymmetricQuantization::Q8, 0.3);
     assert!(error(&mut packed_model).contains("no longer the merged one"));
 
     let mut resized = Chain::<B>::new(vec![plain([6, 6], false), plain([6, 4], false)]);

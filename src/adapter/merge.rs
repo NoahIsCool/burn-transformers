@@ -138,7 +138,7 @@ pub(super) fn merge<B: Backend>(
                 "adapter {name} cannot be merged into {path}, whose weight is packed as {dtype:?}: the sum would have to be quantized again; keep the adapter attached, or merge it into the dense checkpoint and quantize that"
             )));
         }
-        adapter.validate(projection.dims(), &projection.weight.lazy_device())?;
+        adapter.validate(projection.widths(), &projection.weight.lazy_device())?;
         adapter.require_uniform()?;
         if dtype == DType::F16 {
             finite.push(&path.to_string(), &updated(projection, adapter, 1.0));
