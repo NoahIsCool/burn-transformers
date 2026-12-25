@@ -133,8 +133,12 @@ CPU (Intel Core i9-10900KF, 2026-12-24) meets both, with an F16 ratio of up to
 F16 runs are held to the BF16 rule instead: Flex keeps F16 partial sums there
 ([report 6](docs/upstream/06-gemm-layout-dependent-accumulation.md)), and the
 models without adapters already leave the F16 envelope. No accelerator has run
-these tests, nor the adapted cases of the accelerator parity suite below, which
-compare every family with Flex while its projections carry adapters.
+these tests. The adapted cases of the accelerator parity suite below, which
+compare every family with Flex while its projections carry adapters, have run on
+an accelerator in a modified build only: an RTX 3090 (2026-12-24) whose host
+lacks the headers of Burn's tensor-core products, so that a sum of elementwise
+products replaced every matrix product. All of them met the F32 bound there, with
+a largest deviation of `2.0e-5` at a logit scale of `23`.
 
 Regenerate the fixtures only deliberately, on a Mac with those exact package
 versions. PEFT must also accept the adapters that this library writes:
