@@ -22,7 +22,10 @@ use crate::{
     architecture::{HookedModel, StagedModel},
     experiment::AttentionPolicy,
     intervention::{Axis, Stack},
-    models::shared::expert_conformance::{assert_experts_conform, padded},
+    models::shared::{
+        expert_conformance::{assert_experts_conform, padded},
+        test_support::assert_policies_follow_their_block,
+    },
     moe::host::{HostExpert, HostRouter, HostScoring, SparseLayer},
 };
 
@@ -736,6 +739,14 @@ fn staged_attention_policies_override_connectivity() {
     state.context.attention = Some(AttentionPolicy::causal());
     let widened = model.run_layers(state, 0..3).unwrap().hidden;
     assert!(max_gap(&host(baseline), &host(widened)) > 1e-4);
+}
+
+/// A staged run that starts behind some blocks still gives each block its own policy.
+#[test]
+fn staged_policies_follow_their_block() {
+    let rows = ints([[0, 1, 2, 3, 4], [5, 6, 7, 8, 9]]);
+    let valid = mask([[false, true, true, true, true], [true; 5]]);
+    assert_policies_follow_their_block(&tiny_model(29), &input(rows, Some(valid), None));
 }
 
 /// Gradients reach the router, the experts, and the sinks.

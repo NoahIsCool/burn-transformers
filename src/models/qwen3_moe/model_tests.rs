@@ -23,7 +23,9 @@ use crate::{
         shared::{
             expert_conformance::{assert_deep_experts_conform, assert_experts_conform, padded},
             recurrence_conformance::texts,
-            test_support::{checkpoint_in_f32, deterministic_parameters},
+            test_support::{
+                assert_policies_follow_their_block, checkpoint_in_f32, deterministic_parameters,
+            },
         },
     },
     moe::host::{HostRouter, SparseLayer},
@@ -1907,6 +1909,14 @@ fn hooked_backbone_matches_the_plain_backbone() {
     let without = model.model.forward(&input, false, false).unwrap();
     assert!(without.hidden_states.is_empty() && without.router_logits.is_empty());
     assert_eq!(without.hidden.to_data(), plain.hidden.to_data());
+}
+
+/// A staged run that starts behind some blocks still gives each block its own policy.
+#[test]
+fn staged_policies_follow_their_block() {
+    let (model, device) = experiment_model();
+    assert_policies_follow_their_block(&model, &experiment_input(&device));
+    assert_policies_follow_their_block(&model.model, &experiment_input(&device));
 }
 
 /// Staged execution rejects states the blocks cannot evaluate before any block runs.
