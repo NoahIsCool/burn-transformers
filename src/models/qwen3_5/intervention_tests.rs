@@ -6,7 +6,16 @@ use burn::{
 };
 
 use super::*;
-use crate::LogitsSelection;
+#[cfg(feature = "autodiff")]
+use crate::models::shared::recurrence_conformance::assert_recurrence_gradients_conform;
+use crate::{
+    LogitsSelection,
+    models::shared::{
+        mixer_host::HostDeltaNet,
+        recurrence_conformance::{RecurrentLayer, assert_recurrences_conform, texts},
+        test_support::deterministic_parameters,
+    },
+};
 
 /// CPU Flex backend with F32 activations and portable I32 indices.
 type TestBackend = Flex<f32, i32>;
@@ -192,6 +201,55 @@ fn gated_mlp_activation_is_before_content_multiplication_and_residual_addition()
         values(hooks.get(&output).expect("block output")),
         values(hooks.get(&residual).expect("residual") + hooks.get(&attention).expect("attention"))
     );
+}
+
+/// Initializes DeltaNet, attention, and DeltaNet blocks with weights that depend on `seed`.
+fn recurrent_model<B: Backend>(seed: u64) -> Qwen3_5ForCausalLm<B> {
+    let config = Qwen3_5TextConfig {
+        num_hidden_layers: 3,
+        layer_types: vec![
+            Qwen3_5LayerType::LinearAttention,
+            Qwen3_5LayerType::FullAttention,
+            Qwen3_5LayerType::LinearAttention,
+        ],
+        ..tiny_config()
+    };
+    let model = Qwen3_5ForCausalLm::init(config, &Default::default()).unwrap();
+    deterministic_parameters(model, seed)
+}
+
+/// Describes the recurrent blocks to the host oracle.
+fn recurrent_layers<B: Backend>(model: &Qwen3_5ForCausalLm<B>) -> Vec<RecurrentLayer> {
+    let blocks = model.model.layers.iter().enumerate();
+    let mixers = blocks.filter_map(|(index, block)| Some((index, block.linear_attn.as_ref()?)));
+    let layer = |(index, delta)| RecurrentLayer {
+        layer: Layer::decoder(index),
+        mixer: Box::new(HostDeltaNet::read(delta)),
+    };
+    mixers.map(layer).collect()
+}
+
+/// Every point of the recurrence follows its equation, in padded batches and in staged runs.
+///
+/// The short batch runs token by token and the long one in chunks.
+#[test]
+fn recurrence_points_conform() {
+    let model = recurrent_model(23);
+    let layers = recurrent_layers(&model);
+    assert_eq!(layers.len(), 2);
+    for (first, second) in [(5, 3), (21, 17)] {
+        assert_recurrences_conform(&model, &layers, &texts(first, second, 16), 1e-5);
+    }
+}
+
+/// Gradients at every point of the recurrence are the slopes of its equations.
+#[cfg(feature = "autodiff")]
+#[test]
+fn recurrence_gradients_conform() {
+    let model = recurrent_model(24);
+    for layer in recurrent_layers(&model) {
+        assert_recurrence_gradients_conform(&model, &layer, &texts(6, 18, 16), 4, 1e-4);
+    }
 }
 
 /// Attention captures preserve logits and expose native GQA head counts before repetition.

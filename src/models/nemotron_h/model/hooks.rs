@@ -8,7 +8,7 @@
 //!
 //! | block | points between `L.residual_pre()` and `L.residual_post()` |
 //! | --- | --- |
-//! | Mamba-2 | `L.mixer_input()`, `L.mixer_output()` |
+//! | Mamba-2 | `L.mixer_input()`, the points of [`NemotronMamba2::activation_points`], `L.mixer_output()` |
 //! | attention | `L.mixer_input()`, query, key, value, (scores, pattern), head context, `L.mixer_output()` |
 //! | dense MLP | `L.mlp_input()`, `L.mlp_pre_activation()`, `L.mlp_activation()`, `L.mlp_output()` |
 //! | sparse MoE | `L.mlp_input()`, the points of [`NemotronHMoe::activation_points`], `L.mlp_output()` |
@@ -18,9 +18,10 @@
 //! points come from the shared attention module; scores and patterns appear
 //! only when the block's attention is configured with
 //! [`AttentionPrecisionMode::EagerFp32Softmax`], because backend kernels never
-//! materialize them. A MoE block shows its router, every selected expert, and
-//! the routed and shared branches before their sum. The stack adds
-//! `Stack::Decoder.embedding()` before block zero and
+//! materialize them. A Mamba-2 block shows what each token writes into its
+//! state, lets decay, and reads ([`Layer::recurrence`]). A MoE block shows its
+//! router, every selected expert, and the routed and shared branches before
+//! their sum. The stack adds `Stack::Decoder.embedding()` before block zero and
 //! `Stack::Decoder.final_norm()` after the last block.
 //!
 //! Hooks run on the stateless graph only. Cached prefill/decode and the MTP
@@ -36,6 +37,9 @@
 //! causal recurrences and reject non-default policies; dense and MoE blocks
 //! mix no tokens and ignore them. Token positions are carried for the shared
 //! context contract but do not enter Nemotron-H's position-free mathematics.
+//!
+//! [`NemotronHMoe::activation_points`]: super::NemotronHMoe::activation_points
+//! [`NemotronMamba2::activation_points`]: super::NemotronMamba2::activation_points
 
 use core::ops::Range;
 
@@ -53,8 +57,6 @@ use crate::{
     },
 };
 
-#[cfg(doc)]
-use super::NemotronHMoe;
 use super::{
     BlockContext, BlockMixer, INPUT_NAMES, NemotronHForCausalLm, NemotronHModel, PARAMETERS,
 };
@@ -70,8 +72,10 @@ impl<B: Backend> NemotronHModel<B> {
             let layer = Layer::decoder(index);
             points.push(layer.residual_pre().info());
             match block.mixer() {
-                Ok(BlockMixer::Mamba2(_)) => {
-                    points.extend([layer.mixer_input().info(), layer.mixer_output().info()]);
+                Ok(BlockMixer::Mamba2(mamba)) => {
+                    points.push(layer.mixer_input().info());
+                    points.extend(mamba.activation_points(layer.recurrence()));
+                    points.push(layer.mixer_output().info());
                 }
                 Ok(BlockMixer::Attention(attention)) => {
                     let projected = layer.self_attention();

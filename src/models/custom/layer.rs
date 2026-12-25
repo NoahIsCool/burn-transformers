@@ -19,8 +19,8 @@
 //!
 //! # Activation points
 //!
-//! A block emits, in order: `residual_pre`, `attention_input`, the mixer's
-//! attention points, `attention_output`; for seq2seq decoders
+//! A block emits, in order: `residual_pre`, `attention_input`, the points of the
+//! mixer's attention or recurrence, `attention_output`; for seq2seq decoders
 //! `cross_attention_input`, the cross-attention points, and
 //! `cross_attention_output`; then `mlp_input`, the points of the dense MLP or of
 //! the router and its experts, `mlp_output`, and `residual_post`. Attention-only
@@ -186,6 +186,12 @@ impl<B: Backend> ModularLayer<B> {
         hooks.run(self.activation_points(layer), |hooks| {
             <Self as HiddenTransform<B>>::forward(self, hidden, context, layer, hooks)
         })
+    }
+
+    /// Returns the sequence mixer.
+    #[cfg(test)]
+    pub(super) const fn mixer(&self) -> &ModularMixer<B> {
+        &self.mixer
     }
 
     /// Returns the feed-forward branch.

@@ -25,7 +25,8 @@
 //! identity transition) and contributes no input, so left- and right-padded
 //! rows equal their unpadded scans. Mamba-2 runs the shared chunked
 //! state-space-duality scan ([`Mamba2Mode::ChunkedPrefill`]) of
-//! [`crate::mamba2`], whose state arithmetic is F32.
+//! [`crate::mamba2`], whose state arithmetic is F32. Hooks see what either
+//! recurrence reads and returns at every token ([`Layer::recurrence`]).
 //!
 //! [`Mamba2Spec`] fixes only the tensor geometry, so the remaining Mamba-2
 //! settings take the Hugging Face `Mamba2Config` defaults (transformers
@@ -465,14 +466,18 @@ impl<B: Backend> ModularMixer<B> {
         }
     }
 
-    /// Lists the projection, latent, and attention points this mixer emits.
+    /// Lists the points between the mixer's input and output, in emission order.
     ///
-    /// Differential attention, DeltaNet, and Mamba-2 expose only the surrounding mixer points.
+    /// Attention emits its projections, latents, and matrices, and a recurrent mixer what its
+    /// recurrence reads and returns ([`Layer::recurrence`]). Differential attention exposes
+    /// only the surrounding mixer points.
     pub(super) fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         match self {
             Self::Attention(attention) => attention.activation_points(layer.self_attention()),
             Self::Mla(mla) => mla.attention.activation_points(layer.self_attention()),
-            Self::Differential(_) | Self::DeltaNet(_) | Self::Mamba2(_) => Vec::new(),
+            Self::DeltaNet(delta) => delta.activation_points(layer.recurrence()),
+            Self::Mamba2(mamba) => mamba.activation_points(layer.recurrence()),
+            Self::Differential(_) => Vec::new(),
         }
     }
 
@@ -497,9 +502,12 @@ impl<B: Backend> ModularMixer<B> {
             Self::Attention(attention) => attention.forward_self(hidden, pass, layer, hooks),
             Self::Mla(mla) => mla.forward(hidden, pass, layer, hooks),
             Self::Differential(differential) => differential.forward(hidden, pass, layer),
-            Self::DeltaNet(delta) => delta.forward(hidden, pass.token_mask()),
+            Self::DeltaNet(delta) => {
+                delta.forward_with_hooks(hidden, pass.token_mask(), layer.recurrence(), hooks)
+            }
             Self::Mamba2(mamba) => {
-                mamba.forward(hidden, pass.token_mask(), Mamba2Mode::ChunkedPrefill)
+                let (mask, mode) = (pass.token_mask(), Mamba2Mode::ChunkedPrefill);
+                mamba.forward_with_hooks(hidden, mask, mode, layer.recurrence(), hooks)
             }
         }
     }

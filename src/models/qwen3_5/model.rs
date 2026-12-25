@@ -239,13 +239,20 @@ impl<B: Backend> Qwen3_5DecoderLayer<B> {
             None => normalized,
         };
         let mixed = match self.layer_type {
-            Qwen3_5LayerType::LinearAttention => self
-                .linear_attn
-                .as_ref()
-                .ok_or_else(|| {
+            Qwen3_5LayerType::LinearAttention => {
+                let mixer = self.linear_attn.as_ref().ok_or_else(|| {
                     Error::Checkpoint("Qwen linear layer has no DeltaNet module".into())
-                })?
-                .forward(normalized, inputs.token_mask)?,
+                })?;
+                match hooks.as_deref_mut() {
+                    Some(hooks) => mixer.forward_with_hooks(
+                        normalized,
+                        inputs.token_mask,
+                        layer.recurrence(),
+                        hooks,
+                    )?,
+                    None => mixer.forward(normalized, inputs.token_mask)?,
+                }
+            }
             Qwen3_5LayerType::FullAttention => {
                 let attention = self.self_attn.as_ref().ok_or_else(|| {
                     Error::Checkpoint("Qwen full-attention layer has no attention module".into())
@@ -674,7 +681,8 @@ impl<B: Backend> Qwen3_5TextModel<B> {
     /// native-head V, and head context before gating. Scores and patterns are
     /// available only after explicitly configuring that attention module with
     /// [`AttentionPrecisionMode::EagerFp32Softmax`].
-    /// DeltaNet recurrent internals and cached decoding are not hookable here.
+    /// DeltaNet layers expose their recurrence, see
+    /// [`GatedDeltaNet::activation_points`]. Cached decoding is not hookable here.
     pub fn activation_points(&self) -> Vec<PointInfo> {
         let mut points = vec![Stack::Decoder.embedding().info()];
         for (index, block) in self.layers.iter().enumerate() {
@@ -693,6 +701,8 @@ impl<B: Backend> Qwen3_5TextModel<B> {
                     points.extend([attention.scores().info(), attention.pattern().info()]);
                 }
                 points.push(attention.head_context().info());
+            } else if let Some(mixer) = &block.linear_attn {
+                points.extend(mixer.activation_points(layer.recurrence()));
             }
             points.extend([
                 layer.attention_output().info(),

@@ -41,7 +41,7 @@ impl<B: Backend, M> Model<B> for M where
 pub(crate) type Rows = [Vec<Option<i64>>];
 
 /// Builds the model input of some rows of equal width.
-fn input<B: Backend>(rows: &Rows) -> CausalLmInput<B> {
+pub(super) fn input<B: Backend>(rows: &Rows) -> CausalLmInput<B> {
     let shape = [rows.len(), rows[0].len()];
     let tokens = rows.iter().flatten().map(|token| token.unwrap_or(0));
     let tokens = TensorData::new(tokens.collect::<Vec<_>>(), shape);
@@ -57,13 +57,13 @@ fn input<B: Backend>(rows: &Rows) -> CausalLmInput<B> {
 }
 
 /// Tells which columns of each row hold a token.
-fn valid(rows: &Rows) -> Vec<Vec<bool>> {
+pub(super) fn valid(rows: &Rows) -> Vec<Vec<bool>> {
     let row = |row: &Vec<Option<i64>>| row.iter().map(Option::is_some).collect();
     rows.iter().map(row).collect()
 }
 
 /// Runs the model on some rows and returns `[batch, token, vocabulary]` logits.
-fn logits<B: Backend, M: Model<B>>(
+pub(super) fn logits<B: Backend, M: Model<B>>(
     model: &M,
     rows: &Rows,
     hooks: &mut Hooks<'_, B>,

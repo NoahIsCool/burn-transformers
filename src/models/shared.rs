@@ -61,6 +61,8 @@ pub(crate) mod logits;
 pub(crate) mod mixer_host;
 pub(crate) mod patterns;
 pub(crate) mod plan;
+#[cfg(test)]
+pub(crate) mod recurrence_conformance;
 pub(crate) mod rows;
 pub(crate) mod scaling;
 #[cfg(test)]

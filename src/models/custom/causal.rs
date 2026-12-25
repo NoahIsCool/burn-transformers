@@ -143,9 +143,9 @@ impl<B: Backend> ModularCausalLm<B> {
     ///
     /// Residual points have shape `[batch, token, hidden]`. Dense feed-forward
     /// pre/activation points expose the gate (or up) projection before/after its nonlinearity.
-    /// MoE layers expose only MLP input/output, and attention-only blocks no MLP point.
-    /// Attention input/output surround the configured mixer, including DeltaNet or Mamba-2
-    /// when that layer uses a recurrent mixer.
+    /// MoE layers expose their router and every selected expert instead, and attention-only
+    /// blocks no MLP point. Attention input/output surround the configured mixer; between
+    /// them DeltaNet and Mamba-2 expose their recurrence ([`Layer::recurrence`]).
     pub fn activation_points(&self) -> Vec<PointInfo> {
         let mut points = vec![Stack::Decoder.embedding().info()];
         for (index, layer) in self.layers.iter().enumerate() {

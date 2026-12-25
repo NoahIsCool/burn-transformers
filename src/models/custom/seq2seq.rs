@@ -177,7 +177,8 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
     /// Lists executable activation points from both independently identified stacks.
     ///
     /// Dense MLP pre/activation points expose the gate before/after its nonlinearity,
-    /// before multiplying by the content projection. MoE exposes only MLP input/output.
+    /// before multiplying by the content projection. MoE exposes its router and every
+    /// selected expert instead, and a recurrent mixer its recurrence ([`Layer::recurrence`]).
     /// Cross-attention points belong to decoder layers and surround the source-reading
     /// branch. All residual points use `[batch, token, hidden]` axes.
     pub fn activation_points(&self) -> Vec<PointInfo> {

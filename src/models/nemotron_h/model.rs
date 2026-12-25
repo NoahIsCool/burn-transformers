@@ -676,11 +676,17 @@ impl<B: Backend> NemotronHBlock<B> {
         let (mixed, routed) = match self.mixer()? {
             BlockMixer::Mamba2(mamba) => {
                 let normalized = emit(hooks.as_deref_mut(), layer.mixer_input(), normalized)?;
-                let mixed = mamba.forward(
-                    normalized,
-                    context.token_mask,
-                    NemotronMamba2Mode::ChunkedPrefill,
-                )?;
+                let (mask, mode) = (context.token_mask, NemotronMamba2Mode::ChunkedPrefill);
+                let mixed = match hooks.as_deref_mut() {
+                    Some(hooks) => mamba.forward_with_hooks(
+                        normalized,
+                        mask,
+                        mode,
+                        layer.recurrence(),
+                        hooks,
+                    )?,
+                    None => mamba.forward(normalized, mask, mode)?,
+                };
                 (
                     emit(hooks.as_deref_mut(), layer.mixer_output(), mixed)?,
                     None,

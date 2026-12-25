@@ -7,14 +7,20 @@ use burn::{
 };
 
 #[cfg(feature = "autodiff")]
-use crate::models::shared::expert_conformance::assert_expert_gradients_conform;
+use crate::models::shared::{
+    expert_conformance::assert_expert_gradients_conform,
+    recurrence_conformance::assert_recurrence_gradients_conform,
+};
 use crate::{
     architecture::TokenMask,
     experiment::AttentionPolicy,
+    mamba2::Mamba2Mode,
     models::{
-        nemotron_h::{NemotronHConfig, model::tests::tiny_config},
+        nemotron_h::{NemotronHBlockType, NemotronHConfig, model::tests::tiny_config},
         shared::{
             expert_conformance::{assert_experts_conform, padded},
+            mixer_host::HostMamba2,
+            recurrence_conformance::{RecurrentLayer, assert_recurrences_conform, texts},
             test_support::deterministic_parameters,
         },
     },
@@ -62,6 +68,13 @@ fn activation_points_follow_block_kinds() {
         "decoder.embedding",
         "decoder.layers.0.residual.pre",
         "decoder.layers.0.attention.input",
+        "decoder.layers.0.attention.recurrence.value",
+        "decoder.layers.0.attention.recurrence.write",
+        "decoder.layers.0.attention.recurrence.read",
+        "decoder.layers.0.attention.recurrence.time_step",
+        "decoder.layers.0.attention.recurrence.decay",
+        "decoder.layers.0.attention.recurrence.head_output",
+        "decoder.layers.0.attention.recurrence.output_gate",
         "decoder.layers.0.attention.output",
         "decoder.layers.0.residual.post",
         "decoder.layers.1.residual.pre",
@@ -161,6 +174,51 @@ fn expert_gradients_conform() {
     let model = sparse_model::<burn::backend::Autodiff<TestBackend>>(Some(5));
     let rows = padded(&[3, 17, 8, 25], &[5, 30, 9]);
     assert_expert_gradients_conform(&model, Layer::decoder(3), &rows);
+}
+
+/// Initializes Mamba-2, attention, and Mamba-2 blocks with weights that depend on `seed`.
+fn recurrent_model<B: Backend>(seed: u64) -> NemotronHForCausalLm<B> {
+    let config = NemotronHConfig {
+        layers_block_type: vec![
+            NemotronHBlockType::LinearAttention,
+            NemotronHBlockType::FullAttention,
+            NemotronHBlockType::LinearAttention,
+        ],
+        num_hidden_layers: Some(3),
+        ..tiny_config(false)
+    };
+    let model = NemotronHForCausalLm::init(config, &Default::default()).unwrap();
+    deterministic_parameters(model, seed)
+}
+
+/// Describes the recurrent blocks of a stateless pass to the host oracle.
+fn recurrent_layers<B: Backend>(model: &NemotronHForCausalLm<B>) -> Vec<RecurrentLayer> {
+    let blocks = model.model.layers.iter().enumerate();
+    let mixers = blocks.filter_map(|(index, block)| Some((index, block.mamba.as_ref()?)));
+    let layer = |(index, mamba)| RecurrentLayer {
+        layer: Layer::decoder(index),
+        mixer: Box::new(HostMamba2::read(mamba, Mamba2Mode::ChunkedPrefill)),
+    };
+    mixers.map(layer).collect()
+}
+
+/// Every point of the recurrence follows its equation, in padded batches and in staged runs.
+#[test]
+fn recurrence_points_conform() {
+    let model = recurrent_model(21);
+    let layers = recurrent_layers(&model);
+    assert_eq!(layers.len(), 2);
+    assert_recurrences_conform(&model, &layers, &texts(9, 6, 32), 1e-5);
+}
+
+/// Gradients at every point of the recurrence are the slopes of its equations.
+#[cfg(feature = "autodiff")]
+#[test]
+fn recurrence_gradients_conform() {
+    let model = recurrent_model(22);
+    for layer in recurrent_layers(&model) {
+        assert_recurrence_gradients_conform(&model, &layer, &texts(6, 7, 32), 4, 1e-4);
+    }
 }
 
 /// Empty hooks leave every output bit-identical to the plain forward pass.
