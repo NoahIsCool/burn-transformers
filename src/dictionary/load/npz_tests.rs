@@ -162,6 +162,7 @@ fn arrays_that_expand_beyond_measure_are_refused_before_they_are_read() {
 /// The limit follows the size of the file once that is large.
 #[test]
 fn the_largest_payload_grows_with_the_file() {
+    /// Bytes of one MiB.
     const MIB: u64 = 1 << 20;
     for (length, expected) in [
         (0, 64 * MIB),
