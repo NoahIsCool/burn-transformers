@@ -32,7 +32,7 @@
 //!
 //! The model's state after a token list is a function of that list alone, so
 //! a prompt that begins like the contents of another row can start from a
-//! copy of that beginning. Three cases:
+//! copy of that beginning. Four cases:
 //!
 //! - *The tokens are there now*: the new request copies them, whether the
 //!   other row is free or still running.
@@ -42,10 +42,16 @@
 //!   The leader pauses exactly there ([`cut_point`]), since recurrent states
 //!   can only be copied as they are. A request only ever follows an earlier
 //!   one, so the earliest prompt never waits and every wait ends.
-//! - *They are about to be lost*: a state that cannot be shortened (a
-//!   recurrent layer, or a sliding window that has dropped old positions)
-//!   gives back only its latest contents. When such a prompt is complete, a
-//!   free row takes a copy before the first generated token enters the state.
+//! - *They are about to be lost*: a state that forgets (a recurrent layer, or
+//!   a sliding window that drops old positions) gives back only its latest
+//!   contents. When such a prompt is complete, a free row takes a copy before
+//!   the first generated token enters the state.
+//! - *They are lost*: a row's contents begin like the prompt, but its state is
+//!   past that point. This prompt has to compute the beginning again, but two
+//!   prompts that part at one point, such as the end of a system prompt, make
+//!   a third one likely. So it pauses there, and a free row takes a copy. The
+//!   copy is marked as [`branching`](Row::branching): requests start from it
+//!   without taking its row, and it is given up later than other rows.
 //!
 //! A reused beginning always leaves at least two prompt tokens to compute:
 //! one because the next-token scores come from the last prompt token, and one
@@ -80,6 +86,8 @@ pub(crate) struct Limits {
     pub(crate) call_overhead: usize,
     /// Whether states that contain generated tokens may be reused for prompts.
     pub(crate) reuse_generated: bool,
+    /// Whether a row can give back every beginning, however long it has become.
+    pub(crate) keeps_every_prefix: bool,
 }
 
 /// A token list to compute, and the form of the model that computes it.
@@ -103,6 +111,10 @@ struct Row {
     /// All of them where [`Limits::reuse_generated`] holds, otherwise those
     /// that were computed as part of a prompt.
     trusted: usize,
+    /// Whether prompts are known to continue the contents in several ways.
+    ///
+    /// Only a free row that keeps the state of a paused prompt has this mark.
+    branching: bool,
     /// Time of the last use; zero for a row that was never used.
     last_used: u64,
     /// What the row is doing.
@@ -141,6 +153,10 @@ struct PromptPhase {
     served: u64,
     /// The request whose prompt this one waits for, if any.
     follow: Option<Follow>,
+    /// Where to pause because an earlier prompt went another way from there.
+    branch: Option<usize>,
+    /// Number of tokens at which keeping the state was last considered.
+    considered: usize,
 }
 
 /// A wait for another request's prompt.
@@ -316,21 +332,21 @@ impl Scheduler {
     /// the next; when the answer is `None`, every request that can start has
     /// its row and [`plan`](Self::plan) may be called.
     ///
-    /// Order: rows whose wait has ended, then copies of finished prompts,
+    /// Order: copies of states worth keeping, then rows whose wait has ended,
     /// then new requests.
     pub(crate) fn next_change(
         &mut self,
         reusable: impl Fn(usize, usize) -> usize,
     ) -> Option<RowChange> {
         for row in 0..self.rows.len() {
-            if self.wait_has_ended(row)
-                && let Some(change) = self.start_after_wait(row, &reusable)
-            {
+            if let Some(change) = self.keep_state(row) {
                 return Some(change);
             }
         }
         for row in 0..self.rows.len() {
-            if let Some(change) = self.keep_prompt(row, &reusable) {
+            if self.wait_has_ended(row)
+                && let Some(change) = self.start_after_wait(row, &reusable)
+            {
                 return Some(change);
             }
         }
@@ -457,16 +473,21 @@ impl Scheduler {
             - done
     }
 
-    /// Returns the points at which followers wait for a request, ascending.
-    fn cuts(&self, leader: RequestId) -> Vec<usize> {
+    /// Returns the points at which the prompt of a request pauses, ascending.
+    ///
+    /// Followers wait at them, or its own [`branch`](PromptPhase::branch) is there.
+    fn cuts(&self, request: RequestId) -> Vec<usize> {
         let mut cuts: Vec<usize> = self
             .rows
             .iter()
             .filter_map(|row| match &row.phase {
-                Phase::Prompt(phase) => phase.follow.filter(|follow| follow.request == leader),
+                Phase::Prompt(phase) if phase.request == request => phase.branch,
+                Phase::Prompt(phase) => phase
+                    .follow
+                    .filter(|follow| follow.request == request)
+                    .map(|follow| follow.tokens),
                 _ => None,
             })
-            .map(|follow| follow.tokens)
             .collect();
         cuts.sort_unstable();
         cuts.dedup();
@@ -514,43 +535,53 @@ impl Scheduler {
                 break placement;
             }
         };
-        self.occupy(request, prompt, placement)
+        self.occupy(request, prompt, placement, None)
     }
 
-    /// Copies a finished prompt to a free row if its own row is about to lose it.
+    /// Copies a state that later prompts may start from to a free row.
     ///
-    /// Considered once, before the first generated token enters the state.
-    fn keep_prompt(
-        &mut self,
-        row: usize,
-        reusable: &impl Fn(usize, usize) -> usize,
-    ) -> Option<RowChange> {
-        let Phase::Decoding { keep_prompt, .. } = &mut self.rows[row].phase else {
-            return None;
-        };
-        if !core::mem::take(keep_prompt) {
-            return None;
-        }
+    /// Considered once for each such state, while its own row still has it:
+    /// where a prompt pauses, because prompts are known to part there, and at
+    /// the end of a prompt, before the first generated token enters the state.
+    fn keep_state(&mut self, row: usize) -> Option<RowChange> {
         let tokens = self.rows[row].tokens.len();
-        let shortenable = tokens < 2 || reusable(row, tokens - 1) == tokens - 1;
-        if shortenable || tokens < self.limits.minimum_reuse {
+        let paused = self.rows[row]
+            .request()
+            .is_some_and(|request| self.cuts(request).contains(&tokens));
+        match &mut self.rows[row].phase {
+            Phase::Prompt(phase) if paused && tokens > phase.considered => {
+                phase.considered = tokens;
+            }
+            Phase::Decoding { keep_prompt, .. } if *keep_prompt => *keep_prompt = false,
+            _ => return None,
+        }
+        if self.limits.keeps_every_prefix || tokens < self.limits.minimum_reuse {
             return None;
         }
         let held = &self.rows[row];
-        if let Some(copy) = self.rows.iter().position(|other| {
-            other.is_free() && other.variant == held.variant && other.trusted() == held.tokens
-        }) {
+        if let Some(copy) = self
+            .rows
+            .iter()
+            .position(|other| other.is_free() && other.holds_all_of(held))
+        {
+            self.rows[copy].branching |= paused;
             self.touch(copy);
             return None;
         }
+        // The end of a prompt is usually continued once, by the next turn of
+        // the conversation, so it does not replace a state that several share.
+        let mut offers = self.keepsakes();
+        for offer in &mut offers {
+            offer.free &= paused || !offer.branching;
+        }
         // A copy that the next new request would overwrite is not worth making.
-        let free_rows = self.rows.iter().filter(|row| row.is_free()).count();
-        if free_rows <= self.admissible() {
+        if offers.iter().filter(|offer| offer.free).count() <= self.admissible() {
             return None;
         }
-        let destination = least_valuable(&self.keepsakes(), None)?;
+        let destination = least_valuable(&offers, None)?;
         self.rows[destination] = Row {
             phase: Phase::Free,
+            branching: paused,
             ..self.rows[row].clone()
         };
         self.touch(destination);
@@ -569,18 +600,14 @@ impl Scheduler {
         let (request, prompt) = self.queue.pop_front()?;
         let offers = self.offers(&prompt, reuse_limit(&prompt), reusable);
         match self.start(&prompt, &offers)? {
-            Start::Now(placement) => self.occupy(request, prompt, placement),
+            Start::Now(placement) => self.occupy(request, prompt, placement, None),
             Start::Later(row, follow) => {
                 let empty = Placement {
                     row,
                     source: row,
                     tokens: 0,
                 };
-                let change = self.occupy(request, prompt, empty);
-                if let Phase::Prompt(phase) = &mut self.rows[row].phase {
-                    phase.follow = Some(follow);
-                }
-                change
+                self.occupy(request, prompt, empty, Some(follow))
             }
         }
     }
@@ -635,6 +662,7 @@ impl Scheduler {
                 free: row.is_free(),
                 held: row.tokens.len(),
                 usable: 0,
+                branching: row.branching,
                 last_used: row.last_used,
             })
             .collect()
@@ -660,13 +688,46 @@ impl Scheduler {
         offers
     }
 
+    /// Returns where a prompt should pause because another one went another way from there.
+    ///
+    /// Some row's contents must begin like the prompt for at least
+    /// `minimum_reuse` tokens more than the prompt can start from, and besides
+    /// the prompt's own row there must be a free one to keep the state in.
+    /// Rows that keep every prefix never need this.
+    fn branch(&self, request: RequestId, prompt: &Prompt, placement: Placement) -> Option<usize> {
+        let mut others = self.rows.iter().enumerate();
+        if self.limits.keeps_every_prefix
+            || !others.any(|(row, state)| row != placement.row && state.is_free())
+        {
+            return None;
+        }
+        let beginning = &prompt.tokens[..reuse_limit(prompt)];
+        let shared = self
+            .rows
+            .iter()
+            .filter(|row| row.variant == prompt.variant)
+            .map(|row| common_prefix(beginning, row.trusted()))
+            .max()?;
+        let start = placement.tokens;
+        let cuts = self.cuts(request);
+        cut_point(shared, start, &cuts, prompt.tokens.len())
+            .filter(|point| point - start >= self.limits.minimum_reuse.max(1))
+    }
+
     /// Hands a row to a request and returns the change its contents need.
+    ///
+    /// With `follow`, the request waits first, and the row stays empty.
     fn occupy(
         &mut self,
         request: RequestId,
         prompt: Prompt,
         placement: Placement,
+        follow: Option<Follow>,
     ) -> Option<RowChange> {
+        let branch = match follow {
+            Some(_) => None,
+            None => self.branch(request, &prompt, placement),
+        };
         let Placement {
             row,
             source,
@@ -683,11 +744,14 @@ impl Scheduler {
         state.tokens.extend(&prompt.tokens[..tokens]);
         state.variant = prompt.variant.clone();
         state.trusted = tokens;
+        state.branching = false;
         state.phase = Phase::Prompt(PromptPhase {
             request,
             prompt,
             served,
-            follow: None,
+            follow,
+            branch,
+            considered: tokens,
         });
         if tokens == 0 {
             (held > 0).then_some(RowChange::Clear { row })
@@ -710,6 +774,7 @@ impl Row {
             tokens: Vec::new(),
             variant: ModelVariant::Base,
             trusted: 0,
+            branching: false,
             last_used: 0,
             phase: Phase::Free,
         }
@@ -718,6 +783,13 @@ impl Row {
     /// Returns the leading tokens whose state a new prompt may start from.
     fn trusted(&self) -> &[u32] {
         &self.tokens[..self.trusted]
+    }
+
+    /// Returns whether a prompt may start from all contents of this row, which are those of `other`.
+    fn holds_all_of(&self, other: &Self) -> bool {
+        self.variant == other.variant
+            && self.tokens == other.tokens
+            && self.trusted == self.tokens.len()
     }
 
     /// Returns whether the row serves no request.

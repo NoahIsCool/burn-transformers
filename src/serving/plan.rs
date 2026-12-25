@@ -135,6 +135,8 @@ pub(crate) struct RowOffer {
     pub(crate) held: usize,
     /// Leading tokens of the request's prompt that can be taken from the row.
     pub(crate) usable: usize,
+    /// Whether prompts are known to continue the row's contents in several ways.
+    pub(crate) branching: bool,
     /// Time of the row's last use; smaller is longer ago.
     pub(crate) last_used: u64,
 }
@@ -155,13 +157,15 @@ pub(crate) struct Placement {
 ///
 /// The source is the row that offers the most usable tokens, provided it
 /// offers at least `minimum` (and at least one); equal offers prefer a free
-/// row that holds nothing else, then the lowest row. A free source that holds
-/// only the reused tokens is taken in place, because nothing is lost. Any
-/// other source stays as it is, for later requests, and the request takes the
+/// row to take in place, then the lowest row. A free source is taken in place
+/// if it holds only the reused tokens: the request continues them, as the next
+/// turn of a conversation does. Any other source, and one whose contents are
+/// `branching`, stays as it is, for later requests, and the request takes the
 /// [least valuable](least_valuable) free row instead; only when the source is
-/// the last free row is it shortened in place.
+/// the last free row is it taken, and shortened, in place.
 pub(crate) fn place(offers: &[RowOffer], minimum: usize) -> Option<Placement> {
-    let taken_in_place = |offer: &RowOffer| offer.free && offer.held == offer.usable;
+    let taken_in_place =
+        |offer: &RowOffer| offer.free && !offer.branching && offer.held == offer.usable;
     let mut source: Option<usize> = None;
     for (row, offer) in offers.iter().enumerate() {
         if offer.usable < minimum.max(1) {
@@ -202,13 +206,14 @@ pub(crate) fn place(offers: &[RowOffer], minimum: usize) -> Option<Placement> {
 
 /// Returns the free row whose contents are least worth keeping, other than `except`.
 ///
-/// Empty rows come first, then the row used longest ago, then the lowest row.
+/// Empty rows come first, then rows that are not `branching`; within each kind
+/// the row used longest ago, then the lowest row.
 pub(crate) fn least_valuable(offers: &[RowOffer], except: Option<usize>) -> Option<usize> {
     offers
         .iter()
         .enumerate()
         .filter(|&(row, offer)| offer.free && Some(row) != except)
-        .min_by_key(|&(row, offer)| (offer.held > 0, offer.last_used, row))
+        .min_by_key(|&(row, offer)| (offer.held > 0, offer.branching, offer.last_used, row))
         .map(|(row, _)| row)
 }
 

@@ -62,12 +62,13 @@ pub struct EngineConfig {
     pub context: usize,
     /// Requests that run at the same time.
     pub slots: usize,
-    /// Additional rows that never run a request but keep states for reuse.
+    /// Rows beyond the slots, so that some rows are free even when all slots are busy.
     ///
-    /// Finished rows keep their contents until they are needed, so reuse
-    /// works without spare rows; they matter when all slots are usually busy,
-    /// and for models with recurrent layers or sliding windows, whose
-    /// finished prompts need a row of their own to be kept.
+    /// Free rows keep states for reuse until a request needs the row. Models
+    /// with full key-value caches find beginnings in the rows of running and
+    /// finished requests and rarely need more. Recurrent layers and sliding
+    /// windows forget, so every state that is to be reused takes a row of its
+    /// own: plan one for each system prompt or conversation to remember.
     pub spare_rows: usize,
     /// Requests that may wait for a slot before [`Engine::submit`] refuses more.
     pub queue: usize,
@@ -341,6 +342,7 @@ where
                 .call_overhead
                 .unwrap_or_else(|| usual_call_overhead::<B>(device)),
             reuse_generated: state.decode_matches_prefill(),
+            keeps_every_prefix: state.keeps_every_prefix(),
         };
         Ok(Self {
             model,

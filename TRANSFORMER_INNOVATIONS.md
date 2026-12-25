@@ -1511,7 +1511,9 @@ A prompt starts from the longest beginning that some row still represents. If
 another request is just computing a longer common beginning, the prompt waits
 for it and copies the result. Because recurrent states and wrapped rings
 represent only their latest contents, a prompt is cut where another one will
-branch off. No cut leaves a single token behind: Nemotron-H's reference
+branch off, or where an earlier one did, and a free row keeps the state there.
+Requests that arrive one after another thus share a system prompt from the
+third one on. No cut leaves a single token behind: Nemotron-H's reference
 computes one token with another time-step rule than a longer chunk, and only
 prompts cut this way give the state of an uncut one.
 

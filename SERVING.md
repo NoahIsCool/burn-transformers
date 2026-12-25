@@ -138,7 +138,8 @@ differently, so where two candidates are that close, the choice can differ.
 
 - When all slots are busy, requests wait in the order of their arrival. When
   the queue is full too, the server answers 429 with `Retry-After`.
-- Requests that share the beginning of their prompt share its computation.
+- Requests that share the beginning of their prompt share its computation,
+  also one after another; see [Prompt reuse](#prompt-reuse).
 - If a client disconnects, its answer is not computed any further.
 - A prompt longer than `--prompt-step` is read in parts, so running answers
   go on in between.
@@ -250,11 +251,16 @@ the row of a running or finished request and computes only the rest;
 `Event::Started` reports how many tokens were copied.
 
 - Reuse starts at `minimum_reuse` tokens (16). `usize::MAX` turns it off.
-- Models with recurrent layers (Qwen3.5, Nemotron-H) and full sliding windows
-  can only be copied where a prompt ended or was cut, because their state
-  cannot go back to an earlier token. The engine cuts prompts where another
-  request will continue; spare rows keep such states after their row is used
-  again.
+- Finished rows keep their contents until a new request needs the row.
+- Models with recurrent layers (Qwen3.5, Nemotron-H) or sliding windows forget:
+  their state cannot go back to an earlier token, so a beginning can be reused
+  only if its state was kept at the time. The engine keeps the state at the end
+  of every prompt, and where a prompt parts from an earlier one. A system
+  prompt is therefore computed twice before it is reused, or once if the
+  requests arrive together. A conversation whose template renders earlier turns
+  differently, as Qwen3.5's does, computes its last two turns again.
+- Such states need free rows. If all slots are usually busy, add spare rows
+  (`--spare-rows`): one for each system prompt or conversation to remember.
 - Nemotron-H's reference code computes prompts and single tokens with
   slightly different formulas, so the engine reuses its prompts but not its
   generated tokens.
@@ -271,6 +277,7 @@ sessions:
 | `copy_rows_within` | The same within one state, all copies at once. |
 | `clear_rows` | Empties rows without touching the others. |
 | `reusable_prefix` | How many leading tokens of a row can be copied. |
+| `keeps_every_prefix` | Whether that is all of them at any length: no recurrent layer, no sliding window. |
 | `focus_rows` | Lets model calls see a range of rows only. |
 | `save`, `load` | A SafeTensors file with the used part of every row. |
 

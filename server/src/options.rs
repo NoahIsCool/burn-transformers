@@ -51,10 +51,11 @@ pub struct Options {
     #[arg(long, value_name = "COUNT", default_value_t = 4)]
     pub slots: usize,
 
-    /// Additional rows that only keep prompts for reuse.
+    /// Additional rows, so that some are free to keep prompts for reuse.
     ///
-    /// Useful for models with recurrent layers or sliding windows, and when
-    /// all slots are usually busy. Each costs as much memory as a slot.
+    /// Useful when all slots are usually busy, above all for models with
+    /// recurrent layers or sliding windows: one for each system prompt or
+    /// conversation to remember. Each costs as much memory as a slot.
     #[arg(long, value_name = "COUNT", default_value_t = 0)]
     pub spare_rows: usize,
 

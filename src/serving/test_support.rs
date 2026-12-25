@@ -439,6 +439,11 @@ impl DecodeState<TestBackend> for FaultyState {
     }
 
     /// Forwards to the working state.
+    fn keeps_every_prefix(&self) -> bool {
+        self.inner.keeps_every_prefix()
+    }
+
+    /// Forwards to the working state.
     fn allocated_rows(&self) -> usize {
         self.inner.allocated_rows()
     }

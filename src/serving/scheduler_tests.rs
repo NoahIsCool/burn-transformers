@@ -18,6 +18,8 @@ use crate::serving::test_support::cases_or;
 enum Memory {
     /// Every prefix, like a full key-value cache.
     Full,
+    /// The same, but the state does not say so, like one with the trait's default.
+    Unsaid,
     /// Only the latest contents, like a recurrent layer.
     Latest,
     /// Every prefix of a short row, and only the latest contents of a longer
@@ -33,7 +35,7 @@ impl Memory {
     fn reusable(self, held: usize, limit: usize) -> usize {
         let limit = limit.min(held);
         let any_prefix = match self {
-            Self::Full => true,
+            Self::Full | Self::Unsaid => true,
             Self::Latest => false,
             Self::Window(window) => held <= window,
         };
@@ -120,8 +122,12 @@ struct Simulation {
 }
 
 impl Simulation {
-    /// Creates an idle simulation.
+    /// Creates an idle simulation; `memory` decides what the limits say about prefixes.
     fn new(limits: Limits, memory: Memory) -> Self {
+        let limits = Limits {
+            keeps_every_prefix: matches!(memory, Memory::Full),
+            ..limits
+        };
         Self {
             scheduler: Scheduler::new(limits),
             limits,
@@ -428,9 +434,10 @@ fn setting() -> impl Strategy<Value = (Limits, Memory)> {
         (1..=4_usize, 0..=2_usize, 0..=3_usize, 3..=9_usize),
         (0..=5_usize, 0..=12_usize, any::<bool>()),
         prop_oneof![
-            Just(Memory::Full),
-            Just(Memory::Latest),
-            (1..=8_usize).prop_map(Memory::Window),
+            1 => Just(Memory::Full),
+            1 => Just(Memory::Unsaid),
+            2 => Just(Memory::Latest),
+            2 => (1..=8_usize).prop_map(Memory::Window),
         ],
     )
         .prop_map(
@@ -447,6 +454,7 @@ fn setting() -> impl Strategy<Value = (Limits, Memory)> {
                     minimum_reuse,
                     call_overhead,
                     reuse_generated: reuse,
+                    keeps_every_prefix: false,
                 };
                 (limits, memory)
             },
@@ -513,6 +521,7 @@ fn limits(slots: usize, spare: usize) -> Limits {
         minimum_reuse: 1,
         call_overhead: 4,
         reuse_generated: true,
+        keeps_every_prefix: false,
     }
 }
 
@@ -576,7 +585,7 @@ fn a_conversation_continues_from_its_last_state() {
         strict.submit(ModelVariant::Base, &second, 1);
         strict.finish();
         let reused = match memory {
-            Memory::Full => first.tokens.len(),
+            Memory::Full | Memory::Unsaid => first.tokens.len(),
             Memory::Latest | Memory::Window(_) => 0,
         };
         assert_eq!(
@@ -589,14 +598,16 @@ fn a_conversation_continues_from_its_last_state() {
 
 /// A prompt whose state is about to be lost is copied to a spare row in time.
 #[test]
-fn a_finished_prompt_is_kept_when_its_row_cannot_be_shortened() {
+fn a_finished_prompt_is_kept_when_its_row_will_forget_it() {
     let prompt = [1, 0, 0, 1, 1, 0];
     for (memory, spare, kept) in [
         (Memory::Latest, 1, true),
         (Memory::Window(4), 1, true),
+        // The answer, not the prompt, exceeds this window.
+        (Memory::Window(8), 1, true),
+        (Memory::Unsaid, 1, true),
         // Nothing is lost: the row can give the prompt back at any time.
         (Memory::Full, 1, false),
-        (Memory::Window(8), 1, false),
         // No row to keep it in.
         (Memory::Latest, 0, false),
     ] {
@@ -618,14 +629,244 @@ fn a_finished_prompt_is_kept_when_its_row_cannot_be_shortened() {
         assert_eq!(simulation.step().0, []);
         simulation.finish();
         if kept {
-            let computed = simulation.prompt_tokens;
             let mut longer = prompt.to_vec();
             longer.extend([alone_first(&prompt) ^ 1, 0, 1]);
             simulation.submit(ModelVariant::Base, &longer, 1);
-            simulation.finish();
-            assert_eq!(simulation.prompt_tokens - computed, 3);
+            let (changes, plan) = simulation.step();
+            assert_eq!(changes, [], "the kept prompt is continued in place");
+            assert_eq!(plan.tokens, [0, 3], "{memory:?}");
         }
     }
+}
+
+/// Runs one request on its own and returns the prompt tokens that were computed.
+fn computed_by(simulation: &mut Simulation, prompt: &[u32], answer: usize) -> usize {
+    let before = simulation.prompt_tokens;
+    simulation
+        .submit(ModelVariant::Base, prompt, answer)
+        .unwrap();
+    simulation.finish();
+    simulation.prompt_tokens - before
+}
+
+/// Beginning of several prompts below; every other prompt parts from it at once.
+const SHARED: [u32; 8] = [1, 1, 0, 1, 0, 0, 1, 0];
+
+/// Requests that arrive one after another share a beginning from the third one on.
+///
+/// The second one is the first to show where prompts part, and has to compute
+/// the beginning again if the first one's state is past it.
+#[test]
+fn a_beginning_is_kept_once_two_prompts_have_parted() {
+    for (memory, second) in [
+        (Memory::Full, 3),
+        (Memory::Latest, 11),
+        (Memory::Window(8), 11),
+        (Memory::Window(4), 11),
+    ] {
+        for (slots, spare) in [(1, 1), (4, 0), (2, 3)] {
+            let mut simulation = Simulation::new(limits(slots, spare), memory);
+            let computed: Vec<usize> = [[0, 0, 0], [1, 1, 1], [0, 1, 0], [1, 0, 1], [0, 1, 1]]
+                .iter()
+                .map(|end| computed_by(&mut simulation, &[&SHARED[..], end].concat(), 3))
+                .collect();
+            let context = format!("{memory:?}, {slots} slots, {spare} spare rows");
+            assert_eq!(computed[..2], [11, second], "{context}");
+            // Some ends begin alike, so that less than three tokens may be new.
+            assert!(computed[2..].iter().all(|&count| count <= 3), "{context}");
+        }
+    }
+}
+
+/// A conversation goes on from the turn before the last if prompts are rendered anew.
+///
+/// Many chat templates end a prompt with something that the next turn's prompt
+/// does not repeat, such as an empty block of reasoning. The state at the end
+/// of the prompt is then useless, but not the one at the point where the next
+/// prompt parted from it.
+#[test]
+fn a_conversation_continues_although_its_prompts_are_rendered_anew() {
+    let mut simulation = Simulation::new(limits(4, 0), Memory::Latest);
+    let (question, answer, opening) = ([1, 0, 0, 1], [0, 0, 1, 1], [1, 1]);
+    let mut history = Vec::new();
+    let mut computed = Vec::new();
+    for _ in 0..6 {
+        history.extend(question);
+        // The answer begins with 0, the opening of the reasoning with 1.
+        let prompt = [&history[..], &opening].concat();
+        computed.push(computed_by(&mut simulation, &prompt, 2));
+        history.extend(answer);
+    }
+    // The first two prompts are computed whole, every later one from the point
+    // where the previous prompt parted from the one before it.
+    let turn = question.len() + answer.len();
+    assert_eq!(computed[..2], [6, 6 + turn]);
+    assert_eq!(computed[2..], [2 * turn + opening.len(); 4]);
+}
+
+/// A beginning that several prompts share outlives the traces of single requests.
+#[test]
+fn a_shared_beginning_outlives_other_requests() {
+    let mut simulation = Simulation::new(limits(3, 0), Memory::Latest);
+    let with_end = |end: [u32; 3]| [&SHARED[..], &end].concat();
+    computed_by(&mut simulation, &with_end([0, 0, 0]), 2);
+    computed_by(&mut simulation, &with_end([1, 1, 1]), 2);
+    for other in 10..20 {
+        assert_eq!(computed_by(&mut simulation, &[other, 0, 1, 0], 2), 4);
+    }
+    // Starting from it does not use it up either.
+    for end in [[0, 1, 0], [1, 0, 0]] {
+        assert_eq!(computed_by(&mut simulation, &with_end(end), 2), 3);
+    }
+    // But it makes way for requests that would have to wait otherwise. The
+    // last of these gets its row, ends first, and leaves an ordinary row.
+    let kept = |row: &SimulatedRow| row.tokens.len() == SHARED.len();
+    let kept = simulation.rows.iter().position(kept);
+    for (other, answer) in [(20, 6), (21, 6), (22, 2)] {
+        simulation.submit(ModelVariant::Base, &[other, 0, 1, 0], answer);
+    }
+    simulation.step();
+    assert_eq!(simulation.scheduler.running(), 3);
+    simulation.finish();
+    let next = simulation.submit(ModelVariant::Base, &[23, 0, 1, 0], 2);
+    simulation.step();
+    assert_eq!(simulation.scheduler.row_of(next.unwrap()), kept);
+    simulation.finish();
+    assert_eq!(computed_by(&mut simulation, &with_end([0, 1, 0]), 2), 11);
+}
+
+/// A prompt does not pause for a state that is not worth keeping, or that no row could keep.
+#[test]
+fn prompts_pause_only_for_states_that_can_be_kept() {
+    let same = ModelVariant::Base;
+    for (spare, minimum_reuse, variant, memory, first) in [
+        (1, 8, same.clone(), Memory::Latest, 8),
+        (0, 8, same.clone(), Memory::Latest, 11),
+        (1, 9, same.clone(), Memory::Latest, 11),
+        (1, 8, ModelVariant::Test(1), Memory::Latest, 11),
+        // Nothing needs to be computed again.
+        (1, 8, same, Memory::Full, 3),
+    ] {
+        let context = format!("{spare} spare rows, from {minimum_reuse}, {variant:?}, {memory:?}");
+        let limits = Limits {
+            minimum_reuse,
+            ..limits(1, spare)
+        };
+        let mut simulation = Simulation::new(limits, memory);
+        computed_by(&mut simulation, &[&SHARED[..], &[0, 0, 0]].concat(), 3);
+        let prompt = [&SHARED[..], &[1, 1, 1]].concat();
+        simulation.submit(variant, &prompt, 3).unwrap();
+        let computed = simulation.step().1.tokens.iter().sum::<usize>();
+        assert_eq!(computed, first, "{context}");
+        simulation.finish();
+    }
+}
+
+/// A prompt's own pause leaves no single token before a point that others wait for.
+#[test]
+fn own_pauses_keep_clear_of_followers() {
+    let mut simulation = Simulation::new(limits(3, 2), Memory::Latest);
+    let prompt = |more: usize, end| [&SHARED[..], &[1; 4][..more], &[end; 3]].concat();
+    computed_by(&mut simulation, &prompt(3, 20), 2);
+    for (more, end) in [(0, 30), (4, 40), (4, 50)] {
+        simulation.submit(ModelVariant::Base, &prompt(more, end), 2);
+    }
+    // The second request follows the first to token 8, and the third one the
+    // second to token 12. An earlier prompt parted from them at token 11.
+    assert_eq!(simulation.step().1.tokens, [0, 0, 8, 0, 0]);
+    assert_eq!(simulation.step().1.tokens, [0, 0, 3, 10 - 8, 0]);
+    assert_eq!(simulation.step().1.tokens, [0, 0, 1, 12 - 10, 0]);
+    simulation.finish();
+}
+
+/// Of two shared beginnings, the one used longer ago makes way for a third.
+#[test]
+fn shared_beginnings_compete_by_their_last_use() {
+    let mut simulation = Simulation::new(limits(1, 2), Memory::Latest);
+    let mut compute = |beginning: u32, end: u32| {
+        let prompt = [&[beginning; 6][..], &[end; 3]].concat();
+        computed_by(&mut simulation, &prompt, 2)
+    };
+    let requests = [
+        (10, 0),
+        (10, 1),
+        (20, 0),
+        (20, 1),
+        (10, 2),
+        (30, 0),
+        (30, 1),
+    ];
+    let computed = requests.map(|(beginning, end)| compute(beginning, end));
+    assert_eq!(computed, [9, 9, 9, 9, 3, 9, 9]);
+    assert_eq!(compute(10, 3), 3);
+    assert_eq!(compute(30, 3), 3);
+    assert_eq!(compute(20, 3), 9);
+}
+
+/// A row can be copied as soon as a request has taken it over.
+#[test]
+fn requests_start_from_rows_that_were_just_taken() {
+    let mut simulation = Simulation::new(limits(2, 0), Memory::Latest);
+    assert_eq!(computed_by(&mut simulation, &SHARED, 1), 8);
+    for end in [[0, 0, 0], [1, 1, 1]] {
+        simulation.submit(ModelVariant::Base, &[&SHARED[..], &end].concat(), 2);
+    }
+    simulation.finish();
+    // The first request goes on in place, the second on a copy of its row.
+    assert_eq!(simulation.prompt_tokens, 8 + 3 + 3);
+}
+
+/// A row that ends with generated tokens does not replace a copy of an equal prompt.
+#[test]
+fn generated_ends_do_not_pass_for_prompts() {
+    let limits = Limits {
+        reuse_generated: false,
+        ..limits(1, 2)
+    };
+    let mut simulation = Simulation::new(limits, Memory::Latest);
+    let first = Prompt {
+        tokens: vec![1, 0, 0],
+        variant: ModelVariant::Base,
+    };
+    computed_by(&mut simulation, &first.tokens, 3);
+    // Two of the three generated tokens have entered the row.
+    let same = [&first.tokens[..], &alone(&first, 2)].concat();
+    assert_eq!(computed_by(&mut simulation, &same, 3), 2);
+    let longer = [&same[..], &[7, 8, 9]].concat();
+    assert_eq!(computed_by(&mut simulation, &longer, 1), 3);
+
+    // Nor do they show where prompts part: the next turn of a conversation
+    // reads the previous answer and what follows it without a pause.
+    let turn = Prompt {
+        tokens: vec![5; 4],
+        variant: ModelVariant::Base,
+    };
+    computed_by(&mut simulation, &turn.tokens, 4);
+    let next = [&turn.tokens[..], &alone(&turn, 3), &[7, 8, 9]].concat();
+    simulation.submit(ModelVariant::Base, &next, 1);
+    assert_eq!(simulation.step().1.tokens.iter().sum::<usize>(), 3 + 3);
+}
+
+/// States where followers waited are kept for later prompts as well.
+#[test]
+fn a_beginning_shared_by_simultaneous_requests_is_kept() {
+    let mut simulation = Simulation::new(limits(2, 1), Memory::Latest);
+    for end in [[0, 0, 0], [1, 1, 1]] {
+        let prompt = [&SHARED[..], &end].concat();
+        simulation.submit(ModelVariant::Base, &prompt, 3).unwrap();
+    }
+    simulation.step();
+    let (changes, _) = simulation.step();
+    let copy = |destination| RowChange::Copy {
+        source: 0,
+        destination,
+        tokens: 8,
+    };
+    // First the free row, then the row of the request that waited.
+    assert_eq!(changes, [copy(2), copy(1)]);
+    simulation.finish();
+    let prompt = [&SHARED[..], &[0, 1, 0]].concat();
+    assert_eq!(computed_by(&mut simulation, &prompt, 3), 3);
 }
 
 /// Returns the first token that the simulated model gives after a prompt.
@@ -646,17 +887,28 @@ fn finished_prompts_are_not_kept_at_the_cost_of_waiting_requests() {
     simulation.finish();
 }
 
-/// A second identical finished prompt refreshes the kept copy instead of adding one.
+/// Equal states are kept once: a repetition refreshes the copy instead of adding one.
 #[test]
-fn a_prompt_is_kept_only_once() {
-    let mut simulation = Simulation::new(limits(1, 2), Memory::Latest);
+fn a_state_is_kept_only_once() {
+    let mut simulation = Simulation::new(limits(1, 4), Memory::Latest);
     let prompt = [1, 0, 0, 1, 1, 0];
-    for round in 0..3 {
+    for round in 0..5 {
         simulation.submit(ModelVariant::Base, &prompt, 2);
-        simulation.step();
-        let (changes, _) = simulation.step();
-        assert_eq!(changes.len(), usize::from(round == 0), "round {round}");
-        simulation.finish();
+        let mut kept = Vec::new();
+        while !simulation.requests.is_empty() {
+            let (changes, _) = simulation.step();
+            kept.extend(changes.into_iter().filter_map(|change| match change {
+                RowChange::Copy {
+                    destination,
+                    tokens,
+                    ..
+                } if simulation.scheduler.request(destination).is_none() => Some(tokens),
+                _ => None,
+            }));
+        }
+        // The whole prompt, then all that an equal prompt can start from.
+        let expected: &[usize] = [&[6][..], &[4], &[], &[], &[]][round];
+        assert_eq!(kept, expected, "round {round}");
     }
 }
 
@@ -699,6 +951,26 @@ fn followers_survive_their_leader() {
     }
 }
 
+/// What a canceled leader leaves behind is not copied if it is too short.
+#[test]
+fn short_remains_of_a_leader_are_not_copied() {
+    let limits = Limits {
+        prompt_tokens: 4,
+        minimum_reuse: 5,
+        ..limits(2, 0)
+    };
+    let mut simulation = Simulation::new(limits, Memory::Full);
+    let [leader, _] = [[0, 0, 0], [1, 1, 1]].map(|end| {
+        let prompt = [&SHARED[..], &end].concat();
+        simulation.submit(ModelVariant::Base, &prompt, 2).unwrap()
+    });
+    assert_eq!(simulation.step().1.tokens, [4, 0]);
+    simulation.cancel(leader);
+    let (changes, plan) = simulation.step();
+    assert_eq!((changes, plan.tokens), (vec![], vec![0, 4]));
+    simulation.finish();
+}
+
 /// States computed by another form of the model are never reused.
 #[test]
 fn variants_never_share_states() {
@@ -718,6 +990,17 @@ fn variants_never_share_states() {
     simulation.submit(ModelVariant::Test(3), &prompt, 2);
     simulation.finish();
     assert_eq!(simulation.prompt_tokens - computed, prompt.len());
+
+    // Equal prompts of two variants are kept side by side.
+    let mut simulation = Simulation::new(limits(1, 4), Memory::Latest);
+    let variants = [ModelVariant::Base, ModelVariant::Test(1)];
+    for end in [&[][..], &[7, 8, 9]] {
+        for variant in variants.clone() {
+            simulation.submit(variant, &[&prompt[..], end].concat(), 3);
+            simulation.finish();
+        }
+    }
+    assert_eq!(simulation.prompt_tokens, 2 * (prompt.len() + 3));
 }
 
 /// Short common beginnings are not worth a copy.
@@ -824,6 +1107,7 @@ fn a_late_better_source_leaves_no_single_token_piece() {
     let mut scheduler = Scheduler::new(Limits {
         prompt_tokens: 3,
         minimum_reuse: 14,
+        keeps_every_prefix: true,
         ..limits(4, 0)
     });
     let submit = |scheduler: &mut Scheduler, id: u64, shared: u32, end: u32| {

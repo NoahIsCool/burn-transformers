@@ -167,7 +167,8 @@ fn common_prefixes_are_exact() {
 /// Calls `check` with every table of up to three rows built from small values.
 fn for_all_offers(check: impl Fn(&[RowOffer])) {
     let mut offers = Vec::new();
-    for free in [false, true] {
+    // Only free rows can be branching.
+    for (free, branching) in [(false, false), (true, false), (true, true)] {
         for held in 0..=3 {
             for usable in 0..=held {
                 for last_used in 0..=1 {
@@ -175,6 +176,7 @@ fn for_all_offers(check: impl Fn(&[RowOffer])) {
                         free,
                         held,
                         usable,
+                        branching,
                         last_used,
                     });
                 }
@@ -217,19 +219,15 @@ fn placements_keep_what_is_worth_keeping() {
                 continue;
             }
             assert_eq!((tokens, offers[source].usable), (best, best), "{context}");
-            let lossless = |row: usize| {
+            let continued = |row: usize| {
                 let offer = offers[row];
-                offer.free && offer.usable == best && offer.held == best
+                offer.free && !offer.branching && offer.usable == best && offer.held == best
             };
-            if let Some(exact) = (0..offers.len()).find(|&row| lossless(row)) {
+            if let Some(exact) = (0..offers.len()).find(|&row| continued(row)) {
                 // Nothing is copied when a free row already is the beginning.
                 assert_eq!((row, source), (exact, exact), "{context}");
             } else if row == source {
-                assert_eq!(
-                    free,
-                    [row],
-                    "{context}: a free row was shortened needlessly"
-                );
+                assert_eq!(free, [row], "{context}: a free row was given up needlessly");
             } else {
                 assert_eq!(Some(row), least_valuable(offers, Some(source)), "{context}");
                 assert_eq!(
@@ -244,7 +242,7 @@ fn placements_keep_what_is_worth_keeping() {
     });
 }
 
-/// Empty rows are given away first, then the ones unused for the longest time.
+/// Empty rows are given away first, shared beginnings last, and older rows before newer ones.
 #[test]
 fn the_least_valuable_row_is_empty_or_oldest() {
     for_all_offers(|offers| {
@@ -259,7 +257,10 @@ fn the_least_valuable_row_is_empty_or_oldest() {
             };
             assert!(candidates.contains(&chosen));
             for &other in &candidates {
-                let key = |row: usize| (offers[row].held > 0, offers[row].last_used, row);
+                let key = |row: usize| {
+                    let offer = offers[row];
+                    (offer.held > 0, offer.branching, offer.last_used, row)
+                };
                 assert!(
                     key(chosen) <= key(other),
                     "{offers:?}: {chosen} over {other}"

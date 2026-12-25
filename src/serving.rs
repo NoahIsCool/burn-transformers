@@ -35,9 +35,12 @@
 //! begin alike (a system prompt, the earlier turns of a conversation, several
 //! answers to one question) share the work: the later one starts from a copy
 //! of the earlier one's row. Copying is far cheaper than computing, and
-//! [`Event::Started`] reports how much was copied. See
-//! [`EngineConfig::spare_rows`] for models with recurrent layers or sliding
-//! windows.
+//! [`Event::Started`] reports how much was copied.
+//!
+//! Recurrent layers and sliding windows forget earlier states. For models that
+//! have them, the engine keeps copies in free rows: of the state after each
+//! prompt, and of the states where prompts were seen to part. See
+//! [`EngineConfig::spare_rows`].
 
 mod engine;
 mod plan;
