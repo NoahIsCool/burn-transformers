@@ -730,6 +730,74 @@ fn mxfp4_materialization_rejects_unvalidated_work_items() {
     );
 }
 
+/// An MXFP4 plan states the dtypes that it decodes when any of the three is another one.
+#[test]
+fn mxfp4_plans_state_the_dtypes_that_they_decode() {
+    let item = |[blocks, scales, dtype]: [TensorDType; 3]| {
+        plan(PlannedTensor {
+            target: "experts".into(),
+            sources: vec![
+                descriptor("blocks", &[1, 1, 1, 16], blocks),
+                descriptor("scales", &[1, 1, 1], scales),
+            ],
+            transform: PlannedTransform::DequantizeMxfp4,
+            shape: vec![1, 32, 1],
+            dtype,
+        })
+    };
+    use TensorDType::{BF16, F16, F32, F64, I8, I32, U8};
+    for dtype in [F16, BF16, F32, F64] {
+        validate_plan(&item([U8, U8, dtype])).unwrap();
+    }
+    for wrong in [[I8, U8, F32], [U8, I8, F32], [U8, U8, I32]] {
+        assert!(matches!(
+            validate_plan(&item(wrong)),
+            Err(CheckpointError::InvalidMapping { message })
+                if message == "MXFP4 target `experts` decodes U8 blocks and U8/F8_E8M0 scales \
+                               into F16, BF16, F32, or F64"
+        ));
+    }
+}
+
+/// A read counter that overflows is named; a read whose bytes do not fit stays counted.
+#[test]
+fn overflowing_read_counters_are_named() {
+    let planned = descriptor("weight", &[2], TensorDType::F32);
+    let mut source = FixtureSource {
+        payloads: vec![float_payload("weight", &[2], TensorDType::F32, &[1.0, 2.0])],
+        reads: 0,
+    };
+    let stats = |reads, bytes, largest| ExecutionStats {
+        source_reads: reads,
+        source_payload_bytes: bytes,
+        largest_source_payload_bytes: largest,
+        ..ExecutionStats::default()
+    };
+    for (before, expected, after) in [
+        (
+            stats(u64::MAX, u64::MAX, 0),
+            "counting source reads",
+            stats(u64::MAX, u64::MAX, 0),
+        ),
+        (
+            stats(3, u64::MAX - 7, 0),
+            "summing source payload reads",
+            stats(4, u64::MAX - 7, 0),
+        ),
+    ] {
+        let mut stats = before;
+        assert!(matches!(
+            read_verified(&mut source, &planned, &mut stats),
+            Err(CheckpointError::ArithmeticOverflow { context }) if context == expected
+        ));
+        assert_eq!(stats, after);
+    }
+    let mut full = stats(u64::MAX - 1, u64::MAX - 8, 0);
+    read_verified(&mut source, &planned, &mut full).unwrap();
+    assert_eq!(full, stats(u64::MAX, u64::MAX, 8));
+    assert_eq!(source.reads, 3);
+}
+
 /// Axis views map each layout failure to the diagnostic of its cause.
 #[test]
 fn axis_views_report_bounds_overflow_and_host_size_separately() {

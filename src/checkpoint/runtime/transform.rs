@@ -16,6 +16,11 @@
 //! module); outputs produced in order (identity casts and slices) are never
 //! zero-filled, while transposes and concatenations write into one zeroed
 //! allocation because their writes are not sequential.
+//!
+//! The shape and size rules that decide whether an operation may run are the
+//! Verus-checked functions of [`checks`] and [`crate::checkpoint::layout`].
+
+mod checks;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,12 +30,12 @@ use super::{
     ExecutionStats, TensorSource,
     convert::{
         ConvertInPlace, GatherIntervals, ScalarKernel, ScatterIntervals, TransposeInto,
-        validate_cast, with_scalar_conversion,
+        decodes_mxfp4, validate_cast, with_scalar_conversion,
     },
 };
 use crate::checkpoint::layout::{
-    AxisViewError, ConcatError, SlicePlanError, axis_elements, axis_view, check_slice_plan,
-    element_count, extend_concatenation, range_within, slice_block,
+    AxisViewError, SlicePlanError, axis_elements, axis_view, check_slice_plan, element_count,
+    range_within, slice_block,
 };
 use crate::checkpoint::mxfp4::{
     Mxfp4Geometry, Mxfp4Table, decode_transposed, decoded_shape, mxfp4_geometry,
@@ -38,6 +43,10 @@ use crate::checkpoint::mxfp4::{
 use crate::checkpoint::{
     CheckpointEquivalenceRecord, CheckpointError, LoadPlan, PlannedSource, PlannedTensor,
     PlannedTensorEquivalence, PlannedTransform, Result, SourceTensor, TensorDType,
+};
+use checks::{
+    ConcatenationFault, PairFault, ReadOverflow, SourceReads, StagingPeak, check_concatenation,
+    counters_after_read, equivalence_pair, first_invalid_bool, is_transposed, peak_after_staging,
 };
 
 /// Validates all mutable public plan fields before the first sink mutation.
@@ -143,9 +152,7 @@ fn validate_primary(tensor: &PlannedTensor) -> Result<()> {
         }
         PlannedTransform::Transpose2d => {
             let source = exactly_one_source(tensor)?;
-            if source.shape.len() != 2
-                || tensor.shape.as_slice() != [source.shape[1], source.shape[0]]
-            {
+            if !is_transposed(&source.shape, &tensor.shape) {
                 return invalid_plan(format!(
                     "transpose target `{}` does not reverse a rank-two source shape",
                     tensor.target
@@ -214,13 +221,7 @@ fn validate_mxfp4(tensor: &PlannedTensor) -> Result<()> {
             tensor.sources.len()
         ));
     };
-    if blocks.dtype != TensorDType::U8
-        || !matches!(scales.dtype, TensorDType::U8 | TensorDType::F8_E8M0)
-        || !matches!(
-            tensor.dtype,
-            TensorDType::F16 | TensorDType::BF16 | TensorDType::F32 | TensorDType::F64
-        )
-    {
+    if !decodes_mxfp4(blocks.dtype, scales.dtype, tensor.dtype) {
         return invalid_plan(format!(
             "MXFP4 target `{}` decodes U8 blocks and U8/F8_E8M0 scales into F16, BF16, F32, or F64",
             tensor.target
@@ -280,8 +281,10 @@ fn materialize_mxfp4<S: TensorSource>(
 ///
 /// # Errors
 ///
-/// Returns [`CheckpointError::InvalidMapping`] for a malformed shape pair or
-/// payload length, an unsupported target dtype, or an allocation failure.
+/// Returns [`CheckpointError::InvalidMapping`] for a malformed shape pair,
+/// [`CheckpointError::UnsupportedDTypeConversion`] for a target other than F16, BF16, F32,
+/// and F64, [`CheckpointError::AllocationFailed`] when the output cannot be reserved, and
+/// [`CheckpointError::InvalidTensorPayload`] for a wrong payload length.
 pub(crate) fn dequantize_mxfp4(
     target: &str,
     blocks: (&[u8], &[u64]),
@@ -292,10 +295,7 @@ pub(crate) fn dequantize_mxfp4(
         mxfp4_geometry(blocks.1, scales.1).map_err(|reason| CheckpointError::InvalidMapping {
             message: format!("MXFP4 target `{target}` sources {reason}"),
         })?;
-    if !matches!(
-        dtype,
-        TensorDType::F16 | TensorDType::BF16 | TensorDType::F32 | TensorDType::F64
-    ) {
+    if !dtype.is_castable_float() {
         return Err(CheckpointError::UnsupportedDTypeConversion {
             source_dtype: TensorDType::F64,
             target_dtype: dtype,
@@ -396,22 +396,25 @@ fn validate_equivalences(plan: &LoadPlan) -> Result<()> {
         }
         let alias_bytes = source_byte_len(&equivalence.alias)?;
         let owner_bytes = source_byte_len(&equivalence.owner)?;
-        if alias_bytes != owner_bytes {
-            return equivalence_error(equivalence, "alias and owner payload lengths differ");
-        }
-        let pair =
-            alias_bytes
-                .checked_add(owner_bytes)
-                .ok_or(CheckpointError::ArithmeticOverflow {
+        let planned = plan.memory.peak_host_staging_bytes;
+        let pair = match equivalence_pair(alias_bytes, owner_bytes, planned) {
+            Ok(pair) => pair,
+            Err(PairFault::Lengths) => {
+                return equivalence_error(equivalence, "alias and owner payload lengths differ");
+            }
+            Err(PairFault::Overflow) => {
+                return Err(CheckpointError::ArithmeticOverflow {
                     context: "validating checkpoint equivalence staging bytes",
-                })?;
-        if pair > plan.memory.peak_host_staging_bytes {
-            return Err(CheckpointError::MemoryEstimateExceeded {
-                tensor: equivalence.alias.name.clone(),
-                required: pair,
-                planned: plan.memory.peak_host_staging_bytes,
-            });
-        }
+                });
+            }
+            Err(PairFault::TooLarge { bytes }) => {
+                return Err(CheckpointError::MemoryEstimateExceeded {
+                    tensor: equivalence.alias.name.clone(),
+                    required: bytes,
+                    planned,
+                });
+            }
+        };
         largest_pair = largest_pair.max(pair);
         records.push(CheckpointEquivalenceRecord::new(
             &equivalence.alias.name,
@@ -476,49 +479,38 @@ fn equivalence_error<T>(
 
 /// Validates the shape equation for a concatenation.
 fn validate_concatenation(tensor: &PlannedTensor, axis: usize) -> Result<()> {
-    let first = tensor
+    let sources: Vec<_> = tensor
         .sources
-        .first()
-        .ok_or_else(|| CheckpointError::InvalidMapping {
-            message: format!("concatenation `{}` has no sources", tensor.target),
-        })?;
-    if axis >= first.shape.len() {
-        return invalid_plan(format!(
+        .iter()
+        .map(|source| (source.dtype, source.shape.as_slice()))
+        .collect();
+    // Verified: the target axis is the exact sum of the source axes and every other
+    // dimension agrees, so the sources' blocks cover the target once without overlap.
+    match check_concatenation(&sources, &tensor.shape, axis) {
+        Ok(()) => Ok(()),
+        Err(ConcatenationFault::Empty) => {
+            invalid_plan(format!("concatenation `{}` has no sources", tensor.target))
+        }
+        Err(ConcatenationFault::Axis) => invalid_plan(format!(
             "concatenation axis {axis} is out of bounds for `{}`",
             tensor.target
-        ));
-    }
-    let mut expected = first.shape.clone();
-    expected[axis] = 0;
-    for source in &tensor.sources {
-        if source.dtype != first.dtype {
-            return invalid_plan(format!(
-                "concatenation `{}` mixes source dtypes",
-                tensor.target
-            ));
-        }
-        match extend_concatenation(&mut expected, &source.shape, axis) {
-            Ok(()) => {}
-            Err(ConcatError::Incompatible) => {
-                return invalid_plan(format!(
-                    "concatenation source `{}` has incompatible shape",
-                    source.name
-                ));
-            }
-            Err(ConcatError::Overflow) => {
-                return Err(CheckpointError::ArithmeticOverflow {
-                    context: "summing runtime concatenation dimensions",
-                });
-            }
-        }
-    }
-    if tensor.shape != expected {
-        return invalid_plan(format!(
+        )),
+        Err(ConcatenationFault::Dtype { .. }) => invalid_plan(format!(
+            "concatenation `{}` mixes source dtypes",
+            tensor.target
+        )),
+        Err(ConcatenationFault::Shape { index }) => invalid_plan(format!(
+            "concatenation source `{}` has incompatible shape",
+            tensor.sources[index].name
+        )),
+        Err(ConcatenationFault::Overflow { .. }) => Err(CheckpointError::ArithmeticOverflow {
+            context: "summing runtime concatenation dimensions",
+        }),
+        Err(ConcatenationFault::Target { expected }) => invalid_plan(format!(
             "concatenation target `{}` shape {:?} should be {expected:?}",
             tensor.target, tensor.shape
-        ));
+        )),
     }
-    Ok(())
 }
 
 /// Ensures loader staging for one operation fits the pass-one conservative bound.
@@ -825,21 +817,27 @@ pub(super) fn read_verified<S: TensorSource>(
             tensor: planned.name.clone(),
             reason: "payload length does not fit in u64".into(),
         })?;
-    stats.source_reads =
-        stats
-            .source_reads
-            .checked_add(1)
-            .ok_or(CheckpointError::ArithmeticOverflow {
-                context: "counting source reads",
-            })?;
-    stats.source_payload_bytes = stats
-        .source_payload_bytes
-        .checked_add(payload_bytes)
-        .ok_or(CheckpointError::ArithmeticOverflow {
-            context: "summing source payload reads",
-        })?;
-    stats.largest_source_payload_bytes = stats.largest_source_payload_bytes.max(payload_bytes);
-    Ok(payload)
+    let (counted, overflow) = counters_after_read(
+        SourceReads {
+            reads: stats.source_reads,
+            bytes: stats.source_payload_bytes,
+            largest: stats.largest_source_payload_bytes,
+        },
+        payload_bytes,
+    );
+    // The read has happened, so it stays counted even if the byte sum overflows.
+    stats.source_reads = counted.reads;
+    stats.source_payload_bytes = counted.bytes;
+    stats.largest_source_payload_bytes = counted.largest;
+    match overflow {
+        None => Ok(payload),
+        Some(overflow) => Err(CheckpointError::ArithmeticOverflow {
+            context: match overflow {
+                ReadOverflow::Reads => "counting source reads",
+                ReadOverflow::Bytes => "summing source payload reads",
+            },
+        }),
+    }
 }
 
 /// Revalidates a source response before transformation or payload reuse.
@@ -896,15 +894,14 @@ fn burn_dtype(dtype: TensorDType) -> Result<DType> {
 /// Validates boolean values before Burn treats bytes as native `bool` storage.
 fn validate_bool_bytes(tensor: &str, dtype: TensorDType, bytes: &[u8]) -> Result<()> {
     if dtype == TensorDType::BOOL
-        && let Some((index, value)) = bytes
-            .iter()
-            .copied()
-            .enumerate()
-            .find(|(_, value)| *value > 1)
+        && let Some(index) = first_invalid_bool(bytes)
     {
         return Err(CheckpointError::InvalidTensorPayload {
             tensor: tensor.to_owned(),
-            reason: format!("boolean element {index} has invalid byte value {value}"),
+            reason: format!(
+                "boolean element {index} has invalid byte value {}",
+                bytes[index]
+            ),
         });
     }
     Ok(())
@@ -969,13 +966,16 @@ fn observe_peak(
 ) -> Result<()> {
     let source = u64::try_from(source_bytes).map_err(|_| payload_bounds(tensor))?;
     let output = u64::try_from(output_bytes).map_err(|_| payload_bounds(tensor))?;
-    let peak = source
-        .checked_add(output)
-        .ok_or(CheckpointError::ArithmeticOverflow {
+    let peak = StagingPeak {
+        staged: stats.peak_host_staging_bytes,
+        output: stats.largest_output_tensor_bytes,
+    };
+    let peak =
+        peak_after_staging(peak, source, output).ok_or(CheckpointError::ArithmeticOverflow {
             context: "recording loader staging high-water mark",
         })?;
-    stats.peak_host_staging_bytes = stats.peak_host_staging_bytes.max(peak);
-    stats.largest_output_tensor_bytes = stats.largest_output_tensor_bytes.max(output);
+    stats.peak_host_staging_bytes = peak.staged;
+    stats.largest_output_tensor_bytes = peak.output;
     Ok(())
 }
 

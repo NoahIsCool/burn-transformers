@@ -43,6 +43,9 @@
 //! - `extend_concatenation` adds a source's axis length to the running target
 //!   shape exactly when the source agrees on every other axis and the sum
 //!   fits, and leaves the shape unchanged on either error;
+//! - the blocks that the sources of a concatenation write hold every target element
+//!   exactly once (`lemma_concatenated_blocks_cover_once`): no two writes overlap and no
+//!   element is left unwritten;
 //! - `checked_host_product` and `dense_byte_len` compute host element and byte
 //!   counts or report the overflowing running product.
 //!
@@ -53,7 +56,9 @@
 //!   is a whole number of bytes); `is_float` and `is_castable_float` hold for
 //!   exactly the floating-point and the F16/BF16/F32/F64 formats; and
 //!   `converts_in_place_to` holds exactly for identity and the BF16 <-> F16
-//!   casts, so an in-place conversion never changes the scalar width.
+//!   casts, so an in-place conversion never changes the scalar width;
+//! - a dtype of at least one byte never leaves a partial last byte
+//!   (`lemma_whole_byte_scalars_fill_whole_bytes`).
 //!
 //! # Untrusted names (`src/checkpoint/lexical.rs`)
 //!
@@ -145,7 +150,23 @@
 //!   (`lemma_nearest_pattern_is_unique`), no other is closer
 //!   (`lemma_nearest_pattern_is_closest`), and a representable value is returned unchanged
 //!   (`lemma_representable_magnitude_is_exact`). Its rounding step `round_shifted` returns
-//!   the integer nearest to `significand / 2^shift` with ties to even.
+//!   the integer nearest to `significand / 2^shift` with ties to even;
+//! - `src/checkpoint/runtime/convert/pairs.rs`: `conversion` has a kernel exactly for equal
+//!   whole-byte dtypes, whose bits it keeps, and for two distinct castable floats, always
+//!   with the scalar widths of the two dtypes; `accepts_cast`, the rule of plan validation,
+//!   accepts nothing else but equal sub-byte dtypes, which Burn cannot store
+//!   (`lemma_validated_pairs_are_convertible`); an in-place conversion keeps the scalar
+//!   width (`lemma_in_place_keeps_the_width`); and `decodes_mxfp4` accepts exactly the
+//!   dtypes of an MXFP4 pair and a castable target;
+//! - `src/checkpoint/runtime/transform/checks.rs`: `is_transposed` holds exactly for
+//!   exchanged matrix dimensions; `check_concatenation` accepts exactly the sources that
+//!   share a dtype and all dimensions but the axis and whose axis lengths sum to the
+//!   target's, naming the first broken rule and source otherwise, so that the accepted
+//!   sources write every target element exactly once
+//!   (`lemma_accepted_sources_write_every_element_once`); `equivalence_pair` gives
+//!   the exact size of an alias and its owner within the memory bound; the read counters
+//!   and staging peaks (`counters_after_read`, `peak_after_staging`) are exact or name the
+//!   first overflow; and `first_invalid_bool` finds the first byte that is no `bool`.
 //!
 //! # Quantized storage
 //!
@@ -272,6 +293,12 @@ pub mod schedule;
 
 #[path = "../src/checkpoint/runtime/rounding.rs"]
 pub mod rounding;
+
+#[path = "../src/checkpoint/runtime/convert/pairs.rs"]
+pub mod pairs;
+
+#[path = "../src/checkpoint/runtime/transform/checks.rs"]
+pub mod checks;
 
 #[path = "../src/checkpoint/mapping/aliases.rs"]
 pub mod aliases;

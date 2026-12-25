@@ -19,6 +19,9 @@
 //! NaN, are quieted when a format changes, and keep their most significant
 //! payload bits.
 //!
+//! The supported pairs and their scalar widths are the Verus-checked table in [`pairs`],
+//! which plan validation uses too.
+//!
 //! The dtype pair is matched once per tensor, not once per element. The selected
 //! map is a statically known function, so each `(S, T)` instantiation of a
 //! [`ScalarKernel`] compiles to a tight loop over fixed-size arrays without
@@ -26,7 +29,12 @@
 //! a reserved `Vec` through `extend` where the output is produced in order, which
 //! avoids an initial zero-fill pass over the destination.
 
+mod pairs;
+
 use burn::tensor::{bf16, f16};
+
+pub(super) use pairs::decodes_mxfp4;
+use pairs::{Conversion, ConversionFault, accepts_cast, conversion};
 
 use super::rounding::{BFLOAT16, BINARY16, round_f64_bits};
 use super::tiles::{PARALLEL_MIN_SCALARS, TILE_EDGE, transpose_plan};
@@ -63,38 +71,35 @@ pub(super) fn with_scalar_conversion<K: ScalarKernel>(
     target: TensorDType,
     kernel: K,
 ) -> Result<K::Output> {
-    use TensorDType::{BF16, F16, F32, F64};
-
-    if source == target {
-        return match source.bits() {
-            8 => Ok(kernel.run(little_endian_to_native::<1>)),
-            16 => Ok(kernel.run(little_endian_to_native::<2>)),
-            32 => Ok(kernel.run(little_endian_to_native::<4>)),
-            64 => Ok(kernel.run(little_endian_to_native::<8>)),
-            _ => Err(CheckpointError::UnsupportedRuntimeDType { dtype: source }),
-        };
-    }
-    let output = match (source, target) {
-        (F16, BF16) => kernel.run(|bytes| encode_bf16(decode_f16(bytes))),
-        (F16, F32) => kernel.run(|bytes| encode_f32(decode_f16(bytes))),
-        (F16, F64) => kernel.run(|bytes| encode_f64(f64::from(decode_f16(bytes)))),
-        (BF16, F16) => kernel.run(|bytes| encode_f16(decode_bf16(bytes))),
-        (BF16, F32) => kernel.run(|bytes| encode_f32(decode_bf16(bytes))),
-        (BF16, F64) => kernel.run(|bytes| encode_f64(f64::from(decode_bf16(bytes)))),
-        (F32, F16) => kernel.run(|bytes| encode_f16(f32::from_le_bytes(bytes))),
-        (F32, BF16) => kernel.run(|bytes| encode_bf16(f32::from_le_bytes(bytes))),
-        (F32, F64) => kernel.run(|bytes| encode_f64(f64::from(f32::from_le_bytes(bytes)))),
-        (F64, F16) => kernel.run(|bytes| round_f64_to_native(bytes, BINARY16)),
-        (F64, BF16) => kernel.run(|bytes| round_f64_to_native(bytes, BFLOAT16)),
-        (F64, F32) => kernel.run(|bytes| encode_f32(f64::from_le_bytes(bytes) as f32)),
-        _ => {
-            return Err(CheckpointError::UnsupportedDTypeConversion {
-                source_dtype: source,
-                target_dtype: target,
-            });
+    // Verified: a conversion exists exactly for equal whole-byte dtypes and castable floats,
+    // and its scalars have the widths of the two dtypes.
+    let selected = conversion(source, target).map_err(|fault| match fault {
+        ConversionFault::SubByte => CheckpointError::UnsupportedRuntimeDType { dtype: source },
+        ConversionFault::Reinterpretation => CheckpointError::UnsupportedDTypeConversion {
+            source_dtype: source,
+            target_dtype: target,
+        },
+    })?;
+    Ok(match selected {
+        Conversion::Keep1 => kernel.run(little_endian_to_native::<1>),
+        Conversion::Keep2 => kernel.run(little_endian_to_native::<2>),
+        Conversion::Keep4 => kernel.run(little_endian_to_native::<4>),
+        Conversion::Keep8 => kernel.run(little_endian_to_native::<8>),
+        Conversion::F16ToBf16 => kernel.run(|bytes| encode_bf16(decode_f16(bytes))),
+        Conversion::F16ToF32 => kernel.run(|bytes| encode_f32(decode_f16(bytes))),
+        Conversion::F16ToF64 => kernel.run(|bytes| encode_f64(f64::from(decode_f16(bytes)))),
+        Conversion::Bf16ToF16 => kernel.run(|bytes| encode_f16(decode_bf16(bytes))),
+        Conversion::Bf16ToF32 => kernel.run(|bytes| encode_f32(decode_bf16(bytes))),
+        Conversion::Bf16ToF64 => kernel.run(|bytes| encode_f64(f64::from(decode_bf16(bytes)))),
+        Conversion::F32ToF16 => kernel.run(|bytes| encode_f16(f32::from_le_bytes(bytes))),
+        Conversion::F32ToBf16 => kernel.run(|bytes| encode_bf16(f32::from_le_bytes(bytes))),
+        Conversion::F32ToF64 => {
+            kernel.run(|bytes| encode_f64(f64::from(f32::from_le_bytes(bytes))))
         }
-    };
-    Ok(output)
+        Conversion::F64ToF16 => kernel.run(|bytes| round_f64_to_native(bytes, BINARY16)),
+        Conversion::F64ToBf16 => kernel.run(|bytes| round_f64_to_native(bytes, BFLOAT16)),
+        Conversion::F64ToF32 => kernel.run(|bytes| encode_f32(f64::from_le_bytes(bytes) as f32)),
+    })
 }
 
 /// Rejects reinterpretation and permits casts only among conventional real floats.
@@ -102,7 +107,7 @@ pub(super) fn with_scalar_conversion<K: ScalarKernel>(
 /// This is exactly the domain accepted by [`with_scalar_conversion`] for
 /// distinct dtypes; equal dtypes are validated by their Burn storage mapping.
 pub(super) fn validate_cast(source: TensorDType, target: TensorDType) -> Result<()> {
-    if source == target || (source.is_castable_float() && target.is_castable_float()) {
+    if accepts_cast(source, target) {
         Ok(())
     } else {
         Err(CheckpointError::UnsupportedDTypeConversion {
@@ -347,8 +352,9 @@ impl ScalarKernel for TransposeInto<'_> {
 /// are independent, so [`transpose_plan`] cuts the target into contiguous bands
 /// of whole tile blocks and, for large matrices, assigns them to up to
 /// [`std::thread::available_parallelism`] scoped threads, each owning its band.
-/// The verified plan covers every column exactly once, so every target scalar is
-/// written exactly once and the result is independent of the thread count.
+/// The verified plan covers every column exactly once, and `tiles` proves that these nested
+/// loops visit every scalar exactly once (`lemma_every_scalar_is_visited_once`), so the
+/// result is independent of the thread count.
 pub(super) fn transpose_tiles<const SOURCE: usize, const TARGET: usize>(
     source: &[[u8; SOURCE]],
     target: &mut [[u8; TARGET]],

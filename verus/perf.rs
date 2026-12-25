@@ -21,7 +21,13 @@
 //!   which never exceed the caller's available parallelism and are one below the
 //!   parallel threshold, and whose per-band target slice of `rows · w` scalars
 //!   never exceeds the whole matrix (`band_width_bounds`,
-//!   `band_count_bounds`); all of its arithmetic is overflow-free.
+//!   `band_count_bounds`); all of its arithmetic is overflow-free;
+//! - the walk over that plan is a permutation: for every source scalar `(r, c)`
+//!   exactly one step of the nested loops over bands, blocks, tiles, and their rows
+//!   reads it (`lemma_every_scalar_is_visited_once`, by the uniqueness of quotient and
+//!   remainder, `lemma_split_is_unique`), and it writes target element `c · rows + r`
+//!   (`lemma_visits_transpose`). No two threads write one element, none is left
+//!   unwritten, and the result is independent of the thread count.
 //!
 //! It also verifies `src/checkpoint/quantization/hash_workers.rs`, the
 //! concurrent provenance hash pass's partition: `hash_worker_count` returns
@@ -31,8 +37,8 @@
 //! each worker exactly `B / max(w, 1)` bytes, and for those counts the
 //! shares sum to the budget `B`.
 //!
-//! See `verus/README.md` for the method, toolchain, and command. The tiled copy
-//! that consumes the plan, the storage-order policy, and backend matrix products
+//! See `verus/README.md` for the method, toolchain, and command. The copy that takes
+//! its slices along this walk, the storage-order policy, and backend matrix products
 //! remain covered by tests and measured benchmarks rather than proofs.
 
 // Loop invariants are attributes on `while` expressions, which rustc accepts

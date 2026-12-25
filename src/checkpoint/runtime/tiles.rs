@@ -27,8 +27,20 @@
 //! and every column lies in exactly one band; that `n <= t <= available`, so
 //! no more threads run than requested; and that one band's target slice,
 //! `rows · w` scalars, never exceeds the `rows · columns` scalars of the whole
-//! matrix. The tiled copy that consumes the plan is covered by tests, not
-//! proofs: exact-permutation property tests on small shapes, and element-wise
+//! matrix.
+//!
+//! # Verified walk
+//!
+//! The copy walks the plan in five nested loops: bands of `w` target rows, blocks of
+//! `b` target rows, tiles of `TILE_EDGE` source rows, the target rows of the block, and
+//! the source rows of the tile. For every scalar `(r, c)` of the source, exactly one
+//! step of these loops reads it (`lemma_every_scalar_is_visited_once`), and that step
+//! writes target element `c · rows + r` (`lemma_visits_transpose`). So every target
+//! element is written exactly once, no two threads share one, and the result does not
+//! depend on the thread count.
+//!
+//! The copy itself, which takes its slices with `chunks_mut` and `chunks_exact`, is
+//! covered by tests: exact-permutation property tests on small shapes, and element-wise
 //! checks of a ragged `[1031, 1037]` matrix with injected parallelism budgets
 //! of 1, 2, 3, 7, 14 and 64 threads, for identity and dtype-converting copies.
 //!
@@ -239,6 +251,149 @@ proof fn band_count_bounds(
         requires
             band_columns <= columns,
     ;
+}
+
+/// One write of the tiled walk, named by the counters of its nested loops.
+pub(crate) struct Visit {
+    /// Band of target rows, one per thread.
+    pub(crate) band: int,
+    /// Block of target rows within the band.
+    pub(crate) block: int,
+    /// Target row within the block.
+    pub(crate) local: int,
+    /// Tile of source rows.
+    pub(crate) tile: int,
+    /// Source row within the tile.
+    pub(crate) offset: int,
+}
+
+/// Specification: the source column, and so the target row, that a visit reads.
+pub(crate) open spec fn visited_column(plan: TransposePlan, visit: Visit) -> int {
+    visit.band * plan.band_columns + visit.block * plan.block_columns + visit.local
+}
+
+/// Specification: the source row that a visit reads.
+pub(crate) open spec fn visited_row(visit: Visit) -> int {
+    visit.tile * TILE_EDGE + visit.offset
+}
+
+/// Specification: the target element that a visit writes.
+///
+/// A band is a chunk of `rows · w` target elements, a block a chunk of `rows · b` elements
+/// of the band, and a target row a chunk of `rows` elements of the block.
+pub(crate) open spec fn written_element(plan: TransposePlan, rows: int, visit: Visit) -> int {
+    visit.band * (rows * plan.band_columns) + visit.block * (rows * plan.block_columns)
+        + visit.local * rows + visited_row(visit)
+}
+
+/// Specification: the loops of the walk reach a visit.
+///
+/// The last band, block, and tile may be shorter than the others.
+pub(crate) open spec fn reached(
+    plan: TransposePlan,
+    rows: int,
+    columns: int,
+    visit: Visit,
+) -> bool {
+    &&& 0 <= visit.band < plan.bands
+    &&& 0 <= visit.block && 0 <= visit.local < plan.block_columns
+    &&& visit.block * plan.block_columns + visit.local < plan.band_columns
+    &&& visited_column(plan, visit) < columns
+    &&& 0 <= visit.tile && 0 <= visit.offset < TILE_EDGE
+    &&& visited_row(visit) < rows
+}
+
+/// A visit reads source `(row, column)` and writes target `(column, row)`.
+pub(crate) proof fn lemma_visits_transpose(plan: TransposePlan, rows: int, visit: Visit)
+    ensures
+        written_element(plan, rows, visit)
+            == visited_column(plan, visit) * rows + visited_row(visit),
+{
+    assert(visit.band * (rows * plan.band_columns) + visit.block * (rows * plan.block_columns)
+        + visit.local * rows == (visit.band * plan.band_columns
+        + visit.block * plan.block_columns + visit.local) * rows) by (nonlinear_arith);
+}
+
+/// Splitting a number into a multiple of `size` and a rest below it is unique.
+proof fn lemma_split_is_unique(value: int, size: int, count: int, rest: int)
+    requires
+        size > 0,
+        value == count * size + rest,
+        0 <= rest < size,
+    ensures
+        count == value / size,
+        rest == value % size,
+{
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(value, size, count, rest);
+}
+
+/// The walk of a planned transpose visits every source scalar exactly once.
+///
+/// Returns the one visit for `(row, column)`. Different scalars therefore go to different
+/// target elements, no element is left unwritten, and the number of threads only decides who
+/// writes it. The premises on `plan` are postconditions of [`transpose_plan`].
+pub(crate) proof fn lemma_every_scalar_is_visited_once(
+    plan: TransposePlan,
+    rows: int,
+    columns: int,
+    row: int,
+    column: int,
+) -> (visit: Visit)
+    requires
+        plan.block_columns >= 1,
+        plan.band_columns >= 1,
+        plan.bands == ceiling(columns, plan.band_columns as int),
+        0 <= row < rows,
+        0 <= column < columns,
+    ensures
+        reached(plan, rows, columns, visit),
+        visited_row(visit) == row,
+        visited_column(plan, visit) == column,
+        forall|other: Visit| #[trigger] reached(plan, rows, columns, other)
+            && visited_row(other) == row && visited_column(plan, other) == column
+            ==> other == visit,
+{
+    let band_columns = plan.band_columns as int;
+    let block_columns = plan.block_columns as int;
+    let within = column % band_columns;
+    let visit = Visit {
+        band: column / band_columns,
+        block: within / block_columns,
+        local: within % block_columns,
+        tile: row / TILE_EDGE as int,
+        offset: row % TILE_EDGE as int,
+    };
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(column, band_columns);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(within, block_columns);
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(row, TILE_EDGE as int);
+    vstd::arithmetic::div_mod::lemma_div_pos_is_pos(column, band_columns);
+    vstd::arithmetic::div_mod::lemma_div_pos_is_pos(within, block_columns);
+    assert(visit.band * band_columns == band_columns * visit.band) by (nonlinear_arith);
+    assert(visit.block * block_columns == block_columns * visit.block) by (nonlinear_arith);
+    crate::division::lemma_ceiling_bounds(columns, band_columns);
+    assert(visit.band < plan.bands) by (nonlinear_arith)
+        requires
+            visit.band * band_columns <= column,
+            column < columns,
+            columns <= plan.bands * band_columns,
+            band_columns >= 1,
+    ;
+    assert forall|other: Visit| #[trigger] reached(plan, rows, columns, other)
+        && visited_row(other) == row && visited_column(plan, other) == column
+        implies other == visit by {
+        let other_within = other.block * block_columns + other.local;
+        assert(0 <= other_within) by (nonlinear_arith)
+            requires
+                other_within == other.block * block_columns + other.local,
+                0 <= other.block,
+                0 <= other.local,
+                block_columns >= 1,
+        ;
+        lemma_split_is_unique(column, band_columns, other.band, other_within);
+        lemma_split_is_unique(within, block_columns, other.block, other.local);
+        lemma_split_is_unique(row, TILE_EDGE as int, other.tile, other.offset);
+    }
+    visit
 }
 
 } // verus!
