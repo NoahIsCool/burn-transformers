@@ -286,6 +286,8 @@ fn local_loader_streams_tied_and_untied_checkpoints() {
 /// only looks similar: a layer behind the declared draft layers, a tensor of
 /// the draft layer under a decoder block, and draft layers that the
 /// configuration does not declare. Exceptions of the caller are added to these.
+/// For a layer that the configuration does not count, the error names the key
+/// that is probably missing.
 #[test]
 fn draft_layers_and_stored_frequencies_are_skipped() {
     let load_with = |draft_layers, extra: &[&str], options: &LoadOptions| {
@@ -320,15 +322,24 @@ fn draft_layers_and_stored_frequencies_are_skipped() {
     let outcome = load_with(2, &with_vision, &vision).unwrap();
     assert_eq!(outcome.report.allowlisted_ignored, with_vision);
 
-    for (draft_layers, name) in [
-        (2, "model.layers.4.eh_proj.weight"),
-        (2, "model.layers.20.eh_proj.weight"),
-        (2, "model.layers.1.eh_proj.weight"),
-        (2, "model.layers.1.self_attn.rotary_emb.inv_freq.weight"),
-        (0, "model.layers.2.eh_proj.weight"),
-        (0, "model.layers.2.self_attn.rotary_emb.inv_freq"),
+    for (draft_layers, uncounted, name) in [
+        (2, true, "model.layers.4.eh_proj.weight"),
+        (2, true, "model.layers.20.eh_proj.weight"),
+        (2, false, "model.layers.1.eh_proj.weight"),
+        (
+            2,
+            false,
+            "model.layers.1.self_attn.rotary_emb.inv_freq.weight",
+        ),
+        (2, false, "model.layers.x.weight"),
+        (0, true, "model.layers.2.eh_proj.weight"),
+        (0, true, "model.layers.2.self_attn.rotary_emb.inv_freq"),
     ] {
         let error = load(draft_layers, &[name]).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(name), "{message}");
+        let key = format!("{draft_layers} draft layers behind them (`num_nextn_predict_layers`)");
+        assert_eq!(message.contains(&key), uncounted, "{message}");
         let DeepseekV2CheckpointLoadError::Checkpoint(CheckpointError::StrictValidation {
             report,
             ..

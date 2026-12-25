@@ -334,11 +334,12 @@ code written against unreleased sources.
   `ChatTemplateOptions`, `SpecialTokens`, `SparseMoeConfig`,
   `GroupedQueryAttentionConfig`, `GatedDeltaNetConfig`, `MlaSpec`,
   `MixtureOfExpertsSpec`, `Seq2SeqSpec`, `DecoderSpec`, `NemotronHConfig`,
-  `RopeParameters`, `QuantizedCheckpointOptions`, and
-  `BurnpackArtifactSummary` gained public fields, so exhaustive literals need
-  them, and `FeedForwardSpec` gained `ClampedMixtureOfExperts`. The Burn
-  records of `DeepseekV2Moe` and of Nemotron-H's dense, Mamba-2, and
-  gated-norm modules are now the shared modules' record types.
+  `DeepseekV2Config`, `RopeParameters`, `QuantizedCheckpointOptions`,
+  `LoadOptions`, `LoadReport`, and `BurnpackArtifactSummary` gained public
+  fields, so exhaustive literals need them, and `FeedForwardSpec` gained
+  `ClampedMixtureOfExperts`. The Burn records of `DeepseekV2Moe` and of
+  Nemotron-H's dense, Mamba-2, and gated-norm modules are now the shared
+  modules' record types.
   `CacheConfigError`, `TransactionError`, `DecodeStateError`,
   `RingPlanError`, `T5BucketError`, `PositionIdError`, and `ConfigLoadError`
   are now `#[non_exhaustive]`, like every other public error enum.
@@ -570,6 +571,12 @@ code written against unreleased sources.
   selected index always has positive mass.
 - A configuration error about a value of the wrong type names the key, for
   example `` `hidden_size`: invalid type: string "2048", expected usize ``.
+- A checkpoint that fails strict validation is refused with the names of the
+  first missing and unexpected tensors. If a DeepSeek file has layers that its
+  configuration does not count, the error names `num_nextn_predict_layers`, too.
+- Weights stored in FP8 are refused for that reason
+  (`CheckpointError::Fp8Weights`). The published folders of DeepSeek-V3 and R1
+  failed at the declared size of their index.
 - RoPE: YaRN's wide correction ranges follow Transformers' `d - 1` clamp;
   YaRN accepts equal `beta_fast` and `beta_slow`, as the Kimi K2 models state
   them, in configurations and in composed models, with the frequencies of

@@ -66,7 +66,7 @@ Cargo still accepts it:
 | Builds or reads `DeepseekV2Config::rope_theta`, `n_group`, or `topk_group` | They are `Option`s now. Wrap values in `Some(…)`; `rope_theta: None` means the base stated in `rope_scaling`, or 10,000 if there is none, and greedy routing accepts `None` for both groups. |
 | Builds `MuseGlimmerTextConfig` with an exhaustive literal | Add `rope_theta: None` or use `..Default::default()`. |
 | Reads, sets, or builds `DeltaRuleConfig` with `normalization_epsilon` | Use the `qk_l2_epsilon` field. `DeltaRuleConfig::normalization_epsilon()` is a deprecated accessor, and serialized configs with the old key still load. `GatedDeltaNetConfig::normalization_epsilon` (the output-norm epsilon) is unchanged. |
-| Builds `checkpoint::LoadReport` with an exhaustive literal | Add `gguf: None` or `..LoadReport::default()`. Serialized reports without the field still deserialize. |
+| Builds `checkpoint::LoadReport` with an exhaustive literal | Add `gguf: None` and `hint: None`, or `..LoadReport::default()`. Serialized reports without these fields still deserialize. |
 | Builds `BurnpackArtifactSummary` literally | Set `packed_execution: PackedExecutionSupport` explicitly; loaders normally produce this summary. |
 | Reads, replaces, or builds a projection field of a model or a shared layer (`q_proj`, `down_proj`, `router`, `lm_head`, …) as Burn's `nn::Linear` | The fields hold `projection::Projection`, with the same public `weight` and `bias`. `linear.into()` converts from `Linear`, and `projection.into_linear()?` converts back unless adapters are attached. Parameter names, saved records, and initialization are unchanged. |
 | Calls `.forward(x)` on such a field | Call `operations::linear(x, &projection)?`, which also accepts `&Linear`. |

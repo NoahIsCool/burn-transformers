@@ -22,8 +22,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{
-    CheckpointManifest, ExpectedTensor, KeyMatcher, LoadOptions, LoadPlan, MappingPlan,
-    TensorDType, build_load_plan,
+    CheckpointError, CheckpointManifest, ExpectedTensor, KeyMatcher, LoadOptions, LoadPlan,
+    MappingPlan, TensorDType, build_load_plan,
 };
 
 use super::{ConfigError, DeepseekTopKMethod, DeepseekV2Config, Validate};
@@ -42,6 +42,10 @@ pub struct DeepseekV2CheckpointContract {
     mappings: MappingPlan,
     /// Tensors of the draft layers and stored rotary frequencies.
     allow_unexpected: Vec<KeyMatcher>,
+    /// Number of decoder layers.
+    layers: usize,
+    /// Number of draft layers behind them.
+    draft_layers: usize,
 }
 
 impl DeepseekV2CheckpointContract {
@@ -68,6 +72,11 @@ impl DeepseekV2CheckpointContract {
     /// The tensors of [`Self::allow_unexpected`] are added to the caller's own
     /// exceptions. Those that the checkpoint contains are listed in
     /// [`LoadReport::allowlisted_ignored`](crate::checkpoint::LoadReport::allowlisted_ignored).
+    ///
+    /// # Errors
+    ///
+    /// As [`build_load_plan`]. If the checkpoint has layers that the
+    /// configuration does not count, the error names the key that counts them.
     pub fn build_load_plan(
         &self,
         manifest: &CheckpointManifest,
@@ -77,7 +86,33 @@ impl DeepseekV2CheckpointContract {
         options
             .allow_unexpected
             .extend_from_slice(&self.allow_unexpected);
-        build_load_plan(manifest, &self.expected, &self.mappings, &options)
+        let plan = build_load_plan(manifest, &self.expected, &self.mappings, &options);
+        plan.map_err(|mut error| {
+            if let CheckpointError::StrictValidation { report, .. } = &mut error {
+                report.hint = self.explain_layers(&report.unexpected);
+            }
+            error
+        })
+    }
+
+    /// Explains unexpected tensors of layers behind the counted ones.
+    ///
+    /// Published models with draft layers count them in
+    /// `num_nextn_predict_layers`. A copy whose configuration lost that key
+    /// still holds their tensors.
+    fn explain_layers(&self, unexpected: &[String]) -> Option<String> {
+        let (layers, drafts) = (self.layers, self.draft_layers);
+        let uncounted = unexpected.iter().any(|name| {
+            let layer = name.strip_prefix("model.layers.");
+            let layer = layer.and_then(|rest| rest.split('.').next()?.parse::<usize>().ok());
+            layer.is_some_and(|layer| layer >= layers)
+        });
+        uncounted.then(|| {
+            format!(
+                "The configuration counts {layers} layers (`num_hidden_layers`) and {drafts} draft \
+                 layers behind them (`num_nextn_predict_layers`), but the checkpoint has more"
+            )
+        })
     }
 }
 
@@ -300,6 +335,8 @@ impl DeepseekV2Config {
             expected,
             mappings,
             allow_unexpected: self.unread_tensors(),
+            layers: self.num_hidden_layers,
+            draft_layers: self.num_nextn_predict_layers,
         })
     }
 }
