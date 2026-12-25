@@ -157,7 +157,9 @@ and DeepSeek-V2 once more with its matrices packed to Q8 and Q4.
 They pass on an RTX 3090 with Burn's own CUDA kernels (2026-12-25). Its F32 products
 use TF32 inputs, for which this suite allows `1e-2` plus `1e-2` of the logit scale: the
 largest deviation is `3.7e-2` at a scale of `35.3` (SmolLM3), and `3.8e-3` at a scale of
-`2.4` for the packed model. Metal, ROCm, and the CubeCL CPU backend have not run them.
+`2.4` for the packed model. On Metal (Apple M3 Max, same day) they pass as well: at most
+`1.8e-5` at a scale of `24.7` (Llama with bias and tied embeddings), and `1.3e-6` at a scale of `2.4` for the
+packed model. ROCm and the CubeCL CPU backend have not run them.
 
 Regenerate the fixtures only deliberately, on a Mac with those exact package
 versions. PEFT must also accept the adapters that this library writes. The cases
@@ -483,8 +485,13 @@ The F32 limit is the one that `scripts/cuda/gpu.sh` sets for this checkpoint wit
 adapters. Its F16 run without adapters fails on an L40S as well, in the
 [CUDA campaign](#cuda-campaign-december-24), which examines why. The causes here are
 not examined. One difference is known: the base weights are exact in BF16, so TF32
-products do not round them, but they do round merged weights. Metal has not run this
-gate.
+products do not round them, but they do round merged weights.
+
+On Metal (Apple M3 Max, 2026-12-25) the gate passes in F32 and F16. F32 logits
+deviate by at most `1.3e-4`, attached and merged, and all 32 greedy tokens match.
+In F16 the largest deviation is `0.42` of `0.69` attached and `0.33` of `0.34`
+merged, and the 23 and 25 steps that are compared match. Burn's Metal backend
+stores no BF16, so a load in that dtype ends with an error.
 
 The Gemma long-context bundle and the gpt-oss truncated bundles are described
 in each test's module documentation, which also records the measured results.
