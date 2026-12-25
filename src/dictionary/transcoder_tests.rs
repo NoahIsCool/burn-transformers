@@ -1,6 +1,6 @@
 //! Transcoder predictions, skip connections, and output edits against scalar oracles.
 
-use burn::tensor::{DType, TensorData};
+use burn::tensor::{DType, TensorData, quantization::QuantScheme};
 
 use super::*;
 use crate::dictionary::{
@@ -208,6 +208,11 @@ fn unsuitable_arguments_are_refused() {
         .edit(input.clone(), zeros([1, 3, 3]), &[])
         .unwrap_err();
     assert!(text(error).contains("dictionary.output"));
+    let packed = tensor::<Cpu, 3>(&matrix(54, 2, 3).concat(), [1, 2, 3], DType::F32)
+        .quantize_dynamic(&QuantScheme::default());
+    let error = module.edit(input.clone(), packed, &[]).unwrap_err();
+    assert!(matches!(error, Error::BackendCapability(_)), "{error}");
+    assert!(text(error).contains("dictionary.output must be a floating activation"));
     assert!(text(module.decode(zeros([1, 2, 4])).unwrap_err()).contains("dictionary.features"));
     assert!(module.read_features(input.clone(), &[8]).is_err());
     // A skip matrix of another dtype cannot be added to the prediction.

@@ -50,12 +50,7 @@ impl TokenGrid {
                 format!("{:?}", activation.dims()),
             ));
         };
-        if !activation.dtype().is_float() {
-            return Err(Error::BackendCapability(format!(
-                "{tensor} must be a floating activation, found {:?}",
-                activation.dtype()
-            )));
-        }
+        require_float(tensor, activation.dtype())?;
         let rows = activation.reshape([rows, width]).cast(dtype);
         Ok((Self { batch, tokens }, rows))
     }
@@ -78,6 +73,20 @@ impl TokenGrid {
     ) -> Result<Tensor<B, 3>> {
         Ok(self.restore(zero_excluded_rows(rows, mask, self)?))
     }
+}
+
+/// Checks that an activation holds floating numbers and is not quantized.
+///
+/// # Errors
+///
+/// Returns a capability error naming `tensor`.
+pub(super) fn require_float(tensor: &str, dtype: DType) -> Result<()> {
+    if dtype.is_float() {
+        return Ok(());
+    }
+    Err(Error::BackendCapability(format!(
+        "{tensor} must be a floating activation, found {dtype:?}"
+    )))
 }
 
 /// Per-token statistics that map a reconstruction back to activation space.

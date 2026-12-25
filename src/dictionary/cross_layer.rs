@@ -133,10 +133,12 @@ impl<B: Backend> CrossLayerTranscoder<B> {
         })
     }
 
-    /// Checks that all parameters of all layers have one floating dtype.
+    /// Checks that the layers fit together.
     ///
-    /// Layers add to each other's outputs, so they cannot differ either.
-    fn check_dtypes(&self) -> Result<()> {
+    /// Layers add to each other's outputs, so all their parameters need one
+    /// floating dtype, and their decoders one channel count and a vector for
+    /// every output they write to.
+    fn check_layers(&self) -> Result<()> {
         let first = self.source(0)?.dtype()?;
         for (layer, source) in self.layers.iter().enumerate() {
             let found = source.dtype()?;
@@ -148,8 +150,28 @@ impl<B: Backend> CrossLayerTranscoder<B> {
                     ),
                 ));
             }
+            self.check_decoder(layer, source)?;
         }
         Ok(())
+    }
+
+    /// Checks that the decoder of `layer` has the shape `[features, L − ℓ, channel]`.
+    ///
+    /// `layers` is public, and shortening it does not shorten the decoders of
+    /// the layers that remain.
+    fn check_decoder(&self, layer: usize, source: &CrossLayerSource<B>) -> Result<()> {
+        let [width, _] = self.source(0)?.encoder.widths();
+        let [_, features] = source.encoder.widths();
+        let expected = [features, self.layers.len() - layer, width];
+        let found = source.decoder.lazy_shape().dims::<3>();
+        if found == expected {
+            return Ok(());
+        }
+        Err(Error::shape(
+            format!("dictionary.layers.{layer}.decoder"),
+            format!("[features, later layers, channel] = {expected:?}"),
+            format!("{found:?}"),
+        ))
     }
 
     /// Features read at `layer`, `[batch, token, feature]`.
@@ -185,7 +207,8 @@ impl<B: Backend> CrossLayerTranscoder<B> {
     /// # Errors
     ///
     /// Returns a configuration error for an unknown layer or feature, or a
-    /// target before `layer`: features only write forward.
+    /// target before `layer`: features only write forward. Returns a shape
+    /// error for a decoder that does not fit the number of layers.
     pub fn decoder_direction(
         &self,
         layer: usize,
@@ -194,6 +217,7 @@ impl<B: Backend> CrossLayerTranscoder<B> {
     ) -> Result<Tensor<B, 1>> {
         let source = self.source(layer)?;
         self.source(target)?;
+        self.check_decoder(layer, source)?;
         let [width, features] = source.encoder.widths();
         check_feature(feature, features)?;
         let Some(offset) = target.checked_sub(layer) else {
@@ -411,7 +435,8 @@ impl<'a, B: Backend> CrossLayerPass<'a, B> {
     ///
     /// Returns a configuration error for an edit of an unknown layer or
     /// feature, or with a non-finite value, and for a transcoder without
-    /// layers or with parameters of different dtypes.
+    /// layers or with parameters of different dtypes. Returns a shape error
+    /// for a decoder that does not fit the number of layers.
     pub fn new(
         transcoder: &'a CrossLayerTranscoder<B>,
         edits: &[LayerFeatureEdit],
@@ -440,7 +465,7 @@ impl<'a, B: Backend> CrossLayerPass<'a, B> {
         mask: Option<&TokenMask<B>>,
         accumulation: Accumulation,
     ) -> Result<Self> {
-        transcoder.check_dtypes()?;
+        transcoder.check_layers()?;
         for edit in edits {
             transcoder.source(edit.layer)?;
         }

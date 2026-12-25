@@ -400,6 +400,60 @@ fn parameters_of_different_dtypes_are_reported() {
     }
 }
 
+/// A change to the layers of a transcoder.
+type Rearrangement = fn(&mut CrossLayerTranscoder<Cpu>);
+
+/// Layers that were removed, added, or given another decoder by hand are reported.
+#[test]
+fn decoders_must_fit_the_layers() {
+    let inputs = upload_all(&activations(87));
+    let reference = CrossLayerReference::new(FeatureActivation::Relu, false);
+    let resized: [(_, _, Rearrangement); 4] = [
+        (2, "layers.0.decoder", |module| module.layers.truncate(2)),
+        (4, "layers.0.decoder", |module| {
+            let last = module.layers[LAYERS - 1].clone();
+            module.layers.push(last);
+        }),
+        (3, "layers.1.decoder", |module| {
+            // Vectors for other channels than those of the first layer.
+            let decoder = Tensor::zeros([FEATURES, 2, WIDTH + 1], &Default::default());
+            module.layers[1].decoder = Param::from_tensor(decoder);
+        }),
+        (3, "layers.1.decoder", |module| {
+            let decoder = Tensor::zeros([FEATURES - 1, 2, WIDTH], &Default::default());
+            module.layers[1].decoder = Param::from_tensor(decoder);
+        }),
+    ];
+    for (layers, name, change) in resized {
+        let mut module = reference.module::<Cpu>();
+        change(&mut module);
+        assert_eq!(module.layers.len(), layers);
+        let mut inputs = inputs.clone();
+        inputs.resize(layers, inputs[0].clone());
+        let error = module.predict(&inputs).unwrap_err();
+        assert!(matches!(error, Error::Shape { .. }), "{error}");
+        assert!(error.to_string().contains(name), "{name}: {error}");
+        let source = usize::from(name.contains('1'));
+        let error = module.decoder_direction(source, 0, 1).unwrap_err();
+        assert!(error.to_string().contains(name), "{name}: {error}");
+        // The encoders do not depend on the decoders.
+        assert!(module.encode(source, inputs[source].clone()).is_ok());
+    }
+    // Shortening the decoders too gives a valid transcoder of the first layers.
+    let mut module = reference.module::<Cpu>();
+    module.layers.truncate(2);
+    for (layer, source) in module.layers.iter_mut().enumerate() {
+        let decoder = source.decoder.val();
+        let decoder = decoder.slice([0..FEATURES, 0..2 - layer, 0..WIDTH]);
+        source.decoder = Param::from_tensor(decoder);
+    }
+    let complete = reference.module::<Cpu>().predict(&inputs).unwrap();
+    let shortened = module.predict(&inputs[..2]).unwrap();
+    for (complete, shortened) in complete.into_iter().zip(shortened) {
+        assert_eq!(values(shortened), values(complete));
+    }
+}
+
 /// Records hold every layer's encoder, decoder, bias, and skip matrix.
 #[test]
 fn records_round_trip() {

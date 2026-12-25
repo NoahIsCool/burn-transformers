@@ -36,7 +36,7 @@ use super::{
     decoder::FeatureDecoder,
     encoder::FeatureEncoder,
     features::{FeatureEdit, ResolvedEdits, SparseFeatures, check_features},
-    input::{TokenGrid, zero_excluded_rows},
+    input::{TokenGrid, require_float, zero_excluded_rows},
 };
 
 /// A transcoder between two `[batch, token, channel]` activations.
@@ -262,7 +262,7 @@ impl<B: Backend> Transcoder<B> {
     ///
     /// # Errors
     ///
-    /// As [`Self::edit_effect`], and a shape error for an output of other extents.
+    /// As [`Self::edit_effect`], also for the output, whose extents must fit too.
     pub fn edit(
         &self,
         input: Tensor<B, 3>,
@@ -270,6 +270,7 @@ impl<B: Backend> Transcoder<B> {
         edits: &[FeatureEdit],
     ) -> Result<Tensor<B, 3>> {
         let dtype = output.dtype();
+        require_float("dictionary.output", dtype)?;
         let effect = self.edit_effect(input, edits)?;
         if effect.dims() != output.dims() {
             return Err(Error::shape(

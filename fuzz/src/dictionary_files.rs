@@ -59,7 +59,8 @@ pub(crate) struct Case {
     shape: [usize; 3],
     /// Row-major activations, one list per layer.
     inputs: Vec<Vec<f64>>,
-    /// Row-major reference outputs, one list per layer.
+    /// Row-major reference outputs, one list per layer, for the harness's own tests.
+    #[cfg(test)]
     pub(crate) outputs: Vec<Vec<f64>>,
 }
 
