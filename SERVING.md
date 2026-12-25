@@ -294,6 +294,96 @@ the row of a running or finished request and computes only the rest;
   slightly different formulas, so the engine reuses its prompts but not its
   generated tokens.
 
+### Serve a steered model
+
+The engine takes your own implementations of `CausalLanguageModel`, too. A
+wrapper whose calls run with
+[hooks](EXPERIMENTS.md#steer-and-read-generated-text) serves a steered model to
+many requests at once:
+
+```rust
+use burn::{module::Module, tensor::{Tensor, backend::Backend}};
+use transformers::{
+    AutoCausalLm, CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput,
+    ForwardOptions, HookedCausalLanguageModel, Result,
+    cache::CacheConfig,
+    intervention::{Hooks, Layer},
+};
+
+/// Adds a vector to the residual stream after one layer, for every token.
+#[derive(Module, Debug)]
+struct Steered<B: Backend> {
+    model: AutoCausalLm<B>,
+    layer: usize,
+    direction: Tensor<B, 3>, // [1, 1, hidden]
+}
+
+impl<B: Backend> Steered<B> {
+    fn hooks(&self) -> Hooks<'_, B> {
+        let mut hooks = Hooks::new();
+        let point = Layer::decoder(self.layer).residual_post();
+        hooks.edit(point, |hidden| hidden + self.direction.clone());
+        hooks
+    }
+}
+
+impl<B: Backend> CausalLanguageModel<B> for Steered<B> {
+    type Config = <AutoCausalLm<B> as CausalLanguageModel<B>>::Config;
+    type State = <AutoCausalLm<B> as CausalLanguageModel<B>>::State;
+
+    fn forward(
+        &self,
+        input: CausalLmInput<B>,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>> {
+        self.model.forward_with_hooks(input, options, &mut self.hooks())
+    }
+
+    fn new_decode_state(
+        &self,
+        config: CacheConfig,
+        batch: usize,
+        device: &B::Device,
+    ) -> Result<Self::State> {
+        self.model.new_decode_state(config, batch, device)
+    }
+
+    fn prefill(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>> {
+        self.model.prefill_with_hooks(input, state, options, &mut self.hooks())
+    }
+
+    fn decode(
+        &self,
+        input: DecodeInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>> {
+        self.model.decode_with_hooks(input, state, options, &mut self.hooks())
+    }
+}
+```
+
+`Engine::new(&steered, ..)` takes it like any other model, and every answer is
+the one that `generate_causal_with_hooks` gives to its request alone
+([`tests/serving_hooks.rs`](tests/serving_hooks.rs)). This holds under two
+conditions:
+
+- The hooks treat every token alike and on its own. The engine decides which
+  tokens share a call, so the row and the column of a token in a call say
+  neither to which request it belongs nor where in its text it stands.
+  Attention keys do say where: key `k` is token `k` of the same request, so
+  `pattern().keys(..1)` is the link to the first token of each request.
+- The hooks stay the same while the engine lives, because it reuses what
+  earlier requests computed.
+
+All requests get the same change. A change per request will be another
+`ModelVariant` of `Request`; none exists yet.
+
 ## Decode states that can be copied and saved
 
 Every decode state implements `DecodeState`, whose rows are independent
@@ -307,6 +397,7 @@ sessions:
 | `clear_rows` | Empties rows without touching the others. |
 | `reusable_prefix` | How many leading tokens of a row can be copied. |
 | `keeps_every_prefix` | Whether that is all of them at any length: no recurrent layer, no sliding window. |
+| `decode_matches_prefill` | Whether generated tokens leave the state that a prompt with these tokens leaves, so that a later prompt can continue on them. Your own state says no unless you change that. |
 | `focus_rows` | Lets model calls see a range of rows only. |
 | `save`, `load` | A SafeTensors file with the used part of every row. |
 

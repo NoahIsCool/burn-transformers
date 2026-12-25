@@ -396,6 +396,8 @@ the whole text as above. `SequencePlan::new(columns)` says how long the text may
 become, and `.after(columns)` or `.after_prompt(mask, batch)` what the cache
 already holds. Rust's documentation of `Hooks::run_passes` has a complete loop.
 Beam search and speculative decoding take no hooks.
+To steer the answers to many requests at once, [serve a steered
+model](SERVING.md#serve-a-steered-model).
 
 The Llama family and Gemma support this. `AutoCausalConfig::supports_cached_hooks`
 reports it per family; other families return `Error::BackendCapability` and
