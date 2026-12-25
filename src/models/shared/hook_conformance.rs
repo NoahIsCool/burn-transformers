@@ -78,6 +78,8 @@ pub(crate) struct HookCase {
     capacity: usize,
     /// Largest accepted difference, relative above one.
     tolerance: f32,
+    /// Whether every attention kernel of the model computes scores and probabilities.
+    computes_matrices: bool,
 }
 
 impl HookCase {
@@ -93,6 +95,7 @@ impl HookCase {
             plain: 0,
             capacity: columns,
             tolerance: 2e-5,
+            computes_matrices: false,
         }
     }
 
@@ -111,6 +114,16 @@ impl HookCase {
     /// Accepts differences up to `tolerance`, relative above one.
     pub(crate) fn with_tolerance(mut self, tolerance: f32) -> Self {
         self.tolerance = tolerance;
+        self
+    }
+
+    /// Declares that every attention kernel of the model computes scores and probabilities.
+    ///
+    /// [`assert_unrequested_matrices_stay_fused`] then expects that reading them changes
+    /// nothing at all.
+    #[expect(dead_code, reason = "the tests of DeepSeek use it from a later change on")]
+    pub(crate) fn with_computed_matrices(mut self) -> Self {
+        self.computes_matrices = true;
         self
     }
 
@@ -197,6 +210,7 @@ pub(crate) fn random_cases(vocabulary: usize) -> impl Strategy<Value = HookCase>
                 plain: 0,
                 capacity: columns,
                 tolerance: 2e-5,
+                computes_matrices: false,
             };
             let passes = case.passes();
             case.plain = plain.index(passes.len());
@@ -931,15 +945,19 @@ pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<T
 
 /// Asserts that attention keeps its fused kernel in every pass that needs no attention matrix.
 ///
-/// In F16 that kernel rounds once and the eager graph after every product, so the
+/// In BF16 that kernel rounds once and the eager graph after every product, so the
 /// bits of the outputs tell which of them ran. Compared are plain passes, passes
 /// with captures elsewhere, and passes before the first selected key exists. The
 /// text needs a row with padding, for which stateless passes declare validity.
+///
+/// F16 would tell more than that. A captured activation reads zero at padding, which may
+/// then choose other experts, and on x86-64 Flex rounds the F16 product of a token that is
+/// alone in its expert after every term. BF16 products are F32 sums rounded once.
 pub(crate) fn assert_unrequested_matrices_stay_fused<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
 ) {
-    let model = model.clone().map(&mut Cast(DType::F16));
+    let model = model.clone().map(&mut Cast(DType::BF16));
     let catalog = model.cached_activation_points().unwrap();
     let elsewhere = catalog
         .iter()
@@ -975,8 +993,11 @@ pub(crate) fn assert_unrequested_matrices_stay_fused<M: HookedCausalLanguageMode
     let (complete, passes) = logits(&|hooks| {
         let _links = hooks.capture(&pattern);
     });
-    assert_ne!(complete, plain.0, "the kernels agree bit for bit");
-    assert_ne!(passes, plain.1, "the kernels agree bit for bit");
+    let same_bits = [complete == plain.0, passes == plain.1];
+    // Attention without a fused kernel computes its matrices in any case, so that reading
+    // them changes no bit. A case declares it (`HookCase::with_computed_matrices`).
+    let expected = [case.computes_matrices; 2];
+    assert_eq!(same_bits, expected, "bits of passes that read the pattern");
 }
 
 /// Asserts that hooked greedy generations equal stateless passes over the texts they produce.
