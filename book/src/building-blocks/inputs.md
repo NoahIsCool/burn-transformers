@@ -34,7 +34,9 @@ fn padded_batch<B: Backend>(device: &B::Device) -> CausalLmInput<B> {
 Padding may be on either side. Padded tokens take no part in attention, and
 positions count only real tokens unless you pass `position_ids`. GPT-2 and GPT-NeoX
 count every column instead, padding included. Left padding therefore changes GPT-2's
-result: pad on the right, or pass `position_ids`.
+result: pad on the right, or pass `position_ids`. A complete T5 model refuses
+`position_ids`. Its encoder counts every column too, but that matters only for padding
+between real tokens.
 
 > **Masks have different polarities.** In a `TokenMask`, `true` means a *real
 > token*. In an [`AttentionPolicy`](./attention.md#changing-who-may-attend), `true`

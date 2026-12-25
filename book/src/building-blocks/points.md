@@ -42,7 +42,8 @@ of an encoder-decoder also have `.cross_attention()`.
 | `mlp_input()`, `mlp_output()` | What the feed-forward layer receives, and what it returns |
 | `mlp_pre_activation()`, `mlp_activation()` | Neurons before and after the nonlinearity |
 
-The block adds both outputs to the residual stream. Some models normalize an output
+The block adds both outputs to the residual stream. A decoder block of an
+encoder-decoder also adds `cross_attention_output()`. Some models normalize an output
 first. In Gemma and OLMo 2 checkpoints you capture it after that step, so it is
 exactly the amount added. In Muse Glimmer and with `NormPlacement::Sandwich` you
 capture it before, so the amount added differs. With `NormPlacement::Post` the block

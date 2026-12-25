@@ -260,10 +260,14 @@ byte-offset order.
 `generation_config.json` is normalized with Hugging Face semantics: sampling
 defaults for `top_k`/`top_p`, and, for causal loads, `min_p` (when sampling),
 `no_repeat_ngram_size`, and `min_new_tokens` (clamped to `max_new_tokens`, with
-the declared value reported). Settings the runtime does not apply are kept in
+the declared value reported). Settings from a fixed list of keys that would
+change the output but are not applied are kept in
 `LoadedModel::unsupported_generation_settings()` instead of being dropped
-silently. Seq2seq loads keep `repetition_penalty`, `presence_penalty`, and
-sampling neutral in their defaults and report the three processor settings,
+silently. The list leaves out `early_stopping`, which T5's beam search takes from
+its options, `decoder_start_token_id`, which that search reads from `config.json`
+together with the EOS and PAD IDs, and rare keys such as `token_healing`.
+Seq2seq loads keep `repetition_penalty`, `presence_penalty`, and sampling
+neutral in their defaults and report the three processor settings,
 `repetition_penalty`, and `do_sample` with its non-neutral `temperature`,
 `top_k`, and `top_p`, because beam search does not apply them.
 

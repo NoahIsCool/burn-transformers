@@ -105,7 +105,7 @@ context of a [staged run](./stages.md), for the whole model or for one block:
 ```rust
 # use burn::tensor::{Bool, Tensor, backend::Backend};
 # use transformers::{CausalLmInput, Result, architecture::StagedModel, experiment::HiddenState};
-use transformers::{experiment::AttentionPolicy, intervention::Layer};
+use transformers::experiment::AttentionPolicy;
 
 # fn policies<B: Backend, M: StagedModel<B>>(
 #     model: &M, input: CausalLmInput<B>, allowed: Tensor<B, 4, Bool>,
@@ -115,7 +115,7 @@ state.context = state
     .context
     .with_attention(AttentionPolicy::bidirectional())
     // `allowed` is [batch, head, query, key]; true means "may attend".
-    .with_layer_attention(Layer::decoder(1), AttentionPolicy::custom(allowed));
+    .with_layer_attention(model.layer(1), AttentionPolicy::custom(allowed));
 let state = model.run_layers(state, 0..model.num_layers())?;
 # Ok(state)
 # }

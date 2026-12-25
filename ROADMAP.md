@@ -329,9 +329,10 @@ milestones above or the advertised checkpoint support:
 - **One experiment interface for every model.** `HookedModel` is implemented
   by every family and `StagedModel` by every causal family (including
   DeepSeek-V2, Muse Glimmer, Nemotron-H, Qwen3-MoE, GPT-2, GPT-NeoX, and the
-  modular models); T5 and modular seq2seq models stage through their encoder
-  and decoder views. Both are dispatched by `AutoCausalLm` (`AutoSeq2SeqLm`
-  dispatches hooks) and forwarded by `LoadedModel`. The workbench runs one generic experiment on three families.
+  modular models); T5 stages through `T5Encoder`, and modular seq2seq models
+  through their encoder and decoder views. Both are dispatched by
+  `AutoCausalLm` (`AutoSeq2SeqLm` dispatches hooks) and forwarded by
+  `LoadedModel`. The workbench runs one generic experiment on three families.
 - **New families.** The dense-decoder Llama family (`llama`, `mistral`,
   `qwen2`, `qwen3`, `smollm3`, `olmo2`), Gemma 2/3 text, and gpt-oss, each with
   tiny Transformers goldens and real-checkpoint gates that passed on Flex and

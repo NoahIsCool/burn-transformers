@@ -73,6 +73,15 @@ Version 5 of Python's Transformers saved this FLAN-T5 or T5 v1.1 model. It write
 `"tie_word_embeddings": true`, although the model has an output matrix of its own. Set the
 value to `false` in `config.json`.
 
+**A T5 model saved by Transformers 5 gives much flatter probabilities than in Python**
+
+`config.json` says `"scale_decoder_outputs": false`, and `model.safetensors` has no
+`lm_head.weight`. Version 5 of Transformers writes such files for FLAN-T5 and T5 v1.1
+models that it created from a configuration, or that got new tokens with
+`resize_token_embeddings`. The library loads them without an error but divides every
+logit by the square root of `d_model`. Save a copy of `shared.weight` under the name
+`lm_head.weight`, and set `"tie_word_embeddings"` to `false` in `config.json`.
+
 **"backend cannot store checkpoint dtype"**
 
 The checkpoint is stored in BF16, which Burn 0.21 cannot use on Metal. Load it with

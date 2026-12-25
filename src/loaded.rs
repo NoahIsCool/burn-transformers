@@ -444,8 +444,12 @@ impl<M> LoadedModel<M> {
     /// Returns checkpoint generation settings that were present but not applied.
     ///
     /// Keys are `generation_config.json` field names such as `num_beams` or
-    /// `typical_p`; an empty map means every behavior-changing setting the
-    /// checkpoint declared is honored by [`Self::generation_defaults`].
+    /// `typical_p`. The loader checks a fixed list of settings that change the
+    /// output; an empty map means that the file sets none of them to a value
+    /// that is not applied. The list leaves out `early_stopping`, which T5's
+    /// beam search takes from its options, `decoder_start_token_id`, which that
+    /// search reads from `config.json` together with the EOS and PAD IDs, and
+    /// rare settings such as `token_healing`.
     pub fn unsupported_generation_settings(&self) -> &BTreeMap<String, Value> {
         &self.unsupported_generation_settings
     }

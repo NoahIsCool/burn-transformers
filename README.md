@@ -15,8 +15,8 @@ it learned, and then covers each part of the library.
 - **One experiment interface for every model.** The `HookedModel` trait
   captures, ablates, patches, and steers activations on every built-in family,
   on a model loaded from disk, and on your own compositions; `StagedModel`
-  splits a causal stack into resumable stages (T5 and modular encoder-decoder
-  models expose it on their encoder and decoder stage views).
+  splits a causal stack into resumable stages (T5 exposes it on `T5Encoder`,
+  modular encoder-decoder models on their encoder and decoder stage views).
 - **Shared, model-independent mechanisms.** Grouped-query, latent, sliding,
   chunked-local, differential, and sink attention; every Hugging Face RoPE
   rule; Gated DeltaNet and Mamba-2 mixers; dense, gated, clamped, and sparse
@@ -155,11 +155,13 @@ where
 }
 ```
 
-The function accepts a concrete family, an `AutoCausalLm`, or the
-`LoadedModel` returned by `load_local`, unchanged. `StagedModel` adds
-`embed`, `run_layers`, and `normalize` for patching residual streams across
-runs. The [activation guide](EXPERIMENTS.md) covers selections, patching,
-attention policies, custom points, and the per-family point catalogs.
+The function accepts any causal model unchanged: a concrete family, an
+`AutoCausalLm`, or the `LoadedModel` returned by `AutoCausalLm::load_local`. For
+T5 and modular encoder-decoder models, change only the two types, to
+`Seq2SeqInput` and `Seq2SeqOutput`. `StagedModel` adds `embed`, `run_layers`,
+and `normalize` for patching residual streams across runs. The
+[activation guide](EXPERIMENTS.md) covers selections, patching, attention
+policies, custom points, and the per-family point catalogs.
 
 ### 4. Build your own model
 
@@ -276,9 +278,9 @@ acceptance record for an exact checkpoint, backend, and dtype
 | GPT-2, GPT-NeoX / Pythia | concrete types only | Experimental stateless modules for interpretability studies. |
 | Custom modular models | `DecoderSpec`, `Seq2SeqSpec` | For experiments, not checkpoint compatibility. |
 
-The two supported profiles were qualified on the v0.1.0 source. Later work
-changed their execution paths; their gates passed again on source `f4c56c4`,
-as recorded in the [real-checkpoint replay](acceptance/measurements/real-checkpoint-replay-20261016.json),
+The three supported profiles, of two checkpoints, were qualified on the v0.1.0
+source. Later work changed their execution paths; their gates passed again on
+source `f4c56c4`, as recorded in the [real-checkpoint replay](acceptance/measurements/real-checkpoint-replay-20261016.json),
 and the larger experimental checkpoints were replayed afterwards in the
 [large-checkpoint replay](acceptance/measurements/large-checkpoint-replay-20261016.json); see
 [v0.1 release qualification](ARCHITECTURE_COMPATIBILITY.md#v01-release-qualification)
@@ -406,11 +408,13 @@ tokenizer's vocabulary.
 `AutoLoadOptions` controls the strict checkpoint policy, tokenizer attachment,
 generation defaults, provenance metadata, Qwen MTP loading, and an optional
 quantized sidecar. A successful call returns a `LoadedModel`, which keeps the
-model, tokenizer, normalized `generation_config.json` defaults (with any
-setting the runtime does not apply listed by
-`unsupported_generation_settings()`), source metadata, and the final
-`LoadReport` together. `LoadedModel` forwards `HookedModel` and `StagedModel`
-to its model.
+model, tokenizer, normalized `generation_config.json` defaults, source
+metadata, and the final `LoadReport` together. `LoadedModel` forwards
+`HookedModel` and `StagedModel` to its model.
+`unsupported_generation_settings()` lists settings of `generation_config.json`
+that the runtime does not apply. For T5, the list leaves out `early_stopping`,
+which you pass in `T5BeamSearchOptions`, and the decoder-start, EOS, and PAD IDs,
+which the beam search reads from `config.json`.
 
 Other complete programs: [`flan_t5_small`](examples/flan_t5_small.rs) runs
 cache-aware four-beam T5 translation, [`qwen35_chat`](examples/qwen35_chat.rs)
@@ -431,14 +435,14 @@ GPT-NeoX are stateless study modules without decode state):
 - `Seq2SeqLanguageModel` (T5): `encode`, a stateless `forward`,
   `new_decode_state_for`, `prefill_decoder`, and `decode`.
 
-Inputs are `[batch, sequence]` token IDs with optional explicit positions and
-an optional `TokenMask` in which `true` marks a valid token, so ragged rows can
-be left- or right-padded. Cached prefill and decode run the whole batch in one
-model pass per step. Decode state lives outside the parameters, and the
-`DecodeState` trait exposes its capacity and per-row lengths, `reset`,
-`reorder` (gather or duplicate rows, for example beams), and `truncate` (roll
-back to earlier lengths). A failed call leaves the lengths and every readable
-cache slot unchanged.
+Inputs are `[batch, sequence]` token IDs with optional explicit positions (T5
+refuses them) and an optional `TokenMask` in which `true` marks a valid token,
+so ragged rows can be left- or right-padded. Cached prefill and decode run the
+whole batch in one model pass per step. Decode state lives outside the
+parameters, and the `DecodeState` trait exposes its capacity and per-row
+lengths, `reset`, `reorder` (gather or duplicate rows, for example beams), and
+`truncate` (roll back to earlier lengths). A failed call leaves the lengths and
+every readable cache slot unchanged.
 
 ```rust
 use burn::tensor::{Int, Tensor, backend::Backend};
@@ -490,7 +494,8 @@ included. For T5,
 configuration, encodes once, and decodes `source_batch * num_beams` rows; each
 step reorders the decoder cache within each source's beams while the encoder
 output and projected cross-attention keys and values stay in place.
-`num_beams = 1` gives deterministic greedy decoding through the same path, and
+`num_beams = 1` gives deterministic greedy decoding through the same path (not
+with `EarlyStopping::Never`, which can search on past the first end token), and
 `generation::generate_seq2seq_beam_search` accepts a longer decoder prompt and
 an explicit `BeamSearchConfig`; over `AutoSeq2SeqLm` it also keeps the
 cross-attention keys and values in place. Both stop with Transformers'
