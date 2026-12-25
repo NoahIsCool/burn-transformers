@@ -507,6 +507,17 @@ fn the_first_nan_of_a_large_matrix_is_reported() {
             })
         );
     }
+    // Now every thread finds NaN codes in several of its chunks.
+    for row in codes.chunks_exact_mut(shape[1]).skip(300) {
+        row[7] = 0x7F;
+    }
+    assert_eq!(
+        decode_to_f32(&codes, &scales, geometry),
+        Err(Fp8Fault::Code {
+            row: 300,
+            column: 7
+        })
+    );
 }
 
 /// Unusable scales are reported before NaN codes, with their place in the grid.

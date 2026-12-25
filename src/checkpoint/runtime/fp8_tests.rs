@@ -217,8 +217,7 @@ fn sections_of_a_split_keep_their_own_dtypes() {
         ExpectedTensor::new("half", [2, 7]),
         ExpectedTensor::new("full", [3, 7]).with_dtype(TensorDType::F32),
     ];
-    let mut plan =
-        build_load_plan(&manifest, &expected, &mapping, &cast(TensorDType::F16)).unwrap();
+    let plan = build_load_plan(&manifest, &expected, &mapping, &cast(TensorDType::F16)).unwrap();
     let (parameters, outcome) = load(&manifest, &plan);
     let values = matrix.values();
     let half: Vec<_> = values[..14]
@@ -229,15 +228,45 @@ fn sections_of_a_split_keep_their_own_dtypes() {
     let full = values[14..].to_vec();
     assert_eq!(parameters.tensors["full"], TensorData::new(full, [3, 7]));
     assert_eq!(outcome.stats.source_reads, 2);
+}
 
-    // Sections share a decoding only if their scales are the same tensor.
-    assert_eq!(plan.tensors[0].target, "full");
-    let fp8 = plan.tensors[0].sources[0].fp8.as_mut().unwrap();
-    fp8.scales.name = "elsewhere".into();
-    let mut parameters = Parameters::default();
-    let error = execute_local_load_plan(&manifest, &plan, &mut parameters).unwrap_err();
-    assert_eq!(error.failed_target.as_deref(), Some("full"));
-    assert!(error.to_string().contains("`elsewhere`"), "{error}");
+/// Sections of the same codes share a decoded matrix only if their scales are the same, too.
+///
+/// The planner gives all sections of a split the same scales, but a caller can change a plan.
+#[test]
+fn sections_with_other_scales_are_decoded_on_their_own() {
+    let matrix = matrix(TensorDType::F32);
+    let mut other = matrix.clone();
+    other.scales.reverse();
+    let [codes, scales] = matrix.stored("a.weight");
+    let tensors = vec![codes, scales, other.stored_scales("other")];
+    let (_root, manifest) = discover(&[tensors], matrix.block);
+    let mut mapping = MappingPlan::new();
+    mapping.split("a.weight", 0, [("lower".into(), 2), ("upper".into(), 3)]);
+    let expected = [
+        ExpectedTensor::new("lower", [2, 7]),
+        ExpectedTensor::new("upper", [3, 7]),
+    ];
+    let options = LoadOptions {
+        allow_unexpected: vec![crate::checkpoint::KeyMatcher::exact("other")],
+        ..cast(TensorDType::F32)
+    };
+    let mut plan = build_load_plan(&manifest, &expected, &mapping, &options).unwrap();
+    for changed in 0..2 {
+        let original = plan.clone();
+        let fp8 = plan.tensors[changed].sources[0].fp8.as_mut().unwrap();
+        fp8.scales = PlannedSource::from(&manifest.tensors["other"]);
+        let (parameters, outcome) = load(&manifest, &plan);
+        let mut values = [matrix.values(), matrix.values()];
+        values[changed] = other.values();
+        let [lower, upper] = values;
+        let lower = TensorData::new(lower[..14].to_vec(), [2, 7]);
+        let upper = TensorData::new(upper[14..].to_vec(), [3, 7]);
+        assert_eq!(parameters.tensors["lower"], lower, "{changed}");
+        assert_eq!(parameters.tensors["upper"], upper, "{changed}");
+        assert_eq!(outcome.stats.source_reads, 4);
+        plan = original;
+    }
 }
 
 /// A caller's source with every tensor in memory.
@@ -441,19 +470,24 @@ fn zero_scales_decode_to_zero() {
 #[test]
 fn changed_plans_are_refused_before_any_read() {
     let matrix = matrix(TensorDType::F32);
+    // `b` lies in the first file, so a loader that checked a matrix only when its turn came
+    // would read `b` before it noticed any of the changes.
     let (_root, manifest) = discover(
         &[
-            matrix.stored("a.weight").to_vec(),
             vec![Stored::floats("b", TensorDType::F32, &[1], &[1.0])],
+            matrix.stored("a.weight").to_vec(),
         ],
         matrix.block,
     );
-    let options = LoadOptions {
-        allow_unexpected: vec![crate::checkpoint::KeyMatcher::exact("b")],
-        ..LoadOptions::default()
-    };
+    let mut mapping = MappingPlan::new();
+    mapping.map("a.weight", "p").map("b", "q");
+    let expected = [
+        ExpectedTensor::new("p", [5, 7]),
+        ExpectedTensor::new("q", [1]),
+    ];
+    let plan = build_load_plan(&manifest, &expected, &mapping, &LoadOptions::default()).unwrap();
     let refused = |change: &dyn Fn(&mut LoadPlan)| {
-        let mut plan = single(&manifest, [5, 7], &options);
+        let mut plan = plan.clone();
         change(&mut plan);
         let mut source = LocalShardSource::new(&manifest);
         let failure =
@@ -462,7 +496,7 @@ fn changed_plans_are_refused_before_any_read() {
         loader_error(*failure)
     };
     let source = |plan: &mut LoadPlan| plan.tensors[0].sources[0].clone();
-    /// The FP8 part of the plan's only source.
+    /// The FP8 part of the source of `p`, the first target.
     fn fp8(plan: &mut LoadPlan) -> &mut PlannedFp8 {
         plan.tensors[0].sources[0].fp8.as_mut().unwrap()
     }
