@@ -117,11 +117,13 @@ you set `load_tokenizer: false`.
 
 **"outside model vocabulary size"**
 
-If a text causes this, it contains a special token that the model cannot read, such as
-`<image_soft_token>` in the text-only Gemma 3 270M. Take the token out of the text.
+If encoding causes this, the text has a special token that the model cannot read, such as
+`<image_soft_token>` in the text-only Gemma 3 270M. Take the token out of your text. If it
+is not there, the chat template or the tokenizer added it.
 
-If loading causes it, or a token that is not in your text, `tokenizer.json` belongs to
-another model, or it got new tokens and the model was not resized for them:
+In that case, or if loading causes the error, the tokenizer does not fit the model. Its
+`tokenizer.json` belongs to another model, or it got new tokens and the model was not
+resized for them:
 
 - **A new token for padding:** set `"pad_token"` in `tokenizer_config.json` to a token
   that the model has, such as the value of `"eos_token"`. If an error then names

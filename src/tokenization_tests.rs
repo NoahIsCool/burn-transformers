@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use tokenizers::{
     AddedToken, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams,
     models::{bpe::BPE, wordlevel::WordLevel},
-    normalizers::Replace,
+    normalizers::{NormalizerWrapper, Replace, unicode::NFC},
     pre_tokenizers::{byte_level::ByteLevel, whitespace::Whitespace},
     processors::template::TemplateProcessing,
 };
@@ -225,30 +225,31 @@ fn a_refused_text_names_the_token_without_its_spaces() {
     assert!(error.contains("token `<image>` with ID 6"), "{error}");
 }
 
-/// A template that lists more IDs than names is refused by an error too.
+/// A template that lists more IDs than names is refused without another token's name.
 #[test]
 fn a_refused_text_may_contain_a_token_without_a_name() {
-    let directory = fixture(base_config());
-    write_post_processor(
-        &directory,
-        serde_json::json!({
-            "type": "TemplateProcessing",
-            "single": [
-                {"Sequence": {"id": "A", "type_id": 0}},
-                {"SpecialToken": {"id": "<eos>", "type_id": 0}}
-            ],
-            "pair": [{"Sequence": {"id": "A", "type_id": 0}}],
-            "special_tokens": {"<eos>": {"id": "<eos>", "ids": [3, 9], "tokens": ["<eos>"]}}
-        }),
-    );
-    let tokenizer = LocalTokenizer::from_directory(directory.path())
-        .and_then(|tokenizer| tokenizer.for_model_vocabulary(6))
-        .unwrap();
-    let error = tokenizer
-        .encode("hello", &EncodeOptions::default())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("with ID 9, outside"), "{error}");
+    let content = serde_json::json!({"Sequence": {"id": "A", "type_id": 0}});
+    let special = serde_json::json!({"SpecialToken": {"id": "<eos>", "type_id": 0}});
+    for single in [[&content, &special], [&special, &content]] {
+        let directory = fixture(base_config());
+        write_post_processor(
+            &directory,
+            serde_json::json!({
+                "type": "TemplateProcessing",
+                "single": single,
+                "pair": [content],
+                "special_tokens": {"<eos>": {"id": "<eos>", "ids": [3, 9], "tokens": ["<eos>"]}}
+            }),
+        );
+        let tokenizer = LocalTokenizer::from_directory(directory.path())
+            .and_then(|tokenizer| tokenizer.for_model_vocabulary(6))
+            .unwrap();
+        let error = tokenizer
+            .encode("hello world", &EncodeOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("token `` with ID 9, outside"), "{error}");
+    }
 }
 
 /// A message in a chat cannot smuggle the token past the check either.
@@ -396,29 +397,30 @@ fn a_malformed_template_is_an_error() {
     }
 }
 
-/// A special token that the normalizer writes into ordinary text needs a row.
+/// A normalizer does not stop a load, but a text into which it writes the token is refused.
 #[test]
-fn a_special_token_that_a_normalizer_can_write_needs_a_row() {
-    for (normalized, fits) in [(true, false), (false, true)] {
+fn a_special_token_that_a_normalizer_may_write_needs_no_row() {
+    let newline = Replace::new("\n", "<line>").expect("normalizer");
+    let normalizers: [NormalizerWrapper; 2] = [NFC.into(), newline.into()];
+    for (normalizer, writes) in normalizers.into_iter().zip([false, true]) {
         let directory = fixture_with(base_config(), |tokenizer| {
-            let replace = Replace::new("\n", "<line>").expect("normalizer");
-            tokenizer.with_normalizer(Some(replace));
-            let token = AddedToken::from("<line>", true).normalized(normalized);
+            tokenizer.with_normalizer(Some(normalizer));
+            let token = AddedToken::from("<line>", true).normalized(true);
             tokenizer.add_special_tokens(&[token]);
         });
-        assert_eq!(
-            bind(&directory, 6).is_ok(),
-            fits,
-            "normalized: {normalized}"
-        );
-        assert_eq!(bind(&directory, 7), Ok(()));
+        let tokenizer = LocalTokenizer::from_directory(directory.path())
+            .and_then(|tokenizer| tokenizer.for_model_vocabulary(6))
+            .unwrap();
+        let encode = |text| tokenizer.encode(text, &content_only(None));
+        assert_eq!(encode("hello world").unwrap().token_ids(), &[vec![4, 5]]);
+        match encode("hello\nworld") {
+            Ok(encoding) => assert!(!writes && encoding.token_ids() == [vec![4, 5]]),
+            Err(error) => assert!(
+                writes && error.to_string().contains("token `<line>` with ID 6"),
+                "{error}"
+            ),
+        }
     }
-    // Without a normalizer, only a text that spells the token out contains it.
-    let directory = fixture_with(base_config(), |tokenizer| {
-        let token = AddedToken::from("<line>", true).normalized(true);
-        tokenizer.add_special_tokens(&[token]);
-    });
-    assert_eq!(bind(&directory, 6), Ok(()));
 }
 
 /// Tokens of ordinary text and special tokens with a role still need a row, as does any model.
