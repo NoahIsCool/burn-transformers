@@ -27,9 +27,12 @@
 //!   continuation of source `s` with its token and position, and every other
 //!   row is an unselected copy of itself with a PAD token, so no hypothesis
 //!   ever moves to another source or overwrites one of its siblings;
-//! - the token history that the decoder cache holds for a row after the step is
-//!   exactly the hypothesis kept for that row
-//!   (`lemma_cached_rows_hold_their_hypotheses`);
+//! - during a whole search the decoder cache of every live row holds exactly the
+//!   tokens of the hypothesis kept there
+//!   (`lemma_every_search_keeps_caches_and_hypotheses_together`), and that
+//!   hypothesis began in a row of the same source
+//!   (`lemma_every_search_keeps_hypotheses_with_their_source`), so the encoder
+//!   rows never need to be gathered;
 //! - a source stops at the length limit, without a successor, or when its
 //!   early-stopping rule says so, and equal scores are ranked by parent slot
 //!   and then token, the order of the flattened `[K, V]` score matrix;
@@ -557,12 +560,40 @@ pub(super) open spec fn cached_after(cached: Seq<Seq<i64>>, plan: StepPlan) -> S
     )
 }
 
+/// Every live row's cache holds exactly the generated tokens of its hypothesis.
+pub(super) open spec fn caches_match(
+    cached: Seq<Seq<i64>>,
+    hypotheses: Seq<Option<Seq<i64>>>,
+) -> bool {
+    &&& cached.len() == hypotheses.len()
+    &&& forall|row: int|
+        0 <= row < hypotheses.len() ==> (#[trigger] hypotheses[row] matches Some(tokens)
+            ==> cached[row] == tokens)
+}
+
+/// A live row's next hypothesis is its parent's with one more token; an idle row has none.
+pub(super) open spec fn extends_parents(
+    hypotheses: Seq<Option<Seq<i64>>>,
+    next: Seq<Option<Seq<i64>>>,
+    plan: StepPlan,
+) -> bool {
+    &&& next.len() == hypotheses.len()
+    &&& forall|row: int|
+        0 <= row < next.len() ==> if #[trigger] plan.valid@[row] {
+            &&& hypotheses[plan.parent_indices@[row] as int] is Some
+            &&& next[row] == Some(
+                hypotheses[plan.parent_indices@[row] as int]->Some_0.push(plan.tokens@[row]),
+            )
+        } else {
+            next[row] is None
+        }
+}
+
 /// After a step the cache of every live row holds exactly the tokens of its hypothesis.
 ///
 /// `hypotheses[row]` are the generated tokens of the beam in that row before
 /// the step, and `next[row]` those of the beam that the search keeps there
-/// afterwards: its parent's tokens and one more. A row of a finished source
-/// keeps the cache it had.
+/// afterwards. A row of a finished source keeps the cache it had.
 pub(super) proof fn lemma_cached_rows_hold_their_hypotheses(
     cached: Seq<Seq<i64>>,
     hypotheses: Seq<Option<Seq<i64>>>,
@@ -577,31 +608,13 @@ pub(super) proof fn lemma_cached_rows_hold_their_hypotheses(
     requires
         beams > 0,
         rows == successors.len() * beams,
-        cached.len() == rows,
         hypotheses.len() == rows,
-        next.len() == rows,
         successors_fit(successors, beams),
         rows_are_planned(plan, rows, beams, pad, has_positions, successors),
-        // Before the step, every live row's cache holds its hypothesis.
-        forall|row: int|
-            0 <= row < rows ==> (#[trigger] hypotheses[row] matches Some(tokens) ==> cached[row]
-                == tokens),
-        // The search extends exactly the parents that the plan names, which are live.
-        forall|row: int|
-            0 <= row < rows ==> if #[trigger] plan.valid@[row] {
-                &&& hypotheses[plan.parent_indices@[row] as int] is Some
-                &&& next[row] == Some(
-                    hypotheses[plan.parent_indices@[row] as int]->Some_0.push(plan.tokens@[row]),
-                )
-            } else {
-                next[row] is None
-            },
+        caches_match(cached, hypotheses),
+        extends_parents(hypotheses, next, plan),
     ensures
-        forall|row: int|
-            0 <= row < rows ==> (#[trigger] next[row] matches Some(tokens) ==> cached_after(
-                cached,
-                plan,
-            )[row] == tokens),
+        caches_match(cached_after(cached, plan), next),
         forall|row: int|
             0 <= row < rows && !#[trigger] plan.valid@[row] ==> cached_after(cached, plan)[row]
                 == cached[row],
@@ -627,6 +640,163 @@ pub(super) proof fn lemma_cached_rows_hold_their_hypotheses(
         plan,
     )[row] == cached[row] by {
         assert(row_is_planned(plan, row, beams, pad, successors));
+    }
+}
+
+/// What a whole search planned: the plan of every step and the successors behind it.
+pub(super) struct PlannedSearch {
+    /// Plan of each step.
+    pub(super) plans: Seq<StepPlan>,
+    /// Live successors of every source at each step.
+    pub(super) successors: Seq<Seq<Vec<Successor>>>,
+    /// Independent encoder rows.
+    pub(super) sources: int,
+    /// Beam width.
+    pub(super) beams: int,
+    /// PAD token of idle rows.
+    pub(super) pad: u32,
+    /// Whether the request supplies explicit positions.
+    pub(super) has_positions: bool,
+}
+
+impl PlannedSearch {
+    /// Decoder rows, `beams` for each source.
+    pub(super) open spec fn rows(self) -> int {
+        self.sources * self.beams
+    }
+
+    /// Step `step` is what `plan_step` returns for successors that fit the beam width.
+    pub(super) open spec fn step_is_planned(self, step: int) -> bool {
+        &&& self.successors[step].len() == self.sources
+        &&& successors_fit(self.successors[step], self.beams)
+        &&& rows_are_planned(
+            self.plans[step],
+            self.rows(),
+            self.beams,
+            self.pad,
+            self.has_positions,
+            self.successors[step],
+        )
+    }
+
+    /// Every step is planned for the same rows.
+    pub(super) open spec fn is_planned(self) -> bool {
+        &&& self.beams > 0
+        &&& self.successors.len() == self.plans.len()
+        &&& forall|step: int|
+            0 <= step < self.plans.len() ==> #[trigger] self.step_is_planned(step)
+    }
+
+    /// Generated tokens that each row's cache holds after the first `steps` steps.
+    pub(super) open spec fn cached(self, steps: int) -> Seq<Seq<i64>>
+        decreases steps,
+    {
+        if steps <= 0 {
+            Seq::new(self.rows() as nat, |row: int| Seq::empty())
+        } else {
+            cached_after(self.cached(steps - 1), self.plans[steps - 1])
+        }
+    }
+
+    /// Row where the hypothesis that `row` holds after `steps` steps began.
+    pub(super) open spec fn origin(self, steps: int, row: int) -> int
+        decreases steps,
+    {
+        if steps <= 0 {
+            row
+        } else {
+            self.origin(steps - 1, self.plans[steps - 1].parent_indices@[row] as int)
+        }
+    }
+}
+
+/// During a whole search every live row's cache holds exactly the tokens of its hypothesis.
+///
+/// `hypotheses[step]` are the beams before step `step`. The first ones have no
+/// generated tokens; which of them are live does not matter.
+pub(super) proof fn lemma_every_search_keeps_caches_and_hypotheses_together(
+    search: PlannedSearch,
+    hypotheses: Seq<Seq<Option<Seq<i64>>>>,
+    steps: int,
+)
+    requires
+        search.is_planned(),
+        0 <= steps <= search.plans.len(),
+        hypotheses.len() == search.plans.len() + 1,
+        hypotheses[0].len() == search.rows(),
+        forall|row: int|
+            0 <= row < search.rows() ==> (#[trigger] hypotheses[0][row] matches Some(tokens)
+                ==> tokens.len() == 0),
+        forall|step: int|
+            0 <= step < search.plans.len() ==> extends_parents(
+                hypotheses[step],
+                hypotheses[step + 1],
+                #[trigger] search.plans[step],
+            ),
+    ensures
+        hypotheses[steps].len() == search.rows(),
+        caches_match(search.cached(steps), hypotheses[steps]),
+    decreases steps,
+{
+    if steps == 0 {
+        assert forall|row: int| 0 <= row < search.rows() implies (#[trigger] hypotheses[0][row]
+            matches Some(tokens) ==> search.cached(0)[row] == tokens) by {
+            if let Some(tokens) = hypotheses[0][row] {
+                assert(tokens =~= Seq::empty());
+            }
+        }
+    } else {
+        let last = steps - 1;
+        lemma_every_search_keeps_caches_and_hypotheses_together(search, hypotheses, last);
+        assert(search.step_is_planned(last));
+        assert(extends_parents(hypotheses[last], hypotheses[last + 1], search.plans[last]));
+        lemma_cached_rows_hold_their_hypotheses(
+            search.cached(last),
+            hypotheses[last],
+            hypotheses[steps],
+            search.plans[last],
+            search.rows(),
+            search.beams,
+            search.pad,
+            search.has_positions,
+            search.successors[last],
+        );
+    }
+}
+
+/// During a whole search no hypothesis ever leaves the rows of its source.
+///
+/// The encoder output is expanded once, source `s` to rows `s * K..(s + 1) * K`,
+/// and never gathered again. A row therefore always attends to the encoder rows
+/// of the source that its hypothesis answers.
+pub(super) proof fn lemma_every_search_keeps_hypotheses_with_their_source(
+    search: PlannedSearch,
+    steps: int,
+    row: int,
+)
+    requires
+        search.is_planned(),
+        0 <= steps <= search.plans.len(),
+        0 <= row < search.rows(),
+    ensures
+        0 <= search.origin(steps, row) < search.rows(),
+        search.origin(steps, row) / search.beams == row / search.beams,
+    decreases steps,
+{
+    if steps > 0 {
+        let last = steps - 1;
+        assert(search.step_is_planned(last));
+        lemma_parents_stay_with_their_source(
+            search.plans[last],
+            search.rows(),
+            search.beams,
+            search.pad,
+            search.has_positions,
+            search.successors[last],
+            row,
+        );
+        let parent = search.plans[last].parent_indices@[row] as int;
+        lemma_every_search_keeps_hypotheses_with_their_source(search, last, parent);
     }
 }
 

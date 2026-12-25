@@ -66,7 +66,9 @@
 //!   and leaves every other row alone, so a parent always belongs to the same
 //!   source (`lemma_parents_stay_with_their_source`) and the cache of every
 //!   live row holds exactly the tokens of the hypothesis kept there
-//!   (`lemma_cached_rows_hold_their_hypotheses`). The stopping rule
+//!   (`lemma_cached_rows_hold_their_hypotheses`). Both hold for every number of
+//!   steps (`lemma_every_search_keeps_hypotheses_with_their_source`,
+//!   `lemma_every_search_keeps_caches_and_hypotheses_together`). The stopping rule
 //!   (`source_stops`), the live rows (`live_rows`), the order of equal scores
 //!   (`tie_order`, that of the flattened score matrix by
 //!   `lemma_tie_order_is_the_flat_order`), and the checks of the configuration
@@ -77,9 +79,11 @@
 //!   `Verdict::greedy`), so a greedy cycle publishes exactly the tokens of
 //!   greedy decoding for every drafter, and the commit keeps all of them but
 //!   the last in the target cache
-//!   (`lemma_greedy_cycles_publish_the_greedy_tokens`); `prompt_lookup_draft`
-//!   returns the slice that `prompt_lookup_draft_span` describes, empty exactly
-//!   if no size has a match.
+//!   (`lemma_greedy_cycles_publish_the_greedy_tokens`). Greedy decoding can
+//!   resume after any cycle, so a generation of any number of cycles publishes
+//!   the greedy text (`lemma_greedy_generations_publish_the_greedy_tokens`).
+//!   `prompt_lookup_draft` returns the slice that `prompt_lookup_draft_span`
+//!   describes, empty exactly if no size has a match.
 //!
 //! Not proved here: the Burn-driven causal, sequence-to-sequence, and
 //! speculative coordinators that call these cores

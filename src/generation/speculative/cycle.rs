@@ -18,6 +18,9 @@
 //!   without a drafter would append, and the tokens that
 //!   [`super::speculative_commit`] keeps in the target cache are all of them
 //!   but the last (`lemma_greedy_cycles_publish_the_greedy_tokens`);
+//! - so a whole generation publishes the text of greedy decoding, however many
+//!   cycles it takes and whatever each of them drafts
+//!   (`lemma_greedy_generations_publish_the_greedy_tokens`);
 //! - [`prompt_lookup_draft`] returns the tokens that followed the earliest
 //!   earlier occurrence of the longest repeated ending of the history, and
 //!   nothing exactly if no ending in the size range is repeated.
@@ -222,6 +225,118 @@ proof fn lemma_greedy_length(
 {
     if count > 0 {
         lemma_greedy_length(choice, history, (count - 1) as nat);
+    }
+}
+
+/// Greedy decoding can stop after `first` tokens and go on from the longer text.
+proof fn lemma_greedy_decoding_resumes(
+    choice: spec_fn(Seq<u32>) -> u32,
+    history: Seq<u32>,
+    first: nat,
+    second: nat,
+)
+    ensures
+        greedy_tokens(choice, history, first + second) == greedy_tokens(choice, history, first)
+            + greedy_tokens(choice, history + greedy_tokens(choice, history, first), second),
+    decreases second,
+{
+    let start = greedy_tokens(choice, history, first);
+    if second == 0 {
+        assert(start + Seq::<u32>::empty() =~= start);
+    } else {
+        let earlier = (second - 1) as nat;
+        let rest = greedy_tokens(choice, history + start, earlier);
+        lemma_greedy_decoding_resumes(choice, history, first, earlier);
+        // Both sides have read the same text, so the target chooses the same token.
+        assert(history + (start + rest) =~= (history + start) + rest);
+        let token = choice((history + start) + rest);
+        assert((start + rest).push(token) =~= start + rest.push(token));
+    }
+}
+
+/// One cycle of a generation.
+pub struct Cycle {
+    /// What the drafter proposed.
+    pub proposals: Seq<u32>,
+    /// How verification ended.
+    pub outcome: SpeculativeOutcome,
+    /// What `speculative_commit` returned for this end.
+    pub commit: SpeculativeCommit,
+}
+
+/// Tokens that a generation publishes after `prompt`; every cycle reads what was published before.
+pub open spec fn generated_tokens(
+    choice: spec_fn(Seq<u32>) -> u32,
+    prompt: Seq<u32>,
+    cycles: Seq<Cycle>,
+) -> Seq<u32>
+    decreases cycles.len(),
+{
+    if cycles.len() == 0 {
+        Seq::empty()
+    } else {
+        let earlier = generated_tokens(choice, prompt, cycles.drop_last());
+        let Cycle { proposals, outcome, .. } = cycles.last();
+        earlier + published_tokens(choice, prompt + earlier, proposals, outcome)
+    }
+}
+
+/// Every cycle has a correct commit and verified its proposals greedily.
+pub open spec fn greedily_verified(
+    choice: spec_fn(Seq<u32>) -> u32,
+    prompt: Seq<u32>,
+    cycles: Seq<Cycle>,
+) -> bool
+    decreases cycles.len(),
+{
+    cycles.len() > 0 ==> {
+        let earlier = generated_tokens(choice, prompt, cycles.drop_last());
+        let Cycle { proposals, outcome, commit } = cycles.last();
+        let drafted = proposals.len() as int;
+        &&& greedily_verified(choice, prompt, cycles.drop_last())
+        &&& cycle_commit_correct(drafted, outcome, commit)
+        &&& greedily_accepted(
+            choice,
+            prompt + earlier,
+            proposals,
+            accepted_proposals(drafted, outcome),
+        )
+    }
+}
+
+/// A greedy speculative generation publishes the same text as greedy decoding.
+///
+/// Its length depends on the drafts, its tokens do not: after any number of
+/// cycles they are the first tokens that greedy decoding appends to `prompt`.
+pub proof fn lemma_greedy_generations_publish_the_greedy_tokens(
+    choice: spec_fn(Seq<u32>) -> u32,
+    prompt: Seq<u32>,
+    cycles: Seq<Cycle>,
+)
+    requires
+        greedily_verified(choice, prompt, cycles),
+    ensures
+        generated_tokens(choice, prompt, cycles) == greedy_tokens(
+            choice,
+            prompt,
+            generated_tokens(choice, prompt, cycles).len(),
+        ),
+    decreases cycles.len(),
+{
+    if cycles.len() > 0 {
+        let earlier = generated_tokens(choice, prompt, cycles.drop_last());
+        let Cycle { proposals, outcome, commit } = cycles.last();
+        let emitted = commit.emitted_tokens as nat;
+        lemma_greedy_generations_publish_the_greedy_tokens(choice, prompt, cycles.drop_last());
+        lemma_greedy_cycles_publish_the_greedy_tokens(
+            choice,
+            prompt + earlier,
+            proposals,
+            outcome,
+            commit,
+        );
+        lemma_greedy_length(choice, prompt + earlier, emitted);
+        lemma_greedy_decoding_resumes(choice, prompt, earlier.len(), emitted);
     }
 }
 
