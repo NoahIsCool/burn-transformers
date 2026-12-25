@@ -66,6 +66,9 @@
 //!   configured cap, as the text tower does, and the checkpoint contract
 //!   refuses a non-null cap for a multimodal-namespace checkpoint, whose
 //!   reference would not apply it. Every released Gemma 3 config sets `null`.
+//! * **Verified rules.** The layer schedule, the unsupported directives, and
+//!   the order in which their faults are reported are decided by the private
+//!   `rules` module, which Verus verifies in place through `verus/gemma.rs`.
 //! * **Rejected.** Non-zero `attention_dropout`, bidirectional attention
 //!   (EmbeddingGemma), activations other than `gelu_pytorch_tanh`,
 //!   `gelu_new`, `gelu`, `silu`/`swish`, `relu`, a zero `sliding_window` or
@@ -75,13 +78,18 @@
 //!   per-layer-type RoPE), a `quantization_config`, and any geometry whose
 //!   matrices cannot be formed.
 
+pub(super) mod rules;
+
 use std::collections::BTreeMap;
 
 use burn::tensor::DType;
 use serde::{Deserialize, Serialize};
 
+use self::rules::{
+    Directives, LayerTypesFault, UnsupportedDirective, sliding_layers, unsupported_directive,
+};
 use super::config::{FAMILY, GemmaConfig, GemmaVariant};
-use super::plan::{default_period, rotary_set_table, rotary_sets, sliding_schedule};
+use super::plan::{rotary_set_table, rotary_sets};
 use crate::{
     architecture::Activation,
     attention::{
@@ -92,6 +100,7 @@ use crate::{
         config::{
             ConfigError, DecoderGeometry, PartialRotary, RopeContext, RopeParameterSet,
             RopeParameters, RopeParametersByLayerType, decoder_matrices, positive_finite,
+            sliding_layer_flags,
         },
         llama::{RotaryPrecision, model::graph::RotarySchedule},
         shared::scaling::round_to_dtype,
@@ -379,61 +388,56 @@ fn validate_geometry(config: &GemmaConfig, family: &'static str) -> Result<(), C
 }
 
 /// Rejects directives the graph cannot honor and fields the variant's reference never reads.
+///
+/// The Verus-verified [`unsupported_directive`] decides which one is reported.
+/// After it finds none, at most one RoPE source is present and the default
+/// schedule has a positive period.
 fn reject_unsupported(config: &GemmaConfig, variant: GemmaVariant) -> Result<(), ConfigError> {
-    let family = variant.model_type();
-    let reject = |field, reason: &str| Err(ConfigError::new(family, field, reason));
-    if config.attention_dropout != 0.0 {
-        return reject(
+    let directives = Directives {
+        dropout: config.attention_dropout != 0.0,
+        quantization: config.quantization_config.is_some(),
+        bidirectional: config.use_bidirectional_attention,
+        rope_parameters: config.rope_parameters.is_some(),
+        rope_scaling: config.rope_scaling.is_some(),
+        local_rope_base: config.rope_local_base_freq.is_some(),
+        attention_softcap: config.attn_logit_softcapping.is_some(),
+        period: config.sliding_window_pattern,
+    };
+    let Some(directive) = unsupported_directive(variant, directives) else {
+        return Ok(());
+    };
+    let (field, reason) = match directive {
+        UnsupportedDirective::Dropout => (
             "attention_dropout",
             "attention dropout is not implemented; inference and training use 0.0",
-        );
-    }
-    if config.quantization_config.is_some() {
-        return reject(
+        ),
+        UnsupportedDirective::Quantization => (
             "quantization_config",
             "quantized checkpoint formats are not supported; load dense SafeTensors weights",
-        );
-    }
-    if config.use_bidirectional_attention {
-        return reject(
+        ),
+        UnsupportedDirective::Bidirectional => (
             "use_bidirectional_attention",
             "bidirectional (embedding) Gemma models are not causal language models",
-        );
-    }
-    if config.rope_parameters.is_some() && config.rope_scaling.is_some() {
-        return reject(
+        ),
+        UnsupportedDirective::TwoRopeSources => (
             "rope_scaling",
             "give either rope_parameters or the legacy rope_scaling, not both",
-        );
-    }
-    match variant {
-        GemmaVariant::Gemma2 => {
-            if config.sliding_window_pattern.is_some() {
-                return reject(
-                    "sliding_window_pattern",
-                    "Gemma 2 alternates sliding and global layers and never reads this field",
-                );
-            }
-            if config.rope_local_base_freq.is_some() {
-                return reject(
-                    "rope_local_base_freq",
-                    "Gemma 2 rotates every layer with one RoPE base and never reads this field",
-                );
-            }
-        }
-        GemmaVariant::Gemma3Text => {
-            if config.attn_logit_softcapping.is_some() {
-                return reject(
-                    "attn_logit_softcapping",
-                    "the Gemma 3 reference never applies an attention soft-cap; set it to null",
-                );
-            }
-            if config.sliding_window_pattern == Some(0) {
-                return reject("sliding_window_pattern", "must be nonzero");
-            }
-        }
-    }
-    Ok(())
+        ),
+        UnsupportedDirective::UnreadPeriod => (
+            "sliding_window_pattern",
+            "Gemma 2 alternates sliding and global layers and never reads this field",
+        ),
+        UnsupportedDirective::UnreadLocalRopeBase => (
+            "rope_local_base_freq",
+            "Gemma 2 rotates every layer with one RoPE base and never reads this field",
+        ),
+        UnsupportedDirective::UnreadAttentionSoftcap => (
+            "attn_logit_softcapping",
+            "the Gemma 3 reference never applies an attention soft-cap; set it to null",
+        ),
+        UnsupportedDirective::ZeroPeriod => ("sliding_window_pattern", "must be nonzero"),
+    };
+    Err(ConfigError::new(variant.model_type(), field, reason))
 }
 
 /// Maps the Transformers `ACT2FN` name to the shared activation.
@@ -452,70 +456,72 @@ fn activation(config: &GemmaConfig, family: &'static str) -> Result<Activation, 
 }
 
 /// Derives the per-layer attention kind and visibility.
+///
+/// The Verus-verified [`sliding_layers`] decides which layers slide and which
+/// fault comes first; this function supplies the serialized fields and words
+/// the fault. Every sliding layer sees the one `sliding_window`, which the
+/// geometry check has found positive.
 fn layer_schedule(
     config: &GemmaConfig,
     variant: GemmaVariant,
 ) -> Result<Vec<GemmaLayerSchedule>, ConfigError> {
-    let family = variant.model_type();
-    let layers = config.num_hidden_layers;
-    let types = match &config.layer_types {
-        Some(types) => parse_layer_types(types, layers, family)?,
-        None => {
-            let pattern = default_period(
-                variant == GemmaVariant::Gemma2,
-                config.sliding_window_pattern,
-            );
-            sliding_schedule(layers, pattern)
-                .into_iter()
-                .map(|sliding| {
-                    if sliding {
-                        GemmaLayerType::SlidingAttention
-                    } else {
-                        GemmaLayerType::FullAttention
-                    }
-                })
-                .collect()
-        }
-    };
-    Ok(types
+    let kinds = config.layer_types.as_deref().map(sliding_layer_flags);
+    let sliding = sliding_layers(
+        variant,
+        config.num_hidden_layers,
+        kinds.as_deref(),
+        config.sliding_window_pattern,
+    )
+    .map_err(|fault| layer_types_error(config, variant.model_type(), fault))?;
+    Ok(sliding
         .into_iter()
-        .map(|layer_type| GemmaLayerSchedule {
-            layer_type,
-            connectivity: match layer_type {
-                GemmaLayerType::SlidingAttention => AttentionConnectivity::SlidingWindow {
-                    window: config.sliding_window,
-                },
-                GemmaLayerType::FullAttention => AttentionConnectivity::Global,
-            },
+        .map(|sliding| {
+            if sliding {
+                GemmaLayerSchedule {
+                    layer_type: GemmaLayerType::SlidingAttention,
+                    connectivity: AttentionConnectivity::SlidingWindow {
+                        window: config.sliding_window,
+                    },
+                }
+            } else {
+                GemmaLayerSchedule {
+                    layer_type: GemmaLayerType::FullAttention,
+                    connectivity: AttentionConnectivity::Global,
+                }
+            }
         })
         .collect())
 }
 
-/// Parses `full_attention`/`sliding_attention` entries, one per layer.
-fn parse_layer_types(
-    types: &[String],
-    layers: usize,
+/// Words why the serialized fields describe no layer schedule.
+fn layer_types_error(
+    config: &GemmaConfig,
     family: &'static str,
-) -> Result<Vec<GemmaLayerType>, ConfigError> {
-    if types.len() != layers {
-        return Err(ConfigError::new(
+    fault: LayerTypesFault,
+) -> ConfigError {
+    let types = config.layer_types.as_deref().unwrap_or_default();
+    match fault {
+        LayerTypesFault::Length => ConfigError::new(
             family,
             "layer_types",
-            format!("must list {layers} entries, found {}", types.len()),
-        ));
+            format!(
+                "must list {} entries, found {}",
+                config.num_hidden_layers,
+                types.len()
+            ),
+        ),
+        LayerTypesFault::UnknownLayerType { layer } => ConfigError::new(
+            family,
+            "layer_types",
+            format!(
+                "`{}` is not {FULL_ATTENTION} or {SLIDING_ATTENTION}",
+                types[layer]
+            ),
+        ),
+        LayerTypesFault::ZeroPeriod => {
+            ConfigError::new(family, "sliding_window_pattern", "must be nonzero")
+        }
     }
-    types
-        .iter()
-        .map(|kind| match kind.as_str() {
-            SLIDING_ATTENTION => Ok(GemmaLayerType::SlidingAttention),
-            FULL_ATTENTION => Ok(GemmaLayerType::FullAttention),
-            other => Err(ConfigError::new(
-                family,
-                "layer_types",
-                format!("`{other}` is not {FULL_ATTENTION} or {SLIDING_ATTENTION}"),
-            )),
-        })
-        .collect()
 }
 
 /// Translates the serialized RoPE fields into the sliding and global sets.

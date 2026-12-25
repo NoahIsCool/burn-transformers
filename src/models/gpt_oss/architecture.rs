@@ -38,6 +38,10 @@
 //!   here, while `torch.topk` leaves their order unspecified), and the
 //!   weights of agreeing selections differ by about one rounding of the
 //!   activation dtype.
+//! * **Verified rules.** The layer schedule, the unsupported settings, and
+//!   the order in which their faults are reported are decided by the private
+//!   `rules` module, which Verus verifies in place through
+//!   `verus/gpt_oss.rs`.
 //! * **Rejected.** A `model_type` other than `gpt_oss`, non-zero
 //!   `attention_dropout`, an activation other than `silu`, a `swiglu_limit`
 //!   other than the reference's hard-coded `7.0`, a malformed `layer_types`,
@@ -45,8 +49,11 @@
 //!   `quantization_config` whose `quant_method` is not `mxfp4`, and any
 //!   geometry whose matrices or routing cannot be formed.
 
+pub(super) mod rules;
+
 use serde::{Deserialize, Serialize};
 
+use self::rules::{ScheduleFault, UnsupportedSetting, layer_windows, unsupported_setting};
 use super::config::{FAMILY, GptOssConfig, MODEL_TYPE, SWIGLU_LIMIT};
 use super::plan::fused_expert_elements;
 use crate::{
@@ -54,7 +61,7 @@ use crate::{
     feed_forward::ClampedSwiGlu,
     models::config::{
         ConfigError, DecoderGeometry, PartialRotary, RopeContext, decoder_matrices,
-        positive_finite, token_ids,
+        positive_finite, sliding_layer_flags, token_ids,
     },
     moe::{RouterConfig, RouterProjectionPrecision, RouterScoring, RoutingPolicy, ScoringOrder},
     normalization::{RmsNormConfig, RmsNormRootMode},
@@ -281,35 +288,37 @@ fn validate_geometry(config: &GptOssConfig) -> Result<(), ConfigError> {
 }
 
 /// Rejects settings the reference would ignore or this graph cannot honor.
+///
+/// The Verus-verified [`unsupported_setting`] decides which one is reported.
 fn reject_unsupported(config: &GptOssConfig) -> Result<(), ConfigError> {
-    if config.attention_dropout != 0.0 {
-        return Err(ConfigError::new(
+    let unsupported = unsupported_setting(
+        config.attention_dropout != 0.0,
+        config.hidden_act != "silu",
+        config
+            .swiglu_limit
+            .is_some_and(|limit| limit != SWIGLU_LIMIT),
+    );
+    match unsupported {
+        None => Ok(()),
+        Some(UnsupportedSetting::Dropout) => Err(ConfigError::new(
             FAMILY,
             "attention_dropout",
             "attention dropout is not implemented; inference and training use 0.0",
-        ));
-    }
-    if config.hidden_act != "silu" {
-        return Err(ConfigError::new(
+        )),
+        Some(UnsupportedSetting::Activation) => Err(ConfigError::new(
             FAMILY,
             "hidden_act",
             format!(
                 "`{}` is ignored by the reference, whose experts hard-code the clamped SwiGLU; only `silu` is accepted",
                 config.hidden_act
             ),
-        ));
-    }
-    if config
-        .swiglu_limit
-        .is_some_and(|limit| limit != SWIGLU_LIMIT)
-    {
-        return Err(ConfigError::new(
+        )),
+        Some(UnsupportedSetting::ClampLimit) => Err(ConfigError::new(
             FAMILY,
             "swiglu_limit",
             format!("the reference hard-codes {SWIGLU_LIMIT} and ignores this field"),
-        ));
+        )),
     }
-    Ok(())
 }
 
 /// Derives the expert storage format from `quantization_config`.
@@ -345,48 +354,50 @@ fn rope(config: &GptOssConfig) -> Result<RopeConfig, ConfigError> {
 }
 
 /// Parses `layer_types` into per-layer connectivity.
+///
+/// The Verus-verified [`layer_windows`] decides the window of each layer and
+/// which fault comes first; this function supplies the serialized fields and
+/// words the fault.
 fn layer_schedule(config: &GptOssConfig) -> Result<Vec<AttentionConnectivity>, ConfigError> {
-    let layers = config.num_hidden_layers;
-    if config.layer_types.len() != layers {
-        return Err(ConfigError::new(
+    let kinds = sliding_layer_flags(&config.layer_types);
+    let windows = layer_windows(config.num_hidden_layers, config.sliding_window, &kinds)
+        .map_err(|fault| schedule_error(config, fault))?;
+    Ok(windows
+        .into_iter()
+        .map(|window| match window {
+            Some(window) => AttentionConnectivity::SlidingWindow { window },
+            None => AttentionConnectivity::Global,
+        })
+        .collect())
+}
+
+/// Words why the serialized fields describe no layer schedule.
+fn schedule_error(config: &GptOssConfig, fault: ScheduleFault) -> ConfigError {
+    match fault {
+        ScheduleFault::LayerTypesLength => ConfigError::new(
             FAMILY,
             "layer_types",
             format!(
-                "must list {layers} entries, found {}",
+                "must list {} entries, found {}",
+                config.num_hidden_layers,
                 config.layer_types.len()
             ),
-        ));
-    }
-    if config.sliding_window == Some(0) {
-        return Err(ConfigError::new(
+        ),
+        ScheduleFault::ZeroWindow => ConfigError::new(FAMILY, "sliding_window", "must be nonzero"),
+        ScheduleFault::UnknownLayerType { layer } => ConfigError::new(
+            FAMILY,
+            "layer_types",
+            format!(
+                "`{}` is not full_attention or sliding_attention",
+                config.layer_types[layer]
+            ),
+        ),
+        ScheduleFault::MissingWindow { layer } => ConfigError::new(
             FAMILY,
             "sliding_window",
-            "must be nonzero",
-        ));
+            format!("layer {layer} is sliding_attention but no window is configured"),
+        ),
     }
-    config
-        .layer_types
-        .iter()
-        .enumerate()
-        .map(
-            |(layer, kind)| match (kind.as_str(), config.sliding_window) {
-                ("full_attention", _) => Ok(AttentionConnectivity::Global),
-                ("sliding_attention", Some(window)) => {
-                    Ok(AttentionConnectivity::SlidingWindow { window })
-                }
-                ("sliding_attention", None) => Err(ConfigError::new(
-                    FAMILY,
-                    "sliding_window",
-                    format!("layer {layer} is sliding_attention but no window is configured"),
-                )),
-                (other, _) => Err(ConfigError::new(
-                    FAMILY,
-                    "layer_types",
-                    format!("`{other}` is not full_attention or sliding_attention"),
-                )),
-            },
-        )
-        .collect()
 }
 
 #[cfg(test)]

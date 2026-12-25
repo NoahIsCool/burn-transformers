@@ -71,7 +71,22 @@
 //!   occupy distinct elements `column · R + row`, so every unit element is
 //!   written exactly once.
 //!
-//! It also verifies `src/models/gpt_oss/plan.rs`:
+//! It also verifies `src/models/gpt_oss/architecture/rules.rs`, which decides
+//! what a serialized configuration means and which of its faults is reported:
+//!
+//! - `layer_windows` returns a schedule exactly when `layer_types` lists one
+//!   known kind per layer, the window is not zero, and every sliding layer has
+//!   a window; each sliding layer then gets that one positive window and every
+//!   other layer none. A wrong length is reported before a zero window, and
+//!   both before the first layer that cannot be served, with its own fault;
+//! - `bounded_default_schedule` is the default schedule for every supported
+//!   depth and empty beyond it, so an absurd layer count allocates nothing;
+//!   with any positive window it is always accepted
+//!   (`lemma_default_schedule_is_served`);
+//! - `unsupported_setting` is the first setting that differs from what the
+//!   reference hard-codes;
+//!
+//! and `src/models/gpt_oss/plan.rs`:
 //!
 //! - `default_layer_slides` equals the reference's default schedule
 //!   `bool((l + 1) % 2)` without overflow, and `default_schedule` applies it
@@ -140,13 +155,20 @@ pub mod mxfp4;
 #[path = "../src/models/shared/decoder_plan.rs"]
 pub mod shared_decoder_plan;
 
-/// Mirrors the crate paths `crate::models::shared::*` used by the family plan.
+/// Mirrors the crate paths `crate::models::*` used by the included files.
 pub mod models {
     /// Model-independent family glue.
     pub mod shared {
         pub use crate::shared_decoder_plan as decoder_plan;
     }
+    /// The gpt-oss family.
+    pub mod gpt_oss {
+        pub use crate::plan;
+    }
 }
 
 #[path = "../src/models/gpt_oss/plan.rs"]
 pub mod plan;
+
+#[path = "../src/models/gpt_oss/architecture/rules.rs"]
+pub mod rules;

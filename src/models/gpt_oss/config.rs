@@ -42,6 +42,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::architecture::GptOssArchitecture;
+use super::architecture::rules::bounded_default_schedule;
+use super::plan::default_schedule;
 use crate::models::config::{
     ConfigError, ExtentDefaults, MAX_LAYERS, ModelConfig, ModelExtents, RopeParameters, RopeType,
     StatedExtents, TokenIds, Validate, resolve_extents,
@@ -167,21 +169,11 @@ impl GptOssConfig {
     ///
     /// Transformers writes `sliding_attention` when `(l + 1) mod 2 != 0`,
     /// i.e. for even `l`, and `full_attention` otherwise. The result holds
-    /// one string per layer: deserialization calls this only for counts up to
-    /// [`MAX_LAYERS`], which validation
-    /// enforces.
+    /// one string per layer: deserialization builds it only for counts up to
+    /// [`MAX_LAYERS`], which validation enforces.
     #[must_use]
     pub fn default_layer_types(layers: usize) -> Vec<String> {
-        super::plan::default_schedule(layers)
-            .into_iter()
-            .map(|sliding| {
-                if sliding {
-                    "sliding_attention".into()
-                } else {
-                    "full_attention".into()
-                }
-            })
-            .collect()
+        layer_type_names(default_schedule(layers))
     }
 
     /// Returns the reference default RoPE parameters (YaRN, factor 32, untruncated).
@@ -302,6 +294,20 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+/// Spells each layer's sliding flag as its serialized `layer_types` entry.
+fn layer_type_names(sliding: Vec<bool>) -> Vec<String> {
+    sliding
+        .into_iter()
+        .map(|sliding| {
+            if sliding {
+                "sliding_attention".into()
+            } else {
+                "full_attention".into()
+            }
+        })
+        .collect()
+}
+
 impl SerializedGptOssConfig {
     /// Fills absent fields from the reference constructor's defaults.
     fn resolve(self) -> GptOssConfig {
@@ -345,11 +351,7 @@ impl SerializedGptOssConfig {
             // empty schedule instead of one entry per layer; validation then
             // reports `num_hidden_layers` before it ever reads the schedule.
             layer_types: self.layer_types.unwrap_or_else(|| {
-                if num_hidden_layers <= MAX_LAYERS {
-                    GptOssConfig::default_layer_types(num_hidden_layers)
-                } else {
-                    Vec::new()
-                }
+                layer_type_names(bounded_default_schedule(num_hidden_layers, MAX_LAYERS))
             }),
             tie_word_embeddings: self.tie_word_embeddings.unwrap_or(false),
             hidden_act: self.hidden_act.unwrap_or_else(|| "silu".into()),

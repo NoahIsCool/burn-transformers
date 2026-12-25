@@ -77,6 +77,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::architecture::GemmaArchitecture;
+pub use super::architecture::rules::GemmaVariant;
+use super::architecture::rules::{RequiredField, RequiredNulls, required_null};
 use crate::{
     checkpoint::{RangeHazard, TensorDType},
     models::config::{
@@ -113,22 +115,6 @@ const GEMMA3_F16_OVERFLOW: RangeHazard = RangeHazard::new(
      acceptance/measurements/half-precision-envelope-20261018.json and decision (d) of \
      acceptance/measurements/half-precision-followups-20261017.json",
 );
-
-/// The Hugging Face text `model_type` values this family executes.
-///
-/// Each variant names the pinned Transformers 5.2.0 reference whose defaults
-/// and translation rules apply. Variants never reach the numerical graph:
-/// the model reads only the flags that [`GemmaConfig::architecture`]
-/// derives, so shared operations stay free of model-name branches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum GemmaVariant {
-    /// `gemma2`: Gemma 2 with attention and final logit soft-capping.
-    #[serde(rename = "gemma2")]
-    Gemma2,
-    /// `gemma3_text`: the Gemma 3 text decoder with Q/K norms and local/global RoPE.
-    #[serde(rename = "gemma3_text")]
-    Gemma3Text,
-}
 
 impl GemmaVariant {
     /// Every supported variant, in registry order.
@@ -502,25 +488,26 @@ impl SerializedGemmaConfig {
     ///
     /// The reference stores such a `null` and then fails at model
     /// construction, so the schema reports it at parse time instead.
+    /// Which field comes first is the Verus-verified [`required_null`].
     fn reject_required_nulls(&self) -> Result<(), String> {
-        let nulls = [
-            (
-                "num_key_value_heads",
-                self.num_key_value_heads == Some(None),
-            ),
-            ("head_dim", self.head_dim == Some(None)),
-            (
-                "query_pre_attn_scalar",
-                self.query_pre_attn_scalar == Some(None),
-            ),
-            ("sliding_window", self.sliding_window == Some(None)),
-        ];
-        match nulls.into_iter().find(|(_, null)| *null) {
-            Some((field, _)) => Err(format!(
-                "{FAMILY}: `{field}` must not be null; the reference cannot construct a model without it"
-            )),
-            None => Ok(()),
-        }
+        let nulls = RequiredNulls {
+            key_value_heads: self.num_key_value_heads == Some(None),
+            head_dim: self.head_dim == Some(None),
+            query_pre_attn_scalar: self.query_pre_attn_scalar == Some(None),
+            sliding_window: self.sliding_window == Some(None),
+        };
+        let Some(null) = required_null(nulls) else {
+            return Ok(());
+        };
+        let field = match null {
+            RequiredField::KeyValueHeads => "num_key_value_heads",
+            RequiredField::HeadDim => "head_dim",
+            RequiredField::QueryPreAttnScalar => "query_pre_attn_scalar",
+            RequiredField::SlidingWindow => "sliding_window",
+        };
+        Err(format!(
+            "{FAMILY}: `{field}` must not be null; the reference cannot construct a model without it"
+        ))
     }
 
     /// Fills absent fields from the reference defaults of this `model_type`.
