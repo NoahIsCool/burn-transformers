@@ -50,6 +50,8 @@ pub struct ApiError {
     pub status: StatusCode,
     /// Explanation for people.
     pub message: String,
+    /// What went wrong inside the server; for its log, never for the client.
+    pub detail: Option<String>,
     /// Request field that caused the error, if it was one.
     pub parameter: Option<String>,
     /// Stable identifier for programs, where the API has one.
@@ -62,6 +64,7 @@ impl ApiError {
         Self {
             status,
             message: message.into(),
+            detail: None,
             parameter: None,
             code: None,
         }
@@ -98,8 +101,17 @@ impl ApiError {
     }
 
     /// Reports a failure that the client did not cause.
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, message)
+    ///
+    /// The client learns only that it happened: the errors of a GPU backend
+    /// quote file names of this machine and the text of whole kernels.
+    pub fn internal(detail: impl Into<String>) -> Self {
+        Self {
+            detail: Some(detail.into()),
+            ..Self::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the server failed on this request; its log has the reason",
+            )
+        }
     }
 
     /// Adds a stable identifier.

@@ -30,6 +30,18 @@ fn bodies_have_the_shape_of_the_api() {
     }
 }
 
+/// What went wrong inside the server stays out of the answer.
+#[test]
+fn internal_details_are_kept_from_the_client() {
+    let error = ApiError::internal("cannot open /home/me/kernel.h");
+    assert_eq!(error.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!error.body().to_string().contains("kernel.h"));
+    assert_eq!(
+        error.detail.as_deref(),
+        Some("cannot open /home/me/kernel.h")
+    );
+}
+
 /// Responses carry the headers that tell a client how to go on.
 #[test]
 fn responses_carry_status_and_headers() {

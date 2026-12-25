@@ -207,13 +207,13 @@ async fn failures_of_the_model_reach_the_client() {
     let error = reply.json().await;
     assert_eq!(error["error"]["type"], "server_error");
     let message = error["error"]["message"].as_str().unwrap();
-    assert!(message.contains("injected failure"), "{message}");
+    assert!(message.contains("the server failed"), "{message}");
 
     let mut reply = post(address, "/v1/completions", &body(&[FAIL], 3, true)).await;
     // The status was sent before the failure.
     assert_eq!(reply.status, 200);
     let event = reply.event().await.unwrap().unwrap();
-    assert!(event.contains("injected failure"), "{event}");
+    assert!(event.contains("the server failed"), "{event}");
     // Nothing pretends that the answer is complete.
     assert_eq!(reply.event().await.unwrap(), None);
 

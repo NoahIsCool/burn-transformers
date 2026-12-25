@@ -116,7 +116,8 @@ impl Record {
             StatusCode::TOO_MANY_REQUESTS => Outcome::Busy,
             status if status.is_client_error() => Outcome::Invalid,
             _ => {
-                tracing::error!(error = error.message, "a request failed");
+                let reason = error.detail.as_ref().unwrap_or(&error.message);
+                tracing::error!(error = reason, "a request failed");
                 Outcome::Failed
             }
         };
