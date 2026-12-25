@@ -270,8 +270,128 @@ fn geometry_check_orders_failures_and_accepts_minimal_tables() {
     );
 }
 
+/// Bucket of the Transformers formula, written out in one piece.
+fn reference_bucket(
+    num_buckets: usize,
+    max_distance: usize,
+    bidirectional: bool,
+    relative: i64,
+) -> usize {
+    let per_direction = if bidirectional {
+        num_buckets / 2
+    } else {
+        num_buckets
+    };
+    let direction_offset = if bidirectional && relative > 0 {
+        per_direction
+    } else {
+        0
+    };
+    let distance = if bidirectional || relative < 0 {
+        relative.unsigned_abs()
+    } else {
+        0
+    };
+    let max_exact = per_direction / 2;
+    let within_direction = if distance < max_exact as u64 {
+        distance as usize
+    } else {
+        let logarithm = (distance as f64 / max_exact as f64).ln()
+            / (max_distance as f64 / max_exact as f64).ln()
+            * (per_direction - max_exact) as f64;
+        (max_exact + logarithm as usize).min(per_direction - 1)
+    };
+    direction_offset + within_direction
+}
+
+/// The logarithm is needed from the first distance without a bucket of its own.
+#[test]
+fn logarithmic_region_starts_after_the_exact_buckets() {
+    let causal = LogarithmicRegion {
+        max_exact: 16,
+        buckets: 16,
+    };
+    assert_eq!(logarithmic_region(32, false, false, 15), None);
+    assert_eq!(logarithmic_region(32, false, false, 16), Some(causal));
+    assert_eq!(logarithmic_region(32, false, false, u64::MAX), Some(causal));
+    // Causal future keys count as distance zero.
+    assert_eq!(logarithmic_region(32, false, true, u64::MAX), None);
+    let bidirectional = LogarithmicRegion {
+        max_exact: 8,
+        buckets: 8,
+    };
+    for key_is_future in [false, true] {
+        assert_eq!(logarithmic_region(32, true, key_is_future, 7), None);
+        assert_eq!(
+            logarithmic_region(32, true, key_is_future, 8),
+            Some(bidirectional)
+        );
+    }
+    // Odd and minimal tables keep one exact and at least one logarithmic bucket.
+    let odd = LogarithmicRegion {
+        max_exact: 2,
+        buckets: 3,
+    };
+    assert_eq!(logarithmic_region(5, false, false, 2), Some(odd));
+    let minimal = LogarithmicRegion {
+        max_exact: 1,
+        buckets: 1,
+    };
+    assert_eq!(logarithmic_region(2, false, false, 0), None);
+    assert_eq!(logarithmic_region(2, false, false, 1), Some(minimal));
+    assert_eq!(logarithmic_region(4, true, true, 1), Some(minimal));
+}
+
+/// In the geometry of every published T5 checkpoint, rounding never moves a bucket boundary.
+///
+/// `floor(log(d/E) / log(M/E) * n)` is the largest `k` with
+/// `(M/E)^k * E^n <= d^n`, which exact integers decide.
+#[test]
+fn published_geometries_agree_with_exact_integer_arithmetic() {
+    let max_distance = 128_u128;
+    for (bidirectional, max_exact) in [(true, 8_u128), (false, 16)] {
+        let buckets = T5RelativePositionBuckets::new(32, 128, bidirectional).expect("valid config");
+        let ratio = max_distance / max_exact;
+        let logarithmic = max_exact as u32;
+        for distance in max_exact..max_distance {
+            let power = distance.pow(logarithmic);
+            let offset = (0..logarithmic)
+                .rev()
+                .find(|&offset| ratio.pow(offset) * max_exact.pow(logarithmic) <= power)
+                .expect("offset zero always fits");
+            assert_eq!(
+                buckets.bucket(-(distance as i64)),
+                (max_exact as usize) + offset as usize,
+                "distance={distance}"
+            );
+        }
+    }
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(128))]
+
+    /// Splitting the logarithm off the integer steps leaves the reference formula unchanged.
+    #[test]
+    fn buckets_equal_the_reference_formula(
+        half_buckets in 1_usize..40,
+        extra_distance in 1_usize..300,
+        bidirectional in proptest::bool::ANY,
+        relative in proptest::prop_oneof![
+            -600_i64..600,
+            proptest::num::i64::ANY,
+        ],
+    ) {
+        let num_buckets = if bidirectional { 2 * half_buckets.max(2) } else { half_buckets + 1 };
+        let max_exact = if bidirectional { num_buckets / 4 } else { num_buckets / 2 };
+        let max_distance = max_exact + extra_distance;
+        let buckets = T5RelativePositionBuckets::new(num_buckets, max_distance, bidirectional)
+            .expect("valid geometry");
+        proptest::prop_assert_eq!(
+            buckets.bucket(relative),
+            reference_bucket(num_buckets, max_distance, bidirectional, relative)
+        );
+    }
 
     /// The overflow-free magnitude equals the standard library's `unsigned_abs`.
     #[test]

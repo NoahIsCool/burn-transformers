@@ -1,4 +1,4 @@
-//! Verus harness for position-index planning.
+//! Verus harness for position planning: indices, buckets, and context limits.
 //!
 //! Verifies, in place, the specifications attached to:
 //!
@@ -32,8 +32,12 @@
 //!   logarithmic offset, so it is a valid table index on the correct side of
 //!   a bidirectional table, exact for short distances, `min(E + offset,
 //!   B - 1)` in the logarithmic region, and zero for causal future keys;
+//!   `logarithmic_region` asks for the logarithm exactly where the reference
+//!   formula reads it, always with `d >= E >= 1`;
 //!   `lemma_bucket_monotone` proves buckets are monotone in distance within a
-//!   direction for any monotone offset proposal;
+//!   direction for any monotone offset proposal, and
+//!   `lemma_anchor_row_serves_every_pair` that the row of the last query holds
+//!   the bucket of every `(query, key)` pair at any query offset;
 //! * `src/position/ids.rs`: `derive_batched_position_ids` and
 //!   `derive_position_ids` (batched and single-row position-ID derivation)
 //!   have no overflow or out-of-bounds access, emit `batch * sequence`
@@ -45,17 +49,32 @@
 //!   positive, even rotary width no wider than a non-empty head (first
 //!   failure otherwise); `check_scaling_width` adds exactly each policy's
 //!   width rule (dynamic NTK above two, one LongRoPE factor per pair,
-//!   proportional over the whole head); `validate_original_context` accepts
-//!   exactly a non-zero trained context;
+//!   proportional over the whole head), and `RopeScaling::width_rule` picks
+//!   the rule of each policy; `validate_original_context` accepts exactly a
+//!   non-zero trained context; `RopeScaling::is_context_dependent`,
+//!   `RopeScaling::cached_context_limit`, and
+//!   `RopeScaling::leaves_trained_context` agree that dynamic NTK and LongRoPE
+//!   keep the trained frequencies exactly up to their trained context and that
+//!   every other policy keeps them always, so a cache whose length stays
+//!   within the limit never mixes keys of two frequency sets;
 //! * `src/position/rope_scaling.rs`: `long_rope_frequency_count` accepts
 //!   exactly equal table lengths in `1..=MAX_LONG_ROPE_FREQUENCIES` (the bound
-//!   behind the inline-table slices), and `clamp_rotated_pairs` is exactly
-//!   `min(pairs, head / 2)`.
+//!   behind the inline-table slices); `LongRopeScaling::factors_for_context`
+//!   returns one factor per complex pair, from the short table exactly up to
+//!   the trained context; and `clamp_rotated_pairs` is exactly
+//!   `min(pairs, head / 2)`;
+//! * `src/position/tensor/flex/rows.rs`: `StridedRows::{row_start, at,
+//!   contiguous_row}` read exactly the element that a layout's strides name,
+//!   without overflow and inside the buffer
+//!   (`lemma_layouts_hold_every_element`), and `rotation_partner` is
+//!   `rotate_half` channel by channel, an involution on the rotary prefix that
+//!   negates one channel of each pair (`lemma_rotation_partners_are_mutual`).
 //!
 //! Not proved here: the floating-point logarithm that proposes a T5 offset,
 //! RoPE frequency arithmetic and validation of floating-point parameters
-//! (theta, factors, amplitudes, YaRN correction ranges), and Burn tensor
-//! construction, which the unit tests cover.
+//! (theta, factors, amplitudes, YaRN correction ranges), the sums and products
+//! of the Flex rotary kernel, and Burn tensor construction, which the unit
+//! tests cover.
 //!
 //! See `verus/README.md` for the method, toolchain, and command.
 
@@ -78,3 +97,6 @@ pub mod rope;
 
 #[path = "../src/position/rope_scaling.rs"]
 pub mod rope_scaling;
+
+#[path = "../src/position/tensor/flex/rows.rs"]
+pub mod rows;
