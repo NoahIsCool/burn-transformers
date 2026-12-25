@@ -166,7 +166,7 @@ fn encode_f64(value: f64) -> [u8; 8] {
 
 /// Rounds a little-endian binary64 scalar once to a 16-bit format's native bytes.
 #[inline]
-fn round_f64_to_native(bytes: [u8; 8], format: super::rounding::HalfWidthFormat) -> [u8; 2] {
+fn round_f64_to_native(bytes: [u8; 8], format: super::rounding::FloatFormat) -> [u8; 2] {
     round_f64_bits(u64::from_le_bytes(bytes), format).to_ne_bytes()
 }
 

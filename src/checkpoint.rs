@@ -90,6 +90,14 @@ mod budget;
 pub(crate) mod containment;
 mod dtype;
 mod error;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "load plans do not pair FP8 matrices with their scales yet"
+    )
+)]
+mod fp8;
 pub mod gguf;
 mod hazard;
 mod hub;

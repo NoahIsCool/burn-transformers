@@ -19,7 +19,7 @@ mod packed_install;
 #[cfg(test)]
 pub(crate) mod packed_sink_support;
 mod permutation;
-mod rounding;
+pub(super) mod rounding;
 mod schedule;
 mod source;
 mod storage_order;
