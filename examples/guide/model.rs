@@ -86,6 +86,9 @@ pub fn save<B: Backend>(model: &ModularCausalLm<B>, root: &Path) -> Result<()> {
     let spec = serde_json::to_string_pretty(model.spec())?;
     fs::write(root.join("architecture.json"), spec)?;
     let recorder = BinFileRecorder::<FullPrecisionSettings>::new();
+    // Burn draws weights when they are first read, and a copy made before that draws
+    // its own. Counting the weights reads them all, so that the copy equals the model.
+    model.num_params();
     model.clone().save_file(root.join("model"), &recorder)?;
     Ok(())
 }

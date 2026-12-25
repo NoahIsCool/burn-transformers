@@ -1,6 +1,9 @@
 //! Trains the guide's model once and checks the book's main claims about it.
 
-use transformers::{SplitMix64, intervention::Hooks};
+use transformers::{
+    SplitMix64, attention::AttentionPrecisionMode, intervention::Hooks,
+    models::custom::ModularCausalLm,
+};
 
 use super::*;
 use crate::{
@@ -61,6 +64,23 @@ fn targets_shift_by_one_and_the_mask_marks_copyable_tokens() {
             assert_eq!(repeats[index] == 1.0, position >= period);
         }
     }
+}
+
+/// A model that has never run is saved with its own weights, although Burn draws them late.
+#[test]
+fn an_unused_model_is_saved_with_its_own_weights() {
+    let device = Default::default();
+    let model = ModularCausalLm::<Cpu>::init(model::architecture(), &device)
+        .unwrap()
+        .with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
+    let directory = tempfile::tempdir().unwrap();
+    model::save(&model, directory.path()).unwrap();
+    let reloaded = model::load::<Cpu>(directory.path(), &device).unwrap();
+    let batch = held_out();
+    let losses = |model| evaluate(model, &batch, &mut Hooks::new(), &device).unwrap();
+    let (saved, loaded) = (losses(&model), losses(&reloaded));
+    assert_eq!(saved.first_copy, loaded.first_copy);
+    assert_eq!(saved.repeats, loaded.repeats);
 }
 
 /// The trained model copies through the two-step circuit, survives a save, and generates.

@@ -204,9 +204,13 @@ let (model, report) = policy.apply(model)?;
 - `apply` materializes every replaced parameter. `apply_lazy` keeps lazy
   parameters lazy and replaces their deferred initializer, so a parameter
   overwritten by a loaded record is never drawn. Burn still computes its own
-  default once at the first read before drawing the policy's value, draws
-  happen in first-read order, and clones taken before the first read draw
-  independently; use `apply` when that matters.
+  default once at the first read before drawing the policy's value.
+- Lazy parameters are drawn in the order of their first read, and a clone made
+  before that draws its own values. After `apply` (which `init_with` calls), this
+  still holds for random parameters that the policy keeps, such as the
+  convolutions of DeltaNet and Mamba-2 and T5's relative biases. When a clone, or
+  a record saved from one, must equal the model, call `model.num_params()` first:
+  it reads every weight.
 - Seed the backend first (`B::seed(&device, seed)`) for reproducible draws.
   Different backends need not produce the same weights from a seed.
 
