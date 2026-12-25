@@ -10,11 +10,20 @@ enum Call {
     /// Begin a pass.
     Begin,
     /// Expect the pass to visit an action.
-    Expect(usize),
+    Expect(
+        /// The action's position in the order of registration.
+        usize,
+    ),
     /// Visit an action.
-    Visit(usize),
-    /// End the pass, which succeeded or not.
-    End(bool),
+    Visit(
+        /// The action's position in the order of registration.
+        usize,
+    ),
+    /// End the pass.
+    End(
+        /// Whether the pass succeeded.
+        bool,
+    ),
 }
 
 /// The definition of an account: every accepted call, evaluated anew for each question.
