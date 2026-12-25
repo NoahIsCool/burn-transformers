@@ -435,16 +435,19 @@ fn table_index_and_coordinates_are_inverse_bijections() {
     }
 }
 
-/// The table is filled from the exact encodings of all pairs, each at its own index.
+/// The encoder is asked once for every pair, in table order, and each answer lands at its index.
 #[test]
-fn exact_encodings_hold_every_pair_at_its_index() {
-    let encodings = exact_encodings();
-    assert_eq!(encodings.len(), TABLE_ENTRIES);
-    let table = Mxfp4Table::<8>::new(u64::to_ne_bytes);
+fn the_table_holds_the_encoders_answer_for_every_pair() {
+    let mut asked = Vec::new();
+    let table = Mxfp4Table::<8>::new(|bits| {
+        asked.push(bits);
+        bits.to_ne_bytes()
+    });
+    assert_eq!(asked.len(), TABLE_ENTRIES);
     for scale in 0..=u8::MAX {
         for code in 0..16 {
             let bits = exact_value_bits(scale, code);
-            assert_eq!(encodings[16 * usize::from(scale) + usize::from(code)], bits);
+            assert_eq!(asked[16 * usize::from(scale) + usize::from(code)], bits);
             assert_eq!(table.get(scale, code), bits.to_ne_bytes());
         }
     }
@@ -683,6 +686,41 @@ fn parallel_decode_matches_the_element_wise_reference() {
         &naive_decode(&blocks, &scales, geometry),
         "parallel",
     );
+}
+
+/// A run of units that starts and ends anywhere decodes like its part of the whole tensor.
+#[test]
+fn every_run_of_units_matches_the_element_wise_reference() {
+    let geometry = geometry(2, 3, 3);
+    let blocks: Vec<u8> = (0..geometry.block_bytes())
+        .map(|index| (index * 37 + 11) as u8)
+        .collect();
+    let scales: Vec<u8> = (0..geometry.scale_count())
+        .map(|index| 120 + index as u8)
+        .collect();
+    let whole = naive_decode(&blocks, &scales, geometry);
+    let table = Mxfp4Table::<8>::new(u64::to_ne_bytes);
+    let units = geometry.experts * geometry.groups;
+    let unit_values = 32 * geometry.rows;
+    for first in 0..=units {
+        for end in first..=units {
+            let mut part = vec![0; (end - first) * unit_values * 8];
+            decode_units(
+                &blocks,
+                &scales,
+                geometry,
+                &table,
+                first,
+                unit_values * 8,
+                &mut part,
+            );
+            assert_same_values(
+                &as_f64(&part),
+                &whole[first * unit_values..end * unit_values],
+                &format!("units {first}..{end}"),
+            );
+        }
+    }
 }
 
 proptest! {

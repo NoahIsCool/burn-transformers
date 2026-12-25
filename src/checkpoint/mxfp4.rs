@@ -52,15 +52,17 @@
 //! extents and an exact classification of every rejected shape; the block,
 //! scale, and value counts and the payload lengths they require; block, scale,
 //! and transposed output offsets; the exact binary64 encoding of every decoded
-//! value and its table entry; the thread partition of the decode into whole
-//! units; and the table-lookup kernel itself. The kernel writes, for every row
-//! and column of its unit, the table entry of the block's scale and the
-//! column's nibble and nothing else, and units decoded this way form the
-//! transposed tensor (`lemma_decoded_units_form_the_tensor`).
+//! value; the decode table, which holds the dtype encoder's answer to each of
+//! them at the entry of its pair; the thread partition of the decode into whole
+//! units; and the table-lookup kernel with the loop that one thread runs. The
+//! kernel writes, for every row and column of its units, the table entry of the
+//! block's scale and the column's nibble and nothing else. Chunks decoded this
+//! way hold every unit (`lemma_decoded_chunks_hold_every_unit`), and the units
+//! form the transposed tensor (`lemma_decoded_units_form_the_tensor`).
 //!
-//! The dtype encoders that fill the table and the scoped threads that hand each
-//! unit its slice are ordinary Rust, tested bit for bit against Transformers
-//! over every `(scale, code)` pair and on a seeded multi-expert tensor.
+//! What the dtype encoders answer, and the scoped threads that receive the
+//! chunks, are ordinary Rust, tested bit for bit against Transformers over
+//! every `(scale, code)` pair and on a seeded multi-expert tensor.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -675,38 +677,6 @@ const fn table_coordinates(index: usize) -> (u8, u8) {
     ((index / FP4_CODES) as u8, (index % FP4_CODES) as u8)
 }
 
-/// Returns the binary64 encodings of all decoded values in table order.
-///
-/// Verified: [`TABLE_ENTRIES`] encodings, entry `16 · scale + code` being the
-/// one of `code` under `scale` for every pair.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(encodings =>
-    ensures
-        encodings.len() == TABLE_ENTRIES,
-        forall|scale: int, code: int| 0 <= scale < 256 && 0 <= code < 16 ==>
-            encodings@[16 * scale + code] == #[trigger] value_bits(scale, code),
-))]
-fn exact_encodings() -> Vec<u64> {
-    let mut encodings: Vec<u64> = Vec::with_capacity(TABLE_ENTRIES);
-    // Entry `i` holds pair `table_coordinates(i)`: scales outer, codes inner.
-    let mut index: usize = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            index <= TABLE_ENTRIES,
-            encodings.len() == index,
-            forall|scale: int, code: int|
-                0 <= scale < 256 && 0 <= code < 16 && 16 * scale + code < index ==>
-                    encodings@[16 * scale + code] == #[trigger] value_bits(scale, code),
-        decreases TABLE_ENTRIES - index,
-    ))]
-    while index < TABLE_ENTRIES {
-        let (scale, code) = table_coordinates(index);
-        encodings.push(exact_value_bits(scale, code));
-        index += 1;
-    }
-    encodings
-}
-
 /// A decode table: the target encoding of every `(scale, code)` pair.
 ///
 /// Entry `16 · scale + code` holds the native-endian bytes of the decoded
@@ -726,9 +696,7 @@ impl<const W: usize> Mxfp4Table<W> {
     /// native-endian bytes: the identity for F64, a cast for F32 (exact up to
     /// overflow), and one round-to-nearest-even step for BF16 and F16.
     pub(crate) fn new(encode: impl FnMut(u64) -> [u8; W]) -> Self {
-        Self {
-            entries: exact_encodings().into_iter().map(encode).collect(),
-        }
+        encoded_table(encode)
     }
 
     /// Returns the encoding of `code` under `scale`.
@@ -746,6 +714,61 @@ impl<const W: usize> Mxfp4Table<W> {
     fn get(&self, scale: u8, code: u8) -> [u8; W] {
         self.entries[table_index(scale, code)]
     }
+}
+
+/// Encodes the exact value of every `(scale, code)` pair with `encode`, in table order.
+///
+/// This is [`Mxfp4Table::new`] as a free function, because Verus takes no
+/// contract on an associated function without `self`.
+///
+/// Verified: the table has [`TABLE_ENTRIES`] entries, and entry
+/// `16 · scale + code` is an answer of `encode` to the exact value of `code`
+/// under `scale`, for every pair. What an encoder answers is not part of the
+/// proof; one that always answers a value alike fixes the whole table.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(table =>
+    requires
+        forall|bits: u64| #[trigger] call_requires(encode, (bits,)),
+    ensures
+        table.entries.len() == TABLE_ENTRIES,
+        forall|scale: int, code: int| 0 <= scale < 256 && 0 <= code < 16 ==>
+            call_ensures(
+                encode,
+                (#[trigger] value_bits(scale, code) as u64,),
+                table.entries@[16 * scale + code],
+            ),
+))]
+fn encoded_table<const W: usize, F: FnMut(u64) -> [u8; W]>(encode: F) -> Mxfp4Table<W> {
+    #[cfg(verus_keep_ghost)]
+    proof_decl! {
+        let ghost encoder = encode;
+    }
+    let mut encode = encode;
+    let mut entries: Vec<[u8; W]> = Vec::with_capacity(TABLE_ENTRIES);
+    // Entry `i` holds pair `table_coordinates(i)`: scales outer, codes inner.
+    let mut index: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            index <= TABLE_ENTRIES,
+            entries.len() == index,
+            encode == encoder,
+            forall|bits: u64| #[trigger] call_requires(encode, (bits,)),
+            forall|scale: int, code: int|
+                0 <= scale < 256 && 0 <= code < 16 && 16 * scale + code < index ==>
+                    call_ensures(
+                        encode,
+                        (#[trigger] value_bits(scale, code) as u64,),
+                        entries@[16 * scale + code],
+                    ),
+        decreases TABLE_ENTRIES - index,
+    ))]
+    while index < TABLE_ENTRIES {
+        let (scale, code) = table_coordinates(index);
+        let entry = encode(exact_value_bits(scale, code));
+        entries.push(entry);
+        index += 1;
+    }
+    Mxfp4Table { entries }
 }
 
 /// How [`decode_transposed`] splits its `E · G` independent units over threads.
@@ -1103,7 +1126,7 @@ proof fn lemma_chunk_cover(units: int, threads: int, k: int)
 /// Verified: exactly when there are sixteen bytes and one scale per block and
 /// `width` output bytes per value, a product beyond `usize` included as a
 /// mismatch. Accepted lengths satisfy what [`decode_partition`] and
-/// [`decode_unit`] require of them.
+/// [`decode_units`] require of them.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(matches =>
     requires
@@ -1140,6 +1163,9 @@ fn payload_matches(
 /// [`std::thread::available_parallelism`] scoped threads, so large tensors
 /// decode in parallel without synchronization (each thread owns its outputs).
 ///
+/// Verus does not check this function. It cuts the output into the chunks of the
+/// verified [`decode_partition`] and has [`decode_units`] decode each of them.
+///
 /// # Errors
 ///
 /// Returns [`Mxfp4ShapeError::Overflow`] when a slice length disagrees with
@@ -1161,15 +1187,15 @@ pub(crate) fn decode_transposed<const W: usize>(
         std::thread::available_parallelism().map_or(1, usize::from)
     };
     let partition = decode_partition(geometry, available, W);
-    let unit_bytes = partition.unit_bytes;
-    let units_per_thread = partition.units_per_thread;
     std::thread::scope(|scope| {
         for (chunk, slice) in output.chunks_mut(partition.chunk_bytes).enumerate() {
-            let first_unit = chunk * units_per_thread;
+            // `lemma_chunk_has_whole_units` shows that every chunk holds whole units that exist.
+            let first_unit = chunk * partition.units_per_thread;
+            let unit_bytes = partition.unit_bytes;
             let mut work = move || {
-                for (offset, unit) in slice.chunks_exact_mut(unit_bytes).enumerate() {
-                    decode_unit(blocks, scales, geometry, table, first_unit + offset, unit);
-                }
+                decode_units(
+                    blocks, scales, geometry, table, first_unit, unit_bytes, slice,
+                );
             };
             if partition.threads == 1 {
                 work();
@@ -1576,6 +1602,270 @@ fn decode_unit<const W: usize>(
         row += 1;
     }
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Specification: slice `index` of an output that is cut into slices of `bytes` bytes.
+pub(crate) open spec fn unit_slice(output: Seq<u8>, index: int, bytes: int) -> Seq<u8> {
+    output.subrange(index * bytes, index * bytes + bytes)
+}
+
+/// Specification: `slice` holds the decoded value of every row and column of unit `unit`.
+pub(crate) open spec fn holds_unit<E: View<V = Seq<u8>>>(
+    slice: Seq<u8>,
+    blocks: Seq<u8>,
+    scales: Seq<u8>,
+    geometry: Mxfp4Geometry,
+    entries: Seq<E>,
+    width: int,
+    unit: int,
+) -> bool {
+    forall|row: int, column: int| 0 <= row < geometry.rows && 0 <= column < 32 ==>
+        #[trigger] is_decoded(slice, blocks, scales, geometry, entries, width, unit, row, column)
+}
+
+/// Specification: the first `count` slices of `output` hold the units from `first_unit` on.
+pub(crate) open spec fn holds_units<E: View<V = Seq<u8>>>(
+    output: Seq<u8>,
+    blocks: Seq<u8>,
+    scales: Seq<u8>,
+    geometry: Mxfp4Geometry,
+    entries: Seq<E>,
+    width: int,
+    first_unit: int,
+    count: int,
+) -> bool {
+    forall|index: int| 0 <= index < count ==> holds_unit(
+        #[trigger] unit_slice(output, index, 32 * geometry.rows * width),
+        blocks, scales, geometry, entries, width, first_unit + index,
+    )
+}
+
+} // verus!
+
+/// Decodes the consecutive units whose outputs fill `output`, from unit `first_unit` on.
+///
+/// `output` is a part of the transposed tensor that starts with the output of
+/// `first_unit` and consists of whole units of `unit_bytes` bytes.
+///
+/// Verified: afterwards the `k`-th `unit_bytes` bytes of `output` hold unit
+/// `first_unit + k` as [`decode_unit`] leaves it, for every `k`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        describes(geometry),
+        W >= 1,
+        unit_bytes == 32 * geometry.rows * W,
+        blocks.len() == geometry.experts * geometry.rows * geometry.groups * 16,
+        scales.len() == geometry.experts * geometry.rows * geometry.groups,
+        table.entries.len() == TABLE_ENTRIES,
+        old(output).len() % unit_bytes == 0,
+        first_unit + old(output).len() / unit_bytes <= geometry.experts * geometry.groups,
+    ensures
+        final(output).len() == old(output).len(),
+        holds_units(
+            final(output)@, blocks@, scales@, geometry, table.entries@, W as int,
+            first_unit as int, (old(output).len() / unit_bytes) as int,
+        ),
+))]
+fn decode_units<const W: usize>(
+    blocks: &[u8],
+    scales: &[u8],
+    geometry: Mxfp4Geometry,
+    table: &Mxfp4Table<W>,
+    first_unit: usize,
+    unit_bytes: usize,
+    output: &mut [u8],
+) {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(unit_bytes >= 1) by (nonlinear_arith)
+            requires unit_bytes == 32 * geometry.rows * W, geometry.rows >= 1, W >= 1;
+        lemma_unit_sizes(geometry, 1);
+    }
+    let units = output.len() / unit_bytes;
+    let mut index: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            describes(geometry),
+            W >= 1,
+            unit_bytes == 32 * geometry.rows * W,
+            unit_bytes >= 1,
+            blocks.len() == geometry.experts * geometry.rows * geometry.groups * 16,
+            scales.len() == geometry.experts * geometry.rows * geometry.groups,
+            table.entries.len() == TABLE_ENTRIES,
+            output.len() == old(output).len(),
+            units == old(output).len() / unit_bytes,
+            first_unit + units <= geometry.experts * geometry.groups <= usize::MAX,
+            index <= units,
+            holds_units(
+                output@, blocks@, scales@, geometry, table.entries@, W as int,
+                first_unit as int, index as int,
+            ),
+        decreases units - index,
+    ))]
+    while index < units {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(index * unit_bytes + unit_bytes <= output.len()) by (nonlinear_arith)
+                requires index + 1 <= units, units == output.len() / unit_bytes, unit_bytes >= 1;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost before = output@;
+        }
+        let start = index * unit_bytes;
+        let slice = &mut output[start..start + unit_bytes];
+        decode_unit(blocks, scales, geometry, table, first_unit + index, slice);
+        #[cfg(verus_keep_ghost)]
+        proof_decl! {
+            let ghost decoded = slice@;
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let bytes = 32 * geometry.rows * W;
+            assert forall|done: int| 0 <= done < index + 1 implies holds_unit(
+                #[trigger] unit_slice(output@, done, bytes),
+                blocks@, scales@, geometry, table.entries@, W as int, first_unit + done,
+            ) by {
+                if done == index {
+                    assert(unit_slice(output@, done, bytes) =~= decoded);
+                } else {
+                    assert(0 <= done * bytes && done * bytes + bytes <= index * bytes)
+                        by (nonlinear_arith)
+                        requires 0 <= done, done + 1 <= index, bytes >= 1;
+                    assert(unit_slice(output@, done, bytes) =~= unit_slice(before, done, bytes));
+                }
+            }
+        }
+        index += 1;
+    }
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Specification: chunk `index` of an output that is cut into chunks of `bytes` bytes.
+///
+/// As `chunks_mut` cuts it, the last chunk ends with the output.
+pub(crate) open spec fn chunk_of(output: Seq<u8>, index: int, bytes: int) -> Seq<u8> {
+    let start = index * bytes;
+    let end = start + bytes;
+    output.subrange(start, if end <= output.len() { end } else { output.len() as int })
+}
+
+/// Every chunk of an output holds whole units, as [`decode_units`] requires.
+///
+/// The output has `units` units of `bytes` bytes and is cut into chunks of
+/// `per_chunk` units. Chunk `c` starts with unit `c * per_chunk`; it holds
+/// `per_chunk` units, or the remaining ones when they are fewer.
+pub(crate) proof fn lemma_chunk_has_whole_units(
+    output: Seq<u8>,
+    units: int,
+    bytes: int,
+    per_chunk: int,
+    chunk: int,
+)
+    requires
+        bytes >= 1,
+        per_chunk >= 1,
+        output.len() == units * bytes,
+        0 <= chunk,
+        chunk * per_chunk < units,
+    ensures
+        ({
+            let part = chunk_of(output, chunk, per_chunk * bytes);
+            let count = part.len() as int / bytes;
+            &&& part.len() as int % bytes == 0
+            &&& count == if units - chunk * per_chunk < per_chunk {
+                units - chunk * per_chunk
+            } else {
+                per_chunk
+            }
+        }),
+{
+    let first = chunk * per_chunk;
+    let count = if units - first < per_chunk { units - first } else { per_chunk };
+    assert(chunk * (per_chunk * bytes) == first * bytes) by (nonlinear_arith)
+        requires first == chunk * per_chunk;
+    assert(0 <= first) by (nonlinear_arith)
+        requires first == chunk * per_chunk, 0 <= chunk, per_chunk >= 1;
+    assert(0 <= first * bytes) by (nonlinear_arith) requires 0 <= first, bytes >= 1;
+    assert(first * bytes + per_chunk * bytes == (first + per_chunk) * bytes) by (nonlinear_arith);
+    assert(first * bytes + count * bytes == (first + count) * bytes) by (nonlinear_arith);
+    if units - first < per_chunk {
+        assert((first + per_chunk) * bytes > units * bytes) by (nonlinear_arith)
+            requires first + per_chunk > units, bytes >= 1;
+    } else {
+        assert((first + per_chunk) * bytes <= units * bytes) by (nonlinear_arith)
+            requires first + per_chunk <= units, bytes >= 1;
+    }
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod_converse(count * bytes, bytes, count, 0);
+}
+
+/// Once every chunk is decoded from its own first unit, the output holds every unit.
+///
+/// Unit `unit` lies in chunk `unit / per_chunk`, which starts with unit
+/// `(unit / per_chunk) * per_chunk`. Together with
+/// `lemma_decoded_units_form_the_tensor`, the output is the transposed tensor.
+pub(crate) proof fn lemma_decoded_chunks_hold_every_unit<E: View<V = Seq<u8>>>(
+    output: Seq<u8>,
+    blocks: Seq<u8>,
+    scales: Seq<u8>,
+    geometry: Mxfp4Geometry,
+    entries: Seq<E>,
+    width: int,
+    per_chunk: int,
+    unit: int,
+)
+    requires
+        describes(geometry),
+        width >= 1,
+        per_chunk >= 1,
+        output.len() == geometry.experts * geometry.groups * (32 * geometry.rows * width),
+        0 <= unit < geometry.experts * geometry.groups,
+        ({
+            let bytes = 32 * geometry.rows * width;
+            let chunk = unit / per_chunk;
+            let part = chunk_of(output, chunk, per_chunk * bytes);
+            holds_units(part, blocks, scales, geometry, entries, width, chunk * per_chunk,
+                part.len() as int / bytes)
+        }),
+    ensures
+        holds_unit(unit_slice(output, unit, 32 * geometry.rows * width), blocks, scales, geometry,
+            entries, width, unit),
+{
+    let units = geometry.experts * geometry.groups;
+    let bytes = 32 * geometry.rows * width;
+    let chunk = unit / per_chunk;
+    let index = unit % per_chunk;
+    let part = chunk_of(output, chunk, per_chunk * bytes);
+    assert(bytes >= 1) by (nonlinear_arith)
+        requires bytes == 32 * geometry.rows * width, geometry.rows >= 1, width >= 1;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(unit, per_chunk);
+    assert(unit == chunk * per_chunk + index) by (nonlinear_arith)
+        requires unit == per_chunk * chunk + index;
+    assert(0 <= chunk) by (nonlinear_arith)
+        requires unit == per_chunk * chunk + index, unit >= 0, index < per_chunk, per_chunk >= 1;
+    lemma_chunk_has_whole_units(output, units, bytes, per_chunk, chunk);
+    assert(chunk * (per_chunk * bytes) + index * bytes == unit * bytes) by (nonlinear_arith)
+        requires unit == chunk * per_chunk + index;
+    assert(0 <= index * bytes && index * bytes + bytes <= part.len()) by (nonlinear_arith)
+        requires
+            0 <= index,
+            index + 1 <= part.len() as int / bytes,
+            bytes >= 1,
+            part.len() as int % bytes == 0,
+    ;
+    assert(0 <= chunk * (per_chunk * bytes)) by (nonlinear_arith)
+        requires 0 <= chunk, per_chunk >= 1, bytes >= 1;
+    assert(unit * bytes + bytes <= output.len()) by (nonlinear_arith)
+        requires unit + 1 <= units, output.len() == units * bytes, bytes >= 1;
+    assert(unit_slice(part, index, bytes) =~= unit_slice(output, unit, bytes));
+}
+
+} // verus!
 
 #[cfg(test)]
 #[path = "mxfp4_tests.rs"]
