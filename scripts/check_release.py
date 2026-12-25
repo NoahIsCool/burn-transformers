@@ -35,6 +35,8 @@ import verus_assumptions
 
 CRATE = Path(__file__).resolve().parents[1]
 FEATURES = "std,flex,tokenizers,chat-templates,autodiff"
+# Features that add a GPU backend.
+ACCELERATORS = ("metal", "cuda", "rocm")
 GATES = ("source", "msrv", "coverage", "dependencies", "accelerator-compile", "package", "verus", "guides")
 MINIMUM_BUILD_FREE_BYTES = 20 * 1024**3
 # crates.io rejects uploads above 10 MiB. The package gate fails well before
@@ -609,10 +611,16 @@ def command_plan(gate: str, output: Path, toolchain: str, msrv: str, offline: bo
         deny = ["cargo", "deny"] + manifest + locked + ["--config", str(CRATE / "deny.toml"), "check"]
         return [audit, deny + ["advisories", "licenses", "sources"]]
     if gate == "accelerator-compile":
+        # The library builds with one GPU backend and without Flex. Tests need Flex, and every
+        # target is checked with each backend alone, because the tests of Metal's packed kernels
+        # are left out of a build that also has ROCm: a lint of all features never sees them.
         return [
-            cargo + ["check"] + manifest + locked
-            + ["--no-default-features", "--features", f"std,{backend},tokenizers,chat-templates"]
-            for backend in ("metal", "cuda", "rocm")
+            cargo + ["check"] + manifest + locked + targets + ["--no-default-features", "--features", features]
+            for backend in ACCELERATORS
+            for targets, features in (
+                ([], f"std,{backend},tokenizers,chat-templates"),
+                (["--all-targets"], f"{FEATURES},train,{backend}"),
+            )
         ]
     if gate == "package":
         # The parent repository may contain unrelated changes. Package listing

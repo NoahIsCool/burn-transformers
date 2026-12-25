@@ -1802,6 +1802,11 @@ python3 scripts/check_release.py --gate guides --offline
 VERUS=/path/to/verus python3 scripts/check_release.py --gate verus
 ```
 
+The `accelerator-compile` gate checks the library with each GPU backend alone,
+and then every target with each GPU backend alone. A lint of all features is no
+substitute: the tests of Metal's packed kernels are left out of a build that also
+has `rocm`.
+
 The `guides` gate compiles every Rust block of `README.md`, `EXPERIMENTS.md`,
 `DICTIONARIES.md`, `TRAINING.md`, and `V0_2_INTERFACE.md` as a doctest of a
 scratch crate that depends on this one by path, as a downstream user would. A
