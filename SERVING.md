@@ -104,7 +104,7 @@ answers in progress fail with status 500, and the server goes on.
 ### How many slots?
 
 - On a GPU, a model call costs little more for many rows than for one. A
-  GeForce RTX 3090 took 1.5 to 2.5 times as long for 32 answers at once as for
+  GeForce RTX 3090 took 1.5 to 3 times as long for 32 answers at once as for
   one, each with 128 tokens from SmolLM-135M. So use many slots, but leave some
   memory for the computation.
 - On a CPU, the work grows with the rows, and small models gain only from
@@ -188,6 +188,8 @@ A request with `temperature: 0` or a `seed` gives the tokens that
 settings, whatever else the server is computing. There is one limit:
 computing several requests in one batch rounds the last bits of the scores
 differently, so where two candidates are that close, the choice can differ.
+A [test for real models](RELEASE_GATES.md#experimental-real-checkpoint-gates)
+checks this with a model and a GPU of your choice.
 
 ### Load and overload
 

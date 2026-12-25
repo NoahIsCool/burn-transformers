@@ -97,6 +97,11 @@ impl App {
         }
     }
 
+    /// Returns the model's name, limits, and tokenizer.
+    pub const fn model(&self) -> &Model {
+        &self.model
+    }
+
     /// Refuses a request that this server must not answer.
     fn check(&self, path: &str, headers: &HeaderMap) -> Result<(), ApiError> {
         // Every browser sends the header, so its absence is no attack.

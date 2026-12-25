@@ -10,6 +10,7 @@ use crate::{
     access::{API_KEY_VARIABLE, ApiKey},
     api::{self, App, Policy},
     backend,
+    model::Model,
     worker::{Client, Worker},
 };
 
@@ -57,6 +58,11 @@ impl Service {
             client,
             worker,
         })
+    }
+
+    /// Returns what the server knows about its model.
+    pub fn model(&self) -> &Model {
+        self.app.model()
     }
 
     /// Answers requests on `listener` until `stop` is ready.

@@ -788,6 +788,39 @@ acceptance record. Its `--draft` option lists every failed step in a
 tolerances and where each came from. The campaign section says how long a run
 takes and what it needs.
 
+The HTTP server has a gate in its own package. It answers five prompts one after
+the other, then each of them three times at the same moment, and compares the
+tokens and their log probabilities. With a bundle, it also predicts the token
+after each prompt and after every beginning of the greedy continuation, all at the
+same moment, and compares them with the reference:
+
+```sh
+TRANSFORMERS_SERVER_MODEL=MODEL TRANSFORMERS_SERVER_REFERENCE_DIR=BUNDLE_DIR \
+  cargo test --release --manifest-path server/Cargo.toml --test real_model -- \
+  --ignored --nocapture --test-threads 1
+```
+
+`MODEL` is a folder, a GGUF file, or the name of a model in the Hugging Face
+cache. `--features metal` or `cuda` moves the server to the GPU, and
+`TRANSFORMERS_SERVER_OPTIONS` holds options of its command line, such as
+`--dtype f16`. Log probabilities may differ by twice
+`TRANSFORMERS_SERVER_TOLERANCE`, which is `1e-3` in F32 and must be set for half
+precision and TF32; [the test](server/tests/real_model.rs) derives this bound.
+
+SmolLM-135M (revision `1d461723eec6`) passed on 2026-12-25 on Linux with 4 to 16
+slots, next to other work. No answer parted from the one given alone, and no
+decisive token was wrong. The largest differences of log probabilities were:
+
+| Weights | Backend and dtype | Tolerance | Between answers | From the reference | Decisive tokens |
+| --- | --- | --- | --- | --- | --- |
+| SafeTensors, and the same as an F32 GGUF file | Flex, F32 | `1e-3` | `1.5e-5` | `4.5e-6` | 35 of 35 |
+| Q4_K_M GGUF file | Flex, F32 | `1e-3` | `1.7e-5` | no bundle | no bundle |
+| SafeTensors | CUDA (GeForce RTX 3090), F32 with TF32 products | `1e-2` | `7.3e-3` | `2.3e-3` | 35 of 35 |
+| SafeTensors | the same GPU, F16 | `2e-2` | `1.3e-2` | `1.1e-2` | 35 of 35 |
+| Q4_K_M GGUF file | the same GPU, F16 | `2e-2` | `1.3e-2` | no bundle | no bundle |
+
+Metal has not been run.
+
 ### Artifact-gated tokenizer and chat-template parity
 
 Ignored tokenization tests compare the pinned checkpoints' tokenizers and
