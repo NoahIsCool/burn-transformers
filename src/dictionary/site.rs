@@ -13,8 +13,10 @@
 //! Sums exist because the residual stream between a block's two sublayers has
 //! no point of its own, although dictionaries are trained on it: it is the sum
 //! of the block's input and its attention output. Writing `x'` to a sum changes
-//! its last term, `p_n ← p_n + (x' − x)`. Everything after `p_n` then sees a
-//! residual stream that contains `x'`, up to the rounding of the two additions.
+//! its last term, `p_n ← x' − (p_1 + … + p_{n−1})`. The model's own addition then
+//! gives `x'` up to its rounding, and exactly zero for `x' = 0`: a remainder
+//! would not stay small, because the next normalization scales it up. Elements
+//! that `x'` leaves alone keep their `p_n` exactly.
 //!
 //! Some activations can only be read. A *normalized* site is a function of the
 //! residual stream, not something the model stores; and a value that only one
@@ -380,10 +382,14 @@ fn register_sum<'a, B: Backend>(
     }
     let single = earlier.is_empty();
     hooks.try_edit(last.clone(), move |value: Tensor<B, 3>| {
-        let total = if single {
-            value.clone()
+        let before = if single {
+            None
         } else {
-            partial.borrow_mut().take().ok_or_else(out_of_order)? + value.clone()
+            Some(partial.borrow_mut().take().ok_or_else(out_of_order)?)
+        };
+        let total = match &before {
+            Some(before) => before.clone() + value.clone(),
+            None => value.clone(),
         };
         Ok(match step(total.clone())? {
             Change::Keep => value,
@@ -393,14 +399,35 @@ fn register_sum<'a, B: Backend>(
             }
             Change::Replace(replacement) => {
                 check_same_form(&value, &replacement)?;
-                if single {
-                    replacement
-                } else {
-                    value + (replacement - total)
+                match before {
+                    Some(before) => last_term(before, value, total, replacement),
+                    None => replacement,
                 }
             }
         })
     });
+}
+
+/// The last term that turns the sum `before + value = total` into `replacement`.
+///
+/// | element | new last term | rounding |
+/// | --- | --- | --- |
+/// | changed | `replacement − before` | once; none for a replacement of zero |
+/// | equal to the total | `value + (replacement − total)` | none, so it is `value` |
+///
+/// The subtraction in the first row need not give `value` back where the
+/// replacement changes nothing, hence the second row. Its difference is zero,
+/// but it carries the gradient: in both rows the derivative with respect to
+/// the replacement is one, so an edit that starts out neutral can be learned.
+fn last_term<B: Backend>(
+    before: Tensor<B, 3>,
+    value: Tensor<B, 3>,
+    total: Tensor<B, 3>,
+    replacement: Tensor<B, 3>,
+) -> Tensor<B, 3> {
+    let unchanged = replacement.clone().equal(total.clone());
+    let kept = value + (replacement.clone() - total);
+    (replacement - before).mask_where(unchanged, kept)
 }
 
 /// Checks that a new or added activation has the shape and dtype of the original.

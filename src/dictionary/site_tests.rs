@@ -74,6 +74,69 @@ fn sums_are_written_through_their_last_term() {
     }
 }
 
+/// Zero written to a sum leaves no rounding remainder, and untouched elements keep their terms.
+///
+/// The next normalization divides by the size of a remainder and would make it
+/// an ordinary activation, most of all in half precision.
+#[test]
+fn sums_are_written_without_a_remainder() {
+    let site = ActivationSite::residual_mid(LAYER);
+    for dtype in [DType::F16, DType::BF16, DType::F32] {
+        let (pre, attention) = (activation(24).cast(dtype), activation(25).cast(dtype) * 0.1);
+        // Zeroes the first two channels.
+        let edit = |x: Tensor<Cpu, 3>| x.slice_fill([0..1, 0..3, 0..2], 0.0);
+        let mut hooks = Hooks::new();
+        site.try_edit(&mut hooks, move |x| Ok(edit(x))).unwrap();
+        let (_, written) = emit(&mut hooks, pre.clone(), attention.clone()).unwrap();
+        assert_eq!(written.dtype(), dtype);
+        let sum = values(pre.clone() + written.clone());
+        // Adding the difference to the term instead would leave something.
+        let total = pre.clone() + attention.clone();
+        let naive = values(pre + (attention.clone() + (edit(total.clone()) - total)));
+        let zeroed = |values: &[f64]| (0..12).filter(|i| i % 4 < 2).all(|i| values[i] == 0.0);
+        assert!(zeroed(&sum) && !zeroed(&naive), "{dtype:?}: {sum:?}");
+        for (index, (written, before)) in values(written)
+            .into_iter()
+            .zip(values(attention))
+            .enumerate()
+        {
+            assert!(index % 4 < 2 || written == before, "{dtype:?}: {index}");
+        }
+    }
+}
+
+/// A sum of more than two terms, here everything that a block adds up, is complete.
+#[test]
+fn sums_accumulate_every_term() {
+    let terms = [
+        LAYER.residual_pre(),
+        LAYER.attention_output(),
+        LAYER.mlp_output(),
+    ];
+    let site = ActivationSite::sum(terms.to_vec()).unwrap();
+    let mut hooks = Hooks::new();
+    let captured = site.capture(&mut hooks);
+    site.try_edit(&mut hooks, |x| Ok(x * 3.0)).unwrap();
+    let sources = [21, 22, 23].map(activation);
+    let points = terms.iter().map(Point::info).collect();
+    let emit = |hooks: &mut Hooks<'_, Cpu>| {
+        let emissions = terms.iter().zip(&sources);
+        emissions
+            .map(|(term, source)| hooks.apply(term.clone(), source.clone()))
+            .collect::<Result<Vec<_>>>()
+    };
+    let written = hooks.run(points, emit).unwrap();
+    let sum =
+        |terms: &[Tensor<Cpu, 3>]| values(terms[0].clone() + terms[1].clone() + terms[2].clone());
+    assert_eq!(values(captured.get(&hooks).unwrap()), sum(&sources));
+    let tripled = sum(&sources).iter().map(|x| 3.0 * x).collect::<Vec<_>>();
+    assert_close(&sum(&written), &tripled, 1e-6);
+    // Only the last term carries the change.
+    for (written, source) in written.into_iter().zip(sources).take(2) {
+        assert_eq!(values(written), values(source));
+    }
+}
+
 /// Edits registered on an earlier term are part of the sum that a later action reads.
 #[test]
 fn sums_see_earlier_edits_of_their_terms() {
@@ -331,6 +394,42 @@ fn captures_need_their_own_completed_run() {
     assert!(captured.get(&Hooks::<Cpu>::new()).is_err());
 }
 
+/// Gradients through a written sum are those of the replacement, also where it changes nothing.
+///
+/// An edit that is learned from a neutral start, such as a steering vector of
+/// zeros, would otherwise never receive a gradient.
+#[cfg(feature = "autodiff")]
+#[test]
+fn written_sums_pass_gradients_to_the_edit() {
+    use burn::backend::Autodiff;
+    let site = ActivationSite::residual_mid(LAYER);
+    let leaf =
+        |values: &[f64]| tensor::<Autodiff<Cpu>, 3>(values, [1, 3, 4], DType::F32).require_grad();
+    let weights = matrix(26, 3, 4).concat();
+    // Zero leaves the activation as it is, one changes it; the last case mixes both.
+    let mixed = (0..12).map(|i| f64::from(i % 2)).collect::<Vec<_>>();
+    for shift in [vec![0.0; 12], vec![1.0; 12], mixed] {
+        let [pre, attention] = [27, 28].map(|seed| leaf(&matrix(seed, 3, 4).concat()));
+        let shift = leaf(&shift);
+        let mut hooks = Hooks::new();
+        let learned = shift.clone();
+        site.try_edit(&mut hooks, move |x| Ok(x + learned.clone()))
+            .unwrap();
+        let written = hooks
+            .run(site.points(), |hooks| {
+                let before = hooks.apply(LAYER.residual_pre(), pre.clone())?;
+                Ok(before + hooks.apply(LAYER.attention_output(), attention.clone())?)
+            })
+            .unwrap();
+        // Everything is added up, so every term gets the weights of the loss.
+        let loss = (written * leaf(&weights).detach()).sum();
+        let gradients = loss.backward();
+        for term in [&pre, &attention, &shift] {
+            assert_close(&values(term.grad(&gradients).unwrap()), &weights, 1e-6);
+        }
+    }
+}
+
 /// Reads keep the gradient graph; ordinary captures leave it and the explicit variant keeps it.
 #[cfg(feature = "autodiff")]
 #[test]
@@ -341,28 +440,27 @@ fn reads_stay_connected_to_the_graph() {
     let site = ActivationSite::residual_mid(LAYER);
     let leaf =
         |seed| tensor::<Ad, 3>(&matrix(seed, 3, 4).concat(), [1, 3, 4], DType::F32).require_grad();
-    let (pre, attention) = (leaf(1), leaf(2));
-    let mut hooks = Hooks::<Ad>::new();
-    let detached = site.capture(&mut hooks);
-    let connected = site.capture_with_grad(&mut hooks);
-    let read = Rc::new(RefCell::new(None));
-    let sink = Rc::clone(&read);
-    site.try_read(&mut hooks, move |x| {
-        *sink.borrow_mut() = Some(x);
-        Ok(())
-    });
-    let points = site.points();
-    hooks
-        .run(points, |hooks| {
-            hooks.apply(LAYER.residual_pre(), pre.clone())?;
-            hooks.apply(LAYER.attention_output(), attention.clone())
-        })
-        .unwrap();
-    assert!(!detached.get(&hooks).unwrap().is_require_grad());
-    for activation in [
-        connected.get(&hooks).unwrap(),
-        read.borrow_mut().take().unwrap(),
-    ] {
+    // A backward pass consumes its graph, so each way of reading gets a run of its own.
+    for with_capture in [true, false] {
+        let (pre, attention) = (leaf(1), leaf(2));
+        let mut hooks = Hooks::<Ad>::new();
+        let detached = site.capture(&mut hooks);
+        let connected = with_capture.then(|| site.capture_with_grad(&mut hooks));
+        let read = Rc::new(RefCell::new(None));
+        let sink = Rc::clone(&read);
+        site.try_read(&mut hooks, move |x| {
+            *sink.borrow_mut() = Some(x);
+            Ok(())
+        });
+        hooks
+            .run(site.points(), |hooks| {
+                hooks.apply(LAYER.residual_pre(), pre.clone())?;
+                hooks.apply(LAYER.attention_output(), attention.clone())
+            })
+            .unwrap();
+        assert!(!detached.get(&hooks).unwrap().is_require_grad());
+        let read = read.borrow_mut().take().unwrap();
+        let activation = connected.map_or(read, |connected| connected.get(&hooks).unwrap());
         let gradients = (activation * 3.0).sum().backward();
         assert_eq!(values(pre.grad(&gradients).unwrap()), [3.0; 12]);
         assert_eq!(values(attention.grad(&gradients).unwrap()), [3.0; 12]);
