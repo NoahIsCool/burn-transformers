@@ -1066,6 +1066,7 @@ impl<B: Backend> SparseMoe<B> {
             !self.shared.is_empty(),
             &experts,
             self.experts_per_token,
+            self.hidden_size,
         )
     }
 
