@@ -331,14 +331,17 @@ comparisons with real files:
   all that the import decodes besides F32, F16, and F64, give logits that differ
   from llama.cpp's by at most `7.2e-5` in one sequence of 36 tokens, if llama.cpp
   computes in F32 ([scripts/llama_cpp_logits.cpp](scripts/llama_cpp_logits.cpp)).
-  Its ordinary path for the CPU rounds the activations to 8 bits and is no such
-  reference: for the Q4_0 file of SmolLM-135M it differs from its own F32 mode by
-  up to `1.26` in three sequences of 36 tokens.
+  In three more sequences of 36 tokens, the Q4_0 file of SmolLM-135M stays within
+  `9.8e-5`. llama.cpp's ordinary path for the CPU rounds the activations to 8
+  bits and is no such reference: for the same file it differs from its own F32
+  mode by up to `1.26` in these three sequences.
 - The tokenizers of 24 files give the token IDs that a `tokenizer.json` of the
   same tokenizer gives, for all of 10,025 texts. 14 of these files are published
   ones of Gemma 2, Llama 3.2, Qwen3, Qwen3.5, DeepSeek-V2, and Muse Glimmer.
 - The import plans 37 of 41 published files whose headers were read. The others
-  hold draft or vision models of architectures that it refuses by name.
+  hold draft or vision models of architectures that it refuses by name. Of seven
+  more, among them files of gpt-oss-120b and Gemma 3 27B, it plans six; the
+  seventh holds a vision model.
 
 This is evidence for the import. It adds no supported checkpoint.
 

@@ -177,7 +177,8 @@ IDs from the tokenizers of 24 files, the load plans of 41 published files whose
 headers were read, and the time to load a file of 2 GB. It names the files by
 digest and says what was not measured. It also shows that llama.cpp's default
 path for the CPU is no reference for quantized files, because it rounds the
-activations.
+activations. After the last changes to the import, the part `repeated` compares
+SmolLM-135M, the F16 file of Qwen3.5-0.8B, 17 tokenizers, and 48 headers again.
 `scripts/tests/test_gguf_import_record.py` checks it against the tests that it
 names and the text that quotes it. It promotes no checkpoint.
 

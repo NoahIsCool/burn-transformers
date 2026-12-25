@@ -40,7 +40,7 @@ class GgufImportRecordTests(unittest.TestCase):
     def test_logits_meet_the_requirements_of_their_tests(self):
         """Unquantized files are exact, and the others stay within the tolerance of the test."""
         tolerance = float(re.search(r"LLAMA_CPP_TOLERANCE: f32 = (\S+);", self.artifact_tests)[1])
-        for entry in self.record["logits"]:
+        for entry in self.record["logits"] + self.record["repeated"]["logits"]:
             with self.subTest(file=entry["file"], host=entry["host"]):
                 self.assertIn(f"fn {entry['test']}()", self.artifact_tests)
                 self.assertIn(entry["host"], self.record["runs"])
@@ -81,6 +81,37 @@ class GgufImportRecordTests(unittest.TestCase):
         refused = [entry for entry in published if entry.get("refused")]
         self.assertIn(f"{len(published) - len(refused)} of {len(published)} published files", self.section)
 
+    def test_the_repetition_agrees_with_the_first_runs(self):
+        """The import after its last changes was compared with the same files, and the guide quotes what is new."""
+        repeated = self.record["repeated"]
+        self.assertRegex(repeated["source_commit"], r"^[0-9a-f]{40}$")
+        self.assertIn(repeated["host"], self.record["runs"])
+        digests = {entry["file"]: entry["file_sha256"] for entry in self.record["logits"]}
+        for entry in repeated["logits"]:
+            self.assertEqual(entry["file_sha256"], digests[entry["file"]])
+        others = [entry["largest_difference"] for entry in repeated["logits"] if "note" in entry]
+        self.assertEqual(len(others), 3)
+        quoted = float(re.search(r"In three more sequences of 36 tokens, .* within `([\d.e-]+)`", self.section)[1])
+        self.assertLessEqual(max(others), quoted)
+        self.assertLess(quoted, 1.02 * max(others))
+        files = {entry["file"]: entry for entry in self.record["tokenizers"]["files"]}
+        tokenizers = repeated["tokenizers"]
+        self.assertEqual((tokenizers["texts"], tokenizers["different_ids"]), (10025, 0))
+        self.assertLessEqual(set(tokenizers["files"]), set(files))
+        published = {name for name, entry in files.items() if entry.get("published")}
+        self.assertLessEqual(published, set(tokenizers["files"]))
+        inventories = repeated["inventories"]
+        self.assertEqual(inventories["published"],
+                         {"files": len(self.record["inventories"]["published"]["files"]), "different_results": 0})
+        refused = [entry["architecture"] for entry in inventories["further"]["files"] if entry.get("refused")]
+        self.assertEqual((len(inventories["further"]["files"]), refused), (7, ["clip"]))
+        guide = re.sub(r"\s+", " ", (RECORD.parent / "README.md").read_text())
+        compared = len(tokenizers["files"]) + len(tokenizers["further"])
+        headers = inventories["published"]["files"] + len(inventories["further"]["files"])
+        self.assertIn(f"{compared} tokenizers, and {headers} headers again", guide)
+        self.assertIn("Of seven more, among them files of gpt-oss-120b and Gemma 3 27B, it plans six", self.section)
+        self.assertLess(max(repeated["loading"]["seconds"].values()), 60)
+
     def test_the_reference_is_not_the_default_path_of_llama_cpp(self):
         """The guide says how far that path is from the one that was compared."""
         path = self.record["llama_cpp_default_path"]
@@ -88,7 +119,7 @@ class GgufImportRecordTests(unittest.TestCase):
         self.assertIn(path["file_sha256"], [entry["file_sha256"] for entry in self.record["logits"]])
         self.assertEqual({entry["positions"] for entry in path["sequences"]}, {36})
         largest = max(entry["largest_difference"] for entry in path["sequences"])
-        quoted = float(re.search(r"its own F32 mode by up to `([\d.]+)` in three sequences", self.section)[1])
+        quoted = float(re.search(r"its own F32 mode by up to `([\d.]+)` in these three sequences", self.section)[1])
         self.assertEqual(len(path["sequences"]), 3)
         self.assertEqual(quoted, round(largest, 2))
 
