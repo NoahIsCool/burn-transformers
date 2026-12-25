@@ -39,7 +39,7 @@ use burn::{
 
 use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::RouterDiagnostics,
+    architecture::{RouterDiagnostics, TokenMask},
     attention::AttentionExecutionPolicy,
     feed_forward::{GatedFeedForward, GatedFeedForwardConfig},
     intervention::{Hooks, Layer, PointInfo, Stack},
@@ -122,8 +122,10 @@ pub(crate) fn rope_and_softmax_scale(config: &DeepseekV2Config) -> Result<(RopeC
     Ok((rope, scale))
 }
 
-/// Layer-invariant attention inputs computed once per stateless forward pass.
+/// Layer-invariant inputs computed once per stateless forward pass.
 struct AttentionInputs<'a, B: Backend> {
+    /// Tokens of the pass, unless every column holds one.
+    token_mask: Option<&'a TokenMask<B>>,
     /// Cosine/sine tables `[batch, 1, sequence, rotary]`, in the activation dtype.
     angles: &'a RotaryAngles<B>,
     /// Causal and padding visibility shared by every layer.
@@ -306,18 +308,27 @@ impl<B: Backend> DeepseekV2DecoderLayer<B> {
                 }
             }
         };
-        self.finish_block(residual, attended, probabilities, layer, hooks)
+        self.finish_block(
+            residual,
+            attended,
+            probabilities,
+            inputs.token_mask,
+            layer,
+            hooks,
+        )
     }
 
     /// Adds the attention residual, then applies exactly one feed-forward topology.
     ///
     /// `residual` is the block input and `attended` the attention output
     /// before its residual addition; `probabilities` are returned unchanged.
+    /// Only `hooks` need the `token_mask`, which marks the tokens of the pass.
     fn finish_block(
         &self,
         residual: Tensor<B, 3>,
         attended: Tensor<B, 3>,
         probabilities: Option<Tensor<B, 4>>,
+        token_mask: Option<&TokenMask<B>>,
         layer: Layer,
         mut hooks: Option<&mut Hooks<'_, B>>,
     ) -> Result<LayerOutput<B>> {
@@ -334,7 +345,7 @@ impl<B: Backend> DeepseekV2DecoderLayer<B> {
         let (mut fed, routed) = match (&self.sparse_mlp, &self.dense_mlp) {
             (Some(moe), None) => {
                 let output = match hooks.as_deref_mut() {
-                    Some(hooks) => moe.forward_with_hooks(normalized, layer, hooks)?,
+                    Some(hooks) => moe.forward_with_hooks(normalized, token_mask, layer, hooks)?,
                     None => moe.forward(normalized)?,
                 };
                 (output.hidden_state, Some(output.routed))
@@ -372,7 +383,7 @@ impl<B: Backend> DeepseekV2DecoderLayer<B> {
         points.extend(self.self_attn.activation_points(layer.self_attention()));
         points.extend([layer.attention_output().info(), layer.mlp_input().info()]);
         if self.sparse_mlp.is_some() {
-            points.extend(moe::activation_points(layer));
+            points.extend(DeepseekV2Moe::<B>::activation_points(layer));
         } else {
             points.extend([
                 layer.mlp_pre_activation().info(),
@@ -510,6 +521,7 @@ impl<B: Backend> DeepseekV2Model<B> {
             &input.token_ids.device(),
         )?;
         let inputs = AttentionInputs {
+            token_mask: input.token_mask.as_ref(),
             angles: &angles,
             visibility: &visibility,
             policy: self.execution_policy,

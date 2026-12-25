@@ -7,7 +7,14 @@ use burn::{
 
 use super::super::tests_support;
 use super::*;
-use crate::{LogitsSelection, architecture::TokenMask};
+#[cfg(feature = "autodiff")]
+use crate::models::shared::expert_conformance::assert_expert_gradients_conform;
+use crate::{
+    LogitsSelection,
+    architecture::TokenMask,
+    models::shared::expert_conformance::{assert_experts_conform, padded},
+    moe::host::{HostGroups, HostRouter, HostScoring, SparseLayer},
+};
 
 /// Deterministic F32 CPU backend with I32 indices.
 type TestBackend = Flex<f32, i32>;
@@ -56,8 +63,8 @@ fn activation_points_cover_every_block_in_emission_order() {
         .iter()
         .position(|name| name == "decoder.layers.1.mlp.router_logits")
         .unwrap();
-    assert_eq!(names[sparse + 1], "decoder.layers.1.mlp.routed_output");
-    assert_eq!(names[sparse + 2], "decoder.layers.1.mlp.shared_output");
+    assert_eq!(names[sparse + 5], "decoder.layers.1.mlp.routed_output");
+    assert_eq!(names[sparse + 6], "decoder.layers.1.mlp.shared_output");
     assert!(names.contains(&"decoder.layers.0.mlp.pre_activation".to_owned()));
     assert!(!names.contains(&"decoder.layers.1.mlp.pre_activation".to_owned()));
     let latent = names
@@ -108,6 +115,66 @@ fn identity_hooks_reproduce_the_unhooked_forward() {
             .into_data(),
         Tolerance::absolute(0.0),
     );
+}
+
+/// Describes the sparse layer of a reference model to the host oracle.
+fn sparse_layer<B: Backend>(model: &DeepseekV2ForCausalLm<B>, router: HostRouter) -> SparseLayer {
+    let layer = Layer::decoder(1);
+    let block = model.model.layers[1].sparse_mlp.as_ref().unwrap();
+    let mut described = SparseLayer::of(layer, &block.routed, None, router);
+    // The shared experts are one widened network outside the routed module.
+    described.shared = true;
+    described
+}
+
+/// Every expert point follows the equations of both routing rules, padded or staged.
+#[test]
+fn expert_points_conform() {
+    let rows = padded(&[3, 17, 5, 9], &[7, 1, 22]);
+    // DeepSeek-V3: sigmoid scores, the best two of four pairs, a bias for the choice only.
+    let model = model();
+    let moe = model.model.layers[1].sparse_mlp.as_ref().unwrap();
+    let router = HostRouter {
+        scoring: HostScoring::Sigmoid,
+        groups: Some(HostGroups {
+            groups: 4,
+            kept: 2,
+            best: 2,
+        }),
+        normalize: Some(1e-20),
+        scale: 2.5,
+        ..HostRouter::softmax(3, true)
+    };
+    let router = router.with_bias(moe.routed.correction_bias.as_ref().unwrap().val());
+    let layer = sparse_layer(&model, router);
+    assert_experts_conform(&model, &[layer], &rows, 1e-5);
+
+    // DeepSeek-V2: softmax scores without a normalization, groups ranked by their best expert.
+    let config = tests_support::reference_v2_config();
+    let model = tests_support::reference_model::<TestBackend>(config, &Default::default());
+    let router = HostRouter {
+        groups: Some(HostGroups {
+            groups: 4,
+            kept: 2,
+            best: 1,
+        }),
+        scale: 1.5,
+        ..HostRouter::softmax(3, false)
+    };
+    let layer = sparse_layer(&model, router);
+    assert_experts_conform(&model, &[layer], &rows, 1e-5);
+}
+
+/// Gradients at the neurons and outputs of experts are the effect of edits.
+#[cfg(feature = "autodiff")]
+#[test]
+fn expert_gradients_conform() {
+    /// Differentiable CPU backend.
+    type Ad = burn::backend::Autodiff<TestBackend>;
+    let config = tests_support::reference_v3_config();
+    let model = tests_support::reference_model::<Ad>(config, &Default::default());
+    let rows = padded(&[3, 17, 5, 9], &[7, 1, 22]);
+    assert_expert_gradients_conform(&model, Layer::decoder(1), &rows);
 }
 
 /// Router-logit edits change routing, and branch captures sum to the block output.
@@ -392,14 +459,16 @@ fn failing_hooks(point: &PointInfo) -> Hooks<'static, TestBackend> {
     hooks
 }
 
-/// Asserts that a hooked call failed with the deliberate callback error.
+/// Asserts that a hooked call failed with the deliberate callback error, or with the reason why
+/// the point takes no edit.
 fn assert_hook_failure<T: core::fmt::Debug>(result: Result<T>, point: &PointInfo) {
     let error = result.expect_err(&point.name);
-    assert!(
-        error.to_string().contains(HOOK_FAILURE),
-        "{}: {error}",
-        point.name
-    );
+    let cause = if point.is_read_only() {
+        "edit mlp.router_logits instead"
+    } else {
+        HOOK_FAILURE
+    };
+    assert!(error.to_string().contains(cause), "{}: {error}", point.name);
 }
 
 /// A failing callback at any catalog point aborts the fused and staged passes with its error.

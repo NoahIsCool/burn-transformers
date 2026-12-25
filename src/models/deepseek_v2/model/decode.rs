@@ -501,7 +501,7 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
                 }
             };
             let output =
-                layer.finish_block(residual, attended, None, Layer::decoder(index), None)?;
+                layer.finish_block(residual, attended, None, None, Layer::decoder(index), None)?;
             hidden = output.hidden;
             if options.hidden_states {
                 hidden_states.push(layout.scatter(hidden.clone()));

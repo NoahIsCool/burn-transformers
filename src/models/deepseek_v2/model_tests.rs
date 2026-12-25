@@ -680,6 +680,7 @@ fn custom_connectivity_outside_a_hook_scope_is_rejected() {
         visibility: &visibility,
         policy: model.model.execution_policy,
         retain_attention: false,
+        token_mask: None,
     };
     let custom = CustomConnectivity {
         causal: false,
