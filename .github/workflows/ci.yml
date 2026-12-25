@@ -330,8 +330,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The docs.rs feature set from Cargo.toml's package.metadata.
       - run: cargo doc --locked --no-deps --no-default-features --features std,flex,tokenizers,chat-templates
-      # Compiles every Rust block of README.md, EXPERIMENTS.md, TRAINING.md,
-      # and V0_2_INTERFACE.md as a doctest against this crate.
+      # Compiles every Rust block of README.md, EXPERIMENTS.md, DICTIONARIES.md,
+      # TRAINING.md, and V0_2_INTERFACE.md as a doctest against this crate.
       - name: Guide snippets
         run: python3 scripts/check_release.py --gate guides
       # nullglob: when an earlier step failed, the gate wrote no log to show.
@@ -377,6 +377,7 @@ jobs:
           run mla_encoder_decoder -- --train
           run qwen_prefix -- --random
           run train_qwen_adapter
+          run sparse_dictionary
           run burn_training -- "$RUNNER_TEMP/burn_training"
           run grokking_train -- --steps 10 --output "$RUNNER_TEMP/grokking"
           run clock_and_pizza_train -- --smoke --output "$RUNNER_TEMP/clock_and_pizza"

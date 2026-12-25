@@ -16,6 +16,7 @@ synthetic integration checks, not pretrained-model quality benchmarks.
 | [Custom composition](custom_composition.rs) | Replace attention with a sequence mixer and connect different widths. | `--features autodiff --example custom_composition -- --train` |
 | [MLA encoder-decoder](mla_encoder_decoder.rs) | Edit compressed cross-attention activations and use bidirectional inputs. | `--features autodiff --example mla_encoder_decoder -- --train` |
 | [Frozen Qwen adapter](train_qwen_adapter.rs) | Train inserted processing through later frozen blocks; add an intermediate loss. | `--features autodiff --example train_qwen_adapter` |
+| [Sparse dictionary](sparse_dictionary.rs) | Train a sparse autoencoder on an activation and splice it in; or load a [published one](../DICTIONARIES.md) for a local model. | `--features autodiff --example sparse_dictionary` |
 | [Native Burn Learner](burn_training.rs) | Use Burn's own training framework, dropout, metrics, and checkpointer. | `--features train --example burn_training` |
 
 Prefix each row's arguments with `cargo run --release --locked`, for example:

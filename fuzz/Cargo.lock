@@ -749,6 +749,7 @@ dependencies = [
  "burn",
  "burn-flex",
  "burn-store",
+ "flate2",
  "minijinja",
  "safetensors 0.7.0",
  "serde",

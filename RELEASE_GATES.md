@@ -234,16 +234,17 @@ CI runs the same gate on every push and pull request that changes `src/`,
 `verus/`, the gate, or the workflow. A proof change that alters a count must
 update the table in the same commit.
 
-**Fuzzing.** Run bounded campaigns for all twelve targets listed in
+**Fuzzing.** Run bounded campaigns for all thirteen targets listed in
 [fuzz/README.md](fuzz/README.md): `configuration`, `index_artifacts`,
-`masks_positions`, `cache_transactions`, `generation`,
+`dictionary_files`, `masks_positions`, `cache_transactions`, `generation`,
 `experiment_interfaces`, `logits_processing`, `chat_templates`,
 `rope_parameters`, `safetensors_headers`, `attention_connectivity`, and
-`modular_specs`. The campaigns recorded in [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md)
-for the seven targets added or extended after v0.1 ran without a sanitizer,
-because the nightly AddressSanitizer runtime deadlocks on macOS 27; their
-sanitizer requirement stays open until they run on a host where it works.
-Open findings are kept as ignored reproducers
+`modular_specs`. [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) records them.
+`dictionary_files` ran with AddressSanitizer on Linux. The other seven targets
+added or extended after v0.1 ran without a sanitizer, because the nightly
+AddressSanitizer runtime deadlocks on macOS 27; their sanitizer requirement
+stays open until they run on a host where it works. Open findings are kept as
+ignored reproducers
 (`cargo test --manifest-path fuzz/Cargo.toml --lib -- --ignored`).
 
 ### Experimental real-checkpoint gates
@@ -1336,12 +1337,12 @@ VERUS=/path/to/verus python3 scripts/check_release.py --gate verus
 ```
 
 The `guides` gate compiles every Rust block of `README.md`, `EXPERIMENTS.md`,
-`TRAINING.md`, and `V0_2_INTERFACE.md` as a doctest of a scratch crate that
-depends on this one by path, as a downstream user would. A fragment that
-assumes a model or an input is compiled inside the context named by a hidden
-`doctest NAME` comment above it, defined by a `doctest-context NAME` comment in
-the same guide; an unknown or unused context fails the gate. CI runs it in the
-documentation job.
+`DICTIONARIES.md`, `TRAINING.md`, and `V0_2_INTERFACE.md` as a doctest of a
+scratch crate that depends on this one by path, as a downstream user would. A
+fragment that assumes a model or an input is compiled inside the context named
+by a hidden `doctest NAME` comment above it, defined by a `doctest-context NAME`
+comment in the same guide; an unknown or unused context fails the gate. CI runs
+it in the documentation job.
 
 Run from this crate or use its full script path from the repository root. Install
 tools separately; the runner does not install or update them. The reviewed tool
@@ -1963,10 +1964,11 @@ it is useful locally but is not a substitute for that final connected audit.
 ## Gates that the source runner does not substitute for
 
 - Execute bounded sanitizer fuzz campaigns for every fuzz target: configuration,
-  shard indexes, masks/positions, cache transactions, generation, experiment
-  interfaces, logits processing, chat templates, RoPE parameters, SafeTensors
-  headers, attention connectivity, and modular specs. Preserve minimized bugs
-  as ordinary regression tests; finite campaigns are not exhaustive proofs.
+  shard indexes, sparse-dictionary files, masks/positions, cache transactions,
+  generation, experiment interfaces, logits processing, chat templates, RoPE
+  parameters, SafeTensors headers, attention connectivity, and modular specs.
+  Preserve minimized bugs as ordinary regression tests; finite campaigns are
+  not exhaustive proofs.
 - Replay authenticated Qwen and FLAN official full-vector references on their
   declared backend/precision, 32 exact stable greedy decisions, cached versus
   uncached top-1, tokenization/templates, padding, and context boundaries.

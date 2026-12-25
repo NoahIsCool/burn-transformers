@@ -360,7 +360,7 @@ def guide_doctests(markdown: str) -> tuple[str, int]:
     return "\n".join(output), compiled
 
 
-GUIDES = ("README.md", "EXPERIMENTS.md", "TRAINING.md", "V0_2_INTERFACE.md")
+GUIDES = ("README.md", "EXPERIMENTS.md", "DICTIONARIES.md", "TRAINING.md", "V0_2_INTERFACE.md")
 
 
 def write_guide_doctests(crate: Path, directory: Path, offline: bool) -> dict:

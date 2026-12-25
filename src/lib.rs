@@ -44,6 +44,7 @@ pub mod attention;
 pub mod cache;
 pub mod checkpoint;
 pub mod delta_net;
+pub mod dictionary;
 pub(crate) mod division;
 pub mod error;
 pub mod experiment;

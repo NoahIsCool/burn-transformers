@@ -954,6 +954,7 @@ dependencies = [
  "burn-flex",
  "burn-std",
  "burn-store",
+ "flate2",
  "minijinja",
  "proptest",
  "safetensors 0.7.0",

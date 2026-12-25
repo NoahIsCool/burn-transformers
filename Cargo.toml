@@ -95,6 +95,9 @@ burn = { version = "=0.21.0", default-features = false }
 # dependency graph through burn); see the `flex` feature.
 burn-flex = { version = "=0.21.0", default-features = false, optional = true }
 burn-store = { version = "=0.21.0", default-features = false, features = ["burnpack", "memmap"] }
+# Checksums and compressed members of NumPy archives (Gemma Scope dictionaries);
+# already in the dependency graph through burn-core.
+flate2 = "1.1.10"
 serde = { version = "1.0.228", features = ["derive"] }
 # With `raw_value`, releases before 1.0.157 let a crafted config.json overflow the
 # stack (RUSTSEC-2026-0650), and dependents do not use this crate's lockfile.
@@ -189,6 +192,10 @@ required-features = ["std", "metal", "chat-templates"]
 [[example]]
 name = "qwen_prefix"
 required-features = ["std", "flex"]
+
+[[example]]
+name = "sparse_dictionary"
+required-features = ["std", "flex", "autodiff"]
 
 [[example]]
 name = "t5_classifier"
