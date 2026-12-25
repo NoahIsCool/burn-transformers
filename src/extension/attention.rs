@@ -11,7 +11,7 @@
 //! output of t       W_o Σ_j a_tj v_j
 //!
 //! t sees j          both are tokens of one row,  j <= t  (in a decoder),
-//!                   and  t - W < j  under a window of W tokens
+//!                   and  t - W < j  under a window of W tokens (only in a decoder)
 //! ```
 //!
 //! Here `t` and `j` count the tokens of a row without its padding, while the rotation
@@ -142,12 +142,12 @@ use plan::{Assembly, Held, Join, query_positions, rewound};
 /// the model stays as it is. This copies block `index` of a Llama-family model:
 ///
 /// ```
-/// use burn::tensor::backend::Backend;
+/// use burn::tensor::{FloatDType, backend::Backend};
 /// use transformers::{
 ///     HookedModel, Result,
 ///     extension::{AttentionLayer, ExtendedModel},
 ///     intervention::Layer,
-///     models::llama::LlamaForCausalLm,
+///     models::llama::{LlamaForCausalLm, RotaryPrecision},
 /// };
 ///
 /// fn copied<B: Backend>(model: &LlamaForCausalLm<B>, index: usize) -> Result<AttentionLayer<B>> {
@@ -157,19 +157,29 @@ use plan::{Assembly, Held, Join, query_positions, rewound};
 ///     if schedule.rotary {
 ///         copy = copy.with_rope(architecture.rope)?;
 ///     }
+///     if architecture.rotary_precision == RotaryPrecision::Float32 {
+///         copy = copy.with_rotary_dtype(FloatDType::F32);
+///     }
 ///     match schedule.sliding_window() {
 ///         Some(window) => copy.with_window(window),
 ///         None => Ok(copy),
 ///     }
 /// }
-/// # use transformers::models::llama::{LlamaFamilyConfig, LlamaVariant};
+/// # use burn::{module::Module, tensor::Tensor};
+/// # use transformers::{
+/// #     CausalLanguageModel, CausalLmInput, ForwardOptions,
+/// #     models::llama::{LlamaFamilyConfig, LlamaVariant},
+/// # };
 /// # let config = LlamaFamilyConfig {
 /// #     vocab_size: 32, hidden_size: 16, intermediate_size: 24, num_hidden_layers: 2,
 /// #     num_attention_heads: 4, num_key_value_heads: 2, head_dim: 4,
 /// #     pad_token_id: None, bos_token_id: None, eos_token_id: None,
 /// #     ..LlamaFamilyConfig::new(LlamaVariant::Llama)
 /// # };
-/// # let model = LlamaForCausalLm::<burn::backend::Flex>::init(config, &Default::default())?;
+/// # let device = Default::default();
+/// # let model = LlamaForCausalLm::<burn::backend::Flex>::init(config, &device)?.fork(&device);
+/// # let input = || CausalLmInput::new(Tensor::from_data([[3, 1, 2, 5]], &device));
+/// # let expected = model.forward(input(), &ForwardOptions::default())?.logits;
 ///
 /// let copy = copied(&model, 1)?;
 /// let mut model = ExtendedModel::new(model);
@@ -177,8 +187,18 @@ use plan::{Assembly, Held, Join, query_positions, rewound};
 /// // The copy's heads are points of the new address; those of the original are gone.
 /// let pattern = address.self_attention().pattern().info();
 /// assert!(model.activation_points()?.contains(&pattern));
+/// # let actual = model.forward(input(), &ForwardOptions::default())?.logits;
+/// # let tolerance = burn::tensor::Tolerance::absolute(1e-5);
+/// # actual.into_data().assert_approx_eq::<f32>(&expected.into_data(), tolerance);
 /// # Ok::<(), transformers::Error>(())
 /// ```
+///
+/// A checkpoint loads as an [`AutoCausalLm`](crate::models::AutoCausalLm). Take the model
+/// of the family out of it first: `let AutoCausalLm::Llama(model) = model else { … }`.
+///
+/// Copy weights that exist. Those of a loaded model do. Burn draws the random ones of a
+/// new model at their first use, so a copy made before that gets others; draw them with
+/// [`fork`](burn::module::Module::fork) or a first pass.
 ///
 /// OLMo 2 and Gemma normalize the output of an attention. The replaced computation
 /// includes that normalization, so there a layer around the copy has to add it.
@@ -222,7 +242,9 @@ impl<B: Backend> AttentionLayer<B> {
 
     /// Rotates queries and keys by the positions of their tokens.
     ///
-    /// The positions are [`LayerStep::position_ids`], those that the model uses.
+    /// The positions are [`LayerStep::position_ids`], those that the model uses. For GPT-2
+    /// and GPT-NeoX that holds over a batch with padding in front only if the input has
+    /// `position_ids`.
     ///
     /// # Errors
     ///
@@ -253,6 +275,9 @@ impl<B: Backend> AttentionLayer<B> {
     }
 
     /// Lets every token see only the latest `window` tokens, itself included.
+    ///
+    /// The window counts back from a token, so it belongs into a decoder. In an encoder,
+    /// where a token sees later ones too, every pass with it fails.
     ///
     /// # Errors
     ///
@@ -527,16 +552,16 @@ impl<B: Backend> KeyValueState<B> {
             gate,
         } = projection;
         let device = key.device();
-        let joined = Stored {
-            key: assemble(stored.map(|stored| &stored.key), key, &join),
-            value: assemble(stored.map(|stored| &stored.value), value, &join),
-        };
-
         let grid = [batch, join.width];
         let positions = int_grid(&join.key_positions(), grid, &device);
         let valid = join
             .has_gaps()
             .then(|| bool_tensor_from_values(join.occupied(), grid, &device));
+        let value = assemble(stored.map(|stored| &stored.value), value, &join);
+        let joined = Stored {
+            key: assemble(stored.map(|stored| &stored.key), key, &join),
+            value: masked_values(value, valid.as_ref()),
+        };
         let mask = if join.is_causal(window) {
             None
         } else {
@@ -577,25 +602,9 @@ impl<B: Backend> KeyValueState<B> {
 
     /// Requires that a pass continues the stored rows with projections of the same kind.
     fn check_pass(&self, projection: &AttentionProjection<B>, pass: &CachedPass) -> Result<()> {
+        check_grid(projection, [self.rows.len(), pass.slots])?;
         let (key, value) = (&projection.key, &projection.value);
-        let [key_batch, heads, key_slots, width] = key.dims();
-        let [query_batch, _, query_slots, _] = projection.query.dims();
-        let grid = [self.rows.len(), pass.slots];
-        if [query_batch, query_slots] != grid
-            || [key_batch, key_slots] != grid
-            || value.dims() != key.dims()
-        {
-            return Err(Error::shape(
-                "extension.attention.projection",
-                format!("one query, key, and value for each of {grid:?} rows and tokens"),
-                format!(
-                    "query={:?}, key={:?}, value={:?}",
-                    projection.query.dims(),
-                    key.dims(),
-                    value.dims()
-                ),
-            ));
-        }
+        let [_, heads, _, width] = key.dims();
         if let Some(stored) = &self.stored {
             let [_, stored_heads, _, stored_width] = stored.key.dims();
             let kind = |tensor: &Tensor<B, 4>| (tensor.dtype(), tensor.device());
@@ -622,6 +631,46 @@ impl<B: Backend> KeyValueState<B> {
             None => Ok(()),
         }
     }
+}
+
+/// Requires a query, a key, and a value for every slot of a pass, `[batch, slot]`.
+fn check_grid<B: Backend>(projection: &AttentionProjection<B>, grid: [usize; 2]) -> Result<()> {
+    let AttentionProjection {
+        query, key, value, ..
+    } = projection;
+    let slots = |tensor: &Tensor<B, 4>| [tensor.dims()[0], tensor.dims()[2]];
+    if slots(query) == grid && slots(key) == grid && value.dims() == key.dims() {
+        return Ok(());
+    }
+    Err(Error::shape(
+        "extension.attention.projection",
+        format!("one query, key, and value for each of {grid:?} rows and tokens"),
+        format!(
+            "query={:?}, key={:?}, value={:?}",
+            query.dims(),
+            key.dims(),
+            value.dims()
+        ),
+    ))
+}
+
+/// Sets the values `[batch, head, slot, width]` to zero in every slot without a token.
+///
+/// No query sees such a slot: its weight in every sum is zero. That is not enough when a
+/// layer computed something infinite or undefined there, because `0 · NaN` is NaN. The
+/// caches of the models follow the same rule, in [`KvBatchSegment::masked_values`].
+fn masked_values<B: Backend>(
+    value: Tensor<B, 4>,
+    valid: Option<&Tensor<B, 2, Bool>>,
+) -> Tensor<B, 4> {
+    let Some(valid) = valid else {
+        return value;
+    };
+    // `[batch, 1, slot, 1]`, added in front and moved to their places. Burn 0.21's GPU backends
+    // can read the wrong elements when a mask of one slot per row gets them there directly.
+    let empty = valid.clone().bool_not().unsqueeze::<4>();
+    let shape = value.dims();
+    value.mask_fill(empty.permute([2, 0, 3, 1]).expand(shape), 0.0)
 }
 
 /// Joins the stored slots and those of a pass, `[batch, head, slot, width]`, as planned.
@@ -728,7 +777,8 @@ pub struct AttentionCall<B: Backend> {
     /// Queries and gate of the pass, and keys and values of every token they may see.
     ///
     /// Queries are `[batch, query_head, query, head width]`, keys and values
-    /// `[batch, key_value_head, key, head width]`.
+    /// `[batch, key_value_head, key, head width]`. The values of slots without a token are
+    /// zero.
     pub projection: AttentionProjection<B>,
     /// Links to leave out besides causality, `[batch, query_head, query, key]`.
     ///
@@ -750,18 +800,19 @@ impl<B: Backend> AttentionCall<B> {
     /// The rule for which token sees which is that of the model's own blocks: padding is
     /// never seen, and a policy of a staged run replaces causality and the window.
     fn complete(
-        projection: AttentionProjection<B>,
+        mut projection: AttentionProjection<B>,
         window: Option<NonZeroUsize>,
         step: &LayerStep<'_, '_, B>,
     ) -> Result<Self> {
-        let [batch, heads, queries, _] = projection.query.dims();
-        let keys = projection.key.dims()[2];
-        let shape = [batch, heads, queries, keys];
+        let [batch, tokens] = step.grid();
+        check_grid(&projection, [batch, tokens])?;
+        let heads = projection.query.dims()[1];
+        let shape = [batch, heads, tokens, tokens];
         let device = projection.query.device();
-        let tokens = step.valid().cloned().map(TokenMask::new);
+        let valid = step.valid().cloned().map(TokenMask::new);
         let (mask, bias, causal) = if let Some(policy) = step.attention_policy() {
             let padding =
-                padding_attention_mask(None, tokens.as_ref(), batch, heads, queries, keys)?;
+                padding_attention_mask(None, valid.as_ref(), batch, heads, tokens, tokens)?;
             let bias = policy.expanded_bias(shape, &device)?;
             (
                 policy.exclusion_mask(padding, shape, &device)?,
@@ -770,21 +821,28 @@ impl<B: Backend> AttentionCall<B> {
             )
         } else {
             let causal = step.layer().stack() == Stack::Decoder;
+            if !causal && window.is_some() {
+                return Err(Error::configuration(
+                    "extension.attention.window",
+                    "a window counts back from a token, and the tokens of an encoder also see later ones; leave the window out there, or give the layer an attention policy in a staged run",
+                ));
+            }
             let rule = window.map_or(AttentionConnectivity::Global, |window| {
                 AttentionConnectivity::SlidingWindow {
                     window: window.get(),
                 }
             });
-            let mask = if rule == AttentionConnectivity::Global && tokens.is_none() {
+            let mask = if rule == AttentionConnectivity::Global && valid.is_none() {
                 // Causality alone runs in the backend's own kernel, without a plane.
                 None
             } else {
-                let geometry = MaskGeometry::new(batch, heads, queries, keys);
-                rule.exclusion_mask(causal, geometry, None, tokens.as_ref(), &device)?
+                let geometry = MaskGeometry::new(batch, heads, tokens, tokens);
+                rule.exclusion_mask(causal, geometry, None, valid.as_ref(), &device)?
             };
             let causal = causal && mask.is_none();
             (mask, None, causal)
         };
+        projection.value = masked_values(projection.value, step.valid());
         Ok(Self {
             projection,
             mask,

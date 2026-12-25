@@ -315,6 +315,8 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// A layer added with [`ExtendedModel::wrap`](crate::extension::ExtendedModel::wrap)
     /// calls this exactly once per pass, with any input of the shape it received:
     /// change the input, the result, or both, or measure an approximation against it.
+    /// It also calls this when it does not use the result. The computation reads zero at
+    /// padding, whatever `input` holds there.
     ///
     /// # Errors
     ///
@@ -341,7 +343,7 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
         let Some(original) = &mut self.original else {
             return Err(Error::intervention(
                 name(),
-                "the layer wraps no computation; add it with ExtendedModel::wrap to run the original one",
+                "the layer wraps no computation; add it with ExtendedModel::wrap, not replace or insert, if it runs the original one in every pass",
             ));
         };
         if input.dims() != self.shape {
@@ -355,7 +357,8 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
             ));
         }
         let precision = input.dtype();
-        let output = original(convert(input, self.dtype), self.hooks)?;
+        let input = clear_padding(convert(input, self.dtype), self.tokens.valid.as_ref());
+        let output = original(input, self.hooks)?;
         Ok(convert(output, precision))
     }
 
@@ -478,11 +481,17 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
         self.hooks
     }
 
-    /// Which `[batch, token]` positions of the input hold a token; `None` when all do.
+    /// Which `[batch, token]` positions of the input hold a token; `None` means that all do.
     ///
-    /// The others are padding. Their states may hold anything, and the library zeroes
-    /// the layer's result there, so only layers that combine several tokens need the
-    /// mask.
+    /// In a complete pass this is the mask that the caller gave, even if it marks every
+    /// position. In a cached pass it is `None` whenever no position is padding.
+    ///
+    /// The states of padding may hold anything, and the library zeroes the layer's result
+    /// there, so only layers that combine several tokens need the mask. Such a layer sets
+    /// padding to zero before it adds tokens up. A weight of zero is not enough for a state
+    /// like `h / |h|`, which is NaN where `h` is zero: `0 · NaN` is NaN.
+    /// [`Self::original`] and [`KeyValueState`](crate::extension::KeyValueState) take care
+    /// of that themselves.
     ///
     /// A capture of the layer's own points reads zero at padding in every model. One of
     /// the model's points does so only in the Llama family, Gemma, gpt-oss, and the
@@ -614,6 +623,12 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
             .or_else(|| caller.attention.clone())
     }
 
+    /// Returns the rows and slots of the pass, `[batch, slot]`.
+    pub(crate) const fn grid(&self) -> [usize; 2] {
+        let [batch, slots, _] = self.shape;
+        [batch, slots]
+    }
+
     /// Returns the slots of the new tokens in a cached pass, or `None` in a complete one.
     pub(crate) fn cached_pass(&self) -> Option<CachedPass> {
         let rows = self.tokens.rows.as_ref()?;
@@ -692,6 +707,24 @@ pub(crate) fn convert<B: Backend>(tensor: Tensor<B, 3>, dtype: DType) -> Tensor<
     }
 }
 
+/// Sets the `[batch, slot, channel]` states of padding to zero.
+///
+/// An attention gives padding the weight zero, which hides every finite state there.
+/// It does not hide `h / |h|` where `h` is zero: `0 · NaN` is NaN.
+fn clear_padding<B: Backend>(
+    states: Tensor<B, 3>,
+    valid: Option<&Tensor<B, 2, Bool>>,
+) -> Tensor<B, 3> {
+    let Some(valid) = valid else {
+        return states;
+    };
+    // `[batch, slot, 1]`, added in front and moved behind. Burn 0.21's GPU backends can read
+    // the wrong elements when a mask of one slot per row gets its last dimension directly.
+    let padding = valid.clone().bool_not().unsqueeze::<3>();
+    let shape = states.dims();
+    states.mask_fill(padding.permute([1, 2, 0]).expand(shape), 0.0)
+}
+
 /// Emits a layer's result, whose padding is zero and stays zero after every edit.
 fn emit_output<B: Backend>(
     hooks: &mut Hooks<'_, B>,
@@ -699,13 +732,12 @@ fn emit_output<B: Backend>(
     output: Tensor<B, 3>,
     valid: Option<Tensor<B, 2, Bool>>,
 ) -> Result<Tensor<B, 3>> {
-    let Some(valid) = valid else {
+    if valid.is_none() {
         return hooks.apply(point, output);
-    };
-    let padding = valid.bool_not().unsqueeze_dim::<3>(2).expand(output.dims());
-    let output = output.mask_fill(padding.clone(), 0.0);
+    }
+    let output = clear_padding(output, valid.as_ref());
     hooks.apply_constrained(point, output, |edited| {
-        Ok(edited.mask_fill(padding.clone(), 0.0))
+        Ok(clear_padding(edited, valid.as_ref()))
     })
 }
 
@@ -800,7 +832,7 @@ impl<'a, B: Backend> Hooks<'a, B> {
         if original.is_some() {
             return Err(Error::intervention(
                 component.to_string(),
-                "the layer that wraps this computation did not run it; add the layer with ExtendedModel::replace to leave the computation out",
+                "the layer that wraps this computation did not run it; call LayerStep::original once in every pass, also when the layer does not use the result, or add the layer with ExtendedModel::replace if it never needs the original",
             ));
         }
         Ok(output)

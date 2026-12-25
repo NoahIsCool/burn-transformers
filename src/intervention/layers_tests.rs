@@ -600,6 +600,32 @@ fn layers_see_the_tokens_of_their_stack() {
     }
 }
 
+/// A wrapped computation reads zero at padding, whatever its wrapper hands on there.
+///
+/// An attention gives padding the weight zero, which hides no undefined state: `0 · NaN`
+/// is NaN.
+#[test]
+fn a_wrapped_computation_reads_zero_at_padding() {
+    let wrapper = slot(added(0), Place::Wrapping(BLOCK.mlp()), |hidden, step| {
+        // A state of zero divided by itself is NaN.
+        step.original(hidden.clone() / hidden)
+    });
+    let tokens = padded(valid([[false, true, true]]));
+    let layers = LayerGroup::new(vec![wrapper], tokens, false);
+    let hidden = Tensor::from_data([[[0.0], [2.0], [4.0]]], &Default::default());
+    let seen = RefCell::new(Vec::new());
+    let output = Hooks::new().with_layers(layers, |hooks| {
+        hooks.run(catalog(), |hooks| {
+            hooks.around(BLOCK.mlp(), hidden, |input, _| {
+                *seen.borrow_mut() = read(input.clone());
+                Ok(input * 2.0)
+            })
+        })
+    });
+    assert_eq!(*seen.borrow(), [0.0, 1.0, 1.0]);
+    assert_eq!(read(output.unwrap()), [0.0, 2.0, 2.0]);
+}
+
 /// Padding stays zero at a layer's points, whatever the layer and the actions write there.
 #[test]
 fn padding_of_a_layer_stays_zero() {

@@ -107,6 +107,63 @@ fn a_wrapped_computation_equals_edits_of_its_input_and_output() {
     assert_equal(&gemma::tiny_model(GemmaVariant::Gemma2, 3));
 }
 
+/// Runs the computation that it wraps on the directions `h / |h|` of its input.
+#[derive(Module, Debug)]
+struct Directions<B: Backend> {
+    /// Keeps the backend; the layer has no parameters.
+    backend: core::marker::PhantomData<B>,
+}
+
+impl<B: Backend> TokenLayer for Directions<B> {
+    /// Any backend.
+    type Backend = B;
+
+    /// Divides every state by its length, which leaves nothing defined of a state of zero.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        step: &mut LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let length = hidden.clone().powi_scalar(2).sum_dim(2).sqrt();
+        step.original(hidden / length)
+    }
+}
+
+/// Undefined states that a wrapper hands on at padding reach no token.
+///
+/// The states of padding are zero, and so without a direction, where an action reads them
+/// and behind another layer.
+#[test]
+fn undefined_padding_reaches_no_token_of_a_wrapped_computation() {
+    /// Wraps every computation of the second block of `original` in turn.
+    fn check<M>(name: &str, original: &M)
+    where
+        M: HookedCausalLanguageModel<B> + StagedModel<B> + ModuleDisplay,
+    {
+        let directions = || Directions {
+            backend: core::marker::PhantomData,
+        };
+        let block = Layer::decoder(1);
+        for component in [block.attention(), block.mlp(), block.block()] {
+            let context = format!("{name}, {component}");
+            let mut model = ExtendedModel::new(original.clone());
+            model.wrap(component, directions()).unwrap();
+            assert_padding_reaches_no_token(&context, &model, |_| {});
+            assert_padding_reaches_no_token(&context, &model, |hooks| {
+                hooks.capture(component.input());
+            });
+            let mut inner = ExtendedModel::new(original.clone());
+            inner.insert(component.input(), low_rank(3)).unwrap();
+            let mut model = ExtendedModel::new(inner);
+            model.wrap(component, directions()).unwrap();
+            assert_padding_reaches_no_token(&context, &model, |_| {});
+        }
+    }
+    check("Llama", &tiny_model(LlamaVariant::Llama, 32));
+    check("OLMo 2", &tiny_model(LlamaVariant::Olmo2, 32));
+    check("Gemma 2", &gemma::tiny_model(GemmaVariant::Gemma2, 32));
+}
+
 /// Hooks carry an activation from one layer to a later one of the same pass, also with a cache.
 #[test]
 fn hooks_connect_two_layers_of_one_pass() {

@@ -661,6 +661,38 @@ fn policies_reach_added_layers_in_every_family() {
     assert_policies_reach_added_layers("gpt_neox", neox, refusal);
 }
 
+/// An encoder has no window: its tokens see later ones, from which nothing counts back.
+///
+/// A policy of a staged run takes the place of the window.
+#[test]
+fn an_attention_with_a_window_is_refused_in_an_encoder() {
+    let config = GroupedQueryAttentionConfig::new(tiny_t5().d_model, 2, 2, 4);
+    let attention = config.init(&Default::default()).unwrap();
+    let attention = AttentionLayer::<TestBackend>::new(attention);
+    let mut model = ExtendedModel::new(t5_encoder());
+    let place = Layer::encoder(0).residual_post();
+    let layer = model
+        .insert(place, attention.with_window(2).unwrap())
+        .unwrap();
+
+    let mut state = model.embed(padded_rows()).unwrap();
+    let refused = [
+        model
+            .forward_with_hooks(padded_rows(), &ForwardOptions::default(), &mut Hooks::new())
+            .map(drop),
+        model.run_layers(state.clone(), 0..1).map(drop),
+    ];
+    for refused in refused {
+        let message = refused.unwrap_err().to_string();
+        for part in ["encoder.added.0", "a window counts back"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+    let policy = AttentionPolicy::causal();
+    state.context = state.context.with_layer_attention(layer, policy);
+    model.run_layers(state, 0..1).unwrap();
+}
+
 /// An added attention sees later tokens in an encoder, but not in a decoder, and never padding.
 #[test]
 fn added_attentions_follow_the_order_of_their_stack() {
