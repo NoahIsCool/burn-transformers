@@ -47,7 +47,7 @@ mod base64;
 type Cpu = Flex<f32, i32>;
 
 /// Every fixture and the architecture that its file names.
-const CASES: [(&str, &str); 17] = [
+const CASES: [(&str, &str); 18] = [
     ("llama3", "llama"),
     ("llama-fused", "llama"),
     ("mistral-split", "llama"),
@@ -62,6 +62,7 @@ const CASES: [(&str, &str); 17] = [
     ("qwen35", "qwen35"),
     ("deepseek-v2", "deepseek2"),
     ("deepseek-v3", "deepseek2"),
+    ("deepseek-dense", "deepseek2"),
     ("nemotron-h", "nemotron_h"),
     ("nemotron-h-moe", "nemotron_h_moe"),
     ("muse-glimmer", "muse-glimmer"),

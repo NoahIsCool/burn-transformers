@@ -347,10 +347,15 @@ unless the file states more, a RoPE without scaling and a YaRN magnitude without
 | `qwen3moe` | stacked experts | – | no sliding window; normalized expert weights |
 | `gemma2`, `gemma3` | norm scales stored as `1 + w` | – | which layers are global; `query_pre_attn_scalar`: the head width, but `hidden_size / heads` in the 27B models; causal attention in `gemma2` |
 | `gpt-oss` | experts' gate and up projections separated, all expert matrices transposed, experts stacked | – | which layers are global; an unrounded YaRN range, unless the file says otherwise |
-| `deepseek2` | expansion of the key/value latent separated and its key half transposed, stacked experts | – | `mscale` equal to `mscale_all_dim`; how several groups share the experts |
+| `deepseek2` | expansion of the key/value latent separated and its key half transposed, stacked experts | `deepseek_v3` from sigmoid scores and a selection bias, else `deepseek_v2`; `attention_bias` from a stored bias | `mscale` equal to `mscale_all_dim`; how several groups share the experts |
 | `qwen35` | value heads of the delta nets renumbered, projections with the same input joined, draft blocks after the model's own | – | – |
 | `nemotron_h`, `nemotron_h_moe` | reordered queries and keys, `A_log` stored as `-exp`, stacked experts, both draft layers in one block | the kind of every block from its widths | – |
 | `muse-glimmer` | reordered queries and keys, norm scales stored as `1 + w` | `qk_scale_factor` from the constant norms of queries and keys | `post_norm_eps`; one RoPE base for all sliding layers |
+
+A `deepseek2` file with YaRN and a stored magnitude of zero is refused. DeepSeek's
+code then scales the rotary tables by a `mscale` that the converter drops, and
+llama.cpp scales the softmax, too, which no original does. In a file whose blocks
+are all dense, the entries about experts have no effect.
 
 Where the original states another value, the import computes something else, and
 nothing in the file shows it. `GgufRecord::assumed` therefore lists every assumed
