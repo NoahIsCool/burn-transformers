@@ -15,10 +15,10 @@ The condition ``base`` is the model without any, so that a difference in the mod
 itself is not taken for one of the adapters.
 
 A case may also have an adapter ``per-expert``, whose modules are the single
-matrices of every expert. Adapters that were trained with Transformers 4 have
-such names, but Transformers 5 stacks experts and cannot load them. Its
-reference is therefore the official model with the updates added to the stacked
-weights by this script.
+matrices of every expert under the names of the checkpoint. Adapters that were
+trained with Transformers 4 have such names, but Transformers 5 stacks experts and
+cannot load them. Its reference is therefore the official model with the updates
+added to the stacked weights by this script.
 
 Each folder holds the adapters as PEFT wrote them, F32 logits of every position in
 ``golden.safetensors``, and ``golden.json`` with the inputs and with the
@@ -29,12 +29,17 @@ CPU or MPS with eager or SDPA attention, as far as they exist (``UNAVAILABLE``).
 In F32 every graph must reproduce the reference (``SPREAD``). Bases that
 ``scripts/generate_tiny_goldens.py`` already provides are not stored twice.
 
-The script never contacts a model hub.
+Most cases use a release of Transformers. Those of architectures that the release
+lacks (``Case.checkout``) use a clean checkout of the source at the commit
+``CHECKOUT``, which ``--transformers-source`` names. Every run handles the cases of
+one of the two. The script never contacts a model hub.
 
 Usage::
 
-    python3 -I scripts/generate_lora_goldens.py --output tests/fixtures/lora_goldens [--case NAME ...]
-    python3 -I scripts/generate_lora_goldens.py --verify FOLDER
+    python3 -I scripts/generate_lora_goldens.py --output tests/fixtures/lora_goldens \\
+        [--transformers-source CHECKOUT_DIR] [--case NAME ...]
+    python3 -I scripts/generate_lora_goldens.py --verify FOLDER \\
+        [--transformers-source CHECKOUT_DIR] [--case NAME ...]
 
 The second form checks adapters that the Rust library wrote, one folder per case
 with ``first`` and ``second`` inside: PEFT loads them, and the logits must be those
@@ -79,6 +84,9 @@ SPREAD = {"eager": 2.5e-6, "sdpa": 1e-4}
 GOLDENS = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "lora_goldens"
 #: Tiny bases of ``generate_tiny_goldens.py``.
 TINY_GOLDENS = GOLDENS.with_name("tiny_goldens")
+#: Commit of Transformers for the architectures that release 5.2.0 lacks. The references of
+#: their real checkpoints use the same one.
+CHECKOUT = "cfa309cfa34b5497a32fd50af49aa97aac94c054"
 
 #: Dimensions of the bases that this script adds.
 SMALL: dict[str, Any] = {
@@ -114,10 +122,12 @@ class Case:
     model: tuple[str, dict[str, Any]] | None = None
     #: Seeds of the factors of the first and the second adapter.
     seeds: tuple[int, int] = (1, 2)
-    #: Half-precision dtypes in which the crate evaluates the architecture.
+    #: Half-precision dtypes that the official graphs are measured in to bound the crate.
     half: tuple[str, ...] = ("BF16", "F16")
     #: Whether to add the adapter with one module per expert.
     per_expert: bool = False
+    #: Whether the architecture needs the checkout of Transformers.
+    checkout: bool = False
 
 
 #: PyTorch's names of the dtypes that the goldens name as the crate does.
@@ -358,6 +368,93 @@ CASES: dict[str, Case] = {
         # The first adapters drawn with seeds 1 to 5 violate the limit on the spread.
         seeds=(6, 2),
     ),
+    "nemotron-h": Case(
+        purpose="Every kind of block of Nemotron-H: Mamba-2, attention, a feed-forward layer, and latent experts.",
+        model=(
+            "nemotron_h",
+            {
+                **{key: value for key, value in SMALL.items() if key != "num_hidden_layers"},
+                "layers_block_type": ["linear_attention", "moe", "full_attention", "mlp"],
+                "num_key_value_heads": 1,
+                "head_dim": 8,
+                "mamba_num_heads": 4,
+                "mamba_head_dim": 8,
+                "ssm_state_size": 3,
+                "n_groups": 2,
+                "conv_kernel": 4,
+                "expand": 2,
+                "n_routed_experts": 4,
+                "num_experts_per_tok": 2,
+                "moe_intermediate_size": 12,
+                "moe_shared_expert_intermediate_size": 14,
+                "moe_latent_size": 6,
+                "routed_scaling_factor": 2.5,
+            },
+        ),
+        first={
+            "r": 2,
+            "lora_alpha": 2,
+            "target_modules": [
+                "in_proj",
+                "out_proj",
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "o_proj",
+                "up_proj",
+                "down_proj",
+                "fc1_latent_proj",
+                "fc2_latent_proj",
+                "lm_head",
+            ],
+            "target_parameters": ["mixer.experts.up_proj", "mixer.experts.down_proj", "mixer.gate.weight"],
+        },
+        second={"r": 1, "lora_alpha": 1, "target_modules": ["in_proj", "v_proj"]},
+        # `NEMOTRON_H_ACCEPTANCE.md` does not adopt the envelope of the official graphs as a
+        # rule for this family.
+        half=(),
+        per_expert=True,
+        checkout=True,
+    ),
+    "muse-glimmer": Case(
+        purpose="Gated attention of Muse Glimmer's text model beside an image encoder that has no adapter.",
+        model=(
+            "muse_glimmer",
+            {
+                "text_config": {
+                    **SMALL,
+                    "num_hidden_layers": 4,
+                    "num_key_value_heads": 1,
+                    "head_dim": 8,
+                    "sliding_window": 4,
+                    "layer_types": [*["sliding_attention"] * 3, "full_attention"],
+                    "final_logit_softcapping": 3.0,
+                },
+                "vision_config": {
+                    "hidden_size": 8,
+                    "intermediate_size": 8,
+                    "num_attention_heads": 2,
+                    "num_hidden_layers": 1,
+                    "patch_size": 2,
+                    "pos_emb_height": 2,
+                    "pos_emb_width": 2,
+                    "max_position_embeddings": 4,
+                },
+                "out_hidden_size": 32,
+                "projector_hidden_size": 8,
+            },
+        ),
+        first={
+            "r": 2,
+            "lora_alpha": 2,
+            "target_modules": r"(.*\.language_model\.layers\.\d+\.(self_attn|mlp)\.\w+_proj|lm_head)",
+        },
+        second={"r": 1, "lora_alpha": 2, "target_modules": ["self_attn.gate_proj", "o_proj"]},
+        # The rule needs official graphs that admit each other. In BF16, SDPA on MPS deviates
+        # 1.58 times as much as the other three here, and 1.5 is allowed.
+        half=(),
+        checkout=True,
+    ),
 }
 
 
@@ -421,6 +518,9 @@ def model_class(model_type: str) -> Any:
 
     if model_type == "t5":
         return transformers.AutoModelForSeq2SeqLM
+    if model_type == "muse_glimmer":
+        # The only class with a vocabulary head; without images it is a causal model.
+        return transformers.AutoModelForImageTextToText
     return transformers.AutoModelForCausalLM
 
 
@@ -539,8 +639,34 @@ def conditions(folder: Path, base: Path, name: str, graph: tuple[str, str], dtyp
     return results
 
 
+def expert_banks(model: Any) -> list[tuple[str, list[dict[str, Any]]]]:
+    """Return every bank of stacked experts: its name in the checkpoint and its matrices.
+
+    The matrices are views of the stacked weights, one dictionary for each expert.
+    Nemotron-H has experts without gates, and Transformers renames its backbone.
+    """
+
+    banks = []
+    for path, module in model.named_modules():
+        if not path.endswith((".mlp.experts", ".mixer.experts")):
+            continue
+        experts = []
+        for expert, down in enumerate(module.down_proj):
+            if hasattr(module, "gate_up_proj"):
+                width = down.shape[1]
+                gate_up = module.gate_up_proj[expert]
+                matrices = {"gate_proj": gate_up[:width], "up_proj": gate_up[width:]}
+            else:
+                matrices = {"up_proj": module.up_proj[expert]}
+            experts.append({**matrices, "down_proj": down})
+        if path.endswith(".mixer.experts"):
+            path = path.replace("model.", "backbone.", 1)
+        banks.append((path, experts))
+    return banks
+
+
 def write_per_expert(name: str, folder: Path, base: Path) -> None:
-    """Write an adapter with the module names of Transformers 4 for every expert."""
+    """Write an adapter with the names of the checkpoint for the matrices of every expert."""
 
     import torch
     from safetensors.torch import save_file
@@ -549,16 +675,11 @@ def write_per_expert(name: str, folder: Path, base: Path) -> None:
     torch.manual_seed(3)
     rank, alpha = 2, 3
     tensors = {}
-    for path, module in model.named_modules():
-        if not path.endswith("mlp.experts"):
-            continue
-        experts, hidden, width = module.down_proj.shape
-        for expert in range(experts):
-            for matrix, output, source in [
-                ("gate_proj", width, hidden),
-                ("up_proj", width, hidden),
-                ("down_proj", hidden, width),
-            ]:
+    layers = expert_banks(model)
+    for path, experts in layers:
+        for expert, matrices in enumerate(experts):
+            for matrix, weight in matrices.items():
+                output, source = weight.shape
                 key = f"base_model.model.{path}.{expert}.{matrix}"
                 tensors[f"{key}.lora_A.weight"] = torch.randn(rank, source) * FACTOR_DEVIATION
                 tensors[f"{key}.lora_B.weight"] = torch.randn(output, rank) * FACTOR_DEVIATION
@@ -570,7 +691,8 @@ def write_per_expert(name: str, folder: Path, base: Path) -> None:
         "lora_alpha": alpha,
         "peft_type": "LORA",
         "r": rank,
-        "target_modules": r".*\.mlp\.experts\.\d+\.(gate|up|down)_proj",
+        # `mlp` or `mixer`, by which every layer names its experts.
+        "target_modules": rf".*\.{layers[0][0].split('.')[-2]}\.experts\.\d+\.(gate|up|down)_proj",
         "task_type": "CAUSAL_LM",
     }
     (folder / "adapter_config.json").write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
@@ -586,16 +708,9 @@ def with_expert_updates(model: Any, folder: Path) -> Any:
     scale = config["lora_alpha"] / config["r"]
     factors = load_file(folder / "adapter_model.safetensors")
     with torch.no_grad():
-        for path, module in model.named_modules():
-            if not path.endswith("mlp.experts"):
-                continue
-            experts, _, width = module.down_proj.shape
-            for expert in range(experts):
-                for matrix, weight in [
-                    ("gate_proj", module.gate_up_proj[expert, :width]),
-                    ("up_proj", module.gate_up_proj[expert, width:]),
-                    ("down_proj", module.down_proj[expert]),
-                ]:
+        for path, experts in expert_banks(model):
+            for expert, matrices in enumerate(experts):
+                for matrix, weight in matrices.items():
                     key = f"base_model.model.{path}.{expert}.{matrix}"
                     update = factors[f"{key}.lora_B.weight"] @ factors[f"{key}.lora_A.weight"] * scale
                     # One rounding, as when a merged checkpoint is written in half precision.
@@ -677,6 +792,7 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
             "script_sha256": script_sha256,
             "peft": peft.__version__,
             "transformers": transformers.__version__,
+            **({"transformers_commit": CHECKOUT} if case.checkout else {}),
             "torch": torch.__version__,
             "platform": f"macOS {platform.mac_ver()[0]} {platform.machine()}",
         },
@@ -710,6 +826,20 @@ def verify(folder: Path, names: list[str]) -> int:
     return failures
 
 
+def use_checkout(root: Path) -> None:
+    """Import Transformers from a clean checkout of the commit `CHECKOUT`."""
+
+    def git(*arguments: str) -> str:
+        """Return the output of a Git command in the checkout."""
+
+        command = ["git", "-C", str(root), *arguments]
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+
+    if git("rev-parse", "HEAD") != CHECKOUT or git("status", "--porcelain", "--untracked-files=no"):
+        raise SystemExit(f"{root} is not a clean checkout of {CHECKOUT}")
+    sys.path.insert(0, str(root / "src"))
+
+
 def main() -> int:
     """Parse arguments and generate or verify the requested cases."""
 
@@ -718,12 +848,25 @@ def main() -> int:
     action.add_argument("--output", type=Path, help="folder for the goldens")
     action.add_argument("--verify", type=Path, help="folder with adapters written by the Rust library")
     parser.add_argument("--case", action="append", choices=sorted(CASES))
+    parser.add_argument(
+        "--transformers-source",
+        type=Path,
+        metavar="CHECKOUT_DIR",
+        help=f"checkout of Transformers at {CHECKOUT}, for the cases of architectures that the release lacks",
+    )
     args = parser.parse_args()
+
+    checkout = args.transformers_source is not None
+    fitting = sorted(name for name, case in CASES.items() if case.checkout == checkout)
+    names = args.case or fitting
+    if others := sorted(set(names) - set(fitting)):
+        parser.error(f"{', '.join(others)}: run these cases {'without' if checkout else 'with'} --transformers-source")
+    if checkout:
+        use_checkout(args.transformers_source.resolve(strict=True))
 
     import transformers
 
     transformers.utils.logging.disable_progress_bar()
-    names = args.case or sorted(CASES)
     if args.verify is not None:
         return min(verify(args.verify, names), 1)
     script = Path(__file__).resolve()
@@ -734,6 +877,8 @@ def main() -> int:
     # per shape and then applies the first scale to later calls with other scales.
     for name in names:
         command = [sys.executable, "-I", str(script), "--output", str(args.output), "--case", name]
+        if checkout:
+            command += ["--transformers-source", str(args.transformers_source)]
         subprocess.run(command, check=True)
     return 0
 

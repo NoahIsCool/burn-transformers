@@ -3,8 +3,9 @@
 //! Every fixture under `tests/fixtures/lora_goldens/<case>` holds two adapters that PEFT
 //! wrote, the F32 logits that it computes with them on Transformers 5.2.0 and PyTorch
 //! 2.10.0 (eager attention, CPU, deterministic), and how far the other official
-//! evaluations are from those. `scripts/generate_lora_goldens.py` made them, and its
-//! `CASES` say what each one covers. Five cases use base models of
+//! evaluations are from those. Nemotron-H and Muse Glimmer, which that release lacks, use
+//! Transformers at commit `cfa309cfa34b` instead. `scripts/generate_lora_goldens.py` made
+//! the fixtures, and its `CASES` say what each one covers. Five cases use base models of
 //! `tests/fixtures/tiny_goldens`; the others bring their own.
 //!
 //! Base models and adapters pass through the crate's strict loaders. At every token of
@@ -14,8 +15,8 @@
 //! 2. the first adapter, for automatic causal models also with a cache;
 //! 3. both adapters at once, and a batch whose rows use different ones;
 //! 4. the first adapter merged into the weights;
-//! 5. for sparse experts, an adapter with one module per expert, as Transformers 4 names
-//!    them.
+//! 5. for sparse experts, an adapter with one module per expert, as the checkpoints of
+//!    these models and Transformers 4 name them.
 //!
 //! Strength zero and an undone merge must give the base model bit for bit.
 //!
@@ -29,8 +30,12 @@
 //! for every row, the largest and the mean absolute deviation from the F32 reference may
 //! exceed those of the official graphs in the same dtype by the slack of that dtype only.
 //! The slacks come from official evaluations of real checkpoints. A test checks that they
-//! also admit each official graph of these tiny models beside the others. The crate
-//! refuses Gemma 3 in F16, so that case has no F16 test.
+//! also admit each official graph of these tiny models beside the others.
+//!
+//! Three cases have fewer tests. The crate refuses Gemma 3 in F16. The rule does not hold
+//! for Nemotron-H, where `NEMOTRON_H_ACCEPTANCE.md` does not adopt it, nor for the tiny Muse
+//! Glimmer model, whose official graphs do not admit each other: in BF16 one of them
+//! deviates 1.58 times as much as the others. These two are compared in F32 only.
 //!
 //! The rule expects four graphs. Transformers has only eager attention for gpt-oss and
 //! T5, and on MPS also for DeepSeek-V2. The graphs that remain round almost alike, so
@@ -500,8 +505,10 @@ fn check_half(name: &str, dtype: TensorDType) {
 }
 
 /// Declares one test per case and dtype, and the list of all cases.
+///
+/// Every case runs in F32. Those that name BF16, or BF16 and F16, also run in them.
 macro_rules! cases {
-    ($($test:ident: $name:literal $(, $f16:ident)?;)+) => {
+    ($($test:ident: $name:literal $(, $bf16:ident $(, $f16:ident)?)?;)+) => {
         /// Names of the tested fixtures.
         const CASES: &[&str] = &[$($name),+];
 
@@ -518,43 +525,45 @@ macro_rules! cases {
 
         /// BF16 logits against the envelope of the official evaluations.
         mod brain {
-            $(
+            $($(
                 /// The adapters of one fixture round as PEFT's do in BF16.
                 #[test]
                 fn $test() {
-                    super::check_half($name, super::TensorDType::BF16);
+                    super::check_half($name, super::TensorDType::$bf16);
                 }
-            )+
+            )?)+
         }
 
         /// F16 logits against the envelope of the official evaluations.
         mod half {
-            $($(
+            $($($(
                 /// The adapters of one fixture round as PEFT's do in F16.
                 #[test]
                 fn $test() {
                     super::check_half($name, super::TensorDType::$f16);
                 }
-            )?)+
+            )?)?)+
         }
     };
 }
 
 cases! {
-    deepseek_v2: "deepseek-v2", F16;
-    gemma2: "gemma2", F16;
-    gemma3: "gemma3-text";
-    gpt_neox: "gpt-neox", F16;
-    gpt_oss: "gpt-oss", F16;
-    gpt2: "gpt2", F16;
-    llama3: "llama3", F16;
-    qwen3: "qwen3", F16;
-    qwen3_5: "qwen3-5", F16;
-    qwen3_moe: "qwen3-moe", F16;
-    t5: "t5", F16;
+    deepseek_v2: "deepseek-v2", BF16, F16;
+    gemma2: "gemma2", BF16, F16;
+    gemma3: "gemma3-text", BF16;
+    gpt_neox: "gpt-neox", BF16, F16;
+    gpt_oss: "gpt-oss", BF16, F16;
+    gpt2: "gpt2", BF16, F16;
+    llama3: "llama3", BF16, F16;
+    muse_glimmer: "muse-glimmer";
+    nemotron_h: "nemotron-h";
+    qwen3: "qwen3", BF16, F16;
+    qwen3_5: "qwen3-5", BF16, F16;
+    qwen3_moe: "qwen3-moe", BF16, F16;
+    t5: "t5", BF16, F16;
 }
 
-/// Every fixture is tested, also in F16 if it has official graphs in that dtype.
+/// Every fixture is tested, in half precision if it has official graphs in that dtype.
 #[test]
 fn every_fixture_is_a_case() {
     let mut folders: Vec<String> = fs::read_dir(fixtures())
@@ -567,10 +576,10 @@ fn every_fixture_is_a_case() {
         let golden = Case::read(name).golden;
         let dtypes = golden["deviations"].as_object().expect("graphs");
         let dtypes: Vec<&str> = dtypes.keys().map(String::as_str).collect();
-        let expected: &[&str] = if *name == "gemma3-text" {
-            &["BF16", "F32"]
-        } else {
-            &["BF16", "F16", "F32"]
+        let expected: &[&str] = match *name {
+            "gemma3-text" => &["BF16", "F32"],
+            "muse-glimmer" | "nemotron-h" => &["F32"],
+            _ => &["BF16", "F16", "F32"],
         };
         assert_eq!(dtypes, expected, "{name}");
     }
