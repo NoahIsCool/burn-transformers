@@ -139,7 +139,7 @@ fn checkpoint_planning_errors_convert_with_question_mark() {
     assert!(
         error
             .to_string()
-            .starts_with("checkpoint error: no SafeTensors checkpoint found")
+            .starts_with("checkpoint error: no SafeTensors or GGUF checkpoint found")
     );
 }
 

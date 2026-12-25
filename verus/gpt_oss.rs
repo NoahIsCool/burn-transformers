@@ -44,8 +44,11 @@
 //! - `table_index` returns `16 · scale + code mod 16`, below the 4096-entry
 //!   decode table, and `table_coordinates` inverts it on `0..4096`
 //!   (`code < 16` and `16 · scale + code == index`), so the two are a
-//!   bijection between table entries and `(scale, code)` pairs and filling
-//!   the table in index order visits every pair exactly once.
+//!   bijection between table entries and `(scale, code)` pairs.
+//!   `encoded_table` fills the 4096 entries in that order: entry
+//!   `16 · scale + code` is an answer of the caller's encoder to the exact value
+//!   `value_bits(scale, code)`. `Mxfp4Table::get` reads the entry of its pair in
+//!   bounds.
 //! - `decode_partition` splits the `E · G` decode units (one per expert and
 //!   block group) over threads for a `W`-byte target scalar: the thread
 //!   count is exactly 1 below `PARALLEL_MIN_VALUES` (`2^20`) decoded values
@@ -70,8 +73,44 @@
 //!   `lemma_value_slots_injective` proves that distinct `(column, row)` pairs
 //!   occupy distinct elements `column · R + row`, so every unit element is
 //!   written exactly once.
+//! - `payload_matches` accepts the block, scale, and output lengths exactly
+//!   when they are `16 · E · R · G`, `E · R · G`, and `E · R · 32 G · W`, a
+//!   product beyond `usize` being a mismatch.
+//! - `decode_unit`, the table-lookup kernel, leaves element `column · R + row`
+//!   of its unit holding the table entry of the row's scale and the column's
+//!   nibble, for all `32 · R` elements (`is_decoded`): `write_value` changes
+//!   exactly the `W` bytes of one slot (`is_written`), and
+//!   `lemma_two_columns_decoded` keeps every element decoded earlier.
+//! - `decode_units`, the loop that one thread runs, decodes the consecutive
+//!   units whose outputs fill its slice, each into its own `unit_bytes` bytes
+//!   (`holds_units`). `lemma_chunk_has_whole_units` shows that every chunk of the
+//!   partition meets its requirements, and
+//!   `lemma_decoded_chunks_hold_every_unit` that chunks decoded from their own
+//!   first units hold every unit. `lemma_decoded_units_form_the_tensor`
+//!   assembles the units: the value of `(e, c, r)` lies at
+//!   `transposed_offset(e, c, r)` and is the table entry of its own block's
+//!   scale and its own code.
 //!
-//! It also verifies `src/models/gpt_oss/plan.rs`:
+//! It also verifies `src/models/gpt_oss/architecture/rules.rs`, which decides
+//! what a serialized configuration means and which of its faults is reported:
+//!
+//! - `layer_windows` returns a schedule exactly when `layer_types` lists one
+//!   known kind per layer, the window is not zero, and every sliding layer has
+//!   a window; each sliding layer then gets that one positive window and every
+//!   other layer none. A wrong length is reported before a zero window, and
+//!   both before the first layer that cannot be served, with its own fault;
+//! - `bounded_default_schedule` is the default schedule for every supported
+//!   depth and empty beyond it, so an absurd layer count allocates nothing;
+//!   with any positive window it is always accepted
+//!   (`lemma_default_schedule_is_served`);
+//! - `lemma_cache_keeps_every_window` joins `layer_windows` with
+//!   `ring_assignment`: a layer in the cache's ring has exactly the ring's
+//!   window, and a layer in full storage is global or has a window of at least
+//!   the capacity, so no cached key is lost or shown beyond its window;
+//! - `unsupported_setting` is the first setting that differs from what the
+//!   reference hard-codes;
+//!
+//! and `src/models/gpt_oss/plan.rs`:
 //!
 //! - `default_layer_slides` equals the reference's default schedule
 //!   `bool((l + 1) % 2)` without overflow, and `default_schedule` applies it
@@ -112,10 +151,10 @@
 //!   loader's split equals the reference's `gate_up[e, :, ::2]` and
 //!   `gate_up[e, :, 1::2]` byte for byte.
 //!
-//! Not proved here, and ordinary Rust: the byte copies of the table-lookup
-//! kernel (`decode_unit` and `Mxfp4Table`), the scoped threads of
-//! `decode_transposed` that run the verified partition, and the dtype
-//! encoders that round each exact binary64 value. They are covered by
+//! Not proved here, and ordinary Rust: `decode_transposed`, which cuts the
+//! output with `chunks_mut` and passes chunk `c` to `decode_units` with first
+//! unit `c · k`, on the caller's thread or on scoped ones; and what the dtype
+//! encoders answer to an exact binary64 value. They are covered by
 //! `src/checkpoint/mxfp4_tests.rs`, which checks every `(scale, code)` pair
 //! and a seeded multi-expert tensor bit for bit against Transformers (and,
 //! in an opt-in ignored test, the pinned checkpoint's expert tensors). The
@@ -140,13 +179,20 @@ pub mod mxfp4;
 #[path = "../src/models/shared/decoder_plan.rs"]
 pub mod shared_decoder_plan;
 
-/// Mirrors the crate paths `crate::models::shared::*` used by the family plan.
+/// Mirrors the crate paths `crate::models::*` used by the included files.
 pub mod models {
     /// Model-independent family glue.
     pub mod shared {
         pub use crate::shared_decoder_plan as decoder_plan;
     }
+    /// The gpt-oss family.
+    pub mod gpt_oss {
+        pub use crate::plan;
+    }
 }
 
 #[path = "../src/models/gpt_oss/plan.rs"]
 pub mod plan;
+
+#[path = "../src/models/gpt_oss/architecture/rules.rs"]
+pub mod rules;

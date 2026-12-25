@@ -6,6 +6,7 @@ use burn::tensor::{Tensor, backend::Backend};
 
 use super::{
     Axis, PointInfo, Site, SourceAxes,
+    block::{CoverFault, covered_columns},
     capture::{Finished, JoinPlan, Recording, Saved},
     selection::{ResolvedSlice, first_ill_formed_slice, resolve_slice},
     sequence::Sequence,
@@ -44,6 +45,20 @@ pub(super) enum Action<'a, B: Backend> {
         /// Rank-erased observer invoked in registration order.
         Observer<'a, B>,
     ),
+}
+
+impl<B: Backend> Action<'_, B> {
+    /// Whether later computation can depend on the action.
+    ///
+    /// A capture in the gradient graph counts, because the gradient reaches it
+    /// through everything that is computed from the activation.
+    pub(super) const fn changes_activation(&self) -> bool {
+        match self {
+            Self::Edit(_) | Self::Replace(_) => true,
+            Self::Capture { detach, .. } => !*detach,
+            Self::Observe(_) => false,
+        }
+    }
 }
 
 /// What a capture holds between and during scopes.
@@ -108,12 +123,8 @@ pub(super) struct Entry<'a, B: Backend> {
     pub(super) keys: Range<usize>,
     /// Capture, observer, or edit to perform when the selected point is reached.
     pub(super) action: Action<'a, B>,
-    /// Whether the executing pass computes selected elements, so that it must emit the point.
-    pub(super) expected: bool,
-    /// Whether the executing pass has emitted the point.
-    pub(super) visited: bool,
-    /// Whether any pass of the current scope has emitted the point.
-    pub(super) seen: bool,
+    /// Whether it runs after all other actions at the point; see [`Selection::settled`](super::Selection::settled).
+    pub(super) settled: bool,
     /// Whether any pass of the current scope has told the point's shape, which must hold the selection.
     pub(super) described: bool,
 }
@@ -153,9 +164,7 @@ impl<'a, B: Backend> Entry<'a, B> {
             columns: 0..OPEN_END,
             keys: 0..OPEN_END,
             action,
-            expected: false,
-            visited: false,
-            seen: false,
+            settled: false,
             described: false,
         }
     }
@@ -206,45 +215,40 @@ impl<'a, B: Backend> Entry<'a, B> {
         let Some(sequence) = sequence else {
             return Ok(());
         };
-        let axes = [(self.token, &self.columns), (self.key, &self.keys)];
-        for (dimension, range) in axes {
-            if let Some(dimension) = dimension
-                && !is_plannable(range, sequence.limit())
-            {
-                return Err(self.misplaced(
-                    dimension,
-                    range,
-                    format!(
-                        "lies beyond the {} columns this sequence can reach",
-                        sequence.limit()
-                    ),
-                ));
-            }
+        let (start, limit) = (sequence.start(), sequence.limit());
+        let beyond = format!("lies beyond the {limit} columns this sequence can reach");
+        if let Some(dimension) = self.token {
+            let donor = matches!(self.action, Action::Replace(_));
+            self.columns = match covered_columns(tokens.as_ref(), start, limit, donor) {
+                Ok(columns) => columns,
+                Err(CoverFault::Beyond) => {
+                    return Err(self.misplaced(dimension, &self.columns, beyond));
+                }
+                Err(CoverFault::Cached) => {
+                    return Err(self.misplaced(
+                        dimension,
+                        &self.columns,
+                        format!(
+                            "starts among the {start} columns that were cached before the first hooked pass; their activations are not computed again"
+                        ),
+                    ));
+                }
+                Err(CoverFault::Unplaced) => {
+                    return Err(Error::configuration(
+                        &self.point.name,
+                        format!(
+                            "{start} columns were cached before the first hooked pass, so the replacement must say which tokens it covers; select them, as in tokens({start}..)"
+                        ),
+                    ));
+                }
+            };
         }
-        let start = sequence.start();
-        if let Some(dimension) = self.token
-            && self.columns.start < start
-        {
-            if tokens.is_some() {
-                return Err(self.misplaced(
-                    dimension,
-                    &self.columns,
-                    format!(
-                        "starts among the {start} columns that were cached before the first hooked pass; their activations are not computed again"
-                    ),
-                ));
+        match self.key {
+            Some(dimension) if !is_plannable(&self.keys, limit) => {
+                Err(self.misplaced(dimension, &self.keys, beyond))
             }
-            if matches!(self.action, Action::Replace(_)) {
-                return Err(Error::configuration(
-                    &self.point.name,
-                    format!(
-                        "{start} columns were cached before the first hooked pass, so the replacement must say which tokens it covers; select them, as in tokens({start}..)"
-                    ),
-                ));
-            }
-            self.columns.start = start;
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Reports a selection that the planned sequence cannot serve.
@@ -279,9 +283,6 @@ impl<'a, B: Backend> Entry<'a, B> {
 
     /// Releases captured tensors and resets the accounting of the previous scope.
     pub(super) fn release(&mut self) {
-        self.expected = false;
-        self.visited = false;
-        self.seen = false;
         self.described = false;
         if let Action::Capture { state, .. } = &mut self.action {
             *state = CaptureState::Empty;

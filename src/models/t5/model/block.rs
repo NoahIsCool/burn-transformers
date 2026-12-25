@@ -42,11 +42,16 @@ use crate::{
     Error, Result,
     architecture::TokenMask,
     attention::{AttentionOutputGate, AttentionProjection, GroupedQueryAttention},
+    experiment::bounds::broadcasts_to,
     intervention::{Hooks, Layer, Stack},
     layout, operations,
 };
 
 use super::{T5Block, T5LayerCrossAttention, T5LayerFeedForward, T5LayerSelfAttention, T5Stack};
+use topology::{BlockFault, block_fault};
+
+/// Verified agreement between a block's sublayers and its inputs.
+mod topology;
 
 /// Largest finite F16 value, `(2 - 2^-10) * 2^15`.
 const F16_MAX: f64 = 65_504.0;
@@ -213,11 +218,7 @@ fn expand_exclusions<B: Backend>(
     excluded
         .map(|plane| {
             let dims = plane.dims();
-            if dims
-                .iter()
-                .zip(shape)
-                .all(|(&actual, expected)| actual == expected || actual == 1)
-            {
+            if broadcasts_to(&dims, &shape) {
                 Ok(if dims == shape {
                     plane
                 } else {
@@ -411,30 +412,27 @@ impl<B: Backend> T5Block<B> {
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        match (
+        let fault = block_fault(
             cross_attention.is_some(),
             self.cross_attention.is_some(),
             self.self_attention.causal,
-        ) {
-            (false, false, false) | (true, true, true) => {}
-            (true, false, _) => {
-                return Err(Error::configuration(
+        );
+        if let Some(fault) = fault {
+            let (field, message) = match fault {
+                BlockFault::NoCrossAttention => (
                     "t5.decoder.cross_attention",
                     "decoder block has no encoder-decoder attention module",
-                ));
-            }
-            (true, true, false) => {
-                return Err(Error::configuration(
+                ),
+                BlockFault::Bidirectional => (
                     "t5.decoder.block",
                     "decoder block was initialized with bidirectional self-attention",
-                ));
-            }
-            (false, _, _) => {
-                return Err(Error::configuration(
+                ),
+                BlockFault::DecoderSublayers => (
                     "t5.encoder.block",
                     "encoder block was initialized with decoder sublayers",
-                ));
-            }
+                ),
+            };
+            return Err(Error::configuration(field, message));
         }
         let hidden = hooks.apply(layer.residual_pre(), hidden)?;
         let mut hidden = clamp_f16_residual(self.self_attention.forward_with(

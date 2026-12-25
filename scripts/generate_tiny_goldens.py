@@ -5,7 +5,7 @@ Each case instantiates one Hugging Face Transformers architecture with a tiny
 configuration chosen to exercise that family's distinctive mechanisms (RoPE
 scaling variants, attention bias, Q/K normalization, sliding windows, NoPE
 layers, soft-capping, sandwich norms, attention sinks, mixture-of-experts
-routing, post-normalization). Weights are drawn from a seeded distribution that
+routing, latent attention, post-normalization). Weights are drawn from a seeded distribution that
 is wider than the library default so logits are informative, then saved with
 ``save_pretrained`` as F32 SafeTensors next to ``golden.json``.
 
@@ -28,11 +28,15 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import inspect
 import json
 import os
+import textwrap
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 # Keep the reference deterministic and local before importing ML packages.
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -65,6 +69,24 @@ COMMON: dict[str, Any] = {
     "bos_token_id": 1,
     "eos_token_id": 2,
     "tie_word_embeddings": False,
+}
+
+#: Settings of latent attention and routed experts shared by the DeepSeek-V3 cases.
+#:
+#: The epsilon differs from the constant ``1e-6`` that the reference gives to the
+#: norms of latent queries and keys whatever the configuration says.
+DEEPSEEK_V3: dict[str, Any] = {
+    "num_key_value_heads": 4,
+    "kv_lora_rank": 12,
+    "qk_rope_head_dim": 8,
+    "qk_nope_head_dim": 6,
+    "v_head_dim": 10,
+    "moe_intermediate_size": 16,
+    "first_k_dense_replace": 1,
+    "n_shared_experts": 1,
+    "norm_topk_prob": True,
+    "routed_scaling_factor": 2.5,
+    "rms_norm_eps": 1e-3,
 }
 
 #: Case name -> (Transformers model type, configuration overrides, purpose).
@@ -161,7 +183,68 @@ CASES: dict[str, tuple[str, dict[str, Any], str]] = {
         {},
         "OLMo 2: post-sublayer RMSNorm and full-width Q/K RMSNorm.",
     ),
+    "deepseek-v3": (
+        "deepseek_v3",
+        DEEPSEEK_V3
+        | {
+            "q_lora_rank": 20,
+            "n_routed_experts": 8,
+            "n_group": 4,
+            "topk_group": 2,
+            "num_experts_per_tok": 3,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 10000.0,
+                "factor": 4.0,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+                "original_max_position_embeddings": 16,
+            },
+        },
+        "DeepSeek-V3: latent queries, keys, and values, YaRN with a softmax scale, biased sigmoid experts in groups.",
+    ),
+    "deepseek-v3-pruned": (
+        "deepseek_v3",
+        DEEPSEEK_V3
+        | {
+            "q_lora_rank": None,
+            "n_routed_experts": 16,
+            "n_group": 4,
+            "topk_group": 2,
+            "num_experts_per_tok": 4,
+        },
+        "DeepSeek-V3 whose corrected scores are mostly negative, so that a wrong score of pruned experts selects them.",
+    ),
+    "moonlight": (
+        "deepseek_v3",
+        DEEPSEEK_V3
+        | {
+            "q_lora_rank": None,
+            "n_shared_experts": 2,
+            "n_routed_experts": 8,
+            "n_group": 1,
+            "topk_group": 1,
+            "num_experts_per_tok": 6,
+            "routed_scaling_factor": 2.446,
+        },
+        "Moonlight: DeepSeek-V3 with direct queries, plain RoPE, two shared experts, and one group of experts.",
+    ),
 }
+
+#: Case name -> mean and standard deviation of the experts' correction biases.
+#:
+#: The sigmoid scores lie near one half. The second case therefore has few
+#: eligible experts with a score above zero.
+CORRECTION_BIASES: dict[str, tuple[float, float]] = {
+    "deepseek-v3": (0.0, 0.2),
+    "deepseek-v3-pruned": (-0.6, 0.2),
+    "moonlight": (0.0, 0.2),
+}
+
+#: Cases whose pruned experts score minus infinity, see :func:`pruned_with_negative_infinity`.
+NEGATIVE_INFINITY = {"deepseek-v3-pruned"}
 
 
 def file_sha256(path: Path) -> str:
@@ -193,12 +276,37 @@ def golden_inputs(torch: Any) -> tuple[Any, Any, Any]:
     return ids, mask, positions
 
 
-def initialize(model: Any, model_type: str, torch: Any) -> None:
+def pruned_with_negative_infinity() -> Any:
+    """Give the experts of pruned groups the score that DeepSeek's own code gives them.
+
+    ``modeling_deepseek.py`` of ``deepseek-ai/DeepSeek-V3`` (line 457 at revision
+    ``e815299b0bcbac849fa540c768ef21845365c9eb``) sets it to minus infinity.
+    Transformers 5.2.0 sets it to zero, so it prefers a pruned expert to an
+    eligible one with a negative score. The returned context replaces this one
+    constant in the installed module and restores it at the end.
+    """
+
+    from transformers.models.deepseek_v3 import modeling_deepseek_v3 as module
+
+    source = textwrap.dedent(inspect.getsource(module.DeepseekV3MoE.route_tokens_to_experts))
+    changed = source.replace("(~score_mask.bool(), 0.0)", "(~score_mask.bool(), -torch.inf)")
+    if source == changed:
+        raise RuntimeError("the installed Transformers no longer scores pruned experts with zero")
+    namespace = dict(vars(module))
+    exec(changed, namespace)
+    return mock.patch.object(
+        module.DeepseekV3MoE, "route_tokens_to_experts", namespace["route_tokens_to_experts"]
+    )
+
+
+def initialize(model: Any, case: str, model_type: str, torch: Any) -> None:
     """Draw informative seeded weights.
 
     Matrices use N(0, 0.08^2) and biases N(0, 0.02^2). Normalization weights
     are centered at the module's identity: zero for Gemma's ``1 + w``
     parameterization and one elsewhere. gpt-oss sink logits use N(0, 0.5^2).
+    The correction biases of experts, which are buffers, use
+    ``CORRECTION_BIASES``.
     """
 
     torch.manual_seed(0)
@@ -215,6 +323,9 @@ def initialize(model: Any, model_type: str, torch: Any) -> None:
                 parameter.normal_(0.0, 0.02)
             else:
                 parameter.normal_(0.0, 0.08)
+        for name, buffer in model.named_buffers():
+            if name.endswith("e_score_correction_bias"):
+                buffer.normal_(*CORRECTION_BIASES[case])
 
 
 def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]:
@@ -232,17 +343,13 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
     config._attn_implementation = "eager"
     model = transformers.AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
     model.eval()
-    initialize(model, model_type, torch)
+    initialize(model, name, model_type, torch)
 
     ids, mask, positions = golden_inputs(torch)
-    with torch.no_grad():
-        output_full = model(
-            input_ids=ids,
-            attention_mask=mask,
-            position_ids=positions,
-            output_hidden_states=True,
-            use_cache=False,
-        )
+    pruning = pruned_with_negative_infinity() if name in NEGATIVE_INFINITY else contextlib.nullcontext()
+    inputs = {"input_ids": ids, "attention_mask": mask, "position_ids": positions, "use_cache": False}
+    with torch.no_grad(), pruning:
+        output_full = model(**inputs, output_hidden_states=True)
         prompt = ids[:1, :GREEDY_PROMPT]
         greedy = model.generate(
             input_ids=prompt,
@@ -253,6 +360,13 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
             pad_token_id=0,
             eos_token_id=None,
         )
+
+    if name in NEGATIVE_INFINITY:
+        # The case must tell the two scores of pruned experts apart.
+        with torch.no_grad():
+            moved = (model(**inputs).logits - output_full.logits).abs().max().item()
+        if moved < 0.1:
+            raise RuntimeError(f"{name}: a score of zero moves the logits by only {moved}")
 
     directory = output / name
     directory.mkdir(parents=True, exist_ok=True)

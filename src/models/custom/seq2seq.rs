@@ -23,28 +23,30 @@ use burn::{
 use crate::{
     ArchitectureConfig, CausalLmInput, DecodeInput, EncoderOutput, Error, ForwardOptions, Result,
     Seq2SeqInput, Seq2SeqLanguageModel, Seq2SeqOutput,
-    architecture::{HookedModel, Seq2SeqSpec, StagedModel},
-    attention::AttentionPrecisionMode,
+    architecture::{ComponentNorms, HookedModel, ModelWeights, Seq2SeqSpec, StagedModel},
+    attention::{AttentionPrecisionMode, AttentionWeights},
     cache::CacheConfig,
     experiment::{EncoderContext, HiddenState},
+    feed_forward::MlpWeights,
     initialization::InitPolicy,
-    intervention::{Hooks, Layer, PointInfo, Stack},
+    intervention::{AttentionPoints, Component, Hooks, Layer, PointInfo, Stack},
+    moe::ExpertsRef,
+    normalization::NormRef,
     projection::Projection,
+    readout::{Readout, VocabularyHead},
 };
 
-use crate::models::shared::{
-    check_nonempty_mask, ensure_grid, ensure_same_device, scaling::soft_cap,
-};
+use crate::models::shared::{check_nonempty_mask, ensure_grid, ensure_same_device, weights::block};
 
 use super::{
     common::{
         BackboneOutput, causal_output, embed_tokens, embedded_state, has_moe, router_diagnostics,
-        select_hidden, tied_projection, validate_and_resolve_input,
+        scale_embeddings, select_hidden, validate_and_resolve_input,
         validate_and_resolve_input_with, validate_forward_options, validate_stack_execution,
         validate_staged_positions,
     },
-    layer::ModularLayer,
-    norm::ModularNorm,
+    layer::{ModularLayer, stack_components, stack_points},
+    norm::{ModularNorm, final_points, normalize_final},
     pass::StackPass,
     state::{ModularDecodeState, StatePurpose},
 };
@@ -149,10 +151,10 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
 
     /// Selects numerical execution for conventional encoder, decoder, and cross-attention branches.
     ///
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`] enables score and probability
-    /// capture/edit points, listed by [`Self::activation_points`]. This reference path
-    /// materializes attention matrices with quadratic sequence memory cost; select
-    /// it explicitly for experiments that need those points. Initialization keeps
+    /// [`AttentionPrecisionMode::EagerFp32Softmax`] always forms the attention matrices and
+    /// normalizes them in F32, which costs memory quadratic in the sequence. Hooks do not
+    /// need it: in every mode an attention forms its scores and pattern when an action asks
+    /// for them. Initialization keeps
     /// [`AttentionPrecisionMode::BackendDefault`]. Any decoder DeltaNet or Mamba-2
     /// mixers retain their recurrent computation; their cross-attention uses the chosen mode.
     /// MLA self-attention retains its explicit eager graph.
@@ -176,10 +178,11 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
 
     /// Lists executable activation points from both independently identified stacks.
     ///
-    /// Dense MLP pre/activation points expose the gate before/after its nonlinearity,
-    /// before multiplying by the content projection. MoE exposes only MLP input/output.
-    /// Cross-attention points belong to decoder layers and surround the source-reading
-    /// branch. All residual points use `[batch, token, hidden]` axes.
+    /// Dense MLPs expose both factors of their neurons and the neurons themselves. MoE exposes
+    /// its router and every selected expert instead, and a recurrent mixer its recurrence
+    /// ([`Layer::recurrence`]). Cross-attention points belong to decoder layers and surround
+    /// the source-reading branch. All residual points use `[batch, token, hidden]` axes. See
+    /// [`ModularLayer::activation_points`].
     pub fn activation_points(&self) -> Vec<PointInfo> {
         let mut points = self.encoder_activation_points();
         points.extend(self.decoder_activation_points());
@@ -188,12 +191,14 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
 
     /// Lists only points visited by [`Self::encode_with_hooks`].
     pub fn encoder_activation_points(&self) -> Vec<PointInfo> {
-        stack_points(&self.encoder_layers, Stack::Encoder)
+        let width = self.spec.encoder.hidden_size;
+        stack_points(&self.encoder_layers, width, Stack::Encoder)
     }
 
     /// Lists only points visited by the decoder half of [`Self::forward_with_hooks`].
     fn decoder_activation_points(&self) -> Vec<PointInfo> {
-        stack_points(&self.decoder_layers, Stack::Decoder)
+        let width = self.spec.decoder.hidden_size;
+        stack_points(&self.decoder_layers, width, Stack::Decoder)
     }
 
     /// Borrows independently executable source blocks.
@@ -270,11 +275,12 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
         encoder: Option<EncoderContext<B>>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![stack.embedding().info()], |hooks| {
-            let (spec, embeddings) = match stack {
-                Stack::Encoder => (&self.spec.encoder, &self.encoder_embed_tokens),
-                Stack::Decoder => (&self.spec.decoder, &self.decoder_embed_tokens),
-            };
+        let (spec, embeddings) = match stack {
+            Stack::Encoder => (&self.spec.encoder, &self.encoder_embed_tokens),
+            Stack::Decoder => (&self.spec.decoder, &self.decoder_embed_tokens),
+        };
+        let points = vec![stack.embedding().with_channels(spec.hidden_size)];
+        hooks.run(points, |hooks| {
             let (positions, evaluated_context) = validate_and_resolve_input(
                 &input,
                 spec.vocabulary_size,
@@ -490,19 +496,14 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
         stack: Stack,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![stack.final_norm().info()], |hooks| {
-            let norm = match stack {
-                Stack::Encoder => &self.encoder_final_norm,
-                Stack::Decoder => &self.decoder_final_norm,
-            };
+        let (norm, spec) = match stack {
+            Stack::Encoder => (&self.encoder_final_norm, &self.spec.encoder),
+            Stack::Decoder => (&self.decoder_final_norm, &self.spec.decoder),
+        };
+        hooks.run(final_points(stack, spec.hidden_size), |hooks| {
             self.validate_execution_state(&state, stack)?;
-            if state.normalized {
-                return Err(Error::configuration(
-                    "custom.seq2seq.normalize",
-                    "final normalization has already been applied",
-                ));
-            }
-            state.hidden = hooks.apply(stack.final_norm(), norm.forward(state.hidden))?;
+            state.ensure_raw("custom.seq2seq.normalize")?;
+            state.hidden = normalize_final(norm, state.hidden, stack, hooks)?;
             state.normalized = true;
             Ok(state)
         })
@@ -582,10 +583,7 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
                 hidden_states.push(hidden.clone());
             }
         }
-        hidden = hooks.apply(
-            Stack::Encoder.final_norm(),
-            self.encoder_final_norm.forward(hidden),
-        )?;
+        hidden = normalize_final(&self.encoder_final_norm, hidden, Stack::Encoder, hooks)?;
         if options.hidden_states {
             hidden_states.push(hidden.clone());
         }
@@ -677,10 +675,7 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
                 hidden_states.push(hidden.clone());
             }
         }
-        hidden = hooks.apply(
-            Stack::Decoder.final_norm(),
-            self.decoder_final_norm.forward(hidden),
-        )?;
+        hidden = normalize_final(&self.decoder_final_norm, hidden, Stack::Decoder, hooks)?;
         if retain_hidden_states {
             hidden_states.push(hidden.clone());
         }
@@ -691,17 +686,9 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
         })
     }
 
-    /// Applies an independent or target-embedding-tied vocabulary projection, then the decoder's soft cap.
-    ///
-    /// A tied projection reads the unscaled target table; the decoder spec's
-    /// `final_logit_softcap` `c` maps each logit `z` to `c · tanh(z / c)`
-    /// through the shared [`soft_cap`].
+    /// Turns the decoder's normalized states into logits; see [`ModelWeights::readout`].
     pub(super) fn project_decoder(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        let logits = match &self.lm_head {
-            Some(head) => crate::operations::linear(hidden, head),
-            None => tied_projection(hidden, self.decoder_embed_tokens.weight.val()),
-        }?;
-        Ok(soft_cap(logits, self.spec.decoder.final_logit_softcap))
+        self.readout()?.unembed(hidden)
     }
 
     /// Evaluates a complete stateless encoder-decoder graph.
@@ -763,16 +750,6 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
             cross_attentions: Vec::new(),
         })
     }
-}
-
-/// Lists one stack's embedding, block, and final-norm points in emission order.
-fn stack_points<B: Backend>(layers: &[ModularLayer<B>], stack: Stack) -> Vec<PointInfo> {
-    let mut points = vec![stack.embedding().info()];
-    for (index, layer) in layers.iter().enumerate() {
-        points.extend(layer.activation_points(stack.layer(index)));
-    }
-    points.push(stack.final_norm().info());
-    points
 }
 
 /// Staged execution of a [`ModularSeq2SeqLm`] encoder stack.
@@ -877,6 +854,64 @@ impl<B: Backend> StagedModel<B> for DecoderStages<'_, B> {
     }
 }
 
+impl<B: Backend> ModularSeq2SeqLm<B> {
+    /// Returns the block at an address of either stack.
+    fn block(&self, layer: Layer) -> Result<&ModularLayer<B>> {
+        match layer.stack() {
+            Stack::Encoder => block(&self.encoder_layers, layer),
+            Stack::Decoder => block(&self.decoder_layers, layer),
+        }
+    }
+}
+
+impl<B: Backend> ModelWeights<B> for ModularSeq2SeqLm<B> {
+    /// The stack's own embedding table times its `embedding_scale`.
+    fn embedding_matrix(&self, stack: Stack) -> Result<Tensor<B, 2>> {
+        let (table, spec) = match stack {
+            Stack::Encoder => (&self.encoder_embed_tokens, &self.spec.encoder),
+            Stack::Decoder => (&self.decoder_embed_tokens, &self.spec.decoder),
+        };
+        Ok(scale_embeddings(table.weight.val(), spec.embedding_scale))
+    }
+
+    /// The decoder's final norm, the vocabulary projection, and the decoder's soft cap.
+    ///
+    /// A tied projection reads the target embedding table without `embedding_scale`.
+    fn readout(&self) -> Result<Readout<'_, B>> {
+        let head = VocabularyHead::new(self.lm_head.as_ref(), &self.decoder_embed_tokens);
+        let norm = (&self.decoder_final_norm).into();
+        Ok(Readout::new(Some(norm), head).with_soft_cap(self.spec.decoder.final_logit_softcap))
+    }
+
+    /// The final norm of either stack.
+    fn final_norm(&self, stack: Stack) -> Result<Option<NormRef<'_, B>>> {
+        Ok(Some(match stack {
+            Stack::Encoder => (&self.encoder_final_norm).into(),
+            Stack::Decoder => (&self.decoder_final_norm).into(),
+        }))
+    }
+
+    /// The norms of the block's specified placement.
+    fn norms(&self, component: Component) -> Result<ComponentNorms<'_, B>> {
+        self.block(component.layer())?.norms(component)
+    }
+
+    /// The matrices of a self-attention or a cross attention.
+    fn attention_weights(&self, attention: AttentionPoints) -> Result<AttentionWeights<B>> {
+        self.block(attention.layer())?.attention_weights(attention)
+    }
+
+    /// The matrices of a block's gated or ungated MLP.
+    fn mlp_weights(&self, layer: Layer) -> Result<MlpWeights<B>> {
+        self.block(layer)?.mlp_weights(layer)
+    }
+
+    /// The router and the experts of a sparse block.
+    fn experts(&self, layer: Layer) -> Result<ExpertsRef<'_, B>> {
+        self.block(layer)?.experts(layer)
+    }
+}
+
 impl<B: Backend> HookedModel<B> for ModularSeq2SeqLm<B> {
     /// Source and target inputs.
     type Input = Seq2SeqInput<B>;
@@ -886,6 +921,13 @@ impl<B: Backend> HookedModel<B> for ModularSeq2SeqLm<B> {
     /// Every point of both stacks, encoder first, in emission order.
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         Ok(ModularSeq2SeqLm::activation_points(self))
+    }
+
+    /// Every block, mixer, cross attention, and feed-forward network, encoder first.
+    fn components(&self) -> Result<Vec<Component>> {
+        let encoder = stack_components(&self.encoder_layers, Stack::Encoder);
+        let decoder = stack_components(&self.decoder_layers, Stack::Decoder);
+        Ok(encoder.chain(decoder).collect())
     }
 
     /// Runs [`ModularSeq2SeqLm::forward_with_hooks`].

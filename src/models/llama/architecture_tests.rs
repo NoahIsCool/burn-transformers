@@ -469,17 +469,21 @@ proptest! {
 /// a pass longer than `max_position_embeddings`, and every built-in family
 /// refuses positions at or beyond that limit, so a translated
 /// `rope_type: dynamic` never changes a frequency here (the module
-/// documentation says so). This pins that behavior with the Transformers
-/// golden of the default-RoPE `llama-bias-tied` fixture: its 12-token pass is
-/// unscaled under dynamic NTK in Transformers too, so the same weights under
-/// `{dynamic, factor 3}` must reproduce it, while a pass that would reach the
-/// scaling branch is refused instead of silently computed without it.
+/// documentation says so). The same weights must therefore give the same
+/// logits, bit for bit, under `{dynamic, factor 3}` and under the default
+/// rotary positions, up to the last accepted position, while a pass that would
+/// reach the scaling branch is refused instead of silently computed without
+/// it. `tests/tiny_goldens_llama.rs` compares the default rotary positions with
+/// Transformers.
 #[test]
 fn dynamic_ntk_is_inert_within_the_accepted_positions() {
     use crate::{
         CausalLmInput, ForwardOptions, LogitsSelection,
         architecture::TokenMask,
-        models::{AutoCausalLm, AutoLoadOptions, config::ModelConfig},
+        models::{
+            AutoCausalLm, AutoLoadOptions, config::ModelConfig,
+            shared::tiny_checkpoints::tiny_checkpoint,
+        },
     };
     use burn::{
         backend::Flex,
@@ -488,11 +492,24 @@ fn dynamic_ntk_is_inert_within_the_accepted_positions() {
 
     /// CPU backend with F32 values and I32 indices.
     type B = Flex<f32, i32>;
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/tiny_goldens/llama-bias-tied");
+    let root = tiny_checkpoint("llama-bias-tied");
+    let path = root.join("config.json");
+    let load = || {
+        AutoCausalLm::<B>::load_local(
+            &*root,
+            &AutoLoadOptions {
+                load_tokenizer: false,
+                ..AutoLoadOptions::default()
+            },
+            &Default::default(),
+        )
+        .unwrap()
+        .into_model()
+    };
     let mut config: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(fixture.join("config.json")).unwrap())
-            .unwrap();
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(config["rope_parameters"]["rope_type"], "default");
+    let unscaled = load();
     config["rope_parameters"] = serde_json::json!({
         "rope_type": "dynamic", "factor": 3.0, "rope_theta": 10000.0
     });
@@ -501,71 +518,51 @@ fn dynamic_ntk_is_inert_within_the_accepted_positions() {
         parsed.architecture().unwrap().rope.scaling(),
         RopeScaling::DynamicNtk(_)
     ));
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(root.path().join("config.json"), config.to_string()).unwrap();
-    std::fs::copy(
-        fixture.join("model.safetensors"),
-        root.path().join("model.safetensors"),
-    )
-    .unwrap();
-    let model = AutoCausalLm::<B>::load_local(
-        root.path(),
-        &AutoLoadOptions {
-            load_tokenizer: false,
-            ..AutoLoadOptions::default()
-        },
-        &Default::default(),
-    )
-    .unwrap()
-    .into_model();
+    std::fs::write(&path, config.to_string()).unwrap();
+    let dynamic = load();
 
-    let golden: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(fixture.join("golden.json")).unwrap())
-            .unwrap();
-    let matrix = |key: &str| serde_json::from_value::<Vec<Vec<i64>>>(golden[key].clone()).unwrap();
-    let ints = |rows: &[Vec<i64>]| {
+    // Two rows up to the last accepted position; five columns of padding precede the second one.
+    let limit = parsed.max_position_embeddings;
+    let ints = |values: Vec<i64>, columns: usize| {
+        let rows = values.len() / columns;
         Tensor::<B, 2, Int>::from_data(
-            TensorData::new(rows.concat(), [rows.len(), rows[0].len()]),
+            TensorData::new(values, [rows, columns]),
             &Default::default(),
         )
     };
-    let (input_ids, mask) = (matrix("input_ids"), matrix("attention_mask"));
-    let logits = model
-        .forward(
-            CausalLmInput {
-                token_ids: ints(&input_ids),
-                token_mask: Some(TokenMask::new(ints(&mask).equal_elem(1))),
-                position_ids: Some(ints(&matrix("position_ids"))),
-            },
-            &ForwardOptions {
-                logits: LogitsSelection::All,
-                ..ForwardOptions::default()
-            },
-        )
-        .unwrap()
-        .logits
-        .into_data()
-        .to_vec::<f32>()
-        .unwrap();
-    let expected = serde_json::from_value::<Vec<f64>>(golden["logits"].clone()).unwrap();
-    let vocabulary = expected.len() / (input_ids.len() * input_ids[0].len());
-    // Every position's logits are compared, not a prefix that `zip` would truncate to.
-    assert_eq!(logits.len(), expected.len());
-    for (index, (actual, expected)) in logits.iter().zip(&expected).enumerate() {
-        let position = index / vocabulary;
-        if mask[position / input_ids[0].len()][position % input_ids[0].len()] == 1 {
-            assert!(
-                (actual - *expected as f32).abs() <= 1e-5,
-                "logit {index}: {actual} vs {expected}"
-            );
-        }
-    }
+    let tokens: Vec<i64> = (0..2 * limit as i64)
+        .map(|index| (index * 29 + 7) % 96)
+        .collect();
+    let valid = (0..2 * limit).map(|index| i64::from(!(limit..limit + 5).contains(&index)));
+    let valid = ints(valid.collect(), limit).equal_elem(1);
+    let logits = |model: &AutoCausalLm<B>| {
+        model
+            .forward(
+                CausalLmInput {
+                    token_ids: ints(tokens.clone(), limit),
+                    token_mask: Some(TokenMask::new(valid.clone())),
+                    position_ids: None,
+                },
+                &ForwardOptions {
+                    logits: LogitsSelection::All,
+                    ..ForwardOptions::default()
+                },
+            )
+            .unwrap()
+            .logits
+            .into_data()
+            .to_vec::<f32>()
+            .unwrap()
+    };
+    let expected = logits(&unscaled);
+    assert!(expected.iter().any(|logit| logit.abs() > 1e-3));
+    assert_eq!(logits(&dynamic), expected);
+
     // The first pass long enough for Transformers to rescale is refused.
-    let limit = parsed.max_position_embeddings;
-    let error = model
+    let error = dynamic
         .forward(
             CausalLmInput {
-                token_ids: ints(&[vec![3; limit + 1]]),
+                token_ids: ints(vec![3; limit + 1], limit + 1),
                 token_mask: None,
                 position_ids: None,
             },

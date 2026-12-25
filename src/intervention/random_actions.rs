@@ -22,6 +22,8 @@ pub(crate) struct RandomAction {
     ranges: Vec<Option<(Index, Index, bool)>>,
     /// What happens to the selection.
     change: Change,
+    /// Whether it happens after all other actions at the point.
+    settled: bool,
 }
 
 /// What a random action does to its selection `x`.
@@ -61,11 +63,13 @@ pub(crate) fn random_actions() -> impl Strategy<Value = Vec<RandomAction>> {
         Change::AddColumn,
         Change::Replace,
     ];
-    let action = (any::<Index>(), ranges, prop::sample::select(changes));
-    let action = action.prop_map(|(point, ranges, change)| RandomAction {
+    let change = prop::sample::select(changes);
+    let action = (any::<Index>(), ranges, change, any::<bool>());
+    let action = action.prop_map(|(point, ranges, change, settled)| RandomAction {
         point,
         ranges,
         change,
+        settled,
     });
     prop::collection::vec(action, 1..5)
 }
@@ -141,9 +145,11 @@ impl RandomAction {
                     None => selection.slice(axis, start..),
                 })
         };
-        let selection = select(point.name.clone());
-        // The sink probability is derived from the pattern and cannot be edited.
-        let derived = point.name.ends_with(".sink_probability");
+        let mut selection = select(point.name.clone());
+        if self.settled {
+            selection = selection.settled();
+        }
+        let derived = point.is_read_only();
         match self.change {
             Change::Keep => {}
             _ if derived => {}

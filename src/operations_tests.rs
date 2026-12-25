@@ -6,10 +6,10 @@ use burn::{
     backend::Flex,
     module::Param,
     nn::{Linear, LinearConfig},
-    tensor::{DType, Tensor, TensorData, backend::Backend, f16},
+    tensor::{DType, Int, Tensor, TensorData, backend::Backend, f16},
 };
 
-use super::{linear, matmul_transposed, unpack, zeros};
+use super::{insert_axis, linear, matmul_transposed, unpack, zeros};
 use crate::checkpoint::quantization::{
     QuantizationGroupSize, SymmetricQuantization, WeightQuantizationConfig, quantize_tensor_data,
 };
@@ -44,6 +44,46 @@ fn zeros_keep_shape_and_dtype() {
 #[ignore = "requires a CUDA device"]
 fn cuda_zeros_may_have_no_elements() {
     assert_zeros_keep_shape_and_dtype::<burn::backend::Cuda>();
+}
+
+/// A new dimension can stand anywhere, and the elements keep their order, in views as well.
+///
+/// The layout tests hold the same function on GPUs, where Burn's `unsqueeze_dim` can be wrong.
+#[test]
+fn insert_axis_agrees_with_burn_on_the_cpu() {
+    let device = Default::default();
+    let values = Tensor::<Flex, 1, Int>::arange(0..12, &device).reshape([4, 3]);
+    let views = [
+        values.clone(),
+        values.clone().swap_dims(0, 1),
+        values.clone().narrow(1, 1, 1),
+        values.narrow(0, 2, 1),
+    ];
+    for view in views {
+        for axis in 0..=2 {
+            let extended: Tensor<Flex, 3, Int> = insert_axis(view.clone(), axis);
+            let expected = view.clone().unsqueeze_dim::<3>(axis);
+            assert_eq!(extended.dims(), expected.dims());
+            assert_eq!(
+                extended.into_data().to_vec::<i32>().unwrap(),
+                expected.into_data().to_vec::<i32>().unwrap()
+            );
+        }
+    }
+}
+
+/// A result with another number of dimensions than one more is refused by name.
+#[test]
+#[should_panic(expected = "a new dimension at 1 does not turn 2 dimensions into 4")]
+fn insert_axis_adds_exactly_one_dimension() {
+    let _: Tensor<Flex, 4> = insert_axis(Tensor::<Flex, 2>::ones([2, 3], &Default::default()), 1);
+}
+
+/// The new dimension stands at most behind the last one.
+#[test]
+#[should_panic(expected = "a new dimension at 3 does not turn 2 dimensions into 3")]
+fn insert_axis_leaves_no_gap() {
+    let _: Tensor<Flex, 3> = insert_axis(Tensor::<Flex, 2>::ones([2, 3], &Default::default()), 3);
 }
 
 /// Open user modules receive contextual errors rather than a backend matmul panic.
@@ -1143,7 +1183,7 @@ fn autodiff_projection_rejects_packed_weights() {
     match linear(input, &projection) {
         Err(crate::Error::BackendCapability(message)) => {
             assert!(message.contains("autodiff does not support packed Q4/Q8 linear weights"));
-            assert!(message.contains("explicitly dequantize"));
+            assert!(message.contains("training::unpack_weights"));
         }
         other => panic!("expected a backend capability error, got {other:?}"),
     }
@@ -1610,6 +1650,58 @@ fn other_depthwise_convolutions_are_burn_conv1d() {
         )),
         bit_pattern(expected)
     );
+}
+
+/// Under autodiff a single output column has the values and gradients of Burn's `conv1d`.
+///
+/// Its gradient takes a detour that keeps it dense, which must change nothing on Flex. What the
+/// detour prevents shows only on CubeCL backends: see
+/// `cubecl_cpu_gradient_of_one_token_matches_flex` in `delta_net_tests.rs` and `mamba2_tests.rs`.
+#[cfg(feature = "autodiff")]
+#[test]
+fn differentiated_single_columns_match_conv1d_bitwise() {
+    use burn::{
+        backend::Autodiff,
+        tensor::{module::conv1d, ops::ConvOptions},
+    };
+
+    /// Differentiable CPU backend, which convolves through Burn's `conv1d`.
+    type Ad = Autodiff<Flex>;
+    /// Bits of the output and of the gradients of input, weight, and bias.
+    type Bits = [Vec<u64>; 4];
+
+    let [batch, channels, kernel] = [2, 5, 3];
+    /// Differentiates a weighted sum of the output with its channels last, as the mixers use it.
+    fn differentiate(
+        shapes: [[usize; 3]; 2],
+        convolve: impl FnOnce(Tensor<Ad, 3>, Tensor<Ad, 3>, Tensor<Ad, 1>) -> Tensor<Ad, 3>,
+    ) -> Bits {
+        let [input, weight] = shapes.map(|shape| Tensor::from_inner(irregular(shape)));
+        let [input, weight] = [input, weight].map(Tensor::require_grad);
+        let bias = Tensor::<Ad, 1>::from_inner(irregular([shapes[1][0]])).require_grad();
+        let output = convolve(input.clone(), weight.clone(), bias.clone());
+        let last = output.clone().swap_dims(1, 2);
+        let factors = Tensor::from_inner(irregular(last.dims()).add_scalar(0.5));
+        let gradients = (last * factors).sum().backward();
+        [
+            bit_pattern(output.inner()),
+            bit_pattern(input.grad(&gradients).unwrap()),
+            bit_pattern(weight.grad(&gradients).unwrap()),
+            bit_pattern(bias.grad(&gradients).unwrap()),
+        ]
+    }
+    // One column and three.
+    for width in [kernel, kernel + 2] {
+        let shapes = [[batch, channels, width], [channels, 1, kernel]];
+        let actual = differentiate(shapes, |input, weight, bias| {
+            super::depthwise_conv1d(input, weight, Some(bias), channels)
+        });
+        let expected = differentiate(shapes, |input, weight, bias| {
+            let options = ConvOptions::new([1], [0], [1], channels);
+            conv1d(input, weight, Some(bias), options)
+        });
+        assert_eq!(actual, expected, "width {width}");
+    }
 }
 
 /// Release-mode timing of the decode column against Burn Flex's depthwise `conv1d`.

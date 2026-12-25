@@ -64,6 +64,45 @@ hooks.edit(Layer::decoder(0).residual_post(), |hidden| {
 The callback executes the adapter. The containing module registers its
 parameters for optimization and checkpointing. Do not create a new adapter
 inside the callback or leave learned tensors in an unregistered closure.
+
+If the adapter should stay in the model, let the model own it: implement
+`extension::TokenLayer` for it and
+[add it to the model](EXPERIMENTS.md#add-layers-to-a-loaded-model). An
+`ExtendedModel` is a Burn module whose parameters are those of the model and of
+the added layers. Freeze the first and train the second:
+
+<!-- doctest-context freeze-extended
+use burn::{module::ModuleDisplay, tensor::backend::AutodiffBackend};
+use transformers::{
+    HookedCausalLanguageModel, Result,
+    extension::{ExtendedModel, TokenLayer},
+    intervention::Layer,
+};
+
+fn fragment<B: AutodiffBackend, M, L>(model: M, adapter: L) -> Result<ExtendedModel<B, M, L>>
+where
+    M: HookedCausalLanguageModel<B> + ModuleDisplay,
+    L: TokenLayer<Backend = B>,
+{
+    __FRAGMENT__
+    Ok(model)
+}
+-->
+<!-- doctest freeze-extended -->
+```rust
+let mut model = ExtendedModel::new(model.no_grad());
+model.insert(Layer::decoder(0).residual_post(), adapter)?;
+```
+
+A layer may start as a copy of a part of the model, such as the weights of the
+MLP that it replaces. Its parameters become its own when it joins the model, and
+it trains without changing the original. Copy them before you freeze the model: a
+copy of a frozen parameter is frozen.
+
+`model.layers().to_vec().into_record()` holds the added layers without the model.
+It holds parameters only, so to continue from a saved file, add the same layers at
+the same places in the same order and then call `model.load_layers(record)`.
+
 Build a fresh forward graph for every update. After computing your scalar loss,
 the update is standard Burn:
 
@@ -140,6 +179,33 @@ output instead would prevent that adapter from learning through it.
 random or locally loaded Qwen prefix. It checks task and intermediate-loss
 gradients, unchanged backbone tensors, and an identical next optimizer update
 after resume. The fixture reports training-set accuracy only.
+
+To train a small LoRA adapter beside the frozen weights, attach a new one and
+freeze everything else:
+
+<!-- doctest-context train-lora
+use burn::tensor::backend::AutodiffBackend;
+use transformers::{
+    AutoCausalLm, Result,
+    adapter::{AdapterTargets, LoraConfig, train_only_adapters},
+};
+
+fn fragment<B: AutodiffBackend>(mut model: AutoCausalLm<B>) -> Result<AutoCausalLm<B>> {
+    __FRAGMENT__
+    Ok(model)
+}
+-->
+<!-- doctest train-lora -->
+```rust
+let config = LoraConfig::new(8, 16.0).with_modules(["q_proj", "v_proj"]);
+let adapter = config.init("style", &model)?;
+model.attach(&adapter)?;
+let model = train_only_adapters(model, |_| true)?;
+```
+
+The modules have the names of the checkpoint. [lora_train.rs](examples/lora_train.rs)
+trains such an adapter and saves it for PEFT, and [lora.rs](examples/lora.rs) runs
+it: off, on, merged, and for one row of a batch.
 
 To start from pretrained weights of a known family, initialize the model from
 its configuration and call its `load_checkpoint` method. For the advertised
@@ -309,7 +375,7 @@ one owner if they must stay shared.
 | Floating-point stateless graph | Native Burn autodiff; custom operations must support gradients. |
 | Frozen floating-point suffix | Input gradients continue through its operations. |
 | Packed Q4/Q8 graph on autodiff | Unsupported in Burn 0.21; rejected with a contextual error. |
-| Explicitly dequantized frozen weights | Floating-point training path, with its memory and compute costs. |
+| Unpacked Q4/Q8 weights | Floating-point training path, with its memory and compute costs. `training::unpack_weights(model, DType::F32)?` turns a packed model into such a one on the inner backend; lift it with Burn's `from_inner`. |
 | Packed inference prefix on the inner backend | May supply detached features to a trainable head. |
 | Hooks in cached passes | Differentiable for the families that support them (Llama family and Gemma): gradients reach earlier tokens through the cached keys and values. Train on stateless full sequences, where a cache saves nothing. |
 | Recurrent decode states | Tests check gradients within one pass, not through a state that one pass hands to the next; train on stateless full sequences. |

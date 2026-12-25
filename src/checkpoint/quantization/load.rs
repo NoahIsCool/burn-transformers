@@ -28,15 +28,18 @@
 //! memory stays separate from generic checkpoint staging in
 //! [`ExecutionStats::peak_host_staging_bytes`].
 
+mod overlay;
+
 use std::{collections::BTreeMap, error::Error as StdError, fmt};
 
 use burn::tensor::TensorData;
 
 use super::{
     BURNPACK_QUANTIZATION_FORMAT_VERSION_V2, PackedExecutionSupport, QuantizationEligibility,
-    QuantizationError, QuantizedBurnpackArtifact, SourceFloatDType,
+    QuantizationError, QuantizedBurnpackArtifact,
     burnpack::BurnpackValidationAudit,
     classify_weight_for_quantization,
+    manifest::source_tensor_dtype,
     provenance::{
         ProvenanceExecutionStats, compare_checkpoint_provenance,
         hash_local_checkpoint_provenance_audited, preflight_local_checkpoint_provenance,
@@ -45,22 +48,14 @@ use super::{
 };
 use crate::checkpoint::{
     CheckpointManifest, ExecutionFailureCause, ExecutionOutcome, ExecutionStats, LoadPlan,
-    LoadReport, LocalShardSource, QuantizationRecord, TensorDType, TensorSink, TensorSource,
+    LoadReport, LocalShardSource, QuantizationRecord, TensorSink, TensorSource,
     runtime::execute_load_plan_with_overrides,
 };
-
-/// Sidecar I/O counters kept separate from ordinary checkpoint source statistics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PackedLoadStats {
-    /// Packed payloads decoded successfully, including a later sink rejection.
-    pub tensor_reads: u64,
-    /// Sum of packed-value and scale bytes decoded successfully.
-    pub payload_bytes: u64,
-    /// Largest individual packed-value-plus-scale payload decoded successfully.
-    pub largest_payload_bytes: u64,
-    /// Packed parameters accepted by the architecture sink.
-    pub tensors_applied: usize,
-}
+pub use overlay::PackedLoadStats;
+use overlay::{
+    CounterOverflow, StagedPayloadFault, counters_after_install, counters_after_read,
+    recorded_dtype_admitted, staged_payload,
+};
 
 /// Mandatory Burnpack validation work completed before model mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -604,22 +599,18 @@ pub fn validate_sidecar_contract(
                 reason: "tensor is excluded by the conservative weight-only policy".into(),
             });
         }
-        let metadata_dtype = source_tensor_dtype(metadata.source_dtype);
-        let matches_target = metadata_dtype == Some(planned.dtype);
-        let matches_checkpoint_source = metadata_dtype.is_some_and(|dtype| {
-            !planned.sources.is_empty()
-                && planned.sources.iter().all(|source| source.dtype == dtype)
-        });
-        let matches_format_contract =
-            if manifest.format_version == BURNPACK_QUANTIZATION_FORMAT_VERSION_V2 {
-                matches_target
-            } else {
-                matches_target || matches_checkpoint_source
-            };
-        if !matches_format_contract {
+        let bound = manifest.format_version == BURNPACK_QUANTIZATION_FORMAT_VERSION_V2;
+        let source_dtypes: Vec<_> = planned.sources.iter().map(|source| source.dtype).collect();
+        // Verified: the planned dtype, or in a legacy artifact the one that all sources have.
+        if !recorded_dtype_admitted(
+            bound,
+            source_tensor_dtype(metadata.source_dtype),
+            planned.dtype,
+            &source_dtypes,
+        ) {
             return Err(QuantizationError::SidecarContract {
                 name: name.clone(),
-                reason: if manifest.format_version == BURNPACK_QUANTIZATION_FORMAT_VERSION_V2 {
+                reason: if bound {
                     format!(
                         "v2 quantizer-input dtype {:?} does not match exact planned target dtype {}",
                         metadata.source_dtype, planned.dtype,
@@ -632,21 +623,23 @@ pub fn validate_sidecar_contract(
                 },
             });
         }
-        let payload_bytes = metadata
-            .packed_value_bytes
-            .checked_add(metadata.scale_bytes)
-            .ok_or(QuantizationError::ByteLengthOverflow {
+        staged_payload(
+            metadata.packed_value_bytes,
+            metadata.scale_bytes,
+            plan.memory.peak_host_staging_bytes,
+        )
+        .map_err(|fault| match fault {
+            StagedPayloadFault::Overflow => QuantizationError::ByteLengthOverflow {
                 context: "packed preflight payload size",
-            })?;
-        if payload_bytes > plan.memory.peak_host_staging_bytes {
-            return Err(QuantizationError::SidecarContract {
+            },
+            StagedPayloadFault::TooLarge { bytes } => QuantizationError::SidecarContract {
                 name: name.clone(),
                 reason: format!(
-                    "packed payload requires {payload_bytes} bytes before backend transfer, exceeding the plan's {}-byte host-staging bound",
+                    "packed payload requires {bytes} bytes before backend transfer, exceeding the plan's {}-byte host-staging bound",
                     plan.memory.peak_host_staging_bytes
                 ),
-            });
-        }
+            },
+        })?;
     }
     Ok(())
 }
@@ -857,17 +850,17 @@ impl<K: TensorSink> TensorSink for QuantizedOverlaySink<'_, K> {
                 .write_tensor(target, data)
                 .map_err(QuantizedSinkError::Architecture);
         };
-        let payload_bytes = metadata
-            .packed_value_bytes
-            .checked_add(metadata.scale_bytes)
-            .ok_or(QuantizationError::ByteLengthOverflow {
-                context: "packed load payload accounting",
-            })?;
-        let tensors_applied = self.stats.tensors_applied.checked_add(1).ok_or(
-            QuantizationError::ByteLengthOverflow {
-                context: "packed applied tensor count",
+        let (payload_bytes, stats) = counters_after_install(
+            self.stats,
+            metadata.packed_value_bytes,
+            metadata.scale_bytes,
+        )
+        .map_err(|overflow| QuantizationError::ByteLengthOverflow {
+            context: match overflow {
+                CounterOverflow::Payload => "packed load payload accounting",
+                CounterOverflow::Tensors | CounterOverflow::Total => "packed applied tensor count",
             },
-        )?;
+        })?;
         let record = QuantizationRecord {
             target: target.into(),
             scheme: metadata.runtime_label(),
@@ -877,7 +870,7 @@ impl<K: TensorSink> TensorSink for QuantizedOverlaySink<'_, K> {
         self.inner
             .write_tensor(target, data)
             .map_err(QuantizedSinkError::Architecture)?;
-        self.stats.tensors_applied = tensors_applied;
+        self.stats = stats;
         self.records.push(record);
         Ok(())
     }
@@ -899,44 +892,27 @@ impl<K: TensorSink> QuantizedOverlaySink<'_, K> {
         let Some(metadata) = self.artifact.manifest().tensors.get(target).cloned() else {
             return Ok(None);
         };
-        let payload_bytes = metadata
-            .packed_value_bytes
-            .checked_add(metadata.scale_bytes)
-            .ok_or(QuantizationError::ByteLengthOverflow {
-                context: "packed load payload accounting",
-            })?;
-        let tensor_reads = self.stats.tensor_reads.checked_add(1).ok_or(
-            QuantizationError::ByteLengthOverflow {
-                context: "packed load tensor count",
+        let stats = counters_after_read(
+            self.stats,
+            metadata.packed_value_bytes,
+            metadata.scale_bytes,
+        )
+        .map_err(|overflow| QuantizationError::ByteLengthOverflow {
+            context: match overflow {
+                CounterOverflow::Payload => "packed load payload accounting",
+                CounterOverflow::Tensors => "packed load tensor count",
+                CounterOverflow::Total => "packed load payload sum",
             },
-        )?;
-        let total_payload = self.stats.payload_bytes.checked_add(payload_bytes).ok_or(
-            QuantizationError::ByteLengthOverflow {
-                context: "packed load payload sum",
-            },
-        )?;
+        })?;
         let weight = self
             .artifact
             .read_weight(target)
             .map_err(QuantizedSinkError::Quantization)?;
-        self.stats.tensor_reads = tensor_reads;
-        self.stats.payload_bytes = total_payload;
-        self.stats.largest_payload_bytes = self.stats.largest_payload_bytes.max(payload_bytes);
+        self.stats = stats;
         let packed = weight
             .into_burn_qfloat_data()
             .map_err(QuantizedSinkError::Quantization)?;
         Ok(Some(packed))
-    }
-}
-
-/// Converts persisted source dtype metadata back to the strict plan vocabulary.
-const fn source_tensor_dtype(dtype: SourceFloatDType) -> Option<TensorDType> {
-    match dtype {
-        SourceFloatDType::F16 => Some(TensorDType::F16),
-        SourceFloatDType::Bf16 => Some(TensorDType::BF16),
-        SourceFloatDType::F32 => Some(TensorDType::F32),
-        SourceFloatDType::F64 => Some(TensorDType::F64),
-        SourceFloatDType::Flex32 => None,
     }
 }
 

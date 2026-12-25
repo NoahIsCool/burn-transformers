@@ -1,4 +1,4 @@
-//! DeepSeek-V2 streamed parameter installation and malformed-checkpoint rejection.
+//! DeepSeek streamed parameter installation and malformed-checkpoint rejection.
 
 use std::{fs::File, io::Write, path::Path};
 
@@ -12,8 +12,8 @@ use tempfile::TempDir;
 use super::*;
 use crate::{
     CausalLmInput, ForwardOptions,
-    checkpoint::{CheckpointError, TensorOperation, TensorSink},
-    models::deepseek_v2::model::tests_support::tiny_config,
+    checkpoint::{CheckpointError, KeyMatcher, TensorOperation, TensorSink},
+    models::deepseek_v2::{DeepseekV2Config, model::tests_support::tiny_config},
 };
 
 /// CPU backend with F32 tensor values and I32 token indices for deterministic fixtures.
@@ -158,6 +158,66 @@ fn local_loader_streams_tied_and_untied_checkpoints() {
         assert_eq!(outcome.stats.source.shard_opens, 1);
         assert_eq!(outcome.stats.source.max_open_shards, 1);
         assert_eq!(outcome.stats.aliases_applied, usize::from(tied));
+    }
+}
+
+/// Draft layers and stored rotary frequencies are skipped, and the report names them.
+///
+/// Any other tensor that the model does not need is an error, also one that
+/// only looks similar: a layer behind the declared draft layers, a tensor of
+/// the draft layer under a decoder block, and draft layers that the
+/// configuration does not declare. Exceptions of the caller are added to these.
+#[test]
+fn draft_layers_and_stored_frequencies_are_skipped() {
+    let load_with = |draft_layers, extra: &[&str], options: &LoadOptions| {
+        let config = DeepseekV2Config {
+            num_nextn_predict_layers: draft_layers,
+            ..tiny_config()
+        };
+        let contract = config.checkpoint_contract(Default::default()).unwrap();
+        let folder = TempDir::new().unwrap();
+        write_checkpoint(folder.path(), &contract, |tensors| {
+            tensors.extend(extra.iter().map(|name| ((*name).to_owned(), vec![1])));
+        });
+        let mut model =
+            DeepseekV2ForCausalLm::<TestBackend>::init(config, &Default::default()).unwrap();
+        model.load_checkpoint(folder.path(), options)
+    };
+    let load = |draft_layers, extra: &[&str]| load_with(draft_layers, extra, &Default::default());
+    let skipped = [
+        "model.layers.0.self_attn.rotary_emb.inv_freq",
+        "model.layers.1.self_attn.rotary_emb.inv_freq",
+        "model.layers.2.eh_proj.weight",
+        "model.layers.3.mlp.experts.0.gate_proj.weight",
+    ];
+    let outcome = load(2, &skipped).unwrap();
+    assert_eq!(outcome.report.allowlisted_ignored, skipped);
+
+    let vision = LoadOptions {
+        allow_unexpected: vec![KeyMatcher::prefix("vision.")],
+        ..Default::default()
+    };
+    let with_vision = [&skipped[..], &["vision.patch.weight"]].concat();
+    let outcome = load_with(2, &with_vision, &vision).unwrap();
+    assert_eq!(outcome.report.allowlisted_ignored, with_vision);
+
+    for (draft_layers, name) in [
+        (2, "model.layers.4.eh_proj.weight"),
+        (2, "model.layers.20.eh_proj.weight"),
+        (2, "model.layers.1.eh_proj.weight"),
+        (2, "model.layers.1.self_attn.rotary_emb.inv_freq.weight"),
+        (0, "model.layers.2.eh_proj.weight"),
+        (0, "model.layers.2.self_attn.rotary_emb.inv_freq"),
+    ] {
+        let error = load(draft_layers, &[name]).unwrap_err();
+        let DeepseekV2CheckpointLoadError::Checkpoint(CheckpointError::StrictValidation {
+            report,
+            ..
+        }) = error
+        else {
+            panic!("{name}: {error}");
+        };
+        assert_eq!(report.unexpected, [name]);
     }
 }
 

@@ -16,13 +16,13 @@ use thiserror::Error;
 
 use super::*;
 use crate::checkpoint::quantization::{
-    QuantizationGroupSize, QuantizedBurnpackSession, QuantizedCheckpointOptions,
+    QuantizationGroupSize, QuantizedBurnpackSession, QuantizedCheckpointOptions, SourceFloatDType,
     WeightQuantizationConfig, quantize_local_checkpoint_to_burnpack, quantize_tensor_data,
 };
 use crate::checkpoint::{
     CheckpointEquivalenceRecord, CheckpointError, DTypePolicy, ExpectedTensor, IndexTensorAlias,
     LoadOptions, LocalShardSource, MappingPlan, PlannedSource, SourceStats, SourceTensor,
-    build_load_plan, discover_checkpoint, execute_local_load_plan,
+    TensorDType, build_load_plan, discover_checkpoint, execute_local_load_plan,
 };
 
 /// Minimal architecture sink that retains delivered metadata and payloads.
@@ -489,6 +489,8 @@ fn local_overlay_installs_mixed_precision_and_reports_exact_io() {
         outcome.report.quantized[0].target,
         "model.layers.0.self_attn.q_proj.weight"
     );
+    // 1,024 one-byte codes and 32 four-byte scales.
+    assert_eq!(outcome.report.quantized[0].bytes, 1_152);
     assert!(matches!(
         sink.tensors["model.layers.0.self_attn.q_proj.weight"].dtype,
         DType::QFloat(_)
@@ -1090,6 +1092,48 @@ fn preserved_sidecar_composes_with_a_cast_inference_plan() {
         sink.tensors["model.layers.0.self_attn.q_proj.weight"].dtype,
         DType::QFloat(_)
     ));
+}
+
+/// A legacy entry may keep its checkpoint's dtype only if every source has that dtype.
+#[test]
+fn legacy_entries_need_one_dtype_common_to_all_sources() {
+    let directory = tempfile::tempdir().unwrap();
+    executable_sidecar(&directory);
+    let target = "model.layers.0.self_attn.q_proj.weight";
+    let output = directory.path().join("legacy-dtypes.bpk");
+    write_sidecar(&output, &[(target, vec![32, 32])]);
+    let artifact = QuantizedBurnpackArtifact::open(output).unwrap();
+    let (_, mut plan) = fixture_plan(directory.path(), Some(TensorDType::F16));
+    let position = plan
+        .tensors
+        .iter()
+        .position(|tensor| tensor.target == target)
+        .unwrap();
+    let source = plan.tensors[position].sources[0].clone();
+    for (other, admitted) in [(TensorDType::F32, true), (TensorDType::BF16, false)] {
+        for other_first in [false, true] {
+            let mut second = source.clone();
+            second.dtype = other;
+            let mut sources = vec![source.clone(), second];
+            if other_first {
+                sources.reverse();
+            }
+            plan.tensors[position].sources = sources;
+            match validate_sidecar_contract(&plan, &artifact) {
+                Ok(()) => assert!(admitted),
+                Err(QuantizationError::SidecarContract { name, reason }) => {
+                    assert!(!admitted);
+                    assert_eq!(name, target);
+                    assert_eq!(
+                        reason,
+                        "legacy quantizer-input dtype F32 matches neither planned target dtype \
+                         F16 nor its checkpoint source dtypes"
+                    );
+                }
+                Err(error) => panic!("unexpected contract error: {error}"),
+            }
+        }
+    }
 }
 
 /// V2 cannot use legacy source-dtype compatibility under a matching plan hash.
@@ -2011,6 +2055,18 @@ fn corrupt_v1_packed_payload_cannot_create_partial_model_writes() {
     let mut artifact = QuantizedBurnpackArtifact::open(output).unwrap();
     let mut sink = RecordingSink::default();
 
+    // Without the validation pass the read itself fails, and it counts as no decoded tensor.
+    let unvalidated = execute_prevalidated_quantized_load_plan(
+        &plan,
+        &mut LocalShardSource::new(&manifest),
+        &mut artifact,
+        &mut RecordingSink::default(),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(unvalidated.failed_target.as_deref(), Some(target));
+    assert_eq!(unvalidated.packed, PackedLoadStats::default());
+
     let audited =
         execute_local_quantized_load_plan_audited(&manifest, &plan, &mut artifact, &mut sink)
             .unwrap_err();
@@ -2471,4 +2527,111 @@ fn sidecar_contract_rejects_an_empty_inventory_claiming_packed_execution() {
         Err(QuantizationError::SidecarContract { name, reason })
             if name == "<manifest>" && reason == "packed execution requires at least one model tensor"
     ));
+}
+
+/// The sidecar contract quotes the recorded and the planned dtype, and both byte counts.
+#[test]
+fn sidecar_contract_errors_quote_the_dtypes_and_the_byte_counts() {
+    let target = "model.layers.0.self_attn.q_proj.weight";
+    let reason =
+        |plan: &LoadPlan, artifact: &QuantizedBurnpackArtifact| match validate_sidecar_contract(
+            plan, artifact,
+        ) {
+            Err(QuantizationError::SidecarContract { name, reason }) => {
+                assert_eq!(name, target);
+                reason
+            }
+            other => panic!("expected a contract error, got {other:?}"),
+        };
+
+    // 1,024 one-byte codes and 32 four-byte scales.
+    let directory = tempfile::tempdir().unwrap();
+    let (manifest, mut plan, output) = executable_sidecar(&directory);
+    let artifact = QuantizedBurnpackArtifact::open(output).unwrap();
+    plan.memory.peak_host_staging_bytes = 1_152;
+    validate_sidecar_contract(&plan, &artifact).unwrap();
+    plan.memory.peak_host_staging_bytes = 1_151;
+    assert_eq!(
+        reason(&plan, &artifact),
+        "packed payload requires 1152 bytes before backend transfer, exceeding the plan's \
+         1151-byte host-staging bound"
+    );
+
+    // An artifact of F32 values that is bound to a plan which casts them to F16.
+    let (_, cast) = fixture_plan(directory.path(), Some(TensorDType::F16));
+    let output = directory.path().join("recorded-f32.bpk");
+    let mut session = QuantizedBurnpackSession::new(&output).unwrap();
+    session
+        .append(
+            target,
+            &TensorData::new(vec![1.0_f32; 32 * 32], [32, 32]),
+            WeightQuantizationConfig {
+                group_size: QuantizationGroupSize::new(32).unwrap(),
+                ..WeightQuantizationConfig::default()
+            },
+        )
+        .unwrap();
+    let (provenance, _) =
+        crate::checkpoint::quantization::hash_local_checkpoint_provenance(&manifest, &cast)
+            .unwrap();
+    session.bind_provenance(provenance).unwrap();
+    session.finalize().unwrap();
+    assert_eq!(
+        reason(&cast, &QuantizedBurnpackArtifact::open(output).unwrap()),
+        "v2 quantizer-input dtype F32 does not match exact planned target dtype F16"
+    );
+}
+
+/// A counter that cannot advance is named before its payload is read or installed.
+#[test]
+fn overlay_counters_that_cannot_advance_are_named_before_any_transfer() {
+    let directory = tempfile::tempdir().unwrap();
+    let (_, _, output) = executable_sidecar(&directory);
+    let target = "model.layers.0.self_attn.q_proj.weight";
+    let mut artifact = QuantizedBurnpackArtifact::open(output).unwrap();
+    let mut sink = RecordingSink::default();
+    let mut overlay = QuantizedOverlaySink::new(&mut artifact, &mut sink);
+    let overflow = |error, expected| {
+        matches!(
+            error,
+            Some(QuantizedSinkError::Quantization(QuantizationError::ByteLengthOverflow { context }))
+                if context == expected
+        )
+    };
+
+    // The payload has 1,152 bytes.
+    for (reads, bytes, expected) in [
+        (u64::MAX, u64::MAX, "packed load tensor count"),
+        (0, u64::MAX - 1_151, "packed load payload sum"),
+    ] {
+        overlay.stats.tensor_reads = reads;
+        overlay.stats.payload_bytes = bytes;
+        let before = overlay.stats;
+        assert!(overflow(overlay.read_override(target).err(), expected));
+        assert_eq!(overlay.stats, before);
+    }
+    overlay.stats.payload_bytes = u64::MAX - 1_152;
+    let packed = overlay.read_override(target).unwrap().unwrap();
+    assert_eq!(
+        overlay.stats,
+        PackedLoadStats {
+            tensor_reads: 1,
+            payload_bytes: u64::MAX,
+            largest_payload_bytes: 1_152,
+            tensors_applied: 0,
+        }
+    );
+
+    overlay.stats.tensors_applied = usize::MAX;
+    let before = overlay.stats;
+    let refused = overlay.write_tensor(target, packed.clone()).err();
+    assert!(overflow(refused, "packed applied tensor count"));
+    assert_eq!(overlay.stats, before);
+    assert!(overlay.records.is_empty());
+    assert!(overlay.inner.operations.is_empty());
+
+    overlay.stats.tensors_applied = usize::MAX - 1;
+    overlay.write_tensor(target, packed).unwrap();
+    assert_eq!(overlay.stats, before);
+    assert_eq!(overlay.records.len(), 1);
 }

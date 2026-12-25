@@ -274,6 +274,29 @@ fn staged_execution_rejects_invalid_requests() {
     ));
 }
 
+/// An attention override for a layer that the decoder lacks is rejected by field.
+#[test]
+fn staged_execution_names_overrides_of_unavailable_layers() {
+    let model = model();
+    let with_override = |layer| {
+        let mut state = model.embed(input()).unwrap();
+        state.context = state
+            .context
+            .with_layer_attention(layer, AttentionPolicy::causal());
+        model.run_layers(state, 0..4)
+    };
+    for layer in [Layer::decoder(4), Layer::encoder(0)] {
+        let error = with_override(layer).unwrap_err();
+        assert!(
+            matches!(&error, Error::Configuration { field, reason }
+                if field == "muse_glimmer.execution.layer_attention"
+                && reason == "override addresses an unavailable Muse decoder layer"),
+            "{error}"
+        );
+    }
+    assert!(with_override(Layer::decoder(3)).is_ok());
+}
+
 /// The family is usable through the generic hook and staging traits.
 #[test]
 fn generic_traits_dispatch_to_the_family() {

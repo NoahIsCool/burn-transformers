@@ -34,7 +34,7 @@
 
 use core::num::NonZeroUsize;
 
-use burn::tensor::{DType, ElementConversion, Int, Tensor, TensorData, backend::Backend};
+use burn::tensor::{ElementConversion, Int, Tensor, TensorData, backend::Backend};
 
 use crate::{
     CausalLmInput, Error, Result,
@@ -215,7 +215,6 @@ impl<B: Backend> NemotronHForCausalLm<B> {
         let hidden_state = pass.hidden.clone().narrow(1, sequence - 1, 1);
         let logits = self
             .project_logits(hidden_state.clone())?
-            .cast(DType::F32)
             .squeeze_dim::<2>(1);
         // Shifted pairs (x_{i+1}, h_i) for i < L - 1, computed before any publication.
         let pairs = (sequence > 1)
@@ -295,7 +294,7 @@ impl<B: Backend> NemotronHForCausalLm<B> {
         let mut step = state.tensors.mtp_step(&[sequence])?;
         let attention = mtp_attention(head, projection, keys, values, &mut step, state)?;
         let (hidden_state, _) = head.finish(fused + attention)?;
-        let logits = self.project_logits(hidden_state.clone())?.cast(DType::F32);
+        let logits = self.project_logits(hidden_state.clone())?;
         state.tensors.publish_step(step)?;
         Ok(NemotronHMtpPrediction {
             logits,
@@ -439,7 +438,7 @@ impl<B: Backend> NemotronHForCausalLm<B> {
         let mut step = state.tensors.mtp_step(&[drafts.len()])?;
         let attention = mtp_attention(head, projection, keys, values, &mut step, state)?;
         let (hidden_state, _) = head.finish(fused + attention)?;
-        let logits = self.project_logits(hidden_state.clone())?.cast(DType::F32);
+        let logits = self.project_logits(hidden_state.clone())?;
         Ok(NemotronHMtpPrediction {
             logits,
             hidden_state,

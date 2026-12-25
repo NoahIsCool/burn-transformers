@@ -5,12 +5,16 @@
 //! same parameters below `model`. This module makes that prefix distinction data
 //! rather than loader heuristics. It also preserves Qwen's head-local gated-query
 //! row layout and records every DeltaNet/MTP shape implied by the model config.
+//!
+//! Which tensors a configuration expects, and in which order, is decided by
+//! the private `inventory` module, which Verus verifies in place through
+//! `verus/qwen.rs`; this module gives every entry its names and shape.
 
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{
     CheckpointManifest, ExpectedTensor, KeyMatcher, LoadOptions, LoadPlan, MappingPlan,
-    TensorTransform, build_load_plan,
+    build_load_plan,
 };
 
 use super::{ConfigError, Qwen3_5LayerType, Qwen3_5TextConfig, Validate};
@@ -148,32 +152,52 @@ impl Qwen3_5TextConfig {
 
         let dimensions = Dimensions::try_from(self)?;
         let mut builder = ContractBuilder::new(options.source);
-        builder.language(
-            "embed_tokens.weight",
-            vec![dimensions.vocab, dimensions.hidden],
-        );
-
-        for (index, layer_type) in self.resolved_layer_types().into_iter().enumerate() {
-            builder.decoder_layer(index, layer_type, self, &dimensions);
-        }
-
-        builder.language("norm.weight", vec![dimensions.hidden]);
-        let head_shape = vec![dimensions.vocab, dimensions.hidden];
-        builder
-            .expected
-            .push(ExpectedTensor::new("lm_head.weight", head_shape.clone()));
-        if self.tie_word_embeddings {
-            builder
-                .mappings
-                .alias("model.embed_tokens.weight", "lm_head.weight");
-        } else {
-            builder.mappings.map("lm_head.weight", "lm_head.weight");
-        }
-
-        match mtp {
-            MtpInventory::Load => builder.mtp(self, &dimensions),
-            MtpInventory::Exempt => builder.allow_unexpected.push(KeyMatcher::prefix("mtp.")),
-            MtpInventory::Absent => {}
+        let mtp_layers = match mtp {
+            MtpInventory::Load => Some(self.mtp_num_hidden_layers),
+            MtpInventory::Exempt => {
+                builder.allow_unexpected.push(KeyMatcher::prefix("mtp."));
+                None
+            }
+            MtpInventory::Absent => None,
+        };
+        let full_attention = self
+            .resolved_layer_types()
+            .into_iter()
+            .map(|layer_type| layer_type == Qwen3_5LayerType::FullAttention)
+            .collect::<Vec<_>>();
+        for entry in inventory(
+            &full_attention,
+            self.attention_bias,
+            self.tie_word_embeddings,
+            mtp_layers,
+        ) {
+            match entry {
+                Entry::Embedding => builder.language(
+                    "embed_tokens.weight",
+                    vec![dimensions.vocab, dimensions.hidden],
+                ),
+                Entry::Layer {
+                    stack,
+                    layer,
+                    tensor,
+                } => {
+                    let (suffix, shape) =
+                        layer_parameter(tensor, &dimensions, self.attn_output_gate);
+                    let name = format!("layers.{layer}.{suffix}");
+                    match stack {
+                        Stack::Language => builder.language(&name, shape),
+                        Stack::Mtp => builder.mtp(&name, shape),
+                    }
+                }
+                Entry::Norm => builder.language("norm.weight", vec![dimensions.hidden]),
+                Entry::Head(storage) => {
+                    builder.head(storage, vec![dimensions.vocab, dimensions.hidden]);
+                }
+                Entry::Mtp(tensor) => {
+                    let (name, shape) = mtp_parameter(tensor, &dimensions);
+                    builder.mtp(name, shape);
+                }
+            }
         }
 
         Ok(builder.finish())
@@ -189,6 +213,10 @@ use dimensions::{DimensionInputs, Dimensions, checkpoint_dimensions, query_proje
 mod mtp; // Verified MTP tensor coverage policy.
 
 use mtp::{MtpInventory, mtp_inventory};
+
+mod inventory; // Verified list of expected tensors, its order, and its length.
+
+use inventory::{Entry, HeadStorage, LayerTensor, MtpTensor, Stack, inventory};
 
 impl TryFrom<&Qwen3_5TextConfig> for Dimensions {
     /// Configuration field and reason for an overflowing dimension.
@@ -267,247 +295,117 @@ impl ContractBuilder {
     fn language(&mut self, suffix: &str, shape: Vec<u64>) {
         let source = format!("{}.{suffix}", self.source.language_prefix());
         let target = format!("model.{suffix}");
-        self.tensor(source, target, shape, TensorTransform::Identity);
-    }
-
-    /// Registers an expected target shape and its explicit source transformation.
-    ///
-    /// Shapes describe checkpoint axes; the runtime parameter mapper handles
-    /// Burn linear storage layout separately.
-    fn tensor(
-        &mut self,
-        source: String,
-        target: String,
-        shape: Vec<u64>,
-        transform: TensorTransform,
-    ) {
-        self.expected.push(ExpectedTensor::new(&target, shape));
-        self.mappings.push(crate::checkpoint::TensorOperation::Map {
-            source,
-            target,
-            transform,
-        });
-    }
-
-    /// Adds pre-attention norm, the configured mixer, post-attention norm, and SwiGLU.
-    fn decoder_layer(
-        &mut self,
-        index: usize,
-        layer_type: Qwen3_5LayerType,
-        config: &Qwen3_5TextConfig,
-        dimensions: &Dimensions,
-    ) {
-        let layer = format!("layers.{index}");
-        self.language(
-            &format!("{layer}.input_layernorm.weight"),
-            vec![dimensions.hidden],
-        );
-        match layer_type {
-            Qwen3_5LayerType::LinearAttention => self.delta_layer(&layer, dimensions),
-            Qwen3_5LayerType::FullAttention => self.attention_layer(&layer, config, dimensions),
-        }
-        self.language(
-            &format!("{layer}.post_attention_layernorm.weight"),
-            vec![dimensions.hidden],
-        );
-        self.mlp(&format!("{layer}.mlp"), dimensions, true);
-    }
-
-    /// Declares DeltaNet projection, convolution, decay, and gated-normalization tensors.
-    ///
-    /// Linear weights use `[output, input]`; the depthwise convolution uses
-    /// `[2 * key_width + value_width, 1, kernel]`. Recurrent state is not a parameter.
-    fn delta_layer(&mut self, layer: &str, dimensions: &Dimensions) {
-        let prefix = format!("{layer}.linear_attn");
-        self.language(
-            &format!("{prefix}.A_log"),
-            vec![dimensions.delta_value_heads],
-        );
-        self.language(
-            &format!("{prefix}.conv1d.weight"),
-            vec![dimensions.delta_conv, 1, dimensions.conv_kernel],
-        );
-        self.language(
-            &format!("{prefix}.dt_bias"),
-            vec![dimensions.delta_value_heads],
-        );
-        for projection in ["in_proj_a", "in_proj_b"] {
-            self.language(
-                &format!("{prefix}.{projection}.weight"),
-                vec![dimensions.delta_value_heads, dimensions.hidden],
-            );
-        }
-        self.language(
-            &format!("{prefix}.in_proj_qkv.weight"),
-            vec![dimensions.delta_conv, dimensions.hidden],
-        );
-        self.language(
-            &format!("{prefix}.in_proj_z.weight"),
-            vec![dimensions.delta_value, dimensions.hidden],
-        );
-        self.language(
-            &format!("{prefix}.norm.weight"),
-            vec![dimensions.delta_value_head_dim],
-        );
-        self.language(
-            &format!("{prefix}.out_proj.weight"),
-            vec![dimensions.hidden, dimensions.delta_value],
-        );
-    }
-
-    /// Declares native GQA projections and per-head Q/K normalization weights.
-    ///
-    /// Gated Q rows retain `[head, Q_or_gate, head_dim]` order; K/V stay at
-    /// their native head count rather than being expanded to query heads.
-    fn attention_layer(
-        &mut self,
-        layer: &str,
-        config: &Qwen3_5TextConfig,
-        dimensions: &Dimensions,
-    ) {
-        let prefix = format!("{layer}.self_attn");
-        let query_width = query_projection(dimensions, config.attn_output_gate);
-        self.language(
-            &format!("{prefix}.q_proj.weight"),
-            vec![query_width, dimensions.hidden],
-        );
-        self.language(
-            &format!("{prefix}.k_proj.weight"),
-            vec![dimensions.key_value, dimensions.hidden],
-        );
-        self.language(
-            &format!("{prefix}.v_proj.weight"),
-            vec![dimensions.key_value, dimensions.hidden],
-        );
-        self.language(
-            &format!("{prefix}.o_proj.weight"),
-            vec![dimensions.hidden, dimensions.query],
-        );
-        if config.attention_bias {
-            self.language(&format!("{prefix}.q_proj.bias"), vec![query_width]);
-            self.language(&format!("{prefix}.k_proj.bias"), vec![dimensions.key_value]);
-            self.language(&format!("{prefix}.v_proj.bias"), vec![dimensions.key_value]);
-            self.language(&format!("{prefix}.o_proj.bias"), vec![dimensions.hidden]);
-        }
-        self.language(
-            &format!("{prefix}.q_norm.weight"),
-            vec![dimensions.head_dim],
-        );
-        self.language(
-            &format!("{prefix}.k_norm.weight"),
-            vec![dimensions.head_dim],
-        );
-    }
-
-    /// Declares `down(SiLU(gate(x)) * up(x))` weights in text or MTP namespace.
-    ///
-    /// Gate and up weights are `[intermediate, hidden]`; down reverses those axes.
-    fn mlp(&mut self, prefix: &str, dimensions: &Dimensions, language: bool) {
-        for (projection, shape) in [
-            (
-                "gate_proj",
-                vec![dimensions.intermediate, dimensions.hidden],
-            ),
-            ("up_proj", vec![dimensions.intermediate, dimensions.hidden]),
-            (
-                "down_proj",
-                vec![dimensions.hidden, dimensions.intermediate],
-            ),
-        ] {
-            let suffix = format!("{prefix}.{projection}.weight");
-            if language {
-                self.language(&suffix, shape);
-            } else {
-                self.tensor(
-                    format!("mtp.{suffix}"),
-                    format!("mtp.{suffix}"),
-                    shape,
-                    TensorTransform::Identity,
-                );
-            }
-        }
-    }
-
-    /// Adds the shared embedding/hidden fusion and configured MTP decoder blocks.
-    ///
-    /// The fusion projection maps concatenated width `2 * hidden` back to
-    /// `hidden`. Called only for [`MtpInventory::Load`], so the configuration
-    /// declares at least one MTP layer.
-    fn mtp(&mut self, config: &Qwen3_5TextConfig, dimensions: &Dimensions) {
-        self.mtp_tensor(
-            "fc.weight",
-            vec![dimensions.hidden, dimensions.double_hidden],
-        );
-        self.mtp_tensor("pre_fc_norm_embedding.weight", vec![dimensions.hidden]);
-        self.mtp_tensor("pre_fc_norm_hidden.weight", vec![dimensions.hidden]);
-        self.mtp_tensor("norm.weight", vec![dimensions.hidden]);
-
-        for index in 0..config.mtp_num_hidden_layers {
-            let layer = format!("layers.{index}");
-            self.mtp_tensor(
-                &format!("{layer}.input_layernorm.weight"),
-                vec![dimensions.hidden],
-            );
-            self.mtp_attention_layer(&layer, config, dimensions);
-            self.mtp_tensor(
-                &format!("{layer}.post_attention_layernorm.weight"),
-                vec![dimensions.hidden],
-            );
-            self.mlp(&format!("{layer}.mlp"), dimensions, false);
-        }
-    }
-
-    /// Declares MTP full-attention weights with the same gated-query layout as the base.
-    ///
-    /// MTP uses its own namespace and independent KV state during execution.
-    fn mtp_attention_layer(
-        &mut self,
-        layer: &str,
-        config: &Qwen3_5TextConfig,
-        dimensions: &Dimensions,
-    ) {
-        let prefix = format!("{layer}.self_attn");
-        let query_width = query_projection(dimensions, config.attn_output_gate);
-        self.mtp_tensor(
-            &format!("{prefix}.q_proj.weight"),
-            vec![query_width, dimensions.hidden],
-        );
-        self.mtp_tensor(
-            &format!("{prefix}.k_proj.weight"),
-            vec![dimensions.key_value, dimensions.hidden],
-        );
-        self.mtp_tensor(
-            &format!("{prefix}.v_proj.weight"),
-            vec![dimensions.key_value, dimensions.hidden],
-        );
-        self.mtp_tensor(
-            &format!("{prefix}.o_proj.weight"),
-            vec![dimensions.hidden, dimensions.query],
-        );
-        if config.attention_bias {
-            self.mtp_tensor(&format!("{prefix}.q_proj.bias"), vec![query_width]);
-            self.mtp_tensor(&format!("{prefix}.k_proj.bias"), vec![dimensions.key_value]);
-            self.mtp_tensor(&format!("{prefix}.v_proj.bias"), vec![dimensions.key_value]);
-            self.mtp_tensor(&format!("{prefix}.o_proj.bias"), vec![dimensions.hidden]);
-        }
-        self.mtp_tensor(
-            &format!("{prefix}.q_norm.weight"),
-            vec![dimensions.head_dim],
-        );
-        self.mtp_tensor(
-            &format!("{prefix}.k_norm.weight"),
-            vec![dimensions.head_dim],
-        );
+        self.tensor(source, target, shape);
     }
 
     /// Registers one unchanged `mtp.*` tensor in both source and target inventories.
-    fn mtp_tensor(&mut self, suffix: &str, shape: Vec<u64>) {
-        self.tensor(
-            format!("mtp.{suffix}"),
-            format!("mtp.{suffix}"),
-            shape,
-            TensorTransform::Identity,
-        );
+    ///
+    /// The multi-token-prediction stage has its own namespace and independent
+    /// KV state during execution.
+    fn mtp(&mut self, suffix: &str, shape: Vec<u64>) {
+        let name = format!("mtp.{suffix}");
+        self.tensor(name.clone(), name, shape);
+    }
+
+    /// Registers an expected target shape and its unchanged source tensor.
+    ///
+    /// Shapes describe checkpoint axes; the runtime parameter mapper handles
+    /// Burn linear storage layout separately.
+    fn tensor(&mut self, source: String, target: String, shape: Vec<u64>) {
+        self.expected.push(ExpectedTensor::new(&target, shape));
+        self.mappings.map(source, target);
+    }
+
+    /// Adds the vocabulary head, which has the same name in both namespaces.
+    ///
+    /// A tied head reads the embedding's storage through an alias.
+    fn head(&mut self, storage: HeadStorage, shape: Vec<u64>) {
+        self.expected
+            .push(ExpectedTensor::new("lm_head.weight", shape));
+        match storage {
+            HeadStorage::Embedding => self
+                .mappings
+                .alias("model.embed_tokens.weight", "lm_head.weight"),
+            HeadStorage::Own => self.mappings.map("lm_head.weight", "lm_head.weight"),
+        };
+    }
+}
+
+/// Returns the name below `layers.{index}.` and the checkpoint shape of one layer tensor.
+///
+/// Matrices are `[output, input]`. The depthwise DeltaNet convolution is
+/// `[2 * key_width + value_width, 1, kernel]`. Gated query rows retain
+/// `[head, Q_or_gate, head_dim]` order, and K/V keep their native head count
+/// instead of being expanded to query heads. Recurrent state is no parameter.
+fn layer_parameter(
+    tensor: LayerTensor,
+    dimensions: &Dimensions,
+    output_gate: bool,
+) -> (&'static str, Vec<u64>) {
+    let query_width = query_projection(dimensions, output_gate);
+    let Dimensions {
+        hidden,
+        intermediate,
+        query,
+        key_value,
+        delta_value,
+        delta_conv,
+        head_dim,
+        delta_value_heads,
+        delta_value_head_dim,
+        conv_kernel,
+        ..
+    } = *dimensions;
+    match tensor {
+        LayerTensor::InputNorm => ("input_layernorm.weight", vec![hidden]),
+        LayerTensor::DeltaDecayLog => ("linear_attn.A_log", vec![delta_value_heads]),
+        LayerTensor::DeltaConvolution => (
+            "linear_attn.conv1d.weight",
+            vec![delta_conv, 1, conv_kernel],
+        ),
+        LayerTensor::DeltaStepBias => ("linear_attn.dt_bias", vec![delta_value_heads]),
+        LayerTensor::DeltaInputA => (
+            "linear_attn.in_proj_a.weight",
+            vec![delta_value_heads, hidden],
+        ),
+        LayerTensor::DeltaInputB => (
+            "linear_attn.in_proj_b.weight",
+            vec![delta_value_heads, hidden],
+        ),
+        LayerTensor::DeltaQueryKeyValue => {
+            ("linear_attn.in_proj_qkv.weight", vec![delta_conv, hidden])
+        }
+        LayerTensor::DeltaGate => ("linear_attn.in_proj_z.weight", vec![delta_value, hidden]),
+        LayerTensor::DeltaNorm => ("linear_attn.norm.weight", vec![delta_value_head_dim]),
+        LayerTensor::DeltaOutput => ("linear_attn.out_proj.weight", vec![hidden, delta_value]),
+        LayerTensor::Query => ("self_attn.q_proj.weight", vec![query_width, hidden]),
+        LayerTensor::Key => ("self_attn.k_proj.weight", vec![key_value, hidden]),
+        LayerTensor::Value => ("self_attn.v_proj.weight", vec![key_value, hidden]),
+        LayerTensor::Output => ("self_attn.o_proj.weight", vec![hidden, query]),
+        LayerTensor::QueryBias => ("self_attn.q_proj.bias", vec![query_width]),
+        LayerTensor::KeyBias => ("self_attn.k_proj.bias", vec![key_value]),
+        LayerTensor::ValueBias => ("self_attn.v_proj.bias", vec![key_value]),
+        LayerTensor::OutputBias => ("self_attn.o_proj.bias", vec![hidden]),
+        LayerTensor::QueryNorm => ("self_attn.q_norm.weight", vec![head_dim]),
+        LayerTensor::KeyNorm => ("self_attn.k_norm.weight", vec![head_dim]),
+        LayerTensor::PostAttentionNorm => ("post_attention_layernorm.weight", vec![hidden]),
+        LayerTensor::MlpGate => ("mlp.gate_proj.weight", vec![intermediate, hidden]),
+        LayerTensor::MlpUp => ("mlp.up_proj.weight", vec![intermediate, hidden]),
+        LayerTensor::MlpDown => ("mlp.down_proj.weight", vec![hidden, intermediate]),
+    }
+}
+
+/// Returns the name below `mtp.` and the shape of a tensor outside the stage's layers.
+///
+/// The fusion projection maps the concatenated embedding and hidden state of
+/// width `2 * hidden` back to `hidden`.
+fn mtp_parameter(tensor: MtpTensor, dimensions: &Dimensions) -> (&'static str, Vec<u64>) {
+    let hidden = dimensions.hidden;
+    match tensor {
+        MtpTensor::Fusion => ("fc.weight", vec![hidden, dimensions.double_hidden]),
+        MtpTensor::EmbeddingNorm => ("pre_fc_norm_embedding.weight", vec![hidden]),
+        MtpTensor::HiddenNorm => ("pre_fc_norm_hidden.weight", vec![hidden]),
+        MtpTensor::Norm => ("norm.weight", vec![hidden]),
     }
 }
 

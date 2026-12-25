@@ -7,7 +7,9 @@
 //! from. Verus checks these tables in place through `verus/checkpoint.rs`:
 //! the widths are exact, the castable formats are exactly the conventional
 //! IEEE-style floats, and the only in-place conversions besides identity are
-//! the two same-width BF16/F16 casts.
+//! the two same-width BF16/F16 casts. A dtype of at least one byte never leaves a
+//! partial last byte, whatever the element count
+//! (`lemma_whole_byte_scalars_fill_whole_bytes`).
 //!
 //! Serde derives are compiled only outside Verus, which checks this file
 //! without crate dependencies; the wire spellings, storage arithmetic, and
@@ -107,6 +109,23 @@ pub open spec fn castable(dtype: TensorDType) -> bool {
 /// Specification: `dtype` is one of the two 16-bit castable floats.
 pub open spec fn half_width_float(dtype: TensorDType) -> bool {
     dtype is F16 || dtype is BF16
+}
+
+/// Scalars of at least a byte always fill whole bytes, however many there are.
+///
+/// So only F4 and F6 tensors can be rejected for a partial last byte.
+pub proof fn lemma_whole_byte_scalars_fill_whole_bytes(dtype: TensorDType, elements: int)
+    requires
+        width_bits(dtype) >= 8,
+    ensures
+        (elements * width_bits(dtype)) % 8 == 0,
+{
+    let bytes = width_bits(dtype) as int / 8;
+    assert(elements * width_bits(dtype) == (elements * bytes) * 8) by (nonlinear_arith)
+        requires
+            width_bits(dtype) == bytes * 8,
+    ;
+    vstd::arithmetic::div_mod::lemma_mod_multiples_basic(elements * bytes, 8);
 }
 
 } // verus!

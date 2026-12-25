@@ -83,16 +83,19 @@ they need the whole history (a shallow clone fails six of them), and the
 envelope derivation tests are skipped without NumPy, which CI installs.
 
 **Tiny reference goldens** run inside `cargo test`:
-`tiny_goldens_llama` (seven Llama-family cases), `tiny_goldens_gemma`, and
-`tiny_goldens_gpt_oss`, each against Transformers 5.2.0 / PyTorch 2.10.0 at an
-F32 tolerance of `1e-5`. The same checks run, ignored, on Metal, CUDA, and
+`tiny_goldens_llama` (seven Llama-family cases), `tiny_goldens_gemma`,
+`tiny_goldens_gpt_oss`, and `tiny_goldens_deepseek` (three DeepSeek-V3 cases),
+each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32 tolerance of `1e-5`.
+The same checks run, ignored, on Metal and CUDA, and all but DeepSeek's on
 Burn's CubeCL CPU backend ("CubeCL CPU parity" below):
 
 ```sh
 cargo test --locked --features metal --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss -- --ignored --nocapture --test-threads 1
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek \
+  -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cuda --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss -- --ignored --nocapture --test-threads 1
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek \
+  -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cpu --test tiny_goldens_llama --test tiny_goldens_gemma \
   --test tiny_goldens_gpt_oss cpu:: -- --ignored --nocapture --test-threads 1
 ```
@@ -187,25 +190,32 @@ key-value cache (see the changelog).
 
 **CubeCL CPU parity.** Burn's CubeCL CPU backend (the `cpu` feature; see
 SUPPORT.md for its host requirement) compiles the same `burn-cubecl` kernels
-to host code, so `tests/backend_parity.rs` and the three tiny-golden suites
+to host code, so `tests/backend_parity.rs` and three of the tiny-golden suites
 run their Metal checks on it too, each after asserting with the matrix probe
 that it multiplies in F32. Its delta-rule case is part of
 `cargo test --features cpu` and fails if `layout::insert_axis` calls Burn's own
 `unsqueeze_dim`; `tests/burn_contracts.rs` pins the upstream reshape decisions
 that make this function necessary, and two router unit tests check the top-k on
-CubeCL's reduction. The family
-and golden cases are ignored because they take minutes (the backend compiles
-every kernel shape with LLVM at first launch: on the Apple M3 Max, debug, one
-test thread, the parity cases took 405 to 420 s with one cached run per model
-instead of today's three, the golden modules 73 s, and the delta-rule guard
-alone about 70 s). CI's `cpu-parity`
-job runs every passing case on `ubuntu-latest`, apart from the ordinary test
-job so that this build and run cannot time out or fill the disk of the other
-Linux tests; it builds (`--no-run`) and runs in separate steps, each test in
-its own process. Locally, the same selection is:
+CubeCL's reduction. Five more lib
+tests are in the `cubecl_cpu` modules of `src/moe/hooks_tests.rs`, which checks
+the activation points of an expert layer against their equations, and of
+`src/delta_net_tests.rs` and `src/mamba2_tests.rs`, which compare the recurrent
+mixers with Flex, also where a view ends in an axis of size one: a head, state,
+or chunk of one element, and one column of a mask or of a convolution history.
+With the `autodiff` feature those two modules also compare the gradient of a
+text of one token, which Burn 0.21's own convolution would misread.
+These five and the family and golden cases are ignored because they take
+minutes (the backend compiles every kernel shape with LLVM at first launch: on
+the Apple M3 Max, debug, one test thread, the parity cases took 405 to 420 s
+with one cached run per model instead of today's three, the golden modules
+73 s, and the delta-rule guard alone about 70 s). CI's `cpu-parity` job runs
+every passing case on `ubuntu-latest`, apart from the ordinary test job so that
+this build and run cannot time out or fill the disk of the other Linux tests;
+it builds (`--no-run`) and runs in separate steps, each test in its own
+process. Locally, the same selection is:
 
 ```sh
-cargo test --locked --no-default-features --features std,flex,cpu \
+cargo test --locked --no-default-features --features std,flex,cpu,autodiff \
   --lib --test backend_parity --test tiny_goldens_llama --test tiny_goldens_gemma \
   --test tiny_goldens_gpt_oss cpu -- --include-ignored --nocapture --test-threads 1 \
   --skip cpu_nemotron_h_matches_flex --skip cpu_modular_causal_matches_flex \
@@ -253,6 +263,32 @@ Mac only by luck
 expects these two failures and fails on any other; if the case passes, it only
 prints a notice.
 
+**Sparse dictionaries.** `tests/sparse_dictionary_goldens.rs` loads every
+published format and compares it with an independent implementation.
+`tests/sparse_dictionary_backends.rs` compares a backend with Flex: all
+operations and gradients, and dictionaries that act inside a small model, in
+one pass and in cached passes. Their Flex runs are part of `cargo test`; the
+accelerator tests are ignored and use the bounds of the tiny goldens:
+
+```sh
+cargo test --locked --features metal,autodiff --test sparse_dictionary_goldens \
+  --test sparse_dictionary_backends metal -- --ignored --nocapture --test-threads 1
+cargo test --locked --features cuda,autodiff --test sparse_dictionary_goldens \
+  --test sparse_dictionary_backends cuda -- --ignored --nocapture --test-threads 1
+```
+
+The second suite uses multiples of 1/64, whose matrix products are exact even
+in TF32. A dictionary that does not normalize its input must therefore choose
+exactly the same features on every backend. On an RTX 3090 (compute capability
+8.6, TF32; driver 595.58.03, NVRTC 12.4) with `src/` tree `a732306b8525` all
+tests passed. Relative to the largest magnitude of the compared values,
+dictionaries by themselves deviated by at most `5.5e-4` and those inside the
+model by `1.1e-3`. The formats stayed within `4.9e-3` of their reference
+values. Metal multiplies in F32 and is held to the F32 bound: on an Apple M3 Max
+all tests passed, with relative deviations of at most `2.0e-7` for dictionaries
+by themselves and `4.9e-7` inside the model, and the formats within `1.7e-6` of
+their reference values.
+
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:
 
@@ -263,7 +299,7 @@ PROPTEST_CASES=20000 cargo test --locked --release \
 
 **Verus.** Every harness must verify with the pinned release, and each
 harness's verified count must equal the one recorded in the
-[harness table](verus/README.md#harnesses): 26 harnesses, 2,108 verified,
+[harness table](verus/README.md#harnesses): 26 harnesses, 3,092 verified,
 0 errors. The gate checks the prover version, runs every harness
 with `--no-cheating`, compares the counts, and writes `verus.json` with the
 per-harness counts and the SHA-256 of every harness and included source.
@@ -279,18 +315,18 @@ CI runs the same gate on every push and pull request that changes `src/`,
 `verus/`, the gate, or the workflow. A proof change that alters a count must
 update the table in the same commit.
 
-**Fuzzing.** Run bounded campaigns for all thirteen targets listed in
+**Fuzzing.** Run bounded campaigns for all sixteen targets listed in
 [fuzz/README.md](fuzz/README.md): `configuration`, `index_artifacts`,
-`masks_positions`, `cache_transactions`, `generation`,
+`dictionary_files`, `masks_positions`, `cache_transactions`, `generation`,
 `experiment_interfaces`, `logits_processing`, `chat_templates`,
-`rope_parameters`, `safetensors_headers`, `attention_connectivity`,
-`modular_specs`, and `peft_adapters`. The campaigns recorded in
-[fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) for seven of the targets added or
-extended after v0.1 ran without a sanitizer, because the nightly
-AddressSanitizer runtime deadlocks on macOS 27; their sanitizer requirement
-stays open until they run on a host where it works. `peft_adapters` ran with
-AddressSanitizer on x86-64 Linux.
-Open findings are kept as ignored reproducers
+`rope_parameters`, `safetensors_headers`, `gguf_headers`, `gguf_imports`,
+`attention_connectivity`, `modular_specs`, and `peft_adapters`.
+[fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) records them. `dictionary_files`,
+`peft_adapters`, and the two GGUF targets ran with AddressSanitizer on Linux.
+The other seven targets added or extended after v0.1 ran without a sanitizer,
+because the nightly AddressSanitizer runtime deadlocks on macOS 27; their
+sanitizer requirement stays open until they run on a host where it works. Open
+findings are kept as ignored reproducers
 (`cargo test --manifest-path fuzz/Cargo.toml --lib -- --ignored`).
 
 ### Experimental real-checkpoint gates
@@ -325,6 +361,36 @@ stateless pass over the same text. `TRANSFORMERS_CACHED_HOOKS_DTYPE` is `f32`
 (default), `f16`, or `bf16`. The root-mean-square difference of a capture,
 relative to its own root-mean-square value, may be `1e-5` in F32 and `1e-2` in
 half precision or where the device multiplies matrices in TF32.
+
+The points inside recurrent mixers and experts have gates without a bundle as well.
+They are ignored unit tests, because they need the crate's F64 evaluation of the
+equations:
+
+```sh
+TRANSFORMERS_QWEN35_DIR=DIR cargo test --release --lib \
+  recurrence_points_of_a_checkpoint -- --ignored
+TRANSFORMERS_QWEN3_MOE_DIR=DIR cargo test --release --lib \
+  qwen3_moe::model::tests::expert_points_of_a_checkpoint -- --ignored
+TRANSFORMERS_DEEPSEEK_V2_DIR=DIR cargo test --release --lib \
+  deepseek_v2::model::hooks::tests::expert_points_of_a_checkpoint -- --ignored
+```
+
+They run two padded texts through the checkpoint, in F32 on Flex and one block at a
+time. In each layer they compare what the points show with the equations at the same
+input (for experts, also at the same router scores), and then what the layer returns
+after a change at a point. A vector may deviate by `1e-5`, relative to its largest
+number if that exceeds one.
+
+In F32, Qwen3-30B-A3B takes 122 GB and DeepSeek-V2-Lite 63 GB. Their tests accept a
+folder with only the first layers: a copy of `config.json` with a smaller
+`num_hidden_layers`, and one `model.safetensors` without the tensors of the other
+layers. On December 24, 2026, on x86-64 Linux, the largest deviations were:
+
+| Checkpoint | Layers compared | Points | Largest deviation |
+| --- | --- | --- | --- |
+| Qwen3.5-0.8B | all 18 recurrent ones | recurrence | `4.6e-6` |
+| Qwen3-30B-A3B | the first 2 | experts | `2.0e-6` |
+| DeepSeek-V2-Lite | the first 2 sparse ones | experts | `1.9e-6` |
 
 Every cached-greedy check feeds the reference's tokens back and compares each
 step whose reference top-2 margin exceeds twice the absolute tolerance; a
@@ -615,6 +681,49 @@ same local directories, by:
 python3 -I scripts/generate_tokenization_goldens.py --check src/tokenization_tests.rs
 python3 -I scripts/generate_diffllama_reference.py --check src/attention/differential_tests.rs
 ```
+
+### GGUF import
+
+Three generators make the goldens of the GGUF import with llama.cpp at commit
+`f863e4313525bee97d44bd79749cb347f129d511`: decoded blocks from its numpy
+decoder, and one tiny model for every architecture and one toy vocabulary for
+every kind of tokenizer from its converter. The last two also need the pinned
+Transformers release. `--check` compares the committed files with a local
+checkout:
+
+```sh
+python3 -I scripts/generate_gguf_block_goldens.py --gguf-py LLAMA_CPP/gguf-py \
+    --output tests/fixtures/gguf_blocks.json --check
+python3 -I scripts/generate_gguf_model_goldens.py --llama-cpp LLAMA_CPP \
+    --output tests/fixtures/gguf_models --check
+python3 -I scripts/generate_gguf_model_goldens.py --llama-cpp LLAMA_CPP \
+    --output tests/fixtures/gguf_models --sweep
+python3 -I scripts/generate_gguf_tokenizer_goldens.py --llama-cpp LLAMA_CPP --check
+```
+
+`tests/gguf_models.rs` and `tests/gguf_tokenizers.rs` compare the imports with
+them in the ordinary test run. Ignored tests need real files, which environment
+variables name:
+
+| Test | Variables | Requirement |
+| --- | --- | --- |
+| `f32_files_reproduce_the_original_logits_exactly` | `TRANSFORMERS_GGUF_ORIGINAL_DIR`, `TRANSFORMERS_GGUF_F32` | logits bitwise equal to those of the original checkpoint |
+| `f16_files_equal_the_original_in_half_precision` | `TRANSFORMERS_GGUF_ORIGINAL_DIR`, `TRANSFORMERS_GGUF_F16` | logits bitwise equal to those of the original cast to F16 |
+| `quantized_files_reproduce_the_logits_of_llama_cpp` | `TRANSFORMERS_GGUF_QUANTIZED`, `TRANSFORMERS_GGUF_LLAMA_CPP_LOGITS` | logits within `1e-3`, the F32 bound for real checkpoints on Flex |
+| `loading_times_are_reported` | `TRANSFORMERS_GGUF_TIMED` | prints the time to load a file |
+| `a_real_tokenizer_agrees_with_its_original` | `TRANSFORMERS_GGUF_FILE`, `TRANSFORMERS_GGUF_ORIGINAL_DIR` | token IDs equal to those of the original `tokenizer.json` |
+| `real_files_are_accounted_for` | `TRANSFORMERS_GGUF_FOLDER` | every file below the folder has a strict load plan and a tokenizer, or an architecture that is not supported |
+
+```sh
+cargo test --release --locked --features tokenizers --test gguf_artifacts \
+    --test gguf_tokenizers -- --ignored --nocapture TEST
+cargo test --release --locked --features tokenizers --lib \
+    real_files_are_accounted_for -- --ignored --nocapture
+```
+
+`scripts/llama_cpp_logits.cpp` writes the reference of the third test. It is
+compiled against a local llama.cpp at the pinned commit; the command and the
+conditions that make llama.cpp compute in F32 are in its header.
 
 ### Replays required after the polish cycle
 
@@ -1624,12 +1733,12 @@ VERUS=/path/to/verus python3 scripts/check_release.py --gate verus
 ```
 
 The `guides` gate compiles every Rust block of `README.md`, `EXPERIMENTS.md`,
-`TRAINING.md`, and `V0_2_INTERFACE.md` as a doctest of a scratch crate that
-depends on this one by path, as a downstream user would. A fragment that
-assumes a model or an input is compiled inside the context named by a hidden
-`doctest NAME` comment above it, defined by a `doctest-context NAME` comment in
-the same guide; an unknown or unused context fails the gate. CI runs it in the
-documentation job.
+`DICTIONARIES.md`, `TRAINING.md`, and `V0_2_INTERFACE.md` as a doctest of a
+scratch crate that depends on this one by path, as a downstream user would. A
+fragment that assumes a model or an input is compiled inside the context named
+by a hidden `doctest NAME` comment above it, defined by a `doctest-context NAME`
+comment in the same guide; an unknown or unused context fails the gate. CI runs
+it in the documentation job.
 
 Run from this crate or use its full script path from the repository root. Install
 tools separately; the runner does not install or update them. The reviewed tool
@@ -1659,20 +1768,26 @@ baseline. Every other campaign directory (raw logs, coverage exports, replay
 reports, copied lockfiles, runner scripts) is repository-only, as are the
 recorded outputs of the mechanistic example studies: figures, `result.json`
 records, and captured `evidence/` and `results/` runs. Their programs,
-protocols, fixtures, and tests are published.
+protocols, fixtures, and tests are published. The tiny test models are
+repository-only too, because their random weights hardly compress and took more
+than 2 MiB: the GGUF files in `tests/fixtures/gguf_models/`, the weights and
+reference outputs in `tests/fixtures/tiny_goldens/` (their configurations are
+published), and the integration tests that load them. The unit tests of the
+loaders write their own small checkpoints and run from the archive.
 [`scripts/package_contents.py`](scripts/package_contents.py) defines this
-split. The gate rejects a listing that contains repository-only evidence, and
+split. The gate rejects a listing that contains repository-only files, and
 fails when the verified `.crate` exceeds an 8 MiB budget, which leaves headroom
 below the upload limit; it records the archive's size and SHA-256 in its
-manifest. Record tests read repository-only files through
+manifest. Python tests read repository-only files through
 `scripts/tests/repository_evidence.py`: run from an extracted archive
 (recognized by the `Cargo.toml.orig` that Cargo writes into every archive,
 with no `.git` beside it), they skip with a message naming the omitted file;
 in a Git checkout a missing file still fails, even when a stray
 `Cargo.toml.orig` such as a `git mergetool` backup is present, and a published
-record is never skipped. With this split the
-archive is about 6.4 MiB compressed and holds about 950 files, against about
-28.5 MiB and 2,060 files before.
+record is never skipped. The split first reduced the archive from about
+28.5 MiB and 2,060 files to 6.4 MiB and 950 files. It then grew to 8.1 MiB
+and 1,190 files, over the budget; without the tiny test models it has about
+6.0 MiB and 1,170 files (2026-12-25).
 The MSRV gate checks `rustc --version` exactly: `--msrv-toolchain stable` is
 permitted only while that local alias actually resolves to Rust **1.92.0**.
 Coverage export warnings (including mismatched profile data) fail validation
@@ -1822,12 +1937,8 @@ An unrelated change outside this standalone crate is not permission to stage it.
 Every include pattern is root-anchored: Cargo otherwise matches slash-free
 patterns such as `*.md` inside the external `models` symlink. The runner validates
 the actual file listing before archive creation and rejects artifact directories,
-weights, generated bytecode, traversal, duplicates, and unallowlisted roots. The
-one weight exception is the tiny random-weight goldens the packaged tests read:
-regular `tests/fixtures/tiny_goldens/<case>/*.safetensors` files and, below
-`tests/fixtures/lora_goldens/<case>/`, `*.safetensors` and
-`<adapter>/adapter_model.safetensors`, of at most 1 MiB each (the largest is
-about 0.5 MiB).
+weights, generated bytecode, traversal, duplicates, and unallowlisted roots.
+There is no exception for weights: the tiny test models stay in the repository.
 
 ## Coverage qualification is separate from a passing aggregate
 
@@ -2253,11 +2364,11 @@ it is useful locally but is not a substitute for that final connected audit.
 ## Gates that the source runner does not substitute for
 
 - Execute bounded sanitizer fuzz campaigns for every fuzz target: configuration,
-  shard indexes, masks/positions, cache transactions, generation, experiment
-  interfaces, logits processing, chat templates, RoPE parameters, SafeTensors
-  headers, attention connectivity, modular specs, and PEFT adapters. Preserve
-  minimized bugs as ordinary regression tests; finite campaigns are not
-  exhaustive proofs.
+  shard indexes, sparse-dictionary files, masks/positions, cache transactions,
+  generation, experiment interfaces, logits processing, chat templates, RoPE
+  parameters, SafeTensors headers, GGUF headers and imports, attention
+  connectivity, modular specs, and PEFT adapters. Preserve minimized bugs as
+  ordinary regression tests; finite campaigns are not exhaustive proofs.
 - Replay authenticated Qwen and FLAN official full-vector references on their
   declared backend/precision, 32 exact stable greedy decisions, cached versus
   uncached top-1, tokenization/templates, padding, and context boundaries.

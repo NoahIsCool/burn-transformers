@@ -1,9 +1,12 @@
-//! Adapter targets of automatically selected models and of loaded bundles.
+//! Adapter targets of automatically selected models, loaded bundles and extended models.
 //!
-//! Both only pass calls on to the parameter graph inside, so paths and module names
-//! are those of the family.
+//! All of them only pass calls on to the parameter graph inside, so paths and module
+//! names are those of the family.
 
-use burn::tensor::{DType, backend::Backend};
+use burn::{
+    module::Module,
+    tensor::{DType, backend::Backend},
+};
 
 use super::{
     AdapterLayout, AdapterTargets, ModulePath, ProjectionTree, ProjectionVisitor,
@@ -11,6 +14,7 @@ use super::{
 };
 use crate::{
     Result,
+    extension::ExtendedModel,
     loaded::LoadedModel,
     models::{AutoCausalLm, AutoSeq2SeqLm},
 };
@@ -132,6 +136,54 @@ impl<B: Backend, M: AdapterTargets<B>> AdapterTargets<B> for LoadedModel<M> {
     }
 
     /// Returns the module names of the loaded model.
+    fn adapter_layout(&self) -> Result<AdapterLayout> {
+        self.model().adapter_layout()
+    }
+}
+
+/// The projections of the original model, under the paths that they have without layers.
+///
+/// Adapter files name the modules of the original model, so its walk starts there. The
+/// added layers are not visited: [`train_only_adapters`](super::train_only_adapters)
+/// freezes them, and layers that hold adapters of their own are reached through
+/// [`ExtendedModel::layers_mut`].
+impl<B, M, L> ProjectionTree<B> for ExtendedModel<B, M, L>
+where
+    B: Backend,
+    M: Module<B> + ProjectionTree<B>,
+    L: Module<B>,
+{
+    /// Visits the projections of the original model.
+    fn visit_projections(
+        &self,
+        path: &ModulePath<'_>,
+        visit: &mut ProjectionVisitor<'_, B>,
+    ) -> Result<()> {
+        self.model().visit_projections(path, visit)
+    }
+
+    /// Visits the projections of the original model.
+    fn visit_projections_mut(
+        &mut self,
+        path: &ModulePath<'_>,
+        visit: &mut ProjectionVisitorMut<'_, B>,
+    ) -> Result<()> {
+        self.model_mut().visit_projections_mut(path, visit)
+    }
+}
+
+impl<B, M, L> AdapterTargets<B> for ExtendedModel<B, M, L>
+where
+    B: Backend,
+    M: Module<B> + AdapterTargets<B>,
+    L: Module<B>,
+{
+    /// Returns the activation dtype of the original model.
+    fn activation_dtype(&self) -> DType {
+        self.model().activation_dtype()
+    }
+
+    /// Returns the module names of the original model.
     fn adapter_layout(&self) -> Result<AdapterLayout> {
         self.model().adapter_layout()
     }

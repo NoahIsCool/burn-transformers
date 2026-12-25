@@ -113,15 +113,6 @@ pub(crate) struct RowMap<B: Backend> {
 }
 
 impl<B: Backend> RowMap<B> {
-    /// Describes a sub-batch made of the sequences `rows` of a `batch`-row batch.
-    pub(crate) const fn sequences(rows: Tensor<B, 1, Int>, batch: usize) -> Self {
-        Self {
-            rows,
-            batch,
-            unit: RowUnit::Sequence,
-        }
-    }
-
     /// Describes the `[batch · sequence]` tokens of a batch flattened row by row.
     pub(crate) fn flattened([batch, sequence]: [usize; 2], device: &B::Device) -> Self {
         let rows = Tensor::<B, 1, Int>::arange(0..batch as i64, device)

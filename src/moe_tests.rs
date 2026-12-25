@@ -9,9 +9,10 @@ use burn::{
 use super::{
     ExpertSelection, GroupLimitedSelection, GroupScore, PrunedExpertScore, RoutedExpertPrecision,
     RoutedWeightingPrecision, RouterScoring, ScoringOrder, SparseMoe, SparseMoeConfig,
-    dispatch_routed_experts_in_blocks, group_selected_experts, load_balancing_loss,
-    weighted_expert_contribution,
+    dispatch_routed_experts_in_blocks, experts::GatedExperts, group_selected_experts,
+    load_balancing_loss, weighted_expert_contribution,
 };
+use crate::intervention::{Hooks, Layer};
 
 /// Installs zero parameters without advancing Burn's process-wide test RNG.
 fn deterministic_module(
@@ -870,13 +871,17 @@ fn batched_dispatch_is_bit_identical_to_the_per_expert_loop() {
         for budget in [0, 1, 5, 9, usize::MAX] {
             let blocked = dispatch_routed_experts_in_blocks(
                 flat_input.clone(),
+                None,
                 weights.clone(),
                 selected.clone(),
                 None,
-                module.routed.len(),
+                &GatedExperts {
+                    experts: &module.routed,
+                    unit: None,
+                },
                 precision,
+                None,
                 budget,
-                |expert, rows, _| module.routed[expert].forward(rows),
             )
             .unwrap();
             assert_eq!(blocked.expert_token_counts, [4, 4, 5, 3, 0, 3, 2, 0]);
@@ -956,6 +961,37 @@ fn expert_blocks_weigh_adapters_per_row() {
             .into_data()
             .assert_approx_eq::<f32>(
                 &expected.hidden_state.into_data(),
+                Tolerance::absolute(1e-5),
+            );
+    }
+    // Looking into the experts runs their halves, which use the same adapters.
+    let layer = Layer::decoder(0);
+    let mut hooks = Hooks::new();
+    let neurons = hooks.capture(layer.expert_neurons());
+    let halves = hooks
+        .run(module.activation_points(layer), |hooks| {
+            module.forward_with_hooks(input.clone(), None, layer, hooks)
+        })
+        .expect("captured batch");
+    assert_eq!(
+        halves.hidden_state.into_data(),
+        batch.hidden_state.clone().into_data()
+    );
+    let neurons = hooks.get(&neurons).expect("neurons");
+    for (row, single) in alone.iter().enumerate() {
+        let mut hooks = Hooks::new();
+        let expected = hooks.capture(layer.expert_neurons());
+        hooks
+            .run(single.activation_points(layer), |hooks| {
+                single.forward_with_hooks(input.clone().narrow(0, row, 1), None, layer, hooks)
+            })
+            .expect("captured row");
+        neurons
+            .clone()
+            .narrow(0, row, 1)
+            .into_data()
+            .assert_approx_eq::<f32>(
+                &hooks.get(&expected).expect("neurons").into_data(),
                 Tolerance::absolute(1e-5),
             );
     }
@@ -1292,13 +1328,17 @@ fn dispatch_peak_memory() {
     };
     let dispatch = dispatch_routed_experts_in_blocks(
         flat_input,
+        None,
         weights,
         selected,
         None,
-        experts,
+        &GatedExperts {
+            experts: &module.routed,
+            unit: None,
+        },
         RoutedExpertPrecision::uniform(DType::F32),
+        None,
         budget,
-        |expert, rows, _| module.routed[expert].forward(rows),
     )
     .unwrap();
     let sum = dispatch.hidden_state.sum().into_scalar();
@@ -1338,14 +1378,19 @@ fn expert_ids_in_a_foreign_integer_dtype_are_rejected() {
         "{error:?}"
     );
 
+    let module = deterministic_module(SparseMoeConfig::new(3, 4, 2, 1), &device);
     let error = super::dispatch_routed_experts(
         Tensor::<Flex, 2>::ones([2, 3], &device),
+        None,
         Tensor::<Flex, 2>::ones([2, 1], &device),
         wide_ids([2, 1]),
         None,
-        2,
+        &GatedExperts {
+            experts: &module.routed,
+            unit: None,
+        },
         RoutedExpertPrecision::uniform(DType::F32),
-        |_, rows, _| Ok(rows),
+        None,
     )
     .unwrap_err();
     assert!(

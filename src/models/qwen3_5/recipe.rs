@@ -14,8 +14,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::Read,
     path::Path,
 };
 
@@ -44,7 +42,11 @@ use super::{
     Qwen3_5CheckpointOptions, Qwen3_5CheckpointSource, Qwen3_5DecoderLayer, Qwen3_5LayerType,
     Qwen3_5TextConfig, Qwen3_5TextModel,
 };
-use crate::models::config::ModelConfig;
+use crate::models::config::{ModelConfig, local::read_local_config};
+use sources::first_unusable_source;
+
+/// Verified choice of the checkpoint layers that edited blocks reuse.
+mod sources;
 
 // Consumer-editable topology, independent of checkpoint parameter ownership.
 
@@ -434,13 +436,16 @@ impl Qwen3_5BackboneRecipe {
                 "at least one block is required",
             ));
         }
-        let mut seen = BTreeSet::new();
+        // Verified: the first block whose source is missing or already taken.
+        let unusable = if pretrained {
+            let sources: Vec<_> = self.layers.iter().map(|layer| layer.source_layer).collect();
+            first_unusable_source(&sources, self.source_config.num_hidden_layers)
+        } else {
+            None
+        };
         let mut configurations = Vec::with_capacity(self.layers.len());
         for (index, layer) in self.layers.iter().enumerate() {
-            if pretrained
-                && let Some(source) = layer.source_layer
-                && (source >= self.source_config.num_hidden_layers || !seen.insert(source))
-            {
+            if unusable == Some(index) {
                 return Err(Error::configuration(
                     format!("qwen.recipe.layers.{index}.source_layer"),
                     "source index must be in range and selected only once; None selects new initialization",
@@ -587,37 +592,9 @@ fn source_namespace(
     })
 }
 
-/// Reads and parses local `config.json` under a 16 MiB bound.
-///
-/// Both metadata and the actual read are bounded so a growing file cannot
-/// bypass the configuration-size limit.
+/// Reads and parses the `config.json` of a local model folder.
 fn read_config(root: &Path) -> Result<Qwen3_5TextConfig> {
-    let path = root.join("config.json");
-    let metadata = fs::metadata(&path).map_err(|source| Error::Io {
-        path: path.clone(),
-        source,
-    })?;
-    if metadata.len() > 16 * 1024 * 1024 {
-        return Err(Error::configuration(
-            "qwen.recipe.config",
-            "config.json exceeds 16 MiB",
-        ));
-    }
-    let mut json = String::new();
-    fs::File::open(&path)
-        .map_err(|source| Error::Io {
-            path: path.clone(),
-            source,
-        })?
-        .take(16 * 1024 * 1024 + 1)
-        .read_to_string(&mut json)
-        .map_err(|source| Error::Io { path, source })?;
-    if json.len() > 16 * 1024 * 1024 {
-        return Err(Error::configuration(
-            "qwen.recipe.config",
-            "config.json exceeds 16 MiB",
-        ));
-    }
+    let (_, json) = read_local_config(root)?;
     Qwen3_5TextConfig::from_json_str(&json)
         .map_err(|error| Error::configuration("qwen.recipe.config", error.to_string()))
 }

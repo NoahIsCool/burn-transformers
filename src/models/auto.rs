@@ -67,10 +67,12 @@ use crate::{
     ArchitectureConfig, CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput,
     DecodeState, EncoderOutput, Error, ForwardOptions, LoadedModel, Result, Seq2SeqInput,
     Seq2SeqLanguageModel, Seq2SeqOutput,
-    architecture::{HookedCausalLanguageModel, HookedModel, StagedModel},
+    architecture::{
+        HookedCausalLanguageModel, HookedModel, ModelWeights, StagedModel, delegate_model_weights,
+    },
     cache::CacheConfig,
     experiment::HiddenState,
-    intervention::{Hooks, PointInfo, Stack},
+    intervention::{Component, Hooks, PointInfo, Stack},
 };
 
 use super::{
@@ -501,6 +503,13 @@ macro_rules! causal_registry {
                 }
             }
 
+            /// Borrows the concrete model as the source of its parameters.
+            fn weights(&self) -> &dyn ModelWeights<B> {
+                match self {
+                    $(Self::$variant(model) => model,)+
+                }
+            }
+
             /// Evaluates a stateless causal forward pass through the selected variant.
             pub fn forward(
                 &self,
@@ -597,6 +606,22 @@ macro_rules! causal_registry {
                 match self {
                     $(Self::$variant(model) => by_capability!($experiments {
                         HookedModel::<B>::activation_points(model)
+                    } else {
+                        let _ = model;
+                        Err(self.experiments_unavailable())
+                    }),)+
+                }
+            }
+
+            /// Lists the computations of the selected model that an added layer can replace.
+            ///
+            /// This is the family's own [`HookedModel::components`], which is
+            /// empty for a family that offers none. A family without hooks
+            /// returns the error of [`Self::activation_points`].
+            pub fn components(&self) -> Result<Vec<Component>> {
+                match self {
+                    $(Self::$variant(model) => by_capability!($experiments {
+                        HookedModel::<B>::components(model)
                     } else {
                         let _ = model;
                         Err(self.experiments_unavailable())
@@ -791,9 +816,10 @@ macro_rules! causal_registry {
 // `HookedCausalLanguageModel`; switching the word to `supported` is the whole
 // integration step once it has.
 causal_registry! {
-    // DeepSeek-V2 decoder with multi-head latent attention and sparse experts.
+    // DeepSeek-V2 and DeepSeek-V3 decoder with multi-head latent attention and sparse experts.
     DeepseekV2 {
         model_type: "deepseek_v2",
+        aliases: ["deepseek_v3"],
         model: DeepseekV2ForCausalLm,
         config: DeepseekV2Config,
         state: DeepseekV2DecodeState,
@@ -947,6 +973,11 @@ impl<B: Backend> HookedModel<B> for AutoCausalLm<B> {
         AutoCausalLm::activation_points(self)
     }
 
+    /// Runs [`AutoCausalLm::components`].
+    fn components(&self) -> Result<Vec<Component>> {
+        AutoCausalLm::components(self)
+    }
+
     /// Runs [`AutoCausalLm::forward_with_hooks`].
     fn forward_with_hooks(
         &self,
@@ -956,6 +987,10 @@ impl<B: Backend> HookedModel<B> for AutoCausalLm<B> {
     ) -> Result<CausalLmOutput<B>> {
         AutoCausalLm::forward_with_hooks(self, input, options, hooks)
     }
+}
+
+impl<B: Backend> ModelWeights<B> for AutoCausalLm<B> {
+    delegate_model_weights!(self => self.weights());
 }
 
 impl<B: Backend> CausalLanguageModel<B> for AutoCausalLm<B> {
@@ -1339,6 +1374,13 @@ impl<B: Backend> HookedModel<B> for AutoSeq2SeqLm<B> {
         AutoSeq2SeqLm::activation_points(self)
     }
 
+    /// The family's own [`HookedModel::components`].
+    fn components(&self) -> Result<Vec<Component>> {
+        match self {
+            Self::T5(model) => HookedModel::<B>::components(model),
+        }
+    }
+
     /// Runs [`AutoSeq2SeqLm::forward_with_hooks`].
     fn forward_with_hooks(
         &self,
@@ -1348,6 +1390,12 @@ impl<B: Backend> HookedModel<B> for AutoSeq2SeqLm<B> {
     ) -> Result<Seq2SeqOutput<B>> {
         AutoSeq2SeqLm::forward_with_hooks(self, input, options, hooks)
     }
+}
+
+impl<B: Backend> ModelWeights<B> for AutoSeq2SeqLm<B> {
+    delegate_model_weights!(self => match self {
+        Self::T5(model) => model,
+    });
 }
 
 impl<B: Backend> From<T5ForConditionalGeneration<B>> for AutoSeq2SeqLm<B> {

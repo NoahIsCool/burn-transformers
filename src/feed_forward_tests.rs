@@ -6,11 +6,8 @@ use crate::architecture::Activation;
 
 use burn::{module::Param, tensor::TensorData};
 
-use super::{
-    ClampedSwiGlu, DenseFeedForwardConfig, GatedFeedForwardConfig, apply_activation,
-    mlp_hook_points,
-};
-use crate::intervention::{Hooks, Layer};
+use super::{ClampedSwiGlu, DenseFeedForwardConfig, GatedFeedForwardConfig, apply_activation};
+use crate::intervention::{Axis, Hooks, Layer};
 
 /// Every activation preserves shape and finite values on representative inputs.
 #[test]
@@ -212,6 +209,84 @@ fn activations_match_closed_form_goldens() {
     assert!((silu(-2.0) + 0.238_405_8).abs() < 1e-7);
     // The two GELU variants differ by more than the test tolerance at x = 1.
     assert!((erf_gelu(1.0) - tanh_gelu(1.0)).abs() > 1e-4);
+}
+
+/// Compares the gradient of the exact GELU with its closed form, and the value with Burn's GELU.
+///
+/// Returns the largest error of the gradient that Burn itself gives. On the CubeCL
+/// backends that is the derivative of another function, the tanh approximation
+/// (`docs/upstream/21-cubecl-gelu-tanh-derivative.md`).
+#[cfg(feature = "autodiff")]
+fn assert_the_exact_gelu_has_an_exact_gradient<A>() -> f64
+where
+    A: burn::tensor::backend::AutodiffBackend,
+{
+    let device = Default::default();
+    let inputs: Vec<f32> = (-48..=48).map(|step| step as f32 / 16.0).collect();
+    let derivative = |x: f64| {
+        let density = (-x * x / 2.0).exp() / (2.0 * core::f64::consts::PI).sqrt();
+        0.5 * (1.0 + erf(x / 2.0_f64.sqrt())) + x * density
+    };
+    let error = |function: &dyn Fn(Tensor<A, 1>) -> Tensor<A, 1>| {
+        let input = Tensor::<A, 1>::from_floats(inputs.as_slice(), &device).require_grad();
+        let gradients = function(input.clone()).sum().backward();
+        let gradient = input.grad(&gradients).expect("a gradient of the input");
+        let gradient = gradient.into_data().convert::<f32>().to_vec::<f32>();
+        let gradient = gradient.expect("F32 values");
+        let errors = inputs.iter().zip(gradient);
+        errors
+            .map(|(&x, actual)| (f64::from(actual) - derivative(f64::from(x))).abs())
+            .fold(0.0, f64::max)
+    };
+    let ours = error(&|input| apply_activation(input, Activation::Gelu));
+    assert!(ours < 5e-7, "the gradient is off by {ours:e}");
+
+    let input = Tensor::<A, 1>::from_floats(inputs.as_slice(), &device);
+    let host = |output: Tensor<A, 1>| {
+        let values = output.into_data().convert::<f32>().to_vec::<f32>();
+        values.expect("F32 values")
+    };
+    assert_eq!(
+        host(apply_activation(input.clone(), Activation::Gelu)),
+        host(burn::tensor::activation::gelu(input)),
+        "recording gradients changes the value"
+    );
+    error(&burn::tensor::activation::gelu)
+}
+
+/// The exact GELU and its gradient match their closed forms.
+#[cfg(feature = "autodiff")]
+#[test]
+fn the_exact_gelu_has_an_exact_gradient() {
+    let burn = assert_the_exact_gelu_has_an_exact_gradient::<burn::backend::Autodiff<Flex>>();
+    assert!(
+        burn < 5e-7,
+        "Burn's own gradient on Flex is off by {burn:e}"
+    );
+}
+
+/// On Metal too, where Burn 0.21 differentiates the tanh approximation instead.
+///
+/// Once Burn's gradient is exact, the last assertion fails and `exact_gelu` can go.
+#[cfg(all(feature = "metal", feature = "autodiff", target_os = "macos"))]
+#[test]
+#[ignore = "requires a Metal device"]
+fn metal_exact_gelu_has_an_exact_gradient() {
+    use burn::backend::{Autodiff, Metal};
+
+    let burn = assert_the_exact_gelu_has_an_exact_gradient::<Autodiff<Metal>>();
+    assert!(burn > 5e-4, "Burn's own gradient is off by {burn:e} only");
+}
+
+/// On CUDA too, where Burn 0.21 differentiates the tanh approximation instead.
+#[cfg(all(feature = "cuda", feature = "autodiff"))]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_exact_gelu_has_an_exact_gradient() {
+    use burn::backend::{Autodiff, Cuda};
+
+    let burn = assert_the_exact_gelu_has_an_exact_gradient::<Autodiff<Cuda>>();
+    assert!(burn > 5e-4, "Burn's own gradient is off by {burn:e} only");
 }
 
 /// Maclaurin-series error function, accurate to about 1e-12 on `[-3, 3]`.
@@ -653,14 +728,27 @@ fn hooked_mlp_forward_emits_canonical_points() {
         .unwrap();
     dense.up_proj = gated.gate_proj.clone();
     dense.down_proj = gated.down_proj.clone();
+    let names = [
+        layer.mlp_pre_activation().info(),
+        layer.mlp_activation().info(),
+        layer.mlp_neurons().info(),
+    ];
+    assert_eq!(dense.activation_points(layer), names);
+    let [pre_activation, activation, neurons] = names;
+    let content = layer.mlp_content().info();
     assert_eq!(
-        mlp_hook_points(layer),
-        [
-            layer.mlp_pre_activation().info(),
-            layer.mlp_activation().info()
-        ]
+        gated.activation_points(layer),
+        [pre_activation, activation, content, neurons]
     );
+    for point in gated.activation_points(layer) {
+        assert_eq!(point.size(Axis::Channel), Some(2));
+    }
     for gated_block in [false, true] {
+        let points = if gated_block {
+            gated.activation_points(layer)
+        } else {
+            dense.activation_points(layer)
+        };
         let forward = |hooks: &mut Hooks<'_, Flex>| {
             if gated_block {
                 gated.forward_with_hooks(input.clone(), layer, hooks)
@@ -676,8 +764,10 @@ fn hooked_mlp_forward_emits_canonical_points() {
         let mut hooks = Hooks::new();
         let pre_activation = hooks.capture(layer.mlp_pre_activation());
         let activation = hooks.capture(layer.mlp_activation());
-        let observed = hooks.run(mlp_hook_points(layer), forward).unwrap();
-        assert_eq!(observed.into_data(), ordinary.into_data());
+        let neurons = hooks.capture(layer.mlp_neurons());
+        let content = gated_block.then(|| hooks.capture(layer.mlp_content()));
+        let observed = hooks.run(points.clone(), forward).unwrap();
+        assert_eq!(observed.to_data(), ordinary.into_data());
         let pre_activation = hooks.get(&pre_activation).unwrap();
         let expected_pre = crate::operations::linear(input.clone(), &gated.gate_proj).unwrap();
         assert_eq!(pre_activation.clone().into_data(), expected_pre.into_data());
@@ -685,10 +775,22 @@ fn hooked_mlp_forward_emits_canonical_points() {
             hooks.get(&activation).unwrap().into_data(),
             apply_activation(pre_activation, Activation::Silu).into_data()
         );
+        // The output projection reads the neurons: the activation times the content.
+        let neurons = hooks.get(&neurons).unwrap();
+        let mut product = hooks.get(&activation).unwrap();
+        if let Some(content) = &content {
+            let content = hooks.get(content).unwrap();
+            let expected = crate::operations::linear(input.clone(), &gated.up_proj).unwrap();
+            assert_eq!(content.to_data(), expected.into_data());
+            product = product * content;
+        }
+        assert_eq!(neurons.to_data(), product.into_data());
+        let projected = crate::operations::linear(neurons, &gated.down_proj).unwrap();
+        assert_eq!(projected.into_data(), observed.into_data());
         // Ablating the activation removes the whole (bias-free) output.
         let mut ablation = Hooks::new();
         ablation.edit(layer.mlp_activation(), |activation| activation.zeros_like());
-        let ablated = ablation.run(mlp_hook_points(layer), forward).unwrap();
+        let ablated = ablation.run(points, forward).unwrap();
         assert!(
             ablated
                 .into_data()
@@ -863,7 +965,7 @@ fn clamped_and_hooked_forwards_are_differentiable() {
     }
     let layer = Layer::decoder(0);
     let gradients = Hooks::new()
-        .run(mlp_hook_points(layer), |hooks| {
+        .run(block.activation_points(layer), |hooks| {
             block.forward_with_hooks(input, layer, hooks)
         })
         .unwrap()
@@ -911,7 +1013,7 @@ fn hooked_mlp_forward_propagates_point_failures() {
                 Err(crate::Error::configuration("test.edit", "refused"))
             });
             let error = hooks
-                .run(mlp_hook_points(layer), |hooks| {
+                .run(gated.activation_points(layer), |hooks| {
                     if gated_block {
                         gated.forward_with_hooks(input.clone(), layer, hooks)
                     } else {

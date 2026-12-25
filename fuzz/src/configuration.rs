@@ -2,7 +2,7 @@
 //!
 //! Every registered family parser reads the same input: the Llama family (six
 //! `model_type`s), Gemma 2 and 3, gpt-oss, GPT-2, GPT-NeoX, Qwen3.5, Qwen3-MoE,
-//! DeepSeek-V2, Muse Glimmer, Nemotron-H, and T5. An accepted configuration
+//! DeepSeek-V2 and V3, Muse Glimmer, Nemotron-H, and T5. An accepted configuration
 //! must survive its normalized serialization round trip, and every layer and
 //! routed-expert count it accepted must lie within the shared bounds
 //! [`MAX_LAYERS`] and [`MAX_EXPERTS`]. Inputs are not filtered by their
@@ -151,10 +151,11 @@ impl BoundedCounts for Qwen3MoeConfig {
 }
 
 impl BoundedCounts for DeepseekV2Config {
-    /// One decoder stack with per-expert banks.
+    /// One decoder stack with per-expert banks, and the draft layers behind it.
     fn bounded_counts(&self) -> Vec<BoundedCount> {
         vec![
             BoundedCount::layers("num_hidden_layers", self.num_hidden_layers),
+            BoundedCount::layers("num_nextn_predict_layers", self.num_nextn_predict_layers),
             BoundedCount::experts("n_routed_experts", self.n_routed_experts),
         ]
     }

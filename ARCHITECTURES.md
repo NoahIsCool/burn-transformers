@@ -36,6 +36,8 @@ annotated `v0.21.0` tag at `546cacb55fe00168854d19bdf0a5d79bd8060e03`.
 | Qwen3.5 bring-up | `Qwen/Qwen3.5-0.8B` | `2fc06364715b967f1860aea9cf38778875588b17` | Same configuration family used to validate parsing, tokenizer integration, and checkpoint mapping before the 27B run | Strict sharded SafeTensors |
 | Qwen3 MoE | `Qwen/Qwen3-30B-A3B` | `ad44e777bcd18fa416d9da3bd8f70d33ebb85d39` | GQA and Q/K normalization; 128 routed experts; top-8 routing; no shared expert | Strict sharded SafeTensors; selected-expert dispatch must remain sparse |
 | DeepSeek V2 | `deepseek-ai/DeepSeek-V2-Lite` | `604d5664dddd88a0433dbae533b7fe9472482de0` | Multi-head latent attention; compressed latent decode cache; YaRN; top-6 routed and two shared experts | Strict sharded SafeTensors; remote Python is never executed |
+| DeepSeek V3 | `deepseek-ai/DeepSeek-V3` | `e815299b0bcbac849fa540c768ef21845365c9eb` | The graph of V2 with latent queries; 256 experts in eight groups, sigmoid scores, and a correction bias that only selects | Strict sharded SafeTensors in BF16, F16, or F32; the draft layer is skipped by name; the published FP8 storage is not read yet |
+| Moonlight | `moonshotai/Moonlight-16B-A3B` | `476b36a473d4467f94469414bef6cee75c9c8172` | DeepSeek V3 with direct queries, plain RoPE, and one group of 64 experts | Strict sharded SafeTensors; the 27 stored tensors of rotary frequencies are skipped by name |
 | Muse Glimmer | `meta-models/Muse-Glimmer-30B` | `a4e59da52a7bc87ae7251dd5545c0dd437c44b68` | Three sliding-window RoPE blocks per full NoPE block; sandwich norms; query scaling; attention gates; final logit softcap | Load the text tower only and report visual tensors explicitly |
 | T5 / FLAN bring-up | `google/flan-t5-small` | `0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab` | Bidirectional encoder; causal decoder; cross attention; bucketed relative bias; shared encoder/decoder embeddings; untied LM head; gated feed-forward | Single-file official SafeTensors |
 | T5 / FLAN full | `google/flan-t5-xxl` | `ae7c9136adc7555eeccc78cdd960dfd60fb346ce` | 24 encoder and 24 decoder layers; gated GELU | Official five-shard SafeTensors only |
@@ -167,6 +169,8 @@ every LayerNorm.
   <https://huggingface.co/Qwen/Qwen3.8-27B/tree/1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0>
 - Qwen3 MoE: <https://huggingface.co/Qwen/Qwen3-30B-A3B/tree/ad44e777bcd18fa416d9da3bd8f70d33ebb85d39>
 - DeepSeek V2 Lite: <https://huggingface.co/deepseek-ai/DeepSeek-V2-Lite/tree/604d5664dddd88a0433dbae533b7fe9472482de0>
+- DeepSeek V3: <https://huggingface.co/deepseek-ai/DeepSeek-V3/tree/e815299b0bcbac849fa540c768ef21845365c9eb>
+- Moonlight: <https://huggingface.co/moonshotai/Moonlight-16B-A3B/tree/476b36a473d4467f94469414bef6cee75c9c8172>
 - Muse Glimmer: <https://huggingface.co/meta-models/Muse-Glimmer-30B/tree/a4e59da52a7bc87ae7251dd5545c0dd437c44b68>
 - FLAN-T5 XXL: <https://huggingface.co/google/flan-t5-xxl/tree/ae7c9136adc7555eeccc78cdd960dfd60fb346ce>
 - FLAN-UL2: <https://huggingface.co/google/flan-ul2/tree/452d74ce28ac4a7f211d6ba3ef0717027f7a8074>

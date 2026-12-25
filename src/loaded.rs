@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::{
     CausalLmInput, Error, ForwardOptions, GenerationConfig, Result,
-    architecture::{HookedModel, StagedModel},
+    architecture::{HookedModel, ModelWeights, StagedModel, delegate_model_weights},
     checkpoint::{
         ExecutionStats, LoadReport,
         quantization::{
@@ -34,7 +34,7 @@ use crate::{
         },
     },
     experiment::HiddenState,
-    intervention::{Hooks, PointInfo, Stack},
+    intervention::{AddedLayer, Component, Hooks, PointInfo, Stack},
     models::shared::load_audit::{equivalence_reads, payload_totals},
 };
 
@@ -61,6 +61,9 @@ pub struct ModelSourceMetadata {
     repository: Option<String>,
     /// Optional immutable upstream commit or content revision.
     revision: Option<String>,
+    /// File in the directory that alone contains the model, such as a GGUF file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
 }
 
 impl ModelSourceMetadata {
@@ -82,6 +85,7 @@ impl ModelSourceMetadata {
             model_type,
             repository: None,
             revision: None,
+            file: None,
         })
     }
 
@@ -94,6 +98,15 @@ impl ModelSourceMetadata {
     /// Attaches a non-empty immutable revision identifier.
     pub fn with_revision(mut self, revision: impl Into<String>) -> Result<Self> {
         self.revision = Some(validate_label("revision", revision.into())?);
+        Ok(self)
+    }
+
+    /// Records the one file in the directory that contains the model.
+    ///
+    /// A folder of GGUF files usually holds several variants of a model, so its
+    /// path does not say which one was loaded.
+    pub fn with_file(mut self, file: impl Into<String>) -> Result<Self> {
+        self.file = Some(validate_label("file", file.into())?);
         Ok(self)
     }
 
@@ -115,6 +128,14 @@ impl ModelSourceMetadata {
     /// Returns the immutable upstream revision when recorded.
     pub fn revision(&self) -> Option<&str> {
         self.revision.as_deref()
+    }
+
+    /// Returns the name of the GGUF file that the model was loaded from.
+    ///
+    /// It is relative to [`Self::root`], and names the selected part of a split
+    /// model. Models loaded from a SafeTensors folder return `None`.
+    pub fn file(&self) -> Option<&str> {
+        self.file.as_deref()
     }
 }
 
@@ -193,7 +214,7 @@ pub struct LoadedModelParts<M> {
     pub source: ModelSourceMetadata,
     /// Finalized tensor-level load accounting.
     pub load_report: LoadReport,
-    /// SafeTensors plan-execution counters, when the loader retained them.
+    /// Counters of the load plan's execution, when the loader retained them.
     pub execution_stats: Option<ExecutionStats>,
     /// Burnpack preflight, decode, and provenance counters of a quantized load.
     pub quantized_load_audit: Option<QuantizedLoadAudit>,
@@ -221,7 +242,7 @@ pub struct LoadedModel<M> {
     source: ModelSourceMetadata,
     /// Finalized accounting of all checkpoint tensor dispositions.
     load_report: LoadReport,
-    /// SafeTensors execution counters when supplied by the loader.
+    /// Execution counters of the load plan when supplied by the loader.
     execution_stats: Option<ExecutionStats>,
     /// Additional Burnpack validation and provenance work when applicable.
     quantized_load_audit: Option<QuantizedLoadAudit>,
@@ -445,8 +466,9 @@ impl<M> LoadedModel<M> {
     /// Returns checkpoint generation settings that were present but not applied.
     ///
     /// Keys are `generation_config.json` field names such as `num_beams` or
-    /// `typical_p`; an empty map means every behavior-changing setting the
-    /// checkpoint declared is honored by [`Self::generation_defaults`].
+    /// `typical_p`, or entries of a GGUF file such as `general.sampling.mirostat`.
+    /// An empty map means every behavior-changing setting the checkpoint
+    /// declared is honored by [`Self::generation_defaults`].
     pub fn unsupported_generation_settings(&self) -> &BTreeMap<String, Value> {
         &self.unsupported_generation_settings
     }
@@ -454,6 +476,41 @@ impl<M> LoadedModel<M> {
     /// Consumes the bundle and returns the executable module.
     pub fn into_model(self) -> M {
         self.model
+    }
+
+    /// Builds a model from the loaded one and keeps the rest of the bundle.
+    ///
+    /// The tokenizer, the generation defaults, and the source stay in place, for
+    /// example while the model gets room for layers of your own:
+    ///
+    /// ```
+    /// use burn::{module::Module, tensor::backend::Backend};
+    /// use transformers::{LoadedModel, extension::ExtendedModel};
+    ///
+    /// /// Lets `loaded.model_mut().insert(..)` add layers of type `L`.
+    /// fn extendable<B: Backend, M: Module<B>, L: Module<B>>(
+    ///     loaded: LoadedModel<M>,
+    /// ) -> LoadedModel<ExtendedModel<B, M, L>> {
+    ///     loaded.map_model(ExtendedModel::new)
+    /// }
+    /// ```
+    ///
+    /// The load report still describes the checkpoint, so it names no tensor that
+    /// `map` added. The new model must read and write the same vocabulary.
+    /// [`extension`](crate::extension#which-models-take-layers) says which loaded
+    /// families generate text with added layers.
+    #[must_use]
+    pub fn map_model<N>(self, map: impl FnOnce(M) -> N) -> LoadedModel<N> {
+        LoadedModel {
+            model: map(self.model),
+            tokenizer: self.tokenizer,
+            generation_defaults: self.generation_defaults,
+            source: self.source,
+            load_report: self.load_report,
+            execution_stats: self.execution_stats,
+            quantized_load_audit: self.quantized_load_audit,
+            unsupported_generation_settings: self.unsupported_generation_settings,
+        }
     }
 
     /// Consumes the bundle and returns every component in a named struct.
@@ -779,6 +836,16 @@ impl<B: Backend, M: HookedModel<B>> HookedModel<B> for LoadedModel<M> {
         self.model.activation_points()
     }
 
+    /// Lists the loaded model's replaceable computations.
+    fn components(&self) -> Result<Vec<Component>> {
+        self.model.components()
+    }
+
+    /// Lists the layers that were added to the loaded model.
+    fn added_layers(&self) -> Vec<AddedLayer> {
+        self.model.added_layers()
+    }
+
     /// Runs the loaded model's hooked forward pass; the bundle's metadata is untouched.
     fn forward_with_hooks(
         &self,
@@ -788,6 +855,10 @@ impl<B: Backend, M: HookedModel<B>> HookedModel<B> for LoadedModel<M> {
     ) -> Result<M::Output> {
         self.model.forward_with_hooks(input, options, hooks)
     }
+}
+
+impl<B: Backend, M: ModelWeights<B>> ModelWeights<B> for LoadedModel<M> {
+    delegate_model_weights!(self => self.model);
 }
 
 impl<B: Backend, M: StagedModel<B>> StagedModel<B> for LoadedModel<M> {

@@ -22,6 +22,13 @@
 //! eight-byte prefix and JSON header and runs to the end of the file
 //! ([`data_section`]).
 //!
+//! In a concatenation, source `k` with `a_k` rows along the axis is placed behind the
+//! sources before it, so its outer row `o` writes the target elements
+//! `[(o * T + p_k) * inner, (o * T + p_k + a_k) * inner)` with `p_k = a_0 + ... + a_{k-1}`
+//! and `T` the sum of all `a_k`. These blocks hold every target element exactly once
+//! (`lemma_concatenated_blocks_cover_once`): no source overwrites another, and no
+//! element keeps the zero of the fresh allocation.
+//!
 //! The module has no crate, Burn, or allocator dependencies so that Verus can
 //! check its arithmetic in place through `verus/checkpoint.rs`. Callers map the
 //! small error enums below to contextual [`super::CheckpointError`] values.
@@ -536,6 +543,144 @@ proof fn slice_block_bounds(
     assert(outer_index * (length * inner) == outer_index * length * inner) by (nonlinear_arith);
     assert((outer_index + 1) * length * inner == outer_index * length * inner + length * inner)
         by (nonlinear_arith);
+}
+
+/// Specification: outer row `row` of concatenation source `source` writes `element`.
+///
+/// This is the interval that [`slice_block`] returns for a source of `lengths[source]` rows
+/// that is placed behind all sources before it.
+pub open spec fn concatenation_writes(
+    axis: int,
+    inner: int,
+    lengths: Seq<u64>,
+    row: int,
+    source: int,
+    element: int,
+) -> bool {
+    let start = row * axis + prefix_sum(lengths, source);
+    start * inner <= element < (start + lengths[source]) * inner
+}
+
+/// The section that holds a position of an axis which the sections fill completely.
+proof fn lemma_position_has_a_section(lengths: Seq<u64>, count: int, position: int) -> (section: int)
+    requires
+        0 <= count <= lengths.len(),
+        0 <= position < prefix_sum(lengths, count),
+    ensures
+        0 <= section < count,
+        prefix_sum(lengths, section) <= position < prefix_sum(lengths, section + 1),
+    decreases count,
+{
+    if position >= prefix_sum(lengths, count - 1) {
+        count - 1
+    } else {
+        lemma_position_has_a_section(lengths, count - 1, position)
+    }
+}
+
+/// Sources whose axis lengths fill the target's axis write every target element exactly once.
+///
+/// Returns the one `(row, source)` whose block holds `element`. No other block of any source
+/// holds it, so no two writes overlap, and no element of the target stays unwritten.
+pub proof fn lemma_concatenated_blocks_cover_once(
+    outer: int,
+    axis: int,
+    inner: int,
+    lengths: Seq<u64>,
+    element: int,
+) -> (block: (int, int))
+    requires
+        0 <= outer,
+        0 <= inner,
+        axis == prefix_sum(lengths, lengths.len() as int),
+        0 <= element < outer * axis * inner,
+    ensures
+        0 <= block.0 < outer,
+        0 <= block.1 < lengths.len(),
+        concatenation_writes(axis, inner, lengths, block.0, block.1, element),
+        forall|row: int, source: int| 0 <= row < outer && 0 <= source < lengths.len()
+            && #[trigger] concatenation_writes(axis, inner, lengths, row, source, element)
+            ==> row == block.0 && source == block.1,
+{
+    lemma_prefix_sum_monotone(lengths, 0, lengths.len() as int);
+    assert(inner > 0 && axis > 0) by (nonlinear_arith)
+        requires
+            0 <= outer,
+            0 <= inner,
+            0 <= axis,
+            0 < outer * axis * inner,
+    ;
+    // Element `element` lies in line `line` of all `outer * axis` lines of `inner` elements.
+    let line = element / inner;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(element, inner);
+    let rest = element % inner;
+    assert(line * inner <= element < (line + 1) * inner) by (nonlinear_arith)
+        requires
+            element == inner * line + rest,
+            0 <= rest < inner,
+    ;
+    assert(0 <= line < outer * axis) by (nonlinear_arith)
+        requires
+            line * inner <= element < (line + 1) * inner,
+            0 <= element < outer * axis * inner,
+            inner > 0,
+    ;
+    let row = line / axis;
+    let position = line % axis;
+    vstd::arithmetic::div_mod::lemma_fundamental_div_mod(line, axis);
+    assert(0 <= row < outer) by (nonlinear_arith)
+        requires
+            line == axis * row + position,
+            0 <= position < axis,
+            0 <= line < outer * axis,
+            axis > 0,
+    ;
+    let source = lemma_position_has_a_section(lengths, lengths.len() as int, position);
+    assert(prefix_sum(lengths, source + 1) == prefix_sum(lengths, source) + lengths[source]);
+    let start = row * axis + prefix_sum(lengths, source);
+    assert(start <= line < start + lengths[source]) by {
+        assert(row * axis == axis * row) by (nonlinear_arith);
+    }
+    assert(start * inner <= element < (start + lengths[source]) * inner) by (nonlinear_arith)
+        requires
+            start <= line < start + lengths[source],
+            line * inner <= element < (line + 1) * inner,
+            inner > 0,
+    ;
+    assert forall|other_row: int, other: int| 0 <= other_row < outer && 0 <= other < lengths.len()
+        && #[trigger] concatenation_writes(axis, inner, lengths, other_row, other, element)
+        implies other_row == row && other == source by {
+        let other_start = other_row * axis + prefix_sum(lengths, other);
+        assert(other_start <= line < other_start + lengths[other]) by (nonlinear_arith)
+            requires
+                other_start * inner <= element < (other_start + lengths[other]) * inner,
+                line * inner <= element < (line + 1) * inner,
+                inner > 0,
+        ;
+        assert(prefix_sum(lengths, other + 1) == prefix_sum(lengths, other) + lengths[other]);
+        lemma_prefix_sum_monotone(lengths, 0, other);
+        lemma_prefix_sum_monotone(lengths, other + 1, lengths.len() as int);
+        // Both blocks start in the row that holds `line`.
+        assert((other_row + 1) * axis == other_row * axis + axis) by (nonlinear_arith);
+        assert(other_row == row) by (nonlinear_arith)
+            requires
+                other_row * axis <= line < (other_row + 1) * axis,
+                line == axis * row + position,
+                0 <= position < axis,
+                axis > 0,
+        ;
+        assert(other_row * axis == axis * row) by (nonlinear_arith)
+            requires
+                other_row == row,
+        ;
+        // Within one row the sections are ordered, so only one holds `position`.
+        if other < source {
+            lemma_prefix_sum_monotone(lengths, other + 1, source);
+        } else if other > source {
+            lemma_prefix_sum_monotone(lengths, source + 1, other);
+        }
+    }
+    (row, source)
 }
 
 } // verus!

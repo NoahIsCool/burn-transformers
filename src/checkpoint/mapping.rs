@@ -19,6 +19,7 @@
 //! wrapper, and every caller of [`build_load_plan`] inherits it.
 
 mod aliases;
+mod allowlist;
 mod ledger;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use aliases::{AliasLink, AliasWalk, walk_alias_chain};
+use allowlist::Allowlist;
 use ledger::{TargetLedger, TargetState, open_ledger};
 
 use super::{
@@ -581,7 +583,7 @@ fn build_load_plan_with_policy(
     let mut builder = PlanBuilder {
         manifest,
         expected: expected_inventory(expected)?,
-        policy: options.dtype_policy,
+        policy: effective_dtype_policy(manifest, options.dtype_policy),
         consumed: BTreeSet::new(),
         ledger: open_ledger(expected.len()),
         primary: Vec::new(),
@@ -601,6 +603,9 @@ fn build_load_plan_with_policy(
 
     let equivalences = plan_tensor_equivalences(manifest, options, &mut consumed)?;
     let mut report = create_report(&primary, &aliases);
+    if let ArtifactSource::Gguf { import, .. } = &manifest.source {
+        report.gguf = Some(import.record().clone());
+    }
     report.checkpoint_aliases = manifest.index_aliases.clone();
     report.equivalence_planned = equivalences
         .iter()
@@ -608,18 +613,20 @@ fn build_load_plan_with_policy(
             CheckpointEquivalenceRecord::new(&equivalence.alias.name, &equivalence.owner.name)
         })
         .collect();
+    let allow_missing = Allowlist::new(&options.allow_missing);
     // Verified ledger: produced targets are exactly the primaries and resolved aliases.
     for key in expected
         .iter()
         .filter(|(_, (index, _))| !ledger.is_produced(*index))
         .map(|(key, _)| key)
     {
-        if matches_any(&options.allow_missing, key) {
+        if allow_missing.contains(key) {
             report.allowlisted_missing.push(key.clone());
         } else {
             report.missing.push(key.clone());
         }
     }
+    let allow_unexpected = Allowlist::new(&options.allow_unexpected);
     // Index-only storage aliases are part of the source checkpoint's logical
     // inventory even though they have no second payload. Requiring them to be
     // consumed or allowlisted prevents strict reports from silently dropping an
@@ -630,7 +637,7 @@ fn build_load_plan_with_policy(
         .chain(manifest.index_aliases.iter().map(|alias| &alias.alias))
         .filter(|key| !consumed.contains(*key))
     {
-        if matches_any(&options.allow_unexpected, key) {
+        if allow_unexpected.contains(key) {
             report.allowlisted_ignored.push(key.clone());
         } else {
             report.unexpected.push(key.clone());
@@ -1217,7 +1224,7 @@ fn validate_manifest_index_provenance(
     }
 
     match &manifest.source {
-        ArtifactSource::Single { .. } => {
+        ArtifactSource::Single { .. } | ArtifactSource::Gguf { .. } => {
             if !manifest.index_aliases.is_empty() {
                 return Err(manifest_accounting_mismatch(
                     "an unsharded manifest cannot contain index-only aliases".into(),
@@ -1360,6 +1367,19 @@ fn ensure_shape(target: &str, expected: &[u64], observed: &[u64]) -> Result<()> 
     Ok(())
 }
 
+/// Gives the weights of a GGUF model one dtype under the automatic policy.
+///
+/// Its tensors are stored in different types, which must not become the dtypes
+/// of parameters that are used together.
+fn effective_dtype_policy(manifest: &CheckpointManifest, policy: DTypePolicy) -> DTypePolicy {
+    match (&manifest.source, policy) {
+        (ArtifactSource::Gguf { import, .. }, DTypePolicy::Auto) => {
+            DTypePolicy::Cast(import.record().weight_dtype)
+        }
+        _ => policy,
+    }
+}
+
 /// Resolves conversion policy while preserving concrete architecture dtype contracts.
 ///
 /// Automatic conversion changes only real floating-point types. Blanket casts
@@ -1466,6 +1486,8 @@ fn create_report(primary: &[PlannedTensor], aliases: &[PlannedTensor]) -> LoadRe
 /// Aliases add logical bytes without new parameter storage. The temporary bound is
 /// the maximum of largest-shard-plus-output and the largest physical equivalence
 /// pair; it does not include backend queues, activations, or allocator overhead.
+/// A GGUF file can be smaller than one of its decoded tensors, so for such a
+/// source every operation is also counted with its buffers.
 fn estimate_memory(
     manifest: &CheckpointManifest,
     primary: &[PlannedTensor],
@@ -1541,13 +1563,29 @@ fn estimate_memory(
         .ok_or(CheckpointError::ArithmeticOverflow {
             context: "estimating peak host staging bytes",
         })?;
-    // MXFP4 decoding holds two sources, which may live in different shards.
+    // SafeTensors MXFP4 decoding holds two sources, which may live in different shards.
     let mut decoding_staging_bytes = 0_u64;
     for tensor in primary
         .iter()
         .filter(|tensor| matches!(tensor.transform, PlannedTransform::DequantizeMxfp4))
     {
         decoding_staging_bytes = decoding_staging_bytes.max(tensor.staging_bytes()?);
+    }
+    if let ArtifactSource::Gguf { import, .. } = &manifest.source {
+        for tensor in primary {
+            let buffers = tensor
+                .sources
+                .iter()
+                .map(|source| import.scratch_bytes(&source.name))
+                .max()
+                .unwrap_or(0);
+            let bytes = tensor.staging_bytes()?.checked_add(buffers).ok_or(
+                CheckpointError::ArithmeticOverflow {
+                    context: "estimating the staging bytes of a GGUF import",
+                },
+            )?;
+            decoding_staging_bytes = decoding_staging_bytes.max(bytes);
+        }
     }
     let peak_host_staging_bytes = transform_staging_bytes
         .max(largest_equivalence_pair_bytes)
@@ -1575,11 +1613,6 @@ fn checked_elements(shape: &[u64]) -> Result<u64> {
     super::layout::element_count(shape).ok_or(CheckpointError::ArithmeticOverflow {
         context: "computing mapped tensor element count",
     })
-}
-
-/// Tests whether any explicit exact-name or prefix exception selects a key.
-fn matches_any(matchers: &[KeyMatcher], key: &str) -> bool {
-    matchers.iter().any(|matcher| matcher.matches(key))
 }
 
 /// Validates every exception before it can relax strict missing/unexpected-key checks.

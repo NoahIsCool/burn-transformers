@@ -28,7 +28,7 @@ use burn::{
 use crate::{
     Error, Result,
     architecture::{NormPlacement, NormalizationSpec},
-    intervention::{Hooks, Layer},
+    intervention::{Hooks, Layer, PointInfo},
     models::custom::NormLayout,
     operations,
     projection::Projection,
@@ -146,12 +146,21 @@ impl<B: Backend, M: HiddenTransform<B> + ModuleDisplay, F: HiddenTransform<B> + 
     HiddenTransform<B> for ResidualBlock<B, M, F>
 {
     /// Lists residual and branch boundaries together with points exposed by the composed modules.
-    fn activation_points(&self, layer: Layer) -> Vec<crate::intervention::PointInfo> {
-        let mut points = vec![layer.residual_pre().info(), layer.mixer_input().info()];
-        points.extend(self.mixer.activation_points(layer));
-        points.extend([layer.mixer_output().info(), layer.mlp_input().info()]);
-        points.extend(self.feed_forward.activation_points(layer));
-        points.extend([layer.mlp_output().info(), layer.residual_post().info()]);
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        let width = self.hidden_size;
+        let mut points = vec![layer.residual_pre().with_channels(width)];
+        let mixer = self.mixer.activation_points(layer);
+        points.extend(
+            self.mixer_norm
+                .branch_points(layer.attention(), width, mixer),
+        );
+        points.push(layer.residual_mid().with_channels(width));
+        let feed_forward = self.feed_forward.activation_points(layer);
+        points.extend(
+            self.feed_forward_norm
+                .branch_points(layer.mlp(), width, feed_forward),
+        );
+        points.push(layer.residual_post().with_channels(width));
         points
     }
 
@@ -169,18 +178,25 @@ impl<B: Backend, M: HiddenTransform<B> + ModuleDisplay, F: HiddenTransform<B> + 
         validate_width(&hidden, self.hidden_size, "residual_block.input")?;
         context.validate_layout([hidden.dims()[0], hidden.dims()[1]], &hidden.device())?;
         let hidden = hooks.apply(layer.residual_pre(), hidden)?;
-        let residual = hidden.clone();
-        let prepared = hooks.apply(layer.mixer_input(), self.mixer_norm.prepare(hidden)?)?;
-        let mixed = self.mixer.forward(prepared, context, layer, hooks)?;
-        validate_same_shape(&mixed, &residual, "residual_block.mixer")?;
-        let mixed = hooks.apply(layer.mixer_output(), mixed)?;
-        let hidden = self.mixer_norm.finish(residual, mixed)?;
-        let residual = hidden.clone();
-        let prepared = hooks.apply(layer.mlp_input(), self.feed_forward_norm.prepare(hidden)?)?;
-        let projected = self.feed_forward.forward(prepared, context, layer, hooks)?;
-        validate_same_shape(&projected, &residual, "residual_block.feed_forward")?;
-        let projected = hooks.apply(layer.mlp_output(), projected)?;
-        let hidden = self.feed_forward_norm.finish(residual, projected)?;
+        let mixer = |input: Tensor<B, 3>, hooks: &mut Hooks<'_, B>| {
+            let output = self.mixer.forward(input.clone(), context, layer, hooks)?;
+            validate_same_shape(&output, &input, "residual_block.mixer")?;
+            Ok(output)
+        };
+        let hidden = self
+            .mixer_norm
+            .run_branch(hidden, layer.attention(), hooks, mixer)?;
+        let hidden = hooks.apply(layer.residual_mid(), hidden)?;
+        let feed_forward = |input: Tensor<B, 3>, hooks: &mut Hooks<'_, B>| {
+            let output = self
+                .feed_forward
+                .forward(input.clone(), context, layer, hooks)?;
+            validate_same_shape(&output, &input, "residual_block.feed_forward")?;
+            Ok(output)
+        };
+        let hidden = self
+            .feed_forward_norm
+            .run_branch(hidden, layer.mlp(), hooks, feed_forward)?;
         hooks.apply(layer.residual_post(), hidden)
     }
 }
@@ -279,7 +295,7 @@ impl<B: Backend, T: HiddenTransform<B> + ModuleDisplay> WidthAdapter<B, T> {
 
 impl<B: Backend, T: HiddenTransform<B> + ModuleDisplay> HiddenTransform<B> for WidthAdapter<B, T> {
     /// Delegates point discovery to the wrapped transform; width projections add no hidden hooks.
-    fn activation_points(&self, layer: Layer) -> Vec<crate::intervention::PointInfo> {
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         self.transform.activation_points(layer)
     }
 
@@ -382,12 +398,9 @@ impl<B: Backend> HiddenTransform<B> for Projection<B> {
 }
 
 impl<B: Backend> HiddenTransform<B> for crate::feed_forward::DenseFeedForward<B> {
-    /// Exposes dense MLP values immediately before and after its configured nonlinearity.
-    fn activation_points(&self, layer: Layer) -> Vec<crate::intervention::PointInfo> {
-        vec![
-            layer.mlp_pre_activation().info(),
-            layer.mlp_activation().info(),
-        ]
+    /// Lists the points inside the MLP, from the projection to its neurons.
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        self.activation_points(layer)
     }
 
     /// Evaluates `down(phi(up(x)))`, allowing edits before and after `phi`.
@@ -398,26 +411,17 @@ impl<B: Backend> HiddenTransform<B> for crate::feed_forward::DenseFeedForward<B>
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        let hidden = hooks.apply(
-            layer.mlp_pre_activation(),
-            operations::linear(hidden, &self.up_proj)?,
-        )?;
-        let hidden = crate::feed_forward::apply_activation(hidden, self.activation);
-        let hidden = hooks.apply(layer.mlp_activation(), hidden)?;
-        operations::linear(hidden, &self.down_proj)
+        self.forward_with_hooks(hidden, layer, hooks)
     }
 }
 
 impl<B: Backend> HiddenTransform<B> for crate::feed_forward::GatedFeedForward<B> {
-    /// Exposes the gate branch before and after activation, prior to multiplying its content branch.
-    fn activation_points(&self, layer: Layer) -> Vec<crate::intervention::PointInfo> {
-        vec![
-            layer.mlp_pre_activation().info(),
-            layer.mlp_activation().info(),
-        ]
+    /// Lists the points inside the MLP: its gate, its content, and their product.
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        self.activation_points(layer)
     }
 
-    /// Evaluates `down(phi(gate(x)) * up(x))` with ordered gate-activation hooks.
+    /// Evaluates `down(phi(gate(x)) * up(x))`, allowing edits of either factor and the product.
     fn forward(
         &self,
         hidden: Tensor<B, 3>,
@@ -425,20 +429,13 @@ impl<B: Backend> HiddenTransform<B> for crate::feed_forward::GatedFeedForward<B>
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        let gate = hooks.apply(
-            layer.mlp_pre_activation(),
-            operations::linear(hidden.clone(), &self.gate_proj)?,
-        )?;
-        let gate = crate::feed_forward::apply_activation(gate, self.activation);
-        let gate = hooks.apply(layer.mlp_activation(), gate)?;
-        let content = operations::linear(hidden, &self.up_proj)?;
-        operations::linear(gate * content, &self.down_proj)
+        self.forward_with_hooks(hidden, layer, hooks)
     }
 }
 
 impl<B: Backend> HiddenTransform<B> for crate::attention::GroupedQueryAttention<B> {
     /// Lists every self-attention point, in emission order; every precision mode supports them.
-    fn activation_points(&self, layer: Layer) -> Vec<crate::intervention::PointInfo> {
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         self.activation_points(layer.self_attention())
     }
 
@@ -456,7 +453,7 @@ impl<B: Backend> HiddenTransform<B> for crate::attention::GroupedQueryAttention<
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
         let plan = SelfAttentionPlan::resolve(self, &hidden, context, layer)?;
-        let projection = self.project_self(hidden)?;
+        let projection = self.project_self_with_hooks(hidden, layer.self_attention(), hooks)?;
         plan.attend(self, projection, layer, hooks)
     }
 }

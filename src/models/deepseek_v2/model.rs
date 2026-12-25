@@ -1,4 +1,4 @@
-//! Executable DeepSeek-V2 decoder with MLA and sparse shared-expert blocks.
+//! Executable DeepSeek-V2 and DeepSeek-V3 decoder with MLA and sparse shared-expert blocks.
 //!
 //! A decoder block is pre-normalized and evaluates
 //! `x' = x + MLA(RMSNorm(x))`, then
@@ -6,6 +6,7 @@
 //! SwiGLU block followed by 26 blocks that add a top-6 routed mixture to one
 //! always-active SwiGLU whose intermediate width is exactly twice an expert's
 //! width (see [`DeepseekV2Moe`] for the routing policies and balance losses).
+//! DeepSeek-V3 runs the same graph and differs in its routing policy.
 //!
 //! # Positions and attention scale
 //!
@@ -34,12 +35,12 @@
 use burn::{
     module::Module,
     nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
-    tensor::{Bool, DType, Int, Tensor, backend::Backend},
+    tensor::{Bool, Int, Tensor, backend::Backend},
 };
 
 use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::RouterDiagnostics,
+    architecture::{ModelWeights, RouterDiagnostics, TokenMask},
     attention::AttentionExecutionPolicy,
     feed_forward::{GatedFeedForward, GatedFeedForwardConfig},
     intervention::{Hooks, Layer, PointInfo, Stack},
@@ -68,6 +69,8 @@ mod decode;
 mod hooks;
 /// Routed-plus-shared expert block, router policies, and balance losses.
 mod moe;
+/// Parameters by their role (`ModelWeights`).
+mod weights;
 
 pub use decode::{DeepseekV2DecodeState, MlaExecutionPath};
 pub use moe::DeepseekV2Moe;
@@ -91,7 +94,7 @@ const PARAMETERS: &str = "DeepSeek model parameters";
 /// `modeling_deepseek.py` (module documentation).
 fn rope_context(config: &DeepseekV2Config) -> RopeContext {
     RopeContext::new(
-        "deepseek_v2",
+        config.family(),
         config.qk_rope_head_dim,
         config.max_position_embeddings,
     )
@@ -122,8 +125,10 @@ pub(crate) fn rope_and_softmax_scale(config: &DeepseekV2Config) -> Result<(RopeC
     Ok((rope, scale))
 }
 
-/// Layer-invariant attention inputs computed once per stateless forward pass.
+/// Layer-invariant inputs computed once per stateless forward pass.
 struct AttentionInputs<'a, B: Backend> {
+    /// Tokens of the pass, unless every column holds one.
+    token_mask: Option<&'a TokenMask<B>>,
     /// Cosine/sine tables `[batch, 1, sequence, rotary]`, in the activation dtype.
     angles: &'a RotaryAngles<B>,
     /// Causal and padding visibility shared by every layer.
@@ -183,7 +188,8 @@ impl<B: Backend> DeepseekV2DecoderLayer<B> {
             config.kv_lora_rank,
             config.q_lora_rank,
         );
-        attention.rms_norm_epsilon = config.rms_norm_eps;
+        // The norms of the two latents keep their fixed epsilon. The references
+        // never pass `rms_norm_eps` to them.
         attention.bias = config.attention_bias;
         attention.softmax_scale = softmax_scale;
         let norm = || {
@@ -306,18 +312,27 @@ impl<B: Backend> DeepseekV2DecoderLayer<B> {
                 }
             }
         };
-        self.finish_block(residual, attended, probabilities, layer, hooks)
+        self.finish_block(
+            residual,
+            attended,
+            probabilities,
+            inputs.token_mask,
+            layer,
+            hooks,
+        )
     }
 
     /// Adds the attention residual, then applies exactly one feed-forward topology.
     ///
     /// `residual` is the block input and `attended` the attention output
     /// before its residual addition; `probabilities` are returned unchanged.
+    /// Only `hooks` need the `token_mask`, which marks the tokens of the pass.
     fn finish_block(
         &self,
         residual: Tensor<B, 3>,
         attended: Tensor<B, 3>,
         probabilities: Option<Tensor<B, 4>>,
+        token_mask: Option<&TokenMask<B>>,
         layer: Layer,
         mut hooks: Option<&mut Hooks<'_, B>>,
     ) -> Result<LayerOutput<B>> {
@@ -334,7 +349,7 @@ impl<B: Backend> DeepseekV2DecoderLayer<B> {
         let (mut fed, routed) = match (&self.sparse_mlp, &self.dense_mlp) {
             (Some(moe), None) => {
                 let output = match hooks.as_deref_mut() {
-                    Some(hooks) => moe.forward_with_hooks(normalized, layer, hooks)?,
+                    Some(hooks) => moe.forward_with_hooks(normalized, token_mask, layer, hooks)?,
                     None => moe.forward(normalized)?,
                 };
                 (output.hidden_state, Some(output.routed))
@@ -372,7 +387,7 @@ impl<B: Backend> DeepseekV2DecoderLayer<B> {
         points.extend(self.self_attn.activation_points(layer.self_attention()));
         points.extend([layer.attention_output().info(), layer.mlp_input().info()]);
         if self.sparse_mlp.is_some() {
-            points.extend(moe::activation_points(layer));
+            points.extend(DeepseekV2Moe::<B>::activation_points(layer));
         } else {
             points.extend([
                 layer.mlp_pre_activation().info(),
@@ -510,6 +525,7 @@ impl<B: Backend> DeepseekV2Model<B> {
             &input.token_ids.device(),
         )?;
         let inputs = AttentionInputs {
+            token_mask: input.token_mask.as_ref(),
             angles: &angles,
             visibility: &visibility,
             policy: self.execution_policy,
@@ -685,15 +701,8 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
     }
 
     /// Applies the independent or tied vocabulary projection, returning F32 logits.
-    ///
-    /// A tied head multiplies by the transposed view of the embedding table
-    /// without copying it ([`operations::matmul_transposed`]).
     fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        match &self.lm_head {
-            Some(head) => operations::linear(hidden, head).map(|logits| logits.cast(DType::F32)),
-            None => operations::matmul_transposed(hidden, self.model.embed_tokens.weight.val())
-                .map(|logits| logits.cast(DType::F32)),
-        }
+        self.readout()?.unembed(hidden)
     }
 }
 

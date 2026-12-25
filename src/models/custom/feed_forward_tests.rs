@@ -46,7 +46,7 @@ fn run_captured(
     let activation = hooks.capture(layer.mlp_activation());
     let output = hooks
         .run(branch.activation_points(layer), |hooks| {
-            branch.forward(input, layer, hooks)
+            branch.forward(input, None, layer, hooks)
         })
         .unwrap()
         .0;
@@ -111,7 +111,24 @@ fn ungated_mlp_matches_the_shared_dense_block() {
     assert_eq!(pre.dims(), [2, 3, 5]);
 }
 
-/// Expert banks honor the routing policy and expose no dense MLP point; `None` builds nothing.
+/// Lists the names of a branch's points without the prefix of their layer.
+fn point_names(branch: &ModularFeedForward<TestBackend>) -> Vec<String> {
+    let points = branch.activation_points(Layer::decoder(0)).into_iter();
+    points
+        .map(|point| point.name.replace("decoder.layers.0.mlp.", ""))
+        .collect()
+}
+
+/// Points of every sparse branch, in emission order.
+const EXPERT_POINTS: [&str; 5] = [
+    "router_logits",
+    "expert_ids",
+    "router_weights",
+    "expert_neurons",
+    "expert_outputs",
+];
+
+/// Expert banks honor the routing policy and list the points of their experts; `None` builds nothing.
 #[test]
 fn expert_and_absent_branches_have_the_expected_shape() {
     let device: Device = Default::default();
@@ -131,7 +148,11 @@ fn expert_and_absent_branches_have_the_expected_shape() {
         expert_bias: true,
     });
     let branch = ModularFeedForward::<TestBackend>::init(&moe, 8, &device).unwrap();
-    assert!(branch.activation_points(Layer::decoder(0)).is_empty());
+    let branches = ["routed_output", "shared_output"];
+    assert_eq!(
+        point_names(&branch),
+        [&EXPERT_POINTS[..], &branches].concat()
+    );
     let ModularFeedForward::MixtureOfExperts(experts) = &branch else {
         panic!("expected experts");
     };
@@ -154,7 +175,7 @@ fn absent_branch_contributes_exact_zeros() {
     assert!(absent.activation_points(Layer::decoder(0)).is_empty());
     let mut hooks = Hooks::new();
     let (output, routing) = absent
-        .forward(input(&device), Layer::decoder(0), &mut hooks)
+        .forward(input(&device), None, Layer::decoder(0), &mut hooks)
         .unwrap();
     assert!(routing.is_none());
     output
@@ -198,13 +219,12 @@ fn clamped_experts_mix_the_clamped_unit_with_routed_and_shared_weights() {
     let device = Default::default();
     let spec = clamped_experts_spec();
     let branch = branch(&spec, &device);
-    assert!(branch.activation_points(Layer::decoder(0)).is_empty());
     let ModularFeedForward::ClampedMixtureOfExperts(clamped) = &branch else {
         panic!("expected clamped experts");
     };
     assert_eq!(Some(clamped.glu), spec.expert_glu());
     let (output, routing) = branch
-        .forward(input(&device), Layer::decoder(0), &mut Hooks::new())
+        .forward(input(&device), None, Layer::decoder(0), &mut Hooks::new())
         .unwrap();
     let routing = routing.expect("experts report their routing");
     assert_eq!(routing.selected_experts.dims(), [2, 3, 2]);
@@ -267,7 +287,7 @@ fn clamped_experts_mix_the_clamped_unit_with_routed_and_shared_weights() {
         .to_vec::<f32>()
         .unwrap();
     let clamped_output = branch
-        .forward(input(&device), Layer::decoder(0), &mut Hooks::new())
+        .forward(input(&device), None, Layer::decoder(0), &mut Hooks::new())
         .unwrap()
         .0
         .into_data()
@@ -311,8 +331,9 @@ fn clamped_experts_without_shared_experts_return_the_routed_mixture() {
         panic!("expected clamped experts");
     };
     assert!(clamped.experts.shared.is_empty());
+    assert_eq!(point_names(&branch), EXPERT_POINTS);
     let (output, routing) = branch
-        .forward(input(&device), Layer::decoder(0), &mut Hooks::new())
+        .forward(input(&device), None, Layer::decoder(0), &mut Hooks::new())
         .unwrap();
     assert_eq!(output.dims(), [2, 3, 8]);
     assert!(routing.is_some());
@@ -360,6 +381,7 @@ fn clamped_experts_honor_the_layer_weighting_precision() {
             let (output, routing) = branch
                 .forward(
                     row.clone().reshape([1, 1, 8]),
+                    None,
                     Layer::decoder(0),
                     &mut Hooks::new(),
                 )
@@ -436,7 +458,7 @@ fn clamped_experts_are_differentiable() {
         ModularFeedForward::<AdBackend>::init(&clamped_experts_spec(), 8, &device).unwrap();
     let input = Tensor::<AdBackend, 3>::from_data(input(&device).into_data(), &device);
     let (output, _) = branch
-        .forward(input, Layer::decoder(0), &mut Hooks::new())
+        .forward(input, None, Layer::decoder(0), &mut Hooks::new())
         .unwrap();
     let gradients = output.sum().backward();
     let ModularFeedForward::ClampedMixtureOfExperts(clamped) = &branch else {
@@ -515,7 +537,7 @@ fn clamped_experts_reject_non_finite_router_scores() {
     values[8] = f32::NAN;
     let poisoned = Tensor::<TestBackend, 3>::from_data(TensorData::new(values, [2, 3, 8]), &device);
     let error = branch
-        .forward(poisoned, Layer::decoder(0), &mut Hooks::new())
+        .forward(poisoned, None, Layer::decoder(0), &mut Hooks::new())
         .unwrap_err();
     assert!(error.to_string().contains("token"), "{error}");
 }

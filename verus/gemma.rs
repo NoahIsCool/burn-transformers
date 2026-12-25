@@ -1,7 +1,27 @@
-//! Verus harness for the Gemma layer schedule, rotary sets, and namespace detection.
+//! Verus harness for the Gemma configuration rules, rotary sets, and namespace detection.
 //!
 //! Verifies, in place, the specifications attached to
-//! `src/models/gemma/plan.rs` and to the shared checkpoint extents it
+//! `src/models/gemma/architecture/rules.rs`, which decides what a serialized
+//! configuration means and which of its faults is reported:
+//!
+//! - `sliding_layers`: a schedule is returned exactly when `layer_types` lists
+//!   one known kind per layer or, without a list, the variant's period is
+//!   positive; layer `l` then slides exactly when the list says so or
+//!   `(l + 1) mod p != 0`. A wrong length is reported before the first unknown
+//!   kind;
+//! - `unsupported_directive`: the first directive that the graph cannot honor
+//!   or the variant's reference never reads. When there is none, at most one
+//!   of `rope_parameters` and `rope_scaling` is present and the default period
+//!   is positive (`lemma_accepted_directives_have_a_period`), so the default
+//!   schedule always exists;
+//! - `required_null`: the first required field that a document sets to `null`;
+//! - `rope_source`: which RoPE mapping the sliding and the global layers read,
+//!   and that a form which the variant's reference would not read is refused.
+//!   The global layers read every accepted mapping that can differ from default
+//!   RoPE (`lemma_stated_rope_is_read`). Of one mapping per layer type they read
+//!   their own entry, which stands for default RoPE when it is missing;
+//!
+//! and to `src/models/gemma/plan.rs` and the shared checkpoint extents it
 //! re-exports (`src/models/shared/decoder_plan.rs`):
 //!
 //! - `sliding_by_pattern`: the overflow-free default local/global rule equals
@@ -31,10 +51,11 @@
 //! are the shared decoder planning (`src/models/shared/decoder_plan.rs`),
 //! included at its crate path and re-verified here; `verus/models.rs` is its
 //! home harness. The tensor code driven by these plans (the per-layer-type rotary
-//! tables and sliding masks), the string matching that sets the namespace
-//! flags, and the mapping of flags to `GemmaLayerType` remain covered by
-//! `src/models/gemma/{architecture,checkpoint,model}_tests.rs` and the tiny
-//! goldens in `tests/tiny_goldens_gemma.rs`.
+//! tables and sliding masks), the string matching that sets the namespace flags
+//! and reads the names in `layer_types`, the error texts, and the mapping of
+//! flags to `GemmaLayerType` remain covered by
+//! `src/models/gemma/{config,architecture,checkpoint,model}_tests.rs` and the
+//! tiny goldens in `tests/tiny_goldens_gemma.rs`.
 
 #![allow(unused)]
 // Loop invariants are attributes on `while` statements, which Verus parses as
@@ -44,13 +65,20 @@
 #[path = "../src/models/shared/decoder_plan.rs"]
 pub mod shared_decoder_plan;
 
-/// Mirrors the crate paths `crate::models::shared::*` used by the family plan.
+/// Mirrors the crate paths `crate::models::*` used by the included files.
 pub mod models {
     /// Model-independent family glue.
     pub mod shared {
         pub use crate::shared_decoder_plan as decoder_plan;
     }
+    /// The Gemma family.
+    pub mod gemma {
+        pub use crate::plan;
+    }
 }
 
 #[path = "../src/models/gemma/plan.rs"]
 pub mod plan;
+
+#[path = "../src/models/gemma/architecture/rules.rs"]
+pub mod rules;

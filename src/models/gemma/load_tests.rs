@@ -1,10 +1,10 @@
-//! Strict loading: committed tiny checkpoints load exactly from every
+//! Strict loading: complete tiny checkpoints load exactly from every
 //! published namespace, the vision tower is reported as ignored, malformed
 //! checkpoints fail before any payload is installed, the sink rejects
 //! targets the configured graph does not own, and Gemma 3's declared F16
 //! range hazard refuses F16 loads unless the caller accepts the overflow.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use burn::tensor::{DType, TensorData, f16};
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
@@ -19,15 +19,9 @@ use crate::{
             GemmaConfig, GemmaVariant,
             model::test_support::{B, host, ints, model_from, tiny_config, tiny_model},
         },
+        shared::tiny_checkpoints::tiny_checkpoint,
     },
 };
-
-/// Returns a committed tiny-golden fixture directory.
-fn fixture(case: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/tiny_goldens")
-        .join(case)
-}
 
 /// Loads a fixture's configuration and allocates its graph.
 fn graph(root: &Path) -> GemmaForCausalLm<B> {
@@ -44,7 +38,7 @@ fn rewritten(
     case: &str,
     edit: impl FnOnce(&mut Vec<(String, Dtype, Vec<usize>, Vec<u8>)>),
 ) -> tempfile::TempDir {
-    let source = fixture(case);
+    let source = tiny_checkpoint(case);
     let directory = tempfile::tempdir().unwrap();
     std::fs::copy(
         source.join("config.json"),
@@ -112,11 +106,11 @@ fn prompt_logits(model: &GemmaForCausalLm<B>) -> Vec<f32> {
     host(output.logits)
 }
 
-/// Every committed fixture loads with zero unexplained tensors.
+/// A complete checkpoint of both variants loads with zero unexplained tensors.
 #[test]
-fn committed_fixtures_load_strictly() {
+fn complete_checkpoints_load_strictly() {
     for case in ["gemma2", "gemma3-text"] {
-        let root = fixture(case);
+        let root = tiny_checkpoint(case);
         let mut model = graph(&root);
         let outcome = model
             .load_checkpoint(&root, &LoadOptions::default())
@@ -129,7 +123,7 @@ fn committed_fixtures_load_strictly() {
 /// Both multimodal namespaces load the same text tower and report the omitted vision tensors.
 #[test]
 fn multimodal_namespaces_load_the_text_tower_and_report_the_vision_tower() {
-    let root = fixture("gemma3-text");
+    let root = tiny_checkpoint("gemma3-text");
     let mut text_only = graph(&root);
     text_only
         .load_checkpoint(&root, &LoadOptions::default())
@@ -186,7 +180,7 @@ fn multimodal_checkpoints_refuse_a_final_soft_cap() {
     assert!(error.execution_failure().is_none(), "nothing was installed");
     // The same configuration loads the text-only namespace, whose reference caps.
     let mut text_only = GemmaForCausalLm::<B>::init(capped, &Default::default()).unwrap();
-    let root = fixture("gemma3-text");
+    let root = tiny_checkpoint("gemma3-text");
     assert!(
         text_only
             .load_checkpoint(&root, &LoadOptions::default())
@@ -388,7 +382,7 @@ fn biases_install_and_sink_failures_keep_the_partial_report() {
         .unwrap();
     assert_eq!(installed, values);
 
-    let root = fixture("gemma3-text");
+    let root = tiny_checkpoint("gemma3-text");
     let mut model = graph(&root);
     model.model.layers[2].self_attn.key_norm = None;
     let error = model
@@ -413,7 +407,7 @@ fn biases_install_and_sink_failures_keep_the_partial_report() {
 /// a multimodal namespace on the same checkpoint is a strict planning error.
 #[test]
 fn load_checkpoint_with_uses_the_given_namespace() {
-    let root = fixture("gemma3-text");
+    let root = tiny_checkpoint("gemma3-text");
     let detected = graph(&root)
         .load_checkpoint(&root, &LoadOptions::default())
         .unwrap();
@@ -560,7 +554,7 @@ fn prompt_logits_as_f32(model: &GemmaForCausalLm<B>) -> Vec<f32> {
 /// parameter, and the count names every storage-owning tensor of the plan.
 #[test]
 fn gemma3_refuses_f16_parameters_before_installing_any() {
-    let text_only = fixture("gemma3-text");
+    let text_only = tiny_checkpoint("gemma3-text");
     let current = multimodal(
         "gemma3-text",
         "model.language_model",
@@ -580,7 +574,7 @@ fn gemma3_refuses_f16_parameters_before_installing_any() {
     let stored = stored_in_f16("gemma3-text");
     let cast = DTypePolicy::Cast(TensorDType::F16);
     for (root, policy, context) in [
-        (text_only.as_path(), cast, "gemma3_text, cast"),
+        (&*text_only, cast, "gemma3_text, cast"),
         (current.path(), cast, "multimodal namespace, cast"),
         (legacy.path(), cast, "legacy multimodal namespace, cast"),
         (wrapped.path(), cast, "gemma3 wrapper, cast"),
@@ -613,7 +607,7 @@ fn gemma3_refuses_f16_parameters_before_installing_any() {
 /// and close to the F32 graph's; a real Gemma 3 checkpoint's are not.
 #[test]
 fn accepting_the_overflow_loads_the_faithful_f16_graph() {
-    let root = fixture("gemma3-text");
+    let root = tiny_checkpoint("gemma3-text");
     let mut reference = graph(&root);
     reference
         .load_checkpoint(&root, &LoadOptions::default())
@@ -621,11 +615,7 @@ fn accepting_the_overflow_loads_the_faithful_f16_graph() {
     let reference = prompt_logits(&reference);
     let stored = stored_in_f16("gemma3-text");
     for (root, policy, context) in [
-        (
-            root.as_path(),
-            DTypePolicy::Cast(TensorDType::F16),
-            "cast to F16",
-        ),
+        (&*root, DTypePolicy::Cast(TensorDType::F16), "cast to F16"),
         (stored.path(), DTypePolicy::Auto, "stored in F16"),
     ] {
         let mut model = graph(root);
@@ -648,20 +638,12 @@ fn accepting_the_overflow_loads_the_faithful_f16_graph() {
 /// F32 and BF16 Gemma 3 loads, cast or kept from storage, are unaffected by the refusing default.
 #[test]
 fn f32_and_bf16_gemma3_loads_are_unaffected() {
-    let root = fixture("gemma3-text");
+    let root = tiny_checkpoint("gemma3-text");
     let stored = stored_in_f16("gemma3-text");
     for (root, policy, dtype) in [
-        (root.as_path(), DTypePolicy::Auto, DType::F32),
-        (
-            root.as_path(),
-            DTypePolicy::Cast(TensorDType::F32),
-            DType::F32,
-        ),
-        (
-            root.as_path(),
-            DTypePolicy::Cast(TensorDType::BF16),
-            DType::BF16,
-        ),
+        (&*root, DTypePolicy::Auto, DType::F32),
+        (&*root, DTypePolicy::Cast(TensorDType::F32), DType::F32),
+        (&*root, DTypePolicy::Cast(TensorDType::BF16), DType::BF16),
         (
             stored.path(),
             DTypePolicy::Cast(TensorDType::F32),
@@ -690,10 +672,10 @@ fn f32_and_bf16_gemma3_loads_are_unaffected() {
 #[test]
 fn gemma2_declares_no_hazard_and_loads_in_f16() {
     assert!(GemmaVariant::Gemma2.range_hazards().is_empty());
-    let root = fixture("gemma2");
+    let root = tiny_checkpoint("gemma2");
     let stored = stored_in_f16("gemma2");
     for (root, policy) in [
-        (root.as_path(), DTypePolicy::Cast(TensorDType::F16)),
+        (&*root, DTypePolicy::Cast(TensorDType::F16)),
         (stored.path(), DTypePolicy::Auto),
     ] {
         let mut model = graph(root);
@@ -713,7 +695,7 @@ fn gemma2_declares_no_hazard_and_loads_in_f16() {
 #[test]
 fn the_gemma3_refusal_names_the_overflow_the_alternatives_and_the_opt_in() {
     assert!(!GemmaVariant::Gemma3Text.range_hazards()[0].packed_path_certified());
-    let root = fixture("gemma3-text");
+    let root = tiny_checkpoint("gemma3-text");
     let message = graph(&root)
         .load_checkpoint(
             &root,
@@ -768,17 +750,14 @@ fn the_gemma3_refusal_names_the_overflow_the_alternatives_and_the_opt_in() {
 /// `gemma3_text` model its `text_config` names.
 #[test]
 fn the_automatic_loader_refuses_a_gemma3_packed_sidecar_as_the_refusal_says() {
-    let text_only = fixture("gemma3-text");
+    let text_only = tiny_checkpoint("gemma3-text");
     let wrapped = multimodal(
         "gemma3-text",
         "model.language_model",
         &["model.vision_tower.vision_model.post_layernorm.weight"],
     );
     wrap_as_gemma3(wrapped.path());
-    for (root, context) in [
-        (text_only.as_path(), "gemma3_text"),
-        (wrapped.path(), "gemma3"),
-    ] {
+    for (root, context) in [(&*text_only, "gemma3_text"), (wrapped.path(), "gemma3")] {
         let options = crate::AutoLoadOptions {
             checkpoint: hazard_options(
                 DTypePolicy::Cast(TensorDType::F32),
@@ -807,11 +786,11 @@ fn the_automatic_loader_refuses_a_gemma3_packed_sidecar_as_the_refusal_says() {
 /// intentionally ignored once accepted.
 #[test]
 fn automatic_loading_applies_the_gemma3_policy() {
-    let text_only = fixture("gemma3-text");
+    let text_only = tiny_checkpoint("gemma3-text");
     let vision = "model.vision_tower.vision_model.post_layernorm.weight";
     let wrapped = multimodal("gemma3-text", "model.language_model", &[vision]);
     wrap_as_gemma3(wrapped.path());
-    let gemma2 = fixture("gemma2");
+    let gemma2 = tiny_checkpoint("gemma2");
     let load = |root: &Path, dtype: TensorDType, policy: RangeHazardPolicy| {
         let options = crate::AutoLoadOptions {
             checkpoint: hazard_options(DTypePolicy::Cast(dtype), policy),
@@ -821,7 +800,7 @@ fn automatic_loading_applies_the_gemma3_policy() {
         crate::AutoCausalLm::<B>::load_local(root, &options, &Default::default())
     };
     for (root, ignored, context) in [
-        (text_only.as_path(), &[][..], "gemma3_text"),
+        (&*text_only, &[][..], "gemma3_text"),
         (wrapped.path(), &[vision][..], "gemma3"),
     ] {
         let Err(crate::Error::CheckpointPlan(error)) =
@@ -855,7 +834,7 @@ fn automatic_loading_applies_the_gemma3_policy() {
 /// overflow plans and installs the faithful F16 graph through the same path.
 #[test]
 fn the_shared_planner_refuses_gemma3_f16_from_the_contract_parts() {
-    let root = fixture("gemma3-text");
+    let root = tiny_checkpoint("gemma3-text");
     let manifest = CheckpointManifest::discover(&root, &LoadOptions::default()).unwrap();
     let source =
         GemmaCheckpointSource::detect(manifest.tensors.keys().map(String::as_str)).unwrap();

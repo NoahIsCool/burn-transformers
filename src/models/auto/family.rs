@@ -171,10 +171,10 @@ fn manifest_namespace(
 // Registered families.
 
 impl<B: Backend> CausalFamily<B> for DeepseekV2ForCausalLm<B> {
-    /// The `deepseek_v2` text-decoder schema: MLA ranks, expert routing, and RoPE.
+    /// The `deepseek_v2` and `deepseek_v3` text-decoder schema: MLA ranks, expert routing, and RoPE.
     type Config = DeepseekV2Config;
 
-    /// Reads DeepSeek-V2's vocabulary and token fields.
+    /// Reads DeepSeek's vocabulary and token fields.
     fn token_metadata(config: &DeepseekV2Config) -> TokenMetadata<'_> {
         TokenMetadata::of(
             config.vocab_size,
@@ -188,7 +188,7 @@ impl<B: Backend> CausalFamily<B> for DeepseekV2ForCausalLm<B> {
         one_to_one_minimum(config.checkpoint_tensor_count(), config.num_hidden_layers)
     }
 
-    /// Plans the single published DeepSeek-V2 namespace.
+    /// Plans the single published DeepSeek namespace.
     fn plan_checkpoint(
         config: &DeepseekV2Config,
         root: &Path,

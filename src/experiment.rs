@@ -268,7 +268,7 @@ impl<B: Backend> ExecutionContext<B> {
     }
 
     /// Assembles a context without validation; callers establish the position invariant.
-    fn unchecked(
+    pub(crate) fn unchecked(
         positions: Tensor<B, 2, Int>,
         token_mask: Option<TokenMask<B>>,
         evaluated_context: usize,
@@ -462,7 +462,7 @@ impl<B: Backend> ExecutionContext<B> {
 }
 
 /// Returns the most recently registered policy for `layer`, if any.
-fn latest_override<B: Backend>(
+pub(crate) fn latest_override<B: Backend>(
     overrides: &[(Layer, AttentionPolicy<B>)],
     layer: Layer,
 ) -> Option<AttentionPolicy<B>> {
@@ -546,6 +546,24 @@ impl<B: Backend> HiddenState<B> {
                     "expected range starting at {} with end at most {total}, got {range:?}",
                     self.next_layer
                 ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Requires a state that the final norm has not been applied to yet.
+    ///
+    /// Any number of blocks may have run: normalizing the state after a prefix is how a
+    /// logit lens reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] naming `field` for a normalized state.
+    pub(crate) fn ensure_raw(&self, field: impl Into<String>) -> Result<()> {
+        if self.normalized {
+            return Err(Error::configuration(
+                field,
+                "final normalization has already been applied",
             ));
         }
         Ok(())

@@ -277,6 +277,12 @@ impl<'a, B: Backend> ProjectionRef<'a, B> {
         self.merge_into(operations::unpack(self.weight.val(), dtype)?)
     }
 
+    /// Returns the same map without its bias.
+    pub(crate) fn without_bias(mut self) -> Self {
+        self.bias = None;
+        self
+    }
+
     /// Returns the dtype of the activations that this map takes, if its operands tell it.
     ///
     /// A packed weight does not, but its bias does.

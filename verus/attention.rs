@@ -29,10 +29,43 @@
 //!   zero twice for one shared head, and otherwise through valid repeated
 //!   heads `(h mod H/2, h mod H/2 + H/2)` whose source heads are the reference
 //!   pair.
+//! - `src/attention/connectivity/links.rs`: which query may attend to which
+//!   key. `AttentionConnectivity::excludes` is the documented table for every
+//!   rule, with and without causality: a causal rule hides every later key
+//!   (`lemma_causal_rules_hide_later_keys`), and what a usable rule shows is
+//!   one interval of positions that holds the query itself
+//!   (`lemma_visible_keys_are_one_interval`); `connectivity_fault` refuses
+//!   exactly the rules under which a token cannot see itself.
+//!   `plan_positions` refuses a mask exactly for too few keys or integers
+//!   beyond `i64`, in this order, and otherwise returns the one comparison of
+//!   local positions that hides exactly the rule's links and forms no number
+//!   above its peak. Rows therefore see exactly what their column's position
+//!   may see (`lemma_rows_see_exactly_the_rule`); with padding, ordinals keep
+//!   the order of valid tokens, so causality never exposes a later one, and a
+//!   window counts valid tokens only (`lemma_ordinals_keep_the_order`,
+//!   `lemma_padded_rows_see_exactly_the_rule`). Masks of different lengths or
+//!   starts agree on every link that both cover, so a cached step sees what the
+//!   full pass sees (`lemma_plans_agree_on_shared_links`); a bounded chunk's
+//!   key range is exactly the set of keys that some of its rows may see
+//!   (`lemma_window_chunk_keeps_every_visible_key`); and the bottom-right
+//!   causal plane is the causal global rule (`lemma_causal_planes_agree`).
+//! - `src/attention/execution/schedule.rs`: the public execution policy and
+//!   plan. `plan_execution` hands the policy's limits to the planner and
+//!   returns exactly its outcome; every `AttentionExecutionPlan` covers its rows
+//!   (a type invariant), and `query_range` puts row `r` into chunk
+//!   `floor(r / c)` and into no other one, which always exists
+//!   (`lemma_every_row_has_a_chunk`); `maximum_query_tokens` is the row cap;
+//!   `fits_one_call` accepts a concrete chunk exactly within both limits, and
+//!   fails exactly for one that has no plan; and `sliding_window_key_range` is
+//!   the exact union for its range type.
 //! - `src/attention/plan.rs`: `plan_query_chunks` satisfies
 //!   `chunk_plan_contract`: an exact peak score size, both limits respected,
 //!   the largest chunk they admit, `ceil(Q / c)` chunks that cover the rows,
-//!   and each error exactly when every earlier check passed;
+//!   and each error exactly when every earlier check passed (`limit_fault`
+//!   names the first zero limit); a plan exists exactly for usable limits,
+//!   non-empty axes, and a smallest plane that they admit
+//!   (`lemma_plans_exist_exactly_when_plannable`), and it is one call exactly
+//!   when all its rows respect both limits (`lemma_one_call_iff_within_limits`);
 //!   `query_chunk_range` returns ranges that partition the query rows in
 //!   order; `sliding_window_key_range` returns exactly the union of its rows'
 //!   visible keys, at most `rows + W - 1` wide; `capped_query_rows` is
@@ -41,7 +74,8 @@
 //!   `lemma_planned_chunk_fits_one_call` prove that every planned chunk of
 //!   bounded execution has a window key range within that bound and re-plans
 //!   as one call; `chunk_frame` exists exactly when the span crosses a chunk
-//!   boundary and then preserves every position's absolute chunk index with
+//!   boundary, is the documented one (`frame_width`, `frame_phase`), and
+//!   preserves every position's absolute chunk index with
 //!   `phase < width <= span`.
 //! - `src/attention/rules.rs`: `window_excludes` and `chunk_excludes` equal
 //!   their mathematical definitions; `reduce_window` and `reduce_chunk`
@@ -66,12 +100,18 @@
 //! and names the residual width first.
 //!
 //! Not proved here: Burn tensor kernels, floating-point softmax and masking
-//! numerics, and the unannotated wrappers that call these cores; the attention
-//! and feed-forward unit tests cover those.
+//! numerics, and the unannotated code that calls these cores: the tensor masks
+//! of `mask.rs` and `connectivity.rs` (slicing position vectors, the running
+//! count behind the ordinals, and the comparison itself), the largest integer
+//! of each Burn dtype, and the error texts. The attention and feed-forward unit
+//! tests cover those and compare every mask with `excludes`.
 //!
 //! See `verus/README.md` for the method, toolchain, and command.
 
 #![allow(unused)]
+// Loop invariants are attributes on `while` statements, which Verus parses as
+// expression attributes; ordinary builds never see these attributes.
+#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 
 #[path = "../src/attention/geometry.rs"]
 pub mod geometry;
@@ -87,6 +127,17 @@ pub mod rules;
 
 #[path = "../src/attention/widths.rs"]
 pub mod widths;
+
+/// Mirrors the crate paths `crate::attention::*` that the nested sources use.
+pub mod attention {
+    pub use crate::{geometry, plan, rules};
+}
+
+#[path = "../src/attention/connectivity/links.rs"]
+pub mod links;
+
+#[path = "../src/attention/execution/schedule.rs"]
+pub mod schedule;
 
 #[path = "../src/feed_forward/widths.rs"]
 pub mod feed_forward_widths;

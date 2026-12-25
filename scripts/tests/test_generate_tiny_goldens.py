@@ -7,6 +7,8 @@ import json
 import unittest
 from pathlib import Path
 
+from repository_evidence import repository_evidence
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "generate_tiny_goldens.py"
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "tiny_goldens"
@@ -32,6 +34,7 @@ class TinyGoldenTests(unittest.TestCase):
     def test_committed_fixtures_match_the_case_inventory(self) -> None:
         """Each case has exactly a config, a checkpoint, and a golden with consistent shapes."""
 
+        repository_evidence(FIXTURES / "llama3" / "model.safetensors")
         self.assertEqual(sorted(path.name for path in FIXTURES.iterdir()), sorted(GOLDENS.CASES))
         for name in GOLDENS.CASES:
             with self.subTest(case=name):
@@ -53,7 +56,7 @@ class TinyGoldenTests(unittest.TestCase):
     def test_left_padded_row_positions_restart_at_zero(self) -> None:
         """The padded row's first valid token has position zero, matching generate()."""
 
-        golden = json.loads((FIXTURES / "llama3" / "golden.json").read_text())
+        golden = json.loads(repository_evidence(FIXTURES / "llama3" / "golden.json").read_text())
         mask = golden["attention_mask"][1]
         positions = golden["position_ids"][1]
         self.assertEqual(mask, [0] * GOLDENS.PADDING + [1] * (GOLDENS.SEQUENCE_LENGTH - GOLDENS.PADDING))

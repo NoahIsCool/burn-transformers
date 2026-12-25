@@ -5,43 +5,19 @@
 //! reserved for corruption detection. Groups of 32, 64, or 128 values trade scale
 //! overhead against quantization error; their precise packing and scale byte order
 //! are persisted so loading cannot guess a backend-dependent layout.
+//!
+//! The precisions, group sizes, and packed layouts live in the Verus-checked
+//! [`grid`] module, where only supported group sizes can be constructed.
+
+mod grid;
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
 use super::{QuantizationError, Result};
-
-/// Symmetric integer precision used for a weight tensor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SymmetricQuantization {
-    /// One signed byte per value, with usable codes `[-127, 127]`.
-    Q8,
-    /// One signed four-bit value per element, with usable codes `[-7, 7]`.
-    Q4,
-}
+pub(crate) use grid::packed_layout;
+pub use grid::{PackedValueLayout, QuantizationGroupSize, SymmetricQuantization};
 
 impl SymmetricQuantization {
-    /// Returns the largest-magnitude integer code used by the symmetric grid.
-    #[must_use]
-    pub const fn qmax(self) -> i8 {
-        match self {
-            Self::Q8 => 127,
-            Self::Q4 => 7,
-        }
-    }
-
-    /// Maps this precision to the packed code width that stores it.
-    ///
-    /// Q8 stores one two's-complement code per byte and Q4 two codes per byte,
-    /// low nibble first; every packed-length, wire-count, and code-validation
-    /// computation takes its width from here.
-    pub(crate) const fn code_width(self) -> super::packing::CodeWidth {
-        match self {
-            Self::Q8 => super::packing::CodeWidth::Byte,
-            Self::Q4 => super::packing::CodeWidth::Nibble,
-        }
-    }
-
     /// Computes the packed bytes required for `elements` values.
     ///
     /// This is `n` for Q8 and `ceil(n / 2)` for Q4; the Verus-checked
@@ -51,49 +27,18 @@ impl SymmetricQuantization {
     }
 }
 
-/// Number of flattened values sharing one symmetric scale.
-///
-/// Restricting this parameter to a small vocabulary makes persisted artifacts
-/// predictable for future kernels while retaining useful accuracy/size tradeoffs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(transparent)]
-pub struct QuantizationGroupSize(
-    /// Validated group size: exactly 32, 64, or 128 scalar values.
-    usize,
-);
-
 impl QuantizationGroupSize {
-    /// Largest supported group size; bounds per-group stack buffers.
-    pub const MAX: usize = 128;
-
     /// Creates a supported group size.
     pub fn new(value: usize) -> Result<Self> {
-        match value {
-            32 | 64 | 128 => Ok(Self(value)),
-            _ => Err(QuantizationError::InvalidGroupSize { value }),
-        }
-    }
-
-    /// Returns the number of contiguous flattened values in a full group.
-    #[must_use]
-    pub const fn get(self) -> usize {
-        self.0
-    }
-
-    /// Returns the group size in the `u64` domain of the wire-count arithmetic.
-    ///
-    /// A validated size is at most [`Self::MAX`], so this widening is exact on
-    /// every host and needs no fallible conversion.
-    #[must_use]
-    pub(crate) const fn get_u64(self) -> u64 {
-        self.0 as u64
+        // Verified: `Some` exactly for 32, 64, and 128.
+        grid::group_size(value).ok_or(QuantizationError::InvalidGroupSize { value })
     }
 }
 
 impl Default for QuantizationGroupSize {
     /// Selects 64 contiguous values per scale as the default storage group.
     fn default() -> Self {
-        Self(64)
+        grid::DEFAULT_GROUP_SIZE
     }
 }
 
@@ -114,16 +59,6 @@ impl<'de> Deserialize<'de> for QuantizationGroupSize {
 pub enum QuantizedGroupLayout {
     /// Flatten the logical tensor in row-major order, then take contiguous groups.
     FlatRowMajorContiguous,
-}
-
-/// Bit-level ordering of signed quantized values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PackedValueLayout {
-    /// One two's-complement `i8` code in each byte.
-    SignedI8TwosComplement,
-    /// Two four-bit two's-complement codes, even index in the low nibble.
-    SignedI4TwosComplementLowNibbleFirst,
 }
 
 /// Encoding and ordering of per-group scales.

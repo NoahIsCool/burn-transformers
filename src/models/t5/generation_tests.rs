@@ -175,6 +175,33 @@ fn family_token_defaults_reject_missing_empty_and_ambiguous_pad() {
     );
 }
 
+/// Each unusable PAD setting is reported with the first rule it breaks.
+#[test]
+fn unusable_pad_settings_name_the_violated_rule() {
+    let beyond = u32::MAX as usize + 1;
+    let several = "T5 config pad_token_id must contain exactly one token";
+    for (tokens, expected) in [
+        (None, "T5 config has no pad_token_id"),
+        (
+            Some(TokenIds::Many(Vec::new())),
+            "T5 config pad_token_id list is empty",
+        ),
+        (Some(TokenIds::Many(vec![0, 1])), several),
+        // The count is judged before the value.
+        (Some(TokenIds::Many(vec![beyond, 1])), several),
+        (
+            Some(TokenIds::One(beyond)),
+            "T5 config pad_token_id token 4294967296 exceeds the u32 token-ID domain",
+        ),
+    ] {
+        let error = one_token(tokens.as_ref(), "pad_token_id").unwrap_err();
+        assert!(
+            matches!(&error, Error::Generation(reason) if reason == expected),
+            "{error:?}"
+        );
+    }
+}
+
 /// Token IDs beyond the `u32` generation domain are rejected with the field name.
 #[test]
 fn token_ids_beyond_u32_are_rejected() {

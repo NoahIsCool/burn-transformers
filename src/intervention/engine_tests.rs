@@ -5,7 +5,11 @@
 //! the hook engine's. Its cache deliberately stores padding-free tokens, reversed
 //! keys, and stale values in unused slots.
 
-use std::{cell::RefCell, ops::Range};
+use std::{
+    cell::RefCell,
+    ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
 
 use burn::{
     backend::Flex,
@@ -378,6 +382,51 @@ fn edits_over_passes_equal_edits_of_one_stateless_pass() {
     }
 }
 
+/// Settled actions see what all others leave, and keep their own order among themselves.
+#[test]
+fn settled_actions_run_after_all_others() {
+    let rows = fixture();
+    let order = RefCell::new(Vec::new());
+    let note = |name: &'static str| {
+        let order = &order;
+        move |states: Tensor<Cpu, 3>| {
+            order.borrow_mut().push(name);
+            states
+        }
+    };
+    let settled = || Selection::from(hidden()).settled();
+    let mut hooks = Hooks::<Cpu>::new();
+    let finished = hooks.capture(settled());
+    let some_finished = hooks.capture(hidden().tokens(3..5).settled());
+    hooks.edit(settled(), note("settled first"));
+    let original = hooks.capture(hidden());
+    hooks.edit(hidden(), note("first"));
+    hooks.edit(settled(), note("settled second"));
+    hooks.edit(hidden(), |states| states * 2.0 + 1.0);
+    hooks.edit(hidden(), note("second"));
+    let edited = hooks.capture(hidden());
+    let expected_order = ["first", "second", "settled first", "settled second"];
+
+    let output = stateless(&rows, &mut hooks).unwrap();
+    assert_eq!(order.take(), expected_order);
+    let expected = read(hooks.get(&original).unwrap())
+        .iter()
+        .enumerate()
+        // The first two tokens are padding, which stays zero.
+        .map(|(index, state)| if index < 4 { 0.0 } else { state * 2.0 + 1.0 })
+        .collect::<Vec<_>>();
+    for widths in [vec![], vec![6], vec![4, 1, 1], vec![1; 6], vec![2, 3, 1]] {
+        if !widths.is_empty() {
+            assert_eq!(in_passes(&rows, &widths, &mut hooks).unwrap(), output);
+        }
+        let all = hooks.get(&finished).unwrap();
+        let some = hooks.get(&some_finished).unwrap();
+        assert_eq!(read(some), read(all.clone().slice([0..2, 3..5, 0..2])));
+        assert_eq!(read(all), expected);
+        assert_eq!(read(hooks.get(&edited).unwrap()), expected);
+    }
+}
+
 /// Callbacks learn which pass and which columns of the sequence they see.
 #[test]
 fn callbacks_receive_their_place_in_the_sequence() {
@@ -715,6 +764,34 @@ fn scopes_reject_misuse_and_failed_sequences() {
     assert!(hooks.get(&saved).is_err(), "failed scopes keep no captures");
     // The collection is reusable afterwards.
     assert!(in_passes(&rows, &[4, 2], &mut hooks).is_ok());
+    assert_eq!(hooks.get(&saved).unwrap().dims(), [2, 6, 2]);
+}
+
+/// A pass that a caught panic interrupted has not ended, so its sequence has no results.
+#[test]
+fn a_caught_panic_does_not_end_a_pass() {
+    let rows = fixture();
+    let mut hooks = Hooks::<Cpu>::new();
+    let saved = hooks.capture(hidden());
+    let result = hooks.run_passes(catalog(), SequencePlan::new(12), |hooks| {
+        let mut cache = Cache::default();
+        let _output = cache.pass(&rows, hooks)?;
+        let interrupted = catch_unwind(AssertUnwindSafe(|| {
+            hooks.run_pass(
+                Vec::new,
+                || Ok(PassLayout::dense(1, &[4, 6])),
+                |_| -> Result<()> { panic!("deliberate") },
+            )
+        }));
+        assert!(interrupted.is_err());
+        let next = cache.pass(&rows, hooks);
+        assert!(next.unwrap_err().to_string().contains("nested"));
+        Ok(())
+    });
+    assert!(result.unwrap_err().to_string().contains("incomplete"));
+    assert!(hooks.get(&saved).is_err());
+    // The collection is reusable afterwards.
+    assert!(in_passes(&rows, &[6], &mut hooks).is_ok());
     assert_eq!(hooks.get(&saved).unwrap().dims(), [2, 6, 2]);
 }
 
@@ -1100,6 +1177,89 @@ fn points_are_requested_only_where_an_action_applies() {
         })
         .unwrap();
     assert_eq!(*requested.borrow(), [false, false, true, false]);
+}
+
+/// Only actions after which a model must read the point again count as edits.
+#[test]
+fn looking_at_a_point_does_not_count_as_an_edit() {
+    let edited = |register: &dyn Fn(&mut Hooks<'_, Cpu>)| {
+        let mut hooks = Hooks::<Cpu>::new();
+        register(&mut hooks);
+        assert!(!hooks.is_edited(summary().info()), "another point");
+        hooks.is_edited(hidden().info())
+    };
+    assert!(!edited(&|_| {}));
+    assert!(!edited(&|hooks| {
+        hooks.capture(hidden());
+    }));
+    assert!(!edited(&|hooks| {
+        hooks.capture_dynamic(hidden().info());
+    }));
+    assert!(!edited(&|hooks| hooks.observe(hidden(), drop)));
+    assert!(edited(&|hooks| {
+        hooks.capture_with_grad(hidden());
+    }));
+    assert!(edited(&|hooks| hooks.edit(hidden(), |x| x)));
+    assert!(edited(&|hooks| {
+        hooks.replace(hidden().token(0), tensor(vec![0.0; 2], [1, 1, 2]));
+    }));
+}
+
+/// In a sequence an edit counts only in the passes that hold one of its tokens.
+#[test]
+fn an_edit_counts_only_where_it_applies() {
+    let mut hooks = Hooks::<Cpu>::new();
+    hooks.capture(hidden());
+    hooks.edit(hidden().token(1), |x| x);
+    let edited = RefCell::new(Vec::new());
+    one_column_passes(3, &mut hooks, |_, hooks| {
+        edited.borrow_mut().push(hooks.is_edited(hidden().info()));
+        hooks
+            .apply(hidden(), tensor(vec![0.0; 2], [1, 1, 2]))
+            .map(drop)
+    })
+    .unwrap();
+    assert_eq!(*edited.borrow(), [false, true, false]);
+}
+
+/// A derived value can be read like any activation, but nothing can be written to it.
+#[test]
+fn read_only_points_are_measured_and_never_changed() {
+    /// Why the summary takes no edits.
+    const REASON: &str = "the summary follows from the hidden states; edit those";
+    let run = |hooks: &mut Hooks<'_, Cpu>| {
+        hooks.run(catalog(), |hooks| {
+            hooks.apply_read_only(summary(), tensor(vec![3.0, 4.0], [1, 2]), REASON)
+        })
+    };
+    let seen = RefCell::new(Vec::new());
+    let mut hooks = Hooks::<Cpu>::new();
+    let all = hooks.capture(summary());
+    let last = hooks.capture(summary().channels(1..));
+    hooks.observe(summary(), |x| seen.borrow_mut().extend(read(x)));
+    run(&mut hooks).unwrap();
+    assert_eq!(read(hooks.get(&all).unwrap()), [3.0, 4.0]);
+    assert_eq!(read(hooks.get(&last).unwrap()), [4.0]);
+    drop(hooks);
+    assert_eq!(seen.into_inner(), [3.0, 4.0]);
+
+    let refused = |register: &dyn Fn(&mut Hooks<'_, Cpu>)| {
+        let mut hooks = Hooks::<Cpu>::new();
+        register(&mut hooks);
+        match run(&mut hooks) {
+            Err(Error::Intervention { point, reason, .. }) => {
+                assert_eq!((point.as_str(), reason.as_str()), ("toy.summary", REASON));
+            }
+            other => panic!("expected an intervention error, found {other:?}"),
+        }
+    };
+    refused(&|hooks| hooks.edit(summary(), |_| panic!("no edit may run")));
+    refused(&|hooks| hooks.replace(summary(), tensor(vec![0.0; 2], [1, 2])));
+
+    // Without a request nothing happens, so a kernel may call it outside a scope.
+    Hooks::<Cpu>::new()
+        .apply_read_only(summary(), tensor(vec![0.0; 2], [1, 2]), REASON)
+        .unwrap();
 }
 
 /// A replacement must cover the tokens that its passes ask for.

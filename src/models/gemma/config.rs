@@ -77,10 +77,13 @@
 use serde::{Deserialize, Serialize};
 
 use super::architecture::GemmaArchitecture;
+pub use super::architecture::rules::GemmaVariant;
+use super::architecture::rules::{RequiredField, RequiredNulls, required_null};
 use crate::{
     checkpoint::{RangeHazard, TensorDType},
     models::config::{
-        ConfigError, ModelConfig, RopeParameterSet, RopeParameters, TokenIds, Validate, token_ids,
+        ConfigError, ExtentDefaults, ModelConfig, ModelExtents, RopeParameterSet, RopeParameters,
+        StatedExtents, TokenIds, Validate, resolve_extents, token_ids,
     },
 };
 
@@ -112,22 +115,6 @@ const GEMMA3_F16_OVERFLOW: RangeHazard = RangeHazard::new(
      acceptance/measurements/half-precision-envelope-20261018.json and decision (d) of \
      acceptance/measurements/half-precision-followups-20261017.json",
 );
-
-/// The Hugging Face text `model_type` values this family executes.
-///
-/// Each variant names the pinned Transformers 5.2.0 reference whose defaults
-/// and translation rules apply. Variants never reach the numerical graph:
-/// the model reads only the flags that [`GemmaConfig::architecture`]
-/// derives, so shared operations stay free of model-name branches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum GemmaVariant {
-    /// `gemma2`: Gemma 2 with attention and final logit soft-capping.
-    #[serde(rename = "gemma2")]
-    Gemma2,
-    /// `gemma3_text`: the Gemma 3 text decoder with Q/K norms and local/global RoPE.
-    #[serde(rename = "gemma3_text")]
-    Gemma3Text,
-}
 
 impl GemmaVariant {
     /// Every supported variant, in registry order.
@@ -180,16 +167,27 @@ impl GemmaVariant {
     const fn defaults(self) -> Defaults {
         /// Gemma 2's constructor defaults, the base of the Gemma 3 column.
         const GEMMA2: Defaults = Defaults {
-            vocab_size: 256_000,
-            max_position_embeddings: 8192,
+            extents: ExtentDefaults {
+                vocab_size: 256_000,
+                hidden_size: 2304,
+                intermediate_size: 9216,
+                layers: 26,
+                query_heads: 8,
+                key_value_heads: Some(4),
+                head_dim: Some(256),
+                max_positions: 8192,
+            },
             attn_logit_softcapping: Some(50.0),
             final_logit_softcapping: Some(30.0),
         };
         match self {
             Self::Gemma2 => GEMMA2,
             Self::Gemma3Text => Defaults {
-                vocab_size: 262_208,
-                max_position_embeddings: 131_072,
+                extents: ExtentDefaults {
+                    vocab_size: 262_208,
+                    max_positions: 131_072,
+                    ..GEMMA2.extents
+                },
                 attn_logit_softcapping: None,
                 final_logit_softcapping: None,
             },
@@ -199,14 +197,13 @@ impl GemmaVariant {
 
 /// Constructor defaults that differ between the two references.
 ///
-/// Every other default (widths, heads, epsilon, scalar, window, token IDs)
-/// is shared and lives in [`SerializedGemmaConfig::resolve`].
+/// The extents differ in the vocabulary and the trained context only. Every
+/// other default (epsilon, scalar, window, token IDs) is shared and lives in
+/// [`SerializedGemmaConfig::resolve`].
 #[derive(Debug, Clone, Copy)]
 struct Defaults {
-    /// Default vocabulary size.
-    vocab_size: usize,
-    /// Default trained context.
-    max_position_embeddings: usize,
+    /// Default widths, depth, heads, and trained context.
+    extents: ExtentDefaults,
     /// Default attention-logit soft-cap.
     attn_logit_softcapping: Option<f64>,
     /// Default final-logit soft-cap.
@@ -491,25 +488,26 @@ impl SerializedGemmaConfig {
     ///
     /// The reference stores such a `null` and then fails at model
     /// construction, so the schema reports it at parse time instead.
+    /// Which field comes first is the Verus-verified [`required_null`].
     fn reject_required_nulls(&self) -> Result<(), String> {
-        let nulls = [
-            (
-                "num_key_value_heads",
-                self.num_key_value_heads == Some(None),
-            ),
-            ("head_dim", self.head_dim == Some(None)),
-            (
-                "query_pre_attn_scalar",
-                self.query_pre_attn_scalar == Some(None),
-            ),
-            ("sliding_window", self.sliding_window == Some(None)),
-        ];
-        match nulls.into_iter().find(|(_, null)| *null) {
-            Some((field, _)) => Err(format!(
-                "{FAMILY}: `{field}` must not be null; the reference cannot construct a model without it"
-            )),
-            None => Ok(()),
-        }
+        let nulls = RequiredNulls {
+            key_value_heads: self.num_key_value_heads == Some(None),
+            head_dim: self.head_dim == Some(None),
+            query_pre_attn_scalar: self.query_pre_attn_scalar == Some(None),
+            sliding_window: self.sliding_window == Some(None),
+        };
+        let Some(null) = required_null(nulls) else {
+            return Ok(());
+        };
+        let field = match null {
+            RequiredField::KeyValueHeads => "num_key_value_heads",
+            RequiredField::HeadDim => "head_dim",
+            RequiredField::QueryPreAttnScalar => "query_pre_attn_scalar",
+            RequiredField::SlidingWindow => "sliding_window",
+        };
+        Err(format!(
+            "{FAMILY}: `{field}` must not be null; the reference cannot construct a model without it"
+        ))
     }
 
     /// Fills absent fields from the reference defaults of this `model_type`.
@@ -522,23 +520,44 @@ impl SerializedGemmaConfig {
         let defaults = GemmaVariant::from_model_type(&self.model_type)
             .unwrap_or(GemmaVariant::Gemma2)
             .defaults();
+        // The Verus-verified resolution, told that a `null` is an absent key.
+        let ModelExtents {
+            vocab_size,
+            hidden_size,
+            intermediate_size,
+            layers: num_hidden_layers,
+            query_heads: num_attention_heads,
+            key_value_heads: num_key_value_heads,
+            head_dim,
+            max_positions: max_position_embeddings,
+        } = resolve_extents(
+            StatedExtents {
+                vocab_size: self.vocab_size,
+                hidden_size: self.hidden_size,
+                intermediate_size: self.intermediate_size,
+                layers: self.num_hidden_layers,
+                query_heads: self.num_attention_heads,
+                key_value_heads: self.num_key_value_heads.flatten().map(Some),
+                head_dim: self.head_dim.flatten().map(Some),
+                max_positions: self.max_position_embeddings,
+            },
+            defaults.extents,
+        );
         let token = |serialized: Option<Option<TokenIds>>, default: usize| {
             serialized.unwrap_or(Some(TokenIds::One(default)))
         };
         GemmaConfig {
-            vocab_size: self.vocab_size.unwrap_or(defaults.vocab_size),
-            hidden_size: self.hidden_size.unwrap_or(2304),
-            intermediate_size: self.intermediate_size.unwrap_or(9216),
-            num_hidden_layers: self.num_hidden_layers.unwrap_or(26),
-            num_attention_heads: self.num_attention_heads.unwrap_or(8),
-            num_key_value_heads: self.num_key_value_heads.flatten().unwrap_or(4),
-            head_dim: self.head_dim.flatten().unwrap_or(256),
+            vocab_size,
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
             hidden_activation: self
                 .hidden_activation
                 .unwrap_or_else(|| "gelu_pytorch_tanh".into()),
-            max_position_embeddings: self
-                .max_position_embeddings
-                .unwrap_or(defaults.max_position_embeddings),
+            max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps.unwrap_or(1e-6),
             initializer_range: self.initializer_range.unwrap_or(0.02),
             tie_word_embeddings: self.tie_word_embeddings.unwrap_or(true),

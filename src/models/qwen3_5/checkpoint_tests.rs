@@ -345,6 +345,90 @@ fn query_weight_and_bias_preserve_official_head_local_layout() {
     );
 }
 
+/// Every parameter of both mixers and of the MTP stage is named, in order, with its source.
+///
+/// Projection biases are present, the output gate is absent, and the widths
+/// are distinct enough that a swapped name or axis would show.
+#[test]
+fn contract_names_every_parameter_of_both_mixers_and_the_mtp_stage_in_order() {
+    let fixture = golden(TINY_INVENTORY);
+    let config = Qwen3_5TextConfig {
+        attention_bias: true,
+        attn_output_gate: false,
+        head_dim: 10,
+        linear_num_value_heads: 6,
+        linear_value_head_dim: 5,
+        linear_num_key_heads: 6,
+        tie_word_embeddings: false,
+        ..config(&fixture.config.unwrap().to_string())
+    };
+    let contract = config.checkpoint_contract(multimodal_with_mtp()).unwrap();
+    // Two query heads and one key/value head of width 10.
+    let attention = [
+        ("input_layernorm.weight", vec![8]),
+        ("self_attn.q_proj.weight", vec![20, 8]),
+        ("self_attn.k_proj.weight", vec![10, 8]),
+        ("self_attn.v_proj.weight", vec![10, 8]),
+        ("self_attn.o_proj.weight", vec![8, 20]),
+        ("self_attn.q_proj.bias", vec![20]),
+        ("self_attn.k_proj.bias", vec![10]),
+        ("self_attn.v_proj.bias", vec![10]),
+        ("self_attn.o_proj.bias", vec![8]),
+        ("self_attn.q_norm.weight", vec![10]),
+        ("self_attn.k_norm.weight", vec![10]),
+        ("post_attention_layernorm.weight", vec![8]),
+        ("mlp.gate_proj.weight", vec![12, 8]),
+        ("mlp.up_proj.weight", vec![12, 8]),
+        ("mlp.down_proj.weight", vec![8, 12]),
+    ];
+    // Six key heads of width 2 and six value heads of width 5: 2 * 12 + 30 channels.
+    let delta = [
+        ("input_layernorm.weight", vec![8]),
+        ("linear_attn.A_log", vec![6]),
+        ("linear_attn.conv1d.weight", vec![54, 1, 3]),
+        ("linear_attn.dt_bias", vec![6]),
+        ("linear_attn.in_proj_a.weight", vec![6, 8]),
+        ("linear_attn.in_proj_b.weight", vec![6, 8]),
+        ("linear_attn.in_proj_qkv.weight", vec![54, 8]),
+        ("linear_attn.in_proj_z.weight", vec![30, 8]),
+        ("linear_attn.norm.weight", vec![5]),
+        ("linear_attn.out_proj.weight", vec![8, 30]),
+        ("post_attention_layernorm.weight", vec![8]),
+        ("mlp.gate_proj.weight", vec![12, 8]),
+        ("mlp.up_proj.weight", vec![12, 8]),
+        ("mlp.down_proj.weight", vec![8, 12]),
+    ];
+    let mut expected = vec![("model", "embed_tokens.weight".to_owned(), vec![32, 8])];
+    for (name, shape) in delta {
+        expected.push(("model", format!("layers.0.{name}"), shape));
+    }
+    for (name, shape) in attention.clone() {
+        expected.push(("model", format!("layers.1.{name}"), shape));
+    }
+    expected.push(("model", "norm.weight".to_owned(), vec![8]));
+    expected.push(("lm_head", "weight".to_owned(), vec![32, 8]));
+    expected.push(("mtp", "fc.weight".to_owned(), vec![8, 16]));
+    for name in ["pre_fc_norm_embedding", "pre_fc_norm_hidden", "norm"] {
+        expected.push(("mtp", format!("{name}.weight"), vec![8]));
+    }
+    for (name, shape) in attention {
+        expected.push(("mtp", format!("layers.0.{name}"), shape));
+    }
+    let mut mappings = MappingPlan::new();
+    let mut tensors = Vec::new();
+    for (namespace, name, shape) in expected {
+        let target = format!("{namespace}.{name}");
+        let source = match namespace {
+            "model" => format!("model.language_model.{name}"),
+            _ => target.clone(),
+        };
+        mappings.map(source, &target);
+        tensors.push(ExpectedTensor::new(target, shape));
+    }
+    assert_eq!(contract.expected_tensors(), tensors);
+    assert_eq!(contract.mappings(), &mappings);
+}
+
 /// A query matrix one output channel too narrow fails strict planning with a shape mismatch.
 #[test]
 fn malformed_gated_query_shape_fails_inventory_validation() {

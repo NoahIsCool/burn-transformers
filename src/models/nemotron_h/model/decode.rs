@@ -567,7 +567,6 @@ impl<B: Backend> NemotronHForCausalLm<B> {
         let (pass, step) = self.cached_pass(token_ids, &batch, state, Retain::default())?;
         let logits = self
             .project_logits(pass.hidden.clone())?
-            .cast(DType::F32)
             .squeeze_dim::<2>(0);
         state.tensors.publish_step(step)?;
         Ok((logits, pass.hidden))
@@ -712,7 +711,7 @@ impl<B: Backend> NemotronHForCausalLm<B> {
             }
             _ => batch.last_tokens(pass.hidden)?,
         };
-        let logits = self.project_logits(selected)?.cast(DType::F32);
+        let logits = self.project_logits(selected)?;
         let hidden_states = pass
             .hidden_states
             .into_iter()
@@ -775,7 +774,7 @@ impl<B: Backend> NemotronHForCausalLm<B> {
             prepared.last_columns(),
             &options.logits,
         )?;
-        let logits = self.project_logits(selected)?.cast(DType::F32);
+        let logits = self.project_logits(selected)?;
         let blocks = if options.hidden_states {
             self.model.layers.len() + 2
         } else {

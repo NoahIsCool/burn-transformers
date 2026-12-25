@@ -5,14 +5,16 @@
 //! [`StagedModel`] give experiments one interface for activation hooks, with and
 //! without a decode cache, and for staged execution across families. Shared
 //! specifications describe mixer, normalization, and residual choices without
-//! selecting a checkpoint family. Input/output types make tensor axes and
-//! token-validity semantics explicit; family implementations validate the
-//! requested capabilities before applying their numerical graph.
+//! selecting a checkpoint family. [`ModelWeights`] returns a model's matrices by
+//! their role, for analyses of what it computes for any input. Input/output types
+//! make tensor axes and token-validity semantics explicit; family implementations
+//! validate the requested capabilities before applying their numerical graph.
 
 mod constraints;
 mod spec;
 mod traits;
 mod types;
+mod weights;
 
 pub use spec::{
     Activation, AttentionOptions, AttentionSpec, ClampedSwiGluSpec, CrossAttentionSpec,
@@ -23,10 +25,12 @@ pub use spec::{
 };
 pub use traits::{
     ArchitectureConfig, CausalLanguageModel, DecodeState, HookedCausalLanguageModel, HookedModel,
-    Seq2SeqLanguageModel, StagedModel,
+    MaskedInput, Seq2SeqLanguageModel, StagedModel,
 };
 pub use types::{
     CausalLmInput, CausalLmOutput, DecodeInput, EncoderOutput, ForwardOptions, LogitsSelection,
     RouterDiagnostics, Seq2SeqInput, Seq2SeqOutput, TokenMask,
 };
 pub(crate) use types::{bool_tensor_from_values, select_bool_tensor, tensor_bool_values};
+pub(crate) use weights::delegate_model_weights;
+pub use weights::{ComponentNorms, ModelWeights};

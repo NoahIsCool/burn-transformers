@@ -1,4 +1,11 @@
-//! DeepSeek-V2 multi-latent-attention and sparse-expert topology.
+//! Multi-latent-attention and sparse-expert topology of DeepSeek-V2 and DeepSeek-V3.
+//!
+//! One configuration type covers both generations (`model_type` `deepseek_v2`
+//! and `deepseek_v3`), because they build the same graph. DeepSeek-V3, V3.1,
+//! R1, and Moonlight differ in how a token chooses its experts: independent
+//! sigmoid scores, a learned correction bias that only selects, and groups
+//! that are ranked by the sum of their two best scores. A V3 file also has its
+//! own defaults, see [`DeepseekV2Config::deepseek_v3`].
 //!
 //! Multi-latent attention (MLA) compresses the cached key/value representation to
 //! `kv_lora_rank`, then expands it into a content subspace of width
@@ -22,6 +29,8 @@ pub mod model;
 // Dependency-free schedule, routing, and latent-cache arithmetic (Verus-verified);
 // the module documents itself with `//!` so its intra-doc links resolve there.
 pub(crate) mod plan;
+/// The keys of a `config.json` and the defaults of its `model_type`.
+mod serialized;
 
 pub use checkpoint::{DeepseekV2CheckpointContract, DeepseekV2CheckpointOptions};
 pub use load::{DeepseekV2CheckpointLoadError, DeepseekV2LoadError};
@@ -31,10 +40,15 @@ pub use model::{
 };
 
 use super::config::{
-    ConfigError, ModelConfig, RopeParameters, TokenIds, Validate, checkpoint_tensor_count,
-    divisible, expert_count, layer_count, model_type, nonzero, positive_finite, probability,
-    token_ids,
+    ConfigError, ModelConfig, RopeParameters, RopeType, TokenIds, Validate,
+    checkpoint_tensor_count, divisible, expert_count, layer_count, model_type, nonzero,
+    positive_finite, probability, token_ids,
 };
+
+/// `model_type` of DeepSeek-V2 and V2.5.
+const V2: &str = "deepseek_v2";
+/// `model_type` of DeepSeek-V3, V3.1, R1, and Moonlight.
+const V3: &str = "deepseek_v3";
 
 /// Function used to convert router logits into expert weights.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +56,7 @@ pub enum DeepseekScoringFunction {
     /// Exponential normalization across all experts.
     #[serde(rename = "softmax")]
     Softmax,
-    /// Independent logistic scores, used by later compatible checkpoints.
+    /// Independent logistic scores (DeepSeek-V3).
     #[serde(rename = "sigmoid")]
     Sigmoid,
 }
@@ -56,16 +70,19 @@ pub enum DeepseekTopKMethod {
     /// Select top groups, then select experts only from those groups.
     #[serde(rename = "group_limited_greedy")]
     GroupLimitedGreedy,
-    /// Bias-corrected group routing used by later DeepSeek-compatible models.
+    /// Bias-corrected group routing (DeepSeek-V3).
     #[serde(rename = "noaux_tc")]
     NoAuxTc,
 }
 
-/// Serialized DeepSeek-V2 text-decoder topology.
+/// Text-decoder topology of DeepSeek-V2 and DeepSeek-V3.
+///
+/// A key that a file leaves out takes the default of the file's own
+/// `model_type`: [`Self::default`] or [`Self::deepseek_v3`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "serialized::SerializedConfig")]
 pub struct DeepseekV2Config {
-    /// Hugging Face model discriminator.
+    /// Hugging Face model discriminator, `deepseek_v2` or `deepseek_v3`.
     pub model_type: String,
     /// Vocabulary and embedding row count.
     pub vocab_size: usize,
@@ -77,9 +94,18 @@ pub struct DeepseekV2Config {
     pub moe_intermediate_size: usize,
     /// Number of causal decoder blocks.
     pub num_hidden_layers: usize,
+    /// Number of draft (multi-token prediction) layers stored behind the decoder blocks.
+    ///
+    /// They belong to a speculative decoder and not to the language model, so
+    /// they are not built. A checkpoint that declares them may contain their
+    /// tensors, which are then skipped.
+    pub num_nextn_predict_layers: usize,
     /// Number of query heads after MLA expansion.
     pub num_attention_heads: usize,
     /// Compatibility count for non-MLA grouped-query attention.
+    ///
+    /// Latent attention has one key and value head for every query head, so a
+    /// `deepseek_v3` file must state that number here.
     pub num_key_value_heads: usize,
     /// Number of shared experts evaluated for every token.
     pub n_shared_experts: usize,
@@ -105,16 +131,15 @@ pub struct DeepseekV2Config {
     ///
     /// Only the group-limited methods read the groups. A greedy file may
     /// therefore leave them out or write `null`, which is what Transformers
-    /// saves for its own default. An absent key does not take the V2-Lite
-    /// preset: a group-limited file that lacks its groups must be refused, not
-    /// run with a single group, which would be plain greedy selection.
-    #[serde(default)]
+    /// saves for its own default. An absent key of a `deepseek_v2` file does
+    /// not take the V2-Lite preset: a group-limited file that lacks its groups
+    /// must be refused, not run with a single group, which would be plain
+    /// greedy selection.
     pub n_group: Option<usize>,
     /// Number of groups eligible for a token under group-limited routing.
     ///
-    /// Absent and `null` keys are `None`, as for [`Self::n_group`]. It cannot
+    /// Absent and `null` keys mean the same as for [`Self::n_group`]. It cannot
     /// exceed that count when the file states one.
-    #[serde(default)]
     pub topk_group: Option<usize>,
     /// Routed experts selected per token.
     pub num_experts_per_tok: usize,
@@ -155,12 +180,16 @@ pub struct DeepseekV2Config {
     pub rope_theta: Option<f64>,
     /// RoPE mapping: `rope_scaling` in DeepSeek's files, `rope_parameters` in Transformers 5.x.
     ///
-    /// The field-level default makes an absent key `None`, which is default
-    /// RoPE as in the reference. The container default would fill in the YaRN
-    /// setting of the V2-Lite preset, and a model that never asked for scaling
-    /// would silently run with it.
-    #[serde(default, alias = "rope_parameters")]
+    /// An absent key is `None`, which is default RoPE as in the reference, and
+    /// not the YaRN setting of the V2-Lite preset. A model that never asked for
+    /// scaling would silently run with that.
     pub rope_scaling: Option<RopeParameters>,
+    /// Whether RoPE turns pairs of neighbouring channels, the only supported layout.
+    ///
+    /// The V3 class of Transformers can also turn channel `i` together with
+    /// channel `i + w/2` of a rotary width `w`. No published model uses that,
+    /// and a file that asks for it is refused.
+    pub rope_interleave: bool,
     /// Whether MLA projection matrices contain bias.
     pub attention_bias: bool,
     /// Attention probability dropout.
@@ -182,12 +211,13 @@ impl Default for DeepseekV2Config {
     /// mapping does not get (see [`DeepseekV2Config::rope_scaling`]).
     fn default() -> Self {
         Self {
-            model_type: "deepseek_v2".into(),
+            model_type: V2.into(),
             vocab_size: 102_400,
             hidden_size: 2048,
             intermediate_size: 10_944,
             moe_intermediate_size: 1408,
             num_hidden_layers: 27,
+            num_nextn_predict_layers: 0,
             num_attention_heads: 16,
             num_key_value_heads: 16,
             n_shared_experts: 2,
@@ -218,7 +248,7 @@ impl Default for DeepseekV2Config {
             tie_word_embeddings: false,
             rope_theta: None,
             rope_scaling: Some(RopeParameters {
-                rope_type: super::config::RopeType::Yarn,
+                rope_type: RopeType::Yarn,
                 factor: Some(40.0),
                 original_max_position_embeddings: Some(4096),
                 beta_fast: Some(32.0),
@@ -227,6 +257,7 @@ impl Default for DeepseekV2Config {
                 mscale_all_dim: Some(0.707),
                 ..RopeParameters::default()
             }),
+            rope_interleave: true,
             attention_bias: false,
             attention_dropout: 0.0,
             use_mla: true,
@@ -238,6 +269,58 @@ impl Default for DeepseekV2Config {
 }
 
 impl DeepseekV2Config {
+    /// Supplies the values that a `deepseek_v3` file means when it leaves a key out.
+    ///
+    /// They are the defaults of `DeepseekV3Config` in Transformers 5.2.0. For
+    /// the keys that this class does not have, they are the only choice that
+    /// it implements: sigmoid scores, `noaux_tc` selection, and experts in
+    /// every layer behind the dense prefix.
+    ///
+    /// This is the 671B topology of DeepSeek-V3, but without YaRN and with
+    /// only 4,096 positions. The published files state both, and their one
+    /// draft layer.
+    #[must_use]
+    pub fn deepseek_v3() -> Self {
+        Self {
+            model_type: V3.into(),
+            vocab_size: 129_280,
+            hidden_size: 7168,
+            intermediate_size: 18_432,
+            moe_intermediate_size: 2048,
+            num_hidden_layers: 61,
+            num_attention_heads: 128,
+            num_key_value_heads: 128,
+            n_shared_experts: 1,
+            n_routed_experts: 256,
+            routed_scaling_factor: 2.5,
+            kv_lora_rank: 512,
+            q_lora_rank: Some(1536),
+            qk_nope_head_dim: 128,
+            qk_rope_head_dim: 64,
+            v_head_dim: 128,
+            topk_method: DeepseekTopKMethod::NoAuxTc,
+            n_group: Some(8),
+            topk_group: Some(4),
+            num_experts_per_tok: 8,
+            moe_layer_freq: 1,
+            first_k_dense_replace: 3,
+            norm_topk_prob: true,
+            scoring_func: DeepseekScoringFunction::Sigmoid,
+            max_position_embeddings: 4096,
+            rms_norm_eps: 1e-6,
+            rope_scaling: None,
+            pad_token_id: None,
+            bos_token_id: Some(TokenIds::One(0)),
+            eos_token_id: Some(TokenIds::One(1)),
+            ..Self::default()
+        }
+    }
+
+    /// Returns the family name that errors about this configuration use.
+    fn family(&self) -> &'static str {
+        if self.model_type == V3 { V3 } else { V2 }
+    }
+
     /// Returns the concatenated content-plus-rotary query/key width per head.
     ///
     /// Invalid configurations whose dimensions overflow saturate here and are
@@ -265,7 +348,7 @@ impl DeepseekV2Config {
         let required = |field, value: Option<usize>| {
             value.ok_or_else(|| {
                 ConfigError::new(
-                    "deepseek_v2",
+                    self.family(),
                     field,
                     "is required by group-limited expert selection",
                 )
@@ -276,10 +359,69 @@ impl DeepseekV2Config {
             required("topk_group", self.topk_group)?,
         ))
     }
+
+    /// Refuses `deepseek_v3` settings that no reference runs, or that two references run differently.
+    ///
+    /// The V3 class of Transformers always scores experts with a sigmoid,
+    /// selects them with `noaux_tc`, and has experts in every layer behind the
+    /// dense prefix. It does not read the keys that say otherwise. It would also
+    /// repeat keys and values for a smaller `num_key_value_heads`, although
+    /// latent attention already has them for every head. [`magnitudes_agree`]
+    /// explains the rule about `YaRN`.
+    fn validate_v3(&self) -> Result<(), ConfigError> {
+        let refuse = |field, reason: &str| Err(ConfigError::new(V3, field, reason));
+        if self.num_key_value_heads != self.num_attention_heads {
+            return refuse(
+                "num_key_value_heads",
+                "must equal num_attention_heads, because latent attention expands to all heads",
+            );
+        }
+        if self.scoring_func != DeepseekScoringFunction::Sigmoid {
+            return refuse("scoring_func", "must be `sigmoid`");
+        }
+        if self.topk_method != DeepseekTopKMethod::NoAuxTc {
+            return refuse("topk_method", "must be `noaux_tc`");
+        }
+        if self.moe_layer_freq != 1 {
+            return refuse(
+                "moe_layer_freq",
+                "must be 1, because every layer behind the dense prefix has experts",
+            );
+        }
+        if let Some(rope) = &self.rope_scaling
+            && rope.rope_type == RopeType::Yarn
+            && !magnitudes_agree(rope)
+        {
+            return refuse(
+                "rope_scaling",
+                "DeepSeek's code and Transformers read this `mscale` and `mscale_all_dim` \
+                 differently, unless both are stated and nonzero",
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Reports whether DeepSeek's code and Transformers give `YaRN` the same amplitude.
+///
+/// Let `m(k) = 1 + 0.1 k ln f` for the scaling factor `f`, let `s` be `mscale`,
+/// and let `a` be `mscale_all_dim`. Both multiply the rotary tables by
+/// `m(s) / m(a)` when `s` and `a` are stated and nonzero. Otherwise
+/// Transformers uses `m(1)`. DeepSeek's code keeps the quotient and assumes
+/// `s = 1` and `a = 0` for absent keys. As `m(0) = 1`, the two then agree for
+/// `s = 1` and `a = 0`.
+fn magnitudes_agree(rope: &RopeParameters) -> bool {
+    match (rope.mscale, rope.mscale_all_dim) {
+        (Some(s), Some(a)) if s != 0.0 && a != 0.0 => true,
+        (s, a) => s.unwrap_or(1.0) == 1.0 && a.unwrap_or(0.0) == 0.0,
+    }
 }
 
 impl Validate for DeepseekV2Config {
     /// Checks MLA ranks, head spaces, expert grouping/cadence, YaRN, and tokens.
+    ///
+    /// A `deepseek_v3` file must also state what its reference implementations
+    /// can run and agree on (see [`Self::validate_v3`]).
     ///
     /// RoPE is checked twice. The range checks name the serialized field that
     /// holds an impossible value. The same strict translation as in the graph
@@ -287,9 +429,8 @@ impl Validate for DeepseekV2Config {
     /// RoPE settings contradict each other is refused when it is read and not
     /// when the model is built.
     fn validate(&self) -> Result<(), ConfigError> {
-        /// Family identifier attached to configuration validation errors.
-        const FAMILY: &str = "deepseek_v2";
-        model_type(FAMILY, &self.model_type, &["deepseek_v2"])?;
+        let family = self.family();
+        model_type(family, &self.model_type, Self::MODEL_TYPES)?;
         for (field, value) in [
             ("vocab_size", self.vocab_size),
             ("hidden_size", self.hidden_size),
@@ -304,13 +445,19 @@ impl Validate for DeepseekV2Config {
             ("pretraining_tp", self.pretraining_tp),
             ("moe_layer_freq", self.moe_layer_freq),
         ] {
-            nonzero(FAMILY, field, value)?;
+            nonzero(family, field, value)?;
         }
         // Bounded before any per-layer work below.
-        layer_count(FAMILY, "num_hidden_layers", self.num_hidden_layers)?;
+        layer_count(family, "num_hidden_layers", self.num_hidden_layers)?;
+        layer_count(
+            family,
+            "num_nextn_predict_layers",
+            self.num_hidden_layers
+                .saturating_add(self.num_nextn_predict_layers),
+        )?;
         if !self.qk_rope_head_dim.is_multiple_of(2) {
             return Err(ConfigError::new(
-                FAMILY,
+                family,
                 "qk_rope_head_dim",
                 "RoPE rotates channel pairs, so this width must be even",
             ));
@@ -319,19 +466,19 @@ impl Validate for DeepseekV2Config {
             .checked_add(self.qk_rope_head_dim)
             .ok_or_else(|| {
                 ConfigError::new(
-                    FAMILY,
+                    family,
                     "qk_nope_head_dim",
                     "content-plus-rotary head width overflows usize",
                 )
             })?;
         if self.use_mla {
-            nonzero(FAMILY, "kv_lora_rank", self.kv_lora_rank)?;
+            nonzero(family, "kv_lora_rank", self.kv_lora_rank)?;
             if let Some(rank) = self.q_lora_rank {
-                nonzero(FAMILY, "q_lora_rank", rank)?;
+                nonzero(family, "q_lora_rank", rank)?;
             }
         } else {
             divisible(
-                FAMILY,
+                family,
                 "num_attention_heads",
                 self.num_attention_heads,
                 "num_key_value_heads",
@@ -358,26 +505,33 @@ impl Validate for DeepseekV2Config {
             ("topk_group", top_groups),
             ("ep_size", self.ep_size),
         ] {
-            nonzero(FAMILY, field, value)?;
+            nonzero(family, field, value)?;
         }
-        expert_count(FAMILY, "n_routed_experts", self.n_routed_experts)?;
+        expert_count(family, "n_routed_experts", self.n_routed_experts)?;
         divisible(
-            FAMILY,
+            family,
             "n_routed_experts",
             self.n_routed_experts,
             "n_group",
             groups,
         )?;
+        if self.topk_method == DeepseekTopKMethod::NoAuxTc && self.n_routed_experts / groups < 2 {
+            return Err(ConfigError::new(
+                family,
+                "n_group",
+                "leaves one expert per group, but `noaux_tc` ranks a group by its two best scores",
+            ));
+        }
         if self.num_experts_per_tok > self.n_routed_experts {
             return Err(ConfigError::new(
-                FAMILY,
+                family,
                 "num_experts_per_tok",
                 "cannot exceed n_routed_experts",
             ));
         }
         if top_groups > groups {
             return Err(ConfigError::new(
-                FAMILY,
+                family,
                 "topk_group",
                 "cannot exceed n_group",
             ));
@@ -386,21 +540,21 @@ impl Validate for DeepseekV2Config {
         let eligible = plan::eligible_experts(self.n_routed_experts, groups, top_groups)
             .ok_or_else(|| {
                 ConfigError::new(
-                    FAMILY,
+                    family,
                     "topk_group",
                     "eligible expert count overflows usize",
                 )
             })?;
         if self.num_experts_per_tok > eligible {
             return Err(ConfigError::new(
-                FAMILY,
+                family,
                 "num_experts_per_tok",
                 "exceeds the experts available in selected routing groups",
             ));
         }
         if self.first_k_dense_replace >= self.num_hidden_layers {
             return Err(ConfigError::new(
-                FAMILY,
+                family,
                 "first_k_dense_replace",
                 "must leave at least one decoder layer eligible for MoE",
             ));
@@ -412,70 +566,80 @@ impl Validate for DeepseekV2Config {
             self.moe_layer_freq,
         ) {
             return Err(ConfigError::new(
-                FAMILY,
+                family,
                 "moe_layer_freq",
                 "schedule does not contain an MoE layer",
             ));
         }
+        if self.model_type == V3 {
+            self.validate_v3()?;
+        }
         // The contract and the graph hold one tensor set per routed expert of
         // every MoE layer, so their product is bounded as a whole.
-        checkpoint_tensor_count(FAMILY, "n_routed_experts", self.checkpoint_tensor_count())?;
+        checkpoint_tensor_count(family, "n_routed_experts", self.checkpoint_tensor_count())?;
         if self.hidden_act != "silu" {
             return Err(ConfigError::new(
-                FAMILY,
+                family,
                 "hidden_act",
-                "released DeepSeek-V2 blocks require SiLU/SwiGLU",
+                "released DeepSeek blocks require SiLU/SwiGLU",
             ));
         }
-        positive_finite(FAMILY, "routed_scaling_factor", self.routed_scaling_factor)?;
-        positive_finite(FAMILY, "initializer_range", self.initializer_range)?;
-        positive_finite(FAMILY, "rms_norm_eps", self.rms_norm_eps)?;
+        positive_finite(family, "routed_scaling_factor", self.routed_scaling_factor)?;
+        positive_finite(family, "initializer_range", self.initializer_range)?;
+        positive_finite(family, "rms_norm_eps", self.rms_norm_eps)?;
         if let Some(theta) = self.rope_theta {
-            positive_finite(FAMILY, "rope_theta", theta)?;
+            positive_finite(family, "rope_theta", theta)?;
         }
-        probability(FAMILY, "attention_dropout", self.attention_dropout)?;
+        probability(family, "attention_dropout", self.attention_dropout)?;
         if !self.aux_loss_alpha.is_finite() || self.aux_loss_alpha < 0.0 {
             return Err(ConfigError::new(
-                FAMILY,
+                family,
                 "aux_loss_alpha",
                 "must be finite and non-negative",
             ));
         }
+        if !self.rope_interleave {
+            return Err(ConfigError::new(
+                family,
+                "rope_interleave",
+                "must be true, because only neighbouring channels are rotated together",
+            ));
+        }
         self.rope_scaling.clone().unwrap_or_default().validate_for(
-            FAMILY,
+            family,
             self.qk_rope_head_dim,
             self.max_position_embeddings,
             self.rope_theta,
         )?;
         token_ids(
-            FAMILY,
+            family,
             "pad_token_id",
             self.pad_token_id.as_ref(),
             self.vocab_size,
         )?;
         token_ids(
-            FAMILY,
+            family,
             "bos_token_id",
             self.bos_token_id.as_ref(),
             self.vocab_size,
         )?;
         token_ids(
-            FAMILY,
+            family,
             "eos_token_id",
             self.eos_token_id.as_ref(),
             self.vocab_size,
         )?;
         model::rope_and_softmax_scale(self)
-            .map_err(|error| ConfigError::new(FAMILY, "rope_scaling", error.to_string()))?;
+            .map_err(|error| ConfigError::new(family, "rope_scaling", error.to_string()))?;
         Ok(())
     }
 }
 
 impl ModelConfig for DeepseekV2Config {
     /// Architecture family used when reporting configuration parse failures.
-    const FAMILY: &'static str = "deepseek_v2";
-    /// Checkpoint discriminator accepted by the DeepSeek-V2 configuration parser.
-    const MODEL_TYPES: &'static [&'static str] = &["deepseek_v2"];
+    const FAMILY: &'static str = V2;
+    /// Checkpoint discriminators of the two generations.
+    const MODEL_TYPES: &'static [&'static str] = &[V2, V3];
 }
 
 #[cfg(test)]

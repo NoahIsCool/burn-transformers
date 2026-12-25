@@ -672,3 +672,63 @@ proptest::proptest! {
             );
     }
 }
+
+/// Unpacking a weight on Metal gives the artifact's numbers, although the matrix is stored
+/// transposed there, and also where F16 is the backend's own float type.
+#[cfg(all(
+    feature = "metal",
+    not(any(feature = "rocm", feature = "attention-kernel-tracing"))
+))]
+#[test]
+#[ignore = "requires a Metal-capable macOS host"]
+fn metal_unpacks_a_transposed_packed_weight_exactly() {
+    use burn::{backend::Metal, tensor::f16};
+
+    assert_transposed_weights_unpack_exactly::<Metal<f32, i32>>();
+    assert_transposed_weights_unpack_exactly::<Metal<f16, i32>>();
+}
+
+/// Checks [`Projection::dense_weight`] for packed weights that are strided views.
+///
+/// The weights are so small that F16 cannot hold the scales of their blocks precisely.
+#[cfg(all(
+    feature = "metal",
+    not(any(feature = "rocm", feature = "attention-kernel-tracing"))
+))]
+fn assert_transposed_weights_unpack_exactly<G: Backend>() {
+    let [input, output] = [64, 24];
+    for scheme in [SymmetricQuantization::Q8, SymmetricQuantization::Q4] {
+        let quantized = quantize_tensor_data(
+            &(matrix::<B>(output, input, 0.3) * 1e-3).into_data(),
+            WeightQuantizationConfig {
+                scheme,
+                group_size: QuantizationGroupSize::new(32).expect("supported group"),
+            },
+        )
+        .expect("reference quantization");
+        let expected = Tensor::<B, 2>::from_data(
+            quantized.dequantize_f32().expect("reference numbers"),
+            &Default::default(),
+        )
+        .transpose();
+        let packed = Tensor::<G, 2>::from_data(
+            quantized.into_burn_qfloat_data().expect("Burn matrix"),
+            &Default::default(),
+        )
+        .transpose();
+        assert!(matches!(packed.dtype(), DType::QFloat(_)));
+        let projection = Projection::new(Param::from_tensor(packed), None);
+        for dtype in [DType::F32, DType::F16] {
+            let dense = projection.dense_weight(dtype).unwrap();
+            assert_eq!((dense.dims(), dense.dtype()), ([input, output], dtype));
+            let allowed = match dtype {
+                DType::F16 => Tolerance::relative(2.0_f32.powi(-10)).set_absolute(1e-7),
+                _ => Tolerance::relative(1e-7),
+            };
+            dense
+                .cast(DType::F32)
+                .into_data()
+                .assert_approx_eq::<f32>(&expected.to_data(), allowed);
+        }
+    }
+}

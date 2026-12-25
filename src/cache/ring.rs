@@ -21,10 +21,10 @@
 //! slot exactly once. Mirrored writes cover the same retained suffix as the
 //! standard plan, stay below `2 * capacity` with the mirror exactly one
 //! capacity after the primary, a mirrored read's offset `j` reads the slot of
-//! position `start + j`, and a staged commit succeeds exactly for a staged,
-//! representable prefix and plans only that prefix. Staging plans, sliding
-//! window starts (`max(0, L - W)`), and window-capacity validation of reads
-//! are exact. Every error is returned exactly when its condition holds.
+//! position `start + j`, and a staged commit succeeds exactly for a staged
+//! prefix and plans only that prefix. Staging plans, sliding window starts
+//! (`max(0, L - W)`), and window-capacity validation of reads are exact. Every
+//! error is returned exactly when its condition holds.
 //! Tensor copies driven by these plans remain covered by the cache test suite.
 
 use core::fmt;
@@ -76,15 +76,43 @@ proof fn lemma_slot_after_offset(a: int, k: int, c: int)
     }
 }
 
+/// `segments` copy the newest `min(token_count, capacity)` inputs to their slots.
+///
+/// Their at most two segments are non-empty, ordered, contiguous, and cover
+/// exactly the retained suffix of the input; input `j` lands in slot
+/// `(start_position + j) mod capacity`; and the two physical ranges never
+/// overlap.
+pub open(crate) spec fn writes_in_order(
+    segments: Seq<RingWriteSegment>,
+    start_position: int,
+    token_count: int,
+    capacity: int,
+) -> bool {
+    let retained = if token_count <= capacity { token_count } else { capacity };
+    &&& segments.len() <= 2
+    &&& (segments.len() == 0) == (token_count == 0)
+    &&& segments.len() >= 1 ==> segments[0].input.start == token_count - retained
+    &&& segments.len() >= 1 ==> segments[segments.len() - 1].input.end == token_count
+    &&& segments.len() == 2 ==> segments[1].input.start == segments[0].input.end
+    &&& segments.len() == 2 ==> segments[1].physical.end <= segments[0].physical.start
+    &&& forall|i: int| #![auto] 0 <= i < segments.len() ==> {
+        &&& segments[i].input.start < segments[i].input.end
+        &&& segments[i].physical.start < segments[i].physical.end
+        &&& segments[i].physical.end <= capacity
+        &&& segments[i].input.end - segments[i].input.start
+            == segments[i].physical.end - segments[i].physical.start
+        &&& forall|j: int| segments[i].input.start <= j < segments[i].input.end ==>
+            #[trigger] ring_slot(start_position, j, capacity)
+                == segments[i].physical.start + (j - segments[i].input.start)
+    }
+}
+
 /// `plan` is the exact write plan for `token_count` inputs starting at absolute
 /// `start_position` in a ring of `capacity` slots.
 ///
-/// Only the newest `retained = min(token_count, capacity)` inputs survive.
-/// Their at most two segments are non-empty, ordered, contiguous, and cover
-/// exactly the retained suffix `[token_count - retained, token_count)` of the
-/// input; input `j` lands in slot `(start_position + j) mod capacity`; and the
-/// two physical ranges never overlap, tiling the whole ring when it is full.
-pub(crate) open spec fn write_plan_correct(
+/// Only the newest `retained = min(token_count, capacity)` inputs survive, and
+/// [`writes_in_order`] says where they go. A full ring is tiled completely.
+pub open(crate) spec fn write_plan_correct(
     plan: RingWritePlan,
     start_position: usize,
     token_count: usize,
@@ -97,22 +125,12 @@ pub(crate) open spec fn write_plan_correct(
     &&& plan.appended_positions.end == start_position + token_count
     &&& plan.retained_input.start == token_count - retained
     &&& plan.retained_input.end == token_count
-    &&& segments.len() <= 2
-    &&& (segments.len() == 0) == (token_count == 0)
-    &&& segments.len() >= 1 ==> segments[0].input.start == token_count - retained
-    &&& segments.len() >= 1 ==> segments[segments.len() - 1].input.end == token_count
-    &&& segments.len() == 2 ==> segments[1].input.start == segments[0].input.end
-    &&& forall|i: int| #![auto] 0 <= i < segments.len() ==> {
-        &&& segments[i].input.start < segments[i].input.end
-        &&& segments[i].physical.start < segments[i].physical.end
-        &&& segments[i].physical.end <= capacity
-        &&& segments[i].input.end - segments[i].input.start
-            == segments[i].physical.end - segments[i].physical.start
-        &&& forall|j: int| segments[i].input.start <= j < segments[i].input.end ==>
-            #[trigger] ring_slot(start_position as int, j, capacity as int)
-                == segments[i].physical.start + (j - segments[i].input.start)
-    }
-    &&& segments.len() == 2 ==> segments[1].physical.end <= segments[0].physical.start
+    &&& writes_in_order(
+        segments@,
+        start_position as int,
+        token_count as int,
+        capacity as int,
+    )
     &&& retained == capacity && segments.len() == 1 ==>
         segments[0].physical.start == 0 && segments[0].physical.end == capacity
     &&& retained == capacity && segments.len() == 2 ==>
@@ -125,10 +143,198 @@ pub open spec fn window_start(length: int, window: int) -> int {
     if length >= window { length - window } else { 0 }
 }
 
+/// `segments` read positions `start..end` in order, position `p` from slot `p mod capacity`.
+///
+/// Each is non-empty and inside the ring. There is a second one only if the run
+/// crosses the end of the ring, so a run that does not is one slice.
+pub open(crate) spec fn reads_in_order(
+    segments: Seq<RingReadSegment>,
+    start: int,
+    end: int,
+    capacity: int,
+) -> bool {
+    &&& segments.len() <= 2
+    &&& (segments.len() == 0) == (start == end)
+    &&& segments.len() >= 1 ==> segments[0].absolute.start == start
+    &&& segments.len() >= 1 ==> segments[segments.len() - 1].absolute.end == end
+    &&& segments.len() == 2 ==> segments[1].absolute.start == segments[0].absolute.end
+    &&& segments.len() == 2 ==> segments[0].physical.end == capacity
+    &&& segments.len() == 2 ==> segments[1].physical.start == 0
+    &&& forall|i: int| #![auto] 0 <= i < segments.len() ==> {
+        &&& segments[i].absolute.start < segments[i].absolute.end
+        &&& segments[i].physical.start < segments[i].physical.end
+        &&& segments[i].physical.end <= capacity
+        &&& segments[i].absolute.end - segments[i].absolute.start
+            == segments[i].physical.end - segments[i].physical.start
+        &&& forall|p: int| segments[i].absolute.start <= p < segments[i].absolute.end ==>
+            #[trigger] ring_slot(p, 0, capacity)
+                == segments[i].physical.start + (p - segments[i].absolute.start)
+    }
+}
+
+/// `plan` reads the newest `min(sequence_length, window)` positions of a ring in order.
+pub open(crate) spec fn read_plan_correct(
+    plan: RingReadPlan,
+    sequence_length: usize,
+    window: usize,
+    capacity: usize,
+) -> bool {
+    &&& window <= capacity
+    &&& plan.retained_positions.start == window_start(sequence_length as int, window as int)
+    &&& plan.retained_positions.end == sequence_length
+    &&& reads_in_order(
+        plan.segments@,
+        window_start(sequence_length as int, window as int),
+        sequence_length as int,
+        capacity as int,
+    )
+}
+
+/// `segments` write a standard plan's retained inputs to both halves of a doubled ring.
+///
+/// Input `j` lands in slot `(start_position + j) mod capacity` and in the same
+/// slot one capacity later.
+pub open(crate) spec fn mirrored_plan_correct(
+    segments: Seq<MirroredRingWriteSegment>,
+    start_position: usize,
+    token_count: usize,
+    capacity: usize,
+) -> bool {
+    let retained = if token_count <= capacity { token_count } else { capacity };
+    &&& segments.len() <= 2
+    &&& (segments.len() == 0) == (token_count == 0)
+    &&& segments.len() >= 1 ==> segments[0].input.start == token_count - retained
+    &&& segments.len() >= 1 ==> segments[segments.len() - 1].input.end == token_count
+    &&& segments.len() == 2 ==> segments[1].input.start == segments[0].input.end
+    &&& segments.len() == 2 ==> segments[1].primary.end <= segments[0].primary.start
+    &&& forall|i: int| #![auto] 0 <= i < segments.len() ==> {
+        &&& segments[i].input.start < segments[i].input.end <= token_count
+        &&& segments[i].primary.start < segments[i].primary.end
+        &&& segments[i].primary.end <= capacity
+        &&& segments[i].input.end - segments[i].input.start
+            == segments[i].primary.end - segments[i].primary.start
+        &&& segments[i].mirror.start == segments[i].primary.start + capacity
+        &&& segments[i].mirror.end == segments[i].primary.end + capacity
+        &&& segments[i].mirror.end <= 2 * capacity
+        &&& forall|j: int| segments[i].input.start <= j < segments[i].input.end ==>
+            #[trigger] ring_slot(start_position as int, j, capacity as int)
+                == segments[i].primary.start + (j - segments[i].input.start)
+    }
+}
+
+/// Planning mirrored writes fails first for a doubled width and then for an end beyond `usize`.
+pub open(crate) spec fn mirrored_write_correct(
+    start_position: usize,
+    token_count: usize,
+    capacity: usize,
+    result: Result<Vec<MirroredRingWriteSegment>, RingPlanError>,
+) -> bool {
+    match result {
+        Ok(segments) => {
+            &&& 2 * capacity <= usize::MAX
+            &&& start_position + token_count <= usize::MAX
+            &&& mirrored_plan_correct(segments@, start_position, token_count, capacity)
+        },
+        Err(RingPlanError::DoubledCapacityOverflow { capacity: refused }) => {
+            &&& 2 * capacity > usize::MAX
+            &&& refused == capacity
+        },
+        Err(error) => {
+            &&& 2 * capacity <= usize::MAX
+            &&& start_position + token_count > usize::MAX
+            &&& error == (RingPlanError::PositionOverflow { start_position, token_count })
+        },
+    }
+}
+
+/// `plan` reads the newest `min(sequence_length, capacity)` positions of a doubled ring in one piece.
+///
+/// It starts at the primary slot of the oldest retained position, and offset
+/// `j` of the piece is a copy of the slot of position `start + j`.
+pub open(crate) spec fn mirrored_read_correct(
+    plan: MirroredRingReadPlan,
+    sequence_length: usize,
+    capacity: usize,
+) -> bool {
+    let retained = if sequence_length <= capacity { sequence_length } else { capacity };
+    &&& plan.retained_view().0 == sequence_length - retained
+    &&& plan.retained_view().1 == sequence_length
+    &&& plan.physical_view().0 == plan.retained_view().0 % (capacity as int)
+    &&& plan.physical_view().1 == plan.physical_view().0 + retained
+    &&& plan.physical_view().1 <= 2 * capacity
+    &&& forall|j: int| 0 <= j < retained ==>
+        #[trigger] ring_slot(plan.physical_view().0, j, capacity as int)
+            == ring_slot(plan.retained_view().0, j, capacity as int)
+}
+
+impl MirroredRingReadPlan {
+    /// Start and end of the absolute positions that the plan reads.
+    pub closed spec fn retained_view(self) -> (int, int) {
+        (self.retained_positions.start as int, self.retained_positions.end as int)
+    }
+
+    /// Start and end of the slice of the doubled ring that the plan reads.
+    pub closed spec fn physical_view(self) -> (int, int) {
+        (self.physical.start as int, self.physical.end as int)
+    }
+}
+
+impl StagedRingTransactionPlan {
+    /// Proposals have consecutive positions and take the offsets from zero in their buffer.
+    #[verifier::type_invariant]
+    pub closed spec fn offsets_follow_positions(self) -> bool {
+        &&& self.staged_positions.start <= self.staged_positions.end
+        &&& self.staged_input.start == 0
+        &&& self.staged_input.end == self.staged_positions.end - self.staged_positions.start
+    }
+
+    /// First absolute position of the proposals and one past the last.
+    pub closed spec fn positions_view(self) -> (int, int) {
+        (self.staged_positions.start as int, self.staged_positions.end as int)
+    }
+
+    /// First offset of the proposals in their linear buffer and one past the last.
+    pub closed spec fn offsets_view(self) -> (int, int) {
+        (self.staged_input.start as int, self.staged_input.end as int)
+    }
+}
+
+/// Committing `accepted` of `staged` proposals succeeds with exactly their write plan.
+///
+/// The first proposal has absolute position `staged_start`. A prefix longer
+/// than the proposal is refused before an end that `usize` cannot hold.
+pub open(crate) spec fn commit_correct(
+    staged_start: int,
+    staged: int,
+    accepted: usize,
+    capacity: usize,
+    result: Result<RingWritePlan, RingPlanError>,
+) -> bool {
+    match result {
+        Ok(plan) => {
+            &&& accepted <= staged
+            &&& write_plan_correct(plan, staged_start as usize, accepted, capacity)
+        },
+        Err(RingPlanError::CommitPrefixExceedsStaged { accepted: refused, staged: available }) => {
+            &&& accepted > staged
+            &&& refused == accepted
+            &&& available == staged
+        },
+        Err(RingPlanError::PositionOverflow { start_position, token_count }) => {
+            &&& accepted <= staged
+            &&& staged_start + accepted > usize::MAX
+            &&& start_position == staged_start
+            &&& token_count == accepted
+        },
+        Err(_) => false,
+    }
+}
+
 } // verus!
 
 /// One contiguous piece of an incoming chunk written into a standard ring.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RingWriteSegment {
     /// Contiguous interval within the incoming token chunk.
@@ -157,6 +363,7 @@ impl RingWriteSegment {
 /// present after the write. `retained_input` identifies that suffix. At most
 /// two segments are needed because the retained suffix wraps at most once.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RingWritePlan {
     /// Absolute positions covered by the entire incoming chunk.
@@ -178,8 +385,11 @@ pub struct RingWritePlan {
 /// This staging rule is necessary once a ring is full. Writing proposal
 /// position `p` directly to `p mod capacity` may destroy committed position
 /// `p - capacity`; restoring only a logical length cannot reconstruct it.
+// The prover gives a derived `Clone` no meaning, so it cannot see that a copy of
+// both ranges keeps their invariant.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Clone))]
+#[derive(Debug, PartialEq, Eq)]
 pub struct StagedRingTransactionPlan {
     /// Absolute proposal positions held outside committed storage.
     staged_positions: Range<usize>,
@@ -209,55 +419,47 @@ impl StagedRingTransactionPlan {
     /// # Errors
     ///
     /// Returns [`RingPlanError::CommitPrefixExceedsStaged`] if `accepted_tokens`
-    /// is longer than the proposal, or propagates ring position errors.
+    /// is longer than the proposal. A staged prefix has no other error, since
+    /// staging has already checked its positions.
+    ///
+    /// Verified: the commit succeeds exactly for a staged prefix, and then
+    /// plans exactly that prefix. The segments cover the newest
+    /// `min(accepted, capacity)` accepted entries in order, all inside
+    /// `[0, accepted)` and hence inside the staging buffer, and proposal `j`
+    /// lands in slot `(staged_start + j) mod capacity`. Rejected proposals are
+    /// never planned, so rollback needs no ring write at all.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(result =>
+        ensures
+            commit_correct(
+                self.positions_view().0,
+                self.offsets_view().1,
+                accepted_tokens,
+                capacity@,
+                result,
+            ),
+            self.offsets_view() == (0int, self.positions_view().1 - self.positions_view().0),
+            result is Ok <==> accepted_tokens <= self.offsets_view().1,
+    ))]
     pub fn commit_prefix(
         &self,
         accepted_tokens: usize,
         capacity: NonZeroUsize,
     ) -> Result<RingWritePlan, RingPlanError> {
-        commit_prefix_slots(
-            self.staged_positions.start,
-            self.staged_input.len(),
-            accepted_tokens,
-            capacity.get(),
-        )
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            use_type_invariant(self);
+        }
+        // Staging offsets begin at zero (verified), so their end is the proposal's length.
+        let staged = self.staged_input.end;
+        if accepted_tokens > staged {
+            return Err(RingPlanError::CommitPrefixExceedsStaged {
+                accepted: accepted_tokens,
+                staged,
+            });
+        }
+        plan_ring_write_slots(self.staged_positions.start, accepted_tokens, capacity.get())
     }
-}
-
-/// Verified core of [`StagedRingTransactionPlan::commit_prefix`].
-///
-/// Accepting `accepted` of `staged` proposals at absolute `staged_start`
-/// succeeds exactly when `accepted <= staged` and the accepted end is
-/// representable, and then plans exactly the accepted prefix: the segments
-/// cover the newest `min(accepted, capacity)` accepted entries in order, all
-/// inside `[0, accepted)` and hence inside the staging buffer, and proposal
-/// `j` lands in slot `(staged_start + j) mod capacity`. Rejected proposals are
-/// never planned, so rollback needs no ring write at all.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires
-        capacity > 0,
-    ensures
-        result is Ok <==> (accepted <= staged && staged_start + accepted <= usize::MAX),
-        accepted > staged ==> result == Err::<RingWritePlan, RingPlanError>(
-            RingPlanError::CommitPrefixExceedsStaged { accepted, staged }),
-        accepted <= staged && staged_start + accepted > usize::MAX ==>
-            result == Err::<RingWritePlan, RingPlanError>(RingPlanError::PositionOverflow {
-                start_position: staged_start,
-                token_count: accepted,
-            }),
-        result matches Ok(plan) ==> write_plan_correct(plan, staged_start, accepted, capacity),
-))]
-fn commit_prefix_slots(
-    staged_start: usize,
-    staged: usize,
-    accepted: usize,
-    capacity: usize,
-) -> Result<RingWritePlan, RingPlanError> {
-    if accepted > staged {
-        return Err(RingPlanError::CommitPrefixExceedsStaged { accepted, staged });
-    }
-    plan_ring_write_slots(staged_start, accepted, capacity)
 }
 
 impl RingWritePlan {
@@ -282,6 +484,7 @@ impl RingWritePlan {
 
 /// One chronological piece read from a wrapped standard ring.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RingReadSegment {
     /// Absolute token positions represented by this slice.
@@ -306,6 +509,7 @@ impl RingReadSegment {
 
 /// Chronological read plan for the retained suffix of a standard ring.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RingReadPlan {
     /// Absolute suffix still visible under the retention policy.
@@ -333,6 +537,7 @@ impl RingReadPlan {
 /// Mirroring slot `s` at `s + capacity` makes every suffix of at most
 /// `capacity` tokens readable as one contiguous physical slice.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirroredRingWriteSegment {
     /// Contiguous interval within the incoming token chunk.
@@ -365,6 +570,7 @@ impl MirroredRingWriteSegment {
 
 /// Single-slice read plan for a mirrored ring.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verifier::allow(autoderive_clone_without_spec))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MirroredRingReadPlan {
     /// Absolute suffix visible to sliding attention.
@@ -392,6 +598,12 @@ impl MirroredRingReadPlan {
 /// For an exclusive logical sequence end `L` and window `W`, the returned
 /// interval is `[max(0, L - W), L)`. This is the exact key interval needed by
 /// one-token local-attention decode at position `L - 1`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(range =>
+    ensures
+        range.start == window_start(sequence_length as int, window@ as int),
+        range.end == sequence_length,
+))]
 #[must_use]
 pub fn sliding_window_range(sequence_length: usize, window: NonZeroUsize) -> Range<usize> {
     sliding_window_start(sequence_length, window.get())..sequence_length
@@ -423,6 +635,17 @@ fn sliding_window_start(sequence_length: usize, window: usize) -> usize {
 ///
 /// Returns [`RingPlanError::PositionOverflow`] when `start_position +
 /// token_count` cannot be represented by `usize`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(plan =>
+    ensures
+        match plan {
+            Err(error) => {
+                &&& start_position + token_count > usize::MAX
+                &&& error == (RingPlanError::PositionOverflow { start_position, token_count })
+            },
+            Ok(plan) => write_plan_correct(plan, start_position, token_count, capacity@),
+        }
+))]
 pub fn plan_ring_write(
     start_position: usize,
     token_count: usize,
@@ -505,17 +728,9 @@ pub(crate) fn plan_ring_write_slots(
 ///
 /// Returns [`RingPlanError::PositionOverflow`] when the tentative absolute end
 /// cannot be represented by `usize`.
-pub fn plan_staged_ring_transaction(
-    start_position: usize,
-    token_count: usize,
-) -> Result<StagedRingTransactionPlan, RingPlanError> {
-    staged_transaction_slots(start_position, token_count)
-}
-
-/// Verified core of [`plan_staged_ring_transaction`].
 ///
-/// The plan exists exactly when `start_position + token_count` fits, and then
-/// stages the absolute positions `[start_position, start_position +
+/// Verified: the plan exists exactly when `start_position + token_count` fits,
+/// and then stages the absolute positions `[start_position, start_position +
 /// token_count)` at linear offsets `[0, token_count)`, one offset per proposal.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
@@ -527,14 +742,15 @@ pub fn plan_staged_ring_transaction(
             },
             Ok(plan) => {
                 &&& start_position + token_count <= usize::MAX
-                &&& plan.staged_positions.start == start_position
-                &&& plan.staged_positions.end == start_position + token_count
-                &&& plan.staged_input.start == 0
-                &&& plan.staged_input.end == token_count
+                &&& plan.positions_view() == (
+                    start_position as int,
+                    start_position + token_count,
+                )
+                &&& plan.offsets_view() == (0int, token_count as int)
             },
         }
 ))]
-fn staged_transaction_slots(
+pub fn plan_staged_ring_transaction(
     start_position: usize,
     token_count: usize,
 ) -> Result<StagedRingTransactionPlan, RingPlanError> {
@@ -559,6 +775,20 @@ fn staged_transaction_slots(
 ///
 /// Returns [`RingPlanError::WindowExceedsCapacity`] when local retention cannot
 /// fit in the ring.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        match result {
+            Err(error) => {
+                &&& window@ > capacity@
+                &&& error == (RingPlanError::WindowExceedsCapacity {
+                    window: window@,
+                    capacity: capacity@,
+                })
+            },
+            Ok(plan) => read_plan_correct(plan, sequence_length, window@, capacity@),
+        }
+))]
 pub fn plan_ring_read(
     sequence_length: usize,
     window: NonZeroUsize,
@@ -570,9 +800,9 @@ pub fn plan_ring_read(
 /// Verified core of [`plan_ring_read`] over raw, positive widths.
 ///
 /// The plan exists exactly when `window <= capacity`. It then retains the
-/// absolute window `[max(0, L - window), L)` and reads it in at most two
-/// chronological slices that partition it in order, with position `p` read
-/// from physical slot `p mod capacity`.
+/// absolute window `[max(0, L - window), L)` and reads it in chronological
+/// slices that partition it in order, with position `p` read from physical slot
+/// `p mod capacity`: one slice, or two if the window crosses the ring's end.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires
@@ -584,30 +814,7 @@ pub fn plan_ring_read(
                 &&& window > capacity
                 &&& error == (RingPlanError::WindowExceedsCapacity { window, capacity })
             },
-            Ok(plan) => {
-                let segments = plan.segments;
-                &&& window <= capacity
-                &&& plan.retained_positions.start as int
-                    == window_start(sequence_length as int, window as int)
-                &&& plan.retained_positions.end == sequence_length
-                &&& segments.len() <= 2
-                &&& (segments.len() == 0) == (plan.retained_positions.start == sequence_length)
-                &&& segments.len() >= 1 ==>
-                    segments[0].absolute.start == plan.retained_positions.start
-                &&& segments.len() >= 1 ==>
-                    segments[segments.len() - 1].absolute.end == sequence_length
-                &&& segments.len() == 2 ==> segments[1].absolute.start == segments[0].absolute.end
-                &&& forall|i: int| #![auto] 0 <= i < segments.len() ==> {
-                    &&& segments[i].absolute.start < segments[i].absolute.end
-                    &&& segments[i].physical.start < segments[i].physical.end
-                    &&& segments[i].physical.end <= capacity
-                    &&& segments[i].absolute.end - segments[i].absolute.start
-                        == segments[i].physical.end - segments[i].physical.start
-                    &&& forall|p: int| segments[i].absolute.start <= p < segments[i].absolute.end
-                        ==> #[trigger] ring_slot(p, 0, capacity as int)
-                            == segments[i].physical.start + (p - segments[i].absolute.start)
-                }
-            },
+            Ok(plan) => read_plan_correct(plan, sequence_length, window, capacity),
         }
 ))]
 pub(crate) fn ring_read_slots(
@@ -636,21 +843,12 @@ pub(crate) fn ring_read_slots(
         retained_start <= retained_end,
         retained_end - retained_start <= capacity,
     ensures
-        segments.len() <= 2,
-        (segments.len() == 0) == (retained_start == retained_end),
-        segments.len() >= 1 ==> segments[0].absolute.start == retained_start,
-        segments.len() >= 1 ==> segments[segments.len() - 1].absolute.end == retained_end,
-        segments.len() == 2 ==> segments[1].absolute.start == segments[0].absolute.end,
-        forall|i: int| #![auto] 0 <= i < segments.len() ==> {
-            &&& segments[i].absolute.start < segments[i].absolute.end
-            &&& segments[i].physical.start < segments[i].physical.end
-            &&& segments[i].physical.end <= capacity
-            &&& segments[i].absolute.end - segments[i].absolute.start
-                == segments[i].physical.end - segments[i].physical.start
-            &&& forall|p: int| segments[i].absolute.start <= p < segments[i].absolute.end ==>
-                #[trigger] ring_slot(p, 0, capacity as int)
-                    == segments[i].physical.start + (p - segments[i].absolute.start)
-        },
+        reads_in_order(
+            segments@,
+            retained_start as int,
+            retained_end as int,
+            capacity as int,
+        ),
 ))]
 fn read_segments(
     retained_start: usize,
@@ -697,6 +895,11 @@ fn read_segments(
 ///
 /// Returns an error when the absolute end or doubled allocation indices
 /// overflow `usize`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    ensures
+        mirrored_write_correct(start_position, token_count, capacity@, result),
+))]
 pub fn plan_mirrored_ring_write(
     start_position: usize,
     token_count: usize,
@@ -719,35 +922,7 @@ pub fn plan_mirrored_ring_write(
     requires
         capacity > 0,
     ensures
-        result is Ok <==> (2 * capacity <= usize::MAX && start_position + token_count <= usize::MAX),
-        2 * capacity > usize::MAX ==> result
-            == Err::<Vec<MirroredRingWriteSegment>, RingPlanError>(
-                RingPlanError::DoubledCapacityOverflow { capacity }),
-        2 * capacity <= usize::MAX && start_position + token_count > usize::MAX ==> result
-            == Err::<Vec<MirroredRingWriteSegment>, RingPlanError>(
-                RingPlanError::PositionOverflow { start_position, token_count }),
-        result matches Ok(segments) ==> {
-            let retained = if token_count <= capacity { token_count } else { capacity };
-            &&& segments.len() <= 2
-            &&& (segments.len() == 0) == (token_count == 0)
-            &&& segments.len() >= 1 ==> segments[0].input.start == token_count - retained
-            &&& segments.len() >= 1 ==> segments[segments.len() - 1].input.end == token_count
-            &&& segments.len() == 2 ==> segments[1].input.start == segments[0].input.end
-            &&& segments.len() == 2 ==> segments[1].primary.end <= segments[0].primary.start
-            &&& forall|i: int| #![auto] 0 <= i < segments.len() ==> {
-                &&& segments[i].input.start < segments[i].input.end <= token_count
-                &&& segments[i].primary.start < segments[i].primary.end
-                &&& segments[i].primary.end <= capacity
-                &&& segments[i].input.end - segments[i].input.start
-                    == segments[i].primary.end - segments[i].primary.start
-                &&& segments[i].mirror.start == segments[i].primary.start + capacity
-                &&& segments[i].mirror.end == segments[i].primary.end + capacity
-                &&& segments[i].mirror.end <= 2 * capacity
-                &&& forall|j: int| segments[i].input.start <= j < segments[i].input.end ==>
-                    #[trigger] ring_slot(start_position as int, j, capacity as int)
-                        == segments[i].primary.start + (j - segments[i].input.start)
-            }
-        },
+        mirrored_write_correct(start_position, token_count, capacity, result),
 ))]
 pub(crate) fn mirrored_write_slots(
     start_position: usize,
@@ -789,45 +964,34 @@ pub(crate) fn mirrored_write_slots(
 
 /// Plans the single contiguous read enabled by a mirrored ring.
 ///
-/// # Errors
-///
-/// Returns an error when the doubled capacity overflows `usize`.
-pub fn plan_mirrored_ring_read(
-    sequence_length: usize,
-    capacity: NonZeroUsize,
-) -> Result<MirroredRingReadPlan, RingPlanError> {
-    mirrored_read_slots(sequence_length, capacity.get())
-}
-
-/// Verified core of [`plan_mirrored_ring_read`] over a raw, positive capacity.
-///
 /// A mirrored allocation holds ring slot `s` at physical indices `s` and
 /// `s + capacity`, so physical index `q < 2 * capacity` holds slot
 /// `q mod capacity`. Starting at `start mod capacity`, the retained run of at
 /// most `capacity` positions is therefore one contiguous range, and offset
-/// `j` reads exactly the slot of absolute position `start + j`.
+/// `j` reads exactly the slot of absolute position `start + j` (verified).
+///
+/// # Errors
+///
+/// Returns an error when the doubled capacity overflows `usize`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires
-        capacity > 0,
     ensures
-        result is Err <==> 2 * capacity > usize::MAX,
-        result matches Ok(plan) ==> {
-            let retained = if sequence_length <= capacity { sequence_length } else { capacity };
-            &&& plan.retained_positions.start == sequence_length - retained
-            &&& plan.retained_positions.end == sequence_length
-            &&& plan.physical.start == plan.retained_positions.start % capacity
-            &&& plan.physical.end == plan.physical.start + retained
-            &&& plan.physical.end <= 2 * capacity
-            &&& forall|j: int| 0 <= j < retained ==>
-                #[trigger] ring_slot(plan.physical.start as int, j, capacity as int)
-                    == ring_slot(plan.retained_positions.start as int, j, capacity as int)
-        },
+        match result {
+            Ok(plan) => {
+                &&& 2 * capacity@ <= usize::MAX
+                &&& mirrored_read_correct(plan, sequence_length, capacity@)
+            },
+            Err(error) => {
+                &&& 2 * capacity@ > usize::MAX
+                &&& error == (RingPlanError::DoubledCapacityOverflow { capacity: capacity@ })
+            },
+        }
 ))]
-fn mirrored_read_slots(
+pub fn plan_mirrored_ring_read(
     sequence_length: usize,
-    capacity: usize,
+    capacity: NonZeroUsize,
 ) -> Result<MirroredRingReadPlan, RingPlanError> {
+    let capacity = capacity.get();
     if capacity.checked_mul(2).is_none() {
         return Err(RingPlanError::DoubledCapacityOverflow { capacity });
     }

@@ -342,6 +342,34 @@ fn zero_context_is_rejected() {
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(64))]
 
+    /// Contexts up to the cached limit share all frequencies, and every longer context changes them.
+    #[test]
+    fn frequencies_change_exactly_beyond_the_cached_context_limit(
+        original in 1usize..5_000,
+        context in 1usize..10_000,
+        factor in 1.5f64..8.0,
+    ) {
+        let short = [1.0, 1.5, 2.0, 4.0];
+        let long = [2.0, 3.0, 8.0, 16.0];
+        let policies: [RopeScaling; 7] = [
+            RopeScaling::None,
+            LinearRopeScaling::new(factor).expect("linear").into(),
+            DynamicNtkScaling::new(factor, original).expect("dynamic").into(),
+            YarnConfig::new(factor, original).expect("yarn").into(),
+            Llama3RopeScaling::new(factor, 1.0, 4.0, original).expect("llama3").into(),
+            LongRopeScaling::new(&short, &long, original, factor).expect("longrope").into(),
+            ProportionalRopeScaling::new(0.5, factor).expect("proportional").into(),
+        ];
+        for scaling in policies {
+            let rope = config(8, 10_000.0, scaling);
+            let trained = inverse_frequencies(rope, 1).expect("frequencies");
+            let changed = inverse_frequencies(rope, context).expect("frequencies") != trained;
+            let limit = scaling.cached_context_limit();
+            proptest::prop_assert_eq!(changed, limit.is_some_and(|limit| context > limit));
+            proptest::prop_assert_eq!(scaling.leaves_trained_context(context), changed);
+        }
+    }
+
     /// Every policy at its identity setting reproduces unscaled RoPE frequencies exactly.
     #[test]
     fn identity_settings_reduce_to_default_rope(

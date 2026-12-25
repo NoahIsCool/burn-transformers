@@ -22,18 +22,20 @@
 //! `0..S`), otherwise `[batch, heads, S, S]`. Blocks run through the same
 //! [`T5Block::run`] graph as the complete model.
 
-use std::collections::{BTreeMap, btree_map};
-
 use burn::tensor::Int;
 
 use super::*;
 use crate::{
     experiment::AttentionPolicy,
     intervention::Stack,
-    models::shared::checks::read_int_tensors,
+    models::shared::{checks::read_int_tensors, staging::overridden_layers},
     models::t5::buckets::{bias_owners, positions_within},
 };
 use block::diagnostic_buffer;
+use range_bias::{largest_displacement, range_biases};
+
+/// Verified plan of the learned biases that one staged range needs.
+mod range_bias;
 
 // Per-block geometry and shared learned relative-position bias.
 
@@ -444,9 +446,14 @@ impl<B: Backend> T5Encoder<B> {
                 "continuation cursor exceeds encoder depth",
             ));
         }
-        if state.context.layer_attention.iter().any(|(layer, _)| {
-            layer.stack() != Stack::Encoder || layer.index() >= self.encoder.block.len()
-        }) {
+        let addresses: Vec<_> = state
+            .context
+            .layer_attention
+            .iter()
+            .map(|(layer, _)| (layer.stack() == Stack::Encoder).then_some(layer.index()))
+            .collect();
+        // Verified: `None` exactly when some override misses this encoder.
+        if overridden_layers(&addresses, self.encoder.block.len()).is_none() {
             return Err(Error::configuration(
                 "t5.encoder.attention",
                 "per-layer attention policy names a layer outside this encoder",
@@ -510,15 +517,22 @@ impl<B: Backend> T5Encoder<B> {
                 ));
             }
         }
-        let mut owner_biases: BTreeMap<usize, Tensor<B, 4>> = BTreeMap::new();
-        for index in range.clone() {
-            let owner = self.bias_owner(index)?;
-            if let btree_map::Entry::Vacant(slot) = owner_biases.entry(owner) {
-                slot.insert(positions.bias(self.owner_table(owner)?, &state)?);
-            }
+        // Verified: each owner once, in order of first use, for every layer
+        // before the first one without a registered owner.
+        let needed = range_biases(&self.bias_sources, range.start, range.end);
+        let owner_biases = needed
+            .owners
+            .iter()
+            .map(|&owner| positions.bias(self.owner_table(owner)?, &state))
+            .collect::<Result<Vec<_>>>()?;
+        if needed.slots.len() < range.len() {
+            return Err(Error::configuration(
+                "t5.encoder.relative_bias",
+                "layer list changed without updating the encoder recipe",
+            ));
         }
-        for index in range {
-            let relative = owner_biases[&self.bias_owner(index)?].clone();
+        for (index, slot) in range.zip(needed.slots) {
+            let relative = owner_biases[slot].clone();
             let layer = Layer::encoder(index);
             let block = &self.encoder.block[index];
             let plan = policy_plan(
@@ -541,16 +555,6 @@ impl<B: Backend> T5Encoder<B> {
             }
         }
         Ok(state)
-    }
-
-    /// Returns the index of the block whose learned table biases layer `index`.
-    fn bias_owner(&self, index: usize) -> Result<usize> {
-        self.bias_sources.get(index).copied().ok_or_else(|| {
-            Error::configuration(
-                "t5.encoder.relative_bias",
-                "layer list changed without updating the encoder recipe",
-            )
-        })
     }
 
     /// Returns the learned relative-position table registered at block `owner`.
@@ -665,7 +669,7 @@ impl PositionSummary {
             table,
             positions.clone(),
             positions,
-            self.context.saturating_sub(1),
+            largest_displacement(self.context),
         )
     }
 }

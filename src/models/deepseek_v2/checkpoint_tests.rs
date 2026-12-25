@@ -1,6 +1,8 @@
-//! DeepSeek-V2 checkpoint inventory, expert mappings, and strict shape-validation regressions.
+//! DeepSeek checkpoint inventory, expert mappings, and strict shape-validation regressions.
 
-use crate::checkpoint::TensorOperation;
+use std::{collections::BTreeMap, ops::RangeInclusive};
+
+use crate::{checkpoint::TensorOperation, models::config::ModelConfig};
 
 use super::*;
 
@@ -231,6 +233,149 @@ fn tensor_count_matches_the_contract_for_every_branch() {
     }
 }
 
+/// A dense and a sparse layer list every parameter name, in order, with its own source name.
+///
+/// Query LoRA, projection biases, and the correction bias are all present, and
+/// the widths are pairwise distinct, so a swapped name or axis would show.
+#[test]
+fn contract_names_every_parameter_of_a_dense_and_a_sparse_layer_in_order() {
+    let config = DeepseekV2Config {
+        num_hidden_layers: 2,
+        first_k_dense_replace: 1,
+        n_routed_experts: 2,
+        num_experts_per_tok: 1,
+        v_head_dim: 100,
+        q_lora_rank: Some(6),
+        attention_bias: true,
+        scoring_func: super::super::DeepseekScoringFunction::Sigmoid,
+        topk_method: DeepseekTopKMethod::NoAuxTc,
+        max_position_embeddings: 32,
+        rope_scaling: None,
+        ..Default::default()
+    };
+    let contract = config.checkpoint_contract(Default::default()).unwrap();
+    let attention = [
+        ("input_layernorm.weight", vec![2048]),
+        ("post_attention_layernorm.weight", vec![2048]),
+        ("self_attn.q_a_proj.weight", vec![6, 2048]),
+        ("self_attn.q_a_proj.bias", vec![6]),
+        ("self_attn.q_a_layernorm.weight", vec![6]),
+        // 16 heads of 128 content and 64 rotary channels.
+        ("self_attn.q_b_proj.weight", vec![3072, 6]),
+        // Rank 512 plus 64 rotary channels.
+        ("self_attn.kv_a_proj_with_mqa.weight", vec![576, 2048]),
+        ("self_attn.kv_a_proj_with_mqa.bias", vec![576]),
+        ("self_attn.kv_a_layernorm.weight", vec![512]),
+        // 16 heads of 128 content and 100 value channels.
+        ("self_attn.kv_b_proj.weight", vec![3648, 512]),
+        ("self_attn.o_proj.weight", vec![2048, 1600]),
+        ("self_attn.o_proj.bias", vec![2048]),
+    ];
+    let mut expected = vec![(
+        "model.embed_tokens.weight".to_owned(),
+        "model.embed_tokens.weight".to_owned(),
+        vec![102_400, 2048],
+    )];
+    for (layer, feed_forward) in [
+        (
+            0,
+            vec![
+                ("mlp.gate_proj", "dense_mlp.gate_proj", vec![10_944, 2048]),
+                ("mlp.up_proj", "dense_mlp.up_proj", vec![10_944, 2048]),
+                ("mlp.down_proj", "dense_mlp.down_proj", vec![2048, 10_944]),
+            ],
+        ),
+        (
+            1,
+            vec![
+                ("mlp.gate", "sparse_mlp.routed.router", vec![2, 2048]),
+                (
+                    "mlp.gate.e_score_correction_bias",
+                    "sparse_mlp.routed.correction_bias",
+                    vec![2],
+                ),
+                (
+                    "mlp.experts.0.gate_proj",
+                    "sparse_mlp.routed.routed.0.gate_proj",
+                    vec![1408, 2048],
+                ),
+                (
+                    "mlp.experts.0.up_proj",
+                    "sparse_mlp.routed.routed.0.up_proj",
+                    vec![1408, 2048],
+                ),
+                (
+                    "mlp.experts.0.down_proj",
+                    "sparse_mlp.routed.routed.0.down_proj",
+                    vec![2048, 1408],
+                ),
+                (
+                    "mlp.experts.1.gate_proj",
+                    "sparse_mlp.routed.routed.1.gate_proj",
+                    vec![1408, 2048],
+                ),
+                (
+                    "mlp.experts.1.up_proj",
+                    "sparse_mlp.routed.routed.1.up_proj",
+                    vec![1408, 2048],
+                ),
+                (
+                    "mlp.experts.1.down_proj",
+                    "sparse_mlp.routed.routed.1.down_proj",
+                    vec![2048, 1408],
+                ),
+                (
+                    "mlp.shared_experts.gate_proj",
+                    "sparse_mlp.shared_experts.gate_proj",
+                    vec![2816, 2048],
+                ),
+                (
+                    "mlp.shared_experts.up_proj",
+                    "sparse_mlp.shared_experts.up_proj",
+                    vec![2816, 2048],
+                ),
+                (
+                    "mlp.shared_experts.down_proj",
+                    "sparse_mlp.shared_experts.down_proj",
+                    vec![2048, 2816],
+                ),
+            ],
+        ),
+    ] {
+        for (name, shape) in &attention {
+            let name = format!("model.layers.{layer}.{name}");
+            expected.push((name.clone(), name, shape.clone()));
+        }
+        for (source, target, shape) in feed_forward {
+            // The correction bias is a buffer without a `.weight` suffix.
+            let suffix = if source.ends_with("bias") {
+                ""
+            } else {
+                ".weight"
+            };
+            expected.push((
+                format!("model.layers.{layer}.{source}{suffix}"),
+                format!("model.layers.{layer}.{target}{suffix}"),
+                shape,
+            ));
+        }
+    }
+    for (name, shape) in [
+        ("model.norm.weight", vec![2048]),
+        ("lm_head.weight", vec![102_400, 2048]),
+    ] {
+        expected.push((name.to_owned(), name.to_owned(), shape));
+    }
+    let mut mappings = MappingPlan::new();
+    let mut tensors = Vec::new();
+    for (source, target, shape) in expected {
+        mappings.map(source, &target);
+        tensors.push(ExpectedTensor::new(target, shape));
+    }
+    assert_eq!(contract.expected_tensors(), tensors);
+    assert_eq!(contract.mappings(), &mappings);
+}
+
 /// Layers times experts beyond the artifact limit fail validation before any contract exists.
 ///
 /// Regression for CFG-COUNT-1: `n_routed_experts = 2^40` and
@@ -264,5 +409,159 @@ fn expert_inventories_beyond_the_artifact_limit_are_rejected_before_listing() {
         .validate()
         .unwrap_err();
         assert_eq!(error.field, field, "{layers} {experts}");
+    }
+}
+
+/// Every tensor of `moonshotai/Moonlight-16B-A3B` at `476b36a473d4467f94469414bef6cee75c9c8172`.
+///
+/// A line holds the numbers of the layers, those of the experts, the shape,
+/// and the name, in which `{}` stands for the two numbers.
+const MOONLIGHT: &str = "\
+0-0 0-0 163840,2048 lm_head.weight
+0-0 0-0 163840,2048 model.embed_tokens.weight
+0-26 0-0 2048 model.layers.{}.input_layernorm.weight
+0-0 0-0 2048,11264 model.layers.{}.mlp.down_proj.weight
+0-0 0-0 11264,2048 model.layers.{}.mlp.gate_proj.weight
+0-0 0-0 11264,2048 model.layers.{}.mlp.up_proj.weight
+0-26 0-0 2048 model.layers.{}.post_attention_layernorm.weight
+0-26 0-0 512 model.layers.{}.self_attn.kv_a_layernorm.weight
+0-26 0-0 576,2048 model.layers.{}.self_attn.kv_a_proj_with_mqa.weight
+0-26 0-0 4096,512 model.layers.{}.self_attn.kv_b_proj.weight
+0-26 0-0 2048,2048 model.layers.{}.self_attn.o_proj.weight
+0-26 0-0 3072,2048 model.layers.{}.self_attn.q_proj.weight
+0-26 0-0 64 model.layers.{}.self_attn.rotary_emb.inv_freq
+1-26 0-63 2048,1408 model.layers.{}.mlp.experts.{}.down_proj.weight
+1-26 0-63 1408,2048 model.layers.{}.mlp.experts.{}.gate_proj.weight
+1-26 0-63 1408,2048 model.layers.{}.mlp.experts.{}.up_proj.weight
+1-26 0-0 64 model.layers.{}.mlp.gate.e_score_correction_bias
+1-26 0-0 64,2048 model.layers.{}.mlp.gate.weight
+1-26 0-0 2048,2816 model.layers.{}.mlp.shared_experts.down_proj.weight
+1-26 0-0 2816,2048 model.layers.{}.mlp.shared_experts.gate_proj.weight
+1-26 0-0 2816,2048 model.layers.{}.mlp.shared_experts.up_proj.weight
+0-0 0-0 2048 model.norm.weight";
+
+/// Every tensor of `deepseek-ai/DeepSeek-V3` at `e815299b0bcbac849fa540c768ef21845365c9eb`, without FP8 scales.
+///
+/// The published files hold most matrices in FP8, each with a second tensor
+/// `*.weight_scale_inv`. Those 45,808 scales are a matter of storage and are
+/// left out here. The lines are written as in [`MOONLIGHT`].
+const DEEPSEEK_V3: &str = "\
+0-0 0-0 129280,7168 lm_head.weight
+0-0 0-0 129280,7168 model.embed_tokens.weight
+0-61 0-0 7168 model.layers.{}.input_layernorm.weight
+0-2 0-0 7168,18432 model.layers.{}.mlp.down_proj.weight
+0-2 0-0 18432,7168 model.layers.{}.mlp.gate_proj.weight
+0-2 0-0 18432,7168 model.layers.{}.mlp.up_proj.weight
+0-61 0-0 7168 model.layers.{}.post_attention_layernorm.weight
+0-61 0-0 512 model.layers.{}.self_attn.kv_a_layernorm.weight
+0-61 0-0 576,7168 model.layers.{}.self_attn.kv_a_proj_with_mqa.weight
+0-61 0-0 32768,512 model.layers.{}.self_attn.kv_b_proj.weight
+0-61 0-0 7168,16384 model.layers.{}.self_attn.o_proj.weight
+0-61 0-0 1536 model.layers.{}.self_attn.q_a_layernorm.weight
+0-61 0-0 1536,7168 model.layers.{}.self_attn.q_a_proj.weight
+0-61 0-0 24576,1536 model.layers.{}.self_attn.q_b_proj.weight
+3-61 0-255 7168,2048 model.layers.{}.mlp.experts.{}.down_proj.weight
+3-61 0-255 2048,7168 model.layers.{}.mlp.experts.{}.gate_proj.weight
+3-61 0-255 2048,7168 model.layers.{}.mlp.experts.{}.up_proj.weight
+3-61 0-0 256 model.layers.{}.mlp.gate.e_score_correction_bias
+3-61 0-0 256,7168 model.layers.{}.mlp.gate.weight
+3-61 0-0 7168,2048 model.layers.{}.mlp.shared_experts.down_proj.weight
+3-61 0-0 2048,7168 model.layers.{}.mlp.shared_experts.gate_proj.weight
+3-61 0-0 2048,7168 model.layers.{}.mlp.shared_experts.up_proj.weight
+61-61 0-0 7168,14336 model.layers.{}.eh_proj.weight
+61-61 0-0 129280,7168 model.layers.{}.embed_tokens.weight
+61-61 0-0 7168 model.layers.{}.enorm.weight
+61-61 0-0 7168 model.layers.{}.hnorm.weight
+61-61 0-0 129280,7168 model.layers.{}.shared_head.head.weight
+61-61 0-0 7168 model.layers.{}.shared_head.norm.weight
+0-0 0-0 7168 model.norm.weight";
+
+/// Lists every name of a table with its shape.
+fn listed(table: &str) -> BTreeMap<String, Vec<u64>> {
+    let numbers = |range: &str| -> RangeInclusive<usize> {
+        let (first, last) = range.split_once('-').unwrap();
+        first.parse().unwrap()..=last.parse().unwrap()
+    };
+    let mut tensors = BTreeMap::new();
+    for line in table.lines() {
+        let [layers, experts, shape, pattern] = line.split(' ').collect::<Vec<_>>()[..] else {
+            panic!("four columns: {line}");
+        };
+        let shape: Vec<u64> = shape.split(',').map(|size| size.parse().unwrap()).collect();
+        for layer in numbers(layers) {
+            for expert in numbers(experts) {
+                let name = pattern.replacen("{}", &layer.to_string(), 1).replacen(
+                    "{}",
+                    &expert.to_string(),
+                    1,
+                );
+                let previous = tensors.insert(name, shape.clone());
+                assert_eq!(previous, None, "{line} repeats a name");
+            }
+        }
+    }
+    tensors
+}
+
+/// The contracts of Moonlight and DeepSeek-V3 name exactly the tensors of the published files.
+///
+/// Name patterns, shapes, and totals come from the headers of the SafeTensors
+/// files. What the language model does not read is skipped by name: the 27
+/// rotary frequency tensors of Moonlight, and the 788 weights of V3's draft
+/// layer. No skipped name covers a tensor that the model needs.
+#[test]
+fn published_v3_files_match_the_contract() {
+    let read = |text| DeepseekV2Config::from_json_str(text).unwrap();
+    for (config, table, tensors, skipped) in [
+        (
+            read(include_str!(
+                "../../../tests/fixtures/moonlight_16b_a3b.json"
+            )),
+            MOONLIGHT,
+            5_344,
+            27,
+        ),
+        (
+            read(include_str!("../../../tests/fixtures/deepseek_v3.json")),
+            DEEPSEEK_V3,
+            91_991 - 45_808,
+            788,
+        ),
+    ] {
+        let contract = config.checkpoint_contract(Default::default()).unwrap();
+        let shapes: BTreeMap<_, _> = contract
+            .expected_tensors()
+            .iter()
+            .map(|tensor| (tensor.name.as_str(), &tensor.shape))
+            .collect();
+        let excepted = |name: &str| {
+            contract
+                .allow_unexpected()
+                .iter()
+                .any(|matcher| matcher.matches(name))
+        };
+        let mut published = listed(table);
+        assert_eq!(published.len(), tensors);
+        for operation in contract.mappings().operations() {
+            let TensorOperation::Map { source, target, .. } = operation else {
+                panic!("an untied model only renames tensors: {operation:?}");
+            };
+            assert_eq!(
+                published.remove(source).as_ref(),
+                Some(shapes[target.as_str()]),
+                "{source}"
+            );
+        }
+        assert_eq!(published.len(), skipped);
+        for (name, _) in published {
+            assert!(excepted(&name), "{name}");
+        }
+        assert!(!excepted("model.layers.0.input_layernorm.weight"));
+        assert!(!excepted(
+            "model.layers.0.self_attn.rotary_emb.inv_freq.weight"
+        ));
+        let last = config.num_hidden_layers - 1;
+        assert!(!excepted(&format!("model.layers.{last}.mlp.gate.weight")));
+        assert!(!excepted("model.layers.610.input_layernorm.weight"));
     }
 }

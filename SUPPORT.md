@@ -48,11 +48,12 @@ so pointing those variables at another LLVM has no effect.
 
 No library code depends on `cpu`; it gates tests only: the CubeCL CPU
 validation below (`cpu` modules in `tests/backend_parity.rs`, the three
-`tests/tiny_goldens_*.rs` suites, and `src/moe/router_tests.rs`), and three
-test reports that record whether it is enabled (`cfg!(feature = "cpu")` in
-`tests/muse_glimmer_artifacts.rs`, `tests/qwen35_benchmarks.rs`, and
-`tests/support/benchmark_identity.rs`). On such a host, omit the feature:
-lint with
+`tests/tiny_goldens_*.rs` suites, and four unit test files of the library:
+`src/moe/router_tests.rs`, `src/moe/hooks_tests.rs`, `src/delta_net_tests.rs`,
+and `src/mamba2_tests.rs`), and three test reports that record whether it is
+enabled (`cfg!(feature = "cpu")` in `tests/muse_glimmer_artifacts.rs`,
+`tests/qwen35_benchmarks.rs`, and `tests/support/benchmark_identity.rs`). On
+such a host, omit the feature: lint with
 `--no-default-features --features std,flex,cuda,rocm,tokenizers,chat-templates,autodiff,train`,
 which compiles the same crate code, or build inside a container with a newer
 userland (Singularity or Apptainer with an Ubuntu 22.04 image, for example).
@@ -91,7 +92,12 @@ or expanded view at the wrong coordinates (fixed in Burn 0.22;
 group-limited router, the rotary de-interleave of multi-head latent attention,
 and a masked gated DeltaNet whose key heads are shared by several value heads
 meet it, and those cases deviate from Flex by up to `0.58`; any other graph
-that reshapes such a view can return wrong values on this backend. The crate
+that reshapes such a view can return wrong values on this backend, or die of
+SIGFPE on x86-64. That includes hooks at the points of a recurrence with one
+number per head and token (`decay`, `write_strength`, and `time_step`), because
+the engine flattens what it shows. Backward passes meet it too: for five
+tokens, the gradient with respect to the input of a tiny gated DeltaNet was off
+by up to `0.70`, and that of a tiny Mamba-2 layer by up to `1.81`. The crate
 does not work around it.
 
 CI's `cpu-parity` job runs the passing cases on x86-64 `ubuntu-latest`, where
@@ -137,6 +143,16 @@ NVIDIA's runtime packages for Python do not suffice: with those of CUDA 12.1 on
 an RTX 3090, the first matrix product that used tensor cores stopped with
 `cannot open source file "crt/mma.h"`.
 
+[GGUF files](EXPERIMENTS.md#load-a-gguf-file) are third-party conversions in this
+sense. The import recovers the tensors of the original checkpoint and the
+settings that the file holds, and is tested with files that llama.cpp's own
+converter wrote. That makes no file a supported checkpoint. What a block type
+lost stays lost, and what the converter dropped has to be assumed: the load
+report lists every such setting with its value (`GgufRecord::assumed`), for
+example that no sliding window limits the attention. An architecture, a block
+type, a splitting rule, or a stated setting without import rules is an error,
+never an approximation.
+
 Gemma 3 is not supported in F16, and the crate says so instead of returning
 NaN. The measured Gemma 3 checkpoints (gemma-3-4b-it, 12b-it, and 27b-it)
 overflow F16 in Transformers as well: in gemma-3-4b-it the residual addition
@@ -149,11 +165,11 @@ with `CheckpointError::RangeHazard` (through `AutoCausalLm::load_local`,
 unmeasured sizes (such as 1B and 270M) and fine-tunes. Load these checkpoints
 in F32, or in BF16 on a backend that can store it (Burn 0.21's Metal backend
 cannot). Packed Q4/Q8 weights with F32 activations would keep the residual
-stream in F32 as well (llama.cpp reportedly does so for 4-bit GGUF files;
-neither llama.cpp nor GGUF has been measured here), but this crate's
-automatic packed path is not certified for Gemma: the refusal says so
-instead of offering it, and `AutoCausalLm::load_local` rejects a quantized
-Burnpack sidecar for Gemma with `Error::BackendCapability`. Setting
+stream in F32 as well (llama.cpp reportedly does so for 4-bit GGUF files, which
+has not been measured here), but this crate's automatic packed path is not
+certified for Gemma: the refusal says so instead of offering it, and
+`AutoCausalLm::load_local` rejects a quantized Burnpack sidecar for Gemma with
+`Error::BackendCapability`. Setting
 `LoadOptions::range_hazards` to `RangeHazardPolicy::Accept` is the explicit
 opt-in for experiments that need the faithful F16 graph (studying the
 overflow, truncated stacks, interventions); its logits are expected to be
@@ -174,6 +190,14 @@ must not be inferred from a family-wide implementation. Qwen's historical
 approximately 25% throughput slowdown is accepted as an unresolved limitation;
 the user approved the controlled September 10 baseline for future comparisons,
 not a claim that the historical regression was explained or repaired.
+
+### Adapters
+
+LoRA folders in the format of PEFT 0.18.1 load for every family whose
+checkpoints load. Ranks, scales, patterns, and target rules follow PEFT, and
+every option that gives the file another meaning is refused by name. Adapters
+are experimental: eleven tiny families and one real checkpoint (SmolLM-135M,
+F32, Flex) agree with PEFT. An adapter does not extend a checkpoint's support.
 
 ### Performance gate of the Qwen3.5-0.8B profile
 

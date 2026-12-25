@@ -11,8 +11,9 @@ the Greater-Than authors' released circuit specifies exact GELU while the
 standard Hugging Face checkpoint configuration specifies `gelu_new`.
 
 For direct component effects, capture `Layer::decoder(last).residual_post()`
-and use `model.readout(residual)` after changing that residual. Readout applies
-final LayerNorm followed by the tied vocabulary projection. By contrast,
+and use `model.readout()?.logit_lens(residual)?` (trait
+`architecture::ModelWeights`) after changing that residual. It applies the final
+LayerNorm followed by the tied vocabulary projection. By contrast,
 `model.project(hidden)` expects states that are already normalized.
 
 ## Compact regression fixture

@@ -42,7 +42,9 @@ use crate::{
     attention::{grouped_query_attention, padding_attention_mask, union_exclusions},
     experiment::{ExecutionContext, HiddenState},
     intervention::{Hooks, Layer, PointInfo, Stack},
-    models::shared::{DeferredChecks, check_nonempty_mask, ensure_same_device},
+    models::shared::{
+        DeferredChecks, check_nonempty_mask, ensure_same_device, staging::overridden_layers,
+    },
 };
 
 use super::{
@@ -228,14 +230,18 @@ impl<B: Backend> MuseGlimmerModel<B> {
                 "Muse decoder blocks do not define cross-attention",
             ));
         }
-        for (address, _) in &context.layer_attention {
-            if !(0..self.layers.len()).any(|index| *address == Layer::decoder(index)) {
-                return Err(Error::configuration(
-                    "muse_glimmer.execution.layer_attention",
-                    "override addresses an unavailable Muse decoder layer",
-                ));
-            }
-        }
+        let addresses: Vec<_> = context
+            .layer_attention
+            .iter()
+            .map(|(layer, _)| (layer.stack() == Stack::Decoder).then_some(layer.index()))
+            .collect();
+        // Verified: no marks exactly when some override misses this stack.
+        let Some(marked) = overridden_layers(&addresses, self.layers.len()) else {
+            return Err(Error::configuration(
+                "muse_glimmer.execution.layer_attention",
+                "override addresses an unavailable Muse decoder layer",
+            ));
+        };
         let [batch, sequence, _] = state.hidden.dims();
         let device = state.hidden.device();
         let heads = self.config.num_attention_heads;
@@ -258,11 +264,7 @@ impl<B: Backend> MuseGlimmerModel<B> {
             .clone()
             .map(|index| {
                 let address = Layer::decoder(index);
-                let overridden = context.attention.is_some()
-                    || context
-                        .layer_attention
-                        .iter()
-                        .any(|(candidate, _)| *candidate == address);
+                let overridden = context.attention.is_some() || marked[index];
                 let policy = context.attention_for(address, true);
                 policy.validate([batch, heads, sequence, sequence], &device)?;
                 Ok(overridden.then_some(policy))

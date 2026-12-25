@@ -349,7 +349,8 @@ fn duplicate_empty_reserved_and_long_names_are_rejected_before_writing() {
         ),
         Err(QuantizationError::SessionLimitExceeded {
             kind: "tensor name",
-            ..
+            attempted: 26,
+            limit: 16
         })
     ));
 
@@ -1891,4 +1892,193 @@ fn publication_without_a_readable_parent_reports_unsynchronized_durability() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names, ["weights.bpk"]);
+}
+
+/// A stored manifest that is not a short enough byte vector is described before it is read.
+#[test]
+fn manifest_descriptor_errors_quote_the_stored_value_and_the_limit() {
+    let directory = tempdir().unwrap();
+    let output = directory.path().join("manifest.bpk");
+    let open = |data: TensorData, limit: usize| {
+        write_official(&output, vec![(BURNPACK_MANIFEST_TENSOR, data)]);
+        let error = QuantizedBurnpackArtifact::open_with_manifest_limit(&output, limit)
+            .err()
+            .expect("no such manifest is valid");
+        fs::remove_file(&output).unwrap();
+        error
+    };
+    for (data, expected) in [
+        (
+            TensorData::new(vec![0.0_f32; 4], [4]),
+            "physical dtype is F32, expected U8",
+        ),
+        (
+            TensorData::new(vec![0_u8; 4], [2, 2]),
+            "physical shape is [2, 2], expected one dimension",
+        ),
+    ] {
+        // Both vectors are also longer than this limit, which is the last rule.
+        assert!(matches!(
+            open(data, 3),
+            QuantizationError::InvalidArtifactTensor { name, reason }
+                if name == BURNPACK_MANIFEST_TENSOR && reason == expected
+        ));
+    }
+    let blank = || TensorData::new(b"    ".to_vec(), [4]);
+    assert!(matches!(
+        open(blank(), 3),
+        QuantizationError::SessionLimitExceeded {
+            kind: "manifest",
+            attempted: 4,
+            limit: 3
+        }
+    ));
+    // Exactly at the limit the bytes are read, and four spaces are no JSON manifest.
+    assert!(matches!(
+        open(blank(), 4),
+        QuantizationError::ManifestJson(_)
+    ));
+}
+
+/// Metadata errors quote the recorded and the required value of the first wrong field.
+#[test]
+fn metadata_errors_quote_the_first_wrong_field() {
+    let fresh = QuantizedTensorMetadata::new(
+        &[3, 65],
+        SourceFloatDType::F32,
+        config(SymmetricQuantization::Q4),
+    )
+    .unwrap();
+    fresh.validate().unwrap();
+    /// Changes one field of consistent metadata.
+    type Edit = fn(&mut QuantizedTensorMetadata);
+    // In the order in which the fields are checked.
+    let cases: [(Edit, &str); 5] = [
+        (
+            |metadata| metadata.num_elements = 194,
+            "num_elements 194 does not match shape product 195",
+        ),
+        (
+            |metadata| metadata.group_count = 6,
+            "group_count 6 does not match expected 7",
+        ),
+        (
+            |metadata| metadata.packed_value_bytes = 97,
+            "packed_value_bytes 97 does not match expected 98",
+        ),
+        (
+            |metadata| metadata.scale_bytes = 32,
+            "scale_bytes 32 does not match expected 28",
+        ),
+        (
+            |metadata| metadata.packed_value_layout = PackedValueLayout::SignedI8TwosComplement,
+            "packed-value layout does not match scheme",
+        ),
+    ];
+    for (index, (_, expected)) in cases.iter().enumerate() {
+        // Every later field is wrong as well, and the digest too.
+        let mut changed = fresh.clone();
+        for (edit, _) in &cases[index..] {
+            edit(&mut changed);
+        }
+        changed.payload_sha256 = Some("no digest".into());
+        assert!(matches!(
+            changed.validate(),
+            Err(QuantizationError::InvalidMetadata { reason }) if reason == *expected
+        ));
+    }
+    let mut changed = fresh;
+    changed.payload_sha256 = Some("no digest".into());
+    assert!(matches!(
+        changed.validate(),
+        Err(QuantizationError::InvalidProvenance { reason })
+            if reason == "packed tensor payload SHA-256 must be 64 lowercase hexadecimal characters"
+    ));
+}
+
+/// Version one refuses provenance, version two requires it, and no other version exists.
+#[test]
+fn manifest_errors_name_the_broken_version_rule() {
+    let mut manifest = BurnpackQuantizationManifest::new_legacy_v1();
+    for (version, bound, expected) in [
+        (1, false, None),
+        (
+            1,
+            true,
+            Some("format version one must not claim v2 provenance"),
+        ),
+        (
+            2,
+            false,
+            Some("format version two requires checkpoint and load-plan provenance"),
+        ),
+        (2, true, None),
+    ] {
+        manifest.format_version = version;
+        manifest.provenance = bound.then(fixture_provenance);
+        match (manifest.validate(), expected) {
+            (Ok(()), None) => {}
+            (Err(QuantizationError::InvalidProvenance { reason }), Some(expected)) => {
+                assert_eq!(reason, expected);
+            }
+            (result, _) => panic!("version {version}, provenance {bound}: {result:?}"),
+        }
+    }
+    for version in [0, 3, u32::MAX] {
+        manifest.format_version = version;
+        assert!(matches!(
+            manifest.validate(),
+            Err(QuantizationError::UnsupportedFormatVersion { version: found }) if found == version
+        ));
+    }
+    // Provenance that belongs to the version must be well formed itself.
+    manifest.format_version = 2;
+    manifest.provenance = Some(BurnpackProvenance {
+        load_plan_sha256: "no digest".into(),
+        ..fixture_provenance()
+    });
+    assert!(matches!(
+        manifest.validate(),
+        Err(QuantizationError::InvalidProvenance { reason })
+            if reason == "load plan SHA-256 must be 64 lowercase hexadecimal characters"
+    ));
+}
+
+/// A planned inventory is added to what the session holds already, and changes nothing.
+#[test]
+fn planned_inventories_continue_from_the_staged_tensors() {
+    let directory = tempdir().unwrap();
+    let mut session = QuantizedBurnpackSession::with_limits(
+        directory.path().join("planned.bpk"),
+        BurnpackSessionLimits {
+            max_tensors: 2,
+            ..BurnpackSessionLimits::default()
+        },
+    )
+    .unwrap();
+    session
+        .append(
+            "a.weight",
+            &TensorData::new(vec![1.0_f32; 64], [2, 32]),
+            config(SymmetricQuantization::Q4),
+        )
+        .unwrap();
+    let staged = session.stats();
+    let metadata = session.manifest().tensors["a.weight"].clone();
+    let provenance = fixture_provenance();
+    session
+        .preflight_inventory([("b.weight", &metadata)], &provenance)
+        .unwrap();
+    assert!(matches!(
+        session.preflight_inventory(
+            [("b.weight", &metadata), ("c.weight", &metadata)],
+            &provenance
+        ),
+        Err(QuantizationError::SessionLimitExceeded {
+            kind: "tensor count",
+            attempted: 3,
+            limit: 2
+        })
+    ));
+    assert_eq!(session.stats(), staged);
 }

@@ -105,8 +105,8 @@ use crate::{
     },
     intervention::{AttentionPoints, Hooks, KeyAxis, Stack},
     models::shared::{
-        EmptyRows, StatefulContract, StatefulRows, prepare_stateful_rows,
-        select_hidden_with_last_columns, validate_logits_selection,
+        EmptyRows, StatefulContract, StatefulRows, patterns::with_attention_patterns,
+        prepare_stateful_rows, select_hidden_with_last_columns, validate_logits_selection,
     },
     operations,
     position::RotaryAngles,
@@ -118,8 +118,11 @@ use super::super::{
 };
 use super::{
     LlamaForCausalLm,
-    experiment::{activation_points, reject_nested_attentions, with_attention_patterns},
-    graph::{DecoderBlock, DecoderGraph, GraphLabels, LayerKeys, RotaryTables},
+    experiment::{activation_points, reject_nested_attentions},
+    graph::{
+        DecoderBlock, DecoderGraph, GraphLabels, LayerKeys, RotaryTables, attention_patterns,
+        normalize_final,
+    },
     step::StepLayout,
 };
 use crate::models::shared::decoder_plan::{
@@ -439,6 +442,8 @@ struct CachedKeys<'s, B: Backend> {
     full_mask: Option<Tensor<B, 4, Bool>>,
     /// Exclusions of the ring group, built by its first layer.
     ring_mask: Option<Tensor<B, 4, Bool>>,
+    /// Whether each decoder layer has attended, and so recorded its keys and values.
+    attended: Vec<bool>,
     /// Display name of the owning family, for cache errors.
     family: &'static str,
 }
@@ -485,6 +490,7 @@ impl<'s, B: Backend> CachedKeys<'s, B> {
             ring_plan,
             full_mask: None,
             ring_mask: None,
+            attended: vec![false; layout.slots.len()],
             family,
         })
     }
@@ -576,7 +582,31 @@ impl<'s, B: Backend> CachedKeys<'s, B> {
     }
 
     /// Ends the borrow of the state, returning the step and the tail flag to restore.
-    fn finish(self) -> (TensorStepWrites<B>, bool) {
+    ///
+    /// Every layer of a state holds the same tokens. A layer whose attention an
+    /// added layer replaces has no keys or values, so the step records zeros for
+    /// it, which nothing reads: a decode state of an extended model works only
+    /// with the same replacements.
+    fn finish(mut self) -> (TensorStepWrites<B>, bool) {
+        let [batch, block] = self.query_positions.dims();
+        let device = self.query_positions.device();
+        for (slot, attended) in self.layout.slots.iter().zip(&self.attended) {
+            let (group, layer) = match *slot {
+                CacheSlot::Full(layer) => (self.layout.full, layer),
+                CacheSlot::Ring(layer) => (self.layout.ring, layer),
+            };
+            if let Some(group) = group.filter(|_| !attended) {
+                let shape = [
+                    batch,
+                    group.spec.key_value_heads(),
+                    block,
+                    group.spec.head_dimension(),
+                ];
+                let zeros = Tensor::zeros(shape, (&device, group.spec.dtype()));
+                self.step
+                    .push_kv_batch(group.index, layer, zeros.clone(), zeros);
+            }
+        }
         (self.step, self.clean_tail)
     }
 }
@@ -610,6 +640,7 @@ impl<B: Backend> LayerKeys<B> for CachedKeys<'_, B> {
             CacheSlot::Full(slot) => (self.full_segment(slot, &projection)?, false),
             CacheSlot::Ring(slot) => (self.ring_segment(slot, &projection)?, true),
         };
+        self.attended[layer] = true;
         let (mask, causal) = self.visibility(ring, &segment)?;
         projection.key = segment.keys().clone();
         projection.value = if ring || !self.clean_tail {
@@ -680,7 +711,8 @@ pub(crate) fn forward_cached<B: Backend, G: DecoderGraph<B>>(
         output.attentions = inactive_attentions(graph, &rows, positions);
         return Ok(output);
     }
-    with_attention_patterns::<B, G>(graph, options, |options, hooks| {
+    let patterns = attention_patterns(graph.blocks().len());
+    with_attention_patterns(patterns, options, |options, hooks| {
         append_rows(graph, input, &rows, state, options, hooks)
     })
 }
@@ -792,7 +824,7 @@ fn run_step<B: Backend, G: DecoderGraph<B>>(
     if options.hidden_states {
         block_states.push(hidden.clone());
     }
-    let hidden = hooks.apply(Stack::Decoder.final_norm(), graph.final_norm(hidden))?;
+    let hidden = normalize_final(graph, hidden, hooks)?;
     let output = cached_output(graph, layout, rows, options, hidden, block_states)?;
     Ok((output, step, clean_tail))
 }

@@ -49,38 +49,14 @@
 use serde::{Deserialize, Serialize};
 
 use super::architecture::LlamaArchitecture;
+pub use super::architecture::rules::LlamaVariant;
 use crate::models::config::{
-    ConfigError, ModelConfig, RopeParameters, TokenIds, Validate, token_ids,
+    ConfigError, ExtentDefaults, ModelConfig, ModelExtents, RopeParameters, StatedExtents,
+    TokenIds, Validate, resolve_extents, token_ids,
 };
-use crate::models::shared::decoder_plan::derived_head_dim;
 
 /// Family name used for configuration errors that precede `model_type` resolution.
 pub(super) const FAMILY: &str = "llama";
-
-/// The Hugging Face `model_type` values this family executes.
-///
-/// Each variant names the pinned Transformers 5.2.0 reference whose defaults
-/// and translation rules apply. Variants never reach the numerical graph: the
-/// model reads only the flags that [`LlamaFamilyConfig::architecture`]
-/// derives, so shared operations stay free of model-name branches.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LlamaVariant {
-    /// `llama`: Llama 2, Llama 3.x, SmolLM, and other Llama-layout decoders.
-    Llama,
-    /// `mistral`: Llama layout with an optional sliding window on every layer.
-    Mistral,
-    /// `qwen2`: Qwen2/Qwen2.5 with biased query, key, and value projections.
-    Qwen2,
-    /// `qwen3`: Qwen3 dense with per-head query/key RMSNorm.
-    Qwen3,
-    /// `smollm3`: SmolLM3 with periodic NoPE (no rotary) layers.
-    #[serde(rename = "smollm3")]
-    SmolLm3,
-    /// `olmo2`: OLMo 2 with post-sublayer and full-width query/key RMSNorm.
-    #[serde(rename = "olmo2")]
-    Olmo2,
-}
 
 impl LlamaVariant {
     /// Every supported variant, in registry order.
@@ -122,14 +98,16 @@ impl LlamaVariant {
     const fn defaults(self) -> Defaults {
         /// Llama's constructor defaults, the base of most other columns.
         const LLAMA: Defaults = Defaults {
-            vocab_size: 32_000,
-            hidden_size: 4096,
-            intermediate_size: 11_008,
-            num_hidden_layers: 32,
-            num_attention_heads: 32,
-            num_key_value_heads: None,
-            head_dim: None,
-            max_position_embeddings: 2048,
+            extents: ExtentDefaults {
+                vocab_size: 32_000,
+                hidden_size: 4096,
+                intermediate_size: 11_008,
+                layers: 32,
+                query_heads: 32,
+                key_value_heads: None,
+                head_dim: None,
+                max_positions: 2048,
+            },
             rms_norm_eps: 1e-6,
             tie_word_embeddings: false,
             default_rope_theta: 10_000.0,
@@ -142,10 +120,13 @@ impl LlamaVariant {
         };
         /// Qwen2's constructor defaults, shared with Qwen3 except `head_dim`.
         const QWEN2: Defaults = Defaults {
-            vocab_size: 151_936,
-            intermediate_size: 22_016,
-            num_key_value_heads: Some(32),
-            max_position_embeddings: 32_768,
+            extents: ExtentDefaults {
+                vocab_size: 151_936,
+                intermediate_size: 22_016,
+                key_value_heads: Some(32),
+                max_positions: 32_768,
+                ..LLAMA.extents
+            },
             sliding_window: Some(4096),
             max_window_layers: Some(28),
             bos_token_id: None,
@@ -155,24 +136,33 @@ impl LlamaVariant {
         match self {
             Self::Llama => LLAMA,
             Self::Mistral => Defaults {
-                intermediate_size: 14_336,
-                num_key_value_heads: Some(8),
-                max_position_embeddings: 131_072,
+                extents: ExtentDefaults {
+                    intermediate_size: 14_336,
+                    key_value_heads: Some(8),
+                    max_positions: 131_072,
+                    ..LLAMA.extents
+                },
                 sliding_window: Some(4096),
                 ..LLAMA
             },
             Self::Qwen2 => QWEN2,
             Self::Qwen3 => Defaults {
-                head_dim: Some(128),
+                extents: ExtentDefaults {
+                    head_dim: Some(128),
+                    ..QWEN2.extents
+                },
                 ..QWEN2
             },
             Self::SmolLm3 => Defaults {
-                vocab_size: 128_256,
-                hidden_size: 2048,
-                num_hidden_layers: 36,
-                num_attention_heads: 16,
-                num_key_value_heads: Some(4),
-                max_position_embeddings: 32_768,
+                extents: ExtentDefaults {
+                    vocab_size: 128_256,
+                    hidden_size: 2048,
+                    layers: 36,
+                    query_heads: 16,
+                    key_value_heads: Some(4),
+                    max_positions: 32_768,
+                    ..LLAMA.extents
+                },
                 tie_word_embeddings: true,
                 default_rope_theta: 2_000_000.0,
                 no_rope_layer_interval: Some(4),
@@ -182,7 +172,10 @@ impl LlamaVariant {
                 ..LLAMA
             },
             Self::Olmo2 => Defaults {
-                vocab_size: 50_304,
+                extents: ExtentDefaults {
+                    vocab_size: 50_304,
+                    ..LLAMA.extents
+                },
                 rms_norm_eps: 1e-5,
                 pad_token_id: Some(1),
                 bos_token_id: None,
@@ -196,22 +189,8 @@ impl LlamaVariant {
 /// Constructor defaults of one reference configuration class.
 #[derive(Debug, Clone, Copy)]
 struct Defaults {
-    /// Default vocabulary size.
-    vocab_size: usize,
-    /// Default residual width.
-    hidden_size: usize,
-    /// Default SwiGLU intermediate width.
-    intermediate_size: usize,
-    /// Default decoder depth.
-    num_hidden_layers: usize,
-    /// Default query-head count.
-    num_attention_heads: usize,
-    /// Default KV-head count; `None` means "equal to the query heads".
-    num_key_value_heads: Option<usize>,
-    /// Default head width; `None` means `hidden_size / num_attention_heads`.
-    head_dim: Option<usize>,
-    /// Default trained context.
-    max_position_embeddings: usize,
+    /// Default widths, depth, heads, and trained context.
+    extents: ExtentDefaults,
     /// Default RMSNorm epsilon.
     rms_norm_eps: f64,
     /// Default embedding/head tying.
@@ -476,35 +455,44 @@ impl SerializedLlamaFamilyConfig {
         let defaults = LlamaVariant::from_model_type(&self.model_type)
             .unwrap_or(LlamaVariant::Llama)
             .defaults();
-        let hidden_size = self.hidden_size.unwrap_or(defaults.hidden_size);
-        let num_attention_heads = self
-            .num_attention_heads
-            .unwrap_or(defaults.num_attention_heads);
-        // An absent key takes the type's default; an explicit `null` (like an
-        // absent key without a default) means "derive", as the constructors do.
-        let head_dim = self
-            .head_dim
-            .unwrap_or(defaults.head_dim)
-            .unwrap_or_else(|| derived_head_dim(hidden_size, num_attention_heads));
-        let num_key_value_heads = self
-            .num_key_value_heads
-            .unwrap_or(defaults.num_key_value_heads)
-            .unwrap_or(num_attention_heads);
+        // The Verus-verified resolution: an absent key takes the type's
+        // default; an explicit `null` (like an absent key without a default)
+        // means "derive", as the constructors do.
+        let ModelExtents {
+            vocab_size,
+            hidden_size,
+            intermediate_size,
+            layers: num_hidden_layers,
+            query_heads: num_attention_heads,
+            key_value_heads: num_key_value_heads,
+            head_dim,
+            max_positions: max_position_embeddings,
+        } = resolve_extents(
+            StatedExtents {
+                vocab_size: self.vocab_size,
+                hidden_size: self.hidden_size,
+                intermediate_size: self.intermediate_size,
+                layers: self.num_hidden_layers,
+                query_heads: self.num_attention_heads,
+                key_value_heads: self.num_key_value_heads,
+                head_dim: self.head_dim,
+                max_positions: self.max_position_embeddings,
+            },
+            defaults.extents,
+        );
         let token = |serialized: Option<Option<TokenIds>>, default: Option<usize>| {
             serialized.unwrap_or(default.map(TokenIds::One))
         };
         LlamaFamilyConfig {
-            vocab_size: self.vocab_size.unwrap_or(defaults.vocab_size),
+            vocab_size,
             hidden_size,
-            intermediate_size: self.intermediate_size.unwrap_or(defaults.intermediate_size),
-            num_hidden_layers: self.num_hidden_layers.unwrap_or(defaults.num_hidden_layers),
+            intermediate_size,
+            num_hidden_layers,
             num_attention_heads,
             num_key_value_heads,
             head_dim,
             hidden_act: self.hidden_act.unwrap_or_else(|| "silu".into()),
-            max_position_embeddings: self
-                .max_position_embeddings
-                .unwrap_or(defaults.max_position_embeddings),
+            max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps.unwrap_or(defaults.rms_norm_eps),
             initializer_range: self.initializer_range.unwrap_or(0.02),
             tie_word_embeddings: self

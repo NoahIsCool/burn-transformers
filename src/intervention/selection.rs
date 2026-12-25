@@ -2,11 +2,11 @@
 //!
 //! A selection names semantic axes (`Token`, `Head`, ...) and half-open ranges.
 //! Before execution, each requested axis is resolved to its position in the
-//! point's declared axis list; at execution, the ranges are checked against the
-//! emitted tensor's extents and expanded to one range per tensor dimension,
-//! with unselected dimensions kept whole. This module holds only integer logic,
-//! free of Burn types and allocation-dependent behavior, so Verus checks these
-//! exact bodies through `verus/experiment.rs` (see `verus/README.md`).
+//! point's declared axis list, and the ranges are checked as far as that is
+//! possible without a tensor. At execution, [`pass_block`](super::block::pass_block)
+//! turns them into one range per tensor dimension. This module holds only integer
+//! logic, free of Burn types and allocation-dependent behavior, so Verus checks
+//! these exact bodies through `verus/experiment.rs` (see `verus/README.md`).
 //!
 //! # Verified properties
 //!
@@ -18,12 +18,6 @@
 //! - [`first_ill_formed_slice`] returns `None` exactly when every slice names an
 //!   axis that occurs once in the point, no axis is selected twice, and every
 //!   range is nonempty; otherwise it returns the first offending slice.
-//! - [`selection_ranges`] returns, for every dimension `d`, exactly the range
-//!   of the last slice naming `d` (nonempty, with `end <= extents[d]`), or the
-//!   whole `0..extents[d]` when no slice names `d`; otherwise it names the
-//!   first slice outside its extent. For a selection that
-//!   [`first_ill_formed_slice`] accepted, `lemma_well_formed_slice_is_selected`
-//!   shows every requested range lands exactly on its own dimension.
 
 use core::ops::Range;
 
@@ -183,95 +177,6 @@ pub(crate) fn first_ill_formed_slice(slices: &[ResolvedSlice]) -> Option<usize> 
     None
 }
 
-/// Expands resolved slices to one range per tensor dimension, checked against `extents`.
-///
-/// Each selected dimension receives the range of the last slice naming it,
-/// and unselected dimensions keep `0..extents[d]`. `Err(i)` names the first
-/// slice whose dimension lies outside `extents` or whose range is empty or
-/// extends past its extent; well-formedness is checked separately by
-/// [`first_ill_formed_slice`], so in practice each dimension is named at most
-/// once. Every returned range lies inside its extent.
-#[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(ranges =>
-    ensures
-        match ranges {
-            Err(index) => {
-                &&& index < slices.len()
-                &&& !slice_fits(extents@, slices@[index as int])
-                &&& forall|i: int| 0 <= i < index ==> slice_fits(extents@, slices@[i])
-            },
-            Ok(ranges) => {
-                &&& slices_fit(extents@, slices@)
-                &&& ranges.len() == extents.len()
-                &&& forall|d: int| 0 <= d < extents.len() ==> range_inside(ranges@[d], extents@[d])
-                &&& forall|d: int| 0 <= d < extents.len()
-                    ==> range_selected(extents@[d], slices@, d, slices.len() as int, ranges@[d])
-            },
-        },
-))]
-pub(crate) fn selection_ranges(
-    extents: &[usize],
-    slices: &[ResolvedSlice],
-) -> Result<Vec<Range<usize>>, usize> {
-    let mut index = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            0 <= index <= slices.len(),
-            forall|i: int| 0 <= i < index ==> slice_fits(extents@, slices@[i]),
-        decreases slices.len() - index,
-    ))]
-    while index < slices.len() {
-        let slice = &slices[index];
-        if slice.dimension >= extents.len()
-            || slice.range.start >= slice.range.end
-            || slice.range.end > extents[slice.dimension]
-        {
-            return Err(index);
-        }
-        index += 1;
-    }
-    let mut ranges: Vec<Range<usize>> = Vec::new();
-    let mut dimension = 0;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant
-            0 <= dimension <= extents.len(),
-            ranges.len() == dimension,
-            slices_fit(extents@, slices@),
-            forall|d: int| 0 <= d < dimension ==> range_inside(ranges@[d], extents@[d]),
-            forall|d: int| 0 <= d < dimension
-                ==> range_selected(extents@[d], slices@, d, slices.len() as int, ranges@[d]),
-        decreases extents.len() - dimension,
-    ))]
-    while dimension < extents.len() {
-        let extent = extents[dimension];
-        let mut range = 0..extent;
-        let mut candidate = 0;
-        #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant
-                0 <= candidate <= slices.len(),
-                dimension < extents.len(),
-                extent == extents@[dimension as int],
-                slices_fit(extents@, slices@),
-                range_inside(range, extent),
-                range_selected(extent, slices@, dimension as int, candidate as int, range),
-            decreases slices.len() - candidate,
-        ))]
-        while candidate < slices.len() {
-            if slices[candidate].dimension == dimension {
-                #[cfg(verus_keep_ghost)]
-                proof! {
-                    assert(slice_fits(extents@, slices@[candidate as int]));
-                }
-                range = slices[candidate].range.start..slices[candidate].range.end;
-            }
-            candidate += 1;
-        }
-        ranges.push(range);
-        dimension += 1;
-    }
-    Ok(ranges)
-}
-
 #[cfg(verus_keep_ghost)]
 verus! {
 
@@ -348,88 +253,11 @@ pub(crate) proof fn lemma_no_matches_count(matches: Seq<bool>, count: int)
     }
 }
 
-/// Whether one resolved slice names a dimension of `extents` and a nonempty range inside it.
-pub(crate) open spec fn slice_fits(extents: Seq<usize>, slice: ResolvedSlice) -> bool {
-    &&& slice.dimension < extents.len()
-    &&& slice.range.start < slice.range.end
-    &&& slice.range.end <= extents[slice.dimension as int]
-}
-
-/// Index of the last of the first `count` slices naming `dimension`, or `-1` if none does.
-pub(crate) open spec fn last_naming(slices: Seq<ResolvedSlice>, dimension: int, count: int) -> int
-    decreases count,
-{
-    if count <= 0 {
-        -1
-    } else if slices[count - 1].dimension as int == dimension {
-        count - 1
-    } else {
-        last_naming(slices, dimension, count - 1)
-    }
-}
-
-/// Whether `range` is what the first `count` slices select along `dimension`.
-///
-/// That is the range of the last slice naming `dimension`, or the whole
-/// `0..extent` when none of them names it.
-pub(crate) open spec fn range_selected(
-    extent: usize,
-    slices: Seq<ResolvedSlice>,
-    dimension: int,
-    count: int,
-    range: Range<usize>,
-) -> bool {
-    let last = last_naming(slices, dimension, count);
-    if last < 0 {
-        range.start == 0 && range.end == extent
-    } else {
-        range.start == slices[last].range.start && range.end == slices[last].range.end
-    }
-}
-
-/// Whether `range` is the whole extent or a nonempty subrange of it.
-pub(crate) open spec fn range_inside(range: Range<usize>, extent: usize) -> bool {
-    ||| (range.start == 0 && range.end == extent)
-    ||| (range.start < range.end && range.end <= extent)
-}
-
 /// Whether slice `i` names a singly declared axis, a nonempty range, and no earlier dimension.
 pub(crate) open spec fn slice_well_formed(slices: Seq<ResolvedSlice>, i: int) -> bool {
     &&& slices[i].occurrences == 1
     &&& slices[i].range.start < slices[i].range.end
     &&& forall|j: int| 0 <= j < i ==> slices[j].dimension != slices[i].dimension
-}
-
-/// In a well-formed selection, slice `index` is the last (indeed the only) slice naming its dimension.
-///
-/// Combined with [`selection_ranges`]'s postcondition, this shows that after
-/// [`first_ill_formed_slice`] accepts a selection, every requested range is
-/// applied exactly to its own dimension and no other slice can replace it.
-pub(crate) proof fn lemma_well_formed_slice_is_selected(
-    slices: Seq<ResolvedSlice>,
-    index: int,
-    count: int,
-)
-    requires
-        forall|i: int| 0 <= i < slices.len() ==> slice_well_formed(slices, i),
-        0 <= index < count <= slices.len(),
-    ensures
-        last_naming(slices, slices[index].dimension as int, count) == index,
-        forall|extent: usize, range: Range<usize>|
-            range_selected(extent, slices, slices[index].dimension as int, count, range)
-                ==> range.start == slices[index].range.start && range.end == slices[index].range.end,
-    decreases count - index,
-{
-    if count > index + 1 {
-        assert(slice_well_formed(slices, count - 1));
-        assert(slices[index].dimension != slices[count - 1].dimension);
-        lemma_well_formed_slice_is_selected(slices, index, count - 1);
-    }
-}
-
-/// Whether every resolved slice fits the emitted tensor's extents.
-pub(crate) open spec fn slices_fit(extents: Seq<usize>, slices: Seq<ResolvedSlice>) -> bool {
-    forall|i: int| 0 <= i < slices.len() ==> slice_fits(extents, slices[i])
 }
 
 } // verus!

@@ -124,80 +124,6 @@ fn axes_split_into_outer_extent_and_inner_products() {
     assert_eq!(split_axis(&[usize::MAX, 2, 1], 2), None);
 }
 
-/// Builds one row's records from the columns of its cached tokens.
-fn records(columns: &[usize]) -> RowColumns {
-    let mut row = RowColumns::default();
-    for &column in columns {
-        row.push(column);
-    }
-    row
-}
-
-/// Padding shifts every later cache position; rows without padding stay unshifted.
-#[test]
-fn records_know_whether_padding_shifted_a_row() {
-    let mut dense = RowColumns::default();
-    assert_eq!(
-        (dense.len(), dense.last(), dense.is_shifted()),
-        (0, None, false)
-    );
-    dense.extend_dense(0, 3);
-    dense.extend_slots(3, &[Some(0), Some(1)]);
-    assert_eq!(
-        (dense.len(), dense.last(), dense.is_shifted()),
-        (5, Some(4), false)
-    );
-    // A trailing pad moves only the tokens after it.
-    dense.extend_slots(5, &[Some(0), None]);
-    assert!(!dense.is_shifted());
-    dense.extend_dense(7, 1);
-    assert!(dense.is_shifted());
-    assert_eq!(dense, {
-        let mut same = records(&[0, 1, 2, 3, 4, 5, 7]);
-        same.shifted = true;
-        same
-    });
-}
-
-/// The table lists records first and then predicts one token per column.
-#[test]
-fn column_tables_predict_the_continuation() {
-    // Row 0 is `[pad, pad, a, b]`; row 1 is `[c, d, e, f]`.
-    let rows = [records(&[2, 3]), records(&[0, 1, 2, 3])];
-    let table = column_table(&rows, 4, 6);
-    assert_eq!(table, [2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5]);
-    // The prediction holds for a generation and fails once a row gets padding.
-    let mut row = rows[0].clone();
-    row.extend_dense(4, 2);
-    assert!(row.agrees_from(2, &table[..6]));
-    let mut late = rows[0].clone();
-    late.extend_dense(5, 1);
-    assert!(!late.agrees_from(2, &table[..6]));
-    assert!(
-        late.agrees_from(3, &table[..6]),
-        "only new positions are compared"
-    );
-    row.extend_dense(6, 3);
-    assert!(!row.agrees_from(4, &table[..6]), "the table is too short");
-    assert!(column_table(&[], 4, 6).is_empty());
-    assert_eq!(
-        column_table(&rows[..1], usize::MAX, 4)[2..],
-        [usize::MAX; 2]
-    );
-}
-
-/// Occupied slots must name strictly increasing columns of the pass.
-#[test]
-fn misplaced_slots_are_found() {
-    assert_eq!(misplaced_slot(&[Some(0), None, Some(2)], 3), None);
-    assert_eq!(misplaced_slot(&[None, None], 1), None);
-    assert_eq!(misplaced_slot(&[Some(1), None, Some(1)], 3), Some(2));
-    assert_eq!(misplaced_slot(&[Some(1), Some(0)], 3), Some(1));
-    assert_eq!(misplaced_slot(&[Some(3)], 3), Some(0));
-    assert_eq!(occupied_slots(&[Some(0), None, Some(2)]), 2);
-    assert_eq!(occupied_slots(&[]), 0);
-}
-
 proptest! {
     /// A window's part holds exactly the selected positions, for arbitrary small windows.
     #[test]
@@ -253,40 +179,5 @@ proptest! {
             }
         }
         prop_assert_eq!(column, joined.end);
-    }
-
-    /// Whatever the passes and their padding, position `p` is the `p`-th token's column.
-    #[test]
-    fn records_list_the_columns_of_the_tokens_in_order(
-        passes in prop::collection::vec(prop::collection::vec(any::<bool>(), 1..5), 1..6),
-    ) {
-        let mut row = RowColumns::default();
-        let mut tokens = Vec::new();
-        let mut offset = 0;
-        for pass in &passes {
-            let slots: Vec<_> = pass
-                .iter()
-                .enumerate()
-                .map(|(column, &valid)| valid.then_some(column))
-                .collect();
-            prop_assert_eq!(misplaced_slot(&slots, pass.len()), None);
-            prop_assert_eq!(occupied_slots(&slots), pass.iter().filter(|&&valid| valid).count());
-            tokens.extend(slots.iter().flatten().map(|column| offset + column));
-            if pass.iter().all(|&valid| valid) {
-                row.extend_dense(offset, pass.len());
-            } else {
-                row.extend_slots(offset, &slots);
-            }
-            offset += pass.len();
-        }
-        prop_assert_eq!(row.len(), tokens.len());
-        prop_assert_eq!(row.last(), tokens.last().copied());
-        let shifted = tokens.iter().enumerate().any(|(position, &column)| position != column);
-        prop_assert_eq!(row.is_shifted(), shifted);
-        let width = tokens.len() + 2;
-        let table = column_table(std::slice::from_ref(&row), offset, width);
-        prop_assert_eq!(&table[..tokens.len()], &tokens[..]);
-        prop_assert_eq!(&table[tokens.len()..], &[offset, offset + 1]);
-        prop_assert!(row.agrees_from(0, &table));
     }
 }

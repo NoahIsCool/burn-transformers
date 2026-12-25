@@ -13,6 +13,7 @@
 //!   vocabulary projection;
 //! * [`rows`] validates stateful calls and plans per-row compaction and
 //!   scatter with a constant number of kernels per tensor;
+//! * [`patterns`] returns the attention patterns of a pass through hooks;
 //! * [`checks`] batches every validation statistic into one device-to-host
 //!   readback;
 //! * [`plan`] holds the dependency-free index planning, verified in place by
@@ -29,8 +30,14 @@
 //! * [`scaling`] rounds scalar multipliers (Gemma's `sqrt(d)` embedding
 //!   scale) to an activation dtype exactly as the references' scalar tensors
 //!   are rounded, and applies `c · tanh(z / c)` logit soft caps;
+//! * [`speculation`] holds the verified decisions of one speculative-decoding
+//!   cycle, shared by Qwen3.5 and Nemotron-H;
+//! * [`staging`] marks the layers whose attention a staged pass overrides
+//!   (verified);
 //! * [`load_audit`] holds the verified counter arithmetic that
-//!   [`LoadedModel`](crate::LoadedModel) audits use for every loaded family.
+//!   [`LoadedModel`](crate::LoadedModel) audits use for every loaded family;
+//! * [`weights`] finds the block that an address names for every family's
+//!   [`ModelWeights`](crate::architecture::ModelWeights).
 //!
 //! # Error convention
 //!
@@ -50,15 +57,29 @@ pub(crate) mod block_plan;
 pub(crate) mod checks;
 pub(crate) mod decoder_plan;
 #[cfg(test)]
+pub(crate) mod expert_conformance;
+#[cfg(test)]
 pub(crate) mod hook_conformance;
 pub(crate) mod input;
 pub(crate) mod load_audit;
 pub(crate) mod logits;
+#[cfg(test)]
+pub(crate) mod mixer_host;
+pub(crate) mod patterns;
 pub(crate) mod plan;
+#[cfg(test)]
+pub(crate) mod recurrence_conformance;
 pub(crate) mod rows;
 pub(crate) mod scaling;
+pub(crate) mod speculation;
+pub(crate) mod staging;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+pub(crate) mod tiny_checkpoints;
+#[cfg(test)]
+pub(crate) mod weight_conformance;
+pub(crate) mod weights;
 
 pub(crate) use checks::{
     DeferredChecks, ensure_grid, ensure_nonempty, ensure_same_device, range_error,

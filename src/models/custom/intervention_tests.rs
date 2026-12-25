@@ -6,6 +6,8 @@ use burn::{
     tensor::{Tensor, TensorData, Tolerance},
 };
 
+#[cfg(feature = "autodiff")]
+use crate::models::shared::expert_conformance::assert_expert_gradients_conform;
 use crate::{
     CausalLmInput, ForwardOptions, LogitsSelection, Seq2SeqInput, TokenMask,
     architecture::{
@@ -14,8 +16,17 @@ use crate::{
         NormalizationSpec, PositionEncodingSpec, ResidualTopology, Seq2SeqSpec,
     },
     intervention::{Hooks, Layer, Stack},
-    models::custom::{ModularCausalLm, ModularSeq2SeqLm},
-    moe::RoutingPolicy,
+    models::{
+        custom::{ModularCausalLm, ModularSeq2SeqLm},
+        shared::{
+            expert_conformance::{assert_experts_conform, padded},
+            test_support::deterministic_parameters,
+        },
+    },
+    moe::{
+        RoutingPolicy,
+        host::{HostRouter, SparseLayer},
+    },
 };
 
 /// CPU backend with F32 tensor values and I32 indices for deterministic intervention fixtures.
@@ -405,52 +416,121 @@ fn recurrent_and_moe_layers_advertise_only_executable_points() {
     assert_eq!(hooks.get(&mlp).unwrap().dims(), [1, 3, 8]);
 }
 
-/// Eager precision exposes score/pattern hooks with zero future causal mass and positive bidirectional mass.
+/// A decoder with both kinds of sparse branches, after a dense one.
+///
+/// Block 1 has shared experts behind a gate, block 2 clamped experts with biases.
+fn sparse_spec() -> DecoderSpec {
+    let mut config = spec(NormPlacement::Pre);
+    let experts = MixtureOfExpertsSpec {
+        routed_experts: 5,
+        experts_per_token: 2,
+        shared_experts: 2,
+        expert_intermediate_size: 6,
+        activation: Activation::Silu,
+        renormalize_selected: true,
+        routed_scale: 1.5,
+        routing: RoutingPolicy::default(),
+        shared_expert_gate: true,
+        expert_bias: false,
+    };
+    let dense = config.layers[0].clone();
+    let mut plain = dense.clone();
+    plain.feed_forward = FeedForwardSpec::MixtureOfExperts(experts.clone());
+    let mut clamped = dense.clone();
+    clamped.feed_forward = FeedForwardSpec::ClampedMixtureOfExperts {
+        experts: MixtureOfExpertsSpec {
+            shared_experts: 0,
+            shared_expert_gate: false,
+            expert_bias: true,
+            renormalize_selected: false,
+            ..experts
+        },
+        limit: 0.75,
+        alpha: 1.702,
+        up_offset: 1.0,
+    };
+    config.layers = vec![dense, plain, clamped];
+    config
+}
+
+/// Every expert point follows its equation in both kinds of sparse branches.
 #[test]
-fn explicit_eager_attention_exposes_causal_and_bidirectional_patterns() {
+fn expert_points_conform() {
+    let model = ModularCausalLm::<B>::init(sparse_spec(), &Default::default()).unwrap();
+    let model = deterministic_parameters(model, 71);
+    let router = |normalize| HostRouter {
+        scale: 1.5,
+        ..HostRouter::softmax(2, normalize)
+    };
+    let describe = |index: usize, normalize| {
+        let (experts, unit) = model.layers[index].feed_forward().experts().unwrap();
+        SparseLayer::of(Layer::decoder(index), experts, unit, router(normalize))
+    };
+    let layers = [describe(1, true), describe(2, false)];
+    let rows = padded(&[3, 7, 8, 15], &[5, 1, 9]);
+    assert_experts_conform(&model, &layers, &rows, 1e-5);
+}
+
+/// Gradients at the neurons and outputs of clamped experts are the effect of edits.
+#[cfg(feature = "autodiff")]
+#[test]
+fn expert_gradients_conform() {
+    /// Differentiable CPU backend.
+    type Ad = burn::backend::Autodiff<B>;
+    let model = ModularCausalLm::<Ad>::init(sparse_spec(), &Default::default()).unwrap();
+    let model = deterministic_parameters(model, 71);
+    let rows = padded(&[3, 7, 8, 15], &[5, 1, 9]);
+    assert_expert_gradients_conform(&model, Layer::decoder(2), &rows);
+}
+
+/// Patterns are there in every precision mode, without future links in a causal pass and with them in a bidirectional one.
+#[test]
+fn every_precision_mode_exposes_causal_and_bidirectional_patterns() {
     use crate::attention::AttentionPrecisionMode;
 
-    let model = causal(NormPlacement::Pre);
     let points = Layer::decoder(0).self_attention();
-    assert!(!model.activation_points().contains(&points.pattern().info()));
-    let model = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
-    assert!(model.activation_points().contains(&points.scores().info()));
-    assert!(model.activation_points().contains(&points.pattern().info()));
+    for mode in [
+        AttentionPrecisionMode::BackendDefault,
+        AttentionPrecisionMode::EagerFp32Softmax,
+    ] {
+        let model = causal(NormPlacement::Pre).with_attention_precision(mode);
+        let catalog = model.activation_points();
+        for point in [points.scores().info(), points.pattern().info()] {
+            assert!(catalog.contains(&point), "{mode:?}: {}", point.name);
+        }
 
-    let mut hooks = Hooks::new();
-    let saved = hooks.capture(points.pattern());
-    model
-        .forward_with_hooks(input([[1, 2, 3]]), &ForwardOptions::default(), &mut hooks)
-        .unwrap();
-    let causal_pattern = hooks.get(&saved).unwrap();
-    assert_eq!(causal_pattern.dims(), [1, 2, 3, 3]);
-    assert_eq!(
-        causal_pattern
-            .slice([0..1, 0..2, 0..1, 1..3])
-            .abs()
-            .max()
-            .into_scalar(),
-        0.0
-    );
+        let mut hooks = Hooks::new();
+        let saved = hooks.capture(points.pattern());
+        model
+            .forward_with_hooks(input([[1, 2, 3]]), &ForwardOptions::default(), &mut hooks)
+            .unwrap();
+        let causal_pattern = hooks.get(&saved).unwrap();
+        assert_eq!(causal_pattern.dims(), [1, 2, 3, 3]);
+        assert_eq!(
+            causal_pattern
+                .slice([0..1, 0..2, 0..1, 1..3])
+                .abs()
+                .max()
+                .into_scalar(),
+            0.0
+        );
 
-    model
-        .forward_bidirectional_with_hooks(
-            input([[1, 2, 3]]),
-            &ForwardOptions::default(),
-            &mut hooks,
-        )
-        .unwrap();
-    let full_pattern = hooks.get(&saved).unwrap();
-    assert!(
-        full_pattern
-            .slice([0..1, 0..2, 0..1, 1..3])
-            .min()
-            .into_scalar()
-            > 0.0
-    );
-
-    let model = model.with_attention_precision(AttentionPrecisionMode::BackendDefault);
-    assert!(!model.activation_points().contains(&points.pattern().info()));
+        model
+            .forward_bidirectional_with_hooks(
+                input([[1, 2, 3]]),
+                &ForwardOptions::default(),
+                &mut hooks,
+            )
+            .unwrap();
+        let full_pattern = hooks.get(&saved).unwrap();
+        assert!(
+            full_pattern
+                .slice([0..1, 0..2, 0..1, 1..3])
+                .min()
+                .into_scalar()
+                > 0.0
+        );
+    }
 }
 
 /// Removing one attention-pattern head changes logits in either direction, and restoring it reproduces the clean result.

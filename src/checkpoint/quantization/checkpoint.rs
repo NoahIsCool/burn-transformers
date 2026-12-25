@@ -31,13 +31,16 @@ use burn::tensor::TensorData;
 use super::{
     BurnpackAppendOutcome, BurnpackArtifactSummary, BurnpackProvenance, BurnpackSessionLimits,
     BurnpackStagingStats, QuantizationEligibility, QuantizationError, QuantizationExclusion,
-    QuantizedBurnpackSession, QuantizedTensorMetadata, SourceFloatDType, WeightQuantizationConfig,
+    QuantizedBurnpackSession, QuantizedTensorMetadata, WeightQuantizationConfig,
     classify_weight_for_quantization,
-    provenance::{ProvenanceExecutionStats, hash_local_checkpoint_provenance_audited},
+    manifest::{group_aligned, source_float_dtype},
+    provenance::{
+        ProvenanceExecutionStats, hash_local_checkpoint_provenance_audited, require_safetensors,
+    },
 };
 use crate::checkpoint::{
     CheckpointError, CheckpointManifest, ExecutionFailureCause, ExecutionStats, LoadPlan,
-    LoadReport, LocalShardSource, QuantizationRecord, TensorDType, TensorSink, execute_load_plan,
+    LoadReport, LocalShardSource, QuantizationRecord, TensorSink, execute_load_plan,
 };
 
 /// Controls one strict, architecture-aware checkpoint conversion.
@@ -71,14 +74,6 @@ pub enum UnalignedMatrixPolicy {
     Reject,
 }
 
-/// Returns whether an eligible matrix's groups stay within its rows.
-///
-/// Supported group sizes are multiples of eight, so `input % G == 0` also
-/// aligns rows to whole packed `u32` words for both Q4 and Q8.
-fn group_aligned_matrix(shape: &[usize], config: WeightQuantizationConfig) -> bool {
-    matches!(shape, [_, input] if input.is_multiple_of(config.group_size.get()))
-}
-
 /// Predicts every packed entry and the provenance of a conversion, then checks limits.
 ///
 /// Targets are classified with their post-transform shapes exactly as the sink
@@ -103,7 +98,7 @@ fn preflight_planned_sidecar(
         if classify_weight_for_quantization(&tensor.target, &shape)
             != QuantizationEligibility::Eligible
             || (options.unaligned == UnalignedMatrixPolicy::Exclude
-                && !group_aligned_matrix(&shape, options.weights))
+                && !group_aligned(&shape, options.weights.group_size))
         {
             continue;
         }
@@ -136,17 +131,6 @@ fn preflight_planned_sidecar(
     )
 }
 
-/// Maps a planned float dtype to the quantizer's source-dtype vocabulary.
-fn source_float_dtype(dtype: TensorDType) -> Option<SourceFloatDType> {
-    match dtype {
-        TensorDType::F16 => Some(SourceFloatDType::F16),
-        TensorDType::BF16 => Some(SourceFloatDType::Bf16),
-        TensorDType::F32 => Some(SourceFloatDType::F32),
-        TensorDType::F64 => Some(SourceFloatDType::F64),
-        _ => None,
-    }
-}
-
 /// Finds the first plan target that `Reject` refuses, before any source read.
 fn first_unaligned_target(plan: &LoadPlan, config: WeightQuantizationConfig) -> Option<&str> {
     plan.tensors.iter().find_map(|tensor| {
@@ -157,7 +141,7 @@ fn first_unaligned_target(plan: &LoadPlan, config: WeightQuantizationConfig) -> 
             .collect::<Vec<_>>();
         let eligible = classify_weight_for_quantization(&tensor.target, &shape)
             == QuantizationEligibility::Eligible;
-        (eligible && !group_aligned_matrix(&shape, config)).then_some(tensor.target.as_str())
+        (eligible && !group_aligned(&shape, config.group_size)).then_some(tensor.target.as_str())
     })
 }
 
@@ -302,6 +286,9 @@ pub type CheckpointQuantizationResult<T> =
 /// create-only and atomic; every error leaves `output_path` absent or preserves a
 /// file that already existed before this call.
 ///
+/// Only a SafeTensors checkpoint can have a sidecar. A GGUF model is refused
+/// with [`QuantizationError::GgufCheckpoint`] before any of it is read.
+///
 /// Provenance requires two complete sequential reads of every source shard. This
 /// adds bounded-I/O work to offline conversion and prevents publication when an
 /// ordinary persistent checkpoint modification spans execution. It is not a
@@ -334,6 +321,20 @@ fn quantize_with_post_execution_hook(
     let output_path = output_path.to_path_buf();
     let mut report = plan.report.without_progress();
     let mut provenance_stats = ProvenanceExecutionStats::default();
+    if let Err(cause) = require_safetensors(manifest) {
+        return Err(conversion_failure(
+            output_path,
+            None,
+            CheckpointQuantizationFailureCause::Quantization(cause),
+            CheckpointQuantizationProgress {
+                report,
+                execution: ExecutionStats::default(),
+                staging: BurnpackStagingStats::default(),
+                excluded: Vec::new(),
+                provenance: provenance_stats,
+            },
+        ));
+    }
     if options.unaligned == UnalignedMatrixPolicy::Reject
         && let Some(target) = first_unaligned_target(plan, options.weights)
     {
@@ -588,7 +589,7 @@ impl TensorSink for BurnpackQuantizationSink<'_> {
         let shape = data.shape.as_slice();
         if self.unaligned == UnalignedMatrixPolicy::Exclude
             && classify_weight_for_quantization(target, shape) == QuantizationEligibility::Eligible
-            && !group_aligned_matrix(shape, self.config)
+            && !group_aligned(shape, self.config.group_size)
         {
             self.excluded.push(QuantizationExclusionRecord {
                 target: target.to_owned(),

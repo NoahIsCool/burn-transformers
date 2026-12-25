@@ -256,40 +256,32 @@ pub(super) fn has_moe(spec: &DecoderSpec) -> bool {
 
 /// Looks up `[batch, token]` IDs in `table` and applies a stack's optional embedding multiplier.
 ///
-/// Computes `h_0 = s · E[token]` in the table's dtype, with `s`
-/// ([`DecoderSpec::embedding_scale`]) first rounded to that dtype as
-/// `torch.tensor(s, dtype=...)` rounds it (the shared
-/// [`round_to_dtype`]); `None` returns the plain lookup.
+/// See [`scale_embeddings`].
 pub(super) fn embed_tokens<B: Backend>(
     table: &Embedding<B>,
     token_ids: Tensor<B, 2, Int>,
     scale: Option<f64>,
 ) -> Tensor<B, 3> {
-    let embeddings = table.forward(token_ids);
-    match scale {
-        Some(scale) => {
-            let scale = round_to_dtype(scale, embeddings.dtype());
-            embeddings.mul_scalar(scale)
-        }
-        None => embeddings,
-    }
+    scale_embeddings(table.forward(token_ids), scale)
 }
 
-/// Applies an ordinary tied vocabulary projection with a `[vocabulary, hidden]` embedding table.
+/// Multiplies rows of an embedding table, `[.., channel]`, by a stack's optional multiplier.
 ///
-/// `logits[b, t, v] = Σ_i hidden[b, t, i] · E[v, i]`, computed by
-/// [`crate::operations::matmul_transposed`] against the transposed view of `E`.
-/// The table is never copied; Burn's `module::linear` reshapes the transposed
-/// table and therefore copies it on Flex on every call.
-///
-/// # Errors
-///
-/// Propagates the shape, dtype, and device checks of `matmul_transposed`.
-pub(super) fn tied_projection<B: Backend>(
-    hidden: Tensor<B, 3>,
-    embedding_weight: Tensor<B, 2>,
-) -> Result<Tensor<B, 3>> {
-    crate::operations::matmul_transposed(hidden, embedding_weight)
+/// Computes `h_0 = s · E[token]` in the table's dtype, with `s`
+/// ([`DecoderSpec::embedding_scale`]) first rounded to that dtype as
+/// `torch.tensor(s, dtype=...)` rounds it (the shared
+/// [`round_to_dtype`]); `None` returns the rows as they are.
+pub(super) fn scale_embeddings<B: Backend, const D: usize>(
+    rows: Tensor<B, D>,
+    scale: Option<f64>,
+) -> Tensor<B, D> {
+    match scale {
+        Some(scale) => {
+            let scale = round_to_dtype(scale, rows.dtype());
+            rows.mul_scalar(scale)
+        }
+        None => rows,
+    }
 }
 
 /// Recomputes auxiliary loss from gathered cached-step router tensors.

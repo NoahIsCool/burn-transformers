@@ -101,10 +101,118 @@ fn routing_policies_follow_the_pinned_references() {
         v3.policy.selection,
         ExpertSelection::GroupLimited(GroupLimitedSelection {
             group_score: GroupScore::TopTwoSum,
-            pruned_score: PrunedExpertScore::Zero,
+            pruned_score: PrunedExpertScore::NegativeInfinity,
             ..
         })
     ));
+}
+
+/// Three `noaux_tc` decisions agree with values computed from DeepSeek-V3's equations.
+///
+/// The expected experts and weights come from a separate NumPy program in F64.
+/// Each case has twelve experts in three groups:
+///
+/// 1. Two good experts beat one very good expert, so a group counts by its two
+///    best scores and not by the best one.
+/// 2. Every corrected score is negative. Regression: experts of the rejected
+///    groups scored 0 as in Transformers 5.2.0, and experts 4, 5, and 6 won
+///    against the eligible experts 0, 1, and 2.
+/// 3. The correction bias decides who is selected, but the weights come from
+///    the scores without it.
+#[test]
+fn noaux_decisions_match_independent_values() {
+    /// Logits, bias, eligible groups, and the expected experts with their weights.
+    type Case = ([f32; 12], [f32; 12], usize, &'static [i64], &'static [f32]);
+    let cases: [Case; 3] = [
+        (
+            [
+                1.386_294_4,
+                1.265_666_4,
+                -3.891_820_3,
+                -3.476_098_7,
+                0.0,
+                0.080_042_71,
+                0.040_005_335,
+                -0.040_005_335,
+                2.944_439,
+                -2.197_224_6,
+                -3.178_053_8,
+                -2.944_439,
+            ],
+            [0.0; 12],
+            1,
+            &[0, 1],
+            &[1.265_822_8, 1.234_177_2],
+        ),
+        (
+            [
+                0.0,
+                -0.080_042_71,
+                -0.847_297_87,
+                -1.098_612_3,
+                -1.386_294_4,
+                -1.450_010_2,
+                -1.516_347_5,
+                -1.585_627_3,
+                -0.405_465_1,
+                -0.447_312_2,
+                -0.489_548_23,
+                -0.532_216_8,
+            ],
+            [-0.6; 12],
+            1,
+            &[0, 1, 2],
+            &[0.976_562_5, 0.937_5, 0.585_937_5],
+        ),
+        (
+            [
+                0.0,
+                -0.847_297_87,
+                2.197_224_6,
+                -2.197_224_6,
+                -0.847_297_87,
+                0.200_670_7,
+                -2.197_224_6,
+                -2.197_224_6,
+                -0.847_297_87,
+                -1.734_601_1,
+                -0.200_670_7,
+                -1.386_294_4,
+            ],
+            [
+                0.4, -0.1, -0.2, 0.0, 0.3, 0.1, -0.05, 0.05, 0.0, 0.1, -0.1, 0.2,
+            ],
+            2,
+            &[0, 2, 5],
+            &[0.641_025_6, 1.153_846_1, 0.705_128_2],
+        ),
+    ];
+    let device = Default::default();
+    for (index, (logits, bias, top_groups, experts, weights)) in cases.into_iter().enumerate() {
+        let router = router_config(&DeepseekV2Config {
+            n_routed_experts: 12,
+            n_group: Some(3),
+            topk_group: Some(top_groups),
+            num_experts_per_tok: experts.len(),
+            ..tests_support::reference_v3_config()
+        })
+        .unwrap();
+        let decision = router
+            .route(
+                Tensor::<TestBackend, 2>::from_data([logits], &device),
+                Some(Tensor::from_data(bias, &device)),
+            )
+            .unwrap();
+        let chosen = decision.experts.into_data().convert::<i64>();
+        let chosen = chosen.to_vec::<i64>().unwrap();
+        let given = decision.weights.into_data().to_vec::<f32>().unwrap();
+        let mut pairs: Vec<_> = chosen.into_iter().zip(given).collect();
+        pairs.sort_by_key(|&(expert, _)| expert);
+        for ((expert, weight), (&wanted, &value)) in pairs.iter().zip(experts.iter().zip(weights)) {
+            assert_eq!(*expert, wanted, "case {index}: {pairs:?}");
+            assert!((weight - value).abs() <= 1e-6, "case {index}: {pairs:?}");
+        }
+    }
 }
 
 /// Reads the tiny grouped topology of the V2 golden with other routing keys.

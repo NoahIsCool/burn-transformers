@@ -55,26 +55,6 @@ fn ill_formed_slices_are_reported_in_order() {
     );
 }
 
-/// Unselected dimensions stay whole; selected ones take their range; overflows name the slice.
-#[test]
-fn selection_ranges_expand_and_bound_each_dimension() {
-    assert_eq!(
-        selection_ranges(&[2, 3, 4], &[]),
-        Ok(vec![0..2, 0..3, 0..4])
-    );
-    assert_eq!(
-        selection_ranges(&[2, 3, 4], &[slice(1, 1, 2..3), slice(2, 1, 0..2)]),
-        Ok(vec![0..2, 2..3, 0..2])
-    );
-    assert_eq!(selection_ranges(&[2, 3], &[slice(1, 1, 3..4)]), Err(0));
-    assert_eq!(
-        selection_ranges(&[2, 3], &[slice(0, 1, 0..1), slice(2, 1, 0..1)]),
-        Err(1)
-    );
-    assert_eq!(selection_ranges(&[2, 3], &[slice(0, 1, 1..1)]), Err(0));
-    assert_eq!(selection_ranges(&[], &[]), Ok(Vec::new()));
-}
-
 proptest::proptest! {
     /// Axis resolution agrees with the iterator `position` and `filter().count()` reference.
     #[test]
@@ -106,40 +86,5 @@ proptest::proptest! {
                     .any(|earlier| earlier.dimension == candidate.dimension)
         });
         proptest::prop_assert_eq!(first_ill_formed_slice(&slices), expected);
-    }
-
-    /// Expanded ranges equal a direct per-dimension reference and always fit their extents.
-    #[test]
-    fn selection_ranges_match_a_direct_reference(
-        extents in proptest::collection::vec(0usize..5, 0..4),
-        raw in proptest::collection::vec((0usize..5, 0usize..6, 0usize..6), 0..4),
-    ) {
-        let slices = raw
-            .iter()
-            .map(|&(dimension, start, end)| slice(dimension, 1, start..end))
-            .collect::<Vec<_>>();
-        let first_bad = slices.iter().position(|candidate| {
-            candidate.dimension >= extents.len()
-                || candidate.range.start >= candidate.range.end
-                || candidate.range.end > extents[candidate.dimension]
-        });
-        match (selection_ranges(&extents, &slices), first_bad) {
-            (Err(index), Some(expected)) => proptest::prop_assert_eq!(index, expected),
-            (Ok(ranges), None) => {
-                proptest::prop_assert_eq!(ranges.len(), extents.len());
-                for (dimension, range) in ranges.iter().enumerate() {
-                    let expected = slices
-                        .iter()
-                        .rev()
-                        .find(|candidate| candidate.dimension == dimension)
-                        .map_or(0..extents[dimension], |candidate| candidate.range.clone());
-                    proptest::prop_assert_eq!(range, &expected);
-                    proptest::prop_assert!(range.end <= extents[dimension]);
-                }
-            }
-            (actual, expected) => {
-                proptest::prop_assert!(false, "{actual:?} disagrees with {expected:?}");
-            }
-        }
     }
 }

@@ -42,11 +42,14 @@ complete consumer workflows.
 | Typed activation selection, observation, and edits | Select layers, tokens, heads, and channels; preserve gradients for intermediate losses; borrow registered Burn modules in ordered callbacks. Captures document axes and precision, and padding remains enforced after edits. |
 | Staged execution and attention policies | Embed, run selected blocks, and normalize explicitly. Causal, bidirectional, custom connectivity, and additive biases are selectable where supported. |
 | Hooks in cached generation | One scope covers every pass of a generation and addresses the whole text by column. Tests compare it with one stateless pass over the same text for random actions, padding, and splits into passes. Implemented by the Llama family and Gemma; edits must treat tokens independently. |
+| Points inside experts and recurrent mixers | In stateless and staged passes, every sparse layer shows which experts a token runs, what their output projections read, and what each expert adds, and every Gated DeltaNet and Mamba-2 layer what a token writes into the state, lets decay, and reads. Tests compare values and edits with an F64 evaluation of the equations, on tiny random models of every family that has such layers, on the recurrent layers of Qwen3.5-0.8B, and on the first expert layers of Qwen3-30B-A3B and DeepSeek-V2-Lite. |
 | Editable T5/Qwen recipes and parameter transfer | Change block geometry, extract prefixes, and transfer compatible tensors with explicit transformations and tie reports. Tiny synthetic tests and bounded real-prefix comparisons do not promote arbitrary modified graphs to checkpoint support. |
 | Reusable mixers and residual blocks | Compose shared MLA, GQA, feed-forward modules, optional norms, and width adapters. The MLA encoder-decoder example trains a custom graph without DeepSeek family wiring. |
+| Low-rank adapters | Every matrix of a built-in or composed model can carry several LoRA adapters beside its dense or packed weight, addressed by the checkpoint's module names, with a strength per adapter and a scale per batch row. PEFT 0.18.1 references of eleven tiny models and one real checkpoint agree attached, combined, by row, and merged; training changes only the factors. An adapter does not extend a checkpoint's support. |
 | Native Burn training compatibility | Full-precision graphs use Burn autodiff, optimizers, records, and optional Learner integration. Single parameter ownership, freezing, differentiable captures, dropout in inserted modules, and optimizer resume have explicit tests. Packed quantized inference remains separate from training support. |
 | Family-generic experiment traits | `HookedModel` is implemented by every built-in family and `StagedModel` by every causal family (T5 stages through `T5Encoder`, modular seq2seq models through their encoder and decoder stage views); `AutoCausalLm` implements both, `AutoSeq2SeqLm` hooks, and `LoadedModel` forwards both. The workbench runs one activation-cache, ablation, and staged-patching function on three families, and staged stacks recompose the full stack exactly. |
 | Explicit initialization | `InitPolicy` assigns initializers by parameter role with depth-scaled residual projections, path overrides, constants, and lazy application. Hugging Face `initializer_range` normal initialization and GPT-2 residual scaling are implemented and tested on synthetic models; this makes no checkpoint claim. |
+| Sparse autoencoders and transcoders | ReLU, TopK, GroupMax, BatchTopK, JumpReLU, and gated dictionaries, transcoders with an optional skip connection, and cross-layer transcoders are trainable Burn modules that attach to typed activation points by their published names ([DICTIONARIES.md](DICTIONARIES.md)). Strict loaders read SAELens, Gemma Scope, `sparsify`, Llama Scope, and circuit-tracer files. Small random dictionaries agree with an independent PyTorch implementation of the pinned reference equations, and exact dictionaries leave the logits of every causal family unchanged; no published weights have been run. |
 | Positional composition | `RotaryAttention` adds RoPE with any shared scaling rule (including YaRN and dynamic NTK, selected by the evaluated context) to composed residual blocks; `GroupedQueryAttention` used directly as a block mixer is position-free. |
 
 The [v0.3 training record](acceptance/measurements/v0_3-training-validation-20260910/README.md)
@@ -218,7 +221,7 @@ checkpoint column above uses them. They make no checkpoint claim.
 | [Clamped SwiGLU experts](#innovation-clamped-swiglu) | gpt-oss tiny golden; `gpt_oss_clamped_experts_match_the_family` | gpt-oss; custom specs (`FeedForwardSpec::ClampedSwiGlu`, `FeedForwardSpec::ClampedMixtureOfExperts`) |
 | [Chunked-local connectivity](#innovation-sliding-attention) | Scalar mask oracle, property tests, fuzzing | Custom specs and shared attention |
 | [Differential attention](#innovation-differential-attention) | Transformers DiffLlama | Custom specs and shared attention |
-| [Sigmoid, group-limited, and correction-biased routing](#innovation-router-policies) | Transformers Mixtral, Qwen3-MoE, DeepSeek-V2/V3, and gpt-oss routing goldens | DeepSeek-V2 (`noaux_tc`, `group_limited_greedy`); custom specs |
+| [Sigmoid, group-limited, and correction-biased routing](#innovation-router-policies) | Transformers Mixtral, Qwen3-MoE, DeepSeek-V2/V3, and gpt-oss routing goldens; DeepSeek-V3 and Moonlight tiny goldens | DeepSeek (`noaux_tc`, `group_limited_greedy`); custom specs |
 | [Mamba-2 in modular specs](#innovation-mamba2) | Bit-exact against the shared kernel; stateless versus cached and padded rows | Custom causal stacks and seq2seq decoders |
 
 ## Mathematical and technical descriptions
@@ -1148,12 +1151,17 @@ loss. Lightning sets both group counts to one. Its group-pruning stage is
 therefore the identity, not a one-class one-hot operation: every expert remains
 eligible before the final top-six selection.
 
-DeepSeek-V3-style routing uses the same mechanism (`scoring_func: sigmoid`,
-`topk_method: noaux_tc`) and is executable through the DeepSeek family and the
-shared router, validated on tiny Transformers goldens only.
+DeepSeek-V3 and Moonlight use the same mechanism (`scoring_func: sigmoid`,
+`topk_method: noaux_tc`) and run in the DeepSeek family. V3 first ranks eight
+groups of experts by the sum of their two best corrected scores and keeps four.
+Experts of the other groups score minus infinity, as in DeepSeek's
+`modeling_deepseek.py`. With a score of zero, which Transformers 5.2 gives them,
+they would beat an eligible expert whose corrected score is negative. Both are
+validated on tiny Transformers goldens only.
 
 **Implementation:** the shared router in [`moe/router.rs`](src/moe/router.rs),
-configured by [`NemotronHMoe`](src/models/nemotron_h/model.rs).
+configured by [`NemotronHMoe`](src/models/nemotron_h/model.rs) and
+[`DeepseekV2Moe`](src/models/deepseek_v2/model/moe.rs).
 **Reference:** [NVIDIA's Lightning recipe](https://docs.nvidia.com/nemotron/nightly/nemotron/lightning35/pretrain.html).
 
 <a id="innovation-router-aux-loss"></a>

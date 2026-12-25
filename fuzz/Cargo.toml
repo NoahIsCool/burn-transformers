@@ -34,6 +34,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "dictionary_files"
+path = "fuzz_targets/dictionary_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "masks_positions"
 path = "fuzz_targets/masks_positions.rs"
 test = false
@@ -57,6 +64,20 @@ bench = false
 [[bin]]
 name = "experiment_interfaces"
 path = "fuzz_targets/experiment_interfaces.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gguf_headers"
+path = "fuzz_targets/gguf_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gguf_imports"
+path = "fuzz_targets/gguf_imports.rs"
 test = false
 doc = false
 bench = false

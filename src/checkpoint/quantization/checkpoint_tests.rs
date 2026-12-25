@@ -4,10 +4,11 @@ use std::{fs::File, io::Write, path::Path};
 
 use serde_json::{Map, Value, json};
 
-use super::super::SymmetricQuantization;
+use super::super::{SourceFloatDType, SymmetricQuantization};
 use super::*;
 use crate::checkpoint::{
-    ExpectedTensor, LoadOptions, MappingPlan, build_load_plan, discover_checkpoint,
+    ArtifactSelection, ExpectedTensor, LoadOptions, MappingPlan, TensorDType, build_load_plan,
+    discover_checkpoint, gguf::test_support::tiny_decoder,
 };
 
 /// Minimal input tensor for a standards-compliant SafeTensors fixture.
@@ -73,6 +74,51 @@ fn fixture_plan(root: &Path, tensors: &[FixtureTensor]) -> (CheckpointManifest, 
         .alias("model.embed_tokens.weight", "lm_head.weight");
     let plan = build_load_plan(&manifest, &expected, &mappings, &LoadOptions::default()).unwrap();
     (manifest, plan)
+}
+
+/// A GGUF model is refused before any of it is read, and the error says why.
+#[test]
+fn gguf_models_are_refused_before_they_are_hashed() {
+    let (folder, _model) = tiny_decoder("llama").open();
+    let options = LoadOptions {
+        artifact: ArtifactSelection::Gguf("model.gguf".into()),
+        ..LoadOptions::default()
+    };
+    let manifest = discover_checkpoint(folder.path(), &options).unwrap();
+    let mut mappings = MappingPlan::new();
+    let mut expected = Vec::new();
+    for tensor in manifest.tensors.values() {
+        mappings.map(&tensor.name, &tensor.name);
+        expected.push(ExpectedTensor::new(&tensor.name, tensor.shape.clone()));
+    }
+    let plan = build_load_plan(&manifest, &expected, &mappings, &options).unwrap();
+    let output = folder.path().join("weights.bpk");
+    let failure = quantize_local_checkpoint_to_burnpack(
+        &manifest,
+        &plan,
+        &output,
+        QuantizedCheckpointOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("`model.gguf` is a GGUF model, but only SafeTensors"),
+        "{failure}"
+    );
+    assert_eq!(failure.provenance, ProvenanceExecutionStats::default());
+    assert_eq!(failure.output_path, output);
+    assert!(!output.exists());
+
+    let hashed = hash_local_checkpoint_provenance_audited(&manifest, &plan);
+    let Err(failure) = hashed else {
+        panic!("a GGUF model has no shards to hash");
+    };
+    assert!(matches!(
+        failure.error,
+        QuantizationError::GgufCheckpoint { .. }
+    ));
+    assert_eq!(failure.stats, Default::default());
 }
 
 /// Architecture mappings run before policy and every outcome is auditable.
@@ -745,6 +791,53 @@ fn unaligned_matrices_follow_the_configured_policy() {
     assert_eq!(failure.execution.source_reads, 0);
     assert!(failure.provenance.pre_execution.is_none());
     assert!(!output.exists());
+}
+
+/// Matrices that stay unpacked cost nothing of the planned limits; packed ones still do.
+#[test]
+fn excluded_matrices_are_left_out_of_the_planned_limits() {
+    let root = tempfile::tempdir().unwrap();
+    let (manifest, plan) = mixed_alignment_plan(root.path());
+    let convert = |name: &str, limits| {
+        quantize_local_checkpoint_to_burnpack(
+            &manifest,
+            &plan,
+            root.path().join(name),
+            QuantizedCheckpointOptions {
+                limits,
+                unaligned: UnalignedMatrixPolicy::Exclude,
+                ..QuantizedCheckpointOptions::default()
+            },
+        )
+    };
+    let outcome = convert(
+        "one.bpk",
+        BurnpackSessionLimits {
+            max_tensors: 1,
+            ..BurnpackSessionLimits::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.artifact.tensor_count, 1);
+
+    // 128 one-byte codes and two four-byte scales are one byte too many.
+    let failure = convert(
+        "none.bpk",
+        BurnpackSessionLimits {
+            max_tensor_payload_bytes: 135,
+            ..BurnpackSessionLimits::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &failure.cause,
+        CheckpointQuantizationFailureCause::Quantization(QuantizationError::SessionLimitExceeded {
+            kind: "tensor payload",
+            attempted: 136,
+            limit: 135
+        })
+    ));
+    assert_eq!(failure.execution.source_reads, 0);
 }
 
 /// Flips one payload bit of the only shard while keeping its length and header.
