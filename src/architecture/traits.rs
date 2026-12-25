@@ -33,7 +33,10 @@
 
 use core::ops::Range;
 
-use burn::{module::Module, tensor::backend::Backend};
+use burn::{
+    module::Module,
+    tensor::{Int, Tensor, backend::Backend},
+};
 
 use super::constraints::{GroupReorder, group_reorder};
 use crate::{
@@ -303,7 +306,7 @@ pub trait HookedModel<B: Backend> {
     ) -> Result<Self::Output>;
 }
 
-/// A model input that says which of its tokens are padding.
+/// A model input that says which of its tokens are padding, and where the others stand.
 ///
 /// Implemented by the crate's inputs. Implement it for the input type of your own
 /// [`HookedModel`] to let consumers add layers to that model: a layer that
@@ -311,12 +314,25 @@ pub trait HookedModel<B: Backend> {
 pub trait MaskedInput<B: Backend> {
     /// Returns the validity of the tokens that `stack` reads, or `None` when all are valid.
     fn token_mask(&self, stack: Stack) -> Option<&TokenMask<B>>;
+
+    /// Returns the `[batch, token]` positions that the caller gave the tokens of `stack`.
+    ///
+    /// `None`, the default, says that the caller left the numbering to the model.
+    fn position_ids(&self, stack: Stack) -> Option<&Tensor<B, 2, Int>> {
+        let _ = stack;
+        None
+    }
 }
 
 impl<B: Backend> MaskedInput<B> for CausalLmInput<B> {
     /// Returns the mask of the only token sequence, whichever stack reads it.
     fn token_mask(&self, _stack: Stack) -> Option<&TokenMask<B>> {
         self.token_mask.as_ref()
+    }
+
+    /// Returns the positions of the only token sequence, whichever stack reads it.
+    fn position_ids(&self, _stack: Stack) -> Option<&Tensor<B, 2, Int>> {
+        self.position_ids.as_ref()
     }
 }
 
@@ -326,6 +342,14 @@ impl<B: Backend> MaskedInput<B> for Seq2SeqInput<B> {
         match stack {
             Stack::Encoder => self.encoder.token_mask.as_ref(),
             Stack::Decoder => self.decoder.token_mask.as_ref(),
+        }
+    }
+
+    /// Returns the positions of the source or of the target tokens.
+    fn position_ids(&self, stack: Stack) -> Option<&Tensor<B, 2, Int>> {
+        match stack {
+            Stack::Encoder => self.encoder.position_ids.as_ref(),
+            Stack::Decoder => self.decoder.position_ids.as_ref(),
         }
     }
 }

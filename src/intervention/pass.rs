@@ -232,6 +232,16 @@ impl<B: Backend> PassLayout<B> {
         self.tokens()?.valid.clone()
     }
 
+    /// Moves a value of every `[batch, column]` token to the slot that holds the token.
+    ///
+    /// The slots without a token get some value of their row.
+    pub(super) fn to_slots(&self, columns: Tensor<B, 2, Int>) -> Tensor<B, 2, Int> {
+        match self.tokens().and_then(|view| view.coordinates.clone()) {
+            Some(coordinates) => columns.gather(1, coordinates),
+            None => columns,
+        }
+    }
+
     /// Returns the conversion of slots to columns, or `None` when they agree.
     pub(super) fn tokens(&self) -> Option<&AxisView<B>> {
         self.slots.as_ref().map(|slots| {

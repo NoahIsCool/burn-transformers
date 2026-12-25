@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use burn::{
     module::{Module, ModuleDisplay, ModuleVisitor, Param},
-    tensor::{DType, Tensor, backend::Backend},
+    tensor::{DType, Int, Tensor, backend::Backend},
 };
 
 use crate::{
@@ -34,7 +34,7 @@ use crate::{
     experiment::HiddenState,
     intervention::{
         AddedLayer, CallTokens, Component, Hooks, LayerGroup, LayerSlot, LayerStep, Place, Point,
-        PointInfo, RunLayer, Stack, convert,
+        PointInfo, RunLayer, Stack, StackTokens, convert,
     },
     models::shared::patterns::with_attention_patterns,
 };
@@ -129,8 +129,11 @@ where
     }
 
     /// Runs one cached pass and keeps the layers' new states when it succeeds.
+    ///
+    /// `positions` are those that the caller gave the pass's `[batch, column]` tokens.
     fn run_cached<S: DecodeState<B>, T>(
         &self,
+        positions: Option<Tensor<B, 2, Int>>,
         state: &mut ExtendedDecodeState<S, L::State>,
         hooks: &mut Hooks<'_, B>,
         pass: impl FnOnce(&M, &mut S, &mut Hooks<'_, B>) -> Result<T>,
@@ -142,10 +145,11 @@ where
             .map(|layer| Rc::new(RefCell::new(layer.clone())))
             .collect::<Vec<_>>();
         // The pass's own layout says where its tokens are.
-        let tokens = CallTokens {
-            encoder: None,
-            decoder: None,
+        let tokens = StackTokens::Input {
+            mask: None,
+            positions,
         };
+        let tokens = tokens_of_one_stack(tokens);
         let model_state = &mut state.model;
         let output = self.run(tokens, &working, false, hooks, |model, hooks| {
             pass(model, model_state, hooks)
@@ -194,9 +198,13 @@ where
         options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<M::Output> {
+        let tokens = |stack| StackTokens::Input {
+            mask: input.token_mask(stack).cloned(),
+            positions: input.position_ids(stack).cloned(),
+        };
         let tokens = CallTokens {
-            encoder: input.token_mask(Stack::Encoder).cloned(),
-            decoder: input.token_mask(Stack::Decoder).cloned(),
+            encoder: tokens(Stack::Encoder),
+            decoder: tokens(Stack::Decoder),
         };
         self.run(tokens, &[], false, hooks, |model, hooks| {
             model.forward_with_hooks(input, options, hooks)
@@ -204,12 +212,17 @@ where
     }
 }
 
-/// Describes the tokens of a stage, which all belong to one stack.
-fn stage_tokens<B: Backend>(mask: Option<&crate::TokenMask<B>>) -> CallTokens<B> {
+/// Describes the tokens of a call that runs one stack, whichever it is.
+fn tokens_of_one_stack<B: Backend>(tokens: StackTokens<B>) -> CallTokens<B> {
     CallTokens {
-        encoder: mask.cloned(),
-        decoder: mask.cloned(),
+        encoder: tokens.clone(),
+        decoder: tokens,
     }
+}
+
+/// Describes the tokens of a stage, which continues `state`.
+fn tokens_of_stage<B: Backend>(state: &HiddenState<B>) -> CallTokens<B> {
+    tokens_of_one_stack(StackTokens::Stage(Box::new(state.context.clone())))
 }
 
 impl<B, M, L> StagedModel<B> for ExtendedModel<B, M, L>
@@ -234,7 +247,10 @@ where
         input: CausalLmInput<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        let tokens = stage_tokens(input.token_mask.as_ref());
+        let tokens = tokens_of_one_stack(StackTokens::Input {
+            mask: input.token_mask.clone(),
+            positions: input.position_ids.clone(),
+        });
         self.run(tokens, &[], true, hooks, |model, hooks| {
             model.embed_with_hooks(input, hooks)
         })
@@ -247,7 +263,7 @@ where
         range: Range<usize>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        let tokens = stage_tokens(state.context.token_mask.as_ref());
+        let tokens = tokens_of_stage(&state);
         self.run(tokens, &[], true, hooks, |model, hooks| {
             model.run_layers_with_hooks(state, range, hooks)
         })
@@ -259,7 +275,7 @@ where
         state: HiddenState<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        let tokens = stage_tokens(state.context.token_mask.as_ref());
+        let tokens = tokens_of_stage(&state);
         self.run(tokens, &[], true, hooks, |model, hooks| {
             model.normalize_with_hooks(state, hooks)
         })
@@ -469,7 +485,8 @@ where
         options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<CausalLmOutput<B>> {
-        self.run_cached(state, hooks, |model, state, hooks| {
+        let positions = input.position_ids.clone();
+        self.run_cached(positions, state, hooks, |model, state, hooks| {
             model.prefill_with_hooks(input, state, options, hooks)
         })
     }
@@ -482,7 +499,8 @@ where
         options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<CausalLmOutput<B>> {
-        self.run_cached(state, hooks, |model, state, hooks| {
+        let positions = input.position_ids.clone();
+        self.run_cached(positions, state, hooks, |model, state, hooks| {
             model.decode_with_hooks(input, state, options, hooks)
         })
     }

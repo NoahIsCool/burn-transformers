@@ -43,8 +43,10 @@ use super::{
     Axis, Component, Hooks, Layer, Padding, Point, PointInfo, PointValidity, SourceAxes, Stack,
 };
 use crate::{
-    Error, Result, TokenMask, architecture::tensor_bool_values, attention::valid_token_ordinals,
-    experiment::ExecutionContext,
+    Error, Result, TokenMask,
+    architecture::tensor_bool_values,
+    attention::valid_token_ordinals,
+    experiment::{AttentionPolicy, ExecutionContext, latest_override},
 };
 
 // Where layers go.
@@ -137,16 +139,51 @@ impl<B: Backend> LayerSlot<B> {
     }
 }
 
-/// The padding of one call without a cache, as the caller declared it.
-///
-/// A cached pass describes its tokens itself, through its
-/// [`PassLayout`](super::PassLayout).
+/// What a caller says about the tokens of one call, for each stack.
 #[derive(Clone, Debug)]
 pub(crate) struct CallTokens<B: Backend> {
-    /// Validity of the source tokens; `None` without padding.
-    pub(crate) encoder: Option<TokenMask<B>>,
-    /// Validity of the decoder's tokens; `None` without padding.
-    pub(crate) decoder: Option<TokenMask<B>>,
+    /// The source tokens.
+    pub(crate) encoder: StackTokens<B>,
+    /// The decoder's tokens.
+    pub(crate) decoder: StackTokens<B>,
+}
+
+/// What a caller says about the tokens of one stack.
+#[derive(Clone, Debug)]
+pub(crate) enum StackTokens<B: Backend> {
+    /// The fields of a model input.
+    Input {
+        /// Validity of every `[batch, column]`; `None` without padding.
+        ///
+        /// A cached pass describes its padding itself, through its
+        /// [`PassLayout`](super::PassLayout), so nobody reads the mask of one.
+        mask: Option<TokenMask<B>>,
+        /// Position of every `[batch, column]`; `None` when the model numbers the tokens.
+        positions: Option<Tensor<B, 2, Int>>,
+    },
+    /// The context of a stage, which holds both and attention policies besides.
+    Stage(
+        /// The context of the [`HiddenState`](crate::experiment::HiddenState).
+        Box<ExecutionContext<B>>,
+    ),
+}
+
+impl<B: Backend> StackTokens<B> {
+    /// Returns the validity of the tokens, or `None` without padding.
+    fn mask(&self) -> Option<&TokenMask<B>> {
+        match self {
+            Self::Input { mask, .. } => mask.as_ref(),
+            Self::Stage(context) => context.token_mask.as_ref(),
+        }
+    }
+
+    /// Returns the positions of the tokens, or `None` when the caller gave none.
+    fn positions(&self) -> Option<&Tensor<B, 2, Int>> {
+        match self {
+            Self::Input { positions, .. } => positions.as_ref(),
+            Self::Stage(context) => Some(&context.positions),
+        }
+    }
 }
 
 /// The layers of one extended model during one call.
@@ -199,6 +236,16 @@ struct SlotIndex {
 /// Which `[batch, slot]` slots of a pass hold a token; `None` when all do.
 type Occupied<B> = Option<Tensor<B, 2, Bool>>;
 
+/// The tokens that one pass holds of a layer's stack.
+struct PassTokens<B: Backend> {
+    /// The slots that hold a token.
+    valid: Occupied<B>,
+    /// Tokens of every row before and in the pass; `None` without a cache.
+    rows: Option<Vec<RowTokens>>,
+    /// What the caller said about them, by input column.
+    caller: StackTokens<B>,
+}
+
 /// The computation that a layer wraps.
 type Original<'s, 'h, B> = dyn FnMut(Tensor<B, 3>, &mut Hooks<'h, B>) -> Result<Tensor<B, 3>> + 's;
 
@@ -209,8 +256,8 @@ type Original<'s, 'h, B> = dyn FnMut(Tensor<B, 3>, &mut Hooks<'h, B>) -> Result<
 /// [`Self::original`] or [`Self::apply`] returns an error, the pass fails, even if the
 /// layer goes on and returns a result.
 pub struct LayerStep<'s, 'h, B: Backend> {
-    /// Address of the running layer.
-    layer: Layer,
+    /// Address and place of the running layer.
+    added: &'s AddedLayer,
     /// Actions and other layers of the call.
     hooks: &'s mut Hooks<'h, B>,
     /// The wrapped computation; `None` for a layer that wraps nothing.
@@ -219,10 +266,8 @@ pub struct LayerStep<'s, 'h, B: Backend> {
     dtype: DType,
     /// Shape of the model's activation, `[batch, slot, channel]`.
     shape: [usize; 3],
-    /// The slots that hold a token.
-    valid: Occupied<B>,
-    /// Tokens of every row before and in the pass; `None` without a cache.
-    rows: Option<Vec<RowTokens>>,
+    /// The tokens of the pass.
+    tokens: PassTokens<B>,
     /// Device of the activation.
     device: B::Device,
     /// The first error that the layer met, in words.
@@ -245,7 +290,7 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// [`ExtendedModel`](crate::extension::ExtendedModel) returned the same one.
     #[must_use]
     pub const fn layer(&self) -> Layer {
-        self.layer
+        self.added.layer
     }
 
     /// Runs the computation that this layer wraps.
@@ -275,7 +320,7 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
 
     /// Runs the wrapped computation in the model's floating-point type.
     fn run_original(&mut self, input: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        let name = || self.layer.output().info.name;
+        let name = || self.added.layer.output().info.name;
         let Some(original) = &mut self.original else {
             return Err(Error::intervention(
                 name(),
@@ -335,34 +380,66 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// mask.
     #[must_use]
     pub fn valid(&self) -> Option<&Tensor<B, 2, Bool>> {
-        self.valid.as_ref()
+        self.tokens.valid.as_ref()
     }
 
     /// The place of every token in its own row, `[batch, token]`, counting from zero.
     ///
     /// Padding does not count and reads zero. A cached pass continues where the
-    /// previous one ended, so a token has the same position with and without a cache.
+    /// previous one ended, so a token has the same place with and without a cache.
+    /// This suits a layer that counts tokens. One that encodes positions, such as
+    /// rotary attention, reads [`Self::position_ids`].
     #[must_use]
     pub fn positions(&self) -> Tensor<B, 2, Int> {
         let [batch, slots, _] = self.shape;
-        let ordinals = match &self.valid {
+        let ordinals = match self.valid() {
             Some(valid) => valid_token_ordinals(&TokenMask::new(valid.clone())),
             None => Tensor::arange(0..slots as i64, &self.device)
                 .reshape([1, slots])
                 .expand([batch, slots]),
         };
-        let Some(rows) = &self.rows else {
+        let Some(rows) = &self.tokens.rows else {
             return ordinals;
         };
         if rows.iter().all(|row| row.cached == 0) {
             return ordinals;
         }
         let first = rows.iter().map(|row| row.cached as i64).collect::<Vec<_>>();
-        let positions =
-            ordinals + Tensor::from_data(TensorData::new(first, [batch, 1]), &self.device);
-        match &self.valid {
-            // The slot of a finished row would count one past its last token,
-            // which for the longest row lies outside the evaluated context.
+        // The slot of a finished row would count one past its last token,
+        // which for the longest row lies outside the evaluated context.
+        self.zero_at_padding(
+            ordinals + Tensor::from_data(TensorData::new(first, [batch, 1]), &self.device),
+        )
+    }
+
+    /// The position that every token has for the model, `[batch, token]`.
+    ///
+    /// These are the `position_ids` of the input, or [`Self::positions`] when it has
+    /// none, and zero at padding. A cached pass gives those of its new tokens.
+    ///
+    /// Between the blocks of a staged run they are the positions of the
+    /// [`HiddenState`](crate::experiment::HiddenState). The two differ only for a model
+    /// that numbers padding as well, such as GPT-2, over a batch with padding in front
+    /// and without `position_ids`: the staged run then gives the model's own numbers.
+    #[must_use]
+    pub fn position_ids(&self) -> Tensor<B, 2, Int> {
+        match self.tokens.caller.positions() {
+            Some(columns) => self.zero_at_padding(self.to_slots(columns.clone())),
+            None => self.positions(),
+        }
+    }
+
+    /// Moves a value of every input column to the slot that the pass gives its token.
+    fn to_slots(&self, columns: Tensor<B, 2, Int>) -> Tensor<B, 2, Int> {
+        match (self.layer().stack(), self.hooks.executing_layout()) {
+            (Stack::Decoder, Some(layout)) => layout.to_slots(columns),
+            _ => columns,
+        }
+    }
+
+    /// Sets the entries of padding to zero.
+    fn zero_at_padding(&self, positions: Tensor<B, 2, Int>) -> Tensor<B, 2, Int> {
+        match self.valid() {
             Some(valid) => positions.mask_fill(valid.clone().bool_not(), 0),
             None => positions,
         }
@@ -370,32 +447,65 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
 
     /// The pass as an execution context, for running a [`HiddenTransform`] in the layer.
     ///
-    /// It carries [`Self::positions`] and the mask. A transform that lets tokens
-    /// see each other computes the wrong thing in a cached pass, which holds only
-    /// the new tokens; implement [`SequenceLayer`](crate::extension::SequenceLayer)
-    /// for those.
+    /// It carries [`Self::position_ids`] and the mask, and in a staged run everything
+    /// else that the caller put into the state's context. Its
+    /// [`attention_for`](ExecutionContext::attention_for) returns the policy of
+    /// [`Self::layer`]: one that the caller gave this address, or else the one of the
+    /// block whose attention the layer replaces or wraps, or else that of the pass.
+    ///
+    /// A transform that lets tokens see each other computes the wrong thing in a
+    /// cached pass, which holds only the new tokens; implement
+    /// [`SequenceLayer`](crate::extension::SequenceLayer) for those.
     ///
     /// # Errors
     ///
-    /// Returns the errors of reading the padding of a stateless pass from the device.
+    /// Returns the errors of reading the padding or the caller's positions of a
+    /// complete pass from the device.
     ///
     /// [`HiddenTransform`]: crate::experiment::HiddenTransform
     pub fn context(&self) -> Result<ExecutionContext<B>> {
-        Ok(ExecutionContext::unchecked(
-            self.positions(),
-            self.valid.clone().map(TokenMask::new),
-            // Padding has position zero even when no row holds a token.
-            self.longest_row()?.max(1),
-        ))
+        let positions = self.position_ids();
+        let mask = self.valid().cloned().map(TokenMask::new);
+        let StackTokens::Stage(caller) = &self.tokens.caller else {
+            let extent = self.evaluated_context(&positions)?;
+            return Ok(ExecutionContext::unchecked(positions, mask, extent));
+        };
+        let mut context = ExecutionContext::clone(caller);
+        context.positions = positions;
+        context.token_mask = mask;
+        if let Some(component) = self.added.place.component() {
+            let block = component.layer();
+            inherit_policy(&mut context.layer_attention, block, self.layer());
+            inherit_policy(&mut context.layer_cross_attention, block, self.layer());
+        }
+        Ok(context)
     }
 
-    /// Returns the largest number of tokens any row has after the pass.
+    /// Returns the largest position that the pass evaluates, plus one.
+    ///
+    /// Context-dependent position encodings read it, so it follows the models: over a
+    /// complete input the largest position counts wherever it stands, and in a cached
+    /// pass those of the new tokens. Padding has position zero even when no row holds a
+    /// token, so the extent is at least one.
+    fn evaluated_context(&self, positions: &Tensor<B, 2, Int>) -> Result<usize> {
+        let evaluated = match (self.tokens.caller.positions(), &self.tokens.rows) {
+            (None, _) => return Ok(self.longest_row()?.max(1)),
+            (Some(columns), None) => columns,
+            (Some(_), Some(_)) => positions,
+        };
+        Ok(ExecutionContext::new(evaluated.clone(), None)?.evaluated_context)
+    }
+
+    /// Returns the largest number of tokens that any row the pass extends has after it.
     ///
     /// A cached pass knows it. Without a cache the mask is read from the device.
     fn longest_row(&self) -> Result<usize> {
         let [_, slots, _] = self.shape;
-        let longest = match (&self.rows, &self.valid) {
-            (Some(rows), _) => rows.iter().map(|row| row.cached + row.new).max(),
+        let longest = match (&self.tokens.rows, self.valid()) {
+            (Some(rows), _) => {
+                let extended = rows.iter().filter(|row| row.new > 0);
+                extended.map(|row| row.cached + row.new).max()
+            }
             (None, None) => Some(slots),
             (None, Some(valid)) => {
                 let valid =
@@ -407,6 +517,19 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
             }
         };
         Ok(longest.unwrap_or(0))
+    }
+}
+
+/// Gives `layer` the attention policy of `block`, unless it has one of its own.
+fn inherit_policy<B: Backend>(
+    policies: &mut Vec<(Layer, AttentionPolicy<B>)>,
+    block: Layer,
+    layer: Layer,
+) {
+    if latest_override(policies, layer).is_none()
+        && let Some(policy) = latest_override(policies, block)
+    {
+        policies.push((layer, policy));
     }
 }
 
@@ -726,9 +849,14 @@ impl<'a, B: Backend> Hooks<'a, B> {
             ));
         }
         let (shape, dtype, device) = (hidden.dims(), hidden.dtype(), hidden.device());
-        let (valid, rows) = self.tokens_of(&self.layers[group].tokens, layer.stack());
-        if let Some(valid) = &valid
-            && valid.dims() != [shape[0], shape[1]]
+        let (tokens, columns) = self.tokens_of(&self.layers[group].tokens, layer.stack());
+        let valid = tokens.valid.clone();
+        let [batch, slots, _] = shape;
+        let positions = tokens.caller.positions();
+        if valid
+            .as_ref()
+            .is_some_and(|valid| valid.dims() != [batch, slots])
+            || positions.is_some_and(|given| given.dims() != [batch, columns.unwrap_or(slots)])
         {
             return Err(Error::intervention(
                 name(),
@@ -739,7 +867,7 @@ impl<'a, B: Backend> Hooks<'a, B> {
         let declared = self.validity.len();
         self.validity.extend(padding);
         let mut step = LayerStep {
-            layer,
+            added: &slot.added,
             // Reborrowing shortens the closure's lifetime to that of the step.
             original: match original {
                 Some(original) => Some(&mut *original),
@@ -747,8 +875,7 @@ impl<'a, B: Backend> Hooks<'a, B> {
             },
             dtype,
             shape,
-            valid: valid.clone(),
-            rows,
+            tokens,
             device: device.clone(),
             failure: None,
             hooks: self,
@@ -804,25 +931,34 @@ impl<'a, B: Backend> Hooks<'a, B> {
             .collect()
     }
 
-    /// Returns which slots of the executing pass hold a token of `stack`, and its rows' tokens.
+    /// Returns the tokens of `stack` in the executing pass, and the columns of its input.
     ///
-    /// The rows are known only in a cached pass, which processes the decoder's sequence.
-    fn tokens_of(
-        &self,
-        tokens: &CallTokens<B>,
-        stack: Stack,
-    ) -> (Occupied<B>, Option<Vec<RowTokens>>) {
-        // A mask may arrive in any Boolean storage; comparing integers normalizes it.
-        let normalized = |mask: &TokenMask<B>| mask.as_tensor().clone().int().bool();
-        match (stack, self.executing_layout()) {
-            (Stack::Encoder, _) => (tokens.encoder.as_ref().map(normalized), None),
-            (Stack::Decoder, None) => (tokens.decoder.as_ref().map(normalized), None),
-            (Stack::Decoder, Some(layout)) => {
-                let rows = layout.lengths().iter().zip(layout.new_tokens());
-                let rows = rows.map(|(&cached, new)| RowTokens { cached, new });
-                (layout.occupied(), Some(rows.collect()))
-            }
-        }
+    /// Only a cached pass, which processes the decoder's sequence, may give its tokens
+    /// slots that differ from their columns. It returns their number.
+    fn tokens_of(&self, tokens: &CallTokens<B>, stack: Stack) -> (PassTokens<B>, Option<usize>) {
+        let caller = match stack {
+            Stack::Encoder => tokens.encoder.clone(),
+            Stack::Decoder => tokens.decoder.clone(),
+        };
+        let Some(layout) = self.executing_layout().filter(|_| stack == Stack::Decoder) else {
+            // A mask may arrive in any Boolean storage; comparing integers normalizes it.
+            let valid = caller.mask();
+            let valid = valid.map(|mask| mask.as_tensor().clone().int().bool());
+            let tokens = PassTokens {
+                valid,
+                rows: None,
+                caller,
+            };
+            return (tokens, None);
+        };
+        let rows = layout.lengths().iter().zip(layout.new_tokens());
+        let rows = rows.map(|(&cached, new)| RowTokens { cached, new });
+        let tokens = PassTokens {
+            valid: layout.occupied(),
+            rows: Some(rows.collect()),
+            caller,
+        };
+        (tokens, Some(layout.columns()))
     }
 }
 

@@ -415,6 +415,138 @@ mod normalizing {
     }
 }
 
+// Positions.
+
+/// What a [`Reader`] saw of the tokens of one pass, padding left out.
+#[derive(Clone, Debug, PartialEq)]
+struct Numbers {
+    /// The positions of every row's tokens for the model.
+    positions: Vec<Vec<i64>>,
+    /// The places of every row's tokens.
+    places: Vec<Vec<i64>>,
+    /// Whether the attention at the layer's place would be causal.
+    causal: bool,
+}
+
+/// Returns its input and notes how the tokens are numbered.
+#[derive(Module, Debug)]
+struct Reader<B: Backend> {
+    /// One entry per pass, shared by every copy of the layer.
+    #[module(skip)]
+    seen: Arc<Mutex<Vec<Numbers>>>,
+    /// Keeps the backend; the layer has no parameters.
+    backend: core::marker::PhantomData<B>,
+}
+
+impl<B: Backend> TokenLayer for Reader<B> {
+    /// Any backend.
+    type Backend = B;
+
+    /// Reads the positions, the places, and the attention policy of the pass.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        step: &mut LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let valid = step.valid().cloned().map(|valid| {
+            let valid = tensor_bool_values(valid, "test mask");
+            valid.unwrap()
+        });
+        let tokens = |ids: Tensor<B, 2, Int>| {
+            let [_, slots] = ids.dims();
+            let ids = ids.into_data().convert::<i64>().to_vec::<i64>().unwrap();
+            let rows = ids.chunks(slots).enumerate();
+            let rows = rows.map(|(row, ids)| {
+                let real = |slot: usize| valid.as_ref().is_none_or(|valid| valid[slot]);
+                let ids = ids.iter().enumerate();
+                let ids = ids.filter(|(slot, _)| real(row * slots + slot));
+                ids.map(|(_, &id)| id).collect()
+            });
+            rows.collect()
+        };
+        let context = step.context()?;
+        self.seen.lock().unwrap().push(Numbers {
+            positions: tokens(step.position_ids()),
+            places: tokens(step.positions()),
+            causal: context.attention_for(step.layer(), true).causal,
+        });
+        Ok(hidden)
+    }
+}
+
+/// The caller's positions and attention policies reach a layer in every kind of pass.
+#[test]
+fn a_layer_reads_the_positions_of_the_caller() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let reader = Reader {
+        seen: Arc::clone(&seen),
+        backend: core::marker::PhantomData,
+    };
+    let block = Layer::decoder(1);
+    let mut model = ExtendedModel::new(tiny_model(LlamaVariant::Llama, 47));
+    model.replace(block.attention(), reader).unwrap();
+    let last = || {
+        let mut seen = seen.lock().unwrap();
+        let numbers = seen.pop().expect("the layer ran");
+        assert!(seen.is_empty(), "once per pass");
+        numbers
+    };
+    let numbers = |positions: [&[i64]; 2], places: [&[i64]; 2], causal| Numbers {
+        positions: positions.map(<[i64]>::to_vec).to_vec(),
+        places: places.map(<[i64]>::to_vec).to_vec(),
+        causal,
+    };
+    let options = ForwardOptions::default();
+    let cache = CacheConfig::new(2, 8).unwrap();
+    // Two tokens behind padding and three in front of it, numbered by the model or by the caller.
+    let places: [&[i64]; 2] = [&[0, 1], &[0, 1, 2]];
+    let given: [&[i64]; 2] = [&[5, 6], &[7, 8, 9]];
+    for explicit in [false, true] {
+        let text = || CausalLmInput {
+            position_ids: explicit.then(|| ints([[30, 31, 5, 6], [7, 8, 9, 32]])),
+            ..padded_text()
+        };
+        let prompt = numbers(if explicit { given } else { places }, places, true);
+        model.forward(text(), &options).unwrap();
+        assert_eq!(last(), prompt, "complete pass");
+
+        let state = model.embed(text()).unwrap();
+        model.run_layers(state.clone(), 0..2).unwrap();
+        assert_eq!(last(), prompt, "stage");
+        let mut free = state;
+        let policy = crate::experiment::AttentionPolicy::bidirectional();
+        free.context = free.context.with_layer_attention(block, policy);
+        model.run_layers(free, 0..2).unwrap();
+        let expected = Numbers {
+            causal: false,
+            ..prompt.clone()
+        };
+        assert_eq!(last(), expected, "stage with a policy");
+
+        let device = Default::default();
+        let mut state = model.new_decode_state_for(cache, &device).unwrap();
+        model.prefill(text(), &mut state, &options).unwrap();
+        assert_eq!(last(), prompt, "prompt");
+        let mut step = |valid, positions| {
+            let step = DecodeInput {
+                position_ids: explicit.then(|| ints(positions)),
+                ..DecodeInput::new(ints([[4], [6]])).with_mask(mask(valid))
+            };
+            model.decode(step, &mut state, &options).unwrap();
+            last()
+        };
+        let places: [&[i64]; 2] = [&[2], &[3]];
+        let given: [&[i64]; 2] = [&[17], &[20]];
+        let expected = numbers(if explicit { given } else { places }, places, true);
+        assert_eq!(step([[true], [true]], [[17], [20]]), expected, "a step");
+        let places: [&[i64]; 2] = [&[], &[4]];
+        let given: [&[i64]; 2] = [&[], &[21]];
+        let expected = numbers(if explicit { given } else { places }, places, true);
+        let finished = step([[false], [true]], [[31], [21]]);
+        assert_eq!(finished, expected, "a step in which a row ended");
+    }
+}
+
 // Decode states.
 
 /// Runs the computation that it wraps, and returns its input when that fails.

@@ -83,20 +83,39 @@ fn after(point: Point<3>) -> Place {
     Place::After(point.info())
 }
 
+/// Describes the tokens of a stack that the model numbers itself; `mask` marks the real ones.
+fn text(mask: Option<Tensor<Cpu, 2, Bool>>) -> StackTokens<Cpu> {
+    StackTokens::Input {
+        mask: mask.map(TokenMask::new),
+        positions: None,
+    }
+}
+
+/// Describes a call of a decoder over `tokens`.
+fn decoder(tokens: StackTokens<Cpu>) -> CallTokens<Cpu> {
+    CallTokens {
+        encoder: text(None),
+        decoder: tokens,
+    }
+}
+
 /// Describes a call without padding.
 fn unpadded() -> CallTokens<Cpu> {
-    CallTokens {
-        encoder: None,
-        decoder: None,
-    }
+    decoder(text(None))
 }
 
 /// Describes a call whose decoder tokens are `valid`.
 fn padded(valid: Tensor<Cpu, 2, Bool>) -> CallTokens<Cpu> {
-    CallTokens {
-        encoder: None,
-        decoder: Some(TokenMask::new(valid)),
-    }
+    decoder(text(Some(valid)))
+}
+
+/// Describes a call whose caller numbered the `[2, C]` tokens itself.
+fn numbered<const C: usize>(valid: Option<[[bool; C]; 2]>, ids: [[i64; C]; 2]) -> CallTokens<Cpu> {
+    let device = Default::default();
+    decoder(StackTokens::Input {
+        mask: valid.map(|valid| TokenMask::new(Tensor::from_data(valid, &device))),
+        positions: Some(Tensor::from_data(ids, &device)),
+    })
 }
 
 /// Groups the layers of a complete, unpadded call.
@@ -248,24 +267,53 @@ fn actions_apply_to_the_points_of_a_layer() {
 // Tokens.
 
 /// What a layer learned about the tokens of a pass.
-type Tokens = (Vec<i64>, Option<Vec<bool>>, usize);
+#[derive(Debug, PartialEq)]
+struct Told {
+    /// The place of every token in its row.
+    places: Vec<i64>,
+    /// The position of every token for the model.
+    positions: Vec<i64>,
+    /// Which slots hold a token.
+    valid: Option<Vec<bool>>,
+    /// How many positions the pass evaluates.
+    extent: usize,
+}
 
-/// Runs one pass and returns the positions, the validity, and the context that a layer saw.
+/// What a layer learns when the model numbers the tokens by their places.
+fn told<const S: usize>(places: [i64; S], valid: Option<[bool; S]>, extent: usize) -> Told {
+    Told {
+        places: places.to_vec(),
+        positions: places.to_vec(),
+        valid: valid.map(|valid| valid.to_vec()),
+        extent,
+    }
+}
+
+/// Runs one pass and returns what a layer saw of its tokens.
 fn tokens_in(
     tokens: CallTokens<Cpu>,
     pass: impl FnOnce(&mut Hooks<'_, Cpu>) -> Result<Tensor<Cpu, 3>>,
-) -> Tokens {
+) -> Told {
+    let integers = |tensor: Tensor<Cpu, 2, Int>| {
+        let values = tensor.into_data().convert::<i64>();
+        values.to_vec::<i64>().unwrap()
+    };
     let seen = Rc::new(Cell::new(None));
     let log = Rc::clone(&seen);
     let layer = slot(added(0), after(BLOCK.mlp_output()), move |hidden, step| {
         let context = step.context()?;
-        let positions = step.positions().into_data();
-        assert_eq!(context.positions.into_data(), positions);
-        let positions = positions.convert::<i64>().to_vec().unwrap();
+        let positions = integers(step.position_ids());
+        let same = integers(context.positions);
+        assert_eq!(same, positions, "the context carries the same positions");
         let valid = step.valid().cloned().map(flags);
         let same = context.token_mask.map(|mask| flags(mask.into_tensor()));
         assert_eq!(same, valid, "the context carries the same mask");
-        log.set(Some((positions, valid, context.evaluated_context)));
+        log.set(Some(Told {
+            places: integers(step.positions()),
+            positions,
+            valid,
+            extent: context.evaluated_context,
+        }));
         Ok(hidden)
     });
     let layers = LayerGroup::new(vec![layer], tokens, false);
@@ -273,56 +321,166 @@ fn tokens_in(
     seen.take().expect("the layer ran")
 }
 
+/// Runs the block over two rows of three tokens without a cache.
+fn stateless(hooks: &mut Hooks<'_, Cpu>) -> Result<Tensor<Cpu, 3>> {
+    hooks.run(catalog(), |hooks| block(ones([2, 3, 2]), hooks))
+}
+
+/// Runs the block as a cached pass over two rows of `slots` slots.
+fn cached(
+    layout: PassLayout<Cpu>,
+    slots: usize,
+) -> impl FnOnce(&mut Hooks<'_, Cpu>) -> Result<Tensor<Cpu, 3>> {
+    move |hooks| {
+        let hidden = ones([2, slots, 2]);
+        hooks.run_pass(catalog, || Ok(layout), |hooks| block(hidden, hooks))
+    }
+}
+
+/// A chunk of three columns whose first row has tokens in the last two and whose second has one in the first.
+fn compacted_chunk() -> PassLayout<Cpu> {
+    let slots = vec![Some(1), Some(2), Some(0), None];
+    PassLayout::compacted(3, slots, &[2, 5], &Default::default()).unwrap()
+}
+
 /// Without a cache a row's tokens count from zero, and its padding reads zero.
 #[test]
 fn positions_of_a_stateless_pass_skip_padding() {
-    let stateless =
-        |hooks: &mut Hooks<'_, Cpu>| hooks.run(catalog(), |hooks| block(ones([2, 3, 2]), hooks));
-    let all = (vec![0, 1, 2, 0, 1, 2], None, 3);
+    let all = told([0, 1, 2, 0, 1, 2], None, 3);
     assert_eq!(tokens_in(unpadded(), stateless), all);
     let mask = [[false, false, true], [true, false, true]];
-    let some = (vec![0, 0, 0, 0, 0, 1], Some(mask.concat()), 2);
+    let flat = [false, false, true, true, false, true];
+    let some = told([0, 0, 0, 0, 0, 1], Some(flat), 2);
     assert_eq!(tokens_in(padded(valid(mask)), stateless), some);
 }
 
 /// A cached pass continues every row where it ended, whatever padding the caller declared.
 #[test]
 fn positions_of_a_cached_pass_continue_each_row() {
-    let cached = |layout: PassLayout<Cpu>, slots: usize| {
-        move |hooks: &mut Hooks<'_, Cpu>| {
-            let hidden = ones([2, slots, 2]);
-            hooks.run_pass(catalog, || Ok(layout), |hooks| block(hidden, hooks))
-        }
-    };
     let dense = cached(PassLayout::dense(2, &[4, 1]), 2);
-    assert_eq!(
-        tokens_in(unpadded(), dense),
-        (vec![4, 5, 1, 2], None, 6),
-        "no padding"
-    );
-    // Row 0 has its tokens in columns 1 and 2, and row 1 only one in column 0.
-    let slots = vec![Some(1), Some(2), Some(0), None];
-    let compacted = PassLayout::<Cpu>::compacted(3, slots, &[2, 5], &Default::default()).unwrap();
-    assert_eq!(
-        tokens_in(unpadded(), cached(compacted, 2)),
-        (vec![2, 3, 5, 0], Some(vec![true, true, true, false]), 6),
-        "a compacted chunk"
-    );
-    // The longest row has finished. One past its end would lie outside the context.
-    let finished = PassLayout::<Cpu>::masked(&[false, true], &[7, 2], &Default::default()).unwrap();
+    let all = told([4, 5, 1, 2], None, 6);
+    assert_eq!(tokens_in(unpadded(), dense), all, "no padding");
+    let some = told([2, 3, 5, 0], Some([true, true, true, false]), 6);
+    let chunk = cached(compacted_chunk(), 2);
+    assert_eq!(tokens_in(unpadded(), chunk), some, "a compacted chunk");
+    // The longest row has finished. One past its end would lie outside the context,
+    // which spans the tokens of the pass, as it does for the models.
+    let finished = PassLayout::masked(&[false, true], &[7, 2], &Default::default()).unwrap();
+    let last = told([0, 2], Some([false, true]), 3);
     assert_eq!(
         tokens_in(unpadded(), cached(finished, 1)),
-        (vec![0, 2], Some(vec![false, true]), 7),
+        last,
         "a finished row"
     );
+}
+
+/// The caller's own numbers reach a layer with every token, wherever a pass puts it.
+#[test]
+fn positions_of_the_caller_reach_a_layer() {
+    // Without a cache. Padding reads zero, but the model evaluates its positions too.
+    let mask = [[false, false, true], [true, false, true]];
+    let tokens = numbered(Some(mask), [[90, 91, 5], [7, 92, 40]]);
+    let expected = Told {
+        positions: vec![0, 0, 5, 7, 0, 40],
+        ..told(
+            [0, 0, 0, 0, 0, 1],
+            Some([false, false, true, true, false, true]),
+            93,
+        )
+    };
+    assert_eq!(tokens_in(tokens, stateless), expected);
+
+    // In cached passes, whose extent covers the new tokens only.
+    let dense = cached(PassLayout::dense(2, &[4, 1]), 2);
+    let expected = Told {
+        positions: vec![10, 11, 3, 4],
+        ..told([4, 5, 1, 2], None, 12)
+    };
+    let tokens = numbered(None, [[10, 11], [3, 4]]);
+    assert_eq!(tokens_in(tokens, dense), expected, "no padding");
+    let expected = Told {
+        positions: vec![10, 11, 3, 0],
+        ..told([2, 3, 5, 0], Some([true, true, true, false]), 12)
+    };
+    let tokens = numbered(None, [[99, 10, 11], [3, 98, 97]]);
+    let chunk = cached(compacted_chunk(), 2);
+    assert_eq!(tokens_in(tokens, chunk), expected, "a compacted chunk");
+    let masked = PassLayout::masked(&[false, true], &[7, 2], &Default::default()).unwrap();
+    let expected = Told {
+        positions: vec![0, 30],
+        ..told([0, 2], Some([false, true]), 31)
+    };
+    let tokens = numbered(None, [[99], [30]]);
+    let finished = cached(masked, 1);
+    assert_eq!(tokens_in(tokens, finished), expected, "a finished row");
+
+    // Numbers of other tokens are an error rather than a wrong position.
+    let layer = identity(0);
+    let layers = LayerGroup::new(vec![layer], numbered(None, [[1, 2], [3, 4]]), false);
+    let error = message(Hooks::new().with_layers(layers, stateless));
+    assert!(error.contains("one state per token"), "{error}");
+}
+
+/// A stage hands the caller's attention policies to the layers in it.
+#[test]
+fn policies_of_a_stage_reach_a_layer() {
+    /// Returns the bias of the policy that a layer at `place` finds for itself, if any.
+    fn bias_at(place: Place, context: ExecutionContext<Cpu>) -> Option<f32> {
+        let seen = Rc::new(Cell::new(None));
+        let log = Rc::clone(&seen);
+        let layer = slot(added(0), place, move |hidden, step| {
+            let context = step.context()?;
+            assert_eq!(context.evaluated_context, 9, "the stage's own");
+            let policy = context.attention_for(step.layer(), true);
+            assert_eq!(policy.causal, policy.bias.is_none());
+            log.set(policy.bias.map(|bias| bias.into_scalar()));
+            Ok(hidden)
+        });
+        let tokens = decoder(StackTokens::Stage(Box::new(context)));
+        run(
+            LayerGroup::new(vec![layer], tokens, true),
+            ones([1, 3, 1]),
+            &mut Hooks::new(),
+        )
+        .unwrap();
+        seen.take()
+    }
+    let policy = |bias: f32| {
+        let bias = Tensor::full([1, 1, 1, 1], bias, &Default::default());
+        AttentionPolicy::bidirectional().with_bias(bias)
+    };
+    let stage = || {
+        let positions = Tensor::from_data([[3, 8, 4]], &Default::default());
+        ExecutionContext::new(positions, None).unwrap()
+    };
+    let replaced = || Place::Replacing(BLOCK.mlp());
+    let inserted = || after(BLOCK.mlp_input());
+    // Without a policy both keep the default. One of the pass holds for both.
+    for place in [replaced(), inserted()] {
+        assert_eq!(bias_at(place.clone(), stage()), None);
+        let whole_pass = stage().with_attention(policy(1.0));
+        assert_eq!(bias_at(place, whole_pass), Some(1.0));
+    }
+    // One of the block holds for a layer that computes a part of the block.
+    let of_block = || {
+        let pass = stage().with_attention(policy(1.0));
+        pass.with_layer_attention(BLOCK, policy(2.0))
+    };
+    assert_eq!(bias_at(replaced(), of_block()), Some(2.0));
+    assert_eq!(bias_at(inserted(), of_block()), Some(1.0));
+    // One of the layer's own address comes before both.
+    let of_layer = || of_block().with_layer_attention(added(0), policy(3.0));
+    for place in [replaced(), inserted()] {
+        assert_eq!(bias_at(place, of_layer()), Some(3.0));
+    }
 }
 
 /// Layers of an encoder and a decoder each see the tokens of their own stack.
 #[test]
 fn layers_see_the_tokens_of_their_stack() {
     let tokens = CallTokens {
-        encoder: Some(TokenMask::new(valid([[true, false, false]]))),
-        decoder: Some(TokenMask::new(valid([[false, true]]))),
+        encoder: text(Some(valid([[true, false, false]]))),
+        decoder: text(Some(valid([[false, true]]))),
     };
     let encoder = Layer::encoder(0);
     let seen = Rc::new(RefCell::new(Vec::new()));
@@ -556,8 +714,8 @@ fn points_of_an_encoder_layer_follow_the_encoder_text() {
         },
     );
     let tokens = CallTokens {
-        encoder: Some(TokenMask::new(valid([[true, false]]))),
-        decoder: Some(TokenMask::new(valid([[false, true, true]]))),
+        encoder: text(Some(valid([[true, false]]))),
+        decoder: text(Some(valid([[false, true, true]]))),
     };
     let mut hooks = Hooks::new();
     let seen = hooks.capture(pattern);

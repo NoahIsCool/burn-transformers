@@ -462,7 +462,7 @@ impl<B: Backend> ExecutionContext<B> {
 }
 
 /// Returns the most recently registered policy for `layer`, if any.
-fn latest_override<B: Backend>(
+pub(crate) fn latest_override<B: Backend>(
     overrides: &[(Layer, AttentionPolicy<B>)],
     layer: Layer,
 ) -> Option<AttentionPolicy<B>> {
