@@ -16,12 +16,14 @@
 //! and beyond its context (including a partial rotary width), YaRN defaults,
 //! betas with an explicit `attention_factor`, the `mscale` ratio, untruncated
 //! partial YaRN, DeepSeek-V2-Lite under both mscale conventions (with the
-//! softmax correction, including a linear `deepseek_v3` case), LongRoPE
-//! short/long tables (nested and Phi-3 top-level original context), Phi-3
-//! top-level partial RoPE, Llama 3 bands, the pinned Qwen3.5-0.8B and
-//! Qwen3-30B-A3B fixtures, the tiny goldens `llama3`, `gemma3-text` (both
-//! layer types), and `gpt-oss` (YaRN, `truncate: false`), and Gemma-4-style
-//! per-layer proportional RoPE.
+//! softmax correction, including a linear `deepseek_v3` case), YaRN with equal
+//! betas (the setting of Kimi K2, whose ramp is one index wide, two empty
+//! ramps, and one that ends before the first pair), LongRoPE short/long
+//! tables (nested and Phi-3 top-level original context), Phi-3 top-level
+//! partial RoPE, Llama 3 bands, the pinned Qwen3.5-0.8B and Qwen3-30B-A3B
+//! fixtures, the tiny goldens `llama3`, `gemma3-text` (both layer types), and
+//! `gpt-oss` (YaRN, `truncate: false`), and Gemma-4-style per-layer
+//! proportional RoPE.
 //!
 //! References: Transformers 5.2.0 with torch 2.10.0 (the local install), each
 //! case through a real config class so Transformers' own standardization and
@@ -220,6 +222,23 @@
 //! record("deepseek_v3_linear_softmax_correction", "5.2 DeepseekV3RotaryEmbedding and DeepseekV3Attention", p,
 //!        ctx(8, 4096, softmax_mscale="mscale_all_dim_squared"), 1, e.inv_freq, e.attention_scaling,
 //!        softmax_scale_multiplier=softmax_multiplier(p, 4096))
+//!
+//! # Equal betas. Kimi K2's setting gives a ramp that is one index wide. The two empty ramps come from
+//! # clamping and from fractional bounds, and the last ramp ends before the first pair.
+//! p = {"type": "yarn", "factor": 32.0, "beta_fast": 1.0, "beta_slow": 1.0, "mscale": 1.0, "mscale_all_dim": 1.0,
+//!      "original_max_position_embeddings": 4096}
+//! c = DeepseekV3Config(max_position_embeddings=131072, rope_scaling=copy.deepcopy(p), rope_theta=50000.0)
+//! e = DeepseekV3RotaryEmbedding(c)
+//! record("deepseek_v3_yarn_equal_betas", "5.2 DeepseekV3RotaryEmbedding and DeepseekV3Attention", p,
+//!        ctx(64, 131072, rope_theta=50000.0, softmax_mscale="mscale_all_dim_squared"), 1, e.inv_freq, e.attention_scaling,
+//!        softmax_scale_multiplier=softmax_multiplier(p, 131072))
+//! for name, overrides in [
+//!     ("llama_yarn_equal_betas_empty_ramp", {"beta_fast": 6.0, "beta_slow": 6.0}),
+//!     ("llama_yarn_equal_betas_untruncated", {"beta_fast": 1.0, "beta_slow": 1.0, "truncate": False}),
+//!     ("llama_yarn_ramp_before_the_first_pair", {"beta_fast": 32.0, "beta_slow": 32.0}),
+//! ]:
+//!     p = {"rope_type": "yarn", "factor": 4.0, "original_max_position_embeddings": 32, "rope_theta": 10000.0, **overrides}
+//!     from_init(name, p, llama(p), ctx(), 1)
 //!
 //! # LongRoPE: nested original/factor/attention, and Phi-3's top-level original.
 //! short = [1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0]

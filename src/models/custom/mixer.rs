@@ -238,7 +238,7 @@ impl<B: Backend> ModularMla<B> {
     ///
     /// Compressed KV width, query rank, and content/rotary/value head widths
     /// are independent of the residual width; `norm` supplies the latent RMS
-    /// epsilon.
+    /// epsilon unless the spec states one.
     pub(super) fn init(
         spec: &MlaSpec,
         hidden_size: usize,

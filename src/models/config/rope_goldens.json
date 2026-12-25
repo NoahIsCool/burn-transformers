@@ -548,6 +548,151 @@
    "softmax_scale_multiplier": 1.2964769927807063
   },
   {
+   "name": "deepseek_v3_yarn_equal_betas",
+   "reference": "5.2 DeepseekV3RotaryEmbedding and DeepseekV3Attention",
+   "rope_parameters": {
+    "type": "yarn",
+    "factor": 32.0,
+    "beta_fast": 1.0,
+    "beta_slow": 1.0,
+    "mscale": 1.0,
+    "mscale_all_dim": 1.0,
+    "original_max_position_embeddings": 4096
+   },
+   "layer_type": null,
+   "context": {
+    "head_dim": 64,
+    "max_position_embeddings": 131072,
+    "rope_theta": 50000.0,
+    "softmax_mscale": "mscale_all_dim_squared"
+   },
+   "evaluated_context": 1,
+   "inv_freq": [
+    1.0,
+    0.7131111025810242,
+    0.5085274577140808,
+    0.362636536359787,
+    0.2586001455783844,
+    0.18441061675548553,
+    0.13150526583194733,
+    0.0937778577208519,
+    0.06687403470277786,
+    0.04768861457705498,
+    0.034007277339696884,
+    0.024250967428088188,
+    0.01729363389313221,
+    0.012332281097769737,
+    0.008794286288321018,
+    0.006271303631365299,
+    0.004472136031836271,
+    0.0031891297549009323,
+    0.0022742038127034903,
+    0.0016217599622905254,
+    3.614046727307141e-05,
+    2.577216764620971e-05,
+    1.8378419554210268e-05,
+    1.3105854122841265e-05,
+    9.345930266135838e-06,
+    6.664686225121841e-06,
+    4.752661425300175e-06,
+    3.389175617485307e-06,
+    2.416858706055791e-06,
+    1.723488821880892e-06,
+    1.229038957717421e-06,
+    8.764412768869079e-07
+   ],
+   "attention_scaling": 1.0,
+   "softmax_scale_multiplier": 1.8132604340394958
+  },
+  {
+   "name": "llama_yarn_equal_betas_empty_ramp",
+   "reference": "5.2 ROPE_INIT_FUNCTIONS['yarn']",
+   "rope_parameters": {
+    "rope_type": "yarn",
+    "factor": 4.0,
+    "original_max_position_embeddings": 32,
+    "rope_theta": 10000.0,
+    "beta_fast": 6.0,
+    "beta_slow": 6.0
+   },
+   "layer_type": null,
+   "context": {
+    "head_dim": 16,
+    "max_position_embeddings": 128
+   },
+   "evaluated_context": 1,
+   "inv_freq": [
+    1.0,
+    0.07905694097280502,
+    0.02500000037252903,
+    0.007905694656074047,
+    0.0024999999441206455,
+    0.0007905694656074047,
+    0.0002500000118743628,
+    7.905694656074047e-05
+   ],
+   "attention_scaling": 1.138629436111989
+  },
+  {
+   "name": "llama_yarn_equal_betas_untruncated",
+   "reference": "5.2 ROPE_INIT_FUNCTIONS['yarn']",
+   "rope_parameters": {
+    "rope_type": "yarn",
+    "factor": 4.0,
+    "original_max_position_embeddings": 32,
+    "rope_theta": 10000.0,
+    "beta_fast": 1.0,
+    "beta_slow": 1.0,
+    "truncate": false
+   },
+   "layer_type": null,
+   "context": {
+    "head_dim": 16,
+    "max_position_embeddings": 128
+   },
+   "evaluated_context": 1,
+   "inv_freq": [
+    1.0,
+    0.3162277638912201,
+    0.02500000037252903,
+    0.007905694656074047,
+    0.0024999999441206455,
+    0.0007905694656074047,
+    0.0002500000118743628,
+    7.905694656074047e-05
+   ],
+   "attention_scaling": 1.138629436111989
+  },
+  {
+   "name": "llama_yarn_ramp_before_the_first_pair",
+   "reference": "5.2 ROPE_INIT_FUNCTIONS['yarn']",
+   "rope_parameters": {
+    "rope_type": "yarn",
+    "factor": 4.0,
+    "original_max_position_embeddings": 32,
+    "rope_theta": 10000.0,
+    "beta_fast": 32.0,
+    "beta_slow": 32.0
+   },
+   "layer_type": null,
+   "context": {
+    "head_dim": 16,
+    "max_position_embeddings": 128
+   },
+   "evaluated_context": 1,
+   "inv_freq": [
+    1.0,
+    0.3162277638912201,
+    0.10000000149011612,
+    0.03162277862429619,
+    0.009999999776482582,
+    0.003162277862429619,
+    0.0010000000474974513,
+    0.0003162277862429619
+   ],
+   "attention_scaling": 1.138629436111989
+  },
+  {
    "name": "llama_longrope_short_table",
    "reference": "5.2 ROPE_INIT_FUNCTIONS['longrope']",
    "rope_parameters": {

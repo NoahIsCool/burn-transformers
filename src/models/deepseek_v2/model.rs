@@ -52,14 +52,14 @@ use crate::{
 };
 
 use super::{
-    DeepseekV2Config,
+    DeepseekV2Config, V3, magnitudes_agree,
     mla::{
         MlaMixOutput, MlaProjection, MultiLatentAttention, MultiLatentAttentionConfig,
         PositionalVisibility,
     },
 };
 use crate::models::{
-    config::{PartialRotary, RopeContext, SoftmaxMscale, YarnMscaleConvention},
+    config::{PartialRotary, RopeContext, RopeType, SoftmaxMscale, YarnMscaleConvention},
     shared::{InputContract, InputNames, select_hidden, validate_input},
 };
 
@@ -77,12 +77,22 @@ pub use moe::DeepseekV2Moe;
 
 use moe::{ROUTER_DTYPE, router_diagnostics};
 
-/// Tensor names reported by DeepSeek-V2 input errors.
-const INPUT_NAMES: InputNames<'static> = InputNames {
-    token_ids: "deepseek_v2.input_ids",
-    token_mask: "deepseek_v2.token_mask",
-    position_ids: "deepseek_v2.position_ids",
-};
+/// Returns the tensor names of the model's own generation for errors about an input.
+fn input_names(config: &DeepseekV2Config) -> InputNames<'static> {
+    if config.family() == V3 {
+        InputNames {
+            token_ids: "deepseek_v3.input_ids",
+            token_mask: "deepseek_v3.token_mask",
+            position_ids: "deepseek_v3.position_ids",
+        }
+    } else {
+        InputNames {
+            token_ids: "deepseek_v2.input_ids",
+            token_mask: "deepseek_v2.token_mask",
+            position_ids: "deepseek_v2.position_ids",
+        }
+    }
+}
 
 /// Owner named when a stateless tensor is on another device than the weights.
 const PARAMETERS: &str = "DeepSeek model parameters";
@@ -112,13 +122,24 @@ fn rope_context(config: &DeepseekV2Config) -> RopeContext {
 /// `m = 1`. Configuration validation runs this translation too, so a
 /// validated configuration always translates.
 ///
+/// DeepSeek's code has no `attention_factor`. Beside `mscale` or
+/// `mscale_all_dim` the translator refuses this key, because nothing reads it.
+/// A value that only repeats the amplitude of those keys is therefore dropped
+/// first.
+///
 /// # Errors
 ///
 /// Returns the translator's contextual configuration errors at
-/// `deepseek_v2.rope.<field>`.
+/// `<model_type>.rope.<field>`.
 pub(crate) fn rope_and_softmax_scale(config: &DeepseekV2Config) -> Result<(RopeConfig, f64)> {
     let context = rope_context(config);
-    let parameters = config.rope_scaling.clone().unwrap_or_default();
+    let mut parameters = config.rope_scaling.clone().unwrap_or_default();
+    if parameters.rope_type == RopeType::Yarn
+        && (parameters.mscale.is_some() || parameters.mscale_all_dim.is_some())
+        && magnitudes_agree(&parameters)
+    {
+        parameters.attention_factor = None;
+    }
     let rope = parameters.to_rope_config(&context)?;
     let scale = (config.qk_head_dim() as f64).sqrt().recip()
         * parameters.softmax_scale_multiplier(&context)?;
@@ -151,7 +172,7 @@ struct CustomConnectivity<B: Backend> {
     bias: Option<Tensor<B, 4>>,
 }
 
-/// One DeepSeek-V2 decoder layer.
+/// One DeepSeek decoder layer.
 #[derive(Module, Debug)]
 pub struct DeepseekV2DecoderLayer<B: Backend> {
     /// Multi-head latent self-attention.
@@ -352,7 +373,7 @@ impl<B: Backend> DeepseekV2DecoderLayer<B> {
             ),
             _ => {
                 return Err(Error::Checkpoint(
-                    "DeepSeek-V2 layer has an invalid dense/MoE topology".into(),
+                    "DeepSeek layer has an invalid dense/MoE topology".into(),
                 ));
             }
         };
@@ -432,16 +453,6 @@ impl<B: Backend> DeepseekV2Model<B> {
     /// Initializes a full-precision graph from a validated local configuration.
     pub fn init(config: DeepseekV2Config, device: &B::Device) -> Result<Self> {
         ArchitectureConfig::validate(&config)?;
-        if !config.use_mla {
-            return Err(Error::BackendCapability(
-                "the DeepSeek-V2 v1 slice supports MLA checkpoints only".into(),
-            ));
-        }
-        if config.attention_dropout != 0.0 {
-            return Err(Error::BackendCapability(
-                "DeepSeek-V2 inference requires the released zero attention dropout".into(),
-            ));
-        }
         let (rope, softmax_scale) = rope_and_softmax_scale(&config)?;
         let layers = (0..config.num_hidden_layers)
             .map(|index| DeepseekV2DecoderLayer::init(&config, index, softmax_scale, device))
@@ -481,14 +492,15 @@ impl<B: Backend> DeepseekV2Model<B> {
         &self,
         input: &CausalLmInput<B>,
     ) -> Result<(Tensor<B, 2, Int>, usize)> {
+        let names = input_names(&self.config);
         let validated = validate_input(
             input,
             &self.embed_tokens.weight.lazy_device(),
-            &InputContract::new(INPUT_NAMES, PARAMETERS, self.config.vocab_size)
+            &InputContract::new(names, PARAMETERS, self.config.vocab_size)
                 .with_position_limit(self.config.max_position_embeddings),
         )?;
         Ok((
-            validated.require_positions(INPUT_NAMES.position_ids)?,
+            validated.require_positions(names.position_ids)?,
             validated.evaluated_context,
         ))
     }
@@ -598,7 +610,7 @@ struct BackboneOutput<B: Backend> {
     routers: Vec<RouterDiagnostics<B>>,
 }
 
-/// Decoder-only DeepSeek-V2 language model.
+/// Decoder-only DeepSeek-V2 or DeepSeek-V3 language model.
 #[derive(Module, Debug)]
 pub struct DeepseekV2ForCausalLm<B: Backend> {
     /// DeepSeek transformer backbone.

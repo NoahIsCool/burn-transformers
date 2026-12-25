@@ -1,12 +1,14 @@
-//! Dependency-free DeepSeek-V2 schedule, routing, and latent-cache arithmetic, verified in place by Verus.
+//! Dependency-free DeepSeek-V2 and V3 schedule, routing, and latent-cache arithmetic, verified in place by Verus.
 //!
 //! # Sparse schedule
 //!
-//! Layer `i` of a DeepSeek-V2 checkpoint owns routed experts exactly when
+//! Layer `i` of a DeepSeek-V2 or V3 checkpoint owns routed experts exactly when
 //! `moe_layer_freq != 0`, `i >= first_k_dense_replace`, and
-//! `i mod moe_layer_freq = 0` ([`sparse_layer`]); configuration validation
-//! requires that some layer qualifies ([`any_sparse_layer`]), and the size of
-//! the checkpoint contract depends on how many do ([`sparse_layer_count`]).
+//! `i mod moe_layer_freq = 0` ([`sparse_layer`]). Configuration validation
+//! checks the settings of the experts only if some layer qualifies
+//! ([`any_sparse_layer`]); otherwise the stack is dense. The size of the
+//! checkpoint contract depends on how many layers qualify
+//! ([`sparse_layer_count`]).
 //!
 //! # Group-limited routing
 //!

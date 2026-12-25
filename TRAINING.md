@@ -334,7 +334,7 @@ unweighted: multiply these by the checkpoint's coefficient before adding them
 to a training loss. DeepSeek's value follows its pinned reference and already
 includes `aux_loss_alpha`; its `seq_aux = false` form is now `1/top_k` of what
 earlier versions returned, which had reused the Qwen formula. Padding is
-excluded from every count and mean. The FP32 router projection of DeepSeek-V2
+excluded from every count and mean. The FP32 router projection of DeepSeek
 and Nemotron-H receives a gradient on every backward pass, including a pass
 over an auxiliary loss alone.
 

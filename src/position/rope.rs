@@ -182,7 +182,7 @@ impl DynamicNtkScaling {
 ///
 /// YaRN interpolates low-frequency dimensions and extrapolates high-frequency
 /// dimensions. `beta_fast` and `beta_slow` specify the rotation-count bounds of
-/// the linear transition, with `beta_fast > beta_slow > 0`. Despite its
+/// the linear transition, with `beta_fast >= beta_slow > 0`. Despite its
 /// checkpoint-compatible name, `attention_factor` is the amplitude multiplier
 /// applied to the computed cosine and sine tables—not directly to logits. If a
 /// model specifies `mscale`/`mscale_all_dim`, its config adapter must resolve
@@ -194,6 +194,12 @@ impl DynamicNtkScaling {
 /// (the reference default) `low` is floored and `high` ceiled; then
 /// `low = max(low, 0)` and `high = min(high, d - 1)`. The upper clamp uses the
 /// full rotary width `d`, not `d/2`, exactly as the reference does.
+///
+/// Equal bounds, as in the files of Kimi K2, give both ends the same correction
+/// dimension. Truncation then usually leaves a ramp that is one index wide. If
+/// `low = high`, the reference moves `high` up by `0.001`, and so does this
+/// crate: every index up to `low` keeps its frequency, and every later index is
+/// interpolated.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct YarnConfig {
@@ -205,7 +211,7 @@ pub struct YarnConfig {
     attention_factor: f64,
     /// Upper positive rotation-count boundary for the frequency transition.
     beta_fast: f64,
-    /// Lower positive rotation-count boundary, strictly below `beta_fast`.
+    /// Lower positive rotation-count boundary, at most `beta_fast`.
     beta_slow: f64,
     /// Whether correction dimensions are rounded outward to integers (`floor`/`ceil`).
     truncate: bool,
@@ -268,11 +274,11 @@ impl YarnConfig {
     /// # Errors
     ///
     /// Returns an error unless both values are finite and positive and
-    /// `beta_fast` is strictly greater than `beta_slow`.
+    /// `beta_fast` is at least `beta_slow`.
     pub fn with_betas(mut self, beta_fast: f64, beta_slow: f64) -> Result<Self, RopeConfigError> {
         validate_yarn_beta("beta_fast", beta_fast)?;
         validate_yarn_beta("beta_slow", beta_slow)?;
-        if beta_fast <= beta_slow {
+        if beta_fast < beta_slow {
             return Err(RopeConfigError::InvalidYarnBetaOrder {
                 beta_fast,
                 beta_slow,
@@ -1018,7 +1024,7 @@ pub enum RopeConfigError {
         /// Invalid bound value.
         value: f64,
     },
-    /// YaRN's fast bound must be strictly greater than its slow bound.
+    /// YaRN's fast bound must not be below its slow bound.
     InvalidYarnBetaOrder {
         /// Invalid fast bound.
         beta_fast: f64,
@@ -1147,7 +1153,7 @@ impl fmt::Display for RopeConfigError {
                 beta_slow,
             } => write!(
                 formatter,
-                "YaRN beta_fast ({beta_fast}) must be greater than beta_slow ({beta_slow})"
+                "YaRN beta_fast ({beta_fast}) must be at least beta_slow ({beta_slow})"
             ),
             Self::InvalidLlama3FrequencyFactors {
                 low_freq_factor,
