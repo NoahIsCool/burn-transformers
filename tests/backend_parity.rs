@@ -72,7 +72,7 @@
 //! ordinary test: the backend shares the GPU backends' reshape, so it checks
 //! `layout::insert_axis` without a GPU (it fails when that is replaced by
 //! Burn's `unsqueeze_dim`). The family cases
-//! are ignored for their run time, and two of them for a CubeCL CPU copy
+//! are ignored for their run time, and three cases for a CubeCL CPU copy
 //! defect of Burn 0.21; the module documents both and the command that runs
 //! every passing case:
 //!
@@ -143,8 +143,8 @@
 //! `1.2e-6` (Muse Glimmer, scale `0.19`). The kernels of the gated delta rule
 //! deviate by at most `1.2e-7`, and those of Mamba-2 by at most `3.0e-7`.
 //!
-//! The figures for CUDA and for the families on the CubeCL CPU backend are from
-//! runs with only the first cached run and without the Mamba-2 kernels.
+//! The figures for CUDA are from runs with only the first cached run and without
+//! the Mamba-2 kernels.
 //!
 //! On CUDA (Burn 0.21.0, driver 610.57.04) an L40S probes as a TF32 device and
 //! passes [`TF32_BOUND`]: the largest absolute deviation is `9.9e-3` for Gemma
@@ -155,13 +155,13 @@
 //! `acceptance/measurements/cuda-l40s-20261224/`.
 //!
 //! On the CubeCL CPU backend (the same machine, debug build), every case but
-//! the two the `cpu` module ignores for an upstream defect passes
-//! [`F32_BOUND`]: the largest absolute deviations are `6.7e-6` for SmolLM3
-//! and Gemma 3 text (scales `37.5` and `37.9`), `5.7e-6` for Gemma 2 and the
-//! tied Llama, `1.0e-6` for OLMo 2, `9.5e-7` for T5, and at most `4.8e-7` for
-//! every other family and attention mode; the largest relative deviation is
-//! `9.2e-7` (OLMo 2, scale `1.12`), and the gated delta rule's kernels deviate
-//! by at most `6e-8`.
+//! the three the `cpu` module ignores for an upstream defect passes
+//! [`F32_BOUND`]: the largest absolute deviations are `7.6e-6` for SmolLM3
+//! (scale `37.5`), `6.7e-6` for Gemma 2 and Gemma 3 text (scales `25.6` and
+//! `37.9`), `5.7e-6` for the tied Llama, `1.1e-6` for OLMo 2, `9.5e-7` for T5,
+//! and at most `4.8e-7` for every other family and attention mode; the largest
+//! relative deviation is `9.9e-7` (OLMo 2, scale `1.12`), and the gated delta
+//! rule's kernels deviate by at most `6e-8`.
 
 #![cfg(feature = "flex")]
 
@@ -2965,11 +2965,12 @@ mod cpu {
     //! the `cpu` feature builds, `cargo test --features cpu` runs it (60 to
     //! 80 s in a debug build on the machine below). The family cases are
     //! ignored for their run time: the backend compiles every kernel shape
-    //! with LLVM when it is first launched, and on an Apple M3 Max (debug
-    //! build, one test thread, other jobs running) the passing cases took
-    //! 405 to 420 s over two runs, 277 to 290 s of it the four hybrid
-    //! families (then one test, now one per family), and the CubeCL CPU modules of the three tiny-golden suites
-    //! another 73 s, far beyond a two-minute budget for ordinary tests.
+    //! with LLVM when it is first launched. With one cached run per model
+    //! instead of today's three, the passing cases took 405 to 420 s on an
+    //! Apple M3 Max (debug build, one test thread, other jobs running), 277 to
+    //! 290 s of it the four hybrid families, and the CubeCL CPU modules of the
+    //! three tiny-golden suites another 73 s, far beyond a two-minute budget
+    //! for ordinary tests.
     //! Parallel test threads gave no speed-up (441 s for the parity cases),
     //! since every test's CubeCL CPU runtime occupies all cores, and a release
     //! build saved little (313 s on parallel threads). Run every passing case,

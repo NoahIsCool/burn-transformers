@@ -166,8 +166,9 @@ that make this function necessary, and two router unit tests check the top-k on
 CubeCL's reduction. The family
 and golden cases are ignored because they take minutes (the backend compiles
 every kernel shape with LLVM at first launch: on the Apple M3 Max, debug, one
-test thread, the parity cases took 405 to 420 s over two runs, the golden
-modules 73 s, and the delta-rule guard alone about 70 s). CI's `cpu-parity`
+test thread, the parity cases took 405 to 420 s with one cached run per model
+instead of today's three, the golden modules 73 s, and the delta-rule guard
+alone about 70 s). CI's `cpu-parity`
 job runs every passing case on `ubuntu-latest`, apart from the ordinary test
 job so that this build and run cannot time out or fill the disk of the other
 Linux tests; it builds (`--no-run`) and runs in separate steps, each test in
