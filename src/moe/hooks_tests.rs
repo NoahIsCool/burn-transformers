@@ -3,12 +3,12 @@
 //! Expected values come from the host oracle of [`super::super::host`]. Whole models are
 //! checked by `crate::models::shared::expert_conformance`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use burn::{
     backend::Flex,
     module::Param,
-    tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend},
+    tensor::{Bool, DType, IndexingUpdateOp, Int, Tensor, TensorData, backend::Backend},
 };
 use proptest::prelude::*;
 
@@ -17,7 +17,9 @@ use crate::{
     architecture::Activation,
     feed_forward::{ClampedSwiGlu, DenseFeedForwardConfig},
     intervention::Axis,
-    models::shared::test_support::{deterministic_parameters, floats, mask_from_rows},
+    models::shared::test_support::{
+        deterministic_parameters, floats, halve_token, mask_from_rows, max_gap,
+    },
     moe::{
         RoutedExpertPrecision, RoutedWeightingPrecision, SparseMoe, SparseMoeConfig,
         dispatch_routed_experts_in_blocks,
@@ -599,6 +601,109 @@ fn neurons_need_experts_of_one_width() {
     );
 }
 
+/// The tokens of a pass, named by their columns.
+struct Packed {
+    /// Rows and columns of the pass.
+    shape: [usize; 2],
+    /// Number of every column that holds a token, counted text by text.
+    tokens: Tensor<TestBackend, 1, Int>,
+    /// How often rows moved to their columns, and back.
+    moves: [Cell<usize>; 2],
+}
+
+impl Packed {
+    /// Names the columns that `valid` marks.
+    fn new(valid: &[Vec<bool>]) -> Self {
+        let columns = valid.concat().into_iter().enumerate();
+        let tokens = columns.filter_map(|(column, valid)| valid.then_some(column as i32));
+        let tokens = tokens.collect::<Vec<_>>();
+        let data = TensorData::new(tokens.clone(), [tokens.len()]);
+        Self {
+            shape: [valid.len(), valid[0].len()],
+            tokens: Tensor::from_data(data, &Default::default()),
+            moves: Default::default(),
+        }
+    }
+
+    /// Takes the numbers of moves since the last call, to the columns and back.
+    fn moves(&self) -> [usize; 2] {
+        self.moves.each_ref().map(Cell::take)
+    }
+}
+
+impl PackedTokens<TestBackend> for Packed {
+    /// Returns the shape of the pass.
+    fn columns(&self) -> [usize; 2] {
+        self.shape
+    }
+
+    /// Adds the rows to zeros at their columns, and counts the move.
+    fn to_columns(&self, rows: Tensor<TestBackend, 2>) -> Result<Tensor<TestBackend, 3>> {
+        self.moves[0].set(self.moves[0].get() + 1);
+        let ([batch, tokens], [_, channels]) = (self.shape, rows.dims());
+        let place = (&rows.device(), rows.dtype());
+        let columns = Tensor::<TestBackend, 2>::zeros([batch * tokens, channels], place);
+        let columns = columns.select_assign(0, self.tokens.clone(), rows, IndexingUpdateOp::Add);
+        Ok(columns.reshape([batch, tokens, channels]))
+    }
+
+    /// Reads the columns that hold tokens, and counts the move.
+    fn to_rows(&self, columns: Tensor<TestBackend, 3>) -> Result<Tensor<TestBackend, 2>> {
+        self.moves[1].set(self.moves[1].get() + 1);
+        let [batch, tokens, channels] = columns.dims();
+        let columns = columns.reshape([batch * tokens, channels]);
+        Ok(columns.select(0, self.tokens.clone()))
+    }
+}
+
+/// Runs a sparse network like [`run`], but gives it no padding.
+///
+/// The network itself moves its input once and its output once.
+fn run_packed(
+    moe: &SparseMoe<TestBackend>,
+    input: &Tensor<TestBackend, 3>,
+    tokens: &Packed,
+    hooks: &mut Hooks<'_, TestBackend>,
+) -> Result<Tensor<TestBackend, 3>> {
+    let mut points = vec![LAYER.mlp_input().info()];
+    points.extend(moe.activation_points(LAYER));
+    points.push(LAYER.mlp_output().info());
+    hooks.run(points, |hooks| {
+        let input = hooks.apply(LAYER.mlp_input(), input.clone())?;
+        let rows = tokens.to_rows(input)?.unsqueeze::<3>();
+        let mut sparse = MoeHooks::packed(hooks, LAYER, tokens);
+        let output = moe.forward_with_unit(rows, None, Some(&mut sparse))?;
+        let output = tokens.to_columns(output.hidden_state.squeeze_dim(0))?;
+        hooks.apply(LAYER.mlp_output(), output)
+    })
+}
+
+/// Packed tokens move only for a point that something needs, and back only after an edit.
+#[test]
+fn packed_tokens_stay_where_nobody_looks() {
+    let moe = sparse(&SparseMoeConfig::new(6, 7, 5, 2), 48);
+    let input = states::<TestBackend>([2, 3, 6]);
+    let packed = Packed::new(&[vec![true, true, false], vec![true, false, false]]);
+    let moves = |register: &dyn Fn(&mut Hooks<'_, TestBackend>)| {
+        let mut hooks = Hooks::new();
+        register(&mut hooks);
+        run_packed(&moe, &input, &packed, &mut hooks).unwrap();
+        packed.moves()
+    };
+    let captured = |point: PointInfo| {
+        moves(&|hooks| {
+            let _values = hooks.capture_dynamic(point.clone());
+        })
+    };
+    let (scores, outputs) = (LAYER.router_logits(), LAYER.expert_outputs());
+    assert_eq!(moves(&|_| {}), [1, 1]);
+    assert_eq!(captured(LAYER.mlp_input().info()), [1, 1]);
+    assert_eq!(captured(scores.info()), [2, 1]);
+    assert_eq!(moves(&|hooks| hooks.edit(&scores, |x| x)), [2, 2]);
+    assert_eq!(captured(outputs.info()), [2, 1]);
+    assert_eq!(moves(&|hooks| hooks.edit(&outputs, |x| x)), [2, 2]);
+}
+
 /// Gradients at neurons and outputs are what edits along them do, zero at padding.
 #[cfg(feature = "autodiff")]
 #[test]
@@ -695,6 +800,52 @@ proptest! {
         let oracle = SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(slots, true));
         let values = capture(&moe, None, &input, Some(&mask), &oracle);
         oracle.assert_matches(&values, &case.valid, TOLERANCE);
+    }
+
+    /// A layer that is given only tokens shows them as one that is given every column does,
+    /// and zero at padding. An edit has the same effect on both.
+    #[test]
+    fn packed_tokens_equal_padded_ones(case in random_layers(), token in 0_usize..5) {
+        prop_assume!(case.valid.concat().contains(&true));
+        let (experts, slots, seed) = case.layer;
+        let mut config = SparseMoeConfig::new(4, 3, experts, slots);
+        config.shared_experts = 1;
+        let moe = sparse::<TestBackend>(&config, seed);
+        let shape = [case.valid.len(), case.valid[0].len(), 4];
+        let states = case.states.iter().map(|&x| f32::from(x)).collect::<Vec<_>>();
+        let input = Tensor::from_data(TensorData::new(states, shape), &Default::default());
+        let packed = Packed::new(&case.valid);
+        let oracle = SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(slots, true));
+
+        let plain = run_packed(&moe, &input, &packed, &mut Hooks::new()).unwrap();
+        let mut hooks = Hooks::new();
+        let captures = oracle.capture(&mut hooks);
+        let output = run_packed(&moe, &input, &packed, &mut hooks).unwrap();
+        assert_eq!(output.into_data(), plain.into_data());
+        let values = captures.read(&hooks);
+        oracle.assert_matches(&values, &case.valid, TOLERANCE);
+        let routing = [&values.scores, &values.ids, &values.weights];
+        let experts = [&values.neurons, &values.outputs, &values.routed];
+        for (index, valid) in case.valid.concat().into_iter().enumerate() {
+            let place = [index / shape[1], index % shape[1]];
+            let mut hosts = routing.iter().chain(&experts);
+            let zero = hosts.all(|host| host.at(&place).iter().all(|&x| x == 0.0));
+            assert!(valid || zero, "padding at {place:?}");
+        }
+
+        let mask = mask_from_rows(&case.valid);
+        let token = token % shape[1];
+        let points = moe.activation_points(LAYER);
+        for point in points.iter().filter(|point| !point.is_read_only()) {
+            let [mut alone, mut all] = [Hooks::new(), Hooks::new()];
+            halve_token(&mut alone, point, token);
+            halve_token(&mut all, point, token);
+            let alone = run_packed(&moe, &input, &packed, &mut alone).unwrap();
+            let all = run(&moe, None, &input, Some(&mask), &mut all).unwrap();
+            let [alone, all] = [alone, all].map(|output| floats(packed.to_rows(output).unwrap()));
+            let gap = max_gap(&alone, &all);
+            assert!(gap < 1e-5, "{}: {gap:e}", point.name);
+        }
     }
 
     /// Any routes, also an expert twice for one token, survive any split into blocks.
