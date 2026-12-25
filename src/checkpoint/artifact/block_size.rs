@@ -13,6 +13,11 @@
 //! blocks of 128 × 128, the size that Transformers' `FineGrainedFP8Config` assumes and that
 //! every FP8 checkpoint seen so far uses.
 //!
+//! The configuration of a multimodal model has that of its language model inside, as
+//! `text_config`. All published FP8 checkpoints of such models state the size at the top
+//! level. Transformers takes the settings from `text_config` when it loads only the language
+//! model, so a size is also accepted there. If both places state one, they must agree.
+//!
 //! The dtype of the stored tensors decides whether there is anything to decode, so the file
 //! is read only if some tensor is stored as `F8_E4M3`. A size that does not belong to the
 //! checkpoint shows when a load is planned, since the grid of every matrix must then have
@@ -46,6 +51,8 @@ const CONFIG_FILE: &str = "config.json";
 const CONFIG_KIND: &str = "model configuration";
 /// Path of the setting inside the file.
 const SETTING: &str = "quantization_config.weight_block_size";
+/// Path of the setting for the language model inside a multimodal model.
+const TEXT_SETTING: &str = "text_config.quantization_config.weight_block_size";
 /// Rows and columns of a block where no file states them.
 const DEFAULT_SIZE: [u64; 2] = [128, 128];
 /// Characters of a refused value that a diagnostic repeats.
@@ -54,7 +61,7 @@ const SHOWN_CHARACTERS: usize = 80;
 /// Size of the blocks that share one scale in the FP8 matrices of a checkpoint.
 ///
 /// A checkpoint has one size for all of its matrices, `weight_block_size` in the
-/// `quantization_config` of `config.json`.
+/// `quantization_config` of `config.json` or of its `text_config`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fp8BlockSize {
     /// Rows and columns of a block, or `None` if every matrix has a single scale.
@@ -68,10 +75,7 @@ pub struct Fp8BlockSize {
 impl fmt::Display for Fp8BlockSize {
     /// Names the size and its origin, as in "blocks of 128 x 128, stated by `config.json`".
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.size {
-            Some([rows, columns]) => write!(formatter, "blocks of {rows} x {columns}")?,
-            None => formatter.write_str("one scale for each matrix")?,
-        }
+        formatter.write_str(&describe(self.size))?;
         match &self.declared_in {
             Some(file) => write!(formatter, ", stated by `{file}`"),
             None => write!(
@@ -91,7 +95,7 @@ impl fmt::Display for Fp8BlockSize {
 ///
 /// The file must be a regular one that the checkpoint may use, at most 16 MiB long, and JSON
 /// without repeated settings. [`CheckpointError::InvalidJson`] names a setting that is
-/// neither `null` nor two positive integers.
+/// neither `null` nor two positive integers, and two settings that contradict each other.
 pub(super) fn fp8_block_size(
     root: &Path,
     artifact: &str,
@@ -136,6 +140,17 @@ fn find_config(root: &Path, file: &str) -> Result<Option<PathBuf>> {
 /// Serde refuses a repeated setting here, and skips every other one.
 #[derive(Debug, Deserialize)]
 struct RawConfig {
+    /// Quantization settings; `null` counts as absent.
+    #[serde(default)]
+    quantization_config: Option<Settings<RawQuantization>>,
+    /// Configuration of the language model, if the model is multimodal.
+    #[serde(default)]
+    text_config: Option<Settings<RawTextConfig>>,
+}
+
+/// The settings of a language model inside a multimodal model that concern FP8 matrices.
+#[derive(Debug, Deserialize)]
+struct RawTextConfig {
     /// Quantization settings; `null` counts as absent.
     #[serde(default)]
     quantization_config: Option<Settings<RawQuantization>>,
@@ -224,20 +239,37 @@ fn stated_size(path: &Path) -> Result<Option<Option<[u64; 2]>>> {
     let Settings(config): Settings<RawConfig> =
         serde_json::from_str(&normalize_positive_infinity(text))
             .map_err(|error| classify_json_error(CONFIG_KIND, path, error))?;
-    let Some(value) = config
-        .quantization_config
-        .and_then(|Settings(quantization)| quantization.weight_block_size)
-    else {
-        return Ok(None);
-    };
-    match block_size(&value) {
-        Some(size) => Ok(Some(size)),
-        None => {
+    let size = |setting: &str, quantization: Option<Settings<RawQuantization>>| {
+        let Some(value) = quantization.and_then(|Settings(stated)| stated.weight_block_size) else {
+            return Ok(None);
+        };
+        block_size(&value).map(Some).ok_or_else(|| {
             let shown: String = value.to_string().chars().take(SHOWN_CHARACTERS).collect();
-            Err(invalid(format!(
-                "`{SETTING}` must be null or two positive integers, found {shown}"
-            )))
-        }
+            invalid(format!(
+                "`{setting}` must be null or two positive integers, found {shown}"
+            ))
+        })
+    };
+    let whole = size(SETTING, config.quantization_config)?;
+    let text = config
+        .text_config
+        .and_then(|Settings(text)| text.quantization_config);
+    let text = size(TEXT_SETTING, text)?;
+    match (whole, text) {
+        (Some(whole), Some(text)) if whole != text => Err(invalid(format!(
+            "`{SETTING}` states {}, but `{TEXT_SETTING}` states {}",
+            describe(whole),
+            describe(text)
+        ))),
+        _ => Ok(whole.or(text)),
+    }
+}
+
+/// Describes a block size as a part of a sentence.
+fn describe(size: Option<[u64; 2]>) -> String {
+    match size {
+        Some([rows, columns]) => format!("blocks of {rows} x {columns}"),
+        None => "one scale for each matrix".into(),
     }
 }
 

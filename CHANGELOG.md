@@ -309,7 +309,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   (`CheckpointError::InvalidFp8Matrix`). A NaN code or an unusable scale fails
   when it is read, and the error says where it is. New fields describe the
   format: `CheckpointManifest::fp8_block_size` (`Fp8BlockSize`, from
-  `quantization_config.weight_block_size`), `PlannedSource::fp8` (`PlannedFp8`),
+  `quantization_config.weight_block_size`, which may be in `text_config`),
+  `PlannedSource::fp8` (`PlannedFp8`),
   and `LoadReport::fp8` (`Fp8Record`). The index may declare two bytes per
   element, as DeepSeek's does, and four published indexes of Qwen3 with a wrong
   total size are recognized by their digests. Llama-family, Gemma, and gpt-oss

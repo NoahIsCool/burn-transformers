@@ -82,9 +82,13 @@ fn absent_settings_mean_the_usual_size() {
         r#"{"quantization_config":null}"#,
         r#"{"quantization_config":{}}"#,
         r#"{"quantization_config":{"quant_method":"fp8"}}"#,
+        r#"{"text_config":null}"#,
+        r#"{"text_config":{"quantization_config":null}}"#,
+        r#"{"text_config":{"quantization_config":{"quant_method":"fp8"}}}"#,
         // The setting counts only where Transformers reads it.
         r#"{"weight_block_size":[2,2]}"#,
-        r#"{"text_config":{"quantization_config":{"weight_block_size":[2,2]}}}"#,
+        r#"{"text_config":{"weight_block_size":[2,2]}}"#,
+        r#"{"vision_config":{"quantization_config":{"weight_block_size":[2,2]}}}"#,
         // Another setting may be repeated or use the literal that is not JSON.
         r#"{"time_step_limit":[0.0,Infinity],"a":1,"a":2}"#,
     ] {
@@ -97,6 +101,68 @@ fn absent_settings_mean_the_usual_size() {
         &inventory(TensorDType::F8_E4M3),
     );
     assert_eq!(found.unwrap(), Some(usual));
+}
+
+/// A configuration whose `text_config` states `text`, and that may state `whole` itself.
+fn nested(whole: Option<&str>, text: &str) -> String {
+    let text = stating(text);
+    match whole {
+        Some(whole) => format!(r#"{{"text_config":{text},{}"#, &stating(whole)[1..]),
+        None => format!(r#"{{"text_config":{text}}}"#),
+    }
+}
+
+/// The language model of a multimodal model can state the size, too.
+#[test]
+fn text_configurations_state_the_size_as_well() {
+    for (whole, text, size) in [
+        (None, "[64,32]", Some([64, 32])),
+        (None, "null", None),
+        (Some("[64,32]"), "[64,32]", Some([64, 32])),
+        (Some("null"), "null", None),
+    ] {
+        let config = nested(whole, text);
+        assert_eq!(
+            read_config(&config).unwrap(),
+            Fp8BlockSize {
+                size,
+                declared_in: Some("config.json".into()),
+            },
+            "{config}"
+        );
+    }
+    // Settings at the top level that do not mention the size leave it to the language model.
+    let config = r#"{"quantization_config":{"quant_method":"fp8"},"text_config":
+        {"quantization_config":{"weight_block_size":[2,3]}}}"#;
+    assert_eq!(read_config(config).unwrap().size, Some([2, 3]));
+}
+
+/// Two places that contradict each other are refused, whichever is right.
+#[test]
+fn contradicting_sizes_are_refused() {
+    for (whole, text, message) in [
+        (
+            "[128,128]",
+            "[128,64]",
+            "`quantization_config.weight_block_size` states blocks of 128 x 128, but \
+             `text_config.quantization_config.weight_block_size` states blocks of 128 x 64",
+        ),
+        (
+            "null",
+            "[2,2]",
+            "`quantization_config.weight_block_size` states one scale for each matrix, but \
+             `text_config.quantization_config.weight_block_size` states blocks of 2 x 2",
+        ),
+        (
+            "[2,2]",
+            "null",
+            "`quantization_config.weight_block_size` states blocks of 2 x 2, but \
+             `text_config.quantization_config.weight_block_size` states one scale for each matrix",
+        ),
+    ] {
+        let error = read_config(&nested(Some(whole), text)).unwrap_err();
+        assert!(error.to_string().ends_with(message), "{error}");
+    }
 }
 
 /// Every other value is an error that names the setting, the file, and the value.
@@ -138,6 +204,13 @@ fn malformed_sizes_are_refused_by_name() {
             "{value}: {message}"
         );
     }
+    // The setting inside `text_config` obeys the same rules, whatever the other one says.
+    for whole in [None, Some("[2,2]")] {
+        let error = read_config(&nested(whole, "[2]")).unwrap_err().to_string();
+        let message = "`text_config.quantization_config.weight_block_size` must be null or two \
+                       positive integers, found [2]";
+        assert!(error.ends_with(message), "{error}");
+    }
     // A long value is cut, also between characters of several bytes.
     let long = format!("\"{}\"", "ä".repeat(10_000));
     let message = read_config(&stating(&long)).unwrap_err().to_string();
@@ -160,6 +233,11 @@ fn malformed_configurations_are_refused() {
             "invalid type: sequence",
         ),
         (r#"{"quantization_config":"fp8"}"#, "invalid type"),
+        (r#"{"text_config":[]}"#, "invalid type: sequence"),
+        (
+            r#"{"text_config":{"quantization_config":[[128,128]]}}"#,
+            "invalid type: sequence",
+        ),
         (r#"{"quantization_config":{}"#, "EOF while parsing"),
         (r#"{} {}"#, "trailing characters"),
     ] {
@@ -177,6 +255,11 @@ fn malformed_configurations_are_refused() {
         (
             r#"{"quantization_config":{"weight_block_size":null,"weight_block_size":[2,2]}}"#,
             "weight_block_size",
+        ),
+        (r#"{"text_config":{},"text_config":{}}"#, "text_config"),
+        (
+            r#"{"text_config":{"quantization_config":{},"quantization_config":{}}}"#,
+            "quantization_config",
         ),
     ] {
         let error = read_config(config).unwrap_err();

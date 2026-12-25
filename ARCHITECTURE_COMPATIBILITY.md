@@ -203,7 +203,8 @@ A matrix in `F8_E4M3` with one scale for each block is decoded while it is
 read, so a family receives it as if the checkpoint stored it in BF16. The
 loader pairs it with its scales, `<matrix>_scale_inv` or `<stem>.scale`, also
 across files. It takes the block size from
-`quantization_config.weight_block_size`. No family's mapping has a rule for the
+`quantization_config.weight_block_size` of `config.json` or of the language
+model's settings in it (`text_config`). No family's mapping has a rule for the
 format, and a test loads every registered family from FP8 matrices.
 
 The decoded values are those of the BF16 copy that DeepSeek's converter

@@ -42,9 +42,10 @@
 //! [packed weights](quantization):
 //!
 //! - Discovery reads the block size from
-//!   `quantization_config.weight_block_size` of `config.json`
-//!   ([`CheckpointManifest::fp8_block_size`]). It also accepts an index whose
-//!   declared total counts two bytes for every element, as published ones do.
+//!   `quantization_config.weight_block_size` of `config.json` or of its
+//!   `text_config` ([`CheckpointManifest::fp8_block_size`]). It also accepts an
+//!   index whose declared total counts two bytes for every element, as published
+//!   ones do.
 //! - Planning finds the scales of every matrix that a mapping names, as
 //!   `<name>_scale_inv` or, for `<stem>.weight`, as `<stem>.scale`, and consumes
 //!   them with it ([`PlannedSource::fp8`]). A mapping itself never names them.

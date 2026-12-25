@@ -12,6 +12,7 @@ use burn::{
     backend::Flex,
     tensor::{Int, Tensor},
 };
+use serde_json::json;
 
 use super::*;
 use crate::{
@@ -153,6 +154,36 @@ fn every_causal_family_loads_fp8_matrices() {
         .iter()
         .map(|family| family.model_type());
     assert_eq!(loaded, registered.collect(), "every registered family");
+}
+
+/// The language model of a multimodal checkpoint is loaded with the settings in its own part of
+/// the configuration.
+#[test]
+fn language_models_of_multimodal_checkpoints_load_fp8_matrices() {
+    let device = Default::default();
+    let models = tiny_auto_causal_models(&device);
+    let config = models.iter().find_map(|(_, tiny)| match tiny.config() {
+        AutoCausalConfigRef::Qwen3_5(config) => Some(config),
+        _ => None,
+    });
+    let config = config.unwrap();
+    let options = Qwen3_5CheckpointOptions {
+        source: Qwen3_5CheckpointSource::Multimodal,
+        include_mtp: false,
+    };
+    let (text, tensors) = case!(config, config.checkpoint_contract(options));
+    assert!(
+        tensors
+            .iter()
+            .any(|(name, _)| name.starts_with("model.language_model."))
+    );
+    let config = json!({"model_type": "qwen3_5", "text_config": text});
+    assert_loads_fp8(&config, &tensors, |root, options| {
+        let loaded =
+            AutoCausalLm::<TestBackend>::load_local(root, &automatic(options), &device).unwrap();
+        let report = loaded.load_report().clone();
+        (loaded.into_model(), report)
+    });
 }
 
 /// The encoder-decoder family, whose matrices are transposed, loads them as well.

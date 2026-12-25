@@ -122,7 +122,12 @@ pub(crate) fn assert_loads_fp8<B: Backend, M: Module<B>>(
     }
     let config = serde_json::to_value(config).unwrap();
     let mut stated = config.clone();
-    stated["quantization_config"] = json!({"quant_method": "fp8", "weight_block_size": BLOCK});
+    // A multimodal model states the settings for its language model, which is what is loaded.
+    let model = match stated.get_mut("text_config") {
+        Some(text) => text,
+        None => &mut stated,
+    };
+    model["quantization_config"] = json!({"quant_method": "fp8", "weight_block_size": BLOCK});
     let fp8 = folder(&stated, fp8);
 
     let compare = |twin: TempDir, dtype_policy: DTypePolicy, dtype: DType| {
