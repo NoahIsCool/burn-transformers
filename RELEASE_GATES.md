@@ -397,8 +397,8 @@ holds the deviations of the official BF16 and F16 graphs with the adapter:
 ```sh
 python3 -I scripts/generate_lora_reference.py --half-precision --model-dir MODEL_DIR \
   --output BUNDLE_DIR --repository OWNER/NAME --revision COMMIT
-# TRANSFORMERS_LORA_DTYPE is f32 (default), bf16, or f16. On a CUDA GPU that uses TF32,
-# an F32 run also needs TRANSFORMERS_LORA_TOLERANCE=0.2.
+# TRANSFORMERS_LORA_DTYPE is f32 (default), bf16, or f16. An F32 run on a CUDA GPU that
+# uses TF32 also needs TRANSFORMERS_LORA_TOLERANCE, which the run below set to 0.2.
 TRANSFORMERS_LORA_DIR=MODEL_DIR TRANSFORMERS_LORA_REFERENCE_DIR=BUNDLE_DIR \
   TRANSFORMERS_LORA_DTYPE=f32 cargo test --release \
   --test lora_artifacts -- --ignored --nocapture --test-threads 1
@@ -419,7 +419,24 @@ Every compared greedy token matches; the other steps of the half-precision runs
 are ties, whose margin is too small for the allowed deviation to decide them. In
 F32 an Apple M3 Max deviates by at most `2.0e-4` (a debug build whose numeric
 crates were optimized) and matches the 32 tokens as well.
-No accelerator has run this gate yet.
+
+An RTX 3090 does not pass this gate (CUDA, 2026-12-25). Every greedy token that its
+runs compare matches, attached and merged, in all three dtypes: 25 of 32 steps in
+F32, and as many as on Flex in BF16 and F16. The logits leave their limits, some of
+them barely, and the test stops at the first prompt that does:
+
+| Dtype | Within the limits | First prompt beyond them |
+|---|---|---|
+| F32 with TF32 inputs | attached: at most `0.11` of `0.2` | merged, prompt 0: `0.2011` of `0.2` |
+| BF16 | none | attached, prompt 0: mean `0.2225` of `0.2224`, largest `1.18` of `1.51` |
+| F16 | attached, prompts 0 and 1 | attached, prompt 2: mean `0.0381` of `0.0349`, largest `0.59` of `0.69` |
+
+The F32 limit is the one that `scripts/cuda/gpu.sh` sets for this checkpoint without
+adapters. Its F16 run without adapters fails on an L40S as well, in the
+[CUDA campaign](#cuda-campaign-december-24), which examines why. The causes here are
+not examined. One difference is known: the base weights are exact in BF16, so TF32
+products do not round them, but they do round merged weights. Metal has not run this
+gate.
 
 The Gemma long-context bundle and the gpt-oss truncated bundles are described
 in each test's module documentation, which also records the measured results.
