@@ -45,11 +45,11 @@
 
 use burn::{
     module::{Initializer, Module},
-    nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{Bool, DType, Tensor, backend::Backend},
 };
 
-use crate::{CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result};
+use crate::{CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result, projection::Projection};
 use crate::{
     architecture::{EncoderOutput, Seq2SeqInput, Seq2SeqOutput, TokenMask},
     attention::{AttentionPrecisionMode, GroupedQueryAttention, GroupedQueryAttentionConfig},
@@ -465,7 +465,7 @@ pub struct T5ForConditionalGeneration<B: Backend> {
     /// Original T5 ties this projection to [`Self::shared`] and therefore does
     /// not allocate a second matrix. Checkpoints with
     /// `tie_word_embeddings = false` contain this parameter explicitly.
-    pub lm_head: Option<Linear<B>>,
+    pub lm_head: Option<Projection<B>>,
     /// Validated checkpoint topology, excluded from parameter records.
     #[module(skip)]
     pub config: T5Config,
@@ -921,7 +921,12 @@ fn t5_norm<B: Backend>(config: &T5Config, device: &B::Device) -> Result<RmsNorm<
 }
 
 /// Initializes a bias-free, gradient-safe linear map with an exact T5 variance.
-fn t5_linear<B: Backend>(input: usize, output: usize, std: f64, device: &B::Device) -> Linear<B> {
+fn t5_linear<B: Backend>(
+    input: usize,
+    output: usize,
+    std: f64,
+    device: &B::Device,
+) -> Projection<B> {
     LinearConfig::new(input, output)
         .with_bias(false)
         // Burn 0.21's Col-layout initialization mapper transposes through an
@@ -932,6 +937,7 @@ fn t5_linear<B: Backend>(input: usize, output: usize, std: f64, device: &B::Devi
         .with_layout(LinearLayout::Row)
         .with_initializer(Initializer::Normal { mean: 0.0, std })
         .init(device)
+        .into()
 }
 
 /// How a stateless target's padding shapes the batched decoder pass.

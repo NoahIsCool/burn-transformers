@@ -8,6 +8,7 @@ use burn::{
 };
 
 use super::*;
+use crate::projection::{LowRank, Projection};
 
 /// CPU test backend with F32 values and I32 indices.
 type B = Flex<f32, i32>;
@@ -53,6 +54,39 @@ fn values<const D: usize>(tensor: Tensor<B, D>) -> Vec<f32> {
         .into_data()
         .to_vec()
         .expect("fixture tensor must contain dense F32 values")
+}
+
+/// Adapter factors transfer like other parameters; the target keeps its scale and name.
+#[test]
+fn adapter_factors_transfer_like_other_parameters() {
+    /// Projection `2 -> 3` whose parameters all equal `value`, with one adapter per name.
+    fn adapted(value: f32, scale: f64, names: &[&str]) -> Projection<B> {
+        let device = Default::default();
+        let constant = |shape: [usize; 2]| Param::from_tensor(Tensor::full(shape, value, &device));
+        let mut projection = Projection::new(constant([2, 3]), None);
+        for &name in names {
+            let adapter = LowRank::new(name, constant([2, 1]), constant([1, 3]), scale);
+            projection.adapters.push(adapter.unwrap());
+        }
+        projection
+    }
+    let source = adapted(7., 0.5, &["style", "tone"]);
+    let target = adapted(2., 4., &["own"]);
+    let (actual, report) = TransferPlan::new()
+        .copy_matching()
+        .apply(&source, &target)
+        .unwrap();
+    let [adapter] = &actual.adapters[..] else {
+        panic!("a transfer neither attaches nor detaches adapters");
+    };
+    assert_eq!((adapter.name.as_str(), adapter.scale), ("own", 4.));
+    assert_eq!(values(actual.weight.val()), [7.; 6]);
+    assert_eq!(values(adapter.down.val()), [7.; 2]);
+    assert_eq!(values(adapter.up.val()), [7.; 3]);
+    let reused: Vec<_> = report.reused.iter().map(|copy| &copy.target).collect();
+    assert_eq!(reused, ["adapters.0.down", "adapters.0.up", "weight"]);
+    let omitted: Vec<_> = report.omitted.iter().map(|skipped| &skipped.name).collect();
+    assert_eq!(omitted, ["adapters.1.down", "adapters.1.up"]);
 }
 
 /// Prefix selection copies matching blocks and reports unchanged additions and omissions.

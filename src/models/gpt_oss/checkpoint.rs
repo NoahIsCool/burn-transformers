@@ -1,8 +1,8 @@
 //! The strict SafeTensors contract of a gpt-oss checkpoint.
 //!
 //! Attention, router, embedding, and head weights use the Hugging Face names
-//! and row-major `[out_features, in_features]` layout, which Burn's
-//! column-layout [`burn::nn::Linear`] consumes directly. The routed experts of
+//! and row-major `[out_features, in_features]` layout, which a column-layout
+//! [`Projection`](crate::projection::Projection) consumes directly. The routed experts of
 //! a block are stored *stacked* and input-major, exactly as the reference's
 //! `GptOssExperts` parameters: the contract hands those stacked tensors to
 //! the loader, which splits them into one row-layout

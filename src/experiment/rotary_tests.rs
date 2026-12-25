@@ -3,7 +3,7 @@
 use burn::{
     backend::Flex,
     module::Param,
-    nn::{Linear, LinearConfig},
+    nn::LinearConfig,
     tensor::{Bool, Distribution, Int, Tensor, TensorData},
 };
 
@@ -14,17 +14,20 @@ use crate::{
     experiment::{AttentionPolicy, ResidualBlock},
     models::shared::test_support::max_gap,
     position::RopeScaling,
+    projection::Projection,
 };
 
 /// Deterministic F32 CPU backend.
 type B = Flex<f32, i32>;
 
 /// Fixed logical `[input, output]` matrix, independent of random initialization.
-fn matrix(input: usize, output: usize, values: &[f32]) -> Linear<B> {
+fn matrix(input: usize, output: usize, values: &[f32]) -> Projection<B> {
     let device = Default::default();
-    let mut linear = LinearConfig::new(input, output)
-        .with_bias(false)
-        .init(&device);
+    let mut linear = Projection::from(
+        LinearConfig::new(input, output)
+            .with_bias(false)
+            .init(&device),
+    );
     linear.weight = Param::from_tensor(Tensor::from_data(
         TensorData::new(values.to_vec(), [input, output]),
         &device,

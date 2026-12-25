@@ -153,17 +153,17 @@ use transformers::{EncodeOptions, LocalTokenizer};
 #[cfg(feature = "chat-templates")]
 use transformers::{ChatMessage, ChatTemplateOptions};
 
-#[cfg(all(
-    feature = "metal",
-    feature = "tokenizers",
-    not(any(feature = "rocm", feature = "attention-kernel-tracing"))
-))]
-use burn::nn::Linear;
 #[cfg(all(feature = "metal", feature = "tokenizers"))]
 use burn::{
     backend::Metal,
     tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend},
 };
+#[cfg(all(
+    feature = "metal",
+    feature = "tokenizers",
+    not(any(feature = "rocm", feature = "attention-kernel-tracing"))
+))]
+use transformers::projection::Projection;
 #[cfg(all(feature = "metal", feature = "tokenizers"))]
 use transformers::{
     AutoCausalLm, AutoLoadOptions, DecodeInput, DecodeState, ForwardOptions, LogitsSelection,
@@ -4503,7 +4503,7 @@ fn quantizes_pinned_muse_glimmer_weights_to_q4_burnpack() {
     feature = "tokenizers",
     not(any(feature = "rocm", feature = "attention-kernel-tracing"))
 ))]
-fn assert_muse_linear_qfloat(label: &str, linear: &Linear<Metal>) {
+fn assert_muse_linear_qfloat(label: &str, linear: &Projection<Metal>) {
     assert!(
         matches!(linear.weight.val().dtype(), DType::QFloat(_)),
         "{label}.weight must retain packed QFloat storage"
