@@ -53,6 +53,7 @@ fn every_kind(device: &Device) -> ModularCausalLm<TestBackend> {
         position: rope.clone(),
         score_scale: ScoreScale::Auto,
         connectivity: AttentionConnectivity::Global,
+        latent_norm_epsilon: None,
     }));
     latent.feed_forward = FeedForwardSpec::ClampedSwiGlu(ClampedSwiGluSpec {
         intermediate_size: 6,

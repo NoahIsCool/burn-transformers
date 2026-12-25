@@ -1279,6 +1279,7 @@ fn modular_latent(query_heads: usize) -> MixerSpec {
         position: rope(4),
         score_scale: ScoreScale::Auto,
         connectivity: AttentionConnectivity::Global,
+        latent_norm_epsilon: None,
     })
 }
 

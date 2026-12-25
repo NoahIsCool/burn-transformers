@@ -637,8 +637,12 @@ code written against unreleased sources.
   silently became 1, which is plain greedy routing when both are missing.
 - The norms of DeepSeek's latent queries and keys use the fixed epsilon `1e-6`
   of the reference code instead of `rms_norm_eps`. This changes the logits of a
-  model that states another `rms_norm_eps`. DeepSeek-V2-Lite and DeepSeek-V3
-  state `1e-6`, Moonlight states `1e-5`.
+  model that states another `rms_norm_eps`: on a tiny model the largest
+  difference from Transformers 5.2.0 fell from `3.6e-5` to `7.2e-7` for `1e-5`,
+  and from `3.9e-3` to `5.4e-7` for `1e-3`. DeepSeek-V2-Lite and DeepSeek-V3
+  state `1e-6`, Moonlight states `1e-5`. `MlaSpec::latent_norm_epsilon` gives a
+  composed block the same choice; without it the latent norms use the epsilon of
+  the block, as before.
 - DeepSeek files may state both names of a key, such as `n_routed_experts` and
   `num_local_experts`, if they agree. `null` is read as 0 for the numbers of
   experts and of draft layers. `use_mla: false`, dropout, and an `ep_size` other
