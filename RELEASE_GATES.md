@@ -358,9 +358,11 @@ sliding window, a recurrent hybrid) answer nine requests each, which share
 rows, model calls, and prompts, once with free rows beside the engine's slots
 and once without. Flex computes the scores for every prefix that was served,
 and each token must be one that these scores justify within the bounds of the
-parity suite above, for greedy, penalized, sampled, and top-k requests. The
-suite also requires that an allocation that fails is noticed, which Burn 0.21
-does not report
+parity suite above, for greedy, penalized, and sampled requests, the last with
+and without top-k, top-p, and min-p filters. GPUs get the weights in the memory
+order of a loaded checkpoint, because the choice of a kernel may depend on it.
+The suite also requires that an allocation that fails is noticed, which Burn
+0.21 does not report
 ([docs/upstream/22](docs/upstream/22-cubecl-lost-allocations.md)). Its Flex run
 is part of `cargo test`:
 
@@ -369,12 +371,13 @@ cargo test --locked --features metal --test serving_backends -- --ignored --noca
 cargo test --locked --features cuda --test serving_backends -- --ignored --nocapture --test-threads 1
 ```
 
-It passed in F32 on CUDA (GeForce RTX 3090, 2026-12-25), with 310 of 312 tokens
-decisive, and on CubeCL CPU (Apple M3 Max, 2026-12-24), which serves with free
-rows only, with 155 of 156. The CUDA run used CubeCL 0.10 with tensor cores
-switched off, because their kernels include NVIDIA's `crt/mma.h`, which that
-machine lacks; with a complete toolkit, F32 products on this GPU use TF32
-inputs and get the wider bound. Metal has not been run.
+It passed in F32 on CUDA (GeForce RTX 3090, 2026-12-25), with all 312 tokens
+decisive, and on CubeCL CPU (x86-64 Linux, 2026-12-25, in nine minutes next to
+other work), which serves with free rows only and without filters, with 155 of
+156. The CUDA run used CubeCL 0.10 with tensor cores switched off, because
+their kernels include NVIDIA's `crt/mma.h`, which that machine lacks; with a
+complete toolkit, F32 products on this GPU use TF32 inputs and get the wider
+bound. Metal has not been run.
 
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:

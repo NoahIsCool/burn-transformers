@@ -12,9 +12,10 @@
 //!
 //! # How an answer is judged
 //!
-//! Both sides hold equal weights ([`copy_parameters`]). When a request has
-//! finished, Flex computes the scores before every token of its answer in one
-//! stateless call over the prompt and the answer. A token is therefore judged
+//! Both sides hold equal weights ([`copy_parameters`]), a GPU in the memory
+//! order of a loaded checkpoint ([`as_loaded`]). When a request has finished,
+//! Flex computes the scores before every token of its answer in one stateless
+//! call over the prompt and the answer. A token is therefore judged
 //! on the prefix that was really served, and a tie, where both choices are
 //! right, spoils nothing after it.
 //!
@@ -31,6 +32,11 @@
 //!   Every probability moves by a factor between `exp(-2τ)` and `exp(2τ)`, so
 //!   every sum of them moves by at most `δ = exp(2τ) - 1`, and `u` lies within
 //!   `δ` of that part on Flex.
+//!
+//! A request may also remove all but its likeliest tokens by top-k, top-p, or
+//! min-p. [`Kept`] decides whether errors of this size can change which tokens
+//! remain. If they cannot, the rules above hold for the remaining ones. If they
+//! can, the served token must be one that may have remained.
 //!
 //! A step is *decisive* when only one token satisfies these rules. The suite
 //! requires that a good share of the steps is, so that it cannot pass by
@@ -61,7 +67,7 @@ mod backend_numerics;
 #[path = "support/deterministic_parameters.rs"]
 mod deterministic_parameters;
 
-use std::collections::HashMap;
+use std::{collections::HashMap, convert};
 
 #[cfg(any(
     all(feature = "metal", target_os = "macos"),
@@ -73,6 +79,7 @@ use backend_numerics::MatmulPrecision;
 use backend_numerics::{Bound, TF32_BOUND, copy_parameters, host, identity};
 use burn::{
     backend::Flex,
+    module::{Module, ModuleMapper, Param},
     tensor::{Tensor, TensorData, backend::Backend},
 };
 use deterministic_parameters::deterministic_parameters;
@@ -183,7 +190,56 @@ fn recurrent() -> Qwen3_5TextConfig {
     }
 }
 
-/// Settings of request `index`: greedy, penalized, sampled, and truncated in turn.
+/// Puts the weights of projections into the memory order of a loaded checkpoint.
+///
+/// A checkpoint file holds such a weight as `[outputs, inputs]`, and on every
+/// CubeCL backend the loader installs a transposed view of that memory.
+/// [`copy_parameters`] uploads `[inputs, outputs]` memory instead. The values
+/// are the same, but a kernel may read one of the orders only, and a suite with
+/// the other one would then say nothing about the kernels that serve real
+/// models.
+#[derive(Default)]
+struct LoadedOrder {
+    /// Types of the modules around the current parameter, the innermost last.
+    containers: Vec<String>,
+    /// Weights stored again so far.
+    weights: usize,
+}
+
+impl<B: Backend> ModuleMapper<B> for LoadedOrder {
+    /// Notes the type of the entered module.
+    fn enter_module(&mut self, _name: &str, container_type: &str) {
+        self.containers.push(container_type.to_owned());
+    }
+
+    /// Returns to the module around it.
+    fn exit_module(&mut self, _name: &str, _container_type: &str) {
+        self.containers.pop();
+    }
+
+    /// Uploads the transpose of a projection's weight and takes a transposed view of it.
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+        let container = self.containers.last().map(String::as_str);
+        if D != 2 || container != Some("Struct:Linear") {
+            return param;
+        }
+        self.weights += 1;
+        param.map(|weight| {
+            let options = (&weight.device(), weight.dtype());
+            Tensor::from_data(weight.transpose().into_data(), options).transpose()
+        })
+    }
+}
+
+/// Returns `model` with its projections stored as a loaded checkpoint has them ([`LoadedOrder`]).
+fn as_loaded<B: Backend, M: Module<B>>(model: M) -> M {
+    let mut order = LoadedOrder::default();
+    let model = model.map(&mut order);
+    assert!(order.weights > 0, "the model has no projections");
+    model
+}
+
+/// Settings of request `index`: greedy, penalized, and sampled, some after a filter.
 fn settings(index: usize) -> GenerationConfig {
     let mut config = GenerationConfig {
         max_new_tokens: 4 + index % 5,
@@ -199,23 +255,28 @@ fn settings(index: usize) -> GenerationConfig {
         2 => {
             config.strategy = SamplingStrategy::Sample;
             config.temperature = 0.8;
+            config.min_p = (index == 6).then_some(0.3);
         }
         _ => {
             config.strategy = SamplingStrategy::Sample;
-            config.top_k = Some(4);
+            config.top_k = (index != 7).then_some(4);
+            config.top_p = (index == 7).then_some(0.5);
         }
     }
     config
 }
 
-/// The settings of [`settings`] without truncation, for the CubeCL CPU backend.
+/// The settings of [`settings`] without filters, for the CubeCL CPU backend.
 ///
 /// Top-k and top-p sort a clone of the scores and then need the original, which
 /// [`cpu_sorting_a_clone_changes_the_original`] shows to be lost on this backend.
+/// Min-p does not sort, but has not been measured there.
 #[cfg(feature = "cpu")]
-fn settings_without_sorting(index: usize) -> GenerationConfig {
+fn settings_without_filters(index: usize) -> GenerationConfig {
     GenerationConfig {
         top_k: None,
+        top_p: None,
+        min_p: None,
         ..settings(index)
     }
 }
@@ -324,6 +385,87 @@ fn log_softmax(scores: &[f64]) -> Vec<f64> {
     scores.iter().map(|z| z - largest - total.ln()).collect()
 }
 
+/// What a filter keeps of a row of scores: every one down to some limit.
+#[derive(Clone, Copy, Debug)]
+struct Kept {
+    /// Least score that Flex keeps.
+    least: f64,
+    /// Least score that an accelerator may keep.
+    possible: f64,
+    /// Whether the accelerator must keep the same tokens.
+    certain: bool,
+}
+
+impl Kept {
+    /// Applies the filter of `settings`, at most one, to scores in descending order.
+    ///
+    /// On an accelerator the difference of two scores may be off by `error`, and
+    /// a sum of probabilities by `spread`.
+    ///
+    /// - Top-k and min-p compare every score with a limit, which is a score or
+    ///   lies a fixed distance below one. What they keep is certain when no
+    ///   removed score, and for min-p no kept one either, lies within `error` of
+    ///   the limit.
+    /// - Top-p keeps a token when the sum before it, over all tokens that rank
+    ///   higher, is below `top_p`. If Flex's last kept token scores more than
+    ///   `error` above its first removed one, the kept tokens rank above all
+    ///   others on the accelerator, too. A removed token then has at least the
+    ///   sum of all kept ones before it, and a kept token at most the sum of all
+    ///   but the least likely one. What is kept is certain when neither sum lies
+    ///   within `spread` of `top_p`.
+    fn new(settings: &GenerationConfig, ranked: &[f64], error: f64, spread: f64) -> Self {
+        match (settings.top_k, settings.top_p, settings.min_p) {
+            (None, None, None) => Self {
+                least: f64::NEG_INFINITY,
+                possible: f64::NEG_INFINITY,
+                certain: true,
+            },
+            (Some(count), None, None) => {
+                let least = ranked[count - 1];
+                Self {
+                    least,
+                    possible: least - error,
+                    certain: ranked.get(count).is_none_or(|next| least - next > error),
+                }
+            }
+            (None, Some(mass), None) => {
+                // The sum of the probabilities before every rank.
+                let before: Vec<f64> = log_softmax(ranked)
+                    .iter()
+                    .scan(0.0, |sum, p| {
+                        let before = *sum;
+                        *sum += p.exp();
+                        Some(before)
+                    })
+                    .collect();
+                let count = before.partition_point(|&before| before < mass);
+                let least = ranked[count - 1];
+                let may_stay = |z: f64| {
+                    let above = ranked.partition_point(|&other| other > z + error);
+                    before[above] < mass + spread
+                };
+                Self {
+                    least,
+                    possible: ranked[ranked.partition_point(|&z| may_stay(z)) - 1],
+                    certain: before[count - 1] + spread < mass
+                        && ranked.get(count).is_none_or(|next| {
+                            least - next > error && before[count] >= mass + spread
+                        }),
+                }
+            }
+            (None, None, Some(ratio)) => {
+                let least = ranked[0] + ratio.ln();
+                Self {
+                    least,
+                    possible: least - error,
+                    certain: ranked.iter().all(|z| (z - least).abs() > error),
+                }
+            }
+            filters => panic!("{filters:?}: a request of this suite has one filter at most"),
+        }
+    }
+}
+
 /// Judges one served token by Flex's raw scores; returns whether the step was decisive.
 ///
 /// `served` holds the answer up to and including the token, `draw` is the
@@ -349,23 +491,22 @@ fn judge(
     scores.iter_mut().for_each(|z| *z /= temperature);
     let mut ranked = scores.clone();
     ranked.sort_by(|left, right| right.total_cmp(left));
-    if let Some(count) = settings.top_k {
-        if ranked[count - 1] - ranked[count] <= error {
-            // Another set of tokens may have been kept.
-            assert!(
-                scores[token as usize] >= ranked[count - 1] - error,
-                "{context}"
-            );
-            return false;
-        }
-        for z in &mut scores {
-            if *z < ranked[count - 1] {
-                *z = f64::NEG_INFINITY;
-            }
+    let spread = error.exp_m1();
+    let token = token as usize;
+    let kept = Kept::new(settings, &ranked, error, spread);
+    assert!(
+        scores[token] >= kept.possible,
+        "{context}: the filter removes token {token}"
+    );
+    if !kept.certain {
+        return false;
+    }
+    for z in &mut scores {
+        if *z < kept.least {
+            *z = f64::NEG_INFINITY;
         }
     }
     let expected = log_softmax(&scores);
-    let token = token as usize;
     assert!(
         (log_probability - expected[token]).abs() <= error,
         "{context}: log probability {log_probability} instead of {}",
@@ -376,7 +517,6 @@ fn judge(
         assert!(gap <= error, "{context}: {gap} below the best score");
         return ranked[0] - ranked[1] > error;
     }
-    let spread = error.exp_m1();
     let below: f64 = expected[..token].iter().map(|p| p.exp()).sum();
     let above = below + expected[token].exp();
     assert!(
@@ -388,18 +528,20 @@ fn judge(
 
 /// Serves requests on `A` and judges every token; returns the numbers of tokens and of decisive ones.
 ///
-/// Every model is served once for each entry of `spare_rows`.
+/// Every model is served once for each entry of `spare_rows`, after `arrange`
+/// has chosen the memory order of its weights.
 fn serves_like_flex<A: Backend>(
     device: &A::Device,
     bound: Bound,
     spare_rows: &[usize],
     settings: fn(usize) -> GenerationConfig,
+    arrange: fn(AutoCausalLm<A>) -> AutoCausalLm<A>,
 ) -> (usize, usize) {
     let (mut total, mut total_decisive) = (0, 0);
     for (name, fixture) in FIXTURES {
         let flex_device = Default::default();
         let flex = deterministic_parameters(fixture.build::<Reference>(&flex_device), SEED);
-        let model = copy_parameters(&flex, fixture.build::<A>(device), identity);
+        let model = arrange(copy_parameters(&flex, fixture.build::<A>(device), identity));
         let vocabulary = flex.config().vocabulary_size();
         let options = ForwardOptions {
             logits: LogitsSelection::All,
@@ -454,8 +596,9 @@ fn check<A: Backend>(
     share: f64,
     spare_rows: &[usize],
     settings: fn(usize) -> GenerationConfig,
+    arrange: fn(AutoCausalLm<A>) -> AutoCausalLm<A>,
 ) {
-    let (steps, decisive) = serves_like_flex::<A>(device, bound, spare_rows, settings);
+    let (steps, decisive) = serves_like_flex(device, bound, spare_rows, settings, arrange);
     assert!(
         decisive as f64 >= share * steps as f64,
         "only {decisive} of {steps} tokens were decisive"
@@ -466,8 +609,27 @@ fn check<A: Backend>(
 #[test]
 fn flex_serves_like_itself() {
     let device = Default::default();
-    check::<Reference>(&device, F32_BOUND, 0.9, &SPARE_ROWS, settings);
-    check::<Reference>(&device, TF32_BOUND, 0.25, &SPARE_ROWS, settings);
+    let rows = &SPARE_ROWS;
+    check::<Reference>(&device, F32_BOUND, 0.9, rows, settings, as_loaded);
+    check::<Reference>(&device, TF32_BOUND, 0.25, rows, settings, convert::identity);
+}
+
+/// Storing weights in the other order changes no value.
+#[test]
+fn loaded_order_keeps_every_value() {
+    let device = Default::default();
+    for (name, fixture) in FIXTURES {
+        let model = deterministic_parameters(fixture.build::<Reference>(&device), SEED);
+        let loaded = as_loaded(model.clone());
+        let copy = copy_parameters(&loaded, fixture.build::<Reference>(&device), identity);
+        // The copy has the original's order again, so its scores are the same bits.
+        let [expected, actual] = [model, copy].map(|model| {
+            let tokens = Tensor::from_data([[5, 17, 40, 8, 61]], &device);
+            let output = model.forward(CausalLmInput::new(tokens), &ForwardOptions::default());
+            host(output.unwrap().logits)
+        });
+        assert_eq!(actual, expected, "{name}");
+    }
 }
 
 /// A token that its scores do not justify is noticed, whatever the strategy.
@@ -479,10 +641,6 @@ fn wrong_tokens_are_noticed() {
     let sampled = GenerationConfig {
         temperature: 1.0,
         ..settings(2)
-    };
-    let truncated = GenerationConfig {
-        top_k: Some(2),
-        ..settings(3)
     };
     // Probabilities of the raw scores: 0.032, 0.644, 0.087, 0.237.
     let accepts = |settings: &GenerationConfig, served: &[u32], log_probability: f64, draw: f64| {
@@ -504,21 +662,48 @@ fn wrong_tokens_are_noticed() {
     assert_eq!(accepts(&sampled, &[1], probability[1], 0.677), Some(false));
     assert_eq!(accepts(&sampled, &[1], probability[1], 0.7), None);
     assert_eq!(accepts(&sampled, &[2], probability[2], 0.7), Some(true));
+    // Each of these filters keeps tokens 1 and 3.
+    let filtered = |top_k, top_p, min_p| GenerationConfig {
+        top_k,
+        top_p,
+        min_p,
+        ..sampled.clone()
+    };
     let kept = log_softmax(&[f64::NEG_INFINITY, 3.0, f64::NEG_INFINITY, 2.0]);
-    assert_eq!(accepts(&truncated, &[3], kept[3], 0.9), Some(true));
-    assert_eq!(accepts(&truncated, &[2], probability[2], 0.7), None);
+    for settings in [
+        filtered(Some(2), None, None),
+        filtered(None, Some(0.7), None),
+        filtered(None, None, Some(0.2)),
+    ] {
+        assert_eq!(accepts(&settings, &[3], kept[3], 0.9), Some(true));
+        assert_eq!(accepts(&settings, &[3], probability[3], 0.9), None);
+        assert_eq!(accepts(&settings, &[2], probability[2], 0.7), None);
+    }
+    // Token 3 is so close to the limit that both choices are right.
+    for settings in [
+        filtered(None, Some(0.644), None),
+        filtered(None, None, Some((-1.0_f64).exp())),
+    ] {
+        assert_eq!(accepts(&settings, &[3], kept[3], 0.9), Some(false));
+        assert_eq!(accepts(&settings, &[1], 0.0, 0.5), Some(false));
+        assert_eq!(accepts(&settings, &[2], probability[2], 0.7), None);
+    }
 }
 
 /// Checks a device whose F32 matrix products must be F32 products.
 #[cfg(any(all(feature = "metal", target_os = "macos"), feature = "cpu"))]
-fn check_f32<A: Backend>(spare_rows: &[usize], settings: fn(usize) -> GenerationConfig) {
+fn check_f32<A: Backend>(
+    spare_rows: &[usize],
+    settings: fn(usize) -> GenerationConfig,
+    arrange: fn(AutoCausalLm<A>) -> AutoCausalLm<A>,
+) {
     let device = Default::default();
     assert_eq!(
         MatmulPrecision::probe::<A>(&device),
         MatmulPrecision::F32,
         "this backend is expected to multiply F32 matrices in F32"
     );
-    check::<A>(&device, F32_BOUND, 0.9, spare_rows, settings);
+    check::<A>(&device, F32_BOUND, 0.9, spare_rows, settings, arrange);
 }
 
 /// Checks a device that may round the inputs of its F32 matrix products to TF32.
@@ -532,7 +717,7 @@ fn check_probed<A: Backend>() {
         MatmulPrecision::Tf32 => 0.25,
     };
     let bound = precision.bound(F32_BOUND);
-    check::<A>(&device, bound, share, &SPARE_ROWS, settings);
+    check::<A>(&device, bound, share, &SPARE_ROWS, settings, as_loaded);
 }
 
 /// A buffer that does not fit in memory is noticed, although Burn reports nothing.
@@ -567,7 +752,7 @@ fn check_losses<A: Backend>() {
 #[test]
 #[ignore = "requires a Metal device"]
 fn metal_serves_like_flex() {
-    check_f32::<burn::backend::Metal<f32, i32>>(&SPARE_ROWS, settings);
+    check_f32::<burn::backend::Metal<f32, i32>>(&SPARE_ROWS, settings, as_loaded);
 }
 
 /// Work that Metal loses is noticed.
@@ -610,15 +795,20 @@ fn rocm_losses_are_noticed() {
     check_losses::<burn::backend::Rocm<f32, i32>>();
 }
 
-/// The CubeCL CPU backend serves like Flex, apart from top-k ([`settings_without_sorting`]).
+/// The CubeCL CPU backend serves requests without a filter like Flex ([`settings_without_filters`]).
 ///
-/// Every model is served only once: this crate has no kernels for whole states
-/// on this backend, and compiling Burn's takes minutes.
+/// This crate has no kernels of its own for this backend, and compiling Burn's
+/// takes minutes. Every model is therefore served only once, and its weights
+/// stay in the order in which they were uploaded.
 #[cfg(feature = "cpu")]
 #[test]
 #[ignore = "compiles every kernel at run time"]
 fn cpu_serves_like_flex() {
-    check_f32::<burn::backend::Cpu<f32, i32>>(&SPARE_ROWS[..1], settings_without_sorting);
+    check_f32::<burn::backend::Cpu<f32, i32>>(
+        &SPARE_ROWS[..1],
+        settings_without_filters,
+        convert::identity,
+    );
 }
 
 /// Work that the CubeCL CPU backend loses is noticed.
@@ -633,7 +823,7 @@ fn cpu_losses_are_noticed() {
 ///
 /// Reads return the tensor's own memory there, and Burn sorts what it has read
 /// (`docs/upstream/25-cubecl-cpu-read-aliasing.md`). Once this test fails, as it
-/// should with Burn 0.22, [`settings`] can replace [`settings_without_sorting`].
+/// should with Burn 0.22, [`settings`] can replace [`settings_without_filters`].
 #[cfg(feature = "cpu")]
 #[test]
 #[ignore = "compiles every kernel at run time"]

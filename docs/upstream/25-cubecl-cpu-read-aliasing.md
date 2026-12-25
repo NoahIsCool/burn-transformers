@@ -10,7 +10,7 @@
 | Repro | `cpu_sorting_a_clone_changes_the_original` in `tests/serving_backends.rs`; no standalone project |
 | Patch | None drafted: fixed upstream before this report |
 | Patch verified | Not applicable |
-| Workarounds an upstream fix removes | `settings_without_sorting` in `tests/serving_backends.rs`, and the note on top-k and top-p in [SUPPORT.md](../../SUPPORT.md#cubecl-cpu-backend-validation) |
+| Workarounds an upstream fix removes | `settings_without_filters` in `tests/serving_backends.rs`, and the note on top-k and top-p in [SUPPORT.md](../../SUPPORT.md#cubecl-cpu-backend-validation) |
 
 ## Issue draft (not to be filed: fixed in v0.22.0)
 
