@@ -5,13 +5,14 @@
 
 use burn::{
     backend::{Autodiff, Flex},
-    module::{Module, Param},
+    module::{AutodiffModule, Module, ModuleMapper, ModuleVisitor, Param},
     nn::Linear,
     optim::{GradientsParams, Optimizer, SgdConfig},
     tensor::{DType, Tensor, TensorData, backend::Backend},
 };
 
 use crate::{
+    CausalLmInput, ForwardOptions,
     attention::{AttentionPrecisionMode, GroupedQueryAttentionConfig},
     checkpoint::{
         ParameterInstallError, install_float_parameter,
@@ -21,8 +22,10 @@ use crate::{
         },
     },
     intervention::{Hooks, Layer},
+    models::llama::{LlamaFamilyConfig, LlamaForCausalLm, LlamaVariant},
     operations::linear,
-    projection::Projection,
+    projection::{Projection, test_support::packed_on_autodiff},
+    training::unpack_weights,
 };
 
 /// Differentiable CPU backend used to exercise packed-weight training boundaries.
@@ -217,4 +220,130 @@ fn packed_autodiff_checkpoint_install_is_rejected_before_initialization() {
             assert_eq!(parameter.id, id);
         }
     }
+}
+
+/// Packs the matrix of every projection, as a quantized checkpoint stores them.
+#[derive(Default)]
+struct PackProjections {
+    /// Kinds of the modules around the current parameter.
+    containers: Vec<String>,
+}
+
+impl ModuleMapper<Flex> for PackProjections {
+    /// Notes the kind of the module whose fields follow.
+    fn enter_module(&mut self, _: &str, container: &str) {
+        self.containers.push(container.into());
+    }
+
+    /// Leaves the module again.
+    fn exit_module(&mut self, _: &str, _: &str) {
+        self.containers.pop();
+    }
+
+    /// Packs the matrix of a projection to Q8 in blocks along its input axis.
+    fn map_float<const D: usize>(
+        &mut self,
+        param: Param<Tensor<Flex, D>>,
+    ) -> Param<Tensor<Flex, D>> {
+        let projection = self.containers.iter().any(|kind| kind == "Struct:Linear");
+        if D != 2 || !projection {
+            return param;
+        }
+        param.map(|matrix| {
+            let packed = quantize_tensor_data(
+                &matrix.swap_dims(0, 1).into_data(),
+                WeightQuantizationConfig {
+                    scheme: SymmetricQuantization::Q8,
+                    group_size: QuantizationGroupSize::new(32).unwrap(),
+                },
+            )
+            .unwrap();
+            let packed = packed.into_burn_qfloat_data().unwrap();
+            Tensor::from_data(packed, &Default::default()).swap_dims(0, 1)
+        })
+    }
+}
+
+/// Counts the packed parameters of a module.
+#[derive(Default)]
+struct PackedCount(
+    /// Number of packed parameters seen so far.
+    usize,
+);
+
+impl<B: Backend> ModuleVisitor<B> for PackedCount {
+    /// Counts the parameter if it is packed.
+    fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<B, D>>) {
+        self.0 += usize::from(matches!(param.val().dtype(), DType::QFloat(_)));
+    }
+}
+
+/// A packed model computes the same after unpacking, and then gives gradients at activations.
+#[test]
+fn unpacked_models_are_the_packed_ones_and_differentiable() {
+    let device = Default::default();
+    let config = LlamaFamilyConfig {
+        vocab_size: 48,
+        hidden_size: 32,
+        intermediate_size: 64,
+        num_hidden_layers: 2,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 8,
+        ..LlamaFamilyConfig::new(LlamaVariant::Llama)
+    };
+    let model = LlamaForCausalLm::<Flex>::init(config, &device).unwrap();
+    let packed = model.map(&mut PackProjections::default());
+    let mut count = PackedCount::default();
+    packed.visit(&mut count);
+    assert_eq!(
+        count.0,
+        2 * 7 + 1,
+        "every projection and the vocabulary head"
+    );
+
+    let ids = Tensor::from_ints([[3, 1, 4, 1, 5], [9, 2, 6, 5, 3]], &device);
+    let options = ForwardOptions::default();
+    let expected = packed
+        .forward(CausalLmInput::new(ids.clone()), &options)
+        .unwrap()
+        .logits;
+    let unpacked = unpack_weights(packed, DType::F32).unwrap();
+    let mut count = PackedCount::default();
+    unpacked.visit(&mut count);
+    assert_eq!(count.0, 0);
+    let actual = unpacked
+        .forward(CausalLmInput::new(ids.clone()), &options)
+        .unwrap()
+        .logits;
+    let gap = (actual - expected).abs().max().into_scalar();
+    assert!(gap < 1e-5, "unpacking changed a logit by {gap}");
+
+    let model = LlamaForCausalLm::<Ad>::from_inner(unpacked);
+    let mut hooks = Hooks::new();
+    let saved = hooks.capture_with_grad(Layer::decoder(0).residual_post());
+    let output = model
+        .forward_with_hooks(
+            CausalLmInput::new(Tensor::from_inner(ids)),
+            &options,
+            &mut hooks,
+        )
+        .unwrap();
+    let gradients = output.logits.square().sum().backward();
+    let gradient = hooks.gradient(&saved, &gradients).unwrap();
+    assert_eq!(gradient.dims(), [2, 5, 32]);
+    for token in 0..5 {
+        let reached = gradient.clone().slice([0..2, token..token + 1]).abs().sum();
+        assert!(reached.into_scalar() > 0.0, "no gradient at token {token}");
+    }
+}
+
+/// A module that already is on an autodiff backend keeps its packed weights, with an error.
+#[test]
+fn unpacking_on_an_autodiff_backend_is_refused() {
+    let error = unpack_weights(packed_on_autodiff([32, 8]), DType::F32).unwrap_err();
+    assert!(
+        matches!(&error, crate::Error::BackendCapability(reason) if reason.contains("inner backend")),
+        "{error}"
+    );
 }

@@ -192,14 +192,74 @@ fn float_data_takes_the_ordinary_install_path() {
 #[test]
 #[ignore = "requires a Metal-capable macOS host"]
 fn metal_quantized_transpose_is_exact_and_stays_packed() {
-    use burn::backend::Metal;
+    use burn::{backend::Metal, tensor::f16};
 
+    assert_column_weights_stay_packed::<Metal<f32, i32>>();
+    assert_column_weights_stay_packed::<Metal<f16, i32>>();
+}
+
+/// A weight whose blocks cannot be kept is unpacked in F32 and rounded once, also where F16
+/// is the backend's own float type (integrator-run).
+#[cfg(all(
+    feature = "metal",
+    not(any(feature = "rocm", feature = "attention-kernel-tracing"))
+))]
+#[test]
+#[ignore = "requires a Metal-capable macOS host"]
+fn metal_dequantize_policy_rounds_once() {
+    use burn::{backend::Metal, tensor::f16};
+
+    /// GPU backend with F16 as its own float type.
+    type Half = Metal<f16, i32>;
+    // F16 cannot hold scales of this size precisely.
+    let values = (0..192).map(|index| 1e-3 * ((index as f32) * 0.37).sin());
+    let weight = quantize_tensor_data(
+        &TensorData::new(values.collect::<Vec<_>>(), [3, 64]),
+        WeightQuantizationConfig {
+            scheme: SymmetricQuantization::Q8,
+            group_size: QuantizationGroupSize::new(32).unwrap(),
+        },
+    )
+    .unwrap();
+    let expected = weight
+        .dequantize_f32()
+        .unwrap()
+        .iter::<f32>()
+        .map(|value| 2.0 * f16::from_f32(value).to_f32())
+        .collect::<Vec<_>>();
+    let mut parameter = Param::uninitialized(
+        ParamId::new(),
+        |device, _| Tensor::<Half, 2>::zeros([3, 64], device),
+        Default::default(),
+        false,
+        [3, 64].into(),
+    )
+    .load_mapper(|value| value * 2.0);
+    let outcome = install_packed_parameter(
+        &mut parameter,
+        weight.into_burn_qfloat_data().unwrap(),
+        PackedLayoutPolicy::DequantizeWhenInexact,
+    )
+    .unwrap();
+    assert_eq!(outcome, PackedInstall::Dequantized);
+    let installed = parameter.val();
+    assert_eq!(installed.dtype(), DType::F16);
+    let installed = installed.into_data().iter::<f32>().collect::<Vec<_>>();
+    assert_eq!(installed, expected);
+}
+
+/// Checks that a column-layout weight keeps the artifact's blocks on backend `B`.
+#[cfg(all(
+    feature = "metal",
+    not(any(feature = "rocm", feature = "attention-kernel-tracing"))
+))]
+fn assert_column_weights_stay_packed<B: Backend>() {
     let device = Default::default();
-    assert!(packed_layout_is_exact::<Metal>(&device));
+    assert!(packed_layout_is_exact::<B>(&device));
     let mut linear = LinearConfig::new(64, 3)
         .with_bias(false)
         .with_layout(LinearLayout::Col)
-        .init::<Metal>(&device);
+        .init::<B>(&device);
     let weight = straddling_weight(SymmetricQuantization::Q4);
     let outcome = install_packed_parameter(
         &mut linear.weight,

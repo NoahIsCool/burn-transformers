@@ -9,7 +9,7 @@ use burn::{
     tensor::{DType, Int, Tensor, TensorData, backend::Backend, f16},
 };
 
-use super::{insert_axis, linear, matmul_transposed, zeros};
+use super::{insert_axis, linear, matmul_transposed, unpack, zeros};
 use crate::checkpoint::quantization::{
     QuantizationGroupSize, SymmetricQuantization, WeightQuantizationConfig, quantize_tensor_data,
 };
@@ -1183,10 +1183,48 @@ fn autodiff_projection_rejects_packed_weights() {
     match linear(input, &projection) {
         Err(crate::Error::BackendCapability(message)) => {
             assert!(message.contains("autodiff does not support packed Q4/Q8 linear weights"));
-            assert!(message.contains("explicitly dequantize"));
+            assert!(message.contains("training::unpack_weights"));
         }
         other => panic!("expected a backend capability error, got {other:?}"),
     }
+}
+
+/// Packed tensors unpack to `scale · q`, rounded once to the requested dtype.
+#[test]
+fn unpacking_returns_the_numbers_of_the_artifact() {
+    let device = Default::default();
+    // F16 cannot hold the scales of such small blocks precisely.
+    let values = (0..3 * 64).map(|index| 1e-3 * (index as f32 * 0.37).sin());
+    let source = TensorData::new(values.collect::<Vec<_>>(), [3, 64]);
+    for scheme in [SymmetricQuantization::Q8, SymmetricQuantization::Q4] {
+        let quantized = quantize_tensor_data(
+            &source,
+            WeightQuantizationConfig {
+                scheme,
+                group_size: QuantizationGroupSize::new(32).expect("supported group"),
+            },
+        )
+        .expect("reference quantization");
+        let expected = quantized.dequantize_f32().expect("reference numbers");
+        let packed = quantized.into_burn_qfloat_data().expect("Burn matrix");
+        let packed = Tensor::<Flex, 2>::from_data(packed, &device);
+        assert!(matches!(packed.dtype(), DType::QFloat(_)));
+        for dtype in [DType::F32, DType::F16, DType::F64] {
+            let numbers = unpack(packed.clone(), dtype).expect("a packed matrix");
+            assert_eq!(numbers.into_data(), expected.clone().convert_dtype(dtype));
+        }
+    }
+}
+
+/// A tensor of ordinary numbers is only converted.
+#[test]
+fn unpacking_a_dense_tensor_converts_its_dtype() {
+    let device = Default::default();
+    let dense = Tensor::<Flex, 1>::from_floats([0.1, -2.0, 3.0e-5], &device);
+    let numbers = unpack(dense.clone(), DType::F32).expect("dense numbers");
+    assert_eq!(numbers.into_data(), dense.to_data());
+    let numbers = unpack(dense.clone(), DType::F16).expect("dense numbers");
+    assert_eq!(numbers.into_data(), dense.cast(DType::F16).into_data());
 }
 
 /// A projection with no output channels is a shape error, not an empty product.
