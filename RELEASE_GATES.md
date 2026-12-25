@@ -185,12 +185,24 @@ token, and rows whose prompt holds one token each in different columns. Its
 Flex run is part of `cargo test`; the accelerator tests are ignored:
 
 ```sh
-cargo test --locked --features metal --test backend_parity -- --ignored --nocapture --test-threads 1
-cargo test --locked --features cuda --test backend_parity -- --ignored --nocapture --test-threads 1
+cargo test --locked --features metal,autodiff --test backend_parity -- --ignored --nocapture --test-threads 1
+cargo test --locked --features cuda,autodiff --test backend_parity -- --ignored --nocapture --test-threads 1
 ```
 
 Two of the Llama-family models run once more with an added layer
 (`extension::AttentionLayer`) in the place of every attention.
+
+Hooks and backward passes have cases of their own, because no logit shows
+their errors. For every family with hooks in cached passes, the suite captures
+each point of the catalog in one complete pass and in the three cached runs,
+with and without an edit at every point and with and without the attention
+matrices. With the `autodiff` feature it also differentiates a weighted sum of
+the logits, for every causal model, and compares the gradients at every point
+and of every parameter: over the ragged batch, over a single column, and
+through the cache. These cases have the same bounds as the logits. On an Apple
+M3 Max the largest relative deviation of an activation is `3.9e-6` (attention
+scores of Gemma 2) and of a gradient `1.8e-5` (at a decay of Qwen3.5's delta
+rule).
 
 Each accelerator test first probes how its device multiplies F32 matrices.
 Metal, and CUDA GPUs below compute capability 8.0, multiply in F32 and must

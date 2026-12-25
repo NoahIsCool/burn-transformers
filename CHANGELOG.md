@@ -1058,7 +1058,10 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   runs, not ignored, on Burn's CubeCL CPU backend (`--features cpu`), which
   reshapes like the GPU backends. The suite's deviation measure, which the
   real-checkpoint gates now share, fails NaN and infinite values instead of
-  ignoring them.
+  ignoring them. For families with hooks in cached passes the suite compares
+  every activation, with and without edits at every point, in complete and in
+  cached passes. With the `autodiff` feature it compares the gradients at every
+  activation and of every parameter, for every causal model.
 - `tests/burn_contracts.rs` compares the Burn operations that proofs rely on
   with their stated contracts, element by element, on Flex and on each GPU
   backend that is enabled, and pins which reshapes Burn 0.21's CubeCL backends
