@@ -526,10 +526,16 @@ impl<B: Backend> RoutedRows<B> {
         })
     }
 
-    /// Gathers the input rows of a block and lets every expert that has some compute.
+    /// Gathers the states that the rows of a block read, `[rows, width]`.
+    fn gather_inputs(&self, block: &DispatchBlock<B>) -> Tensor<B, 2> {
+        self.input.clone().select(0, block.tokens.clone())
+    }
+
+    /// Lets every expert that has rows in a block compute from its part of `inputs`.
     ///
-    /// `compute(expert, input, local)` gets the expert's `[rows, width]` states and
-    /// their place `local` within the block. The results are joined in dispatch order.
+    /// `inputs` are those of [`Self::gather_inputs`]. `compute(expert, input, local)` gets
+    /// the expert's `[rows, width]` states and their place `local` within the block. The
+    /// results are joined in dispatch order.
     ///
     /// # Errors
     ///
@@ -537,9 +543,9 @@ impl<B: Backend> RoutedRows<B> {
     fn evaluate_block(
         &self,
         block: &DispatchBlock<B>,
+        inputs: &Tensor<B, 2>,
         mut compute: impl FnMut(usize, Tensor<B, 2>, Range<usize>) -> Result<Tensor<B, 2>>,
     ) -> Result<Tensor<B, 2>> {
-        let inputs = self.input.clone().select(0, block.tokens.clone());
         let mut results = Vec::with_capacity(block.experts.len());
         for expert in block.experts.clone() {
             // Rows `local..local + count` of the gathered block, never past its end.
@@ -571,7 +577,10 @@ impl<B: Backend> RoutedRows<B> {
     ) -> Result<Tensor<B, 2>> {
         let results = self
             .blocks()
-            .map(|block| self.evaluate_block(&block, |expert, input, _| compute(expert, input)))
+            .map(|block| {
+                let inputs = self.gather_inputs(&block);
+                self.evaluate_block(&block, &inputs, |expert, input, _| compute(expert, input))
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Tensor::cat(results, 0))
     }
@@ -675,34 +684,39 @@ fn dispatch_routed_experts_in_blocks<B: Backend>(
         None => None,
     };
     let mut hidden_state: Option<Tensor<B, 2>> = None;
-    for block in rows.blocks() {
-        let contributions = match &observed {
-            Some(contributions) => {
-                contributions
-                    .clone()
-                    .narrow(0, block.rows.start, block.rows.len())
-            }
-            None => {
-                let weights = rows
-                    .weights
-                    .clone()
-                    .select(0, block.assignments.clone())
-                    .unsqueeze_dim::<2>(1);
-                rows.evaluate_block(&block, |expert, input, local| {
-                    let output = experts.run(expert, input)?;
-                    let weights = weights.clone().narrow(0, local.start, local.len());
-                    Ok(weighted_expert_contribution(output, weights, precision))
-                })?
-            }
-        };
-        let accumulator = hidden_state.unwrap_or_else(|| {
+    let mut add = |token_rows: Tensor<B, 1, Int>, contributions: Tensor<B, 2>| {
+        let accumulator = hidden_state.take().unwrap_or_else(|| {
             Tensor::zeros(
                 [tokens, contributions.dims()[1]],
                 (&device, precision.accumulation_dtype),
             )
         });
         hidden_state =
-            Some(accumulator.select_assign(0, block.tokens, contributions, IndexingUpdateOp::Add));
+            Some(accumulator.select_assign(0, token_rows, contributions, IndexingUpdateOp::Add));
+    };
+    for block in rows.blocks() {
+        if let Some(contributions) = &observed {
+            let own = contributions
+                .clone()
+                .narrow(0, block.rows.start, block.rows.len());
+            add(block.tokens, own);
+            continue;
+        }
+        let inputs = rows.gather_inputs(&block);
+        let weights = rows
+            .weights
+            .clone()
+            .select(0, block.assignments.clone())
+            .unsqueeze_dim::<2>(1);
+        let contributions = rows.evaluate_block(&block, &inputs, |expert, input, local| {
+            let output = experts.run(expert, input)?;
+            let weights = weights.clone().narrow(0, local.start, local.len());
+            Ok(weighted_expert_contribution(output, weights, precision))
+        })?;
+        // The gathered rows live until the sum has its memory. Freed earlier, they leave a
+        // hole that the sum takes, and the next block needs new pages: 9% of the time of a
+        // dispatch in two blocks on Flex.
+        add(block.tokens, contributions);
     }
     // `read_assignment_plan` rejects empty routing, so some block had rows.
     let hidden_state = hidden_state.ok_or_else(|| {
