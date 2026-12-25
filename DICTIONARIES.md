@@ -275,7 +275,7 @@ against the equations behind the names:
 A gated MLP multiplies two hidden vectors, and this library does not emit their
 product; that is why `mlp.hook_post` exists only for GPT-2, Pythia, and
 Nemotron-H. `ln2.hook_normalized` of a LayerNorm depends on whether
-TransformerLens folded the learned weights, which the files do not say.
+TransformerLens folded the learned weights, which few files say.
 Muse Glimmer's own points `decoder.layers.L.post_attention_norm` and
 `decoder.layers.L.post_feedforward_norm` hold what the residual stream
 receives; attach to them directly.
@@ -315,7 +315,8 @@ The loaders check every setting, name, shape, and dtype before they read a
 tensor, and refuse what they do not know. SAELens itself ignores unknown
 settings and replaces activation functions it has dropped by ReLU, so a file
 that loads there can be refused here. The settings are returned in
-`published.settings`.
+`published.settings`. Look there too for the notes that publishers of SAELens
+files may add under `metadata`: the loader does not check them.
 
 Files are not trusted. Nothing in them is executed, and sizes are checked
 before memory is allocated. A compressed `.npz` file whose arrays take more
@@ -334,6 +335,10 @@ What has been checked:
   loaders' checks, except for one file that is refused as intended
   ([list](tests/fixtures/published_dictionary_weights.json)). Only their
   headers were read.
+- In a small GPT-NeoX model, processing the weights as TransformerLens does
+  changes the activations as described below, and an adapted dictionary has the
+  same effect in the unprocessed model
+  ([test](tests/sparse_dictionary_models.rs)).
 
 No published weights have been run yet. Before you rely on a dictionary,
 compare its explained variance with the publisher's; `ReconstructionStatistics`
@@ -359,13 +364,21 @@ values), and folders that only link to other repositories.
   lists it as `norm_scaling_factor` for some of them. For the others compute
   it from a few thousand tokens of similar text, as below.
 - **`center_channels`**. TransformerLens can subtract the channel mean from
-  everything a LayerNorm model writes to its residual stream. That does not
-  change the model's output, but the activations, and a dictionary trained on
-  them needs `center_channels: Some(true)`. SAELens did so by default before
-  version 3.19.2 (September 2024) and did not record it. The registry names
-  `gpt2-small-res-jb` with its feature-splitting variants and
-  `gpt2-small-mlp-tm`. Newer files record it (`center_writing_weights`), and
-  the loader then asks you to confirm.
+  everything a LayerNorm model writes to its residual stream
+  (`center_writing_weights`). That does not change the model's output, but the
+  activations, and a dictionary trained on them needs
+  `center_channels: Some(true)`. SAELens did so by default before version
+  3.19.2 (September 2024). The loader therefore asks about every file that
+  requests it, and about files of unknown or older versions that do not
+  mention it. Answer `true` if SAELens trained the dictionary on a model with
+  LayerNorm, such as GPT-2 or Pythia. Its registry lists `gpt2-small-res-jb`,
+  the feature-splitting variants, and `gpt2-small-mlp-tm` as centered. Answer
+  `false` for a model with RMS normalization, such as Gemma, Llama, or
+  Mistral, and if other software trained the dictionary. There is no question
+  where it makes no difference: at head outputs, at activations inside the
+  MLP, and with `normalize_activations: layer_norm`. Skip transcoders cannot
+  be loaded with `true`, because their skip connection would need the centered
+  activation too.
 - **`kind`**. Only for `sparsify` files older than February 2025 without the
   configuration of their training run.
 
@@ -394,6 +407,33 @@ let activation = hooks.get(&captured)?; // [batch, token, channel]
 let width = activation.dims()[2] as f64;
 let norms = activation.square().sum_dim(2).sqrt();
 let input_scale = width.sqrt() / f64::from(norms.mean().into_data().iter::<f32>().next().unwrap());
+```
+
+SAELens before version 3.19.2 also moved the value biases out of the head
+outputs (`fold_value_biases`), so `attach` refuses its `attn.hook_z`
+dictionaries. You can attach them yourself. If the model has value biases, as
+GPT-2 and Pythia do, first add them, all heads side by side, to the
+dictionary's `decoder.bias`. This is exact for dictionaries that subtract
+`b_dec` from their input, as those of SAELens do by default.
+
+<!-- doctest-context heads
+use burn::tensor::backend::Backend;
+use transformers::{
+    Result,
+    dictionary::{AttachedDictionary, BlockLayouts, load::PublishedDictionary},
+};
+
+fn fragment<B: Backend>(model: &impl BlockLayouts, published: PublishedDictionary<B>) -> Result<()> {
+    __FRAGMENT__
+    Ok(())
+}
+-->
+<!-- doctest heads -->
+```rust
+use transformers::dictionary::PublishedSite;
+
+let heads = model.published_site(PublishedSite::AttentionHeads { layer: 8, head: None })?;
+let attached = AttachedDictionary::new(&published.dictionary, heads);
 ```
 
 Some files are wrong, and SAELens corrects them only in its registry, under

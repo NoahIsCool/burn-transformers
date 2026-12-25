@@ -88,6 +88,25 @@ fn early() -> Value {
     })
 }
 
+/// Records arguments for loading the model, where the layout of `config` puts them.
+fn with_arguments(mut config: Value, arguments: Value) -> Value {
+    let place = if config.get("metadata").is_some() {
+        &mut config["metadata"]
+    } else {
+        &mut config
+    };
+    place["model_from_pretrained_kwargs"] = arguments;
+    config
+}
+
+/// Options that say that the model's writing weights were not centered.
+fn uncentered() -> DictionaryLoadOptions {
+    DictionaryLoadOptions {
+        center_channels: Some(false),
+        ..defaults()
+    }
+}
+
 /// Parses a configuration.
 fn parsed(config: Value) -> Result<Description> {
     let Value::Object(values) = config else {
@@ -278,10 +297,24 @@ fn per_token_normalization_and_the_input_bias_follow_the_configuration() {
             });
             for config in [current("standard"), early()] {
                 let config = with(config, changes.clone());
-                let loaded = load(&config, &tensors(&reference), &defaults()).unwrap();
+                let loaded = load(&config, &tensors(&reference), &uncentered()).unwrap();
                 assert_computes(&loaded.dictionary, WIDTH, oracle(&reference));
             }
         }
+    }
+}
+
+/// Both layouts subtract `b_dec` unless the file says otherwise.
+#[test]
+fn the_decoder_bias_is_subtracted_by_default() {
+    let reference = reference(FeatureActivation::Relu, subtracting());
+    for mut config in [current("standard"), early()] {
+        config
+            .as_object_mut()
+            .unwrap()
+            .remove("apply_b_dec_to_input");
+        let loaded = load(&config, &tensors(&reference), &uncentered()).unwrap();
+        assert_computes(&loaded.dictionary, WIDTH, oracle(&reference));
     }
 }
 
@@ -309,7 +342,7 @@ fn a_dataset_scale_is_folded_in_and_must_be_given() {
     // The oldest files wrote a Boolean.
     let boolean = with(early(), json!({"normalize_activations": true}));
     for config in [&config, &boolean] {
-        let message = refusal(load(config, &tensors(&reference), &defaults()));
+        let message = refusal(load(config, &tensors(&reference), &uncentered()));
         assert!(
             message.contains("√d divided by the mean Euclidean norm"),
             "{message}"
@@ -464,7 +497,7 @@ fn a_fine_tuning_factor_scales_features_before_the_decoder() {
     let mut files = tensors(&reference);
     files.push(Stored::vector("scaling_factor", &factors));
     let config = with(early(), json!({"finetuning_scaling_factor": true}));
-    let loaded = load(&config, &files, &defaults()).unwrap();
+    let loaded = load(&config, &files, &uncentered()).unwrap();
     assert_computes(&loaded.dictionary, WIDTH, |token| {
         let features = reference.token(token).features;
         let mut output = reference.decoder_bias.clone();
@@ -476,7 +509,7 @@ fn a_fine_tuning_factor_scales_features_before_the_decoder() {
         (features, output)
     });
     // The factors exist, but the configuration does not say that they apply.
-    let message = refusal(load(&early(), &files, &defaults()));
+    let message = refusal(load(&early(), &files, &uncentered()));
     assert!(
         message.contains("it is unclear which of the two is meant"),
         "{message}"
@@ -484,7 +517,7 @@ fn a_fine_tuning_factor_scales_features_before_the_decoder() {
     // Many files contain ones that nobody fitted.
     files.pop();
     files.push(Stored::vector("scaling_factor", &[1.0; FEATURES]));
-    let loaded = load(&early(), &files, &defaults()).unwrap();
+    let loaded = load(&early(), &files, &uncentered()).unwrap();
     assert_computes(&loaded.dictionary, WIDTH, oracle(&reference));
 }
 
@@ -637,6 +670,14 @@ fn settings_of_the_training_run_are_accepted_by_name() {
         .collect();
     let config = with(Value::Object(run), current("standard"));
     assert_eq!(parsed(config).unwrap().rule, Rule::Relu);
+    let arguments: serde_json::Map<_, _> = MODEL_ARGUMENTS
+        .iter()
+        .map(|key| ((*key).to_owned(), json!("any")))
+        .collect();
+    for config in [early(), current("standard")] {
+        let config = with_arguments(config, Value::Object(arguments.clone()));
+        assert_eq!(parsed(config).unwrap().rule, Rule::Relu);
+    }
 }
 
 /// The library version at the top level or under `metadata` selects the parser.
@@ -656,6 +697,23 @@ fn the_version_decides_about_the_layout() {
         message.contains("setting `architecture` is missing"),
         "{message}"
     );
+}
+
+/// Facts that stand where only the current layout has them are not dropped.
+#[test]
+fn metadata_needs_the_version_that_introduced_it() {
+    let metadata = json!({
+        "hook_name": "blocks.8.hook_resid_pre",
+        "model_from_pretrained_kwargs": {"center_writing_weights": true},
+    });
+    for version in [json!(null), json!("5.5.1")] {
+        let changes = json!({"sae_lens_version": version, "metadata": metadata.clone()});
+        let message = refusal(parsed(with(early(), changes)));
+        assert!(
+            message.contains("setting `metadata` belongs to the layout of version 6"),
+            "{message}"
+        );
+    }
 }
 
 /// Unknown architectures and settings that another architecture has are errors in version 6.
@@ -792,13 +850,16 @@ fn module_paths_name_outputs() {
     assert!(refusal(source("hook_pos_embed")).contains("TransformerLens hooks"));
 }
 
-/// `hook_z` means all heads, or the one that the file names; other reshapes and folded value biases
-/// have no equal activation.
+/// `hook_z` means all heads, or the one that the file names; other reshapes and processed attention
+/// weights have no equal activation.
 #[test]
 fn head_outputs_are_read_side_by_side_or_one_by_one() {
     let source = |changes: Value| {
-        let hook = json!({"hook_point": "blocks.2.attn.hook_z"});
-        parsed(with(with(early(), hook), changes))
+        let base = json!({
+            "hook_point": "blocks.2.attn.hook_z",
+            "sae_lens_training_version": "3.19.2",
+        });
+        parsed(with(with(early(), base), changes))
             .unwrap()
             .source
             .get()
@@ -815,8 +876,58 @@ fn head_outputs_are_read_side_by_side_or_one_by_one() {
     );
     let single = json!({"reshape_activations": "none"});
     assert!(refusal(source(single)).contains("reads every attention head separately"));
-    let folded = json!({"model_from_pretrained_kwargs": {"fold_value_biases": true}});
-    assert!(refusal(source(folded)).contains("removes the value biases"));
+    let arguments = |arguments: Value| json!({ "model_from_pretrained_kwargs": arguments });
+    let folded = arguments(json!({"fold_value_biases": true}));
+    assert!(refusal(source(folded)).contains("lack the value biases"));
+    let refactored = arguments(json!({"refactor_factored_attn_matrices": true}));
+    assert!(refusal(source(refactored)).contains("in another basis"));
+    // Earlier versions folded the biases unless told otherwise.
+    let earlier = json!({"sae_lens_training_version": "3.19.1"});
+    assert!(refusal(source(earlier.clone())).contains("lack the value biases"));
+    let kept = with(earlier, arguments(json!({"fold_value_biases": false})));
+    assert_eq!(source(kept).unwrap(), heads(None));
+}
+
+/// Folding a normalization into the weights behind it changes the MLP's input, and nothing else
+/// that dictionaries read.
+#[test]
+fn the_mlp_input_differs_if_its_normalization_was_folded() {
+    let source = |hook: &str, arguments: Value| {
+        let mut config = with_arguments(current("standard"), arguments);
+        config["metadata"]["hook_name"] = json!(hook);
+        parsed(config).unwrap().source.get()
+    };
+    let input = "blocks.1.mlp.hook_in";
+    for arguments in [json!(null), json!({}), json!({"fold_ln": false})] {
+        let site = source(input, arguments).unwrap();
+        assert_eq!(site, PublishedSite::MlpInput(1));
+    }
+    let folded = json!({"fold_ln": true});
+    assert!(refusal(source(input, folded.clone())).contains("without the learned scale"));
+    for (hook, expected) in [
+        ("blocks.1.hook_mlp_out", PublishedSite::MlpContribution(1)),
+        ("blocks.1.mlp.hook_pre", PublishedSite::MlpPreActivation(1)),
+        (
+            "blocks.1.ln2.hook_normalized",
+            PublishedSite::MlpNormalizedInput(1),
+        ),
+    ] {
+        assert_eq!(source(hook, folded.clone()).unwrap(), expected, "{hook}");
+    }
+}
+
+/// An argument that may have changed the model's activations is not ignored.
+#[test]
+fn unknown_model_arguments_are_refused() {
+    for (config, position) in [(early(), ""), (current("standard"), "metadata.")] {
+        for argument in ["load_in_4bit", "checkpoint_index", "revision"] {
+            let arguments = json!({"device": "cuda", argument: 7});
+            let message = refusal(parsed(with_arguments(config.clone(), arguments)));
+            let expected =
+                format!("unknown settings `{position}model_from_pretrained_kwargs.{argument}`");
+            assert!(message.contains(&expected), "{message}");
+        }
+    }
 }
 
 /// The weights load, and only attaching the dictionary fails.
@@ -824,7 +935,7 @@ fn head_outputs_are_read_side_by_side_or_one_by_one() {
 fn an_unknown_hook_is_an_error_only_when_it_is_needed() {
     let reference = reference(FeatureActivation::Relu, subtracting());
     let config = with(early(), json!({"hook_point": "blocks.0.hook_pos_embed"}));
-    let loaded = load(&config, &tensors(&reference), &defaults()).unwrap();
+    let loaded = load(&config, &tensors(&reference), &uncentered()).unwrap();
     assert_computes(&loaded.dictionary, WIDTH, oracle(&reference));
     let message = refusal(loaded.source());
     assert!(message.contains("hook_pos_embed"), "{message}");
@@ -843,25 +954,161 @@ fn a_centered_model_asks_for_a_decision() {
         center_channels: true,
         ..subtracting()
     };
-    let reference = reference(FeatureActivation::Relu, policy);
-    let config = with(
+    let centered = reference(FeatureActivation::Relu, policy);
+    let uncentered_reference = reference(FeatureActivation::Relu, subtracting());
+    let requested = with_arguments(
         early(),
-        json!({"model_from_pretrained_kwargs": {"center_writing_weights": true, "device": "cpu"}}),
+        json!({"center_writing_weights": true, "device": "cpu"}),
     );
-    let message = refusal(load(&config, &tensors(&reference), &defaults()));
-    assert!(
-        message.contains("`true` for a model with LayerNorm"),
-        "{message}"
-    );
-    let options = DictionaryLoadOptions {
+    // Without a version, the file may be older than the choice.
+    for config in [requested, early()] {
+        let message = refusal(load(&config, &tensors(&centered), &defaults()));
+        assert!(
+            message.contains("`true` for a model with LayerNorm"),
+            "{message}"
+        );
+        for (choice, reference) in [(true, &centered), (false, &uncentered_reference)] {
+            let options = DictionaryLoadOptions {
+                center_channels: Some(choice),
+                ..defaults()
+            };
+            let loaded = load(&config, &tensors(reference), &options).unwrap();
+            assert_computes(&loaded.dictionary, WIDTH, oracle(reference));
+        }
+    }
+}
+
+/// Whether loading a configuration requires a choice of `center_channels`.
+fn asks_about_centering(config: Value) -> bool {
+    match parsed(config).unwrap().policy(&defaults()) {
+        Ok(policy) => {
+            assert!(!policy.center_channels);
+            false
+        }
+        Err(error) => {
+            let message = error.to_string();
+            assert!(message.contains("center_channels"), "{message}");
+            true
+        }
+    }
+}
+
+/// SAELens centered models by default before version 3.19.2, and older files rarely say it.
+#[test]
+fn the_training_version_decides_about_unrecorded_centering() {
+    let trained = |version: &str| json!({ "sae_lens_training_version": version });
+    for (changes, asks) in [
+        (json!({}), true),
+        (trained("0.5.1"), true),
+        (trained("3.2.0"), true),
+        (trained("3.19.1"), true),
+        (trained("3.19.2"), false),
+        (trained("3.19.10"), false),
+        (trained("3.20"), false),
+        (trained("5.5.1"), false),
+        (trained("6.0.0rc1"), false),
+        // Other software wrote this file.
+        (trained("deception-behavioral-v1"), true),
+        // The version that wrote a file may have converted an older one.
+        (json!({"sae_lens_version": "5.5.1"}), true),
+        (
+            with(trained("3.5.0"), json!({"sae_lens_version": "5.5.1"})),
+            true,
+        ),
+    ] {
+        let config = with(early(), changes.clone());
+        assert_eq!(asks_about_centering(config.clone()), asks, "{changes}");
+        // Recorded arguments decide, and an empty record means the defaults.
+        let recorded = |arguments| asks_about_centering(with_arguments(config.clone(), arguments));
+        assert_eq!(recorded(json!({})), asks, "{changes}");
+        assert!(!recorded(json!({"center_writing_weights": false})));
+        assert!(recorded(json!({"center_writing_weights": true})));
+    }
+    assert!(!asks_about_centering(current("standard")));
+    // This is what version 6 stores for files without that setting.
+    for unknown in [json!(null), json!("3.5.0")] {
+        let mut converted = current("standard");
+        converted["metadata"]["sae_lens_training_version"] = unknown;
+        assert!(asks_about_centering(converted));
+    }
+}
+
+/// Activations that the writing weights do not reach, and those of unprocessed models, need no
+/// choice.
+#[test]
+fn centering_matters_only_for_what_is_written_into_the_residual_stream() {
+    let at = |hook: &str| with(early(), json!({ "hook_point": hook }));
+    for hook in [
+        "hook_embed",
+        "blocks.1.hook_resid_pre",
+        "blocks.1.hook_resid_mid",
+        "blocks.1.hook_resid_post",
+        "blocks.1.hook_attn_out",
+        "blocks.1.hook_mlp_in",
+        "blocks.1.mlp.hook_out",
+        "blocks.1.hook_mlp_out",
+        // It might be such an activation.
+        "blocks.1.hook_something",
+    ] {
+        assert!(asks_about_centering(at(hook)), "{hook}");
+    }
+    assert!(asks_about_centering(with(
+        early(),
+        json!({"hook_point": null})
+    )));
+    let centered = DictionaryLoadOptions {
         center_channels: Some(true),
         ..defaults()
     };
-    let loaded = load(&config, &tensors(&reference), &options).unwrap();
-    assert_computes(&loaded.dictionary, WIDTH, oracle(&reference));
-    // Older files do not say it, so the option also works without the setting.
-    let loaded = load(&early(), &tensors(&reference), &options).unwrap();
-    assert_computes(&loaded.dictionary, WIDTH, oracle(&reference));
+    for hook in [
+        "blocks.1.attn.hook_z",
+        "blocks.1.ln2.hook_normalized",
+        "blocks.1.mlp.hook_in",
+        "blocks.1.mlp.hook_pre",
+        "blocks.1.mlp.hook_post",
+    ] {
+        assert!(!asks_about_centering(at(hook)), "{hook}");
+        // Subtracting their mean would compute something else.
+        let message = refusal(parsed(at(hook)).unwrap().policy(&centered));
+        assert!(message.contains("leave the option unset"), "{message}");
+    }
+    // Hugging Face modules are not processed.
+    assert!(!asks_about_centering(at("model.layers.1")));
+    // This normalization subtracts the mean itself.
+    let normalized = json!({"normalize_activations": "layer_norm"});
+    assert!(!asks_about_centering(with(early(), normalized)));
+}
+
+/// A skip connection multiplies the input as the model has it, mean included.
+#[test]
+fn a_skip_connection_cannot_read_centered_activations() {
+    let load = |architecture: &str, skip: bool, center_channels: bool| {
+        let widths = [WIDTH, FEATURES, WIDTH];
+        let policy = InputPolicy::default();
+        let mut reference = Reference::new(330, widths, FeatureActivation::Relu, policy);
+        if skip {
+            reference = reference.with_skip(340);
+        }
+        let mut config = transcoder(architecture, WIDTH);
+        config["metadata"]["hook_name"] = json!("blocks.1.hook_mlp_in");
+        let options = DictionaryLoadOptions {
+            center_channels: Some(center_channels),
+            ..defaults()
+        };
+        load(&config, &tensors(&reference), &options)
+            .map(|loaded| loaded.dictionary.into_transcoder().unwrap().config().input)
+    };
+    let centered = InputPolicy {
+        center_channels: true,
+        ..InputPolicy::default()
+    };
+    assert_eq!(load("transcoder", false, true).unwrap(), centered);
+    assert_eq!(
+        load("skip_transcoder", true, false).unwrap(),
+        InputPolicy::default()
+    );
+    let message = refusal(load("skip_transcoder", true, true));
+    assert!(message.contains("skip connection"), "{message}");
 }
 
 /// Missing and misshapen tensors, and another kind than the caller expects, are errors.

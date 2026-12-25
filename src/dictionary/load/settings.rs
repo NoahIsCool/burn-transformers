@@ -208,7 +208,8 @@ impl Settings {
 
     /// Checks that nothing unknown remains.
     ///
-    /// `inert` lists settings that do not affect what a dictionary computes.
+    /// `inert` lists settings that affect neither what a dictionary computes
+    /// nor which activations it reads.
     ///
     /// # Errors
     ///
@@ -226,7 +227,7 @@ impl Settings {
         Err(artifact(
             &self.path,
             format!(
-                "unknown settings {}; they may change what the dictionary computes, so it is not loaded",
+                "unknown settings {}; they may change what the dictionary computes or reads, so it is not loaded",
                 unknown.join(", ")
             ),
         ))

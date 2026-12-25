@@ -137,7 +137,11 @@ fn peak_memory_of_one_step() {
         return;
     }
     let started = Instant::now();
-    let loaded = load::saelens::<Cpu>(root.path(), &DictionaryLoadOptions::default(), &device());
+    let options = DictionaryLoadOptions {
+        center_channels: Some(false),
+        ..DictionaryLoadOptions::default()
+    };
+    let loaded = load::saelens::<Cpu>(root.path(), &options, &device());
     let dictionary = loaded.unwrap().dictionary.into_autoencoder().unwrap();
     println!("load: {:.2?}", started.elapsed());
     if step == "load" {

@@ -55,6 +55,7 @@ fn write_dictionary(folder: &Path) {
         "reshape_activations": "none",
         "metadata": {
             "sae_lens_version": "6.59.1",
+            "sae_lens_training_version": "6.59.1",
             "hook_name": "blocks.1.hook_resid_post",
             "model_name": "tiny"
         }
@@ -78,13 +79,23 @@ fn local_files_are_loaded_and_reported() {
         tiny_llama(),
         folder.path().display()
     );
-    published(&parse(&line).unwrap()).unwrap();
+    let report = |line: &str| published(&parse(line).unwrap());
+    report(&line).unwrap();
 
-    // A model without the dictionary's activation is refused.
+    // A file from an old version leaves a question open, which an argument answers.
     let config = folder.path().join("cfg.json");
     let text = std::fs::read_to_string(&config).unwrap();
+    let old = r#""sae_lens_training_version":"3.5.0""#;
+    let new = r#""sae_lens_training_version":"6.59.1""#;
+    assert!(text.contains(new));
+    std::fs::write(&config, text.replace(new, old)).unwrap();
+    let error = report(&line).unwrap_err().to_string();
+    assert!(error.contains("center_channels"), "{error}");
+    report(&format!("{line} --center-channels false")).unwrap();
+
+    // A model without the dictionary's activation is refused.
     std::fs::write(&config, text.replace("blocks.1.", "blocks.9.")).unwrap();
-    let error = published(&parse(&line).unwrap()).unwrap_err().to_string();
+    let error = report(&line).unwrap_err().to_string();
     assert!(error.contains("layer 9 does not exist"), "{error}");
 }
 

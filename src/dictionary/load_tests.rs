@@ -41,17 +41,22 @@ fn reference(activation: FeatureActivation) -> Reference {
 fn saelens_folder(name: &str, hook: &str) -> Folder {
     let reference = reference(FeatureActivation::Relu);
     let folder = Folder::new(name);
-    folder
-        .json("cfg.json", &json!({"d_in": MODEL_WIDTH, "d_sae": FEATURES, "hook_name": hook, "model_name": "tiny"}))
-        .tensors(
-            "sae_weights.safetensors",
-            &[
-                Stored::matrix("W_enc", &reference.encoder),
-                Stored::vector("b_enc", &reference.encoder_bias),
-                Stored::matrix("W_dec", &reference.decoder),
-                Stored::vector("b_dec", &reference.decoder_bias),
-            ],
-        );
+    let config = json!({
+        "d_in": MODEL_WIDTH,
+        "d_sae": FEATURES,
+        "hook_name": hook,
+        "model_name": "tiny",
+        "sae_lens_training_version": "5.5.1",
+    });
+    folder.json("cfg.json", &config).tensors(
+        "sae_weights.safetensors",
+        &[
+            Stored::matrix("W_enc", &reference.encoder),
+            Stored::vector("b_enc", &reference.encoder_bias),
+            Stored::matrix("W_dec", &reference.decoder),
+            Stored::vector("b_dec", &reference.decoder_bias),
+        ],
+    );
     folder
 }
 

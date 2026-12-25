@@ -28,6 +28,14 @@
 //! change the valid tokens of a left-padded row exactly as in the same row
 //! without padding, and must leave padded tokens alone.
 //!
+//! # Processed weights
+//!
+//! Many published dictionaries read a model whose weights TransformerLens had
+//! rewritten. A model rewritten in the same way must differ from the original
+//! exactly as the loaders' documentation says.
+//!
+//! # Training
+//!
 //! The last test trains a dictionary on a model's activations.
 
 #![cfg(feature = "flex")]
@@ -585,8 +593,8 @@ fn families() -> Vec<Family> {
             AutoCausalLm::NemotronH(seeded(NemotronHForCausalLm::init(nemotron_h(), &device()))),
         ),
         gpt2(),
-        gpt_neox(true),
-        gpt_neox(false),
+        gpt_neox(gpt_neox_model(true), "GPT-NeoX, parallel"),
+        gpt_neox(gpt_neox_model(false), "GPT-NeoX, sequential"),
         composed(NormPlacement::Pre),
         composed(NormPlacement::Post),
         composed(NormPlacement::Sandwich),
@@ -671,8 +679,8 @@ fn gpt2() -> Family {
 }
 
 /// GPT-NeoX with sublayers in parallel, as in Pythia, or in sequence.
-fn gpt_neox(parallel: bool) -> Family {
-    let model = varied(seeded(GptNeoXForCausalLm::<Cpu>::init(
+fn gpt_neox_model(parallel: bool) -> GptNeoXForCausalLm<Cpu> {
+    varied(seeded(GptNeoXForCausalLm::<Cpu>::init(
         GptNeoXConfig {
             hidden_size: 16,
             intermediate_size: 24,
@@ -685,14 +693,18 @@ fn gpt_neox(parallel: bool) -> Family {
             ..GptNeoXConfig::default()
         },
         &device(),
-    )));
+    )))
+}
+
+/// Describes a GPT-NeoX model.
+fn gpt_neox(model: GptNeoXForCausalLm<Cpu>, name: &str) -> Family {
     let blocks = model.layers.iter().map(|layer| {
         let heads = &layer.attention.o_proj;
         let (before, after) = (&layer.input_layernorm, &layer.post_attention_layernorm);
         layer_norm_block(before, heads, after, &layer.mlp)
     });
     let parts = (rows(&model.embed_in, 1.0), 16, blocks.collect());
-    describe(&format!("GPT-NeoX, parallel = {parallel}"), model, parts)
+    describe(name, model, parts)
 }
 
 /// Specification of a composed model with two blocks.
@@ -1273,8 +1285,13 @@ fn an_exact_dictionary_changes_nothing_at_any_site_of_any_family() {
 
 /// A random dictionary with a decoder bias, which a padded token must not receive.
 fn random_dictionary(width: usize) -> SparseAutoencoder<Cpu> {
-    let config = SparseAutoencoderConfig::new(width, 3 * width, FeatureActivation::Relu)
-        .with_input(InputPolicy::subtracting_decoder_bias());
+    random_dictionary_with(width, InputPolicy::subtracting_decoder_bias())
+}
+
+/// The same parameters with another processing of the input.
+fn random_dictionary_with(width: usize, input: InputPolicy) -> SparseAutoencoder<Cpu> {
+    let config =
+        SparseAutoencoderConfig::new(width, 3 * width, FeatureActivation::Relu).with_input(input);
     let mut dictionary = seeded(config.init::<Cpu>(&device()));
     dictionary.decoder.bias = Param::from_tensor(Tensor::full([width], 0.25, &device()));
     dictionary
@@ -1332,6 +1349,145 @@ fn padded_rows_behave_like_unpadded_rows_in_every_family() {
                 &format!("{context}: logits of the padded row"),
             );
         }
+    }
+}
+
+// Processed weights.
+
+/// Subtracts the mean over the last axis, the channels of the residual stream.
+fn centered<const D: usize>(values: Tensor<Cpu, D>) -> Tensor<Cpu, D> {
+    let mean = values.clone().mean_dim(D - 1);
+    values - mean
+}
+
+/// Replaces the values of a parameter.
+fn change<const D: usize>(
+    parameter: &mut Param<Tensor<Cpu, D>>,
+    change: impl FnOnce(Tensor<Cpu, D>) -> Tensor<Cpu, D>,
+) {
+    *parameter = parameter.clone().map(change);
+}
+
+/// `v W` for a vector `v`.
+fn times(vector: Tensor<Cpu, 1>, matrix: &Param<Tensor<Cpu, 2>>) -> Tensor<Cpu, 1> {
+    vector.unsqueeze::<2>().matmul(matrix.val()).flatten(0, 1)
+}
+
+/// Rewrites a model's weights as TransformerLens does, which changes no logit.
+///
+/// - `fold_value_biases`: `b_O ← b_O + b_V W_O`, then `b_V ← 0`.
+/// - `fold_ln`, for the normalization before the MLP with gain `g` and bias `c`:
+///   `b_in ← b_in + c W_in`, `W_in ← diag(g) W_in`, then `g ← 1` and `c ← 0`.
+/// - `center_writing_weights`: all rows that are added to the residual stream
+///   lose their mean.
+fn processed(mut model: GptNeoXForCausalLm<Cpu>) -> GptNeoXForCausalLm<Cpu> {
+    change(&mut model.embed_in.weight, centered);
+    for layer in &mut model.layers {
+        let (values, output) = (&mut layer.attention.v_proj, &mut layer.attention.o_proj);
+        let moved = times(values.bias.take().unwrap().val(), &output.weight);
+        change(output.bias.as_mut().unwrap(), |bias| bias + moved);
+
+        let (norm, input) = (&mut layer.post_attention_layernorm, &mut layer.mlp.up_proj);
+        let moved = times(norm.beta.take().unwrap().val(), &input.weight);
+        change(input.bias.as_mut().unwrap(), |bias| bias + moved);
+        let gain = norm.gamma.val().unsqueeze_dim::<2>(1);
+        change(&mut input.weight, |weight| weight * gain);
+        change(&mut norm.gamma, |gain| gain.ones_like());
+
+        for output in [&mut layer.attention.o_proj, &mut layer.mlp.down_proj] {
+            change(&mut output.weight, centered);
+            change(output.bias.as_mut().unwrap(), centered);
+        }
+    }
+    model
+}
+
+/// The activations of a processed model differ from the original ones by the documented terms.
+///
+/// SAELens trained on processed models by default before version 3.19.2; the
+/// table in `src/dictionary/load/saelens.rs` states the differences.
+#[test]
+fn processed_models_differ_by_the_documented_terms() {
+    for parallel in [true, false] {
+        let model = gpt_neox_model(parallel);
+        let original = gpt_neox(model.clone(), "original");
+        let processed = gpt_neox(processed(model.clone()), "processed");
+        assert_close(
+            processed.logits(complete_input()),
+            original.logits(complete_input()),
+            "logits",
+        );
+        for (layer, block) in model.layers.iter().enumerate() {
+            let check = |name, expected: &dyn Fn(Tensor<Cpu, 3>) -> Tensor<Cpu, 3>| {
+                let ([before], [after]) = (original.read([name]), processed.read([name]));
+                assert_close(after, expected(before), &name.to_string());
+            };
+            for name in [
+                ResidualPre(layer),
+                ResidualPost(layer),
+                AttentionContribution(layer),
+                MlpResidualInput(layer),
+                MlpContribution(layer),
+            ] {
+                check(name, &centered);
+            }
+            let vector = |values: &Param<Tensor<Cpu, 1>>| values.val().unsqueeze::<3>();
+            let value_bias = vector(block.attention.v_proj.bias.as_ref().unwrap());
+            check(AttentionHeads { layer, head: None }, &|heads| {
+                heads - value_bias.clone()
+            });
+            let norm = &block.post_attention_layernorm;
+            let (gain, bias) = (vector(&norm.gamma), vector(norm.beta.as_ref().unwrap()));
+            check(MlpInput(layer), &|input| {
+                (input - bias.clone()) / gain.clone()
+            });
+            for name in [MlpPreActivation(layer), MlpActivation(layer)] {
+                check(name, &|same| same);
+            }
+        }
+    }
+}
+
+/// A dictionary from a processed model finds the same features in the original one, and has the
+/// same effect there.
+///
+/// At the residual stream it needs `center_channels`. At head outputs the value
+/// biases must be added to its decoder bias, which it also subtracts from its
+/// input.
+#[test]
+fn dictionaries_from_processed_models_work_on_the_original() {
+    let model = gpt_neox_model(true);
+    let value_bias = model.layers[1].attention.v_proj.bias.clone().unwrap().val();
+    let original = gpt_neox(model.clone(), "original");
+    let processed = gpt_neox(processed(model), "processed");
+    let steer = |family: &Family, name, dictionary: &SparseAutoencoder<Cpu>| {
+        let attached = AttachedDictionary::new(dictionary, family.published_site(name).unwrap());
+        let mut hooks = Hooks::new();
+        let captured = attached.capture(&mut hooks);
+        let edits = [FeatureEdit::scale(2, 3.0)];
+        attached.replace(&mut hooks, &edits).unwrap();
+        let logits = (family.run)(complete_input(), &mut hooks).unwrap();
+        let features = dictionary.encode(captured.input(&hooks).unwrap()).unwrap();
+        (features, logits)
+    };
+
+    let trained = random_dictionary(original.width);
+    let centering = InputPolicy {
+        center_channels: true,
+        ..InputPolicy::subtracting_decoder_bias()
+    };
+    let on_residual = random_dictionary_with(original.width, centering);
+    let mut on_heads = trained.clone();
+    change(&mut on_heads.decoder.bias, |bias| bias + value_bias);
+    let layer = 1;
+    let heads = AttentionHeads { layer, head: None };
+    for (name, adapted) in [(ResidualPre(layer), &on_residual), (heads, &on_heads)] {
+        let (features, logits) = steer(&processed, name, &trained);
+        let (unadapted, _) = steer(&original, name, &trained);
+        assert_ne!(values(unadapted), values(features.clone()), "{name}");
+        let (same_features, same_logits) = steer(&original, name, adapted);
+        assert_close(same_features, features, &format!("features of {name}"));
+        assert_close(same_logits, logits, &format!("logits after {name}"));
     }
 }
 

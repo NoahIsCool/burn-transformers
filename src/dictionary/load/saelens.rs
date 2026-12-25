@@ -16,6 +16,24 @@
 //! activation functions it no longer implements, and only warns when an input
 //! scale is missing. All three would silently compute something else than the
 //! dictionary that was trained, so they are errors here.
+//!
+//! # Processed models
+//!
+//! TransformerLens can rewrite a model's weights without changing its output,
+//! and some of its activations then differ from those of the original model.
+//! SAELens before version 3.19.2 loaded models with the first three rows
+//! turned on, and few files say so.
+//!
+//! | argument | effect on activations that dictionaries read |
+//! | --- | --- |
+//! | `center_writing_weights` | removes the channel mean of all that is written into the residual stream, in models with LayerNorm |
+//! | `fold_value_biases` | removes the value biases from the head outputs |
+//! | `fold_ln` | removes the learned scale from the input of the MLP module |
+//! | `refactor_factored_attn_matrices` | expresses the head outputs in another basis |
+//!
+//! The first can be reproduced ([`InputPolicy::center_channels`]), so the
+//! caller is asked. For the others a dictionary has no equal activation here
+//! ([`site`]).
 
 use std::path::Path;
 
@@ -128,7 +146,6 @@ const OLD_INERT: &[&str] = &[
     "resume",
     "run_name",
     "sae_compilation_mode",
-    "sae_lens_training_version",
     "scale_snap_for_full_stage",
     "scale_snap_loss_factor",
     "scale_sparsity_penalty_by_decoder_norm",
@@ -187,6 +204,34 @@ const INERT: &[&str] = &[
     "use_sparse_activations",
 ];
 
+/// Arguments for loading the model that change none of its activations, except by rounding.
+///
+/// Those that select other weights, such as `revision` and `checkpoint_index`,
+/// are missing on purpose: the model's name alone would then be misleading.
+const MODEL_ARGUMENTS: &[&str] = &[
+    "attn_implementation",
+    "cache_dir",
+    "center_unembed",
+    "default_padding_side",
+    "default_prepend_bos",
+    "device",
+    "device_map",
+    "dtype",
+    "first_n_layers",
+    "local_files_only",
+    "low_cpu_mem_usage",
+    "move_to_device",
+    "n_devices",
+    "torch_dtype",
+    "trust_remote_code",
+];
+
+/// First version that loads models unprocessed unless told otherwise.
+///
+/// Before, `sae_lens/load_model.py` called `HookedTransformer.from_pretrained`,
+/// and since then `HookedTransformer.from_pretrained_no_processing`.
+const UNPROCESSED: [u32; 3] = [3, 19, 2];
+
 /// Encoder rule, as far as it decides which tensors are stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Rule {
@@ -220,6 +265,18 @@ enum Rescaling {
     Dataset,
 }
 
+/// Whether the encoded activation lacks its channel mean, because the model's writing weights were
+/// centered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Centering {
+    /// The file denies it, or it makes no difference to the dictionary.
+    No,
+    /// The file requests it, or may come from a version that did it by default.
+    Possible,
+    /// The writing weights do not reach this activation.
+    Elsewhere,
+}
+
 /// What a configuration says about the computation and its place in the model.
 #[derive(Debug)]
 struct Description {
@@ -243,8 +300,8 @@ struct Description {
     dtype: TensorDType,
     /// Model on which the dictionary was trained.
     model: Option<String>,
-    /// Whether the file says that the model's writing weights were centered.
-    centered: bool,
+    /// What is known about the channel mean of the encoded activation.
+    centering: Centering,
     /// Encoded activation.
     source: Site,
     /// Predicted activation of a transcoder.
@@ -357,14 +414,24 @@ pub(super) fn load<B: Backend>(
 impl Description {
     /// Processing of the input before the encoder.
     fn policy(&self, options: &DictionaryLoadOptions) -> Result<InputPolicy> {
-        if self.centered && options.center_channels.is_none() {
-            return Err(Error::configuration(
-                "dictionary.load.center_channels",
-                "the dictionary was trained on a model loaded with `center_writing_weights`. Set the option to `true` for a model with LayerNorm (GPT-2, Pythia) and to `false` for RMS normalization, where TransformerLens does not center",
-            ));
-        }
+        let field = "dictionary.load.center_channels";
+        let center_channels = match (self.centering, options.center_channels) {
+            (Centering::Possible, None) => {
+                return Err(Error::configuration(
+                    field,
+                    "the dictionary was, or may have been, trained on a model loaded with `center_writing_weights`, the default of SAELens before version 3.19.2. Set the option to `true` for a model with LayerNorm (GPT-2, Pythia), and to `false` for RMS normalization, where TransformerLens does not center, or if the publisher did not process the model",
+                ));
+            }
+            (Centering::Elsewhere, Some(true)) => {
+                return Err(Error::configuration(
+                    field,
+                    "centering a model's writing weights does not change the activation that this dictionary reads; leave the option unset",
+                ));
+            }
+            (_, choice) => choice.unwrap_or(false),
+        };
         Ok(InputPolicy {
-            center_channels: options.center_channels.unwrap_or(false),
+            center_channels,
             normalization: match self.rescaling {
                 Rescaling::PerToken(normalization) => normalization,
                 Rescaling::Dataset => InputNormalization::None,
@@ -429,11 +496,19 @@ fn parse(mut settings: Settings) -> Result<Description> {
     if let (None, Some(metadata)) = (&version, &mut metadata) {
         version = metadata.text("sae_lens_version")?;
     }
-    if is_old(&settings, version.as_deref())? {
-        parse_old(settings)
-    } else {
-        parse_new(settings, metadata)
+    if !is_old(&settings, version.as_deref())? {
+        return parse_new(settings, metadata);
     }
+    if metadata.is_some() {
+        return Err(settings.error(
+            "metadata",
+            format!(
+                "belongs to the layout of version 6, but `sae_lens_version` is {}; what it says would be lost",
+                version.map_or("missing".to_owned(), |version| format!("`{version}`"))
+            ),
+        ));
+    }
+    parse_old(settings)
 }
 
 /// Whether a version wrote the old layout. Files without version are the oldest.
@@ -441,16 +516,24 @@ fn is_old(settings: &Settings, version: Option<&str>) -> Result<bool> {
     let Some(version) = version else {
         return Ok(true);
     };
-    let major = version
-        .split('.')
-        .next()
-        .and_then(|major| major.parse::<u32>().ok());
-    major.map(|major| major < 6).ok_or_else(|| {
-        settings.error(
-            "sae_lens_version",
-            format!("`{version}` is not a version number"),
-        )
-    })
+    release(version)
+        .map(|version| version < [6, 0, 0])
+        .ok_or_else(|| {
+            settings.error(
+                "sae_lens_version",
+                format!("`{version}` is not a version number"),
+            )
+        })
+}
+
+/// The numbers of a version such as `3.19.2` or `6.0.0rc1`, or `None` for other text.
+fn release(version: &str) -> Option<[u32; 3]> {
+    let mut numbers = [0; 3];
+    for (number, part) in numbers.iter_mut().zip(version.split('.')) {
+        let digits = part.find(|c: char| !c.is_ascii_digit());
+        *number = part[..digits.unwrap_or(part.len())].parse().ok()?;
+    }
+    Some(numbers)
 }
 
 /// Reads the layout of versions before 6.
@@ -522,7 +605,8 @@ fn parse_old(mut settings: Settings) -> Result<Description> {
     let reshape = settings.text("reshape_activations")?;
     let reshape = reshape.unwrap_or_else(|| if heads { "hook_z" } else { "none" }.to_owned());
     let processing = processing(&mut settings)?;
-    let site = site(&settings, hook.as_deref(), head, &reshape, &processing)?;
+    let centering = centering(processing, hook.as_deref(), rescaling);
+    let site = site(&settings, hook.as_deref(), head, &reshape, processing)?;
     let description = Description {
         rule,
         width: required_count(&mut settings, "d_in")?,
@@ -534,7 +618,7 @@ fn parse_old(mut settings: Settings) -> Result<Description> {
         finetuned: settings.flag("finetuning_scaling_factor")?.unwrap_or(false),
         dtype: settings.dtype("dtype")?.unwrap_or(TensorDType::F32),
         model: settings.text("model_name")?,
-        centered: processing.centered,
+        centering,
         source: site,
         target: None,
     };
@@ -610,19 +694,14 @@ fn parse_new(mut settings: Settings, metadata: Option<Settings>) -> Result<Descr
     let mut place = metadata.unwrap_or_else(|| settings.empty("metadata"));
     let processing = processing(&mut place)?;
     let hook = place.text("hook_name")?;
+    let centering = centering(processing, hook.as_deref(), rescaling);
     let head = place.count("hook_head_index")?;
-    let source = site(&settings, hook.as_deref(), head, reshape, &processing)?;
+    let source = site(&settings, hook.as_deref(), head, reshape, processing)?;
     let target = match transcoder {
         Some(_) => {
             let hook = place.text("hook_name_out")?;
             let head = place.count("hook_head_index_out")?;
-            Some(site(
-                &settings,
-                hook.as_deref(),
-                head,
-                reshape,
-                &processing,
-            )?)
+            Some(site(&settings, hook.as_deref(), head, reshape, processing)?)
         }
         None => None,
     };
@@ -636,9 +715,9 @@ fn parse_new(mut settings: Settings, metadata: Option<Settings>) -> Result<Descr
         ranks_by_norm,
         finetuned: false,
         dtype: settings.dtype("dtype")?.unwrap_or(TensorDType::F32),
-        // Everything else under `metadata` is free-form information.
+        // Publishers may add any note under `metadata`, so the rest is not checked.
         model: place.text("model_name")?,
-        centered: processing.centered,
+        centering,
         source,
         target,
     };
@@ -671,24 +750,69 @@ fn rescaling(settings: &Settings, name: Option<&str>) -> Result<Rescaling> {
     })
 }
 
-/// Changes that TransformerLens made to the model before activations were recorded.
-#[derive(Debug, Default)]
+/// How TransformerLens rewrote the model's weights before activations were recorded.
+///
+/// Each field tells whether the file requests a step or leaves open whether
+/// the version's default included it.
+#[derive(Clone, Copy, Debug)]
 struct Processing {
     /// `center_writing_weights`.
     centered: bool,
     /// `fold_value_biases`.
     folded_values: bool,
+    /// `fold_ln`.
+    folded_norms: bool,
+    /// `refactor_factored_attn_matrices`, never a default.
+    refactored: bool,
 }
 
 /// Takes the arguments with which the model was loaded.
+///
+/// The version that trained the dictionary decides about those that the file
+/// leaves out. The version that wrote the file proves nothing: when SAELens
+/// converts an older file, it records its own version, and `null` for the
+/// unknown one that trained the dictionary.
 fn processing(settings: &mut Settings) -> Result<Processing> {
-    let Some(mut arguments) = settings.object("model_from_pretrained_kwargs")? else {
-        return Ok(Processing::default());
+    let default = settings
+        .text("sae_lens_training_version")?
+        .and_then(|version| release(&version))
+        .is_none_or(|version| version < UNPROCESSED);
+    let mut arguments = settings
+        .object("model_from_pretrained_kwargs")?
+        .unwrap_or_else(|| settings.empty("model_from_pretrained_kwargs"));
+    let mut flag = |key, default| Ok::<_, Error>(arguments.flag(key)?.unwrap_or(default));
+    let processing = Processing {
+        centered: flag("center_writing_weights", default)?,
+        folded_values: flag("fold_value_biases", default)?,
+        folded_norms: flag("fold_ln", default)?,
+        refactored: flag("refactor_factored_attn_matrices", false)?,
     };
-    Ok(Processing {
-        centered: arguments.flag("center_writing_weights")?.unwrap_or(false),
-        folded_values: arguments.flag("fold_value_biases")?.unwrap_or(false),
-    })
+    arguments.finish(MODEL_ARGUMENTS)?;
+    Ok(processing)
+}
+
+/// What centered writing weights mean for the activation behind `hook`.
+fn centering(processing: Processing, hook: Option<&str>, rescaling: Rescaling) -> Centering {
+    let untouched = hook.is_some_and(|hook| {
+        matches!(
+            hook.parse::<PublishedSite>(),
+            Ok(PublishedSite::AttentionHeads { .. }
+                | PublishedSite::MlpNormalizedInput(_)
+                | PublishedSite::MlpInput(_)
+                | PublishedSite::MlpPreActivation(_)
+                | PublishedSite::MlpActivation(_))
+        )
+    });
+    if untouched {
+        return Centering::Elsewhere;
+    }
+    // LayerNorm subtracts the mean itself and adds it back.
+    let subtracted = rescaling == Rescaling::PerToken(InputNormalization::LayerNorm);
+    if processing.centered && !subtracted && hook.is_none_or(is_transformer_lens_hook) {
+        Centering::Possible
+    } else {
+        Centering::No
+    }
 }
 
 /// Resolves a hook name.
@@ -700,7 +824,7 @@ fn site(
     hook: Option<&str>,
     head: Option<usize>,
     reshape: &str,
-    processing: &Processing,
+    processing: Processing,
 ) -> Result<Site> {
     let heads = hook.is_some_and(|hook| hook.ends_with("hook_z"));
     match reshape {
@@ -722,9 +846,19 @@ fn site(
     let Some(hook) = hook else {
         return Ok(Site::unknown("the configuration does not name a hook"));
     };
+    if heads && processing.refactored {
+        return Ok(Site::unknown(
+            "the dictionary was trained with `refactor_factored_attn_matrices`, so it reads the head outputs in another basis",
+        ));
+    }
     if heads && processing.folded_values {
         return Ok(Site::unknown(
-            "the dictionary was trained with `fold_value_biases`, which removes the value biases from the head outputs",
+            "the dictionary was, or may have been, trained on a model loaded with `fold_value_biases`, the default of SAELens before version 3.19.2, so the head outputs that it reads lack the value biases. For a model without them, attach the dictionary to `PublishedSite::AttentionHeads` yourself",
+        ));
+    }
+    if hook.ends_with("mlp.hook_in") && processing.folded_norms {
+        return Ok(Site::unknown(
+            "the dictionary was, or may have been, trained on a model loaded with `fold_ln`, so it reads the MLP's input without the learned scale of its normalization",
         ));
     }
     if heads && reshape == "none" && head.is_none() {
@@ -744,12 +878,17 @@ fn site(
 /// `model.layers.11`, whose output is meant (`HookedProxyLM` in the
 /// reference's `sae_lens/load_model.py`).
 fn named_activation(hook: &str) -> Result<PublishedSite> {
-    let last = hook.rsplit('.').next().unwrap_or(hook);
-    if last.starts_with("hook_") {
+    if is_transformer_lens_hook(hook) {
         hook.parse()
     } else {
         PublishedSite::from_module(hook, ModuleSide::Output)
     }
+}
+
+/// Whether a name is one of a hook, not of a module.
+fn is_transformer_lens_hook(name: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or(name);
+    last.starts_with("hook_")
 }
 
 #[cfg(test)]

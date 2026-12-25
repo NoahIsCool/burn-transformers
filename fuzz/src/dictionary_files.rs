@@ -117,6 +117,8 @@ impl Case {
         let options = DictionaryLoadOptions {
             dtype: DTypePolicy::Cast(TensorDType::F32),
             input_scale: self.options.input_scale,
+            // Old SAELens files leave this open. The reference does not center.
+            center_channels: Some(false),
             limits: ArtifactLimits {
                 max_header_bytes: 8192,
                 max_index_bytes: 8192,

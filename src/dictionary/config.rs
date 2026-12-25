@@ -159,6 +159,11 @@ pub struct InputPolicy {
     /// autoencoders) therefore expect centered activations, although their
     /// files do not say so. The mean is linear in the activation, so centering
     /// an unprocessed model's residual reproduces the processed one exactly.
+    ///
+    /// The prediction of a [`Transcoder`](super::Transcoder) trained on such a
+    /// model lacks the channel mean of its target. That changes its measured
+    /// error, but not the output of a model that reads its residual stream only
+    /// through LayerNorm, which subtracts the mean.
     pub center_channels: bool,
     /// Per-token rescaling.
     pub normalization: InputNormalization,

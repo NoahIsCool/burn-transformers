@@ -153,6 +153,8 @@ impl Case {
         let options = DictionaryLoadOptions {
             dtype,
             input_scale: self.options.input_scale,
+            // Old SAELens files leave this open. The reference does not center.
+            center_channels: Some(false),
             ..DictionaryLoadOptions::default()
         };
         let device = device();

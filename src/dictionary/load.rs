@@ -47,9 +47,11 @@
 //! all parameters share one floating dtype, before they read any tensor.
 //! Settings that only concern training are listed by name in each loader and
 //! returned in [`PublishedDictionary::settings`]; anything else is an error
-//! that names the setting. Where a publisher's convention differs from this
-//! library's equations, such as an input scale or a TopK ranked by decoder
-//! norms, the loader folds it into the weights.
+//! that names the setting. The one exception is `metadata` in SAELens files,
+//! where publishers may write any note: its unknown keys are returned as well,
+//! but not checked. Where a publisher's convention differs from this library's
+//! equations, such as an input scale or a TopK ranked by decoder norms, the
+//! loader folds it into the weights.
 //!
 //! Files are treated as untrusted: sizes are checked before memory is
 //! allocated, and nothing in a file is executed. A compressed NumPy archive
@@ -63,7 +65,8 @@
 //!
 //! Some dictionaries expect activations from a processed model, or a constant
 //! input scale, without their files saying so. [`DictionaryLoadOptions`] has a
-//! field for each such fact.
+//! field for each such fact, and a loader that needs one returns an error that
+//! explains the choice.
 //!
 //! [`SparseAutoencoderConfig::expected_tensors`]: super::SparseAutoencoderConfig::expected_tensors
 
@@ -146,8 +149,11 @@ pub struct DictionaryLoadOptions {
     /// Whether to subtract each token's channel mean before encoding; see
     /// [`InputPolicy::center_channels`](super::InputPolicy::center_channels).
     ///
-    /// `None` means no, unless the file says that its model was loaded with
-    /// `center_writing_weights`: then you must choose.
+    /// SAELens before version 3.19.2 removed the channel mean from the
+    /// residual stream of every model with LayerNorm. You must choose for its
+    /// files if they request that, or if they do not mention it and an older or
+    /// unknown version trained the dictionary, unless it makes no difference to
+    /// the dictionary. Otherwise `None` means no.
     pub center_channels: Option<bool>,
     /// Kind of dictionary. Needed only for old `sparsify` files without their
     /// run's configuration; for all others a different kind is an error.
@@ -672,6 +678,12 @@ fn build<B: Backend>(
             (LoadedDictionary::Autoencoder(module), host)
         }
         Shape::Transcoder(config) => {
+            if config.skip && config.input.center_channels {
+                return Err(Error::configuration(
+                    "dictionary.load.center_channels",
+                    "the skip connection of a transcoder always reads the complete activation, so one that was trained without the channel mean is not supported",
+                ));
+            }
             let mut module = config.init::<B>(device)?;
             let expected = stored(config.expected_tensors());
             let host = install(files, expected, dtype, limits, &mut module)?;
