@@ -74,6 +74,7 @@ use crate::{
         EmptyRows, StatefulContract, StatefulRows, ensure_same_device, prepare_stateful_rows,
         select_hidden_with_last_columns, validate_logits_selection,
     },
+    projection::rows::RowMap,
 };
 
 use super::batch::CompactBatch;
@@ -657,7 +658,10 @@ impl<B: Backend> NemotronHForCausalLm<B> {
                 }
                 BlockMixer::Mlp(mlp) => mlp.forward(normalized)?,
                 BlockMixer::Moe(moe) => {
-                    let routed = moe.forward_tokens(batch.pack(normalized)?)?;
+                    let rows = moe
+                        .has_row_weights()
+                        .then(|| RowMap::packed(batch.counts(), &normalized.device()));
+                    let routed = moe.forward_tokens(batch.pack(normalized)?, rows.as_ref())?;
                     let mixed = batch.unpack(routed.hidden_state.clone())?;
                     if retain.routers {
                         routers.push(routed);

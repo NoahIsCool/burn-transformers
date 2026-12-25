@@ -50,7 +50,10 @@ use crate::{
     },
     normalization::{RmsNorm, RmsNormConfig, RmsNormRootMode},
     operations,
-    projection::Projection,
+    projection::{
+        Projection,
+        rows::{RowMap, RowScaled, row_view},
+    },
 };
 
 use super::{NemotronHBlockType, NemotronHConfig};
@@ -440,7 +443,10 @@ impl<B: Backend> NemotronHMoe<B> {
         let tokens = batch.checked_mul(sequence).ok_or_else(|| {
             Error::configuration("nemotron_h.moe", "batch * sequence overflows usize")
         })?;
-        let output = self.evaluate(input.reshape([tokens, hidden]), hooks)?;
+        let rows = self
+            .has_row_weights()
+            .then(|| RowMap::flattened([batch, sequence], &input.device()));
+        let output = self.evaluate(input.reshape([tokens, hidden]), rows.as_ref(), hooks)?;
         let k = self.experts_per_token;
         Ok(NemotronHMoeOutput {
             hidden_state: output.hidden_state.reshape([batch, sequence, hidden]),
@@ -454,18 +460,33 @@ impl<B: Backend> NemotronHMoe<B> {
         })
     }
 
+    /// Returns whether some adapter of this block weighs batch rows differently.
+    pub(crate) fn has_row_weights(&self) -> bool {
+        self.router.has_row_weights()
+            || self.routed.iter().any(RowScaled::has_row_weights)
+            || self.shared.has_row_weights()
+            || self.fc1_latent_proj.has_row_weights()
+            || self.fc2_latent_proj.has_row_weights()
+    }
+
     /// Routes flattened `[tokens, hidden]` states; the core of [`Self::forward`].
     ///
     /// Stateful execution uses this directly on packed valid tokens so padded
-    /// batch slots never reach the router or an expert.
-    pub(crate) fn forward_tokens(&self, flat: Tensor<B, 2>) -> Result<NemotronHFlatMoeOutput<B>> {
-        self.evaluate(flat, None)
+    /// batch slots never reach the router or an expert. `rows` names the batch
+    /// row of every token; it is needed only if [`Self::has_row_weights`].
+    pub(crate) fn forward_tokens(
+        &self,
+        flat: Tensor<B, 2>,
+        rows: Option<&RowMap<B>>,
+    ) -> Result<NemotronHFlatMoeOutput<B>> {
+        self.evaluate(flat, rows, None)
     }
 
     /// Routes `[tokens, hidden]` states and adds the routed and the shared branch.
     fn evaluate(
         &self,
         flat: Tensor<B, 2>,
+        rows: Option<&RowMap<B>>,
         mut hooks: Option<&mut MoeHooks<'_, '_, B>>,
     ) -> Result<NemotronHFlatMoeOutput<B>> {
         let [tokens, hidden] = flat.dims();
@@ -477,16 +498,20 @@ impl<B: Backend> NemotronHMoe<B> {
             ));
         }
         let config = self.router_config();
-        let router_logits = router_logits(flat.clone(), &self.router, config.policy.projection)?;
+        let router = row_view(&self.router, rows)?;
+        let router_logits = router_logits(flat.clone(), router.as_ref(), config.policy.projection)?;
         let bias = Some(self.correction_bias.val());
         let (router_logits, decision) = route(hooks.as_deref_mut(), &config, router_logits, bias)?;
         let routed_input = match &self.fc1_latent_proj {
-            Some(projection) => operations::linear(flat.clone(), projection)?,
+            Some(projection) => {
+                operations::linear(flat.clone(), row_view(projection, rows)?.as_ref())?
+            }
             None => flat.clone(),
         };
         let routed_dtype = routed_input.dtype();
         let dispatch = dispatch_routed_experts(
             routed_input,
+            rows,
             decision.weights.clone(),
             decision.experts.clone(),
             Some(decision.non_finite_tokens),
@@ -496,10 +521,12 @@ impl<B: Backend> NemotronHMoe<B> {
         )?;
         let routed_output = dispatch.hidden_state.cast(routed_dtype);
         let routed_output = match &self.fc2_latent_proj {
-            Some(projection) => operations::linear(routed_output, projection)?,
+            Some(projection) => {
+                operations::linear(routed_output, row_view(projection, rows)?.as_ref())?
+            }
             None => routed_output,
         };
-        let shared = self.shared.forward(flat)?;
+        let shared = row_view(&self.shared, rows)?.forward(flat)?;
         let [routed_output, shared] = branches(hooks, routed_output, shared)?;
         Ok(NemotronHFlatMoeOutput {
             hidden_state: routed_output + shared,

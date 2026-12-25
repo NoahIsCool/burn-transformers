@@ -3,7 +3,7 @@
 use burn::{
     backend::Flex,
     module::Param,
-    tensor::{DType, Int, Tensor, backend::BackendTypes},
+    tensor::{DType, Int, Tensor, Tolerance, backend::BackendTypes},
 };
 
 use super::{
@@ -12,6 +12,7 @@ use super::{
     dispatch_routed_experts_in_blocks, experts::GatedExperts, group_selected_experts,
     load_balancing_loss, weighted_expert_contribution,
 };
+use crate::intervention::{Hooks, Layer};
 
 /// Installs zero parameters without advancing Burn's process-wide test RNG.
 fn deterministic_module(
@@ -870,6 +871,7 @@ fn batched_dispatch_is_bit_identical_to_the_per_expert_loop() {
         for budget in [0, 1, 5, 9, usize::MAX] {
             let blocked = dispatch_routed_experts_in_blocks(
                 flat_input.clone(),
+                None,
                 weights.clone(),
                 selected.clone(),
                 None,
@@ -891,6 +893,128 @@ fn batched_dispatch_is_bit_identical_to_the_per_expert_loop() {
             );
         }
     }
+}
+
+/// Rows of one batch use their own adapters in the router, the experts and the shared branch.
+#[test]
+fn expert_blocks_weigh_adapters_per_row() {
+    use crate::projection::{
+        Projection,
+        rows::RowScaled,
+        test_support::{adapter, matrix, plain},
+    };
+    let device = Default::default();
+    let mut config = SparseMoeConfig::new(6, 8, 4, 2);
+    config.shared_experts = 1;
+    config.shared_expert_gate = true;
+    let mut module = config.init::<Flex>(&device).expect("valid MoE");
+    /// Every projection of the block, in a fixed order.
+    fn projections(module: &mut SparseMoe<Flex>) -> Vec<&mut Projection<Flex>> {
+        let mut all = vec![&mut module.router];
+        for expert in module.routed.iter_mut().chain(&mut module.shared) {
+            all.extend([
+                &mut expert.gate_proj,
+                &mut expert.up_proj,
+                &mut expert.down_proj,
+            ]);
+        }
+        all.extend(&mut module.shared_expert_gate);
+        all
+    }
+    for (index, projection) in projections(&mut module).into_iter().enumerate() {
+        let dims = projection.weight.dims();
+        let salt = index as f32;
+        *projection = plain(dims, false);
+        projection.weight = Param::from_tensor(matrix(dims[0], dims[1], salt * 0.9));
+        projection
+            .adapters
+            .push(adapter("style", [dims[0], 2, dims[1]], 0.5, salt));
+    }
+    let weights = [1.0, 0.0, -0.75];
+    let input = matrix::<Flex>(12, 6, 3.0).reshape([3, 4, 6]);
+    let alone = weights.map(|weight| {
+        let mut single = module.clone();
+        for projection in projections(&mut single) {
+            projection.adapters[0].strength = weight;
+        }
+        single
+    });
+    for projection in projections(&mut module) {
+        projection.adapters[0]
+            .set_row_weights(&weights)
+            .expect("weights");
+    }
+    let batch = module.forward(input.clone()).expect("batch");
+    for (row, single) in alone.iter().enumerate() {
+        let expected = single
+            .forward(input.clone().narrow(0, row, 1))
+            .expect("single row");
+        assert_eq!(
+            batch.selected_experts.clone().narrow(0, row, 1).into_data(),
+            expected.selected_experts.into_data(),
+            "row {row}"
+        );
+        batch
+            .hidden_state
+            .clone()
+            .narrow(0, row, 1)
+            .into_data()
+            .assert_approx_eq::<f32>(
+                &expected.hidden_state.into_data(),
+                Tolerance::absolute(1e-5),
+            );
+    }
+    // Looking into the experts runs their halves, which use the same adapters.
+    let layer = Layer::decoder(0);
+    let mut hooks = Hooks::new();
+    let neurons = hooks.capture(layer.expert_neurons());
+    let halves = hooks
+        .run(module.activation_points(layer), |hooks| {
+            module.forward_with_hooks(input.clone(), None, layer, hooks)
+        })
+        .expect("captured batch");
+    assert_eq!(
+        halves.hidden_state.into_data(),
+        batch.hidden_state.clone().into_data()
+    );
+    let neurons = hooks.get(&neurons).expect("neurons");
+    for (row, single) in alone.iter().enumerate() {
+        let mut hooks = Hooks::new();
+        let expected = hooks.capture(layer.expert_neurons());
+        hooks
+            .run(single.activation_points(layer), |hooks| {
+                single.forward_with_hooks(input.clone().narrow(0, row, 1), None, layer, hooks)
+            })
+            .expect("captured row");
+        neurons
+            .clone()
+            .narrow(0, row, 1)
+            .into_data()
+            .assert_approx_eq::<f32>(
+                &hooks.get(&expected).expect("neurons").into_data(),
+                Tolerance::absolute(1e-5),
+            );
+    }
+    // The test distinguishes the rows: some token changes its experts with the adapter.
+    let plain = alone[1].forward(input).expect("base routing");
+    assert_ne!(
+        plain.selected_experts.into_data(),
+        batch.selected_experts.into_data()
+    );
+    // Only the gate of the shared branch being adapted is enough to need the rows.
+    for expert in module.routed.iter_mut().chain(&mut module.shared) {
+        for projection in [
+            &mut expert.gate_proj,
+            &mut expert.up_proj,
+            &mut expert.down_proj,
+        ] {
+            projection.adapters.clear();
+        }
+        assert!(!expert.has_row_weights());
+    }
+    assert!(module.token_rows([3, 4], &device).is_some());
+    module.shared_expert_gate.as_mut().unwrap().adapters.clear();
+    assert!(module.token_rows([3, 4], &device).is_none());
 }
 
 /// A NaN router score is a contextual error instead of an out-of-range gather.
@@ -1204,6 +1328,7 @@ fn dispatch_peak_memory() {
     };
     let dispatch = dispatch_routed_experts_in_blocks(
         flat_input,
+        None,
         weights,
         selected,
         None,
@@ -1256,6 +1381,7 @@ fn expert_ids_in_a_foreign_integer_dtype_are_rejected() {
     let module = deterministic_module(SparseMoeConfig::new(3, 4, 2, 1), &device);
     let error = super::dispatch_routed_experts(
         Tensor::<Flex, 2>::ones([2, 3], &device),
+        None,
         Tensor::<Flex, 2>::ones([2, 1], &device),
         wide_ids([2, 1]),
         None,

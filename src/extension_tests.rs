@@ -9,14 +9,14 @@
 use std::cell::RefCell;
 
 use burn::{
-    module::{Module, Param},
-    tensor::{DType, Int, Tensor, backend::Backend},
+    module::{Module, Param, list_param_ids},
+    tensor::{DType, Tensor, backend::Backend},
 };
 use proptest::{prelude::*, sample::Index};
 
 use super::{test_support::*, *};
 use crate::{
-    CausalLmInput, DecodeInput, ForwardOptions,
+    DecodeInput, ForwardOptions,
     architecture::{
         CausalLanguageModel, DecodeState, HookedCausalLanguageModel, MaskedInput, StagedModel,
         TokenMask,
@@ -28,7 +28,7 @@ use crate::{
         gemma::{GemmaVariant, model::test_support as gemma},
         gpt_oss::model::test_support as gpt_oss,
         llama::{
-            LlamaForCausalLm, LlamaVariant,
+            LlamaVariant,
             model::test_support::{B, VOCABULARY, host, input, ints, mask, max_gap, tiny_model},
         },
         shared::{
@@ -112,6 +112,63 @@ fn a_wrapped_computation_equals_edits_of_its_input_and_output() {
     }
     assert_equal(&tiny_model(LlamaVariant::Olmo2, 3));
     assert_equal(&gemma::tiny_model(GemmaVariant::Gemma2, 3));
+}
+
+/// Runs the computation that it wraps on the directions `h / |h|` of its input.
+#[derive(Module, Debug)]
+struct Directions<B: Backend> {
+    /// Keeps the backend; the layer has no parameters.
+    backend: core::marker::PhantomData<B>,
+}
+
+impl<B: Backend> TokenLayer for Directions<B> {
+    /// Any backend.
+    type Backend = B;
+
+    /// Divides every state by its length, which leaves nothing defined of a state of zero.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        step: &mut LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let length = hidden.clone().powi_scalar(2).sum_dim(2).sqrt();
+        step.original(hidden / length)
+    }
+}
+
+/// Undefined states that a wrapper hands on at padding reach no token.
+///
+/// The states of padding are zero, and so without a direction, where an action reads them
+/// and behind another layer.
+#[test]
+fn undefined_padding_reaches_no_token_of_a_wrapped_computation() {
+    /// Wraps every computation of the second block of `original` in turn.
+    fn check<M>(name: &str, original: &M)
+    where
+        M: HookedCausalLanguageModel<B> + StagedModel<B> + ModuleDisplay,
+    {
+        let directions = || Directions {
+            backend: core::marker::PhantomData,
+        };
+        let block = Layer::decoder(1);
+        for component in [block.attention(), block.mlp(), block.block()] {
+            let context = format!("{name}, {component}");
+            let mut model = ExtendedModel::new(original.clone());
+            model.wrap(component, directions()).unwrap();
+            assert_padding_reaches_no_token(&context, &model, |_| {});
+            assert_padding_reaches_no_token(&context, &model, |hooks| {
+                hooks.capture(component.input());
+            });
+            let mut inner = ExtendedModel::new(original.clone());
+            inner.insert(component.input(), low_rank(3)).unwrap();
+            let mut model = ExtendedModel::new(inner);
+            model.wrap(component, directions()).unwrap();
+            assert_padding_reaches_no_token(&context, &model, |_| {});
+        }
+    }
+    check("Llama", &tiny_model(LlamaVariant::Llama, 32));
+    check("OLMo 2", &tiny_model(LlamaVariant::Olmo2, 32));
+    check("Gemma 2", &gemma::tiny_model(GemmaVariant::Gemma2, 32));
 }
 
 /// Hooks carry an activation from one layer to a later one of the same pass, also with a cache.
@@ -710,7 +767,9 @@ fn copies_of_a_model_keep_its_layers() {
 #[cfg(feature = "autodiff")]
 #[test]
 fn only_the_added_layers_train() {
-    use burn::{backend::Autodiff, module::AutodiffModule, optim::GradientsParams};
+    use burn::{backend::Autodiff, module::AutodiffModule, optim::GradientsParams, tensor::Int};
+
+    use crate::{CausalLmInput, models::llama::LlamaForCausalLm};
 
     /// The differentiable test backend.
     type Ad = Autodiff<B>;
@@ -731,6 +790,88 @@ fn only_the_added_layers_train() {
     let gradients = GradientsParams::from_grads(loss.backward(), &model);
     // Two matrices, one gain, one scale, and one bias.
     assert_eq!(gradients.len(), 5);
+}
+
+/// Adapters address the original model, whether they come before or after the layers.
+#[test]
+fn adapters_attach_to_the_original_model() {
+    use crate::adapter::{AdapterTargets, RowScales, test_support::full_set};
+
+    let tokens = ints([[3, 17, 8, 25], [12, 5, 30, 9]]);
+    let mut extended = extend(LlamaVariant::Llama, 21);
+    add_everywhere(&mut extended);
+    let plain = logits(&extended, tokens.clone());
+    let layout = extended.adapter_layout().unwrap();
+    assert_eq!(layout, extended.model().adapter_layout().unwrap());
+    assert_eq!(extended.activation_dtype(), DType::F32);
+    let set = full_set("style", &layout, 2, 0.5, 0.0);
+    extended.attach(&set).unwrap();
+    let adapted = logits(&extended, tokens.clone());
+    assert!(max_gap(&adapted, &plain) > 1e-3);
+
+    let mut model = tiny_model(LlamaVariant::Llama, 21);
+    model.attach(&set).unwrap();
+    let mut other = ExtendedModel::new(model);
+    add_everywhere(&mut other);
+    assert_eq!(logits(&other, tokens.clone()), adapted);
+
+    // The second row alone uses the adapter, also after a prompt pass.
+    let scales = RowScales::one_each(&[None, Some("style")]);
+    extended.set_row_scales(&scales).unwrap();
+    let mixed = logits(&extended, tokens.clone());
+    let half = mixed.len() / 2;
+    assert!(max_gap(&mixed[..half], &plain[..half]) < 1e-5);
+    assert!(max_gap(&mixed[half..], &adapted[half..]) < 1e-5);
+    let options = ForwardOptions::default();
+    let cache = CacheConfig::new(2, 4).unwrap();
+    let mut state = extended
+        .new_decode_state_for(cache, &Default::default())
+        .unwrap();
+    let prompt = tokens.clone().slice([0..2, 0..3]);
+    extended
+        .prefill(input(prompt, None, None), &mut state, &options)
+        .unwrap();
+    let step = DecodeInput::new(tokens.clone().slice([0..2, 3..4]));
+    let step = host(extended.decode(step, &mut state, &options).unwrap().logits);
+    let width = step.len() / 2;
+    let last = |row: usize| &mixed[(row + 1) * half - width..(row + 1) * half];
+    assert!(max_gap(&step[..width], last(0)) < 1e-5);
+    assert!(max_gap(&step[width..], last(1)) < 1e-5);
+
+    extended.detach("style").unwrap();
+    assert_eq!(logits(&extended, tokens), plain);
+}
+
+/// Training an adapter leaves the original matrices and the added layers alone.
+#[cfg(feature = "autodiff")]
+#[test]
+fn adapters_train_behind_added_layers() {
+    use crate::{
+        CausalLmInput,
+        adapter::{AdapterTargets, LoraConfig, train_only_adapters},
+        models::llama::LlamaForCausalLm,
+    };
+    use burn::{backend::Autodiff, module::AutodiffModule, optim::GradientsParams, tensor::Int};
+
+    /// The differentiable test backend.
+    type Ad = Autodiff<B>;
+    let model = LlamaForCausalLm::<Ad>::from_inner(tiny_model(LlamaVariant::Llama, 22));
+    let mut model = ExtendedModel::<Ad, _, Probe<Ad>>::new(model);
+    model
+        .insert(Layer::decoder(1).residual_post(), low_rank(1))
+        .unwrap();
+    let config = LoraConfig::new(2, 4.0).with_modules(["q_proj"]);
+    let set = config.init("style", &model).unwrap();
+    let adapted = model.attach(&set).unwrap().projections;
+    let model = train_only_adapters(model, |_| true).unwrap();
+    let tokens = Tensor::<Ad, 2, Int>::from_data([[3, 17, 8, 25]], &Default::default());
+    let output = model
+        .forward(CausalLmInput::new(tokens), &ForwardOptions::default())
+        .unwrap();
+    let loss = output.logits.powi_scalar(2).mean();
+    let gradients = GradientsParams::from_grads(loss.backward(), &model);
+    // Two factors for every adapted projection.
+    assert_eq!(gradients.len(), 2 * adapted);
 }
 
 // Rejected places and misbehaving layers.
@@ -1059,6 +1200,14 @@ fn points_must_belong_to_the_layer() {
         assert!(refused.contains(expected), "{fault:?}: {refused}");
         assert!(HookedModel::added_layers(&model).is_empty());
     }
+    // The rule also holds for a layer that takes the place of another one.
+    let place = Layer::decoder(1).mlp_output();
+    let layer = model.insert(place, Faulty::new(Fault::Fails)).unwrap();
+    for fault in [Fault::BorrowsPoint, Fault::RepeatsPoint, Fault::ListsOutput] {
+        let refused = error(model.set_layer(layer, Faulty::new(fault)));
+        assert!(refused.contains("different points"), "{fault:?}: {refused}");
+        assert!(matches!(model.layers()[0].fault, Fault::Fails));
+    }
 }
 
 /// The catalog lists a wrapper's own points behind those of the computation that it runs.
@@ -1110,6 +1259,70 @@ fn a_wrappers_points_follow_the_computation_in_the_catalog() {
     .map(|point| place(&point).unwrap());
     assert!(inside < early);
     assert_eq!([output, result], [early + 1, early + 2]);
+}
+
+/// Another layer takes over the address and the place of an added one, which comes back.
+#[test]
+fn a_layer_can_be_exchanged() {
+    let tokens = || ints([[3, 17, 8, 25]]);
+    let build = |seed| {
+        let mut model = extend(LlamaVariant::Llama, 33);
+        let place = Layer::decoder(0).residual_post();
+        let address = model.insert(place, low_rank(seed)).unwrap();
+        model.insert(address.output(), trace(9)).unwrap();
+        (model, address)
+    };
+    let (mut model, address) = build(1);
+    let places = HookedModel::added_layers(&model);
+    let first = logits(&model, tokens());
+    let second = logits(&build(5).0, tokens());
+    assert!(max_gap(&first, &second) > 1e-3);
+
+    let old = model.set_layer(address, low_rank(5)).unwrap();
+    assert!(max_gap(&logits(&model, tokens()), &second) < 1e-5);
+    assert_eq!(HookedModel::added_layers(&model), places);
+    // Nothing else has the parameters of the old layer, so they keep their identifiers.
+    let ids = list_param_ids(&old);
+    model.set_layer(address, old).unwrap();
+    assert!(max_gap(&logits(&model, tokens()), &first) < 1e-5);
+    assert_eq!(list_param_ids(model.layer(address).unwrap()), ids);
+}
+
+/// An exchange that another layer would not survive is refused, and so is a wrong address.
+#[test]
+fn an_exchange_takes_no_place_away() {
+    let mut model = extend(LlamaVariant::Llama, 34);
+    let place = Layer::decoder(0).residual_post();
+    let address = model.insert(place.clone(), low_rank(1)).unwrap();
+    let narrow = Probe::LowRank(LowRank {
+        read: values(3, [3, 3]),
+        write: values(4, [3, 3]),
+    });
+    model.insert(latents(address), narrow).unwrap();
+    let refused = error(model.set_layer(address, trace(1)));
+    for part in [
+        "decoder.added.0.latents",
+        "decoder.added.1 runs after this activation",
+    ] {
+        assert!(refused.contains(part), "{refused}");
+    }
+    assert!(matches!(model.layer(address), Some(Probe::LowRank(_))));
+    model.set_layer(address, low_rank(2)).unwrap();
+
+    // A block, a layer of the model inside, and nothing at all.
+    let mut outer = ExtendedModel::new(model);
+    let own = outer.insert(place, low_rank(5)).unwrap();
+    for other in [Layer::decoder(0), address, Stack::Decoder.added(7)] {
+        let refused = error(outer.set_layer(other, low_rank(6)));
+        for part in [
+            other.to_string().as_str(),
+            "holds no added layer at this address",
+        ] {
+            assert!(refused.contains(part), "{refused}");
+        }
+    }
+    // Nothing follows the latents of this one.
+    outer.set_layer(own, trace(1)).unwrap();
 }
 
 /// Parts, addresses, and mutable access lead to the same layers.

@@ -560,6 +560,123 @@ rates are lower:
 
 Both exited with status 0 and wrote no artifact.
 
+## 2026-12-24: `peft_adapters`, a new target, with AddressSanitizer
+
+The target came with the loader for PEFT adapter folders. Its first campaign ran
+on x86-64 Linux, where AddressSanitizer works, on `src` tree
+`ca689c7ad227e1edc312a3bf96a2e70e121f85d2`, `fuzz/src` tree
+`7edee923278a9e994ae8f5cfa17799bca760f4f4`, `fuzz/fuzz_targets` tree
+`2be736f856349b340aceca624cfeea5369ebabd3`, and the fuzz lockfile with SHA-256
+`c962d13f5bb1dde3458a96e33cff4533ea17e93152162d32a70568a1953158b1`. One doc
+comment in `src` changed afterwards. The tools were `cargo-fuzz 0.13.2` and
+`rustc 1.103.0-nightly (9431e4e32 2026-12-23)`, with `RAYON_NUM_THREADS=1`, on a
+host shared with other builds (load average about 12 on 20 threads):
+`cargo +nightly fuzz run peft_adapters <fresh corpus> fuzz/seeds/peft_adapters
+-- -max_total_time=600 -max_len=4096 -timeout=10 -rss_limit_mb=2048
+-print_final_stats=1`.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `peft_adapters` | 601 | 245,413 | 408 | 11808 | 38518 | 1,459 | 453 MiB |
+
+It exited with status 0 and reported no crash, timeout, leak, or out-of-memory
+input.
+
+## 2026-12-24: `peft_adapters` with factors that have no entries
+
+The first campaign found nothing although the loader then panicked: factors of a
+stacked parameter whose width was zero passed its checks and failed in a reshape.
+The library's property test met that case; the harness could not, because it had no
+way to describe a matrix without entries. The loader now refuses such factors, and
+the harness has a ninth fault that writes them. The second campaign ran the command
+of the first on a fresh corpus, on the same shared host and tools (load average 13
+to 16), with `src` tree `2325b28b5d4cfc9dfb5b241f3119857baf476e0b`, `fuzz/src` tree
+`75513e858cf2fa648e69db46875a8df0480f1f4f`, and the `fuzz/fuzz_targets` tree and
+lockfile of the first. Later changes in `src` concern how adapted projections are
+evaluated, not how files are read.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `peft_adapters` | 601 | 279,227 | 464 | 11871 | 38793 | 1,539 | 448 MiB |
+
+## 2026-12-25: `peft_adapters` with tensors that a configuration does not select
+
+A review found that the loader attached the tensors of modules that the folder's
+configuration does not select, and called such a file complete, while PEFT ignores
+those tensors. The coverage report now names these modules, and the harness checks
+the list. The third campaign ran the command of the first on a fresh corpus, with
+the same host and tools (load average 27 at the start), on the exact files of commit
+`1378b1f16ba9` in `src`, `fuzz/src`, `fuzz/fuzz_targets`, and `fuzz/seeds`. The fuzz
+lockfile has the SHA-256
+`44c2affd7e43382fbf487033b3710b5b7c836df128b8851ff10a9b297a937ef2`. A later change
+in `src` separates the factors of stacked experts with `layout::reshape` instead of
+Burn's `reshape`.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `peft_adapters` | 601 | 281,974 | 469 | 11803 | 38908 | 1,480 | 463 MiB |
+
+It exited with status 0 and reported no crash, timeout, leak, or out-of-memory
+input.
+
+## 2026-12-25: deep templates on a small stack (CHAT-8..13)
+
+MiniJinja parses, compiles, prints, compares, and drops by native recursion,
+and a stack overflow aborts the process, so the renderer now limits how deep a
+template and its values nest (see [README.md](README.md#fixed-findings)). The
+`chat_templates` harness renders on a thread with 1 MiB of stack, half of what
+Rust gives a spawned thread, writes 32 nesting constructs up to 2,047 times
+each, nests values in loops, and fails when the renderer had to catch a panic
+of MiniJinja. Two seeds cover the new forms.
+
+The campaigns ran on the Linux x86-64 build host, which other builds shared,
+with `cargo-fuzz 0.13.2`, `rustc 1.103.0-nightly (9431e4e32 2026-12-23)`, no
+sanitizer, debug assertions, overflow checks, and the unchanged lockfile
+(SHA-256 `c962d13f5bb1dde3458a96e33cff4533ea17e93152162d32a70568a1953158b1`):
+`cargo +nightly fuzz run -s none chat_templates <fresh corpus>
+fuzz/seeds/chat_templates -- -seed=<seed> -max_len=4096 -timeout=10
+-rss_limit_mb=2048 -max_total_time=60 -print_final_stats=1` with
+`RAYON_NUM_THREADS=1`. The last one added `-D`, which builds without
+optimization and needs the most stack.
+
+| Source | Seed | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `18fe5688` with a first version of the harness | 20261225 | 1 | 725 | 725 | 8427 | 17876 | 235 | 100 MB |
+| `3b69039a`, `fuzz/src` tree `5abfd38800e8feb318eb3804ff9bea0dfa48d323` | 20261225 | 61 | 27,715 | 454 | 10844 | 31988 | 1,516 | 100 MB |
+| the same, unoptimized (`-D`) | 20261226 | 61 | 2,617 | 42 | 23461 | 56675 | 449 | 100 MB |
+
+The first one stopped at a 15-byte input that wrote a line of more than 65,535
+characters with a mistake at its end (CHAT-12, fixed in `3b69039a`).
+The other two exited with status 0 and wrote no crash, timeout, or
+out-of-memory artifact.
+
+## 2026-12-25: jumps and values that the guard did not follow (CHAT-14..16)
+
+A review of the fix above found templates of 142 and 160 bytes that still
+overflowed the stack, because MiniJinja ran something else than they say (see
+[README.md](README.md#fixed-findings)). The `chat_templates` harness had put
+statements inside each other only by chance. It now opens and closes 15
+statements inside each other, with `loop(...)`, `break`, `caller`, and stores in
+them. Three new seeds each made the library without the fix fail, optimized and
+not: `misplaced-loop` and `renamed-dict` overflowed the stack, and
+`misplaced-break` made MiniJinja panic.
+
+The campaigns ran on the same host as above, with the same tools, lockfile, and
+command.
+
+| Source | Seed | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `db8a2b4e` (not fixed) with the new harness, but weaker seeds | 20261227 | 3 | 1,266 | 422 | 8948 | 20904 | 326 | 99 MB |
+| the same, unoptimized (`-D`) | 20261228 | 61 | 1,670 | 27 | 24369 | 59901 | 390 | 100 MB |
+| `59b3dfa3`, `fuzz/src` tree `9cd1548919611c77e492e63833fd73421a16ee00` | 20261227 | 61 | 25,708 | 421 | 10915 | 30501 | 1,334 | 100 MB |
+| the same, unoptimized (`-D`) | 20261228 | 64 | 1,753 | 27 | 24563 | 61686 | 414 | 99 MB |
+
+The first one stopped at a 27-byte input, a mutation of a seed: `loop(...)` in a
+`{% block %}` made MiniJinja take more operands than there were. The second one
+found nothing in its minute, because neither of its new seeds failed by itself;
+all three committed ones do. The campaigns with the fix exited with status 0 and
+wrote no crash, timeout, or out-of-memory artifact.
+
 ## 2026-12-25: FP8 matrices
 
 The FP8 loader added the target `fp8_matrices`. Its first recorded campaign ran on

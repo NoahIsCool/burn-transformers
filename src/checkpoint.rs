@@ -167,6 +167,7 @@ pub use report::{
     AliasRecord, CheckpointEquivalenceRecord, DTypeConversion, Fp8Record, GgufRecord,
     GgufStorageRecord, LoadReport, MemoryEstimate, QuantizationRecord, TransformRecord,
 };
+pub(crate) use runtime::keeps_transposed_storage;
 #[cfg(test)]
 pub(crate) use runtime::packed_sink_support;
 pub(crate) use runtime::tensor_data;

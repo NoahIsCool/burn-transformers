@@ -59,9 +59,9 @@ pub struct ModularSeq2SeqLm<B: Backend> {
     /// Target token embedding table; lookups use the decoder spec's optional `embedding_scale`.
     pub decoder_embed_tokens: Embedding<B>,
     /// Bidirectional source layers.
-    encoder_layers: Vec<ModularLayer<B>>,
+    pub(super) encoder_layers: Vec<ModularLayer<B>>,
     /// Causal target layers with cross-attention branches.
-    decoder_layers: Vec<ModularLayer<B>>,
+    pub(super) decoder_layers: Vec<ModularLayer<B>>,
     /// Final source normalization.
     encoder_final_norm: ModularNorm<B>,
     /// Final target normalization.
@@ -435,7 +435,7 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
                 Stack::Encoder => self.encoder_layers.len(),
                 Stack::Decoder => self.decoder_layers.len(),
             };
-            if layer.index() >= count {
+            if !layer.is_built_in(layer.stack(), count) {
                 return Err(Error::configuration(
                     "custom.seq2seq.execution.layer_attention",
                     "self-attention override names a nonexistent layer",
@@ -446,9 +446,7 @@ impl<B: Backend> ModularSeq2SeqLm<B> {
             .context
             .layer_cross_attention
             .iter()
-            .any(|(layer, _)| {
-                layer.stack() != Stack::Decoder || layer.index() >= self.decoder_layers.len()
-            })
+            .any(|(layer, _)| !layer.is_built_in(Stack::Decoder, self.decoder_layers.len()))
         {
             return Err(Error::configuration(
                 "custom.seq2seq.execution.layer_cross_attention",

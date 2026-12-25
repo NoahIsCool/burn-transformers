@@ -18,6 +18,10 @@ real-checkpoint gates.
   (SAELens, Gemma Scope, `sparsify`, Llama Scope, circuit-tracer) or your own to
   any activation: read features, splice reconstructions, ablate, steer, and
   train ([guide](DICTIONARIES.md)).
+- **Low-rank adapters.** Attach, combine, weaken, merge, and train LoRA adapters
+  on every model, beside dense or packed Q4/Q8 weights, with different adapters
+  for the rows of one batch. Adapter folders of PEFT 0.18.1 load and save
+  (`adapter` module; examples `lora` and `lora_train`).
 - **Shared, model-independent mechanisms.** Grouped-query, latent, sliding,
   chunked-local, differential, and sink attention; every Hugging Face RoPE
   rule; Gated DeltaNet and Mamba-2 mixers; dense, gated, clamped, and sparse
@@ -27,7 +31,7 @@ real-checkpoint gates.
   score-bounded long-context attention (Muse Glimmer, DeepSeek, and custom
   code), and packed Q4/Q8 matmuls on Metal.
 - **Verified where it matters.** More than 2,500 tests, reference goldens generated
-  with Hugging Face Transformers, property tests, sixteen fuzz targets, and 26
+  with Hugging Face Transformers, property tests, seventeen fuzz targets, and 26
   Verus harnesses that prove the cache, planning, decoding, and checkpoint
   arithmetic overflow-free and in bounds.
 

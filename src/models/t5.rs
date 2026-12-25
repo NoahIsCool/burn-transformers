@@ -21,6 +21,7 @@ use super::config::{
     positive_finite, probability, token_ids,
 };
 
+mod adapter;
 mod buckets;
 mod checkpoint;
 mod generation;

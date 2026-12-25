@@ -198,6 +198,17 @@ approximately 25% throughput slowdown is accepted as an unresolved limitation;
 the user approved the controlled September 10 baseline for future comparisons,
 not a claim that the historical regression was explained or repaired.
 
+### Adapters
+
+LoRA folders in the format of PEFT 0.18.1 load for every family whose
+checkpoints load. Ranks, scales, patterns, and target rules follow PEFT, and
+every option that gives the file another meaning is refused by name. Adapters
+are experimental: on CPUs (Flex), thirteen tiny models and one real checkpoint
+(SmolLM-135M in F32, BF16, and F16) agree with PEFT. On an RTX 3090 every
+compared greedy token of that checkpoint agrees, but its logits exceed their
+limits ([gates](RELEASE_GATES.md)). An adapter does not extend a checkpoint's
+support.
+
 ### Performance gate of the Qwen3.5-0.8B profile
 
 On October 18 the maintainer re-baselined the Qwen3.5-0.8B benchmarks on the

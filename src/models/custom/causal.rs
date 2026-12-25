@@ -58,7 +58,7 @@ pub struct ModularCausalLm<B: Backend> {
     /// Token lookup table `E`; lookups are multiplied by the spec's optional `embedding_scale`.
     pub embed_tokens: Embedding<B>,
     /// Ordered heterogeneous residual blocks.
-    layers: Vec<ModularLayer<B>>,
+    pub(super) layers: Vec<ModularLayer<B>>,
     /// Final normalization before vocabulary projection.
     final_norm: ModularNorm<B>,
     /// Independent vocabulary projection, absent when embeddings are tied.
@@ -279,7 +279,7 @@ impl<B: Backend> ModularCausalLm<B> {
             .context
             .layer_attention
             .iter()
-            .any(|(layer, _)| layer.stack() != Stack::Decoder || layer.index() >= self.layers.len())
+            .any(|(layer, _)| !layer.is_built_in(Stack::Decoder, self.layers.len()))
         {
             return Err(Error::configuration(
                 "custom.execution.layer_attention",

@@ -64,6 +64,7 @@ use crate::{
     },
 };
 
+mod adapter;
 mod checkpoint;
 pub(crate) mod extents;
 mod model;

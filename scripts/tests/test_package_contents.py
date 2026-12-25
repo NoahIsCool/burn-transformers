@@ -81,6 +81,8 @@ class EvidencePolicyTests(unittest.TestCase):
                      "tests/fixtures/gguf_models/llama3.json",
                      "tests/fixtures/gguf_models/nested/model.json",
                      "tests/gguf_models.rs",
+                     "tests/fixtures/lora_goldens/gpt2/first/adapter_model.safetensors",
+                     "tests/lora_goldens.rs",
                      "tests/fixtures/tiny_goldens",
                      "tests/fixtures/tiny_goldens/llama3",
                      "tests/fixtures/tiny_goldens/llama3/golden.json",
@@ -101,6 +103,7 @@ class EvidencePolicyTests(unittest.TestCase):
                      "tests/sparse_dictionary_memory.rs",
                      "src/checkpoint/gguf/model.rs",
                      "examples/tests/gguf_models.rs",
+                     "tests/lora_artifacts.rs",
                      "scripts/generate_gguf_model_goldens.py",
                      "scripts/generate_tiny_goldens.py"):
             with self.subTest(path=path):
@@ -114,7 +117,7 @@ class EvidencePolicyTests(unittest.TestCase):
             self.skipTest("the published crate omits the tests of the list")
         for path in CONTENTS.MODEL_TESTS:
             self.assertTrue((root / path).is_file(), path)
-        loads = re.compile(r'"(?:\.\./)*(?:tests/)?(?:support/tiny_goldens\.rs|fixtures/gguf_models)')
+        loads = re.compile(r'"(?:\.\./)*(?:tests/)?(?:support/tiny_goldens\.rs|fixtures/gguf_models|fixtures/lora_goldens)')
         readers = {path.relative_to(root).as_posix()
                    for folder in ("src", "tests", "examples") for path in (root / folder).rglob("*.rs")
                    if loads.search(path.read_text(encoding="utf-8"))}

@@ -131,6 +131,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "peft_adapters"
+path = "fuzz_targets/peft_adapters.rs"
+test = false
+doc = false
+bench = false
+
 # Keep fuzz-only dependencies and sanitizer artifacts outside the runtime package.
 [workspace]
 members = ["."]

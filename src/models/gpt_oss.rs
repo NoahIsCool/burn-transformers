@@ -56,6 +56,7 @@
 //! real-checkpoint logit gate `tests/gpt_oss_artifacts.rs` is opt-in;
 //! Metal/F16 acceptance of gpt-oss-20b is a separate gate.
 
+mod adapter;
 mod architecture;
 mod checkpoint;
 mod config;

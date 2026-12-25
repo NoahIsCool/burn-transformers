@@ -49,7 +49,7 @@ use core::ops::Range;
 use burn::{
     module::Module,
     nn::{LinearConfig, LinearLayout},
-    tensor::{Bool, Int, Tensor, backend::Backend},
+    tensor::{Bool, DType, Int, Tensor, backend::Backend},
 };
 
 use crate::{
@@ -66,7 +66,7 @@ use crate::{
         RopeConfig, RotaryAngles, apply_rotary, apply_rotary_to, interleaved_to_split_half,
         rotary_angles,
     },
-    projection::Projection,
+    projection::{LowRank, Projection, ProjectionRef},
 };
 use geometry::{
     MlaAxis, MlaAxisFault, MlaHeads, MlaMatrix, MlaWidthFault, MlaWidths, VisibilityFault,
@@ -910,6 +910,9 @@ impl<B: Backend> MultiLatentAttention<B> {
     /// `all_latents` is `[batch, key, rank]` and `all_rotary_keys` is
     /// `[batch, 1, key, rotary]`. Heads fold into GEMM rows, so each cached
     /// scalar is read once per call regardless of the head count.
+    ///
+    /// Each head reads its own columns of `kv_b_proj`. Backends cannot cut a packed
+    /// Q4/Q8 matrix that way, so it is unpacked for the duration of the call.
     pub(crate) fn mix_absorbed(
         &self,
         projection: &MlaProjection<B>,
@@ -938,7 +941,7 @@ impl<B: Backend> MultiLatentAttention<B> {
             ));
         }
         let per_head = self.config.qk_nope_head_dim + self.config.value_head_dim;
-        let weight = self.kv_b_proj.effective_weight()?;
+        let weight = self.kv_b_proj.weight.val();
         if weight.dims() != [self.config.kv_lora_rank, heads * per_head] {
             return Err(Error::shape(
                 "mla.kv_b_proj.weight",
@@ -951,9 +954,10 @@ impl<B: Backend> MultiLatentAttention<B> {
         let rotary = self.config.qk_rope_head_dim;
         let value_width = self.config.value_head_dim;
         // Per-head factors of the KV-B expansion, as zero-copy views of its
-        // weight (including any adapter): W^K_h is [content, rank] and W^V_h is
-        // [rank, value].
-        let per_head_weight = weight.reshape([rank, heads, per_head]).swap_dims(0, 1);
+        // weight: W^K_h is [content, rank] and W^V_h is [rank, value].
+        let per_head_weight = operations::unpack(weight, all_latents.dtype())?
+            .reshape([rank, heads, per_head])
+            .swap_dims(0, 1);
         let key_weight = per_head_weight
             .clone()
             .narrow(2, 0, content)
@@ -964,8 +968,34 @@ impl<B: Backend> MultiLatentAttention<B> {
             .narrow(2, content, value_width)
             .unsqueeze_dim::<4>(0)
             .expand([batch, heads, rank, value_width]);
+        // An adapter `s D U` of the expansion adds two thin products to each use of
+        // the matrix, `(q U^K_hᵀ) s Dᵀ` here and `(c D) s U^V_h` for the values.
+        // They never form a dense update, and the scale may differ per batch row.
+        let expansion = ProjectionRef::from(&self.kv_b_proj);
+        expansion.fit_adapters(
+            &all_latents.device(),
+            all_latents.dtype(),
+            &[batch, key_sequence, rank],
+            heads * per_head,
+        )?;
+        let adapters: Vec<_> = expansion
+            .active_adapters()
+            .map(|adapter| {
+                (
+                    adapter,
+                    self.head_factors(adapter, batch, all_latents.dtype()),
+                )
+            })
+            .collect();
         // Absorb W^K into the content queries: q^C_h W^K_h is [b, h, q, rank].
-        let absorbed_query = projection.query_content.clone().matmul(key_weight);
+        let mut absorbed_query = projection.query_content.clone().matmul(key_weight);
+        for (adapter, factors) in &adapters {
+            let inner = projection.query_content.clone().matmul(factors.key.clone());
+            absorbed_query = absorbed_query
+                + adapter
+                    .scaled(inner)
+                    .matmul(factors.down.clone().swap_dims(2, 3));
+        }
         // All heads now read the same cached latents and shared rotary key, so
         // heads fold into the rows of one GEMM: [b, h*q, rank] x [b, rank, key].
         let rows = heads * query_sequence;
@@ -994,14 +1024,42 @@ impl<B: Backend> MultiLatentAttention<B> {
             .reshape([batch, rows, key_sequence])
             .matmul(all_latents)
             .reshape([batch, heads, query_sequence, rank]);
-        let mixed = aggregated_latent
-            .matmul(value_weight)
+        let mut values = aggregated_latent.clone().matmul(value_weight);
+        for (adapter, factors) in adapters {
+            let inner = aggregated_latent.clone().matmul(factors.down);
+            values = values + adapter.scaled(inner).matmul(factors.value);
+        }
+        let mixed = values
             .swap_dims(1, 2)
             .reshape([batch, query_sequence, heads * value_width]);
         Ok(MlaMixOutput {
             hidden_state: operations::linear(mixed, &self.o_proj)?,
             probabilities: retain_probabilities.then_some(probabilities),
         })
+    }
+
+    /// Splits an adapter of the KV-B expansion by head, as its matrix is split.
+    ///
+    /// The adapter must fit `kv_b_proj`. Factors are converted to `dtype`.
+    fn head_factors(
+        &self,
+        adapter: &LowRank<B>,
+        batch: usize,
+        dtype: DType,
+    ) -> ExpansionFactors<B> {
+        let (heads, latent) = (self.config.num_heads, self.config.kv_lora_rank);
+        let (content, value) = (self.config.qk_nope_head_dim, self.config.value_head_dim);
+        let rank = adapter.rank();
+        let (down, up) = (adapter.down.val().cast(dtype), adapter.up.val().cast(dtype));
+        let up = layout::reshape(up, [rank, heads, content + value]).swap_dims(0, 1);
+        let key = up.clone().narrow(2, 0, content).swap_dims(1, 2);
+        let value_up = up.narrow(2, content, value);
+        ExpansionFactors {
+            down: layout::reshape(down, [1, 1, latent, rank]).expand([batch, heads, latent, rank]),
+            key: layout::insert_axis::<_, 3, 4, _>(key, 0).expand([batch, heads, content, rank]),
+            value: layout::insert_axis::<_, 3, 4, _>(value_up, 0)
+                .expand([batch, heads, rank, value]),
+        }
     }
 
     /// Expands normalized latent vectors into ordinary per-head content K/V.
@@ -1023,6 +1081,18 @@ impl<B: Backend> MultiLatentAttention<B> {
             expanded.narrow(3, self.config.qk_nope_head_dim, self.config.value_head_dim),
         ))
     }
+}
+
+/// Factors of one adapter of the KV-B expansion, broadcast over batch and heads.
+///
+/// `r` is the adapter's rank and `rank` the width of the cached latents.
+struct ExpansionFactors<B: Backend> {
+    /// Down-projection `D`, `[batch, heads, rank, r]`, shared by the heads.
+    down: Tensor<B, 4>,
+    /// Transposed key part `U^K_hᵀ` of the up-projection, `[batch, heads, content, r]`.
+    key: Tensor<B, 4>,
+    /// Value part `U^V_h` of the up-projection, `[batch, heads, r, value]`.
+    value: Tensor<B, 4>,
 }
 
 /// Causal, sliding-window, and padding visibility of keys, described by token positions.

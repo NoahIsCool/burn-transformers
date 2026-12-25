@@ -90,20 +90,22 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   generation. They and composed models list the computations that a layer can
   replace in `HookedModel::components`; models of your own offer some with
   `Hooks::around`.
-  An added layer always has parameters of its own, even if it starts as a copy of
-  a part of the model, and `ExtendedModel::load_layers` loads a saved record after
+  A layer gets parameters of its own when it joins the model, even if it starts as
+  a copy of a part of the model. `ExtendedModel::set_layer` exchanges a layer under
+  the same rule, and `ExtendedModel::load_layers` loads a saved record after
   checking that it fits. `LoadedModel::map_model` extends a loaded checkpoint.
   Example: `added_layers`.
 - `extension::AttentionLayer`, an attention that can be added to a model, with
-  optional rotary positions and a sliding window. `KeyValueState` and
-  `AttentionCall` do the bookkeeping of earlier tokens for an attention of your
+  optional rotary positions and, in a decoder, a sliding window. `KeyValueState`
+  and `AttentionCall` do the bookkeeping of earlier tokens for an attention of your
   own, in complete and in cached passes.
 - `operations::insert_axis` adds a dimension to any tensor on any backend. Burn
   0.21's `unsqueeze_dim` reads wrong elements of some tensors on GPUs, for example
   of the mask of a single new token per row.
 - `MaskedInput::position_ids` returns the positions that a caller chose for a
   stack. An added layer reads them, and the attention policy of a staged run,
-  from its `LayerStep`.
+  from its `LayerStep`. In a staged run of any family,
+  `ExecutionContext::with_layer_attention` also takes the address of an added layer.
 - Parameters by their role: `architecture::ModelWeights` returns the matrices of every
   attention head (`AttentionWeights`, with `ov` and `qk`), MLP (`MlpWeights`), and
   expert (`ExpertsRef`), the norms around each branch, and the embeddings, in one
@@ -118,6 +120,16 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   and `output_gate`); and the divisors of the norms (`Layer::attention_norm_scale`,
   `mlp_norm_scale`, their `post` forms, and `Stack::final_norm_scale`).
   `PointInfo::size(axis)` tells the number of heads, neurons, or channels.
+- Low-rank adapters (`adapter`) in every model, composed models, and models with
+  added layers. `AdapterTargets` attaches an `AdapterSet` by the module names of
+  the checkpoint, swaps, weakens, merges, and removes it, and `RowScales` gives
+  every row of a batch its own adapters. `LoraConfig` and `train_only_adapters`
+  train a new one in a frozen model; `PeftAdapter` and `save_peft` read and write
+  folders of PEFT 0.18.1. On CPUs, thirteen tiny models and SmolLM-135M agree with
+  PEFT; [the gates](RELEASE_GATES.md) list what differs on an RTX 3090.
+  Points at single heads include adapters that differ from row to row; the matrices of
+  `AttentionWeights` cannot, so asking for them then returns an error.
+  Examples: `lora`, `lora_train`.
 - `training::unpack_weights` turns a model with packed Q4/Q8 weights into a
   floating-point one, for gradients at its activations; `operations::unpack` and
   `Projection::dense_weight` do it for one matrix.
@@ -171,6 +183,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `write_strength`, `head_output`, and `output_gate`. Qwen3.5, Nemotron-H, and
   composed models emit them. Every way to run `GatedDeltaNet` and `Mamba2` has a
   variant with hooks, stateful calls, ragged rows, and snapshots included.
+  `Mamba2::forward_rows` now projects all rows at once, so one-token passes that mix
+  modes can round differently than before.
 - `Hooks::apply_read_only` emits a derived point that takes no edits,
   `PointInfo::is_read_only` tells such points of a catalog apart, and
   `Hooks::is_edited` tells a kernel whether an activation may come back changed.
@@ -483,10 +497,12 @@ code written against unreleased sources.
 - **GPT-NeoX** `hidden_states` has `L + 2` entries (embedding, every block, final
   norm): crate index `L + 1` is Transformers' index `L`. Its activation points
   are listed in emission order.
-- **Padding in hooked passes.** The Llama family, Gemma, gpt-oss, and T5 zero the
-  padding only of activations that an action reads. The hidden states that a hooked
-  pass over a padded batch returns hold the model's own values at padding, as those
-  of a plain pass do; they were zero before. Captures read zero there as before.
+- **Padding in hooked passes.** The Llama family, Gemma, gpt-oss, and T5's decoder
+  zero the padding only of activations that an action reads, so their captures read
+  zero there as before. The hidden states that a hooked pass over a padded batch
+  returns were zero at padding too. They now hold what the model computes there, which
+  is what a plain pass computes, unless an action reads an activation before them.
+  That activation is then zero at padding, and the states after it follow from that.
 - **Error kinds and messages.** Runtime hook failures are `Error::Intervention`.
   GPT-2 and GPT-NeoX token, position, mask, and logits-selection errors are
   `Error::Shape` (device mismatches `BackendCapability`); T5 decode-device
@@ -643,6 +659,8 @@ code written against unreleased sources.
   - Attention chunks with a single query row, in multi-head latent attention
     and in connectivity masks, and the masked delta rule over one token. A
     search for such views found these; no wrong result was observed.
+- A quantized DeepSeek-V2 no longer panics at its first cached step on a GPU, and
+  packed router and projection matrices are unpacked in the order they are stored.
 - CUDA: four calls worked on a tensor without elements. Burn 0.21 answers that
   with an error on this backend, often only when some other tensor is read
   later ([docs/upstream/20](docs/upstream/20-cubecl-cuda-empty-tensors.md)).
@@ -914,6 +932,33 @@ code written against unreleased sources.
 - `Qwen3_5BackboneRecipe` reads `config.json` under the same rule for links as
   `load_local`. It followed a link to any file, and a named pipe in place of the
   file blocked it forever.
+- Chat templates: a crafted template could overflow the native stack, which
+  aborts the whole process; 58 bytes were enough. Values that a loop nests had
+  no limit, and nested keyword arguments, `elif` branches, parenthesized
+  assignment targets, unclosed tags, and operator chains inside brackets
+  escaped the previous limits (200 levels and 1,024 operators). Everything a
+  template nests now counts toward one limit in bytes of stack: about 40
+  brackets, 80 statements, 310 `elif` branches, or 426 chained operators.
+  Values may nest 208 levels, and the context 136. In the same code:
+  - What MiniJinja does not run as written, and what could carry a value past
+    these limits, is refused: `loop(...)` behind its loop, or in a block,
+    macro, or call block inside it; `break` and `continue` inside `with`,
+    `filter`, `autoescape`, or a block `set`; an `else` part of a `recursive`
+    loop; a macro used as a value where macros stand inside macros; `loop`
+    used as a value beside a `recursive` loop; `loop.cycle()` without an
+    argument or with nothing but a `*splat`; and `include`, `import`, `from`,
+    and `extends`, which never had anything to load. None of 146 published
+    templates has any of them. `{% do %}` now takes every expression, as in
+    Jinja2.
+  - The `format` filter stops at the text a render may still produce (one
+    filter could build 200 MB), and so do names of attributes and tests that
+    are no strings; a template with many keyword arguments compiles in linear
+    time (320 KB of them took 98 seconds); and repeating an empty list ends
+    (`[] * 9223372036854775807` did not).
+  - Templates that made MiniJinja panic, which the renderer caught but a build
+    whose panics abort cannot, render or end with an ordinary error:
+    `''[::-1]` and `[][::-1]` are empty, `range` counts down between any two
+    integers, and a mistake after 65,535 characters in a line is reported.
 - Packaging: the source archive now includes `verus/*.rs` and
   `verus/README.md`, which `tests/verus_harness.rs` reads, so `cargo test`
   passes from the extracted archive (all three Verus structure tests failed
@@ -981,7 +1026,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 26 Verus harnesses (3,235 verified, 0 errors, over 138 source files) prove
+- 26 Verus harnesses (3,421 verified, 0 errors, over 145 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE
@@ -1051,10 +1096,10 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   defect and is an expected failure in CI; this backend is validated for
   testing, not supported for inference
   ([SUPPORT.md](SUPPORT.md#cubecl-cpu-backend-validation)).
-- Sixteen fuzz targets (new: logits processing, chat templates, RoPE
-  parameters, SafeTensors headers, FP8 matrices, GGUF headers and imports,
-  attention connectivity, modular specs, dictionary files, and the MTP bank of
-  cache transactions) and property suites for generation, RoPE, and
+- Seventeen fuzz targets (new: logits processing, chat templates, RoPE
+  parameters, SafeTensors headers, FP8 matrices, GGUF headers and imports, PEFT
+  adapters, attention connectivity, modular specs, dictionary files, and the MTP
+  bank of cache transactions) and property suites for generation, RoPE, and
   connectivity; open findings are kept as ignored reproducers.
 - Ignored real-checkpoint gates for the Llama family, Gemma (including a
   long-context bundle), and gpt-oss, on Flex, Metal, and CUDA (FLAN-T5-small's
@@ -1268,9 +1313,8 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   code is unchanged. They still expected the graph from before two October
   changes: every global chunk scoring all 32,768 keys, and a score scale
   rounded to F16.
-- The test of the chat-template guard's nesting limits runs on a 16 MiB stack.
-  In an unoptimized build it needed about 1.9 of the 2 MiB that a test thread
-  has, and the exact amount depends on the compiler.
+- The tests of the chat-template guard's nesting limit run the deepest accepted
+  template of every form, and of random mixtures, on a 1 MiB stack.
 - CI's tooling job checks out the whole history and installs the reference
   environment's NumPy, so the Nemotron-H record tests and the envelope
   derivation tests run there. The source also satisfies the Clippy and rustdoc

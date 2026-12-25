@@ -30,8 +30,15 @@
 //!   `endingwith` tests) with bounded versions, charges the builtins that
 //!   copy their input (`list`, `sort`, `unique`, `map`, `select`, `reject`,
 //!   `selectattr`, `rejectattr`, `dictsort`, `groupby`, `reverse`, `lines`,
-//!   and `dict()`), removes `debug()`, and replaces the `divisibleby` test,
-//!   which panics on a zero divisor, with a checked one.
+//!   and `dict()`), removes `debug()`, and replaces the `divisibleby` test and
+//!   the `range` function, which panic for some numbers, with checked ones.
+//! - Slices, `reverse`, `zip`, `chain`, and `groupby` return containers of
+//!   this module instead of MiniJinja's lazy views, which keep values alive
+//!   that nothing outside can see (`containers`, with the verified index
+//!   arithmetic of `slices`).
+//! - The `__bounded_nesting` and `__bounded_operand` filters refuse a value
+//!   that nests too deeply for MiniJinja's recursion, and [`check_context`]
+//!   does so for the template's context (`nesting`).
 //! - [`NamespaceRegistry`] records (and charges) every namespace a render
 //!   creates and, through [`CycleBreaker`], clears their reference-holding
 //!   attributes when the render ends, so reference cycles
@@ -57,8 +64,14 @@ use minijinja::{
     value::{Kwargs, Rest, ValueKind},
 };
 
-use super::limits;
+mod containers; // Slices, zipped rows, and merged maps that hide nothing they hold.
+mod nesting; // Run-time checks of how deep values nest.
+mod slices; // Index arithmetic of slices (Verus-verified).
+
 pub(crate) use super::limits::RenderLimits;
+use super::{formats, guard::VALUE_NESTING, limits, scan};
+use containers::is_sequence;
+pub(crate) use nesting::{check_context, check_printed, install_nesting_checks};
 
 /// Filter that implements `left + right` (see [`bounded_add`]).
 pub(crate) const ADD_FILTER: &str = "__bounded_add";
@@ -70,6 +83,15 @@ pub(crate) const MULTIPLY_FILTER: &str = "__bounded_mul";
 pub(crate) const SLICE_FILTER: &str = "__bounded_slice";
 /// Filter that charges a `*sequence` or `**mapping` call argument (see [`bounded_splat`]).
 pub(crate) const SPLAT_FILTER: &str = "__bounded_splat";
+
+/// Filter that refuses a value nested too deeply to be stored (see `nesting`).
+pub(crate) const NESTING_FILTER: &str = "__bounded_nesting";
+/// Filter that refuses a value nested too deeply to be printed or compared (see `nesting`).
+pub(crate) const OPERAND_FILTER: &str = "__bounded_operand";
+/// Most `map` filters that `values|map('map', 'map', ..., filter)` nests.
+///
+/// Each one calls the next by native recursion.
+pub(crate) const NESTED_MAPS: usize = 8;
 
 /// Bytes charged per sequence item: one MiniJinja `Value`.
 const ITEM_BYTES: usize = size_of::<Value>();
@@ -326,6 +348,30 @@ fn text_argument<'a>(
     display_within(budget, value, operation).map(Cow::Owned)
 }
 
+/// [`text_argument`] for an argument that may be missing.
+fn optional_text_argument<'a>(
+    budget: &RenderBudget,
+    value: Option<&'a Value>,
+    operation: &str,
+) -> Result<Option<Cow<'a, str>>, Error> {
+    value
+        .map(|value| text_argument(budget, value, operation))
+        .transpose()
+}
+
+/// The text of the message that a template ends its own render with, within the budget.
+///
+/// MiniJinja would print whatever it is given as its `String` argument, with
+/// no limit on the text or on the native stack.
+pub(crate) fn message_text(
+    budget: &RenderBudget,
+    state: &State<'_, '_>,
+    message: &Value,
+) -> Result<String, Error> {
+    nesting::check_displayed(state, message)?;
+    text_argument(budget, message, "the message of raise_exception()").map(Cow::into_owned)
+}
+
 // Bounded operators.
 
 /// The engine operators the bounded filters delegate to.
@@ -379,11 +425,6 @@ fn without_location(error: &Error) -> Error {
     }
 }
 
-/// Whether MiniJinja's `+` treats `value` as a sequence (a list or a lazy iterable).
-fn is_sequence(value: &Value) -> bool {
-    matches!(value.kind(), ValueKind::Seq | ValueKind::Iterable)
-}
-
 /// Collects every item of `values` into one list of at most the sequence limit.
 ///
 /// Iteration stops one item past the limit, so a lazy iterable of unknown
@@ -393,20 +434,31 @@ fn collect_items<'a>(
     values: impl IntoIterator<Item = &'a Value>,
     operation: &str,
 ) -> Result<Vec<Value>, Error> {
-    let limit = budget.limits().sequence_items;
-    let mut items = Vec::new();
+    let mut parts = Vec::new();
     for value in values {
-        for item in value.try_iter()? {
-            if items.len() == limit {
-                return Err(limit_error(format!(
-                    "{operation} would produce more than the {limit}-item limit for one sequence"
-                )));
-            }
-            items.push(item);
-        }
+        parts.push(value.try_iter()?);
     }
-    budget.reserve_items(items.len(), operation)?;
-    Ok(items)
+    collect_bounded(budget, parts.into_iter().flatten(), operation)
+}
+
+/// Collects `items` into one charged list of at most the sequence limit.
+fn collect_bounded(
+    budget: &RenderBudget,
+    items: impl Iterator<Item = Value>,
+    operation: &str,
+) -> Result<Vec<Value>, Error> {
+    let limit = budget.limits().sequence_items;
+    let mut collected = Vec::new();
+    for item in items {
+        if collected.len() == limit {
+            return Err(limit_error(format!(
+                "{operation} would produce more than the {limit}-item limit for one sequence"
+            )));
+        }
+        collected.push(item);
+    }
+    budget.reserve_items(collected.len(), operation)?;
+    Ok(collected)
 }
 
 /// `left + right` with MiniJinja's semantics and bounded results.
@@ -517,17 +569,31 @@ pub(crate) fn bounded_multiply(
 
 /// `value[start:stop:step]` with MiniJinja's semantics and a charged result.
 ///
-/// The engine slices, so results and error messages are exactly MiniJinja's
-/// (an omitted bound arrives as `none`, which is how MiniJinja compiles it).
-/// Slicing a string or bytes builds a new copy of at most the input's size,
-/// which is charged before the filter returns it; sequences and iterables are
-/// sliced as lazy views of the same items and cost nothing.
+/// An omitted bound arrives as `none`, which is how MiniJinja compiles it. A
+/// slice of a list is a view of it and costs nothing (see
+/// [`containers::sliced`]). Slicing a string builds a new copy of at most the
+/// input's size, which is charged before the filter returns it. The engine
+/// does that for a positive step, slices everything else, and reports every
+/// error.
 pub(crate) fn bounded_slice(
     state: &State<'_, '_>,
     budget: &RenderBudget,
     value: Value,
     bounds: [Value; 3],
 ) -> Result<Value, Error> {
+    if let Some((start, stop, step)) = containers::slice_bounds(&bounds) {
+        if is_sequence(&value) {
+            return containers::sliced(budget, &value, start, stop, step);
+        }
+        if step < 0
+            && value.kind() == ValueKind::String
+            && let Some(text) = value.as_str()
+        {
+            let sliced = containers::sliced_text(text, start, stop, step);
+            budget.reserve_text(sliced.len(), "slice `[:]`")?;
+            return Ok(Value::from(sliced));
+        }
+    }
     let [start, stop, step] = bounds;
     let sliced = state
         .env()
@@ -576,8 +642,10 @@ fn repeat_sequence(budget: &RenderBudget, sequence: &Value, count: &Value) -> Re
     })?;
     budget.reserve_items(items, OPERATION)?;
     let once = sequence.try_iter()?.collect::<Vec<_>>();
+    // No limit stops `[] * 9223372036854775807`, whose rounds add nothing.
+    let rounds = if once.is_empty() { 0 } else { count };
     let mut repeated = Vec::with_capacity(items);
-    for _ in 0..count {
+    for _ in 0..rounds {
         repeated.extend(once.iter().take(length).cloned());
     }
     Ok(Value::from(repeated))
@@ -622,7 +690,33 @@ pub(crate) fn install(environment: &mut Environment<'_>, budget: &Arc<RenderBudg
     install_text_filters(environment, budget);
     install_sized_filters(environment, budget);
     install_copying_builtins(environment, budget);
+    install_nesting_checks(environment, budget.limits(), VALUE_NESTING);
     environment.add_test("divisibleby", is_divisible_by);
+    environment.add_function("range", range);
+}
+
+/// MiniJinja's `range` function without its overflow for a negative step.
+///
+/// The builtin adds the distance and the step before it divides, which panics
+/// for numbers near the ends of the integers in a build with overflow checks.
+/// The verified [`slices::falling_count`] counts exactly the same items
+/// everywhere else.
+fn range(lower: isize, upper: Option<isize>, step: Option<isize>) -> Result<Value, Error> {
+    /// Most items of a range, the builtin's own limit.
+    const LIMIT: u64 = 100_000;
+    let Some(step) = step.filter(|step| *step < 0) else {
+        return functions::range(lower, upper, step);
+    };
+    let (start, end) = upper.map_or((0, lower), |upper| (lower, upper));
+    let (start, step) = (start as i64, step.unsigned_abs() as u64);
+    let count = slices::falling_count(start, end as i64, step);
+    if count > LIMIT {
+        // The builtin's error for any range that is too long.
+        return functions::range(isize::MAX, None, None);
+    }
+    Ok(Value::make_iterable(move || {
+        (0..count as usize).map(move |k| slices::falling_item(start, step, k as u64))
+    }))
 }
 
 /// MiniJinja's `divisibleby` test without its integer panics.
@@ -730,7 +824,7 @@ fn install_sized_filters(environment: &mut Environment<'_>, budget: &Arc<RenderB
                 None => kwargs.peek::<Option<usize>>("width")?.unwrap_or(4),
             };
             // Every line gains at most `width` spaces and keeps its newline.
-            let lines = text.bytes().filter(|&byte| byte == b'\n').count() + 1;
+            let lines = scan::newlines(text.as_bytes()).saturating_add(1);
             shared.reserve_text(
                 limits::indentation_bound(text.len(), lines, resolved),
                 "indent",
@@ -757,14 +851,7 @@ fn install_sized_filters(environment: &mut Environment<'_>, budget: &Arc<RenderB
     environment.add_filter(
         "format",
         move |format: &str, arguments: Rest<Value>| -> Result<String, Error> {
-            check_format_widths(&shared, format)?;
-            let mut printed = format.len();
-            for argument in arguments.iter() {
-                let text = display_within(&shared, argument, "format")?;
-                printed = printed.saturating_add(text.len());
-            }
-            shared.reserve_text(printed, "format")?;
-            filters::format(format, arguments)
+            bounded_format(&shared, format, arguments)
         },
     );
     for name in ["batch", "slice"] {
@@ -791,18 +878,24 @@ fn install_sized_filters(environment: &mut Environment<'_>, budget: &Arc<RenderB
     let shared = Arc::clone(budget);
     environment.add_filter(
         "chain",
-        move |state: &State<'_, '_>, value: Value, others: Rest<Value>| -> Result<Value, Error> {
-            // Maps merge into one lazy view whose size is the sum of its parts,
-            // like a list; sequences are materialized within the limit.
-            let all = std::iter::once(&value).chain(others.iter());
-            if value.kind() == ValueKind::Map
-                && others.iter().all(|other| other.kind() == ValueKind::Map)
-            {
-                let entries = all.map(|map| map.len().unwrap_or(0)).sum::<usize>();
-                shared.reserve_items(entries, "chain")?;
-                return filters::chain(state, value, others);
+        move |value: Value, others: Rest<Value>| -> Result<Value, Error> {
+            // Both the merged map and the joined list are materialized within
+            // the limit.
+            let mut parts = vec![value];
+            parts.extend(others.0);
+            if parts.iter().all(|part| part.kind() == ValueKind::Map) {
+                return containers::merged(&shared, &parts);
             }
-            collect_items(&shared, all, "chain").map(Value::from)
+            collect_items(&shared, &parts, "chain").map(Value::from)
+        },
+    );
+    let shared = Arc::clone(budget);
+    environment.add_filter(
+        "zip",
+        move |value: Value, others: Rest<Value>| -> Result<Value, Error> {
+            let mut operands = vec![value];
+            operands.extend(others.0);
+            containers::zipped(&shared, &operands)
         },
     );
 }
@@ -819,7 +912,7 @@ fn install_sized_filters(environment: &mut Environment<'_>, budget: &Arc<RenderB
 /// |---|---|
 /// | `list`, `sort`, `unique`, `map`, `select`, `reject`, `selectattr`, `rejectattr` | 1 |
 /// | `dictsort` (a two-item list per entry), `groupby` (items, groups, and their lists) | 3 |
-/// | `reverse` | text bytes for strings; 1 for iterables it collects; none for sequences, which it views lazily |
+/// | `reverse` | text bytes for strings; none for lists and their slices, which it views; 1 for others |
 /// | `lines` | one string per line plus the text's bytes |
 /// | `dict(map, **kwargs)` | 2 (a key and a value) per entry |
 ///
@@ -849,6 +942,15 @@ fn install_copying_builtins(environment: &mut Environment<'_>, budget: &Arc<Rend
     environment.add_filter(
         "map",
         move |state: &State<'_, '_>, value: Value, arguments: Rest<Value>| {
+            let nested = arguments
+                .iter()
+                .take_while(|argument| argument.as_str() == Some("map"))
+                .count();
+            if nested > NESTED_MAPS {
+                return Err(limit_error(format!(
+                    "map applies `map` more than {NESTED_MAPS} times"
+                )));
+            }
             filters::map(state, charge_copy(&shared, value, 1, "map")?, arguments)
         },
     );
@@ -858,8 +960,9 @@ fn install_copying_builtins(environment: &mut Environment<'_>, budget: &Arc<Rend
             name,
             move |state: &State<'_, '_>,
                   value: Value,
-                  test: Option<Cow<'_, str>>,
+                  test: Option<Value>,
                   arguments: Rest<Value>| {
+                let test = optional_text_argument(&shared, test.as_ref(), name)?;
                 let value = charge_copy(&shared, value, 1, name)?;
                 if reject {
                     filters::reject(state, value, test, arguments)
@@ -875,9 +978,11 @@ fn install_copying_builtins(environment: &mut Environment<'_>, budget: &Arc<Rend
             name,
             move |state: &State<'_, '_>,
                   value: Value,
-                  attribute: Cow<'_, str>,
-                  test: Option<Cow<'_, str>>,
+                  attribute: Value,
+                  test: Option<Value>,
                   arguments: Rest<Value>| {
+                let attribute = text_argument(&shared, &attribute, name)?;
+                let test = optional_text_argument(&shared, test.as_ref(), name)?;
                 let value = charge_copy(&shared, value, 1, name)?;
                 if reject {
                     filters::rejectattr(state, value, attribute, test, arguments)
@@ -898,27 +1003,27 @@ fn install_copying_builtins(environment: &mut Environment<'_>, budget: &Arc<Rend
     let shared = Arc::clone(budget);
     environment.add_filter(
         "groupby",
-        move |value: Value, attribute: Option<Cow<'_, str>>, kwargs: Kwargs| {
+        move |value: Value, attribute: Option<Value>, kwargs: Kwargs| {
+            let attribute = optional_text_argument(&shared, attribute.as_ref(), "groupby")?;
             let value = charge_copy(&shared, value, 3, "groupby")?;
-            filters::groupby(value, attribute.as_deref(), kwargs)
+            containers::grouped(value, attribute.as_deref(), kwargs)
         },
     );
     let shared = Arc::clone(budget);
-    environment.add_filter("reverse", move |value: Value| {
-        match value.kind() {
-            ValueKind::String | ValueKind::Bytes => {
-                let bytes = value
-                    .as_str()
-                    .map(str::len)
-                    .or_else(|| value.as_bytes().map(<[u8]>::len))
-                    .unwrap_or(0);
-                shared.reserve_text(bytes, "reverse")?;
-                filters::reverse(&value)
-            }
-            // A sequence is reversed as a lazy view of the same items.
-            ValueKind::Seq => filters::reverse(&value),
-            _ => filters::reverse(&charge_copy(&shared, value, 1, "reverse")?),
+    environment.add_filter("reverse", move |value: Value| match value.kind() {
+        ValueKind::String | ValueKind::Bytes => {
+            let bytes = value
+                .as_str()
+                .map(str::len)
+                .or_else(|| value.as_bytes().map(<[u8]>::len))
+                .unwrap_or(0);
+            shared.reserve_text(bytes, "reverse")?;
+            filters::reverse(&value)
         }
+        ValueKind::Seq | ValueKind::Iterable | ValueKind::Map => {
+            containers::reversed_items(&shared, &value)
+        }
+        _ => filters::reverse(&value),
     });
     let shared = Arc::clone(budget);
     environment.add_filter("lines", move |text: Arc<str>| -> Result<Value, Error> {
@@ -986,57 +1091,85 @@ pub(crate) fn replaced_length(text: &str, from: &str, to: &str, count: Option<us
     )
 }
 
+/// MiniJinja's `format` filter, stopped before its text exceeds the allowance.
+///
+/// A format may repeat a conversion with a key (`%(a)9999d%(a)9999d...`) as
+/// often as it is long, so checking widths is not enough: every conversion is
+/// formatted on its own, together with the text before it, after its value has
+/// been printed within the budget and charged. The verified
+/// [`formats::next_field`] finds the conversions where MiniJinja does. An
+/// error comes from formatting the whole text once more; MiniJinja stops at
+/// the conversion that failed here, so it builds no more than what fit.
+fn bounded_format(
+    budget: &RenderBudget,
+    format: &str,
+    arguments: Rest<Value>,
+) -> Result<String, Error> {
+    check_format_widths(budget, format)?;
+    let bytes = format.as_bytes();
+    let mut text = LimitedText::new(budget.text_allowance());
+    let mut position = 0;
+    let mut positional = arguments.iter();
+    loop {
+        let field = formats::next_field(bytes, position);
+        let (operand, printed) = match field.map(|field| field.key) {
+            // The text after the last conversion.
+            None => (None, None),
+            Some(None) => {
+                let value = positional.next().cloned();
+                (value.clone(), value)
+            }
+            // The filter looks a key up in its first argument.
+            Some(Some((first, last))) => {
+                let map = arguments.first().cloned();
+                let value = map
+                    .as_ref()
+                    .and_then(|map| map.get_attr(&format[first..last]).ok());
+                (map, value)
+            }
+        };
+        if let Some(value) = printed.filter(|value| value.as_str().is_none()) {
+            display_within(budget, &value, "format")?;
+        }
+        // A conversion without a letter is an error, as is a key without an end.
+        let end = field.map_or(Some(format.len()), |field| field.end);
+        let piece = end.and_then(|end| {
+            filters::format(&format[position..end], Rest(operand.into_iter().collect())).ok()
+        });
+        let (Some(end), Some(piece)) = (end, piece) else {
+            return filters::format(format, arguments);
+        };
+        if fmt::Write::write_str(&mut text, &piece).is_err() {
+            return Err(printing_error(budget, "format", text.exceeded()));
+        }
+        position = end;
+        if field.is_none() {
+            break;
+        }
+    }
+    let text = text.into_string();
+    budget.reserve_text(text.len(), "format")?;
+    Ok(text)
+}
+
 /// Rejects printf field widths or precisions in `format` above the text allowance.
 ///
 /// MiniJinja's `format` pads a conversion such as `%999999999s` to its width
-/// before any size check. Fields are read the way its printf parser reads
-/// them: `%%` is a literal percent sign; otherwise an optional `(key)`, flags
-/// (`-+ #0`), width digits, and `.` with precision digits.
+/// before any size check. The verified [`formats::next_field`] reads the
+/// fields the way its printf parser reads them.
 fn check_format_widths(budget: &RenderBudget, format: &str) -> Result<(), Error> {
     let allowance = budget.text_allowance();
-    let bytes = format.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'%' {
-            index += 1;
-            continue;
-        }
-        index += 1;
-        if bytes.get(index) == Some(&b'%') {
-            index += 1;
-            continue;
-        }
-        if bytes.get(index) == Some(&b'(') {
-            match bytes[index..].iter().position(|&byte| byte == b')') {
-                Some(close) => index += close + 1,
-                // MiniJinja rejects an unterminated key itself.
-                None => return Ok(()),
-            }
-        }
-        while index < bytes.len() && b"-+ #0".contains(&bytes[index]) {
-            index += 1;
-        }
-        for _ in 0..2 {
-            let start = index;
-            while index < bytes.len() && bytes[index].is_ascii_digit() {
-                index += 1;
-            }
-            let digits = &format[start..index];
-            if !digits.is_empty()
-                && digits
-                    .parse::<usize>()
-                    .map_or(true, |width| width > allowance)
-            {
+    let mut position = 0;
+    while let Some(field) = formats::next_field(format.as_bytes(), position) {
+        for digits in [field.width, field.precision] {
+            if formats::number(format.as_bytes(), digits) > allowance {
                 return Err(limit_error(format!(
-                    "format field width {digits} exceeds the {allowance} bytes this render may still produce"
+                    "format field width {} exceeds the {allowance} bytes this render may still produce",
+                    &format[digits.0..digits.1]
                 )));
             }
-            if index < bytes.len() && bytes[index] == b'.' {
-                index += 1;
-            } else {
-                break;
-            }
         }
+        position = field.precision.1;
     }
     Ok(())
 }
@@ -1045,8 +1178,8 @@ fn check_format_widths(budget: &RenderBudget, format: &str) -> Result<(), Error>
 
 /// Every namespace a render creates, so their attributes can be cleared when it ends.
 ///
-/// Namespaces are MiniJinja's only mutable values, so they are the only way a
-/// template can build a reference cycle (`{% set ns.me = ns %}`, or two
+/// Namespaces are the only values a template can change, so they are the only
+/// way it can build a reference cycle (`{% set ns.me = ns %}`, or two
 /// namespaces that hold each other). Values are reference counted, so a cycle
 /// outlives the render and leaks everything it reaches, at most one render
 /// budget per render, but without bound across renders. MiniJinja clears
@@ -1079,12 +1212,18 @@ impl NamespaceRegistry {
     /// See [`CleanupPlan`] for why this breaks every cycle and what it costs.
     /// Failures are ignored: this runs from a destructor, possibly while a
     /// panic unwinds.
+    ///
+    /// The namespaces are then released newest first. An attribute whose name
+    /// is no identifier is not cleared, but it was given at creation and holds
+    /// older values only, so every namespace it reaches is still registered:
+    /// releasing one never frees another by native recursion.
     pub(crate) fn break_cycles(&self) {
-        let namespaces = match self.namespaces.lock() {
+        let mut namespaces = match self.namespaces.lock() {
             Ok(mut namespaces) => std::mem::take(&mut *namespaces),
             Err(_) => return,
         };
         CleanupPlan::for_namespaces(&namespaces).run();
+        while namespaces.pop().is_some() {}
     }
 }
 
@@ -1201,9 +1340,9 @@ impl CleanupPlan {
 
 /// Whether `name` is an ASCII identifier MiniJinja's lexer reads as one name.
 ///
-/// The verified [`super::scan::is_identifier`] on its bytes.
+/// The verified [`scan::is_identifier`] on its bytes.
 fn is_identifier(name: &str) -> bool {
-    super::scan::is_identifier(name.as_bytes())
+    scan::is_identifier(name.as_bytes())
 }
 
 /// Clears a render's namespaces when dropped, including while a panic unwinds.

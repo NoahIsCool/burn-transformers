@@ -381,6 +381,7 @@ jobs:
           run mla_encoder_decoder -- --train
           run qwen_prefix -- --random
           run train_qwen_adapter
+          run lora_train
           run sparse_dictionary
           run burn_training -- "$RUNNER_TEMP/burn_training"
           run grokking_train -- --steps 10 --output "$RUNNER_TEMP/grokking"

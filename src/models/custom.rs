@@ -56,6 +56,7 @@
 //! (`N(0, std^2)` with GPT-2 depth scaling); learned T5 biases start from the reference
 //! `N(0, 1/hidden_size)`.
 
+mod adapter;
 mod causal;
 mod common;
 mod feed_forward;

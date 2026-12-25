@@ -31,7 +31,7 @@ use crate::{
             ScoringOrder,
         },
     },
-    projection::Projection,
+    projection::{Projection, rows::RowMap},
 };
 
 /// CPU backend with F32 activations.
@@ -220,12 +220,22 @@ impl ExpertBank<TestBackend> for Recorder<'_> {
         self.bank.count()
     }
 
+    /// Asks the recorded bank.
+    fn has_row_weights(&self, expert: usize) -> bool {
+        self.bank.has_row_weights(expert)
+    }
+
     /// Notes and evaluates a whole expert.
-    fn run(&self, expert: usize, input: Tensor<TestBackend, 2>) -> Result<Tensor<TestBackend, 2>> {
+    fn run(
+        &self,
+        expert: usize,
+        input: Tensor<TestBackend, 2>,
+        rows: Option<&RowMap<TestBackend>>,
+    ) -> Result<Tensor<TestBackend, 2>> {
         self.calls
             .borrow_mut()
             .push((expert, "run", input.dims()[0]));
-        self.bank.run(expert, input)
+        self.bank.run(expert, input, rows)
     }
 
     /// Notes and evaluates a first half.
@@ -233,11 +243,12 @@ impl ExpertBank<TestBackend> for Recorder<'_> {
         &self,
         expert: usize,
         input: Tensor<TestBackend, 2>,
+        rows: Option<&RowMap<TestBackend>>,
     ) -> Result<Tensor<TestBackend, 2>> {
         self.calls
             .borrow_mut()
             .push((expert, "neurons", input.dims()[0]));
-        self.bank.neurons(expert, input)
+        self.bank.neurons(expert, input, rows)
     }
 
     /// Returns the second half.
@@ -267,6 +278,7 @@ fn dispatch(
     let dispatch = |hooks: Option<&mut MoeHooks<'_, '_, TestBackend>>| {
         dispatch_routed_experts_in_blocks(
             states::<TestBackend>([1, 4, 6]).squeeze_dim::<2>(0),
+            None,
             Tensor::from_floats(weights, &device),
             ids.clone(),
             None,
@@ -665,7 +677,7 @@ proptest! {
                 let (input, weights) = (input.clone(), weights.clone());
                 let bank = DenseExperts(&experts);
                 dispatch_routed_experts_in_blocks(
-                    input, weights, routes.clone(), None, &bank, precision, hooks, budget,
+                    input, None, weights, routes.clone(), None, &bank, precision, hooks, budget,
                 ).map(|dispatch| dispatch.hidden_state)
             });
             (experts.iter().map(HostExpert::dense).collect::<Vec<_>>(), shown)
@@ -676,7 +688,7 @@ proptest! {
                 let (input, weights) = (input.clone(), weights.clone());
                 let bank = GatedExperts { experts, unit: None };
                 dispatch_routed_experts_in_blocks(
-                    input, weights, routes.clone(), None, &bank, precision, hooks, budget,
+                    input, None, weights, routes.clone(), None, &bank, precision, hooks, budget,
                 ).map(|dispatch| dispatch.hidden_state)
             });
             (SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(1, true)).experts, shown)
