@@ -731,6 +731,13 @@ impl LocalTokenizer {
     /// templates always come from the GGUF file. [`Self::source`] tells which
     /// file was used.
     ///
+    /// Without that original, the flags of the file decide whether a BOS or EOS
+    /// token surrounds every text, as they do in llama.cpp. Some files ask for a
+    /// BOS token that the original leaves out: all of Gemma 4, and those of
+    /// DeepSeek-V2 from older converters. Clear
+    /// [`EncodeOptions::add_special_tokens`] to encode without it. Rendered chats
+    /// are not affected, because their template writes the special tokens.
+    ///
     /// ```no_run
     /// use transformers::{
     ///     EncodeOptions, LocalTokenizer,

@@ -28,7 +28,7 @@ use transformers::{
 #[path = "support/base64.rs"]
 mod base64;
 
-/// The case whose GGUF file asks for a BOS token that the original leaves out.
+/// The toy whose GGUF file asks for a BOS token that the original leaves out.
 ///
 /// The chat template of Gemma 4 writes this token itself. The converter always
 /// switches it on, and so does llama.cpp.
@@ -45,6 +45,8 @@ struct Case {
     original: LocalTokenizer,
     /// What the import makes of the converted file.
     imported: LocalTokenizer,
+    /// BOS token that the file asks for although the original adds none.
+    begins: Option<u32>,
     /// Tokens with a role in the original, as in `tokenizer_config.json`.
     roles: Map<String, Value>,
     /// SHA-256 of the token IDs of all sample texts.
@@ -90,6 +92,7 @@ fn open(name: &str, golden: &Value, original: &Value) -> Case {
         LocalTokenizer::from_gguf(&model).unwrap_or_else(|error| panic!("{name}: {error}"));
     Case {
         name: name.to_owned(),
+        begins: additional_bos(&model, &reference),
         original: reference,
         imported,
         roles: original["roles"].as_object().unwrap().clone(),
@@ -176,6 +179,18 @@ fn ids(tokenizer: &LocalTokenizer, text: &str, add_special_tokens: bool) -> Vec<
     }
 }
 
+/// Returns the BOS token that a file asks for although the original adds none.
+///
+/// Older converters copied this flag from `tokenizer_config.json`, which the
+/// `tokenizer.json` overrules in Transformers 5 and in the pinned converter.
+/// llama.cpp follows the file, and so does the import.
+fn additional_bos(model: &GgufModel, original: &LocalTokenizer) -> Option<u32> {
+    let entry = |key: &str| model.metadata().get(&format!("tokenizer.ggml.{key}"));
+    let asked = entry("add_bos_token")?.as_bool().unwrap();
+    let bos = u32::try_from(entry("bos_token_id")?.as_u64().unwrap()).unwrap();
+    (asked && ids(original, "a", true).first() != Some(&bos)).then_some(bos)
+}
+
 /// Checks that both forms of a tokenizer treat a text alike.
 fn compare(case: &Case, text: &str) -> std::result::Result<(), TestCaseError> {
     let name = &case.name;
@@ -187,16 +202,15 @@ fn compare(case: &Case, text: &str) -> std::result::Result<(), TestCaseError> {
         name,
         text
     );
-    if name != BEGINS_IN_GGUF {
-        let expected = ids(&case.original, text, true);
-        prop_assert_eq!(
-            ids(&case.imported, text, true),
-            expected,
-            "{}: {:?}",
-            name,
-            text
-        );
-    }
+    let mut framed = Vec::from_iter(case.begins);
+    framed.extend(ids(&case.original, text, true));
+    prop_assert_eq!(
+        ids(&case.imported, text, true),
+        framed,
+        "{}: {:?}",
+        name,
+        text
+    );
     prop_assert_eq!(
         case.imported.decode(&expected, false).unwrap(),
         case.original.decode(&expected, false).unwrap(),
@@ -242,15 +256,10 @@ fn imported_tokenizers_keep_the_special_tokens() {
         for (role, text) in &case.roles {
             assert_eq!(found.get(role), Some(text), "{}: {role}", case.name);
         }
+        let begins = special.bos.as_ref().map(|token| token.id);
+        let expected = begins.filter(|_| case.name == BEGINS_IN_GGUF);
+        assert_eq!(case.begins, expected, "{}", case.name);
     }
-    let gemma = CASES
-        .iter()
-        .find(|case| case.name == BEGINS_IN_GGUF)
-        .unwrap();
-    let bos = gemma.imported.metadata().special_tokens.bos.as_ref();
-    let mut expected = vec![bos.unwrap().id];
-    expected.extend(ids(&gemma.original, "a b", true));
-    assert_eq!(ids(&gemma.imported, "a b", true), expected);
 }
 
 /// Texts that mix scripts, digits, punctuation, whitespace, and special tokens.
@@ -317,6 +326,7 @@ fn a_real_tokenizer_agrees_with_its_original() {
     assert_eq!(imported.source().extension().unwrap(), "gguf");
     let case = Case {
         name: Path::new(&file).display().to_string(),
+        begins: additional_bos(&model, &original),
         original,
         imported,
         roles: Map::new(),
@@ -334,4 +344,7 @@ fn a_real_tokenizer_agrees_with_its_original() {
         })
         .sum();
     println!("{} texts, {tokens} tokens", texts.len());
+    if let Some(bos) = case.begins {
+        println!("the file asks for BOS token {bos}, which the original leaves out");
+    }
 }
