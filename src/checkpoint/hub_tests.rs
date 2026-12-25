@@ -153,6 +153,21 @@ fn references_and_commits_resolve_to_snapshot_folders() {
     assert!(cache.snapshot("gpt2", Some(COMMIT)).is_ok());
 }
 
+/// A cache that is reached through a link, such as one on another disk, is searched like any other.
+#[cfg(unix)]
+#[test]
+fn a_cache_behind_a_link_is_searched() {
+    let (directory, _) = fixture();
+    let elsewhere = TempDir::new().unwrap();
+    let link = elsewhere.path().join("hub");
+    std::os::unix::fs::symlink(directory.path(), &link).unwrap();
+    let snapshot = HubCache::at(&link).snapshot("org/model-1.5_B", None);
+    let snapshot = snapshot.unwrap();
+    assert_eq!(snapshot.revision(), COMMIT);
+    let expected = link.join("models--org--model-1.5_B/snapshots").join(COMMIT);
+    assert_eq!(snapshot.path(), expected);
+}
+
 /// A missing model, reference, or snapshot names the folder that was searched.
 #[test]
 fn missing_entries_name_the_folder_that_was_searched() {

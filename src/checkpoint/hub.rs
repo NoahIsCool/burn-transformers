@@ -279,7 +279,11 @@ fn read_reference(path: &Path) -> Result<Option<String>> {
         }
         Err(error) => return Err(Error::io(path, error)),
     }
-    let bytes = read_resolved(path, MAX_REFERENCE_BYTES).map_err(|error| Error::io(path, error))?;
+    // The cache may be reached through links, like a cache on another disk. Only its real
+    // location can be opened as a resolved file.
+    let bytes = fs::canonicalize(path)
+        .and_then(|resolved| read_resolved(&resolved, MAX_REFERENCE_BYTES))
+        .map_err(|error| Error::io(path, error))?;
     let commit = std::str::from_utf8(&bytes)
         .ok()
         .map(str::trim)
