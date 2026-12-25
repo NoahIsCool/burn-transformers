@@ -96,6 +96,10 @@ fn tiny_stack(layer_types: Vec<Qwen3_5LayerType>, seed: u64) -> Model {
     };
     let model = Model::init(config, &Default::default()).unwrap();
     let mut model = deterministic_parameters(model, seed);
+    // Large states: the norms do not divide by small numbers then, which would magnify what
+    // the two kernels of a recurrence round differently.
+    let embedding = model.model.embed_tokens.weight;
+    model.model.embed_tokens.weight = embedding.map(|weight| weight * 32.0);
     for layer in &mut model.model.layers {
         if let Some(recurrence) = &mut layer.linear_attn {
             recurrence.rule_config.chunk_size = 3;
