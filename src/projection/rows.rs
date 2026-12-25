@@ -57,6 +57,7 @@ use super::{
 use crate::{
     Error, Result,
     feed_forward::{DenseFeedForward, GatedFeedForward},
+    layout,
     mamba2::Mamba2,
 };
 
@@ -124,8 +125,8 @@ impl<B: Backend> RowMap<B> {
 
     /// Describes the `[batch · sequence]` tokens of a batch flattened row by row.
     pub(crate) fn flattened([batch, sequence]: [usize; 2], device: &B::Device) -> Self {
-        let rows = Tensor::<B, 1, Int>::arange(0..batch as i64, device)
-            .reshape([batch, 1])
+        let rows = Tensor::<B, 1, Int>::arange(0..batch as i64, device);
+        let rows = layout::insert_axis::<_, 1, 2, _>(rows, 1)
             .expand([batch, sequence])
             .reshape([batch * sequence]);
         Self {
@@ -368,13 +369,14 @@ impl<B: Backend> RowWeights<B> {
         }
         let entries = values.dims()[0];
         let width = shape.iter().product::<usize>() / entries;
-        let inner = inner.reshape([entries, width]).cast(values.dtype());
-        let mut scaled = (inner * values.reshape([entries, 1])).cast(dtype);
+        let inner = layout::reshape(inner, [entries, width]).cast(values.dtype());
+        let mut scaled = (inner * layout::insert_axis::<_, 1, 2, _>(values, 1)).cast(dtype);
         if let Some(unused) = unused {
-            let unused = unused.reshape([entries, 1]).expand([entries, width]);
+            let unused = layout::insert_axis::<_, 1, 2, _>(unused, 1).expand([entries, width]);
             scaled = scaled.mask_fill(unused, 0.0);
         }
-        scaled.reshape(shape)
+        // One number per entry is a column, whose rows CUDA pads.
+        layout::reshape(scaled, shape)
     }
 
     /// Returns the weights for an input regrouped according to `map`.

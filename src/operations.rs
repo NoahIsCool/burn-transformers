@@ -122,7 +122,7 @@ use burn::{
 };
 
 use crate::{
-    Error, Result,
+    Error, Result, layout,
     projection::{Projection, ProjectionRef},
 };
 
@@ -662,7 +662,7 @@ pub fn linear<'a, B: Backend, const D: usize>(
         // Whichever kernel serves the matrix alone also serves it here.
         let output = linear(flattened.clone(), projection.unadapted())?;
         let output = projection.add_adapters(output, flattened);
-        return Ok(output.reshape(output_shape));
+        return Ok(layout::reshape(output, output_shape));
     }
     let single_rows = packed_rows_need_single_row_products(
         weight.dtype(),
@@ -678,7 +678,8 @@ pub fn linear<'a, B: Backend, const D: usize>(
     if let Some(bias) = &projection.bias {
         output = output + bias.val().unsqueeze();
     }
-    Ok(output.reshape(output_shape))
+    // A projection to one feature gives a column, whose rows CUDA pads.
+    Ok(layout::reshape(output, output_shape))
 }
 
 /// Returns a packed quantized tensor as floating-point numbers of `dtype`.

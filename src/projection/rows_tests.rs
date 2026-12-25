@@ -33,6 +33,20 @@ fn zero_weights_upload_nothing() {
     );
 }
 
+/// One number per row, the smallest intermediate of a cached step, stays in its row.
+#[test]
+fn single_numbers_stay_in_their_rows() {
+    let device = Default::default();
+    for dtype in [DType::F32, DType::F16] {
+        let weights = RowWeights::<B>::new([1.0, 0.0, -2.0], 1.5, dtype, &device).unwrap();
+        let inner = Tensor::<B, 4>::from_data([[[[2.0]]], [[[3.0]]], [[[4.0]]]], (&device, dtype));
+        let scaled = weights.scale(inner);
+        assert_eq!(scaled.dims(), [3, 1, 1, 1]);
+        let numbers: Vec<f32> = scaled.into_data().iter().collect();
+        assert_eq!(numbers, [3.0, 0.0, -12.0], "{dtype:?}");
+    }
+}
+
 /// A list without tokens has nothing to scale and is returned as it is.
 #[test]
 fn an_empty_list_is_returned_unchanged() {
@@ -86,22 +100,27 @@ fn batch(rows: usize, sequence: usize, width: usize) -> Tensor<B, 3> {
 #[test]
 fn rows_get_their_own_weights() {
     let weights = [[1.0, 0.0, 0.25], [0.0, -2.0, 1.0]];
-    let projection = weighted([&weights[0], &weights[1]], [5, 4]);
-    let input = batch(3, 2, 5);
-    let output = operations::linear(input.clone(), &projection).unwrap();
-    for (row, own) in weights[0].into_iter().zip(weights[1]).enumerate() {
-        let expected = operations::linear(
-            input.clone().narrow(0, row, 1),
-            &alone(&projection, own.into()),
-        )
-        .unwrap();
-        assert!(gap(output.clone().narrow(0, row, 1), expected) < 1e-6);
+    // The second case has one token per row and one feature per token.
+    for (tokens, features) in [(2, 4), (1, 1)] {
+        let dims = [5, features];
+        let projection = weighted([&weights[0], &weights[1]], dims);
+        let input = batch(3, tokens, 5);
+        let output = operations::linear(input.clone(), &projection).unwrap();
+        assert_eq!(output.dims(), [3, tokens, features]);
+        for (row, own) in weights[0].into_iter().zip(weights[1]).enumerate() {
+            let expected = operations::linear(
+                input.clone().narrow(0, row, 1),
+                &alone(&projection, own.into()),
+            )
+            .unwrap();
+            assert!(gap(output.clone().narrow(0, row, 1), expected) < 1e-6);
+        }
+        // Weight one is not an approximation of the shared scale but the same product.
+        let shared =
+            operations::linear(input.clone(), &weighted([&[1.0; 3], &[1.0; 3]], dims)).unwrap();
+        let uniform = operations::linear(input, &alone(&projection, [1.0, 1.0])).unwrap();
+        assert_eq!(shared.into_data(), uniform.into_data());
     }
-    // Weight one is not an approximation of the shared scale but the same product.
-    let shared =
-        operations::linear(input.clone(), &weighted([&[1.0; 3], &[1.0; 3]], [5, 4])).unwrap();
-    let uniform = operations::linear(input, &alone(&projection, [1.0, 1.0])).unwrap();
-    assert_eq!(shared.into_data(), uniform.into_data());
 }
 
 /// An adapter that no row uses is skipped like a disabled one.
