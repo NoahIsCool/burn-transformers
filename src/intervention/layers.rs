@@ -543,6 +543,12 @@ impl<'a, B: Backend> Hooks<'a, B> {
         self.attached().any(|(_, slot)| slot.emits(point))
     }
 
+    /// Whether an attached layer changes the activation at `point`, because it runs after it.
+    pub(super) fn is_followed_by_layer(&self, point: &PointInfo) -> bool {
+        self.attached()
+            .any(|(_, slot)| matches!(&slot.added.place, Place::After(place) if place == point))
+    }
+
     /// Rejects a point of a computation that an attached layer replaces.
     pub(super) fn check_not_replaced(&self, point: &PointInfo) -> Result<()> {
         for (_, slot) in self.attached() {

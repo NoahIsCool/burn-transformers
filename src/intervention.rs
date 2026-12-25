@@ -229,7 +229,29 @@ impl PointInfo {
     pub fn rank(&self) -> usize {
         self.axes.len()
     }
+
+    /// Whether this built-in point holds something the model derives and never reads.
+    ///
+    /// Such a point can be captured and observed. An edit, a replacement, or an
+    /// added layer there is an error, because the computation would not notice it.
+    /// [`AttentionPoints::sink_probability`] follows from the attention pattern.
+    /// Tools that change every point of a catalog leave these out:
+    ///
+    /// ```
+    /// use transformers::intervention::Layer;
+    ///
+    /// let attention = Layer::decoder(0).self_attention();
+    /// assert!(attention.sink_probability().info().is_read_only());
+    /// assert!(!attention.pattern().info().is_read_only());
+    /// ```
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        READ_ONLY.iter().any(|name| self.name.ends_with(name))
+    }
 }
+
+/// Endings of the names of built-in points that take no edits.
+const READ_ONLY: [&str; 1] = ["attention.sink_probability"];
 
 impl<const D: usize> TryFrom<PointInfo> for Point<D> {
     /// A configuration error naming the point when its catalog rank differs from `D`.

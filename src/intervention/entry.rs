@@ -46,6 +46,20 @@ pub(super) enum Action<'a, B: Backend> {
     ),
 }
 
+impl<B: Backend> Action<'_, B> {
+    /// Whether later computation can depend on the action.
+    ///
+    /// A capture in the gradient graph counts, because the gradient reaches it
+    /// through everything that is computed from the activation.
+    pub(super) const fn changes_activation(&self) -> bool {
+        match self {
+            Self::Edit(_) | Self::Replace(_) => true,
+            Self::Capture { detach, .. } => !*detach,
+            Self::Observe(_) => false,
+        }
+    }
+}
+
 /// What a capture holds between and during scopes.
 pub(super) enum CaptureState<B: Backend> {
     /// No scope has run, or the latest one failed.

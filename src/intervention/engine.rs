@@ -212,6 +212,41 @@ impl<'a, B: Backend> Hooks<'a, B> {
             || self.is_requested(point)
     }
 
+    /// Whether something may change this point in the executing pass.
+    ///
+    /// True for an edit or a replacement of tokens that the pass holds, for a
+    /// capture that keeps gradients, and for an added layer after the point. A
+    /// kernel that *derives* an activation from what it computes anyway, such as
+    /// the output of a single head, uses it to keep its own numbers when nobody
+    /// changes the derived ones:
+    ///
+    /// ```
+    /// use burn::tensor::{Tensor, backend::Backend};
+    /// use transformers::{Result, intervention::{Hooks, Point}};
+    ///
+    /// /// Emits the terms of a sum, and applies what an edit makes of them.
+    /// fn emit_terms<B: Backend>(
+    ///     sum: Tensor<B, 2>,
+    ///     terms: impl FnOnce() -> Tensor<B, 3>,
+    ///     point: Point<3>,
+    ///     hooks: &mut Hooks<'_, B>,
+    /// ) -> Result<Tensor<B, 2>> {
+    ///     if !hooks.needs_point(point.info()) {
+    ///         return Ok(sum);
+    ///     }
+    ///     let changes = hooks.is_edited(point.info());
+    ///     let terms = terms();
+    ///     let read = hooks.apply(point, terms.clone())?;
+    ///     Ok(if changes { sum + (read - terms).sum_dim(0).squeeze_dim(0) } else { sum })
+    /// }
+    /// ```
+    pub fn is_edited(&self, point: PointInfo) -> bool {
+        self.is_followed_by_layer(&point)
+            || self.entries.iter().any(|entry| {
+                entry.point == point && entry.action.changes_activation() && self.is_active(entry)
+            })
+    }
+
     /// Whether this scope has registered actions, active validity invariants, or added layers.
     /// Unlike [`Self::is_empty`], this includes work that no experiment registered.
     pub fn has_work(&self) -> bool {
@@ -1178,6 +1213,11 @@ impl<B: Backend> Hooks<'_, B> {
         }
         self.check_registration_count()?;
         let scope = executing(self.scope.as_ref())?;
+        if let Some(reason) = read_only
+            && self.is_followed_by_layer(&point.info)
+        {
+            return Err(Error::intervention(&point.info.name, reason));
+        }
         let validity = self.validity.iter().find(|mask| mask.point == point.info);
         let stored = match validity {
             Some(validity) => validity.apply(tensor)?,
@@ -1243,6 +1283,48 @@ impl<B: Backend> Hooks<'_, B> {
         Ok(())
     }
 
+    /// Emits an activation that the model derives from others and does not read itself.
+    ///
+    /// Captures and observers see `tensor`. Edits, replacements, and added layers
+    /// fail with [`Error::Intervention`] and `reason`, because the computation would
+    /// not notice them; `reason` should name the point to edit instead. A loss may
+    /// use a capture with a gradient, whose graph leads to what the value was
+    /// derived from. Nothing happens unless [`Self::needs_point`] holds, so a value
+    /// that costs something is best computed only then. A list of points marks such
+    /// a point with [`PointInfo::is_read_only`] if it is a built-in one.
+    ///
+    /// ```
+    /// use burn::{backend::Flex, tensor::Tensor};
+    /// use transformers::intervention::{Axis, Hooks, Point};
+    ///
+    /// let norm = Point::custom("probe.norm", [Axis::Batch, Axis::Token]);
+    /// let hidden = Tensor::<Flex, 3>::from_floats([[[3.0, 4.0]]], &Default::default());
+    /// let mut hooks = Hooks::<Flex>::new();
+    /// let captured = hooks.capture(&norm);
+    /// hooks.run(vec![norm.info()], |hooks| {
+    ///     let length = hidden.powi_scalar(2).sum_dim(2).sqrt().squeeze_dim::<2>(2);
+    ///     hooks.apply_read_only(norm, length, "the norm is only a measurement")
+    /// })?;
+    /// assert_eq!(hooks.get(&captured)?.into_scalar(), 5.0);
+    /// # Ok::<(), transformers::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::apply`], and [`Error::Intervention`] when
+    /// something would change the value.
+    pub fn apply_read_only<const D: usize>(
+        &mut self,
+        point: Point<D>,
+        tensor: Tensor<B, D>,
+        reason: &'static str,
+    ) -> Result<()> {
+        if !self.needs_point(point.info()) {
+            return Ok(());
+        }
+        self.emit(point, tensor, Some(reason), Ok).map(drop)
+    }
+
     /// Emits the derived sink-probability point of an attention pattern that has just been emitted.
     ///
     /// `pattern` is the effective `[batch, head, query, key]` attention
@@ -1287,9 +1369,11 @@ impl<B: Backend> Hooks<'_, B> {
             .cast(DType::F32)
             .sum_dim(3)
             .reshape([batch, heads, queries]);
-        let sink = mass.neg().add_scalar(1.0);
-        let reason = "the sink probability is derived from the attention pattern and read-only; edit the pattern or the sink logits instead";
-        self.emit(point, sink, Some(reason), Ok).map(|_| ())
+        self.apply_read_only(
+            point,
+            mass.neg().add_scalar(1.0),
+            "the sink probability is derived from the attention pattern and read-only; edit the pattern or the sink logits instead",
+        )
     }
 }
 

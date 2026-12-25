@@ -148,7 +148,7 @@ pub(crate) fn register_failing_edit<B: Backend>(hooks: &mut Hooks<'_, B>, point:
 /// For every point, a fresh [`Hooks`] holds exactly one edit whose callback
 /// fails; `run` must then return [`Error::Intervention`] naming that point,
 /// with the callback's error as its cause. Points whose edits the hook
-/// machinery rejects by design (derived sink probabilities) must still fail
+/// machinery rejects by design ([`PointInfo::is_read_only`]) must still fail
 /// at that point. Running every catalog point proves that each family's
 /// emission sites propagate user failures instead of dropping or remapping
 /// them, whichever block, branch, or stack emitted the point.
@@ -168,7 +168,7 @@ pub(crate) fn assert_edit_failures_propagate<B: Backend, T>(
             }) => {
                 assert_eq!(failed, point.name, "{reason}");
                 assert!(
-                    reason.contains(EDIT_FAILURE) || point.name.ends_with("sink_probability"),
+                    reason.contains(EDIT_FAILURE) || point.is_read_only(),
                     "{}: {reason}",
                     point.name
                 );

@@ -1102,6 +1102,88 @@ fn points_are_requested_only_where_an_action_applies() {
     assert_eq!(*requested.borrow(), [false, false, true, false]);
 }
 
+/// Only actions after which a model must read the point again count as edits.
+#[test]
+fn looking_at_a_point_does_not_count_as_an_edit() {
+    let edited = |register: &dyn Fn(&mut Hooks<'_, Cpu>)| {
+        let mut hooks = Hooks::<Cpu>::new();
+        register(&mut hooks);
+        assert!(!hooks.is_edited(summary().info()), "another point");
+        hooks.is_edited(hidden().info())
+    };
+    assert!(!edited(&|_| {}));
+    assert!(!edited(&|hooks| {
+        hooks.capture(hidden());
+    }));
+    assert!(!edited(&|hooks| {
+        hooks.capture_dynamic(hidden().info());
+    }));
+    assert!(!edited(&|hooks| hooks.observe(hidden(), drop)));
+    assert!(edited(&|hooks| {
+        hooks.capture_with_grad(hidden());
+    }));
+    assert!(edited(&|hooks| hooks.edit(hidden(), |x| x)));
+    assert!(edited(&|hooks| {
+        hooks.replace(hidden().token(0), tensor(vec![0.0; 2], [1, 1, 2]));
+    }));
+}
+
+/// In a sequence an edit counts only in the passes that hold one of its tokens.
+#[test]
+fn an_edit_counts_only_where_it_applies() {
+    let mut hooks = Hooks::<Cpu>::new();
+    hooks.capture(hidden());
+    hooks.edit(hidden().token(1), |x| x);
+    let edited = RefCell::new(Vec::new());
+    one_column_passes(3, &mut hooks, |_, hooks| {
+        edited.borrow_mut().push(hooks.is_edited(hidden().info()));
+        hooks
+            .apply(hidden(), tensor(vec![0.0; 2], [1, 1, 2]))
+            .map(drop)
+    })
+    .unwrap();
+    assert_eq!(*edited.borrow(), [false, true, false]);
+}
+
+/// A derived value can be read like any activation, but nothing can be written to it.
+#[test]
+fn read_only_points_are_measured_and_never_changed() {
+    const REASON: &str = "the summary follows from the hidden states; edit those";
+    let run = |hooks: &mut Hooks<'_, Cpu>| {
+        hooks.run(catalog(), |hooks| {
+            hooks.apply_read_only(summary(), tensor(vec![3.0, 4.0], [1, 2]), REASON)
+        })
+    };
+    let seen = RefCell::new(Vec::new());
+    let mut hooks = Hooks::<Cpu>::new();
+    let all = hooks.capture(summary());
+    let last = hooks.capture(summary().channels(1..));
+    hooks.observe(summary(), |x| seen.borrow_mut().extend(read(x)));
+    run(&mut hooks).unwrap();
+    assert_eq!(read(hooks.get(&all).unwrap()), [3.0, 4.0]);
+    assert_eq!(read(hooks.get(&last).unwrap()), [4.0]);
+    drop(hooks);
+    assert_eq!(seen.into_inner(), [3.0, 4.0]);
+
+    let refused = |register: &dyn Fn(&mut Hooks<'_, Cpu>)| {
+        let mut hooks = Hooks::<Cpu>::new();
+        register(&mut hooks);
+        match run(&mut hooks) {
+            Err(Error::Intervention { point, reason, .. }) => {
+                assert_eq!((point.as_str(), reason.as_str()), ("toy.summary", REASON));
+            }
+            other => panic!("expected an intervention error, found {other:?}"),
+        }
+    };
+    refused(&|hooks| hooks.edit(summary(), |_| panic!("no edit may run")));
+    refused(&|hooks| hooks.replace(summary(), tensor(vec![0.0; 2], [1, 2])));
+
+    // Without a request nothing happens, so a kernel may call it outside a scope.
+    Hooks::<Cpu>::new()
+        .apply_read_only(summary(), tensor(vec![0.0; 2], [1, 2]), REASON)
+        .unwrap();
+}
+
 /// A replacement must cover the tokens that its passes ask for.
 #[test]
 fn replacements_must_cover_the_selection() {

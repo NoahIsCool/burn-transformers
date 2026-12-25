@@ -426,7 +426,7 @@ fn precision_is_converted_around_a_layer() {
     assert_eq!(read(output), [3.0; 2]);
 }
 
-/// A kernel has to emit exactly the points that a layer reads, even without an action.
+/// A kernel has to emit exactly the points that a layer reads or follows, even without an action.
 #[test]
 fn places_of_layers_are_needed_points() {
     let mut hooks = Hooks::<Cpu>::new();
@@ -443,6 +443,9 @@ fn places_of_layers_are_needed_points() {
                 .collect::<Vec<_>>();
             let expected = [BLOCK.mlp_input().info(), BLOCK.mlp_output().info()];
             assert_eq!(needed, expected);
+            // The wrapper reads the input; only the layer after the output changes a point.
+            assert!(!hooks.is_edited(BLOCK.mlp_input().info()));
+            assert!(hooks.is_edited(BLOCK.mlp_output().info()));
             hooks.run(catalog(), |hooks| block(ones([1, 2, 2]), hooks))
         })
         .unwrap();
@@ -488,6 +491,21 @@ fn places_must_be_reached_exactly_once() {
     });
     let error = message(twice);
     assert!(error.contains("twice in one pass"), "{error}");
+}
+
+/// A layer cannot follow a value that the model derives and never reads.
+#[test]
+fn layers_after_a_read_only_point_are_refused() {
+    const REASON: &str = "nothing reads the output's copy";
+    let mut hooks = Hooks::<Cpu>::new();
+    let refused = hooks.with_layers(group(vec![identity(0)]), |hooks| {
+        hooks.run(catalog(), |hooks| {
+            hooks.apply_read_only(BLOCK.mlp_output(), ones([1, 1, 2]), REASON)
+        })
+    });
+    let error = message(refused);
+    assert!(error.contains("decoder.layers.0.mlp.output"), "{error}");
+    assert!(error.contains(REASON), "{error}");
 }
 
 /// An activation without one state per token cannot serve a layer of a padded call.

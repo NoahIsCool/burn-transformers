@@ -142,8 +142,7 @@ impl RandomAction {
                 })
         };
         let selection = select(point.name.clone());
-        // The sink probability is derived from the pattern and cannot be edited.
-        let derived = point.name.ends_with(".sink_probability");
+        let derived = point.is_read_only();
         match self.change {
             Change::Keep => {}
             _ if derived => {}
