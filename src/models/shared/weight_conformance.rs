@@ -11,7 +11,7 @@
 //! | values, gates and head outputs | the matrices and biases of every head |
 //! | neurons and MLP outputs | the matrices and biases of every neuron |
 //! | the outputs of sparse layers | each expert's matrices and the router's |
-//! | the residual stream | the sum of all branches, with the norms after them |
+//! | the residual stream, also between two branches | the sum of all branches, with the norms after them |
 //! | the logits | the last residual state, and the sum over its parts |
 //! | a logit lens after any number of blocks | the state that a staged run reached |
 //!
@@ -340,6 +340,14 @@ impl<B: Backend, M: ModelWeights<B>> Block<'_, '_, B, M> {
                 state.clone()
             };
             state = self.add_branch(branch, reads, state);
+            let after = match branch.part() {
+                Part::Attention => self.run.read(layer.residual_mid()),
+                Part::CrossAttention => self.run.read(layer.residual_mid_cross()),
+                Part::Mlp | Part::Block => None,
+            };
+            if let Some(after) = after {
+                assert_close(&format!("the state after {branch}"), state.clone(), &after);
+            }
         }
         state
     }
