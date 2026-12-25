@@ -203,21 +203,32 @@ fn dictionary_loss<B: Backend>(
 /// ```text
 /// mean squared error  = Σ_t ‖e_t‖² / n
 /// explained variance  = 1 − Σ_t ‖e_t‖² / Σ_t ‖y_t − ȳ‖²
-/// Σ_t ‖y_t − ȳ‖²       = Σ_t ‖y_t‖² − ‖Σ_t y_t‖² / n
 /// ```
 ///
-/// Only the sums are kept, so memory does not grow with the number of tokens.
-/// Per-batch sums are computed on the device and accumulated in F64.
+/// # Precision
+///
+/// Only `n`, `ȳ`, and the two sums are kept, so memory does not grow with the
+/// number of tokens. The textbook form `Σ ‖y_t‖² − ‖Σ y_t‖² / n` of the
+/// variance would lose its digits in F32 when the mean is large compared with
+/// the spread. Each batch is therefore centered on the device before it is
+/// squared. Two sets of `n` and `m` tokens with means `a` and `b` and
+/// deviations `D_a` and `D_b` then combine in F64 (Chan, Golub, and LeVeque,
+/// *Algorithms for computing the sample variance*, 1983):
+///
+/// ```text
+/// ȳ = a + (b − a) · m / (n + m)
+/// D = D_a + D_b + ‖b − a‖² · n m / (n + m)
+/// ```
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ReconstructionStatistics {
-    /// Tokens recorded.
+    /// Tokens recorded, `n`.
     tokens: usize,
     /// `Σ_t ‖e_t‖²`.
     squared_error: f64,
-    /// `Σ_t ‖y_t‖²`.
-    squared_norm: f64,
-    /// `Σ_t y_t`, one value per channel.
-    sum: Vec<f64>,
+    /// `Σ_t ‖y_t − ȳ‖²`.
+    deviation: f64,
+    /// `ȳ`, one value per channel.
+    mean: Vec<f64>,
 }
 
 impl ReconstructionStatistics {
@@ -241,7 +252,7 @@ impl ReconstructionStatistics {
         mask: Option<&TokenMask<B>>,
     ) -> Result<()> {
         let [_, _, channels] = target.dims();
-        if target.dims() != error.dims() || (self.tokens > 0 && channels != self.sum.len()) {
+        if target.dims() != error.dims() || (self.tokens > 0 && channels != self.mean.len()) {
             return Err(Error::shape(
                 "dictionary.statistics",
                 format!("{:?} for both tensors in every batch", target.dims()),
@@ -251,27 +262,45 @@ impl ReconstructionStatistics {
         let wide = wide_dtype(target.dtype());
         let (grid, target) = TokenGrid::flatten("dictionary.target", target, channels, wide)?;
         let (_, error) = TokenGrid::flatten("dictionary.error", error, channels, wide)?;
-        let target = zero_excluded_rows(target, mask, grid)?;
+        let included = read_included(mask, grid)?;
+        let Some(first) = included.iter().position(|included| *included) else {
+            return Ok(());
+        };
+        let count = included.iter().filter(|included| **included).count();
+
+        // Any point near the mean serves as the center, because what it is
+        // off by is known afterwards. This one is exact for equal tokens.
+        let reference = target.clone().slice([first..first + 1, 0..channels]);
+        let offsets = zero_excluded_rows(target.clone() - reference.clone(), mask, grid)?;
+        let center = reference + offsets.sum_dim(0) / count as f64;
+        let centered = zero_excluded_rows(target - center.clone(), mask, grid)?;
         let error = zero_excluded_rows(error, mask, grid)?;
-        let sums = Tensor::cat(
+        let sums = host_values(Tensor::cat(
             vec![
-                target.clone().sum_dim(0).reshape([channels]),
-                target.square().sum().reshape([1]),
-                error.square().sum().reshape([1]),
+                center,
+                centered.clone().sum_dim(0),
+                centered.square().sum_dim(0),
+                error.square().sum_dim(0),
             ],
             0,
-        );
-        let sums = host_values(sums)?;
-        self.sum.resize(channels, 0.0);
-        for (total, value) in self.sum.iter_mut().zip(&sums) {
-            *total += value;
+        ))?;
+
+        // Nothing can fail from here on, so an error above changes no field.
+        let (recorded, added) = (self.tokens as f64, count as f64);
+        let total = recorded + added;
+        self.mean.resize(channels, 0.0);
+        for (channel, mean) in self.mean.iter_mut().enumerate() {
+            let [center, rest, squares, error] =
+                [0, 1, 2, 3].map(|row| sums[row * channels + channel]);
+            let distance = center + rest / added - *mean;
+            // Rounding can make the difference of two equal numbers negative.
+            let within = squares - rest * rest / added;
+            self.deviation += if within < 0.0 { 0.0 } else { within };
+            self.deviation += distance * distance * (recorded * added / total);
+            self.squared_error += error;
+            *mean += distance * (added / total);
         }
-        self.squared_norm += sums[channels];
-        self.squared_error += sums[channels + 1];
-        self.tokens += read_included(mask, grid)?
-            .into_iter()
-            .filter(|included| *included)
-            .count();
+        self.tokens += count;
         Ok(())
     }
 
@@ -290,16 +319,11 @@ impl ReconstructionStatistics {
     /// Fraction of the variance across tokens that the reconstruction explains.
     ///
     /// One for a perfect reconstruction, zero for one no better than the mean
-    /// token, negative for a worse one. `None` when the tokens do not vary.
+    /// token, negative for a worse one. `None` when the tokens do not vary, and
+    /// NaN if a recorded activation was not finite.
     #[must_use]
     pub fn explained_variance(&self) -> Option<f64> {
-        if self.tokens == 0 {
-            return None;
-        }
-        let mean_part =
-            self.sum.iter().map(|value| value * value).sum::<f64>() / self.tokens as f64;
-        let variance = self.squared_norm - mean_part;
-        (variance > 0.0).then(|| 1.0 - self.squared_error / variance)
+        (self.deviation != 0.0).then(|| 1.0 - self.squared_error / self.deviation)
     }
 }
 

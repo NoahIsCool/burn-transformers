@@ -254,6 +254,19 @@ fn unusable_losses_are_refused() {
     assert!(error.to_string().contains("fixes the number"), "{error}");
 }
 
+/// `Σ_t ‖y_t − ȳ‖²` of all rows, in F64.
+fn deviation(rows: &Matrix) -> f64 {
+    let count = rows.len() as f64;
+    (0..rows[0].len())
+        .map(|channel| {
+            let mean = rows.iter().map(|row| row[channel]).sum::<f64>() / count;
+            rows.iter()
+                .map(|row| (row[channel] - mean).powi(2))
+                .sum::<f64>()
+        })
+        .sum()
+}
+
 /// Statistics over several batches equal those of all tokens together.
 #[test]
 fn statistics_match_the_complete_formula() {
@@ -271,18 +284,104 @@ fn statistics_match_the_complete_formula() {
     upload(0..4, DType::F32);
     upload(4..9, DType::F64);
     let squares = |rows: &Matrix| rows.concat().iter().map(|value| value * value).sum::<f64>();
-    let means = (0..WIDTH)
-        .map(|channel| targets.iter().map(|row| row[channel]).sum::<f64>() / 9.0)
-        .collect::<Vec<_>>();
-    let variance = targets
-        .iter()
-        .flat_map(|row| row.iter().zip(&means).map(|(y, mean)| (y - mean).powi(2)))
-        .sum::<f64>();
     assert_eq!(statistics.tokens(), 9);
     let mean_error = statistics.mean_squared_error().unwrap();
     assert!((mean_error - squares(&errors) / 9.0).abs() < 1e-6);
     let explained = statistics.explained_variance().unwrap();
-    assert!((explained - (1.0 - squares(&errors) / variance)).abs() < 1e-6);
+    assert!((explained - (1.0 - squares(&errors) / deviation(&targets))).abs() < 1e-6);
+}
+
+/// Neither a mean far larger than the spread nor an unusual token costs precision.
+///
+/// The first tokens of a text often have a norm a hundred times that of the
+/// others, and some channels of a model are nearly constant.
+#[test]
+fn statistics_are_precise_far_from_zero() {
+    let errors = matrix(223, 600, WIDTH);
+    // Offset of all tokens, their spread, and a factor for one token.
+    for (offset, spread, factor) in [(300.0, 1.0, 1.0), (1000.0, 0.1, 1.0), (2.0, 1.0, 1e4)] {
+        for unusual in [0, 5, 599] {
+            let mut targets = matrix(222, 600, WIDTH);
+            for (index, row) in targets.iter_mut().enumerate() {
+                let factor = if index == unusual { factor } else { 1.0 };
+                for value in row {
+                    // Rounded here, so that the reference sees what F32 holds.
+                    *value = f64::from(((offset + spread * *value) * factor) as f32);
+                }
+            }
+            // One batch, or three of different sizes, given by where each ends.
+            for ends in [&[600][..], &[1, 8, 600]] {
+                let mut statistics = ReconstructionStatistics::new();
+                let mut start = 0;
+                for &end in ends {
+                    let shape = [1, end - start, WIDTH];
+                    let part = |rows: &Matrix| {
+                        tensor::<Cpu, 3>(&rows[start..end].concat(), shape, DType::F32)
+                    };
+                    statistics
+                        .record(part(&targets), part(&errors), None)
+                        .unwrap();
+                    start = end;
+                }
+                let expected = deviation(&targets);
+                let relative = (statistics.deviation - expected).abs() / expected;
+                assert!(relative < 1e-5, "{offset} {spread} {factor}: {relative}");
+            }
+        }
+    }
+}
+
+/// Tokens that are all the same have no variance, whatever their value is.
+///
+/// Rounding must not leave a remainder, by which the error would be divided.
+#[test]
+fn equal_tokens_have_no_variance() {
+    let mut statistics = ReconstructionStatistics::new();
+    for tokens in [3, 1, 7] {
+        let token = [0.1, -1234.567, 3e-20, 0.7].repeat(tokens);
+        let target = tensor::<Cpu, 3>(&token, [1, tokens, WIDTH], DType::F32);
+        statistics
+            .record(target.clone(), target.ones_like(), None)
+            .unwrap();
+    }
+    assert_eq!(statistics.tokens(), 11);
+    assert_eq!(statistics.mean_squared_error(), Some(WIDTH as f64));
+    assert_eq!(statistics.explained_variance(), None);
+}
+
+/// A refused batch and one without tokens in scope change nothing; NaN stays visible.
+#[test]
+fn statistics_change_only_with_a_complete_batch() {
+    let device = Default::default();
+    let batch = |value: f64| tensor::<Cpu, 3>(&[1.0, value], [1, 2, 1], DType::F32);
+    let mask = |included: [bool; 2]| TokenMask::new(Tensor::from_data([included], &device));
+    let mut statistics = ReconstructionStatistics::new();
+    // The first token in scope is not the first token.
+    let last = mask([false, true]);
+    let unusual = tensor::<Cpu, 3>(&[f64::NAN, 1.0], [1, 2, 1], DType::F32);
+    statistics.record(unusual, batch(0.5), Some(&last)).unwrap();
+    statistics.record(batch(3.0), batch(1.0), None).unwrap();
+    assert_eq!(statistics.tokens(), 3);
+    assert!((statistics.deviation - 8.0 / 3.0).abs() < 1e-6);
+    let before = statistics.clone();
+
+    let nothing = mask([false, false]);
+    statistics
+        .record(batch(f64::NAN), batch(1.0), Some(&nothing))
+        .unwrap();
+    assert_eq!(statistics, before);
+    let misshapen = TokenMask::new(Tensor::from_data([[true, true, true]], &device));
+    assert!(
+        statistics
+            .record(batch(3.0), batch(1.0), Some(&misshapen))
+            .is_err()
+    );
+    assert_eq!(statistics, before);
+
+    statistics
+        .record(batch(f64::NAN), batch(1.0), None)
+        .unwrap();
+    assert!(statistics.explained_variance().unwrap().is_nan());
 }
 
 /// Excluded tokens do not count, and mismatched or constant activations are handled.
