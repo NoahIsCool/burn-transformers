@@ -3,8 +3,10 @@
 //! See [`fp8_conformance`](crate::models::shared::fp8_conformance) for what is compared. The
 //! matches over the registries below have no wildcard, so a new family does not compile
 //! without a case.
+//!
+//! One more test, which needs local files, plans published checkpoints by their headers.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, env, fs, io::Write};
 
 use burn::{
     backend::Flex,
@@ -14,18 +16,19 @@ use burn::{
 use super::*;
 use crate::{
     CausalLmInput, ForwardOptions, LogitsSelection, Seq2SeqInput,
-    checkpoint::LoadReport,
+    checkpoint::{LoadReport, TensorDType},
     models::{
         AutoCausalConfigRef,
         auto::tests::tiny_auto_causal_models,
-        deepseek_v2::DeepseekV2CheckpointOptions,
+        config::ModelConfig,
+        deepseek_v2::{DeepseekV2CheckpointOptions, DeepseekV2ForCausalLm},
         gemma::GemmaCheckpointOptions,
         gpt_oss::GptOssCheckpointOptions,
-        llama::LlamaCheckpointOptions,
+        llama::{LlamaCheckpointOptions, LlamaForCausalLm},
         muse_glimmer::{MuseGlimmerCheckpointOptions, MuseGlimmerCheckpointSource},
         nemotron_h::NemotronHCheckpointOptions,
-        qwen3_5::{Qwen3_5CheckpointOptions, Qwen3_5CheckpointSource},
-        qwen3_moe::Qwen3MoeCheckpointOptions,
+        qwen3_5::{Qwen3_5CheckpointOptions, Qwen3_5CheckpointSource, Qwen3_5ForCausalLm},
+        qwen3_moe::{Qwen3MoeCheckpointOptions, Qwen3MoeForCausalLm},
         shared::{fp8_conformance::assert_loads_fp8, tiny_checkpoints::stored_tensors},
     },
 };
@@ -172,4 +175,101 @@ fn the_seq2seq_family_loads_fp8_matrices() {
         model.forward(input, &all_logits()).unwrap().decoder.logits
     });
     assert_same_logits("T5", logits);
+}
+
+/// Plans the checkpoint in `root` as the automatic loader does, without building the model.
+fn plan<F: CausalFamily<TestBackend>>(root: &Path, json: &str) -> Result<PlannedCheckpoint> {
+    let config = F::Config::from_json_str(json)?;
+    F::plan_checkpoint(&config, root, &automatic(&LoadOptions::default()))
+}
+
+/// Copies a folder of published metadata, and gives every shard its published size.
+///
+/// A file `<shard>.header` becomes the beginning of `<shard>`. The weights are a hole behind
+/// it, which takes no space on the disk.
+fn with_empty_shards(published: &Path) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    for file in fs::read_dir(published).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let Some(shard) = name.strip_suffix(".header") else {
+            fs::copy(&path, root.path().join(name)).unwrap();
+            continue;
+        };
+        let header = fs::read(&path).unwrap();
+        let tensors: BTreeMap<String, Value> = serde_json::from_slice(&header[8..]).unwrap();
+        let ends = tensors
+            .values()
+            .filter_map(|tensor| tensor["data_offsets"][1].as_u64());
+        let mut file = fs::File::create(root.path().join(shard)).unwrap();
+        file.write_all(&header).unwrap();
+        file.set_len(header.len() as u64 + ends.max().unwrap())
+            .unwrap();
+    }
+    root
+}
+
+/// Published FP8 checkpoints are planned completely, judged by their headers.
+///
+/// `TRANSFORMERS_FP8_HEADERS_DIR` names a folder with one folder for each checkpoint. That has
+/// the published `config.json`, the index unless the weights are one file, and for every shard
+/// a file `<shard>.header` with the first `8 + n` bytes of the shard, where the first eight
+/// give `n`. So a plan covers every name, shape, and dtype, the block size, and the total size
+/// of the real checkpoint. No weight is read, and none is needed.
+#[test]
+#[ignore = "requires the headers of published checkpoints in TRANSFORMERS_FP8_HEADERS_DIR"]
+fn published_checkpoints_are_planned() {
+    let published = env::var_os("TRANSFORMERS_FP8_HEADERS_DIR")
+        .expect("TRANSFORMERS_FP8_HEADERS_DIR must name the folder with the headers");
+    let mut folders: Vec<_> = fs::read_dir(published)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    folders.sort();
+    assert!(!folders.is_empty());
+    let mut refused = Vec::new();
+    for folder in folders {
+        let name = folder.file_name().unwrap().to_string_lossy();
+        let root = with_empty_shards(&folder);
+        let json = fs::read_to_string(root.path().join("config.json")).unwrap();
+        let planned = match detect_model_type(&json).unwrap().as_str() {
+            "deepseek_v3" => plan::<DeepseekV2ForCausalLm<TestBackend>>(root.path(), &json),
+            "qwen3" => plan::<LlamaForCausalLm<TestBackend>>(root.path(), &json),
+            "qwen3_moe" => plan::<Qwen3MoeForCausalLm<TestBackend>>(root.path(), &json),
+            "qwen3_5_text" => plan::<Qwen3_5ForCausalLm<TestBackend>>(root.path(), &json),
+            other => panic!("{name}: add the family that loads `{other}`"),
+        };
+        match planned {
+            Ok(PlannedCheckpoint { manifest, plan }) => {
+                let record = plan.report.fp8.expect("the checkpoint stores FP8 matrices");
+                let is_fp8 = |name: &&String| manifest.tensors[*name].dtype == TensorDType::F8_E4M3;
+                let stored = manifest.tensors.keys().filter(is_fp8).count();
+                let ignored = plan
+                    .report
+                    .allowlisted_ignored
+                    .iter()
+                    .filter(is_fp8)
+                    .count();
+                assert_eq!(record.matrices as usize + ignored, stored, "{name}");
+                eprintln!(
+                    "{name}: {} parameters from {} tensors; {} matrices with {} weights in \
+                     blocks of {:?}; {ignored} matrices ignored; {} dtypes converted; {} bytes \
+                     of parameters, at most {} bytes staged",
+                    plan.parameter_count(),
+                    manifest.tensors.len(),
+                    record.matrices,
+                    record.elements,
+                    record.block_size,
+                    plan.report.dtype_converted.len(),
+                    plan.memory.target_parameter_bytes,
+                    plan.required_host_staging_bytes().unwrap(),
+                );
+            }
+            Err(error) => {
+                eprintln!("{name}: {error}");
+                refused.push(name.into_owned());
+            }
+        }
+    }
+    assert!(refused.is_empty(), "not planned: {refused:?}");
 }
