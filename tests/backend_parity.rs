@@ -168,6 +168,12 @@
 //! 580.178.04) multiplies in F32 and passes [`F32_BOUND`] with at most
 //! `7.6e-6` (scale `37.5`) and a relative `9.4e-7`. The per-case output is in
 //! `acceptance/measurements/cuda-l40s-20261224/`.
+//! The adapted cases ran on an RTX 3090 (driver 595.58.03), which is a TF32 device,
+//! and need at most 77 % of [`TF32_BOUND`]: the largest absolute deviation is `3.7e-2`
+//! for SmolLM3 (logit scale `35.3`), the largest relative one `1.3e-2` for the modular
+//! decoder (scale `1.5`), and DeepSeek-V2 packed as Q8 deviates by at most `3.8e-3`
+//! (scale `2.4`). Without adapters the largest figures of the same run are `1.0e-2`
+//! (Gemma 3 text, scale `37.9`) and `1.8e-3` (Qwen3.5).
 //!
 //! On the CubeCL CPU backend (the same machine, debug build), every case but
 //! the three the `cpu` module ignores for an upstream defect passes

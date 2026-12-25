@@ -75,9 +75,15 @@ const OFFICIAL_GRAPHS: usize = 4;
 /// How far a run may be from the F32 reference.
 enum Rule {
     /// Every logit within one tolerance, for a run in F32.
-    Tolerance(f32),
-    /// The envelope of the official graphs in the dtype of the run.
-    Envelope(TensorDType),
+    Tolerance(
+        /// Largest allowed difference of a logit.
+        f32,
+    ),
+    /// The envelope of the official graphs.
+    Envelope(
+        /// Dtype of the run.
+        TensorDType,
+    ),
 }
 
 impl Rule {
