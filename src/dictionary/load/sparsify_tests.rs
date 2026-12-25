@@ -278,6 +278,51 @@ fn a_run_is_found_above_modules_and_seeds() {
     }
 }
 
+/// Only what the dictionary's own file leaves open can depend on a parent folder, and a file there
+/// that is no training run is named if its contents would have helped.
+#[test]
+fn foreign_files_in_parent_folders_do_not_matter() {
+    let reference = reference(FeatureActivation::TopK { k: 3 }, true, false);
+    let large = format!("{{\"a\": \"{}\"}}", "x".repeat(2 << 20));
+    for (contents, problem) in [
+        ("[1, 2]", "expected a JSON object, found a list"),
+        (r#"{"a": 1, "a": 2}"#, "duplicate key `a`"),
+        ("// a comment\n{}", "expected value"),
+        (large.as_str(), "must not exceed"),
+        (r#"{"sae": "yes"}"#, "setting `sae` must be an object"),
+        (
+            r#"{"sae": {"transcode": 3}}"#,
+            "setting `sae.transcode` must be a Boolean",
+        ),
+    ] {
+        for place in ["run/config.json", "config.json"] {
+            let load = |config: &Value, options: &DictionaryLoadOptions| {
+                let folder = Folder::new("run/layers.0.mlp");
+                folder
+                    .json(CONFIG, config)
+                    .tensors(WEIGHTS, &tensors(&reference));
+                std::fs::write(folder.root().join(place), contents).unwrap();
+                super::load::<Cpu>(folder.path(), options, &device())
+            };
+            let loaded = load(&current(json!({})), &defaults()).unwrap();
+            assert_eq!(loaded.dictionary.kind(), DictionaryKind::Autoencoder);
+            assert_eq!(loaded.model, None);
+
+            let open = earlier(false);
+            let message = refusal(load(&open, &defaults()));
+            for expected in ["set `DictionaryLoadOptions::kind`", place, problem] {
+                assert!(message.contains(expected), "{message}");
+            }
+            let options = DictionaryLoadOptions {
+                kind: Some(DictionaryKind::Transcoder),
+                ..defaults()
+            };
+            let loaded = load(&open, &options).unwrap();
+            assert_eq!(loaded.dictionary.kind(), DictionaryKind::Transcoder);
+        }
+    }
+}
+
 /// An autoencoder with a skip connection could copy its input and is refused.
 #[test]
 fn a_skip_connection_is_only_part_of_transcoders() {

@@ -570,7 +570,8 @@ pub fn gemma_scope_2_cross_layer<B: Backend>(
 /// The folder must keep its name, such as `layers.5.mlp`, which is the only
 /// place that says to which module it belongs. Keep the run's `config.json`
 /// in the folder above: it contains the model name and, for older files,
-/// whether they are transcoders.
+/// whether they are transcoders. Another program's file of that name does no
+/// harm.
 ///
 /// # Errors
 ///

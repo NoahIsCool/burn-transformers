@@ -120,17 +120,23 @@ fn parse_run(mut settings: Settings) -> Result<Option<Run>> {
 /// Finds the training run of a dictionary's absolute `folder`.
 ///
 /// The run's folder holds one folder per module, sometimes with one per seed
-/// below it.
-fn find_run(folder: &Path) -> Result<Option<Run>> {
+/// below it. These folders are not part of the dictionary, so a file there may
+/// belong to anything. One that cannot be read as a run counts as absent, and
+/// the second result says why, for the case that the run is needed.
+fn find_run(folder: &Path) -> (Option<Run>, String) {
+    let mut skipped = String::new();
     for parent in folder.ancestors().skip(1).take(2) {
         let path = parent.join("config.json");
-        if path.is_file()
-            && let Some(run) = parse_run(Settings::read(&path)?)?
-        {
-            return Ok(Some(run));
+        if !path.is_file() {
+            continue;
+        }
+        match Settings::read(&path).and_then(parse_run) {
+            Ok(None) => {}
+            Ok(run) => return (run, skipped),
+            Err(error) => skipped.push_str(&format!("; skipped a file there: {error}")),
         }
     }
-    Ok(None)
+    (None, skipped)
 }
 
 /// Kind of the dictionary, or `None` if the files leave it open.
@@ -176,17 +182,17 @@ pub(super) fn load<B: Backend>(
     refuse_input_scale(options)?;
     let settings = Settings::read(&folder_file(folder, CONFIG)?)?;
     let all = settings.values().clone();
+    let folder = &std::path::absolute(folder).map_err(|source| Error::io(folder, source))?;
+    let (run, skipped) = find_run(folder);
     let undecided = settings.error(
         "transcode",
-        "is missing, and there is no `config.json` of the training run in a parent folder: set `DictionaryLoadOptions::kind` to say whether this is an autoencoder or a transcoder",
+        format!("is missing, and there is no `config.json` of the training run in a parent folder: set `DictionaryLoadOptions::kind` to say whether this is an autoencoder or a transcoder{skipped}"),
     );
     let no_skip = settings.error(
         "skip_connection",
         "is `true` for an autoencoder, which could then copy its input; only transcoders with skip connections are supported",
     );
     let description = parse(settings)?;
-    let folder = &std::path::absolute(folder).map_err(|source| Error::io(folder, source))?;
-    let run = find_run(folder)?;
     let kind = kind(&description, run.as_ref())
         .or(options.kind)
         .ok_or(undecided)?;
