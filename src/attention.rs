@@ -46,7 +46,7 @@ mod dispatch;
 mod execution;
 mod geometry;
 mod grouping;
-mod heads;
+pub(crate) mod heads;
 mod mask;
 
 /// Largest position an integer tensor of a given dtype can hold (shared with cache masks).
@@ -1093,7 +1093,7 @@ impl<B: Backend> GroupedQueryAttention<B> {
             context = context * hooks.apply(points.output_gate(), factor)?;
         }
         let output = operations::linear(join_heads(context.clone()), &self.o_proj)?;
-        self.emit_head_outputs(context, output, points, hooks)
+        heads::emit_head_outputs(&self.o_proj, context, output, points.head_output(), hooks)
     }
 
     /// Returns the learned sink logits, if this module has them.

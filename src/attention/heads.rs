@@ -33,6 +33,10 @@
 //! than the captured tensor. The change is evaluated in F32 and rounded once to the
 //! layer's dtype, so an edited head agrees with a projection of the edited state up to
 //! that rounding.
+//!
+//! [`emit_head_inputs`] and [`emit_head_outputs`] do this for any layer whose heads lie
+//! side by side in its matrices. Latent attention ([`crate::mla`]) uses them, although a
+//! norm and a second matrix stand between the state and its heads.
 
 use burn::tensor::{DType, Tensor, backend::Backend};
 
@@ -308,39 +312,118 @@ impl<B: Backend> GroupedQueryAttention<B> {
         }
         Ok(weights)
     }
+}
 
-    /// Emits what every head adds to the output and applies what edits make of it.
-    ///
-    /// `context` is `[batch, head, token, width]` after the output gate, and `output`
-    /// its projection for all heads, `[batch, token, channel]`.
-    pub(super) fn emit_head_outputs(
-        &self,
-        context: Tensor<B, 4>,
-        output: Tensor<B, 3>,
-        points: AttentionPoints,
-        hooks: &mut Hooks<'_, B>,
-    ) -> Result<Tensor<B, 3>> {
-        let point = points.head_output();
-        if !hooks.needs_point(point.info()) {
-            return Ok(output);
-        }
-        let changes = hooks.is_edited(point.info());
-        let dtype = context.dtype();
-        let weight = output_matrices((&self.o_proj).into(), self.query_heads, dtype)?;
-        let outputs = context.matmul(weight.unsqueeze());
-        let read = hooks.apply(point, outputs.clone())?;
-        if !changes {
-            return Ok(output);
-        }
-        let change = read.cast(DType::F32) - outputs.cast(DType::F32);
-        Ok((output.cast(DType::F32) + change.sum_dim(1).squeeze_dim(1)).cast(dtype))
+/// What the heads of a layer read, if an action may have changed it for some of them.
+pub(crate) struct HeadInputs<B: Backend> {
+    /// The states that every head reads now, `[batch, head, token, channel]`.
+    pub(crate) read: Tensor<B, 4>,
+    /// The states that the model computed, which are the same for every head.
+    pub(crate) computed: Tensor<B, 4>,
+}
+
+impl<B: Backend> HeadInputs<B> {
+    /// Returns `x'_h − x` in F32, exactly zero where nobody edited anything.
+    pub(crate) fn difference(self) -> Tensor<B, 4> {
+        self.read.cast(DType::F32) - self.computed.cast(DType::F32)
     }
+}
+
+/// Emits the state `[batch, token, channel]` that each of `heads` heads reads.
+///
+/// The emitted copies are one broadcast view of `hidden`. Returns them only when an action
+/// may have changed one; a point that nobody reads costs nothing.
+///
+/// # Errors
+///
+/// Returns the errors of the registered actions.
+pub(crate) fn emit_head_inputs<B: Backend>(
+    hidden: Tensor<B, 3>,
+    heads: usize,
+    point: Point<4>,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<Option<HeadInputs<B>>> {
+    let [batch, tokens, channels] = hidden.dims();
+    let shape = [batch, heads, tokens, channels];
+    if !hooks.needs_point(point.info()) {
+        hooks.skip_point(point, shape, hidden.dtype(), &hidden.device())?;
+        return Ok(None);
+    }
+    let changes = hooks.is_edited(point.info());
+    let copies = layout::insert_axis::<B, 3, 4, _>(hidden, 1).expand(shape);
+    let read = hooks.apply(point, copies.clone())?;
+    Ok(changes.then_some(HeadInputs {
+        read,
+        computed: copies,
+    }))
+}
+
+/// Projects the F32 changes `[batch, head, token, channel]` of what single heads read.
+///
+/// The heads lie side by side in the matrix of `projection`. Its bias cancels in a change
+/// and is left out.
+///
+/// # Errors
+///
+/// Returns the errors of [`ProjectionRef::dense_weight`].
+pub(crate) fn project_head_change<B: Backend>(
+    change: Tensor<B, 4>,
+    projection: ProjectionRef<'_, B>,
+) -> Result<Tensor<B, 4>> {
+    let heads = change.dims()[1];
+    let weight = input_matrices(projection, heads, DType::F32)?;
+    Ok(change.matmul(weight.unsqueeze()))
+}
+
+/// Adds the F32 changes `[batch, head, token, width]` to a product for all heads.
+///
+/// `projected` is `[batch, token, head · width]` and keeps its dtype, to which the sum is
+/// rounded once.
+pub(crate) fn add_head_change<B: Backend>(
+    projected: Tensor<B, 3>,
+    change: Tensor<B, 4>,
+) -> Tensor<B, 3> {
+    let dtype = projected.dtype();
+    let change = change.swap_dims(1, 2).reshape(projected.dims());
+    (projected.cast(DType::F32) + change).cast(dtype)
+}
+
+/// Emits what every head adds to the output and applies what edits make of it.
+///
+/// `context` is `[batch, head, token, width]` as `projection` reads it, after an output
+/// gate, and `output` its product for all heads, `[batch, token, channel]`.
+///
+/// # Errors
+///
+/// Returns the errors of the registered actions and of attached adapters that do not fit.
+pub(crate) fn emit_head_outputs<B: Backend>(
+    projection: &Projection<B>,
+    context: Tensor<B, 4>,
+    output: Tensor<B, 3>,
+    point: Point<4>,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<Tensor<B, 3>> {
+    let ([batch, heads, tokens, _], dtype) = (context.dims(), context.dtype());
+    if !hooks.needs_point(point.info()) {
+        let shape = [batch, heads, tokens, output.dims()[2]];
+        hooks.skip_point(point, shape, dtype, &output.device())?;
+        return Ok(output);
+    }
+    let changes = hooks.is_edited(point.info());
+    let weight = output_matrices(projection.into(), heads, dtype)?;
+    let outputs = context.matmul(weight.unsqueeze());
+    let read = hooks.apply(point, outputs.clone())?;
+    if !changes {
+        return Ok(output);
+    }
+    let change = read.cast(DType::F32) - outputs.cast(DType::F32);
+    Ok((output.cast(DType::F32) + change.sum_dim(1).squeeze_dim(1)).cast(dtype))
 }
 
 /// Projects `[batch, token, channel]` states for all heads, with what edits change for single ones.
 ///
 /// Returns `[batch, token, heads · width]`. `point` is the head input that the
-/// projection reads. The emitted copies are one broadcast view of `hidden`.
+/// projection reads.
 fn project_each_head<B: Backend>(
     hidden: Tensor<B, 3>,
     projection: &Projection<B>,
@@ -348,24 +431,12 @@ fn project_each_head<B: Backend>(
     point: Point<4>,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<Tensor<B, 3>> {
-    let [batch, tokens, channels] = hidden.dims();
-    let shape = [batch, heads, tokens, channels];
-    let (dtype, device) = (hidden.dtype(), hidden.device());
     let projected = operations::linear(hidden.clone(), projection)?;
-    if !hooks.needs_point(point.info()) {
-        hooks.skip_point(point, shape, dtype, &device)?;
+    let Some(inputs) = emit_head_inputs(hidden, heads, point, hooks)? else {
         return Ok(projected);
-    }
-    let changes = hooks.is_edited(point.info());
-    let copies = layout::insert_axis::<B, 3, 4, _>(hidden, 1).expand(shape);
-    let read = hooks.apply(point, copies.clone())?;
-    if !changes {
-        return Ok(projected);
-    }
-    let weight = input_matrices(projection.into(), heads, DType::F32)?;
-    let change = (read.cast(DType::F32) - copies.cast(DType::F32)).matmul(weight.unsqueeze());
-    let change = change.swap_dims(1, 2).reshape(projected.dims());
-    Ok((projected.cast(DType::F32) + change).cast(dtype))
+    };
+    let change = project_head_change(inputs.difference(), projection.into())?;
+    Ok(add_head_change(projected, change))
 }
 
 /// Splits the matrix `[channel, heads · width]` of an input projection into `[head, channel, width]`.

@@ -12,7 +12,7 @@ use super::*;
 use crate::{
     attention::{AttentionPrecisionMode, GroupedQueryAttentionConfig, QueryKeyNormScope},
     checkpoint::quantization::SymmetricQuantization,
-    intervention::{Layer, PointInfo},
+    intervention::{KeyAxis, Layer, PassLayout, PointInfo, SequencePlan},
     models::shared::test_support::max_gap,
     projection::test_support::{adapter, matrix, packed},
 };
@@ -255,6 +255,38 @@ fn an_edited_output_changes_only_its_own_term() {
             );
         }
     }
+}
+
+/// A pass that computes the head contexts tells the shape of the outputs it leaves out.
+#[test]
+fn outputs_that_a_pass_leaves_out_keep_their_shape() {
+    let attention = attention::<Cpu>(|_| ());
+    let [heads, _, width] = SHAPE;
+    let mut hooks = Hooks::new();
+    let context = hooks.capture(points().head_context());
+    let padding = hooks.capture(points().head_output().token(3));
+    // The pass computes three of the four columns, and nobody reads an output of theirs.
+    let passes = hooks.run_passes(
+        attention.activation_points(points()),
+        SequencePlan::new(4),
+        |hooks| {
+            let layout = || Ok(PassLayout::dense(3, &[0, 0]));
+            hooks.run_pass(Vec::new, layout, |hooks| {
+                assert!(!hooks.needs_point(points().head_output().info()));
+                let projection = attention.project_self_with_hooks(states(), points(), hooks)?;
+                let keys = || Ok(KeyAxis::dense());
+                hooks.with_keys(keys, |hooks| {
+                    attention.attend_with_hooks(projection, None, None, true, points(), hooks)
+                })
+            })?;
+            hooks.skip_columns(1)
+        },
+    );
+    passes.unwrap();
+    assert_eq!(hooks.get(&context).unwrap().dims(), [2, heads, 4, width]);
+    let padding = hooks.get(&padding).unwrap();
+    assert_eq!(padding.dims(), [2, heads, 1, HIDDEN]);
+    assert!(values(padding).iter().all(|value| *value == 0.0));
 }
 
 /// The gate point is the factor of the head contexts; a factor of one removes the gate.
