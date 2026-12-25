@@ -621,6 +621,12 @@ code written against unreleased sources.
   naming only the single file loads; provenance hashing stops at the first
   failing shard within a fixed buffer budget; element counts multiply left to
   right like SafeTensors; packed installs validate before probing.
+- MXFP4 scales stored as `F8_E8M0` load, to the same values as `U8` scales. The
+  planner accepted them, as documented, but the loader refused every such plan
+  with `UnsupportedRuntimeDType`, because Burn has no tensor of that dtype. The
+  decoder reads the bytes itself and needs none. Declared duplicates, whose
+  bytes are only compared, need no Burn dtype any more either. The pinned
+  gpt-oss checkpoints store `U8` scales and were not affected.
 - Checkpoint loads install execution groups of at least 1 GiB (vocabulary
   matrices, and at F32 some per-layer tensors such as gpt-oss's decoded expert
   weights) before the source-ordered schedule. Installing them last had raised

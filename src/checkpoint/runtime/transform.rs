@@ -132,10 +132,10 @@ pub(super) fn materialize<S: TensorSource>(
 fn validate_primary(tensor: &PlannedTensor) -> Result<()> {
     let _ = burn_dtype(tensor.dtype)?;
     let _ = byte_len(&tensor.shape, tensor.dtype, &tensor.target)?;
-    let decoded = matches!(tensor.transform, PlannedTransform::DequantizeMxfp4);
+    let raw = matches!(tensor.transform, PlannedTransform::DequantizeMxfp4);
     for source in &tensor.sources {
-        validate_source_descriptor(source)?;
-        if !decoded {
+        validate_source_descriptor(source, raw)?;
+        if !raw {
             validate_cast(source.dtype, tensor.dtype)?;
         }
     }
@@ -377,8 +377,8 @@ fn validate_equivalences(plan: &LoadPlan) -> Result<()> {
     let mut records = Vec::with_capacity(plan.equivalences.len());
     let mut largest_pair = 0_u64;
     for equivalence in &plan.equivalences {
-        validate_source_descriptor(&equivalence.alias)?;
-        validate_source_descriptor(&equivalence.owner)?;
+        validate_source_descriptor(&equivalence.alias, true)?;
+        validate_source_descriptor(&equivalence.owner, true)?;
         if equivalence.alias.name == equivalence.owner.name {
             return equivalence_error(equivalence, "alias and owner names must differ");
         }
@@ -440,11 +440,17 @@ fn validate_equivalences(plan: &LoadPlan) -> Result<()> {
 }
 
 /// Validates one immutable source descriptor carried by a public load plan.
-fn validate_source_descriptor(source: &PlannedSource) -> Result<()> {
+///
+/// `raw` marks a source whose bytes are decoded (MXFP4) or compared (declared duplicates)
+/// and never become a Burn tensor. Burn need not have its dtype, as it lacks F8_E8M0;
+/// [`validate_mxfp4`] and [`validate_equivalences`] check the dtype instead.
+fn validate_source_descriptor(source: &PlannedSource, raw: bool) -> Result<()> {
     if source.name.is_empty() || source.shard.is_empty() {
         return invalid_plan("source descriptor has an empty tensor name or shard");
     }
-    let _ = burn_dtype(source.dtype)?;
+    if !raw {
+        let _ = burn_dtype(source.dtype)?;
+    }
     let described = source_byte_len(source)?;
     let expected = byte_len(&source.shape, source.dtype, &source.name)?;
     if described != expected {
