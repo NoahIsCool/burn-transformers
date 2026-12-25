@@ -1,13 +1,13 @@
 //! Activation patching on a real checkpoint, written once for every causal family.
 //!
 //! ```text
-//! cargo run --release --locked --features tokenizers --example activation_patching -- MODEL_DIR
+//! cargo run --release --locked --features tokenizers --example activation_patching -- MODEL
 //! ```
 //!
-//! `MODEL_DIR` is a local checkpoint whose `config.json` names a `model_type`
-//! in `AutoCausalLm::MODEL_TYPES`: the Llama family (Llama, Mistral, Qwen2,
-//! Qwen3, SmolLM, OLMo 2), Gemma 2 and 3, Qwen3.5, Qwen3-MoE, DeepSeek-V2,
-//! Nemotron-H, gpt-oss, and Muse Glimmer. Nothing is downloaded.
+//! `MODEL` is a checkpoint folder or a GGUF file, of a `model_type` in
+//! `AutoCausalLm::MODEL_TYPES`: the Llama family (Llama, Mistral, Qwen2,
+//! Qwen3, SmolLM, OLMo 2), Gemma 2 and 3, Qwen3.5, Qwen3-MoE, DeepSeek-V2
+//! and V3, Nemotron-H, gpt-oss, and Muse Glimmer. Nothing is downloaded.
 //! `AutoCausalLm` does not dispatch GPT-2 or GPT-NeoX checkpoints; load
 //! `Gpt2ForCausalLm` or `GptNeoXForCausalLm` directly instead and pass it to
 //! `patching_sweep`, which accepts any model implementing the two traits below.
@@ -68,7 +68,7 @@ const DISTRACTOR: &str = " John";
 fn main() -> Result<(), Box<dyn StdError>> {
     let root = std::env::args()
         .nth(1)
-        .ok_or("usage: activation_patching MODEL_DIR")?;
+        .ok_or("usage: activation_patching MODEL")?;
     let device = Default::default();
     let options = AutoLoadOptions {
         checkpoint: LoadOptions {
@@ -80,7 +80,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let model = AutoCausalLm::<Cpu>::load_local(&root, &options, &device)?;
     let tokenizer = model
         .tokenizer()
-        .ok_or("the model directory has no tokenizer.json")?;
+        .ok_or("the model comes without a tokenizer")?;
 
     // Both prompts must align token by token; patching starts where they differ.
     let clean = tokenizer.encode(CLEAN, &EncodeOptions::default())?;
@@ -95,8 +95,10 @@ fn main() -> Result<(), Box<dyn StdError>> {
         .position(|(clean, corrupt)| clean != corrupt)
         .ok_or("the prompts tokenize identically")?;
     let positions = first_change..tokens.len();
-    let answer = single_token(tokenizer, ANSWER)?;
-    let distractor = single_token(tokenizer, DISTRACTOR)?;
+    // The prompts hold each name as the model reads it. Alone, " Mary" is two tokens
+    // for tokenizers that put a space mark before every text, such as Llama 2's.
+    let answer = name_token(tokenizer, corrupt.token_ids()[0][first_change], ANSWER)?;
+    let distractor = name_token(tokenizer, tokens[first_change], DISTRACTOR)?;
 
     let patches = model.num_layers() * positions.len();
     eprintln!("Running {patches} patched forward passes...");
@@ -134,6 +136,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     Ok(())
 }
 
+// ANCHOR: sweep
 /// Logit differences of both runs and the recovered fraction of every patch.
 struct Sweep {
     /// Final-token `logit(answer) - logit(distractor)` of the clean run.
@@ -206,17 +209,18 @@ where
         recovered,
     })
 }
+// ANCHOR_END: sweep
 
-/// Returns the ID of `text`, which must encode to exactly one token without special tokens.
-fn single_token(tokenizer: &LocalTokenizer, text: &str) -> Result<usize, Box<dyn StdError>> {
-    let options = EncodeOptions {
-        add_special_tokens: false,
-        ..EncodeOptions::default()
-    };
-    match tokenizer.encode(text, &options)?.token_ids()[0].as_slice() {
-        [id] => Ok(*id as usize),
-        ids => Err(format!("{text:?} encodes to {} tokens, not one", ids.len()).into()),
+/// Returns `id` as a vocabulary index after checking that this one token spells `name`.
+///
+/// Names that share their first token would differ only in a later one, but the
+/// model predicts the first token at the end of the prompt.
+fn name_token(tokenizer: &LocalTokenizer, id: u32, name: &str) -> Result<usize, Box<dyn StdError>> {
+    let text = tokenizer.decode(&[id], false)?;
+    if text.trim() != name.trim() {
+        return Err(format!("the token {text:?} is not the whole name {name:?}").into());
     }
+    Ok(id as usize)
 }
 
 /// Final-token `logit(answer) - logit(distractor)` from `[batch = 1, 1, vocabulary]` logits.

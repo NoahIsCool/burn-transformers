@@ -8,11 +8,15 @@ runs batched cached inference, and its numerics are checked against pinned
 reference implementations, from tiny Transformers-generated goldens to opt-in
 real-checkpoint gates.
 
+**New here? Read [the book](https://noahiscool.github.io/burn-transformers/)**
+([source](book/src/SUMMARY.md)). It trains a small transformer, finds the circuit
+it learned, and then covers each part of the library.
+
 - **One experiment interface for every model.** The `HookedModel` trait
   captures, ablates, patches, and steers activations on every built-in family,
   on a model loaded from disk, and on your own compositions; `StagedModel`
-  splits a causal stack into resumable stages (T5 and modular encoder-decoder
-  models expose it on their encoder and decoder stage views).
+  splits a causal stack into resumable stages (T5 exposes it on `T5Encoder`,
+  modular encoder-decoder models on their encoder and decoder stage views).
 - **Sparse dictionaries.** Attach published sparse autoencoders and transcoders
   (SAELens, Gemma Scope, `sparsify`, Llama Scope, circuit-tracer) or your own to
   any activation: read features, splice reconstructions, ablate, steer, and
@@ -57,7 +61,7 @@ The runtime reads local files only. Download an immutable revision with any
 external tool, then point an example at the directory:
 
 ```sh
-hf download HuggingFaceTB/SmolLM-135M \
+hf download HuggingFaceTB/SmolLM-135M --exclude "onnx/*" \
   --revision 1d461723eec654e65efdc40cf49301c89c0c92f4 --local-dir /models/smollm-135m
 cargo run --release --locked --features tokenizers --example llama_generate -- \
   /models/smollm-135m "The capital of France is" 24
@@ -155,11 +159,13 @@ where
 }
 ```
 
-The function accepts a concrete family, an `AutoCausalLm`, or the
-`LoadedModel` returned by `load_local`, unchanged. `StagedModel` adds
-`embed`, `run_layers`, and `normalize` for patching residual streams across
-runs. The [activation guide](EXPERIMENTS.md) covers selections, patching,
-attention policies, custom points, and the per-family point catalogs.
+The function accepts any causal model unchanged: a concrete family, an
+`AutoCausalLm`, or the `LoadedModel` returned by `AutoCausalLm::load_local`. For
+T5 and modular encoder-decoder models, change only the two types, to
+`Seq2SeqInput` and `Seq2SeqOutput`. `StagedModel` adds `embed`, `run_layers`,
+and `normalize` for patching residual streams across runs. The
+[activation guide](EXPERIMENTS.md) covers selections, patching, attention
+policies, custom points, and the per-family point catalogs.
 
 The same hooks run inside cached generation, at the cost of one cached step
 per token. Here they steer only the generated text (column `prompt` is the
@@ -190,9 +196,9 @@ fn steer_generation<B: Backend, M: HookedCausalLanguageModel<B>>(
 }
 ```
 
-`AutoCausalLm` accepts this call for every family and runs it for the Llama
-family and Gemma; the others return an error until their cached passes emit
-their points
+For a loaded checkpoint, pass `loaded.model()`. `AutoCausalLm` accepts this call
+for every family and runs it for the Llama family and Gemma; the others return
+an error until their cached passes emit their points
 ([details](EXPERIMENTS.md#steer-and-read-generated-text)).
 
 ### 4. Build your own model
@@ -303,7 +309,7 @@ acceptance record for an exact checkpoint, backend, and dtype
 | T5 / FLAN / UL2 | `t5` | **Supported (v0.1.0 source):** FLAN-T5-small, Flex/F32 and Metal/F32; both gates passed again at `f4c56c4` ([replay record](acceptance/measurements/real-checkpoint-replay-20261016.json)) and at `c2936fe` ([Mac validation record](acceptance/measurements/mac-validation-20261017.json)). FLAN-T5-XXL matches official references on Metal (experimental; passed again at `8a4404a`, [large-checkpoint replay](acceptance/measurements/large-checkpoint-replay-20261016.json)); UL2 pending. |
 | Muse Glimmer | `muse_glimmer_text` | Experimental: official-reference parity on Metal/F16 (passed again at `4f9502a`, [large-checkpoint replay](acceptance/measurements/large-checkpoint-replay-20261016.json), and at `c15f24e`, [reference-precision follow-ups](acceptance/measurements/reference-precision-followups-20261016.json)); Q8/Q4 conversions byte-identical and packed Metal smokes at `c2936fe` ([Mac validation record](acceptance/measurements/mac-validation-20261017.json)). |
 | Llama family | `llama`, `mistral`, `qwen2`, `qwen3`, `smollm3`, `olmo2` | Experimental: tiny Transformers goldens for all six; real-weight Flex and Metal F32 parity for SmolLM-135M, Qwen3-4B, SmolLM3-3B, Llama-3.1-8B, and Qwen2-7B (against an F64 reference; on Metal under the documented `2.5e-3` tolerance), repeated at `53f167b` ([Mac validation record](acceptance/measurements/mac-validation-20261017.json)) and `f9f78b5`. Half precision at `f9f78b5`, judged against the envelope of Transformers' own four half-precision graphs: all 15 Flex/BF16 and 12 Metal/F16 gates pass; Qwen2-7B in F16 is uncalibrated, because Transformers' own eager F16 graphs are non-finite ([half-precision envelope record](acceptance/measurements/half-precision-envelope-20261018.json)). Every one of these gates reproduced its output exactly at the integrated head `8181605` ([half-precision follow-ups record](acceptance/measurements/half-precision-followups-20261017.json)). |
-| Gemma 2 / Gemma 3 text | `gemma2`, `gemma3_text` (and `gemma3`'s text tower) | Experimental: tiny goldens; gemma-3-4b-it Flex and Metal F32 parity across its sliding window (repeated at `c2936fe`). Half precision at `f9f78b5`: Flex/BF16 passes all 5 gates against the official-graph envelope; F16 is uncalibrated: gemma-3-4b-it overflows F16 in Transformers too, so all of its official F16 graphs are non-finite and an F16 gate run fails before loading ([half-precision envelope record](acceptance/measurements/half-precision-envelope-20261018.json)). Its F32 and Flex/BF16 gates reproduced their output exactly at the integrated head `8181605`, where the Metal `f16` runs were refused before loading ([half-precision follow-ups record](acceptance/measurements/half-precision-followups-20261017.json)); that gate-level refusal anticipated the maintainer's unconfirmed decision (d) and was withdrawn. At the review round's code head `1e38eec` the F32 and Flex/BF16 gates reproduced that output again and the Metal `f16` runs fail as uncalibrated ([half-precision review record](acceptance/measurements/half-precision-review-20261018.json)). F16 is now refused: by the maintainer's decision (d) the crate refuses F16 loads of `gemma3` and `gemma3_text` checkpoints (block 5's post-MLP residual reaches `73,509.6`) with `CheckpointError::RangeHazard` unless `LoadOptions::range_hazards` is `RangeHazardPolicy::Accept`, the opt-in that evaluates the faithful, overflowing graph; an `f16` gate run now checks that refusal, and no acceptance record covers the refusal or the opt-in runs yet. |
+| Gemma 2 / Gemma 3 text | `gemma2`, `gemma3_text` (and `gemma3`'s text tower) | Experimental: tiny goldens; gemma-3-4b-it Flex and Metal F32 parity across its sliding window (repeated at `c2936fe`), and gemma-3-270m the same at `92648f3b`. Half precision at `f9f78b5`: Flex/BF16 passes all 5 gates against the official-graph envelope; F16 is uncalibrated: gemma-3-4b-it overflows F16 in Transformers too, so all of its official F16 graphs are non-finite and an F16 gate run fails before loading ([half-precision envelope record](acceptance/measurements/half-precision-envelope-20261018.json)). Its F32 and Flex/BF16 gates reproduced their output exactly at the integrated head `8181605`, where the Metal `f16` runs were refused before loading ([half-precision follow-ups record](acceptance/measurements/half-precision-followups-20261017.json)); that gate-level refusal anticipated the maintainer's unconfirmed decision (d) and was withdrawn. At the review round's code head `1e38eec` the F32 and Flex/BF16 gates reproduced that output again and the Metal `f16` runs fail as uncalibrated ([half-precision review record](acceptance/measurements/half-precision-review-20261018.json)). F16 is now refused: by the maintainer's decision (d) the crate refuses F16 loads of `gemma3` and `gemma3_text` checkpoints (block 5's post-MLP residual reaches `73,509.6`) with `CheckpointError::RangeHazard` unless `LoadOptions::range_hazards` is `RangeHazardPolicy::Accept`, the opt-in that evaluates the faithful, overflowing graph; an `f16` gate run now checks that refusal ([recorded on an L40S](RELEASE_GATES.md#cuda-campaign-december-24)), and no acceptance record covers the opt-in runs yet. |
 | gpt-oss | `gpt_oss` | Experimental: tiny golden; truncated gpt-oss-20b Flex and Metal F32 parity with exact MXFP4 decoding (repeated at `c2936fe`, [Mac validation record](acceptance/measurements/mac-validation-20261017.json)); full-model Flex/BF16 and Metal/F16 parity against a full F32 reference ([reference-precision follow-ups](acceptance/measurements/reference-precision-followups-20261016.json)). |
 | Qwen3-MoE | `qwen3_moe` | Experimental: strict real-weight loading and Metal smokes (passed again at `8a4404a`, [large-checkpoint replay](acceptance/measurements/large-checkpoint-replay-20261016.json), and with Q8/Q4 conversions byte-identical at `c2936fe`, [Mac validation record](acceptance/measurements/mac-validation-20261017.json)). |
 | DeepSeek-V2, DeepSeek-V3, Moonlight | `deepseek_v2`, `deepseek_v3` | Experimental: strict real-weight loading of DeepSeek-V2-Lite and an internal Metal smoke; tiny goldens for V2, V3, and Moonlight. DeepSeek-V3, V3.1, and R1 are published in FP8, which the loader does not read yet; BF16, F16, and F32 files load. |
@@ -311,9 +317,9 @@ acceptance record for an exact checkpoint, backend, and dtype
 | GPT-2, GPT-NeoX / Pythia | concrete types only | Experimental stateless modules for interpretability studies. |
 | Custom modular models | `DecoderSpec`, `Seq2SeqSpec` | For experiments, not checkpoint compatibility. |
 
-The two supported profiles were qualified on the v0.1.0 source. Later work
-changed their execution paths; their gates passed again on source `f4c56c4`,
-as recorded in the [real-checkpoint replay](acceptance/measurements/real-checkpoint-replay-20261016.json),
+The three supported profiles, of two checkpoints, were qualified on the v0.1.0
+source. Later work changed their execution paths; their gates passed again on
+source `f4c56c4`, as recorded in the [real-checkpoint replay](acceptance/measurements/real-checkpoint-replay-20261016.json),
 and the larger experimental checkpoints were replayed afterwards in the
 [large-checkpoint replay](acceptance/measurements/large-checkpoint-replay-20261016.json); see
 [v0.1 release qualification](ARCHITECTURE_COMPATIBILITY.md#v01-release-qualification)
@@ -403,7 +409,7 @@ masks, cache transactions, SafeTensors headers, chat templates, and generation.
 | `rocm` | Enables Burn ROCm. |
 | `autodiff` | Enables Burn autodiff for floating-point stateless graphs and the explicit training examples. |
 | `train` | Adds Burn's native Learner/TrainStep framework; implies `std` and `autodiff`. |
-| `tokenizers` | Adds local `tokenizer.json` loading through the `tokenizers` crate. |
+| `tokenizers` | Adds tokenization through the `tokenizers` crate, from a local `tokenizer.json` or a GGUF file. |
 | `chat-templates` | Adds bounded local chat-template rendering with MiniJinja and implies `tokenizers`. |
 | `kernel-tracing` | Test-only. Implies `metal` and Burn tracing so opt-in tests can observe CubeCL kernel launches. |
 | `attention-kernel-tracing` | Test-only. Implies `kernel-tracing` and enables CubeCL autotuning (`burn/autotune`) for the fused-attention parity gate; it is not a certified packed-Metal build. |
@@ -433,22 +439,25 @@ The runtime never contacts a model hub, executes remote Python, or downloads
 missing files. A model directory must contain `config.json` and either
 `model.safetensors` or a SafeTensors index with all of its shards;
 `tokenizer.json` and its metadata are needed only for tokenization. `HubCache`
-finds the directory of a model that is already in the Hugging Face cache, and a
-`.gguf` file can take the place of the directory (see
+finds the directory of a model that is already in the Hugging Face cache, and for
+`AutoCausalLm` a `.gguf` file can take the place of the directory (see
 [Load a model you already have](EXPERIMENTS.md#load-a-model-you-already-have)).
-Discovery rejects escaping shard paths and symlinks, duplicates, mapping
-collisions, unsupported dtypes, invalid byte ranges, missing shards, and shape
-mismatches before any parameter changes. Special-token declarations must resolve
-to the tokenizer's vocabulary.
+Discovery rejects shard paths and symlinks that leave the directory (the links of
+a cache snapshot into the `blobs` folder of the same model are allowed),
+duplicates, mapping collisions, unsupported dtypes, invalid byte ranges, missing
+shards, and shape mismatches before any parameter changes. Special-token
+declarations must resolve to the tokenizer's vocabulary.
 
 `AutoLoadOptions` controls the strict checkpoint policy, tokenizer attachment,
 generation defaults, provenance metadata, Qwen MTP loading, and an optional
 quantized sidecar. A successful call returns a `LoadedModel`, which keeps the
-model, tokenizer, normalized `generation_config.json` defaults (with any
-setting the runtime does not apply listed by
-`unsupported_generation_settings()`), source metadata, and the final
-`LoadReport` together. `LoadedModel` forwards `HookedModel` and `StagedModel`
-to its model.
+model, tokenizer, normalized `generation_config.json` defaults, source
+metadata, and the final `LoadReport` together. `LoadedModel` forwards
+`HookedModel` and `StagedModel` to its model.
+`unsupported_generation_settings()` lists settings of `generation_config.json`
+that the runtime does not apply. For T5, the list leaves out `max_new_tokens` and
+`early_stopping`, which you pass in `T5BeamSearchOptions`, and the decoder-start,
+EOS, and PAD IDs, which the beam search reads from `config.json`.
 
 Other complete programs: [`flan_t5_small`](examples/flan_t5_small.rs) runs
 cache-aware four-beam T5 translation, [`qwen35_chat`](examples/qwen35_chat.rs)
@@ -470,14 +479,14 @@ GPT-NeoX are stateless study modules without decode state):
 - `Seq2SeqLanguageModel` (T5): `encode`, a stateless `forward`,
   `new_decode_state_for`, `prefill_decoder`, and `decode`.
 
-Inputs are `[batch, sequence]` token IDs with optional explicit positions and
-an optional `TokenMask` in which `true` marks a valid token, so ragged rows can
-be left- or right-padded. Cached prefill and decode run the whole batch in one
-model pass per step. Decode state lives outside the parameters, and the
-`DecodeState` trait exposes its capacity and per-row lengths, `reset`,
-`reorder` (gather or duplicate rows, for example beams), and `truncate` (roll
-back to earlier lengths). A failed call leaves the lengths and every readable
-cache slot unchanged.
+Inputs are `[batch, sequence]` token IDs with optional explicit positions (T5
+refuses them) and an optional `TokenMask` in which `true` marks a valid token,
+so ragged rows can be left- or right-padded. Cached prefill and decode run the
+whole batch in one model pass per step. Decode state lives outside the
+parameters, and the `DecodeState` trait exposes its capacity and per-row
+lengths, `reset`, `reorder` (gather or duplicate rows, for example beams), and
+`truncate` (roll back to earlier lengths). A failed call leaves the lengths and
+every readable cache slot unchanged.
 
 ```rust
 use burn::tensor::{Int, Tensor, backend::Backend};
@@ -530,7 +539,8 @@ included. For T5,
 configuration, encodes once, and decodes `source_batch * num_beams` rows; each
 step reorders the decoder cache within each source's beams while the encoder
 output and projected cross-attention keys and values stay in place.
-`num_beams = 1` gives deterministic greedy decoding through the same path, and
+`num_beams = 1` gives deterministic greedy decoding through the same path (not
+with `EarlyStopping::Never`, which can search on past the first end token), and
 `generation::generate_seq2seq_beam_search` accepts a longer decoder prompt and
 an explicit `BeamSearchConfig`; over `AutoSeq2SeqLm` it also keeps the
 cross-attention keys and values in place. Both stop with Transformers'
@@ -554,7 +564,7 @@ load from the original SafeTensors. Automatic packed loading is enabled for
 their evidence. No quantized profile is advertised.
 
 Every packed projection is installed as exactly the artifact's values. On
-Metal it stays packed QFloat. On Burn Flex 0.21, whose quantized transpose
+Metal and CUDA it stays packed QFloat. On Burn Flex 0.21, whose quantized transpose
 would re-block the weights, the packed Qwen3.5, Qwen3-MoE, and Muse
 projections are held as their exact dequantized F32 values, about 3.6 times
 the packed projection bytes. The load report's quantized records describe the
@@ -593,6 +603,8 @@ packed MXFP4 execution yet.
 
 | Read | For |
 | --- | --- |
+| [The burn-transformers Book](https://noahiscool.github.io/burn-transformers/) ([source](book/src/SUMMARY.md)) | The place to start: a guided first study, one page per building block, checkpoint studies, and troubleshooting. |
+| [API reference](https://noahiscool.github.io/burn-transformers/api/transformers/index.html) | Every public item, built from `main`. |
 | [EXPERIMENTS.md](EXPERIMENTS.md) | Capturing, editing, and patching activations; staged execution; attention policies; custom modules and specs. |
 | [DICTIONARIES.md](DICTIONARIES.md) | Sparse autoencoders and transcoders: attaching and steering, activation names, published formats, and training. |
 | [TRAINING.md](TRAINING.md) | Native Burn training, initialization policies, freezing, losses, and records. |

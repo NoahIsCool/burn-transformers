@@ -112,6 +112,7 @@ pub(super) fn open(model: &GgufModel) -> Result<LocalTokenizer> {
         metadata,
         root: root.to_owned(),
         source,
+        model_vocabulary_size: None,
     })
 }
 

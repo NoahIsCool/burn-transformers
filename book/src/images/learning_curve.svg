@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 348" font-family="system-ui, sans-serif" font-size="13">
+<rect width="720" height="348" rx="8" fill="#ffffff"/>
+<text x="16" y="28" fill="#191919" font-weight="600">Held-out loss (nats per token)</text>
+<path d="M56 292.0h520" stroke="#e4e4e4"/><text x="48.0" y="296.0" fill="#666666" text-anchor="end">0</text>
+<path d="M56 212.0h520" stroke="#e4e4e4"/><text x="48.0" y="216.0" fill="#666666" text-anchor="end">2</text>
+<path d="M56 132.0h520" stroke="#e4e4e4"/><text x="48.0" y="136.0" fill="#666666" text-anchor="end">4</text>
+<path d="M56 52.0h520" stroke="#e4e4e4"/><text x="48.0" y="56.0" fill="#666666" text-anchor="end">6</text>
+<text x="56.0" y="312.0" fill="#666666" text-anchor="middle">0</text>
+<text x="160.0" y="312.0" fill="#666666" text-anchor="middle">100</text>
+<text x="264.0" y="312.0" fill="#666666" text-anchor="middle">200</text>
+<text x="368.0" y="312.0" fill="#666666" text-anchor="middle">300</text>
+<text x="472.0" y="312.0" fill="#666666" text-anchor="middle">400</text>
+<text x="576.0" y="312.0" fill="#666666" text-anchor="middle">500</text>
+<text x="316.0" y="332.0" fill="#666666" text-anchor="middle">training step</text>
+<path d="M56 125.6h520" stroke="#666666" stroke-width="1.5" stroke-dasharray="6 4"/><text x="378.4" y="142.6" fill="#666666">guessing, 4.16</text>
+<polyline points="56.0,124.9 108.0,121.5 160.0,118.2 212.0,114.7 264.0,90.5 316.0,98.5 368.0,108.3 420.0,110.3 472.0,113.2 524.0,114.0 576.0,114.0" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><circle cx="576.0" cy="114.0" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="2"/><text x="588.0" y="118.0" fill="#191919">first copy, 4.45</text>
+<polyline points="56.0,125.0 108.0,135.8 160.0,141.9 212.0,153.8 264.0,255.6 316.0,272.7 368.0,277.9 420.0,279.2 472.0,280.7 524.0,282.9 576.0,284.6" fill="none" stroke="#f47230" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><circle cx="576.0" cy="284.6" r="4.5" fill="#f47230" stroke="#ffffff" stroke-width="2"/><text x="588.0" y="288.6" fill="#191919">repeats, 0.19</text>
+</svg>

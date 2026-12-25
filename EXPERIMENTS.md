@@ -150,9 +150,9 @@ model and both traits for `T5Encoder`; a modular seq2seq model implements
 `HookedModel` and stages through `encoder_stages()` and `decoder_stages(…)`.
 `AutoCausalLm` implements these two for every registered family, `AutoSeq2SeqLm`
 implements `HookedModel`, and a `LoadedModel` forwards both to its model, so
-the same function runs on a concrete family, on an automatically selected
-model, or directly on a checkpoint loaded with `load_local`. (Cached passes need
-the model inside, `loaded.model()`.)
+this function for causal models runs on a concrete family, on an `AutoCausalLm`,
+or directly on a checkpoint loaded with `AutoCausalLm::load_local`. (Cached
+passes need the model inside, `loaded.model()`.)
 
 ```rust
 use burn::tensor::backend::Backend;

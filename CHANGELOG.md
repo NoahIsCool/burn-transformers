@@ -12,6 +12,15 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
 
 ### Added
 
+#### Documentation
+
+- [The burn-transformers Book](book/src/SUMMARY.md): a guided study that trains a
+  small model and finds its induction circuit, one page per building block,
+  checkpoint studies, sparse dictionaries, fine-tuning, performance, and
+  troubleshooting. The `guides` gate compiles its Rust blocks and checks its links,
+  and `book.yml` publishes it with the API reference through GitHub Pages.
+- Examples `guide`, `compare_mixers`, `logit_lens`, and `steering`.
+
 #### Model families
 
 - The Llama family (`models::llama`), one dense decoder for six Hugging Face
@@ -589,6 +598,16 @@ code written against unreleased sources.
   Transformers 5.2.0;
   configs carrying both `rope_type` and `type` are accepted when they agree;
   Gemma 3 RoPE mappings saved by Transformers 5.2 load.
+- Checkpoints load with their tokenizer when it declares special tokens past the
+  model's last embedding row. The text-only Gemma 3 270M is one: its
+  `<image_soft_token>` has ID 262144 in a vocabulary of 262,144, so `load_local`
+  refused the model ("tokenizer emits ID 262144, outside model vocabulary size
+  262144"). Encoding a text that contains such a token is an error that names
+  it. Tokens of ordinary text, tokens that the tokenizer adds by itself, and
+  special tokens with a role, such as padding, still need a row.
+- A `tokenizer.json` whose post-processor cannot finish a text, such as a template
+  that names a token missing from its own table, made `encode` panic inside the
+  `tokenizers` crate. It is an error now.
 - GPT-NeoX, Qwen3-MoE, DeepSeek-V2, and Muse Glimmer read their RoPE base from
   the nested mapping or from the top-level key, and RoPE settings that a file
   leaves out are no longer filled in from a model preset. The files of the

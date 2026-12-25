@@ -197,8 +197,9 @@ let (model, report) = policy.apply(model)?;
   components, as an exact parameter path or a module prefix; the last
   matching override wins.
 - Names are checked before anything changes: an override that matches no
-  parameter, or a residual projection that names no `Linear` field, is an
-  error rather than a silently skipped rule.
+  parameter, or a residual projection that names no linear layer (Burn's
+  `Linear` or this crate's `Projection`), is an error rather than a silently
+  skipped rule.
 - Replaced values keep their parameter identity, dtype, device, trainability,
   and save/load mapper, so records and optimizers see the same parameters;
   tied parameters receive one shared tensor; packed quantized parameters are
@@ -206,9 +207,13 @@ let (model, report) = policy.apply(model)?;
 - `apply` materializes every replaced parameter. `apply_lazy` keeps lazy
   parameters lazy and replaces their deferred initializer, so a parameter
   overwritten by a loaded record is never drawn. Burn still computes its own
-  default once at the first read before drawing the policy's value, draws
-  happen in first-read order, and clones taken before the first read draw
-  independently; use `apply` when that matters.
+  default once at the first read before drawing the policy's value.
+- Lazy parameters are drawn in the order of their first read, and a clone made
+  before that draws its own values. After `apply` (which `init_with` calls), this
+  still holds for random parameters that the policy keeps, such as the
+  convolutions of DeltaNet and Mamba-2 and T5's relative biases. When a clone, or
+  a record saved from one, must equal the model, call `model.num_params()` first:
+  it reads every weight.
 - Seed the backend first (`B::seed(&device, seed)`) for reproducible draws.
   Different backends need not produce the same weights from a seed.
 

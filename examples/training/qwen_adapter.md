@@ -3,13 +3,13 @@
 Run the small CPU example with randomly initialized transformer weights:
 
 ```sh
-cargo run --release --locked --offline --features autodiff --example train_qwen_adapter
+cargo run --release --locked --features autodiff --example train_qwen_adapter
 ```
 
 To reuse the first two blocks of a local checkpoint:
 
 ```sh
-cargo run --release --locked --offline --features autodiff --example train_qwen_adapter -- \
+cargo run --release --locked --features autodiff --example train_qwen_adapter -- \
   --model-dir /path/to/Qwen3.5-0.8B --steps 40
 ```
 

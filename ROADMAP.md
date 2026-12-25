@@ -289,7 +289,7 @@ No parallel trainer framework is needed. The consumer contract is in
 | Frozen Qwen adapter | Random and real pretrained prefixes permit task and auxiliary gradients through frozen blocks, preserve all backbone bytes, and resume Adam exactly; training-set fixture only. |
 | Native Burn Learner | Learns the held-out symbolic task with explicit dropout, native metrics/checkpoints, deterministic evaluation, and exact checkpoint reload. |
 | Tuned Lens | Three fresh translators improve held-out KL and next-token loss; independent first-gradient/update comparisons and native momentum resume pass. |
-| Greater-Than extension | Held-out distillation KL falls from 0.5622 to 0.0500 nats; frozen weights and resumed update remain exact. This is a new conditioned replacement study. |
+| Greater-Than extension | Held-out distillation KL is 0.5622 nats for an untrained student and 0.0500 for the trained one; frozen weights and resumed update remain exact. This is a new conditioned replacement study. |
 | Clock/Pizza | Both fixed 20,000-update conditions reach 100% held-out accuracy and show different gradient symmetry, but neither meets the paper's strict circularity threshold. Representative mechanism retraining is **not reproduced** by these seeds. |
 
 The **v0.3 training compatibility implementation is validated**. The
@@ -339,9 +339,10 @@ milestones above or the advertised checkpoint support:
 - **One experiment interface for every model.** `HookedModel` is implemented
   by every family and `StagedModel` by every causal family (including
   DeepSeek-V2, Muse Glimmer, Nemotron-H, Qwen3-MoE, GPT-2, GPT-NeoX, and the
-  modular models); T5 and modular seq2seq models stage through their encoder
-  and decoder views. Both are dispatched by `AutoCausalLm` (`AutoSeq2SeqLm`
-  dispatches hooks) and forwarded by `LoadedModel`. The workbench runs one generic experiment on three families.
+  modular models); T5 stages through `T5Encoder`, and modular seq2seq models
+  through their encoder and decoder views. Both are dispatched by
+  `AutoCausalLm` (`AutoSeq2SeqLm` dispatches hooks) and forwarded by
+  `LoadedModel`. The workbench runs one generic experiment on three families.
 - **Sparse dictionaries.** Published autoencoders, transcoders, and cross-layer
   transcoders load from local files, attach to the activation that their files
   name, and work as hooks in every causal family; training uses native Burn

@@ -5,6 +5,28 @@ selection, or inserted module. Models and learned additions remain ordinary
 Burn `Module` values. Read the [activation guide](../EXPERIMENTS.md) and
 [training guide](../TRAINING.md) for the shared interface and training contracts.
 
+## Follow the guide
+
+[guide](guide/main.rs) is the project behind the book's
+[Basic Workflow](../book/src/basic-workflow/index.md):
+train a two-block transformer on repeated sequences, then find, test, and use the
+induction heads it learned. It needs no download and takes under a minute.
+
+```sh
+cargo run --release --locked --features autodiff --example guide
+```
+
+| Example | What it shows | Run with |
+| --- | --- | --- |
+| [Guide](guide/main.rs) | Data, model, training loop, attention patterns, ablation, patching, probes, records, and generation. | `--features autodiff --example guide` |
+| [Compare mixers](compare_mixers.rs) | Swap one `MixerSpec` and train each variant on the same task (two to three minutes). | `--features autodiff --example compare_mixers` |
+| [Logit lens](logit_lens.rs) | Read a prediction after every block of any local checkpoint that `AutoCausalLm` loads (not GPT-2 or Pythia). | `--features tokenizers --example logit_lens -- MODEL` |
+| [Activation patching](activation_patching.rs) | Find the block and token that decide an answer, on the same checkpoints. | `--features tokenizers --example activation_patching -- MODEL` |
+| [Steering](steering.rs) | Build a contrastive steering vector and generate with it, on a checkpoint of the Llama family or Gemma. | `--features tokenizers --example steering -- MODEL` |
+
+In the last three rows, `MODEL` is a checkpoint folder or a `.gguf` file, not the name of a
+cached model.
+
 ## Start small
 
 These examples require no downloads and train on Flex CPU. The tasks are
@@ -43,7 +65,8 @@ ablates and restores them, inserts an adapter, and allows future tokens through
 attention. It then runs one family-generic experiment, written once against
 the `HookedModel` and `StagedModel` traits (an activation cache of every point,
 a residual ablation, and staged clean-to-corrupted patching), on a modular
-decoder, GPT-2, and a Llama-family model selected by `AutoCausalLm`.
+decoder, GPT-2, and a Llama-family model selected by `AutoCausalLm`. Last, it
+steers the Llama-family model while that model generates text with its cache.
 [qwen_prefix.rs](qwen_prefix.rs) demonstrates block selection and optional
 local weight loading. Their random task outputs are not learned results.
 
@@ -119,7 +142,9 @@ cargo run --release --locked --features autodiff,tokenizers --example tuned_lens
 
 All three newly trained translators improved held-out KL and next-token loss
 under the fixed small protocol; training took about a minute on the recorded
-CPU host. Preparation downloads roughly 781 MB once. Read the
+CPU host. Preparation downloads roughly 781 MB once and needs the
+[Python packages of the inference guide](mechanistic/tuned_lens/README.md#run-on-a-cpu).
+Read the
 [training guide and results](mechanistic/tuned_lens_training/README.md) for its
 short-context/data-budget adaptations and independent gradient/update checks.
 [tuned_lens.rs](tuned_lens.rs) remains an analysis of the released translators.
@@ -135,18 +160,21 @@ intermediate features explicitly supply the year information removed from the
 corrupted prompt. This is not GPT-2 pretraining or the paper's own training method.
 
 ```sh
-python3 examples/mechanistic/greater_than/prepare.py --checkpoint /local/gpt2
+python3 examples/mechanistic/greater_than/prepare.py --checkpoint models/gpt2
 cargo run --release --locked --features autodiff --example greater_than_train
 ```
 
-The [training protocol and results](mechanistic/greater_than_training/README.md)
+The [preparation guide](mechanistic/greater_than/README.md#prepare-and-run-locally) shows
+how to install the Python packages and download the pinned GPT-2 files. The
+[training protocol and results](mechanistic/greater_than_training/README.md)
 define the development/held-out split, teacher, optimizer budget, controls, and
 recovery metrics. The [original activation-patching study](mechanistic/greater_than/README.md)
 remains available as the published-mechanism comparison on 194 fixed prompt pairs.
-The new fixed run reduced held-out teacher-to-student KL from 0.5622 to 0.0500
-nats, about 91%, with unchanged backbone weights and an exact resumed update.
-It recovered much of the teacher patch's effect, without matching the clean
-model's full greater-than behavior.
+In the recorded run, held-out teacher-to-student KL was 0.5622 nats for an untrained
+student and 0.0500 nats for the trained one, about 91% less, with unchanged backbone
+weights and an exact resumed update. The student recovered much of the teacher patch's
+effect, without matching the clean model's full greater-than behavior. How much it
+recovers [depends on the random start](mechanistic/greater_than_training/README.md#the-random-start-matters).
 
 ## An exact attention identity
 
@@ -180,6 +208,51 @@ directories linked above: those exist only in the Git repository, where every
 link here resolves. From the crate, rerun a study and point its plot script at
 the new output (see [`scripts/package_contents.py`](../scripts/package_contents.py)).
 
+### When a rerun prints other numbers
+
+The analyses of released models repeat the results in their guides, except that the
+Tuned Lens values move by up to 0.000005. The small errors that the Tuned Lens and
+Greater-Than analyses report against their reference programs can change as well.
+
+A training is more sensitive: each update starts from the result of the one before, so
+a small change of rounding can grow. The four trainings were recorded on 2026-09-10, and
+two speed-ups of 2026-10-15 round differently:
+
+- Commit `a83750e` adds up the terms inside each loss of `transformers::training` in
+  another order. It changes the Clock and Pizza runs.
+- Commit `a1f29ff` turned on the SIMD and parallel kernels of the Flex CPU backend. It
+  changes the Tuned Lens and Greater-Than runs.
+
+Neither touches the Grokking run, which uses Burn's own loss on the GPU. Reruns with the
+code of commit `f05357c`, on 2026-12-24 and an Apple M3 Max:
+
+| Training | Recorded | Rerun |
+| --- | --- | --- |
+| Grokking: held-out accuracy | 100% | 100%, and identical losses and accuracies at all 89 recorded steps |
+| Clock and Pizza, `alpha` 0 and 1: held-out accuracy | 100%, 100% | 100%, 99.86% |
+| Clock and Pizza: held-out cross entropy | 0.00006, 0.00038 | 0.00011, 0.00497 |
+| Clock and Pizza: distance irrelevance `q` | 0.863, 0.982 | 0.916, 0.965 |
+| Clock and Pizza: input-gradient symmetricity | 0.993, 0.242 | 0.993, 0.115 |
+| Clock and Pizza: circularity of the first four principal components | 0.439, 0.924 | 0.688, 0.728 |
+| Tuned Lens: held-out KL at stages 0, 6, and 11 | 6.2389, 2.3840, 0.4365 | 6.2391, 2.3839, 0.4366 |
+| Greater-Than: held-out KL of the trained student | 0.0500 | 0.0486 |
+
+The built-in checks of all reruns passed. With only the first change undone, the `alpha` 1
+run repeats all 201 recorded measurements exactly. With both undone, the held-out KL of
+the Tuned Lens and Greater-Than runs is within 0.0001 of the record. (September's own
+source, built today, leaves the same small difference for Tuned Lens, so that part does
+not come from the library.) Rounding alone moves the circularity this much, so one run
+says little about it.
+
+The Greater-Than program has changed since that commit. Its training now starts from other
+random weights and ends at 0.0503
+([why](mechanistic/greater_than_training/README.md#the-random-start-matters)).
+
+Other processors round differently too. On an Intel Core i9-10900KF with Linux, the held-out
+KL values of the Tuned Lens and Greater-Than trainings are within 0.0005 of those on the M3
+Max. The analyses of released models print the same values there to within 0.000005, apart
+from the small errors that they report.
+
 ## Load a checkpoint and generate
 
 These programs read a local checkpoint; none downloads anything. The first two
@@ -196,7 +269,9 @@ Hugging Face cache, such as `google/gemma-2-2b-it`.
 
 Prefix each row with `cargo run --release --locked`. The Llama and Gemma
 examples require the `tokenizers` feature, cast weights to F32, and run on the
-Flex CPU backend; an F32 Gemma 3 4B needs about 16 GiB of memory. Follow each
+Flex CPU backend. The smallest Gemma 3, `google/gemma-3-270m`, needs about 2.5 GB
+of memory, and Gemma 3 4B about 16 GiB. Both sample by default, as their
+`generation_config.json` asks. Follow each
 example's feature and artifact requirements. Training compatibility does not extend checkpoint
 support claims; the [model status page](../ARCHITECTURE_COMPATIBILITY.md)
 records which checkpoints are validated.

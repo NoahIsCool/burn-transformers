@@ -136,8 +136,15 @@ mod experiment {
             backbone: frozen.clone(),
             student: Student::init(&device),
         };
+        // Burn draws weights when they are first read, and a copy made before that draws
+        // its own. Read the student first, so that the copy is the network that is trained.
+        let initial_student_hash = support::fingerprint(&model.student, false);
         let initial_student = model.student.clone();
-        let initial_student_hash = support::fingerprint(&initial_student, false);
+        assert_eq!(
+            initial_student_hash,
+            support::fingerprint(&initial_student, false),
+            "the saved initial student must be the one that is trained"
+        );
         let adam = AdamConfig::new().with_grad_clipping(Some(GradientClippingConfig::Norm(1.0)));
         let mut optimizer = adam.init::<Ad, Experiment<Ad>>();
         let order = support::training_order(development.len());

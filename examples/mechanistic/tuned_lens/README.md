@@ -47,7 +47,9 @@ fixture. Final-model CE is **2.958839 nats/token**. Maximum reference errors are
 controls both have zero logit error. A measured Flex/F32 CPU run took **25.53 s**
 with **1.27 GB** peak RSS, including artifact validation but excluding downloads
 and compilation. An independent second Rust replay also passed. These local
-measurements are not a portable performance benchmark.
+measurements are not a portable performance benchmark. A rerun with a later version of
+the library
+[changes the last digits of the table and these small errors](../../README.md#when-a-rerun-prints-other-numbers).
 
 | Captured boundary | KL: raw → tuned | CE: raw → tuned |
 | --- | ---: | ---: |
@@ -112,9 +114,9 @@ of the first record; metric parity covers the entire fixture and all translators
 
 ## Numerical accuracy
 
-Initial runs exposed two long-vocabulary reduction errors: Flex's sequential
-F32 sum biased KL by about 0.00113, and the original PyTorch F32 metric oracle
-itself differed from independent F64 calculations by about 0.000272. Both
+Initial runs exposed two long-vocabulary reduction errors. Compared with independent
+F64 calculations, Flex's sequential F32 sum put KL up to about 0.00140 too high, and
+the original PyTorch F32 metric oracle itself up to about 0.000272. Both
 NumPy and PyTorch F64 agreed to 1.3e-14 on the same logits. The analysis helpers
 were corrected; the model, released translators, fixture, full-logit oracle,
 and acceptance limits stayed fixed. Regression tests cover an analytically

@@ -75,7 +75,8 @@ outcomes:
 - one LM-head alias reuses the tied token embedding;
 - 153 visual tensors and 15 MTP tensors are explicitly allowlisted and reported;
 - no unexplained missing or unexpected tensors remain;
-- tokenizer IDs, when attached, are checked against the 248,320-row embedding;
+- tokenizer IDs, when attached, are checked against the 248,320-row embedding
+  (all of them have a row);
 - normalized generation EOS IDs are checked against the same vocabulary.
 
 `LoadedModel` retains the final `LoadReport`, source-read counters, tokenizer,

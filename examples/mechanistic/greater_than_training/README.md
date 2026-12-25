@@ -16,10 +16,12 @@ claim that the student recovers information absent from its inputs.
 ## Measured endpoint
 
 The [first fixed-run result](result.json) contains every prompt, condition, and
-training loss. On the 97 held-out clean prompts, mean oracle-to-student KL fell
-from **0.5622 to 0.0500 nats**, a 91.1% reduction. Development KL fell from 0.5341
-to 0.0467 nats. These are measurements from one fixed seed and this bounded
-fixture; there was no validation-based model or hyperparameter selection.
+training loss. On the 97 held-out clean prompts, mean oracle-to-student KL was
+**0.5622 nats** for an untrained student and **0.0500 nats** for the trained one,
+91.1% less. On the development prompts it was 0.5341 and 0.0467 nats. These are
+measurements from one fixed seed and this bounded fixture; there was no
+validation-based model or hyperparameter selection. A rerun prints other numbers, mainly
+because [it starts from other random weights](#the-random-start-matters).
 
 | Held-out condition | Oracle KL, mean ± SD | Probability difference, mean ± SD | Cutoff sharpness | Mean gap recovery |
 | --- | ---: | ---: | ---: | ---: |
@@ -29,23 +31,26 @@ fixture; there was no validation-based model or hyperparameter selection.
 | Initial student | 0.5622 ± 0.3241 | −0.4461 ± 0.4718 | −0.0019 | −3.4% |
 | Trained student | 0.0500 ± 0.0206 | 0.2796 ± 0.4095 | 0.0013 | 57.4% |
 
-The learned replacement approaches its teacher's probability difference and
-recovery, but its cutoff is less sharp. Neither replacement reproduces the full
+In this run, the learned replacement approaches its teacher's probability difference
+and recovery, but its cutoff is less sharp. Neither replacement reproduces the full
 clean computation. Probability difference slightly above the teacher does not
 imply a better reconstruction: the full-vocabulary KL remains nonzero.
 
 ![Training loss and held-out learned-intervention results](training.png)
 
 The run verified unchanged backbone bytes, a finite nonzero student weight
-gradient through the frozen later block, changed student parameters, and exact
-next-step equality after student/Adam record reload. The 49,952 trainable
-parameters took 98.88 seconds for training and 136.52 seconds for loading,
-preparation, training, and evaluation on this CPU host, excluding compilation.
-This records the cost of this run, not a throughput or hardware qualification.
+gradient through the frozen later block, and exact next-step equality after
+student/Adam record reload. The 49,952 trainable parameters took 98.88 seconds
+for training and 136.52 seconds for loading, preparation, training, and
+evaluation on this CPU host, excluding compilation. This records the cost of
+this run, not a throughput or hardware qualification.
 
 The [execution evidence](../../../acceptance/measurements/v0_3-greater-than-20260910/README.md)
 retains the exact executed source, command, output logs, binary hash, and
-parameter-record hashes. Plot the frozen result with NumPy and Matplotlib:
+parameter-record hashes. It is kept as it was written, so its starting values,
+0.56219 and −0.44608, are those of [another student](#the-random-start-matters);
+the trained one started at 0.5656 and −0.4480. Plot the frozen result with NumPy
+and Matplotlib:
 
 ```sh
 python3 examples/mechanistic/greater_than_training/plot.py
@@ -60,6 +65,32 @@ missing: run the full study below, then pass `--result
 target/mechanistic/greater_than_training/full/result.json --output-dir
 target/mechanistic/greater_than_training/full`.
 
+### The random start matters
+
+The initial student of the recorded run is not the network that was trained. Burn draws
+weights when they are first read, and the program copied the student before that, so the
+copy and the trained student each drew their own. Since 2026-12-24 the program reads the
+weights before it copies them, and checks that both students are the same.
+
+This gives the training another random start. That day it ran from the new start, and from
+four more with other values of `SEED` in the program (Flex F32, Apple M3 Max). The first KL
+of the recorded run was measured then too, by drawing its student again from the seed:
+
+| Held-out clean prompts | KL, initial → trained | Probability difference | Mean gap recovery |
+| --- | ---: | ---: | ---: |
+| Original clean-output patch (the teacher) | | 0.2719 | 57.1% |
+| Recorded run | 0.5656 → 0.0500 | 0.2796 | 57.4% |
+| Corrected program, `SEED = 20260910` | 0.5622 → 0.0503 | 0.1513 | 46.8% |
+| `SEED = 1` | 0.5563 → 0.0418 | 0.2248 | 52.3% |
+| `SEED = 2` | 0.5696 → 0.0456 | 0.1925 | 48.9% |
+| `SEED = 3` | 0.5596 → 0.0456 | 0.1888 | 49.0% |
+| `SEED = 4` | 0.5710 → 0.0409 | 0.1796 | 48.7% |
+
+Training removes 91% to 93% of the KL from every start. Only the student with the recorded
+start reaches its teacher's probability difference and recovery; the others stay below.
+[Rounding](../../README.md#when-a-rerun-prints-other-numbers) adds smaller differences
+between library versions and processors.
+
 ## Run it
 
 First prepare the pinned local GPT-2 artifacts using the
@@ -70,11 +101,11 @@ Then run from the repository root:
 
 ```sh
 # Eight development prompts, two updates, no held-out evaluation.
-cargo run --release --locked --offline --features autodiff \
+cargo run --release --locked --features autodiff \
   --example greater_than_train -- --smoke
 
 # The fixed 256-update study, including endpoint held-out evaluation.
-cargo run --release --locked --offline --features autodiff \
+cargo run --release --locked --features autodiff \
   --example greater_than_train
 ```
 

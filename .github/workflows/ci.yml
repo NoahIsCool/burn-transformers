@@ -331,8 +331,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The docs.rs feature set from Cargo.toml's package.metadata.
       - run: cargo doc --locked --no-deps --no-default-features --features std,flex,tokenizers,chat-templates
-      # Compiles every Rust block of README.md, EXPERIMENTS.md, DICTIONARIES.md,
-      # TRAINING.md, and V0_2_INTERFACE.md as a doctest against this crate.
+      # Compiles the Rust blocks of README.md, EXPERIMENTS.md, DICTIONARIES.md,
+      # TRAINING.md, V0_2_INTERFACE.md, and the book as doctests against this
+      # crate, and checks the book's includes and its links within the book and
+      # into this repository. The code that the book includes from examples/ is
+      # compiled and tested by the `examples` job. book.yml publishes the book.
       - name: Guide snippets
         run: python3 scripts/check_release.py --gate guides
       # nullglob: when an earlier step failed, the gate wrote no log to show.
@@ -363,11 +366,15 @@ jobs:
         run: cargo build --release --locked --examples --no-default-features --features "$CPU_FEATURES"
       - name: Tests embedded in examples
         run: cargo test --release --locked --no-fail-fast --examples --no-default-features --features "$CPU_FEATURES"
-      # Download-free examples with their own numerical assertions. Training
-      # examples run their short modes; full studies are documented separately.
+      # Download-free examples. Most check their own results. `guide` and
+      # `compare_mixers` do not; the embedded tests above cover them. Training
+      # runs in full, except in `grokking_train` and `clock_and_pizza_train`,
+      # whose full studies are documented separately.
       - name: Run download-free examples
         run: |
           run() { cargo run --release --locked --no-default-features --features "$CPU_FEATURES" --example "$@"; }
+          run guide
+          run compare_mixers -- attention
           run activation_workbench
           run attention_head_attribution
           run custom_composition

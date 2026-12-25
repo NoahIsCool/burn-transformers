@@ -364,10 +364,121 @@ def guide_doctests(markdown: str) -> tuple[str, int]:
 
 
 GUIDES = ("README.md", "EXPERIMENTS.md", "DICTIONARIES.md", "TRAINING.md", "V0_2_INTERFACE.md")
+BOOK = "book/src"
+REPOSITORY_FILES = "https://github.com/NoahIsCool/burn-transformers/blob/main/"
+
+
+def gated_guides(crate: Path) -> list[str]:
+    """Name every Markdown file whose Rust blocks compile: the guides, then the book's chapters."""
+
+    return [*GUIDES, *sorted(path.relative_to(crate).as_posix() for path in (crate / BOOK).rglob("*.md"))]
+
+
+def without_code_blocks(markdown: str) -> str:
+    """Remove fenced code blocks, whose text holds neither headings nor links."""
+
+    # `[ \t]*` and not `\s*`: a blank line before a fence is not its indentation.
+    return re.sub(r"^([ \t]*)```.*?^\1```[ \t]*$", "", markdown, flags=re.MULTILINE | re.DOTALL)
+
+
+def heading_ids(markdown: str) -> set[str]:
+    """Return the fragments that mdBook and GitHub give plain ``#`` headings.
+
+    A repeated heading gets ``-1``, ``-2``, and so on. Headings that contain
+    links, emphasis, a custom id, or a closing ``#`` are not handled.
+    """
+
+    ids: set[str] = set()
+    for title in re.findall(r"^#{1,6} +(.+?) *$", without_code_blocks(markdown), re.MULTILINE):
+        base = fragment = re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+        repeat = 0
+        while fragment in ids:
+            repeat += 1
+            fragment = f"{base}-{repeat}"
+        ids.add(fragment)
+    return ids
+
+
+def link_targets(markdown: str) -> list[str]:
+    """List every link and image target outside code, in Markdown and HTML syntax."""
+
+    # Inline code ends at the next run of as many backticks in its paragraph, also on a later line.
+    # A blank line, a list item, or a table row ends the paragraph. An escaped backtick opens no code.
+    end = r"\s*(?:\n|[-*+] |\d+\. |\| .*\|)"
+    code = rf"(?<![`\\])(`+)(?!`)(?:.|\n(?!{end}))*?(?<!`)\1(?!`)"
+    prose = re.sub(code, "", without_code_blocks(markdown))
+    return [
+        *re.findall(r"""\]\(<?([^)\s>]+)>?(?:\s+["'][^)]*)?\)""", prose),  # [text](target "title")
+        *re.findall(r"^ {0,3}\[(?!\^)[^\]]*\]: *<?([^\s>]+)", prose, re.MULTILINE),  # [label]: target, not [^note]
+        *re.findall(r"""<(?:a|img)\s[^>]*?(?:href|src)=["']([^"']+)""", prose),
+    ]
+
+
+def check_book(crate: Path) -> dict:
+    """Check what mdBook renders wrongly without failing its build.
+
+    mdBook turns an include of a missing anchor into an empty code block and
+    keeps a broken link as it is. This check therefore requires that
+
+    - ``{{#include PATH:ANCHOR}}`` names an existing file that opens and closes
+      that anchor;
+    - a relative link names an existing file of the book, and a fragment one of
+      its headings;
+    - no chapter is named ``README.md``: mdBook publishes it as ``index.html``
+      but points links at ``README.html``;
+    - a link to a file of this repository on GitHub names a file that exists;
+    - ``SUMMARY.md`` lists every chapter, because mdBook skips the others, and
+      no chapter links to it, because mdBook does not publish it.
+
+    Links to other sites, including the published API reference, are not
+    checked. Returns the number of checked includes, links, and chapters.
+    """
+
+    root, problems, includes, links = crate / BOOK, [], 0, 0
+    chapters = sorted(root.rglob("*.md"))
+    for chapter in chapters:
+        text, name = chapter.read_text(), chapter.relative_to(crate).as_posix()
+        if chapter.name == "README.md":
+            problems.append(f"{name}: rename this chapter to index.md; links to it would break")
+        for path, anchor in re.findall(r"\{\{#include ([^:}\s]+)(?::([\w-]+))?\}\}", text):
+            includes += 1
+            source = chapter.parent / path
+            if not source.is_file():
+                problems.append(f"{name}: included file {path} does not exist")
+            elif anchor and any(not re.search(rf"\b{marker}: {re.escape(anchor)}\b(?!-)", source.read_text())
+                                for marker in ("ANCHOR", "ANCHOR_END")):
+                problems.append(f"{name}: {path} has no complete anchor {anchor!r}")
+        for target in link_targets(text):
+            if target.startswith(REPOSITORY_FILES):
+                path, base = target.removeprefix(REPOSITORY_FILES), crate
+            elif re.match(r"[a-z]+:", target):
+                continue
+            else:
+                path, base = target, chapter.parent
+            links += 1
+            path, _, fragment = path.partition("#")
+            file = base / path if path else chapter
+            if not file.exists():
+                problems.append(f"{name}: link target {target} does not exist")
+            elif base != crate and not file.resolve().is_relative_to(root.resolve()):
+                problems.append(f"{name}: {target} is outside the book; link to it on GitHub")
+            elif file.resolve() == (root / "SUMMARY.md").resolve():
+                problems.append(f"{name}: {target} is not published; mdBook only reads it")
+            elif fragment and file.suffix == ".md" and fragment not in heading_ids(file.read_text()):
+                problems.append(f"{name}: {target} names no heading")
+    if chapters:
+        summary = (root / "SUMMARY.md").read_text()
+        for chapter in chapters:
+            path = chapter.relative_to(root).as_posix()
+            if path != "SUMMARY.md" and not re.search(rf"\]\((?:\./)?{re.escape(path)}\)", summary):
+                problems.append(f"SUMMARY.md does not list {path}")
+    if problems:
+        raise ValueError("the book is inconsistent:\n" + "\n".join(problems))
+    return {"chapters": max(len(chapters) - 1, 0), "includes": includes, "links": links}
 
 
 def write_guide_doctests(crate: Path, directory: Path, offline: bool) -> dict:
-    """Write a scratch crate whose doctests are the Rust blocks of the guides.
+    """Write a scratch crate whose doctests are the Rust blocks of the guides and the book.
 
     The crate depends on this one by path with the source gate's features, as
     a downstream user would, and starts from a copy of this crate's lockfile.
@@ -380,7 +491,6 @@ def write_guide_doctests(crate: Path, directory: Path, offline: bool) -> dict:
     """
 
     directory.mkdir(parents=True)
-    (directory / "guides").mkdir()
     features = ", ".join(f'"{feature}"' for feature in f"{FEATURES},train".split(","))
     manifest = tomllib.loads((crate / "Cargo.toml").read_text())
     burn = manifest["dependencies"]["burn"]["version"]
@@ -393,8 +503,9 @@ def write_guide_doctests(crate: Path, directory: Path, offline: bool) -> dict:
         f"features = [{features}] }}\n\n[workspace]\n"
     )
     items, counts = [], {}
-    for guide in GUIDES:
+    for guide in gated_guides(crate):
         rewritten, counts[guide] = guide_doctests((crate / guide).read_text())
+        (directory / "guides" / guide).parent.mkdir(parents=True, exist_ok=True)
         (directory / "guides" / guide).write_text(rewritten)
         name = "".join(part.capitalize() for part in re.split(r"[^A-Za-z0-9]+", guide.removesuffix(".md")) if part)
         items.append(f"/// Doctests generated from `{guide}`.\n#[doc = include_str!(\"guides/{guide}\")]\npub struct {name};\n")
@@ -406,7 +517,7 @@ def write_guide_doctests(crate: Path, directory: Path, offline: bool) -> dict:
     subprocess.run(["cargo", "metadata", "--format-version", "1", "--manifest-path", str(directory / "Cargo.toml")]
                    + (["--offline"] if offline else []), check=True, stdout=subprocess.DEVNULL,
                    stderr=subprocess.PIPE, text=True)
-    return {"guides": counts, "compiled_blocks": sum(counts.values())}
+    return {"guides": counts, "compiled_blocks": sum(counts.values()), "book": check_book(crate)}
 
 
 def verus_harnesses(crate: Path) -> list[Path]:
@@ -898,7 +1009,10 @@ def main() -> int:
         results["passed"] = index + 1 == len(plan) and all(item["exit_code"] == 0 for item in results["gates"])
         write_evidence(output / "results.json", results)
         if row["exit_code"] != 0:
-            print(f"FAILED: {gate}; see {log} and {output / 'results.json'}", flush=True)
+            # A gate that was refused before it ran, for example for lack of storage, has no log.
+            reason = f"{row['validation_error']}; " if "validation_error" in row else ""
+            evidence = " and ".join(str(path) for path in (log, output / "results.json") if path.exists())
+            print(f"FAILED: {gate}; {reason}see {evidence}", flush=True)
             return 1
     print(f"Requested gates passed; no release promotion performed. Evidence: {output}")
     return 0
