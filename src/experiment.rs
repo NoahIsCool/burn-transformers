@@ -268,7 +268,7 @@ impl<B: Backend> ExecutionContext<B> {
     }
 
     /// Assembles a context without validation; callers establish the position invariant.
-    fn unchecked(
+    pub(crate) fn unchecked(
         positions: Tensor<B, 2, Int>,
         token_mask: Option<TokenMask<B>>,
         evaluated_context: usize,
@@ -462,7 +462,7 @@ impl<B: Backend> ExecutionContext<B> {
 }
 
 /// Returns the most recently registered policy for `layer`, if any.
-fn latest_override<B: Backend>(
+pub(crate) fn latest_override<B: Backend>(
     overrides: &[(Layer, AttentionPolicy<B>)],
     layer: Layer,
 ) -> Option<AttentionPolicy<B>> {

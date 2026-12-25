@@ -208,6 +208,44 @@ fn values(tensor: Tensor<B, 3>) -> Vec<f32> {
     tensor.into_data().to_vec().unwrap()
 }
 
+/// An input says which tokens each stack reads and where they stand.
+#[test]
+fn inputs_describe_the_tokens_of_each_stack() {
+    /// Returns how many tokens the mask and the positions of a stack cover.
+    fn extents<I: MaskedInput<B>>(input: &I, stack: Stack) -> [usize; 2] {
+        let mask = input.token_mask(stack).unwrap().as_tensor();
+        let positions = input.position_ids(stack).unwrap();
+        [mask.dims()[1], positions.dims()[1]]
+    }
+    /// An input type of a consumer, which needs to know no more than its padding.
+    struct Plain;
+    impl MaskedInput<B> for Plain {
+        /// Every token is valid.
+        fn token_mask(&self, _stack: Stack) -> Option<&TokenMask<B>> {
+            None
+        }
+    }
+    let text = |length: usize| {
+        let ids = Tensor::<B, 2, Int>::zeros([1, length], &Default::default());
+        let mask = TokenMask::new(ids.clone().equal_elem(0));
+        CausalLmInput {
+            position_ids: Some(ids.clone()),
+            ..CausalLmInput::new(ids).with_mask(mask)
+        }
+    };
+    let input = Seq2SeqInput {
+        encoder: text(3),
+        decoder: text(2),
+    };
+    assert_eq!(extents(&input, Stack::Encoder), [3, 3]);
+    assert_eq!(extents(&input, Stack::Decoder), [2, 2]);
+    for stack in [Stack::Encoder, Stack::Decoder] {
+        // A decoder-only model has one text, whichever stack asks for it.
+        assert_eq!(extents(&text(4), stack), [4, 4]);
+        assert!(Plain.position_ids(stack).is_none());
+    }
+}
+
 /// Generic caching sees every listed point with its emitted shape and matches the output.
 #[test]
 fn generic_activation_cache_captures_every_listed_point() {

@@ -12,7 +12,8 @@ real-checkpoint gates.
   captures, ablates, patches, and steers activations on every built-in family,
   on a model loaded from disk, and on your own compositions; `StagedModel`
   splits a causal stack into resumable stages (T5 and modular encoder-decoder
-  models expose it on their encoder and decoder stage views).
+  models expose it on their encoder and decoder stage views). `ExtendedModel` puts
+  layers of your own into any of these models.
 - **Sparse dictionaries.** Attach published sparse autoencoders and transcoders
   (SAELens, Gemma Scope, `sparsify`, Llama Scope, circuit-tracer) or your own to
   any activation: read features, splice reconstructions, ablate, steer, and
@@ -194,6 +195,14 @@ fn steer_generation<B: Backend, M: HookedCausalLanguageModel<B>>(
 family and Gemma; the others return an error until their cached passes emit
 their points
 ([details](EXPERIMENTS.md#steer-and-read-generated-text)).
+
+Computations of your own can also become part of a loaded model. `ExtendedModel`
+inserts your Burn module after any `[batch, token, channel]` activation, and the
+module then trains and saves with the model. In the Llama family and Gemma it can
+also replace or wrap an attention, an MLP, or a block, and it runs while the model
+generates text
+([adding layers](EXPERIMENTS.md#add-layers-to-a-loaded-model)). Activations of
+another shape, such as those of single attention heads, take hooks.
 
 ### 4. Build your own model
 

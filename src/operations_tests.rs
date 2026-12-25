@@ -6,10 +6,10 @@ use burn::{
     backend::Flex,
     module::Param,
     nn::{Linear, LinearConfig},
-    tensor::{DType, Tensor, TensorData, backend::Backend, f16},
+    tensor::{DType, Int, Tensor, TensorData, backend::Backend, f16},
 };
 
-use super::{linear, matmul_transposed, zeros};
+use super::{insert_axis, linear, matmul_transposed, zeros};
 use crate::checkpoint::quantization::{
     QuantizationGroupSize, SymmetricQuantization, WeightQuantizationConfig, quantize_tensor_data,
 };
@@ -44,6 +44,46 @@ fn zeros_keep_shape_and_dtype() {
 #[ignore = "requires a CUDA device"]
 fn cuda_zeros_may_have_no_elements() {
     assert_zeros_keep_shape_and_dtype::<burn::backend::Cuda>();
+}
+
+/// A new dimension can stand anywhere, and the elements keep their order, in views as well.
+///
+/// The layout tests hold the same function on GPUs, where Burn's `unsqueeze_dim` can be wrong.
+#[test]
+fn insert_axis_agrees_with_burn_on_the_cpu() {
+    let device = Default::default();
+    let values = Tensor::<Flex, 1, Int>::arange(0..12, &device).reshape([4, 3]);
+    let views = [
+        values.clone(),
+        values.clone().swap_dims(0, 1),
+        values.clone().narrow(1, 1, 1),
+        values.narrow(0, 2, 1),
+    ];
+    for view in views {
+        for axis in 0..=2 {
+            let extended: Tensor<Flex, 3, Int> = insert_axis(view.clone(), axis);
+            let expected = view.clone().unsqueeze_dim::<3>(axis);
+            assert_eq!(extended.dims(), expected.dims());
+            assert_eq!(
+                extended.into_data().to_vec::<i32>().unwrap(),
+                expected.into_data().to_vec::<i32>().unwrap()
+            );
+        }
+    }
+}
+
+/// A result with another number of dimensions than one more is refused by name.
+#[test]
+#[should_panic(expected = "a new dimension at 1 does not turn 2 dimensions into 4")]
+fn insert_axis_adds_exactly_one_dimension() {
+    let _: Tensor<Flex, 4> = insert_axis(Tensor::<Flex, 2>::ones([2, 3], &Default::default()), 1);
+}
+
+/// The new dimension stands at most behind the last one.
+#[test]
+#[should_panic(expected = "a new dimension at 3 does not turn 2 dimensions into 3")]
+fn insert_axis_leaves_no_gap() {
+    let _: Tensor<Flex, 3> = insert_axis(Tensor::<Flex, 2>::ones([2, 3], &Default::default()), 3);
 }
 
 /// Open user modules receive contextual errors rather than a backend matmul panic.

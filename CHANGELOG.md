@@ -72,6 +72,29 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   features, replace activations by reconstructions with or without the error,
   ablate, and steer, in stateless and cached passes and with padding. Published
   weights have not been run yet. Example: `sparse_dictionary`.
+- Layers of your own in loaded models: `extension::ExtendedModel` runs Burn
+  modules that implement `TokenLayer` or `SequenceLayer` after a
+  `[batch, token, channel]` activation (`insert`), instead of an attention, an
+  MLP, or a block (`replace`), or around one (`wrap`). They train and save with
+  the model and add their activations to its catalog. Inserted layers run in the
+  stateless passes of every family, and in staged passes where a model has them.
+  The Llama family and Gemma also run layers in cached passes, that is during
+  generation, and list the computations that a layer can replace in
+  `HookedModel::components`; models of your own offer some with `Hooks::around`.
+  An added layer always has parameters of its own, even if it starts as a copy of
+  a part of the model, and `ExtendedModel::load_layers` loads a saved record after
+  checking that it fits. `LoadedModel::map_model` extends a loaded checkpoint.
+  Example: `added_layers`.
+- `extension::AttentionLayer`, an attention that can be added to a model, with
+  optional rotary positions and a sliding window. `KeyValueState` and
+  `AttentionCall` do the bookkeeping of earlier tokens for an attention of your
+  own, in complete and in cached passes.
+- `operations::insert_axis` adds a dimension to any tensor on any backend. Burn
+  0.21's `unsqueeze_dim` reads wrong elements of some tensors on GPUs, for example
+  of the mask of a single new token per row.
+- `MaskedInput::position_ids` returns the positions that a caller chose for a
+  stack. An added layer reads them, and the attention policy of a staged run,
+  from its `LayerStep`.
 - Selections accept open ranges, `tokens(range)`, and `keys(range)`;
   `Hooks::edit_at`/`observe_at` pass the `Site` of each call,
   `Hooks::replace` writes a saved activation back, and `Hooks::unreached`
@@ -389,6 +412,10 @@ code written against unreleased sources.
 - **GPT-NeoX** `hidden_states` has `L + 2` entries (embedding, every block, final
   norm): crate index `L + 1` is Transformers' index `L`. Its activation points
   are listed in emission order.
+- **Padding in hooked passes.** The Llama family, Gemma, gpt-oss, and T5 zero the
+  padding only of activations that an action reads. The hidden states that a hooked
+  pass over a padded batch returns hold the model's own values at padding, as those
+  of a plain pass do; they were zero before. Captures read zero there as before.
 - **Error kinds and messages.** Runtime hook failures are `Error::Intervention`.
   GPT-2 and GPT-NeoX token, position, mask, and logits-selection errors are
   `Error::Shape` (device mismatches `BackendCapability`); T5 decode-device
@@ -850,7 +877,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 26 Verus harnesses (3,056 verified, 0 errors, over 134 source files) prove
+- 26 Verus harnesses (3,059 verified, 0 errors, over 134 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE

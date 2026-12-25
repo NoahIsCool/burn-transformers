@@ -661,7 +661,7 @@ impl<B: Backend> T5ForConditionalGeneration<B> {
             return self.forward(input, options);
         }
         let validity = match self.decoder_hook_validity(&input) {
-            Ok(validity) => validity,
+            Ok(validity) => hooks.requested_validity(validity),
             // Even validity-plan failures belong to a run and invalidate old
             // captures. This error-only scope executes no model or user callback.
             Err(error) => return hooks.run(self.activation_points(), |_| Err(error)),

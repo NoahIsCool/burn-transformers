@@ -95,12 +95,24 @@
 //! expert's score. Each family emits the subset its routing defines, only in
 //! sparse layers; `activation_points()` lists exactly what a model emits.
 //!
+//! # Layers of your own
+//!
+//! Hooks are temporary: they belong to one experiment, not to the model. To make a
+//! computation part of a loaded model, with parameters that train, save, and move
+//! with it, add a layer with [`ExtendedModel`](crate::extension::ExtendedModel).
+//! Such a layer runs after a point, instead of a [`Component`], or around one, and
+//! its own activations are points like any other, addressed through the [`Layer`]
+//! it got. The module [`extension`](crate::extension) says which families run it in
+//! cached passes.
+//!
 //! # Custom models
 //!
 //! Closures may borrow ordinary Burn modules; their owner must register trainable
 //! parameters in its `Module` tree. Hooks themselves are temporary execution state.
 //! Custom models declare [`Point::custom`] and emit tensors with [`Hooks::apply`]
 //! inside one [`Hooks::run`] scope. Built-in model wrappers create that scope for you.
+//! Wrap a replaceable computation in [`Hooks::around`] to let consumers put their
+//! own layer in its place.
 //!
 //! A custom model with a cache of its own serves cached passes, and therefore whole
 //! generations in [`Hooks::run_passes`], if it follows four rules:
@@ -126,6 +138,7 @@ mod capture;
 mod emission;
 mod engine;
 mod entry;
+mod layers;
 mod pass;
 #[cfg(test)]
 pub(crate) mod random_actions;
@@ -137,9 +150,14 @@ mod validity;
 mod window;
 
 pub use engine::{Capture, DynamicActivation, DynamicCapture, Hooks, Unreached};
+pub use layers::{AddedLayer, LayerStep, Place};
+pub(crate) use layers::{
+    CachedPass, CallTokens, LayerGroup, LayerSlot, RunLayer, StackTokens, convert,
+};
 pub use pass::{KeyAxis, PassLayout, Site};
 use selection::unit_range;
 pub use sequence::SequencePlan;
+pub(crate) use validity::Padding;
 pub use validity::PointValidity;
 use window::OPEN_END;
 
@@ -506,6 +524,19 @@ impl Stack {
     pub const fn layer(self, index: usize) -> Layer {
         Layer::new(self, index)
     }
+
+    /// Address the layer that a consumer added to this stack as number `index`.
+    ///
+    /// [`ExtendedModel::insert`](crate::extension::ExtendedModel::insert) and its
+    /// relatives return this address. Added layers are numbered in the order they
+    /// were added, over all stacks, and never share a name with a built-in layer.
+    pub const fn added(self, index: usize) -> Layer {
+        Layer {
+            stack: self,
+            index,
+            added: true,
+        }
+    }
 }
 
 // Built-in layer and attention point catalogs.
@@ -522,8 +553,10 @@ const LINKS: [Axis; 4] = [Axis::Batch, Axis::Head, Axis::Query, Axis::Key];
 pub struct Layer {
     /// Encoder or decoder stack containing the layer.
     stack: Stack,
-    /// Zero-based layer index within the stack.
+    /// Zero-based layer index within the stack, or number of an added layer.
     index: usize,
+    /// Whether a consumer added the layer to a finished model.
+    added: bool,
 }
 
 /// Generate documented hidden-state accessors with consistent tensor-axis semantics.
@@ -536,12 +569,6 @@ macro_rules! hidden_points {
 }
 
 impl Layer {
-    /// Builds the point `<stack>.layers.<index>.<suffix>`.
-    fn point<const D: usize>(self, suffix: &str, axes: [Axis; D]) -> Point<D> {
-        self.stack
-            .point(&format!("layers.{}.{suffix}", self.index), axes)
-    }
-
     /// Return the stack containing this layer.
     pub const fn stack(self) -> Stack {
         self.stack
@@ -552,23 +579,113 @@ impl Layer {
         self.index
     }
 
+    /// Whether a consumer added this layer to a finished model.
+    ///
+    /// See [`Stack::added`] and [`crate::extension`].
+    pub const fn is_added(self) -> bool {
+        self.added
+    }
+
     /// Address layer `index` of `stack`, for code generic over encoder and decoder stacks.
     pub const fn new(stack: Stack, index: usize) -> Self {
-        Self { stack, index }
+        Self {
+            stack,
+            index,
+            added: false,
+        }
     }
 
     /// Address an encoder layer.
     pub const fn encoder(index: usize) -> Self {
-        Self {
-            stack: Stack::Encoder,
-            index,
-        }
+        Self::new(Stack::Encoder, index)
     }
     /// Address a decoder-only or target decoder layer.
     pub const fn decoder(index: usize) -> Self {
-        Self {
-            stack: Stack::Decoder,
-            index,
+        Self::new(Stack::Decoder, index)
+    }
+
+    /// Address a point of your own in this layer, `<layer>.<name>`.
+    ///
+    /// Layers added to a model name their activations with it, so two copies of
+    /// one layer type never emit the same point:
+    ///
+    /// ```
+    /// use transformers::intervention::{Axis, Point, Stack};
+    ///
+    /// let probe = Stack::Decoder.added(0);
+    /// let latents: Point<3> = probe.point("latents", [Axis::Batch, Axis::Token, Axis::Channel]);
+    /// assert_eq!(latents.info().name, "decoder.added.0.latents");
+    /// ```
+    ///
+    /// # Points without a token axis
+    ///
+    /// A text is generated in many passes. A capture joins their activations along the
+    /// token axis, [`Axis::Token`] or [`Axis::Query`]. Without one there is nothing to
+    /// join, and the capture holds the value of the latest pass, which after the prompt
+    /// is that of a single token. An edit acts in every pass.
+    ///
+    /// So emit a value per token and summarize the capture afterwards. A running total,
+    /// which a layer keeps in its state, needs no token axis: its latest value covers
+    /// all tokens.
+    pub fn point<const D: usize>(self, name: &str, axes: [Axis; D]) -> Point<D> {
+        self.stack.point(&self.local_name(name), axes)
+    }
+
+    /// Whether the layer emits `point`, judged by the point's name.
+    pub(crate) fn owns(self, point: &PointInfo) -> bool {
+        point.name.starts_with(&self.point_name(""))
+    }
+
+    /// Returns the name of a point in this layer: `<stack>.layers.<index>.<suffix>`.
+    ///
+    /// Added layers read `<stack>.added.<index>.<suffix>` instead.
+    fn point_name(self, suffix: &str) -> String {
+        format!("{}.{}", self.stack.name(), self.local_name(suffix))
+    }
+
+    /// Returns the name of a point in this layer without its stack.
+    fn local_name(self, suffix: &str) -> String {
+        let kind = if self.added { "added" } else { "layers" };
+        format!("{kind}.{}.{suffix}", self.index)
+    }
+
+    /// What an added layer returns, `[batch, token, channel]`.
+    ///
+    /// Every layer added with [`crate::extension`] emits it. Built-in layers end
+    /// in [`Self::residual_post`] instead and do not list this point.
+    pub fn output(self) -> Point<3> {
+        self.point("output", HIDDEN)
+    }
+
+    // Replaceable computations; `HookedModel::components` lists what a model offers.
+
+    /// The sequence mixer: everything from [`Self::attention_input`] to [`Self::attention_output`].
+    ///
+    /// Self-attention in most families, a recurrent mixer in others. A norm that
+    /// the family applies to the branch's output belongs to it.
+    pub const fn attention(self) -> Component {
+        Component {
+            layer: self,
+            part: Part::Attention,
+        }
+    }
+
+    /// The feed-forward network: everything from [`Self::mlp_input`] to [`Self::mlp_output`].
+    ///
+    /// Dense or mixture-of-experts. A norm that the family applies to the
+    /// branch's output belongs to it.
+    pub const fn mlp(self) -> Component {
+        Component {
+            layer: self,
+            part: Part::Mlp,
+        }
+    }
+
+    /// The whole block: everything from [`Self::residual_pre`] to [`Self::residual_post`].
+    pub const fn block(self) -> Component {
+        Component {
+            layer: self,
+            part: Part::Block,
         }
     }
     hidden_points! {
@@ -658,6 +775,96 @@ impl Layer {
             layer: self,
             cross: true,
         }
+    }
+}
+
+impl core::fmt::Display for Layer {
+    /// Writes the layer's name, such as `decoder.layers.3` or `decoder.added.0`.
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(self.point_name("").trim_end_matches('.'))
+    }
+}
+
+/// A computation of a model that another one can replace.
+///
+/// It reads the activation at [`Self::input`] and produces the one at
+/// [`Self::output`], both `[batch, token, channel]`. Address one with
+/// [`Layer::attention`], [`Layer::mlp`], or [`Layer::block`];
+/// [`HookedModel::components`](crate::architecture::HookedModel::components)
+/// lists those of a model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Component {
+    /// Layer that owns the computation.
+    layer: Layer,
+    /// Which computation of the layer.
+    part: Part,
+}
+
+/// The replaceable computations of one layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Part {
+    /// The sequence mixer.
+    Attention,
+    /// The feed-forward network.
+    Mlp,
+    /// The whole residual block.
+    Block,
+}
+
+impl Component {
+    /// The layer that owns the computation.
+    pub const fn layer(self) -> Layer {
+        self.layer
+    }
+
+    /// The activation the computation reads.
+    pub fn input(self) -> Point<3> {
+        match self.part {
+            Part::Attention => self.layer.attention_input(),
+            Part::Mlp => self.layer.mlp_input(),
+            Part::Block => self.layer.residual_pre(),
+        }
+    }
+
+    /// The activation the computation produces.
+    pub fn output(self) -> Point<3> {
+        match self.part {
+            Part::Attention => self.layer.attention_output(),
+            Part::Mlp => self.layer.mlp_output(),
+            Part::Block => self.layer.residual_post(),
+        }
+    }
+
+    /// Whether the computation emits `point` on the way from its input to its output.
+    ///
+    /// Such a point disappears when a layer replaces the computation. The input
+    /// and the output themselves stay.
+    pub fn contains(self, point: &PointInfo) -> bool {
+        let inner = match self.part {
+            Part::Attention => "attention.",
+            Part::Mlp => "mlp.",
+            Part::Block => "",
+        };
+        point.name.starts_with(&self.layer.point_name(inner))
+            && point.name != self.input().info.name
+            && point.name != self.output().info.name
+    }
+
+    /// Whether `other` is this computation or a part of it.
+    pub fn encloses(self, other: Self) -> bool {
+        self == other || self.part == Part::Block && self.layer == other.layer
+    }
+}
+
+impl core::fmt::Display for Component {
+    /// Writes the component's name, such as `decoder.layers.3.mlp`.
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let part = match self.part {
+            Part::Attention => "attention",
+            Part::Mlp => "mlp",
+            Part::Block => "block",
+        };
+        formatter.write_str(&self.layer.point_name(part))
     }
 }
 

@@ -171,22 +171,22 @@ impl<B: Backend> GemmaDecoderLayer<B> {
             layer.attention_input(),
             self.input_layernorm.forward(residual),
         )?;
-        let mut projection = self.self_attn.project_self(input)?;
-        let angles = keys
-            .angles(index)
-            .ok_or_else(|| missing_rotary_tables(&LABELS))?;
-        rotate(&mut projection, angles)?;
-        let output = keys.attend(
-            index,
-            &self.self_attn,
-            projection,
-            layer.self_attention(),
-            hooks,
-        )?;
-        hooks.apply(
-            layer.attention_output(),
-            self.post_attention_layernorm.forward(output),
-        )
+        let output = hooks.around(layer.attention(), input, |input, hooks| {
+            let mut projection = self.self_attn.project_self(input)?;
+            let angles = keys
+                .angles(index)
+                .ok_or_else(|| missing_rotary_tables(&LABELS))?;
+            rotate(&mut projection, angles)?;
+            let output = keys.attend(
+                index,
+                &self.self_attn,
+                projection,
+                layer.self_attention(),
+                hooks,
+            )?;
+            Ok(self.post_attention_layernorm.forward(output))
+        })?;
+        hooks.apply(layer.attention_output(), output)
     }
 
     /// Computes the MLP sublayer's contribution to the residual stream.
@@ -200,11 +200,11 @@ impl<B: Backend> GemmaDecoderLayer<B> {
             layer.mlp_input(),
             self.pre_feedforward_layernorm.forward(hidden),
         )?;
-        let output = self.mlp.forward_with_hooks(input, layer, hooks)?;
-        hooks.apply(
-            layer.mlp_output(),
-            self.post_feedforward_layernorm.forward(output),
-        )
+        let output = hooks.around(layer.mlp(), input, |input, hooks| {
+            let output = self.mlp.forward_with_hooks(input, layer, hooks)?;
+            Ok(self.post_feedforward_layernorm.forward(output))
+        })?;
+        hooks.apply(layer.mlp_output(), output)
     }
 
     /// Lists the points this block emits as block `index`, in emission order.
@@ -229,10 +229,13 @@ impl<B: Backend> DecoderBlock<B> for GemmaDecoderLayer<B> {
     ) -> Result<Tensor<B, 3>> {
         let layer = Layer::decoder(index);
         let residual = hooks.apply(layer.residual_pre(), hidden)?;
-        let attention = self.attention_branch(residual.clone(), index, keys, hooks)?;
-        let hidden = residual + attention;
-        let mlp = self.mlp_branch(hidden.clone(), layer, hooks)?;
-        hooks.apply(layer.residual_post(), hidden + mlp)
+        let hidden = hooks.around(layer.block(), residual, |residual, hooks| {
+            let attention = self.attention_branch(residual.clone(), index, keys, hooks)?;
+            let hidden = residual + attention;
+            let mlp = self.mlp_branch(hidden.clone(), layer, hooks)?;
+            Ok(hidden + mlp)
+        })?;
+        hooks.apply(layer.residual_post(), hidden)
     }
 
     /// Returns the layer's global or sliding-window rule.

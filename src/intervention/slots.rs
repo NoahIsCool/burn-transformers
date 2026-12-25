@@ -30,6 +30,8 @@
 //!   (`lemma_restore_undoes_expose`, `lemma_edits_reach_their_tokens`).
 //! - [`slot_grid`] accepts exactly the rectangular, nonempty grids that follow the rule,
 //!   and drops a grid exactly when every slot holds the column of its own number.
+//! - [`added_tokens`] counts exactly the tokens of a row, and [`token_slots`] lists
+//!   exactly their slots, in the order of the text.
 //! - [`length_after`] adds exactly the tokens of a row, [`longest_after`] is the maximum
 //!   over the rows, and [`other_length`] finds the first row with another length.
 
@@ -350,19 +352,18 @@ fn occupied_slots(slots: &[Option<usize>], first: usize, count: usize) -> usize 
     occupied
 }
 
-/// Returns the number of tokens a row has in the cache after the pass.
+/// Returns the number of tokens that the pass adds to a row.
 ///
-/// `length` is their number before it. A pass without a grid adds one token per
-/// column. The sum saturates at `usize::MAX`, which no cache can hold.
+/// A pass without a grid adds one token per column.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
-#[cfg_attr(verus_keep_ghost, verus_spec(after =>
+#[cfg_attr(verus_keep_ghost, verus_spec(added =>
     requires
         grid_has_row(grid, row as int),
     ensures
-        after == tokens_after(length, columns, grid, row as int),
+        added == tokens_added(columns, grid, row as int),
 ))]
-fn length_after(length: usize, columns: usize, grid: Option<&SlotGrid>, row: usize) -> usize {
-    let added = match grid {
+pub(crate) fn added_tokens(columns: usize, grid: Option<&SlotGrid>, row: usize) -> usize {
+    match grid {
         Some(grid) => {
             #[cfg(verus_keep_ghost)]
             proof! {
@@ -372,8 +373,98 @@ fn length_after(length: usize, columns: usize, grid: Option<&SlotGrid>, row: usi
             occupied_slots(grid.slots.as_slice(), row * grid.per_row, grid.per_row)
         }
         None => columns,
+    }
+}
+
+/// Lists the slots of a row that hold a token, in the order of the text.
+///
+/// The slots count from the start of the row. A pass without a grid has a token
+/// in every column, whose slot has the same number.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(listed =>
+    requires
+        grid_has_row(grid, row as int),
+    ensures
+        listed.len() == tokens_added(columns, grid, row as int),
+        lists_token_slots(listed@, columns, grid, row as int),
+))]
+pub(crate) fn token_slots(columns: usize, grid: Option<&SlotGrid>, row: usize) -> Vec<usize> {
+    let per_row = match grid {
+        Some(grid) => grid.per_row,
+        None => columns,
     };
-    length.saturating_add(added)
+    let mut listed: Vec<usize> = Vec::new();
+    let mut slot = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0 <= slot <= per_row,
+            per_row == slots_in_row(columns, grid),
+            grid_has_row(grid, row as int),
+            listed.len() == first_tokens(columns, grid, row as int, slot as int),
+            forall|index: int| 0 <= index < listed.len() ==> #[trigger] listed@[index] < slot,
+            forall|index: int, later: int| 0 <= index < later < listed.len()
+                ==> #[trigger] listed@[index] < #[trigger] listed@[later],
+            forall|index: int| 0 <= index < listed.len()
+                ==> has_token(grid, row as int, #[trigger] listed@[index] as int),
+            forall|earlier: int| 0 <= earlier < slot && #[trigger] has_token(grid, row as int, earlier)
+                ==> exists|index: int| 0 <= index < listed.len()
+                    && #[trigger] listed@[index] == earlier,
+        decreases per_row - slot,
+    ))]
+    while slot < per_row {
+        let occupied = match grid {
+            Some(grid) => {
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_row_lies_inside(row as int, row + 1, grid.per_row as int);
+                    assert(grid.slots.len() == grid.held().len());
+                }
+                grid.slots[row * grid.per_row + slot].is_some()
+            }
+            None => true,
+        };
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(occupied == has_token(grid, row as int, slot as int));
+        }
+        if occupied {
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost earlier = listed@;
+            }
+            listed.push(slot);
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(listed@[earlier.len() as int] == slot);
+                assert forall|place: int| 0 <= place < slot + 1
+                    && #[trigger] has_token(grid, row as int, place) implies exists|index: int|
+                    0 <= index < listed.len() && #[trigger] listed@[index] == place by {
+                    if place < slot {
+                        let index = choose|index: int| 0 <= index < earlier.len()
+                            && #[trigger] earlier[index] == place;
+                        assert(listed@[index] == place);
+                    }
+                }
+            }
+        }
+        slot += 1;
+    }
+    listed
+}
+
+/// Returns the number of tokens a row has in the cache after the pass.
+///
+/// `length` is their number before it. The sum saturates at `usize::MAX`, which
+/// no cache can hold.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(after =>
+    requires
+        grid_has_row(grid, row as int),
+    ensures
+        after == tokens_after(length, columns, grid, row as int),
+))]
+fn length_after(length: usize, columns: usize, grid: Option<&SlotGrid>, row: usize) -> usize {
+    length.saturating_add(added_tokens(columns, grid, row))
 }
 
 /// Returns the largest number of tokens any row has in the cache after the pass.
@@ -566,6 +657,32 @@ pub(crate) open spec fn grid_has_row(grid: Option<&SlotGrid>, row: int) -> bool 
     grid matches Some(grid) ==> (row + 1) * grid.width() <= grid.held().len()
 }
 
+/// Slots that every row has.
+pub(crate) open spec fn slots_in_row(columns: usize, grid: Option<&SlotGrid>) -> int {
+    match grid {
+        Some(grid) => grid.width() as int,
+        None => columns as int,
+    }
+}
+
+/// Tokens in the first `count` slots of a row.
+pub(crate) open spec fn first_tokens(
+    columns: usize,
+    grid: Option<&SlotGrid>,
+    row: int,
+    count: int,
+) -> int {
+    match grid {
+        Some(grid) => slot_columns(grid.held(), row * grid.width(), 0, count).len() as int,
+        None => count,
+    }
+}
+
+/// Tokens that the pass adds to a row.
+pub(crate) open spec fn tokens_added(columns: usize, grid: Option<&SlotGrid>, row: int) -> int {
+    first_tokens(columns, grid, row, slots_in_row(columns, grid))
+}
+
 /// Tokens that a row has after the pass, at most `usize::MAX`.
 pub(crate) open spec fn tokens_after(
     length: usize,
@@ -573,16 +690,30 @@ pub(crate) open spec fn tokens_after(
     grid: Option<&SlotGrid>,
     row: int,
 ) -> int {
-    let added = match grid {
-        Some(grid) => slot_columns(
-            grid.held(),
-            row * grid.width(),
-            0,
-            grid.width() as int,
-        ).len() as int,
-        None => columns as int,
-    };
+    let added = tokens_added(columns, grid, row);
     if length + added > usize::MAX { usize::MAX as int } else { length + added }
+}
+
+/// Whether slot `slot` of row `row` holds a token.
+pub(crate) open spec fn has_token(grid: Option<&SlotGrid>, row: int, slot: int) -> bool {
+    grid matches Some(grid) ==> grid.held()[row * grid.width() + slot] is Some
+}
+
+/// Whether `listed` names exactly the slots of row `row` that hold a token, in increasing order.
+pub(crate) open spec fn lists_token_slots(
+    listed: Seq<usize>,
+    columns: usize,
+    grid: Option<&SlotGrid>,
+    row: int,
+) -> bool {
+    &&& forall|index: int, later: int| 0 <= index < later < listed.len()
+        ==> #[trigger] listed[index] < #[trigger] listed[later]
+    &&& forall|index: int| 0 <= index < listed.len()
+        ==> #[trigger] listed[index] < slots_in_row(columns, grid)
+            && has_token(grid, row, listed[index] as int)
+    &&& forall|slot: int| 0 <= slot < slots_in_row(columns, grid)
+        && #[trigger] has_token(grid, row, slot)
+        ==> exists|index: int| 0 <= index < listed.len() && #[trigger] listed[index] == slot
 }
 
 /// A length that `rows` divides is `rows` full rows.

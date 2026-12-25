@@ -11,6 +11,11 @@
 //! - [`StagedModel`]: run a stack in explicit stages, embedding, block ranges,
 //!   and final normalization, exchanging [`HiddenState`] values between them.
 //!
+//! [`ExtendedModel`](crate::extension::ExtendedModel) builds on the same traits: it
+//! adds layers of your own to any [`HookedModel`] and takes its place in stateless and
+//! staged passes. It decodes with a cache when the model is a
+//! [`HookedCausalLanguageModel`], but does not implement [`Seq2SeqLanguageModel`] yet.
+//!
 //! Families implement them by delegating to their inherent methods of the same
 //! names, which keep working unchanged. Inherent methods take precedence in
 //! method-call syntax, so `model.activation_points()` on a concrete type still
@@ -29,7 +34,10 @@
 
 use core::ops::Range;
 
-use burn::{module::Module, tensor::backend::Backend};
+use burn::{
+    module::Module,
+    tensor::{Int, Tensor, backend::Backend},
+};
 
 use super::constraints::{GroupReorder, group_reorder};
 use crate::{
@@ -37,7 +45,7 @@ use crate::{
     architecture::types::*,
     cache::CacheConfig,
     experiment::HiddenState,
-    intervention::{Hooks, Layer, PointInfo, Stack},
+    intervention::{AddedLayer, Component, Hooks, Layer, PointInfo, Stack},
 };
 
 /// Configuration behavior shared by every supported architecture family.
@@ -260,9 +268,36 @@ pub trait HookedModel<B: Backend> {
 
     /// Every activation point the forward pass emits, in emission order.
     ///
+    /// The points of a layer that a consumer [wrapped](crate::extension::ExtendedModel::wrap)
+    /// around a computation make one exception. They follow all points of the
+    /// computation, also those that the layer emits before it runs the computation.
+    ///
     /// Returns a capability error when the model, or the variant behind an
     /// automatic loader, does not support hooks.
     fn activation_points(&self) -> Result<Vec<PointInfo>>;
+
+    /// Every computation that a layer of your own can replace or wrap, in execution order.
+    ///
+    /// Give one to [`ExtendedModel::replace`](crate::extension::ExtendedModel::replace)
+    /// or [`ExtendedModel::wrap`](crate::extension::ExtendedModel::wrap). The
+    /// forward pass runs each of them through [`Hooks::around`]. Empty for a
+    /// model that offers none; layers can still be inserted after its points.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::activation_points`].
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(Vec::new())
+    }
+
+    /// Every layer that consumers added to the model, in the order of their numbers.
+    ///
+    /// Empty for a model as its authors built it. An
+    /// [`ExtendedModel`](crate::extension::ExtendedModel) lists its own layers after
+    /// those of the model it extends, so that all of them have different addresses.
+    fn added_layers(&self) -> Vec<AddedLayer> {
+        Vec::new()
+    }
 
     /// Runs the complete stateless forward pass in its own hook scope.
     ///
@@ -274,6 +309,54 @@ pub trait HookedModel<B: Backend> {
         options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Self::Output>;
+}
+
+/// A model input that says which of its tokens are padding, and where the others stand.
+///
+/// Implemented by the crate's inputs. Implement it for the input type of your own
+/// [`HookedModel`] to let consumers add layers to that model: a layer that
+/// combines tokens has to skip the padding.
+pub trait MaskedInput<B: Backend> {
+    /// Returns the validity of the tokens that `stack` reads, or `None` when all are valid.
+    fn token_mask(&self, stack: Stack) -> Option<&TokenMask<B>>;
+
+    /// Returns the `[batch, token]` positions that the caller gave the tokens of `stack`.
+    ///
+    /// `None`, the default, says that the caller left the numbering to the model.
+    fn position_ids(&self, stack: Stack) -> Option<&Tensor<B, 2, Int>> {
+        let _ = stack;
+        None
+    }
+}
+
+impl<B: Backend> MaskedInput<B> for CausalLmInput<B> {
+    /// Returns the mask of the only token sequence, whichever stack reads it.
+    fn token_mask(&self, _stack: Stack) -> Option<&TokenMask<B>> {
+        self.token_mask.as_ref()
+    }
+
+    /// Returns the positions of the only token sequence, whichever stack reads it.
+    fn position_ids(&self, _stack: Stack) -> Option<&Tensor<B, 2, Int>> {
+        self.position_ids.as_ref()
+    }
+}
+
+impl<B: Backend> MaskedInput<B> for Seq2SeqInput<B> {
+    /// Returns the mask of the source or of the target tokens.
+    fn token_mask(&self, stack: Stack) -> Option<&TokenMask<B>> {
+        match stack {
+            Stack::Encoder => self.encoder.token_mask.as_ref(),
+            Stack::Decoder => self.decoder.token_mask.as_ref(),
+        }
+    }
+
+    /// Returns the positions of the source or of the target tokens.
+    fn position_ids(&self, stack: Stack) -> Option<&Tensor<B, 2, Int>> {
+        match stack {
+            Stack::Encoder => self.encoder.position_ids.as_ref(),
+            Stack::Decoder => self.decoder.position_ids.as_ref(),
+        }
+    }
 }
 
 /// A causal model whose cached passes run hooks.
@@ -315,7 +398,8 @@ pub trait HookedModel<B: Backend> {
 pub trait HookedCausalLanguageModel<B: Backend>:
     CausalLanguageModel<B> + HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>>
 {
-    /// Every activation point a cached pass emits, in emission order.
+    /// Every activation point a cached pass emits, in the order of
+    /// [`HookedModel::activation_points`].
     ///
     /// The points of the stateless pass unless a family documents a difference.
     ///

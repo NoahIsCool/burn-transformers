@@ -126,12 +126,15 @@ fn block_points_list_every_emission_in_order() {
     assert_eq!(points[13], layer.residual_post().info());
     assert_eq!(points[5], layer.self_attention().scores().info());
     assert_eq!(points[6], layer.self_attention().pattern().info());
-    for hidden in HIDDEN_POINTS {
-        assert!(
-            points.contains(&hidden(layer).info()),
-            "{:?}",
-            hidden(layer)
-        );
+    for hidden in [
+        layer.attention_input(),
+        layer.attention_output(),
+        layer.mlp_input(),
+        layer.mlp_pre_activation(),
+        layer.mlp_activation(),
+        layer.mlp_output(),
+    ] {
+        assert!(points.contains(&hidden.info()), "{hidden:?}");
     }
     assert!(!points.contains(&Stack::Decoder.embedding().info()));
 }
