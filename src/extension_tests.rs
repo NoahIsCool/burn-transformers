@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 
 use burn::{
-    module::{Module, Param},
+    module::{Module, Param, list_param_ids},
     tensor::{DType, Int, Tensor, backend::Backend},
 };
 use proptest::{prelude::*, sample::Index};
@@ -1001,6 +1001,14 @@ fn points_must_belong_to_the_layer() {
         assert!(refused.contains(expected), "{fault:?}: {refused}");
         assert!(HookedModel::added_layers(&model).is_empty());
     }
+    // The rule also holds for a layer that takes the place of another one.
+    let place = Layer::decoder(1).mlp_output();
+    let layer = model.insert(place, Faulty::new(Fault::Fails)).unwrap();
+    for fault in [Fault::BorrowsPoint, Fault::RepeatsPoint, Fault::ListsOutput] {
+        let refused = error(model.set_layer(layer, Faulty::new(fault)));
+        assert!(refused.contains("different points"), "{fault:?}: {refused}");
+        assert!(matches!(model.layers()[0].fault, Fault::Fails));
+    }
 }
 
 /// The catalog lists a wrapper's own points behind those of the computation that it runs.
@@ -1052,6 +1060,70 @@ fn a_wrappers_points_follow_the_computation_in_the_catalog() {
     .map(|point| place(&point).unwrap());
     assert!(inside < early);
     assert_eq!([output, result], [early + 1, early + 2]);
+}
+
+/// Another layer takes over the address and the place of an added one, which comes back.
+#[test]
+fn a_layer_can_be_exchanged() {
+    let tokens = || ints([[3, 17, 8, 25]]);
+    let build = |seed| {
+        let mut model = extend(LlamaVariant::Llama, 33);
+        let place = Layer::decoder(0).residual_post();
+        let address = model.insert(place, low_rank(seed)).unwrap();
+        model.insert(address.output(), trace(9)).unwrap();
+        (model, address)
+    };
+    let (mut model, address) = build(1);
+    let places = HookedModel::added_layers(&model);
+    let first = logits(&model, tokens());
+    let second = logits(&build(5).0, tokens());
+    assert!(max_gap(&first, &second) > 1e-3);
+
+    let old = model.set_layer(address, low_rank(5)).unwrap();
+    assert!(max_gap(&logits(&model, tokens()), &second) < 1e-5);
+    assert_eq!(HookedModel::added_layers(&model), places);
+    // Nothing else has the parameters of the old layer, so they keep their identifiers.
+    let ids = list_param_ids(&old);
+    model.set_layer(address, old).unwrap();
+    assert!(max_gap(&logits(&model, tokens()), &first) < 1e-5);
+    assert_eq!(list_param_ids(model.layer(address).unwrap()), ids);
+}
+
+/// An exchange that another layer would not survive is refused, and so is a wrong address.
+#[test]
+fn an_exchange_takes_no_place_away() {
+    let mut model = extend(LlamaVariant::Llama, 34);
+    let place = Layer::decoder(0).residual_post();
+    let address = model.insert(place.clone(), low_rank(1)).unwrap();
+    let narrow = Probe::LowRank(LowRank {
+        read: values(3, [3, 3]),
+        write: values(4, [3, 3]),
+    });
+    model.insert(latents(address), narrow).unwrap();
+    let refused = error(model.set_layer(address, trace(1)));
+    for part in [
+        "decoder.added.0.latents",
+        "decoder.added.1 runs after this activation",
+    ] {
+        assert!(refused.contains(part), "{refused}");
+    }
+    assert!(matches!(model.layer(address), Some(Probe::LowRank(_))));
+    model.set_layer(address, low_rank(2)).unwrap();
+
+    // A block, a layer of the model inside, and nothing at all.
+    let mut outer = ExtendedModel::new(model);
+    let own = outer.insert(place, low_rank(5)).unwrap();
+    for other in [Layer::decoder(0), address, Stack::Decoder.added(7)] {
+        let refused = error(outer.set_layer(other, low_rank(6)));
+        for part in [
+            other.to_string().as_str(),
+            "holds no added layer at this address",
+        ] {
+            assert!(refused.contains(part), "{refused}");
+        }
+    }
+    // Nothing follows the latents of this one.
+    outer.set_layer(own, trace(1)).unwrap();
 }
 
 /// Parts, addresses, and mutable access lead to the same layers.

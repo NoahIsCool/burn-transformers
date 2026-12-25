@@ -230,6 +230,31 @@ fn a_family_without_cached_hooks_refuses_layers_before_a_prompt() {
     }
 }
 
+/// The refusal to replace or wrap a computation says what the family can do instead.
+#[test]
+fn a_refused_component_comes_with_advice() {
+    for (family, model) in families() {
+        let name = family.model_type();
+        let advice = if HookedModel::components(&model).unwrap().is_empty() {
+            "insert the layer after one of its activation_points()"
+        } else {
+            "inspect components()"
+        };
+        let mut extended = extendable(model);
+        // None of these models has an encoder.
+        let nowhere = Layer::encoder(0).mlp();
+        for refused in [
+            extended.replace(nowhere, BEND),
+            extended.wrap(nowhere, BEND),
+        ] {
+            let refused = refused.expect_err(name).to_string();
+            for part in [advice, "encoder.layers.0.mlp"] {
+                assert!(refused.contains(part), "{name}: {refused}");
+            }
+        }
+    }
+}
+
 /// A family without attention patterns cannot return them for its extended model either.
 #[test]
 fn attentions_of_a_model_without_patterns_are_an_error() {
