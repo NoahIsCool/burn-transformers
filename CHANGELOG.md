@@ -523,7 +523,8 @@ code written against unreleased sources.
   silently became 1, which is plain greedy routing when both are missing.
 - Embedding lookups never see padding sentinels (Llama family, DeepSeek, Muse).
 - MoE routing on CubeCL backends (measured on Metal and the CubeCL CPU
-  backend; CUDA and ROCm run the same cubek-reduce kernel but were not run): a
+  backend; CUDA returns the same wrong maximum, and ROCm runs the same
+  cubek-reduce kernel but was not run): a
   token whose remaining scores were all `-inf` or NaN received an out-of-range
   expert ID, and dispatch rejected it, because Burn 0.21's CubeCL maximum of a
   row of `-inf` is `f32::MIN`; the deterministic top-k now clamps its ranking
@@ -798,7 +799,8 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 - Half-precision variants of the Llama-family and Gemma real-checkpoint gates
   (`TRANSFORMERS_LLAMA_FAMILY_DTYPE`, `TRANSFORMERS_GEMMA_DTYPE`: `bf16` on
   Flex, `f16` on Metal, either in the CUDA variants, where they refuse the F32
-  tolerance overrides whatever the TF32 probe finds; no CUDA run is recorded)
+  tolerance overrides whatever the TF32 probe finds; the
+  [CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24) holds their runs)
   judge a run against the existing F32 (or F64) bundle with per-prompt bounds
   read at run time from an official BF16 twin bundle, which is paired fail
   closed: `1.2` times Transformers' own BF16 maximum and mean deviation, the
@@ -1002,6 +1004,18 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   derivation tests run there. The source also satisfies the Clippy and rustdoc
   lints that Rust 1.100 added, which CI applies because it follows the stable
   toolchain.
+- CUDA has its first recorded runs, all with the library code of `f05357cc`: on
+  an L40S every CUDA test suite and the gates of nine checkpoints, and on a
+  Tesla V100 the F32 gates that fit
+  ([CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24)). Every F32 gate
+  passes (FLAN-T5-small's on the V100 only, because it refuses TF32). Four
+  half-precision gates fail and stay open; their diagnosis is recorded there.
+  New ignored tests cover the rounding of single half-precision operations
+  (`tests/cuda_operations.rs`), packed Q4 and Q8 products
+  (`tests/packed_cuda_kernels.rs`), Qwen3.5-0.8B (`tests/qwen35_cuda.rs`),
+  generation speed (`tests/cuda_benchmarks.rs`), and logit dumps for diagnosis
+  (`tests/cuda_logits.rs`). `scripts/cuda/rerun.sh` repeats the campaign for a
+  later commit on an SGE cluster with one command.
 
 ## [0.1.0] - 2026-09-10
 

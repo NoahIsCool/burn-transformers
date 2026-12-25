@@ -118,8 +118,24 @@ same holds for families whose real-checkpoint parity has been measured but not
 recorded as accepted, such as the Llama, Gemma, and gpt-oss checkpoints listed
 on the [model status page](ARCHITECTURE_COMPATIBILITY.md#real-checkpoint-evidence):
 they are experimentally validated, not supported. That includes the
-half-precision runs of the Llama-family and Gemma gates. No real-checkpoint
-gate has been recorded on CUDA, so no checkpoint is validated there.
+half-precision runs of the Llama-family and Gemma gates, and every run on an
+NVIDIA GPU ([CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24)). No
+checkpoint is supported on CUDA.
+
+With Burn 0.21, a model in BF16 needs a CUDA GPU of compute capability 8.0 or
+newer. On older ones (Volta and Turing) every BF16 matrix product fails to
+compile, and the first one stops the program with an error about
+`__nv_bfloat16`
+([docs/upstream/18](docs/upstream/18-cubecl-bf16-tensor-cores-before-ampere.md)).
+F32 and F16 models run there: on a Tesla V100 (7.0), SmolLM-135M and Qwen3.5-0.8B
+pass their F16 gates.
+
+Running a model on CUDA needs the headers of a CUDA toolkit, not only the
+driver, because CubeCL compiles its kernels at run time against
+`$CUDA_PATH/include` (default `/usr/local/cuda`). The crate builds without them.
+NVIDIA's runtime packages for Python do not suffice: with those of CUDA 12.1 on
+an RTX 3090, the first matrix product that used tensor cores stopped with
+`cannot open source file "crt/mma.h"`.
 
 Gemma 3 is not supported in F16, and the crate says so instead of returning
 NaN. The measured Gemma 3 checkpoints (gemma-3-4b-it, 12b-it, and 27b-it)

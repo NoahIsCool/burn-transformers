@@ -516,7 +516,14 @@ Flex, whose F16 GEMM keeps F16 partial sums, formed from F32 operands), the
 unrounded score scale multiplies in F32, and the mask and bias are added in
 the dtype; [`attention/dispatch.rs`](src/attention/dispatch.rs) pins all
 five rounding points against an emulation and Transformers' own eager
-function, on Flex and (ignored) on Metal; CUDA and ROCm are unmeasured.
+function, on Flex and (ignored) on Metal. On CUDA the graph was not compared
+that way. There, each half-precision matrix product, elementwise product,
+addition, and cast rounds once
+([`cuda_operations.rs`](tests/cuda_operations.rs), measured on an L40S), and with
+this mode 82 of 108 blocks of Qwen3-4B in BF16 have exactly the rounding error of
+Transformers' eager blocks
+([CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24)). ROCm is
+unmeasured.
 
 The production Muse path does not advertise flash attention. Burn 0.21's
 ordinary `metal` feature does not enable its attention autotuner, and the
