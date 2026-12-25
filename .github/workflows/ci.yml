@@ -161,7 +161,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
-      # The `cpu` modules of backend_parity and the three tiny-golden suites,
+      # The `cpu` modules of backend_parity and of three tiny-golden suites,
       # and the router's CubeCL CPU lib tests.
       CPU_TESTS: >-
         --no-default-features --features std,flex,cpu

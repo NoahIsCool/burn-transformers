@@ -1,11 +1,11 @@
-//! DeepSeek-V2 configuration defaults, sparse routing constraints, and checked dimension boundaries.
+//! DeepSeek configuration defaults, sparse routing constraints, and checked dimension boundaries.
 
 use serde_json::{Value, json};
 
 use super::{model::rope_and_softmax_scale, *};
 use crate::{
     models::config::{ConfigLoadError, RopeType, yarn_mscale},
-    position::{RopeConfig, RotaryFrequencies, YarnConfig},
+    position::{RopeConfig, RopeScaling, RotaryFrequencies, YarnConfig},
 };
 
 /// The default V2-Lite dimensions, expert counts, direct queries, and YaRN policy validate together.
@@ -49,17 +49,11 @@ fn routing_groups_must_offer_enough_experts() {
     assert!(config.validate().is_err());
 }
 
-/// Zero query rank, an invalid dense-prefix schedule, and infinite routing scale are rejected.
+/// Zero query rank and an infinite routing scale are rejected.
 #[test]
-fn invalid_lora_schedule_and_router_scalars_fail_validation() {
+fn invalid_lora_rank_and_router_scalars_fail_validation() {
     let config = DeepseekV2Config {
         q_lora_rank: Some(0),
-        ..DeepseekV2Config::default()
-    };
-    assert!(config.validate().is_err());
-
-    let config = DeepseekV2Config {
-        first_k_dense_replace: DeepseekV2Config::default().num_hidden_layers,
         ..DeepseekV2Config::default()
     };
     assert!(config.validate().is_err());
@@ -102,11 +96,11 @@ fn each_topology_rule_names_its_field_and_reason() {
     let cases: Vec<(DeepseekV2Config, &str, &str)> = vec![
         (
             DeepseekV2Config {
-                model_type: "deepseek_v3".into(),
+                model_type: "deepseek_v4".into(),
                 ..base()
             },
             "model_type",
-            "expected one of [\"deepseek_v2\"], found \"deepseek_v3\"",
+            "expected one of [\"deepseek_v2\", \"deepseek_v3\"], found \"deepseek_v4\"",
         ),
         (
             DeepseekV2Config {
@@ -135,18 +129,42 @@ fn each_topology_rule_names_its_field_and_reason() {
         (
             DeepseekV2Config {
                 use_mla: false,
-                num_key_value_heads: 3,
                 ..base()
             },
-            "num_attention_heads",
-            "must be divisible by num_key_value_heads",
+            "use_mla",
+            "must be true, because only latent attention is built",
         ),
         (
             DeepseekV2Config {
-                ep_size: 0,
+                ep_size: 2,
                 ..base()
             },
             "ep_size",
+            "must be 1, because one process evaluates all experts",
+        ),
+        (
+            DeepseekV2Config {
+                n_routed_experts: 0,
+                ..base()
+            },
+            "n_routed_experts",
+            "must be nonzero, because the layers from `first_k_dense_replace` on have experts; \
+             a model without experts states at least `num_hidden_layers` there",
+        ),
+        (
+            DeepseekV2Config {
+                n_shared_experts: 0,
+                ..base()
+            },
+            "n_shared_experts",
+            "must be nonzero",
+        ),
+        (
+            DeepseekV2Config {
+                num_experts_per_tok: 0,
+                ..base()
+            },
+            "num_experts_per_tok",
             "must be nonzero",
         ),
         (
@@ -175,19 +193,11 @@ fn each_topology_rule_names_its_field_and_reason() {
         ),
         (
             DeepseekV2Config {
-                moe_layer_freq: 64,
-                ..base()
-            },
-            "moe_layer_freq",
-            "schedule does not contain an MoE layer",
-        ),
-        (
-            DeepseekV2Config {
                 hidden_act: "gelu".into(),
                 ..base()
             },
             "hidden_act",
-            "released DeepSeek-V2 blocks require SiLU/SwiGLU",
+            "released DeepSeek blocks require SiLU/SwiGLU",
         ),
         (
             DeepseekV2Config {
@@ -196,6 +206,14 @@ fn each_topology_rule_names_its_field_and_reason() {
             },
             "attention_dropout",
             "must be finite and in [0, 1]",
+        ),
+        (
+            DeepseekV2Config {
+                attention_dropout: 0.5,
+                ..base()
+            },
+            "attention_dropout",
+            "must be 0, because attention is evaluated without dropout",
         ),
         (
             DeepseekV2Config {
@@ -253,22 +271,440 @@ fn each_topology_rule_names_its_field_and_reason() {
             "eos_token_id",
             "contains an ID outside the vocabulary",
         ),
+        (
+            DeepseekV2Config {
+                num_nextn_predict_layers: 1 << 20,
+                ..base()
+            },
+            "num_nextn_predict_layers",
+            "1048603 exceeds the supported maximum of 262144 layers",
+        ),
+        (
+            DeepseekV2Config {
+                scoring_func: DeepseekScoringFunction::Sigmoid,
+                topk_method: DeepseekTopKMethod::NoAuxTc,
+                n_group: Some(64),
+                topk_group: Some(8),
+                ..base()
+            },
+            "n_group",
+            "leaves one expert per group, but `noaux_tc` ranks a group by its two best scores",
+        ),
     ];
     for (config, field, reason) in cases {
         assert_eq!(rejection(&config), (field, reason.to_owned()));
     }
 }
 
-/// Grouped-query attention without MLA validates when heads divide evenly.
+/// The V3 preset with long positions and one RoPE mapping.
+fn v3_with_rope(rope: RopeParameters) -> DeepseekV2Config {
+    DeepseekV2Config {
+        max_position_embeddings: 163_840,
+        rope_scaling: Some(rope),
+        ..DeepseekV2Config::deepseek_v3()
+    }
+}
+
+/// The `YaRN` mapping of the published V3 files, apart from the bounds, which keep their defaults.
+fn v3_yarn() -> RopeParameters {
+    RopeParameters {
+        rope_type: RopeType::Yarn,
+        factor: Some(40.0),
+        original_max_position_embeddings: Some(4096),
+        mscale: Some(1.0),
+        mscale_all_dim: Some(1.0),
+        ..RopeParameters::default()
+    }
+}
+
+/// A valid mapping of each RoPE type that DeepSeek's code does not know.
+fn unknown_to_deepseek() -> [RopeParameters; 3] {
+    [
+        RopeParameters {
+            rope_type: RopeType::Llama3,
+            factor: Some(8.0),
+            low_freq_factor: Some(1.0),
+            high_freq_factor: Some(4.0),
+            original_max_position_embeddings: Some(4096),
+            ..RopeParameters::default()
+        },
+        RopeParameters {
+            rope_type: RopeType::LongRope,
+            short_factor: Some(vec![1.0; 32]),
+            long_factor: Some(vec![2.0; 32]),
+            original_max_position_embeddings: Some(4096),
+            ..RopeParameters::default()
+        },
+        RopeParameters {
+            rope_type: RopeType::Proportional,
+            ..RopeParameters::default()
+        },
+    ]
+}
+
+/// Settings that the two V3 references read differently, or that one of them cannot run.
+///
+/// Each entry changes the V3 preset in one place and names the field and the
+/// reason of its refusal.
+fn refused_for_v3() -> Vec<(DeepseekV2Config, &'static str, String)> {
+    let base = DeepseekV2Config::deepseek_v3;
+    let mut cases = vec![
+        (
+            DeepseekV2Config {
+                num_key_value_heads: 64,
+                ..base()
+            },
+            "num_key_value_heads",
+            "must equal num_attention_heads, because latent attention expands to all heads".into(),
+        ),
+        (
+            DeepseekV2Config {
+                moe_layer_freq: 2,
+                ..base()
+            },
+            "moe_layer_freq",
+            "must be 1, because every layer behind the dense prefix has experts".into(),
+        ),
+        (
+            // No multiple of 64 is a layer of this model. Its experts would go
+            // unnoticed if this cadence counted as "no layer has experts".
+            DeepseekV2Config {
+                moe_layer_freq: 64,
+                ..base()
+            },
+            "moe_layer_freq",
+            "must be 1, because every layer behind the dense prefix has experts".into(),
+        ),
+        (
+            DeepseekV2Config {
+                rope_interleave: false,
+                ..base()
+            },
+            "rope_interleave",
+            "must be true, because DeepSeek's code always turns neighbouring channels together \
+             and Transformers would not"
+                .into(),
+        ),
+        (
+            DeepseekV2Config {
+                num_experts_per_tok: 1,
+                ..base()
+            },
+            "num_experts_per_tok",
+            "is 1 while `norm_topk_prob` is true: DeepSeek's code leaves the weight of a single \
+             expert as it is, and Transformers divides it by itself; both read \
+             `norm_topk_prob: false` alike"
+                .into(),
+        ),
+        (
+            v3_with_rope(RopeParameters {
+                mscale: None,
+                ..v3_yarn()
+            }),
+            "rope_scaling",
+            "DeepSeek's code and Transformers read this `mscale` and `mscale_all_dim` \
+             differently, unless both are stated and nonzero"
+                .into(),
+        ),
+        (
+            v3_with_rope(RopeParameters {
+                attention_factor: Some(2.0),
+                ..v3_yarn()
+            }),
+            "rope_scaling",
+            "`attention_factor` differs from the amplitude that DeepSeek's code computes from \
+             `mscale` and `mscale_all_dim`"
+                .into(),
+        ),
+        (
+            v3_with_rope(RopeParameters {
+                truncate: Some(false),
+                ..v3_yarn()
+            }),
+            "rope_scaling",
+            "`truncate` must not be false, because DeepSeek's code always rounds the range in \
+             which YaRN blends its frequencies"
+                .into(),
+        ),
+    ];
+    for rope in unknown_to_deepseek() {
+        let reason = format!(
+            "the type `{}` is unknown to DeepSeek's code, which runs only `linear`, `dynamic`, \
+             and `yarn`",
+            rope.rope_type.as_str()
+        );
+        cases.push((v3_with_rope(rope), "rope_scaling", reason));
+    }
+    cases
+}
+
+/// Every rule of `deepseek_v3` reports its field and reason under the file's own type.
+///
+/// A `deepseek_v2` file with V3's scores and selection method runs as V3, so it
+/// is held to the same rules. The two keys that make it one are free in V2.
 #[test]
-fn non_latent_attention_requires_only_divisible_heads() {
+fn each_rule_of_deepseek_v3_names_its_field_and_reason() {
+    DeepseekV2Config::deepseek_v3().validate().unwrap();
+    v3_with_rope(v3_yarn()).validate().unwrap();
+    for (config, field, reason) in refused_for_v3() {
+        for model_type in ["deepseek_v3", "deepseek_v2"] {
+            let config = DeepseekV2Config {
+                model_type: model_type.into(),
+                ..config.clone()
+            };
+            let error = config.validate().expect_err(field);
+            assert_eq!(
+                (error.architecture, error.field, error.reason.as_str()),
+                (model_type, field, reason.as_str())
+            );
+        }
+    }
+    for (config, field, reason) in [
+        (
+            DeepseekV2Config {
+                scoring_func: DeepseekScoringFunction::Softmax,
+                ..DeepseekV2Config::deepseek_v3()
+            },
+            "scoring_func",
+            "must be `sigmoid`",
+        ),
+        (
+            DeepseekV2Config {
+                topk_method: DeepseekTopKMethod::Greedy,
+                ..DeepseekV2Config::deepseek_v3()
+            },
+            "topk_method",
+            "must be `noaux_tc`",
+        ),
+    ] {
+        let error = config.validate().expect_err(field);
+        assert_eq!(
+            (error.architecture, error.field, error.reason.as_str()),
+            ("deepseek_v3", field, reason)
+        );
+    }
+}
+
+/// Settings that both V3 references read alike are accepted.
+#[test]
+fn settings_that_both_v3_references_read_alike_are_accepted() {
+    let base = DeepseekV2Config::deepseek_v3;
+    for (case, config) in [
+        (
+            "one expert per token with its own score as weight",
+            DeepseekV2Config {
+                num_experts_per_tok: 1,
+                norm_topk_prob: false,
+                ..base()
+            },
+        ),
+        (
+            "linear RoPE",
+            v3_with_rope(RopeParameters {
+                rope_type: RopeType::Linear,
+                factor: Some(4.0),
+                ..RopeParameters::default()
+            }),
+        ),
+        (
+            "dynamic RoPE",
+            v3_with_rope(RopeParameters {
+                rope_type: RopeType::Dynamic,
+                factor: Some(4.0),
+                ..RopeParameters::default()
+            }),
+        ),
+        (
+            "a base inside the mapping",
+            v3_with_rope(RopeParameters {
+                rope_theta: Some(50_000.0),
+                ..v3_yarn()
+            }),
+        ),
+        (
+            "YaRN that rounds its range, as by default",
+            v3_with_rope(RopeParameters {
+                truncate: Some(true),
+                ..v3_yarn()
+            }),
+        ),
+    ] {
+        config
+            .validate()
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+    }
+}
+
+/// A plain `deepseek_v2` file keeps the settings that only the V3 references read differently.
+///
+/// The code of DeepSeek-V2 and the V2 class of Transformers never read
+/// `rope_interleave`, and with softmax scores nothing here runs as V3.
+#[test]
+fn the_rules_of_v3_do_not_bind_a_v2_file() {
+    for (v3, field, _) in refused_for_v3() {
+        let config = DeepseekV2Config {
+            num_key_value_heads: v3.num_key_value_heads,
+            moe_layer_freq: v3.moe_layer_freq,
+            rope_interleave: v3.rope_interleave,
+            num_experts_per_tok: v3.num_experts_per_tok,
+            norm_topk_prob: v3.norm_topk_prob,
+            rope_scaling: v3.rope_scaling.filter(|rope| {
+                // The strict reader refuses this key beside `mscale` in every file.
+                rope.attention_factor.is_none()
+            }),
+            ..DeepseekV2Config::default()
+        };
+        config
+            .validate()
+            .unwrap_or_else(|error| panic!("{field}: {error}"));
+    }
+}
+
+/// `YaRN` settings are refused exactly where the two references disagree about the amplitude.
+///
+/// Both formulas are written out here. DeepSeek's code always divides and has
+/// the defaults 1 and 0. Transformers 5.2.0 takes a stated `attention_factor`.
+/// Without one it divides if both numbers are stated and nonzero, and otherwise
+/// uses the amplitude of `mscale = 1`. Whatever is accepted gives the graph the
+/// amplitude that both compute.
+#[test]
+fn yarn_magnitudes_are_accepted_where_both_references_agree() {
+    let magnitude = |scale: f64| 1.0 + 0.1 * scale * 40.0_f64.ln();
+    let stated = [
+        None,
+        Some(0.0),
+        Some(0.5),
+        Some(0.707),
+        Some(1.0),
+        Some(2.0),
+    ];
+    let mut accepted = 0;
+    let mut accepted_with_factor = 0;
+    for mscale in stated {
+        for mscale_all_dim in stated {
+            let deepseek =
+                magnitude(mscale.unwrap_or(1.0)) / magnitude(mscale_all_dim.unwrap_or(0.0));
+            let derived = match (mscale, mscale_all_dim) {
+                (Some(s), Some(a)) if s != 0.0 && a != 0.0 => magnitude(s) / magnitude(a),
+                _ => magnitude(1.0),
+            };
+            for attention_factor in [
+                None,
+                Some(1.0),
+                Some(magnitude(1.0)),
+                Some(f64::from(magnitude(1.0) as f32)),
+                Some(deepseek),
+                Some(deepseek * (1.0 + 1e-6)),
+            ] {
+                let transformers = attention_factor.unwrap_or(derived);
+                // Between the rounding of F32, 6e-8, and the smallest wrong value, 1e-6.
+                let agree = (deepseek - transformers).abs() < 2e-7 * deepseek;
+                let config = v3_with_rope(RopeParameters {
+                    mscale,
+                    mscale_all_dim,
+                    attention_factor,
+                    ..v3_yarn()
+                });
+                let case = format!("{mscale:?} {mscale_all_dim:?} {attention_factor:?}");
+                assert_eq!(config.validate().is_ok(), agree, "{case}");
+                if agree {
+                    let (rope, _) = rope_and_softmax_scale(&config).expect(&case);
+                    let amplitude = RotaryFrequencies::new(rope, 1).unwrap().amplitude();
+                    assert!(
+                        (amplitude - deepseek).abs() < 2e-7 * deepseek,
+                        "{case}: {amplitude} instead of {deepseek}"
+                    );
+                    if attention_factor.is_some() {
+                        accepted_with_factor += 1;
+                    } else {
+                        accepted += 1;
+                    }
+                }
+            }
+        }
+    }
+    // Sixteen pairs of stated numbers, and four ways to say 1 and 0.
+    assert_eq!(accepted, 20);
+    // DeepSeek's own amplitude is accepted beside every one of the 36 pairs.
+    assert!(accepted_with_factor >= 36, "{accepted_with_factor}");
+}
+
+/// A stack without expert layers validates, and its expert settings are not looked at.
+///
+/// The settings are impossible on purpose: no experts, a zero count per token,
+/// groups that nothing divides, two processes, and an infinite scale.
+#[test]
+fn a_stack_without_experts_ignores_their_settings() {
+    for base in [DeepseekV2Config::default(), DeepseekV2Config::deepseek_v3()] {
+        for behind in [0, 1, 1000] {
+            let config = DeepseekV2Config {
+                first_k_dense_replace: base.num_hidden_layers + behind,
+                n_routed_experts: 0,
+                n_shared_experts: 0,
+                num_experts_per_tok: 0,
+                moe_intermediate_size: 0,
+                moe_layer_freq: 0,
+                n_group: Some(7),
+                topk_group: None,
+                ep_size: 2,
+                routed_scaling_factor: f64::INFINITY,
+                aux_loss_alpha: -1.0,
+                ..base.clone()
+            };
+            config
+                .validate()
+                .unwrap_or_else(|error| panic!("{} + {behind}: {error}", base.model_type));
+            assert!(!config.has_experts());
+            assert!((0..config.num_hidden_layers).all(|layer| !config.is_moe_layer(layer)));
+            let huge = DeepseekV2Config {
+                n_routed_experts: usize::MAX,
+                n_shared_experts: usize::MAX,
+                moe_intermediate_size: usize::MAX,
+                ..config
+            };
+            huge.validate().expect("no tensor belongs to these experts");
+        }
+    }
+    // One layer behind the prefix has experts again, so they must be possible.
+    let base = DeepseekV2Config::deepseek_v3();
     let config = DeepseekV2Config {
-        use_mla: false,
-        kv_lora_rank: 0,
-        num_key_value_heads: 4,
+        first_k_dense_replace: base.num_hidden_layers - 1,
+        n_routed_experts: 0,
+        ..base
+    };
+    assert!(config.has_experts());
+    assert_eq!(config.validate().unwrap_err().field, "n_routed_experts");
+}
+
+/// A cadence of DeepSeek-V2 that no layer meets gives a dense stack too.
+#[test]
+fn a_cadence_without_a_match_gives_a_dense_stack() {
+    let config = DeepseekV2Config {
+        moe_layer_freq: 64,
+        n_routed_experts: 0,
         ..DeepseekV2Config::default()
     };
-    config.validate().expect("16 query heads share 4 KV heads");
+    config.validate().unwrap();
+    assert!(!config.has_experts());
+}
+
+/// The attention rules of V3 also hold for a V3 file without experts.
+///
+/// The type alone decides there. A `deepseek_v2` file is only taken for V3 by
+/// the way it chooses experts, which a dense stack never does.
+#[test]
+fn a_dense_v3_file_keeps_the_rules_of_its_attention() {
+    let v3 = DeepseekV2Config {
+        first_k_dense_replace: 61,
+        rope_interleave: false,
+        ..DeepseekV2Config::deepseek_v3()
+    };
+    assert_eq!(v3.validate().unwrap_err().field, "rope_interleave");
+    let v2 = DeepseekV2Config {
+        model_type: "deepseek_v2".into(),
+        ..v3
+    };
+    v2.validate().unwrap();
 }
 
 /// Sparse layers start at the dense prefix and follow the MoE cadence.
@@ -491,6 +927,35 @@ fn contradicting_rope_bases_fail_validation() {
     for value in ["1000000", "500000"] {
         assert!(error.reason.contains(value), "{}", error.reason);
     }
+}
+
+/// The published files of DeepSeek-V3, V3.1, and Moonlight give the RoPE that they describe.
+///
+/// V3 has `YaRN` with both magnitudes 1: the rotary tables keep their
+/// amplitude, and the softmax scale grows by `m(40, 1)^2`. Moonlight has no
+/// scaling and the base 50,000.
+#[test]
+fn published_v3_files_give_their_rope() {
+    let v3 = include_str!("../../tests/fixtures/deepseek_v3.json");
+    let yarn = YarnConfig::new(40.0, 4096)
+        .and_then(|yarn| yarn.with_betas(32.0, 1.0))
+        .and_then(|yarn| yarn.with_attention_factor(1.0))
+        .unwrap();
+    let plain = 192.0_f64.sqrt().recip();
+    let expected = (
+        RopeConfig::new(64, 64, 10_000.0, yarn.into()).unwrap(),
+        plain * yarn_mscale(40.0, 1.0).powi(2),
+    );
+    let config = DeepseekV2Config::from_json_str(v3).unwrap();
+    assert_eq!(rope_and_softmax_scale(&config).unwrap(), expected);
+
+    let moonlight = include_str!("../../tests/fixtures/moonlight_16b_a3b.json");
+    let config = DeepseekV2Config::from_json_str(moonlight).unwrap();
+    let expected = (
+        RopeConfig::new(64, 64, 50_000.0, RopeScaling::None).unwrap(),
+        plain,
+    );
+    assert_eq!(rope_and_softmax_scale(&config).unwrap(), expected);
 }
 
 /// The released V2-Lite file, its Transformers 5.x re-save, and the preset give one RoPE.

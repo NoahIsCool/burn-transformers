@@ -219,7 +219,7 @@ checkpoint column above uses them. They make no checkpoint claim.
 | [Clamped SwiGLU experts](#innovation-clamped-swiglu) | gpt-oss tiny golden; `gpt_oss_clamped_experts_match_the_family` | gpt-oss; custom specs (`FeedForwardSpec::ClampedSwiGlu`, `FeedForwardSpec::ClampedMixtureOfExperts`) |
 | [Chunked-local connectivity](#innovation-sliding-attention) | Scalar mask oracle, property tests, fuzzing | Custom specs and shared attention |
 | [Differential attention](#innovation-differential-attention) | Transformers DiffLlama | Custom specs and shared attention |
-| [Sigmoid, group-limited, and correction-biased routing](#innovation-router-policies) | Transformers Mixtral, Qwen3-MoE, DeepSeek-V2/V3, and gpt-oss routing goldens | DeepSeek-V2 (`noaux_tc`, `group_limited_greedy`); custom specs |
+| [Sigmoid, group-limited, and correction-biased routing](#innovation-router-policies) | Transformers Mixtral, Qwen3-MoE, DeepSeek-V2/V3, and gpt-oss routing goldens; DeepSeek-V3 and Moonlight tiny goldens | DeepSeek (`noaux_tc`, `group_limited_greedy`); custom specs |
 | [Mamba-2 in modular specs](#innovation-mamba2) | Bit-exact against the shared kernel; stateless versus cached and padded rows | Custom causal stacks and seq2seq decoders |
 
 ## Mathematical and technical descriptions
@@ -1149,12 +1149,17 @@ loss. Lightning sets both group counts to one. Its group-pruning stage is
 therefore the identity, not a one-class one-hot operation: every expert remains
 eligible before the final top-six selection.
 
-DeepSeek-V3-style routing uses the same mechanism (`scoring_func: sigmoid`,
-`topk_method: noaux_tc`) and is executable through the DeepSeek family and the
-shared router, validated on tiny Transformers goldens only.
+DeepSeek-V3 and Moonlight use the same mechanism (`scoring_func: sigmoid`,
+`topk_method: noaux_tc`) and run in the DeepSeek family. V3 first ranks eight
+groups of experts by the sum of their two best corrected scores and keeps four.
+Experts of the other groups score minus infinity, as in DeepSeek's
+`modeling_deepseek.py`. With a score of zero, which Transformers 5.2 gives them,
+they would beat an eligible expert whose corrected score is negative. DeepSeek-V3
+and Moonlight are validated on tiny Transformers goldens only.
 
 **Implementation:** the shared router in [`moe/router.rs`](src/moe/router.rs),
-configured by [`NemotronHMoe`](src/models/nemotron_h/model.rs).
+configured by [`NemotronHMoe`](src/models/nemotron_h/model.rs) and
+[`DeepseekV2Moe`](src/models/deepseek_v2/model/moe.rs).
 **Reference:** [NVIDIA's Lightning recipe](https://docs.nvidia.com/nemotron/nightly/nemotron/lightning35/pretrain.html).
 
 <a id="innovation-router-aux-loss"></a>
@@ -1504,11 +1509,11 @@ commit, and a subsequent rollback remain usable.
 Speculation tentatively advances both the target and draft states. A transaction
 records a mark, stages appends, and then either `commit_prefix(a)` to publish
 only the accepted prefix or `rollback()` to restore the committed logical state.
-DeepSeek-V2's decode state implements this as the `cache::TransactionalCache`
+DeepSeek's decode state implements this as the `cache::TransactionalCache`
 trait, with one uniform accepted prefix. Qwen3.5 and Nemotron-H expose inherent
 `mark`, `commit_prefixes(mark, target, mtp)`, and `rollback` instead, because
 their MTP bank commits a prefix of its own; generic code bounded on the trait
-reaches only DeepSeek-V2. The other families' decode states have no
+reaches only DeepSeek. The other families' decode states have no
 transactions and roll back with `truncate`.
 Rollback leaves committed cache tensors unchanged and discards staging metadata;
 rejected staging bytes may remain allocated but are no longer addressable. Qwen

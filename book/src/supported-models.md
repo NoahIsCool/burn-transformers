@@ -27,7 +27,7 @@ Both were qualified on an Apple M3 Max at fixed revisions listed in
 | Other Qwen3.5 and Qwen3.8 checkpoints, except mixture-of-experts ones | `qwen3_5` (with `qwen3_5_text` inside `text_config`) |
 | Qwen3-MoE | `qwen3_moe` |
 | gpt-oss | `gpt_oss` |
-| DeepSeek-V2 | `deepseek_v2` |
+| DeepSeek-V2, DeepSeek-V3, Moonlight | `deepseek_v2`, `deepseek_v3` |
 | Nemotron-H | `nemotron_h` |
 | Muse Glimmer (text) | `muse_glimmer` (with `muse_glimmer_text` inside `text_config`) |
 | Other T5 checkpoints | `t5` |
@@ -43,6 +43,10 @@ recorded comparison with the original implementation on real weights. The
 says which applies to each checkpoint and links the evidence. On
 [NVIDIA GPUs](./building-blocks/backends.md#nvidia-gpus) there are first recorded runs
 but no supported checkpoint. Nothing has run on AMD GPUs.
+
+DeepSeek-V3 and Moonlight have run only as tiny models. The published files of
+DeepSeek-V3, V3.1, and R1 store their weights in FP8, which the loader does not read yet.
+Moonlight comes without a `tokenizer.json`, so you pass token IDs instead of text.
 
 If a result matters, compare a few logits with the original implementation first.
 

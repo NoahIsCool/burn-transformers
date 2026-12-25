@@ -56,7 +56,7 @@ capture it before, so the amount added differs. With `NormPlacement::Post` the b
 normalizes the whole sum instead.
 
 Expert blocks of Qwen3-MoE and gpt-oss add `router_logits()` and `router_weights()`,
-and those of DeepSeek-V2 add `router_logits()`, `routed_output()`, and
+and those of DeepSeek add `router_logits()`, `routed_output()`, and
 `shared_output()`. The last two add up to `mlp_output()`. Nemotron-H and models built from
 a spec have none of these; they return [routing data](./specs.md#expert-layers) with the
 output instead. Latent attention adds `kv_latent()`, and also `query_latent()` if it

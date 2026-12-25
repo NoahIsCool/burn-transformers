@@ -18,6 +18,7 @@ pub(crate) fn tiny_config() -> DeepseekV2Config {
         intermediate_size: 12,
         moe_intermediate_size: 6,
         num_hidden_layers: 2,
+        num_nextn_predict_layers: 0,
         num_attention_heads: 2,
         num_key_value_heads: 2,
         n_shared_experts: 2,
@@ -48,6 +49,7 @@ pub(crate) fn tiny_config() -> DeepseekV2Config {
         tie_word_embeddings: false,
         rope_theta: Some(10_000.0),
         rope_scaling: None,
+        rope_interleave: true,
         attention_bias: false,
         attention_dropout: 0.0,
         use_mla: true,
@@ -160,6 +162,7 @@ pub(crate) fn reference_model<B: Backend>(
 /// equals `factor`, so the DeepSeek and Hugging Face factor conventions agree.
 pub(crate) fn reference_v3_config() -> DeepseekV2Config {
     DeepseekV2Config {
+        model_type: "deepseek_v3".into(),
         n_shared_experts: 1,
         n_routed_experts: 8,
         routed_scaling_factor: 2.5,

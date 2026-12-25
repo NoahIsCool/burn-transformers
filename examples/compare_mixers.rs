@@ -98,6 +98,7 @@ fn mixers() -> Vec<(&'static str, MixerSpec)> {
                 position: rope(16),
                 score_scale: ScoreScale::Auto,
                 connectivity: AttentionConnectivity::Global,
+                latent_norm_epsilon: None,
             }),
         ),
         (

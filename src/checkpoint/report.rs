@@ -229,6 +229,10 @@ pub struct LoadReport {
     pub missing: Vec<String>,
     /// Checkpoint tensors not consumed or allowlisted.
     pub unexpected: Vec<String>,
+    /// What the model's family adds to a failed strict validation, such as the
+    /// setting that explains the unexpected tensors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
     /// Pre-allocation memory estimate, when planning reached that stage.
     pub memory: Option<MemoryEstimate>,
     /// Origin of the weights if they were imported from GGUF.

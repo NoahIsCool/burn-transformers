@@ -1212,6 +1212,7 @@ fn automatic_loads_preserve_family_config_error_context() {
     let root = tempfile::tempdir().expect("temporary model root");
     for (model_type, family) in [
         ("deepseek_v2", "deepseek_v2"),
+        ("deepseek_v3", "deepseek_v3"),
         ("muse_glimmer_text", "muse_glimmer"),
         ("nemotron_h", "nemotron_h"),
         ("qwen3_5_text", "qwen3_5"),

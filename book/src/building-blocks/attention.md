@@ -83,7 +83,7 @@ fn readable<B: Backend>(
 | Llama (also Mistral, Qwen2, Qwen3, SmolLM3, OLMo 2), Gemma | Always |
 | gpt-oss | After `with_attention_precision` on the model |
 | Qwen3.5, Qwen3-MoE, Nemotron-H, T5 | After setting `precision_mode` on each attention layer |
-| DeepSeek-V2 | Always |
+| DeepSeek-V2 and V3 | Always |
 | GPT-2, GPT-NeoX | Always, unless you switch them to `BackendDefault` |
 | Muse Glimmer | Never |
 

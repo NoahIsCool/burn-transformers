@@ -1,4 +1,8 @@
-//! DeepSeek-V2 and models with its latent attention and experts.
+//! DeepSeek-V2, DeepSeek-V3, and models with their latent attention and experts.
+//!
+//! The format does not say which generation a file belongs to. What tells
+//! them apart is the router: only DeepSeek-V3 scores experts with a sigmoid
+//! and corrects the scores with a stored bias.
 //!
 //! The converter writes latent attention as attention with one key and value
 //! head of the latent width, so `attention.key_length` and `value_length` then
@@ -8,9 +12,13 @@
 //!
 //! Of `YaRN`'s two magnitude parameters the converter stores only
 //! `mscale_all_dim`. Like llama.cpp, the import takes `mscale` to be equal,
-//! as it is in every released model.
+//! as it is in every released model. Only for a stored zero this is not what
+//! llama.cpp does, so such a file is refused.
+//!
+//! The router's settings and those of the experts are read if some block has
+//! experts. Without any, the two generations are the same model.
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::{
     Architecture, Configured, Fields, Pieces, Rule, Stored,
@@ -115,6 +123,18 @@ const SHARED_EXPERTS: &[Rule] = &[
     ),
 ];
 
+/// Why a file with `YaRN` and a magnitude of zero cannot be imported.
+///
+/// With the factor `f`, DeepSeek's code scales the rotary tables by
+/// `m(mscale) / m(mscale_all_dim)` and the softmax by `m(mscale_all_dim)^2`,
+/// where `m(s) = 1 + 0.1 s ln f`. For a zero it scales the tables alone, by a
+/// `mscale` that the file does not hold. llama.cpp scales the tables by `m(1)`
+/// and also the softmax by `m(1)^2` (`get_yarn_attn_factor` in
+/// `llama-model.cpp`, and `deepseek2.cpp`).
+const NO_MAGNITUDE: &str = "a magnitude of 0 does not tell the original model: the converter drops \
+    `mscale`, on which it depends, and llama.cpp scales the rotary tables and the softmax, which \
+    no original code does";
+
 /// Translates the metadata.
 fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
     /// Width of a value head.
@@ -154,6 +174,9 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         Some("yarn") => {
             // The file holds a tenth of the original setting in F32.
             let magnitude = fields.number(MAGNITUDE)? * 10.0;
+            if magnitude == 0.0 {
+                return Err(fields.invalid(MAGNITUDE, NO_MAGNITUDE));
+            }
             let magnitude = json!(shortest_decimal(magnitude as f32));
             rope.insert("mscale".into(), magnitude.clone());
             rope.insert("mscale_all_dim".into(), magnitude);
@@ -164,6 +187,78 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         _ => fields.only_number(MAGNITUDE, 0.0, "a magnitude for linearly scaled positions")?,
     }
 
+    let dense_blocks = fields
+        .optional_count("leading_dense_block_count")?
+        .unwrap_or(0);
+    let mixture = if dense_blocks < decoder.layers {
+        mixture(fields, &decoder, dense_blocks)?
+    } else {
+        without_experts(fields)
+    };
+
+    fields.assume("hidden_act");
+    let query_rank = fields.optional_count("attention.q_lora_rank")?;
+    let mut config = decoder.config(mixture.family);
+    config.extend(object(json!({
+        "intermediate_size": decoder.feed_forward(fields)?,
+        "num_key_value_heads": decoder.heads,
+        "use_mla": true,
+        "q_lora_rank": query_rank.filter(|&rank| rank > 0),
+        "kv_lora_rank": fields.count("attention.kv_lora_rank")?,
+        "qk_nope_head_dim": unrotated,
+        "qk_rope_head_dim": rotary,
+        "v_head_dim": value_width,
+        "attention_bias": fields.has("blk.0.attn_output.bias"),
+        "hidden_act": "silu",
+        "rms_norm_eps": fields.number("attention.layer_norm_rms_epsilon")?,
+        "rope_parameters": rope,
+        "first_k_dense_replace": dense_blocks,
+        "n_routed_experts": mixture.experts,
+    })));
+    config.extend(mixture.settings);
+    let mut geometry = decoder.geometry(key_value_heads);
+    geometry.value_width = value_width;
+    geometry.unrotated_width = unrotated;
+    geometry.experts = mixture.experts;
+    Ok(Configured { config, geometry })
+}
+
+/// What a file says about its experts.
+struct Mixture {
+    /// Generation that has this router, as `model_type`.
+    family: &'static str,
+    /// Routed experts of a block.
+    experts: u64,
+    /// The other settings of the original configuration.
+    settings: Map<String, Value>,
+}
+
+/// Skips the entries about experts in a file whose blocks are all dense.
+///
+/// The converter also writes most of them for a model without experts.
+fn without_experts(fields: &mut Fields<'_>) -> Mixture {
+    for key in [
+        "expert_count",
+        "expert_used_count",
+        "expert_shared_count",
+        "expert_feed_forward_length",
+        "expert_group_count",
+        "expert_group_used_count",
+        "expert_gating_func",
+        "expert_weights_norm",
+        "expert_weights_scale",
+    ] {
+        fields.without_effect(key);
+    }
+    Mixture {
+        family: "deepseek_v2",
+        experts: 0,
+        settings: Map::new(),
+    }
+}
+
+/// Translates the entries about experts, which follow `dense_blocks` dense blocks.
+fn mixture(fields: &mut Fields<'_>, decoder: &Decoder, dense_blocks: u64) -> Result<Mixture> {
     let experts = experts(fields)?;
     let used = fields.count("expert_used_count")?;
     let expert_width = fields.uniform_count("expert_feed_forward_length", decoder.blocks())?;
@@ -185,18 +280,15 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         .unwrap_or(false);
     let scale = expert_scale(fields)?;
     let scale = fields.or_assume("routed_scaling_factor", scale, 1.0);
-    let dense_blocks = fields
-        .optional_count("leading_dense_block_count")?
-        .unwrap_or(0);
     let biased = fields.has(&format!("blk.{dense_blocks}.exp_probs_b.bias"));
-    let (scoring, selection) = match (gating, biased) {
-        (Gating::Sigmoid, true) => ("sigmoid", "noaux_tc"),
+    let (family, scoring, selection) = match (gating, biased) {
+        (Gating::Sigmoid, true) => ("deepseek_v3", "sigmoid", "noaux_tc"),
         (Gating::Softmax, false) if groups > 1 => {
             // The original code can also ignore the groups that it states.
             fields.assume("topk_method");
-            ("softmax", "group_limited_greedy")
+            ("deepseek_v2", "softmax", "group_limited_greedy")
         }
-        (Gating::Softmax, false) => ("softmax", "greedy"),
+        (Gating::Softmax, false) => ("deepseek_v2", "softmax", "greedy"),
         (Gating::Sigmoid, false) => {
             return Err(fields.unsupported("sigmoid router scores without a selection bias"));
         }
@@ -211,26 +303,9 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         )));
     }
 
-    fields.assume("hidden_act");
-    let query_rank = fields.optional_count("attention.q_lora_rank")?;
-    let mut config = decoder.config("deepseek_v2");
-    config.extend(object(json!({
-        "intermediate_size": decoder.feed_forward(fields)?,
-        "num_key_value_heads": decoder.heads,
-        "use_mla": true,
-        "q_lora_rank": query_rank.filter(|&rank| rank > 0),
-        "kv_lora_rank": fields.count("attention.kv_lora_rank")?,
-        "qk_nope_head_dim": unrotated,
-        "qk_rope_head_dim": rotary,
-        "v_head_dim": value_width,
-        "attention_bias": fields.has("blk.0.attn_output.bias"),
-        "hidden_act": "silu",
-        "rms_norm_eps": fields.number("attention.layer_norm_rms_epsilon")?,
-        "rope_parameters": rope,
-        "first_k_dense_replace": dense_blocks,
+    let settings = object(json!({
         "moe_layer_freq": 1,
         "moe_intermediate_size": fields.required("expert_feed_forward_length", expert_width)?,
-        "n_routed_experts": experts,
         "n_shared_experts": fields.count("expert_shared_count")?,
         "num_experts_per_tok": used,
         "n_group": groups.max(1),
@@ -239,12 +314,12 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         "topk_method": selection,
         "norm_topk_prob": normalized,
         "routed_scaling_factor": scale,
-    })));
-    let mut geometry = decoder.geometry(key_value_heads);
-    geometry.value_width = value_width;
-    geometry.unrotated_width = unrotated;
-    geometry.experts = experts;
-    Ok(Configured { config, geometry })
+    }));
+    Ok(Mixture {
+        family,
+        experts,
+        settings,
+    })
 }
 
 /// Puts the key expansion `[H, r, n]` in the leading rows of every head.

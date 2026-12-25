@@ -171,8 +171,10 @@ fn yarn_validation_reports_expansion_temperature_and_transition_errors() {
     };
     validate(2.0, 128, None, 1.0, 32.0).unwrap();
     validate(2.0, 128, Some(1.0), 1.0, 32.0).unwrap();
-    // Like Hugging Face and the shared YarnConfig, a factor of one (no extension) is valid.
+    // Like Hugging Face and the shared YarnConfig, a factor of one (no extension) is valid,
+    // and so are equal transition bounds.
     validate(1.0, 128, None, 1.0, 32.0).unwrap();
+    validate(2.0, 128, None, 1.0, 1.0).unwrap();
     for factor in [0.999, 0.0, f64::NAN, f64::INFINITY] {
         assert_configuration_field(
             validate(factor, 128, None, 1.0, 32.0),
@@ -191,7 +193,6 @@ fn yarn_validation_reports_expansion_temperature_and_transition_errors() {
     }
     for (slow, fast) in [
         (0.0, 32.0),
-        (1.0, 1.0),
         (2.0, 1.0),
         (f64::NAN, 32.0),
         (1.0, f64::INFINITY),
@@ -319,6 +320,7 @@ fn mla_validation_rejects_zero_ranks_and_overflowing_head_width() {
         },
         score_scale: ScoreScale::Auto,
         connectivity: AttentionConnectivity::Global,
+        latent_norm_epsilon: None,
     };
     MixerSpec::Mla(valid.clone()).validate("mla").unwrap();
     for index in 0..6 {
@@ -336,6 +338,38 @@ fn mla_validation_rejects_zero_ranks_and_overflowing_head_width() {
     let mut invalid = valid;
     invalid.content_head_dim = usize::MAX;
     assert_configuration_field(MixerSpec::Mla(invalid).validate("mla"), "mla.head_dim");
+}
+
+/// The norms of the latents take a stated epsilon, else that of the block.
+#[test]
+fn latent_norms_state_their_epsilon_or_take_that_of_the_block() {
+    let spec = |latent_norm_epsilon| MlaSpec {
+        query_heads: 2,
+        content_head_dim: 4,
+        rotary_head_dim: 2,
+        value_head_dim: 4,
+        key_value_lora_rank: 2,
+        query_lora_rank: Some(2),
+        position: PositionEncodingSpec::None,
+        score_scale: ScoreScale::Auto,
+        connectivity: AttentionConnectivity::Global,
+        latent_norm_epsilon,
+    };
+    for (stated, used) in [(None, 1e-3), (Some(1e-6), 1e-6)] {
+        let spec = spec(stated);
+        assert_eq!(spec.latent_config(8, 1e-3).rms_norm_epsilon, used);
+        MixerSpec::Mla(spec.clone()).validate("mla").unwrap();
+        // An absent epsilon is not written, so that older files keep their form.
+        let json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(json.get("latent_norm_epsilon").is_some(), stated.is_some());
+        assert_eq!(serde_json::from_value::<MlaSpec>(json).unwrap(), spec);
+    }
+    for epsilon in [0.0, -1e-6, f64::NAN, f64::INFINITY] {
+        assert_configuration_field(
+            MixerSpec::Mla(spec(Some(epsilon))).validate("mla"),
+            "mla.latent_norm_epsilon",
+        );
+    }
 }
 
 /// Dense widths, routed cardinalities and scaling each have recoverable diagnostics.
@@ -639,6 +673,7 @@ fn mla_rope_width_is_bounded_by_the_rotary_sub_head() {
             },
             score_scale: ScoreScale::Auto,
             connectivity: AttentionConnectivity::Global,
+            latent_norm_epsilon: None,
         })
     };
     mla(2).validate("mla").unwrap();
@@ -915,7 +950,7 @@ fn build_mixer_directly(mixer: &MixerSpec, hidden_size: usize) -> Result<()> {
         MixerSpec::Attention(spec) => grouped(spec, &AttentionOptions::default()),
         MixerSpec::AttentionWithOptions { attention, options } => grouped(attention, options),
         MixerSpec::Mla(spec) => {
-            MultiLatentAttentionConfig::new(
+            let mut config = MultiLatentAttentionConfig::new(
                 hidden_size,
                 spec.query_heads,
                 spec.content_head_dim,
@@ -923,8 +958,11 @@ fn build_mixer_directly(mixer: &MixerSpec, hidden_size: usize) -> Result<()> {
                 spec.value_head_dim,
                 spec.key_value_lora_rank,
                 spec.query_lora_rank,
-            )
-            .init::<F>(&device)?;
+            );
+            if let Some(epsilon) = spec.latent_norm_epsilon {
+                config.rms_norm_epsilon = epsilon;
+            }
+            config.init::<F>(&device)?;
             build_position_directly(&spec.position, spec.rotary_head_dim, spec.query_heads)
         }
         MixerSpec::DeltaNet {
@@ -1068,6 +1106,7 @@ proptest::proptest! {
                     position: position(rotary_head_dim),
                     score_scale: ScoreScale::Auto,
                     connectivity: AttentionConnectivity::Global,
+                    latent_norm_epsilon: [None, Some(1e-5), Some(0.0)][kernel_choice],
                 })
             }
             3 => MixerSpec::AttentionWithOptions {
@@ -1189,6 +1228,7 @@ proptest::proptest! {
                 position: PositionEncodingSpec::Rope { theta, rotary_dim: head_dim, scaling },
                 score_scale: ScoreScale::Auto,
                 connectivity: AttentionConnectivity::Global,
+                latent_norm_epsilon: None,
             }),
             _ => MixerSpec::Attention(AttentionSpec {
                 query_heads,
@@ -1270,6 +1310,7 @@ fn legacy_serialized_specs_load_with_default_options() {
     };
     assert_eq!(mla.score_scale, ScoreScale::Auto);
     assert_eq!(mla.connectivity, AttentionConnectivity::Global);
+    assert_eq!(mla.latent_norm_epsilon, None);
     let PositionEncodingSpec::Rope {
         scaling: RopeScaling::Yarn { truncate, .. },
         ..
@@ -2040,6 +2081,7 @@ fn mla_connectivity_errors_are_reported_below_the_mixer() {
         },
         score_scale: ScoreScale::Auto,
         connectivity: AttentionConnectivity::SlidingWindow { window: 0 },
+        latent_norm_epsilon: None,
     };
     match MixerSpec::Mla(spec).validate("layers[0].mixer") {
         Err(Error::Configuration { field, reason }) => {

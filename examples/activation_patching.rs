@@ -6,8 +6,8 @@
 //!
 //! `MODEL` is a checkpoint folder or a GGUF file, of a `model_type` in
 //! `AutoCausalLm::MODEL_TYPES`: the Llama family (Llama, Mistral, Qwen2,
-//! Qwen3, SmolLM, OLMo 2), Gemma 2 and 3, Qwen3.5, Qwen3-MoE, DeepSeek-V2,
-//! Nemotron-H, gpt-oss, and Muse Glimmer. Nothing is downloaded.
+//! Qwen3, SmolLM, OLMo 2), Gemma 2 and 3, Qwen3.5, Qwen3-MoE, DeepSeek-V2
+//! and V3, Nemotron-H, gpt-oss, and Muse Glimmer. Nothing is downloaded.
 //! `AutoCausalLm` does not dispatch GPT-2 or GPT-NeoX checkpoints; load
 //! `Gpt2ForCausalLm` or `GptNeoXForCausalLm` directly instead and pass it to
 //! `patching_sweep`, which accepts any model implementing the two traits below.

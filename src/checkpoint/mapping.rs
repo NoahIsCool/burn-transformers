@@ -19,6 +19,7 @@
 //! wrapper, and every caller of [`build_load_plan`] inherits it.
 
 mod aliases;
+mod allowlist;
 mod ledger;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,12 +27,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use aliases::{AliasLink, AliasWalk, walk_alias_chain};
+use allowlist::Allowlist;
 use ledger::{TargetLedger, TargetState, open_ledger};
 
 use super::{
     AliasRecord, ArtifactSource, CheckpointEquivalenceRecord, CheckpointError, CheckpointManifest,
     DTypeConversion, DTypePolicy, IndexAliasSizeAccounting, IndexTensorAlias, LoadOptions,
     LoadReport, MemoryEstimate, RangeHazard, Result, TensorDType, TensorInventory, TransformRecord,
+    artifact::refuse_fp8,
     check_range_hazards,
     layout::{ConcatError, SectionError, extend_concatenation, section_starts},
 };
@@ -611,18 +614,20 @@ fn build_load_plan_with_policy(
             CheckpointEquivalenceRecord::new(&equivalence.alias.name, &equivalence.owner.name)
         })
         .collect();
+    let allow_missing = Allowlist::new(&options.allow_missing);
     // Verified ledger: produced targets are exactly the primaries and resolved aliases.
     for key in expected
         .iter()
         .filter(|(_, (index, _))| !ledger.is_produced(*index))
         .map(|(key, _)| key)
     {
-        if matches_any(&options.allow_missing, key) {
+        if allow_missing.contains(key) {
             report.allowlisted_missing.push(key.clone());
         } else {
             report.missing.push(key.clone());
         }
     }
+    let allow_unexpected = Allowlist::new(&options.allow_unexpected);
     // Index-only storage aliases are part of the source checkpoint's logical
     // inventory even though they have no second payload. Requiring them to be
     // consumed or allowlisted prevents strict reports from silently dropping an
@@ -633,7 +638,7 @@ fn build_load_plan_with_policy(
         .chain(manifest.index_aliases.iter().map(|alias| &alias.alias))
         .filter(|key| !consumed.contains(*key))
     {
-        if matches_any(&options.allow_unexpected, key) {
+        if allow_unexpected.contains(key) {
             report.allowlisted_ignored.push(key.clone());
         } else {
             report.unexpected.push(key.clone());
@@ -1285,6 +1290,7 @@ fn validate_manifest_index_provenance(
             if let Some(declared) = declared_total_size
                 && *declared != expected_indexed_bytes
             {
+                refuse_fp8(&manifest.tensors)?;
                 let Some(policy) = total_size_policy else {
                     return Err(CheckpointError::TotalSizeMismatch {
                         declared: *declared,
@@ -1340,15 +1346,20 @@ fn consume(consumed: &mut BTreeSet<String>, source: &str) -> Result<()> {
 }
 
 /// Looks up a required physical source and reports its missing checkpoint key.
+///
+/// A source in FP8 is refused here, before a wrong shape or dtype can hide
+/// the reason ([`refuse_fp8`]).
 fn source_tensor<'a>(
     manifest: &'a CheckpointManifest,
     source: &str,
 ) -> Result<&'a TensorInventory> {
-    manifest
-        .tensor(source)
-        .ok_or_else(|| CheckpointError::MissingMappingSource {
+    let (name, tensor) = manifest.tensors.get_key_value(source).ok_or_else(|| {
+        CheckpointError::MissingMappingSource {
             tensor: source.to_owned(),
-        })
+        }
+    })?;
+    refuse_fp8([(name, tensor)])?;
+    Ok(tensor)
 }
 
 /// Requires exact axis-by-axis equality rather than equal flattened element counts.
@@ -1609,11 +1620,6 @@ fn checked_elements(shape: &[u64]) -> Result<u64> {
     super::layout::element_count(shape).ok_or(CheckpointError::ArithmeticOverflow {
         context: "computing mapped tensor element count",
     })
-}
-
-/// Tests whether any explicit exact-name or prefix exception selects a key.
-fn matches_any(matchers: &[KeyMatcher], key: &str) -> bool {
-    matchers.iter().any(|matcher| matcher.matches(key))
 }
 
 /// Validates every exception before it can relax strict missing/unexpected-key checks.
