@@ -22,9 +22,9 @@
 //! A block emits, in order: `residual_pre`, `attention_input`, the mixer's
 //! attention points, `attention_output`; for seq2seq decoders
 //! `cross_attention_input`, the cross-attention points, and
-//! `cross_attention_output`; then `mlp_input`, the dense MLP points,
-//! `mlp_output`, and `residual_post`. Attention-only blocks omit every MLP
-//! point.
+//! `cross_attention_output`; then `mlp_input`, the points of the dense MLP or of
+//! the router and its experts, `mlp_output`, and `residual_post`. Attention-only
+//! blocks omit every MLP point.
 
 use burn::{
     module::Module,
@@ -188,6 +188,12 @@ impl<B: Backend> ModularLayer<B> {
         })
     }
 
+    /// Returns the feed-forward branch.
+    #[cfg(test)]
+    pub(super) fn feed_forward(&self) -> &ModularFeedForward<B> {
+        &self.feed_forward
+    }
+
     /// Returns only the intervention points implemented by this block's actual operators.
     pub fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         let mut points = vec![layer.residual_pre().info(), layer.attention_input().info()];
@@ -239,7 +245,9 @@ impl<B: Backend> ModularLayer<B> {
             let residual = hidden.clone();
             let prepared =
                 hooks.apply(layer.mlp_input(), self.feed_forward_norm.prepare(hidden)?)?;
-            let (projected, routing) = self.feed_forward.forward(prepared, layer, hooks)?;
+            let (projected, routing) =
+                self.feed_forward
+                    .forward(prepared, pass.token_mask(), layer, hooks)?;
             router = routing;
             let projected = hooks.apply(layer.mlp_output(), projected)?;
             hidden = self.feed_forward_norm.finish(residual, projected)?;
