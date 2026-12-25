@@ -185,12 +185,21 @@ impl<B: Backend> Frame<'_, B> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Intervention`] for a selection outside the activation.
+    /// Returns [`Error::Intervention`] for a selection outside the activation, and
+    /// for an activation that contradicts the sizes of the model's catalog.
     fn select<const D: usize>(
         &self,
         entry: &Entry<'_, B>,
         shape: [usize; D],
     ) -> Result<Selected<D>> {
+        if let Some((axis, stated, found)) = entry.point.contradiction(&shape) {
+            return Err(Error::intervention(
+                &entry.point.name,
+                format!(
+                    "the model's catalog states {stated} elements along {axis:?}, but this activation has {found}"
+                ),
+            ));
+        }
         let block = pass_block(&shape, &entry.resolved, &self.growing(entry))
             .map_err(|index| outside_activation(entry, index, &shape))?;
         let ranges: [Range<usize>; D] = block.ranges.try_into().map_err(|_| {

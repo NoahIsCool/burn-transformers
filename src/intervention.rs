@@ -84,16 +84,36 @@
 //! (edit the pattern instead). Built-in attention with learned sinks emits it
 //! right after its pattern; custom attention does the same by calling
 //! [`Hooks::apply_sink_probability`].
+//! [`Layer::expert_ids`] is read-only for the same reason, and
+//! [`Hooks::apply_read_only`] emits such points in models of your own.
 //!
 //! # Mixture-of-experts points
 //!
-//! Sparse layers also emit router and expert-branch points, addressed like
-//! every other layer point: [`Layer::router_logits`], [`Layer::router_weights`],
-//! [`Layer::routed_output`], and [`Layer::shared_output`]. Router tensors end in
-//! [`Axis::EXPERT`] or [`Axis::EXPERT_SLOT`], so
-//! `Layer::decoder(3).router_logits().slice(Axis::EXPERT, 5..6)` selects one
-//! expert's score. Each family emits the subset its routing defines, only in
-//! sparse layers; `activation_points()` lists exactly what a model emits.
+//! Sparse layers also emit what their router decides and what their experts compute.
+//! The router chooses `K` of `E` experts for each token, so a token has `K` *slots*,
+//! ordered from the best score down:
+//!
+//! | accessor | axes after batch and token | value |
+//! | --- | --- | --- |
+//! | [`Layer::router_logits`] | expert | the router's scores, before softmax or sigmoid |
+//! | [`Layer::expert_ids`] | slot | which experts run; read-only |
+//! | [`Layer::router_weights`] | slot | their mixture weights |
+//! | [`Layer::expert_neurons`] | slot, channel | what each expert's output projection reads |
+//! | [`Layer::expert_outputs`] | slot, channel | what each expert adds to the layer's output |
+//! | [`Layer::routed_output`] | channel | the sum of these, in a layer that also has shared experts |
+//! | [`Layer::shared_output`] | channel | what the shared experts add |
+//!
+//! `Layer::decoder(3).router_logits().slice(Axis::EXPERT, 5..6)` selects one expert's
+//! score, and [`Axis::EXPERT_SLOT`] selects slots. `activation_points()` lists exactly
+//! what a model emits.
+//!
+//! # Points inside a recurrent mixer
+//!
+//! Gated DeltaNet and Mamba-2 keep one matrix per head instead of the keys and values of
+//! all earlier tokens. [`Layer::recurrence`] names what each token writes into it, what it
+//! lets decay, and what it reads: `Layer::decoder(3).recurrence().decay()` is the factor by
+//! which each head keeps its memory at every token. [`RecurrencePoints`] lists the points
+//! with their equations, and says which edit does what.
 //!
 //! # Layers of your own
 //!
@@ -140,9 +160,11 @@ mod engine;
 mod entry;
 mod layers;
 mod pass;
+mod progress;
 #[cfg(test)]
 pub(crate) mod random_actions;
 mod records;
+mod recurrence;
 mod selection;
 mod sequence;
 mod slots;
@@ -155,6 +177,8 @@ pub(crate) use layers::{
     CachedPass, CallTokens, LayerGroup, LayerSlot, RunLayer, StackTokens, convert,
 };
 pub use pass::{KeyAxis, PassLayout, Site};
+pub use recurrence::RecurrencePoints;
+pub(crate) use recurrence::{RecurrenceHooks, show as show_recurrence};
 use selection::unit_range;
 pub use sequence::SequencePlan;
 pub(crate) use validity::Padding;
@@ -195,8 +219,9 @@ impl Axis {
     /// [`Layer::router_logits`]; select experts with
     /// `point.slice(Axis::EXPERT, first..end)`.
     pub const EXPERT: Self = Self::Other("expert");
-    /// Selected-expert slots of one token, the last axis of
-    /// [`Layer::router_weights`]: slot `j` holds the `j`-th selected expert in
+    /// Selected-expert slots of one token, the axis after the token in
+    /// [`Layer::expert_ids`], [`Layer::router_weights`], [`Layer::expert_neurons`], and
+    /// [`Layer::expert_outputs`]: slot `j` holds the `j`-th selected expert in
     /// decreasing router-score order.
     pub const EXPERT_SLOT: Self = Self::Other("expert_slot");
 }
@@ -221,7 +246,22 @@ pub enum SourceAxes {
 }
 
 /// Discoverable description of a computation point, independent of tensor rank.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Two descriptions are equal when they address the same point: by name, axes, and
+/// source. The sizes that a model adds in its catalog do not count, so
+/// `catalog.contains(&layer.mlp_neurons().info())` asks whether a model has a point,
+/// and [`Self::size`] of the entry it lists tells how wide the point is there:
+///
+/// ```
+/// use transformers::intervention::{Axis, Layer};
+///
+/// let point = Layer::decoder(3).mlp_neurons().info();
+/// let listed = point.clone().with_size(Axis::Channel, 1536);
+/// assert_eq!(listed, point);
+/// assert_eq!(listed.size(Axis::Channel), Some(1536));
+/// assert_eq!(point.size(Axis::Channel), None);
+/// ```
+#[derive(Clone, Debug)]
 pub struct PointInfo {
     /// Stable semantic name, such as `decoder.layers.0.mlp.activation`.
     pub name: String,
@@ -229,14 +269,85 @@ pub struct PointInfo {
     pub axes: Vec<Axis>,
     /// Which of these positions belong to a fixed source, such as an encoder's text.
     pub source: SourceAxes,
+    /// Extents that do not depend on the input, by axis.
+    sizes: Vec<(Axis, usize)>,
 }
+
+impl PartialEq for PointInfo {
+    /// Whether both descriptions address the same point; sizes do not count.
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.axes == other.axes && self.source == other.source
+    }
+}
+
+impl Eq for PointInfo {}
 
 impl PointInfo {
     /// Tensor rank of activations emitted at this point.
     pub fn rank(&self) -> usize {
         self.axes.len()
     }
+
+    /// States that every activation of this point has `size` elements along `axis`.
+    ///
+    /// Catalogs state the extents that the model fixes: heads, channels, experts.
+    /// Rows and tokens depend on the input and are never stated. A pass whose
+    /// activation differs from the stated size fails. A second statement for the
+    /// same axis replaces the first one, and an axis that the point does not have
+    /// is ignored.
+    #[must_use]
+    pub fn with_size(mut self, axis: Axis, size: usize) -> Self {
+        self.sizes.retain(|(known, _)| *known != axis);
+        if self.axes.contains(&axis) {
+            self.sizes.push((axis, size));
+        }
+        self
+    }
+
+    /// Returns how many elements the point has along `axis`, if its catalog states it.
+    ///
+    /// Points built from an address, such as `Layer::decoder(0).mlp_output().info()`,
+    /// belong to no model yet and state nothing.
+    pub fn size(&self, axis: Axis) -> Option<usize> {
+        self.sizes
+            .iter()
+            .find(|(known, _)| *known == axis)
+            .map(|(_, size)| *size)
+    }
+
+    /// Returns the first axis of a tensor of this `shape` that contradicts a stated size.
+    ///
+    /// The result names the axis, its stated size, and its extent in `shape`.
+    fn contradiction(&self, shape: &[usize]) -> Option<(Axis, usize, usize)> {
+        self.axes.iter().zip(shape).find_map(|(axis, &extent)| {
+            let size = self.size(*axis)?;
+            (size != extent).then_some((*axis, size, extent))
+        })
+    }
+
+    /// Whether this built-in point holds something the model derives and never reads.
+    ///
+    /// Such a point can be captured and observed. An edit, a replacement, or an
+    /// added layer there is an error, because the computation would not notice it.
+    /// [`AttentionPoints::sink_probability`] follows from the attention pattern, and
+    /// [`Layer::expert_ids`] from the router's scores. Tools that change every point of
+    /// a catalog leave these out:
+    ///
+    /// ```
+    /// use transformers::intervention::Layer;
+    ///
+    /// let layer = Layer::decoder(0);
+    /// assert!(layer.expert_ids().info().is_read_only());
+    /// assert!(!layer.router_logits().info().is_read_only());
+    /// ```
+    #[must_use]
+    pub fn is_read_only(&self) -> bool {
+        READ_ONLY.iter().any(|name| self.name.ends_with(name))
+    }
 }
+
+/// Endings of the names of built-in points that take no edits.
+const READ_ONLY: [&str; 2] = ["attention.sink_probability", "mlp.expert_ids"];
 
 impl<const D: usize> TryFrom<PointInfo> for Point<D> {
     /// A configuration error naming the point when its catalog rank differs from `D`.
@@ -275,6 +386,13 @@ pub struct Point<const D: usize> {
     info: PointInfo,
 }
 
+impl Point<3> {
+    /// Returns the catalog entry of a `[batch, token, channel]` activation with `width` channels.
+    pub(crate) fn with_channels(&self, width: usize) -> PointInfo {
+        self.info().with_size(Axis::Channel, width)
+    }
+}
+
 impl<const D: usize> Point<D> {
     /// Declare a point in a custom model and include it in that model's catalog.
     /// Names identify computation, not checkpoint keys. Axis declarations must
@@ -285,6 +403,7 @@ impl<const D: usize> Point<D> {
                 name: name.into(),
                 axes: axes.into(),
                 source: SourceAxes::None,
+                sizes: Vec::new(),
             },
         }
     }
@@ -519,6 +638,13 @@ impl Stack {
     pub fn final_norm(self) -> Point<3> {
         self.point("final_norm", HIDDEN)
     }
+    /// Divisor of the final normalization in F32, `[batch, token, 1]`.
+    ///
+    /// Hold it fixed to attribute logits to parts of the residual; see
+    /// [`Layer::attention_norm_scale`] for its definition.
+    pub fn final_norm_scale(self) -> Point<3> {
+        self.point("final_norm_scale", HIDDEN)
+    }
 
     /// Address layer `index` of this stack; `Stack::Decoder.layer(i) == Layer::decoder(i)`.
     pub const fn layer(self, index: usize) -> Layer {
@@ -545,6 +671,8 @@ impl Stack {
 const HIDDEN: [Axis; 3] = [Axis::Batch, Axis::Token, Axis::Channel];
 /// Axes of a projection split into attention heads.
 const PER_HEAD: [Axis; 4] = [Axis::Batch, Axis::Head, Axis::Token, Axis::Channel];
+/// Axes of an activation in each selected-expert slot.
+const PER_SLOT: [Axis; 4] = [Axis::Batch, Axis::Token, Axis::EXPERT_SLOT, Axis::Channel];
 /// Axes of attention scores and probabilities.
 const LINKS: [Axis; 4] = [Axis::Batch, Axis::Head, Axis::Query, Axis::Key];
 
@@ -677,6 +805,18 @@ impl Layer {
         }
     }
 
+    /// The attention to an encoder: everything from [`Self::cross_attention_input`] to
+    /// [`Self::cross_attention_output`].
+    ///
+    /// Only blocks of a decoder that reads an encoder have one. A norm that the family
+    /// applies to the branch's output belongs to it.
+    pub const fn cross(self) -> Component {
+        Component {
+            layer: self,
+            part: Part::CrossAttention,
+        }
+    }
+
     /// The feed-forward network: everything from [`Self::mlp_input`] to [`Self::mlp_output`].
     ///
     /// Dense or mixture-of-experts. A norm that the family applies to the
@@ -701,9 +841,13 @@ impl Layer {
         attention_output => ("attention.output", "Configured self-attention or recurrent mixer output, before residual addition."),
         cross_attention_input => ("cross_attention.input", "Query input to decoder cross attention, after any pre-sublayer normalization."),
         cross_attention_output => ("cross_attention.output", "Cross-attention output before its residual addition."),
+        residual_mid => ("residual.mid", "Residual after the mixer's output was added, before the next branch reads it. Blocks whose branches read the same residual have no such point."),
+        residual_mid_cross => ("residual.mid_cross", "Residual after the cross attention's output was added, before the MLP branch reads it."),
         mlp_input => ("mlp.input", "Input to the feed-forward operation, after any pre-sublayer normalization."),
         mlp_pre_activation => ("mlp.pre_activation", "Dense/gate projection before its nonlinearity; gated MLPs expose the gate branch."),
-        mlp_activation => ("mlp.activation", "After the nonlinearity, before output projection; gated MLPs expose the gate before multiplication."),
+        mlp_activation => ("mlp.activation", "After the nonlinearity; gated MLPs expose the gate before multiplication, others exactly what [`Self::mlp_neurons`] holds."),
+        mlp_content => ("mlp.content", "Second factor of a gated MLP: the projection that the activated gate multiplies. Dense MLPs have no such point."),
+        mlp_neurons => ("mlp.neurons", "The MLP's neurons: exactly what its output projection reads, so that `mlp_neurons * W_out` is the branch before any bias and output norm. A gated MLP multiplies [`Self::mlp_activation`] by [`Self::mlp_content`]."),
         mlp_output => ("mlp.output", "Feed-forward output before residual addition."),
         residual_post => ("residual.post", "Residual after the complete block, before the next block or final normalization."),
     }
@@ -724,16 +868,76 @@ impl Layer {
         self.attention_output()
     }
 
-    // Sparse mixture-of-experts points. Only sparse layers emit them, and each
-    // family emits the subset its routing defines; `activation_points()` lists
-    // exactly what a model emits.
+    // Normalization divisors. The names of pre-norms lie outside their branch,
+    // because the branch starts at its normalized input: a layer that replaces
+    // the branch leaves the norm in place.
 
-    /// Pre-softmax router scores of a sparse MoE layer, `[batch, token, expert]`.
+    /// Divisor of the norm before the sequence mixer in F32, `[batch, token, 1]`.
     ///
-    /// Emitted after the router projection and before expert selection by
-    /// Qwen3-MoE, gpt-oss, and DeepSeek-V2/V3 (F32 there), so edits change which
-    /// experts run and their mixture weights. The last axis is [`Axis::EXPERT`].
-    /// Dense layers do not emit this point.
+    /// A normalization divides each token by one number, the only way in which it
+    /// is not linear: `σ = sqrt(mean(x²) + ε)` for RMSNorm, and the same after
+    /// subtracting the mean for LayerNorm. It is this number, before the learned
+    /// scale. An edited divisor replaces `σ`, so a value from another run freezes
+    /// the normalization, and an edit of the residual then acts linearly on
+    /// [`Self::attention_input`]. A divisor of zero gives a zero token.
+    ///
+    /// Blocks without a norm at this place have no such point. Where one norm feeds
+    /// several branches, this is it.
+    pub fn attention_norm_scale(self) -> Point<3> {
+        self.point("attention_norm.scale", HIDDEN)
+    }
+
+    /// Divisor of the norm before decoder cross attention in F32, `[batch, token, 1]`.
+    ///
+    /// See [`Self::attention_norm_scale`].
+    pub fn cross_attention_norm_scale(self) -> Point<3> {
+        self.point("cross_attention_norm.scale", HIDDEN)
+    }
+
+    /// Divisor of the norm before the feed-forward network in F32, `[batch, token, 1]`.
+    ///
+    /// See [`Self::attention_norm_scale`].
+    pub fn mlp_norm_scale(self) -> Point<3> {
+        self.point("mlp_norm.scale", HIDDEN)
+    }
+
+    /// Divisor of the norm that a block applies to its mixer's output, in F32, `[batch, token, 1]`.
+    ///
+    /// See [`Self::attention_norm_scale`]. Gemma, OLMo 2 and Muse Glimmer have such norms.
+    pub fn attention_post_norm_scale(self) -> Point<3> {
+        self.point("attention.post_norm_scale", HIDDEN)
+    }
+
+    /// Divisor of the norm that a block applies to its cross attention's output, in F32, `[batch, token, 1]`.
+    ///
+    /// See [`Self::attention_norm_scale`].
+    pub fn cross_attention_post_norm_scale(self) -> Point<3> {
+        self.point("cross_attention.post_norm_scale", HIDDEN)
+    }
+
+    /// Divisor of the norm that a block applies to its MLP's output, in F32, `[batch, token, 1]`.
+    ///
+    /// See [`Self::attention_norm_scale`]. Gemma, OLMo 2 and Muse Glimmer have such norms.
+    pub fn mlp_post_norm_scale(self) -> Point<3> {
+        self.point("mlp.post_norm_scale", HIDDEN)
+    }
+
+    // Sparse mixture-of-experts points. Every sparse layer emits those of the router and
+    // of the routed experts; the two branches are points only beside shared experts.
+
+    /// Router scores `z` of a sparse MoE layer, `[batch, token, expert]`.
+    ///
+    /// Emitted after the router projection, before any softmax or sigmoid and before
+    /// the choice of experts, so edits change which experts run and their mixture
+    /// weights. The last axis is [`Axis::EXPERT`]. The sparse layers of Qwen3-MoE,
+    /// gpt-oss, DeepSeek-V2/V3, Nemotron-H, and composed models emit it, and so they do
+    /// with [`Self::expert_ids`], [`Self::router_weights`], [`Self::expert_neurons`],
+    /// and [`Self::expert_outputs`]. Dense layers have none of these points.
+    ///
+    /// Most routers rank the scores themselves. DeepSeek-V3 and Nemotron-H rank
+    /// `sigmoid(z) + b`, where a fixed bias `b` for each expert evens out how often the
+    /// experts run and stays out of their weights. A very low score gives an expert the
+    /// weight zero there, but its bias may still win it a slot.
     pub fn router_logits(self) -> Point<3> {
         self.point(
             "mlp.router_logits",
@@ -741,12 +945,45 @@ impl Layer {
         )
     }
 
-    /// Mixture weights of the selected experts, `[batch, token, expert_slot]`.
+    /// Which expert runs in each slot, `[batch, token, expert_slot]`, as F32 numbers.
     ///
-    /// Emitted by Qwen3-MoE and gpt-oss after top-k selection and any
-    /// renormalization: slot `j` weights the `j`-th selected expert in
-    /// decreasing router-score order ([`Axis::EXPERT_SLOT`]). Edits rescale each
-    /// selected expert's contribution without changing which experts run.
+    /// `e[b, t, j]` is the expert that the router ranks `j`-th for the token, counted
+    /// from zero along the last axis of [`Self::router_logits`]. F32 holds every ID
+    /// below `2^24` exactly. The same expert may sit in another slot for the next token,
+    /// so an experiment on one expert looks here for its slots:
+    ///
+    /// ```
+    /// use std::cell::RefCell;
+    /// use burn::backend::Flex;
+    /// use transformers::{intervention::{Hooks, Layer}, operations::insert_axis};
+    ///
+    /// let layer = Layer::decoder(3);
+    /// let ids = RefCell::new(None);
+    /// let mut hooks = Hooks::<Flex>::new();
+    /// // Remove what expert 5 adds, wherever it runs.
+    /// hooks.observe(layer.expert_ids(), |x| *ids.borrow_mut() = Some(x));
+    /// hooks.edit(layer.expert_outputs(), |outputs| {
+    ///     let ids = ids.borrow().clone().expect("a layer emits its IDs first");
+    ///     let runs = insert_axis::<_, 3, 4, _>(ids.equal_elem(5.0), 3);
+    ///     let shape = outputs.dims();
+    ///     outputs.mask_fill(runs.expand(shape), 0.0)
+    /// });
+    /// ```
+    ///
+    /// The point is read-only, because the scores decide: to run other experts, edit
+    /// [`Self::router_logits`]. Padding reads zero, which is also the ID of an expert.
+    pub fn expert_ids(self) -> Point<3> {
+        self.point(
+            "mlp.expert_ids",
+            [Axis::Batch, Axis::Token, Axis::EXPERT_SLOT],
+        )
+    }
+
+    /// Mixture weights `w` of the selected experts, `[batch, token, expert_slot]`.
+    ///
+    /// Emitted in F32 after the choice of experts and any renormalization and scaling:
+    /// slot `j` weights expert `j` of [`Self::expert_ids`]. Edits rescale what each
+    /// selected expert adds without changing which experts run.
     pub fn router_weights(self) -> Point<3> {
         self.point(
             "mlp.router_weights",
@@ -754,17 +991,53 @@ impl Layer {
         )
     }
 
+    /// Neurons `n` of the expert in each slot, `[batch, token, expert_slot, channel]`.
+    ///
+    /// They are what the expert's output projection reads, like the neurons of a dense
+    /// MLP: `n = act(x W_gate) * x W_up` in a gated expert, the clamped unit of both
+    /// branches in gpt-oss, and `n = act(x W_up)` in Nemotron-H. Channel `i` is a
+    /// neuron of the expert that [`Self::expert_ids`] names, so two slots share a
+    /// neuron only if they run the same expert.
+    ///
+    /// Computed only on request, because it is `K` times as large as the neurons of a
+    /// dense MLP of the same width. Padding reads zero and takes no edit. All experts of
+    /// the layer must have the same number of neurons, as in every family listed here.
+    pub fn expert_neurons(self) -> Point<4> {
+        self.point("mlp.expert_neurons", PER_SLOT)
+    }
+
+    /// What the expert in each slot adds, `[batch, token, expert_slot, channel]`.
+    ///
+    /// `o[j] = w[j] (n[j] W_out + b)`: the mixture weight of [`Self::router_weights`]
+    /// times the output of the expert, in the dtype in which the family adds experts
+    /// (F32 in DeepSeek and Nemotron-H, else that of the residual stream). The sum over
+    /// the slots is the routed output: [`Self::routed_output`] beside shared experts,
+    /// and otherwise all that the network computes. Nemotron-H may run its experts in a
+    /// narrower space; then so are these outputs, and a common projection takes their
+    /// sum back to the residual width.
+    ///
+    /// Zeroing a slot removes one expert and leaves the others as they are. Lowering
+    /// its score in [`Self::router_logits`] lets the next expert run in its place.
+    /// Computed only on request; padding reads zero and takes no edit.
+    pub fn expert_outputs(self) -> Point<4> {
+        self.point("mlp.expert_outputs", PER_SLOT)
+    }
+
     /// Weighted sum of the routed experts, `[batch, token, channel]`.
     ///
-    /// Emitted by DeepSeek-V2/V3 before the always-active shared experts are
-    /// added, so edits reach only the routed branch.
+    /// Emitted before the output of the shared experts is added, so edits reach only
+    /// the routed branch. Only layers that have shared experts emit it: those of
+    /// DeepSeek-V2/V3, Nemotron-H, and composed models with shared experts. Elsewhere
+    /// this sum is the output of the whole network, [`Self::mlp_output`] unless a norm
+    /// follows.
     pub fn routed_output(self) -> Point<3> {
         self.point("mlp.routed_output", HIDDEN)
     }
 
-    /// Output of the always-active shared experts, `[batch, token, channel]`.
+    /// Output of the shared experts, which run for every token, `[batch, token, channel]`.
     ///
-    /// Emitted by DeepSeek-V2/V3 before it is added to [`Self::routed_output`].
+    /// Emitted by the layers that emit [`Self::routed_output`], after any gate on the
+    /// shared experts and before the two are added.
     pub fn shared_output(self) -> Point<3> {
         self.point("mlp.shared_output", HIDDEN)
     }
@@ -783,6 +1056,13 @@ impl Layer {
             cross: true,
         }
     }
+    /// Address what this layer's recurrent mixer writes, forgets, and reads.
+    ///
+    /// Gated DeltaNet and Mamba-2 emit these points instead of those of
+    /// [`Self::self_attention`].
+    pub const fn recurrence(self) -> RecurrencePoints {
+        RecurrencePoints::new(self)
+    }
 }
 
 impl core::fmt::Display for Layer {
@@ -796,7 +1076,7 @@ impl core::fmt::Display for Layer {
 ///
 /// It reads the activation at [`Self::input`] and produces the one at
 /// [`Self::output`], both `[batch, token, channel]`. Address one with
-/// [`Layer::attention`], [`Layer::mlp`], or [`Layer::block`];
+/// [`Layer::attention`], [`Layer::cross`], [`Layer::mlp`], or [`Layer::block`];
 /// [`HookedModel::components`](crate::architecture::HookedModel::components)
 /// lists those of a model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -809,9 +1089,11 @@ pub struct Component {
 
 /// The replaceable computations of one layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Part {
+pub(crate) enum Part {
     /// The sequence mixer.
     Attention,
+    /// The decoder's attention to an encoder.
+    CrossAttention,
     /// The feed-forward network.
     Mlp,
     /// The whole residual block.
@@ -824,10 +1106,16 @@ impl Component {
         self.layer
     }
 
+    /// Which computation of the layer this is.
+    pub(crate) const fn part(self) -> Part {
+        self.part
+    }
+
     /// The activation the computation reads.
     pub fn input(self) -> Point<3> {
         match self.part {
             Part::Attention => self.layer.attention_input(),
+            Part::CrossAttention => self.layer.cross_attention_input(),
             Part::Mlp => self.layer.mlp_input(),
             Part::Block => self.layer.residual_pre(),
         }
@@ -837,8 +1125,37 @@ impl Component {
     pub fn output(self) -> Point<3> {
         match self.part {
             Part::Attention => self.layer.attention_output(),
+            Part::CrossAttention => self.layer.cross_attention_output(),
             Part::Mlp => self.layer.mlp_output(),
             Part::Block => self.layer.residual_post(),
+        }
+    }
+
+    /// The divisor of the norm that belongs to the computation's residual branch, but not to it.
+    ///
+    /// It normalizes what the computation reads or, in a post-norm block, the sum that
+    /// the residual addition gives. `None` for a whole block, whose norms belong to its
+    /// branches. A model lists the point only if it has the norm; see
+    /// [`Layer::attention_norm_scale`].
+    pub fn norm_scale(self) -> Option<Point<3>> {
+        match self.part {
+            Part::Attention => Some(self.layer.attention_norm_scale()),
+            Part::CrossAttention => Some(self.layer.cross_attention_norm_scale()),
+            Part::Mlp => Some(self.layer.mlp_norm_scale()),
+            Part::Block => None,
+        }
+    }
+
+    /// The divisor of the norm that ends the computation, or `None` for a whole block.
+    ///
+    /// Like [`Self::norm_scale`], but for the norm that some models apply to a branch
+    /// before they add it to the residual.
+    pub fn post_norm_scale(self) -> Option<Point<3>> {
+        match self.part {
+            Part::Attention => Some(self.layer.attention_post_norm_scale()),
+            Part::CrossAttention => Some(self.layer.cross_attention_post_norm_scale()),
+            Part::Mlp => Some(self.layer.mlp_post_norm_scale()),
+            Part::Block => None,
         }
     }
 
@@ -849,6 +1166,7 @@ impl Component {
     pub fn contains(self, point: &PointInfo) -> bool {
         let inner = match self.part {
             Part::Attention => "attention.",
+            Part::CrossAttention => "cross_attention.",
             Part::Mlp => "mlp.",
             Part::Block => "",
         };
@@ -868,6 +1186,7 @@ impl core::fmt::Display for Component {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let part = match self.part {
             Part::Attention => "attention",
+            Part::CrossAttention => "cross_attention",
             Part::Mlp => "mlp",
             Part::Block => "block",
         };
@@ -885,6 +1204,16 @@ pub struct AttentionPoints {
 }
 
 impl AttentionPoints {
+    /// The layer that owns the attention.
+    pub const fn layer(self) -> Layer {
+        self.layer
+    }
+
+    /// Whether this is a decoder's attention to an encoder.
+    pub const fn is_cross(self) -> bool {
+        self.cross
+    }
+
     /// Builds a point of this attention; `cross` tells which positions cross attention takes from the source.
     fn point<const D: usize>(self, suffix: &str, axes: [Axis; D], cross: SourceAxes) -> Point<D> {
         if self.cross {
@@ -903,6 +1232,30 @@ impl AttentionPoints {
     /// Normalized optional query bottleneck before MLA query expansion, `[batch, token, latent]`.
     pub fn query_latent(self) -> Point<3> {
         self.point("query_latent", HIDDEN, SourceAxes::None)
+    }
+
+    /// What each query head's projection reads, `[batch, head, token, channel]` in residual width.
+    ///
+    /// Every head reads the same hidden state, so the unedited activation repeats
+    /// it along the head axis without copying. An edit of one head changes only
+    /// that head's queries, which is what path patching needs: "what if head 3
+    /// alone had seen the other prompt here?". An output gate that shares the
+    /// query projection follows.
+    pub fn query_input(self) -> Point<4> {
+        self.point("query_input", PER_HEAD, SourceAxes::None)
+    }
+    /// What each key head's projection reads, `[batch, key_value_head, token, channel]`.
+    ///
+    /// Like [`Self::query_input`], with the native key/value heads: an edit reaches
+    /// every query head that shares the key head.
+    pub fn key_input(self) -> Point<4> {
+        self.point("key_input", PER_HEAD, SourceAxes::All)
+    }
+    /// What each value head's projection reads, `[batch, key_value_head, token, channel]`.
+    ///
+    /// Like [`Self::query_input`], with the native key/value heads.
+    pub fn value_input(self) -> Point<4> {
+        self.point("value_input", PER_HEAD, SourceAxes::All)
     }
 
     /// Queries entering attention, after caller-applied normalization and position transforms.
@@ -947,10 +1300,29 @@ impl AttentionPoints {
     pub fn head_context(self) -> Point<4> {
         self.point("head_context", PER_HEAD, SourceAxes::None)
     }
-    /// Catalog the six attention points, without claiming a model supports them.
+
+    /// Factor that a gated attention multiplies into [`Self::head_context`], in the same axes.
     ///
-    /// The derived [`Self::sink_probability`] point is not included; models
-    /// with attention sinks list it separately.
+    /// The gate after its nonlinearity, such as `sigmoid(g)`. Only attention with
+    /// an output gate has this point.
+    pub fn output_gate(self) -> Point<4> {
+        self.point("output_gate", PER_HEAD, SourceAxes::None)
+    }
+
+    /// What each query head adds to the attention output, `[batch, head, token, channel]` in residual width.
+    ///
+    /// `o[h] = c[h] W_O[h]` with the gated context `c[h]`. The sum over the heads,
+    /// plus the bias of the output projection if it has one, is the output before
+    /// any output norm. Computed only on request: a complete capture is as large as
+    /// one hidden state per head.
+    pub fn head_output(self) -> Point<4> {
+        self.point("head_output", PER_HEAD, SourceAxes::None)
+    }
+    /// Catalog the six points between projection and output, without claiming a model supports them.
+    ///
+    /// [`GroupedQueryAttention::activation_points`](crate::attention::GroupedQueryAttention::activation_points)
+    /// lists everything one attention module emits, also the per-head inputs and
+    /// outputs and what only some modules have, with the sizes.
     pub fn all(self) -> Vec<PointInfo> {
         vec![
             self.query().info(),

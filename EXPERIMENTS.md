@@ -26,6 +26,7 @@ For architecture changes, start with these complete examples:
 
 | Experiment | What to change |
 | --- | --- |
+| [Logit attribution](examples/logit_attribution.rs) | Which heads, neurons, and prompt tokens make a model prefer one answer over another? |
 | [Added layers](examples/added_layers.rs) | Put your own trained layer in the place of a model's MLP, and edit its features during generation. |
 | [T5 classifier](examples/t5_classifier.rs) | Per-layer heads and MLP widths, a module between stages, and a masked pooling head. |
 | [Qwen prefix](examples/qwen_prefix.rs) | Select pretrained blocks, inspect their neurons, and replace the vocabulary head. |
@@ -549,12 +550,15 @@ What works depends on the family of the model:
 | Model | Layers run in | You can |
 | --- | --- | --- |
 | Llama family, Gemma | complete, staged, and cached passes | insert, replace, wrap |
+| `ModularCausalLm`, composed from a spec | complete and staged passes | insert, replace, wrap |
 | other decoder-only models | complete and staged passes | insert |
-| encoder-decoder models | complete passes, in both stacks | insert |
+| `ModularSeq2SeqLm`, composed from a spec | complete passes, in both stacks | insert, replace, wrap |
+| T5 | complete passes, in both stacks | insert |
 | `T5Encoder`, an encoder alone | complete and staged passes | insert |
 
 `HookedModel::components()` lists what can be replaced or wrapped:
-`Layer::attention()`, `Layer::mlp()`, and `Layer::block()` of every block.
+`Layer::attention()`, `Layer::mlp()`, and `Layer::block()` of every block, and
+`Layer::cross()`, the cross attention, in the decoder of a `ModularSeq2SeqLm`.
 
 Text is generated in cached passes, so with a layer only the Llama family and Gemma
 generate any. An extended `AutoCausalLm` of another family refuses to create a decode
@@ -667,7 +671,9 @@ generation, where it flows through the cached keys and values to earlier
 tokens. Where an edit has no effect the gradient is zero: at padding, and at
 attention links from a query to keys that it may not attend to. Burn frees a
 graph after its first `backward()`; use one loss per run.
-Packed quantized weights are not differentiable in Burn 0.21.
+Burn 0.21 cannot differentiate through packed Q4/Q8 weights. Load such a model on the
+inner backend, replace them with `training::unpack_weights(model, DType::F32)?`, and
+lift the result with `from_inner`.
 
 ## Find the right point
 
@@ -680,15 +686,21 @@ the catalog does not list fails before computation.
 
 | Address | Tensor meaning |
 | --- | --- |
-| `Stack::Encoder.embedding()` / `Stack::Decoder.final_norm()` | Embedded or final normalized `[batch, token, channel]` states. |
+| `Stack::Encoder.embedding()` / `Stack::Decoder.final_norm()` | Embedded or final normalized `[batch, token, channel]` states. `.final_norm_scale()` is that norm's divisor. |
 | `Layer::encoder(i)` / `Layer::decoder(i)` | Stack and zero-based block index. |
-| `.residual_pre()` / `.residual_post()` | Residual before / after the complete block. |
+| `.residual_pre()` / `.residual_mid()` / `.residual_post()` | Residual before the block / between its attention and its MLP / after the complete block. |
 | `.attention_input()` / `.attention_output()` | Mixer input after any pre-normalization / output before residual addition. `.mixer_input()` / `.mixer_output()` are the same points under a name that also fits recurrent mixers. |
 | `.mlp_input()` / `.mlp_output()` | Feed-forward input / output before residual addition. |
 | `.mlp_pre_activation()` / `.mlp_activation()` | Dense projection before / after its nonlinearity. In gated MLPs these expose the gate branch **before multiplication**. |
+| `.mlp_content()` / `.mlp_neurons()` | The other branch of a gated MLP / the value of every neuron, which the output matrix reads. In a gated MLP that is the product of both branches. |
+| `.attention_norm_scale()` / `.mlp_norm_scale()` | `[batch, token, 1]` in F32: the number by which the norm before a branch divides the token. `.attention_post_norm_scale()` and `.mlp_post_norm_scale()` belong to norms after a branch, as in Gemma and OLMo 2. |
 | `.self_attention().query()` / `.key()` / `.value()` | `[batch, head, token, channel]`; Q/K after the model's position and normalization transforms. K/V keep native heads under grouped-query attention and use expanded heads for MLA. |
+| `.self_attention().query_input()` / `.key_input()` / `.value_input()` | `[batch, head, token, channel]`: the hidden state that each head reads for its queries, keys, or values. |
 | `.self_attention().head_context()` | Per-query-head context before the output gate and output projection. |
+| `.self_attention().head_output()` | `[batch, head, token, channel]`: what each head adds to the attention's output, in residual width. |
 | `.self_attention().scores()` / `.pattern()` | `[batch, head, query, key]`; scaled and soft-capped scores before bias/masking / effective softmax weights. |
+| `.router_logits()`, `.expert_ids()`, `.router_weights()`, `.expert_neurons()`, `.expert_outputs()`, `.routed_output()`, `.shared_output()` | The router and the experts of a sparse layer, explained [below](#read-and-change-experts). |
+| `.recurrence()` | What each token writes into the state of a recurrent mixer, lets decay, and reads, explained [below](#look-inside-a-recurrent-mixer). |
 
 Decoder cross-attention uses `.cross_attention()` and the corresponding
 `cross_attention_input/output()` points. Select with `.token(i)`, `.head(i)`,
@@ -705,23 +717,37 @@ hooks.edit(Layer::decoder(0).self_attention().head_context().head(0), |x| {
 });
 ```
 
-Catalogs omit what an execution path cannot expose faithfully. Every
-mixture-of-experts family addresses its router points through the same
-`Layer` constructors, and their axes are `Axis::EXPERT` and
-`Axis::EXPERT_SLOT`, so `Layer::decoder(3).router_logits().slice(Axis::EXPERT,
-5..6)` selects expert 5's logits on any of them. Family specifics:
+The inputs of single heads and the divisors of the norms cut a block into parts that
+can be changed one at a time:
+
+- An edit at `query_input().head(3)` changes what head 3 compares and leaves every
+  other head alone. Path patching needs this: which head would behave differently if it
+  alone had read the other prompt?
+- A norm is linear except for its divisor. Write a captured divisor back with
+  `hooks.replace(layer.attention_norm_scale(), divisor)`, and an edit of the residual
+  acts linearly on what the attention reads.
+
+`PointInfo::size(axis)` tells how many heads, neurons, or channels a listed point has,
+before any run, where the model knows it.
+
+Catalogs omit what an execution path cannot expose faithfully. Family specifics:
 
 | Family | Notes on its catalog |
 | --- | --- |
-| Llama family, Gemma | Embedding; per block `residual.pre`, `attention.input`, Q/K/V, scores, pattern, head context, `attention.output`, `mlp.input`, `mlp.pre_activation`, `mlp.activation`, `mlp.output`, `residual.post`; final norm. Gemma's embedding point is the `sqrt(d)`-scaled residual, and its `attention.output`/`mlp.output` follow the post-sublayer norms. |
-| gpt-oss | Like the Llama family, but the MLP exposes `mlp.router_logits` (`Layer::router_logits()`, `[batch, token, expert]`, before top-k: editing it changes which experts run) and `mlp.router_weights` (`Layer::router_weights()`, `[batch, token, expert_slot]` F32 mixture weights) instead of neuron points. |
-| Qwen3-MoE | The same two router points on sparse blocks (`Layer::router_logits()` and `router_weights()`); dense blocks expose neuron points. `Qwen3MoeModel` is a headless backbone with its own staged execution. |
-| Qwen3.5 / Qwen3.8 | DeltaNet blocks expose mixer input/output; full-attention blocks expose the attention points; the text backbone and individual blocks are public. |
-| DeepSeek-V2 and V3 | MLA's `kv_latent` (and `query_latent` for low-rank-query checkpoints), the expanded Q/K/V, scores, pattern, and head context; sparse blocks add `mlp.router_logits`, `mlp.routed_output`, and `mlp.shared_output` (`Layer::router_logits()`, `routed_output()`, and `shared_output()`). Requesting an MLA point makes that layer evaluate one full score plane. |
+| Llama family, Gemma | Every point of the table above that their blocks have. Gemma's embedding point is the `sqrt(d)`-scaled residual, and its `attention.output`/`mlp.output` follow the post-sublayer norms. |
+| gpt-oss | Like the Llama family, but the MLP exposes its [router and experts](#read-and-change-experts) instead of `mlp.pre_activation` and `mlp.activation`. |
+| Qwen3-MoE | Sparse blocks expose the router and experts; dense blocks expose neuron points. `Qwen3MoeModel` is a headless backbone with its own staged execution. |
+| Qwen3.5 / Qwen3.8 | DeltaNet blocks expose mixer input/output and, between them, their [recurrence](#look-inside-a-recurrent-mixer); full-attention blocks expose the attention points; the text backbone and individual blocks are public. |
+| DeepSeek-V2 and V3 | MLA's `kv_latent` (and `query_latent` for low-rank-query checkpoints), the expanded Q/K/V, scores, pattern, and head context; sparse blocks add the router, the routed experts, and the routed and shared branches. Requesting an MLA point makes that layer evaluate one full score plane. |
 | Muse Glimmer | Q/K/V, head context, `attention.gate_logits`, `attention.gate`, and the sandwich `post_attention_norm`/`post_feedforward_norm` points; no scores or pattern, because its exact path dispatches backend kernels. |
-| Nemotron-H | Points depend on the block kind: Mamba-2 blocks expose mixer input/output, attention blocks the attention points, dense blocks neuron points, and MoE blocks only their combined output. |
+| Nemotron-H | Points depend on the block kind: Mamba-2 blocks expose mixer input/output and their recurrence, attention blocks the attention points, dense blocks neuron points, and MoE blocks the router, the routed experts, and the routed and shared branches. |
 | T5, GPT-2, GPT-NeoX | The full point set above, with encoder and cross-attention points for T5. GPT-NeoX has no router, so it answers `router_logits` and `auxiliary_losses` requests with empty diagnostics. |
-| Custom modular models | Attention, MLA, and dense feed-forwards expose their full points; differential attention, DeltaNet, and Mamba-2 expose only mixer input/output; sparse MoE exposes its outer boundaries. |
+| Custom modular models | Attention and dense feed-forwards expose every point of the table above, MLA its own points as in DeepSeek-V2, and sparse experts, DeltaNet, and Mamba-2 their full points; differential attention exposes only mixer input/output. `attention.output` and `mlp.output` are what the residual receives, after a norm that follows the branch. |
+
+`residual.mid`, the norms' divisors, the inputs and outputs of single heads, and
+`mlp.content` and `mlp.neurons` exist in the Llama family, Gemma, and custom modular
+models so far. Elsewhere, a head's `head_context` times its output matrix
+([below](#read-weights-and-logits)) is its output, if the attention has no output gate.
 
 With padding, the points of the Llama family, Gemma, gpt-oss, and the T5
 decoder carry validity masks: padded entries read as zero before observers run
@@ -729,7 +755,9 @@ and stay zero after edits, so an edit cannot revive a padded token or leak it
 into a valid query. T5 padded decoder hooks use the original rectangular token
 indices, even with left padding or holes; logical positions follow valid-token
 order. In other families padded keys are excluded from attention, but padded
-activations are not guaranteed to be zero; select valid tokens explicitly.
+activations are not guaranteed to be zero; select valid tokens explicitly. The
+IDs, neurons, and outputs of experts and the points of a recurrence read zero at
+padding in every family.
 
 ### Attention scores, patterns, and sinks
 
@@ -740,9 +768,9 @@ short sequences. The Llama family, Gemma, standalone attention, and attention in
 composed blocks do this by themselves.
 
 `AttentionPrecisionMode::EagerFp32Softmax` runs the eager graph always, with and
-without hooks. Custom models, gpt-oss, GPT-2, GPT-NeoX, T5, Nemotron-H, and the
-Qwen families list scores and patterns only in that mode so far. Custom models,
-the Llama family, Gemma, gpt-oss, GPT-2, and GPT-NeoX expose
+without hooks. gpt-oss, GPT-2, GPT-NeoX, T5, Nemotron-H, and the Qwen families
+list scores and patterns only in that mode so far. Custom models, the Llama
+family, Gemma, gpt-oss, GPT-2, and GPT-NeoX expose
 `with_attention_precision` (GPT-2 and GPT-NeoX also `set_attention_precision`);
 standalone attention uses `GroupedQueryAttentionConfig::with_precision_mode`, and
 the attention modules of the other three have a public `precision_mode` field. For
@@ -778,6 +806,217 @@ does so with `Hooks::apply_sink_probability`; the catalogs of gpt-oss and custom
 models do not list it yet, so capture their pattern and subtract. Edit the
 pattern, not the sink probability, to change the computation.
 
+### Read and change experts
+
+A mixture-of-experts layer runs `K` of its `E` experts for each token. A token
+therefore has `K` slots, ordered from the best score down. gpt-oss, Qwen3-MoE,
+DeepSeek-V2 and V3, Nemotron-H, and composed models name them alike:
+
+| Address | Axes | Meaning |
+| --- | --- | --- |
+| `.router_logits()` | `[batch, token, expert]` | The router's scores, before softmax or sigmoid. An edit changes which experts run. |
+| `.expert_ids()` | `[batch, token, expert_slot]` | Which expert each slot runs, as F32 numbers. Read-only, because the scores decide it. |
+| `.router_weights()` | `[batch, token, expert_slot]` | The mixture weight of each slot. |
+| `.expert_neurons()` | `[batch, token, expert_slot, channel]` | What the output projection of the slot's expert reads: gate times content. |
+| `.expert_outputs()` | `[batch, token, expert_slot, channel]` | What the slot adds to the layer's output: its weight times the output of its expert. |
+| `.routed_output()`, `.shared_output()` | `[batch, token, channel]` | The sum over the slots, and what the shared experts add. Only layers with shared experts have them. |
+
+Which experts did the last prompt use, and how much did each of them add?
+
+<!-- doctest hooked-model -->
+```rust
+use transformers::intervention::{Hooks, Layer};
+
+let layer = Layer::decoder(0);
+let mut hooks = Hooks::<B>::new();
+let ids = hooks.capture(layer.expert_ids());
+let outputs = hooks.capture(layer.expert_outputs());
+model.forward_with_hooks(input.clone(), &options, &mut hooks)?;
+let sizes = hooks.get(&outputs)?.powi_scalar(2).sum_dim(3).sqrt();
+println!("experts: {}\nadded lengths: {sizes}", hooks.get(&ids)?);
+```
+
+Select a slot with `Axis::EXPERT_SLOT`, and an expert among the scores with
+`Axis::EXPERT`. An expert has another slot at every token, so an experiment on one
+expert first looks for it in the IDs:
+
+<!-- doctest hooked-model -->
+```rust
+use std::cell::RefCell;
+use transformers::{
+    intervention::{Axis, Hooks, Layer},
+    operations::insert_axis,
+};
+
+let layer = Layer::decoder(3);
+let chosen = RefCell::new(None);
+let mut hooks = Hooks::<B>::new();
+// Remove the second best expert of token 4.
+let second = layer.expert_outputs().token(4).slice(Axis::EXPERT_SLOT, 1..2);
+hooks.edit(second, |output| output.zeros_like());
+
+// Remove what expert 5 adds, wherever it runs. The others keep their weights.
+hooks.observe(layer.expert_ids(), |ids| *chosen.borrow_mut() = Some(ids));
+hooks.edit(layer.expert_outputs(), |outputs| {
+    let ids = chosen.borrow().clone().expect("a layer emits its IDs first");
+    let removed = insert_axis::<_, 3, 4, _>(ids.equal_elem(5.0), 3);
+    let shape = outputs.dims();
+    outputs.mask_fill(removed.expand(shape), 0.0)
+});
+
+// Let every token of the next layer choose another expert than 5 instead.
+let score = Layer::decoder(4).router_logits().slice(Axis::EXPERT, 5..6);
+hooks.edit(score, |score| score - 1e4);
+let output = model.forward_with_hooks(input.clone(), &options, &mut hooks)?;
+```
+
+DeepSeek-V3 and Nemotron-H rank `sigmoid(score) + bias`, with a fixed bias for each
+expert that stays out of its weight. A very low score gives an expert the weight zero
+there, but its bias may still win it a slot.
+
+An edited slot moves the output of the layer by exactly the difference of its edit.
+The four-dimensional tensors exist only when something asks for them, and hold
+`K` times the numbers of a dense MLP. At padding, the IDs, neurons, and outputs read
+zero and take no edit. Zero is also the ID of an expert, so tell padding by the mask
+of your input. With a latent width, as in some Nemotron-H models, `expert_outputs`
+lie in that width, before the projection that the experts share.
+
+### Look inside a recurrent mixer
+
+Gated DeltaNet (Qwen3.5) and Mamba-2 (Nemotron-H) do not keep the keys and values
+of earlier tokens. They keep one matrix `S` per head. Each token lets it decay,
+writes into it, and reads from it, and `Layer::decoder(i).recurrence()` names these
+steps:
+
+| Address | Axes | Gated DeltaNet | Mamba-2 |
+| --- | --- | --- | --- |
+| `.decay()` | `[batch, head, token]` | `d` in `S' = d S` | the same, `d = exp(dt A)` |
+| `.query()`, `.key()` | `[batch, head, token, channel]` | `q`, `k`, normalized | |
+| `.write()`, `.read()` | `[batch, group, token, state]` | | `B`, `C`, shared by a group of heads |
+| `.value()` | `[batch, head, token, channel]` | `v` | `x` |
+| `.write_strength()` | `[batch, head, token]` | `beta` in `S = S' + k (beta (v - k^T S'))^T` | |
+| `.time_step()` | `[batch, head, token]` | | `dt` in `S = S' + dt x B^T` |
+| `.head_output()` | `[batch, head, token, channel]` | `y = q^T S / sqrt(d_k)` | `y = S C + D x` |
+| `.output_gate()` | `[batch, head, token, channel]` | the factor after the norm of `y` | the factor before the norm |
+
+What a token wrote is multiplied by the decay of every later token, so the decays
+tell how far each head looks back. (In Gated DeltaNet a later token also replaces
+what it finds under its own key.) Edits decide what the state holds:
+
+<!-- doctest hooks -->
+```rust
+let state = Layer::decoder(0).recurrence();
+// How much of its memory does each head keep at each token?
+let decays = hooks.capture(state.decay());
+
+// Token 7 and later ones find nothing of the tokens before 7 in the state.
+hooks.edit(state.decay().token(7), |decay| decay.zeros_like());
+
+// Token 3 leaves the state as it found it (Gated DeltaNet).
+hooks.edit(state.write_strength().token(3), |strength| strength.zeros_like());
+hooks.edit(state.decay().token(3), |decay| decay.ones_like());
+// The same in Mamba-2, in another layer.
+let mamba = Layer::decoder(1).recurrence();
+hooks.edit(mamba.time_step().token(3), |step| step.zeros_like());
+```
+
+| Edit of a token | Effect |
+| --- | --- |
+| `write_strength = 0`; in Mamba-2 `write = 0` | It writes nothing. The state still decays. |
+| `decay = 1` | Nothing in the state fades at this token. |
+| `decay = 0` | Everything before the token is gone from the state. |
+| both `write_strength = 0` and `decay = 1`; in Mamba-2 `time_step = 0` | The state passes the token as if it was not there. |
+
+A short causal convolution runs before the recurrence, and these points lie behind
+it. A token that an edit keeps out of the state still reaches the next few tokens
+through that convolution.
+
+The points look the same whether the mixer runs token by token or in chunks. Padding
+reads zero at all of them and takes no edit. Capturing them changes no bit of the
+output. An edit of a decay may change the last bits of other tokens too, because
+the mixer then multiplies decays where it otherwise adds their logarithms;
+`capture_with_grad` counts as such an edit.
+
+## Read weights and logits
+
+Activations show what a model computes for one prompt. Its weights show what it does
+in every prompt: which direction a head reads, and which tokens a neuron promotes.
+`ModelWeights` returns them by their role, in one layout for all families, for models
+composed from specs, and for loaded checkpoints. Hidden states are rows, so a matrix
+stands on their right, `y = x W`, and has the shape `[input, output]`:
+
+| Call | Returns |
+| --- | --- |
+| `readout()` | A `Readout`: the final norm and the vocabulary head, computed as the model does |
+| `attention_weights(layer.self_attention())` | `query`, `key`, `value` `[head, channel, width]`, `output` `[head, width, channel]`, and the biases. `ov(head)` multiplies out what a head copies, `qk(head)` what it compares |
+| `mlp_weights(layer)` | `input` and `gate` `[channel, neuron]`, `output` `[neuron, channel]`, and the biases |
+| `experts(layer)` | The router's matrix, and the MLP matrices of each expert |
+| `norms(layer.mlp())`, `final_norm(stack)` | The norms around a branch, and the one after the last block |
+| `embedding_matrix(stack)`, `position_matrix(stack)` | The embedding of every token as the first block reads it, and learned positions |
+
+Matrices include attached adapters, and those of a packed model are unpacked. A call
+for something that a model does not have, such as the MLP of a sparse layer, is an
+error that names it.
+
+A readout turns any state of the residual stream into logits, and also a single part
+of it:
+
+<!-- doctest-context readout
+use burn::tensor::backend::Backend;
+use transformers::{
+    CausalLmInput, ForwardOptions, Result,
+    architecture::{HookedModel, ModelWeights},
+    intervention::{Hooks, Layer, Stack},
+    operations::insert_axis,
+};
+
+fn fragment<B: Backend, M>(model: &M, input: CausalLmInput<B>, yes: usize, no: usize) -> Result<()>
+where
+    M: HookedModel<B, Input = CausalLmInput<B>> + ModelWeights<B>,
+{
+    let options = ForwardOptions::default();
+    __FRAGMENT__
+    println!("{:?} {:?}", early.dims(), effects.dims());
+    Ok(())
+}
+-->
+<!-- doctest readout -->
+```rust
+let layer = Layer::decoder(1);
+let mut hooks = Hooks::new();
+let residual = hooks.capture(layer.residual_post());
+let heads = hooks.capture(layer.self_attention().head_output());
+let divisor = hooks.capture(Stack::Decoder.final_norm_scale());
+model.forward_with_hooks(input, &options, &mut hooks)?;
+let readout = model.readout()?;
+
+// Logit lens: what would the model predict if it stopped after this block?
+let early = readout.logit_lens(hooks.get(&residual)?)?; // [batch, token, vocabulary]
+
+// Direct logit attribution: what does each head add to the logits of two answers?
+let effects = readout.token_logits(
+    hooks.get(&heads)?,                   // [batch, head, token, channel]
+    insert_axis(hooks.get(&divisor)?, 1), // [batch, 1, token, 1]
+    &[yes, no],
+)?; // [batch, head, token, answer]
+```
+
+The attribution is exact, not an estimate. The last residual state is the sum of the
+embedding and of everything that heads and MLPs add, and the way from there to the
+logits is linear once the divisor of the final norm is given. All parts and
+`readout.constant_logits()` therefore add up to the model's logits, or to what a soft
+cap reads. In a family with norms after its branches, such as Gemma, first pass a
+head's output through `model.norms(layer.attention())?.output`.
+
+[logit_attribution.rs](examples/logit_attribution.rs) does this for a complete model
+and checks the sum. It then splits the strongest head by the tokens it reads from, and
+the strongest MLP into its neurons.
+
+SmolLM-135M, for example, prefers " Mary" to " John" by 4.88 logits after "When Mary and
+John went to the store, John gave a drink to". Head 2 of block 23 adds 1.62 of them. Most
+of that comes from the second " John", to which it pays nearly half of its attention: the
+head lowers the name that it reads. With the names swapped it does the same to " Mary".
+
 ## Run in stages
 
 Execution stages make a prefix and a replacement task head explicit:
@@ -810,7 +1049,7 @@ let predictions = classifier.forward(state.hidden);
 rotary context, and whether final normalization has happened. Running a range
 never adds embeddings or final normalization. Ranges must continue from
 `next_layer`; normalized states cannot resume. You may normalize a prefix
-deliberately for a new task head. Each `_with_hooks` call is its own hook scope
+deliberately, for a new task head or a logit lens. Each `_with_hooks` call is its own hook scope
 whose catalog covers only that stage; use one `Hooks` collection per stage.
 
 `embed` validates the input once, and each `run_layers` call validates the
@@ -1187,7 +1426,7 @@ prefix arithmetic, and `prompt_lookup_draft` for draft-model-free speculation.
 Hooks run in the cached passes of the Llama family and Gemma; in every other
 family they run in stateless passes over the complete text. The same holds for
 added layers ([by family](#add-layers-to-a-loaded-model)), and only those two
-families let a layer replace or wrap a computation. Changed
+families and composed models let a layer replace or wrap a computation. Changed
 bidirectional computation requires a fresh full-sequence execution. Recurrent
 architectures keep their explicit capability restrictions. Inside a Nemotron-H transaction, multi-token steps
 follow token-by-token decode semantics, which can differ from a multi-token
@@ -1218,12 +1457,11 @@ assert_eq!(options.checkpoint.range_hazards, RangeHazardPolicy::Accept);
 ```
 
 Pass these options to `AutoCausalLm::load_local`. The loaded graph is the
-reference's, so expect non-finite logits from the full stack. No
-hook point exposes the residual between a block's attention and MLP
-additions, which itself exceeds F16's range in 28 of gemma-3-4b-it's 34
-blocks, so a clamped F16 variant cannot be built from hooks alone; the
-T5-style clamp, applied at the points that do exist, gives finite logits but
-moves positions after BOS by up to `19.7` (official BF16: `0.75`), a
+reference's, so expect non-finite logits from the full stack. In 28 of
+gemma-3-4b-it's 34 blocks the residual already exceeds F16's range between the
+attention and MLP additions (`Layer::residual_mid()`). A T5-style clamp at all
+points except that one, which did not exist when we measured it, gives finite
+logits but moves positions after BOS by up to `19.7` (official BF16: `0.75`): a
 different model.
 
 The v0.2 interfaces passed their [recorded validation](acceptance/measurements/v0_2-interface-validation-20260910-retry/README.md).

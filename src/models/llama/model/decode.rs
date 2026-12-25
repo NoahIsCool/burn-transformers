@@ -119,7 +119,10 @@ use super::super::{
 use super::{
     LlamaForCausalLm,
     experiment::{activation_points, reject_nested_attentions},
-    graph::{DecoderBlock, DecoderGraph, GraphLabels, LayerKeys, RotaryTables, attention_patterns},
+    graph::{
+        DecoderBlock, DecoderGraph, GraphLabels, LayerKeys, RotaryTables, attention_patterns,
+        normalize_final,
+    },
     step::StepLayout,
 };
 use crate::models::shared::decoder_plan::{
@@ -821,7 +824,7 @@ fn run_step<B: Backend, G: DecoderGraph<B>>(
     if options.hidden_states {
         block_states.push(hidden.clone());
     }
-    let hidden = hooks.apply(Stack::Decoder.final_norm(), graph.final_norm(hidden))?;
+    let hidden = normalize_final(graph, hidden, hooks)?;
     let output = cached_output(graph, layout, rows, options, hidden, block_states)?;
     Ok((output, step, clean_tail))
 }

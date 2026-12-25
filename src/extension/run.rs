@@ -28,7 +28,7 @@ use crate::{
     CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions, Result,
     architecture::{
         CausalLanguageModel, DecodeState, HookedCausalLanguageModel, HookedModel, MaskedInput,
-        StagedModel, tensor_bool_values,
+        ModelWeights, StagedModel, delegate_model_weights, tensor_bool_values,
     },
     cache::CacheConfig,
     experiment::{AttentionPolicy, HiddenState},
@@ -235,6 +235,19 @@ where
             model.forward_with_hooks(input, options, hooks)
         })
     }
+}
+
+/// The original model's parameters.
+///
+/// They include those of a computation that an added layer replaces, although it no longer
+/// runs. The added layers' own parameters are in [`ExtendedModel::layers`].
+impl<B, M, L> ModelWeights<B> for ExtendedModel<B, M, L>
+where
+    B: Backend,
+    M: ModelWeights<B> + Module<B> + ModuleDisplay,
+    L: SequenceLayer<Backend = B>,
+{
+    delegate_model_weights!(self => self.model);
 }
 
 /// Describes the tokens of a call that runs one stack, whichever it is.

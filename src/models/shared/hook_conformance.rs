@@ -617,7 +617,7 @@ fn assert_edits_conform<M: HookedCausalLanguageModel<TestBackend>>(
     // Half of the prompt and all but the last decoded column.
     let columns = case.prompt / 2..(case.columns() - 1).max(case.prompt);
     for point in one_of_each_kind(catalog) {
-        if !follows_tokens(&point) || point.name.ends_with(".sink_probability") {
+        if !follows_tokens(&point) || point.is_read_only() {
             continue;
         }
         let context = format!("bent {}", point.name);
@@ -776,8 +776,7 @@ pub(crate) fn assert_mixing_edits_conform<M: HookedCausalLanguageModel<TestBacke
     let points = model.cached_activation_points().unwrap().into_iter();
     let points = points
         .filter(|point| {
-            let derived = [".scores", ".sink_probability"];
-            follows_tokens(point) && !derived.iter().any(|name| point.name.ends_with(name))
+            follows_tokens(point) && !point.is_read_only() && !point.name.ends_with(".scores")
         })
         .collect::<Vec<_>>();
     let point = point.get(&points);
@@ -920,7 +919,7 @@ pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<T
         let catalog = model.cached_activation_points().unwrap();
         assert_captures_conform(&model, case, &catalog);
         for point in one_of_each_kind(&catalog) {
-            if follows_tokens(&point) && !point.name.ends_with(".sink_probability") {
+            if follows_tokens(&point) && !point.is_read_only() {
                 let context = format!("{dtype:?}, bent {}", point.name);
                 let columns = case.prompt / 2..case.columns();
                 assert_actions_agree(&context, &model, case, |hooks| {

@@ -9,8 +9,8 @@ use burn::{
 use super::{
     ExpertSelection, GroupLimitedSelection, GroupScore, PrunedExpertScore, RoutedExpertPrecision,
     RoutedWeightingPrecision, RouterScoring, ScoringOrder, SparseMoe, SparseMoeConfig,
-    dispatch_routed_experts_in_blocks, group_selected_experts, load_balancing_loss,
-    weighted_expert_contribution,
+    dispatch_routed_experts_in_blocks, experts::GatedExperts, group_selected_experts,
+    load_balancing_loss, weighted_expert_contribution,
 };
 
 /// Installs zero parameters without advancing Burn's process-wide test RNG.
@@ -873,10 +873,13 @@ fn batched_dispatch_is_bit_identical_to_the_per_expert_loop() {
                 weights.clone(),
                 selected.clone(),
                 None,
-                module.routed.len(),
+                &GatedExperts {
+                    experts: &module.routed,
+                    unit: None,
+                },
                 precision,
+                None,
                 budget,
-                |expert, rows| module.routed[expert].forward(rows),
             )
             .unwrap();
             assert_eq!(blocked.expert_token_counts, [4, 4, 5, 3, 0, 3, 2, 0]);
@@ -1204,10 +1207,13 @@ fn dispatch_peak_memory() {
         weights,
         selected,
         None,
-        experts,
+        &GatedExperts {
+            experts: &module.routed,
+            unit: None,
+        },
         RoutedExpertPrecision::uniform(DType::F32),
+        None,
         budget,
-        |expert, rows| module.routed[expert].forward(rows),
     )
     .unwrap();
     let sum = dispatch.hidden_state.sum().into_scalar();
@@ -1247,14 +1253,18 @@ fn expert_ids_in_a_foreign_integer_dtype_are_rejected() {
         "{error:?}"
     );
 
+    let module = deterministic_module(SparseMoeConfig::new(3, 4, 2, 1), &device);
     let error = super::dispatch_routed_experts(
         Tensor::<Flex, 2>::ones([2, 3], &device),
         Tensor::<Flex, 2>::ones([2, 1], &device),
         wide_ids([2, 1]),
         None,
-        2,
+        &GatedExperts {
+            experts: &module.routed,
+            unit: None,
+        },
         RoutedExpertPrecision::uniform(DType::F32),
-        |_, rows| Ok(rows),
+        None,
     )
     .unwrap_err();
     assert!(

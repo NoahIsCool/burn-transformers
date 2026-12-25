@@ -562,7 +562,7 @@ pub fn router_logits<'a, B: Backend, const D: usize>(
             let mut logits = input
                 .cast(DType::F32)
                 .reshape([rows, width])
-                .matmul(router.effective_weight_in(DType::F32)?);
+                .matmul(router.dense_weight(DType::F32)?);
             if let Some(bias) = &router.bias {
                 logits = logits + bias.val().cast(DType::F32).unsqueeze();
             }

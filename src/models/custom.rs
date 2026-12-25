@@ -76,6 +76,9 @@ pub use seq2seq::{DecoderStages, EncoderStages, ModularSeq2SeqLm};
 pub use state::ModularDecodeState;
 
 #[cfg(test)]
+/// Consumer layers around and instead of every computation of a composed model.
+mod extension_tests;
+#[cfg(test)]
 /// Shared fixtures for the modular-model test suites.
 mod test_support;
 #[cfg(test)]

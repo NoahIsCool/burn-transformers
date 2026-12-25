@@ -9,7 +9,7 @@ use burn::{
     tensor::{DType, Int, Tensor, TensorData, backend::Backend, f16},
 };
 
-use super::{insert_axis, linear, matmul_transposed, zeros};
+use super::{insert_axis, linear, matmul_transposed, unpack, zeros};
 use crate::checkpoint::quantization::{
     QuantizationGroupSize, SymmetricQuantization, WeightQuantizationConfig, quantize_tensor_data,
 };
@@ -1183,10 +1183,48 @@ fn autodiff_projection_rejects_packed_weights() {
     match linear(input, &projection) {
         Err(crate::Error::BackendCapability(message)) => {
             assert!(message.contains("autodiff does not support packed Q4/Q8 linear weights"));
-            assert!(message.contains("explicitly dequantize"));
+            assert!(message.contains("training::unpack_weights"));
         }
         other => panic!("expected a backend capability error, got {other:?}"),
     }
+}
+
+/// Packed tensors unpack to `scale · q`, rounded once to the requested dtype.
+#[test]
+fn unpacking_returns_the_numbers_of_the_artifact() {
+    let device = Default::default();
+    // F16 cannot hold the scales of such small blocks precisely.
+    let values = (0..3 * 64).map(|index| 1e-3 * (index as f32 * 0.37).sin());
+    let source = TensorData::new(values.collect::<Vec<_>>(), [3, 64]);
+    for scheme in [SymmetricQuantization::Q8, SymmetricQuantization::Q4] {
+        let quantized = quantize_tensor_data(
+            &source,
+            WeightQuantizationConfig {
+                scheme,
+                group_size: QuantizationGroupSize::new(32).expect("supported group"),
+            },
+        )
+        .expect("reference quantization");
+        let expected = quantized.dequantize_f32().expect("reference numbers");
+        let packed = quantized.into_burn_qfloat_data().expect("Burn matrix");
+        let packed = Tensor::<Flex, 2>::from_data(packed, &device);
+        assert!(matches!(packed.dtype(), DType::QFloat(_)));
+        for dtype in [DType::F32, DType::F16, DType::F64] {
+            let numbers = unpack(packed.clone(), dtype).expect("a packed matrix");
+            assert_eq!(numbers.into_data(), expected.clone().convert_dtype(dtype));
+        }
+    }
+}
+
+/// A tensor of ordinary numbers is only converted.
+#[test]
+fn unpacking_a_dense_tensor_converts_its_dtype() {
+    let device = Default::default();
+    let dense = Tensor::<Flex, 1>::from_floats([0.1, -2.0, 3.0e-5], &device);
+    let numbers = unpack(dense.clone(), DType::F32).expect("dense numbers");
+    assert_eq!(numbers.into_data(), dense.to_data());
+    let numbers = unpack(dense.clone(), DType::F16).expect("dense numbers");
+    assert_eq!(numbers.into_data(), dense.cast(DType::F16).into_data());
 }
 
 /// A projection with no output channels is a shape error, not an empty product.
@@ -1612,6 +1650,58 @@ fn other_depthwise_convolutions_are_burn_conv1d() {
         )),
         bit_pattern(expected)
     );
+}
+
+/// Under autodiff a single output column has the values and gradients of Burn's `conv1d`.
+///
+/// Its gradient takes a detour that keeps it dense, which must change nothing on Flex. What the
+/// detour prevents shows only on CubeCL backends: see
+/// `cubecl_cpu_gradient_of_one_token_matches_flex` in `delta_net_tests.rs` and `mamba2_tests.rs`.
+#[cfg(feature = "autodiff")]
+#[test]
+fn differentiated_single_columns_match_conv1d_bitwise() {
+    use burn::{
+        backend::Autodiff,
+        tensor::{module::conv1d, ops::ConvOptions},
+    };
+
+    /// Differentiable CPU backend, which convolves through Burn's `conv1d`.
+    type Ad = Autodiff<Flex>;
+    /// Bits of the output and of the gradients of input, weight, and bias.
+    type Bits = [Vec<u64>; 4];
+
+    let [batch, channels, kernel] = [2, 5, 3];
+    /// Differentiates a weighted sum of the output with its channels last, as the mixers use it.
+    fn differentiate(
+        shapes: [[usize; 3]; 2],
+        convolve: impl FnOnce(Tensor<Ad, 3>, Tensor<Ad, 3>, Tensor<Ad, 1>) -> Tensor<Ad, 3>,
+    ) -> Bits {
+        let [input, weight] = shapes.map(|shape| Tensor::from_inner(irregular(shape)));
+        let [input, weight] = [input, weight].map(Tensor::require_grad);
+        let bias = Tensor::<Ad, 1>::from_inner(irregular([shapes[1][0]])).require_grad();
+        let output = convolve(input.clone(), weight.clone(), bias.clone());
+        let last = output.clone().swap_dims(1, 2);
+        let factors = Tensor::from_inner(irregular(last.dims()).add_scalar(0.5));
+        let gradients = (last * factors).sum().backward();
+        [
+            bit_pattern(output.inner()),
+            bit_pattern(input.grad(&gradients).unwrap()),
+            bit_pattern(weight.grad(&gradients).unwrap()),
+            bit_pattern(bias.grad(&gradients).unwrap()),
+        ]
+    }
+    // One column and three.
+    for width in [kernel, kernel + 2] {
+        let shapes = [[batch, channels, width], [channels, 1, kernel]];
+        let actual = differentiate(shapes, |input, weight, bias| {
+            super::depthwise_conv1d(input, weight, Some(bias), channels)
+        });
+        let expected = differentiate(shapes, |input, weight, bias| {
+            let options = ConvOptions::new([1], [0], [1], channels);
+            conv1d(input, weight, Some(bias), options)
+        });
+        assert_eq!(actual, expected, "width {width}");
+    }
 }
 
 /// Release-mode timing of the decode column against Burn Flex's depthwise `conv1d`.

@@ -28,7 +28,8 @@
 //! parameters. Packed quantized projections retain their inference representation,
 //! but Burn 0.21 cannot differentiate those operations, including a frozen packed
 //! suffix. The autodiff path rejects packed values contextually; callers needing
-//! input gradients must explicitly dequantize before constructing the float graph.
+//! gradients unpack the module first
+//! ([`training::unpack_weights`](crate::training::unpack_weights)).
 //!
 //! # Multi-row products with sub-byte packed weights
 //!
@@ -108,7 +109,8 @@
 //! latch. The crate-internal `depthwise_conv1d` evaluates that single column
 //! on inference Flex in F32 as one elementwise product and one sequential
 //! middle-axis sum, which reproduces the Flex kernel's accumulation order bit
-//! for bit; every other case is Burn's `conv1d`.
+//! for bit; every other case is Burn's `conv1d`. On autodiff backends it also
+//! keeps the gradient of that column from being misread on CubeCL.
 //!
 //! # Adding a dimension
 //!
@@ -123,8 +125,8 @@ use burn::{
     module::Param,
     nn::{LinearConfig, LinearLayout},
     tensor::{
-        BasicOps, DType, Tensor, TensorCreationOptions, backend::Backend, module::conv1d,
-        ops::ConvOptions,
+        BasicOps, DType, FloatDType, Tensor, TensorCreationOptions, TensorPrimitive,
+        backend::Backend, module::conv1d, ops::ConvOptions, quantization::QuantStore,
     },
 };
 
@@ -527,6 +529,14 @@ fn region_runs<const D: usize>(
 /// for bit the same (tested); this is not a reassociated sum. F16 and BF16
 /// keep `conv1d`, whose per-tap rounding the F32-accumulating reduction would
 /// not reproduce.
+///
+/// On autodiff backends a single output column is also summed over its own
+/// axis. This changes no number, but makes its gradient a new, dense tensor.
+/// Burn 0.21's backward pass appends a unit axis to the gradient of the
+/// output, `[batch, channels, 1]`. If that is a view, as behind a `swap_dims`,
+/// it loses its strides on CubeCL backends, because it already ends in one
+/// element (see `layout::reshape`), and the input of a one-token
+/// text received a wrong gradient.
 pub(crate) fn depthwise_conv1d<B: Backend>(
     input: Tensor<B, 3>,
     weight: Tensor<B, 3>,
@@ -546,7 +556,13 @@ pub(crate) fn depthwise_conv1d<B: Backend>(
             .is_none_or(|bias| bias.dtype() == DType::F32 && bias.dims() == [channels])
         && is_inference_flex::<B>(&input.device());
     if !single_column {
-        return conv1d(input, weight, bias, ConvOptions::new([1], [0], [1], groups));
+        let differentiable = B::ad_enabled(&input.device());
+        let output = conv1d(input, weight, bias, ConvOptions::new([1], [0], [1], groups));
+        return if differentiable && width == kernel {
+            output.sum_dim(2)
+        } else {
+            output
+        };
     }
     let taps = channels * kernel;
     let products = input.reshape([batch, taps]) * weight.reshape([1, taps]);
@@ -631,7 +647,7 @@ pub fn linear<'a, B: Backend, const D: usize>(
     let weight = projection.weight.val();
     if matches!(weight.dtype(), DType::QFloat(_)) && B::ad_enabled(&input.device()) {
         return Err(Error::BackendCapability(
-            "Burn 0.21 autodiff does not support packed Q4/Q8 linear weights, including input gradients through frozen weights; explicitly dequantize on the inner backend before constructing the autodiff parameter"
+            "Burn 0.21 autodiff does not support packed Q4/Q8 linear weights, including input gradients through frozen weights; unpack the module on the inner backend (training::unpack_weights) and lift the result with from_inner"
                 .into(),
         ));
     }
@@ -721,6 +737,51 @@ pub fn linear<'a, B: Backend, const D: usize>(
         output = projection.add_adapters(output, adapter_input);
     }
     Ok(output.reshape(output_shape))
+}
+
+/// Returns a packed quantized tensor as floating-point numbers of `dtype`.
+///
+/// A tensor that is not packed is only converted. Use this function rather than Burn's
+/// `dequantize()` or `cast()`, which are wrong for most packed weights on GPUs. A block of
+/// numbers with a common scale lies along the input axis of a projection, so its weight is
+/// a transposed view of the packed matrix. For such a view Burn 0.21's CubeCL kernel puts
+/// the numbers of one storage word side by side along the output axis, where they do not
+/// belong (`docs/upstream/07-cubecl-packed-quantized-matmul.md`). This function unpacks
+/// the matrix as it is stored and transposes the result.
+///
+/// The numbers are computed in F32, `x = scale · q`, whatever the backend's default is,
+/// and then rounded once to `dtype`.
+///
+/// # Errors
+///
+/// Returns [`Error::BackendCapability`] for a packed tensor on an autodiff backend, which
+/// cannot unpack it in Burn 0.21. Unpack it on the inner backend, for a complete module
+/// with [`training::unpack_weights`](crate::training::unpack_weights).
+pub fn unpack<B: Backend, const D: usize>(
+    tensor: Tensor<B, D>,
+    dtype: DType,
+) -> Result<Tensor<B, D>> {
+    let DType::QFloat(scheme) = tensor.dtype() else {
+        return Ok(tensor.cast(dtype));
+    };
+    if B::ad_enabled(&tensor.device()) {
+        return Err(Error::BackendCapability(
+            "Burn 0.21's autodiff backend cannot unpack Q4/Q8 weights; unpack them on the inner backend (training::unpack_weights) and lift the result with from_inner"
+                .into(),
+        ));
+    }
+    // Neighbours along this axis share a storage word. Schemes count it from the last axis.
+    let packed = match scheme.store {
+        QuantStore::PackedU32(from_last) | QuantStore::PackedNative(from_last) => D - 1 - from_last,
+        QuantStore::Native => D - 1,
+    };
+    let stored = tensor.swap_dims(packed, D - 1);
+    let TensorPrimitive::QFloat(stored) = stored.into_primitive() else {
+        unreachable!("swapping two axes does not unpack a tensor");
+    };
+    let numbers = TensorPrimitive::Float(B::dequantize(stored, FloatDType::F32));
+    let numbers = Tensor::<B, D>::from_primitive(numbers).cast(dtype);
+    Ok(numbers.swap_dims(packed, D - 1))
 }
 
 /// Multiplies the last axis of `input` by the transpose of a `[output, input]` matrix.

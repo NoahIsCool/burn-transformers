@@ -65,7 +65,7 @@ use crate::{
     CausalLmInput, CausalLmOutput, ForwardOptions, Result,
     attention::{AttentionConnectivity, AttentionPrecisionMode, GroupedQueryAttention},
     feed_forward::GatedFeedForward,
-    intervention::{Hooks, Layer, PointInfo},
+    intervention::{Hooks, Layer, Point, PointInfo},
     models::shared::InputNames,
     normalization::RmsNorm,
     operations,
@@ -82,6 +82,7 @@ mod sequence;
 mod step;
 #[cfg(test)]
 pub(crate) mod test_support;
+mod weights;
 
 pub use decode::LlamaDecodeState;
 
@@ -100,8 +101,8 @@ pub(crate) mod engine {
     };
 }
 use graph::{
-    DecoderBlock, DecoderGeometry, DecoderGraph, GraphLabels, LayerKeys, RotarySchedule,
-    missing_rotary_tables, rotate, vocabulary_projection,
+    BranchNorms, DecoderBlock, DecoderGeometry, DecoderGraph, GraphLabels, LayerKeys,
+    RotarySchedule, decoder_block_points, missing_rotary_tables, rotate,
 };
 
 /// Names the Llama family uses in errors raised by the shared execution paths.
@@ -179,24 +180,21 @@ impl<B: Backend> LlamaDecoderLayer<B> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
         let layer = Layer::decoder(index);
-        let input = self.input_norm(&self.attention_norm, residual);
+        let (norm, points) = (&self.attention_norm, layer.self_attention());
+        let input = self.input_norm(norm, residual, layer.attention_norm_scale(), hooks)?;
         let input = hooks.apply(layer.attention_input(), input)?;
         let output = hooks.around(layer.attention(), input, |input, hooks| {
-            let mut projection = self.self_attn.project_self(input)?;
+            let mut projection = self
+                .self_attn
+                .project_self_with_hooks(input, points, hooks)?;
             if self.schedule.rotary {
                 let angles = keys
                     .angles(index)
                     .ok_or_else(|| missing_rotary_tables(&LABELS))?;
                 rotate(&mut projection, angles)?;
             }
-            let output = keys.attend(
-                index,
-                &self.self_attn,
-                projection,
-                layer.self_attention(),
-                hooks,
-            )?;
-            Ok(self.output_norm(&self.attention_norm, output))
+            let output = keys.attend(index, &self.self_attn, projection, points, hooks)?;
+            self.output_norm(norm, output, layer.attention_post_norm_scale(), hooks)
         })?;
         hooks.apply(layer.attention_output(), output)
     }
@@ -208,28 +206,41 @@ impl<B: Backend> LlamaDecoderLayer<B> {
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        let input = self.input_norm(&self.mlp_norm, hidden);
+        let norm = &self.mlp_norm;
+        let input = self.input_norm(norm, hidden, layer.mlp_norm_scale(), hooks)?;
         let input = hooks.apply(layer.mlp_input(), input)?;
         let output = hooks.around(layer.mlp(), input, |input, hooks| {
             let output = self.mlp.forward_with_hooks(input, layer, hooks)?;
-            Ok(self.output_norm(&self.mlp_norm, output))
+            self.output_norm(norm, output, layer.mlp_post_norm_scale(), hooks)
         })?;
         hooks.apply(layer.mlp_output(), output)
     }
 
-    /// Applies `norm` to a sublayer input in input-normalized blocks.
-    fn input_norm(&self, norm: &RmsNorm<B>, input: Tensor<B, 3>) -> Tensor<B, 3> {
+    /// Applies `norm` to a sublayer input in input-normalized blocks, emitting `scale`.
+    fn input_norm(
+        &self,
+        norm: &RmsNorm<B>,
+        input: Tensor<B, 3>,
+        scale: Point<3>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
         match self.sublayer_norm {
-            SublayerNorm::Input => norm.forward(input),
-            SublayerNorm::Output => input,
+            SublayerNorm::Input => norm.forward_with_hooks(input, scale, hooks),
+            SublayerNorm::Output => Ok(input),
         }
     }
 
-    /// Applies `norm` to a sublayer output in output-normalized blocks.
-    fn output_norm(&self, norm: &RmsNorm<B>, output: Tensor<B, 3>) -> Tensor<B, 3> {
+    /// Applies `norm` to a sublayer output in output-normalized blocks, emitting `scale`.
+    fn output_norm(
+        &self,
+        norm: &RmsNorm<B>,
+        output: Tensor<B, 3>,
+        scale: Point<3>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
         match self.sublayer_norm {
-            SublayerNorm::Input => output,
-            SublayerNorm::Output => norm.forward(output),
+            SublayerNorm::Input => Ok(output),
+            SublayerNorm::Output => norm.forward_with_hooks(output, scale, hooks),
         }
     }
 
@@ -256,7 +267,7 @@ impl<B: Backend> DecoderBlock<B> for LlamaDecoderLayer<B> {
         let residual = hooks.apply(layer.residual_pre(), hidden)?;
         let hidden = hooks.around(layer.block(), residual, |residual, hooks| {
             let attention = self.attention_branch(residual.clone(), index, keys, hooks)?;
-            let hidden = residual + attention;
+            let hidden = hooks.apply(layer.residual_mid(), residual + attention)?;
             let mlp = self.mlp_branch(hidden.clone(), layer, hooks)?;
             Ok(hidden + mlp)
         })?;
@@ -266,6 +277,15 @@ impl<B: Backend> DecoderBlock<B> for LlamaDecoderLayer<B> {
     /// Returns the layer's global or sliding-window rule.
     fn connectivity(&self) -> AttentionConnectivity {
         self.schedule.connectivity
+    }
+
+    /// Lists the points of an input- or output-normalized block.
+    fn block_points(&self, index: usize) -> Vec<PointInfo> {
+        let norms = BranchNorms {
+            input: self.sublayer_norm == SublayerNorm::Input,
+            output: self.sublayer_norm == SublayerNorm::Output,
+        };
+        decoder_block_points(Layer::decoder(index), &self.self_attn, &self.mlp, norms)
     }
 }
 
@@ -434,21 +454,6 @@ impl<B: Backend> DecoderGraph<B> for LlamaForCausalLm<B> {
     /// Looks up token embeddings without scaling.
     fn embed(&self, token_ids: Tensor<B, 2, Int>) -> Tensor<B, 3> {
         self.model.embed_tokens.forward(token_ids)
-    }
-
-    /// Applies the final RMSNorm.
-    fn final_norm(&self, hidden: Tensor<B, 3>) -> Tensor<B, 3> {
-        self.model.norm.forward(hidden)
-    }
-
-    /// Applies the independent or tied vocabulary projection.
-    fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        vocabulary_projection(
-            &LABELS,
-            hidden,
-            self.lm_head.as_ref(),
-            &self.model.embed_tokens,
-        )
     }
 }
 

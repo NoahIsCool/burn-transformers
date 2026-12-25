@@ -100,12 +100,18 @@ mod model {
             .is_some_and(|added| added.iter().all(|extent| *extent == 1))
     }
 
-    /// What `reshape` requires.
+    /// Whether every view of shape `from` keeps its elements in the shape `to`.
+    pub fn views_keep(from: &[usize], to: &[usize]) -> bool {
+        to.len() <= from.len() || extendable(from) || prepends(from, to)
+    }
+
+    /// What `reshape` requires, for its result and for the gradient in its backward pass.
     pub fn reshapes(from: &[usize], to: &[usize]) -> bool {
         nonempty(from)
             && elements(to) == elements(from)
             && taken_literally(to)
-            && (to.len() <= from.len() || extendable(from) || prepends(from, to))
+            && views_keep(from, to)
+            && views_keep(to, from)
     }
 
     /// Whether there is one range per dimension, and each lies inside its dimension.
@@ -429,22 +435,33 @@ fn reshape<B: Backend, const D: usize, K: BasicOps<B> + Kind>() {
     reshape_to::<B, D, 5, K>();
 }
 
-/// Contract of `reshape` from `D` to `D2` dimensions.
+/// Random arguments of `reshape`: two shapes with the same elements that satisfy its contract.
 ///
 /// If there are more dimensions, half of the cases put them in front, which is the only way
-/// for shapes that are not extendable.
-fn reshape_to<B: Backend, const D: usize, const D2: usize, K: BasicOps<B> + Kind>() {
+/// for shapes that are not extendable. If there are fewer, the new shape has to be extendable.
+fn reshapes<const D: usize, const D2: usize>() -> impl Strategy<Value = ([usize; D], [usize; D2])> {
     let shapes = uniform::<_, D>(1_usize..=3);
     let arguments = (shapes, any::<[Index; 8]>(), any::<bool>());
-    for_arguments::<B, _>(arguments, |(from, draws, in_front)| {
-        let to = if D2 > D && (in_front || !model::extendable(&from)) {
+    arguments.prop_map(|(from, draws, in_front)| {
+        let mut to = if D2 > D && (in_front || !model::extendable(&from)) {
             let mut to = [1; D2];
             to[D2 - D..].copy_from_slice(&from);
             to
         } else {
             regrouped::<D2>(&from, draws)
         };
+        if D2 < D && !model::extendable(&to) {
+            let longer = to.iter().rposition(|extent| *extent > 1);
+            to.swap(longer.expect("more than one element"), D2 - 1);
+        }
         assert!(model::reshapes(&from, &to));
+        (from, to)
+    })
+}
+
+/// Contract of `reshape` from `D` to `D2` dimensions.
+fn reshape_to<B: Backend, const D: usize, const D2: usize, K: BasicOps<B> + Kind>() {
+    for_arguments::<B, _>(reshapes::<D, D2>(), |(from, to)| {
         check_operation::<B, D, D2, K>(
             from,
             |tensor| tensor.reshape(to),
@@ -462,6 +479,50 @@ fn reshape_to<B: Backend, const D: usize, const D2: usize, K: BasicOps<B> + Kind
             },
         );
     });
+}
+
+/// What the contract of `reshape` promises for its backward pass, from `D` to `D2` dimensions.
+///
+/// The gradient arrives at the result as a view if the next operation exchanged dimensions.
+/// Otherwise it is a new tensor, whose rows CubeCL pads on CUDA and ROCm. Either way it must
+/// reach the tensor in the same row-major order.
+#[cfg(feature = "autodiff")]
+fn reshape_gradient<B: Backend, const D: usize, const D2: usize>() {
+    use burn::backend::Autodiff;
+
+    for_arguments::<B, _>(reshapes::<D, D2>(), |(from, to)| {
+        let tensor = contiguous::<Autodiff<B>, D, Float>(from, 0).require_grad();
+        for exchanged in [false, true] {
+            let last = if exchanged { D2 - 1 } else { 0 };
+            let result = tensor.clone().reshape(to).swap_dims(0, last);
+            let weights = contiguous::<Autodiff<B>, D2, Float>(result.dims(), 1);
+            let gradients = (result * weights.clone()).sum().backward();
+            let gradient = tensor.grad(&gradients).expect("a gradient");
+            let arrived = weights.swap_dims(0, last).inner();
+            assert_eq!(gradient.dims(), from);
+            assert_eq!(
+                known([&gradient])[0].values,
+                known([&arrived])[0].values,
+                "{from:?} to {to:?}, exchanged: {exchanged}"
+            );
+        }
+    });
+}
+
+/// Checks the backward pass of `reshape` between one to five dimensions.
+#[cfg(feature = "autodiff")]
+fn reshape_gradients<B: Backend>() {
+    /// Checks the reshapes from each of these numbers of dimensions.
+    macro_rules! from_dimensions {
+        ($($rank:literal)*) => {$(
+            reshape_gradient::<B, $rank, 1>();
+            reshape_gradient::<B, $rank, 2>();
+            reshape_gradient::<B, $rank, 3>();
+            reshape_gradient::<B, $rank, 4>();
+            reshape_gradient::<B, $rank, 5>();
+        )*};
+    }
+    from_dimensions!(1 2 3 4 5);
 }
 
 /// Contract of `swap_dims`.
@@ -600,6 +661,8 @@ fn check_every_contract<B: Backend>() {
     for (_, check) in contracts::<B>() {
         check();
     }
+    #[cfg(feature = "autodiff")]
+    reshape_gradients::<B>();
 }
 
 /// `dims` returns the shape that a proof speaks of.
@@ -612,6 +675,13 @@ fn dims_does_what_the_proofs_assume() {
 #[test]
 fn reshape_does_what_the_proofs_assume() {
     check::<Flex>("reshape");
+}
+
+/// The backward pass of `reshape` keeps the order of the gradient's elements.
+#[cfg(feature = "autodiff")]
+#[test]
+fn gradients_of_reshape_do_what_the_proofs_assume() {
+    reshape_gradients::<Flex>();
 }
 
 /// `swap_dims` exchanges two indices.
@@ -752,7 +822,7 @@ fn cubecl_reshapes_views_as_the_proofs_assume() {
         for from in shapes {
             let targets = (1..=4)
                 .flat_map(|new_rank| shapes_with(new_rank, model::elements(&from)))
-                .filter(|to| model::reshapes(&from, to))
+                .filter(|to| model::views_keep(&from, to))
                 .collect::<Vec<_>>();
             for strides in view_strides(&from) {
                 let before = offsets(&from, &strides);
@@ -781,6 +851,8 @@ fn kept_view(from: &[usize], strides: &[usize], to: &[usize]) -> Option<Vec<usiz
 
 /// CubeCL's backends misread a view that ends in an extent of one, so the contract excludes it.
 ///
+/// It also excludes the opposite reshape, which would do this to a gradient in its backward pass.
+///
 /// The column `[2, 1]` of a wider matrix has strides `[width, 1]`. With another dimension
 /// behind the rows it gets strides that ignore the width, and row one reads the neighbour of
 /// row zero. Once an upgrade of Burn corrects this, `extendable` can become simpler, and
@@ -789,6 +861,7 @@ fn kept_view(from: &[usize], strides: &[usize], to: &[usize]) -> Option<Vec<usiz
 fn cubecl_misreads_a_view_that_ends_in_one() {
     let (from, strides, to) = ([2, 1], [5, 1], [2, 1, 1]);
     assert!(!model::reshapes(&from, &to));
+    assert!(!model::reshapes(&to, &from));
     let new = kept_view(&from, &strides, &to).expect("a reshape in place");
     assert_eq!(offsets(&from, &strides), [0, 5]);
     assert_eq!(offsets(&to, &new), [0, 1]);

@@ -353,7 +353,7 @@ one owner if they must stay shared.
 | Floating-point stateless graph | Native Burn autodiff; custom operations must support gradients. |
 | Frozen floating-point suffix | Input gradients continue through its operations. |
 | Packed Q4/Q8 graph on autodiff | Unsupported in Burn 0.21; rejected with a contextual error. |
-| Explicitly dequantized frozen weights | Floating-point training path, with its memory and compute costs. |
+| Unpacked Q4/Q8 weights | Floating-point training path, with its memory and compute costs. `training::unpack_weights(model, DType::F32)?` turns a packed model into such a one on the inner backend; lift it with Burn's `from_inner`. |
 | Packed inference prefix on the inner backend | May supply detached features to a trainable head. |
 | Hooks in cached passes | Differentiable for the families that support them (Llama family and Gemma): gradients reach earlier tokens through the cached keys and values. Train on stateless full sequences, where a cache saves nothing. |
 | Recurrent decode states | Tests check gradients within one pass, not through a state that one pass hands to the next; train on stateless full sequences. |

@@ -21,7 +21,7 @@
 use burn::{
     backend::{Autodiff, Flex},
     module::{Initializer, Module, ModuleVisitor, Param},
-    nn::{LayerNorm, Linear, LinearConfig},
+    nn::{Linear, LinearConfig},
     optim::{
         GradientsParams, Optimizer, Sgd, SgdConfig, adaptor::OptimizerAdaptor,
         decay::WeightDecayConfig, momentum::MomentumConfig,
@@ -42,6 +42,7 @@ use transformers::{
     checkpoint::LoadOptions,
     intervention::{Hooks, Layer, Stack},
     models::gpt_neox::{GptNeoXConfig, GptNeoXForCausalLm},
+    normalization::LayerNorm,
     operations::linear,
     projection::Projection,
 };

@@ -6,7 +6,7 @@
 //!
 //! with weight `W: [I, O]`, optional bias `b: [O]`, and one low-rank term per
 //! attached adapter `a` ([`LowRank`], `D_a: [I, r_a]`, `U_a: [r_a, O]`), added in
-//! attachment order. [`operations::linear`](crate::operations::linear) evaluates
+//! attachment order. [`operations::linear`] evaluates
 //! it.
 //!
 //! # Without adapters
@@ -23,7 +23,7 @@
 //! device: evaluation reports a mismatch instead of converting on every call. A
 //! frozen base with trainable factors is the usual LoRA training setup, but Burn
 //! 0.21 cannot differentiate through a *packed* base (see
-//! [`operations`](crate::operations)).
+//! [`operations`]).
 //!
 //! # Loading base weights
 //!
@@ -36,9 +36,10 @@
 //!
 //! A few kernels use `W` itself rather than a product with it, for example the
 //! absorbed decode of multi-head latent attention, which splits it by head. They
-//! must call [`Projection::effective_weight`], which includes the adapters, and
-//! never read [`Projection::weight`] for its values. Reading that field for its
-//! shape, dtype or device is fine: adapters change none of them.
+//! must call [`Projection::effective_weight`], or [`Projection::dense_weight`] where
+//! a packed weight has to be unpacked. Both include the adapters, which
+//! [`Projection::weight`] does not, so never read that field for its values. Reading
+//! it for its shape, dtype or device is fine: adapters change none of them.
 //!
 //! # Burn integration
 //!
@@ -67,7 +68,7 @@ use burn::{
     },
 };
 
-use crate::{Error, Result};
+use crate::{Error, Result, operations};
 
 pub use low_rank::{LowRank, LowRankItem};
 pub use record::{ProjectionRecord, ProjectionRecordItem};
@@ -80,7 +81,7 @@ const CONTAINER: &str = "Struct:Linear";
 
 /// A linear map `y = x W + b + Σ_a s_a (x D_a) U_a` with optional adapters.
 ///
-/// Evaluate it with [`operations::linear`](crate::operations::linear). Convert
+/// Evaluate it with [`operations::linear`]. Convert
 /// Burn's module with [`From`] and back with [`Projection::into_linear`]. See the
 /// [module documentation](self) for the contracts.
 #[derive(Clone, Debug)]
@@ -123,7 +124,7 @@ impl<B: Backend> Projection<B> {
     /// Without an active adapter this is the stored weight itself, whether dense
     /// or packed, with no tensor operation. Otherwise every call forms one dense
     /// `[input, output]` product per active adapter, so prefer
-    /// [`operations::linear`](crate::operations::linear) wherever a product with
+    /// [`operations::linear`] wherever a product with
     /// activations is enough. Factors are converted to the weight's dtype.
     /// Gradients flow to the weight and to the factors.
     ///
@@ -134,6 +135,23 @@ impl<B: Backend> Projection<B> {
     /// errors of [`LowRank::new`] for an adapter that does not fit the weight.
     pub fn effective_weight(&self) -> Result<Tensor<B, 2>> {
         ProjectionRef::from(self).merge_into(self.weight.val())
+    }
+
+    /// Returns the matrix this projection applies as dense numbers of `dtype`.
+    ///
+    /// Like [`Self::effective_weight`], but a packed weight is unpacked, with or
+    /// without adapters, which are then added to the unpacked numbers. A dense
+    /// weight that already has `dtype` and no active adapter is returned as it is.
+    /// The weight and the factors are converted before they are combined, so no
+    /// precision is lost to a narrower stored dtype.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`operations::unpack`] for a packed weight on an autodiff
+    /// backend, and the shape, device and scale errors of [`LowRank::new`] for an
+    /// adapter that does not fit the weight.
+    pub fn dense_weight(&self, dtype: DType) -> Result<Tensor<B, 2>> {
+        ProjectionRef::from(self).dense_weight(dtype)
     }
 
     /// Converts a projection without adapters into Burn's linear module.
@@ -187,6 +205,15 @@ pub struct ProjectionRef<'a, B: Backend> {
     adapters: &'a [LowRank<B>],
 }
 
+impl<B: Backend> Clone for ProjectionRef<'_, B> {
+    /// Borrows the same operands again.
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for ProjectionRef<'_, B> {}
+
 impl<'a, B: Backend> From<&'a Projection<B>> for ProjectionRef<'a, B> {
     /// Borrows the weight, the bias and every attached adapter.
     fn from(projection: &'a Projection<B>) -> Self {
@@ -210,6 +237,46 @@ impl<'a, B: Backend> From<&'a Linear<B>> for ProjectionRef<'a, B> {
 }
 
 impl<B: Backend> ProjectionRef<'_, B> {
+    /// Returns the input and the output width.
+    #[must_use]
+    pub fn widths(&self) -> [usize; 2] {
+        self.weight.shape().dims()
+    }
+
+    /// Returns the bias `[output]` that is added to every product.
+    #[must_use]
+    pub fn bias(&self) -> Option<Tensor<B, 1>> {
+        self.bias.map(Param::val)
+    }
+
+    /// Returns the matrix that is applied, as dense numbers of `dtype`.
+    ///
+    /// See [`Projection::dense_weight`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Projection::dense_weight`].
+    pub fn dense_weight(&self, dtype: DType) -> Result<Tensor<B, 2>> {
+        self.merge_into(operations::unpack(self.weight.val(), dtype)?)
+    }
+
+    /// Returns the same map without its bias.
+    pub(crate) fn without_bias(mut self) -> Self {
+        self.bias = None;
+        self
+    }
+
+    /// Returns the dtype of the activations that this map takes, if its operands tell it.
+    ///
+    /// A packed weight does not, but its bias does.
+    pub(crate) fn activation_dtype(&self) -> Option<DType> {
+        let weight = self.weight.val().dtype();
+        [Some(weight), self.bias.map(|bias| bias.val().dtype())]
+            .into_iter()
+            .flatten()
+            .find(|dtype| !matches!(dtype, DType::QFloat(_)))
+    }
+
     /// Returns whether any adapter contributes to the output.
     pub(crate) fn is_adapted(&self) -> bool {
         self.active_adapters().next().is_some()
@@ -249,19 +316,6 @@ impl<B: Backend> ProjectionRef<'_, B> {
         self.active_adapters().fold(output, |output, adapter| {
             output + adapter.term(activations.clone())
         })
-    }
-
-    /// Returns [`Projection::effective_weight`] evaluated in `dtype`.
-    ///
-    /// The weight and the factors are converted before they are combined, so no
-    /// precision is lost to a narrower stored dtype. A packed weight is
-    /// dequantized by that conversion.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Projection::effective_weight`].
-    pub(crate) fn effective_weight_in(&self, dtype: DType) -> Result<Tensor<B, 2>> {
-        self.merge_into(self.weight.val().cast(dtype))
     }
 
     /// Adds every active adapter's dense update to `weight`, in `weight`'s dtype.

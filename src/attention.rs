@@ -46,6 +46,7 @@ mod dispatch;
 mod execution;
 mod geometry;
 mod grouping;
+mod heads;
 mod mask;
 
 /// Largest position an integer tensor of a given dtype can hold (shared with cache masks).
@@ -74,9 +75,11 @@ pub(crate) use mask::{bottom_right_causal_mask, union_exclusions};
 pub use execution::{AttentionExecutionPlan, AttentionExecutionPolicy, sliding_window_key_range};
 pub(crate) use geometry::causal_mask_needed;
 use geometry::{HeadLayout, ProjectionFault, projection_fault};
+pub use heads::AttentionWeights;
+pub(crate) use heads::HeadProjections;
 use widths::{ProjectionWidths, WidthError, projection_widths};
 
-use crate::intervention::{AttentionPoints, Hooks, PointInfo};
+use crate::intervention::{AttentionPoints, Axis, Hooks, PointInfo};
 use crate::normalization::RmsNorm;
 use crate::{
     Error, Result, architecture::TokenMask, normalization::RmsNormConfig, operations,
@@ -488,6 +491,19 @@ impl<B: Backend> GroupedQueryAttention<B> {
         query_hidden: Tensor<B, 3>,
         key_value_hidden: Tensor<B, 3>,
     ) -> Result<AttentionProjection<B>> {
+        self.validate_projection_inputs(&query_hidden, &key_value_hidden)?;
+        let query = operations::linear(query_hidden, &self.q_proj)?;
+        let key = operations::linear(key_value_hidden.clone(), &self.k_proj)?;
+        let value = operations::linear(key_value_hidden, &self.v_proj)?;
+        Ok(self.split_projected(query, key, value))
+    }
+
+    /// Requires nonempty hidden states of this module's width and one batch extent.
+    fn validate_projection_inputs(
+        &self,
+        query_hidden: &Tensor<B, 3>,
+        key_value_hidden: &Tensor<B, 3>,
+    ) -> Result<()> {
         let [batch, query_sequence, query_hidden_size] = query_hidden.dims();
         let [key_batch, key_sequence, key_value_hidden_size] = key_value_hidden.dims();
         if batch == 0 || query_sequence == 0 || query_hidden_size != self.hidden_size {
@@ -504,48 +520,44 @@ impl<B: Backend> GroupedQueryAttention<B> {
                 format!("[{key_batch}, {key_sequence}, {key_value_hidden_size}]"),
             ));
         }
+        Ok(())
+    }
+
+    /// Splits projected `[batch, token, heads * width]` states into heads and normalizes Q/K.
+    fn split_projected(
+        &self,
+        query: Tensor<B, 3>,
+        key: Tensor<B, 3>,
+        value: Tensor<B, 3>,
+    ) -> AttentionProjection<B> {
+        let [batch, query_sequence, _] = query.dims();
+        let [_, key_sequence, _] = key.dims();
         let query_width = self.query_heads * self.head_dim;
-        let projected_query = operations::linear(query_hidden, &self.q_proj)?;
         let (query, gate) = if self.output_gate == AttentionOutputGate::None {
             (
-                projected_query.reshape([batch, query_sequence, self.query_heads, self.head_dim]),
+                query.reshape([batch, query_sequence, self.query_heads, self.head_dim]),
                 None,
             )
         } else {
             // Qwen-family gated projections are interleaved by head:
             // `[head_0.query, head_0.gate, head_1.query, ...]`.
-            let projected_query = projected_query.reshape([
-                batch,
-                query_sequence,
-                self.query_heads,
-                self.head_dim * 2,
-            ]);
+            let query = query.reshape([batch, query_sequence, self.query_heads, self.head_dim * 2]);
             (
-                projected_query.clone().narrow(3, 0, self.head_dim),
-                Some(
-                    projected_query
-                        .narrow(3, self.head_dim, self.head_dim)
-                        .reshape([batch, query_sequence, query_width]),
-                ),
+                query.clone().narrow(3, 0, self.head_dim),
+                Some(query.narrow(3, self.head_dim, self.head_dim).reshape([
+                    batch,
+                    query_sequence,
+                    query_width,
+                ])),
             )
         };
-        let key = operations::linear(key_value_hidden.clone(), &self.k_proj)?.reshape([
-            batch,
-            key_sequence,
-            self.key_value_heads,
-            self.head_dim,
-        ]);
-        let value = operations::linear(key_value_hidden, &self.v_proj)?
-            .reshape([batch, key_sequence, self.key_value_heads, self.head_dim])
-            .swap_dims(1, 2);
-        let query = self.normalize_heads(query, self.query_norm.as_ref());
-        let key = self.normalize_heads(key, self.key_norm.as_ref());
-        Ok(AttentionProjection {
-            query,
-            key,
-            value,
+        let native_heads = [batch, key_sequence, self.key_value_heads, self.head_dim];
+        AttentionProjection {
+            query: self.normalize_heads(query, self.query_norm.as_ref()),
+            key: self.normalize_heads(key.reshape(native_heads), self.key_norm.as_ref()),
+            value: value.reshape(native_heads).swap_dims(1, 2),
             gate,
-        })
+        }
     }
 
     /// Applies an optional Q/K norm and moves heads first: `[b, s, h, d] -> [b, h, s, d]`.
@@ -725,16 +737,43 @@ impl<B: Backend> GroupedQueryAttention<B> {
 
     /// Lists the points this attention emits at `points`, in emission order.
     ///
-    /// The six of [`AttentionPoints::all`], and
-    /// [`AttentionPoints::sink_probability`] after the pattern when the module
-    /// has learned sinks. Every precision mode supports all of them.
+    /// The per-head inputs of [`Self::project_with_hooks`], the six points of
+    /// [`AttentionPoints::all`], [`AttentionPoints::sink_probability`] when the module
+    /// has learned sinks, [`AttentionPoints::output_gate`] when it has a gate, and the
+    /// per-head outputs. The entries state the head counts and widths. Every precision
+    /// mode supports all of them.
+    ///
+    /// A model that projects with [`Self::project`] does not emit the three inputs and
+    /// must not list them.
     #[must_use]
     pub fn activation_points(&self, points: AttentionPoints) -> Vec<PointInfo> {
-        let mut catalog = points.all();
+        let sized = |point: PointInfo, heads, width: Option<usize>| {
+            let point = point.with_size(Axis::Head, heads);
+            match width {
+                Some(width) => point.with_size(Axis::Channel, width),
+                None => point,
+            }
+        };
+        let (heads, native) = (self.query_heads, self.key_value_heads);
+        let (hidden, width) = (Some(self.hidden_size), Some(self.head_dim));
+        let mut catalog = vec![
+            sized(points.query_input().info(), heads, hidden),
+            sized(points.key_input().info(), native, hidden),
+            sized(points.value_input().info(), native, hidden),
+            sized(points.query().info(), heads, width),
+            sized(points.key().info(), native, width),
+            sized(points.value().info(), native, width),
+            sized(points.scores().info(), heads, None),
+            sized(points.pattern().info(), heads, None),
+        ];
         if self.sinks.is_some() {
-            let context = catalog.len() - 1;
-            catalog.insert(context, points.sink_probability().info());
+            catalog.push(sized(points.sink_probability().info(), heads, None));
         }
+        catalog.push(sized(points.head_context().info(), heads, width));
+        if self.output_gate != AttentionOutputGate::None {
+            catalog.push(sized(points.output_gate().info(), heads, width));
+        }
+        catalog.push(sized(points.head_output().info(), heads, hidden));
         catalog
     }
 
@@ -744,7 +783,9 @@ impl<B: Backend> GroupedQueryAttention<B> {
     /// and positional transforms already performed by the caller, with native
     /// KV heads (`[batch, kv_head, token, head_dim]` for K/V). Head context is
     /// `[batch, query_head, query_token, head_dim]` before the output gate and
-    /// projection. These points preserve the configured attention dispatch.
+    /// projection. After it come the gate factor, in the same axes, and what each
+    /// head adds to the output, `[batch, query_head, query_token, hidden]`. These
+    /// points preserve the configured attention dispatch.
     ///
     /// Scores are scaled and softcapped, before exclusion masks and additive
     /// bias, as `[batch, query_head, query_token, key_token]`. Patterns follow
@@ -786,7 +827,7 @@ impl<B: Backend> GroupedQueryAttention<B> {
         self.attend_with_transform(projection, mask, bias, causal, points, hooks, None)
     }
 
-    /// Evaluates attention over assembled keys, emitting scores, pattern, and head context.
+    /// Evaluates attention over assembled keys, emitting everything from the scores on.
     ///
     /// The second half of [`Self::attend_with_hooks`] for models with a decode
     /// cache: the query, key, and value points were already emitted by
@@ -882,7 +923,7 @@ impl<B: Backend> GroupedQueryAttention<B> {
 
     /// Evaluates attention after the projection points, preserving hook order and exclusions.
     ///
-    /// Without a request for scores, patterns, or head contexts the configured
+    /// Without a request for scores, patterns, or anything per head the configured
     /// kernel runs unchanged. Scores, patterns, and a structural transform
     /// evaluate the eager graph and materialize
     /// `[batch, query_head, query_token, key_token]` planes. Edits cannot
@@ -903,7 +944,10 @@ impl<B: Backend> GroupedQueryAttention<B> {
             || needs(points.scores().info())
             || needs(points.pattern().info())
             || self.sinks.is_some() && needs(points.sink_probability().info());
-        let needs_context = materialize || needs(points.head_context().info());
+        let needs_context = materialize
+            || needs(points.head_context().info())
+            || projection.gate.is_some() && needs(points.output_gate().info())
+            || needs(points.head_output().info());
         if !materialize && hooks.has_work() {
             self.skip_points(&projection, points, needs_context, hooks)?;
         }
@@ -931,14 +975,14 @@ impl<B: Backend> GroupedQueryAttention<B> {
             self.head_context(operands, causal)?
         };
         let context = hooks.apply(points.head_context(), context)?;
-        self.project_heads(context, gate)
+        self.project_heads_with_hooks(context, gate, points, hooks)
     }
 
     /// Tells hooks the shapes of the activations that this call leaves out.
     ///
     /// They are those that [`Self::materialized_context`] would emit: scores and
     /// pattern in the dtype of the query, the sink probability in F32. The head
-    /// context is left out as well unless `emits_context`.
+    /// context and what follows it are left out as well unless `emits_context`.
     fn skip_points(
         &self,
         projection: &AttentionProjection<B>,
@@ -958,6 +1002,11 @@ impl<B: Backend> GroupedQueryAttention<B> {
         if !emits_context {
             let context = [batch, heads, queries, projection.value.dims()[3]];
             hooks.skip_point(points.head_context(), context, dtype, &device)?;
+            if projection.gate.is_some() {
+                hooks.skip_point(points.output_gate(), context, dtype, &device)?;
+            }
+            let output = [batch, heads, queries, self.hidden_size];
+            hooks.skip_point(points.head_output(), output, dtype, &device)?;
         }
         Ok(())
     }
@@ -1017,16 +1066,34 @@ impl<B: Backend> GroupedQueryAttention<B> {
         context: Tensor<B, 4>,
         gate: Option<Tensor<B, 3>>,
     ) -> Result<Tensor<B, 3>> {
-        let [batch, _, query_sequence, _] = context.dims();
-        let context = context.swap_dims(1, 2).reshape([
-            batch,
-            query_sequence,
-            self.query_heads * self.head_dim,
-        ]);
-        operations::linear(
-            apply_output_gate(context, gate, self.output_gate)?,
-            &self.o_proj,
-        )
+        let context = match output_gate_factor(gate, self.output_gate)? {
+            Some(factor) => join_heads(context) * factor,
+            None => join_heads(context),
+        };
+        operations::linear(context, &self.o_proj)
+    }
+
+    /// Like [`Self::project_heads`], emitting the gate factor and what every head adds.
+    ///
+    /// The products are those of [`Self::project_heads`] whether or not a point is
+    /// requested, so a capture changes no number.
+    fn project_heads_with_hooks(
+        &self,
+        context: Tensor<B, 4>,
+        gate: Option<Tensor<B, 3>>,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let mut context = context;
+        if let Some(factor) = output_gate_factor(gate, self.output_gate)? {
+            let [batch, heads, tokens, width] = context.dims();
+            let factor = factor
+                .reshape([batch, tokens, heads, width])
+                .swap_dims(1, 2);
+            context = context * hooks.apply(points.output_gate(), factor)?;
+        }
+        let output = operations::linear(join_heads(context.clone()), &self.o_proj)?;
+        self.emit_head_outputs(context, output, points, hooks)
     }
 
     /// Returns the learned sink logits, if this module has them.
@@ -1065,22 +1132,28 @@ impl<B: Backend> GroupedQueryAttention<B> {
     }
 }
 
-/// Multiplies flattened head outputs by the configured output gate.
+/// Puts the heads of `[batch, head, token, width]` side by side: `[batch, token, head * width]`.
+fn join_heads<B: Backend>(heads: Tensor<B, 4>) -> Tensor<B, 3> {
+    let [batch, count, tokens, width] = heads.dims();
+    heads
+        .swap_dims(1, 2)
+        .reshape([batch, tokens, count * width])
+}
+
+/// Returns the factor by which the configured output gate multiplies the head outputs.
 ///
-/// `Sigmoid` computes `context * sigmoid(gate)` and `Silu` computes
-/// `context * gate * sigmoid(gate)`; the gate must be present exactly when a
-/// gating convention is configured. In F16 and BF16 the SiLU is evaluated in
-/// F32 and rounded once (`feed_forward::silu`, PyTorch's `silu` convention)
-/// before the product with the context.
-fn apply_output_gate<B: Backend>(
-    context: Tensor<B, 3>,
+/// `Sigmoid` gives `sigmoid(gate)` and `Silu` gives `gate * sigmoid(gate)`; the gate
+/// must be present exactly when a gating convention is configured. In F16 and BF16
+/// the SiLU is evaluated in F32 and rounded once (`feed_forward::silu`, PyTorch's
+/// `silu` convention) before the product with the context.
+fn output_gate_factor<B: Backend>(
     gate: Option<Tensor<B, 3>>,
     kind: AttentionOutputGate,
-) -> Result<Tensor<B, 3>> {
+) -> Result<Option<Tensor<B, 3>>> {
     match (kind, gate) {
-        (AttentionOutputGate::None, None) => Ok(context),
-        (AttentionOutputGate::Sigmoid, Some(gate)) => Ok(context * sigmoid(gate)),
-        (AttentionOutputGate::Silu, Some(gate)) => Ok(context * crate::feed_forward::silu(gate)),
+        (AttentionOutputGate::None, None) => Ok(None),
+        (AttentionOutputGate::Sigmoid, Some(gate)) => Ok(Some(sigmoid(gate))),
+        (AttentionOutputGate::Silu, Some(gate)) => Ok(Some(crate::feed_forward::silu(gate))),
         _ => Err(Error::shape(
             "attention.gate",
             format!("a gate matching {kind:?}"),

@@ -149,7 +149,7 @@ impl<B: Backend> StagedModel<B> for GptNeoXForCausalLm<B> {
         })
     }
 
-    /// Applies the final LayerNorm once all blocks have run.
+    /// Applies the final LayerNorm once, after all blocks or a prefix of them.
     fn normalize_with_hooks(
         &self,
         mut state: HiddenState<B>,
@@ -157,8 +157,7 @@ impl<B: Backend> StagedModel<B> for GptNeoXForCausalLm<B> {
     ) -> Result<HiddenState<B>> {
         hooks.run(vec![Stack::Decoder.final_norm().info()], |hooks| {
             self.validate_stage(&state)?;
-            let depth = self.layers.len();
-            state.validate_range(depth..depth, depth)?;
+            state.ensure_raw("gpt_neox.normalize")?;
             state.hidden = hooks.apply(
                 Stack::Decoder.final_norm(),
                 self.normalize_hidden(state.hidden.clone())?,

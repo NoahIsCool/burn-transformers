@@ -25,7 +25,8 @@
 //! identity transition) and contributes no input, so left- and right-padded
 //! rows equal their unpadded scans. Mamba-2 runs the shared chunked
 //! state-space-duality scan ([`Mamba2Mode::ChunkedPrefill`]) of
-//! [`crate::mamba2`], whose state arithmetic is F32.
+//! [`crate::mamba2`], whose state arithmetic is F32. Hooks see what either
+//! recurrence reads and returns at every token ([`Layer::recurrence`]).
 //!
 //! [`Mamba2Spec`] fixes only the tensor geometry, so the remaining Mamba-2
 //! settings take the Hugging Face `Mamba2Config` defaults (transformers
@@ -54,9 +55,7 @@ use crate::{
         AttentionOptions, AttentionSpec, DifferentialAttentionSpec, Mamba2Spec, MixerSpec, MlaSpec,
         NormalizationSpec, PositionEncodingSpec, TokenMask,
     },
-    attention::{
-        AttentionConnectivity, AttentionPrecisionMode, DifferentialAttention, GroupedQueryAttention,
-    },
+    attention::{AttentionConnectivity, DifferentialAttention, GroupedQueryAttention},
     delta_net::GatedDeltaNet,
     intervention::{AttentionPoints, Hooks, Layer, PointInfo},
     layout,
@@ -147,18 +146,9 @@ impl<B: Backend> ModularAttention<B> {
         self.connectivity
     }
 
-    /// Lists projection points, plus score and pattern points under eager F32 softmax.
+    /// Lists every point of the attention, in emission order.
     pub(super) fn activation_points(&self, points: AttentionPoints) -> Vec<PointInfo> {
-        if self.attention.precision_mode == AttentionPrecisionMode::EagerFp32Softmax {
-            points.all()
-        } else {
-            vec![
-                points.query().info(),
-                points.key().info(),
-                points.value().info(),
-                points.head_context().info(),
-            ]
-        }
+        self.attention.activation_points(points)
     }
 
     /// Evaluates position-aware self-attention over the pass's complete sequence.
@@ -169,7 +159,10 @@ impl<B: Backend> ModularAttention<B> {
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        let mut projection = self.attention.project_self(hidden)?;
+        let points = layer.self_attention();
+        let mut projection = self
+            .attention
+            .project_self_with_hooks(hidden, points, hooks)?;
         if let Some(rope) = self.rope {
             let angles = pass.rotary_angles(rope)?;
             (projection.query, projection.key) =
@@ -189,7 +182,7 @@ impl<B: Backend> ModularAttention<B> {
             inputs.mask,
             inputs.bias,
             inputs.causal,
-            layer.self_attention(),
+            points,
             hooks,
         )?;
         Ok(zero_padded_queries(output, pass.token_mask()))
@@ -209,14 +202,17 @@ impl<B: Backend> ModularAttention<B> {
                 "decoder layer requires encoder hidden states",
             )
         })?;
-        let projection = self.attention.project(query, source.hidden.clone())?;
+        let points = layer.cross_attention();
+        let projection =
+            self.attention
+                .project_with_hooks(query, source.hidden.clone(), points, hooks)?;
         let inputs = pass.cross_attention(layer, self.attention.query_heads)?;
         let output = self.attention.attend_with_hooks(
             projection,
             inputs.mask,
             inputs.bias,
             inputs.causal,
-            layer.cross_attention(),
+            points,
             hooks,
         )?;
         Ok(zero_padded_queries(output, pass.token_mask()))
@@ -466,14 +462,18 @@ impl<B: Backend> ModularMixer<B> {
         }
     }
 
-    /// Lists the projection, latent, and attention points this mixer emits.
+    /// Lists the points between the mixer's input and output, in emission order.
     ///
-    /// Differential attention, DeltaNet, and Mamba-2 expose only the surrounding mixer points.
+    /// Attention emits its projections, latents, and matrices, and a recurrent mixer what its
+    /// recurrence reads and returns ([`Layer::recurrence`]). Differential attention exposes
+    /// only the surrounding mixer points.
     pub(super) fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         match self {
             Self::Attention(attention) => attention.activation_points(layer.self_attention()),
             Self::Mla(mla) => mla.attention.activation_points(layer.self_attention()),
-            Self::Differential(_) | Self::DeltaNet(_) | Self::Mamba2(_) => Vec::new(),
+            Self::DeltaNet(delta) => delta.activation_points(layer.recurrence()),
+            Self::Mamba2(mamba) => mamba.activation_points(layer.recurrence()),
+            Self::Differential(_) => Vec::new(),
         }
     }
 
@@ -498,9 +498,12 @@ impl<B: Backend> ModularMixer<B> {
             Self::Attention(attention) => attention.forward_self(hidden, pass, layer, hooks),
             Self::Mla(mla) => mla.forward(hidden, pass, layer, hooks),
             Self::Differential(differential) => differential.forward(hidden, pass, layer),
-            Self::DeltaNet(delta) => delta.forward(hidden, pass.token_mask()),
+            Self::DeltaNet(delta) => {
+                delta.forward_with_hooks(hidden, pass.token_mask(), layer.recurrence(), hooks)
+            }
             Self::Mamba2(mamba) => {
-                mamba.forward(hidden, pass.token_mask(), Mamba2Mode::ChunkedPrefill)
+                let (mask, mode) = (pass.token_mask(), Mamba2Mode::ChunkedPrefill);
+                mamba.forward_with_hooks(hidden, mask, mode, layer.recurrence(), hooks)
             }
         }
     }

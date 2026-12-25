@@ -810,10 +810,13 @@ fn attention_precision_reaches_differential_and_cross_attention_only() {
             .precision_mode,
         AttentionPrecisionMode::EagerFp32Softmax
     );
-    let after = cross_layer.activation_points(Layer::decoder(0));
     let cross = Layer::decoder(0).cross_attention();
-    assert!(!before.contains(&cross.scores().info()));
-    assert!(after.contains(&cross.scores().info()));
+    assert!(before.contains(&cross.scores().info()));
+    assert_eq!(
+        cross_layer.activation_points(Layer::decoder(0)),
+        before,
+        "the mode does not decide which points exist"
+    );
     for recurrent in [
         MixerSpec::DeltaNet {
             key_heads: 1,

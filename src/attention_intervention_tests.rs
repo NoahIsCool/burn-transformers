@@ -491,9 +491,10 @@ fn sink_probability_is_the_mass_missing_from_the_pattern() {
     )));
     let points = Layer::decoder(0).self_attention();
     let catalog = module.activation_points(points);
-    assert_eq!(catalog.len(), 7);
-    assert_eq!(catalog[5], points.sink_probability().info());
-    assert_eq!(catalog[6], points.head_context().info());
+    let place = |point: PointInfo| catalog.iter().position(|listed| *listed == point).unwrap();
+    let sink = place(points.sink_probability().info());
+    assert_eq!(sink, place(points.pattern().info()) + 1);
+    assert_eq!(sink, place(points.head_context().info()) - 1);
 
     let mut hooks = Hooks::new();
     let probability = hooks.capture(points.sink_probability());

@@ -4,9 +4,9 @@
 //! Use `Autodiff<B>`, `GradientsParams::from_grads`, and Burn optimizers directly.
 //! Freezing a floating-point submodule with `Module::no_grad` freezes its
 //! parameters while allowing gradients through its input activations. Burn 0.21
-//! does not support autodiff through packed quantized operations. Explicitly
-//! dequantize on the inner backend before lifting to autodiff when input
-//! gradients are needed; this spends memory and computes in floating point.
+//! does not support autodiff through packed quantized operations. Unpack such a
+//! model with [`unpack_weights`] on the inner backend before lifting it to autodiff
+//! when input gradients are needed; this spends memory and computes in floating point.
 //! A packed inference prefix can instead supply detached training features.
 //! `capture_with_grad` can supply an intermediate loss; ordinary hook captures
 //! are detached. A connected capture does not promise that Burn retains that
@@ -47,7 +47,7 @@
 use std::collections::HashMap;
 
 use burn::{
-    module::{Module, ModuleVisitor, Param, ParamId},
+    module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId},
     tensor::{
         DType, Int, Tensor,
         backend::{AutodiffBackend, Backend},
@@ -60,6 +60,7 @@ use crate::{
         bounds::{fold_level, range_within, reduction_rows},
         read_int_scalars,
     },
+    operations,
 };
 
 // Parameter ownership and native optimizer compatibility.
@@ -163,6 +164,70 @@ impl<B: AutodiffBackend> ModuleVisitor<B> for DuplicateTrainability<'_> {
             && !group.trainable
         {
             group.trainable = parameter.val().is_require_grad();
+        }
+    }
+}
+
+// Floating-point copies of packed models.
+
+/// Replaces every packed quantized weight of a module by floating-point numbers of `dtype`.
+///
+/// Burn 0.21 cannot differentiate through packed weights, not even to give the gradient
+/// at an activation in front of a frozen layer. Unpack the module on the inner backend
+/// and lift the result. It computes what the packed module does, in several times the
+/// memory:
+///
+/// ```
+/// use burn::{module::AutodiffModule, tensor::{DType, backend::AutodiffBackend}};
+/// use transformers::{Result, models::llama::LlamaForCausalLm, training::unpack_weights};
+///
+/// fn differentiable<B: AutodiffBackend>(
+///     packed: LlamaForCausalLm<B::InnerBackend>,
+/// ) -> Result<LlamaForCausalLm<B>> {
+///     Ok(AutodiffModule::from_inner(unpack_weights(packed, DType::F32)?))
+/// }
+/// ```
+///
+/// Other parameters stay as they are, so `dtype` should be theirs. Parameter identifiers
+/// and mappers are kept.
+///
+/// # Errors
+///
+/// Returns the errors of [`operations::unpack`]: a packed module that already is on an
+/// autodiff backend cannot be unpacked there.
+pub fn unpack_weights<B: Backend, M: Module<B>>(module: M, dtype: DType) -> Result<M> {
+    let mut unpacker = Unpacker { dtype, error: None };
+    let module = module.map(&mut unpacker);
+    match unpacker.error {
+        Some(error) => Err(error),
+        None => Ok(module),
+    }
+}
+
+/// Mapper behind [`unpack_weights`].
+struct Unpacker {
+    /// Type of the numbers that replace packed weights.
+    dtype: DType,
+    /// First failure; a mapper cannot return one.
+    error: Option<Error>,
+}
+
+impl<B: Backend> ModuleMapper<B> for Unpacker {
+    /// Unpacks a packed parameter and leaves every other one alone, lazy ones included.
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+        let packed = param.is_initialized() && matches!(param.val().dtype(), DType::QFloat(_));
+        if !packed || self.error.is_some() {
+            return param;
+        }
+        match operations::unpack(param.val(), self.dtype) {
+            Ok(numbers) => {
+                let (id, _, mapper) = param.consume();
+                Param::from_mapped_value(id, numbers, mapper)
+            }
+            Err(error) => {
+                self.error = Some(error);
+                param
+            }
         }
     }
 }

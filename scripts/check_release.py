@@ -47,6 +47,7 @@ PACKAGE_MAX_BYTES = 8 * 1024**2
 SOURCE_EXPERIMENTS = (
     ("activation_workbench", ()),
     ("added_layers", ()),
+    ("logit_attribution", ()),
     ("attention_head_attribution", ()),
     ("custom_composition", ()),
     ("t5_classifier", ()),

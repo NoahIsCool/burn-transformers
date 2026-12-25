@@ -8,7 +8,6 @@
 use burn::{
     backend::Flex,
     module::Param,
-    nn::LayerNorm,
     tensor::{Int, Tensor, TensorData},
 };
 use serde::Deserialize;
@@ -23,6 +22,7 @@ use crate::{
         config::{ConfigLoadError, ModelConfig, Validate},
         shared::test_support::max_gap,
     },
+    normalization::LayerNorm,
     position::{LinearRopeScaling, RopeConfig, RopeScaling},
     projection::Projection,
 };
@@ -653,7 +653,7 @@ fn staged_logits(model: &GptNeoXForCausalLm<B>, positions: [i64; 3]) -> Vec<f32>
         state = StagedModel::run_layers(model, state, layer..layer + 1).unwrap();
     }
     let state = StagedModel::normalize(model, state).unwrap();
-    let logits = model.readout(state.hidden).unwrap();
+    let logits = model.project(state.hidden).unwrap();
     logits.into_data().to_vec().unwrap()
 }
 

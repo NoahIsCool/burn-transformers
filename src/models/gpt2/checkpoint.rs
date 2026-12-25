@@ -16,7 +16,6 @@ use std::path::Path;
 
 use burn::{
     module::Param,
-    nn::LayerNorm,
     tensor::{Tensor, TensorData, backend::Backend},
 };
 
@@ -28,6 +27,7 @@ use crate::{
         ParameterInstallError, TensorDType, TensorSink, build_load_plan, discover_checkpoint,
         execute_local_load_plan, install_packed_parameter,
     },
+    normalization::LayerNorm,
     projection::Projection,
 };
 

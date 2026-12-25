@@ -87,8 +87,9 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   the model and add their activations to its catalog. Inserted layers run in the
   stateless passes of every family, and in staged passes where a model has them.
   The Llama family and Gemma also run layers in cached passes, that is during
-  generation, and list the computations that a layer can replace in
-  `HookedModel::components`; models of your own offer some with `Hooks::around`.
+  generation. They and composed models list the computations that a layer can
+  replace in `HookedModel::components`; models of your own offer some with
+  `Hooks::around`.
   A layer gets parameters of its own when it joins the model, even if it starts as
   a copy of a part of the model. `ExtendedModel::set_layer` exchanges a layer under
   the same rule, and `ExtendedModel::load_layers` loads a saved record after
@@ -105,6 +106,23 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   stack. An added layer reads them, and the attention policy of a staged run,
   from its `LayerStep`. In a staged run of any family,
   `ExecutionContext::with_layer_attention` also takes the address of an added layer.
+- Parameters by their role: `architecture::ModelWeights` returns the matrices of every
+  attention head (`AttentionWeights`, with `ov` and `qk`), MLP (`MlpWeights`), and
+  expert (`ExpertsRef`), the norms around each branch, and the embeddings, in one
+  layout for every family, composed models, `AutoCausalLm`, `AutoSeq2SeqLm`, and
+  `LoadedModel`. Its `readout()` is a `readout::Readout`, which evaluates the model's
+  final norm and vocabulary head on any hidden state (`logit_lens`) and on parts of
+  the last one (`component_logits`, `token_logits`, `constant_logits`). Example:
+  `logit_attribution`.
+- Points inside a block, in the Llama family, Gemma, and composed models:
+  `Layer::residual_mid`, `mlp_content`, and `mlp_neurons`; what each head reads and
+  writes (`AttentionPoints::query_input`, `key_input`, `value_input`, `head_output`,
+  and `output_gate`); and the divisors of the norms (`Layer::attention_norm_scale`,
+  `mlp_norm_scale`, their `post` forms, and `Stack::final_norm_scale`).
+  `PointInfo::size(axis)` tells the number of heads, neurons, or channels.
+- `training::unpack_weights` turns a model with packed Q4/Q8 weights into a
+  floating-point one, for gradients at its activations; `operations::unpack` and
+  `Projection::dense_weight` do it for one matrix.
 - Selections accept open ranges, `tokens(range)`, and `keys(range)`;
   `Hooks::edit_at`/`observe_at` pass the `Site` of each call,
   `Hooks::replace` writes a saved activation back, and `Hooks::unreached`
@@ -142,6 +160,22 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   through the shared `Layer::router_logits`, `router_weights`,
   `routed_output`, and `shared_output` constructors, whose expert axes are
   `Axis::EXPERT` and `Axis::EXPERT_SLOT`.
+- Points inside expert layers: `Layer::expert_ids`, `expert_neurons`, and
+  `expert_outputs` show, for each slot of a token, which expert runs, what its
+  output projection reads, and what it adds to the layer's output. Qwen3-MoE,
+  gpt-oss, DeepSeek-V2 and V3, Nemotron-H, and composed models emit them with all
+  router points, which were missing in the last two (DeepSeek lacked
+  `router_weights`). `SparseMoe` and `NemotronHMoe` have `activation_points` and
+  `forward_with_hooks` for models of your own.
+- Points inside recurrent mixers: `Layer::recurrence()` (`RecurrencePoints`) names
+  what each token of a Gated DeltaNet or Mamba-2 layer writes into the state, lets
+  decay, and reads: `query`, `key`, `value`, `write`, `read`, `time_step`, `decay`,
+  `write_strength`, `head_output`, and `output_gate`. Qwen3.5, Nemotron-H, and
+  composed models emit them. Every way to run `GatedDeltaNet` and `Mamba2` has a
+  variant with hooks, stateful calls, ragged rows, and snapshots included.
+- `Hooks::apply_read_only` emits a derived point that takes no edits,
+  `PointInfo::is_read_only` tells such points of a catalog apart, and
+  `Hooks::is_edited` tells a kernel whether an activation may come back changed.
 - `Hooks::capture_dynamic`/`get_dynamic` with `DynamicActivation`,
   `Point::<D>::try_from(PointInfo)`, `PointInfo::rank`, `Layer::new`,
   `Layer::mixer_input`/`mixer_output`, and `Stack::layer`.
@@ -186,8 +220,10 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `QueryKeyNormScope::FullWidth`, `attend_bounded` (score-bounded chunked
   execution) with `AttentionExecutionPolicy::effective_on`, and
   `DifferentialAttention`.
-- Feed-forward: `forward_with_hooks` and `mlp_hook_points`, `ClampedSwiGlu`
+- Feed-forward: `forward_with_hooks` and `activation_points`, `ClampedSwiGlu`
   and `forward_clamped`; `normalization::scale_free_rms_norm`.
+- Normalization: `LayerNorm` with a public epsilon, and `NormRef`, which borrows an RMS
+  or a LayerNorm and returns its divisor or its share for a part of the input.
 - `moe::router`: `RouterConfig`/`RoutingPolicy` with softmax or sigmoid
   scoring, top-k before or after scoring, greedy or group-limited selection,
   correction bias, renormalization, routed scale, and a shared-expert gate.
@@ -661,10 +697,23 @@ code written against unreleased sources.
   prefills, Qwen3.5's included, were wrong there; Flex was exact. The chunked
   kernel misread single-head factors passed as strided views on the same
   backends. Both were measured on Metal and the CubeCL CPU backend; CUDA and
-  ROCm share the reshape code but were not run with the defect.
+  ROCm share the reshape code but were not run with the defect. For the same
+  reason a mask of one token cut from a longer mask, key heads of one channel
+  repeated for more value heads, and the snapshots of a convolution history of
+  one column were misread (measured on CUDA). In training, the input of a text
+  of one token received a wrong gradient through the causal convolution, as in
+  Mamba-2 (measured on CUDA and the CubeCL CPU backend).
 - Mamba-2: padding cleared by replacement; the reference `dt` graph; the chunk
   scan for a first Nemotron-H prompt token; padded Nemotron-H queries stay
-  inside their row's keys.
+  inside their row's keys. With heads of one number, CubeCL backends misread
+  the operands of the chunk scan and the state snapshots (measured on CUDA),
+  and with chunks of one token they refused the backward pass of the scan.
+- The exact GELU (all GPT-NeoX and Pythia models, and other files that name
+  it) had the gradient of the tanh approximation on Metal, CUDA, ROCm, and the
+  CubeCL CPU backend, off by up to 8.7e-4 (measured on Metal); Flex was exact
+  ([docs/upstream/21](docs/upstream/21-cubecl-gelu-tanh-derivative.md)). In
+  F16 and BF16 it is now computed in F32 and rounded once on every backend, as
+  in PyTorch and on Flex.
 - DeepSeek: F16/BF16 decoding with an inactive row no longer panics; inactive
   rows keep F32 router logits; the balance loss scale.
 - DeepSeek-V2 accepts `null` or absent `n_group` and `topk_group` with greedy
@@ -910,7 +959,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 26 Verus harnesses (3,059 verified, 0 errors, over 134 source files) prove
+- 26 Verus harnesses (3,092 verified, 0 errors, over 135 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE

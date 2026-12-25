@@ -492,6 +492,9 @@ pub trait StagedModel<B: Backend> {
     ) -> Result<HiddenState<B>>;
 
     /// Applies the final normalization once, emitting the final-norm point.
+    ///
+    /// The state may have passed all blocks or only a prefix of them. The second is what
+    /// a logit lens reads: the model's prediction if it stopped there.
     fn normalize_with_hooks(
         &self,
         state: HiddenState<B>,

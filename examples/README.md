@@ -35,6 +35,7 @@ For an introduction to tensor selection, intervention, and layers of your own:
 
 ```sh
 cargo run --release --locked --example activation_workbench
+cargo run --release --locked --features tokenizers --example logit_attribution
 cargo run --release --locked --features autodiff --example added_layers
 cargo run --release --locked --example qwen_prefix -- --random
 ```
@@ -45,6 +46,10 @@ attention. It then runs one family-generic experiment, written once against
 the `HookedModel` and `StagedModel` traits (an activation cache of every point,
 a residual ablation, and staged clean-to-corrupted patching), on a modular
 decoder, GPT-2, and a Llama-family model selected by `AutoCausalLm`.
+[logit_attribution.rs](logit_attribution.rs) splits the logits of two answers into
+the parts of every head and MLP, checks that they add up to the model's own, and then
+splits the strongest head by its source tokens and the strongest MLP into its neurons.
+Give it a local checkpoint, a prompt, and two answers for a real case.
 [added_layers.rs](added_layers.rs) trains a transcoder on an MLP's captured
 inputs and outputs, puts it in the MLP's place, clamps one of its features while
 the model generates text, and then runs both to measure the effect of one feature

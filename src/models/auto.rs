@@ -67,7 +67,9 @@ use crate::{
     ArchitectureConfig, CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput,
     DecodeState, EncoderOutput, Error, ForwardOptions, LoadedModel, Result, Seq2SeqInput,
     Seq2SeqLanguageModel, Seq2SeqOutput,
-    architecture::{HookedCausalLanguageModel, HookedModel, StagedModel},
+    architecture::{
+        HookedCausalLanguageModel, HookedModel, ModelWeights, StagedModel, delegate_model_weights,
+    },
     cache::CacheConfig,
     experiment::HiddenState,
     intervention::{Component, Hooks, PointInfo, Stack},
@@ -498,6 +500,13 @@ macro_rules! causal_registry {
             pub fn config(&self) -> AutoCausalConfigRef<'_> {
                 match self {
                     $(Self::$variant(model) => AutoCausalConfigRef::$variant(model.config()),)+
+                }
+            }
+
+            /// Borrows the concrete model as the source of its parameters.
+            fn weights(&self) -> &dyn ModelWeights<B> {
+                match self {
+                    $(Self::$variant(model) => model,)+
                 }
             }
 
@@ -980,6 +989,10 @@ impl<B: Backend> HookedModel<B> for AutoCausalLm<B> {
     }
 }
 
+impl<B: Backend> ModelWeights<B> for AutoCausalLm<B> {
+    delegate_model_weights!(self => self.weights());
+}
+
 impl<B: Backend> CausalLanguageModel<B> for AutoCausalLm<B> {
     /// Family discriminator used by generic causal-model clients.
     type Config = AutoCausalConfig;
@@ -1377,6 +1390,12 @@ impl<B: Backend> HookedModel<B> for AutoSeq2SeqLm<B> {
     ) -> Result<Seq2SeqOutput<B>> {
         AutoSeq2SeqLm::forward_with_hooks(self, input, options, hooks)
     }
+}
+
+impl<B: Backend> ModelWeights<B> for AutoSeq2SeqLm<B> {
+    delegate_model_weights!(self => match self {
+        Self::T5(model) => model,
+    });
 }
 
 impl<B: Backend> From<T5ForConditionalGeneration<B>> for AutoSeq2SeqLm<B> {

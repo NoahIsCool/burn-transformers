@@ -149,8 +149,7 @@ impl RandomAction {
         if self.settled {
             selection = selection.settled();
         }
-        // The sink probability is derived from the pattern and cannot be edited.
-        let derived = point.name.ends_with(".sink_probability");
+        let derived = point.is_read_only();
         match self.change {
             Change::Keep => {}
             _ if derived => {}

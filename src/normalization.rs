@@ -13,13 +13,42 @@
 //! [`scale_free_rms_norm`] is the same normalization without a learned scale,
 //! `y = x / sqrt(mean(x^2) + epsilon)`, used by weightless Q/K/V norms (Llama 4
 //! L2 Q/K norm, Gemma value norm, Muse scale-free norms).
+//!
+//! [`LayerNorm`] subtracts the mean first and divides by the standard deviation. It
+//! runs Burn's backend operation and has the record of `burn::nn::LayerNorm`; unlike
+//! that module it shows its epsilon, without which nobody can compute the divisor.
+//!
+//! # The divisor as an activation
+//!
+//! A normalization is linear apart from one number per token, its divisor `σ`:
+//! `sqrt(mean(x^2) + epsilon)`, for LayerNorm after subtracting the mean `μ`. Linear
+//! attribution holds this number fixed, and then every summand of the input has its own
+//! share of the output:
+//!
+//! ```text
+//! y = (x − μ) γ / σ + β        share(c) = (c − mean(c)) γ / σ        Σ_c share(c) + β = y
+//! ```
+//!
+//! [`NormRef`] gives both kinds of norm one interface to this: the divisor, the share of
+//! a summand, and a forward pass that emits the divisor as an activation. An edit that
+//! turns `σ` into `σ'` changes the output into `(x − μ) γ / σ' + β`, evaluated as
+//!
+//! ```text
+//! y' = y + (y − β) (σ − σ') / σ'
+//! ```
+//!
+//! The second term is exactly zero for a token whose divisor nobody changed, so such
+//! tokens keep every bit, whichever root mode the checkpoint needs.
 
 use burn::{
     module::{Initializer, Module, Param},
-    tensor::{DType, Tensor, backend::Backend},
+    tensor::{DType, Tensor, TensorPrimitive, backend::Backend},
 };
 
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    intervention::{Hooks, Point},
+};
 
 /// Floating-point operation graph used to apply an inverse RMS denominator.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -157,11 +186,7 @@ impl<B: Backend> RmsNorm<B> {
     /// architectures that round the normalized activation first.
     pub fn forward<const D: usize>(&self, input: Tensor<B, D>) -> Tensor<B, D> {
         let dtype = input.dtype();
-        let scale = if self.zero_centered {
-            self.weight.val().cast(DType::F32) + 1.0
-        } else {
-            self.weight.val().cast(DType::F32)
-        };
+        let scale = self.scale();
         let normalized = normalize_f32(input.cast(DType::F32), self.epsilon, self.root_mode);
         if self.round_before_scale {
             normalized.cast(dtype) * scale.cast(dtype).unsqueeze()
@@ -169,6 +194,332 @@ impl<B: Backend> RmsNorm<B> {
             (normalized * scale.unsqueeze()).cast(dtype)
         }
     }
+
+    /// Returns the learned factor `γ` of every channel in F32, whatever the checkpoint stores.
+    fn scale(&self) -> Tensor<B, 1> {
+        let weight = self.weight.val().cast(DType::F32);
+        if self.zero_centered {
+            weight + 1.0
+        } else {
+            weight
+        }
+    }
+
+    /// Normalizes hidden states and emits every token's divisor at `point`.
+    ///
+    /// See [`NormRef::forward_with_hooks`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the registered actions.
+    pub fn forward_with_hooks(
+        &self,
+        hidden: Tensor<B, 3>,
+        point: Point<3>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        NormRef::Rms(self).forward_with_hooks(hidden, point, hooks)
+    }
+}
+
+/// Configuration of an affine [`LayerNorm`].
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LayerNormConfig {
+    /// Width of the normalized final tensor axis.
+    pub size: usize,
+    /// Positive stabilizer added to the variance.
+    pub epsilon: f64,
+    /// Whether a learned bias is added after scaling.
+    pub bias: bool,
+}
+
+impl LayerNormConfig {
+    /// Creates a configuration with epsilon `1e-5` and a bias.
+    pub const fn new(size: usize) -> Self {
+        Self {
+            size,
+            epsilon: 1e-5,
+            bias: true,
+        }
+    }
+
+    /// Selects the stabilizer added to the variance.
+    pub const fn with_epsilon(mut self, epsilon: f64) -> Self {
+        self.epsilon = epsilon;
+        self
+    }
+
+    /// Selects whether the norm has a learned bias.
+    pub const fn with_bias(mut self, bias: bool) -> Self {
+        self.bias = bias;
+        self
+    }
+
+    /// Validates the width and the stabilizer without allocating tensors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] for a width of zero, and for an epsilon that is
+    /// not finite and positive.
+    pub fn validate(&self) -> Result<()> {
+        if self.size == 0 {
+            return Err(Error::configuration("layer_norm.size", "must be non-zero"));
+        }
+        if !self.epsilon.is_finite() || self.epsilon <= 0.0 {
+            return Err(Error::configuration(
+                "layer_norm.epsilon",
+                "must be finite and greater than zero",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Allocates a scale of one and, if configured, a bias of zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::validate`].
+    pub fn init<B: Backend>(&self, device: &B::Device) -> Result<LayerNorm<B>> {
+        self.validate()?;
+        Ok(LayerNorm {
+            gamma: Initializer::Ones.init([self.size], device),
+            beta: self
+                .bias
+                .then(|| Initializer::Zeros.init([self.size], device)),
+            epsilon: self.epsilon,
+        })
+    }
+}
+
+/// Layer normalization `(x − mean(x)) γ / sqrt(var(x) + ε) + β` with the biased variance.
+///
+/// Saved records are those of `burn::nn::LayerNorm`, in both directions.
+#[derive(Module, Debug)]
+pub struct LayerNorm<B: Backend> {
+    /// Learned scale `γ` of every channel.
+    pub gamma: Param<Tensor<B, 1>>,
+    /// Learned bias `β` of every channel, if the norm has one.
+    pub beta: Option<Param<Tensor<B, 1>>>,
+    /// Stabilizer `ε` added to the variance.
+    pub epsilon: f64,
+}
+
+impl<B: Backend> LayerNorm<B> {
+    /// Normalizes the last axis of a tensor of arbitrary rank.
+    ///
+    /// Runs the backend's fused operation in the dtype of `input`, as Burn's own module
+    /// does.
+    pub fn forward<const D: usize>(&self, input: Tensor<B, D>) -> Tensor<B, D> {
+        let bias = self.beta.as_ref();
+        Tensor::from_primitive(TensorPrimitive::Float(B::layer_norm(
+            input.into_primitive().tensor(),
+            self.gamma.val().into_primitive().tensor(),
+            bias.map(|bias| bias.val().into_primitive().tensor()),
+            self.epsilon,
+        )))
+    }
+
+    /// Normalizes hidden states and emits every token's divisor at `point`.
+    ///
+    /// See [`NormRef::forward_with_hooks`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the registered actions.
+    pub fn forward_with_hooks(
+        &self,
+        hidden: Tensor<B, 3>,
+        point: Point<3>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        NormRef::Layer(self).forward_with_hooks(hidden, point, hooks)
+    }
+}
+
+/// A normalization of hidden states, borrowed from the model that owns it.
+///
+/// Gives RMSNorm and LayerNorm one interface for linear attribution: with the divisor
+/// held at the value it has in the full pass, the normalized state is a sum over the
+/// parts of the residual stream (see the [module documentation](self)).
+///
+/// ```
+/// use burn::{backend::Flex, tensor::{Tensor, Tolerance}};
+/// use transformers::normalization::{NormRef, RmsNormConfig};
+///
+/// # fn main() -> transformers::Result<()> {
+/// let device = Default::default();
+/// let norm = RmsNormConfig::new(3).init::<Flex>(&device)?;
+/// let norm = NormRef::Rms(&norm);
+/// // Two components that write into the residual stream of one token.
+/// let attention = Tensor::<Flex, 3>::from_floats([[[0.5, -1.0, 2.0]]], &device);
+/// let mlp = Tensor::<Flex, 3>::from_floats([[[1.5, 0.25, -1.0]]], &device);
+/// let residual = attention.clone() + mlp.clone();
+///
+/// let divisor = norm.divisor(residual.clone());
+/// let shares = norm.share(attention, divisor.clone()) + norm.share(mlp, divisor);
+/// let tolerance = Tolerance::<f32>::default();
+/// shares.into_data().assert_approx_eq(&norm.forward(residual).into_data(), tolerance);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub enum NormRef<'a, B: Backend> {
+    /// Root-mean-square normalization: `x γ / σ` with `σ = sqrt(mean(x^2) + epsilon)`.
+    Rms(
+        /// The module that a model owns.
+        &'a RmsNorm<B>,
+    ),
+    /// Layer normalization: `(x − μ) γ / σ + β` with `σ = sqrt(var(x) + epsilon)`, biased.
+    Layer(
+        /// The module that a model owns.
+        &'a LayerNorm<B>,
+    ),
+}
+
+impl<B: Backend> Clone for NormRef<'_, B> {
+    /// Borrows the same module again.
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<B: Backend> Copy for NormRef<'_, B> {}
+
+impl<'a, B: Backend> From<&'a RmsNorm<B>> for NormRef<'a, B> {
+    /// Borrows the module.
+    fn from(norm: &'a RmsNorm<B>) -> Self {
+        Self::Rms(norm)
+    }
+}
+
+impl<'a, B: Backend> From<&'a LayerNorm<B>> for NormRef<'a, B> {
+    /// Borrows the module.
+    fn from(norm: &'a LayerNorm<B>) -> Self {
+        Self::Layer(norm)
+    }
+}
+
+impl<'a, B: Backend> NormRef<'a, B> {
+    /// Returns the learned scale as the checkpoint stores it.
+    const fn parameter(&self) -> &'a Param<Tensor<B, 1>> {
+        match self {
+            Self::Rms(norm) => &norm.weight,
+            Self::Layer(norm) => &norm.gamma,
+        }
+    }
+
+    /// Returns the number of channels this norm was built for.
+    #[must_use]
+    pub fn width(&self) -> usize {
+        let [width] = self.parameter().shape().dims();
+        width
+    }
+
+    /// Returns the dtype of the learned scale.
+    pub(crate) fn dtype(&self) -> DType {
+        self.parameter().val().dtype()
+    }
+
+    /// Returns the device that holds the learned scale.
+    pub(crate) fn device(&self) -> B::Device {
+        self.parameter().lazy_device()
+    }
+
+    /// Returns the bias `β` that a LayerNorm adds after the division.
+    #[must_use]
+    pub fn bias(&self) -> Option<Tensor<B, 1>> {
+        match self {
+            Self::Rms(_) => None,
+            Self::Layer(norm) => norm.beta.as_ref().map(Param::val),
+        }
+    }
+
+    /// Normalizes the last axis as the model does.
+    #[must_use]
+    pub fn forward<const D: usize>(&self, hidden: Tensor<B, D>) -> Tensor<B, D> {
+        match self {
+            Self::Rms(norm) => norm.forward(hidden),
+            Self::Layer(norm) => norm.forward(hidden),
+        }
+    }
+
+    /// Returns the divisor `σ` of every state, `[.., 1]` in F32.
+    #[must_use]
+    pub fn divisor<const D: usize>(&self, hidden: Tensor<B, D>) -> Tensor<B, D> {
+        let hidden = hidden.cast(DType::F32);
+        let (hidden, epsilon) = match self {
+            Self::Rms(norm) => (hidden, norm.epsilon),
+            Self::Layer(norm) => (centered(hidden), norm.epsilon),
+        };
+        (hidden.square().mean_dim(D - 1) + epsilon).sqrt()
+    }
+
+    /// Returns the share of the normalized state that one summand of the input has.
+    ///
+    /// `summand` is `[.., channel]`: a head's output, a neuron's, or one channel of a
+    /// sparse dictionary. `divisor` broadcasts to `[.., 1]`; take it from
+    /// [`Self::divisor`] of the complete residual, or capture the norm's scale point.
+    /// The shares of all summands add up to the normalized state without the bias of a
+    /// LayerNorm. Evaluated in F32 and returned in the dtype of `summand`.
+    #[must_use]
+    pub fn share<const D: usize>(
+        &self,
+        summand: Tensor<B, D>,
+        divisor: Tensor<B, D>,
+    ) -> Tensor<B, D> {
+        let dtype = summand.dtype();
+        let summand = summand.cast(DType::F32);
+        let (summand, scale) = match self {
+            Self::Rms(norm) => (summand, norm.scale()),
+            Self::Layer(norm) => (centered(summand), norm.gamma.val().cast(DType::F32)),
+        };
+        (summand * scale.unsqueeze() / divisor.cast(DType::F32)).cast(dtype)
+    }
+
+    /// Normalizes hidden states and emits every token's divisor at `point`.
+    ///
+    /// The divisor is `[batch, token, 1]` in F32. Without an edit the result is that of
+    /// [`Self::forward`]; an edited divisor takes the place of the computed one (see the
+    /// [module documentation](self)). A divisor of zero, which is what padding reads,
+    /// gives a token of zeros plus the bias of a LayerNorm.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the registered actions.
+    pub fn forward_with_hooks(
+        &self,
+        hidden: Tensor<B, 3>,
+        point: Point<3>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        if !hooks.needs_point(point.info()) {
+            let [batch, tokens, _] = hidden.dims();
+            hooks.skip_point(point, [batch, tokens, 1], DType::F32, &hidden.device())?;
+            return Ok(self.forward(hidden));
+        }
+        let changes = hooks.is_edited(point.info());
+        let divisor = self.divisor(hidden.clone());
+        let read = hooks.apply(point, divisor.clone())?;
+        let output = self.forward(hidden);
+        if !changes {
+            return Ok(output);
+        }
+        let blank = read.clone().equal_elem(0.0);
+        let change =
+            ((divisor - read.clone()) / read.mask_fill(blank.clone(), 1.0)).mask_fill(blank, -1.0);
+        let dtype = output.dtype();
+        let output = output.cast(DType::F32);
+        let scaled = match self.bias() {
+            Some(bias) => output.clone() - bias.cast(DType::F32).unsqueeze(),
+            None => output.clone(),
+        };
+        Ok((output + scaled * change).cast(dtype))
+    }
+}
+
+/// Subtracts the mean over the channels from every state.
+fn centered<B: Backend, const D: usize>(hidden: Tensor<B, D>) -> Tensor<B, D> {
+    hidden.clone() - hidden.mean_dim(D - 1)
 }
 
 /// Normalizes the last axis to unit RMS without a learned scale.

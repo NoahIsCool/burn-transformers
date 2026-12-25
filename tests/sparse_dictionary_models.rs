@@ -50,7 +50,7 @@ mod tiny_goldens;
 use burn::{
     backend::Flex,
     module::{Module, ModuleMapper, Param},
-    nn::{Embedding, LayerNorm},
+    nn::Embedding,
     tensor::{
         Int, Tensor, TensorData,
         backend::{Backend, BackendTypes},
@@ -89,7 +89,7 @@ use transformers::{
         qwen3_5::{Qwen3_5ForCausalLm, Qwen3_5LayerType, Qwen3_5TextConfig},
         qwen3_moe::{Qwen3MoeConfig, Qwen3MoeForCausalLm},
     },
-    normalization::RmsNorm,
+    normalization::{LayerNorm, RmsNorm},
     projection::Projection,
 };
 
@@ -1184,29 +1184,41 @@ fn composed_layouts_follow_the_norm_placement() {
     for (placement, output_norm) in [
         (NormPlacement::Pre, OutputNorm::Absent),
         (NormPlacement::Post, OutputNorm::AfterPoint),
-        (NormPlacement::Sandwich, OutputNorm::AfterPoint),
+        (NormPlacement::Sandwich, OutputNorm::BeforePoint),
     ] {
         let family = composed(placement);
         assert_eq!(family.layouts[1].output_norm, output_norm);
-        let [before, after, attention, mlp] = family.read([
-            ResidualPre(1),
-            ResidualPost(1),
-            AttentionModule(1),
-            MlpModule(1),
-        ]);
+        let modules = [AttentionModule(1), MlpModule(1)];
+        let contributions = [AttentionContribution(1), MlpContribution(1)];
+        let [before, after] = family.read([ResidualPre(1), ResidualPost(1)]);
+        let [attention, mlp] = family.read(match output_norm {
+            OutputNorm::BeforePoint => contributions,
+            OutputNorm::Absent | OutputNorm::AfterPoint => modules,
+        });
         // `deterministic_parameters` leaves gains at one, so the RMS
         // normalization only divides by the root mean square.
         let norm = |x: Tensor<Cpu, 3>| x.clone() / (x.square().mean_dim(2) + 1e-6).sqrt();
         let expected = match placement {
-            NormPlacement::Pre => before + attention + mlp,
-            NormPlacement::Post => norm(norm(before + attention) + mlp),
-            NormPlacement::Sandwich => before + norm(attention) + norm(mlp),
+            NormPlacement::Pre | NormPlacement::Sandwich => {
+                let middle = before + attention;
+                let [found] = family.read([ResidualMid(1)]);
+                assert_close(
+                    found,
+                    middle.clone(),
+                    &format!("{}: resid_mid", family.name),
+                );
+                middle + mlp
+            }
+            NormPlacement::Post => {
+                family.refuse([ResidualMid(1)]);
+                norm(norm(before + attention) + mlp)
+            }
         };
         assert_close(after, expected, &format!("{}: resid_post", family.name));
-        let contributions = [ResidualMid(1), AttentionContribution(1), MlpContribution(1)];
         match output_norm {
             OutputNorm::Absent => drop(family.read(contributions)),
-            _ => family.refuse(contributions),
+            OutputNorm::BeforePoint => family.refuse(modules),
+            OutputNorm::AfterPoint => family.refuse(contributions),
         }
     }
 }

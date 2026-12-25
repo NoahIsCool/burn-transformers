@@ -2,10 +2,11 @@
 
 use burn::tensor::{Int, Tensor, TensorData};
 
-use super::super::test_support::{B, host};
+use super::super::test_support::{B, host, tiny_model};
 use super::*;
 use crate::{
-    intervention::Stack,
+    intervention::Axis,
+    models::llama::LlamaVariant,
     position::{DynamicNtkScaling, LinearRopeScaling, RopeConfig, RopeScaling},
 };
 
@@ -116,25 +117,90 @@ fn cached_context_limits_come_from_used_sets_only() {
     assert!(unlimited.cached_context_limit().is_none());
 }
 
-/// Block points follow emission order and always include scores and patterns.
+/// The names of a block's points, without the prefix `decoder.layers.2.`.
+fn block_point_names(variant: LlamaVariant) -> Vec<String> {
+    let points = tiny_model(variant, 5).blocks()[2].block_points(2);
+    let prefix = "decoder.layers.2.";
+    points
+        .iter()
+        .map(|point| point.name.strip_prefix(prefix).expect("this layer").into())
+        .collect()
+}
+
+/// Block points follow emission order; only the norms that a block has bring a divisor.
 #[test]
 fn block_points_list_every_emission_in_order() {
-    let points = decoder_block_points(2);
-    assert_eq!(points.len(), 14);
-    let layer = Layer::decoder(2);
-    assert_eq!(points[0], layer.residual_pre().info());
-    assert_eq!(points[13], layer.residual_post().info());
-    assert_eq!(points[5], layer.self_attention().scores().info());
-    assert_eq!(points[6], layer.self_attention().pattern().info());
-    for hidden in [
-        layer.attention_input(),
-        layer.attention_output(),
-        layer.mlp_input(),
-        layer.mlp_pre_activation(),
-        layer.mlp_activation(),
-        layer.mlp_output(),
-    ] {
-        assert!(points.contains(&hidden.info()), "{hidden:?}");
-    }
-    assert!(!points.contains(&Stack::Decoder.embedding().info()));
+    let attention = [
+        "query_input",
+        "key_input",
+        "value_input",
+        "query",
+        "key",
+        "value",
+        "scores",
+        "pattern",
+        "head_context",
+        "head_output",
+    ]
+    .map(|name| format!("attention.{name}"));
+    let mlp =
+        ["pre_activation", "activation", "content", "neurons"].map(|name| format!("mlp.{name}"));
+    let block = |before: [&[&str]; 2], after: [&[&str]; 2]| {
+        let own = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+        [
+            own(&["residual.pre"]),
+            own(before[0]),
+            own(&["attention.input"]),
+            attention.to_vec(),
+            own(after[0]),
+            own(&["attention.output", "residual.mid"]),
+            own(before[1]),
+            own(&["mlp.input"]),
+            mlp.to_vec(),
+            own(after[1]),
+            own(&["mlp.output", "residual.post"]),
+        ]
+        .concat()
+    };
+    assert_eq!(
+        block_point_names(LlamaVariant::Llama),
+        block([&["attention_norm.scale"], &["mlp_norm.scale"]], [&[], &[]])
+    );
+    assert_eq!(
+        block_point_names(LlamaVariant::Olmo2),
+        block(
+            [&[], &[]],
+            [&["attention.post_norm_scale"], &["mlp.post_norm_scale"]]
+        )
+    );
+}
+
+/// The entries of a block state its widths and head counts, and one divisor per token.
+#[test]
+fn block_points_state_the_extents_of_the_block() {
+    let model = tiny_model(LlamaVariant::Llama, 5);
+    let layer = Layer::decoder(0);
+    let points = model.blocks()[0].block_points(0);
+    let size = |point: PointInfo, axis| {
+        let listed = points.iter().find(|listed| **listed == point);
+        listed.expect("the block lists this point").size(axis)
+    };
+    let attention = layer.self_attention();
+    assert_eq!(size(layer.residual_mid().info(), Axis::Channel), Some(16));
+    assert_eq!(size(layer.mlp_norm_scale().info(), Axis::Channel), Some(1));
+    assert_eq!(size(attention.query().info(), Axis::Head), Some(4));
+    assert_eq!(size(attention.key_input().info(), Axis::Head), Some(2));
+    assert_eq!(size(attention.key_input().info(), Axis::Channel), Some(16));
+    assert_eq!(
+        size(attention.head_context().info(), Axis::Channel),
+        Some(4)
+    );
+    assert_eq!(size(attention.pattern().info(), Axis::Key), None);
+    let width = model.blocks()[0].mlp.up_proj.weight.dims()[1];
+    assert_eq!(size(layer.mlp_neurons().info(), Axis::Channel), Some(width));
 }

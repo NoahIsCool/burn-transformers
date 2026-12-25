@@ -695,7 +695,7 @@ class ReleaseGateTests(unittest.TestCase):
         names = {command[command.index("--example") + 1] for command in runs}
         self.assertEqual(names, {
             "activation_workbench", "added_layers", "attention_head_attribution", "custom_composition",
-            "t5_classifier", "mla_encoder_decoder", "qwen_prefix", "burn_training",
+            "logit_attribution", "t5_classifier", "mla_encoder_decoder", "qwen_prefix", "burn_training",
         })
         for command in runs:
             self.assertIn("--release", command)

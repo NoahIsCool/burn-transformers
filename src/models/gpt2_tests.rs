@@ -100,7 +100,7 @@ fn reinit_policy_resets_every_layer_norm() {
     let device = Default::default();
     let mut model = Gpt2ForCausalLm::<B>::init(config.clone(), &device).unwrap();
     let width = config.n_embd;
-    let perturb = |norm: &mut burn::nn::LayerNorm<B>| {
+    let perturb = |norm: &mut crate::normalization::LayerNorm<B>| {
         norm.gamma = Param::from_tensor(Tensor::full([width], 2.0, &device));
         norm.beta = Some(Param::from_tensor(Tensor::full([width], 0.5, &device)));
     };

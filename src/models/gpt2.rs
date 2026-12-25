@@ -2,7 +2,8 @@
 //!
 //! The backbone, blocks, final normalization, and tied vocabulary readout are
 //! public independently. Use [`Gpt2ForCausalLm::forward_with_hooks`] to inspect or
-//! change actual intermediate tensors. [`Gpt2ForCausalLm::readout`] accepts the
+//! change actual intermediate tensors. The [`Readout`](crate::readout::Readout) of
+//! [`ModelWeights::readout`](crate::architecture::ModelWeights::readout) accepts the
 //! residual before final normalization, making direct component effects easy to
 //! examine without running subsequent blocks again.
 //!

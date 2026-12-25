@@ -201,3 +201,80 @@ fn validity_masks_require_positive_extents() {
         )
     );
 }
+
+/// Emits ones at `point` under the padding of a batch and returns what the hooks leave.
+fn masked_ones<const D: usize>(point: Point<D>, shape: [usize; D]) -> Vec<f32> {
+    let tokens = Tensor::<Cpu, 2, Bool>::from_bool(
+        [[false, true, true], [true, true, false]].into(),
+        &Default::default(),
+    );
+    let valid = Padding::new(tokens).validity(point.info()).unwrap();
+    Hooks::new()
+        .run_with_validity(vec![point.info()], vec![valid], |hooks| {
+            hooks.apply(
+                point.clone(),
+                Tensor::<Cpu, D>::ones(shape, &Default::default()),
+            )
+        })
+        .unwrap()
+        .into_data()
+        .to_vec::<f32>()
+        .unwrap()
+}
+
+/// The padding of a batch follows from a point's axes, whatever their number and order.
+#[test]
+fn padding_masks_follow_the_axes_of_a_point() {
+    let real = [[false, true, true], [true, true, false]];
+    let one = |valid: bool| f32::from(u8::from(valid));
+    let layer = Layer::decoder(0);
+    let points = layer.self_attention();
+    let expected = |inner: usize, outer: usize| -> Vec<f32> {
+        real.iter()
+            .flat_map(|row| {
+                (0..outer).flat_map(move |_| {
+                    row.iter()
+                        .flat_map(move |valid| core::iter::repeat_n(one(*valid), inner))
+                })
+            })
+            .collect()
+    };
+    // `[batch, token, channel]`, `[batch, head, token, channel]`, `[batch, head, query]`.
+    assert_eq!(masked_ones(layer.mlp_neurons(), [2, 3, 4]), expected(4, 1));
+    assert_eq!(
+        masked_ones(points.value_input(), [2, 2, 3, 4]),
+        expected(4, 2)
+    );
+    assert_eq!(
+        masked_ones(points.sink_probability(), [2, 2, 3]),
+        expected(1, 2)
+    );
+    let planes: Vec<f32> = real
+        .iter()
+        .flat_map(|row| {
+            (0..2).flat_map(move |_| {
+                row.iter()
+                    .flat_map(move |query| row.iter().map(move |key| one(*query && *key)))
+            })
+        })
+        .collect();
+    assert_eq!(masked_ones(points.pattern(), [2, 2, 3, 3]), planes);
+    let keys = Point::custom("custom.per_key", [Axis::Batch, Axis::Channel, Axis::Key]);
+    assert_eq!(masked_ones(keys, [2, 2, 3]), expected(1, 2));
+}
+
+/// Points without tokens of the batch have no padding, and their name is in the error.
+#[test]
+fn padding_refuses_points_over_other_axes() {
+    let tokens = || Tensor::<Cpu, 2, Bool>::full([1, 2], true, &Default::default());
+    for point in [
+        Point::custom("custom.global", [Axis::Batch, Axis::Channel]).info(),
+        Point::custom("custom.flat", [Axis::Token, Axis::Channel]).info(),
+        Layer::decoder(0).cross_attention().key().info(),
+        Layer::decoder(0).cross_attention().pattern().info(),
+    ] {
+        let error = Padding::new(tokens()).validity(point.clone()).unwrap_err();
+        assert!(error.to_string().contains(&point.name), "{error}");
+        assert!(error.to_string().contains("tokens of the batch"), "{error}");
+    }
+}

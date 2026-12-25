@@ -172,19 +172,26 @@ that it multiplies in F32. Its delta-rule case is part of
 `cargo test --features cpu` and fails if `layout::insert_axis` calls Burn's own
 `unsqueeze_dim`; `tests/burn_contracts.rs` pins the upstream reshape decisions
 that make this function necessary, and two router unit tests check the top-k on
-CubeCL's reduction. The family
-and golden cases are ignored because they take minutes (the backend compiles
-every kernel shape with LLVM at first launch: on the Apple M3 Max, debug, one
-test thread, the parity cases took 405 to 420 s with one cached run per model
-instead of today's three, the golden modules 73 s, and the delta-rule guard
-alone about 70 s). CI's `cpu-parity`
-job runs every passing case on `ubuntu-latest`, apart from the ordinary test
-job so that this build and run cannot time out or fill the disk of the other
-Linux tests; it builds (`--no-run`) and runs in separate steps, each test in
-its own process. Locally, the same selection is:
+CubeCL's reduction. Five more lib
+tests are in the `cubecl_cpu` modules of `src/moe/hooks_tests.rs`, which checks
+the activation points of an expert layer against their equations, and of
+`src/delta_net_tests.rs` and `src/mamba2_tests.rs`, which compare the recurrent
+mixers with Flex, also where a view ends in an axis of size one: a head, state,
+or chunk of one element, and one column of a mask or of a convolution history.
+With the `autodiff` feature those two modules also compare the gradient of a
+text of one token, which Burn 0.21's own convolution would misread.
+These five and the family and golden cases are ignored because they take
+minutes (the backend compiles every kernel shape with LLVM at first launch: on
+the Apple M3 Max, debug, one test thread, the parity cases took 405 to 420 s
+with one cached run per model instead of today's three, the golden modules
+73 s, and the delta-rule guard alone about 70 s). CI's `cpu-parity` job runs
+every passing case on `ubuntu-latest`, apart from the ordinary test job so that
+this build and run cannot time out or fill the disk of the other Linux tests;
+it builds (`--no-run`) and runs in separate steps, each test in its own
+process. Locally, the same selection is:
 
 ```sh
-cargo test --locked --no-default-features --features std,flex,cpu \
+cargo test --locked --no-default-features --features std,flex,cpu,autodiff \
   --lib --test backend_parity --test tiny_goldens_llama --test tiny_goldens_gemma \
   --test tiny_goldens_gpt_oss cpu -- --include-ignored --nocapture --test-threads 1 \
   --skip cpu_nemotron_h_matches_flex --skip cpu_modular_causal_matches_flex \
@@ -268,7 +275,7 @@ PROPTEST_CASES=20000 cargo test --locked --release \
 
 **Verus.** Every harness must verify with the pinned release, and each
 harness's verified count must equal the one recorded in the
-[harness table](verus/README.md#harnesses): 26 harnesses, 3,059 verified,
+[harness table](verus/README.md#harnesses): 26 harnesses, 3,092 verified,
 0 errors. The gate checks the prover version, runs every harness
 with `--no-cheating`, compares the counts, and writes `verus.json` with the
 per-harness counts and the SHA-256 of every harness and included source.
@@ -330,6 +337,36 @@ stateless pass over the same text. `TRANSFORMERS_CACHED_HOOKS_DTYPE` is `f32`
 (default), `f16`, or `bf16`. The root-mean-square difference of a capture,
 relative to its own root-mean-square value, may be `1e-5` in F32 and `1e-2` in
 half precision or where the device multiplies matrices in TF32.
+
+The points inside recurrent mixers and experts have gates without a bundle as well.
+They are ignored unit tests, because they need the crate's F64 evaluation of the
+equations:
+
+```sh
+TRANSFORMERS_QWEN35_DIR=DIR cargo test --release --lib \
+  recurrence_points_of_a_checkpoint -- --ignored
+TRANSFORMERS_QWEN3_MOE_DIR=DIR cargo test --release --lib \
+  qwen3_moe::model::tests::expert_points_of_a_checkpoint -- --ignored
+TRANSFORMERS_DEEPSEEK_V2_DIR=DIR cargo test --release --lib \
+  deepseek_v2::model::hooks::tests::expert_points_of_a_checkpoint -- --ignored
+```
+
+They run two padded texts through the checkpoint, in F32 on Flex and one block at a
+time. In each layer they compare what the points show with the equations at the same
+input (for experts, also at the same router scores), and then what the layer returns
+after a change at a point. A vector may deviate by `1e-5`, relative to its largest
+number if that exceeds one.
+
+In F32, Qwen3-30B-A3B takes 122 GB and DeepSeek-V2-Lite 63 GB. Their tests accept a
+folder with only the first layers: a copy of `config.json` with a smaller
+`num_hidden_layers`, and one `model.safetensors` without the tensors of the other
+layers. On December 24, 2026, on x86-64 Linux, the largest deviations were:
+
+| Checkpoint | Layers compared | Points | Largest deviation |
+| --- | --- | --- | --- |
+| Qwen3.5-0.8B | all 18 recurrent ones | recurrence | `4.6e-6` |
+| Qwen3-30B-A3B | the first 2 | experts | `2.0e-6` |
+| DeepSeek-V2-Lite | the first 2 sparse ones | experts | `1.9e-6` |
 
 Every cached-greedy check feeds the reference's tokens back and compares each
 step whose reference top-2 margin exceeds twice the absolute tolerance; a

@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::{
     CausalLmInput, Error, ForwardOptions, GenerationConfig, Result,
-    architecture::{HookedModel, StagedModel},
+    architecture::{HookedModel, ModelWeights, StagedModel, delegate_model_weights},
     checkpoint::{
         ExecutionStats, LoadReport,
         quantization::{
@@ -855,6 +855,10 @@ impl<B: Backend, M: HookedModel<B>> HookedModel<B> for LoadedModel<M> {
     ) -> Result<M::Output> {
         self.model.forward_with_hooks(input, options, hooks)
     }
+}
+
+impl<B: Backend, M: ModelWeights<B>> ModelWeights<B> for LoadedModel<M> {
+    delegate_model_weights!(self => self.model);
 }
 
 impl<B: Backend, M: StagedModel<B>> StagedModel<B> for LoadedModel<M> {

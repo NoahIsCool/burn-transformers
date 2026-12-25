@@ -24,6 +24,8 @@
 //! are never evaluated. Expert inputs and mixture weights remain
 //! differentiable tensors; only the discrete IDs leave the device.
 
+use std::ops::Range;
+
 use burn::{
     module::{Module, Param},
     nn::{LinearConfig, LinearLayout},
@@ -37,21 +39,31 @@ use crate::{
     Error, Result,
     architecture::{Activation, TokenMask},
     feed_forward::{ClampedSwiGlu, GatedFeedForward, GatedFeedForwardConfig},
+    intervention::{Hooks, Layer, PointInfo},
     layout, operations,
     projection::Projection,
 };
 
 mod assignment;
+pub(crate) mod experts;
 mod geometry;
+pub(crate) mod hooks;
+#[cfg(test)]
+/// A sparse layer evaluated by loops on the host, for tests of the activation points.
+pub(crate) mod host;
 pub mod router;
+mod slots;
 #[cfg(test)]
 /// Host-side grouping oracle and the uniform-precision dispatch shorthand used by tests.
 mod test_oracle;
+mod weights;
 
 use assignment::{ExpertAssignmentPlan, InvalidExpertId, RoutedIdsError, plan_expert_assignments};
+use experts::{ExpertBank, GatedExperts};
 use geometry::{
     ExpertBankViolation, check_expert_bank, check_router_cardinality, expert_ids_within,
 };
+use hooks::MoeHooks;
 pub(crate) use router::deterministic_top_k;
 pub use router::{
     ExpertSelection, GroupLimitedSelection, GroupScore, PrunedExpertScore,
@@ -60,6 +72,7 @@ pub use router::{
 };
 #[cfg(test)]
 pub(crate) use test_oracle::group_selected_experts;
+pub use weights::ExpertsRef;
 
 /// Rounding boundary for selected router weights in a sparse expert block.
 ///
@@ -416,41 +429,223 @@ fn read_assignment_plan<B: Backend>(
 /// round for decode-sized inputs.
 pub(crate) const MIN_DISPATCH_BLOCK_ASSIGNMENTS: usize = 16_384;
 
+/// The routed rows of one dispatch, grouped by expert on the host and on the device.
+///
+/// Row `r` holds assignment `a = order[r] = token * K + slot`: expert `e` evaluates the
+/// state of that token, and weight `a` scales the result. The rows of one expert are
+/// contiguous and in token order.
+struct RoutedRows<B: Backend> {
+    /// Token states `[tokens, width]`.
+    input: Tensor<B, 2>,
+    /// Mixture weight of every flattened assignment, `[tokens * K]`.
+    weights: Tensor<B, 1>,
+    /// The verified order of the assignments and the range of each expert.
+    plan: ExpertAssignmentPlan,
+    /// The same order on the device, `[tokens * K]`.
+    order: Tensor<B, 1, Int>,
+    /// Slots per token `K` in the backend's index type.
+    slots: i64,
+    /// First expert of every block, and the number of experts at the end.
+    blocks: Vec<usize>,
+    /// Dtypes of the weighted products and of their sum.
+    precision: RoutedExpertPrecision,
+}
+
+/// Consecutive whole experts whose rows are gathered together.
+struct DispatchBlock<B: Backend> {
+    /// Experts of the block; some of them may have no row.
+    experts: Range<usize>,
+    /// The block's part of the dispatch order.
+    rows: Range<usize>,
+    /// Flattened assignment of each row, `[rows]`.
+    assignments: Tensor<B, 1, Int>,
+    /// Flattened token of each row, `[rows]`.
+    tokens: Tensor<B, 1, Int>,
+}
+
+impl<B: Backend> RoutedRows<B> {
+    /// Reads the expert IDs, groups the assignments, and uploads their order.
+    ///
+    /// `budget` bounds the rows of a block (see [`assignment::dispatch_blocks`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`read_assignment_plan`] for routes to `experts` experts.
+    fn new(
+        input: Tensor<B, 2>,
+        weights: Tensor<B, 2>,
+        selected_experts: Tensor<B, 2, Int>,
+        non_finite_tokens: Option<Tensor<B, 1, Bool>>,
+        experts: usize,
+        precision: RoutedExpertPrecision,
+        budget: usize,
+    ) -> Result<Self> {
+        let slots = selected_experts.dims()[1];
+        let plan = read_assignment_plan(selected_experts, non_finite_tokens, experts)?;
+        let assignments = plan.order.len();
+        // `read_assignment_plan` accepted `tokens * K <= i64::MAX` with `tokens > 0`,
+        // and every order entry is an assignment index below that count, so both
+        // exact conversions succeed.
+        let (Some(signed_order), Some(slots)) = (
+            assignment::signed_order(&plan.order),
+            assignment::signed_index(slots),
+        ) else {
+            return Err(Error::shape(
+                "moe.selected_experts",
+                "a tokens * top_k product representable by the i64 index type",
+                format!("{assignments} assignments of {slots} slots"),
+            ));
+        };
+        let order = TensorData::new(signed_order, [assignments]);
+        Ok(Self {
+            order: Tensor::from_data(order, &input.device()),
+            weights: weights.reshape([assignments]),
+            input,
+            slots,
+            // The plan's offsets are ordered pairwise, which is the precondition of
+            // the block planners; the blocks partition the experts into runs.
+            blocks: assignment::dispatch_blocks(&plan.offsets, budget),
+            plan,
+            precision,
+        })
+    }
+
+    /// Returns the blocks that have rows, in expert order.
+    fn blocks(&self) -> impl Iterator<Item = DispatchBlock<B>> + '_ {
+        self.blocks.windows(2).filter_map(|bounds| {
+            let experts = bounds[0]..bounds[1];
+            let (start, count) =
+                assignment::block_row_range(&self.plan.offsets, experts.start, experts.end);
+            (count > 0).then(|| {
+                let assignments = self.order.clone().narrow(0, start, count);
+                DispatchBlock {
+                    experts,
+                    rows: start..start + count,
+                    tokens: assignments.clone().div_scalar(self.slots),
+                    assignments,
+                }
+            })
+        })
+    }
+
+    /// Gathers the states that the rows of a block read, `[rows, width]`.
+    fn gather_inputs(&self, block: &DispatchBlock<B>) -> Tensor<B, 2> {
+        self.input.clone().select(0, block.tokens.clone())
+    }
+
+    /// Lets every expert that has rows in a block compute from its part of `inputs`.
+    ///
+    /// `inputs` are those of [`Self::gather_inputs`]. `compute(expert, input, local)` gets
+    /// the expert's `[rows, width]` states and their place `local` within the block. The
+    /// results are joined in dispatch order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of `compute`.
+    fn evaluate_block(
+        &self,
+        block: &DispatchBlock<B>,
+        inputs: &Tensor<B, 2>,
+        mut compute: impl FnMut(usize, Tensor<B, 2>, Range<usize>) -> Result<Tensor<B, 2>>,
+    ) -> Result<Tensor<B, 2>> {
+        let mut results = Vec::with_capacity(block.experts.len());
+        for expert in block.experts.clone() {
+            // Rows `local..local + count` of the gathered block, never past its end.
+            let (local, count) =
+                assignment::block_expert_rows(&self.plan.offsets, block.experts.start, expert);
+            if count > 0 {
+                let input = inputs.clone().narrow(0, local, count);
+                results.push(compute(expert, input, local..local + count)?);
+            }
+        }
+        Ok(Tensor::cat(results, 0))
+    }
+
+    /// Returns the number of slots `K` of every token.
+    fn slots(&self) -> usize {
+        self.plan.order.len() / self.input.dims()[0]
+    }
+
+    /// Lets every expert compute from its input rows, block by block.
+    ///
+    /// Returns the `[tokens * K, ..]` results of all rows in dispatch order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of `compute`.
+    fn evaluate(
+        &self,
+        mut compute: impl FnMut(usize, Tensor<B, 2>) -> Result<Tensor<B, 2>>,
+    ) -> Result<Tensor<B, 2>> {
+        let results = self
+            .blocks()
+            .map(|block| {
+                let inputs = self.gather_inputs(&block);
+                self.evaluate_block(&block, &inputs, |expert, input, _| compute(expert, input))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Tensor::cat(results, 0))
+    }
+
+    /// Lets every expert that has rows compute from their range in the dispatch order.
+    ///
+    /// Returns the `[tokens * K, ..]` results of all rows, joined in that order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error of `compute`.
+    fn map_experts(
+        &self,
+        mut compute: impl FnMut(usize, Range<usize>) -> Result<Tensor<B, 2>>,
+    ) -> Result<Tensor<B, 2>> {
+        let ranges = self
+            .plan
+            .offsets
+            .windows(2)
+            .map(|bounds| bounds[0]..bounds[1]);
+        let results = ranges
+            .enumerate()
+            .filter(|(_, rows)| !rows.is_empty())
+            .map(|(expert, rows)| compute(expert, rows))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Tensor::cat(results, 0))
+    }
+}
+
 /// Evaluates selected experts with one ID transfer and a few gathers and scatter-adds.
 ///
-/// `flat_input` is `[tokens, width]`, `flat_weights` and `selected_experts`
-/// are `[tokens, K]`, and `run_expert(e, rows)` evaluates expert `e` on its
-/// gathered `[assignments_e, width]` rows, returning `[assignments_e, out]`.
-/// Contributions `run_expert(e, x) * w` are formed with `precision` and
-/// accumulated in expert-major, token-major order, which matches a per-expert
-/// loop of `select_assign` calls bit for bit. Experts are processed in blocks
-/// of at most `max(tokens, MIN_DISPATCH_BLOCK_ASSIGNMENTS)` routed rows (an
-/// expert is never split), which bounds peak memory without changing that
-/// order. A `[tokens]` non-finite flag tensor can ride along with the ID
-/// transfer; any flagged token is a contextual error.
-pub(crate) fn dispatch_routed_experts<B, F>(
+/// `flat_input` is `[tokens, width]`, and `flat_weights` and `selected_experts` are
+/// `[tokens, K]`. Expert `e` of the bank evaluates its gathered `[assignments_e, width]`
+/// rows, returning `[assignments_e, out]`. Contributions `expert(x) * w` are formed with
+/// `precision` and accumulated in expert-major, token-major order, which matches a
+/// per-expert loop of `select_assign` calls bit for bit. Experts are processed in blocks
+/// of at most `max(tokens, MIN_DISPATCH_BLOCK_ASSIGNMENTS)` routed rows (an expert is
+/// never split), which bounds peak memory without changing that order. A `[tokens]`
+/// non-finite flag tensor can ride along with the ID transfer; any flagged token is a
+/// contextual error.
+///
+/// With `hooks`, a pass in which something needs [`Layer::expert_neurons`] or
+/// [`Layer::expert_outputs`] computes all contributions first and holds them per token
+/// and slot (see [`hooks`]). Every other pass runs as if there were none.
+pub(crate) fn dispatch_routed_experts<B: Backend>(
     flat_input: Tensor<B, 2>,
     flat_weights: Tensor<B, 2>,
     selected_experts: Tensor<B, 2, Int>,
     non_finite_tokens: Option<Tensor<B, 1, Bool>>,
-    routed_experts: usize,
+    experts: &impl ExpertBank<B>,
     precision: RoutedExpertPrecision,
-    run_expert: F,
-) -> Result<RoutedExpertDispatch<B>>
-where
-    B: Backend,
-    F: FnMut(usize, Tensor<B, 2>) -> Result<Tensor<B, 2>>,
-{
+    hooks: Option<&mut MoeHooks<'_, '_, B>>,
+) -> Result<RoutedExpertDispatch<B>> {
     let budget = flat_input.dims()[0].max(MIN_DISPATCH_BLOCK_ASSIGNMENTS);
     dispatch_routed_experts_in_blocks(
         flat_input,
         flat_weights,
         selected_experts,
         non_finite_tokens,
-        routed_experts,
+        experts,
         precision,
+        hooks,
         budget,
-        run_expert,
     )
 }
 
@@ -464,78 +659,35 @@ where
 /// contributions. Blocks run in expert order, so every token still receives
 /// its contributions in the per-expert loop's order for any budget.
 #[allow(clippy::too_many_arguments)]
-fn dispatch_routed_experts_in_blocks<B, F>(
+fn dispatch_routed_experts_in_blocks<B: Backend>(
     flat_input: Tensor<B, 2>,
     flat_weights: Tensor<B, 2>,
     selected_experts: Tensor<B, 2, Int>,
     non_finite_tokens: Option<Tensor<B, 1, Bool>>,
-    routed_experts: usize,
+    experts: &impl ExpertBank<B>,
     precision: RoutedExpertPrecision,
+    hooks: Option<&mut MoeHooks<'_, '_, B>>,
     budget: usize,
-    mut run_expert: F,
-) -> Result<RoutedExpertDispatch<B>>
-where
-    B: Backend,
-    F: FnMut(usize, Tensor<B, 2>) -> Result<Tensor<B, 2>>,
-{
+) -> Result<RoutedExpertDispatch<B>> {
     precision.validate()?;
     let tokens = flat_input.dims()[0];
-    let slots = selected_experts.dims()[1];
     let device = flat_input.device();
-    let plan = read_assignment_plan(selected_experts, non_finite_tokens, routed_experts)?;
-    let assignments = plan.order.len();
-    // `read_assignment_plan` accepted `tokens * K <= i64::MAX` with `tokens > 0`,
-    // and every order entry is an assignment index below that count, so both
-    // exact conversions succeed.
-    let (Some(signed_order), Some(signed_slots)) = (
-        assignment::signed_order(&plan.order),
-        assignment::signed_index(slots),
-    ) else {
-        return Err(Error::shape(
-            "moe.selected_experts",
-            "a tokens * top_k product representable by the i64 index type",
-            format!("{assignments} assignments of {slots} slots"),
-        ));
+    let rows = RoutedRows::new(
+        flat_input,
+        flat_weights,
+        selected_experts,
+        non_finite_tokens,
+        experts.count(),
+        precision,
+        budget,
+    )?;
+    let observed = match hooks {
+        Some(hooks) => hooks.contributions(experts, &rows)?,
+        None => None,
     };
-    let order =
-        Tensor::<B, 1, Int>::from_data(TensorData::new(signed_order, [assignments]), &device);
-    let flat_weights = flat_weights.reshape([assignments]);
-    let expert_token_counts = assignment::range_lengths(&plan.offsets);
-    // The plan's offsets are ordered pairwise, which is the precondition of
-    // the block planners; the blocks partition `0..routed_experts` into runs
-    // of whole experts.
-    let blocks = assignment::dispatch_blocks(&plan.offsets, budget);
-
     let mut hidden_state: Option<Tensor<B, 2>> = None;
-    let mut evaluated_experts = 0;
-    for bounds in blocks.windows(2) {
-        let (first, end) = (bounds[0], bounds[1]);
-        // The block's slice `order[block_start..block_start + block_rows]`.
-        let (block_start, block_rows) = assignment::block_row_range(&plan.offsets, first, end);
-        if block_rows == 0 {
-            continue;
-        }
-        let block_order = order.clone().narrow(0, block_start, block_rows);
-        let token_rows = block_order.clone().div_scalar(signed_slots);
-        let inputs = flat_input.clone().select(0, token_rows.clone());
-        let weights = flat_weights
-            .clone()
-            .select(0, block_order)
-            .unsqueeze_dim::<2>(1);
-        let mut contributions = Vec::with_capacity(end - first);
-        for expert in first..end {
-            // Rows `local..local + count` of the gathered block, never past its end.
-            let (local, count) = assignment::block_expert_rows(&plan.offsets, first, expert);
-            if count == 0 {
-                continue;
-            }
-            let output = run_expert(expert, inputs.clone().narrow(0, local, count))?;
-            let weights = weights.clone().narrow(0, local, count);
-            contributions.push(weighted_expert_contribution(output, weights, precision));
-        }
-        evaluated_experts += contributions.len();
-        let contributions = Tensor::cat(contributions, 0);
-        let accumulator = hidden_state.unwrap_or_else(|| {
+    let mut add = |token_rows: Tensor<B, 1, Int>, contributions: Tensor<B, 2>| {
+        let accumulator = hidden_state.take().unwrap_or_else(|| {
             Tensor::zeros(
                 [tokens, contributions.dims()[1]],
                 (&device, precision.accumulation_dtype),
@@ -543,6 +695,30 @@ where
         });
         hidden_state =
             Some(accumulator.select_assign(0, token_rows, contributions, IndexingUpdateOp::Add));
+    };
+    for block in rows.blocks() {
+        if let Some(contributions) = &observed {
+            let own = contributions
+                .clone()
+                .narrow(0, block.rows.start, block.rows.len());
+            add(block.tokens, own);
+            continue;
+        }
+        let inputs = rows.gather_inputs(&block);
+        let weights = rows
+            .weights
+            .clone()
+            .select(0, block.assignments.clone())
+            .unsqueeze_dim::<2>(1);
+        let contributions = rows.evaluate_block(&block, &inputs, |expert, input, local| {
+            let output = experts.run(expert, input)?;
+            let weights = weights.clone().narrow(0, local.start, local.len());
+            Ok(weighted_expert_contribution(output, weights, precision))
+        })?;
+        // The gathered rows live until the sum has its memory. Freed earlier, they leave a
+        // hole that the sum takes, and the next block needs new pages: 9% of the time of a
+        // dispatch in two blocks on Flex.
+        add(block.tokens, contributions);
     }
     // `read_assignment_plan` rejects empty routing, so some block had rows.
     let hidden_state = hidden_state.ok_or_else(|| {
@@ -552,10 +728,14 @@ where
             "no assignments",
         )
     })?;
+    let expert_token_counts = assignment::range_lengths(&rows.plan.offsets);
     Ok(RoutedExpertDispatch {
         hidden_state,
+        evaluated_experts: expert_token_counts
+            .iter()
+            .filter(|&&count| count > 0)
+            .count(),
         expert_token_counts,
-        evaluated_experts,
     })
 }
 
@@ -761,6 +941,7 @@ impl<B: Backend> SparseMoe<B> {
             non_finite_tokens,
             precision,
             None,
+            None,
         )
     }
 
@@ -775,9 +956,9 @@ impl<B: Backend> SparseMoe<B> {
     /// gradients still flow through expert parameters, selected router
     /// probabilities, and the residual input. `precision` fixes the
     /// multiplication and accumulation dtypes independently of expert
-    /// execution. [`Self::forward_with_unit`] is the production caller; the
-    /// test-only `dispatch_selected_experts_with_precision` calls it without
-    /// a unit.
+    /// execution. `hooks` see the experts as [`dispatch_routed_experts`] says.
+    /// [`Self::forward_with_unit`] is the production caller; the test-only
+    /// `dispatch_selected_experts_with_precision` calls it without a unit.
     ///
     /// # Errors
     ///
@@ -785,6 +966,7 @@ impl<B: Backend> SparseMoe<B> {
     /// tensors, a configuration error for an invalid expert cardinality or
     /// precision, a backend-capability error for operands on different
     /// devices, and the expert-ID errors of [`dispatch_routed_experts`].
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_with_unit(
         &self,
         flat_input: Tensor<B, 2>,
@@ -793,6 +975,7 @@ impl<B: Backend> SparseMoe<B> {
         non_finite_tokens: Option<Tensor<B, 1, Bool>>,
         precision: RoutedExpertPrecision,
         unit: Option<&ClampedSwiGlu>,
+        hooks: Option<&mut MoeHooks<'_, '_, B>>,
     ) -> Result<RoutedExpertDispatch<B>> {
         let [tokens, hidden] = flat_input.dims();
         let [weight_tokens, weight_slots] = flat_weights.dims();
@@ -843,12 +1026,12 @@ impl<B: Backend> SparseMoe<B> {
             flat_weights,
             selected_experts,
             non_finite_tokens,
-            self.routed.len(),
-            precision,
-            |expert, rows| match unit {
-                Some(glu) => self.routed[expert].forward_clamped(rows, glu),
-                None => self.routed[expert].forward(rows),
+            &GatedExperts {
+                experts: &self.routed,
+                unit,
             },
+            precision,
+            hooks,
         )
     }
 
@@ -861,7 +1044,65 @@ impl<B: Backend> SparseMoe<B> {
     /// invariants or the input is empty or has the wrong hidden width, and a
     /// shape error naming the token when router scores contain NaN.
     pub fn forward(&self, input: Tensor<B, 3>) -> Result<SparseMoeOutput<B>> {
-        self.forward_with_unit(input, None)
+        self.forward_with_unit(input, None, None)
+    }
+
+    /// Lists the points of [`Self::forward_with_hooks`] for `layer`, in emission order.
+    ///
+    /// They are [`Layer::router_logits`], [`Layer::expert_ids`],
+    /// [`Layer::router_weights`], [`Layer::expert_neurons`], and
+    /// [`Layer::expert_outputs`]. A layer with shared experts adds
+    /// [`Layer::routed_output`] and [`Layer::shared_output`].
+    #[must_use]
+    pub fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        hooks::sparse_points(layer, !self.shared.is_empty())
+    }
+
+    /// Routes and dispatches like [`Self::forward`] while emitting the points of `layer`.
+    ///
+    /// `token_mask` marks the tokens of `input` with `true`. The others are padding:
+    /// they are computed like any token, but the expert points read zero there and
+    /// take no edit. Call it inside the caller's [`Hooks::run`] scope. Captures leave
+    /// every bit of the result as it is.
+    ///
+    /// ```
+    /// use burn::{backend::Flex, tensor::{Distribution, Tensor}};
+    /// use transformers::{intervention::{Hooks, Layer}, moe::SparseMoeConfig};
+    ///
+    /// // Six experts, of which two run for each token.
+    /// let device = Default::default();
+    /// let moe = SparseMoeConfig::new(8, 16, 6, 2).init::<Flex>(&device)?;
+    /// let input = Tensor::random([1, 5, 8], Distribution::Default, &device);
+    ///
+    /// let layer = Layer::decoder(0);
+    /// let mut hooks = Hooks::new();
+    /// let experts = hooks.capture(layer.expert_ids());
+    /// let outputs = hooks.capture(layer.expert_outputs());
+    /// let output = hooks.run(moe.activation_points(layer), |hooks| {
+    ///     moe.forward_with_hooks(input, None, layer, hooks)
+    /// })?;
+    /// assert_eq!(hooks.get(&experts)?.dims(), [1, 5, 2]);
+    /// // The layer's output is the sum over the slots.
+    /// let sum = hooks.get(&outputs)?.sum_dim(2).squeeze_dim::<3>(2);
+    /// let error = (sum - output.hidden_state).abs().max().into_scalar();
+    /// assert!(error < 1e-6);
+    /// # Ok::<(), transformers::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward`] and of [`Hooks::apply`], and a shape
+    /// error for a mask of another shape than `[batch, sequence]`.
+    pub fn forward_with_hooks(
+        &self,
+        input: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
+        layer: Layer,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<SparseMoeOutput<B>> {
+        let [batch, sequence, _] = input.dims();
+        let mut hooks = MoeHooks::new(hooks, layer, [batch, sequence], token_mask)?;
+        self.forward_with_unit(input, None, Some(&mut hooks))
     }
 
     /// [`Self::forward`] with every routed and shared expert evaluating
@@ -869,14 +1110,16 @@ impl<B: Backend> SparseMoe<B> {
     ///
     /// Routing, weighting, dispatch, and the shared-expert gate are exactly
     /// those of [`Self::forward`]; only each expert's activation changes.
+    /// `hooks` see the points of [`Self::activation_points`].
     ///
     /// # Errors
     ///
-    /// As [`Self::forward`].
+    /// As [`Self::forward_with_hooks`].
     pub(crate) fn forward_with_unit(
         &self,
         input: Tensor<B, 3>,
         unit: Option<&ClampedSwiGlu>,
+        mut hooks: Option<&mut MoeHooks<'_, '_, B>>,
     ) -> Result<SparseMoeOutput<B>> {
         let [batch, sequence, hidden] = input.dims();
         if batch == 0 || sequence == 0 || hidden != self.hidden_size {
@@ -906,12 +1149,15 @@ impl<B: Backend> SparseMoe<B> {
         })?;
         let residual_dtype = input.dtype();
         let flat_input = input.clone().reshape([tokens, hidden]);
-        let router_logits = router_logits(input, &self.router, self.routing.projection)?;
+        let logits = router_logits(input, &self.router, self.routing.projection)?;
         // Routing ranks and normalizes in FP32: casting before top-k could
         // collapse nearby scores in F16/BF16 and silently select a different
         // expert. The weighting policy below controls the later rounding point.
-        let decision = self.router_config().route(
-            router_logits.clone().reshape([tokens, self.routed.len()]),
+        let experts = self.routed.len();
+        let (logits, decision) = hooks::route(
+            hooks.as_deref_mut(),
+            &self.router_config(),
+            logits.reshape([tokens, experts]),
             self.correction_bias.as_ref().map(Param::val),
         )?;
         let (flat_weights, precision) = match self.weighting_precision {
@@ -931,15 +1177,19 @@ impl<B: Backend> SparseMoe<B> {
             Some(decision.non_finite_tokens),
             precision,
             unit,
+            hooks.as_deref_mut(),
         )?;
         let hidden_state = match self.shared_output(flat_input, unit)? {
-            Some(shared) => dispatch.hidden_state + shared,
+            Some(shared) => {
+                let [routed, shared] = hooks::branches(hooks, dispatch.hidden_state, shared)?;
+                routed + shared
+            }
             None => dispatch.hidden_state,
         };
         let k = self.experts_per_token;
         Ok(SparseMoeOutput {
             hidden_state: hidden_state.reshape([batch, sequence, hidden]),
-            router_logits,
+            router_logits: logits.reshape([batch, sequence, experts]),
             selected_experts: decision.experts.reshape([batch, sequence, k]),
             selected_weights: flat_weights.reshape([batch, sequence, k]),
             expert_token_counts: dispatch.expert_token_counts,

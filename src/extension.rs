@@ -107,8 +107,10 @@
 //! | Model | Layers run in | You can |
 //! |---|---|---|
 //! | Llama family, Gemma | complete, staged, and cached passes | insert, replace, wrap |
+//! | [`ModularCausalLm`](crate::models::custom::ModularCausalLm) | complete and staged passes | insert, replace, wrap |
 //! | other decoder-only models | complete and staged passes | insert |
-//! | encoder-decoder models | complete passes, in both stacks | insert |
+//! | [`ModularSeq2SeqLm`](crate::models::custom::ModularSeq2SeqLm) | complete passes, in both stacks | insert, replace, wrap |
+//! | T5 | complete passes, in both stacks | insert |
 //! | [`T5Encoder`](crate::models::t5::T5Encoder), an encoder alone | complete and staged passes | insert |
 //!
 //! Text is generated in cached passes. [`HookedModel::components`] lists what a model
@@ -642,9 +644,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Configuration`] for a point that this model does not emit
-    /// or that does not hold one state per token, and for a layer whose own points
-    /// are not named after its address.
+    /// Returns [`Error::Configuration`] for a point that this model does not emit,
+    /// that does not hold one state per token, or that is
+    /// [read-only](PointInfo::is_read_only), and for a layer whose own points are
+    /// not named after its address.
     pub fn insert(&mut self, point: Point<3>, layer: L) -> Result<Layer>
     where
         L: SequenceLayer<Backend = B>,
@@ -668,6 +671,12 @@ where
                 "the model emits no such activation; inspect activation_points()",
             ));
         }
+        if point.is_read_only() {
+            return Err(Error::configuration(
+                &point.name,
+                "the model derives this activation and never reads it, so a layer after it would have no effect",
+            ));
+        }
         let stack = if point.name.starts_with("encoder.") {
             Stack::Encoder
         } else {
@@ -680,7 +689,8 @@ where
     ///
     /// The layer maps the activation at [`Component::input`] to the one at
     /// [`Component::output`]. The original computation does not run, and the
-    /// points inside it leave the catalog. Returns the layer's address.
+    /// points inside it leave the catalog. Experts that do not run report no router
+    /// diagnostics either. Returns the layer's address.
     ///
     /// # Errors
     ///

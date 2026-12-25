@@ -35,7 +35,9 @@
 //! * [`staging`] marks the layers whose attention a staged pass overrides
 //!   (verified);
 //! * [`load_audit`] holds the verified counter arithmetic that
-//!   [`LoadedModel`](crate::LoadedModel) audits use for every loaded family.
+//!   [`LoadedModel`](crate::LoadedModel) audits use for every loaded family;
+//! * [`weights`] finds the block that an address names for every family's
+//!   [`ModelWeights`](crate::architecture::ModelWeights).
 //!
 //! # Error convention
 //!
@@ -55,12 +57,18 @@ pub(crate) mod block_plan;
 pub(crate) mod checks;
 pub(crate) mod decoder_plan;
 #[cfg(test)]
+pub(crate) mod expert_conformance;
+#[cfg(test)]
 pub(crate) mod hook_conformance;
 pub(crate) mod input;
 pub(crate) mod load_audit;
 pub(crate) mod logits;
+#[cfg(test)]
+pub(crate) mod mixer_host;
 pub(crate) mod patterns;
 pub(crate) mod plan;
+#[cfg(test)]
+pub(crate) mod recurrence_conformance;
 pub(crate) mod rows;
 pub(crate) mod scaling;
 pub(crate) mod speculation;
@@ -69,6 +77,9 @@ pub(crate) mod staging;
 pub(crate) mod test_support;
 #[cfg(test)]
 pub(crate) mod tiny_checkpoints;
+#[cfg(test)]
+pub(crate) mod weight_conformance;
+pub(crate) mod weights;
 
 pub(crate) use checks::{
     DeferredChecks, ensure_grid, ensure_nonempty, ensure_same_device, range_error,

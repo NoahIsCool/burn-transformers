@@ -19,18 +19,24 @@ use crate::{
     DecodeInput, ForwardOptions,
     architecture::{
         CausalLanguageModel, DecodeState, HookedCausalLanguageModel, MaskedInput, StagedModel,
+        TokenMask,
     },
     cache::CacheConfig,
+    delta_net::{GatedDeltaNet, GatedDeltaNetConfig},
     intervention::Hooks,
     models::{
         gemma::{GemmaVariant, model::test_support as gemma},
+        gpt_oss::model::test_support as gpt_oss,
         llama::{
             LlamaVariant,
             model::test_support::{B, VOCABULARY, host, input, ints, mask, max_gap, tiny_model},
         },
-        shared::hook_conformance::{
-            HookCase, assert_cached_attentions_conform, assert_cached_hooks_conform,
-            assert_catalog_order, assert_generation_hooks_conform,
+        shared::{
+            hook_conformance::{
+                HookCase, assert_cached_attentions_conform, assert_cached_hooks_conform,
+                assert_catalog_order, assert_generation_hooks_conform,
+            },
+            mixer_host,
         },
     },
     operations::insert_axis,
@@ -321,8 +327,11 @@ where
     let points = points
         .into_iter()
         .filter(|point| matches!(point.axes.as_slice(), [Axis::Batch, Axis::Token, _]))
-        // The sublayers see 16 channels everywhere but between the matrices of an MLP.
-        .filter(|point| !point.name.contains("activation") && !point.name.contains("latents"))
+        // The layers take 16 channels, which leaves out the insides of MLPs and all divisors.
+        .filter(|point| match point.size(Axis::Channel) {
+            Some(width) => width == WIDTH,
+            None => !point.name.contains("latents"),
+        })
         .map(|point| Point::try_from(point).unwrap())
         .collect::<Vec<Point<3>>>();
     let added = match kind {
@@ -807,6 +816,18 @@ fn unknown_places_are_rejected() {
     assert!(model.layers().is_empty());
 }
 
+/// A layer after the numbers of the experts could change nothing, so none may be added.
+#[test]
+fn a_layer_cannot_follow_a_read_only_point() {
+    let mut model = ExtendedModel::new(gpt_oss::tiny_model(1));
+    let refused = error(model.insert(Layer::decoder(0).expert_ids(), low_rank(1)));
+    assert!(refused.contains("mlp.expert_ids"), "{refused}");
+    assert!(refused.contains("never reads it"), "{refused}");
+    assert!(model.layers().is_empty());
+    let network = Layer::decoder(0).mlp_output();
+    model.insert(network, low_rank(1)).unwrap();
+}
+
 /// Replacing a computation must not silence a layer that runs inside it.
 #[test]
 fn a_replacement_must_not_silence_another_layer() {
@@ -859,6 +880,99 @@ fn actions_inside_a_replaced_computation_are_rejected() {
     let tokens = input(ints([[3, 17]]), None, None);
     let refused = error(model.forward_with_hooks(tokens, &ForwardOptions::default(), &mut hooks));
     assert!(refused.contains("decoder.layers.1.mlp"), "{refused}");
+    assert!(refused.contains("replaces"), "{refused}");
+}
+
+/// Residual states, all of them of tokens.
+struct States(
+    /// Activations `[batch, token, channel]`.
+    Tensor<B, 3>,
+);
+
+impl MaskedInput<B> for States {
+    /// Finds no padding.
+    fn token_mask(&self, _stack: Stack) -> Option<&TokenMask<B>> {
+        None
+    }
+}
+
+/// A model of one recurrent mixer, which consumers can replace.
+#[derive(Module, Debug)]
+struct Recurrent<B: Backend> {
+    /// The mixer.
+    mixer: GatedDeltaNet<B>,
+}
+
+impl HookedModel<B> for Recurrent<B> {
+    /// The states that enter the mixer.
+    type Input = States;
+    /// The states that leave it.
+    type Output = Tensor<B, 3>;
+
+    /// Lists the points of the mixer between its input and output.
+    fn activation_points(&self) -> Result<Vec<PointInfo>> {
+        let layer = Layer::decoder(0);
+        let inner = self.mixer.activation_points(layer.recurrence());
+        let (input, output) = (layer.mixer_input(), layer.mixer_output());
+        Ok([vec![input.info()], inner, vec![output.info()]].concat())
+    }
+
+    /// Offers the mixer.
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(vec![Layer::decoder(0).attention()])
+    }
+
+    /// Runs the mixer where a layer can take it over.
+    fn forward_with_hooks(
+        &self,
+        input: States,
+        _options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let layer = Layer::decoder(0);
+        hooks.run(self.activation_points()?, |hooks| {
+            let hidden = hooks.apply(layer.mixer_input(), input.0)?;
+            let mixed = hooks.around(layer.attention(), hidden, |hidden, hooks| {
+                let points = layer.recurrence();
+                self.mixer.forward_with_hooks(hidden, None, points, hooks)
+            })?;
+            hooks.apply(layer.mixer_output(), mixed)
+        })
+    }
+}
+
+/// A layer instead of a recurrent mixer takes the points of the recurrence away, and one
+/// around the mixer keeps them.
+#[test]
+fn a_replaced_mixer_shows_no_recurrence() {
+    let mixer = mixer_host::delta_net(GatedDeltaNetConfig::new(WIDTH, 1, 2, 4, 4), 5);
+    let model = Recurrent { mixer };
+    let component = Layer::decoder(0).attention();
+    let decay = Layer::decoder(0).recurrence().decay();
+    let states = || States(mixer_host::states([1, 3, WIDTH], 6));
+
+    let mut wrapped = ExtendedModel::new(model.clone());
+    wrapped.wrap(component, around(1)).unwrap();
+    let mut hooks = Hooks::new();
+    let decays = hooks.capture(&decay);
+    let options = ForwardOptions::default();
+    wrapped
+        .forward_with_hooks(states(), &options, &mut hooks)
+        .unwrap();
+    assert_eq!(hooks.get(&decays).unwrap().dims(), [1, 2, 3]);
+
+    let mut replaced = ExtendedModel::new(model);
+    let added = replaced.replace(component, low_rank(1)).unwrap();
+    let layer = Layer::decoder(0);
+    let (input, output) = (layer.mixer_input(), layer.mixer_output());
+    let expected = [
+        input.info(),
+        latents(added).info(),
+        added.output().info(),
+        output.info(),
+    ];
+    assert_eq!(HookedModel::activation_points(&replaced).unwrap(), expected);
+    let refused = error(replaced.forward_with_hooks(states(), &options, &mut hooks));
     assert!(refused.contains("replaces"), "{refused}");
 }
 
