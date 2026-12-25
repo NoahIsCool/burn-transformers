@@ -684,6 +684,12 @@ code written against unreleased sources.
   inside their row's keys. With heads of one number, CubeCL backends misread
   the operands of the chunk scan and the state snapshots (measured on CUDA),
   and with chunks of one token they refused the backward pass of the scan.
+- The exact GELU (all GPT-NeoX and Pythia models, and other files that name
+  it) had the gradient of the tanh approximation on Metal, CUDA, ROCm, and the
+  CubeCL CPU backend, off by up to 8.7e-4 (measured on Metal); Flex was exact
+  ([docs/upstream/21](docs/upstream/21-cubecl-gelu-tanh-derivative.md)). In
+  F16 and BF16 it is now computed in F32 and rounded once on every backend, as
+  in PyTorch and on Flex.
 - DeepSeek: F16/BF16 decoding with an inactive row no longer panics; inactive
   rows keep F32 router logits; the balance loss scale.
 - DeepSeek-V2 accepts `null` or absent `n_group` and `topk_group` with greedy
