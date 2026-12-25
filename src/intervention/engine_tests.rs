@@ -5,7 +5,11 @@
 //! the hook engine's. Its cache deliberately stores padding-free tokens, reversed
 //! keys, and stale values in unused slots.
 
-use std::{cell::RefCell, ops::Range};
+use std::{
+    cell::RefCell,
+    ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
 
 use burn::{
     backend::Flex,
@@ -760,6 +764,34 @@ fn scopes_reject_misuse_and_failed_sequences() {
     assert!(hooks.get(&saved).is_err(), "failed scopes keep no captures");
     // The collection is reusable afterwards.
     assert!(in_passes(&rows, &[4, 2], &mut hooks).is_ok());
+    assert_eq!(hooks.get(&saved).unwrap().dims(), [2, 6, 2]);
+}
+
+/// A pass that a caught panic interrupted has not ended, so its sequence has no results.
+#[test]
+fn a_caught_panic_does_not_end_a_pass() {
+    let rows = fixture();
+    let mut hooks = Hooks::<Cpu>::new();
+    let saved = hooks.capture(hidden());
+    let result = hooks.run_passes(catalog(), SequencePlan::new(12), |hooks| {
+        let mut cache = Cache::default();
+        let _output = cache.pass(&rows, hooks)?;
+        let interrupted = catch_unwind(AssertUnwindSafe(|| {
+            hooks.run_pass(
+                Vec::new,
+                || Ok(PassLayout::dense(1, &[4, 6])),
+                |_| -> Result<()> { panic!("deliberate") },
+            )
+        }));
+        assert!(interrupted.is_err());
+        let next = cache.pass(&rows, hooks);
+        assert!(next.unwrap_err().to_string().contains("nested"));
+        Ok(())
+    });
+    assert!(result.unwrap_err().to_string().contains("incomplete"));
+    assert!(hooks.get(&saved).is_err());
+    // The collection is reusable afterwards.
+    assert!(in_passes(&rows, &[6], &mut hooks).is_ok());
     assert_eq!(hooks.get(&saved).unwrap().dims(), [2, 6, 2]);
 }
 
