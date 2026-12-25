@@ -32,9 +32,11 @@
 //! | reorder by `s` | row `i` is row `s_i` | row `i` is row `s_i` |
 //! | reset | unchanged | empty |
 //!
-//! Since a read returns the newest tokens of the history (`retention.rs`), a
-//! row sees its own accepted tokens after any sequence of these steps, never a
-//! rejected proposal, a truncated token, or a token of another row.
+//! So the bank agrees with its ledger after any sequence of these steps
+//! (`lemma_every_sequence_keeps_agreement`), and a read returns the newest
+//! tokens of the history (`retention.rs`). A row therefore sees its own
+//! accepted tokens, never a rejected proposal, a truncated token, or a token of
+//! another row.
 //!
 //! The copies themselves are Burn tensor operations, which Verus does not see;
 //! `tensor/state_model_tests.rs` compares them with a plain token history.
@@ -622,6 +624,210 @@ pub(crate) proof fn lemma_reset_keeps_agreement<T>(
     ) by {
         assert(bank.row_agrees(before, row));
         assert(after.committed_view()[row] == 0);
+    }
+}
+
+/// One accepted call on a bank, with the tokens, counts, and plans of its rows.
+pub enum Step<T> {
+    /// Appends each row's chunk outside a transaction.
+    Append {
+        /// New tokens of each row.
+        chunks: Seq<Seq<T>>,
+        /// Their number per row, as the ledger receives it.
+        counts: Seq<usize>,
+        /// Ring writes of each row.
+        plans: Seq<RingWritePlan>,
+    },
+    /// Begins a transaction.
+    Begin,
+    /// Appends each row's chunk inside a transaction.
+    Propose {
+        /// Proposed tokens of each row.
+        chunks: Seq<Seq<T>>,
+        /// Their number per row, as the ledger receives it.
+        counts: Seq<usize>,
+    },
+    /// Keeps a prefix of each row's proposals and ends the transaction.
+    Commit {
+        /// Length of the prefix per row.
+        accepted: Seq<usize>,
+        /// Ring writes of each row's prefix.
+        plans: Seq<RingWritePlan>,
+    },
+    /// Drops all proposals and ends the transaction.
+    RollBack,
+    /// Shortens each row to a requested length.
+    Truncate {
+        /// Remaining length per row.
+        requested: Seq<usize>,
+    },
+    /// Gives each row the state of a source row.
+    Reorder {
+        /// Source row per row.
+        sources: Seq<usize>,
+    },
+    /// Empties every row.
+    Reset,
+}
+
+impl<T> Step<T> {
+    /// The ledger moves from `before` to `after`, and every plan is the one that `ring.rs` returns.
+    pub(crate) open spec fn accepted(
+        self,
+        bank: Bank<T>,
+        before: &LengthLedger,
+        after: &LengthLedger,
+    ) -> bool {
+        match self {
+            Step::Append { chunks, counts, plans } => {
+                &&& !before.active()
+                &&& before.advances_to(counts, after)
+                &&& chunks.len() == counts.len()
+                &&& plans.len() == counts.len()
+                &&& forall|row: int|
+                    0 <= row < counts.len() ==> #[trigger] chunks[row].len() == counts[row]
+                &&& forall|row: int|
+                    0 <= row < counts.len() ==> #[trigger] appends_row(bank, chunks, plans, row)
+            },
+            Step::Begin => before.begins_as(after),
+            Step::Propose { chunks, counts } => {
+                &&& before.active()
+                &&& before.advances_to(counts, after)
+                &&& chunks.len() == counts.len()
+                &&& forall|row: int|
+                    0 <= row < counts.len() ==> #[trigger] chunks[row].len() == counts[row]
+            },
+            Step::Commit { accepted, plans } => {
+                &&& before.commits_to(accepted, after)
+                &&& plans.len() == accepted.len()
+                &&& forall|row: int|
+                    0 <= row < accepted.len() ==> #[trigger] commits_row(bank, accepted, plans, row)
+            },
+            Step::RollBack => before.rolls_back_to(after),
+            Step::Truncate { requested } => {
+                &&& before.truncates_to(requested, after)
+                &&& forall|row: int|
+                    0 <= row < requested.len() ==> ring_rewind_safe(
+                        before.committed_view()[row] as int,
+                        #[trigger] requested[row] as int,
+                        bank.rings[row].len() as int,
+                    )
+            },
+            Step::Reorder { sources } => before.reorders_to(sources, after),
+            Step::Reset => before.resets_to(after),
+        }
+    }
+
+    /// The bank after the call, line by line the table of this module.
+    pub(crate) open spec fn result(self, bank: Bank<T>) -> Bank<T> {
+        let Bank { rings, histories, staged } = bank;
+        let nothing = empty_rows(rings.len());
+        match self {
+            Step::Append { chunks, plans, .. } => Bank {
+                rings: written_rows(rings, plans, chunks),
+                histories: joined_rows(histories, chunks),
+                staged,
+            },
+            Step::Begin => bank,
+            Step::Propose { chunks, .. } => Bank {
+                rings,
+                histories,
+                staged: joined_rows(staged, chunks),
+            },
+            Step::Commit { accepted, plans } => Bank {
+                rings: written_rows(rings, plans, staged),
+                histories: joined_rows(histories, prefix_rows(staged, accepted)),
+                staged: nothing,
+            },
+            Step::RollBack => Bank { rings, histories, staged: nothing },
+            Step::Truncate { requested } => Bank {
+                rings,
+                histories: prefix_rows(histories, requested),
+                staged,
+            },
+            Step::Reorder { sources } => Bank {
+                rings: gathered_rows(rings, sources),
+                histories: gathered_rows(histories, sources),
+                staged: gathered_rows(staged, sources),
+            },
+            Step::Reset => Bank { rings, histories: nothing, staged },
+        }
+    }
+}
+
+/// Every accepted call turns an agreeing bank into an agreeing bank.
+pub(crate) proof fn lemma_every_step_keeps_agreement<T>(
+    step: Step<T>,
+    bank: Bank<T>,
+    tracked before: &LengthLedger,
+    tracked after: &LengthLedger,
+)
+    requires
+        bank.agrees(before),
+        step.accepted(bank, before, after),
+    ensures
+        step.result(bank).agrees(after),
+{
+    match step {
+        Step::Append { chunks, counts, plans } => {
+            lemma_append_keeps_agreement(bank, before, chunks, counts, plans, after);
+        },
+        Step::Begin => lemma_begin_keeps_agreement(bank, before, after),
+        Step::Propose { chunks, counts } => {
+            lemma_propose_keeps_agreement(bank, before, chunks, counts, after);
+        },
+        Step::Commit { accepted, plans } => {
+            lemma_commit_keeps_agreement(bank, before, accepted, plans, after);
+        },
+        Step::RollBack => lemma_rollback_keeps_agreement(bank, before, after),
+        Step::Truncate { requested } => {
+            lemma_truncate_keeps_agreement(bank, before, requested, after);
+        },
+        Step::Reorder { sources } => {
+            lemma_reorder_keeps_agreement(bank, before, sources, after);
+        },
+        Step::Reset => lemma_reset_keeps_agreement(bank, before, after),
+    }
+}
+
+/// After any sequence of accepted calls the bank still agrees with its ledger.
+///
+/// `banks[i]` and `ledgers[i]` are the states before call `i`, and the first
+/// pair agrees, for example because it is new (`lemma_new_banks_agree`). A row
+/// then reads the newest part of its history
+/// (`lemma_agreeing_banks_read_their_history`), and by `Step::result` that
+/// history depends only on the tokens of the calls, not on any slot.
+pub(crate) proof fn lemma_every_sequence_keeps_agreement<T>(
+    steps: Seq<Step<T>>,
+    banks: Seq<Bank<T>>,
+    tracked ledgers: &Seq<LengthLedger>,
+    count: int,
+)
+    requires
+        0 <= count <= steps.len(),
+        banks.len() == steps.len() + 1,
+        ledgers.len() == steps.len() + 1,
+        banks[0].agrees(&ledgers[0]),
+        forall|i: int|
+            0 <= i < steps.len() ==> #[trigger] steps[i].accepted(
+                banks[i],
+                &ledgers[i],
+                &ledgers[i + 1],
+            ),
+        forall|i: int|
+            0 <= i < steps.len() ==> banks[i + 1] == #[trigger] steps[i].result(banks[i]),
+    ensures
+        banks[count].agrees(&ledgers[count]),
+    decreases count,
+{
+    if count > 0 {
+        let last = count - 1;
+        lemma_every_sequence_keeps_agreement(steps, banks, ledgers, last);
+        assert(steps[last].accepted(banks[last], &ledgers[last], &ledgers[last + 1]));
+        assert(banks[last + 1] == steps[last].result(banks[last]));
+        let tracked before = ledgers.tracked_borrow(last);
+        let tracked after = ledgers.tracked_borrow(count);
+        lemma_every_step_keeps_agreement(steps[last], banks[last], before, after);
     }
 }
 

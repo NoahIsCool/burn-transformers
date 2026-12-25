@@ -55,13 +55,15 @@
 //!   (`lemma_issued_marks_stay_valid`). A model of a whole bank (rings, token
 //!   histories, and staged proposals per row) agrees with the ledger when it is
 //!   created and after every append, begin, proposal, commit, rollback, safe
-//!   truncation, reorder, and reset (`lemma_*_keeps_agreement`). Each row
+//!   truncation, reorder, and reset (`lemma_*_keeps_agreement`), hence after
+//!   every sequence of them (`lemma_every_sequence_keeps_agreement`). Each row
 //!   therefore reads its own accepted tokens and nothing else
 //!   (`lemma_agreeing_banks_read_their_history`,
 //!   `lemma_agreeing_banks_read_their_proposals`).
 //! * `src/cache/rows.rs`: `row_runs` (with `run_end`) groups batch rows into
-//!   runs that share one tensor assignment; runs are ordered, disjoint, carry
-//!   their rows' parameters, and cover exactly the rows with new tokens.
+//!   runs that share one tensor assignment; runs are ordered, disjoint, as
+//!   long as possible, carry their rows' parameters, and cover exactly the rows
+//!   with new tokens.
 //! * `src/cache/tensor/plan.rs`: integer planning shared by the tensor
 //!   caches. Allocation scalar counts (`tensor_elements`, `repeated_elements`)
 //!   are exact running products checked against overflow, the portable `i32`
