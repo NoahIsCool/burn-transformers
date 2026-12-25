@@ -254,6 +254,32 @@ Mac only by luck
 expects these two failures and fails on any other; if the case passes, it only
 prints a notice.
 
+**Sparse dictionaries.** `tests/sparse_dictionary_goldens.rs` loads every
+published format and compares it with an independent implementation.
+`tests/sparse_dictionary_backends.rs` compares a backend with Flex: all
+operations and gradients, and dictionaries that act inside a small model, in
+one pass and in cached passes. Their Flex runs are part of `cargo test`; the
+accelerator tests are ignored and use the bounds of the tiny goldens:
+
+```sh
+cargo test --locked --features metal,autodiff --test sparse_dictionary_goldens \
+  --test sparse_dictionary_backends metal -- --ignored --nocapture --test-threads 1
+cargo test --locked --features cuda,autodiff --test sparse_dictionary_goldens \
+  --test sparse_dictionary_backends cuda -- --ignored --nocapture --test-threads 1
+```
+
+The second suite uses multiples of 1/64, whose matrix products are exact even
+in TF32. A dictionary that does not normalize its input must therefore choose
+exactly the same features on every backend. On an RTX 3090 (compute capability
+8.6, TF32; driver 595.58.03, NVRTC 12.4) with `src/` tree `a732306b8525` all
+tests passed. Relative to the largest magnitude of the compared values,
+dictionaries by themselves deviated by at most `5.5e-4` and those inside the
+model by `1.1e-3`. The formats stayed within `4.9e-3` of their reference
+values. Metal multiplies in F32 and is held to the F32 bound: on an Apple M3 Max
+all tests passed, with relative deviations of at most `2.0e-7` for dictionaries
+by themselves and `4.9e-7` inside the model, and the formats within `1.7e-6` of
+their reference values.
+
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:
 
@@ -280,18 +306,18 @@ CI runs the same gate on every push and pull request that changes `src/`,
 `verus/`, the gate, or the workflow. A proof change that alters a count must
 update the table in the same commit.
 
-**Fuzzing.** Run bounded campaigns for all fifteen targets listed in
+**Fuzzing.** Run bounded campaigns for all sixteen targets listed in
 [fuzz/README.md](fuzz/README.md): `configuration`, `index_artifacts`,
-`masks_positions`, `cache_transactions`, `generation`,
+`dictionary_files`, `masks_positions`, `cache_transactions`, `generation`,
 `experiment_interfaces`, `logits_processing`, `chat_templates`,
 `rope_parameters`, `safetensors_headers`, `gguf_headers`, `gguf_imports`,
-`attention_connectivity`, `modular_specs`, and `peft_adapters`. The two GGUF
-targets and `peft_adapters` have run with AddressSanitizer, on Linux. The
-campaigns recorded in [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) for the seven
-targets added or extended after v0.1 ran without a sanitizer, because the nightly
-AddressSanitizer runtime deadlocks on macOS 27; their sanitizer requirement stays
-open until they run on a host where it works.
-Open findings are kept as ignored reproducers
+`attention_connectivity`, `modular_specs`, and `peft_adapters`.
+[fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) records them. `dictionary_files`,
+`peft_adapters`, and the two GGUF targets ran with AddressSanitizer on Linux. The
+other seven targets added or extended after v0.1 ran without a sanitizer, because
+the nightly AddressSanitizer runtime deadlocks on macOS 27; their sanitizer
+requirement stays open until they run on a host where it works. Open findings are
+kept as ignored reproducers
 (`cargo test --manifest-path fuzz/Cargo.toml --lib -- --ignored`).
 
 ### Experimental real-checkpoint gates
@@ -1668,12 +1694,12 @@ VERUS=/path/to/verus python3 scripts/check_release.py --gate verus
 ```
 
 The `guides` gate compiles every Rust block of `README.md`, `EXPERIMENTS.md`,
-`TRAINING.md`, and `V0_2_INTERFACE.md` as a doctest of a scratch crate that
-depends on this one by path, as a downstream user would. A fragment that
-assumes a model or an input is compiled inside the context named by a hidden
-`doctest NAME` comment above it, defined by a `doctest-context NAME` comment in
-the same guide; an unknown or unused context fails the gate. CI runs it in the
-documentation job.
+`DICTIONARIES.md`, `TRAINING.md`, and `V0_2_INTERFACE.md` as a doctest of a
+scratch crate that depends on this one by path, as a downstream user would. A
+fragment that assumes a model or an input is compiled inside the context named
+by a hidden `doctest NAME` comment above it, defined by a `doctest-context NAME`
+comment in the same guide; an unknown or unused context fails the gate. CI runs
+it in the documentation job.
 
 Run from this crate or use its full script path from the repository root. Install
 tools separately; the runner does not install or update them. The reviewed tool
@@ -1703,9 +1729,13 @@ baseline. Every other campaign directory (raw logs, coverage exports, replay
 reports, copied lockfiles, runner scripts) is repository-only, as are the
 recorded outputs of the mechanistic example studies: figures, `result.json`
 records, and captured `evidence/` and `results/` runs. Their programs,
-protocols, fixtures, and tests are published. The tiny GGUF models in
-`tests/fixtures/gguf_models/` and `tests/gguf_models.rs`, which loads them, are
-repository-only too, because their random weights take 0.3 MiB even compressed.
+protocols, fixtures, and tests are published. The tiny test models are
+repository-only too, because their random weights hardly compress and took more
+than 2 MiB: the GGUF files in `tests/fixtures/gguf_models/`, the models and
+adapters in `tests/fixtures/lora_goldens/`, the weights and reference outputs in
+`tests/fixtures/tiny_goldens/` (their configurations are published), and the
+integration tests that load them. The unit tests of the loaders write their own
+small checkpoints and run from the archive.
 [`scripts/package_contents.py`](scripts/package_contents.py) defines this
 split. The gate rejects a listing that contains repository-only files, and
 fails when the verified `.crate` exceeds an 8 MiB budget, which leaves headroom
@@ -1717,8 +1747,9 @@ with no `.git` beside it), they skip with a message naming the omitted file;
 in a Git checkout a missing file still fails, even when a stray
 `Cargo.toml.orig` such as a `git mergetool` backup is present, and a published
 record is never skipped. The split first reduced the archive from about
-28.5 MiB and 2,060 files to 6.4 MiB and 950 files; since then it has grown to
-about 7.7 MiB and 1,100 files (2026-12-25), so 0.3 MiB of the budget are left.
+28.5 MiB and 2,060 files to 6.4 MiB and 950 files. It then grew to 8.1 MiB
+and 1,190 files, over the budget; without the tiny test models it has about
+6.0 MiB and 1,170 files (2026-12-25).
 The MSRV gate checks `rustc --version` exactly: `--msrv-toolchain stable` is
 permitted only while that local alias actually resolves to Rust **1.92.0**.
 Coverage export warnings (including mismatched profile data) fail validation
@@ -1868,12 +1899,8 @@ An unrelated change outside this standalone crate is not permission to stage it.
 Every include pattern is root-anchored: Cargo otherwise matches slash-free
 patterns such as `*.md` inside the external `models` symlink. The runner validates
 the actual file listing before archive creation and rejects artifact directories,
-weights, generated bytecode, traversal, duplicates, and unallowlisted roots. The
-one weight exception is the tiny random-weight goldens the packaged tests read:
-regular `tests/fixtures/tiny_goldens/<case>/*.safetensors` files and, below
-`tests/fixtures/lora_goldens/<case>/`, `*.safetensors` and
-`<adapter>/adapter_model.safetensors`, of at most 1 MiB each (the largest is
-about 0.5 MiB).
+weights, generated bytecode, traversal, duplicates, and unallowlisted roots.
+There is no exception for weights: the tiny test models stay in the repository.
 
 ## Coverage qualification is separate from a passing aggregate
 
@@ -2299,11 +2326,11 @@ it is useful locally but is not a substitute for that final connected audit.
 ## Gates that the source runner does not substitute for
 
 - Execute bounded sanitizer fuzz campaigns for every fuzz target: configuration,
-  shard indexes, masks/positions, cache transactions, generation, experiment
-  interfaces, logits processing, chat templates, RoPE parameters, SafeTensors
-  headers, GGUF headers and imports, attention connectivity, modular specs, and
-  PEFT adapters. Preserve minimized bugs as ordinary regression tests; finite
-  campaigns are not exhaustive proofs.
+  shard indexes, sparse-dictionary files, masks/positions, cache transactions,
+  generation, experiment interfaces, logits processing, chat templates, RoPE
+  parameters, SafeTensors headers, GGUF headers and imports, attention
+  connectivity, modular specs, and PEFT adapters. Preserve minimized bugs as
+  ordinary regression tests; finite campaigns are not exhaustive proofs.
 - Replay authenticated Qwen and FLAN official full-vector references on their
   declared backend/precision, 32 exact stable greedy decisions, cached versus
   uncached top-1, tokenization/templates, padding, and context boundaries.

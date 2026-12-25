@@ -54,6 +54,16 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   equal one stateless hooked pass over it. Implemented by the Llama family and
   Gemma, and dispatched by `AutoCausalLm`
   (`AutoCausalConfig::supports_cached_hooks`).
+- Sparse dictionaries (`dictionary`, guide: [DICTIONARIES.md](DICTIONARIES.md)):
+  `SparseAutoencoder`, `Transcoder`, and `CrossLayerTranscoder` as Burn modules
+  with ReLU, gated, JumpReLU, TopK, GroupMax, and BatchTopK features and their
+  training losses. `dictionary::load` reads the files of SAELens, Gemma Scope 1
+  and 2, `sparsify`, Llama Scope, and circuit-tracer strictly, and
+  `BlockLayouts` finds the activation of each causal family that a published
+  name means. `AttachedDictionary` and `AttachedCrossLayerTranscoder` capture
+  features, replace activations by reconstructions with or without the error,
+  ablate, and steer, in stateless and cached passes and with padding. Published
+  weights have not been run yet. Example: `sparse_dictionary`.
 - Selections accept open ranges, `tokens(range)`, and `keys(range)`;
   `Hooks::edit_at`/`observe_at` pass the `Site` of each call,
   `Hooks::replace` writes a saved activation back, and `Hooks::unreached`
@@ -746,11 +756,11 @@ code written against unreleased sources.
 - Packaging: the source archive now includes `verus/*.rs` and
   `verus/README.md`, which `tests/verus_harness.rs` reads, so `cargo test`
   passes from the extracted archive (all three Verus structure tests failed
-  there before). The package gate now runs the archive's test suite. Its
-  listing check had rejected the committed tiny-golden `.safetensors`
-  fixtures as weights since they were added, so the gate failed before
-  packaging; it now admits them (regular files of at most 1 MiB under
-  `tests/fixtures/tiny_goldens/<case>/`) and still rejects any other weight.
+  there before). The package gate now runs the archive's test suite. The tiny
+  test models (`tests/fixtures/tiny_goldens`, `tests/fixtures/gguf_models`) and
+  the integration tests that load them are only in the repository, because
+  random weights hardly compress; the unit tests of the loaders write their own
+  small checkpoints, so they also run from the archive.
 - Dependencies: the lockfiles take the fixes for ten RustSec advisories that
   CI reported on December 21 (`serde_json`, `url`, `rustls-webpki`,
   `webpki-roots`, `rustix`, `tokio`, `quinn-udp`, and `zstd-sys`) and replace
@@ -873,10 +883,11 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   defect and is an expected failure in CI; this backend is validated for
   testing, not supported for inference
   ([SUPPORT.md](SUPPORT.md#cubecl-cpu-backend-validation)).
-- Twelve fuzz targets (new: logits processing, chat templates, RoPE
-  parameters, SafeTensors headers, attention connectivity, modular specs, and
-  the MTP bank of cache transactions) and property suites for generation,
-  RoPE, and connectivity; open findings are kept as ignored reproducers.
+- Fifteen fuzz targets (new: logits processing, chat templates, RoPE
+  parameters, SafeTensors headers, GGUF headers and imports, attention
+  connectivity, modular specs, dictionary files, and the MTP bank of cache
+  transactions) and property suites for generation, RoPE, and connectivity;
+  open findings are kept as ignored reproducers.
 - Ignored real-checkpoint gates for the Llama family, Gemma (including a
   long-context bundle), and gpt-oss, on Flex, Metal, and CUDA (FLAN-T5-small's
   release gate gained a CUDA variant too), and artifact-gated tokenizer and

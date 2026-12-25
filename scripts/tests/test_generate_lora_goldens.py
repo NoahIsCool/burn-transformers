@@ -10,6 +10,8 @@ import sys
 import unittest
 from pathlib import Path
 
+from repository_evidence import repository_evidence
+
 
 SCRIPT = Path(__file__).resolve().parents[1] / "generate_lora_goldens.py"
 FIXTURES = Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "lora_goldens"
@@ -53,6 +55,12 @@ class LoraCaseTests(unittest.TestCase):
 
 class LoraGoldenTests(unittest.TestCase):
     """Check the integrity of the committed fixtures without importing PyTorch."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Skip in the published crate, which omits the fixtures."""
+
+        repository_evidence(FIXTURES)
 
     def test_committed_fixtures_match_the_case_inventory(self) -> None:
         """Each case has its base, adapters and goldens, and nothing else."""

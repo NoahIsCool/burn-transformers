@@ -59,6 +59,8 @@ pub(crate) mod rows;
 pub(crate) mod scaling;
 #[cfg(test)]
 pub(crate) mod test_support;
+#[cfg(test)]
+pub(crate) mod tiny_checkpoints;
 
 pub(crate) use checks::{
     DeferredChecks, ensure_grid, ensure_nonempty, ensure_same_device, range_error,

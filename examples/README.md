@@ -17,6 +17,7 @@ synthetic integration checks, not pretrained-model quality benchmarks.
 | [MLA encoder-decoder](mla_encoder_decoder.rs) | Edit compressed cross-attention activations and use bidirectional inputs. | `--features autodiff --example mla_encoder_decoder -- --train` |
 | [Frozen Qwen adapter](train_qwen_adapter.rs) | Train inserted processing through later frozen blocks; add an intermediate loss. | `--features autodiff --example train_qwen_adapter` |
 | [Low-rank adapter](lora_train.rs) | Choose the modules and the rank of a LoRA adapter, train it in a frozen model, and save it for PEFT. | `--features autodiff,tokenizers --example lora_train` |
+| [Sparse dictionary](sparse_dictionary.rs) | Train a sparse autoencoder on an activation and splice it in; or load a [published one](../DICTIONARIES.md) for a local model. | `--features autodiff --example sparse_dictionary` |
 | [Native Burn Learner](burn_training.rs) | Use Burn's own training framework, dropout, metrics, and checkpointer. | `--features train --example burn_training` |
 
 Prefix each row's arguments with `cargo run --release --locked`, for example:

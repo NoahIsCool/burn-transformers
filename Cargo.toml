@@ -26,9 +26,22 @@ include = [
     "!/examples/mechanistic/*/evidence/**",
     "!/examples/mechanistic/*/results/**",
     "/tests/**",
-    # Tiny models of random weights, which hardly compress, and their test.
+    # Tiny models of random weights, which hardly compress, with their
+    # reference outputs and the integration tests that need them. The unit
+    # tests read only the configurations of the tiny goldens.
     "!/tests/fixtures/gguf_models/**",
+    "!/tests/fixtures/lora_goldens/**",
+    "!/tests/fixtures/tiny_goldens/*/golden.json",
+    "!/tests/fixtures/tiny_goldens/*/model.safetensors",
     "!/tests/gguf_models.rs",
+    "!/tests/lora_goldens.rs",
+    "!/tests/sparse_dictionary_backends.rs",
+    "!/tests/sparse_dictionary_goldens.rs",
+    "!/tests/sparse_dictionary_models.rs",
+    "!/tests/support/tiny_goldens.rs",
+    "!/tests/tiny_goldens_gemma.rs",
+    "!/tests/tiny_goldens_gpt_oss.rs",
+    "!/tests/tiny_goldens_llama.rs",
     "/scripts/**/*.py",
     "/scripts/COVERAGE_EVIDENCE.md",
     "/scripts/WHOLE_FILE_COVERAGE.md",
@@ -100,6 +113,9 @@ burn = { version = "=0.21.0", default-features = false }
 # dependency graph through burn); see the `flex` feature.
 burn-flex = { version = "=0.21.0", default-features = false, optional = true }
 burn-store = { version = "=0.21.0", default-features = false, features = ["burnpack", "memmap"] }
+# Checksums and compressed members of NumPy archives (Gemma Scope dictionaries);
+# already in the dependency graph through burn-core.
+flate2 = "1.1.10"
 serde = { version = "1.0.228", features = ["derive"] }
 # With `raw_value`, releases before 1.0.157 let a crafted config.json overflow the
 # stack (RUSTSEC-2026-0650), and dependents do not use this crate's lockfile.
@@ -206,6 +222,10 @@ required-features = ["std", "metal", "chat-templates"]
 [[example]]
 name = "qwen_prefix"
 required-features = ["std", "flex"]
+
+[[example]]
+name = "sparse_dictionary"
+required-features = ["std", "flex", "autodiff"]
 
 [[example]]
 name = "t5_classifier"

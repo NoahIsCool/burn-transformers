@@ -347,6 +347,8 @@ pub struct Selection<const D: usize> {
     point: Point<D>,
     /// Requested semantic-axis ranges; unspecified axes retain their full extent.
     slices: Vec<(Axis, Range<usize>)>,
+    /// Whether the action runs after all others at the point; see [`Self::settled`].
+    settled: bool,
 }
 
 impl<const D: usize> From<Point<D>> for Selection<D> {
@@ -355,6 +357,7 @@ impl<const D: usize> From<Point<D>> for Selection<D> {
         Self {
             point,
             slices: Vec::new(),
+            settled: false,
         }
     }
 }
@@ -427,6 +430,19 @@ impl<const D: usize> Selection<D> {
     /// validation rather than panicking during registration.
     fn one(self, axis: Axis, index: usize) -> Self {
         self.slice(axis, unit_range(index))
+    }
+    /// Runs the action after all others at the point, whenever they are registered.
+    ///
+    /// It then sees the value with which the model continues, as everything
+    /// downstream of the point does. Several settled actions keep the order of
+    /// their registration.
+    ///
+    /// This is for reading an activation on behalf of a later place in the
+    /// model, such as the first term of a sum of two points: at that place, an
+    /// edit of the first point has its effect even if it was registered later.
+    pub(crate) const fn settled(mut self) -> Self {
+        self.settled = true;
+        self
     }
 }
 

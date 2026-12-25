@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path, PurePosixPath
+import re
 import tempfile
 import unittest
 
@@ -73,24 +74,58 @@ class EvidencePolicyTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(CONTENTS.is_example_output(PurePosixPath(path)))
 
-    def test_gguf_models_are_repository_only_with_their_test(self):
-        """Only the model fixtures and the one test that loads them stay in Git."""
+    def test_test_models_are_repository_only_with_their_tests(self):
+        """Weights, reference outputs, and the tests that load them stay in Git; configurations ship."""
 
         for path in ("tests/fixtures/gguf_models",
                      "tests/fixtures/gguf_models/llama3.json",
                      "tests/fixtures/gguf_models/nested/model.json",
-                     "tests/gguf_models.rs"):
+                     "tests/gguf_models.rs",
+                     "tests/fixtures/lora_goldens",
+                     "tests/fixtures/lora_goldens/gpt2/config.json",
+                     "tests/fixtures/lora_goldens/gpt2/first/adapter_model.safetensors",
+                     "tests/lora_goldens.rs",
+                     "tests/fixtures/tiny_goldens",
+                     "tests/fixtures/tiny_goldens/llama3",
+                     "tests/fixtures/tiny_goldens/llama3/golden.json",
+                     "tests/fixtures/tiny_goldens/llama3/model.safetensors",
+                     "tests/support/tiny_goldens.rs",
+                     "tests/tiny_goldens_gemma.rs",
+                     "tests/sparse_dictionary_goldens.rs"):
             with self.subTest(path=path):
-                self.assertTrue(CONTENTS.is_gguf_model_test(PurePosixPath(path)))
+                self.assertTrue(CONTENTS.is_model_test(PurePosixPath(path)))
         for path in ("tests/gguf_tokenizers.rs",
                      "tests/fixtures/gguf_blocks.json",
                      "tests/fixtures/gguf_models.json",
                      "tests/fixtures/gguf_tokenizers/goldens.json",
+                     "tests/fixtures/sparse_dictionaries.json",
+                     "tests/fixtures/tiny_goldens/llama3/config.json",
+                     "tests/sparse_dictionary_memory.rs",
+                     "tests/lora_artifacts.rs",
+                     "tests/support/low_rank.rs",
+                     "examples/lora/lora_tests.rs",
                      "src/checkpoint/gguf/model.rs",
                      "examples/tests/gguf_models.rs",
-                     "scripts/generate_gguf_model_goldens.py"):
+                     "scripts/generate_gguf_model_goldens.py",
+                     "scripts/generate_tiny_goldens.py"):
             with self.subTest(path=path):
-                self.assertFalse(CONTENTS.is_gguf_model_test(PurePosixPath(path)))
+                self.assertFalse(CONTENTS.is_model_test(PurePosixPath(path)))
+
+    def test_the_repository_only_tests_are_all_that_load_a_test_model(self):
+        """No published integration test, unit test, or example names a file that only Git has."""
+
+        root = Path(__file__).resolve().parents[2]
+        if CONTENTS.is_packaged_archive(root):
+            self.skipTest("the published crate omits the tests of the list")
+        for path in CONTENTS.MODEL_TESTS:
+            self.assertTrue((root / path).is_file(), path)
+        loads = re.compile(
+            r'"(?:\.\./)*(?:tests/)?(?:support/tiny_goldens\.rs|(?:fixtures/)?(?:gguf_models|lora_goldens)(?:/|"))'
+        )
+        readers = {path.relative_to(root).as_posix()
+                   for folder in ("src", "tests", "examples") for path in (root / folder).rglob("*.rs")
+                   if loads.search(path.read_text(encoding="utf-8"))}
+        self.assertEqual(readers, set(CONTENTS.MODEL_TESTS) - {"tests/support/tiny_goldens.rs"})
 
     def test_archive_is_recognized_by_cargo_original_manifest(self):
         """Only an extracted archive carries Cargo.toml.orig beside its manifest."""

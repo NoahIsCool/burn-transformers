@@ -1,0 +1,166 @@
+//! Complete tiny checkpoints for the unit tests of the loaders.
+//!
+//! `tests/fixtures/tiny_goldens` holds one small model per case: its
+//! configuration, its random weights, and the reference outputs that belong
+//! to exactly these weights. The integration tests compare with those outputs.
+//! A unit test of a loader needs a folder with every tensor of the family, but
+//! not those particular weights. [`tiny_checkpoint`] therefore takes only the
+//! configuration of a case and writes seeded numbers for every tensor that the
+//! family's own checkpoint contract names. So the published crate can leave
+//! the weights and the reference outputs out.
+
+use std::{
+    ops::Deref,
+    path::{Path, PathBuf},
+};
+
+use safetensors::{Dtype, tensor::TensorView};
+
+use crate::{
+    checkpoint::{ExpectedTensor, MappingPlan, TensorOperation, TensorTransform},
+    models::{
+        config::ModelConfig,
+        gemma::{GemmaCheckpointOptions, GemmaConfig},
+        llama::{LlamaCheckpointOptions, LlamaFamilyConfig},
+    },
+};
+
+/// A checkpoint folder that is deleted together with this value.
+pub(crate) struct TinyCheckpoint(
+    /// The temporary folder.
+    tempfile::TempDir,
+);
+
+impl Deref for TinyCheckpoint {
+    /// A checkpoint folder is used like its path.
+    type Target = Path;
+
+    /// The path of the folder.
+    fn deref(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl AsRef<Path> for TinyCheckpoint {
+    /// The path of the folder.
+    fn as_ref(&self) -> &Path {
+        self
+    }
+}
+
+/// Path of the committed configuration of `case`.
+fn committed_config(case: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/tiny_goldens")
+        .join(case)
+        .join("config.json")
+}
+
+/// Name and shape of every tensor that a checkpoint must store for `mappings`.
+///
+/// An alias takes the values of another target and stores nothing. The
+/// contracts of the tiny cases need no other operation than `Map` and `Alias`.
+pub(crate) fn stored_tensors(
+    expected: &[ExpectedTensor],
+    mappings: &MappingPlan,
+) -> Vec<(String, Vec<usize>)> {
+    mappings
+        .operations()
+        .iter()
+        .filter_map(|operation| match operation {
+            TensorOperation::Map {
+                source,
+                target,
+                transform,
+            } => {
+                let mut shape: Vec<usize> = expected
+                    .iter()
+                    .find(|tensor| tensor.name == *target)
+                    .unwrap_or_else(|| panic!("mapping target `{target}` must be expected"))
+                    .shape
+                    .iter()
+                    .map(|extent| usize::try_from(*extent).unwrap())
+                    .collect();
+                match transform {
+                    TensorTransform::Identity => {}
+                    TensorTransform::Transpose2d => {
+                        assert_eq!(shape.len(), 2, "a transposed tensor must have rank two");
+                        shape.reverse();
+                    }
+                }
+                Some((source.clone(), shape))
+            }
+            TensorOperation::Alias { .. } => None,
+            TensorOperation::Split { .. }
+            | TensorOperation::Concatenate { .. }
+            | TensorOperation::DequantizeMxfp4 { .. } => {
+                panic!("a tiny checkpoint supports map and alias contracts only")
+            }
+        })
+        .collect()
+}
+
+/// `count` reproducible numbers, uniform in `[-0.25, 0.25)`, that depend on `name`.
+///
+/// SplitMix64 (Steele, Lea, and Flood 2014) starts from the FNV-1a hash of the
+/// name, so no two tensors hold the same values.
+fn seeded_values(name: &str, count: usize) -> Vec<f32> {
+    let mut state = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    (0..count)
+        .map(|_| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut mixed = state;
+            mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            mixed ^= mixed >> 31;
+            // The upper 24 bits are an integer that F32 represents exactly.
+            (mixed >> 40) as f32 / (1_u32 << 25) as f32 - 0.25
+        })
+        .collect()
+}
+
+/// Writes seeded F32 values for `tensors` into `folder` as `model.safetensors`.
+fn write_seeded(folder: &Path, tensors: &[(String, Vec<usize>)]) {
+    let payloads: Vec<Vec<u8>> = tensors
+        .iter()
+        .map(|(name, shape)| {
+            seeded_values(name, shape.iter().product())
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect()
+        })
+        .collect();
+    let views = tensors.iter().zip(&payloads).map(|((name, shape), bytes)| {
+        let view = TensorView::new(Dtype::F32, shape.clone(), bytes).unwrap();
+        (name.as_str(), view)
+    });
+    let file = safetensors::serialize(views, None).unwrap();
+    std::fs::write(folder.join("model.safetensors"), file).unwrap();
+}
+
+/// A folder with the committed configuration of a Llama or Gemma `case` and seeded weights.
+///
+/// Every call writes its own folder, and every folder of one case holds the
+/// same bytes.
+pub(crate) fn tiny_checkpoint(case: &str) -> TinyCheckpoint {
+    let text = std::fs::read_to_string(committed_config(case)).unwrap();
+    let tensors = if case.starts_with("gemma") {
+        let config = GemmaConfig::from_json_str(&text).unwrap();
+        let contract = config
+            .checkpoint_contract(GemmaCheckpointOptions::default())
+            .unwrap();
+        stored_tensors(contract.expected_tensors(), contract.mappings())
+    } else {
+        let config = LlamaFamilyConfig::from_json_str(&text).unwrap();
+        let contract = config
+            .checkpoint_contract(LlamaCheckpointOptions::default())
+            .unwrap();
+        stored_tensors(contract.expected_tensors(), contract.mappings())
+    };
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("config.json"), text).unwrap();
+    write_seeded(folder.path(), &tensors);
+    TinyCheckpoint(folder)
+}
