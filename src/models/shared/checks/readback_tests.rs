@@ -42,11 +42,20 @@ enum Registration {
 #[derive(Debug, Clone, Copy)]
 enum Handle {
     /// Handle of [`Registration::Range`].
-    Range(RangeId),
+    Range(
+        /// Slots of the smallest and largest value.
+        RangeId,
+    ),
     /// Handle of [`Registration::Rows`].
-    Rows(RowCountId),
+    Rows(
+        /// Slot of the smallest row count.
+        RowCountId,
+    ),
     /// Handle of [`Registration::Mask`].
-    Mask(MaskId),
+    Mask(
+        /// Slots and extents of the flags.
+        MaskId,
+    ),
 }
 
 /// Generates registrations whose predicates hold and fail about equally often.
