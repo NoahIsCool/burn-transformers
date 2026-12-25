@@ -4,10 +4,10 @@ use proptest::prelude::*;
 use safetensors::Dtype;
 
 use super::{
-    super::test_support::{Folder, Packed, Stored, refusal, zip},
+    super::test_support::{Folder, Packed, Stored, npy_header, refusal, zip},
     *,
 };
-use crate::checkpoint::TensorDType;
+use crate::{checkpoint::TensorDType, dictionary::test_support::uniform};
 
 /// Arrays of every supported element type.
 fn arrays() -> [Stored; 4] {
@@ -125,6 +125,52 @@ fn compressed_data_must_have_the_declared_length() {
         message.contains("array `W`: its header cannot be read"),
         "{message}"
     );
+}
+
+/// A small file cannot claim gigabytes, neither for one array nor for all together.
+#[test]
+fn arrays_that_expand_beyond_measure_are_refused_before_they_are_read() {
+    /// F32 elements that are read from a file of any size.
+    const HARMLESS: u64 = 1 << 24;
+    // Incompressible, so that DEFLATE could have expanded it to the claimed size.
+    let noise = Stored::vector("noise", &uniform(520, 25_000)).bytes();
+    let array = |name: &str, elements: u64| {
+        let header = npy_header(&format!(
+            "{{'descr': '<f4', 'fortran_order': False, 'shape': ({elements},), }}"
+        ));
+        Packed {
+            size: header.len() as u64 + 4 * elements,
+            ..Packed::deflated(name, &[header, noise.clone()].concat())
+        }
+    };
+    let open = |arrays: &[Packed]| open(&zip(arrays)).map(|_| ());
+    let half = HARMLESS / 2;
+    open(&[array("a.npy", HARMLESS)]).unwrap();
+    open(&[array("a.npy", half), array("b.npy", half)]).unwrap();
+    for arrays in [
+        vec![array("a.npy", HARMLESS + 1)],
+        vec![array("a.npy", half), array("b.npy", half + 1)],
+    ] {
+        let message = refusal(open(&arrays));
+        assert!(
+            message.contains("save them with `numpy.savez`"),
+            "{message}"
+        );
+    }
+}
+
+/// The limit follows the size of the file once that is large.
+#[test]
+fn the_largest_payload_grows_with_the_file() {
+    const MIB: u64 = 1 << 20;
+    for (length, expected) in [
+        (0, 64 * MIB),
+        (4 * MIB, 64 * MIB),
+        (4 * MIB + 1, 64 * MIB + 16),
+        (u64::MAX, u64::MAX),
+    ] {
+        assert_eq!(largest_payload(length), expected);
+    }
 }
 
 /// A plan whose shapes or names differ from the open file is not executed.
@@ -271,7 +317,7 @@ proptest! {
         seed in any::<u64>(),
         compressed in any::<bool>(),
     ) {
-        let values = crate::dictionary::test_support::uniform(seed, rows * columns);
+        let values = uniform(seed, rows * columns);
         let array = Stored::new("a", &[rows, columns], &values);
         let pack = if compressed { Packed::deflated } else { Packed::new };
         let (_folder, mut archive) = open(&zip(&[pack("a.npy", &array.npy())])).unwrap();

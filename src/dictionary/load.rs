@@ -52,7 +52,8 @@
 //! norms, the loader folds it into the weights.
 //!
 //! Files are treated as untrusted: sizes are checked before memory is
-//! allocated, and nothing in a file is executed. SafeTensors files must lie
+//! allocated, and nothing in a file is executed. A compressed NumPy archive
+//! may not expand beyond 16 times its size, or 64 MiB. SafeTensors files must lie
 //! inside the folder even if they are links; for the links of a Hugging Face
 //! cache, inside the repository's directory there. Python pickles (`.pt`,
 //! `.pth`, `.bin`, `.pkl`) can run arbitrary code when they are loaded, so

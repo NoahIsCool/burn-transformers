@@ -317,6 +317,11 @@ settings and replaces activation functions it has dropped by ReLU, so a file
 that loads there can be refused here. The settings are returned in
 `published.settings`.
 
+Files are not trusted. Nothing in them is executed, and sizes are checked
+before memory is allocated. A compressed `.npz` file whose arrays take more
+than 64 MiB and more than 16 times its size is refused, because a megabyte of
+zeros can expand to a gigabyte.
+
 What has been checked:
 
 - For each format, small random dictionaries agree with an independent PyTorch

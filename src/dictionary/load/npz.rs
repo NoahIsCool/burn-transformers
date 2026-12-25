@@ -7,7 +7,9 @@
 //!
 //! Opening reads only the archive's directory and the array headers. Each
 //! payload is read once, on request, into one buffer of its declared size, and
-//! its CRC-32 is checked before use.
+//! its CRC-32 is checked before use. A compressed archive could declare
+//! gigabytes in a small file, so all payloads together are limited by the
+//! file's own size ([`largest_payload`]).
 
 use std::{
     collections::BTreeMap,
@@ -34,6 +36,19 @@ use super::{
     npy::{ArrayHeader, read_header},
     settings::artifact,
 };
+
+/// Largest total size of the decoded arrays in a file of `length` bytes.
+///
+/// DEFLATE can expand its input 1,032 times. Weights do not come close: normal
+/// F32 values compress by a factor of 1.1, the same rounded to BF16 by 2.1, and
+/// with nine of ten elements pruned by 12 (measured with NumPy 2.4). A
+/// factor of 16 is therefore accepted, and any factor below a size that
+/// harms nobody.
+fn largest_payload(length: u64) -> u64 {
+    /// Decoded bytes accepted from a file of any size.
+    const HARMLESS: u64 = 64 << 20;
+    length.saturating_mul(16).max(HARMLESS)
+}
 
 /// An open archive whose directory and array headers were checked.
 #[derive(Debug)]
@@ -89,6 +104,7 @@ impl NpzArchive {
         }
         let entries = read_at(&file, directory.offset, directory.size).map_err(io)?;
         let mut arrays = BTreeMap::new();
+        let mut total = 0_u64;
         for member in parse_directory(&entries, directory).map_err(refuse)? {
             let Some(name) = member.name.strip_suffix(".npy").map(str::to_owned) else {
                 return Err(refuse(&format!("member `{}` is not an array", member.name)));
@@ -110,6 +126,7 @@ impl NpzArchive {
             if header.length.checked_add(payload) != Some(member.size) {
                 return Err(refuse("its shape does not match its size"));
             }
+            total = total.saturating_add(payload);
             arrays.insert(
                 name,
                 StoredArray {
@@ -118,6 +135,14 @@ impl NpzArchive {
                     header,
                 },
             );
+        }
+        if total > largest_payload(length) {
+            return Err(artifact(
+                path,
+                format!(
+                    "the arrays of this compressed file of {length} bytes would take {total} bytes of memory. If you trust it, load it with NumPy and save them with `numpy.savez`, which does not compress"
+                ),
+            ));
         }
         let manifest = manifest(path, length, &arrays)?;
         Ok(Self {
