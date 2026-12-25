@@ -8,8 +8,9 @@ use burn::{
 
 use super::*;
 use crate::{
-    LogitsSelection,
+    CausalLanguageModel, LogitsSelection,
     architecture::TokenMask,
+    cache::CacheConfig,
     models::{
         config::{ModelConfig, RopeType, yarn_mscale},
         shared::{ensure_same_device, test_support::deterministic_parameters},
@@ -294,6 +295,63 @@ fn stateless_device_affinity_errors_are_contextual() {
             .expect_err("different device identities must fail preflight");
         assert!(error.to_string().contains(tensor));
         assert!(error.to_string().contains("model parameters"));
+    }
+}
+
+/// Errors about an input or a cache name the generation of the model.
+///
+/// Regression: a V3 model refused a prompt that is longer than its 32 positions
+/// at `deepseek_v2.position_ids`.
+#[test]
+fn errors_name_the_generation_of_the_model() {
+    let device = Default::default();
+    for (config, family) in [
+        (tests_support::reference_v2_config(), "deepseek_v2"),
+        (tests_support::reference_v3_config(), "deepseek_v3"),
+    ] {
+        let positions = config.max_position_embeddings;
+        let model = DeepseekV2ForCausalLm::<TestBackend>::init(config, &device).unwrap();
+        let ones = |tokens: usize| CausalLmInput {
+            token_ids: Tensor::<TestBackend, 2, Int>::ones([1, tokens], &device),
+            token_mask: None,
+            position_ids: None,
+        };
+        let masked = |tokens: usize| CausalLmInput {
+            token_mask: Some(TokenMask::new(
+                Tensor::<TestBackend, 2, Int>::zeros([1, tokens], &device).bool(),
+            )),
+            ..ones(tokens)
+        };
+        let options = ForwardOptions::default();
+        for (input, part) in [
+            (ones(positions + 1), "position_ids"),
+            (ones(0), "input_ids"),
+            (masked(2), "token_mask"),
+        ] {
+            let error = model.forward(input, &options).unwrap_err();
+            assert!(
+                matches!(&error, Error::Shape { tensor, .. } if *tensor == format!("{family}.{part}")),
+                "{error}"
+            );
+        }
+
+        let cache = |capacity| CacheConfig::new(1, capacity).unwrap();
+        let error = model
+            .new_decode_state(cache(positions + 1), 1, &device)
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::Configuration { field, .. }
+                if *field == format!("{family}.decode_state.capacity")),
+            "{error}"
+        );
+        let mut state = model
+            .new_decode_state(cache(positions), 1, &device)
+            .unwrap();
+        let error = model.prefill(masked(2), &mut state, &options).unwrap_err();
+        assert!(
+            matches!(&error, Error::Shape { tensor, .. } if *tensor == format!("{family}.token_mask")),
+            "{error}"
+        );
     }
 }
 

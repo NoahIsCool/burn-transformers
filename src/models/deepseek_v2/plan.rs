@@ -4,8 +4,9 @@
 //!
 //! Layer `i` of a DeepSeek-V2 checkpoint owns routed experts exactly when
 //! `moe_layer_freq != 0`, `i >= first_k_dense_replace`, and
-//! `i mod moe_layer_freq = 0` ([`sparse_layer`]); configuration validation
-//! requires that some layer qualifies ([`any_sparse_layer`]).
+//! `i mod moe_layer_freq = 0` ([`sparse_layer`]). Configuration validation
+//! checks the settings of the experts only if some layer qualifies
+//! ([`any_sparse_layer`]); otherwise the stack is dense.
 //!
 //! # Group-limited routing
 //!

@@ -449,7 +449,7 @@ fn staged_execution_rejects_foreign_dtypes_and_cross_attention() {
     ] {
         assert!(
             matches!(&error, Error::Configuration { field, reason }
-                if field == "deepseek_v2.execution.hidden" && reason.contains("model dtype")),
+                if field == "deepseek_v3.execution.hidden" && reason.contains("model dtype")),
             "{error}"
         );
     }

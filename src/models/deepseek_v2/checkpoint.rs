@@ -313,14 +313,18 @@ impl TryFrom<&DeepseekV2Config> for Dimensions {
 
     /// Converts all host dimensions to checked checkpoint extents with the
     /// verified [`checkpoint_dimensions`].
+    ///
+    /// In a stack without expert layers the numbers of experts describe no
+    /// tensor and are not validated, so they count as zero.
     fn try_from(config: &DeepseekV2Config) -> Result<Self, Self::Error> {
+        let of_experts = |extent| if config.has_experts() { extent } else { 0 };
         checkpoint_dimensions(DimensionInputs {
             vocab: config.vocab_size,
             hidden: config.hidden_size,
             intermediate: config.intermediate_size,
-            moe_intermediate: config.moe_intermediate_size,
-            shared_experts: config.n_shared_experts,
-            routed_experts: config.n_routed_experts,
+            moe_intermediate: of_experts(config.moe_intermediate_size),
+            shared_experts: of_experts(config.n_shared_experts),
+            routed_experts: of_experts(config.n_routed_experts),
             attention_heads: config.num_attention_heads,
             qk_nope: config.qk_nope_head_dim,
             qk_rope: config.qk_rope_head_dim,

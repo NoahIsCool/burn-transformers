@@ -46,8 +46,8 @@ use crate::{
 };
 
 use super::{
-    AttentionInputs, CustomConnectivity, DeepseekV2ForCausalLm, DeepseekV2Model, INPUT_NAMES,
-    PARAMETERS, PositionalVisibility,
+    AttentionInputs, CustomConnectivity, DeepseekV2ForCausalLm, DeepseekV2Model, PARAMETERS,
+    PositionalVisibility, input_names,
 };
 
 impl<B: Backend> DeepseekV2ForCausalLm<B> {
@@ -162,7 +162,7 @@ impl<B: Backend> StagedModel<B> for DeepseekV2ForCausalLm<B> {
             self.model.check_staged_hidden(&state)?;
             if state.normalized {
                 return Err(Error::configuration(
-                    "deepseek_v2.execution.normalize",
+                    self.model.execution_field("normalize"),
                     "the state is already normalized",
                 ));
             }
@@ -177,11 +177,16 @@ impl<B: Backend> StagedModel<B> for DeepseekV2ForCausalLm<B> {
 }
 
 impl<B: Backend> DeepseekV2Model<B> {
+    /// Names a part of the staged execution in an error about this model.
+    fn execution_field(&self, part: &str) -> String {
+        format!("{}.execution.{part}", self.config.family())
+    }
+
     /// Requires a staged state on the model's device and activation dtype.
     fn check_staged_hidden(&self, state: &HiddenState<B>) -> Result<()> {
         state.validate(self.config.hidden_size)?;
         ensure_same_device(
-            "deepseek_v2.execution.hidden",
+            &self.execution_field("hidden"),
             &state.hidden.device(),
             &self.embed_tokens.weight.lazy_device(),
             PARAMETERS,
@@ -189,7 +194,7 @@ impl<B: Backend> DeepseekV2Model<B> {
         let expected = self.embed_tokens.weight.val().dtype();
         if state.hidden.dtype() != expected {
             return Err(Error::configuration(
-                "deepseek_v2.execution.hidden",
+                self.execution_field("hidden"),
                 format!(
                     "hidden states must use the model dtype {expected:?}, found {:?}",
                     state.hidden.dtype()
@@ -218,14 +223,14 @@ impl<B: Backend> DeepseekV2Model<B> {
             || !context.layer_cross_attention.is_empty()
         {
             return Err(Error::configuration(
-                "deepseek_v2.execution.encoder",
+                self.execution_field("encoder"),
                 "DeepSeek decoder blocks do not define cross-attention",
             ));
         }
         for (address, _) in &context.layer_attention {
             if !(0..self.layers.len()).any(|index| *address == Layer::decoder(index)) {
                 return Err(Error::configuration(
-                    "deepseek_v2.execution.layer_attention",
+                    self.execution_field("layer_attention"),
                     "override addresses an unavailable DeepSeek decoder layer",
                 ));
             }
@@ -233,21 +238,22 @@ impl<B: Backend> DeepseekV2Model<B> {
         let [batch, sequence, _] = state.hidden.dims();
         let device = state.hidden.device();
         let heads = self.config.num_attention_heads;
+        let names = input_names(&self.config);
         let mut checks = DeferredChecks::new();
         check_nonempty_mask(
             &mut checks,
             context.token_mask.as_ref(),
             batch,
             sequence,
-            INPUT_NAMES.token_mask,
+            names.token_mask,
         )?;
         checks.values_below(
             &context.positions,
             self.config.max_position_embeddings,
-            INPUT_NAMES.position_ids,
+            names.position_ids,
             "position",
         );
-        checks.run("deepseek_v2.execution")?;
+        checks.run(&format!("{}.execution", self.config.family()))?;
         let policies = range
             .clone()
             .map(|index| {

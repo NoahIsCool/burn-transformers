@@ -7,7 +7,8 @@
 
 use burn::{
     backend::Flex,
-    tensor::{Bool, Tensor, TensorData},
+    module::ModuleMapper,
+    tensor::{Bool, Tensor, TensorData, Tolerance},
 };
 use proptest::prelude::*;
 use serde_json::json;
@@ -15,8 +16,9 @@ use serde_json::json;
 use super::super::{goldens, tests_support};
 use super::*;
 use crate::models::{
-    config::{ConfigLoadError, ModelConfig},
+    config::{ConfigLoadError, ModelConfig, Validate},
     deepseek_v2::{DeepseekScoringFunction, DeepseekTopKMethod},
+    shared::test_support::deterministic_parameters,
 };
 
 /// Deterministic F32 CPU backend with I32 indices.
@@ -213,6 +215,181 @@ fn noaux_decisions_match_independent_values() {
             assert!((weight - value).abs() <= 1e-6, "case {index}: {pairs:?}");
         }
     }
+}
+
+/// Rounds every parameter of a module to one dtype.
+struct RoundedTo(DType);
+
+impl ModuleMapper<TestBackend> for RoundedTo {
+    /// Rounds one parameter.
+    fn map_float<const D: usize>(
+        &mut self,
+        param: Param<Tensor<TestBackend, D>>,
+    ) -> Param<Tensor<TestBackend, D>> {
+        param.map(|tensor| tensor.cast(self.0))
+    }
+}
+
+/// Builds a V3 block in `dtype` that gives one token four chosen logits, and that token.
+///
+/// The token is the first unit vector, so its logits are the first row of the
+/// router matrix. The four experts form one group. The other parameters are
+/// fixed random numbers. The correction bias stays in F32, as in a loaded model.
+fn block_with_logits(
+    logits: [f32; 4],
+    bias: [f32; 4],
+    dtype: DType,
+    choice: DeepseekV2Config,
+) -> (DeepseekV2Moe<TestBackend>, Tensor<TestBackend, 3>) {
+    let device = Default::default();
+    let config = DeepseekV2Config {
+        n_routed_experts: 4,
+        n_group: Some(1),
+        topk_group: Some(1),
+        ..choice
+    };
+    config.validate().unwrap();
+    let width = config.hidden_size;
+    let mut router = vec![0.0; width * 4];
+    router[..4].copy_from_slice(&logits);
+    let mut block = DeepseekV2Moe::<TestBackend>::init(&config, &device).unwrap();
+    block = deterministic_parameters(block, 211);
+    block.routed.router.weight = Param::from_tensor(Tensor::from_data(
+        TensorData::new(router, [width, 4]),
+        &device,
+    ));
+    let mut block = block.map(&mut RoundedTo(dtype));
+    block.routed.correction_bias = Some(Param::from_tensor(Tensor::from_floats(bias, &device)));
+    let mut token = vec![0.0; width];
+    token[0] = 1.0;
+    let token = Tensor::<TestBackend, 1>::from_floats(token.as_slice(), &device)
+        .cast(dtype)
+        .reshape([1, 1, width]);
+    (block, token)
+}
+
+/// The logistic function in F64.
+fn sigmoid(logit: f32) -> f64 {
+    1.0 / (1.0 + (-f64::from(logit)).exp())
+}
+
+/// A single V3 expert is weighted by its own score times the routed scale.
+///
+/// Both V3 references compute this if `norm_topk_prob` is false. The correction
+/// bias chooses expert 0, which scores 0.5, before expert 1, which scores 0.9.
+/// The weight is therefore `0.5 * 2.5`. It would be 2.5 if a single expert were
+/// renormalized, and 2.25 if the corrected score were its weight.
+#[test]
+fn a_single_v3_expert_is_weighted_by_its_own_score() {
+    let (block, token) = block_with_logits(
+        [0.0, 2.197_224_6, -0.847_297_87, -1.386_294_4],
+        [0.4, -0.2, 0.0, 0.1],
+        DType::F32,
+        DeepseekV2Config {
+            num_experts_per_tok: 1,
+            norm_topk_prob: false,
+            ..tests_support::reference_v3_config()
+        },
+    );
+    let output = block.forward(token.clone()).unwrap();
+    assert_eq!(output.routed.expert_token_counts, [1, 0, 0, 0]);
+    let weights = output.routed.selected_weights.into_data();
+    let weight = weights.to_vec::<f32>().unwrap()[0];
+    assert!((weight - 1.25).abs() < 1e-6, "{weight}");
+
+    let row = token.clone().reshape([1, 8]);
+    let routed = block.routed.routed[0].forward(row).unwrap() * 1.25;
+    let shared = block.shared_experts.forward(token).unwrap();
+    output.hidden_state.into_data().assert_approx_eq::<f32>(
+        &(routed.reshape([1, 1, 8]) + shared).into_data(),
+        Tolerance::absolute(1e-6),
+    );
+}
+
+/// In half precision only the finished mixture is rounded, once.
+///
+/// DeepSeek's `moe_infer` converts each expert's output to the F32 of the
+/// routing weights, sums the weighted outputs, and rounds the sum. The
+/// correction bias stays in F32 too. The expected values repeat these steps one
+/// by one, and the inputs make two mistakes visible:
+///
+/// * Experts 2 and 3 have equal scores, and their biases differ by less than
+///   half precision can tell. A rounded bias would choose expert 2 instead of 3.
+/// * Expert 3 returns the negated output of expert 1, and their weights differ
+///   by 0.0005. The sum is small, and adding rounded products would miss it.
+#[test]
+fn half_precision_mixtures_are_summed_in_f32_and_rounded_once() {
+    let logits = [0.0, 0.0008, 0.0, 0.0];
+    let bias = [-0.3, 0.3, 0.1234, 0.123_42];
+    for dtype in [DType::F16, DType::BF16] {
+        let (mut block, token) = block_with_logits(
+            logits,
+            bias,
+            dtype,
+            DeepseekV2Config {
+                num_experts_per_tok: 2,
+                norm_topk_prob: false,
+                ..tests_support::reference_v3_config()
+            },
+        );
+        let mut negated = block.routed.routed[1].clone();
+        negated.down_proj.weight = Param::from_tensor(negated.down_proj.weight.val().neg());
+        block.routed.routed[3] = negated;
+
+        let output = block.forward(token.clone()).unwrap();
+        assert_eq!(output.routed.expert_token_counts, [0, 1, 0, 1], "{dtype:?}");
+        let weights = output.routed.selected_weights.clone();
+        assert_eq!(weights.dtype(), DType::F32);
+        let weights = weights.into_data().to_vec::<f32>().unwrap();
+        for (weight, logit) in weights.iter().zip([logits[1], logits[3]]) {
+            let expected = 2.5 * sigmoid(logit);
+            assert!((f64::from(*weight) - expected).abs() < 1e-5, "{weights:?}");
+        }
+
+        let row = token.clone().reshape([1, 8]);
+        let outputs = [1, 3].map(|expert: usize| {
+            let output = block.routed.routed[expert].forward(row.clone()).unwrap();
+            assert_eq!(output.dtype(), dtype);
+            output
+        });
+        let sum = outputs[0].clone().cast(DType::F32) * weights[0]
+            + outputs[1].clone().cast(DType::F32) * weights[1];
+        let routed = sum.cast(dtype).reshape([1, 1, 8]);
+        assert_eq!(
+            output.routed.hidden_state.to_data(),
+            routed.to_data(),
+            "{dtype:?}"
+        );
+        let shared = block.shared_experts.forward(token).unwrap();
+        assert_eq!(
+            output.hidden_state.into_data(),
+            (routed.clone() + shared).into_data(),
+            "{dtype:?}"
+        );
+
+        // The two mistakes are far larger than the rounding of the result.
+        let biases = Tensor::<TestBackend, 1>::from_floats(bias, &Default::default())
+            .cast(dtype)
+            .into_data()
+            .iter::<f32>()
+            .collect::<Vec<_>>();
+        assert_eq!(biases[2], biases[3], "{dtype:?} must not tell them apart");
+        let rounded_products = outputs[0].clone() * weights[0] + outputs[1].clone() * weights[1];
+        let error = largest(rounded_products.reshape([1, 1, 8]) - routed.clone());
+        let size = largest(routed);
+        assert!(error > 0.05 * size, "{dtype:?}: {error} of {size}");
+    }
+}
+
+/// Returns the largest absolute value of a tensor.
+fn largest(tensor: Tensor<TestBackend, 3>) -> f32 {
+    tensor
+        .cast(DType::F32)
+        .abs()
+        .max()
+        .into_data()
+        .to_vec()
+        .unwrap()[0]
 }
 
 /// Reads the tiny grouped topology of the V2 golden with other routing keys.

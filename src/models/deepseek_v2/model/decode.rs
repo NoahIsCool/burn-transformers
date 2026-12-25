@@ -57,7 +57,7 @@ use crate::{
     position::{RotaryAngles, RotaryFrequencies, rotary_angles_from_frequencies},
 };
 
-use super::{DeepseekV2ForCausalLm, INPUT_NAMES, ROUTER_DTYPE, router_diagnostics};
+use super::{DeepseekV2ForCausalLm, ROUTER_DTYPE, input_names, router_diagnostics};
 use crate::models::deepseek_v2::plan::{LatentBytes, LatentFault, latent_cache_bytes};
 
 /// Owner named when an input tensor is on another device than the cache.
@@ -130,10 +130,11 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
         batch_size: usize,
         device: &B::Device,
     ) -> Result<Self> {
+        let field = |part: &str| format!("{}.decode_state{part}", model.config().family());
         let limit = model.config().max_position_embeddings;
         if config.capacity() > limit {
             return Err(Error::configuration(
-                "deepseek_v2.decode_state.capacity",
+                field(".capacity"),
                 format!(
                     "{} exceeds max_position_embeddings {limit}",
                     config.capacity()
@@ -142,15 +143,15 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
         }
         if config.capacity() > i32::MAX as usize {
             return Err(Error::configuration(
-                "deepseek_v2.decode_state.capacity",
+                field(".capacity"),
                 "must fit Burn's portable signed position-index range",
             ));
         }
         let kv_rank = model.config().kv_lora_rank;
         let rope_width = model.config().qk_rope_head_dim;
-        let width = kv_rank.checked_add(rope_width).ok_or_else(|| {
-            Error::configuration("deepseek_v2.decode_state", "cache width overflows usize")
-        })?;
+        let width = kv_rank
+            .checked_add(rope_width)
+            .ok_or_else(|| Error::configuration(field(""), "cache width overflows usize"))?;
         let dtype = model.model.embed_tokens.weight.val().dtype();
         if !dtype.is_float() || !B::supports_dtype(device, dtype) {
             return Err(Error::BackendCapability(format!(
@@ -168,13 +169,13 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
                 Ok(bytes) => bytes,
                 Err(LatentFault::LayerTooLarge) => {
                     return Err(Error::configuration(
-                        "deepseek_v2.decode_state",
+                        field(""),
                         "one layer cache exceeds the portable signed tensor-index limit",
                     ));
                 }
                 Err(LatentFault::BytesOverflow) => {
                     return Err(Error::configuration(
-                        "deepseek_v2.decode_state",
+                        field(""),
                         "cache byte count overflows usize",
                     ));
                 }
@@ -651,7 +652,7 @@ fn prepare_stateful_input<B: Backend>(
     phase: StatefulPhase,
 ) -> Result<StatefulRows> {
     ensure_same_device(
-        "deepseek_v2.model",
+        &format!("{}.model", model.config().family()),
         &model.model.embed_tokens.weight.lazy_device(),
         state.tensors.device(),
         DECODE_STATE,
@@ -663,7 +664,7 @@ fn prepare_stateful_input<B: Backend>(
         baselines,
         state.tensors.capacity(),
         &StatefulContract {
-            names: INPUT_NAMES,
+            names: input_names(model.config()),
             owner: DECODE_STATE,
             vocabulary: model.config().vocab_size,
             position_limit: Some(model.config().max_position_embeddings),
