@@ -609,13 +609,22 @@ fn recovered_loss_has_the_right_ends() {
     }
 }
 
-/// A cross-layer transcoder over the first `layers` MLPs with nonzero decoders and biases.
+/// A cross-layer ReLU transcoder over the first `layers` MLPs with nonzero decoders and biases.
 fn cross_layer(layers: usize, features: usize) -> CrossLayerTranscoder<Cpu> {
+    cross_layer_with(layers, features, FeatureActivation::Relu)
+}
+
+/// [`cross_layer`] with another activation rule.
+fn cross_layer_with(
+    layers: usize,
+    features: usize,
+    activation: FeatureActivation,
+) -> CrossLayerTranscoder<Cpu> {
     let mut transcoder = CrossLayerTranscoderConfig {
         width: MODEL_WIDTH,
         layers,
         features_per_layer: features,
-        activation: FeatureActivation::Relu,
+        activation,
         skip: false,
     }
     .init::<Cpu>(&Default::default())
@@ -700,6 +709,26 @@ fn transcoders_read_the_final_values_of_their_source() {
             }
         }
     }
+}
+
+/// A target needs its own source: the input that an earlier run left is not used again.
+#[test]
+fn sources_are_used_once() {
+    let config = SparseAutoencoderConfig::new(4, 8, FeatureActivation::Relu);
+    let dictionary = config.init::<Cpu>(&Default::default()).unwrap();
+    let attached = AttachedDictionary::between(&dictionary, LAYER.mlp_input(), LAYER.mlp_output());
+    let mut hooks = Hooks::new();
+    attached.replace(&mut hooks, &[]).unwrap();
+    let (input, output) = (matrix(725, 6, 4), matrix(726, 6, 4));
+    let output = batch(&output, DType::F32);
+    emit_mlp(&mut hooks, batch(&input, DType::F32), output.clone()).unwrap();
+    // This run computes the target alone, although it promised both.
+    let points = vec![LAYER.mlp_input().info(), LAYER.mlp_output().info()];
+    let error = hooks
+        .run(points, |hooks| hooks.apply(LAYER.mlp_output(), output))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("before the source activation"), "{error}");
 }
 
 /// A dictionary that reads the very point at which it writes reads it in order.
@@ -868,6 +897,45 @@ fn cross_layer_sources_have_their_final_values() {
     for replaced in [true, false] {
         assert_eq!(run(true, replaced), run(false, replaced));
     }
+}
+
+/// Excluded tokens may hold anything: no layer ranks their features, and no statistic counts them.
+#[test]
+fn excluded_tokens_never_reach_a_ranking_rule_of_any_layer() {
+    let transcoder = cross_layer_with(2, 16, FeatureActivation::TopK { k: 3 });
+    let sites = vec![mlp_sites(0), mlp_sites(1)];
+    let attached = AttachedCrossLayerTranscoder::new(&transcoder, sites).unwrap();
+    let run = |excluded: f64| {
+        let mut hooks = Hooks::new();
+        let everything = attached.capture(&mut hooks);
+        let captured = attached.clone().with_mask(mask()).capture(&mut hooks);
+        let layers = (0..2).map(Layer::decoder);
+        let points = layers.flat_map(|layer| [layer.mlp_input(), layer.mlp_output()]);
+        let points = points.collect::<Vec<_>>();
+        let catalog = points.iter().map(Point::info).collect();
+        let forward = |hooks: &mut Hooks<'_, Cpu>| {
+            for (seed, point) in (740..).zip(points) {
+                let mut rows = matrix(seed, 6, MODEL_WIDTH);
+                for (row, included) in rows.iter_mut().zip(INCLUDED) {
+                    if !included {
+                        row.fill(excluded);
+                    }
+                }
+                hooks.apply(point, batch(&rows, DType::F32))?;
+            }
+            Ok(())
+        };
+        hooks.run(catalog, forward).unwrap();
+        let features = captured.features(&hooks).unwrap();
+        let statistics = captured.statistics(&hooks).unwrap();
+        let unmasked = everything.statistics(&hooks).is_ok();
+        assert_eq!(everything.features(&hooks).is_ok(), unmasked);
+        (features, statistics, unmasked)
+    };
+    let (features, statistics, unmasked) = run(0.5);
+    assert!(unmasked && statistics.iter().all(|one| one.tokens() == 4));
+    // Without the mask the ranking meets NaN.
+    assert_eq!(run(f64::NAN), (features, statistics, false));
 }
 
 /// A cross-layer transcoder needs one writable target per layer and valid edits.
