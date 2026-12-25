@@ -43,7 +43,7 @@ use super::{
 use crate::{
     Error, Result,
     architecture::TokenMask,
-    intervention::{Hooks, Layer, Point, PointInfo},
+    intervention::{Axis, Hooks, Layer, Point, PointInfo},
     operations,
 };
 
@@ -64,6 +64,40 @@ pub(crate) fn sparse_points(layer: Layer, shared: bool) -> Vec<PointInfo> {
         points.extend([layer.routed_output().info(), layer.shared_output().info()]);
     }
     points
+}
+
+/// Lists [`sparse_points`] with the extents that the layer fixes.
+///
+/// `slots` of the `experts` run for each token. The router scores every expert, all of
+/// them write vectors of one width, and their neurons have one if no consumer changed
+/// some of the experts. A layer without experts states nothing.
+pub(crate) fn sized_sparse_points<B: Backend>(
+    layer: Layer,
+    shared: bool,
+    experts: &impl ExpertBank<B>,
+    slots: usize,
+) -> Vec<PointInfo> {
+    let points = sparse_points(layer, shared);
+    if experts.count() == 0 {
+        return points;
+    }
+    let [neurons, output] = experts.output_projection(0).weight.dims();
+    let neurons = unequal_neurons(experts).is_none().then_some(neurons);
+    let sized = |point: PointInfo| {
+        let channels = if point == layer.expert_neurons().info() {
+            neurons
+        } else {
+            Some(output)
+        };
+        let point = point
+            .with_size(Axis::EXPERT, experts.count())
+            .with_size(Axis::EXPERT_SLOT, slots);
+        match channels {
+            Some(channels) => point.with_size(Axis::Channel, channels),
+            None => point,
+        }
+    };
+    points.into_iter().map(sized).collect()
 }
 
 /// Routes `[token, expert]` scores, showing them and the decision to the hooks, if any.
@@ -301,19 +335,25 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
 ///
 /// Returns a shape error that names the first expert with another number of neurons.
 fn check_equal_neurons<B: Backend>(experts: &impl ExpertBank<B>) -> Result<()> {
-    let neurons = |expert| experts.output_projection(expert).weight.dims()[0];
-    let expected = neurons(0);
-    match (1..experts.count()).find(|&expert| neurons(expert) != expected) {
+    match unequal_neurons(experts) {
         None => Ok(()),
-        Some(other) => Err(Error::shape(
+        Some((expected, other, found)) => Err(Error::shape(
             "moe.expert_neurons",
             "the same number of neurons in every expert",
-            format!(
-                "{expected} in expert 0, {} in expert {other}",
-                neurons(other)
-            ),
+            format!("{expected} in expert 0, {found} in expert {other}"),
         )),
     }
+}
+
+/// Finds the first expert with another number of neurons than expert zero.
+///
+/// Returns the neurons of expert zero, the other expert, and its neurons.
+fn unequal_neurons<B: Backend>(experts: &impl ExpertBank<B>) -> Option<(usize, usize, usize)> {
+    let neurons = |expert| experts.output_projection(expert).weight.dims()[0];
+    let expected = neurons(0);
+    (1..experts.count())
+        .map(|expert| (expected, expert, neurons(expert)))
+        .find(|(expected, _, found)| found != expected)
 }
 
 /// Zeroes the marked elements.
