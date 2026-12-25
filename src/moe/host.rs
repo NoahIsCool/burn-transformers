@@ -7,6 +7,7 @@
 
 use burn::tensor::{Tensor, backend::Backend};
 
+use super::SparseMoe;
 use crate::{
     architecture::Activation,
     feed_forward::{ClampedSwiGlu, DenseFeedForward, GatedFeedForward},
@@ -45,6 +46,11 @@ impl Host {
     /// Returns the extent of an axis.
     pub(crate) fn extent(&self, axis: usize) -> usize {
         self.shape[axis]
+    }
+
+    /// Returns the largest magnitude.
+    pub(crate) fn largest(&self) -> f32 {
+        self.values.iter().fold(0.0, |most, x| most.max(x.abs()))
     }
 }
 
@@ -266,6 +272,12 @@ impl HostRouter {
         }
     }
 
+    /// Adds a frozen bias to the scores, for the choice only.
+    pub(crate) fn with_bias<B: Backend>(mut self, bias: Tensor<B, 1>) -> Self {
+        self.bias = Some(wide(&Host::read(bias).values));
+        self
+    }
+
     /// Chooses experts for one token: number and mixture weight per slot, best first.
     ///
     /// Of two equal scores, the lower expert number wins.
@@ -383,6 +395,24 @@ impl LayerCapture {
 }
 
 impl SparseLayer {
+    /// Describes a [`SparseMoe`] whose experts all run `unit`, if given, instead of their
+    /// own activation. The caller states the routing rule.
+    pub(crate) fn of<B: Backend>(
+        layer: Layer,
+        moe: &SparseMoe<B>,
+        unit: Option<&ClampedSwiGlu>,
+        router: HostRouter,
+    ) -> Self {
+        let experts = moe.routed.iter();
+        Self {
+            layer,
+            router,
+            experts: experts.map(|e| HostExpert::gated(e, unit)).collect(),
+            latent: None,
+            shared: !moe.shared.is_empty(),
+        }
+    }
+
     /// Lists the expert points in the order in which the layer emits them.
     pub(crate) fn names(&self) -> Vec<String> {
         let own = [
@@ -476,14 +506,21 @@ impl SparseLayer {
                 tolerance,
             );
         }
+        self.assert_sum(values, at, tolerance);
+    }
+
+    /// Asserts that the slots of a token add up to the routed output of the layer.
+    ///
+    /// Every bit has to agree. Only a projection of the sum needs the tolerance.
+    pub(crate) fn assert_sum(&self, values: &LayerValues, at: [usize; 2], tolerance: f64) {
+        let context = format!("{:?}, token {at:?}: sum of the slots", self.layer);
         let sum = values.sum_of_slots(at);
         let routed = values.routed.at(&at);
         match &self.latent {
             Some([_, widen]) => {
-                let expected = widen.apply(&wide(&sum));
-                assert_close(&context("sum of the slots"), routed, &expected, tolerance);
+                assert_close(&context, routed, &widen.apply(&wide(&sum)), tolerance);
             }
-            None => assert_eq!(routed, sum, "{}", context("sum of the slots")),
+            None => assert_eq!(routed, sum, "{context}"),
         }
     }
 }

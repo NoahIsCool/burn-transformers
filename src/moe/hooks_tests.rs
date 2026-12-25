@@ -75,25 +75,6 @@ fn sparse<B: Backend>(config: &SparseMoeConfig, seed: u64) -> SparseMoe<B> {
     deterministic_parameters(config.init::<B>(&Default::default()).unwrap(), seed)
 }
 
-/// Describes a layer to the oracle, with the routing rule that the test states.
-fn describe<B: Backend>(
-    moe: &SparseMoe<B>,
-    unit: Option<&ClampedSwiGlu>,
-    router: HostRouter,
-) -> SparseLayer {
-    SparseLayer {
-        layer: LAYER,
-        router,
-        experts: moe
-            .routed
-            .iter()
-            .map(|expert| HostExpert::gated(expert, unit))
-            .collect(),
-        latent: None,
-        shared: !moe.shared.is_empty(),
-    }
-}
-
 /// Runs a layer once with nothing registered and once with all captures.
 ///
 /// Every bit of the output must agree. Returns what the captures saw.
@@ -134,7 +115,7 @@ fn every_point_follows_its_equation() {
     config.shared_experts = 2;
     config.shared_expert_gate = true;
     let moe = sparse(&config, 21);
-    let oracle = describe(&moe, None, HostRouter::softmax(3, true));
+    let oracle = SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(3, true));
     let values = capture(&moe, None, &input, Some(&mask), &oracle);
     oracle.assert_matches(&values, &valid, TOLERANCE);
 
@@ -149,7 +130,7 @@ fn every_point_follows_its_equation() {
         scoring: HostScoring::SoftmaxOfChosen,
         ..HostRouter::softmax(2, false)
     };
-    let oracle = describe(&moe, Some(&unit()), rule);
+    let oracle = SparseLayer::of(LAYER, &moe, Some(&unit()), rule);
     let values = capture(&moe, Some(&unit()), &input, Some(&mask), &oracle);
     oracle.assert_matches(&values, &valid, TOLERANCE);
 
@@ -167,14 +148,10 @@ fn every_point_follows_its_equation() {
         pruned_score: PrunedExpertScore::NegativeInfinity,
     });
     let mut moe = sparse::<TestBackend>(&config, 23);
-    let bias = [0.3, -0.2, 0.0, 0.1, -0.4, 0.5];
-    moe.correction_bias = Some(Param::from_tensor(Tensor::from_floats(
-        bias,
-        &Default::default(),
-    )));
+    let bias = Tensor::from_floats([0.3, -0.2, 0.0, 0.1, -0.4, 0.5], &Default::default());
+    moe.correction_bias = Some(Param::from_tensor(bias.clone()));
     let rule = HostRouter {
         scoring: HostScoring::Sigmoid,
-        bias: Some(bias.iter().map(|&b: &f32| f64::from(b)).collect()),
         groups: Some(HostGroups {
             groups: 3,
             kept: 2,
@@ -182,9 +159,9 @@ fn every_point_follows_its_equation() {
         }),
         normalize: Some(0.0),
         scale: 2.5,
-        ..HostRouter::softmax(2, true)
+        ..HostRouter::softmax(2, true).with_bias(bias)
     };
-    let oracle = describe(&moe, None, rule);
+    let oracle = SparseLayer::of(LAYER, &moe, None, rule);
     let values = capture(&moe, None, &input, Some(&mask), &oracle);
     oracle.assert_matches(&values, &valid, TOLERANCE);
 }
@@ -203,7 +180,7 @@ fn the_catalog_follows_the_emission_order() {
             .collect::<Vec<_>>();
         assert_eq!(
             names,
-            describe(&moe, None, HostRouter::softmax(2, true)).names()
+            SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(2, true)).names()
         );
 
         let seen = RefCell::new(Vec::new());
@@ -363,7 +340,7 @@ fn captures_keep_every_bit_in_half_precision() {
                 cast(&mut expert.down_proj);
             }
             let input = states::<TestBackend>([2, 4, 6]).cast(dtype);
-            let oracle = describe(&moe, None, HostRouter::softmax(3, true));
+            let oracle = SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(3, true));
             // `capture` compares every bit of the output with a pass without hooks.
             let values = capture(&moe, None, &input, None, &oracle);
             assert_eq!(values.outputs.extent(2), 3);
@@ -376,7 +353,7 @@ fn captures_keep_every_bit_in_half_precision() {
 fn one_slot_moves_the_output_by_its_difference() {
     let moe = sparse(&SparseMoeConfig::new(6, 7, 5, 3), 41);
     let input = states::<TestBackend>([2, 4, 6]);
-    let oracle = describe(&moe, None, HostRouter::softmax(3, true));
+    let oracle = SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(3, true));
     let mut values = capture(&moe, None, &input, None, &oracle);
     for slot in 0..3 {
         // The slot of one token becomes a constant; the others keep their values.
@@ -409,7 +386,7 @@ fn one_slot_moves_the_output_by_its_difference() {
 fn one_neuron_moves_the_output_along_its_direction() {
     let moe = sparse(&SparseMoeConfig::new(6, 7, 5, 2), 42);
     let input = states::<TestBackend>([1, 4, 6]);
-    let oracle = describe(&moe, None, HostRouter::softmax(2, true));
+    let oracle = SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(2, true));
     let values = capture(&moe, None, &input, None, &oracle);
     let (token, slot, neuron, shift) = (2, 1, 5, 3.0);
 
@@ -482,7 +459,7 @@ fn padding_takes_no_edit() {
 fn edited_scores_choose_the_experts_that_all_points_show() {
     let moe = sparse(&SparseMoeConfig::new(6, 7, 5, 2), 44);
     let input = states::<TestBackend>([1, 4, 6]);
-    let oracle = describe(&moe, None, HostRouter::softmax(2, true));
+    let oracle = SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(2, true));
     let mut hooks = Hooks::new();
     // Expert 3 may not run, and expert 1 always comes first.
     let expert = |index: usize| {
@@ -621,7 +598,7 @@ proptest! {
         let states = case.states.iter().map(|&x| f32::from(x)).collect::<Vec<_>>();
         let input = Tensor::from_data(TensorData::new(states, shape), &Default::default());
         let mask = mask_from_rows(&case.valid);
-        let oracle = describe(&moe, None, HostRouter::softmax(slots, true));
+        let oracle = SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(slots, true));
         let values = capture(&moe, None, &input, Some(&mask), &oracle);
         oracle.assert_matches(&values, &case.valid, TOLERANCE);
     }
@@ -677,7 +654,7 @@ proptest! {
                     input, weights, routes.clone(), None, &bank, precision, hooks, budget,
                 ).map(|dispatch| dispatch.hidden_state)
             });
-            (describe(&moe, None, HostRouter::softmax(1, true)).experts, shown)
+            (SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(1, true)).experts, shown)
         };
         let [input, weights] = [input, weights].map(Host::read);
         for (assignment, &expert) in ids.iter().enumerate() {
