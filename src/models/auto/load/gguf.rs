@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Number, Value, json};
 
 use super::CheckpointDefaults;
 #[cfg(feature = "tokenizers")]
@@ -26,7 +26,9 @@ use crate::{
     AutoLoadOptions, Error, ModelTokenizer, Result,
     checkpoint::{
         ArtifactSelection, automatic_gguf,
-        gguf::{GgufImport, GgufModel, GgufValue, is_gguf_name, locate},
+        gguf::{
+            GgufError, GgufImport, GgufModel, GgufValue, is_gguf_name, locate, shortest_decimal,
+        },
     },
 };
 
@@ -128,6 +130,10 @@ const APPLIED: [(&str, &str, bool); 5] = [
 /// Tokens that generation never chooses, which the converter copies as well.
 const SUPPRESSED: &str = "tokenizer.ggml.suppress_tokens";
 
+/// Applied settings for which llama.cpp reads a negative number like zero,
+/// which switches the sampler off.
+const OFF_BELOW_ZERO: [&str; 2] = ["top_k", "min_p"];
+
 /// Settings whose zero switches a sampler off that does not exist here.
 const OFF_AT_ZERO: [&str; 2] = ["xtc_probability", "mirostat"];
 
@@ -136,19 +142,31 @@ const OFF_AT_ZERO: [&str; 2] = ["xtc_probability", "mirostat"];
 /// The converter copies them from `generation_config.json` but does not record
 /// `do_sample`. llama.cpp always samples, so that a file with a temperature or
 /// a warper means sampling, except for a temperature of zero.
+///
+/// # Errors
+///
+/// Returns an error if a setting that is applied is not a finite number.
+/// Settings that cannot be applied are reported with the defaults instead.
 pub(super) fn generation_defaults(model: &GgufModel) -> Result<CheckpointDefaults> {
     let mut config = Map::new();
     let mut unsupported = BTreeMap::new();
     let mut samples = false;
-    for (key, value) in model.metadata().iter() {
+    for (key, stored) in model.metadata().iter() {
         let Some(setting) = key.strip_prefix(SAMPLING) else {
             continue;
         };
-        let value = json_value(value);
+        let value = json_value(stored);
         match APPLIED.iter().find(|(name, ..)| *name == setting) {
             Some(&(_, name, warps)) => {
+                let number = value.as_f64().ok_or_else(|| {
+                    model.error(GgufError::InvalidMetadata {
+                        key: key.to_owned(),
+                        reason: format!("sampling needs a finite number, but this is {stored:?}"),
+                    })
+                })?;
+                let off = number < 0.0 && OFF_BELOW_ZERO.contains(&setting);
+                config.insert(name.into(), if off { json!(0) } else { value });
                 samples |= warps;
-                config.insert(name.into(), value);
             }
             None if OFF_AT_ZERO.contains(&setting) && value.as_f64() == Some(0.0) => {}
             None => {
@@ -175,18 +193,21 @@ pub(super) fn generation_defaults(model: &GgufModel) -> Result<CheckpointDefault
 /// Converts a metadata value to JSON.
 ///
 /// F32 numbers become the shortest decimal that denotes them, which is what
-/// the original file states. Text that is not UTF-8 turns into its description.
+/// the original file states. JSON has no form for numbers that are not finite
+/// and for text that is not UTF-8, which turn into their description.
 fn json_value(value: &GgufValue) -> Value {
+    let decimal = match value {
+        GgufValue::F32(number) => Some(shortest_decimal(*number)),
+        _ => value.as_f64(),
+    };
     if let Some(flag) = value.as_bool() {
         json!(flag)
     } else if let Some(number) = value.as_u64() {
         json!(number)
     } else if let Some(number) = value.as_i64() {
         json!(number)
-    } else if let GgufValue::F32(number) = value {
-        json!(number.to_string().parse::<f64>().unwrap_or(f64::NAN))
-    } else if let Some(number) = value.as_f64() {
-        json!(number)
+    } else if let Some(number) = decimal.and_then(Number::from_f64) {
+        Value::Number(number)
     } else if let Some(text) = value.as_str() {
         json!(text)
     } else if let Some(array) = value.as_array() {

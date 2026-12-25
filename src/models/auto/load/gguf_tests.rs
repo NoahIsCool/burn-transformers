@@ -252,6 +252,39 @@ fn sampling_settings_become_defaults() {
     let penalized = defaults(&tiny().f32(&key("penalty_repeat"), 1.5)).0;
     assert_eq!(penalized.strategy, SamplingStrategy::Greedy);
     assert_eq!(penalized.repetition_penalty, 1.5);
+
+    let off = tiny()
+        .raw(&key("top_k"), 5, &(-1_i32).to_le_bytes())
+        .f32(&key("min_p"), -0.5);
+    let (off, unsupported) = defaults(&off);
+    assert_eq!(off.strategy, SamplingStrategy::Sample);
+    assert_eq!((off.top_k, off.min_p), (None, Some(0.0)));
+    assert!(unsupported.is_empty(), "{unsupported:?}");
+}
+
+/// An applied setting without a usable number stops the load.
+#[test]
+fn sampling_settings_must_be_finite_numbers() {
+    let options = AutoLoadOptions::default();
+    let temperature = "general.sampling.temp";
+    let penalty = "general.sampling.penalty_repeat";
+    let limit = "general.sampling.top_k";
+    for (key, builder) in [
+        (temperature, tiny().f32(temperature, f32::NAN)),
+        (penalty, tiny().f32(penalty, f32::INFINITY)),
+        (limit, tiny().string(limit, "many")),
+    ] {
+        let folder = folder(&[("tiny.gguf", &builder)]);
+        let reason = refusal(folder.path(), &options);
+        assert!(reason.contains(&format!("`{key}`")), "{reason}");
+        assert!(reason.contains("needs a finite number"), "{reason}");
+
+        let explicit = AutoLoadOptions {
+            generation: Some(crate::GenerationConfig::default()),
+            ..options.clone()
+        };
+        assert!(load(folder.path(), &explicit).is_ok());
+    }
 }
 
 /// Settings without a counterpart are reported with their values.
@@ -287,6 +320,8 @@ fn metadata_values_become_json() {
         .string("f", "text")
         .f32s("g", &[0.5, 0.2])
         .raw("h", 8, &[1, 0, 0, 0, 0, 0, 0, 0, 0xff])
+        .f32("i", f32::NAN)
+        .raw("j", 12, &f64::NEG_INFINITY.to_le_bytes())
         .open();
     let found: Vec<_> = model
         .metadata()
@@ -304,6 +339,7 @@ fn metadata_values_become_json() {
     ];
     assert_eq!(found[..7], expected);
     assert!(found[7].is_string());
+    assert_eq!(found[8..], ["F32(NaN)", "F64(-inf)"]);
 }
 
 /// A tokenizer that cannot be rebuilt stops a load that wants one.

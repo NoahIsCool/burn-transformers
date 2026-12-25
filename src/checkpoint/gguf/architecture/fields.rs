@@ -347,7 +347,7 @@ impl<'a> Fields<'a> {
 ///
 /// A converter rounds `0.00001` to F32. This recovers `0.00001` instead of the
 /// F32 value written out in F64.
-pub(super) fn shortest_decimal(value: f32) -> f64 {
+pub(crate) fn shortest_decimal(value: f32) -> f64 {
     value.to_string().parse().unwrap_or(f64::from(value))
 }
 

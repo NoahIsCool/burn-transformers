@@ -99,6 +99,7 @@ pub(crate) mod test_support;
 mod value;
 mod vocabulary;
 
+pub(crate) use architecture::shortest_decimal;
 pub use error::GgufError;
 pub use header::{GgufHeader, GgufMetadata, GgufTensor};
 pub use import::GgufImport;

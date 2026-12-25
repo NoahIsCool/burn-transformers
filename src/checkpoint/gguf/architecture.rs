@@ -35,6 +35,7 @@ mod qwen35;
 mod qwen3_moe;
 
 pub(super) use fields::Fields;
+pub(crate) use fields::shortest_decimal;
 
 use serde_json::{Map, Value};
 
