@@ -10,7 +10,8 @@ use crate::{
     architecture::TokenMask,
     experiment::AttentionPolicy,
     models::shared::test_support::{
-        assert_edit_failures_propagate, assert_staged_edit_failures_propagate,
+        assert_edit_failures_propagate, assert_policies_follow_their_block,
+        assert_staged_edit_failures_propagate,
     },
 };
 
@@ -248,6 +249,22 @@ fn full_attention_policy_allows_future_token_influence_only_when_requested() {
     };
     assert_eq!(run(3, false), run(4, false));
     assert_ne!(run(3, true), run(4, true));
+}
+
+/// A staged run that starts behind some blocks still gives each block its own policy.
+#[test]
+fn staged_policies_follow_their_block() {
+    let device = Default::default();
+    let config = Qwen3_5TextConfig {
+        num_hidden_layers: 3,
+        layer_types: vec![Qwen3_5LayerType::FullAttention; 3],
+        ..config()
+    };
+    let model = Qwen3_5ForCausalLm::<B>::init(config, &device).unwrap();
+    let mut input = input(3);
+    let valid = Tensor::<B, 2, Bool>::from_bool([[false, true, true]].into(), &device);
+    input.token_mask = Some(TokenMask::new(valid));
+    assert_policies_follow_their_block(&model, &input);
 }
 
 /// A broadcast custom mask excluding every key produces an exactly zero attention output.

@@ -23,8 +23,8 @@ use crate::{
             mixer_host::HostMamba2,
             recurrence_conformance::{RecurrentLayer, assert_recurrences_conform, texts},
             test_support::{
-                assert_edit_failures_propagate, assert_staged_edit_failures_propagate,
-                deterministic_parameters,
+                assert_edit_failures_propagate, assert_policies_follow_their_block,
+                assert_staged_edit_failures_propagate, deterministic_parameters,
             },
         },
     },
@@ -397,6 +397,18 @@ fn staged_policies_apply_only_where_they_are_defined() {
         .context
         .with_layer_attention(Layer::decoder(7), AttentionPolicy::causal());
     assert!(model.model.run_layers(missing, 0..4).is_err());
+}
+
+/// A staged run that starts behind some blocks still gives each block its own policy.
+#[test]
+fn staged_policies_follow_their_block() {
+    let config = NemotronHConfig {
+        num_hidden_layers: Some(3),
+        layers_block_type: vec![NemotronHBlockType::FullAttention; 3],
+        ..tiny_config(false)
+    };
+    let model = NemotronHForCausalLm::<TestBackend>::init(config, &Default::default()).unwrap();
+    assert_policies_follow_their_block(&model, &padded_input());
 }
 
 /// Staged hooks accept only the points of the executed range.
