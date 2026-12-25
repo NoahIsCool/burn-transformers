@@ -1,4 +1,4 @@
-//! Executable DeepSeek-V2 decoder with MLA and sparse shared-expert blocks.
+//! Executable DeepSeek-V2 and DeepSeek-V3 decoder with MLA and sparse shared-expert blocks.
 //!
 //! A decoder block is pre-normalized and evaluates
 //! `x' = x + MLA(RMSNorm(x))`, then
@@ -6,6 +6,7 @@
 //! SwiGLU block followed by 26 blocks that add a top-6 routed mixture to one
 //! always-active SwiGLU whose intermediate width is exactly twice an expert's
 //! width (see [`DeepseekV2Moe`] for the routing policies and balance losses).
+//! DeepSeek-V3 runs the same graph and differs in its routing policy.
 //!
 //! # Positions and attention scale
 //!
@@ -91,7 +92,7 @@ const PARAMETERS: &str = "DeepSeek model parameters";
 /// `modeling_deepseek.py` (module documentation).
 fn rope_context(config: &DeepseekV2Config) -> RopeContext {
     RopeContext::new(
-        "deepseek_v2",
+        config.family(),
         config.qk_rope_head_dim,
         config.max_position_embeddings,
     )
@@ -183,7 +184,8 @@ impl<B: Backend> DeepseekV2DecoderLayer<B> {
             config.kv_lora_rank,
             config.q_lora_rank,
         );
-        attention.rms_norm_epsilon = config.rms_norm_eps;
+        // The norms of the two latents keep their fixed epsilon. The references
+        // never pass `rms_norm_eps` to them.
         attention.bias = config.attention_bias;
         attention.softmax_scale = softmax_scale;
         let norm = || {

@@ -208,15 +208,6 @@ impl Golden {
         }
     }
 
-    /// Names the family of DeepSeek-V3 as this crate does, which reads both
-    /// generations with one.
-    fn with_known_family(mut self) -> Self {
-        if self.config["model_type"] == "deepseek_v3" {
-            self.config["model_type"] = "deepseek_v2".into();
-        }
-        self
-    }
-
     /// Replaces the files by what llama.cpp's own tools would write.
     fn padded(mut self) -> Self {
         for (_, content) in &mut self.files {
@@ -460,7 +451,6 @@ fn settings(model: &LoadedModel<AutoCausalLm<Cpu>>) -> Value {
 
 /// Compares an imported model with its original and returns every deviation.
 fn deviations(case: &str, golden: Golden) -> Vec<String> {
-    let golden = golden.with_known_family();
     let folder = tempfile::tempdir().unwrap();
     let file = golden.write_gguf(folder.path()).to_owned();
     let manifest = discover(folder.path(), &file);
@@ -545,7 +535,7 @@ fn changed(config: &Value, change: &Value) -> Value {
 #[test]
 fn imports_name_the_settings_that_files_lack() {
     for (case, _) in CASES {
-        let golden = Golden::read(case).with_known_family();
+        let golden = Golden::read(case);
         let folder = tempfile::tempdir().unwrap();
         let manifest = discover(folder.path(), golden.write_gguf(folder.path()));
         let ArtifactSource::Gguf { import, .. } = &manifest.source else {

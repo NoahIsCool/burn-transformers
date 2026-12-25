@@ -791,9 +791,10 @@ macro_rules! causal_registry {
 // `HookedCausalLanguageModel`; switching the word to `supported` is the whole
 // integration step once it has.
 causal_registry! {
-    // DeepSeek-V2 decoder with multi-head latent attention and sparse experts.
+    // DeepSeek-V2 and DeepSeek-V3 decoder with multi-head latent attention and sparse experts.
     DeepseekV2 {
         model_type: "deepseek_v2",
+        aliases: ["deepseek_v3"],
         model: DeepseekV2ForCausalLm,
         config: DeepseekV2Config,
         state: DeepseekV2DecodeState,

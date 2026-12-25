@@ -19,9 +19,15 @@
 //! | --- | --- | --- | --- | --- | --- |
 //! | `softmax` | `greedy` | `softmax(z)` | all | `s_S`, renormalized iff `K > 1` and `norm_topk_prob`, else `* routed_scaling_factor` | DeepSeek-V2-Lite `MoEGate` |
 //! | `softmax` | `group_limited_greedy` | `softmax(z)` | best `topk_group` of `n_group` groups by group max; others scored `0` | as above | DeepSeek-V2 `MoEGate` |
-//! | `sigmoid` | `noaux_tc` | `sigmoid(z)` | best groups by the sum of their two largest `s + b`; others scored `0`; top-`K` of `s + b` | `s_S`, renormalized iff `norm_topk_prob`, then `* routed_scaling_factor` | Transformers 5.2 `DeepseekV3MoE` |
+//! | `sigmoid` | `noaux_tc` | `sigmoid(z)` | best groups by the sum of their two largest `s + b`; no others; top-`K` of `s + b` | `s_S`, renormalized iff `norm_topk_prob`, then `* routed_scaling_factor` | DeepSeek-V3 `MoEGate` |
 //!
 //! `b` is the frozen F32 `e_score_correction_bias`, used for selection only.
+//! It can make `s + b` negative, and then it matters what the experts of the
+//! other groups score. DeepSeek-V3's `modeling_deepseek.py`, the main branch
+//! of Transformers (at `f49b28ca`), and llama.cpp use minus infinity, as this
+//! module does. Transformers 5.2 (`DeepseekV3MoE`) and DeepSeek's
+//! `inference/model.py` use `0`, which selects experts of a rejected group
+//! whenever fewer than `K` eligible experts have a positive `s + b`.
 //! Greedy selection never reads `n_group` and `topk_group`, so a file may omit
 //! them or state `null`; the group-limited methods require both.
 //! Renormalization divides by `sum + 1e-20`, as both references do. Ties
@@ -112,13 +118,13 @@ pub struct DeepseekV2Moe<B: Backend> {
 /// [`RouterConfig::validate`].
 pub(super) fn router_config(config: &DeepseekV2Config) -> Result<RouterConfig> {
     let experts_per_token = config.num_experts_per_tok;
-    let grouped = |group_score| -> Result<ExpertSelection> {
+    let grouped = |group_score, pruned_score| -> Result<ExpertSelection> {
         let (groups, top_groups) = config.routing_groups()?;
         Ok(ExpertSelection::GroupLimited(GroupLimitedSelection {
             groups,
             top_groups,
             group_score,
-            pruned_score: PrunedExpertScore::Zero,
+            pruned_score,
         }))
     };
     let (scoring, selection, correction_bias, renormalize_selected, routed_scale) =
@@ -134,7 +140,7 @@ pub(super) fn router_config(config: &DeepseekV2Config) -> Result<RouterConfig> {
                 let selection = if method == DeepseekTopKMethod::Greedy {
                     ExpertSelection::Greedy
                 } else {
-                    grouped(GroupScore::Max)?
+                    grouped(GroupScore::Max, PrunedExpertScore::Zero)?
                 };
                 (
                     RouterScoring::Softmax,
@@ -150,7 +156,7 @@ pub(super) fn router_config(config: &DeepseekV2Config) -> Result<RouterConfig> {
             }
             (DeepseekScoringFunction::Sigmoid, DeepseekTopKMethod::NoAuxTc) => (
                 RouterScoring::Sigmoid,
-                grouped(GroupScore::TopTwoSum)?,
+                grouped(GroupScore::TopTwoSum, PrunedExpertScore::NegativeInfinity)?,
                 true,
                 config.norm_topk_prob,
                 config.routed_scaling_factor,

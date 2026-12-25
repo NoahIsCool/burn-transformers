@@ -952,6 +952,13 @@ fn count_cases() -> Vec<CountCase> {
             experts: &["n_routed_experts"],
         },
         CountCase {
+            name: "deepseek_v3",
+            json: fixture("deepseek_v3.json"),
+            parse: parses::<DeepseekV2Config>,
+            layers: &["num_hidden_layers", "num_nextn_predict_layers"],
+            experts: &["n_routed_experts"],
+        },
+        CountCase {
             // The declared depth must equal the schedule's length, which
             // `nemotron_h_tests` bounds directly.
             name: "nemotron_h",
@@ -995,7 +1002,7 @@ fn count_cases() -> Vec<CountCase> {
 #[test]
 fn absurd_layer_and_expert_counts_are_rejected_in_every_family() {
     let cases = count_cases();
-    assert_eq!(cases.len(), 18, "one case per registered family or variant");
+    assert_eq!(cases.len(), 19, "one case per registered family or variant");
     for case in cases {
         (case.parse)(&case.json).unwrap_or_else(|error| panic!("{}: {error}", case.name));
         for (fields, bound) in [(case.layers, MAX_LAYERS), (case.experts, MAX_EXPERTS)] {
@@ -1023,7 +1030,10 @@ fn absurd_layer_and_expert_counts_are_rejected_in_every_family() {
 #[test]
 fn dense_families_accept_exactly_the_layer_bound() {
     for case in count_cases() {
-        if matches!(case.name, "qwen3_moe" | "deepseek_v2" | "nemotron_h") {
+        if matches!(
+            case.name,
+            "qwen3_moe" | "deepseek_v2" | "deepseek_v3" | "nemotron_h"
+        ) {
             // MoE inventories at this depth exceed the tensor budget (tested
             // with the families); Nemotron derives its depth from its schedule.
             continue;
@@ -1076,7 +1086,7 @@ fn dense_contract_len(case: &CountCase, depth: usize) -> Option<usize> {
     }
     let json = document.to_string();
     let len = match case.name {
-        "qwen3_moe" | "deepseek_v2" | "nemotron_h" => return None,
+        "qwen3_moe" | "deepseek_v2" | "deepseek_v3" | "nemotron_h" => return None,
         "gemma2" | "gemma3-text" => GemmaConfig::from_json_str(&json)
             .unwrap()
             .checkpoint_contract(GemmaCheckpointOptions::default())

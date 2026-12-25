@@ -1,4 +1,4 @@
-//! Strict checkpoint inventory for DeepSeek-V2 and V2-Lite.
+//! Strict checkpoint inventory for DeepSeek-V2 and DeepSeek-V3.
 //!
 //! SafeTensors matrices are stored as `[output, input]`; Burn's column-layout
 //! linear mapper consumes that checkpoint orientation directly. The contract
@@ -7,18 +7,24 @@
 //! `noaux_tc` routers additionally require the gate's F32
 //! `e_score_correction_bias` (`[n_routed_experts]`), which selects experts
 //! but never weights them.
+//!
+//! A checkpoint may hold two kinds of tensors that no parameter reads. The
+//! layers behind the decoder, `model.layers.N.*` for the
+//! `num_nextn_predict_layers` numbers after the last block, are a draft model
+//! for speculative decoding. The rotary frequencies
+//! `model.layers.N.self_attn.rotary_emb.inv_freq`, which Moonlight stores, are
+//! computed from the configuration. Both are skipped by name; any other
+//! unknown tensor is an error.
 
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{
-    CheckpointManifest, ExpectedTensor, LoadOptions, LoadPlan, MappingPlan, build_load_plan,
+    CheckpointManifest, ExpectedTensor, KeyMatcher, LoadOptions, LoadPlan, MappingPlan,
+    build_load_plan,
 };
 
 use super::{ConfigError, DeepseekTopKMethod, DeepseekV2Config, Validate};
 use crate::models::config::{MoeInventory, moe_inventory};
-
-/// Family identifier retained in checked checkpoint-dimension errors.
-const FAMILY: &str = "deepseek_v2";
 
 /// Reserved explicit policy for future wrapper namespaces.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +37,8 @@ pub struct DeepseekV2CheckpointContract {
     expected: Vec<ExpectedTensor>,
     /// Checkpoint-to-runtime target mappings, including the optional tied-head alias.
     mappings: MappingPlan,
+    /// Tensors of the draft layers and stored rotary frequencies.
+    allow_unexpected: Vec<KeyMatcher>,
 }
 
 impl DeepseekV2CheckpointContract {
@@ -46,13 +54,27 @@ impl DeepseekV2CheckpointContract {
         &self.mappings
     }
 
+    /// Returns the tensors that a checkpoint may contain although no parameter reads them.
+    #[must_use]
+    pub fn allow_unexpected(&self) -> &[KeyMatcher] {
+        &self.allow_unexpected
+    }
+
     /// Strictly compares a discovered manifest with the complete contract.
+    ///
+    /// The tensors of [`Self::allow_unexpected`] are added to the caller's own
+    /// exceptions. Those that the checkpoint contains are listed in
+    /// [`LoadReport::allowlisted_ignored`](crate::checkpoint::LoadReport::allowlisted_ignored).
     pub fn build_load_plan(
         &self,
         manifest: &CheckpointManifest,
         options: &LoadOptions,
     ) -> crate::checkpoint::Result<LoadPlan> {
-        build_load_plan(manifest, &self.expected, &self.mappings, options)
+        let mut options = options.clone();
+        options
+            .allow_unexpected
+            .extend_from_slice(&self.allow_unexpected);
+        build_load_plan(manifest, &self.expected, &self.mappings, &options)
     }
 }
 
@@ -91,6 +113,19 @@ impl DeepseekV2Config {
             per_expert: 3,
             per_dense_layer: 3,
         })
+    }
+
+    /// Names the stored tensors that no parameter reads (see the module documentation).
+    fn unread_tensors(&self) -> Vec<KeyMatcher> {
+        let blocks = self.num_hidden_layers;
+        let draft_layers = blocks..blocks + self.num_nextn_predict_layers;
+        let draft = draft_layers.map(|layer| KeyMatcher::prefix(format!("model.layers.{layer}.")));
+        let frequencies = (0..blocks).map(|layer| {
+            KeyMatcher::exact(format!(
+                "model.layers.{layer}.self_attn.rotary_emb.inv_freq"
+            ))
+        });
+        draft.chain(frequencies).collect()
     }
 
     /// Derives the exact tensor contract from validated architecture metadata.
@@ -260,7 +295,11 @@ impl DeepseekV2Config {
         } else {
             mappings.map("lm_head.weight", "lm_head.weight");
         }
-        Ok(DeepseekV2CheckpointContract { expected, mappings })
+        Ok(DeepseekV2CheckpointContract {
+            expected,
+            mappings,
+            allow_unexpected: self.unread_tensors(),
+        })
     }
 }
 
@@ -289,7 +328,7 @@ impl TryFrom<&DeepseekV2Config> for Dimensions {
             query_rank: config.q_lora_rank,
             kv_rank: config.kv_lora_rank,
         })
-        .map_err(|error| ConfigError::new(FAMILY, error.field(), error.reason()))
+        .map_err(|error| ConfigError::new(config.family(), error.field(), error.reason()))
     }
 }
 

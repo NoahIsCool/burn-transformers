@@ -1,11 +1,11 @@
-//! DeepSeek-V2 configuration defaults, sparse routing constraints, and checked dimension boundaries.
+//! DeepSeek configuration defaults, sparse routing constraints, and checked dimension boundaries.
 
 use serde_json::{Value, json};
 
 use super::{model::rope_and_softmax_scale, *};
 use crate::{
     models::config::{ConfigLoadError, RopeType, yarn_mscale},
-    position::{RopeConfig, RotaryFrequencies, YarnConfig},
+    position::{RopeConfig, RopeScaling, RotaryFrequencies, YarnConfig},
 };
 
 /// The default V2-Lite dimensions, expert counts, direct queries, and YaRN policy validate together.
@@ -102,11 +102,11 @@ fn each_topology_rule_names_its_field_and_reason() {
     let cases: Vec<(DeepseekV2Config, &str, &str)> = vec![
         (
             DeepseekV2Config {
-                model_type: "deepseek_v3".into(),
+                model_type: "deepseek_v4".into(),
                 ..base()
             },
             "model_type",
-            "expected one of [\"deepseek_v2\"], found \"deepseek_v3\"",
+            "expected one of [\"deepseek_v2\", \"deepseek_v3\"], found \"deepseek_v4\"",
         ),
         (
             DeepseekV2Config {
@@ -187,7 +187,7 @@ fn each_topology_rule_names_its_field_and_reason() {
                 ..base()
             },
             "hidden_act",
-            "released DeepSeek-V2 blocks require SiLU/SwiGLU",
+            "released DeepSeek blocks require SiLU/SwiGLU",
         ),
         (
             DeepseekV2Config {
@@ -253,10 +253,156 @@ fn each_topology_rule_names_its_field_and_reason() {
             "eos_token_id",
             "contains an ID outside the vocabulary",
         ),
+        (
+            DeepseekV2Config {
+                num_nextn_predict_layers: 1 << 20,
+                ..base()
+            },
+            "num_nextn_predict_layers",
+            "1048603 exceeds the supported maximum of 262144 layers",
+        ),
+        (
+            DeepseekV2Config {
+                rope_interleave: false,
+                ..base()
+            },
+            "rope_interleave",
+            "must be true, because only neighbouring channels are rotated together",
+        ),
+        (
+            DeepseekV2Config {
+                scoring_func: DeepseekScoringFunction::Sigmoid,
+                topk_method: DeepseekTopKMethod::NoAuxTc,
+                n_group: Some(64),
+                topk_group: Some(8),
+                ..base()
+            },
+            "n_group",
+            "leaves one expert per group, but `noaux_tc` ranks a group by its two best scores",
+        ),
     ];
     for (config, field, reason) in cases {
         assert_eq!(rejection(&config), (field, reason.to_owned()));
     }
+}
+
+/// Every rule of `deepseek_v3` reports its field and reason under the name of that type.
+///
+/// The preset itself is valid. The same settings in a `deepseek_v2` file are
+/// accepted as before.
+#[test]
+fn each_rule_of_deepseek_v3_names_its_field_and_reason() {
+    let base = DeepseekV2Config::deepseek_v3;
+    base().validate().unwrap();
+    let yarn = RopeParameters {
+        rope_type: RopeType::Yarn,
+        factor: Some(40.0),
+        original_max_position_embeddings: Some(4096),
+        mscale: Some(1.0),
+        mscale_all_dim: Some(1.0),
+        ..RopeParameters::default()
+    };
+    let with_rope = |rope: &RopeParameters| DeepseekV2Config {
+        max_position_embeddings: 163_840,
+        rope_scaling: Some(rope.clone()),
+        ..base()
+    };
+    with_rope(&yarn).validate().unwrap();
+    let cases = [
+        (
+            DeepseekV2Config {
+                num_key_value_heads: 64,
+                ..base()
+            },
+            "num_key_value_heads",
+            "must equal num_attention_heads, because latent attention expands to all heads",
+        ),
+        (
+            DeepseekV2Config {
+                scoring_func: DeepseekScoringFunction::Softmax,
+                ..base()
+            },
+            "scoring_func",
+            "must be `sigmoid`",
+        ),
+        (
+            DeepseekV2Config {
+                topk_method: DeepseekTopKMethod::Greedy,
+                ..base()
+            },
+            "topk_method",
+            "must be `noaux_tc`",
+        ),
+        (
+            DeepseekV2Config {
+                moe_layer_freq: 2,
+                ..base()
+            },
+            "moe_layer_freq",
+            "must be 1, because every layer behind the dense prefix has experts",
+        ),
+        (
+            with_rope(&RopeParameters {
+                mscale: None,
+                ..yarn.clone()
+            }),
+            "rope_scaling",
+            "DeepSeek's code and Transformers read this `mscale` and `mscale_all_dim` \
+             differently, unless both are stated and nonzero",
+        ),
+    ];
+    for (config, field, reason) in cases {
+        let error = config.validate().expect_err(field);
+        assert_eq!(
+            (error.architecture, error.field, error.reason.as_str()),
+            ("deepseek_v3", field, reason)
+        );
+        let as_v2 = DeepseekV2Config {
+            model_type: "deepseek_v2".into(),
+            ..config
+        };
+        as_v2.validate().expect(field);
+    }
+}
+
+/// `YaRN` settings are refused exactly where the two references disagree about the amplitude.
+///
+/// Both formulas are written out here. DeepSeek's code always divides and has
+/// the defaults 1 and 0. Transformers 5.2.0 divides if both numbers are stated
+/// and nonzero, and otherwise uses the amplitude of `mscale = 1`.
+#[test]
+fn yarn_magnitudes_are_accepted_where_both_references_agree() {
+    let magnitude = |scale: f64| 1.0 + 0.1 * scale * 40.0_f64.ln();
+    let stated = [
+        None,
+        Some(0.0),
+        Some(0.5),
+        Some(0.707),
+        Some(1.0),
+        Some(2.0),
+    ];
+    let mut accepted = 0;
+    for mscale in stated {
+        for mscale_all_dim in stated {
+            let deepseek =
+                magnitude(mscale.unwrap_or(1.0)) / magnitude(mscale_all_dim.unwrap_or(0.0));
+            let transformers = match (mscale, mscale_all_dim) {
+                (Some(s), Some(a)) if s != 0.0 && a != 0.0 => magnitude(s) / magnitude(a),
+                _ => magnitude(1.0),
+            };
+            let agree = (deepseek - transformers).abs() < 1e-12;
+            let verdict = magnitudes_agree(&RopeParameters {
+                rope_type: RopeType::Yarn,
+                mscale,
+                mscale_all_dim,
+                ..RopeParameters::default()
+            });
+            assert_eq!(verdict, agree, "{mscale:?} {mscale_all_dim:?}");
+            accepted += usize::from(verdict);
+        }
+    }
+    // Sixteen pairs of stated numbers, and four ways to say 1 and 0.
+    assert_eq!(accepted, 20);
 }
 
 /// Grouped-query attention without MLA validates when heads divide evenly.
@@ -491,6 +637,35 @@ fn contradicting_rope_bases_fail_validation() {
     for value in ["1000000", "500000"] {
         assert!(error.reason.contains(value), "{}", error.reason);
     }
+}
+
+/// The published files of DeepSeek-V3, V3.1, and Moonlight give the RoPE that they describe.
+///
+/// V3 has `YaRN` with both magnitudes 1: the rotary tables keep their
+/// amplitude, and the softmax scale grows by `m(40, 1)^2`. Moonlight has no
+/// scaling and the base 50,000.
+#[test]
+fn published_v3_files_give_their_rope() {
+    let v3 = include_str!("../../tests/fixtures/deepseek_v3.json");
+    let yarn = YarnConfig::new(40.0, 4096)
+        .and_then(|yarn| yarn.with_betas(32.0, 1.0))
+        .and_then(|yarn| yarn.with_attention_factor(1.0))
+        .unwrap();
+    let plain = 192.0_f64.sqrt().recip();
+    let expected = (
+        RopeConfig::new(64, 64, 10_000.0, yarn.into()).unwrap(),
+        plain * yarn_mscale(40.0, 1.0).powi(2),
+    );
+    let config = DeepseekV2Config::from_json_str(v3).unwrap();
+    assert_eq!(rope_and_softmax_scale(&config).unwrap(), expected);
+
+    let moonlight = include_str!("../../tests/fixtures/moonlight_16b_a3b.json");
+    let config = DeepseekV2Config::from_json_str(moonlight).unwrap();
+    let expected = (
+        RopeConfig::new(64, 64, 50_000.0, RopeScaling::None).unwrap(),
+        plain,
+    );
+    assert_eq!(rope_and_softmax_scale(&config).unwrap(), expected);
 }
 
 /// The released V2-Lite file, its Transformers 5.x re-save, and the preset give one RoPE.

@@ -1,4 +1,8 @@
-//! DeepSeek-V2 and models with its latent attention and experts.
+//! DeepSeek-V2, DeepSeek-V3, and models with their latent attention and experts.
+//!
+//! The format does not say which generation a file belongs to. What tells
+//! them apart is the router: only DeepSeek-V3 scores experts with a sigmoid
+//! and corrects the scores with a stored bias.
 //!
 //! The converter writes latent attention as attention with one key and value
 //! head of the latent width, so `attention.key_length` and `value_length` then
@@ -189,14 +193,14 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         .optional_count("leading_dense_block_count")?
         .unwrap_or(0);
     let biased = fields.has(&format!("blk.{dense_blocks}.exp_probs_b.bias"));
-    let (scoring, selection) = match (gating, biased) {
-        (Gating::Sigmoid, true) => ("sigmoid", "noaux_tc"),
+    let (family, scoring, selection) = match (gating, biased) {
+        (Gating::Sigmoid, true) => ("deepseek_v3", "sigmoid", "noaux_tc"),
         (Gating::Softmax, false) if groups > 1 => {
             // The original code can also ignore the groups that it states.
             fields.assume("topk_method");
-            ("softmax", "group_limited_greedy")
+            ("deepseek_v2", "softmax", "group_limited_greedy")
         }
-        (Gating::Softmax, false) => ("softmax", "greedy"),
+        (Gating::Softmax, false) => ("deepseek_v2", "softmax", "greedy"),
         (Gating::Sigmoid, false) => {
             return Err(fields.unsupported("sigmoid router scores without a selection bias"));
         }
@@ -213,7 +217,7 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
 
     fields.assume("hidden_act");
     let query_rank = fields.optional_count("attention.q_lora_rank")?;
-    let mut config = decoder.config("deepseek_v2");
+    let mut config = decoder.config(family);
     config.extend(object(json!({
         "intermediate_size": decoder.feed_forward(fields)?,
         "num_key_value_heads": decoder.heads,
