@@ -363,21 +363,20 @@ impl PositionEncodingSpec {
     /// [`Self::rope_config`] for RoPE over `head_dim` channels and
     /// [`Self::t5_buckets`] for T5 relative buckets. Errors name the spec field
     /// below `field`, such as `layers[0].mixer.position.rotary_dim`. The size of
-    /// a T5 table also depends on the number of heads, so [`MixerSpec::validate`]
-    /// checks it.
+    /// a T5 table also depends on the number of heads, so [`AttentionSpec::validate`]
+    /// and [`MixerSpec::validate`] check it.
     pub fn validate(&self, head_dim: usize, field: &str) -> Result<()> {
         self.rope_config_at(head_dim, field)?;
         self.t5_buckets_at(field)?;
         Ok(())
     }
 
-    /// Validates the encoding of `heads` attention heads with `head_dim` rotatable channels each.
+    /// Validates the size of a T5 bias table of `heads` attention heads.
     ///
-    /// Adds to [`Self::validate`] that the `[buckets, heads]` table of a T5 bias
-    /// can be built: the shared bias configuration, which also builds it, checks
-    /// that `i64` holds the bucket IDs and that `usize` counts the elements.
-    fn validate_for_heads(&self, heads: usize, head_dim: usize, field: &str) -> Result<()> {
-        self.validate(head_dim, field)?;
+    /// The shared bias configuration, which also builds the `[buckets, heads]`
+    /// table, checks that `i64` holds the bucket IDs and that `usize` counts the
+    /// elements. The other encodings have no table.
+    fn validate_sizes(&self, heads: usize, field: &str) -> Result<()> {
         let Some(buckets) = self.t5_buckets_at(field)? else {
             return Ok(());
         };
@@ -666,7 +665,14 @@ impl AttentionSpec {
     /// Width-independent form of the check [`DecoderSpec::validate`] performs at
     /// the stack's residual width.
     pub fn validate(&self, field: &str) -> Result<()> {
-        self.validate_in_block(field, 1, &AttentionOptions::default(), VALIDATION_NORM)
+        self.validate_in_block(field, 1, &AttentionOptions::default(), VALIDATION_NORM)?;
+        self.validate_sizes(field)
+    }
+
+    /// Validates the size of a T5 bias table; the shared configuration bounds the projections.
+    fn validate_sizes(&self, field: &str) -> Result<()> {
+        self.position
+            .validate_sizes(self.query_heads, &format!("{field}.position"))
     }
 
     /// Validates spec invariants, options, the shared projection config, and the position encoding.
@@ -700,11 +706,8 @@ impl AttentionSpec {
         self.grouped_query_config(hidden_size, options, norm)
             .validate()
             .map_err(|error| nested(field, error))?;
-        self.position.validate_for_heads(
-            self.query_heads,
-            self.head_dim,
-            &format!("{field}.position"),
-        )
+        self.position
+            .validate(self.head_dim, &format!("{field}.position"))
     }
 
     /// The shared grouped-query attention configuration this spec describes.
@@ -927,11 +930,8 @@ impl MlaSpec {
             .map_err(|error| nested(field, error))?;
         // MLA rotates only its decoupled rotary sub-head; the content
         // channels are never position-encoded.
-        self.position.validate_for_heads(
-            self.query_heads,
-            self.rotary_head_dim,
-            &format!("{field}.position"),
-        )
+        self.position
+            .validate(self.rotary_head_dim, &format!("{field}.position"))
     }
 }
 
@@ -1100,11 +1100,12 @@ impl MixerSpec {
     /// is left to construction (see [`Self::Mamba2`]). This width-independent
     /// form uses residual width one; [`DecoderSpec::validate`] repeats the
     /// component checks at the stack's real width and mixer normalization, which
-    /// also bounds projection sizes. The shared attention and T5 bias
-    /// configurations check that `usize` counts the elements of their matrices;
-    /// for the recurrent mixers that is checked here.
+    /// also bounds projection sizes. The shared attention configurations check
+    /// that `usize` counts the elements of their projections; for a T5 bias
+    /// table and the matrices of the recurrent mixers that is checked last.
     pub fn validate(&self, field: &str) -> Result<()> {
-        self.validate_in_block(field, 1, VALIDATION_NORM)
+        self.validate_in_block(field, 1, VALIDATION_NORM)?;
+        self.validate_sizes(field, 1)
     }
 
     /// Returns the topology and options of any grouped-query attention form.
@@ -1250,19 +1251,7 @@ impl MixerSpec {
                 }
                 self.delta_net_config(hidden_size, norm.epsilon())
                     .map_or(Ok(()), |config| config.validate())
-                    .map_err(|error| nested(field, error))?;
-                recurrent_matrices(
-                    field,
-                    hidden_size,
-                    delta_net_matrices_fit(
-                        hidden_size,
-                        *key_heads,
-                        *value_heads,
-                        *key_head_dim,
-                        *value_head_dim,
-                        *convolution_kernel,
-                    ),
-                )
+                    .map_err(|error| nested(field, error))
             }
             Self::Mamba2(spec) => {
                 if !mamba2_dimensions(
@@ -1277,34 +1266,62 @@ impl MixerSpec {
                         "Mamba2 dimensions must be non-zero and group_size must divide heads",
                     ));
                 }
-                recurrent_matrices(
-                    field,
-                    hidden_size,
-                    mamba2_matrices_fit(
-                        hidden_size,
-                        spec.heads,
-                        spec.head_dim,
-                        spec.state_dim,
-                        spec.group_size,
-                        spec.convolution_kernel,
-                    ),
-                )
+                Ok(())
             }
         }
     }
-}
 
-/// Reports a recurrent mixer whose matrices do not `fit`, as decided by the private `choices` module.
-fn recurrent_matrices(field: &str, hidden_size: usize, fit: bool) -> Result<()> {
-    if fit {
-        return Ok(());
+    /// Validates the sizes that the shared configurations of [`Self::validate_in_block`] do not bound.
+    ///
+    /// These are the table of a T5 bias, and the projections and the convolution
+    /// of a recurrent mixer in a block of `hidden_size` channels.
+    fn validate_sizes(&self, field: &str, hidden_size: usize) -> Result<()> {
+        let matrices_fit = match self {
+            Self::Attention(spec) => return spec.validate_sizes(field),
+            Self::SlidingAttention(SlidingWindowSpec { attention, .. })
+            | Self::AttentionWithOptions { attention, .. } => {
+                return attention.validate_sizes(&format!("{field}.attention"));
+            }
+            Self::Mla(spec) => {
+                return spec
+                    .position
+                    .validate_sizes(spec.query_heads, &format!("{field}.position"));
+            }
+            // Differential attention refuses a T5 bias.
+            Self::DifferentialAttention(_) => true,
+            Self::DeltaNet {
+                key_heads,
+                value_heads,
+                key_head_dim,
+                value_head_dim,
+                convolution_kernel,
+            } => delta_net_matrices_fit(
+                hidden_size,
+                *key_heads,
+                *value_heads,
+                *key_head_dim,
+                *value_head_dim,
+                *convolution_kernel,
+            ),
+            Self::Mamba2(spec) => mamba2_matrices_fit(
+                hidden_size,
+                spec.heads,
+                spec.head_dim,
+                spec.state_dim,
+                spec.group_size,
+                spec.convolution_kernel,
+            ),
+        };
+        if matrices_fit {
+            return Ok(());
+        }
+        Err(Error::configuration(
+            field,
+            format!(
+                "at a residual width of {hidden_size}, a projection or the convolution has more elements than usize counts"
+            ),
+        ))
     }
-    Err(Error::configuration(
-        field,
-        format!(
-            "at a residual width of {hidden_size}, a projection or the convolution has more elements than usize counts"
-        ),
-    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1510,37 +1527,17 @@ impl FeedForwardSpec {
     }
 
     /// Validates this feed-forward operation as built inside a stack of `hidden_size` channels.
-    ///
-    /// The shared sparse configuration bounds its own matrices; the dense
-    /// projections are bounded here, after the shared checks of their widths.
     fn validate_in_block(&self, field: &str, hidden_size: usize) -> Result<()> {
-        let projections_fit = |intermediate_size: usize| {
-            if matrix_fits(hidden_size, intermediate_size) {
-                return Ok(());
-            }
-            Err(Error::configuration(
-                format!("{field}.intermediate_size"),
-                format!(
-                    "a projection of {hidden_size} by {intermediate_size} has more elements than usize counts"
-                ),
-            ))
-        };
         match self {
             Self::Dense(spec) | Self::Ungated(spec) if spec.intermediate_size == 0 => Err(
                 Error::configuration(format!("{field}.intermediate_size"), "must be non-zero"),
             ),
-            Self::Dense(spec) => {
-                GatedFeedForwardConfig::new(hidden_size, spec.intermediate_size)
-                    .validate()
-                    .map_err(|error| nested(field, error))?;
-                projections_fit(spec.intermediate_size)
-            }
-            Self::Ungated(spec) => {
-                DenseFeedForwardConfig::new(hidden_size, spec.intermediate_size)
-                    .validate()
-                    .map_err(|error| nested(field, error))?;
-                projections_fit(spec.intermediate_size)
-            }
+            Self::Dense(spec) => GatedFeedForwardConfig::new(hidden_size, spec.intermediate_size)
+                .validate()
+                .map_err(|error| nested(field, error)),
+            Self::Ungated(spec) => DenseFeedForwardConfig::new(hidden_size, spec.intermediate_size)
+                .validate()
+                .map_err(|error| nested(field, error)),
             Self::ClampedSwiGlu(spec) => {
                 if spec.intermediate_size == 0 {
                     return Err(Error::configuration(
@@ -1553,8 +1550,7 @@ impl FeedForwardSpec {
                 })?;
                 GatedFeedForwardConfig::new(hidden_size, spec.intermediate_size)
                     .validate()
-                    .map_err(|error| nested(field, error))?;
-                projections_fit(spec.intermediate_size)
+                    .map_err(|error| nested(field, error))
             }
             Self::MixtureOfExperts(spec) => spec.validate_in_block(field, hidden_size),
             Self::ClampedMixtureOfExperts {
@@ -1576,6 +1572,30 @@ impl FeedForwardSpec {
             }
             Self::None => Ok(()),
         }
+    }
+
+    /// Validates that `usize` counts the elements of the dense projections.
+    ///
+    /// The shared sparse configuration bounds the matrices of the experts. A
+    /// projection from residual width one always fits, so [`Self::validate`]
+    /// need not ask.
+    fn validate_sizes(&self, field: &str, hidden_size: usize) -> Result<()> {
+        let intermediate_size = match self {
+            Self::Dense(spec) | Self::Ungated(spec) => spec.intermediate_size,
+            Self::ClampedSwiGlu(spec) => spec.intermediate_size,
+            Self::MixtureOfExperts(_) | Self::ClampedMixtureOfExperts { .. } | Self::None => {
+                return Ok(());
+            }
+        };
+        if matrix_fits(hidden_size, intermediate_size) {
+            return Ok(());
+        }
+        Err(Error::configuration(
+            format!("{field}.intermediate_size"),
+            format!(
+                "a projection of {hidden_size} by {intermediate_size} has more elements than usize counts"
+            ),
+        ))
     }
 
     /// The sparse experts of either expert variant, or `None` for dense and absent branches.
@@ -1673,8 +1693,16 @@ impl DecoderLayerSpec {
     ///
     /// Errors name fields below `field`, for example `layer.mixer.attention`
     /// for a standalone block or `layers[3].mixer.attention` inside a stack.
-    /// The mixer is validated with this block's own mixer normalization.
+    /// A matrix that is too large is reported only when every rule holds.
     pub(crate) fn validate_at(&self, field: &str, hidden_size: usize) -> Result<()> {
+        self.validate_rules(field, hidden_size)?;
+        self.validate_sizes(field, hidden_size)
+    }
+
+    /// Validates everything but the sizes of [`Self::validate_sizes`].
+    ///
+    /// The mixer is validated with this block's own mixer normalization.
+    fn validate_rules(&self, field: &str, hidden_size: usize) -> Result<()> {
         self.mixer_norm.validate(&format!("{field}.mixer_norm"))?;
         self.feed_forward_norm
             .validate(&format!("{field}.feed_forward_norm"))?;
@@ -1682,6 +1710,14 @@ impl DecoderLayerSpec {
             .validate_in_block(&format!("{field}.mixer"), hidden_size, self.mixer_norm)?;
         self.feed_forward
             .validate_in_block(&format!("{field}.feed_forward"), hidden_size)
+    }
+
+    /// Validates that the matrices that no shared configuration bounds can be formed.
+    fn validate_sizes(&self, field: &str, hidden_size: usize) -> Result<()> {
+        self.mixer
+            .validate_sizes(&format!("{field}.mixer"), hidden_size)?;
+        self.feed_forward
+            .validate_sizes(&format!("{field}.feed_forward"), hidden_size)
     }
 }
 
@@ -1792,11 +1828,17 @@ pub struct DecoderSpec {
 impl DecoderSpec {
     /// Validates global dimensions, the readout multipliers, and every layer specification.
     ///
-    /// The embedding table is checked last. Like every projection of the
-    /// layers, it must have no more elements than `usize` counts; Burn creates
-    /// parameters lazily, so the count would otherwise overflow only when the
-    /// table is first read.
+    /// Once every rule holds, the matrices of the layers and then the embedding
+    /// table are checked to have no more elements than `usize` counts. Burn
+    /// creates parameters lazily, so the count would otherwise overflow only
+    /// when a parameter is first read.
     pub fn validate(&self) -> Result<()> {
+        self.validate_rules()?;
+        self.validate_sizes()
+    }
+
+    /// Validates everything but the sizes of [`Self::validate_sizes`].
+    fn validate_rules(&self) -> Result<()> {
         let failure = match stack_dimensions(
             self.vocabulary_size,
             self.hidden_size,
@@ -1825,18 +1867,26 @@ impl DecoderSpec {
             }
         }
         for (index, layer) in self.layers.iter().enumerate() {
-            layer.validate_at(&format!("layers[{index}]"), self.hidden_size)?;
-        }
-        if !matrix_fits(self.vocabulary_size, self.hidden_size) {
-            return Err(Error::configuration(
-                "vocabulary_size",
-                format!(
-                    "the embedding matrix of {} rows and {} columns has more elements than usize counts",
-                    self.vocabulary_size, self.hidden_size
-                ),
-            ));
+            layer.validate_rules(&format!("layers[{index}]"), self.hidden_size)?;
         }
         Ok(())
+    }
+
+    /// Validates that the matrices that no shared configuration bounds can be formed.
+    fn validate_sizes(&self) -> Result<()> {
+        for (index, layer) in self.layers.iter().enumerate() {
+            layer.validate_sizes(&format!("layers[{index}]"), self.hidden_size)?;
+        }
+        if matrix_fits(self.vocabulary_size, self.hidden_size) {
+            return Ok(());
+        }
+        Err(Error::configuration(
+            "vocabulary_size",
+            format!(
+                "the embedding matrix of {} rows and {} columns has more elements than usize counts",
+                self.vocabulary_size, self.hidden_size
+            ),
+        ))
     }
 }
 
@@ -1868,9 +1918,12 @@ impl Seq2SeqSpec {
     ///
     /// The encoder stack has no vocabulary readout, so an encoder
     /// `final_logit_softcap` would be ignored and is rejected.
+    ///
+    /// As in [`DecoderSpec::validate`], a matrix that is too large is reported
+    /// only when every rule of both stacks and of the pair holds.
     pub fn validate(&self) -> Result<()> {
-        self.encoder.validate()?;
-        self.decoder.validate()?;
+        self.encoder.validate_rules()?;
+        self.decoder.validate_rules()?;
         let fault = stack_pair_fault(
             self.encoder.final_logit_softcap.is_some(),
             self.encoder.hidden_size,
@@ -1895,7 +1948,9 @@ impl Seq2SeqSpec {
             "cross_attention",
             "cross_attention_options",
             self.decoder.hidden_size,
-        )
+        )?;
+        self.encoder.validate_sizes()?;
+        self.decoder.validate_sizes()
     }
 
     /// The cross-attention branch shared by every decoder block.

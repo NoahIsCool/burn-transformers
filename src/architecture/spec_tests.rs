@@ -822,6 +822,99 @@ fn unrepresentable_bias_tables_are_rejected_at_their_buckets() {
     }
 }
 
+/// A matrix that is too large is reported only when every rule of the specification holds.
+///
+/// The size checks are newer than the rules, so a specification that violates a
+/// rule anywhere keeps the error that it always had.
+#[test]
+fn violated_rules_are_reported_before_unrepresentable_matrices() {
+    // One mixer, one feed-forward branch, and the embedding table are too large.
+    let mut oversized = decoder();
+    oversized.vocabulary_size = usize::MAX / 32 + 1;
+    oversized.layers.push(dense_layer());
+    let MixerSpec::Attention(attention) = &mut oversized.layers[0].mixer else {
+        unreachable!("fixture uses attention")
+    };
+    attention.position = PositionEncodingSpec::T5RelativeBias {
+        buckets: usize::MAX / 4 + 1,
+        max_distance: usize::MAX,
+        bidirectional: false,
+    };
+    oversized.layers[1].feed_forward = FeedForwardSpec::Dense(DenseFeedForwardSpec {
+        intermediate_size: usize::MAX / 32 + 1,
+        activation: Activation::Silu,
+        bias: false,
+    });
+
+    // A later field of the same layer, also in a layer that is validated alone.
+    let mut later_field = oversized.clone();
+    later_field.layers[0].feed_forward = FeedForwardSpec::ClampedSwiGlu(ClampedSwiGluSpec {
+        intermediate_size: 64,
+        bias: false,
+        limit: f64::NAN,
+        alpha: 1.0,
+        up_offset: 0.0,
+    });
+    assert_configuration_field(later_field.validate(), "layers[0].feed_forward.glu");
+    assert_configuration_field(
+        later_field.layers[0].validate(0),
+        "layers[0].feed_forward.glu",
+    );
+    // A later layer.
+    let mut later_layer = oversized.clone();
+    later_layer.layers[1].mixer_norm = NormalizationSpec::Rms {
+        epsilon: 0.0,
+        zero_centered: false,
+    };
+    assert_configuration_field(later_layer.validate(), "layers[1].mixer_norm.epsilon");
+
+    // The other stack of a pair, the pair itself, and its cross-attention.
+    let pair = |encoder: &DecoderSpec, decoder: &DecoderSpec, heads| Seq2SeqSpec {
+        encoder: encoder.clone(),
+        decoder: decoder.clone(),
+        cross_attention_heads: heads,
+        cross_attention_head_dim: 8,
+        cross_attention_options: AttentionOptions::default(),
+    };
+    let sound = decoder();
+    assert_configuration_field(
+        pair(&oversized, &later_layer, 4).validate(),
+        "layers[1].mixer_norm.epsilon",
+    );
+    let mut capped = oversized.clone();
+    capped.final_logit_softcap = Some(30.0);
+    assert_configuration_field(
+        pair(&capped, &sound, 4).validate(),
+        "encoder.final_logit_softcap",
+    );
+    assert_configuration_field(pair(&oversized, &sound, 0).validate(), "cross_attention");
+
+    // Without a violated rule the sizes follow: encoder, decoder, and in each
+    // stack the layers before the embedding table.
+    let mut table = sound.clone();
+    table.vocabulary_size = oversized.vocabulary_size;
+    for (refused, field) in [
+        (pair(&table, &oversized, 4), "vocabulary_size"),
+        (pair(&sound, &table, 4), "vocabulary_size"),
+        (
+            pair(&oversized, &table, 4),
+            "layers[0].mixer.position.buckets",
+        ),
+    ] {
+        assert_configuration_field(refused.validate(), field);
+    }
+    assert_configuration_field(oversized.validate(), "layers[0].mixer.position.buckets");
+    oversized.layers[0] = dense_layer();
+    assert_configuration_field(
+        oversized.validate(),
+        "layers[1].feed_forward.intermediate_size",
+    );
+    oversized.layers[1] = dense_layer();
+    assert_configuration_field(oversized.validate(), "vocabulary_size");
+    oversized.vocabulary_size = sound.vocabulary_size;
+    oversized.validate().unwrap();
+}
+
 /// YaRN's logarithmic correction needs `theta > 1`, which plain RoPE does not.
 #[test]
 fn yarn_requires_a_base_above_one() {
