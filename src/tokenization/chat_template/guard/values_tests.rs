@@ -284,6 +284,23 @@ fn checks_stand_where_values_are_stored_or_descended_into() {
             "{% set z = x|__bounded_operand %}",
             "{% set z = x|__bounded_operand %}",
         ),
+        // What is built from a checked value, or needs the stricter check, gets its own.
+        (
+            "{% set z = x|__bounded_nesting or [x] %}",
+            "{% set z = (x|__bounded_nesting or [x])|__bounded_nesting %}",
+        ),
+        (
+            "{% set z = (x|__bounded_nesting).items() %}",
+            "{% set z = (x|__bounded_nesting).items()|__bounded_nesting %}",
+        ),
+        (
+            "{{ x|__bounded_nesting|string }}",
+            "{{ x|__bounded_nesting|__bounded_operand|string }}",
+        ),
+        (
+            "{{ x|__bounded_nesting == x }}",
+            "{{ x|__bounded_nesting == x|__bounded_operand }}",
+        ),
         // Splats are charged after the check.
         (
             "{{ f(*x) }}",

@@ -18,7 +18,7 @@ fn problem(template: &str) -> Problem {
 
 /// Renders `template` and returns the result, after the harness checks pass.
 fn render(problem: &Problem) -> transformers::Result<String> {
-    check(problem);
+    check_on_small_stack(problem);
     let directory = write_fixture(problem);
     LocalTokenizer::from_directory(directory.path())
         .expect("fixture loads")
@@ -288,6 +288,8 @@ fn committed_seeds_pass() {
         &include_bytes!("../seeds/chat_templates/conventional")[..],
         &include_bytes!("../seeds/chat_templates/tool-template")[..],
         &include_bytes!("../seeds/chat_templates/raw-bytes")[..],
+        &include_bytes!("../seeds/chat_templates/nested-syntax")[..],
+        &include_bytes!("../seeds/chat_templates/nested-values")[..],
     ] {
         exercise(seed);
     }
@@ -311,6 +313,84 @@ fn render_unchecked(template: &str) -> (transformers::Result<String>, Duration) 
     let started = Instant::now();
     let rendered = tokenizer.render_chat(&problem.messages, &problem.options);
     (rendered, started.elapsed())
+}
+
+/// CHAT-8 (fixed): a small template overflowed the native stack and killed the process.
+///
+/// MiniJinja's parser guards some recursions with a counter that allows more
+/// levels than a 2 MiB stack holds in an unoptimized build, and others
+/// (keyword arguments, `elif`, assignment targets, dropping long chains) not
+/// at all; values nested in a loop overflowed it when they were printed,
+/// compared, or dropped. Every depth now ends in a text or an ordinary error.
+#[test]
+fn nested_constructs_never_overflow_the_stack() {
+    for (index, nesting) in NESTINGS.iter().enumerate() {
+        for depth in [0, 1, 8, 30, 45, 200, 450, 2047] {
+            for closed in [true, false] {
+                let template = nesting.write(depth, closed);
+                check_on_small_stack(&problem(&template));
+            }
+        }
+        // The deepest one is refused, except slices: a slice of a slice is one view.
+        let rendered = render(&problem(&nesting.write(2047, true)));
+        if nesting.open.contains("x[0:]") {
+            assert_eq!(rendered.expect("slices stay flat"), "[1]");
+        } else {
+            let error = rendered.expect_err("the deepest form").to_string();
+            assert!(error.contains("nest"), "form {index}: {error}");
+        }
+    }
+}
+
+/// The nested values of the fragment table are refused or stay flat, alone and combined.
+#[test]
+fn nested_value_fragments_never_overflow_the_stack() {
+    let start = "{% set ns = namespace(l=[1]) %}";
+    let growth = FRAGMENTS
+        .iter()
+        .filter(|fragment| fragment.contains("range(5000)"))
+        .collect::<Vec<_>>();
+    assert_eq!(growth.len(), 6);
+    let uses = FRAGMENTS
+        .iter()
+        .filter(|fragment| fragment.contains("ns.l"))
+        .collect::<Vec<_>>();
+    for first in &growth {
+        check_on_small_stack(&problem(&format!("{start}{first}{{{{ ns.l | string }}}}")));
+        for second in &uses {
+            check_on_small_stack(&problem(&format!("{start}{first}{second}")));
+        }
+    }
+}
+
+/// CHAT-12 and CHAT-13 (fixed): MiniJinja panicked, which only a build that unwinds survives.
+///
+/// Its lexer could not report a mistake after 65,535 characters in a line,
+/// `''[::-1]` read past the end of the text, and `range` overflowed for
+/// extreme numbers.
+#[test]
+fn engine_panics_never_happen() {
+    let line = "x".repeat(65_535);
+    for mistake in [
+        "{{ $ }}",
+        "{{ 1_ }}",
+        "{{ 'a }}",
+        "{{ a",
+        "{# a",
+        "{% raw %}",
+    ] {
+        let error = render(&problem(&format!("{line}{mistake}")))
+            .expect_err(mistake)
+            .to_string();
+        assert!(error.contains("cannot be bounded"), "{mistake}: {error}");
+    }
+    let extremes = "{{ range(0, -9223372036854775807, -9223372036854775807) | list }}";
+    for (template, text) in [
+        ("[{{ ''[::-1] }}{{ 'ab'[0:1:-1] }}]", "[]"),
+        (extremes, "[0]"),
+    ] {
+        assert_eq!(render(&problem(template)).expect(template), text);
+    }
 }
 
 /// CHAT-1 (fixed): string repetition by a huge count panicked inside the renderer.
