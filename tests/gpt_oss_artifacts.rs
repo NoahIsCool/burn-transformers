@@ -204,8 +204,8 @@
 //! inputs to TF32 (10-bit mantissas), which no measured default covers. Such
 //! an F32 run against an F32 bundle requires `TRANSFORMERS_GPT_OSS_TOLERANCE`
 //! and `TRANSFORMERS_GPT_OSS_MEAN_TOLERANCE`, holds its self-consistency to
-//! the former, and qualifies TF32 execution, not F32 numerics. No CUDA run
-//! has been recorded yet.
+//! the former, and qualifies TF32 execution, not F32 numerics. The recorded
+//! runs are in the CUDA campaign section of `RELEASE_GATES.md`.
 
 #![cfg(feature = "flex")]
 
