@@ -16,6 +16,21 @@
 //!   cannot go out of bounds or silently select the wrong elements. In an
 //!   accepted selection each requested range is the only one naming its
 //!   dimension (`lemma_well_formed_slice_is_selected`).
+//! - `src/intervention/window.rs`: selections over a sequence that several
+//!   passes process. `window_part` is exactly the part of a selection that one
+//!   pass holds, `is_due` never skips a pass that holds a selected token whose
+//!   selected keys a causal attention could read, and `is_plannable` and
+//!   `joined_columns` decide exactly which selections a sequence can reach and
+//!   has reached. `join_steps` accepts exactly nonempty, increasing, disjoint
+//!   parts, tiles the capture with them from left to right, and leaves a gap
+//!   exactly where no part has a column (`lemma_gap_holds_no_part`).
+//!   `split_axis` keeps the element count and the row-major order
+//!   (`lemma_split_keeps_elements`, `lemma_split_keeps_order`). `RowColumns`
+//!   lists the source column of every cached token: strictly increasing when
+//!   passes follow one another (`lemma_slots_extend_in_order`,
+//!   `lemma_dense_pass_extends_in_order`), with an exact flag for rows whose
+//!   positions differ from their columns, and `column_table` lays those lists
+//!   out row by row.
 //! - `src/experiment/bounds.rs`: positional extents (`extent_after`,
 //!   `max + 1` without overflow), position/label range checks
 //!   (`range_within`), the exact classification of a position readback
@@ -61,6 +76,9 @@
 
 #[path = "../src/intervention/selection.rs"]
 pub mod selection;
+
+#[path = "../src/intervention/window.rs"]
+pub mod window;
 
 #[path = "../src/experiment/bounds.rs"]
 pub mod bounds;

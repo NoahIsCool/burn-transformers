@@ -39,8 +39,8 @@ with default features and 3,920 with `std,flex,tokenizers,chat-templates,autodif
 (all targets, 0 failures), 14 doctests including the guides' Rust snippets,
 feature-minimal builds, the Rust 1.92 check, warning-denied public and
 private rustdoc, the documentation audit (0 gaps in 22,780 authored items),
-the fuzz harness tests, 441 Python tooling tests, and all 25 Verus harnesses
-(2,035 verified, 0 errors).
+the fuzz harness tests, 441 Python tooling tests, and every Verus harness of
+that revision.
 
 Coverage was measured on that source with `cargo +nightly llvm-cov --branch`
 over the library and integration tests (`std,flex,tokenizers,chat-templates,autodiff`),
@@ -227,8 +227,8 @@ PROPTEST_CASES=20000 cargo test --locked --release \
 
 **Verus.** Every harness must verify with the pinned release, and each
 harness's verified count must equal the one recorded in the
-[harness table](verus/README.md#harnesses): 25 harnesses, 2,035 verified,
-0 errors at `889a7ea`. The gate checks the prover version, runs every harness
+[harness table](verus/README.md#harnesses): 25 harnesses, 2,085 verified,
+0 errors. The gate checks the prover version, runs every harness
 with `--no-cheating`, compares the counts, and writes `verus.json` with the
 per-harness counts and the SHA-256 of every harness and included source:
 
