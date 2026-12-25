@@ -491,7 +491,7 @@ artifact. `gguf_imports` is slow because it computes logits with every damaged
 model that still loads. Its longest inputs had 33 bytes, which describe two or
 three pieces of damage; three are the most that the harness puts into one file.
 
-After the last changes to the import, both were repeated with the same command,
+After more changes to the import, both were repeated with the same command,
 host, and tools on the exact files of commit `ea2c7f62c0f6` in the same four
 folders:
 
@@ -501,3 +501,16 @@ folders:
 | `gguf_imports` | 901 | 111,596 | 123 | 32340 | 76970 | 1901 | 604 MiB |
 
 Both again exited with status 0 and wrote no artifact.
+
+Later the import learned to name the settings that it assumes and to account for
+every entry of a file. On 2026-12-25 both campaigns ran once more with the same
+command, host, tools, and lockfile, on the exact files of commit `075ae45819e5`
+in the same four folders. The host was busier (load average about 65), so the
+rates are lower:
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `gguf_headers` | 301 | 3,540,143 | 11,761 | 1702 | 5344 | 908 | 349 MiB |
+| `gguf_imports` | 901 | 74,760 | 82 | 32517 | 74808 | 1724 | 553 MiB |
+
+Both exited with status 0 and wrote no artifact.
