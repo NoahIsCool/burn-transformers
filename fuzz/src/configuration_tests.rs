@@ -53,6 +53,15 @@ const FAMILY_SEEDS: &[(&str, &str, &[&str])] = &[
         "deepseek_v2",
         &["num_hidden_layers", "n_routed_experts"],
     ),
+    (
+        "deepseek-v3.json",
+        "deepseek_v2",
+        &[
+            "num_hidden_layers",
+            "num_nextn_predict_layers",
+            "n_routed_experts",
+        ],
+    ),
     ("muse-glimmer.json", "muse_glimmer", &["num_hidden_layers"]),
     ("nemotron-h.json", "nemotron_h", &["num_hidden_layers"]),
     (

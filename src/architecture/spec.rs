@@ -365,7 +365,7 @@ impl PositionEncodingSpec {
     /// Returns `None` for non-rotary encodings. Every scaling variant passes
     /// through its shared runtime constructor with the same defaults and bounds
     /// as checkpoint configs (for YaRN: factor at least one,
-    /// `0 < beta_slow < beta_fast`, `theta > 1`).
+    /// `0 < beta_slow <= beta_fast`, `theta > 1`).
     pub fn rope_config(&self, head_dim: usize) -> Result<Option<RopeConfig>> {
         self.rope_config_at(head_dim, "position")
     }
@@ -864,17 +864,24 @@ pub struct MlaSpec {
     /// Which keys each query may see; sliding windows require a causal stack.
     #[serde(default)]
     pub connectivity: AttentionConnectivity,
+    /// Epsilon of the RMS norms of the compressed key/value and query latents.
+    ///
+    /// `None` takes the epsilon of the block's mixer normalization. DeepSeek's
+    /// models need `Some(1e-6)`: their code fixes this value, whatever the
+    /// configuration states for the norms of the blocks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latent_norm_epsilon: Option<f64>,
 }
 
 impl MlaSpec {
     /// The shared latent-attention configuration this spec describes at `hidden_size`.
     ///
-    /// `latent_norm_epsilon` stabilizes the compressed KV (and query) RMS norms;
-    /// the modular models take it from the block's mixer normalization.
+    /// `norm_epsilon` is that of the block's mixer normalization. The RMS norms
+    /// of the latents use it unless [`Self::latent_norm_epsilon`] states another.
     pub(crate) fn latent_config(
         &self,
         hidden_size: usize,
-        latent_norm_epsilon: f64,
+        norm_epsilon: f64,
     ) -> MultiLatentAttentionConfig {
         let mut config = MultiLatentAttentionConfig::new(
             hidden_size,
@@ -885,7 +892,7 @@ impl MlaSpec {
             self.key_value_lora_rank,
             self.query_lora_rank,
         );
-        config.rms_norm_epsilon = latent_norm_epsilon;
+        config.rms_norm_epsilon = self.latent_norm_epsilon.unwrap_or(norm_epsilon);
         // Validation rejects an overflowing sum first; saturation keeps this
         // builder total for unvalidated specs.
         let qk_head_dim = mla_qk_head_dim(self.content_head_dim, self.rotary_head_dim);
@@ -926,6 +933,14 @@ impl MlaSpec {
         self.connectivity.validate().map_err(|error| {
             Error::configuration(format!("{field}.connectivity"), reason_of(error))
         })?;
+        if let Some(epsilon) = self.latent_norm_epsilon
+            && (!epsilon.is_finite() || epsilon <= 0.0)
+        {
+            return Err(Error::configuration(
+                format!("{field}.latent_norm_epsilon"),
+                "must be finite and greater than zero",
+            ));
+        }
         self.latent_config(hidden_size, norm.epsilon())
             .validate()
             .map_err(|error| nested(field, error))?;

@@ -52,6 +52,44 @@ fn parses_deepseek_v2_mla_and_yarn() {
     assert!(config.is_moe_layer(1));
 }
 
+/// The published files of DeepSeek-V3 and Moonlight keep every setting that tells them apart.
+///
+/// Both leave keys out that V2 and V3 would fill differently, for example the
+/// token padding, so the V3 preset has to supply them.
+#[test]
+fn parses_deepseek_v3_and_moonlight() {
+    let v3 = DeepseekV2Config::from_json_str(include_str!("fixtures/deepseek_v3.json")).unwrap();
+    assert_eq!(v3.model_type, "deepseek_v3");
+    assert_eq!((v3.num_hidden_layers, v3.num_nextn_predict_layers), (61, 1));
+    assert_eq!((v3.n_routed_experts, v3.num_experts_per_tok), (256, 8));
+    assert_eq!((v3.n_group, v3.topk_group), (Some(8), Some(4)));
+    assert_eq!(v3.q_lora_rank, Some(1536));
+    assert_eq!(v3.max_position_embeddings, 163_840);
+    assert!(!v3.is_moe_layer(2) && v3.is_moe_layer(3));
+
+    // Besides its preset, the V3 file states only these four settings.
+    let preset = DeepseekV2Config {
+        num_nextn_predict_layers: v3.num_nextn_predict_layers,
+        max_position_embeddings: v3.max_position_embeddings,
+        rope_theta: v3.rope_theta,
+        rope_scaling: v3.rope_scaling.clone(),
+        ..DeepseekV2Config::deepseek_v3()
+    };
+    assert_eq!(v3, preset);
+
+    let moonlight =
+        DeepseekV2Config::from_json_str(include_str!("fixtures/moonlight_16b_a3b.json")).unwrap();
+    assert_eq!(moonlight.q_lora_rank, None);
+    assert_eq!(
+        (moonlight.n_group, moonlight.topk_group),
+        (Some(1), Some(1))
+    );
+    assert_eq!(moonlight.routed_scaling_factor, 2.446);
+    assert_eq!(moonlight.rms_norm_eps, 1e-5);
+    assert_eq!(moonlight.rope_scaling, None);
+    assert_eq!(moonlight.pad_token_id, None);
+}
+
 /// Nested Muse text JSON derives the final full-attention layer with RoPE disabled.
 #[test]
 fn parses_nested_muse_text_and_derives_nope_schedule() {
@@ -147,6 +185,12 @@ fn normalized_schemas_round_trip_without_losing_topology() {
     let deepseek =
         DeepseekV2Config::from_json_str(include_str!("fixtures/deepseek_v2.json")).unwrap();
     assert_normalized_round_trip(&deepseek);
+    for file in [
+        include_str!("fixtures/deepseek_v3.json"),
+        include_str!("fixtures/moonlight_16b_a3b.json"),
+    ] {
+        assert_normalized_round_trip(&DeepseekV2Config::from_json_str(file).unwrap());
+    }
 
     let muse =
         MuseGlimmerTextConfig::from_json_str(include_str!("fixtures/muse_glimmer.json")).unwrap();

@@ -37,8 +37,24 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   truncated gpt-oss-20b; see the
   [model status page](ARCHITECTURE_COMPATIBILITY.md). No new checkpoint is
   advertised as supported.
-- DeepSeek-V2 runs V3-style sigmoid `noaux_tc` routing with a correction bias
-  and V2 group-limited routing. `GptNeoXForCausalLm` is the one GPT-NeoX
+- DeepSeek-V3 and Moonlight (`deepseek_v3`) in the DeepSeek family, with
+  V3's own values for absent configuration keys (`DeepseekV2Config::deepseek_v3`)
+  and its sigmoid `noaux_tc` routing with a correction bias. Draft layers
+  (`num_nextn_predict_layers`) and stored rotary frequencies are skipped by name
+  and listed in the load report. The family follows the class of Transformers.
+  It refuses a setting, with the key at fault, if a file in DeepSeek's published
+  form could state it and DeepSeek's own code would compute something else, or
+  if no reference can run it
+  ([all such settings](ARCHITECTURE_COMPATIBILITY.md#deepseek-v3-settings-that-are-refused)).
+  Files in the form of Transformers, with `rope_parameters` and `rope_type`,
+  are read as Transformers reads them. Validated on tiny Transformers goldens
+  and on the tensor lists of the published models; no published weights have
+  been run. DeepSeek-V3, V3.1, and R1 are published in FP8, which the loader
+  does not read yet.
+- DeepSeek-V2 runs V2's group-limited routing. A `deepseek_v2` file with the
+  sigmoid scores and the `noaux_tc` selection of V3 runs as V3 does, and is held
+  to V3's rules. A stack of either generation may have dense layers only, and
+  then needs no settings of experts. `GptNeoXForCausalLm` is the one GPT-NeoX
   model name.
 - `NemotronHConfig::attention_window` (never serialized) opts Nemotron-H's
   attention into a sliding window for experiments; the pinned graph has none.
@@ -318,11 +334,12 @@ code written against unreleased sources.
   `ChatTemplateOptions`, `SpecialTokens`, `SparseMoeConfig`,
   `GroupedQueryAttentionConfig`, `GatedDeltaNetConfig`, `MlaSpec`,
   `MixtureOfExpertsSpec`, `Seq2SeqSpec`, `DecoderSpec`, `NemotronHConfig`,
-  `RopeParameters`, `QuantizedCheckpointOptions`, and
-  `BurnpackArtifactSummary` gained public fields, so exhaustive literals need
-  them, and `FeedForwardSpec` gained `ClampedMixtureOfExperts`. The Burn
-  records of `DeepseekV2Moe` and of Nemotron-H's dense, Mamba-2, and
-  gated-norm modules are now the shared modules' record types.
+  `DeepseekV2Config`, `RopeParameters`, `QuantizedCheckpointOptions`,
+  `LoadOptions`, `LoadReport`, and `BurnpackArtifactSummary` gained public
+  fields, so exhaustive literals need them, and `FeedForwardSpec` gained
+  `ClampedMixtureOfExperts`. The Burn records of `DeepseekV2Moe` and of
+  Nemotron-H's dense, Mamba-2, and gated-norm modules are now the shared
+  modules' record types.
   `CacheConfigError`, `TransactionError`, `DecodeStateError`,
   `RingPlanError`, `T5BucketError`, `PositionIdError`, and `ConfigLoadError`
   are now `#[non_exhaustive]`, like every other public error enum.
@@ -552,7 +569,18 @@ code written against unreleased sources.
   bounded attention validates its full masks.
 - Sampling thresholds are scaled by the realized probability total, so the
   selected index always has positive mass.
+- A configuration error about a value of the wrong type names the key, for
+  example `` `hidden_size`: invalid type: string "2048", expected usize ``.
+- A checkpoint that fails strict validation is refused with the names of the
+  first missing and unexpected tensors. If a DeepSeek file has layers that its
+  configuration does not count, the error names `num_nextn_predict_layers`, too.
+- Weights stored in FP8 are refused for that reason
+  (`CheckpointError::Fp8Weights`). The published folders of DeepSeek-V3 and R1
+  failed at the declared size of their index.
 - RoPE: YaRN's wide correction ranges follow Transformers' `d - 1` clamp;
+  YaRN accepts equal `beta_fast` and `beta_slow`, as the Kimi K2 models state
+  them, in configurations and in composed models, with the frequencies of
+  Transformers 5.2.0;
   configs carrying both `rope_type` and `type` are accepted when they agree;
   Gemma 3 RoPE mappings saved by Transformers 5.2 load.
 - GPT-NeoX, Qwen3-MoE, DeepSeek-V2, and Muse Glimmer read their RoPE base from
@@ -607,6 +635,18 @@ code written against unreleased sources.
   that was a parse error. A `topk_group` without `n_group` is accepted too.
   Group-limited routing without its groups is now refused; a missing key
   silently became 1, which is plain greedy routing when both are missing.
+- The norms of DeepSeek's latent queries and keys use the fixed epsilon `1e-6`
+  of the reference code instead of `rms_norm_eps`. This changes the logits of a
+  model that states another `rms_norm_eps`: on a tiny model the largest
+  difference from Transformers 5.2.0 fell from `3.6e-5` to `7.2e-7` for `1e-5`,
+  and from `3.9e-3` to `5.4e-7` for `1e-3`. DeepSeek-V2-Lite and DeepSeek-V3
+  state `1e-6`, Moonlight states `1e-5`. `MlaSpec::latent_norm_epsilon` gives a
+  composed block the same choice; without it the latent norms use the epsilon of
+  the block, as before.
+- DeepSeek files may state both names of a key, such as `n_routed_experts` and
+  `num_local_experts`, if they agree. `null` is read as 0 for the numbers of
+  experts and of draft layers. `use_mla: false`, dropout, and an `ep_size` other
+  than 1 are refused when the file is read, with their key.
 - Embedding lookups never see padding sentinels (Llama family, DeepSeek, Muse).
 - MoE routing on CubeCL backends (measured on Metal and the CubeCL CPU
   backend; CUDA returns the same wrong maximum, and ROCm runs the same
