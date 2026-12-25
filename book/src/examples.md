@@ -33,7 +33,7 @@ These take a local model directory ([Working with checkpoints](./checkpoints/ind
 | [logit_lens](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/logit_lens.rs) | [Watch a prediction form](./checkpoints/logit-lens.md) | `--features tokenizers --example logit_lens -- MODEL_DIR` |
 | [activation_patching](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/activation_patching.rs) | [Find where a model keeps a fact](./checkpoints/patching.md) | `--features tokenizers --example activation_patching -- MODEL_DIR` |
 | [steering](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/steering.rs) | [Push generated text in a direction](./checkpoints/steering.md) | `--features tokenizers --example steering -- MODEL_DIR` |
-| [flan_t5_small](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/flan_t5_small.rs) | Translation with beam search | `--features tokenizers --example flan_t5_small -- MODEL_DIR` |
+| [flan_t5_small](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/flan_t5_small.rs) | [Translate with beam search](./checkpoints/index.md#encoder-decoder-models) | `--features tokenizers --example flan_t5_small -- MODEL_DIR` |
 | [qwen35_chat](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/qwen35_chat.rs) | A streaming chat reply from Qwen3.5 on an Apple GPU | `--no-default-features --features std,metal,chat-templates --example qwen35_chat -- MODEL_DIR` |
 
 ## Reproduce a paper

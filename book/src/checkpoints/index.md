@@ -181,7 +181,30 @@ loop from the steering page.
 
 T5 checkpoints load the same way through `AutoSeq2SeqLm`. The
 [flan_t5_small](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/flan_t5_small.rs)
-example translates a sentence with beam search.
+example translates a sentence with beam search. Its model is a download of 310 MB:
+
+```sh
+hf download google/flan-t5-small \
+  config.json generation_config.json model.safetensors tokenizer.json tokenizer_config.json \
+  --revision 0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab --local-dir models/flan-t5-small
+```
+
+```sh
+cargo run --release --locked --features tokenizers --example flan_t5_small -- \
+  models/flan-t5-small "translate English to German: The house is wonderful."
+```
+
+```text
+Das Haus ist schön.
+finish=EndOfSequence { token_id: 1 } score=-0.601139 tokens=6
+```
+
+The score is the mean log-probability of the generated tokens, the end token included.
+
+The files of the original T5, such as `google-t5/t5-small`, also hold a table that no
+code uses, and loading then reports one unexpected tensor.
+[Allow it](../troubleshooting.md#loading) with
+`KeyMatcher::exact("decoder.block.0.layer.1.EncDecAttention.relative_attention_bias.weight")`.
 
 Such a model reads two sequences: the source, and the target written so far. Its
 decoder reads the source through cross-attention, which has activation points of its
