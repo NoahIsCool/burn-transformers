@@ -18,8 +18,11 @@
 //! reads exactly the requested columns in the requested order. The masked case
 //! rests on `lemma_first_maximum_is_last_valid`: the first maximum of the
 //! device scores is the row's last valid column, and column `0` of a row
-//! without a valid token. That the backend's `argmax` returns the first of
-//! equal maxima is covered by the tests of [`super`].
+//! without a valid token. The proof takes for granted that the backend's
+//! `argmax` returns a greatest score and, among equal ones, the first. The
+//! second part matters only for a row without a valid token: any other row has
+//! a single greatest score (`lemma_greatest_score_is_unique`). The tests of
+//! [`super`] check both kinds of row on Burn's Flex backend.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -96,6 +99,38 @@ pub open spec fn is_last_valid_or_first(valid: Seq<bool>, column: int) -> bool {
     }
 }
 
+/// A row with a valid token has one greatest score, that of its last valid column.
+///
+/// Valid columns score their own index, so no two of them tie. Which of
+/// several equal maxima a backend returns is therefore irrelevant here.
+pub proof fn lemma_greatest_score_is_unique(valid: Seq<bool>, column: int)
+    requires
+        exists|c: int| 0 <= c < valid.len() && #[trigger] valid[c],
+        0 <= column < valid.len(),
+    ensures
+        (forall|c: int| 0 <= c < valid.len()
+            ==> #[trigger] column_score(valid, c) <= column_score(valid, column))
+            == is_last_valid_or_first(valid, column),
+{
+    let some = choose|c: int| 0 <= c < valid.len() && #[trigger] valid[c];
+    assert(column_score(valid, some) == some);
+    if forall|c: int| 0 <= c < valid.len()
+        ==> #[trigger] column_score(valid, c) <= column_score(valid, column) {
+        assert(valid[column]);
+        assert forall|c: int| column < c < valid.len() implies !#[trigger] valid[c] by {
+            assert(column_score(valid, c) <= column_score(valid, column));
+        }
+    }
+    if is_last_valid_or_first(valid, column) {
+        assert forall|c: int| 0 <= c < valid.len() implies #[trigger] column_score(valid, c)
+            <= column_score(valid, column) by {
+            if c > column {
+                assert(!valid[c]);
+            }
+        }
+    }
+}
+
 /// Scoring padding `-1` makes the first maximum the row's last valid column.
 pub proof fn lemma_first_maximum_is_last_valid(valid: Seq<bool>, column: int)
     requires
@@ -104,21 +139,8 @@ pub proof fn lemma_first_maximum_is_last_valid(valid: Seq<bool>, column: int)
         is_first_maximum(valid, column) == is_last_valid_or_first(valid, column),
 {
     if exists|c: int| 0 <= c < valid.len() && #[trigger] valid[c] {
-        let some = choose|c: int| 0 <= c < valid.len() && #[trigger] valid[c];
-        assert(column_score(valid, some) == some);
-        if is_first_maximum(valid, column) {
-            assert(valid[column]);
-            assert forall|c: int| column < c < valid.len() implies !#[trigger] valid[c] by {
-                assert(column_score(valid, c) <= column_score(valid, column));
-            }
-        }
-        if is_last_valid_or_first(valid, column) {
-            assert forall|c: int| 0 <= c < valid.len() implies #[trigger] column_score(valid, c)
-                <= column_score(valid, column) by {
-                if c > column {
-                    assert(!valid[c]);
-                }
-            }
+        if 0 <= column < valid.len() {
+            lemma_greatest_score_is_unique(valid, column);
         }
     } else {
         assert forall|c: int| 0 <= c < valid.len() implies #[trigger] column_score(valid, c) == -1 by {

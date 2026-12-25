@@ -58,6 +58,18 @@ fn masked_last_selection_skips_padding() {
     );
 }
 
+/// Equal scores select the first column, so a row without a valid token reads column zero.
+#[test]
+fn rows_without_a_valid_token_select_the_first_column() {
+    let states = hidden(3, 4);
+    let padding = mask([[false; 4], [false, true, true, false], [false; 4]]);
+    let selected = select_hidden(states.clone(), Some(&padding), &LogitsSelection::Last).unwrap();
+    assert_eq!(
+        floats(selected),
+        floats(reference_rows(&states, &[0, 2, 0]))
+    );
+}
+
 /// Explicit positions keep caller order and may repeat a column.
 #[test]
 fn explicit_positions_preserve_order() {
