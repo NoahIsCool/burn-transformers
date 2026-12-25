@@ -1331,6 +1331,9 @@ struct ChunkOperands<B: Backend> {
 impl<B: Backend> ChunkOperands<B> {
     /// Rearranges prepared token-major operands into chunk-major blocks of width `chunk_size`.
     ///
+    /// A block reads with the queries as they are, so [`PreparedDeltaRule::scale_query`] comes
+    /// first.
+    ///
     /// The verified [`chunk_plan`] fixes `C`, the chunk count, and the padded
     /// length; prepared operands are non-empty and `chunk_size` is validated
     /// non-zero, which are its preconditions.
@@ -1339,7 +1342,7 @@ impl<B: Backend> ChunkOperands<B> {
         let plan = chunk_plan(sequence, chunk_size);
         let arrange = |tensor: Tensor<B, 4>| chunk_major(tensor, 0.0, plan);
         Self {
-            query: arrange(prepared.scaled_query()),
+            query: arrange(prepared.query.clone()),
             key: arrange(prepared.key.clone()),
             value: arrange(prepared.value.clone()),
             beta: arrange(trailing_unit_axis(prepared.beta.clone())),
@@ -1685,7 +1688,8 @@ fn unit_lower_inverse<B: Backend>(strict_lower: Tensor<B, 5>) -> Tensor<B, 5> {
 /// transposes: the recurrence slices one token at a time, and the chunked
 /// path rearranges everything once into chunk-major blocks.
 struct PreparedDeltaRule<B: Backend> {
-    /// L2-normalized queries `[batch, sequence, heads, key_width]`.
+    /// L2-normalized queries `[batch, sequence, heads, key_width]`, which
+    /// [`Self::scale_query`] divides for the reads.
     query: Tensor<B, 4>,
     /// Normalized keys with the same token-major layout as queries.
     key: Tensor<B, 4>,
@@ -1809,10 +1813,14 @@ impl<B: Backend> PreparedDeltaRule<B> {
         Ok(self)
     }
 
-    /// Returns the queries as a read uses them, `q_t / sqrt(d_k)`.
-    fn scaled_query(&self) -> Tensor<B, 4> {
+    /// Divides the queries by `sqrt(d_k)`, as the reads use them.
+    ///
+    /// Hooks see unit vectors, so this follows [`Self::show`]. It writes into the memory of the
+    /// queries unless a capture holds them.
+    fn scale_query(mut self) -> Self {
         let key_width = self.query.dims()[3];
-        self.query.clone() / (key_width as f64).sqrt()
+        self.query = self.query / (key_width as f64).sqrt();
+        self
     }
 
     /// Returns the incoming FP32 state, or zeros `[batch, heads, key_width, value_width]`.
@@ -1831,13 +1839,14 @@ impl<B: Backend> PreparedDeltaRule<B> {
     ///
     /// Returns token-major values `[batch, sequence, heads, value_width]` in the
     /// input dtype and the final FP32 state.
-    fn chunked(&self, chunk_size: usize) -> (Tensor<B, 4>, Tensor<B, 4>) {
-        let [batch, sequence, heads, _] = self.query.dims();
-        let value_width = self.value.dims()[3];
-        let operands = ChunkOperands::new(self, chunk_size);
+    fn chunked(self, chunk_size: usize) -> (Tensor<B, 4>, Tensor<B, 4>) {
+        let rule = self.scale_query();
+        let [batch, sequence, heads, _] = rule.query.dims();
+        let value_width = rule.value.dims()[3];
+        let operands = ChunkOperands::new(&rule, chunk_size);
         // The scan keeps a leading unit chunk axis so every product stays rank 5
         // and no per-chunk reshape (a copy for offset views) is needed.
-        let mut state = self.initial_state_or_zeros().unsqueeze_dim::<5>(0);
+        let mut state = rule.initial_state_or_zeros().unsqueeze_dim::<5>(0);
         let ranges = block_chunk_ranges(operands.chunks, CHUNKS_PER_BLOCK);
         let mut outputs = Vec::with_capacity(operands.chunks);
         for chunks in ranges {
@@ -1850,7 +1859,7 @@ impl<B: Backend> PreparedDeltaRule<B> {
             .permute([1, 0, 3, 2, 4])
             .reshape([batch, padded, heads, value_width])
             .narrow(1, 0, sequence)
-            .cast(self.output_dtype);
+            .cast(rule.output_dtype);
         (
             values,
             state.reshape([batch, heads, key_width, value_width]),
@@ -1862,9 +1871,10 @@ impl<B: Backend> PreparedDeltaRule<B> {
     /// Returns token-major values `[batch, sequence, heads, value_width]` in
     /// the input dtype, the final FP32 state, and, when `keep_states` is set,
     /// the `[batch, heads, key_width, value_width]` state after every token.
-    fn recurrence(&self, keep_states: bool) -> (Tensor<B, 4>, Tensor<B, 4>, Vec<Tensor<B, 4>>) {
-        let sequence = self.query.dims()[1];
-        let mut state = self.initial_state_or_zeros();
+    fn recurrence(self, keep_states: bool) -> (Tensor<B, 4>, Tensor<B, 4>, Vec<Tensor<B, 4>>) {
+        let rule = self.scale_query();
+        let sequence = rule.query.dims()[1];
+        let mut state = rule.initial_state_or_zeros();
         let mut outputs = Vec::with_capacity(sequence);
         let mut states = Vec::with_capacity(if keep_states { sequence } else { 0 });
         // One token as `[batch, heads, 1, width]`: a view of token-major storage.
@@ -1873,13 +1883,12 @@ impl<B: Backend> PreparedDeltaRule<B> {
         };
         // The per-head scalars as `[batch, sequence, heads, 1]`, so that
         // `token` yields one token's `[batch, heads, 1, 1]` factors.
-        let beta = trailing_unit_axis(self.beta.clone());
-        let decay = self.decay.clone().map(|decay, _| trailing_unit_axis(decay));
-        let query = self.scaled_query();
+        let beta = trailing_unit_axis(rule.beta.clone());
+        let decay = rule.decay.clone().map(|decay, _| trailing_unit_axis(decay));
         for index in 0..sequence {
-            let query = token(&query, index);
-            let key = token(&self.key, index);
-            let value = token(&self.value, index);
+            let query = token(&rule.query, index);
+            let key = token(&rule.key, index);
+            let value = token(&rule.value, index);
             let beta = token(&beta, index);
             let decay = decay.clone().map(|decay, _| token(&decay, index)).factor();
 
@@ -1894,7 +1903,7 @@ impl<B: Backend> PreparedDeltaRule<B> {
         }
         let values = Tensor::cat(outputs, 2)
             .swap_dims(1, 2)
-            .cast(self.output_dtype);
+            .cast(rule.output_dtype);
         (values, state, states)
     }
 }

@@ -580,12 +580,14 @@ fn legacy_chunked(
     input: DeltaRuleInput<TestBackend>,
     config: DeltaRuleConfig,
 ) -> (Tensor<TestBackend, 4>, Tensor<TestBackend, 4>) {
-    let prepared = PreparedDeltaRule::new(input, config.qk_l2_epsilon).unwrap();
+    let prepared = PreparedDeltaRule::new(input, config.qk_l2_epsilon)
+        .unwrap()
+        .scale_query();
     // The oracle works head-major: `[batch, heads, sequence, ·]`.
     let head_major = |tensor: &Tensor<TestBackend, 4>| tensor.clone().swap_dims(1, 2);
     let head_scalars = |tensor: &Tensor<TestBackend, 3>| tensor.clone().swap_dims(1, 2);
     let (query_all, key_all, value_all) = (
-        head_major(&prepared.scaled_query()),
+        head_major(&prepared.query),
         head_major(&prepared.key),
         head_major(&prepared.value),
     );
