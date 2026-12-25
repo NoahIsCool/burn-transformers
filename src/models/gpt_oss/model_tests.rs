@@ -10,10 +10,16 @@ use super::test_support::{
     tiny_model,
 };
 use super::*;
+#[cfg(feature = "autodiff")]
+use crate::models::shared::{
+    expert_conformance::assert_expert_gradients_conform, test_support::deterministic_parameters,
+};
 use crate::{
     LogitsSelection,
     architecture::{HookedModel, StagedModel},
     experiment::AttentionPolicy,
+    models::shared::expert_conformance::{assert_experts_conform, padded},
+    moe::host::{HostExpert, HostRouter, HostScoring, SparseLayer},
 };
 
 /// Absolute tolerance between F32 graphs that differ only in operation order.
@@ -412,13 +418,13 @@ fn hooks_capture_and_edit_listed_points() {
     let points = HookedModel::activation_points(&model).unwrap();
     assert_eq!(points.first().unwrap().name, "decoder.embedding");
     assert_eq!(points.last().unwrap().name, "decoder.final_norm");
-    // 1 + 3 · 12 + 1 points: no score/pattern points under fused attention.
-    assert_eq!(points.len(), 2 + 3 * 12);
+    // 1 + 3 · 15 + 1 points: no score/pattern points under fused attention.
+    assert_eq!(points.len(), 2 + 3 * 15);
     let names: Vec<&str> = points.iter().map(|point| point.name.as_str()).collect();
     assert!(names.contains(&"decoder.layers.1.mlp.router_logits"));
     assert!(names.contains(&"decoder.layers.1.mlp.router_weights"));
     let eager = tiny_model(19).with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
-    assert_eq!(eager.activation_points().len(), 2 + 3 * 14);
+    assert_eq!(eager.activation_points().len(), 2 + 3 * 17);
 
     // Captured router logits equal the diagnostics of an unhooked pass.
     let mut hooks = Hooks::new();
@@ -488,6 +494,50 @@ fn hooks_capture_and_edit_listed_points() {
             .forward_with_hooks(input(ints(TOKENS), None, None), &refuse, &mut Hooks::new())
             .is_err()
     );
+}
+
+/// Describes the sparse layers to the host oracle: a softmax over the chosen experts, which
+/// evaluate the clamped unit.
+fn sparse_layers<B: Backend>(model: &GptOssForCausalLm<B>) -> Vec<SparseLayer> {
+    let layers = model.model.layers.iter().enumerate();
+    let experts = |mlp: &GptOssSparseMlp<B>| {
+        let experts = mlp.experts.iter();
+        experts
+            .map(|expert| HostExpert::gated(expert, Some(&mlp.glu)))
+            .collect()
+    };
+    layers
+        .map(|(index, layer)| SparseLayer {
+            layer: Layer::decoder(index),
+            router: HostRouter {
+                scoring: HostScoring::SoftmaxOfChosen,
+                ..HostRouter::softmax(2, false)
+            },
+            experts: experts(&layer.mlp),
+            latent: None,
+            shared: false,
+        })
+        .collect()
+}
+
+/// Every expert point follows its equation, in padded batches and in staged runs.
+#[test]
+fn expert_points_conform() {
+    let model = tiny_model(23);
+    let rows = padded(&[3, 17, 8, 25, 11], &[12, 5, 30, 9]);
+    assert_experts_conform(&model, &sparse_layers(&model), &rows, 1e-5);
+}
+
+/// Gradients at the neurons and outputs of experts are the effect of edits.
+#[cfg(feature = "autodiff")]
+#[test]
+fn expert_gradients_conform() {
+    /// Differentiable CPU backend.
+    type Ad = burn::backend::Autodiff<B>;
+    let model = GptOssForCausalLm::<Ad>::init(tiny_config(), &Default::default()).unwrap();
+    let model = deterministic_parameters(model, 23);
+    let rows = padded(&[3, 17, 8, 25, 11], &[12, 5, 30, 9]);
+    assert_expert_gradients_conform(&model, Layer::decoder(2), &rows);
 }
 
 /// Staged execution reproduces the stateless pass and accepts residual patches.

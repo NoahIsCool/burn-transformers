@@ -244,9 +244,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Configuration`] for a point that this model does not emit
-    /// or that does not hold one state per token, and for a layer whose own points
-    /// are not named after its address.
+    /// Returns [`Error::Configuration`] for a point that this model does not emit,
+    /// that does not hold one state per token, or that is
+    /// [read-only](PointInfo::is_read_only), and for a layer whose own points are
+    /// not named after its address.
     pub fn insert(&mut self, point: Point<3>, layer: L) -> Result<Layer> {
         let point = point.info();
         if !matches!(point.axes.as_slice(), [Axis::Batch, Axis::Token, _]) {
@@ -265,6 +266,12 @@ where
             return Err(Error::configuration(
                 &point.name,
                 "the model emits no such activation; inspect activation_points()",
+            ));
+        }
+        if point.is_read_only() {
+            return Err(Error::configuration(
+                &point.name,
+                "the model derives this activation and never reads it, so a layer after it would have no effect",
             ));
         }
         let stack = if point.name.starts_with("encoder.") {

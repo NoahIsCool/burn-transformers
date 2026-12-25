@@ -22,6 +22,7 @@ use crate::{
     intervention::Hooks,
     models::{
         gemma::{GemmaVariant, model::test_support as gemma},
+        gpt_oss::model::test_support as gpt_oss,
         llama::{
             LlamaForCausalLm, LlamaVariant,
             model::test_support::{B, VOCABULARY, host, input, ints, mask, max_gap, tiny_model},
@@ -873,6 +874,18 @@ fn unknown_places_are_rejected() {
         assert!(missing.contains("offers no such computation"), "{missing}");
     }
     assert!(model.layers().is_empty());
+}
+
+/// A layer after the numbers of the experts could change nothing, so none may be added.
+#[test]
+fn a_layer_cannot_follow_a_read_only_point() {
+    let mut model = ExtendedModel::new(gpt_oss::tiny_model(1));
+    let refused = error(model.insert(Layer::decoder(0).expert_ids(), low_rank(1)));
+    assert!(refused.contains("mlp.expert_ids"), "{refused}");
+    assert!(refused.contains("never reads it"), "{refused}");
+    assert!(model.layers().is_empty());
+    let network = Layer::decoder(0).mlp_output();
+    model.insert(network, low_rank(1)).unwrap();
 }
 
 /// Replacing a computation must not silence a layer that runs inside it.

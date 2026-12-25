@@ -67,7 +67,9 @@ use crate::{
     intervention::{AttentionPoints, Hooks, Layer, PointInfo, Stack},
     moe::{
         RoutedExpertPrecision, RouterConfig, deterministic_top_k, dispatch_routed_experts,
-        experts::GatedExperts, load_balancing_loss, router_logits,
+        experts::GatedExperts,
+        hooks::{MoeHooks, route, sparse_points},
+        load_balancing_loss, router_logits,
     },
     normalization::RmsNorm,
     operations,
@@ -85,7 +87,7 @@ mod decode;
 mod experiment;
 mod sequence;
 #[cfg(test)]
-pub(super) mod test_support;
+pub(crate) mod test_support;
 
 pub use decode::GptOssDecodeState;
 use sequence::SequenceKeys;
@@ -109,6 +111,9 @@ const PARAMETERS: &str = "gpt-oss model parameters";
 pub(super) trait LayerKeys<B: Backend> {
     /// Rotary tables of this call, in the activation dtype.
     fn angles(&self) -> &RotaryAngles<B>;
+
+    /// Which `[batch, token]` columns of this call hold a token, or `None` if all of them do.
+    fn token_mask(&self) -> Option<TokenMask<B>>;
 
     /// Attends the rotated `projection` for block `layer`.
     ///
@@ -177,13 +182,25 @@ impl<B: Backend> GptOssSparseMlp<B> {
         })
     }
 
-    /// Routes and evaluates `[batch, token, d]` states, emitting the router points of `layer`.
+    /// Lists the points of [`Self::forward_with_hooks`] for `layer`, in emission order.
+    ///
+    /// They are the router's scores, the experts that it chooses, and their weights,
+    /// neurons, and weighted outputs (see [`Layer::router_logits`]).
+    #[must_use]
+    pub fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        sparse_points(layer, false)
+    }
+
+    /// Routes and evaluates `[batch, token, d]` states, emitting the expert points of `layer`.
     ///
     /// Returns the `[batch, token, d]` mixture and the raw `[batch, token, E]`
     /// router logits (after any edit at `mlp.router_logits`). Expert outputs
     /// are weighted and accumulated in the activation dtype, in ascending
     /// expert order, as the reference's `index_add_` loop does. With empty
     /// hooks every emission is a no-op.
+    ///
+    /// Every column counts as a token here. [`GptOssForCausalLm`] also tells its blocks
+    /// which columns are padding, so that the experts' points read zero there.
     ///
     /// # Errors
     ///
@@ -195,29 +212,29 @@ impl<B: Backend> GptOssSparseMlp<B> {
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<(Tensor<B, 3>, Tensor<B, 3>)> {
+        self.forward_padded(input, None, layer, hooks)
+    }
+
+    /// [`Self::forward_with_hooks`] for a pass whose `token_mask` marks its tokens.
+    fn forward_padded(
+        &self,
+        input: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
+        layer: Layer,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<(Tensor<B, 3>, Tensor<B, 3>)> {
         let [batch, tokens, hidden] = input.dims();
         let rows = batch * tokens;
         let dtype = input.dtype();
-        let flat = input.clone().reshape([rows, hidden]);
-        let logits = hooks.apply(
-            layer.router_logits(),
-            router_logits(input, &self.router, self.routing.policy.projection)?,
-        )?;
         let experts = self.routing.experts;
-        let decision = self
-            .routing
-            .route(logits.clone().reshape([rows, experts]), None)?;
-        let slots = self.routing.experts_per_token;
-        let weights = hooks
-            .apply(
-                layer.router_weights(),
-                decision.weights.reshape([batch, tokens, slots]),
-            )?
-            .reshape([rows, slots])
-            .cast(dtype);
+        let mut hooks = MoeHooks::new(hooks, layer, [batch, tokens], token_mask)?;
+        let flat = input.clone().reshape([rows, hidden]);
+        let logits = router_logits(input, &self.router, self.routing.policy.projection)?;
+        let logits = logits.reshape([rows, experts]);
+        let (logits, decision) = route(Some(&mut hooks), &self.routing, logits, None)?;
         let dispatch = dispatch_routed_experts(
             flat,
-            weights,
+            decision.weights.cast(dtype),
             decision.experts,
             Some(decision.non_finite_tokens),
             &GatedExperts {
@@ -225,11 +242,11 @@ impl<B: Backend> GptOssSparseMlp<B> {
                 unit: Some(&self.glu),
             },
             RoutedExpertPrecision::uniform(dtype),
-            None,
+            Some(&mut hooks),
         )?;
         Ok((
             dispatch.hidden_state.reshape([batch, tokens, hidden]),
-            logits,
+            logits.reshape([batch, tokens, experts]),
         ))
     }
 }
@@ -300,7 +317,10 @@ impl<B: Backend> GptOssDecoderLayer<B> {
             layer.mlp_input(),
             self.post_attention_layernorm.forward(hidden.clone()),
         )?;
-        let (mlp, router_logits) = self.mlp.forward_with_hooks(input, layer, hooks)?;
+        let token_mask = keys.token_mask();
+        let (mlp, router_logits) =
+            self.mlp
+                .forward_padded(input, token_mask.as_ref(), layer, hooks)?;
         let mlp = hooks.apply(layer.mlp_output(), mlp)?;
         Ok((
             hooks.apply(layer.residual_post(), hidden + mlp)?,
@@ -331,11 +351,9 @@ impl<B: Backend> GptOssDecoderLayer<B> {
             attention.head_context().info(),
             layer.attention_output().info(),
             layer.mlp_input().info(),
-            layer.router_logits().info(),
-            layer.router_weights().info(),
-            layer.mlp_output().info(),
-            layer.residual_post().info(),
         ]);
+        points.extend(self.mlp.activation_points(layer));
+        points.extend([layer.mlp_output().info(), layer.residual_post().info()]);
         points
     }
 }

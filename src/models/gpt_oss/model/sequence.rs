@@ -52,6 +52,8 @@ struct LayerVisibility<B: Backend> {
 pub(super) struct SequenceKeys<B: Backend> {
     /// Rotary tables in the activation dtype.
     angles: RotaryAngles<B>,
+    /// Tokens of the call, unless every column holds one.
+    token_mask: Option<TokenMask<B>>,
     /// Visibility of each decoder layer, indexed by layer.
     layers: Vec<LayerVisibility<B>>,
 }
@@ -108,7 +110,11 @@ impl<B: Backend> SequenceKeys<B> {
             };
             layers.push(visibility);
         }
-        Ok(Self { angles, layers })
+        Ok(Self {
+            angles,
+            token_mask: token_mask.cloned(),
+            layers,
+        })
     }
 }
 
@@ -116,6 +122,11 @@ impl<B: Backend> LayerKeys<B> for SequenceKeys<B> {
     /// Returns the call's rotary tables.
     fn angles(&self) -> &RotaryAngles<B> {
         &self.angles
+    }
+
+    /// Returns the caller's mask.
+    fn token_mask(&self) -> Option<TokenMask<B>> {
+        self.token_mask.clone()
     }
 
     /// Attends over the call's own keys with layer `layer`'s visibility.
