@@ -9,7 +9,7 @@ use super::*;
 const SMALL_STACK: usize = 1024 * 1024;
 
 /// Runs `job` on a thread with [`SMALL_STACK`]; an overflow aborts the test process.
-fn on_small_stack<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
+pub(super) fn on_small_stack<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
         .stack_size(SMALL_STACK)
         .spawn(job)
@@ -974,7 +974,8 @@ fn syntax_expression() -> impl Strategy<Value = String> {
 /// Parses an expression tag body with the guard's grammar, returning the refusal if any.
 fn parse_expression(body: &str) -> Result<(), Refusal> {
     let tokens = lex(body).map_err(Refusal::Syntax)?;
-    Parser::new(body, &tokens)
+    let mut values = Values::new(Vec::new());
+    Parser::new(body, &tokens, &mut values)
         .tag(TagKind::Expression, &mut depth::no_open_blocks())
         .map(drop)
 }
@@ -1035,6 +1036,16 @@ proptest! {
             }
         };
         prop_assert!(environment.template_from_str(&rewritten).is_ok(), "{}", rewritten);
+        // So does the tag with a run-time check at every place that may get one.
+        let everywhere = Values::new(vec![true; 4 * source.len()]);
+        match guard_template(&source, everywhere) {
+            Ok((checked, _)) => {
+                prop_assert!(environment.template_from_str(&checked).is_ok(), "{}", checked);
+            }
+            Err(error) => {
+                prop_assert!(error.reason.contains("variable named `not`"), "{source}: {error}");
+            }
+        }
     }
 }
 

@@ -53,6 +53,13 @@
 //!   brackets, 80 nested statements, 310 `elif` branches, or 426 chained
 //!   operators, or any mixture that weighs as much. Flat lists (literal
 //!   items, call arguments, macro parameters) are not limited.
+//! - **Nested values.** MiniJinja also compares, prints, and drops values by
+//!   native recursion, one level per list or map inside another. Before a
+//!   template runs, the `guard` module finds every place where a loop or macro
+//!   could nest a value once more each time (`{% set x = [x] %}`) and adds a
+//!   check there, which refuses a value nested deeper than 208 levels. A
+//!   template whose values cannot grow like that is compiled without checks.
+//!   The context may nest 136 levels, eight more than `serde_json` parses.
 //! - **Output.** The rendered prompt streams into a buffer of at most
 //!   `1 MiB + 4c` bytes, where `c` is the size of the template context
 //!   (`messages`, `tools`, ...) serialized as JSON; the write that crosses it
@@ -80,22 +87,23 @@
 //!     `startingwith`/`endingwith` tests);
 //!   - the builtins that copy their input (`list`, `sort`, `unique`, `map`,
 //!     `select`, `reject`, `selectattr`, `rejectattr`, `dictsort`, `groupby`,
-//!     `reverse`, `lines`), the `dict()` and `namespace()` functions, and
+//!     `zip`, `reverse`, `lines`), the `dict()` and `namespace()` functions, and
 //!     `strftime_now`, whose format is checked against its largest possible
 //!     expansion before it is formatted.
 //!
 //!   Checks happen before the value is built, except for string slices,
 //!   which the engine builds (at most one input-sized copy) before the
-//!   result is charged. Sequence slices, `split`, `items`, and `zip` are
-//!   lazy views that copy nothing.
+//!   result is charged. Slices of lists, and reversed lists, are views, and
+//!   `split` and `items` compute their items on demand; none of them copies
+//!   anything.
 //! - **Panics.** A panic inside MiniJinja is caught and reported as a
 //!   rendering error; it never unwinds into the caller. MiniJinja's own
 //!   `divisibleby` test panics on an integer divisor of zero, so it is
 //!   replaced by a checked version that reports the error Jinja2 raises.
-//!   Some negative-step slices of empty or short values still panic inside
+//!   Some negative-step slices of empty or short strings still panic inside
 //!   MiniJinja (`''[::-1]`); those become rendering errors, not crashes.
-//! - **Cycles.** Namespaces are MiniJinja's only mutable values, so a
-//!   template can make one reference itself (`{% set ns.me = ns %}`), and the
+//! - **Cycles.** Namespaces are the only values a template can change, so it
+//!   can make one reference itself (`{% set ns.me = ns %}`), and the
 //!   cycle would outlive the render and leak everything it reaches. Every
 //!   namespace a render creates is recorded (and charged to the budget, since
 //!   the record keeps it alive), and its attributes that can hold a
@@ -173,6 +181,8 @@ pub(crate) fn render_template(
     context: &serde_json::Value,
     fixed_time: Option<i64>,
 ) -> Result<String, Error> {
+    // Sizing the context recurses into it as well.
+    sandbox::check_context(context)?;
     let limits = RenderLimits::for_context(context);
     render_template_with(source, context, fixed_time, limits, |_| {})
 }
@@ -215,6 +225,7 @@ fn render_bounded(
     limits: RenderLimits,
     extend: impl FnOnce(&mut Environment<'_>),
 ) -> Result<String, Error> {
+    sandbox::check_context(context)?;
     // Jinja2 rejoins the source's lines with `\n` before lexing; MiniJinja
     // keeps raw `\r\n` and `\r` in text, tags, and literals.
     let source = universal_newlines(source);
@@ -302,10 +313,10 @@ fn rewrite_tags(
 /// the verified [`next_tag`]: every span lies inside the source, starts at or
 /// after the previous one's end, and is delimited by ASCII bytes, so every
 /// slice below is in bounds and on character boundaries.
-fn try_rewrite_tags<E>(
-    source: &str,
-    mut rewrite: impl FnMut(TagKind, usize, &str) -> Result<Option<String>, E>,
-) -> Result<Cow<'_, str>, E> {
+fn try_rewrite_tags<'a, E>(
+    source: &'a str,
+    mut rewrite: impl FnMut(TagKind, usize, &'a str) -> Result<Option<String>, E>,
+) -> Result<Cow<'a, str>, E> {
     let mut rewritten = String::new();
     // Bytes of `source` already copied into `rewritten`; zero until the first change.
     let mut copied = 0;

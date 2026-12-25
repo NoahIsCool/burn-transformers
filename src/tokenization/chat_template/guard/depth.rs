@@ -33,8 +33,27 @@
 //!
 //! `not in` and `is not` build two nodes and count as two links. The limit is
 //! under half of the 2 MiB that Rust gives a spawned thread, so an accepted
-//! template leaves the other half to the caller and to the evaluation of its
-//! values.
+//! template leaves the other half to the caller.
+//!
+//! # Whole renders
+//!
+//! The most stack that any measured render needs, from the guard to the end
+//! of the template's last value, in bytes. The forms are the deepest accepted
+//! template of each of 46 constructs and mixtures; 25 operations on values of
+//! each of 12 kinds that nest as deep as allowed (see `flow`); and a
+//! comparison of two such values inside the deepest macros, call blocks,
+//! blocks, and recursive loops that the sandbox lets run.
+//!
+//! | Build       | Platform               | Syntax  | Values  | Calls   |
+//! |-------------|------------------------|---------|---------|---------|
+//! | unoptimized | Linux x86-64, Rust 1.95 | 825,951 | 350,679 | 653,159 |
+//! | unoptimized | macOS arm64, Rust 1.99 | 893,591 | 373,639 | 678,175 |
+//! | optimized   | Linux x86-64, Rust 1.95 | 310,031 | 125,591 | 195,015 |
+//! | optimized   | macOS arm64, Rust 1.99 | 330,303 | 132,111 | 187,695 |
+//!
+//! A 2 MiB stack is thus at least 2.3 times what a render needs without
+//! optimization, and 6.3 times with it. The tests run the deepest templates
+//! on 1 MiB.
 //!
 //! # Verified behavior
 //!

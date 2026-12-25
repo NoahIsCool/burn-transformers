@@ -1053,8 +1053,9 @@ fn typed(kind: Type, depth: u32) -> BoxedStrategy<String> {
             (sequence(), small(), small())
                 .prop_map(|(operand, start, stop)| format!("{}[{start}:{stop}]", atom(operand)))
                 .boxed(),
+            // MiniJinja miscounts the items of a reversed empty list, or panics.
             sequence()
-                .prop_map(|operand| format!("{}[::-1]", atom(operand)))
+                .prop_map(|operand| format!("({} or [1])[::-1]", atom(operand)))
                 .boxed(),
             sequence()
                 .prop_map(|operand| format!("{} | list", atom(operand)))

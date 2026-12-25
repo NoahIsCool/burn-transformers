@@ -138,10 +138,10 @@ shared and re-verified by every harness that includes them:
 module documentation lists its verified functions, their postconditions,
 and what remains covered only by Rust tests.
 
-The 25 harnesses include 95 distinct source files, which are exactly the
+The 25 harnesses include 98 distinct source files, which are exactly the
 files under `src/` that contain Verus-only code (`verus_keep_ghost`). The
 counts are the "verified" totals that Verus reports for each harness of this
-source tree with the release recorded below: **2,225 verified, 0 errors**.
+source tree with the release recorded below: **2,321 verified, 0 errors**.
 `scripts/check_release.py --gate verus` fails when a harness reports a
 different count, so update this table with the proofs.
 
@@ -170,7 +170,7 @@ different count, so update this table with the proofs.
 | `qwen.rs` | `src/models/shared/block_plan.rs`, `src/models/qwen3_5/plan.rs`, `src/models/qwen3_moe/plan.rs` | 88 | The hybrid DeltaNet/attention schedule has exactly `⌊L / interval⌋` full-attention layers; per-family cache slots are dense; the compact right-padded row plan, slot validity, and slot positions are exact; MTP cursors after truncation and speculative-cycle preflights are exact; the Qwen3-MoE sparse-layer predicate is exact. |
 | `robustness.rs` | `src/tokenization/chat_template/limits.rs` | 19 | Every sandbox limit is its formula or saturates; the render budget's counter never exceeds its budget or wraps; the text allowance accepts exactly the reservations that succeed; repetition sizes, copy charges, replacement and indentation bounds, the bounded-buffer write check, and cleanup fuel are exact. |
 | `t5_gpt.rs` | `src/models/t5/model/packing.rs`, `src/models/t5/buckets.rs`, `src/models/gpt2/extents.rs`, `src/models/gpt_neox/widths.rs` | 70 | Batched T5 compaction and scatter gathers equal their formulas and stay in bounds; every block slot's causal visibility and bias position are exact; `groups_preserved` characterizes the beam reorders that may leave encoder state in place; bucket geometry, relative-bias owners, GPT-2 extents, and GPT-NeoX widths are exact. |
-| `tokenization.rs` | `src/tokenization/{calendar,layout,vocabulary}.rs`, `src/tokenization/pycompat/decimal.rs`, `src/tokenization/chat_template/{formats,keywords,scan}.rs`, `src/tokenization/chat_template/guard/{depth,lexer}.rs` | 243 | Truncation budgets, padding splits, masks, and row-major flattening are exact; calendar fields equal Python's `datetime` for years 1-9999; special-token IDs reconcile exactly; the integer core of Python's `round` is exact; the chat-template tag scanner equals a reference model of MiniJinja's lexer, and the guard lexer's tokenization is the body's unique one; the guard accepts a syntax tree exactly when its heaviest path fits the stack limit, and end tags release exactly what their statements added; the ends of conditional keyword values and the fields of a printf format are found exactly. |
+| `tokenization.rs` | `src/tokenization/{calendar,layout,vocabulary}.rs`, `src/tokenization/pycompat/decimal.rs`, `src/tokenization/chat_template/{formats,keywords,scan}.rs`, `src/tokenization/chat_template/guard/{calls,depth,flow,lexer}.rs`, `src/tokenization/chat_template/sandbox/slices.rs` | 339 | Truncation budgets, padding splits, masks, and row-major flattening are exact; calendar fields equal Python's `datetime` for years 1-9999; special-token IDs reconcile exactly; the integer core of Python's `round` is exact; the chat-template tag scanner equals a reference model of MiniJinja's lexer, and the guard lexer's tokenization is the body's unique one; the guard accepts a syntax tree exactly when its heaviest path fits the stack limit, and end tags release exactly what their statements added; the ends of conditional keyword values and the fields of a printf format are found exactly; no run of a template's value flows, at any depth of macro calls, nests a value deeper than the solved bound; a slice of a slice selects what slicing twice does. |
 | `transfer.rs` | `src/transfer/plan.rs` | 19 | Target resolution follows the documented rule precedence; target ties are accepted exactly when consistent; the fan-out check names the smallest path reaching two tie classes; class leaders identify entries exactly by class. |
 
 ## Rules for proof code

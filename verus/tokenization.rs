@@ -142,6 +142,45 @@
 //! - `total_weight` is the exact weight of a tag that no parser understood,
 //!   whatever its tokens nest, up to saturation just past the limit.
 //!
+//! and to `src/tokenization/chat_template/guard/flow.rs`, how deep the values
+//! of a template can nest, as constraints between cells (a variable, an
+//! attribute, a parameter) that each stand for every value they ever hold:
+//!
+//! - `inner`, `opened`, `wrapped`, and `Flows::join` cover the items of a
+//!   value, the value inside more containers, and either of two values
+//!   (`covered`);
+//! - `Flows::solve` satisfies every floor and flow (`solved`) and returns the
+//!   least such depths whenever its steps suffice for one sweep per level the
+//!   cells can climb; `Flows::sweep` spends one step per flow, never passes a
+//!   solution, and reports a change exactly when a cell rose;
+//! - for every sequence of flows, in any order and number, no cell holds a
+//!   value deeper than its solution (`lemma_no_run_exceeds_the_solution`), so
+//!   where `exceeds` is false no run yields a value past `VALUE_NESTING`
+//!   (`lemma_bounded_values_stay_shallow`).
+//!
+//! and to `src/tokenization/chat_template/guard/calls.rs`, the same cells and
+//! flows told apart by how many macro calls run around the code:
+//!
+//! - `unroll` returns a copy of every cell, floor, and flow for every call
+//!   depth up to the given one, lets every call read the variables of the
+//!   calls around it, and hands arguments one call further in (`unrolls`), or
+//!   `None` exactly when the copies could not be numbered;
+//! - for every sequence of stores at these depths, each reading only what
+//!   its scope lets it see, no value is deeper than the solved depth of the
+//!   copy it is read from (`lemma_no_nested_run_exceeds_the_solution`), so
+//!   where `exceeds_in_calls` is false no expression yields a value past
+//!   `VALUE_NESTING` (`lemma_nested_values_stay_shallow`).
+//!
+//! and to `src/tokenization/chat_template/sandbox/slices.rs`, the views that
+//! replace MiniJinja's nested slices:
+//!
+//! - `select` and `select_unsized` return exactly the progression of indices
+//!   of `[start:stop:step]` (`forward`, `backward`), every index below the
+//!   length and none missing at the end;
+//! - `within` selects from a selection what selecting twice does, item by
+//!   item; `reversed` and `everything` select every index once; `position`
+//!   is the `k`-th index without overflow.
+//!
 //! and to `src/tokenization/chat_template/keywords.rs`: for every sequence of
 //! lexemes, with brackets matched or not, `conditional_ends` returns for every
 //! position exactly the end of the conditional keyword value that starts there
@@ -164,9 +203,11 @@
 //! compare them with MiniJinja on example and generated templates), that the
 //! guard's recursive parser enters every construct with its weight and that
 //! the weights cover MiniJinja's stack frames (the Rust tests run the deepest
-//! accepted templates on a small stack), the keyword-argument rewrite's
-//! lexer, `strftime` and float formatting, and the MiniJinja engine itself.
-//! See `verus/README.md` for the method, toolchain, and command.
+//! accepted templates on a small stack), that it reports every way a value
+//! can move (the Rust tests run generated templates that nest values), the
+//! keyword-argument rewrite's lexer, `strftime` and float formatting, and the
+//! MiniJinja engine itself. See `verus/README.md` for the method, toolchain,
+//! and command.
 
 #![allow(unused)]
 // Loop invariants are attributes on `while` expressions, which stable Rust
@@ -187,6 +228,12 @@ pub mod scan;
 pub mod lexer;
 #[path = "../src/tokenization/chat_template/guard/depth.rs"]
 pub mod depth;
+#[path = "../src/tokenization/chat_template/guard/flow.rs"]
+pub mod flow;
+#[path = "../src/tokenization/chat_template/guard/calls.rs"]
+pub mod calls;
+#[path = "../src/tokenization/chat_template/sandbox/slices.rs"]
+pub mod slices;
 #[path = "../src/tokenization/chat_template/keywords.rs"]
 pub mod keywords;
 #[path = "../src/tokenization/chat_template/formats.rs"]

@@ -32,6 +32,13 @@
 //!   `selectattr`, `rejectattr`, `dictsort`, `groupby`, `reverse`, `lines`,
 //!   and `dict()`), removes `debug()`, and replaces the `divisibleby` test,
 //!   which panics on a zero divisor, with a checked one.
+//! - Slices, `reverse`, `zip`, `chain`, and `groupby` return containers of
+//!   this module instead of MiniJinja's lazy views, which keep values alive
+//!   that nothing outside can see (`containers`, with the verified index
+//!   arithmetic of `slices`).
+//! - The `__bounded_nesting` and `__bounded_operand` filters refuse a value
+//!   that nests too deeply for MiniJinja's recursion, and [`check_context`]
+//!   does so for the template's context (`nesting`).
 //! - [`NamespaceRegistry`] records (and charges) every namespace a render
 //!   creates and, through [`CycleBreaker`], clears their reference-holding
 //!   attributes when the render ends, so reference cycles
@@ -57,8 +64,14 @@ use minijinja::{
     value::{Kwargs, Rest, ValueKind},
 };
 
+mod containers; // Slices, zipped rows, and merged maps that hide nothing they hold.
+mod nesting; // Run-time checks of how deep values nest.
+mod slices; // Index arithmetic of slices (Verus-verified).
+
 pub(crate) use super::limits::RenderLimits;
 use super::{formats, limits, scan};
+use containers::is_sequence;
+pub(crate) use nesting::check_context;
 
 /// Filter that implements `left + right` (see [`bounded_add`]).
 pub(crate) const ADD_FILTER: &str = "__bounded_add";
@@ -70,6 +83,15 @@ pub(crate) const MULTIPLY_FILTER: &str = "__bounded_mul";
 pub(crate) const SLICE_FILTER: &str = "__bounded_slice";
 /// Filter that charges a `*sequence` or `**mapping` call argument (see [`bounded_splat`]).
 pub(crate) const SPLAT_FILTER: &str = "__bounded_splat";
+
+/// Filter that refuses a value nested too deeply to be stored (see `nesting`).
+pub(crate) const NESTING_FILTER: &str = "__bounded_nesting";
+/// Filter that refuses a value nested too deeply to be printed or compared (see `nesting`).
+pub(crate) const OPERAND_FILTER: &str = "__bounded_operand";
+/// Most `map` filters that `values|map('map', 'map', ..., filter)` nests.
+///
+/// Each one calls the next by native recursion.
+pub(crate) const NESTED_MAPS: usize = 8;
 
 /// Bytes charged per sequence item: one MiniJinja `Value`.
 const ITEM_BYTES: usize = size_of::<Value>();
@@ -379,11 +401,6 @@ fn without_location(error: &Error) -> Error {
     }
 }
 
-/// Whether MiniJinja's `+` treats `value` as a sequence (a list or a lazy iterable).
-fn is_sequence(value: &Value) -> bool {
-    matches!(value.kind(), ValueKind::Seq | ValueKind::Iterable)
-}
-
 /// Collects every item of `values` into one list of at most the sequence limit.
 ///
 /// Iteration stops one item past the limit, so a lazy iterable of unknown
@@ -393,20 +410,31 @@ fn collect_items<'a>(
     values: impl IntoIterator<Item = &'a Value>,
     operation: &str,
 ) -> Result<Vec<Value>, Error> {
-    let limit = budget.limits().sequence_items;
-    let mut items = Vec::new();
+    let mut parts = Vec::new();
     for value in values {
-        for item in value.try_iter()? {
-            if items.len() == limit {
-                return Err(limit_error(format!(
-                    "{operation} would produce more than the {limit}-item limit for one sequence"
-                )));
-            }
-            items.push(item);
-        }
+        parts.push(value.try_iter()?);
     }
-    budget.reserve_items(items.len(), operation)?;
-    Ok(items)
+    collect_bounded(budget, parts.into_iter().flatten(), operation)
+}
+
+/// Collects `items` into one charged list of at most the sequence limit.
+fn collect_bounded(
+    budget: &RenderBudget,
+    items: impl Iterator<Item = Value>,
+    operation: &str,
+) -> Result<Vec<Value>, Error> {
+    let limit = budget.limits().sequence_items;
+    let mut collected = Vec::new();
+    for item in items {
+        if collected.len() == limit {
+            return Err(limit_error(format!(
+                "{operation} would produce more than the {limit}-item limit for one sequence"
+            )));
+        }
+        collected.push(item);
+    }
+    budget.reserve_items(collected.len(), operation)?;
+    Ok(collected)
 }
 
 /// `left + right` with MiniJinja's semantics and bounded results.
@@ -517,17 +545,22 @@ pub(crate) fn bounded_multiply(
 
 /// `value[start:stop:step]` with MiniJinja's semantics and a charged result.
 ///
-/// The engine slices, so results and error messages are exactly MiniJinja's
-/// (an omitted bound arrives as `none`, which is how MiniJinja compiles it).
-/// Slicing a string or bytes builds a new copy of at most the input's size,
-/// which is charged before the filter returns it; sequences and iterables are
-/// sliced as lazy views of the same items and cost nothing.
+/// An omitted bound arrives as `none`, which is how MiniJinja compiles it. A
+/// slice of a list is a view of it and costs nothing (see
+/// [`containers::sliced`]). The engine slices everything else, and reports
+/// every error. Slicing a string or bytes builds a new copy of at most the
+/// input's size, which is charged before the filter returns it.
 pub(crate) fn bounded_slice(
     state: &State<'_, '_>,
     budget: &RenderBudget,
     value: Value,
     bounds: [Value; 3],
 ) -> Result<Value, Error> {
+    if is_sequence(&value)
+        && let Some((start, stop, step)) = containers::slice_bounds(&bounds)
+    {
+        return containers::sliced(budget, &value, start, stop, step);
+    }
     let [start, stop, step] = bounds;
     let sliced = state
         .env()
@@ -624,6 +657,7 @@ pub(crate) fn install(environment: &mut Environment<'_>, budget: &Arc<RenderBudg
     install_text_filters(environment, budget);
     install_sized_filters(environment, budget);
     install_copying_builtins(environment, budget);
+    nesting::install(environment, budget.limits());
     environment.add_test("divisibleby", is_divisible_by);
 }
 
@@ -786,18 +820,24 @@ fn install_sized_filters(environment: &mut Environment<'_>, budget: &Arc<RenderB
     let shared = Arc::clone(budget);
     environment.add_filter(
         "chain",
-        move |state: &State<'_, '_>, value: Value, others: Rest<Value>| -> Result<Value, Error> {
-            // Maps merge into one lazy view whose size is the sum of its parts,
-            // like a list; sequences are materialized within the limit.
-            let all = std::iter::once(&value).chain(others.iter());
-            if value.kind() == ValueKind::Map
-                && others.iter().all(|other| other.kind() == ValueKind::Map)
-            {
-                let entries = all.map(|map| map.len().unwrap_or(0)).sum::<usize>();
-                shared.reserve_items(entries, "chain")?;
-                return filters::chain(state, value, others);
+        move |value: Value, others: Rest<Value>| -> Result<Value, Error> {
+            // Both the merged map and the joined list are materialized within
+            // the limit.
+            let mut parts = vec![value];
+            parts.extend(others.0);
+            if parts.iter().all(|part| part.kind() == ValueKind::Map) {
+                return containers::merged(&shared, &parts);
             }
-            collect_items(&shared, all, "chain").map(Value::from)
+            collect_items(&shared, &parts, "chain").map(Value::from)
+        },
+    );
+    let shared = Arc::clone(budget);
+    environment.add_filter(
+        "zip",
+        move |value: Value, others: Rest<Value>| -> Result<Value, Error> {
+            let mut operands = vec![value];
+            operands.extend(others.0);
+            containers::zipped(&shared, &operands)
         },
     );
 }
@@ -814,7 +854,7 @@ fn install_sized_filters(environment: &mut Environment<'_>, budget: &Arc<RenderB
 /// |---|---|
 /// | `list`, `sort`, `unique`, `map`, `select`, `reject`, `selectattr`, `rejectattr` | 1 |
 /// | `dictsort` (a two-item list per entry), `groupby` (items, groups, and their lists) | 3 |
-/// | `reverse` | text bytes for strings; 1 for iterables it collects; none for sequences, which it views lazily |
+/// | `reverse` | text bytes for strings; none for lists and their slices, which it views; 1 for others |
 /// | `lines` | one string per line plus the text's bytes |
 /// | `dict(map, **kwargs)` | 2 (a key and a value) per entry |
 ///
@@ -844,6 +884,15 @@ fn install_copying_builtins(environment: &mut Environment<'_>, budget: &Arc<Rend
     environment.add_filter(
         "map",
         move |state: &State<'_, '_>, value: Value, arguments: Rest<Value>| {
+            let nested = arguments
+                .iter()
+                .take_while(|argument| argument.as_str() == Some("map"))
+                .count();
+            if nested > NESTED_MAPS {
+                return Err(limit_error(format!(
+                    "map applies `map` more than {NESTED_MAPS} times"
+                )));
+            }
             filters::map(state, charge_copy(&shared, value, 1, "map")?, arguments)
         },
     );
@@ -895,25 +944,24 @@ fn install_copying_builtins(environment: &mut Environment<'_>, budget: &Arc<Rend
         "groupby",
         move |value: Value, attribute: Option<Cow<'_, str>>, kwargs: Kwargs| {
             let value = charge_copy(&shared, value, 3, "groupby")?;
-            filters::groupby(value, attribute.as_deref(), kwargs)
+            containers::grouped(value, attribute.as_deref(), kwargs)
         },
     );
     let shared = Arc::clone(budget);
-    environment.add_filter("reverse", move |value: Value| {
-        match value.kind() {
-            ValueKind::String | ValueKind::Bytes => {
-                let bytes = value
-                    .as_str()
-                    .map(str::len)
-                    .or_else(|| value.as_bytes().map(<[u8]>::len))
-                    .unwrap_or(0);
-                shared.reserve_text(bytes, "reverse")?;
-                filters::reverse(&value)
-            }
-            // A sequence is reversed as a lazy view of the same items.
-            ValueKind::Seq => filters::reverse(&value),
-            _ => filters::reverse(&charge_copy(&shared, value, 1, "reverse")?),
+    environment.add_filter("reverse", move |value: Value| match value.kind() {
+        ValueKind::String | ValueKind::Bytes => {
+            let bytes = value
+                .as_str()
+                .map(str::len)
+                .or_else(|| value.as_bytes().map(<[u8]>::len))
+                .unwrap_or(0);
+            shared.reserve_text(bytes, "reverse")?;
+            filters::reverse(&value)
         }
+        ValueKind::Seq | ValueKind::Iterable | ValueKind::Map => {
+            containers::reversed_items(&shared, &value)
+        }
+        _ => filters::reverse(&value),
     });
     let shared = Arc::clone(budget);
     environment.add_filter("lines", move |text: Arc<str>| -> Result<Value, Error> {
@@ -1068,8 +1116,8 @@ fn check_format_widths(budget: &RenderBudget, format: &str) -> Result<(), Error>
 
 /// Every namespace a render creates, so their attributes can be cleared when it ends.
 ///
-/// Namespaces are MiniJinja's only mutable values, so they are the only way a
-/// template can build a reference cycle (`{% set ns.me = ns %}`, or two
+/// Namespaces are the only values a template can change, so they are the only
+/// way it can build a reference cycle (`{% set ns.me = ns %}`, or two
 /// namespaces that hold each other). Values are reference counted, so a cycle
 /// outlives the render and leaks everything it reaches, at most one render
 /// budget per render, but without bound across renders. MiniJinja clears
@@ -1102,12 +1150,18 @@ impl NamespaceRegistry {
     /// See [`CleanupPlan`] for why this breaks every cycle and what it costs.
     /// Failures are ignored: this runs from a destructor, possibly while a
     /// panic unwinds.
+    ///
+    /// The namespaces are then released newest first. An attribute whose name
+    /// is no identifier is not cleared, but it was given at creation and holds
+    /// older values only, so every namespace it reaches is still registered:
+    /// releasing one never frees another by native recursion.
     pub(crate) fn break_cycles(&self) {
-        let namespaces = match self.namespaces.lock() {
+        let mut namespaces = match self.namespaces.lock() {
             Ok(mut namespaces) => std::mem::take(&mut *namespaces),
             Err(_) => return,
         };
         CleanupPlan::for_namespaces(&namespaces).run();
+        while namespaces.pop().is_some() {}
     }
 }
 
