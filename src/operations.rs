@@ -638,7 +638,12 @@ pub fn linear<'a, B: Backend, const D: usize>(
     let flattened = input.reshape([rows, input_width]);
     projection.validate_adapters(&flattened, &output_shape, weight_output)?;
     output_shape[D - 1] = weight_output;
-    let adapter_input = projection.is_adapted().then(|| flattened.clone());
+    if projection.is_adapted() {
+        // Whichever kernel serves the matrix alone also serves it here.
+        let output = linear(flattened.clone(), projection.unadapted())?;
+        let output = projection.add_adapters(output, flattened);
+        return Ok(output.reshape(output_shape));
+    }
     let single_rows = packed_rows_need_single_row_products(
         weight.dtype(),
         flattened.dtype(),
@@ -652,9 +657,6 @@ pub fn linear<'a, B: Backend, const D: usize>(
     };
     if let Some(bias) = &projection.bias {
         output = output + bias.val().unsqueeze();
-    }
-    if let Some(adapter_input) = adapter_input {
-        output = projection.add_adapters(output, adapter_input);
     }
     Ok(output.reshape(output_shape))
 }

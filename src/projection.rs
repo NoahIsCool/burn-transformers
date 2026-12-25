@@ -224,10 +224,19 @@ impl<'a, B: Backend> From<&'a Linear<B>> for ProjectionRef<'a, B> {
     }
 }
 
-impl<B: Backend> ProjectionRef<'_, B> {
+impl<'a, B: Backend> ProjectionRef<'a, B> {
     /// Returns whether any adapter contributes to the output.
     pub(crate) fn is_adapted(&self) -> bool {
         self.active_adapters().next().is_some()
+    }
+
+    /// Returns the matrix and the bias alone.
+    pub(crate) fn unadapted(&self) -> ProjectionRef<'a, B> {
+        ProjectionRef {
+            weight: self.weight,
+            bias: self.bias,
+            adapters: &[],
+        }
     }
 
     /// Checks every active adapter against flattened `[rows, input]` activations.
