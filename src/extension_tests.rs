@@ -687,7 +687,8 @@ fn a_replacement_must_not_silence_another_layer() {
     let behind = model.insert(inside.output(), wide(2)).unwrap();
     for component in [block.mlp(), block.block()] {
         let refused = error(model.replace(component, low_rank(3)));
-        assert!(refused.contains("would never run again"), "{refused}");
+        let reason = format!("{inside} runs inside this computation and would never run again");
+        assert!(refused.contains(&reason), "{refused}");
     }
     // Other computations and the places around this one stay available.
     model.replace(block.attention(), low_rank(3)).unwrap();

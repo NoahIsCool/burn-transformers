@@ -512,11 +512,12 @@ where
         L: SequenceLayer<Backend = B>,
     {
         self.check_offered(component)?;
-        let added = self.all_layers();
-        if let Some(inner) = added
-            .iter()
-            .find(|inner| runs_inside(&added, inner, component))
-        {
+        // A layer behind a point of one that this finds would fall silent with it.
+        let runs_inside = |added: &AddedLayer| match &added.place {
+            Place::Replacing(inner) | Place::Wrapping(inner) => component.encloses(*inner),
+            Place::After(point) => component.contains(point),
+        };
+        if let Some(inner) = self.all_layers().into_iter().find(runs_inside) {
             return Err(Error::configuration(
                 component.to_string(),
                 format!(
@@ -686,21 +687,6 @@ where
         for point in points {
             catalog.push(point.clone());
             self.list_followers(&Place::After(point), catalog);
-        }
-    }
-}
-
-/// Whether `added`, one of the layers in `all`, runs as a part of `component`.
-fn runs_inside(all: &[AddedLayer], added: &AddedLayer, component: Component) -> bool {
-    match &added.place {
-        Place::Replacing(inner) | Place::Wrapping(inner) => component.encloses(*inner),
-        // A layer behind another layer's point runs wherever that layer runs.
-        Place::After(point) => {
-            component.contains(point)
-                || all
-                    .iter()
-                    .find(|owner| owner.layer.owns(point))
-                    .is_some_and(|owner| runs_inside(all, owner, component))
         }
     }
 }
