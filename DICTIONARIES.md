@@ -162,8 +162,9 @@ let changed = model.forward_with_hooks(input, &ForwardOptions::default(), &mut h
 `attached.with_mask(mask)` limits a dictionary to the tokens that a
 `TokenMask` includes. All others have no active features, do not count in any
 average, and keep the activation that the model gave them. Pass the input's
-own mask for a padded batch; without it, `replace` would write the decoder bias
-into padded tokens.
+own mask for a padded batch. Otherwise padding is encoded and counted like any
+other token, and `replace` writes into it in models that do not clear it
+themselves.
 
 Consider excluding the first token in the same way. In many models its
 activation is an outlier ([Sun et al. 2024](https://arxiv.org/abs/2402.17762))
