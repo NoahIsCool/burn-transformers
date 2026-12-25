@@ -169,6 +169,16 @@ the earlier records stay byte-identical, and
 decision record's verdict, figures, quotes, and identities. It promotes no
 checkpoint.
 
+The [GGUF import record](gguf-import-20261224.json) compares models imported
+from GGUF files with the checkpoints that they were made from and with
+llama.cpp at commit `f863e43`: logits of SmolLM-135M, Qwen3.5-0.8B, and
+gemma-2-2b-it, with every block type that the import decodes except F64, token
+IDs from the tokenizers of 24 files, the load plans of 41 published files whose
+headers were read, and the time to load a file of 2 GB. It names the files by
+digest and says what was not measured.
+`scripts/tests/test_gguf_import_record.py` checks it against the tests that it
+names and the text that quotes it. It promotes no checkpoint.
+
 ## Published and repository-only records
 
 The crates.io package carries only part of this directory, because the

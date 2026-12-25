@@ -1,0 +1,1263 @@
+{
+ "schema_version": 1,
+ "scope": "gguf_import_against_original_checkpoints_and_llama_cpp",
+ "date_utc": "2026-12-24",
+ "advertised_supported": false,
+ "llama_cpp_commit": "f863e4313525bee97d44bd79749cb347f129d511",
+ "runs": {
+  "linux": {
+   "source_commit": "6bbb2ba15c829643b96b0aea9800ced05432af9e",
+   "source": "the exact files of the commit below src/ and tests/, copied without its history",
+   "host": "x86_64, 20 threads, shared with other builds",
+   "rustc": "1.95.0",
+   "profile": "release; the published files in the test profile"
+  },
+  "macos": {
+   "source_commit": "00ffbe2db231e6036b726756f0aa7ca829e5dc7e",
+   "source": "src/ of that commit with tests/gguf_artifacts.rs of the Linux source; it does not yet accept shapes padded to four dimensions",
+   "executable_sha256": "84a7a397ad148f918136245fd755b63ea2e437614cea09181a596ad114d115f2",
+   "host": "Apple M3 Max, 14 threads, 96 GiB, shared with other builds",
+   "rustc": "1.99.1",
+   "profile": "release"
+  }
+ },
+ "logits": [
+  {
+   "test": "f32_files_reproduce_the_original_logits_exactly",
+   "host": "linux",
+   "model": "SmolLM-135M",
+   "file": "smollm-f32.gguf",
+   "file_sha256": "dff1611a8982b1b12d947777cf3c4cf9bdabaecc4443cd97e5eaf9e8fd1a5dfa",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 272,
+     "bytes": 538060032
+    }
+   ],
+   "reference": {
+    "what": "the original SafeTensors checkpoint",
+    "sha256": "c7a387d6fe81ca6dd304aeb809bda3932ff1bbef3ca41c9484502f2f448dc093"
+   },
+   "positions": 12,
+   "largest_difference": 0.0
+  },
+  {
+   "test": "f16_files_equal_the_original_in_half_precision",
+   "host": "linux",
+   "model": "SmolLM-135M",
+   "file": "smollm-f16.gguf",
+   "file_sha256": "104f5b6e29d39785d3ff50fabbf7f6bdca05afdac072b89f3156522689c406f1",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 61,
+     "bytes": 140544
+    },
+    {
+     "type": "f16",
+     "tensors": 211,
+     "bytes": 268959744
+    }
+   ],
+   "reference": {
+    "what": "the original SafeTensors checkpoint",
+    "sha256": "c7a387d6fe81ca6dd304aeb809bda3932ff1bbef3ca41c9484502f2f448dc093"
+   },
+   "positions": 12,
+   "largest_difference": 0.0
+  },
+  {
+   "test": "f32_files_reproduce_the_original_logits_exactly",
+   "host": "macos",
+   "model": "SmolLM-135M",
+   "file": "smollm-f32.gguf",
+   "file_sha256": "dff1611a8982b1b12d947777cf3c4cf9bdabaecc4443cd97e5eaf9e8fd1a5dfa",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 272,
+     "bytes": 538060032
+    }
+   ],
+   "reference": {
+    "what": "the original SafeTensors checkpoint",
+    "sha256": "c7a387d6fe81ca6dd304aeb809bda3932ff1bbef3ca41c9484502f2f448dc093"
+   },
+   "positions": 12,
+   "largest_difference": 0.0
+  },
+  {
+   "test": "f16_files_equal_the_original_in_half_precision",
+   "host": "macos",
+   "model": "SmolLM-135M",
+   "file": "smollm-f16.gguf",
+   "file_sha256": "104f5b6e29d39785d3ff50fabbf7f6bdca05afdac072b89f3156522689c406f1",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 61,
+     "bytes": 140544
+    },
+    {
+     "type": "f16",
+     "tensors": 211,
+     "bytes": 268959744
+    }
+   ],
+   "reference": {
+    "what": "the original SafeTensors checkpoint",
+    "sha256": "c7a387d6fe81ca6dd304aeb809bda3932ff1bbef3ca41c9484502f2f448dc093"
+   },
+   "positions": 12,
+   "largest_difference": 0.0
+  },
+  {
+   "test": "f16_files_equal_the_original_in_half_precision",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-f16.gguf",
+   "file_sha256": "e06ec21edb0dae6a8138a55322eab73a07c67fae31e2b18e4c2f16af619a6486",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "f16",
+     "tensors": 159,
+     "bytes": 1544683520
+    }
+   ],
+   "reference": {
+    "what": "the original SafeTensors checkpoint",
+    "sha256": "04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696"
+   },
+   "positions": 12,
+   "largest_difference": 0.0
+  },
+  {
+   "test": "f16_files_equal_the_original_in_half_precision",
+   "host": "macos",
+   "model": "gemma-2-2b-it",
+   "file": "gemma-2-2b-it-f16.gguf",
+   "file_sha256": "6dcc0709b4342827df22c17d55768a2e9395ec03ab77c212015d500026b02f37",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 105,
+     "bytes": 967680
+    },
+    {
+     "type": "f16",
+     "tensors": 183,
+     "bytes": 5228199936
+    }
+   ],
+   "reference": {
+    "what": "the original SafeTensors checkpoint",
+    "sha256": [
+     "532d792c9178805064170a3ec485b7dedbfccc6fd297b92c31a6091b6c7e41bf",
+     "6d6d9ce84db398fb6e0191f91542e5da0a73da2cb695e172a24edc2146dc8d20"
+    ]
+   },
+   "positions": 12,
+   "largest_difference": 0.0,
+   "note": "the converter took the tokenizer entries from the published file that is listed below"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "SmolLM-135M",
+   "file": "smollm-q4_0.gguf",
+   "file_sha256": "76ca5e3b849042a6731175810c7e082398bd5f58e8c50fca0a09181270c1e024",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 61,
+     "bytes": 140544
+    },
+    {
+     "type": "q4_0",
+     "tensors": 210,
+     "bytes": 59719680
+    },
+    {
+     "type": "q8_0",
+     "tensors": 1,
+     "bytes": 30081024
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "fc4ba81214d0ac898636d8c04dbaa99164ddd7a284b2d4892a2d34c40fc86210"
+   },
+   "positions": 36,
+   "largest_difference": 5.531311e-05,
+   "tolerance": 0.001
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "linux",
+   "model": "SmolLM-135M",
+   "file": "smollm-q4_0.gguf",
+   "file_sha256": "76ca5e3b849042a6731175810c7e082398bd5f58e8c50fca0a09181270c1e024",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 61,
+     "bytes": 140544
+    },
+    {
+     "type": "q4_0",
+     "tensors": 210,
+     "bytes": 59719680
+    },
+    {
+     "type": "q8_0",
+     "tensors": 1,
+     "bytes": 30081024
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "fc4ba81214d0ac898636d8c04dbaa99164ddd7a284b2d4892a2d34c40fc86210"
+   },
+   "positions": 36,
+   "largest_difference": 6.484985e-05,
+   "tolerance": 0.001
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "linux",
+   "model": "SmolLM-135M",
+   "file": "smollm-q4_0-00001-of-00004.gguf",
+   "file_sha256": [
+    "801715fa2a7d3adea7bf1f14310b9379a7491fa2eb125c7d37b1fe4f0d88cf44",
+    "d9f76eb81917cf6748595452bc30c741d318d09fc9a7d44f8bf3be2e411ce5fb",
+    "1a89ef4f9d356e2446298ef3553187a0bd271b7e2880e649a23dabdfcb4eb8a7",
+    "5560d7c0febe3b9a53543e93ce33a3da1ffaec024528520ee9857ee277deeacd"
+   ],
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 61,
+     "bytes": 140544
+    },
+    {
+     "type": "q4_0",
+     "tensors": 210,
+     "bytes": 59719680
+    },
+    {
+     "type": "q8_0",
+     "tensors": 1,
+     "bytes": 30081024
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "fc4ba81214d0ac898636d8c04dbaa99164ddd7a284b2d4892a2d34c40fc86210"
+   },
+   "positions": 36,
+   "largest_difference": 6.484985e-05,
+   "tolerance": 0.001,
+   "note": "written by llama-gguf-split; opened by its first part, which has no tensors"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "linux",
+   "model": "SmolLM-135M",
+   "file": "smollm-q4_0-00001-of-00004.gguf",
+   "file_sha256": [
+    "801715fa2a7d3adea7bf1f14310b9379a7491fa2eb125c7d37b1fe4f0d88cf44",
+    "d9f76eb81917cf6748595452bc30c741d318d09fc9a7d44f8bf3be2e411ce5fb",
+    "1a89ef4f9d356e2446298ef3553187a0bd271b7e2880e649a23dabdfcb4eb8a7",
+    "5560d7c0febe3b9a53543e93ce33a3da1ffaec024528520ee9857ee277deeacd"
+   ],
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 61,
+     "bytes": 140544
+    },
+    {
+     "type": "q4_0",
+     "tensors": 210,
+     "bytes": 59719680
+    },
+    {
+     "type": "q8_0",
+     "tensors": 1,
+     "bytes": 30081024
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "fc4ba81214d0ac898636d8c04dbaa99164ddd7a284b2d4892a2d34c40fc86210"
+   },
+   "positions": 36,
+   "largest_difference": 6.484985e-05,
+   "tolerance": 0.001,
+   "note": "the same model, opened by its third part"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-bf16.gguf",
+   "file_sha256": "c5ba48031ca8ff590f92b367d1c1d488b56a982b68d77e0d3fba545bcf5727be",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "bf16",
+     "tensors": 159,
+     "bytes": 1544683520
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "9c4de0d9c3aa709c3753c4c6ffeee06231eeb391f5f734e9f7200979096d9cec"
+   },
+   "positions": 36,
+   "largest_difference": 3.9577484e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-q2_k.gguf",
+   "file_sha256": "1434f95a224ad06c64ac440d1b307b950fcf4d5905afc40762af3fec8f7e5284",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "q2_K",
+     "tensors": 159,
+     "bytes": 253424640
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "e4701687c1d379a2aff76e35451724fb555c0ae1b3d19bfccb4b7a1195480f16"
+   },
+   "positions": 36,
+   "largest_difference": 7.104874e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-q3_k.gguf",
+   "file_sha256": "831f4b03194ae63b9c9d194c91f891050d2ac918ecf4ba241b11839386a7e73d",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "q3_K",
+     "tensors": 159,
+     "bytes": 331865600
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "cf0a2d546abe13b65d140e24839732fcf21b7b1c2ea385fbe4e12377bbe5ac3d"
+   },
+   "positions": 36,
+   "largest_difference": 4.2676926e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-q4_k.gguf",
+   "file_sha256": "f3f995b4a058db9341a3290d041f24ae616b5cbbebdb41522be82f947374d236",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "q4_K",
+     "tensors": 159,
+     "bytes": 434442240
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "e7af6025f35adc53a0806931cdf99ff1b5275dc34397fad61574bb5c13bd9773"
+   },
+   "positions": 36,
+   "largest_difference": 5.054474e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-q5_k.gguf",
+   "file_sha256": "453b8693c160a96445649e8d91fd6784ac97217448554f75ce3b7eb7ae196681",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "q5_K",
+     "tensors": 159,
+     "bytes": 530984960
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "1e856af9e174deae6cf9fb23bd3b69eaef937409132444af9b8873dea0691c07"
+   },
+   "positions": 36,
+   "largest_difference": 4.9114227e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-q6_k.gguf",
+   "file_sha256": "20043df35bb89ead9d60d3e096cc0c9cdca6dad562e287b6a4da402e7ad63b21",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "q6_K",
+     "tensors": 159,
+     "bytes": 633561600
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "b012828005d70f4b98c43db2784def8367835e5e574b8d132315a5202152c251"
+   },
+   "positions": 36,
+   "largest_difference": 4.1484833e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-q8_0.gguf",
+   "file_sha256": "0e4b9731ed955140aee246043ac413fe8ccda93414d33560396cdcd158dc932a",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "q8_0",
+     "tensors": 159,
+     "bytes": 820613120
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "38b8780a14f17f6e917e111b5233f2c73faaf85c6d5f63dc90fb56b10ec4f208"
+   },
+   "positions": 36,
+   "largest_difference": 4.1007996e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-q4_0.gguf",
+   "file_sha256": "6465ff133e80d73d11d2076ba74cbb581ef3b7fa519bee8bec1e56c5d570342a",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "q4_0",
+     "tensors": 159,
+     "bytes": 434442240
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "46cfd6034760e4c8892f97d2fb7bb4c61d6109b0c805965d710cf5aaafa2d3cc"
+   },
+   "positions": 36,
+   "largest_difference": 3.862381e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-q4_1.gguf",
+   "file_sha256": "e44a1fdc1fb8e0c9c89386fc09639b8d5ef28b0dffc9979998c6b3c7ea53a3e1",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "q4_1",
+     "tensors": 159,
+     "bytes": 482713600
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "f651e87b358b6329de57a99ff5f381f99ea4552cd470b48205cbc8fbbfb8467b"
+   },
+   "positions": 36,
+   "largest_difference": 5.1498413e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-q5_0.gguf",
+   "file_sha256": "8aecf944febaf15c42b9113f6a6be962e701c18f8036b96206aeebb716b43664",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "q5_0",
+     "tensors": 159,
+     "bytes": 530984960
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "3a154e4e5bebbbfaee10be6cb1722d571c6c8e9244faf5bc221965dbec450bf2"
+   },
+   "positions": 36,
+   "largest_difference": 5.340576e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-q5_1.gguf",
+   "file_sha256": "1422d637054fd213f1e74f62756bc41c90e6e0d045d83fd4bb36d898a415a22f",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "q5_1",
+     "tensors": 159,
+     "bytes": 579256320
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "e241580090358f90a4303cb6ff7aef0b758c254bbe12a37b2b31bec781a8d4fb"
+   },
+   "positions": 36,
+   "largest_difference": 4.196167e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-iq4_nl.gguf",
+   "file_sha256": "a4cd5ea0597fb0042d6f2c66ad30268d75c984932d17cf55f0b05938cb431268",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "iq4_nl",
+     "tensors": 159,
+     "bytes": 434442240
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "76e9c0f81cb3e5bb3464a2610d0302dfe1a7b9636c3ba094c749f15493122c2f"
+   },
+   "positions": 36,
+   "largest_difference": 5.2452087e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-iq4_xs.gguf",
+   "file_sha256": "5d47249bad463da12f793b2e4dce684865f20fdce3a90563df1969fd8bedfad2",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "iq4_xs",
+     "tensors": 159,
+     "bytes": 410306560
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "03cc989b06e792940c65ff6a383e8c69334051f771ac34af4e2b6f54c2111ee0"
+   },
+   "positions": 36,
+   "largest_difference": 4.4345856e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  },
+  {
+   "test": "quantized_files_reproduce_the_logits_of_llama_cpp",
+   "host": "macos",
+   "model": "Qwen3.5-0.8B",
+   "file": "qwen35-0.8b-mxfp4.gguf",
+   "file_sha256": "782533cd12115bcec020c52fac906d64dd5326e7a51c13e1b7b393d9c03b7671",
+   "storage": [
+    {
+     "type": "f32",
+     "tensors": 140,
+     "bytes": 2016512
+    },
+    {
+     "type": "mxfp4",
+     "tensors": 159,
+     "bytes": 410306560
+    }
+   ],
+   "reference": {
+    "what": "scripts/llama_cpp_logits.cpp",
+    "sha256": "51b726d1b6d66d1574366c8c3627bfefcf6d533787cf3324587b1d658a650642"
+   },
+   "positions": 36,
+   "largest_difference": 5.197525e-05,
+   "tolerance": 0.001,
+   "note": "made from qwen35-0.8b-f16.gguf with llama_model_quantize (pure); the padding of its shapes was removed"
+  }
+ ],
+ "tokenizers": {
+  "test": "a_real_tokenizer_agrees_with_its_original",
+  "texts": "25 samples and 10,000 random texts of ASCII, accents, CJK, emoji, whitespace runs, digits, code, and special tokens",
+  "reference": "the tokenizer.json of the same model or, for some published files, of a model that uses the same tokenizer",
+  "additional_bos": "token that the file asks for although the reference adds none; the import follows the file, and the comparison expects it",
+  "files": [
+   {
+    "file": "smollm-f32.gguf",
+    "host": "macos",
+    "reference": {
+     "model": "SmolLM-135M"
+    },
+    "texts": 10025,
+    "tokens": 137420,
+    "different_ids": 0
+   },
+   {
+    "file": "smollm-f16.gguf",
+    "host": "macos",
+    "reference": {
+     "model": "SmolLM-135M"
+    },
+    "texts": 10025,
+    "tokens": 137420,
+    "different_ids": 0
+   },
+   {
+    "file": "smollm-q4_0.gguf",
+    "host": "macos",
+    "reference": {
+     "model": "SmolLM-135M"
+    },
+    "texts": 10025,
+    "tokens": 137420,
+    "different_ids": 0
+   },
+   {
+    "file": "qwen35-0.8b-f16.gguf",
+    "host": "macos",
+    "reference": {
+     "model": "Qwen3.5-0.8B"
+    },
+    "texts": 10025,
+    "tokens": 116106,
+    "different_ids": 0
+   },
+   {
+    "file": "SmolLM-135M.gguf",
+    "host": "macos",
+    "reference": {
+     "model": "SmolLM-135M"
+    },
+    "texts": 10025,
+    "tokens": 137420,
+    "different_ids": 0,
+    "note": "vocabulary only, written by the converter"
+   },
+   {
+    "file": "Qwen3-30B-A3B.gguf",
+    "host": "macos",
+    "reference": {
+     "model": "Qwen3-30B-A3B"
+    },
+    "texts": 10025,
+    "tokens": 108871,
+    "different_ids": 0,
+    "note": "vocabulary only, written by the converter"
+   },
+   {
+    "file": "Qwen3.8-27B.gguf",
+    "host": "macos",
+    "reference": {
+     "model": "Qwen3.8-27B"
+    },
+    "texts": 10025,
+    "tokens": 116106,
+    "different_ids": 0,
+    "note": "vocabulary only, written by the converter"
+   },
+   {
+    "file": "DeepSeek-V2-Lite.gguf",
+    "host": "macos",
+    "reference": {
+     "model": "DeepSeek-V2-Lite"
+    },
+    "texts": 10025,
+    "tokens": 126381,
+    "different_ids": 0,
+    "note": "vocabulary only, written by the converter"
+   },
+   {
+    "file": "Muse-Glimmer-30B.gguf",
+    "host": "macos",
+    "reference": {
+     "model": "Muse-Glimmer-30B"
+    },
+    "texts": 10025,
+    "tokens": 104007,
+    "different_ids": 0,
+    "note": "vocabulary only, written by the converter"
+   },
+   {
+    "file": "gemma-2-2b-it-f16.gguf",
+    "host": "macos",
+    "reference": {
+     "model": "gemma-2-2b-it",
+     "sha256": "3f289bc05132635a8bc7aca7aa21255efd5e18f3710f43e3cdb96bcd41be4922"
+    },
+    "texts": 10025,
+    "tokens": 103479,
+    "different_ids": 0
+   },
+   {
+    "file": "bartowski--gemma-2-2b-it-GGUF/gemma-2-2b-it-Q4_K_M.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "gemma-2-2b-it",
+     "sha256": "3f289bc05132635a8bc7aca7aa21255efd5e18f3710f43e3cdb96bcd41be4922"
+    },
+    "texts": 10025,
+    "tokens": 103479,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "bartowski--Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Lyte/Llama-3.2-3B-Overthinker",
+     "sha256": "79e3e522635f3171300913bb421464a87de6222182a0570b9b2ccba2a964b2b4"
+    },
+    "texts": 10025,
+    "tokens": 108993,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "unsloth--Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Lyte/Llama-3.2-3B-Overthinker",
+     "sha256": "79e3e522635f3171300913bb421464a87de6222182a0570b9b2ccba2a964b2b4"
+    },
+    "texts": 10025,
+    "tokens": 108993,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "hugging-quants--Llama-3.2-1B-Instruct-Q4_K_M-GGUF/llama-3.2-1b-instruct-q4_k_m.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Lyte/Llama-3.2-3B-Overthinker",
+     "sha256": "79e3e522635f3171300913bb421464a87de6222182a0570b9b2ccba2a964b2b4"
+    },
+    "texts": 10025,
+    "tokens": 108993,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "Qwen--Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Qwen/Qwen3-32B-AWQ",
+     "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+    },
+    "texts": 10025,
+    "tokens": 108871,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "unsloth--Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Qwen/Qwen3-32B-AWQ",
+     "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+    },
+    "texts": 10025,
+    "tokens": 108871,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "Qwen--Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Qwen/Qwen3-32B-AWQ",
+     "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+    },
+    "texts": 10025,
+    "tokens": 108871,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "unsloth--Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Qwen/Qwen3-32B-AWQ",
+     "sha256": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+    },
+    "texts": 10025,
+    "tokens": 108871,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "unsloth--Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Qwen3.5-0.8B",
+     "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+    },
+    "texts": 10025,
+    "tokens": 116106,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "unsloth--Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Qwen3.5-0.8B",
+     "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+    },
+    "texts": 10025,
+    "tokens": 116106,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "unsloth--Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Qwen3.5-0.8B",
+     "sha256": "5f9e4d4901a92b997e463c1f46055088b6cca5ca61a6522d1b9f64c4bb81cb42"
+    },
+    "texts": 10025,
+    "tokens": 116106,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "mradermacher--DeepSeek-V2-Lite-Chat-GGUF/DeepSeek-V2-Lite-Chat.Q4_K_M.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "DeepSeek-V2-Lite",
+     "sha256": "41f3bf64213da8c012d8bd0871a58a1fdf70463e8f08f110ddbb1082f529f669"
+    },
+    "texts": 10025,
+    "tokens": 126381,
+    "different_ids": 0,
+    "additional_bos": 100000,
+    "published": true
+   },
+   {
+    "file": "unsloth--Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-BF16-00001-of-00002.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Muse-Glimmer-30B",
+     "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+    },
+    "texts": 10025,
+    "tokens": 104007,
+    "different_ids": 0,
+    "published": true
+   },
+   {
+    "file": "unsloth--Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-UD-Q4_K_XL.gguf",
+    "host": "linux",
+    "reference": {
+     "model": "Muse-Glimmer-30B",
+     "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+    },
+    "texts": 10025,
+    "tokens": 104007,
+    "different_ids": 0,
+    "published": true
+   }
+  ]
+ },
+ "inventories": {
+  "test": "real_files_are_accounted_for",
+  "published": {
+   "host": "linux",
+   "content": "headers read by HTTPS range requests on 2026-12-24, payloads replaced by zeros except for locally computed rope_freqs.weight and constant query and key norms",
+   "files": [
+    {
+     "file": "HuggingFaceTB--SmolLM2-1.7B-Instruct-GGUF/smollm2-1.7b-instruct-q4_k_m.gguf",
+     "architecture": "llama",
+     "tensors": 218,
+     "parameters": 219
+    },
+    {
+     "file": "Qwen--Qwen2.5-7B-Instruct-GGUF/qwen2.5-7b-instruct-q4_k_m-00001-of-00002.gguf",
+     "architecture": "qwen2",
+     "tensors": 339,
+     "parameters": 339
+    },
+    {
+     "file": "Qwen--Qwen2.5-7B-Instruct-GGUF/qwen2.5-7b-instruct-q4_k_m-00002-of-00002.gguf",
+     "architecture": "qwen2",
+     "tensors": 339,
+     "parameters": 339
+    },
+    {
+     "file": "Qwen--Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M.gguf",
+     "architecture": "qwen3moe",
+     "tensors": 579,
+     "parameters": 18867
+    },
+    {
+     "file": "Qwen--Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf",
+     "architecture": "qwen3",
+     "tensors": 399,
+     "parameters": 399
+    },
+    {
+     "file": "TheBloke--Llama-2-7B-Chat-GGUF/llama-2-7b-chat.Q4_0.gguf",
+     "architecture": "llama",
+     "tensors": 291,
+     "parameters": 291
+    },
+    {
+     "file": "TheBloke--Mistral-7B-Instruct-v0.2-GGUF/mistral-7b-instruct-v0.2.Q4_K_M.gguf",
+     "architecture": "llama",
+     "tensors": 291,
+     "parameters": 291
+    },
+    {
+     "file": "allenai--OLMo-2-0425-1B-Instruct-GGUF/OLMo-2-0425-1B-Instruct-Q4_K_M.gguf",
+     "architecture": "olmo2",
+     "tensors": 179,
+     "parameters": 179
+    },
+    {
+     "file": "bartowski--DeepSeek-Coder-V2-Lite-Instruct-GGUF/DeepSeek-Coder-V2-Lite-Instruct-Q4_K_M.gguf",
+     "architecture": "deepseek2",
+     "tensors": 377,
+     "parameters": 5291
+    },
+    {
+     "file": "bartowski--Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "architecture": "llama",
+     "tensors": 147,
+     "parameters": 147
+    },
+    {
+     "file": "bartowski--Mistral-7B-Instruct-v0.3-GGUF/Mistral-7B-Instruct-v0.3-Q4_K_M.gguf",
+     "architecture": "llama",
+     "tensors": 291,
+     "parameters": 291
+    },
+    {
+     "file": "bartowski--OLMo-2-1124-7B-Instruct-GGUF/OLMo-2-1124-7B-Instruct-Q4_K_M.gguf",
+     "architecture": "olmo2",
+     "tensors": 355,
+     "parameters": 355
+    },
+    {
+     "file": "bartowski--Qwen2.5-7B-Instruct-GGUF/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+     "architecture": "qwen2",
+     "tensors": 339,
+     "parameters": 339
+    },
+    {
+     "file": "bartowski--gemma-2-2b-it-GGUF/gemma-2-2b-it-Q4_K_M.gguf",
+     "architecture": "gemma2",
+     "tensors": 288,
+     "parameters": 289
+    },
+    {
+     "file": "ggml-org--NVIDIA-Nemotron-3-Nano-30B-A3B-GGUF/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16.gguf",
+     "architecture": "nemotron_h_moe",
+     "tensors": 401,
+     "parameters": 6243
+    },
+    {
+     "file": "ggml-org--NVIDIA-Nemotron-3-Nano-30B-A3B-GGUF/NVIDIA-Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf",
+     "architecture": "nemotron_h_moe",
+     "tensors": 401,
+     "parameters": 6243
+    },
+    {
+     "file": "ggml-org--NVIDIA-Nemotron-3-Nano-30B-A3B-GGUF/NVIDIA-Nemotron-3-Nano-30B-A3B-Q8_0.gguf",
+     "architecture": "nemotron_h_moe",
+     "tensors": 401,
+     "parameters": 6243
+    },
+    {
+     "file": "ggml-org--SmolLM3-3B-GGUF/SmolLM3-Q4_K_M.gguf",
+     "architecture": "smollm3",
+     "tensors": 326,
+     "parameters": 327
+    },
+    {
+     "file": "ggml-org--gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf",
+     "architecture": "gemma3",
+     "tensors": 444,
+     "parameters": 445
+    },
+    {
+     "file": "ggml-org--gpt-oss-20b-GGUF/eagle3-gpt-oss-20b-BF16.gguf",
+     "architecture": "eagle3",
+     "refused": true
+    },
+    {
+     "file": "ggml-org--gpt-oss-20b-GGUF/eagle3-gpt-oss-20b-Q8_0.gguf",
+     "architecture": "eagle3",
+     "refused": true
+    },
+    {
+     "file": "ggml-org--gpt-oss-20b-GGUF/gpt-oss-20b-MXFP4.gguf",
+     "architecture": "gpt-oss",
+     "tensors": 459,
+     "parameters": 411
+    },
+    {
+     "file": "hugging-quants--Llama-3.2-1B-Instruct-Q4_K_M-GGUF/llama-3.2-1b-instruct-q4_k_m.gguf",
+     "architecture": "llama",
+     "tensors": 147,
+     "parameters": 147
+    },
+    {
+     "file": "meta-models--Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+     "architecture": "muse-glimmer",
+     "tensors": 731,
+     "parameters": 627
+    },
+    {
+     "file": "meta-models--Muse-Glimmer-1.5-30B-GGUF/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+     "architecture": "dflash",
+     "refused": true
+    },
+    {
+     "file": "meta-models--Muse-Glimmer-1.5-30B-GGUF/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf",
+     "architecture": "clip",
+     "refused": true
+    },
+    {
+     "file": "mradermacher--DeepSeek-V2-Lite-Chat-GGUF/DeepSeek-V2-Lite-Chat.Q4_K_M.gguf",
+     "architecture": "deepseek2",
+     "tensors": 377,
+     "parameters": 5291
+    },
+    {
+     "file": "unsloth--Llama-3.2-1B-Instruct-GGUF/Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+     "architecture": "llama",
+     "tensors": 147,
+     "parameters": 147
+    },
+    {
+     "file": "unsloth--Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-BF16-00001-of-00002.gguf",
+     "architecture": "muse-glimmer",
+     "tensors": 731,
+     "parameters": 627
+    },
+    {
+     "file": "unsloth--Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-BF16-00002-of-00002.gguf",
+     "architecture": "muse-glimmer",
+     "tensors": 731,
+     "parameters": 627
+    },
+    {
+     "file": "unsloth--Muse-Glimmer-30B-GGUF/Muse-Glimmer-30B-UD-Q4_K_XL.gguf",
+     "architecture": "muse-glimmer",
+     "tensors": 731,
+     "parameters": 627
+    },
+    {
+     "file": "unsloth--NVIDIA-Nemotron-3-Nano-4B-GGUF/NVIDIA-Nemotron-3-Nano-4B-Q4_K_M.gguf",
+     "architecture": "nemotron_h",
+     "tensors": 263,
+     "parameters": 263
+    },
+    {
+     "file": "unsloth--Nemotron-3-Nano-30B-A3B-GGUF/Nemotron-3-Nano-30B-A3B-Q4_K_M.gguf",
+     "architecture": "nemotron_h_moe",
+     "tensors": 401,
+     "parameters": 6243
+    },
+    {
+     "file": "unsloth--Qwen3-30B-A3B-GGUF/Qwen3-30B-A3B-Q4_K_M.gguf",
+     "architecture": "qwen3moe",
+     "tensors": 579,
+     "parameters": 18867
+    },
+    {
+     "file": "unsloth--Qwen3-8B-GGUF/Qwen3-8B-Q4_K_M.gguf",
+     "architecture": "qwen3",
+     "tensors": 399,
+     "parameters": 399
+    },
+    {
+     "file": "unsloth--Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q4_K_M.gguf",
+     "architecture": "qwen35",
+     "tensors": 320,
+     "parameters": 321
+    },
+    {
+     "file": "unsloth--Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf",
+     "architecture": "qwen35",
+     "tensors": 426,
+     "parameters": 427
+    },
+    {
+     "file": "unsloth--Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf",
+     "architecture": "qwen35",
+     "tensors": 427,
+     "parameters": 427
+    },
+    {
+     "file": "unsloth--gemma-3-4b-it-GGUF/gemma-3-4b-it-Q4_K_M.gguf",
+     "architecture": "gemma3",
+     "tensors": 444,
+     "parameters": 445
+    },
+    {
+     "file": "unsloth--gpt-oss-20b-GGUF/gpt-oss-20b-F16.gguf",
+     "architecture": "gpt-oss",
+     "tensors": 459,
+     "parameters": 411
+    },
+    {
+     "file": "unsloth--gpt-oss-20b-GGUF/gpt-oss-20b-Q4_K_M.gguf",
+     "architecture": "gpt-oss",
+     "tensors": 459,
+     "parameters": 411
+    }
+   ]
+  }
+ },
+ "loading": {
+  "test": "loading_times_are_reported",
+  "host": "macos",
+  "file": "random blocks in the shapes of Llama 3.2 3B: Q4_K matrices, a Q6_K token embedding, F32 norms",
+  "file_bytes": 2011555008,
+  "disk": "internal SSD; before the first and the third run the file was copied there uncached, the others find it in memory",
+  "note": "one process loads the file in F32 and then in F16, into an ordinary Flex model",
+  "runs": [
+   {
+    "dtype": "F32",
+    "payload_bytes": 2011539456,
+    "seconds": 2.83
+   },
+   {
+    "dtype": "F16",
+    "payload_bytes": 2011539456,
+    "seconds": 2.64
+   },
+   {
+    "dtype": "F32",
+    "payload_bytes": 2011539456,
+    "seconds": 2.67
+   },
+   {
+    "dtype": "F16",
+    "payload_bytes": 2011539456,
+    "seconds": 2.67
+   },
+   {
+    "dtype": "F32",
+    "payload_bytes": 2011539456,
+    "seconds": 2.49
+   },
+   {
+    "dtype": "F16",
+    "payload_bytes": 2011539456,
+    "seconds": 2.66
+   }
+  ]
+ },
+ "not_measured": [
+  "F64 payloads: no converter writes them, so only the block goldens cover them",
+  "logits of published quantized files, which would need downloads",
+  "GPU backends"
+ ]
+}

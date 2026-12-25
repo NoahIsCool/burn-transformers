@@ -121,6 +121,13 @@ they are experimentally validated, not supported. That includes the
 half-precision runs of the Llama-family and Gemma gates. No real-checkpoint
 gate has been recorded on CUDA, so no checkpoint is validated there.
 
+[GGUF files](EXPERIMENTS.md#load-a-gguf-file) are third-party conversions in this
+sense. The import recovers the tensors and settings of the original checkpoint,
+and is tested with files that llama.cpp's own converter wrote. That makes the
+import exact, but no quantized file a supported checkpoint: what a block type
+lost stays lost. Architectures, block types, tokenizers, and settings without
+import rules are errors, never approximations.
+
 Gemma 3 is not supported in F16, and the crate says so instead of returning
 NaN. The measured Gemma 3 checkpoints (gemma-3-4b-it, 12b-it, and 27b-it)
 overflow F16 in Transformers as well: in gemma-3-4b-it the residual addition
@@ -133,11 +140,11 @@ with `CheckpointError::RangeHazard` (through `AutoCausalLm::load_local`,
 unmeasured sizes (such as 1B and 270M) and fine-tunes. Load these checkpoints
 in F32, or in BF16 on a backend that can store it (Burn 0.21's Metal backend
 cannot). Packed Q4/Q8 weights with F32 activations would keep the residual
-stream in F32 as well (llama.cpp reportedly does so for 4-bit GGUF files;
-neither llama.cpp nor GGUF has been measured here), but this crate's
-automatic packed path is not certified for Gemma: the refusal says so
-instead of offering it, and `AutoCausalLm::load_local` rejects a quantized
-Burnpack sidecar for Gemma with `Error::BackendCapability`. Setting
+stream in F32 as well (llama.cpp reportedly does so for 4-bit GGUF files, which
+has not been measured here), but this crate's automatic packed path is not
+certified for Gemma: the refusal says so instead of offering it, and
+`AutoCausalLm::load_local` rejects a quantized Burnpack sidecar for Gemma with
+`Error::BackendCapability`. Setting
 `LoadOptions::range_hazards` to `RangeHazardPolicy::Accept` is the explicit
 opt-in for experiments that need the faithful F16 graph (studying the
 overflow, truncated stacks, interventions); its logits are expected to be
