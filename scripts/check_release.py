@@ -43,6 +43,7 @@ PACKAGE_MAX_BYTES = 8 * 1024**2
 # artifacts as a side effect of checking source code.
 SOURCE_EXPERIMENTS = (
     ("activation_workbench", ()),
+    ("added_layers", ()),
     ("attention_head_attribution", ()),
     ("custom_composition", ()),
     ("t5_classifier", ()),

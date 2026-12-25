@@ -54,6 +54,14 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   equal one stateless hooked pass over it. Implemented by the Llama family and
   Gemma, and dispatched by `AutoCausalLm`
   (`AutoCausalConfig::supports_cached_hooks`).
+- Layers of your own in loaded models: `extension::ExtendedModel` runs Burn
+  modules that implement `TokenLayer` or `SequenceLayer` after an activation
+  (`insert`), instead of an attention, an MLP, or a block (`replace`), or around
+  one (`wrap`). They run in stateless, staged, and cached passes, train and save
+  with the model, and add their activations to its catalog. The Llama family and
+  Gemma list the computations that a layer can replace in
+  `HookedModel::components`; models of your own offer some with `Hooks::around`.
+  `LoadedModel::map_model` extends a loaded checkpoint. Example: `added_layers`.
 - Selections accept open ranges, `tokens(range)`, and `keys(range)`;
   `Hooks::edit_at`/`observe_at` pass the `Site` of each call,
   `Hooks::replace` writes a saved activation back, and `Hooks::unreached`
