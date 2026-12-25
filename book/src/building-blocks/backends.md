@@ -88,6 +88,12 @@ B::seed(&device, 1);
 
 The same seed gives different numbers on different backends.
 
+The CPU backend has one random generator for the whole program, and `cargo test` runs
+tests in parallel. Two tests that create weights at the same time therefore take numbers
+from the same sequence, and a fixed seed no longer gives fixed weights. If a test needs
+the same weights in every run, let each test that draws hold a lock, as in
+[`guide_tests.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/guide_tests.rs).
+
 Burn draws most weights when they are first used, not when the model is created.
 Anything random in between changes them. To draw them all at once, call
 `model.num_params()` right after you create the model: counting the weights reads

@@ -166,6 +166,11 @@ Burn draws weights when they are first used, and a copy made before that draws i
 Call `model.num_params()` before `model.clone()`
 ([Devices and seeds](./building-blocks/backends.md#devices-and-seeds)).
 
+**A test with a fixed seed fails now and then**
+
+Tests that run at the same time share one random generator
+([Devices and seeds](./building-blocks/backends.md#devices-and-seeds)).
+
 **An adapter does not learn**
 
 Make sure that a `#[derive(Module)]` struct owns it, and that you froze the backbone

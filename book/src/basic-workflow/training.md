@@ -72,8 +72,12 @@ of them exist.
 The loss on the first copy ends *above* guessing. The model has learned to expect
 repeats, so it also bets on them before any have happened, and loses.
 
-> Your numbers may differ slightly, because floating-point results vary between
-> processors. The ablation losses in a later chapter can move by a few tenths. The
-> sudden drop should appear in the same region.
+> Your numbers may differ slightly, because processors round differently. The last loss
+> on repeats should still be about 0.2, with the sudden drop at the same place. The
+> ablation losses in a later chapter can move by up to 0.7.
+>
+> Another `seed` changes more, but not the story. With the seeds 1 to 24, the last loss
+> on repeats is below 0.3 in 23 runs and 0.60 in one. In all 24, block 0 looks one token
+> back and block 1 looks at the token to copy.
 
 The model copies. Next, find out [how](./inspect.md).

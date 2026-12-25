@@ -1,5 +1,7 @@
 //! Trains the guide's model once and checks the book's main claims about it.
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use transformers::{
     SplitMix64, attention::AttentionPrecisionMode, intervention::Hooks,
     models::custom::ModularCausalLm,
@@ -14,6 +16,16 @@ use crate::{
     probe::accuracies,
     training::{TrainingConfig, evaluate, held_out, train},
 };
+
+/// Keeps tests that draw weights from running at the same time.
+///
+/// The backend has one random generator for the whole program. A second test would take
+/// numbers out of the seeded sequence, and the guide's model would start from other weights.
+fn drawing_alone() -> MutexGuard<'static, ()> {
+    /// Held by the one test that may draw. A failed test releases it as well.
+    static GENERATOR: Mutex<()> = Mutex::new(());
+    GENERATOR.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Every row repeats a segment of distinct tokens whose length is its recorded period.
 #[test]
@@ -69,6 +81,7 @@ fn targets_shift_by_one_and_the_mask_marks_copyable_tokens() {
 /// A model that has never run is saved with its own weights, although Burn draws them late.
 #[test]
 fn an_unused_model_is_saved_with_its_own_weights() {
+    let _alone = drawing_alone();
     let device = Default::default();
     let model = ModularCausalLm::<Cpu>::init(model::architecture(), &device)
         .unwrap()
@@ -86,6 +99,7 @@ fn an_unused_model_is_saved_with_its_own_weights() {
 /// The trained model copies through the two-step circuit, survives a save, and generates.
 #[test]
 fn trained_model_shows_the_induction_circuit_the_book_describes() {
+    let _alone = drawing_alone();
     let device = Default::default();
     let mut curve = Vec::new();
     let config = TrainingConfig::default();
