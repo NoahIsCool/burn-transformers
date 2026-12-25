@@ -64,11 +64,11 @@ is retained separately. These are functional runs, not throughput
 measurements.
 
 These records describe the source snapshots they name. Later work (see
-[CHANGELOG.md](CHANGELOG.md)) changed both profiles' execution paths: batched
-cached decoding, grouped-query attention on native KV heads, DeltaNet chunked
-prefill, and T5's single block graph. FLAN-T5-small's Flex/F32 official-reference
+[CHANGELOG.md](CHANGELOG.md)) changed the execution paths of all three supported
+profiles: batched cached decoding, grouped-query attention on native KV heads,
+DeltaNet chunked prefill, and T5's single block graph. FLAN-T5-small's Flex/F32 official-reference
 gate was re-run during that work with byte-identical vector digests. At source
-`f4c56c4` both profiles' gates passed again, as recorded in the
+`f4c56c4` the gates of all three passed again, as recorded in the
 [real-checkpoint replay](acceptance/measurements/real-checkpoint-replay-20261016.json): FLAN-T5-small on Flex/F32 and
 Metal/F32 with zero `1e-4` tolerance failures, and Qwen3.5-0.8B on Metal/F16
 with prompt cosine `0.999998523`, cached decisions at least `0.999997671`, and
@@ -263,9 +263,10 @@ defaults for `top_k`/`top_p`, and, for causal loads, `min_p` (when sampling),
 the declared value reported). Settings from a fixed list of keys that would
 change the output but are not applied are kept in
 `LoadedModel::unsupported_generation_settings()` instead of being dropped
-silently. The list leaves out `early_stopping`, which T5's beam search takes from
-its options, `decoder_start_token_id`, which that search reads from `config.json`
-together with the EOS and PAD IDs, and rare keys such as `token_healing`.
+silently. The list leaves out `max_new_tokens` and `early_stopping`, which T5's
+beam search takes from its options, `decoder_start_token_id`, which that search
+reads from `config.json` together with the EOS and PAD IDs, and rare keys such as
+`token_healing`.
 Seq2seq loads keep `repetition_penalty`, `presence_penalty`, and sampling
 neutral in their defaults and report the three processor settings,
 `repetition_penalty`, and `do_sample` with its non-neutral `temperature`,

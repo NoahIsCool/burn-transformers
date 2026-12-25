@@ -412,9 +412,9 @@ model, tokenizer, normalized `generation_config.json` defaults, source
 metadata, and the final `LoadReport` together. `LoadedModel` forwards
 `HookedModel` and `StagedModel` to its model.
 `unsupported_generation_settings()` lists settings of `generation_config.json`
-that the runtime does not apply. For T5, the list leaves out `early_stopping`,
-which you pass in `T5BeamSearchOptions`, and the decoder-start, EOS, and PAD IDs,
-which the beam search reads from `config.json`.
+that the runtime does not apply. For T5, the list leaves out `max_new_tokens` and
+`early_stopping`, which you pass in `T5BeamSearchOptions`, and the decoder-start,
+EOS, and PAD IDs, which the beam search reads from `config.json`.
 
 Other complete programs: [`flan_t5_small`](examples/flan_t5_small.rs) runs
 cache-aware four-beam T5 translation, [`qwen35_chat`](examples/qwen35_chat.rs)
