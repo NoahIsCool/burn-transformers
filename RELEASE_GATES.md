@@ -1644,20 +1644,22 @@ baseline. Every other campaign directory (raw logs, coverage exports, replay
 reports, copied lockfiles, runner scripts) is repository-only, as are the
 recorded outputs of the mechanistic example studies: figures, `result.json`
 records, and captured `evidence/` and `results/` runs. Their programs,
-protocols, fixtures, and tests are published.
+protocols, fixtures, and tests are published. The tiny GGUF models in
+`tests/fixtures/gguf_models/` and `tests/gguf_models.rs`, which loads them, are
+repository-only too, because their random weights take 0.3 MiB even compressed.
 [`scripts/package_contents.py`](scripts/package_contents.py) defines this
-split. The gate rejects a listing that contains repository-only evidence, and
+split. The gate rejects a listing that contains repository-only files, and
 fails when the verified `.crate` exceeds an 8 MiB budget, which leaves headroom
 below the upload limit; it records the archive's size and SHA-256 in its
-manifest. Record tests read repository-only files through
+manifest. Python tests read repository-only files through
 `scripts/tests/repository_evidence.py`: run from an extracted archive
 (recognized by the `Cargo.toml.orig` that Cargo writes into every archive,
 with no `.git` beside it), they skip with a message naming the omitted file;
 in a Git checkout a missing file still fails, even when a stray
 `Cargo.toml.orig` such as a `git mergetool` backup is present, and a published
-record is never skipped. With this split the
-archive is about 6.4 MiB compressed and holds about 950 files, against about
-28.5 MiB and 2,060 files before.
+record is never skipped. The split first reduced the archive from about
+28.5 MiB and 2,060 files to 6.4 MiB and 950 files; since then it has grown to
+about 7.7 MiB and 1,100 files (2026-12-25), so 0.3 MiB of the budget are left.
 The MSRV gate checks `rustc --version` exactly: `--msrv-toolchain stable` is
 permitted only while that local alias actually resolves to Rust **1.92.0**.
 Coverage export warnings (including mismatched profile data) fail validation

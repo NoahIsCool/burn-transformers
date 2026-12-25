@@ -16,6 +16,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from repository_evidence import repository_evidence
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "generate_gguf_model_goldens.py"
@@ -34,7 +36,7 @@ class GgufModelGoldenTests(unittest.TestCase):
     def test_every_case_is_committed_with_its_pins(self) -> None:
         """Each case has one fixture that names the converter and the reference."""
 
-        committed = sorted(path.stem for path in GOLDENS.glob("*.json"))
+        committed = sorted(path.stem for path in repository_evidence(GOLDENS).glob("*.json"))
         self.assertEqual(committed, sorted(GENERATOR.CASES))
         for name, case in GENERATOR.CASES.items():
             with self.subTest(name=name):
@@ -52,9 +54,10 @@ class GgufModelGoldenTests(unittest.TestCase):
     def test_the_files_are_gguf_and_the_tensors_have_content(self) -> None:
         """Every file starts with the magic, and every tensor has a digest or values."""
 
+        folder = repository_evidence(GOLDENS)
         for name in GENERATOR.CASES:
             with self.subTest(name=name):
-                golden = json.loads((GOLDENS / f"{name}.json").read_text(encoding="utf-8"))
+                golden = json.loads((folder / f"{name}.json").read_text(encoding="utf-8"))
                 for content in golden["files"].values():
                     self.assertTrue(base64.b64decode(content, validate=True).startswith(b"GGUF"))
                 for tensor, described in golden["tensors"].items():
