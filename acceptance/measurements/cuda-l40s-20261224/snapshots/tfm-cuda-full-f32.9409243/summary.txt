@@ -1,0 +1,378 @@
+host=node-2 job=9409243 name=tfm-cuda-full-f32 args=operations start=2026-12-24T14:37:16-05:00
+campaign=shortfalls-10abe08f commit=10abe08f76d8e95d3e944e5c28991451094d87e9 dirty_entries=0
+CUDA_MODULE=cuda/12.8 CUDA_PATH=/share/pkg.8/cuda/12.8/install CUDA_VISIBLE_DEVICES=0 NSLOTS=8 TMPDIR=/scratch/9409243.1.gpu
+GPU 0, Tesla V100-PCIE-16GB, 7.0, 580.178.04, 16384, 250.00
+| NVIDIA-SMI 580.178.04             Driver Version: 580.178.04     CUDA Version: 13.0     |
+model name	: Intel(R) Xeon(R) Gold 6242 CPU @ 2.80GHz
+load=0.05 0.04 0.01 cores=32
+GROUP operations
+BINARY main-cuda_operations sha256=9a3b7defb8e977be23f173254e2d7f3817bd38166a08824aea7285b1c6307e1e
+START 2026-12-24T14:37:16-05:00 cuda_operations--cuda_half_arithmetic_rounds_once :: main-cuda_operations --ignored --exact cuda_half_arithmetic_rounds_once :: 
+STEP cuda_operations--cuda_half_arithmetic_rounds_once rc=0 secs=2 gpu_peak_mib=344 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.27s
+    test cuda_half_arithmetic_rounds_once ... F16 round trip: 0 of 63488 values differ from the exact result rounded once
+    F16 a + b: 0 of 63488 values differ from the exact result rounded once
+    F16 a - b: 0 of 63488 values differ from the exact result rounded once
+    F16 a * b: 0 of 63488 values differ from the exact result rounded once
+    F16 cast from F32: 0 of 122448 values differ from the exact result rounded once
+    F16 sum over 1000 columns: 0 of 64 values differ from the exact result rounded once
+    BF16 round trip: 0 of 65280 values differ from the exact result rounded once
+    BF16 a + b: 0 of 65280 values differ from the exact result rounded once
+    BF16 a - b: 0 of 65280 values differ from the exact result rounded once
+    BF16 a * b: 0 of 65280 values differ from the exact result rounded once
+    BF16 cast from F32: 0 of 15300 values differ from the exact result rounded once
+    BF16 sum over 1000 columns: 0 of 64 values differ from the exact result rounded once
+START 2026-12-24T14:37:18-05:00 cuda_operations--cuda_half_attention_stays_within_its_rounding_steps :: main-cuda_operations --ignored --exact cuda_half_attention_stays_within_its_rounding_steps :: 
+STEP cuda_operations--cuda_half_attention_stays_within_its_rounding_steps rc=101 secs=4 gpu_peak_mib=344 :: test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.90s
+    thread 'cuda_half_attention_stays_within_its_rounding_steps' (47200) panicked at /project/transformers-validation/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/burn-tensor-0.21.0/src/tensor/api/base.rs:1899:30:
+        default_program(921): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(934): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(949): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(962): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(977): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(990): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1005): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1018): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+    extern "C" __global__ void __launch_bounds__(32)matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf16_acc_size_8 (
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+        default_program(921): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(934): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(949): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(962): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(977): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(990): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1005): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1018): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+START 2026-12-24T14:37:22-05:00 cuda_operations--cuda_half_functions_round_once :: main-cuda_operations --ignored --exact cuda_half_functions_round_once :: 
+STEP cuda_operations--cuda_half_functions_round_once rc=0 secs=2 gpu_peak_mib=344 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.50s
+    test cuda_half_functions_round_once ... F16 exp: 2 of 26574 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+    F16 SiLU: 1 of 26574 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+    F16 RMS norm: 6 of 18432 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+    BF16 exp: 0 of 3318 values are not the exact result rounded once; largest distance 0 unit(s) in the last place
+    BF16 SiLU: 3 of 3318 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+    BF16 RMS norm: 1 of 18432 values are not the exact result rounded once; largest distance 1 unit(s) in the last place
+START 2026-12-24T14:37:24-05:00 cuda_operations--cuda_half_matmul_accumulates_like_f32 :: main-cuda_operations --ignored --exact cuda_half_matmul_accumulates_like_f32 :: 
+STEP cuda_operations--cuda_half_matmul_accumulates_like_f32 rc=101 secs=3 gpu_peak_mib=1400 :: test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.27s
+    thread 'cuda_half_matmul_accumulates_like_f32' (47275) panicked at /project/transformers-validation/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/burn-tensor-0.21.0/src/tensor/api/base.rs:1899:30:
+        default_program(551): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(564): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(578): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(592): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(606): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(621): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(634): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(648): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(662): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(676): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+    extern "C" __global__ void __launch_bounds__(128)matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf16_acc_size_8 (
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+START 2026-12-24T14:37:27-05:00 cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once :: main-cuda_operations --ignored --exact cuda_half_matmul_is_an_f32_sum_rounded_once :: 
+STEP cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once rc=101 secs=6 gpu_peak_mib=408 :: test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 5.52s
+    test cuda_half_matmul_is_an_f32_sum_rounded_once ... F16 [1, 1, 256] x [1, 256, 16]: 0 of 16 values differ from the exact result rounded once
+    F16 [1, 1, 576] x [1, 576, 1536]: 0 of 1536 values differ from the exact result rounded once
+    F16 [1, 3, 256] x [1, 256, 40]: 0 of 120 values differ from the exact result rounded once
+    F16 [3, 5, 64] x [3, 64, 5]: 0 of 75 values differ from the exact result rounded once
+    F16 [1, 16, 256] x [1, 256, 16]: 0 of 256 values differ from the exact result rounded once
+    F16 [1, 33, 128] x [1, 128, 70]: 0 of 2310 values differ from the exact result rounded once
+    F16 [2, 64, 512] x [2, 512, 64]: 0 of 8192 values differ from the exact result rounded once
+    F16 [1, 128, 576] x [1, 576, 1536]: 0 of 196608 values differ from the exact result rounded once
+    thread 'cuda_half_matmul_is_an_f32_sum_rounded_once' (47315) panicked at /project/transformers-validation/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/burn-tensor-0.21.0/src/tensor/api/base.rs:1899:30:
+        default_program(7581): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7594): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7609): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7622): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7637): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7650): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7665): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7678): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7693): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7706): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7721): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7734): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7749): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7762): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7777): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(7790): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+    extern "C" __global__ void __launch_bounds__(32)matmul_entry_lhs_bf16_lhs_size_1_rhs_bf16_rhs_size_1_acc_bf16_acc_size_1 (
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+START 2026-12-24T14:37:33-05:00 cuda_operations--cuda_routing_stays_total_for_non_finite_rows :: main-cuda_operations --ignored --exact cuda_routing_stays_total_for_non_finite_rows :: 
+STEP cuda_operations--cuda_routing_stays_total_for_non_finite_rows rc=0 secs=2 gpu_peak_mib=344 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.50s
+    test cuda_routing_stays_total_for_non_finite_rows ... Burn's CUDA maximum of a row of -inf: [-3.4028235e38] (upstream report 16: -340282350000000000000000000000000000000 instead of -inf)
+    CUDA experts [2, 3, 0, 1, 0, 1, 2, 0, 0, 1, 0, 1], non-finite [false, true, true, false, true, false]
+BINARY main-lib sha256=0682a926aefafd45041c896ade8a479190728f3f747c899d22ba518a8b9becc0
+BINARY tracing-packed_cuda_kernels sha256=96d23efd18cbd51fe8307ae3514c4d5d1ef367bd362a6042676f297b650a6c3f
+START 2026-12-24T14:37:35-05:00 packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them :: tracing-packed_cuda_kernels --ignored --exact burn_packed_products_on_cuda_are_right_where_linear_relies_on_them :: 
+STEP packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them rc=101 secs=8 gpu_peak_mib=664 :: test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 6.71s
+    test burn_packed_products_on_cuda_are_right_where_linear_relies_on_them ... F32 matrix products on this device: F32
+    Q4S W[64, 64] F32 raw matmul relative error: m=1 5.7e-8 ok; m=2 5.7e-8 ok; m=3 1.1e-7 ok; m=4 1.1e-7 ok; m=7 1.3e-7 ok; m=8 1.3e-7 ok; m=9 1.3e-7 ok; m=16 1.3e-7 ok; m=17 1.3e-7 ok; m=32 1.3e-7 ok; m=33 1.3e-7 ok; m=64 1.3e-7 ok; m=65 1.3e-7 ok; m=128 1.3e-7 ok; m=512 1.3e-7 ok;
+    Q4S W[64, 64] F16 raw matmul relative error: m=1 2.5e-4 ok; m=2 2.5e-4 ok; m=3 2.5e-4 ok; m=4 2.5e-4 ok; m=7 2.5e-4 ok; m=8 2.5e-4 ok; m=9 2.5e-4 ok; m=16 2.6e-4 ok; m=17 2.6e-4 ok; m=32 2.6e-4 ok; m=33 2.6e-4 ok; m=64 2.6e-4 ok; m=65 2.6e-4 ok; m=128 2.6e-4 ok; m=512 2.6e-4 ok;
+    thread 'burn_packed_products_on_cuda_are_right_where_linear_relies_on_them' (47431) panicked at /project/transformers-validation/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/burn-tensor-0.21.0/src/tensor/api/base.rs:1899:30:
+        default_program(1720): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1733): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1748): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1761): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1776): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1789): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1804): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1817): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+    extern "C" __global__ void __launch_bounds__(32)matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf16_acc_size_8 (
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+        burn_packed_products_on_cuda_are_right_where_linear_relies_on_them
+START 2026-12-24T14:37:43-05:00 packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight :: tracing-packed_cuda_kernels --ignored --exact packed_cuda_projections_match_the_dequantized_weight :: 
+STEP packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight rc=101 secs=2 gpu_peak_mib=344 :: test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1.73s
+    test packed_cuda_projections_match_the_dequantized_weight ... F32 matrix products on this device: F32
+    thread 'packed_cuda_projections_match_the_dequantized_weight' (47492) panicked at /project/transformers-validation/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/burn-tensor-0.21.0/src/tensor/api/base.rs:1899:30:
+        default_program(1720): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1733): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1748): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1761): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1776): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1789): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1804): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1817): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+    extern "C" __global__ void __launch_bounds__(32)matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf16_acc_size_8 (
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+        packed_cuda_projections_match_the_dequantized_weight
+START 2026-12-24T14:37:45-05:00 packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels :: tracing-packed_cuda_kernels --ignored --exact packed_q4_q8_matmul_launches_quantized_cuda_kernels :: 
+STEP packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels rc=101 secs=2 gpu_peak_mib=344 :: test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1.11s
+    test packed_q4_q8_matmul_launches_quantized_cuda_kernels ... Q4S F32 rows=1: packed launches=1, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Register,tiling_scheme:TilingScheme{tile_size:TileSize{m:1,n:8,k:8,},partition_size:PartitionSize{m:1,n:1,k:1,},stage_size:StageSize{m:2,n:16,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:B32,rhs:None,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:Mai
+    Q4S F32 rows=3: packed launches=3, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Register,tiling_scheme:TilingScheme{tile_size:TileSize{m:1,n:8,k:8,},partition_size:PartitionSize{m:1,n:1,k:1,},stage_size:StageSize{m:2,n:16,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:B32,rhs:None,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:MainOnly,},hypercube_blueprint:HypercubeBlueprint{global_order:R
+    Q4S F16 rows=1: packed launches=1, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Cmma,tiling_scheme:TilingScheme{tile_size:TileSize{m:8,n:32,k:16,},partition_size:PartitionSize{m:1,n:1,k:4,},stage_size:StageSize{m:1,n:1,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:None,rhs:None,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:MainOnly,},hypercube_blueprint:HypercubeBlueprint{global_order:Swi
+    Q4S F16 rows=3: packed launches=3, whole-weight dequantizations=0, kernel=MatmulEntryInfo{blueprint:TilingBlueprint{plane_dim:32,tile_matmul:Cmma,tiling_scheme:TilingScheme{tile_size:TileSize{m:8,n:32,k:16,},partition_size:PartitionSize{m:1,n:1,k:4,},stage_size:StageSize{m:1,n:1,k:1,},global_partition_size:GlobalPartitionSize{m:1,n:1,batches:1,},},swizzle_modes:SwizzleModes{lhs:None,rhs:None,acc:None,out:None,},partition_buffering:Single,loading_precompute_strategy:Never,reader_mode:Relaxed,load_flows:LoadFlows{lhs:MainOnly,rhs:MainOnly,},hypercube_blueprint:HypercubeBlueprint{global_order:Swi
+    thread 'packed_q4_q8_matmul_launches_quantized_cuda_kernels' (47530) panicked at tests/packed_cuda_kernels.rs:347:53:
+    packed projection synchronizes: An error happened during execution
+        default_program(1720): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1733): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1748): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1761): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1776): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1789): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1804): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+        default_program(1817): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+    extern "C" __global__ void __launch_bounds__(32)matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf16_acc_size_8 (
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+    // is_in_bounds
+    // is_in_bounds_end
+        packed_q4_q8_matmul_launches_quantized_cuda_kernels
+EXIT status=30 end=2026-12-24T14:37:47-05:00

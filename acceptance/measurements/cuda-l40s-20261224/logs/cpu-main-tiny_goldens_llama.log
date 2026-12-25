@@ -1,0 +1,13 @@
+
+running 8 tests
+test cuda::cuda_batched_cached_decode_matches_reference_logits ... ignored, requires a CUDA device
+test cuda::cuda_cached_greedy_continuation_matches_transformers ... ignored, requires a CUDA device
+test cuda::cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens ... ignored, requires a CUDA device
+test cuda::cuda_stateless_logits_and_hidden_states_match_transformers ... ignored, requires a CUDA device
+test padded_prefill_equals_unpadded_prefill_of_the_same_tokens ... ok
+test stateless_logits_and_hidden_states_match_transformers ... ok
+test cached_greedy_continuation_matches_transformers ... ok
+test batched_cached_decode_matches_stateless_and_reference_logits ... ok
+
+test result: ok. 4 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.11s
+

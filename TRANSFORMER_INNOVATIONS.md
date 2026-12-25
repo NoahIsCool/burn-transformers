@@ -40,7 +40,8 @@ complete consumer workflows.
 | Implemented capability | Composition and validation boundary |
 |---|---|
 | Typed activation selection, observation, and edits | Select layers, tokens, heads, and channels; preserve gradients for intermediate losses; borrow registered Burn modules in ordered callbacks. Captures document axes and precision, and padding remains enforced after edits. |
-| Staged execution and attention policies | Embed, run selected blocks, and normalize explicitly. Causal, bidirectional, custom connectivity, and additive biases are selectable where supported; cached interventions require a separate state contract. |
+| Staged execution and attention policies | Embed, run selected blocks, and normalize explicitly. Causal, bidirectional, custom connectivity, and additive biases are selectable where supported. |
+| Hooks in cached generation | One scope covers every pass of a generation and addresses the whole text by column. Tests compare it with one stateless pass over the same text for random actions, padding, and splits into passes. Implemented by the Llama family and Gemma; edits must treat tokens independently. |
 | Editable T5/Qwen recipes and parameter transfer | Change block geometry, extract prefixes, and transfer compatible tensors with explicit transformations and tie reports. Tiny synthetic tests and bounded real-prefix comparisons do not promote arbitrary modified graphs to checkpoint support. |
 | Reusable mixers and residual blocks | Compose shared MLA, GQA, feed-forward modules, optional norms, and width adapters. The MLA encoder-decoder example trains a custom graph without DeepSeek family wiring. |
 | Native Burn training compatibility | Full-precision graphs use Burn autodiff, optimizers, records, and optional Learner integration. Single parameter ownership, freezing, differentiable captures, dropout in inserted modules, and optimizer resume have explicit tests. Packed quantized inference remains separate from training support. |
@@ -517,7 +518,14 @@ Flex, whose F16 GEMM keeps F16 partial sums, formed from F32 operands), the
 unrounded score scale multiplies in F32, and the mask and bias are added in
 the dtype; [`attention/dispatch.rs`](src/attention/dispatch.rs) pins all
 five rounding points against an emulation and Transformers' own eager
-function, on Flex and (ignored) on Metal; CUDA and ROCm are unmeasured.
+function, on Flex and (ignored) on Metal. On CUDA the graph was not compared
+that way. There, each half-precision matrix product, elementwise product,
+addition, and cast rounds once
+([`cuda_operations.rs`](tests/cuda_operations.rs), measured on an L40S), and with
+this mode 82 of 108 blocks of Qwen3-4B in BF16 have exactly the rounding error of
+Transformers' eager blocks
+([CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24)). ROCm is
+unmeasured.
 
 The production Muse path does not advertise flash attention. Burn 0.21's
 ordinary `metal` feature does not enable its attention autotuner, and the

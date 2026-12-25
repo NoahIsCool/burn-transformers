@@ -33,7 +33,7 @@
 
 use burn::{
     module::Module,
-    nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{Bool, DType, Int, Tensor, backend::Backend},
 };
 
@@ -47,6 +47,7 @@ use crate::{
     normalization::{RmsNorm, RmsNormConfig},
     operations,
     position::{RopeConfig, RotaryAngles, RotaryFrequencies, rotary_angles_from_frequencies},
+    projection::Projection,
 };
 
 use super::{
@@ -599,7 +600,7 @@ pub struct DeepseekV2ForCausalLm<B: Backend> {
     /// DeepSeek transformer backbone.
     pub model: DeepseekV2Model<B>,
     /// Independent vocabulary projection, absent for tied embeddings.
-    pub lm_head: Option<Linear<B>>,
+    pub lm_head: Option<Projection<B>>,
 }
 
 impl<B: Backend> DeepseekV2ForCausalLm<B> {

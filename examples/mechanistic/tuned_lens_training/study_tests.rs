@@ -44,9 +44,8 @@ fn frozen_decoder_propagates_translator_gradients_without_updating_its_weights()
     let mut lens = tiny_lens();
     let batch = batch();
     let before = lens.frozen_fingerprint();
-    let raw = lens
-        .unembedding
-        .forward(lens.final_norm.forward(batch.hidden[0].clone()));
+    let normalized = lens.final_norm.forward(batch.hidden[0].clone());
+    let raw = linear(normalized, &lens.unembedding).unwrap();
     assert_eq!(
         max_difference(raw, lens.forward(batch.hidden[0].clone())).unwrap(),
         0.0

@@ -29,7 +29,7 @@
 
 use burn::{
     module::{Module, Param},
-    nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{Bool, DType, Int, Tensor, activation, backend::Backend},
 };
 
@@ -48,6 +48,7 @@ use crate::{
     },
     normalization::{RmsNorm, RmsNormConfig, RmsNormRootMode},
     operations,
+    projection::Projection,
 };
 
 use super::{NemotronHBlockType, NemotronHConfig};
@@ -241,7 +242,7 @@ pub(super) fn nemotron_load_balancing_loss<B: Backend>(
 #[derive(Module, Debug)]
 pub struct NemotronHMoe<B: Backend> {
     /// Bias-free token-to-expert projection.
-    pub router: Linear<B>,
+    pub router: Projection<B>,
     /// FP32 score correction used only for top-k selection.
     pub correction_bias: Param<Tensor<B, 1>>,
     /// Independently dispatched routed experts.
@@ -249,9 +250,9 @@ pub struct NemotronHMoe<B: Backend> {
     /// Always-evaluated shared expert.
     pub shared: NemotronHDense<B>,
     /// Optional projection into a lower-dimensional routed-expert space.
-    pub fc1_latent_proj: Option<Linear<B>>,
+    pub fc1_latent_proj: Option<Projection<B>>,
     /// Optional projection from routed latent space to the residual width.
-    pub fc2_latent_proj: Option<Linear<B>>,
+    pub fc2_latent_proj: Option<Projection<B>>,
     /// Experts selected per token.
     pub experts_per_token: usize,
     /// Number of equal expert groups.
@@ -873,7 +874,7 @@ pub struct NemotronHNextTokenHead<B: Backend> {
     /// Normalization for the base final hidden state.
     pub hidden_norm: RmsNorm<B>,
     /// Concatenation projection from `2H` back to `H`.
-    pub eh_proj: Linear<B>,
+    pub eh_proj: Projection<B>,
     /// Pre-normalization before MTP attention.
     pub attention_norm: RmsNorm<B>,
     /// Causal GQA MTP mixer.
@@ -1020,7 +1021,7 @@ pub struct NemotronHForCausalLm<B: Backend> {
     /// Hybrid backbone.
     pub model: NemotronHModel<B>,
     /// Independent vocabulary projection, absent for tied embeddings.
-    pub lm_head: Option<Linear<B>>,
+    pub lm_head: Option<Projection<B>>,
     /// Checkpoint-declared MTP body when `num_nextn_predict_layers == 1`.
     pub next_token_head: Option<NemotronHNextTokenHead<B>>,
 }

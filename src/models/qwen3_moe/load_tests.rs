@@ -5,7 +5,6 @@ use std::{fs::File, io::Write, path::Path};
 use burn::{
     backend::Flex,
     module::{Module, ModuleVisitor, Param},
-    nn::Linear,
     tensor::{Int, Tensor, TensorData},
 };
 use serde_json::{Map, Value, json};
@@ -369,7 +368,7 @@ impl ModuleVisitor<TestBackend> for MixedParameterAudit {
 
 /// Compares installed column-layout weights to their checkpoint row-major payloads.
 fn assert_mixed_projection(
-    linear: &Linear<TestBackend>,
+    linear: &Projection<TestBackend>,
     target: &str,
     input: usize,
     output: usize,

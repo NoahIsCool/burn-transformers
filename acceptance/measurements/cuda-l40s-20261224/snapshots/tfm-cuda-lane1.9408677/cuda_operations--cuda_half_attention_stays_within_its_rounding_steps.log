@@ -1,0 +1,15 @@
+== label cuda_operations--cuda_half_attention_stays_within_its_rounding_steps
+== binary main-cuda_operations
+== args --ignored --exact cuda_half_attention_stays_within_its_rounding_steps --nocapture --test-threads 1
+== start 2026-12-24T13:44:13-05:00 timeout 3600s load 0.81 0.17 0.08
+
+running 1 test
+test cuda_half_attention_stays_within_its_rounding_steps ... F16 default attention: root-mean-square error 0.632, largest 1.988 (units of u sum p|v|)
+F16 F32 softmax attention: root-mean-square error 0.492, largest 1.940 (units of u sum p|v|)
+BF16 default attention: root-mean-square error 0.618, largest 2.234 (units of u sum p|v|)
+BF16 F32 softmax attention: root-mean-square error 0.512, largest 2.234 (units of u sum p|v|)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.64s
+
+== end 2026-12-24T13:44:16-05:00 rc=0 secs=3 gpu_peak_mib=467

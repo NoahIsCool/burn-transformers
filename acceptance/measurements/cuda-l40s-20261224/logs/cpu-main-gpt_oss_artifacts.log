@@ -1,0 +1,16 @@
+
+running 11 tests
+test cuda::cuda_batched_prefill_matches_the_reference ... ignored, needs CUDA, TRANSFORMERS_GPT_OSS_DIR, and _REFERENCE_DIR
+test cuda::cuda_cached_greedy_matches_the_reference ... ignored, needs CUDA, TRANSFORMERS_GPT_OSS_DIR, and _REFERENCE_DIR
+test cuda::cuda_cached_long_prompt_matches_the_reference ... ignored, needs CUDA, TRANSFORMERS_GPT_OSS_DIR, and _REFERENCE_DIR
+test cuda::cuda_prompt_logits_match_the_reference ... ignored, needs CUDA, TRANSFORMERS_GPT_OSS_DIR, and _REFERENCE_DIR
+test flex_batched_prefill_matches_the_reference ... ignored, needs TRANSFORMERS_GPT_OSS_DIR, _REFERENCE_DIR, and 9-80 GiB of memory
+test flex_cached_greedy_matches_the_reference ... ignored, needs TRANSFORMERS_GPT_OSS_DIR, _REFERENCE_DIR, and 9-80 GiB of memory
+test flex_cached_long_prompt_matches_the_reference ... ignored, needs TRANSFORMERS_GPT_OSS_DIR, _REFERENCE_DIR, and 9-80 GiB of memory
+test flex_prompt_logits_match_the_reference ... ignored, needs TRANSFORMERS_GPT_OSS_DIR, _REFERENCE_DIR, and 9-80 GiB of memory
+test transformers_bf16_reference_stays_within_the_half_precision_bounds ... ignored, needs TRANSFORMERS_GPT_OSS_BF16_REFERENCE_DIR and _F32_REFERENCE_DIR (full bundles)
+test deviation_helpers_locate_the_largest_gap_and_average_over_every_logit ... ok
+test tolerance_defaults_follow_the_bundle_and_run_dtypes ... ok
+
+test result: ok. 2 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

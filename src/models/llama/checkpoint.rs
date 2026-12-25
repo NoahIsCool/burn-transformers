@@ -1,9 +1,9 @@
 //! The strict SafeTensors contract of a Llama-family checkpoint.
 //!
 //! Every supported reference stores its weights under the same Hugging Face
-//! names, row-major `[out_features, in_features]` for projections; Burn's
-//! column-layout [`burn::nn::Linear`] consumes that layout directly. The
-//! contract lists every tensor the executable graph owns, with its exact
+//! names, row-major `[out_features, in_features]` for projections; a
+//! column-layout [`Projection`](crate::projection::Projection) consumes that layout directly.
+//! The contract lists every tensor the executable graph owns, with its exact
 //! shape, so loading fails before the first payload read on any missing,
 //! unexpected, or misshapen tensor. With `d = hidden_size`,
 //! `f = intermediate_size`, `V = vocab_size`, `h = head_dim`, `H` query heads

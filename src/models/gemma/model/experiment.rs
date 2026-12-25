@@ -8,7 +8,7 @@
 //! decoder.embedding                    the sqrt(d)-scaled embedding (layer 0's input)
 //! per layer l: residual.pre, attention.input (after input_layernorm),
 //!              attention.{query, key, value} (after Q/K norms and rotation),
-//!              [attention.{scores, pattern} under eager attention; scores soft-capped],
+//!              attention.{scores, pattern} (scores soft-capped),
 //!              attention.head_context,
 //!              attention.output (after post_attention_layernorm),
 //!              mlp.input (after pre_feedforward_layernorm),

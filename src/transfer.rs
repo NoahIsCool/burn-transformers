@@ -26,6 +26,11 @@
 //! by default (see [`TiePolicy`]). Copying one source path to several targets,
 //! for example `.copy_prefix("layers.0", "layers.1")` next to
 //! `.copy_prefix("layers.0", "layers.0")`, creates independent parameters.
+//! Adapters attached to a [`Projection`](crate::projection::Projection) take part
+//! as the parameters `adapters.<index>.down` and `adapters.<index>.up` below it.
+//! Their scales and names are configuration, which the target keeps; a transfer
+//! never attaches or detaches one, and reports source factors without a target
+//! as omitted.
 //! This API transfers dense floating parameters of already constructed modules.
 //! Checkpoint subset loaders use the same [`TransferReport`] while streaming files.
 

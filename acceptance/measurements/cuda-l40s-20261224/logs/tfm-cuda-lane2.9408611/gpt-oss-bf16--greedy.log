@@ -1,0 +1,42 @@
+== label gpt-oss-bf16--greedy
+== binary main-gpt_oss_artifacts
+== args --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_GPT_OSS_DTYPE=bf16
+== env TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b
+== env TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-f32-reference.bundle
+== start 2026-12-24T13:26:50-05:00 timeout 7200s load 1.38 1.52 1.23
+
+running 1 test
+test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs
+loaded all blocks as BF16 in 66.216482882s
+greedy: greedy step 0: margin 3.0868406e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 1: margin 2.1286964e-2 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 2: margin 7.3078537e-1 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 3: margin 6.659126e-2 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 4: margin 5.1296425e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 5: margin 2.5752125e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 6: margin 1.2185898e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 7: margin 2.7947063e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 8: margin 3.407135e-1 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 9: margin 1.4170914e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 10: margin 5.124275e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 11: margin 4.1579056e-1 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 12: margin 4.1526155e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 13: margin 1.3349705e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 14: margin 1.4044609e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 15: margin 1.4413528e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 16: margin 3.4794788e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 17: margin 3.5179424e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 18: margin 9.6333694e-1 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 20: margin 4.894356e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 23: margin 9.2146873e-1 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 24: margin 5.066675e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 26: margin 1.6123505e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 29: margin 1.8179893e0 is a tie at tolerance 2.7e0; skipped
+greedy: greedy step 30: margin 4.9273796e0 is a tie at tolerance 2.7e0; skipped
+greedy: 7 of 32 greedy tokens decisive and matching (smallest decisive margin 6.2412176e0), 25 ties skipped
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 80.58s
+
+== end 2026-12-24T13:28:11-05:00 rc=0 secs=81 gpu_peak_mib=43029

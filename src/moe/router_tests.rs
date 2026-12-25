@@ -1059,6 +1059,46 @@ fn fp32_router_projection_matches_module_linear_bitwise() {
     }
 }
 
+/// Both precisions apply router adapters; the F32 projection also converts their factors.
+#[test]
+fn router_projections_apply_adapters_at_either_precision() {
+    use crate::projection::test_support::{Cast, adapter, matrix, plain};
+    use burn::module::Module;
+    let mut router = plain::<TestBackend>([6, 4], false);
+    router.adapters.push(adapter("style", [6, 2, 4], 0.5, 1.0));
+    let mut router = router.map(&mut Cast(DType::F16));
+    let input = matrix::<TestBackend>(5, 6, 0.4).cast(DType::F16);
+
+    let model = router_logits(
+        input.clone(),
+        &router,
+        RouterProjectionPrecision::ModelDtype,
+    )
+    .expect("model dtype");
+    assert_eq!(
+        model.into_data(),
+        crate::operations::linear(input.clone(), &router)
+            .expect("projection")
+            .into_data()
+    );
+    let wide = |tensor: Tensor<TestBackend, 2>| tensor.cast(DType::F32);
+    let style = &router.adapters[0];
+    let update = (wide(style.down.val()) * 0.5).matmul(wide(style.up.val()));
+    let merged = wide(router.weight.val()) + update;
+    let expected = wide(input.clone()).matmul(merged).into_data();
+    let fp32 = router_logits(input.clone(), &router, RouterProjectionPrecision::Fp32);
+    assert_eq!(fp32.expect("fp32").into_data(), expected);
+
+    router.adapters[0].scale = f64::NAN;
+    for precision in [
+        RouterProjectionPrecision::ModelDtype,
+        RouterProjectionPrecision::Fp32,
+    ] {
+        let error = router_logits(input.clone(), &router, precision).expect_err("NaN scale");
+        assert!(error.to_string().contains("adapter.style.scale"), "{error}");
+    }
+}
+
 /// Keeping every group is the identity, so group-limited routing then equals greedy routing.
 ///
 /// Nemotron-H configures `n_group = topk_group = 1`; any `top_groups ==

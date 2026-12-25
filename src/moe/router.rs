@@ -26,17 +26,14 @@
 //! [`RouteDecision::non_finite_tokens`] flags tokens with NaN scores or
 //! non-finite weights so callers can report them.
 
-use burn::{
-    nn::Linear,
-    tensor::{Bool, DType, Int, Tensor, activation, backend::Backend, bf16, f16},
-};
+use burn::tensor::{Bool, DType, Int, Tensor, activation, backend::Backend, bf16, f16};
 use serde::{Deserialize, Serialize};
 
 use super::geometry::{
     GroupGeometryViolation, GroupWidths, RouterCardinalityViolation, check_group_geometry,
     check_router_cardinality, group_widths,
 };
-use crate::{Error, Result};
+use crate::{Error, Result, projection::ProjectionRef};
 
 /// Function that converts router logits into nonnegative expert scores.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,8 +507,9 @@ fn prune_groups<B: Backend>(
 /// Projects `[.., hidden]` activations to `[.., E]` router logits at a chosen precision.
 ///
 /// `ModelDtype` evaluates the module in the activation dtype; `Fp32` casts the
-/// activations, weight, and optional bias to F32 first. The result keeps the
-/// projection dtype; [`RouterConfig::route`] casts to F32 itself.
+/// activations, weight, and optional bias to F32 first, and adds the F32 update
+/// of any active adapter to that weight. The result keeps the projection dtype;
+/// [`RouterConfig::route`] casts to F32 itself.
 ///
 /// The F32 projection is the same rank-2 product as
 /// [`crate::operations::linear`]: `reshape(x, [-1, I]) · W + b`, restored to
@@ -530,13 +528,16 @@ fn prune_groups<B: Backend>(
 /// # Errors
 ///
 /// Returns the shape and dtype errors of [`crate::operations::linear`] for
-/// model-dtype projection, and a shape error for a rank-zero input or when the
-/// F32 weight does not match the activation width.
-pub fn router_logits<B: Backend, const D: usize>(
+/// model-dtype projection. The F32 projection returns a shape error for a
+/// rank-zero input or when its weight does not match the activation width, and the
+/// errors of [`crate::projection::Projection::effective_weight`] for an adapter
+/// that does not fit.
+pub fn router_logits<'a, B: Backend, const D: usize>(
     input: Tensor<B, D>,
-    router: &Linear<B>,
+    router: impl Into<ProjectionRef<'a, B>>,
     precision: RouterProjectionPrecision,
 ) -> Result<Tensor<B, D>> {
+    let router = router.into();
     match precision {
         RouterProjectionPrecision::ModelDtype => crate::operations::linear(input, router),
         RouterProjectionPrecision::Fp32 => {
@@ -561,7 +562,7 @@ pub fn router_logits<B: Backend, const D: usize>(
             let mut logits = input
                 .cast(DType::F32)
                 .reshape([rows, width])
-                .matmul(weight.cast(DType::F32));
+                .matmul(router.effective_weight_in(DType::F32)?);
             if let Some(bias) = &router.bias {
                 logits = logits + bias.val().cast(DType::F32).unsqueeze();
             }

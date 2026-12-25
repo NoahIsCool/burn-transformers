@@ -2,19 +2,22 @@
 //!
 //! Large numerical payloads stay outside Git. The four independently reviewed
 //! SHA-256 anchors below fail closed until a maintainer generates the bundle,
-//! reviews its provenance, and pins its exact identity. Opening uses macOS
-//! `O_NOFOLLOW`, bounded reads, exact tensor byte counts, and finite F32 checks.
+//! reviews its provenance, and pins its exact identity. Opening uses
+//! `O_NOFOLLOW` ([`no_follow`]), bounded reads, exact tensor byte counts, and
+//! finite F32 checks.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
+    fs,
     io::Read,
-    os::unix::fs::OpenOptionsExt,
     path::Path,
 };
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+
+#[path = "no_follow.rs"]
+pub(crate) mod no_follow;
 
 /// Directory containing the authenticated metadata and three logit payloads.
 const BUNDLE_DIRECTORY: &str = "qwen3.5-0.8b-2fc06364-reference.bundle";
@@ -942,15 +945,7 @@ fn validate_payload(payload: &Payload, filename: &str, shape: &[usize], bytes: &
 
 /// Opens a bounded regular file without following its final path component.
 fn read_bounded(path: &Path, expected: Option<u64>, maximum: u64) -> Vec<u8> {
-    /// Darwin flag preventing a symlink at the final opened path component.
-    const DARWIN_O_NOFOLLOW: i32 = 0x0000_0100;
-    /// Darwin nonblocking flag preventing a substituted FIFO from blocking open.
-    const DARWIN_O_NONBLOCK: i32 = 0x0000_0004;
-
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(DARWIN_O_NOFOLLOW | DARWIN_O_NONBLOCK)
-        .open(path)
+    let file = no_follow::open(path)
         .unwrap_or_else(|error| panic!("open reference file {}: {error}", path.display()));
     let metadata = file
         .metadata()
@@ -1102,7 +1097,6 @@ mod tests {
     }
 
     /// Identically shaped checkpoint bytes must still match the reviewed digest.
-    #[cfg(target_os = "macos")]
     #[test]
     fn target_checkpoint_authentication_rejects_same_size_mutation() {
         let temporary = tempfile::tempdir().expect("temporary checkpoint");

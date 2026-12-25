@@ -11,7 +11,6 @@ use std::path::Path;
 
 use burn::{
     module::Param,
-    nn::Linear,
     tensor::{Tensor, TensorData, backend::Backend},
 };
 use thiserror::Error;
@@ -25,6 +24,7 @@ use crate::{
     feed_forward::GatedFeedForward,
     models::config::ConfigError,
     normalization::RmsNorm,
+    projection::Projection,
 };
 
 use super::{GemmaCheckpointOptions, GemmaCheckpointSource, GemmaDecoderLayer, GemmaForCausalLm};
@@ -338,7 +338,7 @@ fn install_mlp_tensor<B: Backend>(
 /// Installs an enabled linear bias.
 fn install_bias<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     data: TensorData,
 ) -> Result<(), GemmaLoadError> {
     let bias = linear

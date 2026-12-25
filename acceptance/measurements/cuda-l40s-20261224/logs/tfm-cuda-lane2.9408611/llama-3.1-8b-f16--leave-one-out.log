@@ -1,0 +1,36 @@
+== label llama-3.1-8b-f16--leave-one-out
+== binary main-llama_family_artifacts
+== args --ignored --exact official_graphs_admit_each_other_leave_one_out --nocapture --test-threads 1
+== env TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16
+== env TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B
+== env TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b
+== env TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager
+== env TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-sdpa-7a50e44
+== start 2026-12-24T13:22:15-05:00 timeout 1800s load 1.15 1.35 1.09
+
+running 1 test
+test official_graphs_admit_each_other_leave_one_out ... prompt 0: official cpu-eager leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 0.8912 (slack 1.7)
+prompt 0: official cpu-sdpa leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 1.0344 (slack 1.7)
+prompt 0: official mps-eager leave-one-out max ratio 0.9187 (slack 1.7), mean ratio 0.9667 (slack 1.7)
+prompt 0: official mps-sdpa leave-one-out max ratio 0.9187 (slack 1.7), mean ratio 0.8755 (slack 1.7)
+prompt 1: official cpu-eager leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 0.9523 (slack 1.7)
+prompt 1: official cpu-sdpa leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 0.9626 (slack 1.7)
+prompt 1: official mps-eager leave-one-out max ratio 0.9224 (slack 1.7), mean ratio 1.0389 (slack 1.7)
+prompt 1: official mps-sdpa leave-one-out max ratio 0.9224 (slack 1.7), mean ratio 0.9172 (slack 1.7)
+prompt 2: official cpu-eager leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 1.0246 (slack 1.7)
+prompt 2: official cpu-sdpa leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 0.9162 (slack 1.7)
+prompt 2: official mps-eager leave-one-out max ratio 0.9187 (slack 1.7), mean ratio 0.9760 (slack 1.7)
+prompt 2: official mps-sdpa leave-one-out max ratio 0.9187 (slack 1.7), mean ratio 0.9591 (slack 1.7)
+decode rows: official cpu-eager leave-one-out max ratio 1.1333 (slack 1.7), mean ratio 1.0721 (slack 1.7)
+decode rows: official cpu-sdpa leave-one-out max ratio 0.8567 (slack 1.7), mean ratio 0.9328 (slack 1.7)
+decode rows: official mps-eager leave-one-out max ratio 0.8824 (slack 1.7), mean ratio 0.9181 (slack 1.7)
+decode rows: official mps-sdpa leave-one-out max ratio 0.8058 (slack 1.7), mean ratio 0.9058 (slack 1.7)
+prompt 1 decoded rows: official cpu-eager leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 0.9781 (slack 1.7)
+prompt 1 decoded rows: official cpu-sdpa leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 0.9660 (slack 1.7)
+prompt 1 decoded rows: official mps-eager leave-one-out max ratio 0.9187 (slack 1.7), mean ratio 1.0224 (slack 1.7)
+prompt 1 decoded rows: official mps-sdpa leave-one-out max ratio 0.9187 (slack 1.7), mean ratio 0.9541 (slack 1.7)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.32s
+
+== end 2026-12-24T13:22:16-05:00 rc=0 secs=1 gpu_peak_mib=0

@@ -776,11 +776,7 @@ fn rejected_calls_leave_the_state_unchanged() {
         logits: LogitsSelection::Positions(vec![1]),
         ..ForwardOptions::default()
     };
-    let attentions = ForwardOptions {
-        attentions: true,
-        ..ForwardOptions::default()
-    };
-    let calls: [(CausalLmInput<B>, &ForwardOptions, &str); 6] = [
+    let calls: [(CausalLmInput<B>, &ForwardOptions, &str); 5] = [
         (
             input(ints([[1], [2]]), Some(mask([[true], [false]])), None),
             &options,
@@ -805,11 +801,6 @@ fn rejected_calls_leave_the_state_unchanged() {
             input(ints([[1], [2]]), None, None),
             &selection,
             "logits selection",
-        ),
-        (
-            input(ints([[1], [2]]), None, None),
-            &attentions,
-            "attention capture",
         ),
     ];
     for (call, options, context) in calls {

@@ -1,0 +1,18 @@
+== label llama-3.1-8b-bf16--speed
+== binary main-cuda_benchmarks
+== args --ignored --exact generation_speed_on_cuda --nocapture --test-threads 1
+== env TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/Llama-3.1-8B
+== env TRANSFORMERS_BENCHMARK_DTYPE=bf16
+== start 2026-12-24T14:01:17-05:00 timeout 3600s load 2.67 2.85 1.95
+
+running 1 test
+test generation_speed_on_cuda ... Llama-3.1-8B bf16 prefill: 2961.0 tokens/s (median 0.338 ms per token, samples 2955.8 to 2971.0 tokens/s)
+Llama-3.1-8B bf16 decode_sync: 14.7 tokens/s (median 68.174 ms per token, samples 14.7 to 14.7 tokens/s)
+Llama-3.1-8B bf16 decode_free: 15.4 tokens/s (median 64.907 ms per token, samples 15.4 to 15.4 tokens/s)
+Llama-3.1-8B bf16 generate: 14.2 tokens/s (median 70.268 ms per token, samples 14.2 to 14.2 tokens/s)
+BENCH {"checkpoint":"Llama-3.1-8B","cold_prefill_seconds":3.399343144,"decode_steps":128,"dtype":"bf16","load_seconds":23.457045608,"logits":"last position","phases":{"decode_free":{"maximum_seconds":8.309267627,"median_seconds":8.308148215,"minimum_seconds":8.306930698,"p95_seconds":8.309267627,"samples_seconds":[8.308164778,8.306998173,8.308792255,8.309267627,8.308131652,8.308838377,8.307594498,8.306930698,8.308231516,8.308056869],"tokens_per_second":[15.406531216008581,15.408694853940712,15.405367720317374,15.404486381456636,15.406592644591376,15.405282205792025,15.407588806942272,15.408820014691784,15.406407459096137,15.406731323374624],"valid_tokens_per_sample":128},"decode_sync":{"maximum_seconds":8.728838818,"median_seconds":8.726299643,"minimum_seconds":8.723076783,"p95_seconds":8.728838818,"samples_seconds":[8.72605159,8.725495627,8.726547696,8.726671936,8.72420666,8.728177859,8.728838818,8.725534734,8.727162364,8.723076783],"tokens_per_second":[14.668719142880978,14.669653790659105,14.667885223233414,14.667676399288444,14.671821173938124,14.665145700257893,14.66403523639907,14.669588042694278,14.666852140623243,14.67372157602158],"valid_tokens_per_sample":128},"generate":{"maximum_seconds":8.995474968,"median_seconds":8.994351012500001,"minimum_seconds":8.991647922,"p95_seconds":8.995474968,"samples_seconds":[8.994127173,8.991647922,8.995275893,8.994068929,8.994458865,8.995066245,8.994272274,8.99381829,8.994429751,8.995474968],"tokens_per_second":[14.231508798791586,14.23543282725967,14.229691398304729,14.231600959526068,14.2309839781562,14.230023049707956,14.231279207547814,14.231997564629472,14.231030042318022,14.229376487104911],"valid_tokens_per_sample":128},"prefill":{"maximum_seconds":0.173220705,"median_seconds":0.172916435,"minimum_seconds":0.172330444,"p95_seconds":0.173220705,"samples_seconds":[0.172811083,0.172330444,0.172932518,0.172940728,0.172900352,0.172896946,0.173047332,0.173220705,0.172892918,0.173018282],"tokens_per_second":[2962.7729374278615,2971.036272615882,2960.6924476748786,2960.551894982193,2961.243248365394,2961.301583661287,2958.7280779341922,2955.766748553529,2961.370575051547,2959.2248523193634],"valid_tokens_per_sample":512}},"prompt_tokens":512,"repetitions":10,"warmups":3}
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 374.27s
+
+== end 2026-12-24T14:07:32-05:00 rc=0 secs=375 gpu_peak_mib=16981

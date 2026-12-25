@@ -62,6 +62,15 @@
 //! cycle through a row's own older tokens, so ring layers always zero
 //! invalid values.
 //!
+//! # Hooks
+//!
+//! The step emits every point of the stateless pass, inside
+//! [`Hooks::run_pass`]: tokens are addressed by the caller's columns and keys
+//! by cache position. Query, key, and value points hold the step's own tokens
+//! and are emitted *before* the cache write, so an edited key or value is what
+//! every later step attends to. Actions run before publication: a failing
+//! action leaves the committed state untouched like any other failure.
+//!
 //! # Positions
 //!
 //! Cache positions are valid-token ordinals continued from `L_b`, so padding
@@ -88,13 +97,13 @@ use burn::tensor::{Bool, DType, Int, Tensor, backend::Backend};
 use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions,
     LogitsSelection, Result,
-    architecture::DecodeState as ArchitectureDecodeState,
+    architecture::{DecodeState as ArchitectureDecodeState, HookedCausalLanguageModel},
     attention::{AttentionConnectivity, AttentionProjection, GroupedQueryAttention},
     cache::{
         CacheConfig, KvBatchReadPlan, KvBatchSegment, KvCacheStorage, NativeKvCacheSpec, StepBank,
         TensorDecodeState, TensorStepWrites, TokenAlignment,
     },
-    intervention::{AttentionPoints, Hooks},
+    intervention::{AttentionPoints, Hooks, KeyAxis, Stack},
     models::shared::{
         EmptyRows, StatefulContract, StatefulRows, prepare_stateful_rows,
         select_hidden_with_last_columns, validate_logits_selection,
@@ -108,6 +117,7 @@ use super::super::{
 };
 use super::{
     LlamaForCausalLm,
+    experiment::{activation_points, reject_nested_attentions, with_attention_patterns},
     graph::{DecoderBlock, DecoderGraph, GraphLabels, LayerKeys, RotaryTables},
     step::StepLayout,
 };
@@ -577,14 +587,18 @@ impl<B: Backend> LayerKeys<B> for CachedKeys<'_, B> {
     }
 
     /// Attends over the layer's cached history plus the step's own keys.
+    ///
+    /// Query, key, and value actions run first, on the step's own tokens, so
+    /// the cache stores what they return.
     fn attend(
         &mut self,
         layer: usize,
         attention: &GroupedQueryAttention<B>,
-        mut projection: AttentionProjection<B>,
+        projection: AttentionProjection<B>,
         points: AttentionPoints,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
+        let mut projection = projection.with_hooks(points, hooks)?;
         let slot = self.layout.slots.get(layer).copied().ok_or_else(|| {
             Error::Cache(format!(
                 "{} decode state has no slot for layer {layer}",
@@ -602,7 +616,26 @@ impl<B: Backend> LayerKeys<B> for CachedKeys<'_, B> {
         } else {
             segment.values().clone()
         };
-        attention.attend_with_hooks(projection, mask, None, causal, points, hooks)
+        hooks.with_keys(
+            || Ok(key_axis(&segment, ring)),
+            |hooks| {
+                attention.attend_cached_with_hooks(projection, mask, None, causal, points, hooks)
+            },
+        )
+    }
+}
+
+/// Names the cache position of every key slot for the hook engine.
+///
+/// A full read is chronological: slot `k` holds position `k` of every row that
+/// has one. A ring returns its slots in storage order.
+fn key_axis<B: Backend>(segment: &KvBatchSegment<B>, ring: bool) -> KeyAxis<B> {
+    let positions = segment.key_positions().clone();
+    let valid = segment.key_valid().cloned();
+    if ring {
+        KeyAxis::stored(positions, valid)
+    } else {
+        KeyAxis::chronological(positions, valid)
     }
 }
 
@@ -621,12 +654,14 @@ pub(crate) enum Phase {
 ///
 /// See the module documentation for the step. Prefill rejects rows without
 /// valid tokens; decode treats them as no-ops with exact zero outputs.
+/// `options.attentions` captures every layer's probabilities over the cache
+/// positions of the longest row.
 ///
 /// # Errors
 ///
-/// Returns a capability error for attention capture, foreign-state and
-/// input errors, context-dependent RoPE beyond its original context, and
-/// cache errors; a failed call leaves the committed state untouched.
+/// Returns foreign-state and input errors, context-dependent RoPE beyond its
+/// original context, and cache errors; a failed call leaves the committed
+/// state untouched.
 pub(crate) fn forward_cached<B: Backend, G: DecoderGraph<B>>(
     graph: &G,
     input: CausalLmInput<B>,
@@ -634,53 +669,131 @@ pub(crate) fn forward_cached<B: Backend, G: DecoderGraph<B>>(
     options: &ForwardOptions,
     phase: Phase,
 ) -> Result<CausalLmOutput<B>> {
-    let labels = G::LABELS;
-    if options.attentions {
-        return Err(Error::BackendCapability(format!(
-            "{} cached passes do not capture attention probabilities; use the stateless forward with eager attention",
-            labels.family
-        )));
+    let rows = check_call(graph, &input, state, options, phase)?;
+    if !options.attentions {
+        return append_rows(graph, input, &rows, state, options, &mut Hooks::new());
     }
+    if rows.is_inactive() {
+        let positions = state.tensors.lengths().iter().copied().max().unwrap_or(0);
+        let mut output = inactive_output(graph, &rows, options)?;
+        output.attentions = inactive_attentions(graph, &rows, positions);
+        return Ok(output);
+    }
+    with_attention_patterns::<B, G>(graph, options, |options, hooks| {
+        append_rows(graph, input, &rows, state, options, hooks)
+    })
+}
+
+/// Runs one batched step inside a hook pass; see [`forward_cached`].
+///
+/// The pass belongs to the sequence `hooks` is processing, if any, and is a
+/// scope of its own otherwise. A decode call in which no row has a token
+/// computes nothing: its columns count as skipped.
+///
+/// # Errors
+///
+/// Returns the errors of [`forward_cached`], hook registration errors, a
+/// capability error for `options.attentions`, and callback errors; all leave
+/// the committed state untouched.
+pub(crate) fn forward_cached_with_hooks<B: Backend, G: DecoderGraph<B>>(
+    graph: &G,
+    input: CausalLmInput<B>,
+    state: &mut LlamaDecodeState<B>,
+    options: &ForwardOptions,
+    phase: Phase,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<CausalLmOutput<B>> {
+    hooks.discard_results();
+    reject_nested_attentions(options)?;
+    let rows = check_call(graph, &input, state, options, phase)?;
+    append_rows(graph, input, &rows, state, options, hooks)
+}
+
+/// Validates one call against the model, the state, and the options.
+fn check_call<B: Backend, G: DecoderGraph<B>>(
+    graph: &G,
+    input: &CausalLmInput<B>,
+    state: &LlamaDecodeState<B>,
+    options: &ForwardOptions,
+    phase: Phase,
+) -> Result<StatefulRows> {
     state.validate_for(graph)?;
-    let rows = prepare_rows(graph, &input, state, phase)?;
+    let rows = prepare_rows(graph, input, state, phase)?;
     validate_logits_selection(&options.logits, rows.sequence)?;
-    let context = cached_rotary_context(graph, &rows)?;
-    if rows.token_counts.iter().all(|&count| count == 0) {
-        return inactive_output(graph, &rows, options);
+    Ok(rows)
+}
+
+/// Appends validated rows to the cache in one hook pass and publishes the step.
+fn append_rows<B: Backend, G: DecoderGraph<B>>(
+    graph: &G,
+    input: CausalLmInput<B>,
+    rows: &StatefulRows,
+    state: &mut LlamaDecodeState<B>,
+    options: &ForwardOptions,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<CausalLmOutput<B>> {
+    let context = cached_rotary_context(graph, rows)?;
+    if rows.is_inactive() {
+        hooks.skip_columns(rows.sequence)?;
+        return inactive_output(graph, rows, options);
     }
-    let layout = StepLayout::plan(&rows, state.tensors.lengths())?;
+    let lengths = state.tensors.lengths().to_vec();
+    let layout = StepLayout::plan(rows, &lengths)?;
+    let device = input.token_ids.device();
+    let (output, step, clean_tail) = hooks.run_pass(
+        || activation_points(graph),
+        || layout.pass_layout(&lengths, &device),
+        |hooks| run_step(graph, &input, state, options, rows, &layout, context, hooks),
+    )?;
+    state.tensors.publish_step(step)?;
+    state.clean_tail = clean_tail;
+    Ok(output)
+}
+
+/// Computes one planned step, returning its output, pending writes, and the tail flag to restore.
+///
+/// `context` is the rotary context the tables are evaluated for. Nothing is
+/// published here, so a failure abandons the writes.
+#[allow(clippy::too_many_arguments)]
+fn run_step<B: Backend, G: DecoderGraph<B>>(
+    graph: &G,
+    input: &CausalLmInput<B>,
+    state: &mut LlamaDecodeState<B>,
+    options: &ForwardOptions,
+    rows: &StatefulRows,
+    layout: &StepLayout,
+    context: usize,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<(CausalLmOutput<B>, TensorStepWrites<B>, bool)> {
     let device = input.token_ids.device();
     let query_positions = layout.slot_positions::<B>(&device)?;
     let rotary_positions =
         layout.rotary_positions(input.position_ids.as_ref(), &query_positions)?;
     let angles = graph.rotary_tables(rotary_positions, context)?;
     let tokens = layout.tokens(&input.token_ids)?;
-    let heads = graph.geometry().query_heads;
     let mut keys = CachedKeys::new(
         state,
-        &layout,
+        layout,
         angles,
         query_positions,
-        heads,
-        labels.family,
+        graph.geometry().query_heads,
+        G::LABELS.family,
     )?;
-    let mut hidden = graph.embed(tokens);
+    let mut hidden = hooks.apply(Stack::Decoder.embedding(), graph.embed(tokens))?;
     let mut block_states = Vec::new();
     for (index, block) in graph.blocks().iter().enumerate() {
         if options.hidden_states {
             block_states.push(hidden.clone());
         }
-        hidden = block.forward(hidden, index, &mut keys, &mut Hooks::new())?;
+        hidden = block.forward(hidden, index, &mut keys, hooks)?;
     }
     let (step, clean_tail) = keys.finish();
     if options.hidden_states {
         block_states.push(hidden.clone());
     }
-    let hidden = graph.final_norm(hidden);
-    let output = cached_output(graph, &layout, &rows, options, hidden, block_states)?;
-    state.tensors.publish_step(step)?;
-    state.clean_tail = clean_tail;
-    Ok(output)
+    let hidden = hooks.apply(Stack::Decoder.final_norm(), graph.final_norm(hidden))?;
+    let output = cached_output(graph, layout, rows, options, hidden, block_states)?;
+    Ok((output, step, clean_tail))
 }
 
 /// Validates the call against the state's cursors with one device read.
@@ -748,6 +861,25 @@ fn inactive_output<B: Backend, G: DecoderGraph<B>>(
         output.hidden_states = vec![states; graph.blocks().len() + 2];
     }
     Ok(output)
+}
+
+/// Returns zero attention probabilities of a call in which no row appends a token.
+///
+/// Every layer gets `[batch, H, token, position]`, as in any other call;
+/// `positions` is the number of tokens the longest row has in the cache.
+fn inactive_attentions<B: Backend, G: DecoderGraph<B>>(
+    graph: &G,
+    rows: &StatefulRows,
+    positions: usize,
+) -> Vec<Tensor<B, 4>> {
+    let shape = [
+        rows.batch,
+        graph.geometry().query_heads,
+        rows.sequence,
+        positions,
+    ];
+    let place = (&graph.parameter_device(), graph.activation_dtype());
+    vec![Tensor::zeros(shape, place); graph.blocks().len()]
 }
 
 /// Restores requested states to the caller's columns and projects logits.
@@ -823,15 +955,38 @@ impl<B: Backend> CausalLanguageModel<B> for LlamaForCausalLm<B> {
         state: &mut Self::State,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
-        let input = CausalLmInput {
-            token_ids: input.token_ids,
-            token_mask: input.token_mask,
-            position_ids: input.position_ids,
-        };
-        forward_cached(self, input, state, options, Phase::Decode)
+        forward_cached(self, input.into(), state, options, Phase::Decode)
+    }
+}
+
+impl<B: Backend> HookedCausalLanguageModel<B> for LlamaForCausalLm<B> {
+    /// Runs [`CausalLanguageModel::prefill`] as one hook pass.
+    fn prefill_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        forward_cached_with_hooks(self, input, state, options, Phase::Prefill, hooks)
+    }
+
+    /// Runs [`CausalLanguageModel::decode`] as one hook pass.
+    fn decode_with_hooks(
+        &self,
+        input: DecodeInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        forward_cached_with_hooks(self, input.into(), state, options, Phase::Decode, hooks)
     }
 }
 
 #[cfg(test)]
 #[path = "decode_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hooked_decode_tests.rs"]
+mod hooked_tests;

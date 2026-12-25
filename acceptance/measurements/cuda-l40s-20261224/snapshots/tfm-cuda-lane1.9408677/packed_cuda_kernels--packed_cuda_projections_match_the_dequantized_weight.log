@@ -1,0 +1,26 @@
+== label packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight
+== binary tracing-packed_cuda_kernels
+== args --ignored --exact packed_cuda_projections_match_the_dequantized_weight --nocapture --test-threads 1
+== start 2026-12-24T13:44:51-05:00 timeout 3600s load 1.71 0.48 0.19
+
+running 1 test
+test packed_cuda_projections_match_the_dequantized_weight ... F32 matrix products on this device: Tf32
+Q4S: every shape and row count within bounds; largest share of a bound 0.840
+
+thread 'packed_cuda_projections_match_the_dequantized_weight' (39123) panicked at tests/packed_cuda_kernels.rs:297:21:
+Q8S [1024, 16] with 1 F32 rows deviates by 2.318e-3, more than 2e-3
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: <packed_cuda_kernels::packed_cuda_projections_match_the_dequantized_weight::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+FAILED
+
+failures:
+
+failures:
+    packed_cuda_projections_match_the_dequantized_weight
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 8.15s
+
+== end 2026-12-24T13:44:59-05:00 rc=101 secs=8 gpu_peak_mib=691

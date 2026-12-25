@@ -1,0 +1,18 @@
+== label smollm-135m-f32--prompt
+== binary main-llama_family_artifacts
+== args --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4
+== env TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723
+== env TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager
+== start 2026-12-24T13:39:52-05:00 timeout 5400s load 0.94 0.72 0.54
+
+running 1 test
+test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use F32 inputs; tolerance 1e-3
+prompt 0: 5 tokens, max |Δ| = 3.9100647e-5
+prompt 1: 18 tokens, max |Δ| = 9.202957e-5
+prompt 2: 8 tokens, max |Δ| = 1.399517e-4
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 8.98s
+
+== end 2026-12-24T13:40:01-05:00 rc=0 secs=9 gpu_peak_mib=922

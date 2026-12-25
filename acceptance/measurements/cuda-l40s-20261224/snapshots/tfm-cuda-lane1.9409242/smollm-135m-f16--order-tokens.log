@@ -1,0 +1,5 @@
+== label smollm-135m-f16--order-tokens
+== command env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/scratch/9409242.1.gpu/hf PYTHONNOUSERSITE=1 /share/pkg.8/academic-ml/fall-2026/install/fall-2026-pyt/bin/python /project/transformers-validation/jobs/shortfalls-10abe08f/summation_order.py tokens --reference /project/transformers-validation/references/T9/SmolLM-135M-1d461723 --decode-truth /project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager --output /scratch/9409242.1.gpu/order-smollm-135m-f16/tokens.json
+== start 2026-12-24T14:26:16-05:00 timeout 600s load 1.09 0.60 0.32
+wrote 4 sequences of [5, 18, 8, 37] tokens
+== end 2026-12-24T14:26:17-05:00 rc=0 secs=1 gpu_peak_mib=0

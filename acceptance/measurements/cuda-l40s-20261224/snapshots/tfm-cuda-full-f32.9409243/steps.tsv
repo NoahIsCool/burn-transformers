@@ -1,0 +1,10 @@
+label	rc	secs	gpu_peak_mib	result
+cuda_operations--cuda_half_arithmetic_rounds_once	0	2	344	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.27s
+cuda_operations--cuda_half_attention_stays_within_its_rounding_steps	101	4	344	test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.90s
+cuda_operations--cuda_half_functions_round_once	0	2	344	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.50s
+cuda_operations--cuda_half_matmul_accumulates_like_f32	101	3	1400	test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.27s
+cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once	101	6	408	test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 5.52s
+cuda_operations--cuda_routing_stays_total_for_non_finite_rows	0	2	344	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.50s
+packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them	101	8	664	test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 6.71s
+packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight	101	2	344	test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1.73s
+packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels	101	2	344	test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1.11s

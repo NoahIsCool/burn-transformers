@@ -1,0 +1,703 @@
+host=node-1 job=9408611 name=tfm-cuda-lane2 args=f32:gemma half:gemma:bf16 half:gemma:f16 f32:gpt-oss-1layer half:gpt-oss-1layer:bf16 f32:gpt-oss-4layer half:gpt-oss-4layer:bf16 half:gpt-oss-4layer:f16 f32:llama-3.1-8b half:llama-3.1-8b:bf16 half:llama-3.1-8b:f16 half:gpt-oss:bf16 start=2026-12-24T13:05:34-05:00
+campaign=shortfalls-f05357cc commit=f05357cc33877377f378bddb790fbc010812be65 dirty_entries=0
+CUDA_MODULE=cuda/12.8 CUDA_PATH=/share/pkg.8/cuda/12.8/install CUDA_VISIBLE_DEVICES=1 NSLOTS=8 TMPDIR=/scratch/9408611.1.gpu
+GPU 1, NVIDIA L40S, 8.9, 610.57.04, 46068, 350.00
+| NVIDIA-SMI 610.57.04              KMD Version: 610.57.04     CUDA UMD Version: 13.3     |
+model name	: Intel(R) Xeon(R) Gold 6426Y
+load=0.00 0.00 0.04 cores=32
+GROUP f32:gemma
+BINARY main-gemma_artifacts sha256=f07a722fb23cd6f3389293ffcfab3496b7b7b93990a7faa15aef1017d8f8ec56
+START 2026-12-24T13:05:35-05:00 gemma-f32--prompt :: main-gemma_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_TOLERANCE=0.1 TRANSFORMERS_GEMMA_LONG_TOLERANCE=0.15
+STEP gemma-f32--prompt rc=0 secs=38 gpu_peak_mib=15477 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 37.38s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs; tolerance 1e-1
+    prompt 0: 6 tokens, max |Δ| = 1.6572952e-2
+    prompt 1: 19 tokens, max |Δ| = 3.6564827e-2
+    prompt 2: 9 tokens, max |Δ| = 2.935183e-2
+START 2026-12-24T13:06:13-05:00 gemma-f32--batched :: main-gemma_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_TOLERANCE=0.1 TRANSFORMERS_GEMMA_LONG_TOLERANCE=0.15
+STEP gemma-f32--batched rc=0 secs=32 gpu_peak_mib=15317 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 31.65s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use Tf32 inputs; tolerance 1e-1
+    batched row 0: max |Δ| = 8.059025e-3
+    batched row 1: max |Δ| = 3.6564827e-2
+    batched row 2: max |Δ| = 8.506775e-3
+START 2026-12-24T13:06:45-05:00 gemma-f32--greedy :: main-gemma_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_TOLERANCE=0.1 TRANSFORMERS_GEMMA_LONG_TOLERANCE=0.15
+STEP gemma-f32--greedy rc=0 secs=34 gpu_peak_mib=15317 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 33.60s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs; tolerance 1e-1
+    cached prefill: max |Δ| = 8.059025e-3
+    greedy: 32 of 32 greedy tokens decisive and matching (smallest decisive margin 2.3321152e-1), 0 ties skipped
+    cached decode: 32 decode rows from position 6: max |Δ| = 6.018543243408203e-2 to the decode truth, at step 18 (tolerance 1e-1)
+START 2026-12-24T13:07:19-05:00 gemma-f32--long-logits :: main-gemma_artifacts --ignored --exact cuda::cuda_long_context_logits_cross_the_sliding_window --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_TOLERANCE=0.1 TRANSFORMERS_GEMMA_LONG_TOLERANCE=0.15
+STEP gemma-f32--long-logits rc=0 secs=37 gpu_peak_mib=19061 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 35.79s
+    test cuda::cuda_long_context_logits_cross_the_sliding_window ... F32 matrix products use Tf32 inputs; tolerance 1.5e-1
+    windowed: positions 0..4: max |Δ| = 1.36966705e-2
+    windowed: positions 1016..1024: max |Δ| = 3.1423807e-2
+    windowed: positions 1024..1032: max |Δ| = 3.0239105e-2
+    windowed: positions 1032..1088: max |Δ| = 4.4625282e-2
+    windowed: positions 1088..1237: max |Δ| = 7.381058e-2
+    long prompt (1237 tokens, window 1024): max |Δ| = 3.1423807e-2 before the window, 7.381058e-2 at or beyond it
+    unwindowed: positions 0..4: max |Δ| = 1.36966705e-2
+    unwindowed: positions 1016..1024: max |Δ| = 3.1423807e-2
+    unwindowed: positions 1024..1032: max |Δ| = 1.744688e0
+    unwindowed: positions 1032..1088: max |Δ| = 1.1646328e1
+    unwindowed: positions 1088..1237: max |Δ| = 3.5923573e1
+START 2026-12-24T13:07:56-05:00 gemma-f32--long-cached :: main-gemma_artifacts --ignored --exact cuda::cuda_long_context_cached_decode_wraps_the_rings --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_TOLERANCE=0.1 TRANSFORMERS_GEMMA_LONG_TOLERANCE=0.15
+STEP gemma-f32--long-cached rc=0 secs=34 gpu_peak_mib=16725 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 33.76s
+    test cuda::cuda_long_context_cached_decode_wraps_the_rings ... F32 matrix products use Tf32 inputs; tolerance 1.5e-1
+    cached: capacity 1245, 29 layers in 1024-slot rings
+    cached chunk 0..1000: max |Δ| = 2.5755093e-2 at position 999
+    cached chunk 1000..1237: max |Δ| = 1.1333466e-2 at position 1236
+    long greedy: 8 of 8 greedy tokens decisive and matching (smallest decisive margin 3.3272362e-1), 0 ties skipped
+    long cached decode: 8 decode rows from position 1237: max |Δ| = 2.2709369659423828e-2 to the decode truth, at step 2 (tolerance 1.5e-1)
+GROUP half:gemma:bf16
+START 2026-12-24T13:08:30-05:00 gemma-bf16--calibrate :: main-gemma_artifacts --ignored --exact official_graphs_calibrate_the_half_precision_envelope --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DTYPE=bf16 TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-sdpa-7a50e44 TRANSFORMERS_GEMMA_LONG_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-sdpa-7a50e44
+STEP gemma-bf16--calibrate rc=0 secs=16 gpu_peak_mib=0 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 15.38s
+    test official_graphs_calibrate_the_half_precision_envelope ... /project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 (Float32): reference.json SHA-256 a3e0fd391940cb5789160c5f08ea4a60fa6eab75075eac3cdb4737afe5c86c86
+    decode truth: reference.json SHA-256 c044b0e00262df5cec60c4993a2c11ce6f78995f01e6eb6807bf4a286ed42273, 32 rows from position 6
+    prompt 0 (6 tokens): official cpu-eager max |Δ| = 3.8358402252197266e-1 at row 5, token 1, mean |Δ| = 3.77085699479953e-2
+    prompt 0 (6 tokens): official cpu-sdpa max |Δ| = 3.608736991882324e-1 at row 1, token 102870, mean |Δ| = 4.012126221866881e-2
+    prompt 0 (6 tokens): official mps-eager max |Δ| = 4.133453369140625e-1 at row 1, token 39818, mean |Δ| = 4.420361211499567e-2
+    prompt 0 (6 tokens): official mps-sdpa max |Δ| = 3.8038337230682373e-1 at row 1, token 31159, mean |Δ| = 4.1876562230302734e-2
+    prompt 0 (6 tokens): envelope max 4.133453369140625e-1, mean 4.420361211499567e-2; bounds max 6.200180053710938e-1, mean 5.746469574949437e-2
+    prompt 1 (19 tokens): official cpu-eager max |Δ| = 5.921669006347656e-1 at row 1, token 23130, mean |Δ| = 5.219429958334905e-2
+    prompt 1 (19 tokens): official cpu-sdpa max |Δ| = 6.167106628417969e-1 at row 1, token 8512, mean |Δ| = 4.841416345710845e-2
+    prompt 1 (19 tokens): official mps-eager max |Δ| = 5.344839096069336e-1 at row 1, token 48074, mean |Δ| = 5.316601386741833e-2
+    prompt 1 (19 tokens): official mps-sdpa max |Δ| = 5.489139556884766e-1 at row 1, token 80140, mean |Δ| = 4.945982009698448e-2
+    prompt 1 (19 tokens): envelope max 6.167106628417969e-1, mean 5.316601386741833e-2; bounds max 9.250659942626953e-1, mean 6.911581802764383e-2
+    prompt 2 (9 tokens): official cpu-eager max |Δ| = 7.478094100952148e-1 at row 3, token 33178, mean |Δ| = 6.33858395716251e-2
+    prompt 2 (9 tokens): official cpu-sdpa max |Δ| = 5.793013572692871e-1 at row 1, token 50375, mean |Δ| = 5.5430698017004114e-2
+    prompt 2 (9 tokens): official mps-eager max |Δ| = 9.080333709716797e-1 at row 3, token 51963, mean |Δ| = 6.989888427975204e-2
+    prompt 2 (9 tokens): official mps-sdpa max |Δ| = 1.28997802734375e0 at row 3, token 3546, mean |Δ| = 6.711009753857504e-2
+    prompt 2 (9 tokens): envelope max 1.28997802734375e0, mean 6.989888427975204e-2; bounds max 1.934967041015625e0, mean 9.086854956367765e-2
+    decode rows (cached): official cpu-eager max |Δ| = 1.5193042755126953e0 at row 13, token 101201, mean |Δ| = 5.984923910529845e-2
+    decode rows (cached): official cpu-sdpa max |Δ| = 1.0153064727783203e0 at row 13, token 160546, mean |Δ| = 5.4370700950104524e-2
+    decode rows (cached): official mps-eager max |Δ| = 1.2777099609375e0 at row 13, token 234665, mean |Δ| = 5.6639262934675284e-2
+    decode rows (cached): official mps-sdpa max |Δ| = 1.020665168762207e0 at row 13, token 15039, mean |Δ| = 5.61271713562353e-2
+    decode rows (cached): envelope max 1.5193042755126953e0, mean 5.9997967276282815e-2; bounds max 2.278956413269043e0, mean 7.799735745916767e-2
+    decode rows (stateless): official cpu-eager max |Δ| = 1.5193042755126953e0 at row 13, token 101201, mean |Δ| = 5.9997967276282815e-2
+    decode rows (stateless): official cpu-sdpa max |Δ| = 9.409065246582031e-1 at row 13, token 150758, mean |Δ| = 5.15547535182209e-2
+    decode rows (stateless): official mps-eager max |Δ| = 1.151249885559082e0 at row 13, token 238849, mean |Δ| = 5.66407504219568e-2
+    decode rows (stateless): official mps-sdpa max |Δ| = 9.829361438751221e-1 at row 13, token 16848, mean |Δ| = 5.19921713078965e-2
+    decode rows (stateless): envelope max 1.5193042755126953e0, mean 5.9997967276282815e-2; bounds max 2.278956413269043e0, mean 7.799735745916767e-2
+    prompt 1 decoded after a 4-token prefill: official cpu-eager max |Δ| = 5.921669006347656e-1 at row 1, token 23130, mean |Δ| = 5.219429958334905e-2
+    prompt 1 decoded after a 4-token prefill: official cpu-sdpa max |Δ| = 6.167106628417969e-1 at row 1, token 8512, mean |Δ| = 4.841416345710845e-2
+    prompt 1 decoded after a 4-token prefill: official mps-eager max |Δ| = 6.155204772949219e-1 at row 1, token 190421, mean |Δ| = 5.446704882479397e-2
+    prompt 1 decoded after a 4-token prefill: official mps-sdpa max |Δ| = 5.214219093322754e-1 at row 1, token 17284, mean |Δ| = 4.864220159492012e-2
+    prompt 1 decoded after a 4-token prefill: envelope max 6.167106628417969e-1, mean 5.446704882479397e-2; bounds max 9.250659942626953e-1, mean 7.080716347223216e-2
+    greedy: threshold 4.557912826538086e0; 12 of 32 steps decisive [8, 9, 10, 11, 12, 13, 15, 20, 27, 28, 29, 31]
+    decode truth: reference.json SHA-256 2d406b41c80dff78ce4ac62312bcedde29f2b9cb3f1b6d276527291cae814503, 8 rows from position 1237
+    prompt 0 (1237 tokens): official cpu-eager max |Δ| = 8.071844696998596e0 at row 855, token 13763, mean |Δ| = 6.61665169112006e-2
+    prompt 0 (1237 tokens): official cpu-sdpa max |Δ| = 5.947952747344971e0 at row 428, token 7626, mean |Δ| = 5.672694455041423e-2
+    prompt 0 (1237 tokens): official mps-eager max |Δ| = 7.983282566070557e0 at row 733, token 238019, mean |Δ| = 6.501359773600449e-2
+    prompt 0 (1237 tokens): official mps-sdpa max |Δ| = 1.0183736801147461e1 at row 1040, token 23795, mean |Δ| = 5.4936007545844864e-2
+    prompt 0 (1237 tokens): envelope max 1.0183736801147461e1, mean 6.61665169112006e-2; bounds max 1.5275605201721191e1, mean 8.601647198456078e-2
+    decode rows (cached): official cpu-eager max |Δ| = 4.518778324127197e-1 at row 2, token 23795, mean |Δ| = 4.056927598135153e-2
+    decode rows (cached): official cpu-sdpa max |Δ| = 3.4149718284606934e-1 at row 2, token 113768, mean |Δ| = 3.474515303396419e-2
+    decode rows (cached): official mps-eager max |Δ| = 5.736312866210938e-1 at row 2, token 80161, mean |Δ| = 4.6490049774778996e-2
+    decode rows (cached): official mps-sdpa max |Δ| = 4.345073699951172e-1 at row 2, token 54166, mean |Δ| = 3.911402827404808e-2
+    decode rows (cached): envelope max 5.736312866210938e-1, mean 4.6490049774778996e-2; bounds max 8.604469299316406e-1, mean 6.04370647072127e-2
+    decode rows (stateless): official cpu-eager max |Δ| = 4.3581295013427734e-1 at row 2, token 35265, mean |Δ| = 4.172913313765292e-2
+    decode rows (stateless): official cpu-sdpa max |Δ| = 3.681964874267578e-1 at row 3, token 4394, mean |Δ| = 3.789222901985498e-2
+    decode rows (stateless): official mps-eager max |Δ| = 5.105862617492676e-1 at row 2, token 255305, mean |Δ| = 4.525257919466602e-2
+    decode rows (stateless): official mps-sdpa max |Δ| = 4.3691015243530273e-1 at row 2, token 114027, mean |Δ| = 3.9966515784842366e-2
+    decode rows (stateless): envelope max 5.736312866210938e-1, mean 4.6490049774778996e-2; bounds max 8.604469299316406e-1, mean 6.04370647072127e-2
+    greedy: threshold 3.0551210403442383e1; 0 of 8 steps decisive []
+START 2026-12-24T13:08:46-05:00 gemma-bf16--leave-one-out :: main-gemma_artifacts --ignored --exact official_graphs_admit_each_other_leave_one_out --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DTYPE=bf16 TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-sdpa-7a50e44 TRANSFORMERS_GEMMA_LONG_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-sdpa-7a50e44
+STEP gemma-bf16--leave-one-out rc=0 secs=9 gpu_peak_mib=0 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 8.91s
+    decode rows: official cpu-eager leave-one-out max ratio 1.1891 (slack 1.5), mean ratio 1.0593 (slack 1.3)
+    decode rows: official cpu-sdpa leave-one-out max ratio 0.6683 (slack 1.5), mean ratio 0.9062 (slack 1.3)
+    decode rows: official mps-eager leave-one-out max ratio 0.8410 (slack 1.5), mean ratio 0.9440 (slack 1.3)
+    decode rows: official mps-sdpa leave-one-out max ratio 0.6718 (slack 1.5), mean ratio 0.9355 (slack 1.3)
+    prompt 1 decoded rows: official cpu-eager leave-one-out max ratio 0.9602 (slack 1.5), mean ratio 0.9583 (slack 1.3)
+    prompt 1 decoded rows: official cpu-sdpa leave-one-out max ratio 1.0019 (slack 1.5), mean ratio 0.8889 (slack 1.3)
+    prompt 1 decoded rows: official mps-eager leave-one-out max ratio 0.9981 (slack 1.5), mean ratio 1.0435 (slack 1.3)
+    prompt 1 decoded rows: official mps-sdpa leave-one-out max ratio 0.8455 (slack 1.5), mean ratio 0.8931 (slack 1.3)
+    decode rows: official cpu-eager leave-one-out max ratio 0.7877 (slack 1.5), mean ratio 0.8976 (slack 1.3)
+    decode rows: official cpu-sdpa leave-one-out max ratio 0.6419 (slack 1.5), mean ratio 0.8151 (slack 1.3)
+    decode rows: official mps-eager leave-one-out max ratio 1.2694 (slack 1.5), mean ratio 1.1141 (slack 1.3)
+    decode rows: official mps-sdpa leave-one-out max ratio 0.7617 (slack 1.5), mean ratio 0.8597 (slack 1.3)
+START 2026-12-24T13:08:55-05:00 gemma-bf16--prompt :: main-gemma_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DTYPE=bf16 TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-sdpa-7a50e44 TRANSFORMERS_GEMMA_LONG_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-sdpa-7a50e44
+STEP gemma-bf16--prompt rc=0 secs=16 gpu_peak_mib=8085 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 16.01s
+    test cuda::cuda_prompt_logits_match_the_reference ... BF16 bounds of prompt 0: max 6.200180053710938e-1, mean 5.746469574949437e-2 (1.5 and 1.3 times the official envelope 4.133453369140625e-1, 4.420361211499567e-2)
+    BF16 bounds of prompt 1: max 9.250659942626953e-1, mean 6.911581802764383e-2 (1.5 and 1.3 times the official envelope 6.167106628417969e-1, 5.316601386741833e-2)
+    BF16 bounds of prompt 2: max 1.934967041015625e0, mean 9.086854956367765e-2 (1.5 and 1.3 times the official envelope 1.28997802734375e0, 6.989888427975204e-2)
+    BF16 bounds of decode rows: max 2.278956413269043e0, mean 7.799735745916767e-2 (1.5 and 1.3 times the official envelope 1.5193042755126953e0, 5.9997967276282815e-2)
+    BF16 bounds of prompt 1 decoded rows: max 9.250659942626953e-1, mean 7.080716347223216e-2 (1.5 and 1.3 times the official envelope 6.167106628417969e-1, 5.446704882479397e-2)
+    F32 matrix products use Tf32 inputs; the BF16 run is judged by the official envelope, greedy steps at 2.2789564e0
+    prompt 0: 6 tokens, max |Δ| = 4.571714401245117e-1 at position 1 (bound 6.200180053710938e-1), mean |Δ| = 4.2363935997147426e-2 (bound 5.746469574949437e-2)
+    prompt 1: 19 tokens, max |Δ| = 5.182943344116211e-1 at position 1 (bound 9.250659942626953e-1), mean |Δ| = 4.974282211285009e-2 (bound 6.911581802764383e-2)
+    prompt 2: 9 tokens, max |Δ| = 6.93577766418457e-1 at position 3 (bound 1.934967041015625e0), mean |Δ| = 6.04198077224806e-2 (bound 9.086854956367765e-2)
+START 2026-12-24T13:09:11-05:00 gemma-bf16--batched :: main-gemma_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DTYPE=bf16 TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-sdpa-7a50e44 TRANSFORMERS_GEMMA_LONG_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-sdpa-7a50e44
+STEP gemma-bf16--batched rc=0 secs=18 gpu_peak_mib=8085 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 16.39s
+    test cuda::cuda_batched_prefill_matches_the_reference ... BF16 bounds of prompt 0: max 6.200180053710938e-1, mean 5.746469574949437e-2 (1.5 and 1.3 times the official envelope 4.133453369140625e-1, 4.420361211499567e-2)
+    BF16 bounds of prompt 1: max 9.250659942626953e-1, mean 6.911581802764383e-2 (1.5 and 1.3 times the official envelope 6.167106628417969e-1, 5.316601386741833e-2)
+    BF16 bounds of prompt 2: max 1.934967041015625e0, mean 9.086854956367765e-2 (1.5 and 1.3 times the official envelope 1.28997802734375e0, 6.989888427975204e-2)
+    BF16 bounds of decode rows: max 2.278956413269043e0, mean 7.799735745916767e-2 (1.5 and 1.3 times the official envelope 1.5193042755126953e0, 5.9997967276282815e-2)
+    BF16 bounds of prompt 1 decoded rows: max 9.250659942626953e-1, mean 7.080716347223216e-2 (1.5 and 1.3 times the official envelope 6.167106628417969e-1, 5.446704882479397e-2)
+    F32 matrix products use Tf32 inputs; the BF16 run is judged by the official envelope, greedy steps at 2.2789564e0
+    batched row 0: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 0: max |Δ| = 2.199263572692871e-1 to the reference (bound 6.200180053710938e-1)
+    batched row 1: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 1: max |Δ| = 3.876023292541504e-1 to the reference (bound 9.250659942626953e-1)
+    batched row 2: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 2: max |Δ| = 5.061287879943848e-1 to the reference (bound 1.934967041015625e0)
+START 2026-12-24T13:09:29-05:00 gemma-bf16--greedy :: main-gemma_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DTYPE=bf16 TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-sdpa-7a50e44 TRANSFORMERS_GEMMA_LONG_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-sdpa-7a50e44
+STEP gemma-bf16--greedy rc=0 secs=28 gpu_peak_mib=8823 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 27.42s
+    test cuda::cuda_cached_greedy_matches_the_reference ... BF16 bounds of prompt 0: max 6.200180053710938e-1, mean 5.746469574949437e-2 (1.5 and 1.3 times the official envelope 4.133453369140625e-1, 4.420361211499567e-2)
+    BF16 bounds of prompt 1: max 9.250659942626953e-1, mean 6.911581802764383e-2 (1.5 and 1.3 times the official envelope 6.167106628417969e-1, 5.316601386741833e-2)
+    BF16 bounds of prompt 2: max 1.934967041015625e0, mean 9.086854956367765e-2 (1.5 and 1.3 times the official envelope 1.28997802734375e0, 6.989888427975204e-2)
+    BF16 bounds of decode rows: max 2.278956413269043e0, mean 7.799735745916767e-2 (1.5 and 1.3 times the official envelope 1.5193042755126953e0, 5.9997967276282815e-2)
+    BF16 bounds of prompt 1 decoded rows: max 9.250659942626953e-1, mean 7.080716347223216e-2 (1.5 and 1.3 times the official envelope 6.167106628417969e-1, 5.446704882479397e-2)
+    F32 matrix products use Tf32 inputs; the BF16 run is judged by the official envelope, greedy steps at 2.2789564e0
+    cached prefill: max |Δ| = 2.199263572692871e-1 to the reference (bound 6.200180053710938e-1)
+    cached prefill: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    greedy: greedy step 0: margin 3.559105e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 1: margin 2.2521744e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 2: margin 7.2011757e-1 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 3: margin 1.3359432e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 4: margin 3.3850117e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 5: margin 6.552868e-1 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 6: margin 7.926197e-1 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 7: margin 2.8551273e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 14: margin 3.008194e-1 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 16: margin 3.2746563e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 17: margin 2.944317e-1 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 18: margin 2.4570122e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 19: margin 2.3321152e-1 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 21: margin 1.215723e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 22: margin 1.0063877e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 23: margin 3.2770157e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 24: margin 1.9194813e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 25: margin 2.731905e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 26: margin 3.5560207e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: greedy step 30: margin 3.1712875e0 is a tie at tolerance 2.2789564e0; skipped
+    greedy: 12 of 32 greedy tokens decisive and matching (smallest decisive margin 5.1089783e0), 20 ties skipped
+    cached decode (cached rows): 32 rows from position 6, max |Δ| = 1.0939247608184814e0 at step 13 (bound 2.278956413269043e0), mean |Δ| = 5.6875542677389396e-2 (bound 7.799735745916767e-2) to the decode truth
+    cached decode (stateless rows): 32 rows from position 6, max |Δ| = 1.0939247608184814e0 at step 13 (bound 2.278956413269043e0), mean |Δ| = 5.6875542677389396e-2 (bound 7.799735745916767e-2) to the decode truth
+    cached decode: cached-versus-stateless gap max |Δ| = 0e0 at step 0 (diagnostic only; at most 4.557912826538086e0 through the decode truth)
+    prompt 1 decoded after a 4-token prefill: 19 tokens, max |Δ| = 5.182943344116211e-1 at position 1 (bound 9.250659942626953e-1), mean |Δ| = 4.974282211285009e-2 (bound 7.080716347223216e-2)
+START 2026-12-24T13:09:57-05:00 gemma-bf16--long-logits :: main-gemma_artifacts --ignored --exact cuda::cuda_long_context_logits_cross_the_sliding_window --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DTYPE=bf16 TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-sdpa-7a50e44 TRANSFORMERS_GEMMA_LONG_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-sdpa-7a50e44
+STEP gemma-bf16--long-logits rc=0 secs=25 gpu_peak_mib=11641 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 24.22s
+    test cuda::cuda_long_context_logits_cross_the_sliding_window ... BF16 bounds of prompt 0: max 1.5275605201721191e1, mean 8.601647198456078e-2 (1.5 and 1.3 times the official envelope 1.0183736801147461e1, 6.61665169112006e-2)
+    BF16 bounds of decode rows: max 8.604469299316406e-1, mean 6.04370647072127e-2 (1.5 and 1.3 times the official envelope 5.736312866210938e-1, 4.6490049774778996e-2)
+    F32 matrix products use Tf32 inputs; the BF16 run is judged by the official envelope, greedy steps at 1.5275605e1
+    windowed: positions 0..4: max |Δ| = 6.179142e-1
+    windowed: positions 1016..1024: max |Δ| = 7.287693e-1
+    windowed: positions 1024..1032: max |Δ| = 8.448224e-1
+    windowed: positions 1032..1088: max |Δ| = 2.8502035e0
+    windowed: positions 1088..1237: max |Δ| = 1.7440038e0
+    long prompt (1237 tokens, window 1024): max |Δ| = 9.587823e0 before the window, 2.8502035e0 at or beyond it
+    long prompt: 1237 tokens, max |Δ| = 9.587822675704956e0 at position 733 (bound 1.5275605201721191e1), mean |Δ| = 6.71666590213293e-2 (bound 8.601647198456078e-2)
+    unwindowed: positions 0..4: max |Δ| = 6.179142e-1
+    unwindowed: positions 1016..1024: max |Δ| = 7.287693e-1
+    unwindowed: positions 1024..1032: max |Δ| = 2.5873413e0
+    unwindowed: positions 1032..1088: max |Δ| = 1.2230612e1
+    unwindowed: positions 1088..1237: max |Δ| = 3.659514e1
+    unwindowed: max |Δ| = 3.659513854980469e1 (bound 1.5275605201721191e1), mean |Δ| = 2.6396186058628984e-1 (bound 8.601647198456078e-2)
+START 2026-12-24T13:10:22-05:00 gemma-bf16--long-cached-min0 :: main-gemma_artifacts --ignored --exact cuda::cuda_long_context_cached_decode_wraps_the_rings --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DTYPE=bf16 TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager TRANSFORMERS_GEMMA_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-sdpa-7a50e44 TRANSFORMERS_GEMMA_LONG_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-sdpa-7a50e44 TRANSFORMERS_GEMMA_MIN_GREEDY=0
+STEP gemma-bf16--long-cached-min0 rc=101 secs=22 gpu_peak_mib=8949 :: test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 42 filtered out; finished in 22.53s
+    test cuda::cuda_long_context_cached_decode_wraps_the_rings ... BF16 bounds of prompt 0: max 1.5275605201721191e1, mean 8.601647198456078e-2 (1.5 and 1.3 times the official envelope 1.0183736801147461e1, 6.61665169112006e-2)
+    BF16 bounds of decode rows: max 8.604469299316406e-1, mean 6.04370647072127e-2 (1.5 and 1.3 times the official envelope 5.736312866210938e-1, 4.6490049774778996e-2)
+    F32 matrix products use Tf32 inputs; the BF16 run is judged by the official envelope, greedy steps at 1.5275605e1
+    cached: capacity 1245, 29 layers in 1024-slot rings
+    cached chunk 0..1000 at position 999: max |Δ| = 5.378265380859375e-1 to the reference (bound 1.5275605201721191e1)
+    cached chunk 0..1000 at position 999: max |Δ| = 5.3125e-1 to the stateless pass (provisional tolerance 5e-1)
+    thread 'cuda::cuda_long_context_cached_decode_wraps_the_rings' (2798994) panicked at tests/support/half_precision_calibration.rs:2323:9:
+    cached chunk 0..1000 at position 999: max |Δ| = 5.3125e-1 to the stateless pass exceeds the provisional BF16 self-consistency tolerance 5e-1
+        cuda::cuda_long_context_cached_decode_wraps_the_rings
+GROUP half:gemma:f16
+START 2026-12-24T13:10:44-05:00 gemma-f16--refusal :: main-gemma_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GEMMA_DTYPE=f16 TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38 TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager
+STEP gemma-f16--refusal rc=0 secs=1 gpu_peak_mib=0 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.35s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs; Gemma 3 (model_type gemma3 or gemma3_text) declares a range hazard for F16, so no official envelope judges this run (TRANSFORMERS_GEMMA_RANGE_HAZARDS policy Refuse)
+    refused while planning, 0.0 s after the load began (444 planned F16 parameters, first `model.embed_tokens.weight`): checkpoint error: Gemma 3 (model_type gemma3 or gemma3_text) checkpoints are known to overflow F16, so loading 444 planned parameters in F16 (first `model.embed_tokens.weight`) is refused: activations take their parameters' dtype, and values beyond F16's largest finite magnitude become infinite and then NaN. Evidence: measured on google/gemma-3-4b-it (revision 093f9f38): the residual addition after block 5's MLP reaches 73,509.6 at the BOS position, channel 443 (51,941.5 + 21,568.1 in F32), beyond F16's largest finite value 65,504, and Transformers 5.2.0's CPU and MPS F16 graphs and this crate's Metal and Flex F16 graphs all overflow there and return non-finite logits; gemma-3-12b-it and gemma-3-27b-it first exceed 65,504 at the BOS position of blocks 6 and 8 (83,968 and 83,456 in Transformers' CPU BF16 graphs), and their Transformers CPU F16 graphs are non-finite from there. Unmeasured: other sizes (such as 1B and 270M) and fine-tunes, which this family-wide default refuses too. Records: acceptance/measurements/half-precision-envelope-20261018.json and decision (d) of acceptance/measurements/half-precision-followups-20261017.json. Load the checkpoint in F32 (`DTypePolicy::Cast(TensorDType::F32)`) or BF16 (`DTypePolicy::Cast(TensorDType::BF16)`) on a backend that can store it (Burn 0.21's Metal backend cannot) instead. Packed Q4/Q8 weights with F32 activations are not offered: the family has not certified a packed path for these checkpoints, and the automatic loader refuses a quantized Burnpack sidecar for them. To evaluate the faithful F16 graph anyway, for example to study the overflow, set `LoadOptions::range_hazards` to `RangeHazardPolicy::Accept`; its logits are expected to be non-finite.
+GROUP f32:gpt-oss-1layer
+BINARY main-gpt_oss_artifacts sha256=2a08100ab4e85d453de9c538df03061cd6708970961c329e3249defa50e21d5b
+START 2026-12-24T13:10:46-05:00 gpt-oss-1layer-f32--prompt :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_TOLERANCE=0.02 TRANSFORMERS_GPT_OSS_MEAN_TOLERANCE=0.002 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-f32--prompt rc=0 secs=16 gpu_peak_mib=8405 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 15.90s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 1 blocks as F32 in 9.480942787s
+    prompt 0: 5 tokens, max |Δ| = 7.7228546e-3, mean |Δ| = 6.819659244786983e-4
+    prompt 1: 13 tokens, max |Δ| = 7.886887e-3, mean |Δ| = 7.124116783461957e-4
+    prompt 2: 8 tokens, max |Δ| = 9.102821e-3, mean |Δ| = 7.188012165928115e-4
+START 2026-12-24T13:11:02-05:00 gpt-oss-1layer-f32--batched :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_TOLERANCE=0.02 TRANSFORMERS_GPT_OSS_MEAN_TOLERANCE=0.002 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-f32--batched rc=0 secs=15 gpu_peak_mib=8245 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 13.55s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 1 blocks as F32 in 7.113989314s
+    batched row 0: max |Δ| = 5.212784e-3 to the reference, 0e0 to the stateless pass
+    batched row 1: max |Δ| = 4.811913e-3 to the reference, 0e0 to the stateless pass
+    batched row 2: max |Δ| = 4.9011707e-3 to the reference, 0e0 to the stateless pass
+START 2026-12-24T13:11:17-05:00 gpt-oss-1layer-f32--greedy :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_TOLERANCE=0.02 TRANSFORMERS_GPT_OSS_MEAN_TOLERANCE=0.002 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-f32--greedy rc=0 secs=14 gpu_peak_mib=8245 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 14.17s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 1 blocks as F32 in 7.067342361s
+    greedy: greedy step 2: margin 9.462357e-3 is a tie at tolerance 2e-2; skipped
+    greedy: 31 of 32 greedy tokens decisive and matching (smallest decisive margin 4.787445e-2), 1 ties skipped
+START 2026-12-24T13:11:31-05:00 gpt-oss-1layer-f32--long :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_long_prompt_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_TOLERANCE=0.02 TRANSFORMERS_GPT_OSS_MEAN_TOLERANCE=0.002 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-f32--long rc=0 secs=14 gpu_peak_mib=8245 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 13.73s
+    test cuda::cuda_cached_long_prompt_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 1 blocks as F32 in 6.981127144s
+    cached decode of a 13-token prompt (prefill 3): max |Δ| = 7.886887e-3
+GROUP half:gpt-oss-1layer:bf16
+START 2026-12-24T13:11:45-05:00 gpt-oss-1layer-bf16--prompt :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-bf16--prompt rc=0 secs=15 gpu_peak_mib=4725 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 13.61s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 1 blocks as BF16 in 4.171987522s
+    prompt 0: 5 tokens, max |Δ| = 1.3508415e-1, mean |Δ| = 1.2760928606165994e-2
+    prompt 1: 13 tokens, max |Δ| = 1.279211e-1, mean |Δ| = 1.1745774120191963e-2
+    prompt 2: 8 tokens, max |Δ| = 5.8029354e-1, mean |Δ| = 2.077105170856768e-2
+START 2026-12-24T13:12:00-05:00 gpt-oss-1layer-bf16--batched :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-bf16--batched rc=0 secs=15 gpu_peak_mib=4533 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 14.66s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 1 blocks as BF16 in 4.23167317s
+    batched row 0: max |Δ| = 1.202569e-1 to the reference, 0e0 to the stateless pass
+    batched row 1: max |Δ| = 7.933235e-2 to the reference, 0e0 to the stateless pass
+    batched row 2: max |Δ| = 1.0095596e-1 to the reference, 0e0 to the stateless pass
+START 2026-12-24T13:12:15-05:00 gpt-oss-1layer-bf16--greedy :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-bf16--greedy rc=0 secs=18 gpu_peak_mib=4533 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 16.78s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 1 blocks as BF16 in 4.159061951s
+    greedy: greedy step 0: margin 1.1707668e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 1: margin 8.665466e-2 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 2: margin 9.462357e-3 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 3: margin 1.9262695e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 4: margin 5.888386e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 5: margin 1.2052097e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 6: margin 1.8320847e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 8: margin 2.8591156e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 9: margin 3.4417915e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 10: margin 6.18639e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 11: margin 9.623127e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 12: margin 3.901373e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 13: margin 2.503481e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 14: margin 2.5333424e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 15: margin 6.201725e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 16: margin 2.6847668e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 17: margin 1.4801521e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 18: margin 3.6756325e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 19: margin 9.969673e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 20: margin 4.787445e-2 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 21: margin 2.1577492e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 22: margin 2.2619743e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 23: margin 1.5420799e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 24: margin 1.0955982e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 25: margin 1.0330353e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 26: margin 8.399639e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 27: margin 4.9410057e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 28: margin 6.2469864e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 29: margin 2.649025e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 30: margin 2.7996159e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 31: margin 2.9968433e0 is a tie at tolerance 2.7e0; skipped
+    greedy: 1 of 32 greedy tokens decisive and matching (smallest decisive margin 6.478224e0), 31 ties skipped
+START 2026-12-24T13:12:33-05:00 gpt-oss-1layer-bf16--long :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_long_prompt_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-1layer-f32-reference.bundle
+STEP gpt-oss-1layer-bf16--long rc=0 secs=14 gpu_peak_mib=4533 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 14.38s
+    test cuda::cuda_cached_long_prompt_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 1 blocks as BF16 in 4.230405506s
+    cached decode of a 13-token prompt (prefill 3): max |Δ| = 1.279211e-1
+GROUP f32:gpt-oss-4layer
+START 2026-12-24T13:12:47-05:00 gpt-oss-4layer-f32--prompt :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_TOLERANCE=0.1 TRANSFORMERS_GPT_OSS_MEAN_TOLERANCE=0.005 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-f32--prompt rc=0 secs=33 gpu_peak_mib=18743 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 32.27s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as F32 in 22.993420831s
+    prompt 0: 5 tokens, max |Δ| = 9.60958e-3, mean |Δ| = 1.0025534466742902e-3
+    prompt 1: 13 tokens, max |Δ| = 8.864403e-3, mean |Δ| = 9.133192523771375e-4
+    prompt 2: 8 tokens, max |Δ| = 1.0127068e-2, mean |Δ| = 1.0954928517100482e-3
+    prompt 3: 183 tokens, max |Δ| = 2.5046825e-2, mean |Δ| = 1.1131713670133022e-3
+START 2026-12-24T13:13:20-05:00 gpt-oss-4layer-f32--batched :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_TOLERANCE=0.1 TRANSFORMERS_GPT_OSS_MEAN_TOLERANCE=0.005 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-f32--batched rc=0 secs=29 gpu_peak_mib=18773 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 27.94s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as F32 in 18.163575252s
+    batched row 0: max |Δ| = 7.5945854e-3 to the reference, 0e0 to the stateless pass
+    batched row 1: max |Δ| = 6.5010786e-3 to the reference, 2.6922226e-3 to the stateless pass
+    batched row 2: max |Δ| = 7.9603195e-3 to the reference, 0e0 to the stateless pass
+    batched row 3: max |Δ| = 7.5535774e-3 to the reference, 0e0 to the stateless pass
+START 2026-12-24T13:13:49-05:00 gpt-oss-4layer-f32--greedy :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_TOLERANCE=0.1 TRANSFORMERS_GPT_OSS_MEAN_TOLERANCE=0.005 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-f32--greedy rc=0 secs=33 gpu_peak_mib=17877 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 31.88s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as F32 in 23.994082765s
+    greedy: greedy step 7: margin 7.953644e-2 is a tie at tolerance 1e-1; skipped
+    greedy: greedy step 8: margin 6.1300278e-2 is a tie at tolerance 1e-1; skipped
+    greedy: greedy step 13: margin 1.7466354e-1 is a tie at tolerance 1e-1; skipped
+    greedy: 29 of 32 greedy tokens decisive and matching (smallest decisive margin 2.775383e-1), 3 ties skipped
+START 2026-12-24T13:14:22-05:00 gpt-oss-4layer-f32--long :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_long_prompt_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_TOLERANCE=0.1 TRANSFORMERS_GPT_OSS_MEAN_TOLERANCE=0.005 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-f32--long rc=0 secs=30 gpu_peak_mib=17877 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 29.28s
+    test cuda::cuda_cached_long_prompt_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as F32 in 19.44144132s
+    cached decode of a 183-token prompt (prefill 45): max |Δ| = 1.5075445e-2
+GROUP half:gpt-oss-4layer:bf16
+START 2026-12-24T13:14:52-05:00 gpt-oss-4layer-bf16--prompt :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-bf16--prompt rc=0 secs=25 gpu_peak_mib=9749 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 24.24s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as BF16 in 11.190250647s
+    prompt 0: 5 tokens, max |Δ| = 1.774993e-1, mean |Δ| = 2.0242147977944824e-2
+    prompt 1: 13 tokens, max |Δ| = 1.9183874e-1, mean |Δ| = 1.897953849012122e-2
+    prompt 2: 8 tokens, max |Δ| = 5.650115e-1, mean |Δ| = 2.8714668575490158e-2
+    prompt 3: 183 tokens, max |Δ| = 2.5199103e0, mean |Δ| = 2.692475304029318e-2
+START 2026-12-24T13:15:17-05:00 gpt-oss-4layer-bf16--batched :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-bf16--batched rc=0 secs=27 gpu_peak_mib=10453 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 26.45s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as BF16 in 11.13894627s
+    batched row 0: max |Δ| = 1.6738415e-1 to the reference, 0e0 to the stateless pass
+    batched row 1: max |Δ| = 1.3765192e-1 to the reference, 0e0 to the stateless pass
+    batched row 2: max |Δ| = 2.4687195e-1 to the reference, 0e0 to the stateless pass
+    batched row 3: max |Δ| = 1.2878442e-1 to the reference, 0e0 to the stateless pass
+START 2026-12-24T13:15:44-05:00 gpt-oss-4layer-bf16--greedy :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-bf16--greedy rc=0 secs=24 gpu_peak_mib=9557 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 23.75s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as BF16 in 11.120317689s
+    greedy: greedy step 0: margin 7.284088e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 1: margin 8.654957e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 2: margin 7.2584534e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 3: margin 8.1809044e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 4: margin 2.8874397e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 5: margin 6.137676e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 6: margin 3.5242462e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 7: margin 7.953644e-2 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 8: margin 6.1300278e-2 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 9: margin 2.8065987e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 10: margin 8.768635e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 11: margin 1.5512333e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 12: margin 7.9885674e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 13: margin 1.7466354e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 14: margin 1.9679775e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 15: margin 2.775383e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 16: margin 5.697937e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 17: margin 1.6833515e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 18: margin 9.4738007e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 19: margin 1.6476307e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 20: margin 2.1823978e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 21: margin 2.4369202e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 22: margin 3.4727516e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 23: margin 3.5034761e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 24: margin 3.3527412e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 25: margin 3.0174809e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 26: margin 2.5983334e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 27: margin 2.3858871e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 28: margin 2.450819e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 29: margin 2.4483013e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 30: margin 2.1564388e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 31: margin 1.7901745e0 is a tie at tolerance 2.7e0; skipped
+    greedy: 0 of 32 greedy tokens decisive and matching (smallest decisive margin inf), 32 ties skipped
+START 2026-12-24T13:16:08-05:00 gpt-oss-4layer-bf16--long :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_long_prompt_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-bf16--long rc=0 secs=42 gpu_peak_mib=9559 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 42.01s
+    test cuda::cuda_cached_long_prompt_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as BF16 in 11.319138244s
+    cached decode of a 183-token prompt (prefill 45): max |Δ| = 9.555305e-1
+GROUP half:gpt-oss-4layer:f16
+START 2026-12-24T13:16:50-05:00 gpt-oss-4layer-f16--prompt :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=f16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-f16--prompt rc=0 secs=25 gpu_peak_mib=9749 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 24.32s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as F16 in 12.505901204s
+    prompt 0: 5 tokens, max |Δ| = 1.96414e-2, mean |Δ| = 2.1694518743340893e-3
+    prompt 1: 13 tokens, max |Δ| = 1.8404007e-2, mean |Δ| = 2.0638166654550713e-3
+    prompt 2: 8 tokens, max |Δ| = 2.1074772e-2, mean |Δ| = 2.2576039951132626e-3
+    prompt 3: 183 tokens, max |Δ| = 1.21929646e-1, mean |Δ| = 2.563713259578058e-3
+START 2026-12-24T13:17:15-05:00 gpt-oss-4layer-f16--batched :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=f16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-f16--batched rc=0 secs=26 gpu_peak_mib=10453 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 25.45s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as F16 in 12.852752644s
+    batched row 0: max |Δ| = 1.7415047e-2 to the reference, 0e0 to the stateless pass
+    batched row 1: max |Δ| = 1.6428947e-2 to the reference, 0e0 to the stateless pass
+    batched row 2: max |Δ| = 1.4596939e-2 to the reference, 0e0 to the stateless pass
+    batched row 3: max |Δ| = 1.8312454e-2 to the reference, 0e0 to the stateless pass
+START 2026-12-24T13:17:41-05:00 gpt-oss-4layer-f16--greedy :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=f16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-f16--greedy rc=0 secs=24 gpu_peak_mib=9557 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 22.99s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as F16 in 12.639031165s
+    greedy: greedy step 0: margin 7.284088e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 1: margin 8.654957e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 2: margin 7.2584534e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 3: margin 8.1809044e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 4: margin 2.8874397e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 5: margin 6.137676e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 6: margin 3.5242462e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 7: margin 7.953644e-2 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 8: margin 6.1300278e-2 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 9: margin 2.8065987e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 10: margin 8.768635e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 11: margin 1.5512333e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 12: margin 7.9885674e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 13: margin 1.7466354e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 14: margin 1.9679775e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 15: margin 2.775383e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 16: margin 5.697937e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 17: margin 1.6833515e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 18: margin 9.4738007e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 19: margin 1.6476307e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 20: margin 2.1823978e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 21: margin 2.4369202e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 22: margin 3.4727516e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 23: margin 3.5034761e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 24: margin 3.3527412e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 25: margin 3.0174809e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 26: margin 2.5983334e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 27: margin 2.3858871e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 28: margin 2.450819e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 29: margin 2.4483013e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 30: margin 2.1564388e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 31: margin 1.7901745e0 is a tie at tolerance 2.7e0; skipped
+    greedy: 0 of 32 greedy tokens decisive and matching (smallest decisive margin inf), 32 ties skipped
+START 2026-12-24T13:18:05-05:00 gpt-oss-4layer-f16--long :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_long_prompt_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=f16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_MIN_GREEDY=0 TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-4layer-f32-reference.bundle
+STEP gpt-oss-4layer-f16--long rc=0 secs=36 gpu_peak_mib=9559 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 35.21s
+    test cuda::cuda_cached_long_prompt_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded 4 blocks as F16 in 12.520544618s
+    cached decode of a 183-token prompt (prefill 45): max |Δ| = 1.21929646e-1
+GROUP f32:llama-3.1-8b
+BINARY main-llama_family_artifacts sha256=273f2234ee95498e25c147095353c6da44cc60b7663941d0be11c41e590d9f5b
+START 2026-12-24T13:18:41-05:00 llama-3.1-8b-f32--prompt :: main-llama_family_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_TOLERANCE=0.02
+STEP llama-3.1-8b-f32--prompt rc=0 secs=52 gpu_peak_mib=31317 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 51.80s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs; tolerance 2e-2
+    prompt 0: 6 tokens, max |Δ| = 6.275773e-3
+    prompt 1: 14 tokens, max |Δ| = 9.024769e-3
+    prompt 2: 9 tokens, max |Δ| = 8.330584e-3
+START 2026-12-24T13:19:33-05:00 llama-3.1-8b-f32--batched :: main-llama_family_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_TOLERANCE=0.02
+STEP llama-3.1-8b-f32--batched rc=0 secs=42 gpu_peak_mib=31157 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 41.01s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use Tf32 inputs; tolerance 2e-2
+    batched row 0: max |Δ| = 6.275773e-3
+    batched row 1: max |Δ| = 7.5809956e-3
+    batched row 2: max |Δ| = 6.9334507e-3
+START 2026-12-24T13:20:15-05:00 llama-3.1-8b-f32--greedy :: main-llama_family_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_TOLERANCE=0.02
+STEP llama-3.1-8b-f32--greedy rc=0 secs=46 gpu_peak_mib=31157 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 45.99s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs; tolerance 2e-2
+    greedy: greedy step 13: margin 9.292603e-3 is a tie at tolerance 2e-2; skipped
+    greedy: 31 of 32 greedy tokens decisive and matching (smallest decisive margin 2.3562431e-1), 1 ties skipped
+    cached decode: 32 decode rows from position 6: max |Δ| = 1.3916015625e-2 to the decode truth, at step 30 (tolerance 2e-2)
+GROUP half:llama-3.1-8b:bf16
+START 2026-12-24T13:21:01-05:00 llama-3.1-8b-bf16--calibrate :: main-llama_family_artifacts --ignored --exact official_graphs_calibrate_the_half_precision_envelope --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=bf16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-mps-sdpa-7a50e44
+STEP llama-3.1-8b-bf16--calibrate rc=0 secs=2 gpu_peak_mib=0 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.40s
+    test official_graphs_calibrate_the_half_precision_envelope ... /project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b (Float32): reference.json SHA-256 3b6b5196d7a864c6d219b29a3366e357057d6e38b1dad00129d1310f0f801edf
+    decode truth: reference.json SHA-256 80ad3b22de3138c9bbdd605130859fbe191be0da10e55ff9da814e3dac395a6a, 32 rows from position 6
+    prompt 0 (6 tokens): official cpu-eager max |Δ| = 1.3741159439086914e-1 at row 4, token 56704, mean |Δ| = 1.7169639360766542e-2
+    prompt 0 (6 tokens): official cpu-sdpa max |Δ| = 1.2471485137939453e-1 at row 4, token 93573, mean |Δ| = 1.6973135582040718e-2
+    prompt 0 (6 tokens): official mps-eager max |Δ| = 1.4402437210083008e-1 at row 4, token 102847, mean |Δ| = 1.9462538257529437e-2
+    prompt 0 (6 tokens): official mps-sdpa max |Δ| = 1.4150238037109375e-1 at row 4, token 118963, mean |Δ| = 1.8802558682964498e-2
+    prompt 0 (6 tokens): envelope max 1.4402437210083008e-1, mean 1.9462538257529437e-2; bounds max 2.1603655815124512e-1, mean 2.5301299734788268e-2
+    prompt 1 (14 tokens): official cpu-eager max |Δ| = 2.1217364072799683e-1 at row 5, token 18217, mean |Δ| = 2.211786553701078e-2
+    prompt 1 (14 tokens): official cpu-sdpa max |Δ| = 1.5228271484375e-1 at row 3, token 279, mean |Δ| = 1.9969349619092292e-2
+    prompt 1 (14 tokens): official mps-eager max |Δ| = 1.63696750998497e-1 at row 12, token 88174, mean |Δ| = 2.0003720471795727e-2
+    prompt 1 (14 tokens): official mps-sdpa max |Δ| = 1.587618589401245e-1 at row 13, token 11, mean |Δ| = 1.9534763352966382e-2
+    prompt 1 (14 tokens): envelope max 2.1217364072799683e-1, mean 2.211786553701078e-2; bounds max 3.1826046109199524e-1, mean 2.8753225198114015e-2
+    prompt 2 (9 tokens): official cpu-eager max |Δ| = 1.8185949325561523e-1 at row 7, token 29532, mean |Δ| = 2.3225002115629088e-2
+    prompt 2 (9 tokens): official cpu-sdpa max |Δ| = 1.7655277252197266e-1 at row 4, token 86542, mean |Δ| = 1.96473027345859e-2
+    prompt 2 (9 tokens): official mps-eager max |Δ| = 1.663680076599121e-1 at row 4, token 60285, mean |Δ| = 2.1328779899517945e-2
+    prompt 2 (9 tokens): official mps-sdpa max |Δ| = 1.8430328369140625e-1 at row 1, token 269, mean |Δ| = 1.8464281299302974e-2
+    prompt 2 (9 tokens): envelope max 1.8430328369140625e-1, mean 2.3225002115629088e-2; bounds max 2.764549255371094e-1, mean 3.0192502750317814e-2
+    decode rows (cached): official cpu-eager max |Δ| = 1.6821298003196716e-1 at row 30, token 6181, mean |Δ| = 1.7066065937132092e-2
+    decode rows (cached): official cpu-sdpa max |Δ| = 1.5695643424987793e-1 at row 30, token 73720, mean |Δ| = 1.756320513498484e-2
+    decode rows (cached): official mps-eager max |Δ| = 1.9943571090698242e-1 at row 30, token 38841, mean |Δ| = 1.723935236878332e-2
+    decode rows (cached): official mps-sdpa max |Δ| = 1.5853190422058105e-1 at row 30, token 13841, mean |Δ| = 1.8232393596103045e-2
+    decode rows (cached): envelope max 2.3111295700073242e-1, mean 1.8232393596103045e-2; bounds max 3.4666943550109863e-1, mean 2.370211167493396e-2
+    decode rows (stateless): official cpu-eager max |Δ| = 1.55190110206604e-1 at row 30, token 30279, mean |Δ| = 1.738446353009793e-2
+    decode rows (stateless): official cpu-sdpa max |Δ| = 2.3111295700073242e-1 at row 30, token 48571, mean |Δ| = 1.7625018428828115e-2
+    decode rows (stateless): official mps-eager max |Δ| = 1.6805458068847656e-1 at row 27, token 13970, mean |Δ| = 1.759798667673463e-2
+    decode rows (stateless): official mps-sdpa max |Δ| = 2.1089988946914673e-1 at row 30, token 38834, mean |Δ| = 1.7830334020899476e-2
+    decode rows (stateless): envelope max 2.3111295700073242e-1, mean 1.8232393596103045e-2; bounds max 3.4666943550109863e-1, mean 2.370211167493396e-2
+    prompt 1 decoded after a 3-token prefill: official cpu-eager max |Δ| = 2.1217364072799683e-1 at row 5, token 18217, mean |Δ| = 2.211786553701078e-2
+    prompt 1 decoded after a 3-token prefill: official cpu-sdpa max |Δ| = 1.6265106201171875e-1 at row 13, token 50609, mean |Δ| = 1.9870277818068667e-2
+    prompt 1 decoded after a 3-token prefill: official mps-eager max |Δ| = 1.5839099884033203e-1 at row 7, token 79442, mean |Δ| = 2.1147695548934396e-2
+    prompt 1 decoded after a 3-token prefill: official mps-sdpa max |Δ| = 1.6139239072799683e-1 at row 5, token 18217, mean |Δ| = 1.9500690729943947e-2
+    prompt 1 decoded after a 3-token prefill: envelope max 2.1217364072799683e-1, mean 2.211786553701078e-2; bounds max 3.1826046109199524e-1, mean 2.8753225198114015e-2
+    greedy: threshold 6.933388710021973e-1; 21 of 32 steps decisive [1, 4, 5, 6, 8, 9, 10, 11, 14, 16, 18, 19, 21, 22, 23, 25, 26, 27, 29, 30, 31]
+START 2026-12-24T13:21:03-05:00 llama-3.1-8b-bf16--leave-one-out :: main-llama_family_artifacts --ignored --exact official_graphs_admit_each_other_leave_one_out --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=bf16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-mps-sdpa-7a50e44
+STEP llama-3.1-8b-bf16--leave-one-out rc=0 secs=1 gpu_peak_mib=0 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.31s
+    decode rows: official cpu-eager leave-one-out max ratio 0.7278 (slack 1.5), mean ratio 0.9535 (slack 1.3)
+    decode rows: official cpu-sdpa leave-one-out max ratio 1.0958 (slack 1.5), mean ratio 0.9667 (slack 1.3)
+    decode rows: official mps-eager leave-one-out max ratio 0.8629 (slack 1.5), mean ratio 0.9652 (slack 1.3)
+    decode rows: official mps-sdpa leave-one-out max ratio 0.9125 (slack 1.5), mean ratio 1.0345 (slack 1.3)
+    prompt 1 decoded rows: official cpu-eager leave-one-out max ratio 1.3045 (slack 1.5), mean ratio 1.0459 (slack 1.3)
+    prompt 1 decoded rows: official cpu-sdpa leave-one-out max ratio 0.7666 (slack 1.5), mean ratio 0.8984 (slack 1.3)
+    prompt 1 decoded rows: official mps-eager leave-one-out max ratio 0.7465 (slack 1.5), mean ratio 0.9561 (slack 1.3)
+    prompt 1 decoded rows: official mps-sdpa leave-one-out max ratio 0.7607 (slack 1.5), mean ratio 0.8817 (slack 1.3)
+START 2026-12-24T13:21:04-05:00 llama-3.1-8b-bf16--prompt :: main-llama_family_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=bf16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-mps-sdpa-7a50e44
+STEP llama-3.1-8b-bf16--prompt rc=0 secs=18 gpu_peak_mib=15989 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 17.87s
+    test cuda::cuda_prompt_logits_match_the_reference ... BF16 bounds of prompt 0: max 2.1603655815124512e-1, mean 2.5301299734788268e-2 (1.5 and 1.3 times the official envelope 1.4402437210083008e-1, 1.9462538257529437e-2)
+    BF16 bounds of prompt 1: max 3.1826046109199524e-1, mean 2.8753225198114015e-2 (1.5 and 1.3 times the official envelope 2.1217364072799683e-1, 2.211786553701078e-2)
+    BF16 bounds of prompt 2: max 2.764549255371094e-1, mean 3.0192502750317814e-2 (1.5 and 1.3 times the official envelope 1.8430328369140625e-1, 2.3225002115629088e-2)
+    BF16 bounds of decode rows: max 3.4666943550109863e-1, mean 2.370211167493396e-2 (1.5 and 1.3 times the official envelope 2.3111295700073242e-1, 1.8232393596103045e-2)
+    BF16 bounds of prompt 1 decoded rows: max 3.1826046109199524e-1, mean 2.8753225198114015e-2 (1.5 and 1.3 times the official envelope 2.1217364072799683e-1, 2.211786553701078e-2)
+    F32 matrix products use Tf32 inputs; the BF16 run is judged by the official envelope, greedy steps at 3.4666944e-1
+    prompt 0: 6 tokens, max |Δ| = 1.365976333618164e-1 at position 2 (bound 2.1603655815124512e-1), mean |Δ| = 1.7674976722604603e-2 (bound 2.5301299734788268e-2)
+    prompt 1: 14 tokens, max |Δ| = 1.8098986148834229e-1 at position 2 (bound 3.1826046109199524e-1), mean |Δ| = 2.0869887971173066e-2 (bound 2.8753225198114015e-2)
+    prompt 2: 9 tokens, max |Δ| = 1.5928363800048828e-1 at position 2 (bound 2.764549255371094e-1), mean |Δ| = 1.917432048956557e-2 (bound 3.0192502750317814e-2)
+START 2026-12-24T13:21:22-05:00 llama-3.1-8b-bf16--batched :: main-llama_family_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=bf16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-mps-sdpa-7a50e44
+STEP llama-3.1-8b-bf16--batched rc=0 secs=21 gpu_peak_mib=15829 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 19.50s
+    test cuda::cuda_batched_prefill_matches_the_reference ... BF16 bounds of prompt 0: max 2.1603655815124512e-1, mean 2.5301299734788268e-2 (1.5 and 1.3 times the official envelope 1.4402437210083008e-1, 1.9462538257529437e-2)
+    BF16 bounds of prompt 1: max 3.1826046109199524e-1, mean 2.8753225198114015e-2 (1.5 and 1.3 times the official envelope 2.1217364072799683e-1, 2.211786553701078e-2)
+    BF16 bounds of prompt 2: max 2.764549255371094e-1, mean 3.0192502750317814e-2 (1.5 and 1.3 times the official envelope 1.8430328369140625e-1, 2.3225002115629088e-2)
+    BF16 bounds of decode rows: max 3.4666943550109863e-1, mean 2.370211167493396e-2 (1.5 and 1.3 times the official envelope 2.3111295700073242e-1, 1.8232393596103045e-2)
+    BF16 bounds of prompt 1 decoded rows: max 3.1826046109199524e-1, mean 2.8753225198114015e-2 (1.5 and 1.3 times the official envelope 2.1217364072799683e-1, 2.211786553701078e-2)
+    F32 matrix products use Tf32 inputs; the BF16 run is judged by the official envelope, greedy steps at 3.4666944e-1
+    batched row 0: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 0: max |Δ| = 1.1643028259277344e-1 to the reference (bound 2.1603655815124512e-1)
+    batched row 1: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 1: max |Δ| = 1.5849518775939941e-1 to the reference (bound 3.1826046109199524e-1)
+    batched row 2: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 2: max |Δ| = 1.095113754272461e-1 to the reference (bound 2.764549255371094e-1)
+START 2026-12-24T13:21:43-05:00 llama-3.1-8b-bf16--greedy :: main-llama_family_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=bf16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-bf16-mps-sdpa-7a50e44
+STEP llama-3.1-8b-bf16--greedy rc=0 secs=30 gpu_peak_mib=16021 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 29.33s
+    test cuda::cuda_cached_greedy_matches_the_reference ... BF16 bounds of prompt 0: max 2.1603655815124512e-1, mean 2.5301299734788268e-2 (1.5 and 1.3 times the official envelope 1.4402437210083008e-1, 1.9462538257529437e-2)
+    BF16 bounds of prompt 1: max 3.1826046109199524e-1, mean 2.8753225198114015e-2 (1.5 and 1.3 times the official envelope 2.1217364072799683e-1, 2.211786553701078e-2)
+    BF16 bounds of prompt 2: max 2.764549255371094e-1, mean 3.0192502750317814e-2 (1.5 and 1.3 times the official envelope 1.8430328369140625e-1, 2.3225002115629088e-2)
+    BF16 bounds of decode rows: max 3.4666943550109863e-1, mean 2.370211167493396e-2 (1.5 and 1.3 times the official envelope 2.3111295700073242e-1, 1.8232393596103045e-2)
+    BF16 bounds of prompt 1 decoded rows: max 3.1826046109199524e-1, mean 2.8753225198114015e-2 (1.5 and 1.3 times the official envelope 2.1217364072799683e-1, 2.211786553701078e-2)
+    F32 matrix products use Tf32 inputs; the BF16 run is judged by the official envelope, greedy steps at 3.4666944e-1
+    cached prefill: max |Δ| = 1.1643028259277344e-1 to the reference (bound 2.1603655815124512e-1)
+    cached prefill: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    greedy: greedy step 0: margin 2.3562431e-1 is a tie at tolerance 3.4666944e-1; skipped
+    greedy: greedy step 2: margin 4.1600418e-1 is a tie at tolerance 3.4666944e-1; skipped
+    greedy: greedy step 3: margin 2.7713203e-1 is a tie at tolerance 3.4666944e-1; skipped
+    greedy: greedy step 7: margin 6.734047e-1 is a tie at tolerance 3.4666944e-1; skipped
+    greedy: greedy step 12: margin 2.9278755e-1 is a tie at tolerance 3.4666944e-1; skipped
+    greedy: greedy step 13: margin 9.292603e-3 is a tie at tolerance 3.4666944e-1; skipped
+    greedy: greedy step 15: margin 5.621815e-1 is a tie at tolerance 3.4666944e-1; skipped
+    greedy: greedy step 17: margin 3.5655594e-1 is a tie at tolerance 3.4666944e-1; skipped
+    greedy: greedy step 20: margin 4.4306564e-1 is a tie at tolerance 3.4666944e-1; skipped
+    greedy: greedy step 24: margin 2.736721e-1 is a tie at tolerance 3.4666944e-1; skipped
+    greedy: greedy step 28: margin 6.208954e-1 is a tie at tolerance 3.4666944e-1; skipped
+    greedy: 21 of 32 greedy tokens decisive and matching (smallest decisive margin 7.588291e-1), 11 ties skipped
+    cached decode (cached rows): 32 rows from position 6, max |Δ| = 1.8717694282531738e-1 at step 4 (bound 3.4666943550109863e-1), mean |Δ| = 1.7983519484691443e-2 (bound 2.370211167493396e-2) to the decode truth
+    cached decode (stateless rows): 32 rows from position 6, max |Δ| = 1.8717694282531738e-1 at step 4 (bound 3.4666943550109863e-1), mean |Δ| = 1.7983519484691443e-2 (bound 2.370211167493396e-2) to the decode truth
+    cached decode: cached-versus-stateless gap max |Δ| = 0e0 at step 0 (diagnostic only; at most 6.933388710021973e-1 through the decode truth)
+    prompt 1 decoded after a 3-token prefill: 14 tokens, max |Δ| = 1.8098986148834229e-1 at position 2 (bound 3.1826046109199524e-1), mean |Δ| = 2.0869887971173066e-2 (bound 2.8753225198114015e-2)
+GROUP half:llama-3.1-8b:f16
+START 2026-12-24T13:22:13-05:00 llama-3.1-8b-f16--calibrate :: main-llama_family_artifacts --ignored --exact official_graphs_calibrate_the_half_precision_envelope --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-sdpa-7a50e44
+STEP llama-3.1-8b-f16--calibrate rc=0 secs=2 gpu_peak_mib=0 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.47s
+    test official_graphs_calibrate_the_half_precision_envelope ... /project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b (Float32): reference.json SHA-256 3b6b5196d7a864c6d219b29a3366e357057d6e38b1dad00129d1310f0f801edf
+    decode truth: reference.json SHA-256 80ad3b22de3138c9bbdd605130859fbe191be0da10e55ff9da814e3dac395a6a, 32 rows from position 6
+    prompt 0 (6 tokens): official cpu-eager max |Δ| = 1.118258386850357e-1 at row 0, token 1129, mean |Δ| = 4.356450146497873e-3
+    prompt 0 (6 tokens): official cpu-sdpa max |Δ| = 1.118258386850357e-1 at row 0, token 1129, mean |Δ| = 4.888196468564377e-3
+    prompt 0 (6 tokens): official mps-eager max |Δ| = 1.027316004037857e-1 at row 0, token 1129, mean |Δ| = 4.725632047933243e-3
+    prompt 0 (6 tokens): official mps-sdpa max |Δ| = 1.027316004037857e-1 at row 0, token 1129, mean |Δ| = 4.279835627882872e-3
+    prompt 0 (6 tokens): envelope max 1.118258386850357e-1, mean 4.888196468564377e-3; bounds max 1.901039257645607e-1, mean 8.30993399655944e-3
+    prompt 1 (14 tokens): official cpu-eager max |Δ| = 1.118258386850357e-1 at row 0, token 1129, mean |Δ| = 3.83346746900708e-3
+    prompt 1 (14 tokens): official cpu-sdpa max |Δ| = 1.118258386850357e-1 at row 0, token 1129, mean |Δ| = 3.874721331886827e-3
+    prompt 1 (14 tokens): official mps-eager max |Δ| = 1.031435877084732e-1 at row 0, token 1129, mean |Δ| = 4.025448650485792e-3
+    prompt 1 (14 tokens): official mps-sdpa max |Δ| = 1.031435877084732e-1 at row 0, token 1129, mean |Δ| = 3.6920704712984655e-3
+    prompt 1 (14 tokens): envelope max 1.118258386850357e-1, mean 4.025448650485792e-3; bounds max 1.901039257645607e-1, mean 6.843262705825846e-3
+    prompt 2 (9 tokens): official cpu-eager max |Δ| = 1.118258386850357e-1 at row 0, token 1129, mean |Δ| = 4.392021229794332e-3
+    prompt 2 (9 tokens): official cpu-sdpa max |Δ| = 1.118258386850357e-1 at row 0, token 1129, mean |Δ| = 4.024142151768681e-3
+    prompt 2 (9 tokens): official mps-eager max |Δ| = 1.027316004037857e-1 at row 0, token 1129, mean |Δ| = 4.286464975691707e-3
+    prompt 2 (9 tokens): official mps-sdpa max |Δ| = 1.027316004037857e-1 at row 0, token 1129, mean |Δ| = 4.212269470163349e-3
+    prompt 2 (9 tokens): envelope max 1.118258386850357e-1, mean 4.392021229794332e-3; bounds max 1.901039257645607e-1, mean 7.466436090650365e-3
+    decode rows (cached): official cpu-eager max |Δ| = 3.1235873699188232e-2 at row 30, token 20557, mean |Δ| = 2.730192918943645e-3
+    decode rows (cached): official cpu-sdpa max |Δ| = 2.6563405990600586e-2 at row 30, token 22510, mean |Δ| = 2.4854134018286035e-3
+    decode rows (cached): official mps-eager max |Δ| = 2.5293707847595215e-2 at row 30, token 44831, mean |Δ| = 2.5067169920082503e-3
+    decode rows (cached): official mps-sdpa max |Δ| = 2.7463436126708984e-2 at row 30, token 97720, mean |Δ| = 2.4731028804717992e-3
+    decode rows (cached): envelope max 3.4082770347595215e-2, mean 2.730192918943645e-3; bounds max 5.794070959091186e-2, mean 4.641327962204196e-3
+    decode rows (stateless): official cpu-eager max |Δ| = 3.4082770347595215e-2 at row 30, token 44831, mean |Δ| = 2.693409408565577e-3
+    decode rows (stateless): official cpu-sdpa max |Δ| = 2.9199957847595215e-2 at row 30, token 44831, mean |Δ| = 2.5466760901924563e-3
+    decode rows (stateless): official mps-eager max |Δ| = 3.0073881149291992e-2 at row 30, token 8182, mean |Δ| = 2.4899664236008737e-3
+    decode rows (stateless): official mps-sdpa max |Δ| = 2.2978782653808594e-2 at row 15, token 3925, mean |Δ| = 2.452498513897506e-3
+    decode rows (stateless): envelope max 3.4082770347595215e-2, mean 2.730192918943645e-3; bounds max 5.794070959091186e-2, mean 4.641327962204196e-3
+    prompt 1 decoded after a 3-token prefill: official cpu-eager max |Δ| = 1.118258386850357e-1 at row 0, token 1129, mean |Δ| = 3.972491689582357e-3
+    prompt 1 decoded after a 3-token prefill: official cpu-sdpa max |Δ| = 1.118258386850357e-1 at row 0, token 1129, mean |Δ| = 3.92320506847219e-3
+    prompt 1 decoded after a 3-token prefill: official mps-eager max |Δ| = 1.027316004037857e-1 at row 0, token 1129, mean |Δ| = 4.061416250801705e-3
+    prompt 1 decoded after a 3-token prefill: official mps-sdpa max |Δ| = 1.027316004037857e-1 at row 0, token 1129, mean |Δ| = 3.8751809549856294e-3
+    prompt 1 decoded after a 3-token prefill: envelope max 1.118258386850357e-1, mean 4.061416250801705e-3; bounds max 1.901039257645607e-1, mean 6.904407626362898e-3
+    greedy: threshold 3.802078515291214e-1; 26 of 32 steps decisive [1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31]
+START 2026-12-24T13:22:15-05:00 llama-3.1-8b-f16--leave-one-out :: main-llama_family_artifacts --ignored --exact official_graphs_admit_each_other_leave_one_out --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-sdpa-7a50e44
+STEP llama-3.1-8b-f16--leave-one-out rc=0 secs=1 gpu_peak_mib=0 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.32s
+    decode rows: official cpu-eager leave-one-out max ratio 1.1333 (slack 1.7), mean ratio 1.0721 (slack 1.7)
+    decode rows: official cpu-sdpa leave-one-out max ratio 0.8567 (slack 1.7), mean ratio 0.9328 (slack 1.7)
+    decode rows: official mps-eager leave-one-out max ratio 0.8824 (slack 1.7), mean ratio 0.9181 (slack 1.7)
+    decode rows: official mps-sdpa leave-one-out max ratio 0.8058 (slack 1.7), mean ratio 0.9058 (slack 1.7)
+    prompt 1 decoded rows: official cpu-eager leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 0.9781 (slack 1.7)
+    prompt 1 decoded rows: official cpu-sdpa leave-one-out max ratio 1.0000 (slack 1.7), mean ratio 0.9660 (slack 1.7)
+    prompt 1 decoded rows: official mps-eager leave-one-out max ratio 0.9187 (slack 1.7), mean ratio 1.0224 (slack 1.7)
+    prompt 1 decoded rows: official mps-sdpa leave-one-out max ratio 0.9187 (slack 1.7), mean ratio 0.9541 (slack 1.7)
+START 2026-12-24T13:22:16-05:00 llama-3.1-8b-f16--prompt :: main-llama_family_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-sdpa-7a50e44
+STEP llama-3.1-8b-f16--prompt rc=0 secs=26 gpu_peak_mib=15989 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 25.44s
+    test cuda::cuda_prompt_logits_match_the_reference ... F16 bounds of prompt 0: max 1.901039257645607e-1, mean 8.30993399655944e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.888196468564377e-3)
+    F16 bounds of prompt 1: max 1.901039257645607e-1, mean 6.843262705825846e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.025448650485792e-3)
+    F16 bounds of prompt 2: max 1.901039257645607e-1, mean 7.466436090650365e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.392021229794332e-3)
+    F16 bounds of decode rows: max 5.794070959091186e-2, mean 4.641327962204196e-3 (1.7 and 1.7 times the official envelope 3.4082770347595215e-2, 2.730192918943645e-3)
+    F16 bounds of prompt 1 decoded rows: max 1.901039257645607e-1, mean 6.904407626362898e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.061416250801705e-3)
+    F32 matrix products use Tf32 inputs; the F16 run is judged by the official envelope, greedy steps at 1.9010392e-1
+    prompt 0: 6 tokens, max |Δ| = 1.122836023569107e-1 at position 0 (bound 1.901039257645607e-1), mean |Δ| = 4.289478423392585e-3 (bound 8.30993399655944e-3)
+    prompt 1: 14 tokens, max |Δ| = 1.122836023569107e-1 at position 0 (bound 1.901039257645607e-1), mean |Δ| = 4.018880187170161e-3 (bound 6.843262705825846e-3)
+    prompt 2: 9 tokens, max |Δ| = 1.122836023569107e-1 at position 0 (bound 1.901039257645607e-1), mean |Δ| = 4.273164708508386e-3 (bound 7.466436090650365e-3)
+START 2026-12-24T13:22:42-05:00 llama-3.1-8b-f16--batched :: main-llama_family_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-sdpa-7a50e44
+STEP llama-3.1-8b-f16--batched rc=0 secs=27 gpu_peak_mib=15829 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 26.65s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F16 bounds of prompt 0: max 1.901039257645607e-1, mean 8.30993399655944e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.888196468564377e-3)
+    F16 bounds of prompt 1: max 1.901039257645607e-1, mean 6.843262705825846e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.025448650485792e-3)
+    F16 bounds of prompt 2: max 1.901039257645607e-1, mean 7.466436090650365e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.392021229794332e-3)
+    F16 bounds of decode rows: max 5.794070959091186e-2, mean 4.641327962204196e-3 (1.7 and 1.7 times the official envelope 3.4082770347595215e-2, 2.730192918943645e-3)
+    F16 bounds of prompt 1 decoded rows: max 1.901039257645607e-1, mean 6.904407626362898e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.061416250801705e-3)
+    F32 matrix products use Tf32 inputs; the F16 run is judged by the official envelope, greedy steps at 1.9010392e-1
+    batched row 0: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 0: max |Δ| = 1.4024496078491211e-2 to the reference (bound 1.901039257645607e-1)
+    batched row 1: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 1: max |Δ| = 2.2311687469482422e-2 to the reference (bound 1.901039257645607e-1)
+    batched row 2: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    batched row 2: max |Δ| = 1.715373992919922e-2 to the reference (bound 1.901039257645607e-1)
+START 2026-12-24T13:23:09-05:00 llama-3.1-8b-f16--greedy :: main-llama_family_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16 TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f32-cpu-eager TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/Llama-3.1-8B-d04e592b-f16-mps-sdpa-7a50e44
+STEP llama-3.1-8b-f16--greedy rc=0 secs=37 gpu_peak_mib=16021 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 36.81s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F16 bounds of prompt 0: max 1.901039257645607e-1, mean 8.30993399655944e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.888196468564377e-3)
+    F16 bounds of prompt 1: max 1.901039257645607e-1, mean 6.843262705825846e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.025448650485792e-3)
+    F16 bounds of prompt 2: max 1.901039257645607e-1, mean 7.466436090650365e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.392021229794332e-3)
+    F16 bounds of decode rows: max 5.794070959091186e-2, mean 4.641327962204196e-3 (1.7 and 1.7 times the official envelope 3.4082770347595215e-2, 2.730192918943645e-3)
+    F16 bounds of prompt 1 decoded rows: max 1.901039257645607e-1, mean 6.904407626362898e-3 (1.7 and 1.7 times the official envelope 1.118258386850357e-1, 4.061416250801705e-3)
+    F32 matrix products use Tf32 inputs; the F16 run is judged by the official envelope, greedy steps at 1.9010392e-1
+    cached prefill: max |Δ| = 1.4024496078491211e-2 to the reference (bound 1.901039257645607e-1)
+    cached prefill: max |Δ| = 0e0 to the stateless pass (provisional tolerance 5e-1)
+    greedy: greedy step 0: margin 2.3562431e-1 is a tie at tolerance 1.9010392e-1; skipped
+    greedy: greedy step 3: margin 2.7713203e-1 is a tie at tolerance 1.9010392e-1; skipped
+    greedy: greedy step 12: margin 2.9278755e-1 is a tie at tolerance 1.9010392e-1; skipped
+    greedy: greedy step 13: margin 9.292603e-3 is a tie at tolerance 1.9010392e-1; skipped
+    greedy: greedy step 17: margin 3.5655594e-1 is a tie at tolerance 1.9010392e-1; skipped
+    greedy: greedy step 24: margin 2.736721e-1 is a tie at tolerance 1.9010392e-1; skipped
+    greedy: 26 of 32 greedy tokens decisive and matching (smallest decisive margin 4.1600418e-1), 6 ties skipped
+    cached decode (cached rows): 32 rows from position 6, max |Δ| = 2.1387457847595215e-2 at step 30 (bound 5.794070959091186e-2), mean |Δ| = 2.534607849974248e-3 (bound 4.641327962204196e-3) to the decode truth
+    cached decode (stateless rows): 32 rows from position 6, max |Δ| = 2.1387457847595215e-2 at step 30 (bound 5.794070959091186e-2), mean |Δ| = 2.534607849974248e-3 (bound 4.641327962204196e-3) to the decode truth
+    cached decode: cached-versus-stateless gap max |Δ| = 0e0 at step 0 (diagnostic only; at most 1.1588141918182372e-1 through the decode truth)
+    prompt 1 decoded after a 3-token prefill: 14 tokens, max |Δ| = 1.122836023569107e-1 at position 0 (bound 1.901039257645607e-1), mean |Δ| = 4.018880187170161e-3 (bound 6.904407626362898e-3)
+GROUP half:gpt-oss:bf16
+START 2026-12-24T13:23:46-05:00 gpt-oss-bf16--prompt :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-f32-reference.bundle
+STEP gpt-oss-bf16--prompt rc=0 secs=92 gpu_peak_mib=43189 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 91.28s
+    test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs
+    loaded all blocks as BF16 in 76.48158345s
+    prompt 0: 5 tokens, max |Δ| = 2.1905198e0, mean |Δ| = 1.1171638245385145e-1
+    prompt 1: 13 tokens, max |Δ| = 1.2482014e0, mean |Δ| = 5.812583792392596e-2
+    prompt 2: 8 tokens, max |Δ| = 6.7095375e-1, mean |Δ| = 3.7618110531194494e-2
+    prompt 3: 183 tokens, max |Δ| = 1.6425838e0, mean |Δ| = 5.37190070350466e-2
+START 2026-12-24T13:25:18-05:00 gpt-oss-bf16--batched :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-f32-reference.bundle
+STEP gpt-oss-bf16--batched rc=0 secs=92 gpu_peak_mib=43957 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 91.14s
+    test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded all blocks as BF16 in 74.780292819s
+    batched row 0: max |Δ| = 2.895236e-1 to the reference, 0e0 to the stateless pass
+    batched row 1: max |Δ| = 2.344079e-1 to the reference, 0e0 to the stateless pass
+    batched row 2: max |Δ| = 1.9083118e-1 to the reference, 0e0 to the stateless pass
+    batched row 3: max |Δ| = 7.9225373e-1 to the reference, 0e0 to the stateless pass
+START 2026-12-24T13:26:50-05:00 gpt-oss-bf16--greedy :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-f32-reference.bundle
+STEP gpt-oss-bf16--greedy rc=0 secs=81 gpu_peak_mib=43029 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 80.58s
+    test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded all blocks as BF16 in 66.216482882s
+    greedy: greedy step 0: margin 3.0868406e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 1: margin 2.1286964e-2 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 2: margin 7.3078537e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 3: margin 6.659126e-2 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 4: margin 5.1296425e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 5: margin 2.5752125e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 6: margin 1.2185898e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 7: margin 2.7947063e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 8: margin 3.407135e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 9: margin 1.4170914e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 10: margin 5.124275e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 11: margin 4.1579056e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 12: margin 4.1526155e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 13: margin 1.3349705e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 14: margin 1.4044609e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 15: margin 1.4413528e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 16: margin 3.4794788e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 17: margin 3.5179424e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 18: margin 9.6333694e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 20: margin 4.894356e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 23: margin 9.2146873e-1 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 24: margin 5.066675e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 26: margin 1.6123505e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 29: margin 1.8179893e0 is a tie at tolerance 2.7e0; skipped
+    greedy: greedy step 30: margin 4.9273796e0 is a tie at tolerance 2.7e0; skipped
+    greedy: 7 of 32 greedy tokens decisive and matching (smallest decisive margin 6.2412176e0), 25 ties skipped
+START 2026-12-24T13:28:11-05:00 gpt-oss-bf16--long :: main-gpt_oss_artifacts --ignored --exact cuda::cuda_cached_long_prompt_matches_the_reference --nocapture --test-threads 1 :: TRANSFORMERS_GPT_OSS_DTYPE=bf16 TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-f32-reference.bundle
+STEP gpt-oss-bf16--long rc=0 secs=107 gpu_peak_mib=43031 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 105.76s
+    test cuda::cuda_cached_long_prompt_matches_the_reference ... F32 matrix products use Tf32 inputs
+    loaded all blocks as BF16 in 66.96729513s
+    cached decode of a 183-token prompt (prefill 45): max |Δ| = 1.6425838e0
+EXIT status=30 end=2026-12-24T13:29:58-05:00

@@ -9,7 +9,6 @@ use std::path::Path;
 
 use burn::{
     module::Param,
-    nn::Linear,
     tensor::{Tensor, TensorData, backend::Backend},
 };
 use thiserror::Error;
@@ -22,6 +21,7 @@ use crate::{
     },
     feed_forward::GatedFeedForward,
     normalization::RmsNorm,
+    projection::Projection,
 };
 
 use super::{
@@ -407,7 +407,7 @@ fn install_mlp_tensor<B: Backend>(
 /// Installs a required rank-two linear weight.
 fn install_linear_weight<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     data: TensorData,
 ) -> Result<(), DeepseekV2LoadError> {
     install(target, &mut linear.weight, data)
@@ -416,7 +416,7 @@ fn install_linear_weight<B: Backend>(
 /// Installs a required rank-one linear bias.
 fn install_linear_bias<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     data: TensorData,
 ) -> Result<(), DeepseekV2LoadError> {
     let bias = linear
@@ -432,7 +432,7 @@ fn install_linear_bias<B: Backend>(
 /// Installs an optional linear weight required by the mapped query topology.
 fn install_optional_linear_weight<B: Backend>(
     target: &str,
-    linear: &mut Option<Linear<B>>,
+    linear: &mut Option<Projection<B>>,
     component: &'static str,
     data: TensorData,
 ) -> Result<(), DeepseekV2LoadError> {
@@ -448,7 +448,7 @@ fn install_optional_linear_weight<B: Backend>(
 /// Installs an optional linear bias required by the mapped query topology.
 fn install_optional_linear_bias<B: Backend>(
     target: &str,
-    linear: &mut Option<Linear<B>>,
+    linear: &mut Option<Projection<B>>,
     component: &'static str,
     data: TensorData,
 ) -> Result<(), DeepseekV2LoadError> {

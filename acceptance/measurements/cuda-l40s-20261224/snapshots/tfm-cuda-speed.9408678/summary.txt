@@ -1,0 +1,219 @@
+host=node-3 job=9408678 name=tfm-cuda-speed args=speed:smollm-135m:f16 llama:smollm-135m:f16 speed:qwen3.5-0.8b:f16 llama:qwen3.5-0.8b:f16 profile:smollm-135m:f16 profile:qwen3.5-0.8b:f16 speed:qwen3.5-0.8b:q4 llama:qwen3.5-0.8b:q4_0 speed:qwen3.5-0.8b:q8 llama:qwen3.5-0.8b:q8_0 speed:llama-3.1-8b:bf16 llama:llama-3.1-8b:bf16 profile:llama-3.1-8b:bf16 start=2026-12-24T13:44:09-05:00
+campaign=shortfalls-a0af2273 commit=a0af2273a5eff92bee3dc5c9699093bd3540a7b1 dirty_entries=0
+CUDA_MODULE=cuda/12.8 CUDA_PATH=/share/pkg.8/cuda/12.8/install CUDA_VISIBLE_DEVICES=1 NSLOTS=8 TMPDIR=/scratch/9408678.1.gpu
+GPU 1, NVIDIA L40S, 8.9, 610.57.04, 46068, 350.00
+| NVIDIA-SMI 610.57.04              KMD Version: 610.57.04     CUDA UMD Version: 13.3     |
+model name	: Intel(R) Xeon(R) Gold 6426Y
+load=0.81 0.17 0.08 cores=32
+GROUP speed:smollm-135m:f16
+BINARY main-cuda_benchmarks sha256=70ed7d80fedb171f64e8b1f2d6f18aa4b4aaeb3e8650225f450516afbbea194a
+START 2026-12-24T13:44:10-05:00 smollm-135m-f16--speed :: main-cuda_benchmarks --ignored --exact generation_speed_on_cuda :: TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_BENCHMARK_DTYPE=f16
+STEP smollm-135m-f16--speed rc=0 secs=96 gpu_peak_mib=1045 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 95.35s
+    test generation_speed_on_cuda ... SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 f16 prefill: 28459.4 tokens/s (median 0.035 ms per token, samples 28121.6 to 28605.0 tokens/s)
+    SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 f16 decode_sync: 59.9 tokens/s (median 16.707 ms per token, samples 59.0 to 60.6 tokens/s)
+    SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 f16 decode_free: 62.5 tokens/s (median 15.996 ms per token, samples 61.6 to 62.9 tokens/s)
+    SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 f16 generate: 56.2 tokens/s (median 17.796 ms per token, samples 55.1 to 56.4 tokens/s)
+    BENCH {"checkpoint":"SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4","cold_prefill_seconds":3.300510127,"decode_steps":128,"dtype":"f16","load_seconds":1.001004015,"logits":"last position","phases":{"decode_free":{"maximum_seconds":2.077414931,"median_seconds":2.0474343814999996,"minimum_seconds":2.033831089,"p95_seconds":2.077414931,"samples_seconds":[2.046179191,2.048689572,2.049714726,2.042373973,2.077414931,2.033831089,2.036072936,2.07115795,2.071870269,2.036299568],"tokens_per_second":[62.55561612736585,62.47896301587657,62.44771449234346,62.67216567198195,61.61503804075625,62.93541
+GROUP llama:smollm-135m:f16
+START 2026-12-24T13:45:46-05:00 smollm-135m-f16--llama.cpp-convert :: env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/scratch/9408678.1.gpu/hf PYTHONNOUSERSITE=1 /share/pkg.8/academic-ml/fall-2026/install/fall-2026-pyt/bin/python /project/transformers-validation/src/llama.cpp-f863e43/convert_hf_to_gguf.py /project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 --outtype f16 --outfile /scratch/9408678.1.gpu/smollm-135m-f16.gguf
+STEP smollm-135m-f16--llama.cpp-convert rc=1 secs=85 gpu_peak_mib=0 :: 
+GROUP speed:qwen3.5-0.8b:f16
+START 2026-12-24T13:47:11-05:00 qwen3.5-0.8b-f16--speed :: main-cuda_benchmarks --ignored --exact generation_speed_on_cuda :: TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 TRANSFORMERS_BENCHMARK_DTYPE=f16
+STEP qwen3.5-0.8b-f16--speed rc=0 secs=146 gpu_peak_mib=2485 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 145.86s
+    test generation_speed_on_cuda ... qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 f16 prefill: 9206.0 tokens/s (median 0.109 ms per token, samples 9140.8 to 9329.7 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 f16 decode_sync: 37.4 tokens/s (median 26.717 ms per token, samples 37.4 to 37.4 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 f16 decode_free: 46.0 tokens/s (median 21.722 ms per token, samples 46.0 to 46.0 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 f16 generate: 32.8 tokens/s (median 30.474 ms per token, samples 32.8 to 32.8 tokens/s)
+    BENCH {"checkpoint":"qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17","cold_prefill_seconds":5.590367521,"decode_steps":128,"dtype":"f16","load_seconds":2.06494185,"logits":"last position","phases":{"decode_free":{"maximum_seconds":2.782245153,"median_seconds":2.780389853,"minimum_seconds":2.7796202770000003,"p95_seconds":2.782245153,"samples_seconds":[2.779678422,2.780295112,2.781419376,2.779967959,2.782245153,2.780343905,2.7796202770000003,2.780435801,2.782010704,2.780585864],"tokens_per_second":[46.04849215180187,46.03827825598105,46.01966934741019,46.0436961460677,46.00601059974243,4
+GROUP llama:qwen3.5-0.8b:f16
+START 2026-12-24T13:49:37-05:00 qwen3.5-0.8b-f16--llama.cpp-convert :: env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/scratch/9408678.1.gpu/hf PYTHONNOUSERSITE=1 /share/pkg.8/academic-ml/fall-2026/install/fall-2026-pyt/bin/python /project/transformers-validation/src/llama.cpp-f863e43/convert_hf_to_gguf.py /project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 --outtype f16 --outfile /scratch/9408678.1.gpu/qwen3.5-0.8b-f16.gguf
+STEP qwen3.5-0.8b-f16--llama.cpp-convert rc=0 secs=24 gpu_peak_mib=0 :: 
+GGUF qwen3.5-0.8b f16 bytes=1557660352 sha256=28b61d8f44147e481790ed3b86ceab21c7579a5291c9dba5ead6e83e0c2fd7f9
+START 2026-12-24T13:50:02-05:00 qwen3.5-0.8b-f16--llama.cpp-prefill :: /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench -m /scratch/9408678.1.gpu/qwen3.5-0.8b-f16.gguf -ngl 99 -fa on -r 10 -o jsonl -p 512 -n 0
+STEP qwen3.5-0.8b-f16--llama.cpp-prefill rc=1 secs=1 gpu_peak_mib=0 :: 
+START 2026-12-24T13:50:03-05:00 qwen3.5-0.8b-f16--llama.cpp-decode_sync :: /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench -m /scratch/9408678.1.gpu/qwen3.5-0.8b-f16.gguf -ngl 99 -fa on -r 10 -o jsonl -p 0 -n 128 -d 512
+STEP qwen3.5-0.8b-f16--llama.cpp-decode_sync rc=1 secs=1 gpu_peak_mib=0 :: 
+GROUP profile:smollm-135m:f16
+START 2026-12-24T13:50:04-05:00 smollm-135m-f16--profile :: env TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_BENCHMARK_DTYPE=f16 nsys profile --trace=cuda --sample=none --cpuctxsw=none --output=/scratch/9408678.1.gpu/smollm-135m-f16.nsys-rep /project/transformers-validation/bin/shortfalls-a0af2273/main-cuda_benchmarks --ignored --exact decode_loop_for_a_profiler --nocapture --test-threads 1
+STEP smollm-135m-f16--profile rc=0 secs=28 gpu_peak_mib=1049 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 16.49s
+    test decode_loop_for_a_profiler ... PROFILE {"checkpoint":"SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4","decode_steps":64,"dtype":"f16","gap_seconds":1.5,"loop_seconds":2.785626563}
+START 2026-12-24T13:50:32-05:00 smollm-135m-f16--profile-export :: nsys export --type=sqlite --output=/scratch/9408678.1.gpu/smollm-135m-f16.sqlite /scratch/9408678.1.gpu/smollm-135m-f16.nsys-rep
+STEP smollm-135m-f16--profile-export rc=0 secs=2 gpu_peak_mib=0 :: 
+START 2026-12-24T13:50:34-05:00 smollm-135m-f16--profile-summary :: python3 -I /project/transformers-validation/jobs/shortfalls-a0af2273/decode_profile.py /scratch/9408678.1.gpu/smollm-135m-f16.sqlite /project/transformers-validation/logs/shortfalls-a0af2273/tfm-cuda-speed.9408678/smollm-135m-f16--profile.log
+STEP smollm-135m-f16--profile-summary rc=0 secs=2 gpu_peak_mib=0 :: 
+    DECODE_PROFILE {"decode_steps": 64, "wall_microseconds": 43519.826609375, "device_busy_microseconds": 11490.19284375, "device_idle_microseconds": 32029.633765625, "kernel_launches": 2502.0, "copies": 781.0, "copied_bytes": 27074.0, "kernels": [{"name": "matmul_entry_lhs_f16_lhs_size_8_rhs_f16_rhs_size_8_acc_f16_acc_size_8", "launches": 218.5, "microseconds": 6581.791921875}, {"name": "reduce_kernel_in_f16_in_size_8_out_i32_out_size_1_acc_f16", "launches": 1.0, "microseconds": 738.18959375}, {"name": "kernel_binop_c_f16_n_8", "launches": 331.0, "microseconds": 389.67284375}, {"name": "reduce_ke
+    SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 f16: 43525 us per step on the host clock; device busy 11490 us, idle 32030 us; 2502.0 launches
+      kernel matmul_entry_lhs_f16_lhs_size_8_rhs_f16_rhs_size_8_acc_f16_a   218.5 launches    6581.8 us
+      kernel reduce_kernel_in_f16_in_size_8_out_i32_out_size_1_acc_f16        1.0 launches     738.2 us
+      kernel kernel_binop_c_f16_n_8                                         331.0 launches     389.7 us
+      kernel reduce_kernel_in_f32_in_size_4_out_f32_out_size_1_acc_f32       61.0 launches     385.4 us
+      kernel copy_kernel_t_f16_n_8                                          301.0 launches     332.8 us
+      kernel slice_kernel_e_f16                                             165.0 launches     223.5 us
+      kernel reduce_kernel_in_f16_in_size_1_out_f16_out_size_1_acc_f32       15.0 launches     209.1 us
+      kernel slice_assign_kernel_e_f16_n_8                                  180.0 launches     208.3 us
+      kernel reduce_kernel_in_f16_in_size_1_out_f16_out_size_1_acc_f16       15.0 launches     202.6 us
+      kernel matmul_entry_lhs_f16_lhs_size_1_rhs_f16_rhs_size_8_acc_f16_a    15.0 launches     193.9 us
+      kernel cast_element_i_f16_o_f32_n_8                                   152.0 launches     177.0 us
+      kernel cast_element_i_f32_o_f16_n_4                                   154.0 launches     167.9 us
+      kernel unary_float_f_f32_n_1                                          122.0 launches     131.2 us
+      kernel unary_float_f_f32_n_4                                           92.0 launches     104.7 us
+      kernel kernel_binop_c_f32_n_4                                          91.0 launches     104.2 us
+      kernel kernel_scalar_binop_c_f32_n_4                                   90.0 launches      99.1 us
+      kernel matmul_entry_lhs_f16_lhs_size_2_rhs_f16_rhs_size_8_acc_f16_a     7.5 launches      77.5 us
+      kernel reduce_kernel_in_f16_in_size_2_out_f16_out_size_1_acc_f16        7.5 launches      77.5 us
+      kernel kernel_binop_c_f32_n_1                                          62.0 launches      70.8 us
+      kernel reduce_kernel_in_f16_in_size_2_out_f16_out_size_1_acc_f32        7.5 launches      70.0 us
+      kernel kernel_scalar_binop_c_f16_n_8                                   63.8 launches      69.7 us
+      kernel kernel_binop_c_f16_n_1                                          60.0 launches      69.6 us
+      kernel mask_fill_kernel_t_f16_b_u8_n_1                                 60.0 launches      66.8 us
+      kernel kernel_scalar_cmp_t_f16_bool_u8_n_1                             60.0 launches      65.9 us
+      kernel kernel_scalar_binop_c_f32_n_1                                   61.0 launches      65.1 us
+GROUP profile:qwen3.5-0.8b:f16
+START 2026-12-24T13:50:36-05:00 qwen3.5-0.8b-f16--profile :: env TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 TRANSFORMERS_BENCHMARK_DTYPE=f16 nsys profile --trace=cuda --sample=none --cpuctxsw=none --output=/scratch/9408678.1.gpu/qwen3.5-0.8b-f16.nsys-rep /project/transformers-validation/bin/shortfalls-a0af2273/main-cuda_benchmarks --ignored --exact decode_loop_for_a_profiler --nocapture --test-threads 1
+STEP qwen3.5-0.8b-f16--profile rc=0 secs=30 gpu_peak_mib=2489 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 20.72s
+    test decode_loop_for_a_profiler ... PROFILE {"checkpoint":"qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17","decode_steps":64,"dtype":"f16","gap_seconds":1.5,"loop_seconds":3.062243008}
+START 2026-12-24T13:51:06-05:00 qwen3.5-0.8b-f16--profile-export :: nsys export --type=sqlite --output=/scratch/9408678.1.gpu/qwen3.5-0.8b-f16.sqlite /scratch/9408678.1.gpu/qwen3.5-0.8b-f16.nsys-rep
+STEP qwen3.5-0.8b-f16--profile-export rc=0 secs=3 gpu_peak_mib=0 :: 
+START 2026-12-24T13:51:09-05:00 qwen3.5-0.8b-f16--profile-summary :: python3 -I /project/transformers-validation/jobs/shortfalls-a0af2273/decode_profile.py /scratch/9408678.1.gpu/qwen3.5-0.8b-f16.sqlite /project/transformers-validation/logs/shortfalls-a0af2273/tfm-cuda-speed.9408678/qwen3.5-0.8b-f16--profile.log
+STEP qwen3.5-0.8b-f16--profile-summary rc=0 secs=2 gpu_peak_mib=0 :: 
+    DECODE_PROFILE {"decode_steps": 64, "wall_microseconds": 47844.33690625, "device_busy_microseconds": 23983.573734375, "device_idle_microseconds": 23860.763171875, "kernel_launches": 3012.0, "copies": 529.0, "copied_bytes": 21894.0, "kernels": [{"name": "matmul_entry_lhs_f16_lhs_size_8_rhs_f16_rhs_size_8_acc_f16_acc_size_8", "launches": 188.5, "microseconds": 14469.82303125}, {"name": "reduce_kernel_in_f16_in_size_8_out_i32_out_size_1_acc_f16", "launches": 1.0, "microseconds": 4923.3464375}, {"name": "reduce_kernel_in_f32_in_size_4_out_f32_out_size_1_acc_f32", "launches": 115.0, "microseconds":
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 f16: 47848 us per step on the host clock; device busy 23984 us, idle 23861 us; 3012.0 launches
+      kernel matmul_entry_lhs_f16_lhs_size_8_rhs_f16_rhs_size_8_acc_f16_a   188.5 launches   14469.8 us
+      kernel reduce_kernel_in_f16_in_size_8_out_i32_out_size_1_acc_f16        1.0 launches    4923.3 us
+      kernel reduce_kernel_in_f32_in_size_4_out_f32_out_size_1_acc_f32      115.0 launches     699.5 us
+      kernel cast_element_i_f16_o_f32_n_8                                   350.0 launches     408.9 us
+      kernel kernel_binop_c_f32_n_4                                         308.0 launches     364.2 us
+      kernel kernel_scalar_binop_c_f32_n_4                                  295.0 launches     324.0 us
+      kernel unary_float_f_f32_n_4                                          254.0 launches     287.5 us
+      kernel unary_float_f_f32_n_1                                          223.0 launches     243.2 us
+      kernel kernel_binop_c_f32_n_1                                         170.0 launches     223.5 us
+      kernel cast_element_i_f32_o_f16_n_4                                   165.0 launches     181.6 us
+      kernel kernel_scalar_binop_c_f32_n_1                                  169.0 launches     179.9 us
+      kernel matmul_entry_lhs_f32_lhs_size_4_rhs_f32_rhs_size_4_acc_f32_a    36.0 launches     166.4 us
+      kernel kernel_binop_c_f16_n_8                                         132.0 launches     154.8 us
+      kernel copy_kernel_t_f16_n_1                                           90.0 launches     104.1 us
+      kernel matmul_entry_lhs_f16_lhs_size_1_rhs_f16_rhs_size_8_acc_f16_a     3.0 launches      85.1 us
+      kernel slice_kernel_e_f16                                              66.0 launches      80.9 us
+      kernel slice_assign_kernel_e_f32_n_4                                   40.0 launches      75.9 us
+      kernel slice_assign_kernel_e_f16_n_1                                   54.0 launches      71.7 us
+      kernel slice_assign_kernel_e_f16_n_8                                   60.0 launches      68.4 us
+      kernel matmul_entry_lhs_f32_lhs_size_1_rhs_f32_rhs_size_4_acc_f32_a    18.0 launches      53.4 us
+      kernel copy_kernel_t_f32_n_4                                           36.0 launches      43.0 us
+      kernel reduce_kernel_in_f16_in_size_1_out_f16_out_size_1_acc_f32        3.0 launches      40.4 us
+      kernel kernel_scalar_cmp_t_f32_bool_u8_n_4                             36.0 launches      40.4 us
+      kernel reduce_kernel_in_f16_in_size_1_out_f16_out_size_1_acc_f16        3.0 launches      39.3 us
+      kernel direct_conv2d_kernel_e_f16_nin_1_nout_1                         18.0 launches      33.3 us
+GROUP speed:qwen3.5-0.8b:q4
+START 2026-12-24T13:51:11-05:00 qwen3.5-0.8b-q4--speed :: main-cuda_benchmarks --ignored --exact generation_speed_on_cuda :: TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 TRANSFORMERS_BENCHMARK_DTYPE=q4
+STEP qwen3.5-0.8b-q4--speed rc=0 secs=386 gpu_peak_mib=1749 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 385.67s
+    test generation_speed_on_cuda ... packed 186 matrices into 280044715 bytes
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 q4 prefill: 98.2 tokens/s (median 10.185 ms per token, samples 86.9 to 100.1 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 q4 decode_sync: 32.5 tokens/s (median 30.770 ms per token, samples 23.8 to 40.2 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 q4 decode_free: 34.4 tokens/s (median 29.037 ms per token, samples 27.7 to 50.3 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 q4 generate: 13.1 tokens/s (median 76.520 ms per token, samples 11.0 to 14.7 tokens/s)
+    BENCH {"checkpoint":"qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17","cold_prefill_seconds":10.699176365,"decode_steps":128,"dtype":"q4","load_seconds":5.074099971,"logits":"last position","phases":{"decode_free":{"maximum_seconds":4.62023979,"median_seconds":3.716750985,"minimum_seconds":2.545664493,"p95_seconds":4.62023979,"samples_seconds":[2.549233271,2.545664493,3.110311018,4.323190952,4.60783261,4.61814401,4.62023979,4.617876892,2.667311702,2.616968421],"tokens_per_second":[50.21117582926761,50.28156709258859,41.153440687840565,29.607759967388088,27.77878686873567,27.7167623449663
+GROUP llama:qwen3.5-0.8b:q4_0
+START 2026-12-24T13:57:37-05:00 qwen3.5-0.8b-q4_0--llama.cpp-quantize :: /project/transformers-validation/bin/llama.cpp-f863e43/llama-quantize /scratch/9408678.1.gpu/qwen3.5-0.8b-f16.gguf /scratch/9408678.1.gpu/qwen3.5-0.8b-q4_0.gguf q4_0 8
+STEP qwen3.5-0.8b-q4_0--llama.cpp-quantize rc=0 secs=6 gpu_peak_mib=3 :: 
+    llama_model_loader: loaded meta data with 40 key-value pairs and 299 tensors from /scratch/9408678.1.gpu/qwen3.5-0.8b-f16.gguf (version GGUF V3 (latest))
+GGUF qwen3.5-0.8b q4_0 bytes=512981312 sha256=cfa01ac6f9542e38604eea23d08db4bb87942aa7715525c7fbbcf77242e7f816
+START 2026-12-24T13:57:44-05:00 qwen3.5-0.8b-q4_0--llama.cpp-prefill :: /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench -m /scratch/9408678.1.gpu/qwen3.5-0.8b-q4_0.gguf -ngl 99 -fa on -r 10 -o jsonl -p 512 -n 0
+STEP qwen3.5-0.8b-q4_0--llama.cpp-prefill rc=0 secs=2 gpu_peak_mib=1465 :: 
+    {"build_commit": "unknown", "build_number": 0, "cpu_info": "Intel(R) Xeon(R) Gold 6426Y", "gpu_info": "NVIDIA L40S", "backends": "CUDA", "model_filename": "/scratch/9408678.1.gpu/qwen3.5-0.8b-q4_0.gguf", "model_type": "qwen35 0.8B Q4_0", "model_size": 502015232, "model_n_params": 772845888, "n_batch": 2048, "n_ubatch": 512, "n_threads": 32, "cpu_mask": "0x0", "cpu_strict": false, "poll": 50, "type_k": "f16", "type_v": "f16", "n_gpu_layers": 99, "n_cpu_moe": 0, "split_mode": "layer", "main_gpu": 0, "no_kv_offload": false, "flash_attn": 1, "devices": "auto", "tensor_split": "0.00", "tensor_buf
+START 2026-12-24T13:57:46-05:00 qwen3.5-0.8b-q4_0--llama.cpp-decode_sync :: /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench -m /scratch/9408678.1.gpu/qwen3.5-0.8b-q4_0.gguf -ngl 99 -fa on -r 10 -o jsonl -p 0 -n 128 -d 512
+STEP qwen3.5-0.8b-q4_0--llama.cpp-decode_sync rc=0 secs=3 gpu_peak_mib=1489 :: 
+    {"build_commit": "unknown", "build_number": 0, "cpu_info": "Intel(R) Xeon(R) Gold 6426Y", "gpu_info": "NVIDIA L40S", "backends": "CUDA", "model_filename": "/scratch/9408678.1.gpu/qwen3.5-0.8b-q4_0.gguf", "model_type": "qwen35 0.8B Q4_0", "model_size": 502015232, "model_n_params": 772845888, "n_batch": 2048, "n_ubatch": 512, "n_threads": 32, "cpu_mask": "0x0", "cpu_strict": false, "poll": 50, "type_k": "f16", "type_v": "f16", "n_gpu_layers": 99, "n_cpu_moe": 0, "split_mode": "layer", "main_gpu": 0, "no_kv_offload": false, "flash_attn": 1, "devices": "auto", "tensor_split": "0.00", "tensor_buf
+GROUP speed:qwen3.5-0.8b:q8
+START 2026-12-24T13:57:49-05:00 qwen3.5-0.8b-q8--speed :: main-cuda_benchmarks --ignored --exact generation_speed_on_cuda :: TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 TRANSFORMERS_BENCHMARK_DTYPE=q8
+STEP qwen3.5-0.8b-q8--speed rc=0 secs=200 gpu_peak_mib=1973 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 200.13s
+    test generation_speed_on_cuda ... packed 186 matrices into 528849013 bytes
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 q8 prefill: 8803.4 tokens/s (median 0.114 ms per token, samples 8719.6 to 8863.1 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 q8 decode_sync: 28.1 tokens/s (median 35.563 ms per token, samples 28.1 to 28.1 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 q8 decode_free: 33.0 tokens/s (median 30.300 ms per token, samples 33.0 to 33.0 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 q8 generate: 25.6 tokens/s (median 38.997 ms per token, samples 25.6 to 25.7 tokens/s)
+    BENCH {"checkpoint":"qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17","cold_prefill_seconds":5.121530745,"decode_steps":128,"dtype":"q8","load_seconds":4.770265045,"logits":"last position","phases":{"decode_free":{"maximum_seconds":3.881629834,"median_seconds":3.878433125,"minimum_seconds":3.876686235,"p95_seconds":3.881629834,"samples_seconds":[3.881460889,3.878740332,3.8785715,3.87699775,3.8782947500000002,3.881629834,3.881347243,3.876965555,3.876686235,3.877073305],"tokens_per_second":[32.97727419146487,33.00040452411497,33.00184101285744,33.015237112273276,33.004195980720645,32.97583
+GROUP llama:qwen3.5-0.8b:q8_0
+START 2026-12-24T14:01:09-05:00 qwen3.5-0.8b-q8_0--llama.cpp-quantize :: /project/transformers-validation/bin/llama.cpp-f863e43/llama-quantize /scratch/9408678.1.gpu/qwen3.5-0.8b-f16.gguf /scratch/9408678.1.gpu/qwen3.5-0.8b-q8_0.gguf q8_0 8
+STEP qwen3.5-0.8b-q8_0--llama.cpp-quantize rc=0 secs=2 gpu_peak_mib=3 :: 
+    llama_model_loader: loaded meta data with 40 key-value pairs and 299 tensors from /scratch/9408678.1.gpu/qwen3.5-0.8b-f16.gguf (version GGUF V3 (latest))
+GGUF qwen3.5-0.8b q8_0 bytes=833595712 sha256=88aaeba35c885fa965231edf854b4ebcb59e54ab338b6683f45e388601824ce4
+START 2026-12-24T14:01:12-05:00 qwen3.5-0.8b-q8_0--llama.cpp-prefill :: /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench -m /scratch/9408678.1.gpu/qwen3.5-0.8b-q8_0.gguf -ngl 99 -fa on -r 10 -o jsonl -p 512 -n 0
+STEP qwen3.5-0.8b-q8_0--llama.cpp-prefill rc=0 secs=2 gpu_peak_mib=0 :: 
+    {"build_commit": "unknown", "build_number": 0, "cpu_info": "Intel(R) Xeon(R) Gold 6426Y", "gpu_info": "NVIDIA L40S", "backends": "CUDA", "model_filename": "/scratch/9408678.1.gpu/qwen3.5-0.8b-q8_0.gguf", "model_type": "qwen35 0.8B Q8_0", "model_size": 822629632, "model_n_params": 772845888, "n_batch": 2048, "n_ubatch": 512, "n_threads": 32, "cpu_mask": "0x0", "cpu_strict": false, "poll": 50, "type_k": "f16", "type_v": "f16", "n_gpu_layers": 99, "n_cpu_moe": 0, "split_mode": "layer", "main_gpu": 0, "no_kv_offload": false, "flash_attn": 1, "devices": "auto", "tensor_split": "0.00", "tensor_buf
+START 2026-12-24T14:01:14-05:00 qwen3.5-0.8b-q8_0--llama.cpp-decode_sync :: /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench -m /scratch/9408678.1.gpu/qwen3.5-0.8b-q8_0.gguf -ngl 99 -fa on -r 10 -o jsonl -p 0 -n 128 -d 512
+STEP qwen3.5-0.8b-q8_0--llama.cpp-decode_sync rc=0 secs=3 gpu_peak_mib=1785 :: 
+    {"build_commit": "unknown", "build_number": 0, "cpu_info": "Intel(R) Xeon(R) Gold 6426Y", "gpu_info": "NVIDIA L40S", "backends": "CUDA", "model_filename": "/scratch/9408678.1.gpu/qwen3.5-0.8b-q8_0.gguf", "model_type": "qwen35 0.8B Q8_0", "model_size": 822629632, "model_n_params": 772845888, "n_batch": 2048, "n_ubatch": 512, "n_threads": 32, "cpu_mask": "0x0", "cpu_strict": false, "poll": 50, "type_k": "f16", "type_v": "f16", "n_gpu_layers": 99, "n_cpu_moe": 0, "split_mode": "layer", "main_gpu": 0, "no_kv_offload": false, "flash_attn": 1, "devices": "auto", "tensor_split": "0.00", "tensor_buf
+GROUP speed:llama-3.1-8b:bf16
+START 2026-12-24T14:01:17-05:00 llama-3.1-8b-bf16--speed :: main-cuda_benchmarks --ignored --exact generation_speed_on_cuda :: TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_BENCHMARK_DTYPE=bf16
+STEP llama-3.1-8b-bf16--speed rc=0 secs=375 gpu_peak_mib=16981 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 374.27s
+    test generation_speed_on_cuda ... Llama-3.1-8B bf16 prefill: 2961.0 tokens/s (median 0.338 ms per token, samples 2955.8 to 2971.0 tokens/s)
+    Llama-3.1-8B bf16 decode_sync: 14.7 tokens/s (median 68.174 ms per token, samples 14.7 to 14.7 tokens/s)
+    Llama-3.1-8B bf16 decode_free: 15.4 tokens/s (median 64.907 ms per token, samples 15.4 to 15.4 tokens/s)
+    Llama-3.1-8B bf16 generate: 14.2 tokens/s (median 70.268 ms per token, samples 14.2 to 14.2 tokens/s)
+    BENCH {"checkpoint":"Llama-3.1-8B","cold_prefill_seconds":3.399343144,"decode_steps":128,"dtype":"bf16","load_seconds":23.457045608,"logits":"last position","phases":{"decode_free":{"maximum_seconds":8.309267627,"median_seconds":8.308148215,"minimum_seconds":8.306930698,"p95_seconds":8.309267627,"samples_seconds":[8.308164778,8.306998173,8.308792255,8.309267627,8.308131652,8.308838377,8.307594498,8.306930698,8.308231516,8.308056869],"tokens_per_second":[15.406531216008581,15.408694853940712,15.405367720317374,15.404486381456636,15.406592644591376,15.405282205792025,15.407588806942272,15.408820
+GROUP llama:llama-3.1-8b:bf16
+START 2026-12-24T14:07:32-05:00 llama-3.1-8b-bf16--llama.cpp-convert :: env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/scratch/9408678.1.gpu/hf PYTHONNOUSERSITE=1 /share/pkg.8/academic-ml/fall-2026/install/fall-2026-pyt/bin/python /project/transformers-validation/src/llama.cpp-f863e43/convert_hf_to_gguf.py /project/transformers-validation/models/Llama-3.1-8B --outtype bf16 --outfile /scratch/9408678.1.gpu/llama-3.1-8b-bf16.gguf
+STEP llama-3.1-8b-bf16--llama.cpp-convert rc=0 secs=56 gpu_peak_mib=0 :: 
+GGUF llama-3.1-8b bf16 bytes=16068891456 sha256=587303f0b7caa45e3c5f68a73ef6e0323d76a01c90a5587cf705db21c041efe8
+START 2026-12-24T14:08:38-05:00 llama-3.1-8b-bf16--llama.cpp-prefill :: /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench -m /scratch/9408678.1.gpu/llama-3.1-8b-bf16.gguf -ngl 99 -fa on -r 10 -o jsonl -p 512 -n 0
+STEP llama-3.1-8b-bf16--llama.cpp-prefill rc=0 secs=5 gpu_peak_mib=15167 :: 
+    {"build_commit": "unknown", "build_number": 0, "cpu_info": "Intel(R) Xeon(R) Gold 6426Y", "gpu_info": "NVIDIA L40S", "backends": "CUDA", "model_filename": "/scratch/9408678.1.gpu/llama-3.1-8b-bf16.gguf", "model_type": "llama 8B BF16", "model_size": 16061055232, "model_n_params": 8030261312, "n_batch": 2048, "n_ubatch": 512, "n_threads": 32, "cpu_mask": "0x0", "cpu_strict": false, "poll": 50, "type_k": "f16", "type_v": "f16", "n_gpu_layers": 99, "n_cpu_moe": 0, "split_mode": "layer", "main_gpu": 0, "no_kv_offload": false, "flash_attn": 1, "devices": "auto", "tensor_split": "0.00", "tensor_buf
+START 2026-12-24T14:08:43-05:00 llama-3.1-8b-bf16--llama.cpp-decode_sync :: /project/transformers-validation/bin/llama.cpp-f863e43/llama-bench -m /scratch/9408678.1.gpu/llama-3.1-8b-bf16.gguf -ngl 99 -fa on -r 10 -o jsonl -p 0 -n 128 -d 512
+STEP llama-3.1-8b-bf16--llama.cpp-decode_sync rc=0 secs=30 gpu_peak_mib=15193 :: 
+    {"build_commit": "unknown", "build_number": 0, "cpu_info": "Intel(R) Xeon(R) Gold 6426Y", "gpu_info": "NVIDIA L40S", "backends": "CUDA", "model_filename": "/scratch/9408678.1.gpu/llama-3.1-8b-bf16.gguf", "model_type": "llama 8B BF16", "model_size": 16061055232, "model_n_params": 8030261312, "n_batch": 2048, "n_ubatch": 512, "n_threads": 32, "cpu_mask": "0x0", "cpu_strict": false, "poll": 50, "type_k": "f16", "type_v": "f16", "n_gpu_layers": 99, "n_cpu_moe": 0, "split_mode": "layer", "main_gpu": 0, "no_kv_offload": false, "flash_attn": 1, "devices": "auto", "tensor_split": "0.00", "tensor_buf
+GROUP profile:llama-3.1-8b:bf16
+START 2026-12-24T14:09:13-05:00 llama-3.1-8b-bf16--profile :: env TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_BENCHMARK_DTYPE=bf16 nsys profile --trace=cuda --sample=none --cpuctxsw=none --output=/scratch/9408678.1.gpu/llama-3.1-8b-bf16.nsys-rep /project/transformers-validation/bin/shortfalls-a0af2273/main-cuda_benchmarks --ignored --exact decode_loop_for_a_profiler --nocapture --test-threads 1
+STEP llama-3.1-8b-bf16--profile rc=0 secs=41 gpu_peak_mib=16853 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 33.01s
+    test decode_loop_for_a_profiler ... PROFILE {"checkpoint":"Llama-3.1-8B","decode_steps":64,"dtype":"bf16","gap_seconds":1.5,"loop_seconds":4.733390094}
+START 2026-12-24T14:09:54-05:00 llama-3.1-8b-bf16--profile-export :: nsys export --type=sqlite --output=/scratch/9408678.1.gpu/llama-3.1-8b-bf16.sqlite /scratch/9408678.1.gpu/llama-3.1-8b-bf16.nsys-rep
+STEP llama-3.1-8b-bf16--profile-export rc=0 secs=3 gpu_peak_mib=0 :: 
+START 2026-12-24T14:09:57-05:00 llama-3.1-8b-bf16--profile-summary :: python3 -I /project/transformers-validation/jobs/shortfalls-a0af2273/decode_profile.py /scratch/9408678.1.gpu/llama-3.1-8b-bf16.sqlite /project/transformers-validation/logs/shortfalls-a0af2273/tfm-cuda-speed.9408678/llama-3.1-8b-bf16--profile.log
+STEP llama-3.1-8b-bf16--profile-summary rc=0 secs=2 gpu_peak_mib=0 :: 
+    DECODE_PROFILE {"decode_steps": 64, "wall_microseconds": 73953.8140625, "device_busy_microseconds": 66659.627875, "device_idle_microseconds": 7294.1861875, "kernel_launches": 2362.0, "copies": 527.0, "copied_bytes": 22146.0, "kernels": [{"name": "matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf16_acc_size_8", "launches": 233.0, "microseconds": 56269.694875}, {"name": "reduce_kernel_in_bf16_in_size_8_out_i32_out_size_1_acc_bf16", "launches": 1.0, "microseconds": 3109.71059375}, {"name": "reduce_kernel_in_f32_in_size_4_out_f32_out_size_1_acc_f32", "launches": 65.0, "microseconds": 241
+    Llama-3.1-8B bf16: 73959 us per step on the host clock; device busy 66660 us, idle 7294 us; 2362.0 launches
+      kernel matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf1   233.0 launches   56269.7 us
+      kernel reduce_kernel_in_bf16_in_size_8_out_i32_out_size_1_acc_bf16      1.0 launches    3109.7 us
+      kernel reduce_kernel_in_f32_in_size_4_out_f32_out_size_1_acc_f32       65.0 launches    2415.8 us
+      kernel kernel_binop_c_bf16_n_8                                        353.0 launches     468.8 us
+      kernel reduce_kernel_in_bf16_in_size_1_out_bf16_out_size_1_acc_bf16    16.0 launches     395.9 us
+      kernel reduce_kernel_in_bf16_in_size_1_out_bf16_out_size_1_acc_f32     16.0 launches     386.4 us
+      kernel matmul_entry_lhs_bf16_lhs_size_1_rhs_bf16_rhs_size_8_acc_bf1    16.0 launches     374.5 us
+      kernel slice_kernel_e_bf16                                            160.0 launches     279.7 us
+      kernel cast_element_i_bf16_o_f32_n_8                                  162.0 launches     233.3 us
+      kernel slice_assign_kernel_e_bf16_n_8                                 192.0 launches     224.7 us
+      kernel matmul_entry_lhs_bf16_lhs_size_2_rhs_bf16_rhs_size_8_acc_bf1     8.0 launches     221.3 us
+      kernel cast_element_i_f32_o_bf16_n_4                                  164.0 launches     182.0 us
+      kernel unary_float_f_f32_n_1                                          130.0 launches     140.6 us
+      kernel matmul_entry_lhs_bf16_lhs_size_4_rhs_bf16_rhs_size_8_acc_bf1     4.0 launches     119.0 us
+      kernel reduce_kernel_in_bf16_in_size_2_out_bf16_out_size_1_acc_bf16     8.0 launches     115.0 us
+      kernel kernel_scalar_binop_c_f32_n_4                                   96.0 launches     114.4 us
+      kernel unary_float_f_f32_n_4                                           98.0 launches     113.8 us
+      kernel kernel_binop_c_f32_n_4                                          97.0 launches     113.3 us
+      kernel reduce_kernel_in_bf16_in_size_2_out_bf16_out_size_1_acc_f32      8.0 launches     112.7 us
+      kernel matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf1    16.0 launches      76.1 us
+      kernel kernel_binop_c_bf16_n_1                                         64.0 launches      75.5 us
+      kernel kernel_binop_c_f32_n_1                                          66.0 launches      73.8 us
+      kernel kernel_scalar_binop_c_bf16_n_8                                  68.0 launches      73.5 us
+      kernel kernel_scalar_binop_c_f32_n_1                                   65.0 launches      73.0 us
+      kernel mask_fill_kernel_t_bf16_b_u8_n_1                                64.0 launches      70.3 us
+      size   matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf1      32 groups    96.0 launches   23734.8 us
+      size   matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf1     112 groups    64.0 launches   20576.1 us
+      size   matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf1       8 groups    68.0 launches    7503.8 us
+      size   matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf1    1002 groups     1.0 launches    4428.6 us
+      size   reduce_kernel_in_bf16_in_size_8_out_i32_out_size_1_acc_bf16        1 groups     1.0 launches    3109.7 us
+      size   reduce_kernel_in_f32_in_size_4_out_f32_out_size_1_acc_f32          1 groups    65.0 launches    2415.8 us
+      size   reduce_kernel_in_bf16_in_size_1_out_bf16_out_size_1_acc_bf16       1 groups    16.0 launches     395.9 us
+      size   reduce_kernel_in_bf16_in_size_1_out_bf16_out_size_1_acc_f32        1 groups    16.0 launches     386.4 us
+      size   matmul_entry_lhs_bf16_lhs_size_1_rhs_bf16_rhs_size_8_acc_bf1       8 groups    16.0 launches     374.5 us
+      size   kernel_binop_c_bf16_n_8                                            2 groups   225.0 launches     300.1 us
+      size   slice_assign_kernel_e_bf16_n_8                                     1 groups   192.0 launches     224.7 us
+      size   matmul_entry_lhs_bf16_lhs_size_2_rhs_bf16_rhs_size_8_acc_bf1       8 groups     8.0 launches     221.3 us
+      size   cast_element_i_bf16_o_f32_n_8                                      2 groups   130.0 launches     180.0 us
+      size   cast_element_i_f32_o_bf16_n_4                                      4 groups   130.0 launches     143.5 us
+      size   unary_float_f_f32_n_1                                              1 groups   130.0 launches     140.6 us
+      size   matmul_entry_lhs_bf16_lhs_size_4_rhs_bf16_rhs_size_8_acc_bf1       8 groups     4.0 launches     119.0 us
+      size   reduce_kernel_in_bf16_in_size_2_out_bf16_out_size_1_acc_bf16       1 groups     8.0 launches     115.0 us
+      size   kernel_scalar_binop_c_f32_n_4                                     14 groups    96.0 launches     114.4 us
+      size   kernel_binop_c_bf16_n_8                                            1 groups    96.0 launches     114.0 us
+      size   reduce_kernel_in_bf16_in_size_2_out_bf16_out_size_1_acc_f32        1 groups     8.0 launches     112.7 us
+EXIT status=30 end=2026-12-24T14:09:59-05:00

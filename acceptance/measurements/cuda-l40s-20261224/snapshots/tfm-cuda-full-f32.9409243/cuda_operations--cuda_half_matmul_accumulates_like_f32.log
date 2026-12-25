@@ -1,0 +1,1628 @@
+== label cuda_operations--cuda_half_matmul_accumulates_like_f32
+== binary main-cuda_operations
+== args --ignored --exact cuda_half_matmul_accumulates_like_f32 --nocapture --test-threads 1
+== start 2026-12-24T14:37:24-05:00 timeout 3600s load 0.13 0.05 0.02
+
+running 1 test
+test cuda_half_matmul_accumulates_like_f32 ... F16 [1, 576] x [576, 49152]: 152 of 49152 outputs are not the exact sum rounded once; mean accumulation error 0.18 units of 2^-24 sum |x||w|, a chain of F32 additions has 0.27
+F16 [64, 576] x [576, 1536]: 214 of 98304 outputs are not the exact sum rounded once; mean accumulation error 0.12 units of 2^-24 sum |x||w|, a chain of F32 additions has 0.27
+F16 [64, 1536] x [1536, 576]: 157 of 36864 outputs are not the exact sum rounded once; mean accumulation error 0.19 units of 2^-24 sum |x||w|, a chain of F32 additions has 0.28
+
+thread 'cuda_half_matmul_accumulates_like_f32' (47275) panicked at /project/transformers-validation/cargo/registry/src/index.crates.io-1949cf8c6b5b557f/burn-tensor-0.21.0/src/tensor/api/base.rs:1899:30:
+Error while reading data: use `try_into_data` instead to catch the error at runtime: An error happened during execution
+Caused by:
+  The server is in an invalid state
+Caused by:
+  [Launch(A compilation error happened during launch
+Caused by:
+  An error caused the compilation to fail
+Caused by:
+  [Compilation Error] 
+    nvrtc: warning: Architectures prior to '<compute/sm>_75' are deprecated and may be removed in a future release
+    default_program(60): error: incomplete type "nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __nv_bfloat16, nvcuda::wmma::row_major>" is not allowed
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __nv_bfloat16, nvcuda::wmma::row_major> frag_a_75;
+                                                                                                        ^
+    default_program(61): error: incomplete type "nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __nv_bfloat16, nvcuda::wmma::col_major>" is not allowed
+      nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __nv_bfloat16, nvcuda::wmma::col_major> frag_b_76;
+                                                                                                        ^
+    default_program(551): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+                argument types are: (<error-type>, __nv_bfloat16 *, const uint32)
+      nvcuda::wmma::load_matrix_sync(frag_a_75, reinterpret_cast<__nv_bfloat16*>(shared_memory_30 + l_354), l_352);
+      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(298): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(291): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(287): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(283): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(279): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(275): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(206): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(199): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(195): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(191): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(187): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(183): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(113): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(106): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(102): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(98): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(94): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(90): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    default_program(564): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+                argument types are: (<error-type>, __nv_bfloat16 *, const uint32)
+      nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_366), l_364);
+      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(298): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(291): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(287): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(283): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(279): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(275): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(206): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(199): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(195): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(191): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(187): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(183): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(113): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(106): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(102): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(98): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(94): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(90): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    default_program(578): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+                argument types are: (<error-type>, __nv_bfloat16 *, const uint32)
+      nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_378), l_376);
+      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(298): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(291): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(287): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(283): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(279): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(275): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(206): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(199): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(195): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(191): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(187): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(183): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(113): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(106): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(102): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(98): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(94): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(90): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    default_program(592): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+                argument types are: (<error-type>, __nv_bfloat16 *, const uint32)
+      nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_390), l_388);
+      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(298): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(291): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(287): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(283): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(279): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(275): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(206): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(199): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(195): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(191): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(187): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(183): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(113): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(106): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(102): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(98): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(94): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(90): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    default_program(606): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+                argument types are: (<error-type>, __nv_bfloat16 *, const uint32)
+      nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_402), l_400);
+      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(298): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(291): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(287): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(283): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(279): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(275): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(206): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(199): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(195): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(191): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(187): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(183): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(113): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(106): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(102): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(98): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(94): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(90): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    default_program(621): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+                argument types are: (<error-type>, __nv_bfloat16 *, const uint32)
+      nvcuda::wmma::load_matrix_sync(frag_a_75, reinterpret_cast<__nv_bfloat16*>(shared_memory_30 + l_415), l_413);
+      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(298): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(291): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(287): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(283): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(279): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(275): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(206): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(199): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(195): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(191): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(187): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(183): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(113): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(106): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(102): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(98): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(94): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(90): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    default_program(634): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+                argument types are: (<error-type>, __nv_bfloat16 *, const uint32)
+      nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_427), l_425);
+      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(298): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(291): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(287): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(283): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(279): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(275): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(206): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(199): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(195): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(191): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(187): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(183): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(113): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(106): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(102): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(98): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(94): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(90): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    default_program(648): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+                argument types are: (<error-type>, __nv_bfloat16 *, const uint32)
+      nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_439), l_437);
+      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(298): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(291): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(287): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(283): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(279): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(275): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(206): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(199): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(195): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(191): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(187): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(183): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(113): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(106): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(102): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(98): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(94): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(90): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    default_program(662): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+                argument types are: (<error-type>, __nv_bfloat16 *, const uint32)
+      nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_451), l_449);
+      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(298): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(291): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(287): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(283): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(279): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(275): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(206): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(199): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(195): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(191): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(187): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(183): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(113): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(106): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(102): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(98): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(94): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(90): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    default_program(676): error: no instance of overloaded function "nvcuda::wmma::load_matrix_sync" matches the argument list
+                argument types are: (<error-type>, __nv_bfloat16 *, const uint32)
+      nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_463), l_461);
+      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(298): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(291): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 8, 32, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(287): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(283): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(279): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(275): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 8, 32, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(206): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(199): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 32, 8, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator, 32, 8, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(195): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(191): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(187): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(183): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 32, 8, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 32, 8, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(113): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float, void> &, const float *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, float>& a, const float* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(106): note #3322-D: number of parameters of function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, __half, void> &, const __half *, unsigned int, nvcuda::wmma::layout_t)" does not match the call
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<accumulator,16, 16, 16, __half>& a, const __half* p, unsigned ldm, layout_t layout) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(102): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(98): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_b,16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(94): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::col_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, col_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    /share/pkg.8/cuda/12.8/install/include/crt/mma.hpp(90): note #3326-D: function "nvcuda::wmma::load_matrix_sync(nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 16, 16, 16, __half, nvcuda::wmma::row_major> &, const __half *, unsigned int)" does not match because argument #2 does not match parameter
+        __CUDA_MMA_DEVICE_DECL__ void load_matrix_sync(fragment<matrix_a, 16, 16, 16, __half, row_major>& a, const __half* p, unsigned ldm) {
+                                      ^
+    default_program(191): warning #177-D: variable "l_107" was declared but never referenced
+      const uint32 l_107 = l_106 - l_105;
+                   ^
+    Remark: The warnings can be suppressed with "-diag-suppress <warning-number>"
+    default_program(226): warning #177-D: variable "l_133" was declared but never referenced
+      const uint32 l_133 = l_132 - uint32(0);
+                   ^
+    default_program(275): warning #177-D: variable "l_161" was declared but never referenced
+      const uint32 l_161 = l_160 - l_159;
+                   ^
+    default_program(309): warning #177-D: variable "l_186" was declared but never referenced
+      const uint32 l_186 = l_185 - uint32(0);
+                   ^
+    default_program(344): warning #177-D: variable "l_210" was declared but never referenced
+      const uint32 l_210 = l_209 - l_208;
+                   ^
+    default_program(378): warning #177-D: variable "l_235" was declared but never referenced
+      const uint32 l_235 = l_234 - uint32(0);
+                   ^
+    default_program(413): warning #177-D: variable "l_259" was declared but never referenced
+      const uint32 l_259 = l_258 - l_257;
+                   ^
+    default_program(447): warning #177-D: variable "l_284" was declared but never referenced
+      const uint32 l_284 = l_283 - uint32(0);
+                   ^
+    default_program(482): warning #177-D: variable "l_308" was declared but never referenced
+      const uint32 l_308 = l_307 - l_306;
+                   ^
+    default_program(516): warning #177-D: variable "l_333" was declared but never referenced
+      const uint32 l_333 = l_332 - uint32(0);
+                   ^
+    default_program(546): warning #177-D: variable "l_350" was declared but never referenced
+      const uint32 l_350 = l_349 - l_348;
+                   ^
+    default_program(549): warning #177-D: variable "l_353" was declared but never referenced
+      const uint32 l_353 = l_351 - l_347;
+                   ^
+    default_program(559): warning #177-D: variable "l_362" was declared but never referenced
+      const uint32 l_362 = l_361 - l_360;
+                   ^
+    default_program(562): warning #177-D: variable "l_365" was declared but never referenced
+      const uint32 l_365 = l_363 - l_359;
+                   ^
+    default_program(573): warning #177-D: variable "l_374" was declared but never referenced
+      const uint32 l_374 = l_373 - l_372;
+                   ^
+    default_program(576): warning #177-D: variable "l_377" was declared but never referenced
+      const uint32 l_377 = l_375 - l_371;
+                   ^
+    default_program(587): warning #177-D: variable "l_386" was declared but never referenced
+      const uint32 l_386 = l_385 - l_384;
+                   ^
+    default_program(590): warning #177-D: variable "l_389" was declared but never referenced
+      const uint32 l_389 = l_387 - l_383;
+                   ^
+    default_program(601): warning #177-D: variable "l_398" was declared but never referenced
+      const uint32 l_398 = l_397 - l_396;
+                   ^
+    default_program(604): warning #177-D: variable "l_401" was declared but never referenced
+      const uint32 l_401 = l_399 - l_395;
+                   ^
+    default_program(616): warning #177-D: variable "l_411" was declared but never referenced
+      const uint32 l_411 = l_410 - l_409;
+                   ^
+    default_program(619): warning #177-D: variable "l_414" was declared but never referenced
+      const uint32 l_414 = l_412 - l_408;
+                   ^
+    default_program(629): warning #177-D: variable "l_423" was declared but never referenced
+      const uint32 l_423 = l_422 - l_421;
+                   ^
+    default_program(632): warning #177-D: variable "l_426" was declared but never referenced
+      const uint32 l_426 = l_424 - l_420;
+                   ^
+    default_program(643): warning #177-D: variable "l_435" was declared but never referenced
+      const uint32 l_435 = l_434 - l_433;
+                   ^
+    default_program(646): warning #177-D: variable "l_438" was declared but never referenced
+      const uint32 l_438 = l_436 - l_432;
+                   ^
+    default_program(657): warning #177-D: variable "l_447" was declared but never referenced
+      const uint32 l_447 = l_446 - l_445;
+                   ^
+    default_program(660): warning #177-D: variable "l_450" was declared but never referenced
+      const uint32 l_450 = l_448 - l_444;
+                   ^
+    default_program(671): warning #177-D: variable "l_459" was declared but never referenced
+      const uint32 l_459 = l_458 - l_457;
+                   ^
+    default_program(674): warning #177-D: variable "l_462" was declared but never referenced
+      const uint32 l_462 = l_460 - l_456;
+                   ^
+    default_program(48): warning #177-D: variable "threadIdxGlobal" was declared but never referenced
+      uint32 threadIdxGlobal = threadIdx.x + threadIdx.y * blockDim.x + threadIdx.z * (blockDim.x * blockDim.y);
+             ^
+    default_program(137): warning #177-D: variable "l_54" was declared but never referenced
+      const uint32 l_54 = l_53 - l_52;
+                   ^
+    default_program(159): warning #177-D: variable "l_82" was declared but never referenced
+      const uint32 l_82 = uint32(0) + l_79;
+                   ^
+    default_program(160): warning #177-D: variable "l_83" was declared but never referenced
+      const uint32 l_83 = uint32(0) + l_80;
+                   ^
+    default_program(162): warning #177-D: variable "l_84" was declared but never referenced
+      const uint32 l_84 = uint32(1) + l_80;
+                   ^
+    default_program(164): warning #177-D: variable "l_85" was declared but never referenced
+      const uint32 l_85 = uint32(2) + l_80;
+                   ^
+    default_program(166): warning #177-D: variable "l_86" was declared but never referenced
+      const uint32 l_86 = uint32(3) + l_80;
+                   ^
+    default_program(701): warning #177-D: variable "l_472" was declared but never referenced
+      const uint32 l_472 = l_mut_57 - l_mut_58;
+                   ^
+    default_program(747): warning #177-D: variable "l_502" was declared but never referenced
+      const uint32 l_502 = l_mut_57 - l_mut_58;
+                   ^
+    default_program(793): warning #177-D: variable "l_532" was declared but never referenced
+      const uint32 l_532 = l_mut_57 - l_mut_58;
+                   ^
+    default_program(839): warning #177-D: variable "l_562" was declared but never referenced
+      const uint32 l_562 = l_mut_57 - l_mut_58;
+                   ^
+    12 errors detected in the compilation of "default_program".
+[Source]  
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <mma.h>
+typedef unsigned int uint;
+typedef unsigned char uint8;
+typedef unsigned short uint16;
+typedef unsigned int uint32;
+typedef unsigned long long int uint64;
+typedef signed char int8;
+typedef signed short int16;
+typedef signed int int32;
+typedef signed long long int int64;
+
+struct __align__(32) float_8 {
+    float i_0;
+    float i_1;
+    float i_2;
+    float i_3;
+    float i_4;
+    float i_5;
+    float i_6;
+    float i_7;
+};
+struct __align__(16) __nv_bfloat16_8 {
+    __nv_bfloat16 i_0;
+    __nv_bfloat16 i_1;
+    __nv_bfloat16 i_2;
+    __nv_bfloat16 i_3;
+    __nv_bfloat16 i_4;
+    __nv_bfloat16 i_5;
+    __nv_bfloat16 i_6;
+    __nv_bfloat16 i_7;
+};
+struct __align__(16) __nv_bfloat162_4 {
+    __nv_bfloat162 i_0;
+    __nv_bfloat162 i_1;
+    __nv_bfloat162 i_2;
+    __nv_bfloat162 i_3;
+};
+struct info_st {
+    uint32 scalars_uint32[16];uint32 static_meta[6];
+};
+
+
+extern "C" __global__ void __launch_bounds__(128)matmul_entry_lhs_bf16_lhs_size_8_rhs_bf16_rhs_size_8_acc_bf16_acc_size_8 (
+    const __nv_bfloat16_8* __restrict__ buffer_0, const __nv_bfloat16_8* __restrict__ buffer_1, __nv_bfloat16_8* buffer_2, const __grid_constant__ info_st info
+) {
+uint32 threadIdxGlobal = threadIdx.x + threadIdx.y * blockDim.x + threadIdx.z * (blockDim.x * blockDim.y);
+extern __shared__ __align__(128) uint8 dynamic_shared_mem[];
+// Shared array size: 512, 8192 bytes
+__nv_bfloat16_8 *shared_memory_37 = reinterpret_cast<__nv_bfloat16_8*>(&dynamic_shared_mem[2048]);
+// Shared array size: 128, 4096 bytes
+float_8 *shared_memory_47 = reinterpret_cast<float_8*>(&dynamic_shared_mem[0]);
+// Shared array size: 128, 2048 bytes
+__nv_bfloat16_8 *shared_memory_30 = reinterpret_cast<__nv_bfloat16_8*>(&dynamic_shared_mem[0]);
+nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float> frag_acc_71;
+nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float> frag_acc_72;
+nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float> frag_acc_73;
+nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float> frag_acc_74;
+nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, 8, 32, 16, __nv_bfloat16, nvcuda::wmma::row_major> frag_a_75;
+nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, 8, 32, 16, __nv_bfloat16, nvcuda::wmma::col_major> frag_b_76;
+nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float> frag_acc_470;
+nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float> frag_acc_500;
+nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float> frag_acc_530;
+nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 8, 32, 16, float> frag_acc_560;
+uint32 l_mut_20;
+uint32 l_mut_21;
+uint32 l_mut_22;
+uint32 l_mut_23;
+uint32 l_mut_38;
+uint32 l_mut_56;
+uint32 l_mut_57;
+uint32 l_mut_58;
+uint32 l_mut_59;
+uint32 l_mut_60;
+uint32 l_mut_61;
+uint32 l_mut_62;
+uint32 l_mut_63;
+uint32 l_mut_64;
+uint32 l_mut_65;
+uint32 l_mut_66;
+uint32 l_mut_91;
+const uint32 l_0 = blockIdx.y * gridDim.x;
+const uint32 l_1 = l_0 + blockIdx.x;
+const uint32 l_2 = info.scalars_uint32[12] * info.scalars_uint32[13];
+const uint32 l_3 = l_1 / l_2;
+const uint32 l_4 = l_1 % l_2;
+const uint32 l_5 = l_4 / info.scalars_uint32[13];
+const uint32 l_6 = l_4 % info.scalars_uint32[13];
+const uint32 l_7 = l_5 * uint32(1);
+const uint32 l_8 = l_7 * uint32(32);
+const uint32 l_9 = l_6 * uint32(1);
+const uint32 l_10 = l_9 * uint32(128);
+const uint32 l_11 = l_3 * uint32(1);
+const uint32 l_12 = l_11 * uint32(1);
+const uint32 l_13 = uint32(0) * uint32(1);
+const uint32 l_14 = l_12 + l_13;
+const uint32 l_15 = uint32(0) * uint32(32);
+const uint32 l_16 = l_8 + l_15;
+const uint32 l_17 = uint32(0) * uint32(128);
+const uint32 l_18 = l_10 + l_17;
+const uint32 l_19 = info.scalars_uint32[1] - uint32(0);
+l_mut_20 = l_14;
+l_mut_21 = uint32(0);
+l_mut_20 = l_14;
+l_mut_22 = uint32(0);
+l_mut_20 = l_14;
+l_mut_23 = uint32(0);
+const uint32 l_24 = min(l_16, info.scalars_uint32[0]);
+const uint32 l_25 = min(uint32(0), info.scalars_uint32[1]);
+const uint32 l_26 = info.scalars_uint32[0] - l_24;
+const uint32 l_27 = info.scalars_uint32[1] - l_25;
+const uint32 l_28 = min(uint32(32), l_26);
+const uint32 l_29 = min(l_19, l_27);
+l_mut_20 = uint32(0);
+const uint32 l_31 = min(uint32(0), info.scalars_uint32[4]);
+const uint32 l_32 = min(l_18, info.scalars_uint32[5]);
+const uint32 l_33 = info.scalars_uint32[4] - l_31;
+const uint32 l_34 = info.scalars_uint32[5] - l_32;
+const uint32 l_35 = min(l_19, l_33);
+const uint32 l_36 = min(uint32(128), l_34);
+l_mut_38 = uint32(0);
+const uint32 l_39 = min(l_16, info.scalars_uint32[8]);
+const uint32 l_40 = min(l_18, info.scalars_uint32[9]);
+const uint32 l_41 = info.scalars_uint32[8] - l_39;
+const uint32 l_42 = info.scalars_uint32[9] - l_40;
+const uint32 l_43 = min(uint32(32), l_41);
+const uint32 l_44 = min(uint32(128), l_42);
+const uint32 l_45 = threadIdx.y / uint32(1);
+const uint32 l_46 = threadIdx.y % uint32(1);
+const uint32 l_48 = l_45 * uint32(1);
+const uint32 l_49 = l_48 + l_46;
+const uint32 l_50 = uint32(256) * l_49;
+const uint32 l_51 = l_50 / uint32(8);
+const uint32 l_52 = uint32(0) * uint32(128);
+const uint32 l_53 = l_52 + uint32(128);
+const uint32 l_54 = l_53 - l_52;
+const uint32 l_55 = l_51 + uint32(32);
+l_mut_56 = uint32(32);
+l_mut_57 = l_28;
+l_mut_58 = uint32(32);
+l_mut_59 = uint32(0);
+l_mut_60 = uint32(32);
+l_mut_61 = uint32(32);
+l_mut_62 = l_36;
+l_mut_63 = uint32(0);
+l_mut_64 = l_51;
+l_mut_65 = l_55;
+l_mut_66 = uint32(4);
+const uint32 l_67 = info.scalars_uint32[1] - uint32(0);
+const uint32 l_68 = l_67 + uint32(32);
+const uint32 l_69 = l_68 - uint32(1);
+const uint32 l_70 = l_69 / uint32(32);
+const uint32 l_77 = threadIdx.y / uint32(1);
+const uint32 l_78 = threadIdx.y % uint32(1);
+const uint32 l_79 = l_77 * uint32(1);
+const uint32 l_80 = l_78 * uint32(4);
+const uint32 l_81 = uint32(0) * uint32(2);
+const uint32 l_82 = uint32(0) + l_79;
+const uint32 l_83 = uint32(0) + l_80;
+nvcuda::wmma::fill_fragment(frag_acc_71, float(0.0));
+const uint32 l_84 = uint32(1) + l_80;
+nvcuda::wmma::fill_fragment(frag_acc_72, float(0.0));
+const uint32 l_85 = uint32(2) + l_80;
+nvcuda::wmma::fill_fragment(frag_acc_73, float(0.0));
+const uint32 l_86 = uint32(3) + l_80;
+nvcuda::wmma::fill_fragment(frag_acc_74, float(0.0));
+
+for (uint32 l_mut_87 = uint32(0); l_mut_87 < l_70; ++l_mut_87) {
+__syncthreads();
+
+const uint32 l_88 = threadIdx.y * uint32(32);
+const uint32 l_89 = l_88 + threadIdx.x;
+const uint32 l_90 = l_89 * uint32(8);
+l_mut_91 = l_90;
+const uint32 l_92 = uint32(0) * uint32(1024);
+const uint32 l_93 = l_mut_91 + l_92;
+const uint32 l_94 = l_93 / uint32(128);
+const uint32 l_95 = l_93 % uint32(128);
+const uint32 l_96 = l_mut_20;
+const uint32 l_97 = min(uint32(0), l_28);
+const uint32 l_98 = min(l_96, l_29);
+const uint32 l_99 = l_28 - l_97;
+const uint32 l_100 = l_29 - l_98;
+const uint32 l_101 = min(l_mut_57, l_99);
+const uint32 l_102 = min(l_mut_58, l_100);
+const uint32 l_103 = l_94 % uint32(4);
+const uint32 l_104 = l_94 / uint32(4);
+const uint32 l_105 = l_mut_59 * uint32(128);
+const uint32 l_106 = l_105 + uint32(128);
+const uint32 l_107 = l_106 - l_105;
+const uint32 l_108 = l_103 * uint32(8);
+const uint32 l_109 = l_104 * uint32(16);
+const uint32 l_110 = l_95 / uint32(16);
+const uint32 l_111 = l_95 % uint32(16);
+const uint32 l_112 = l_108 + l_110;
+const uint32 l_113 = l_109 + l_111;
+const __nv_bfloat16_8 l_114 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_115 = l_97 + l_112;
+const uint32 l_116 = l_98 + l_113;
+const __nv_bfloat16_8 l_117 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_118 = l_24 + l_115;
+const uint32 l_119 = l_25 + l_116;
+const __nv_bfloat16_8 l_120 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const __nv_bfloat16_8 l_121 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_122 = l_119 / uint32(1);
+const uint32 l_123 = l_118 * info.scalars_uint32[2];
+const uint32 l_124 = l_mut_21 + l_123;
+const uint32 l_125 = l_122 * info.scalars_uint32[3];
+const uint32 l_126 = l_124 + l_125;
+const uint32 l_127 = l_126 / uint32(8);
+const bool l_128 = l_118 < info.scalars_uint32[0];
+const __nv_bfloat16_8 l_129 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_130 = info.static_meta[uint32(0)];
+const bool l_131 = l_127 < l_130;
+const uint32 l_132 = info.static_meta[uint32(3)];
+const uint32 l_133 = l_132 - uint32(0);
+const __nv_bfloat16_8 l_134 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_135 = uint32(l_131);
+const uint32 l_136 = l_127 * l_135;
+const uint32 l_137 = uint32(0) + l_136;
+const __nv_bfloat16_8 l_138 = buffer_0[l_137];
+const __nv_bfloat16_8 l_139 = __nv_bfloat16_8 {
+(l_131) ? l_138.i_0 : l_134.i_0,
+(l_131) ? l_138.i_1 : l_134.i_1,
+(l_131) ? l_138.i_2 : l_134.i_2,
+(l_131) ? l_138.i_3 : l_134.i_3,
+(l_131) ? l_138.i_4 : l_134.i_4,
+(l_131) ? l_138.i_5 : l_134.i_5,
+(l_131) ? l_138.i_6 : l_134.i_6,
+(l_131) ? l_138.i_7 : l_134.i_7,
+};
+const __nv_bfloat16_8 l_140 = __nv_bfloat16_8 {
+(l_128) ? l_139.i_0 : l_129.i_0,
+(l_128) ? l_139.i_1 : l_129.i_1,
+(l_128) ? l_139.i_2 : l_129.i_2,
+(l_128) ? l_139.i_3 : l_129.i_3,
+(l_128) ? l_139.i_4 : l_129.i_4,
+(l_128) ? l_139.i_5 : l_129.i_5,
+(l_128) ? l_139.i_6 : l_129.i_6,
+(l_128) ? l_139.i_7 : l_129.i_7,
+};
+const uint32 l_141 = l_93 / uint32(8);
+const uint32 l_142 = l_105 + l_141;
+shared_memory_30[l_142] = reinterpret_cast< __nv_bfloat16_8 const&>(l_140);
+const uint32 l_143 = threadIdx.y * uint32(32);
+const uint32 l_144 = l_143 + threadIdx.x;
+const uint32 l_145 = l_144 * uint32(8);
+l_mut_91 = l_145;
+const uint32 l_146 = uint32(0) * uint32(1024);
+const uint32 l_147 = l_mut_91 + l_146;
+const uint32 l_148 = l_147 / uint32(512);
+const uint32 l_149 = l_147 % uint32(512);
+const uint32 l_150 = l_mut_38;
+const uint32 l_151 = min(l_150, l_35);
+const uint32 l_152 = min(uint32(0), l_36);
+const uint32 l_153 = l_35 - l_151;
+const uint32 l_154 = l_36 - l_152;
+const uint32 l_155 = min(l_mut_61, l_153);
+const uint32 l_156 = min(l_mut_62, l_154);
+const uint32 l_157 = l_148 / uint32(4);
+const uint32 l_158 = l_148 % uint32(4);
+const uint32 l_159 = l_mut_63 * uint32(512);
+const uint32 l_160 = l_159 + uint32(512);
+const uint32 l_161 = l_160 - l_159;
+const uint32 l_162 = l_157 * uint32(16);
+const uint32 l_163 = l_158 * uint32(32);
+const uint32 l_164 = l_149 % uint32(16);
+const uint32 l_165 = l_149 / uint32(16);
+const uint32 l_166 = l_162 + l_164;
+const uint32 l_167 = l_163 + l_165;
+const __nv_bfloat16_8 l_168 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_169 = l_151 + l_166;
+const uint32 l_170 = l_152 + l_167;
+const __nv_bfloat16_8 l_171 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_172 = l_31 + l_169;
+const uint32 l_173 = l_32 + l_170;
+const __nv_bfloat16_8 l_174 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const __nv_bfloat16_8 l_175 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_176 = l_172 / uint32(1);
+const uint32 l_177 = l_176 * info.scalars_uint32[6];
+const uint32 l_178 = l_mut_22 + l_177;
+const uint32 l_179 = l_173 * info.scalars_uint32[7];
+const uint32 l_180 = l_178 + l_179;
+const uint32 l_181 = l_180 / uint32(8);
+const __nv_bfloat16_8 l_182 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_183 = info.static_meta[uint32(1)];
+const bool l_184 = l_181 < l_183;
+const uint32 l_185 = info.static_meta[uint32(4)];
+const uint32 l_186 = l_185 - uint32(0);
+const __nv_bfloat16_8 l_187 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_188 = uint32(l_184);
+const uint32 l_189 = l_181 * l_188;
+const uint32 l_190 = uint32(0) + l_189;
+const __nv_bfloat16_8 l_191 = buffer_1[l_190];
+const __nv_bfloat16_8 l_192 = __nv_bfloat16_8 {
+(l_184) ? l_191.i_0 : l_187.i_0,
+(l_184) ? l_191.i_1 : l_187.i_1,
+(l_184) ? l_191.i_2 : l_187.i_2,
+(l_184) ? l_191.i_3 : l_187.i_3,
+(l_184) ? l_191.i_4 : l_187.i_4,
+(l_184) ? l_191.i_5 : l_187.i_5,
+(l_184) ? l_191.i_6 : l_187.i_6,
+(l_184) ? l_191.i_7 : l_187.i_7,
+};
+const uint32 l_193 = l_147 / uint32(8);
+const uint32 l_194 = l_159 + l_193;
+shared_memory_37[l_194] = reinterpret_cast< __nv_bfloat16_8 const&>(l_192);
+const uint32 l_195 = uint32(1) * uint32(1024);
+const uint32 l_196 = l_mut_91 + l_195;
+const uint32 l_197 = l_196 / uint32(512);
+const uint32 l_198 = l_196 % uint32(512);
+const uint32 l_199 = l_mut_38;
+const uint32 l_200 = min(l_199, l_35);
+const uint32 l_201 = min(uint32(0), l_36);
+const uint32 l_202 = l_35 - l_200;
+const uint32 l_203 = l_36 - l_201;
+const uint32 l_204 = min(l_mut_61, l_202);
+const uint32 l_205 = min(l_mut_62, l_203);
+const uint32 l_206 = l_197 / uint32(4);
+const uint32 l_207 = l_197 % uint32(4);
+const uint32 l_208 = l_mut_63 * uint32(512);
+const uint32 l_209 = l_208 + uint32(512);
+const uint32 l_210 = l_209 - l_208;
+const uint32 l_211 = l_206 * uint32(16);
+const uint32 l_212 = l_207 * uint32(32);
+const uint32 l_213 = l_198 % uint32(16);
+const uint32 l_214 = l_198 / uint32(16);
+const uint32 l_215 = l_211 + l_213;
+const uint32 l_216 = l_212 + l_214;
+const __nv_bfloat16_8 l_217 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_218 = l_200 + l_215;
+const uint32 l_219 = l_201 + l_216;
+const __nv_bfloat16_8 l_220 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_221 = l_31 + l_218;
+const uint32 l_222 = l_32 + l_219;
+const __nv_bfloat16_8 l_223 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const __nv_bfloat16_8 l_224 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_225 = l_221 / uint32(1);
+const uint32 l_226 = l_225 * info.scalars_uint32[6];
+const uint32 l_227 = l_mut_22 + l_226;
+const uint32 l_228 = l_222 * info.scalars_uint32[7];
+const uint32 l_229 = l_227 + l_228;
+const uint32 l_230 = l_229 / uint32(8);
+const __nv_bfloat16_8 l_231 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_232 = info.static_meta[uint32(1)];
+const bool l_233 = l_230 < l_232;
+const uint32 l_234 = info.static_meta[uint32(4)];
+const uint32 l_235 = l_234 - uint32(0);
+const __nv_bfloat16_8 l_236 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_237 = uint32(l_233);
+const uint32 l_238 = l_230 * l_237;
+const uint32 l_239 = uint32(0) + l_238;
+const __nv_bfloat16_8 l_240 = buffer_1[l_239];
+const __nv_bfloat16_8 l_241 = __nv_bfloat16_8 {
+(l_233) ? l_240.i_0 : l_236.i_0,
+(l_233) ? l_240.i_1 : l_236.i_1,
+(l_233) ? l_240.i_2 : l_236.i_2,
+(l_233) ? l_240.i_3 : l_236.i_3,
+(l_233) ? l_240.i_4 : l_236.i_4,
+(l_233) ? l_240.i_5 : l_236.i_5,
+(l_233) ? l_240.i_6 : l_236.i_6,
+(l_233) ? l_240.i_7 : l_236.i_7,
+};
+const uint32 l_242 = l_196 / uint32(8);
+const uint32 l_243 = l_208 + l_242;
+shared_memory_37[l_243] = reinterpret_cast< __nv_bfloat16_8 const&>(l_241);
+const uint32 l_244 = uint32(2) * uint32(1024);
+const uint32 l_245 = l_mut_91 + l_244;
+const uint32 l_246 = l_245 / uint32(512);
+const uint32 l_247 = l_245 % uint32(512);
+const uint32 l_248 = l_mut_38;
+const uint32 l_249 = min(l_248, l_35);
+const uint32 l_250 = min(uint32(0), l_36);
+const uint32 l_251 = l_35 - l_249;
+const uint32 l_252 = l_36 - l_250;
+const uint32 l_253 = min(l_mut_61, l_251);
+const uint32 l_254 = min(l_mut_62, l_252);
+const uint32 l_255 = l_246 / uint32(4);
+const uint32 l_256 = l_246 % uint32(4);
+const uint32 l_257 = l_mut_63 * uint32(512);
+const uint32 l_258 = l_257 + uint32(512);
+const uint32 l_259 = l_258 - l_257;
+const uint32 l_260 = l_255 * uint32(16);
+const uint32 l_261 = l_256 * uint32(32);
+const uint32 l_262 = l_247 % uint32(16);
+const uint32 l_263 = l_247 / uint32(16);
+const uint32 l_264 = l_260 + l_262;
+const uint32 l_265 = l_261 + l_263;
+const __nv_bfloat16_8 l_266 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_267 = l_249 + l_264;
+const uint32 l_268 = l_250 + l_265;
+const __nv_bfloat16_8 l_269 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_270 = l_31 + l_267;
+const uint32 l_271 = l_32 + l_268;
+const __nv_bfloat16_8 l_272 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const __nv_bfloat16_8 l_273 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_274 = l_270 / uint32(1);
+const uint32 l_275 = l_274 * info.scalars_uint32[6];
+const uint32 l_276 = l_mut_22 + l_275;
+const uint32 l_277 = l_271 * info.scalars_uint32[7];
+const uint32 l_278 = l_276 + l_277;
+const uint32 l_279 = l_278 / uint32(8);
+const __nv_bfloat16_8 l_280 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_281 = info.static_meta[uint32(1)];
+const bool l_282 = l_279 < l_281;
+const uint32 l_283 = info.static_meta[uint32(4)];
+const uint32 l_284 = l_283 - uint32(0);
+const __nv_bfloat16_8 l_285 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_286 = uint32(l_282);
+const uint32 l_287 = l_279 * l_286;
+const uint32 l_288 = uint32(0) + l_287;
+const __nv_bfloat16_8 l_289 = buffer_1[l_288];
+const __nv_bfloat16_8 l_290 = __nv_bfloat16_8 {
+(l_282) ? l_289.i_0 : l_285.i_0,
+(l_282) ? l_289.i_1 : l_285.i_1,
+(l_282) ? l_289.i_2 : l_285.i_2,
+(l_282) ? l_289.i_3 : l_285.i_3,
+(l_282) ? l_289.i_4 : l_285.i_4,
+(l_282) ? l_289.i_5 : l_285.i_5,
+(l_282) ? l_289.i_6 : l_285.i_6,
+(l_282) ? l_289.i_7 : l_285.i_7,
+};
+const uint32 l_291 = l_245 / uint32(8);
+const uint32 l_292 = l_257 + l_291;
+shared_memory_37[l_292] = reinterpret_cast< __nv_bfloat16_8 const&>(l_290);
+const uint32 l_293 = uint32(3) * uint32(1024);
+const uint32 l_294 = l_mut_91 + l_293;
+const uint32 l_295 = l_294 / uint32(512);
+const uint32 l_296 = l_294 % uint32(512);
+const uint32 l_297 = l_mut_38;
+const uint32 l_298 = min(l_297, l_35);
+const uint32 l_299 = min(uint32(0), l_36);
+const uint32 l_300 = l_35 - l_298;
+const uint32 l_301 = l_36 - l_299;
+const uint32 l_302 = min(l_mut_61, l_300);
+const uint32 l_303 = min(l_mut_62, l_301);
+const uint32 l_304 = l_295 / uint32(4);
+const uint32 l_305 = l_295 % uint32(4);
+const uint32 l_306 = l_mut_63 * uint32(512);
+const uint32 l_307 = l_306 + uint32(512);
+const uint32 l_308 = l_307 - l_306;
+const uint32 l_309 = l_304 * uint32(16);
+const uint32 l_310 = l_305 * uint32(32);
+const uint32 l_311 = l_296 % uint32(16);
+const uint32 l_312 = l_296 / uint32(16);
+const uint32 l_313 = l_309 + l_311;
+const uint32 l_314 = l_310 + l_312;
+const __nv_bfloat16_8 l_315 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_316 = l_298 + l_313;
+const uint32 l_317 = l_299 + l_314;
+const __nv_bfloat16_8 l_318 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_319 = l_31 + l_316;
+const uint32 l_320 = l_32 + l_317;
+const __nv_bfloat16_8 l_321 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const __nv_bfloat16_8 l_322 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_323 = l_319 / uint32(1);
+const uint32 l_324 = l_323 * info.scalars_uint32[6];
+const uint32 l_325 = l_mut_22 + l_324;
+const uint32 l_326 = l_320 * info.scalars_uint32[7];
+const uint32 l_327 = l_325 + l_326;
+const uint32 l_328 = l_327 / uint32(8);
+const __nv_bfloat16_8 l_329 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_330 = info.static_meta[uint32(1)];
+const bool l_331 = l_328 < l_330;
+const uint32 l_332 = info.static_meta[uint32(4)];
+const uint32 l_333 = l_332 - uint32(0);
+const __nv_bfloat16_8 l_334 = __nv_bfloat16_8{
+__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),__nv_bfloat16(int32(0)),};
+const uint32 l_335 = uint32(l_331);
+const uint32 l_336 = l_328 * l_335;
+const uint32 l_337 = uint32(0) + l_336;
+const __nv_bfloat16_8 l_338 = buffer_1[l_337];
+const __nv_bfloat16_8 l_339 = __nv_bfloat16_8 {
+(l_331) ? l_338.i_0 : l_334.i_0,
+(l_331) ? l_338.i_1 : l_334.i_1,
+(l_331) ? l_338.i_2 : l_334.i_2,
+(l_331) ? l_338.i_3 : l_334.i_3,
+(l_331) ? l_338.i_4 : l_334.i_4,
+(l_331) ? l_338.i_5 : l_334.i_5,
+(l_331) ? l_338.i_6 : l_334.i_6,
+(l_331) ? l_338.i_7 : l_334.i_7,
+};
+const uint32 l_340 = l_294 / uint32(8);
+const uint32 l_341 = l_306 + l_340;
+shared_memory_37[l_341] = reinterpret_cast< __nv_bfloat16_8 const&>(l_339);
+__syncthreads();
+
+const uint32 l_342 = uint32(0) + l_81;
+const uint32 l_343 = uint32(0) + l_79;
+const uint32 l_344 = l_342 * uint32(4);
+const uint32 l_345 = l_344 + l_343;
+const uint32 l_346 = uint32(128) * l_345;
+const uint32 l_347 = l_346 / uint32(8);
+const uint32 l_348 = uint32(0) * uint32(128);
+const uint32 l_349 = l_348 + uint32(128);
+const uint32 l_350 = l_349 - l_348;
+const uint32 l_351 = l_347 + uint32(16);
+const uint32 l_352 = uint32(2) * uint32(8);
+const uint32 l_353 = l_351 - l_347;
+const uint32 l_354 = l_347 + l_348;
+nvcuda::wmma::load_matrix_sync(frag_a_75, reinterpret_cast<__nv_bfloat16*>(shared_memory_30 + l_354), l_352);
+const uint32 l_355 = uint32(0) + l_80;
+const uint32 l_356 = l_342 * uint32(4);
+const uint32 l_357 = l_356 + l_355;
+const uint32 l_358 = uint32(512) * l_357;
+const uint32 l_359 = l_358 / uint32(8);
+const uint32 l_360 = uint32(0) * uint32(512);
+const uint32 l_361 = l_360 + uint32(512);
+const uint32 l_362 = l_361 - l_360;
+const uint32 l_363 = l_359 + uint32(64);
+const uint32 l_364 = uint32(2) * uint32(8);
+const uint32 l_365 = l_363 - l_359;
+const uint32 l_366 = l_359 + l_360;
+nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_366), l_364);
+nvcuda::wmma::mma_sync(frag_acc_71, frag_a_75, frag_b_76, frag_acc_71);
+const uint32 l_367 = uint32(1) + l_80;
+const uint32 l_368 = l_342 * uint32(4);
+const uint32 l_369 = l_368 + l_367;
+const uint32 l_370 = uint32(512) * l_369;
+const uint32 l_371 = l_370 / uint32(8);
+const uint32 l_372 = uint32(0) * uint32(512);
+const uint32 l_373 = l_372 + uint32(512);
+const uint32 l_374 = l_373 - l_372;
+const uint32 l_375 = l_371 + uint32(64);
+const uint32 l_376 = uint32(2) * uint32(8);
+const uint32 l_377 = l_375 - l_371;
+const uint32 l_378 = l_371 + l_372;
+nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_378), l_376);
+nvcuda::wmma::mma_sync(frag_acc_72, frag_a_75, frag_b_76, frag_acc_72);
+const uint32 l_379 = uint32(2) + l_80;
+const uint32 l_380 = l_342 * uint32(4);
+const uint32 l_381 = l_380 + l_379;
+const uint32 l_382 = uint32(512) * l_381;
+const uint32 l_383 = l_382 / uint32(8);
+const uint32 l_384 = uint32(0) * uint32(512);
+const uint32 l_385 = l_384 + uint32(512);
+const uint32 l_386 = l_385 - l_384;
+const uint32 l_387 = l_383 + uint32(64);
+const uint32 l_388 = uint32(2) * uint32(8);
+const uint32 l_389 = l_387 - l_383;
+const uint32 l_390 = l_383 + l_384;
+nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_390), l_388);
+nvcuda::wmma::mma_sync(frag_acc_73, frag_a_75, frag_b_76, frag_acc_73);
+const uint32 l_391 = uint32(3) + l_80;
+const uint32 l_392 = l_342 * uint32(4);
+const uint32 l_393 = l_392 + l_391;
+const uint32 l_394 = uint32(512) * l_393;
+const uint32 l_395 = l_394 / uint32(8);
+const uint32 l_396 = uint32(0) * uint32(512);
+const uint32 l_397 = l_396 + uint32(512);
+const uint32 l_398 = l_397 - l_396;
+const uint32 l_399 = l_395 + uint32(64);
+const uint32 l_400 = uint32(2) * uint32(8);
+const uint32 l_401 = l_399 - l_395;
+const uint32 l_402 = l_395 + l_396;
+nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_402), l_400);
+nvcuda::wmma::mma_sync(frag_acc_74, frag_a_75, frag_b_76, frag_acc_74);
+const uint32 l_403 = uint32(1) + l_81;
+const uint32 l_404 = uint32(0) + l_79;
+const uint32 l_405 = l_403 * uint32(4);
+const uint32 l_406 = l_405 + l_404;
+const uint32 l_407 = uint32(128) * l_406;
+const uint32 l_408 = l_407 / uint32(8);
+const uint32 l_409 = uint32(0) * uint32(128);
+const uint32 l_410 = l_409 + uint32(128);
+const uint32 l_411 = l_410 - l_409;
+const uint32 l_412 = l_408 + uint32(16);
+const uint32 l_413 = uint32(2) * uint32(8);
+const uint32 l_414 = l_412 - l_408;
+const uint32 l_415 = l_408 + l_409;
+nvcuda::wmma::load_matrix_sync(frag_a_75, reinterpret_cast<__nv_bfloat16*>(shared_memory_30 + l_415), l_413);
+const uint32 l_416 = uint32(0) + l_80;
+const uint32 l_417 = l_403 * uint32(4);
+const uint32 l_418 = l_417 + l_416;
+const uint32 l_419 = uint32(512) * l_418;
+const uint32 l_420 = l_419 / uint32(8);
+const uint32 l_421 = uint32(0) * uint32(512);
+const uint32 l_422 = l_421 + uint32(512);
+const uint32 l_423 = l_422 - l_421;
+const uint32 l_424 = l_420 + uint32(64);
+const uint32 l_425 = uint32(2) * uint32(8);
+const uint32 l_426 = l_424 - l_420;
+const uint32 l_427 = l_420 + l_421;
+nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_427), l_425);
+nvcuda::wmma::mma_sync(frag_acc_71, frag_a_75, frag_b_76, frag_acc_71);
+const uint32 l_428 = uint32(1) + l_80;
+const uint32 l_429 = l_403 * uint32(4);
+const uint32 l_430 = l_429 + l_428;
+const uint32 l_431 = uint32(512) * l_430;
+const uint32 l_432 = l_431 / uint32(8);
+const uint32 l_433 = uint32(0) * uint32(512);
+const uint32 l_434 = l_433 + uint32(512);
+const uint32 l_435 = l_434 - l_433;
+const uint32 l_436 = l_432 + uint32(64);
+const uint32 l_437 = uint32(2) * uint32(8);
+const uint32 l_438 = l_436 - l_432;
+const uint32 l_439 = l_432 + l_433;
+nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_439), l_437);
+nvcuda::wmma::mma_sync(frag_acc_72, frag_a_75, frag_b_76, frag_acc_72);
+const uint32 l_440 = uint32(2) + l_80;
+const uint32 l_441 = l_403 * uint32(4);
+const uint32 l_442 = l_441 + l_440;
+const uint32 l_443 = uint32(512) * l_442;
+const uint32 l_444 = l_443 / uint32(8);
+const uint32 l_445 = uint32(0) * uint32(512);
+const uint32 l_446 = l_445 + uint32(512);
+const uint32 l_447 = l_446 - l_445;
+const uint32 l_448 = l_444 + uint32(64);
+const uint32 l_449 = uint32(2) * uint32(8);
+const uint32 l_450 = l_448 - l_444;
+const uint32 l_451 = l_444 + l_445;
+nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_451), l_449);
+nvcuda::wmma::mma_sync(frag_acc_73, frag_a_75, frag_b_76, frag_acc_73);
+const uint32 l_452 = uint32(3) + l_80;
+const uint32 l_453 = l_403 * uint32(4);
+const uint32 l_454 = l_453 + l_452;
+const uint32 l_455 = uint32(512) * l_454;
+const uint32 l_456 = l_455 / uint32(8);
+const uint32 l_457 = uint32(0) * uint32(512);
+const uint32 l_458 = l_457 + uint32(512);
+const uint32 l_459 = l_458 - l_457;
+const uint32 l_460 = l_456 + uint32(64);
+const uint32 l_461 = uint32(2) * uint32(8);
+const uint32 l_462 = l_460 - l_456;
+const uint32 l_463 = l_456 + l_457;
+nvcuda::wmma::load_matrix_sync(frag_b_76, reinterpret_cast<__nv_bfloat16*>(shared_memory_37 + l_463), l_461);
+nvcuda::wmma::mma_sync(frag_acc_74, frag_a_75, frag_b_76, frag_acc_74);
+const uint32 l_464 = l_mut_20;
+const uint32 l_465 = l_464 + l_mut_56;
+l_mut_20 = l_465;
+const uint32 l_466 = l_mut_38;
+const uint32 l_467 = l_466 + l_mut_60;
+l_mut_38 = l_467;
+}
+__syncthreads();
+
+l_mut_91 = l_mut_64;
+l_mut_63 = l_mut_65;
+l_mut_62 = l_mut_66;
+const uint32 l_468 = uint32(0) + l_79;
+const uint32 l_469 = uint32(0) + l_80;
+l_mut_61 = l_mut_91;
+l_mut_60 = l_mut_63;
+l_mut_59 = l_mut_62;
+l_mut_58 = l_mut_61;
+l_mut_57 = l_mut_60;
+l_mut_56 = l_mut_59;
+// cast
+for(int t=0; t<frag_acc_71.num_elements; t++) { frag_acc_470.x[t] = float(frag_acc_71.x[t]); }
+const uint32 l_471 = l_mut_56 * uint32(8);
+const uint32 l_472 = l_mut_57 - l_mut_58;
+const uint32 l_473 = l_mut_58 + l_52;
+nvcuda::wmma::store_matrix_sync(reinterpret_cast<float *>(shared_memory_47 + l_473), frag_acc_470, l_471, nvcuda::wmma::mem_row_major);
+const uint32 l_474 = threadIdx.x * uint32(8);
+const uint32 l_475 = uint32(0) * uint32(256);
+const uint32 l_476 = l_474 + l_475;
+const uint32 l_477 = l_476 / uint32(8);
+const uint32 l_478 = l_mut_64 + l_477;
+const uint32 l_479 = l_52 + l_478;
+const float_8 l_480 = shared_memory_47[l_479];
+const __nv_bfloat16_8 l_481 = __nv_bfloat16_8{
+__nv_bfloat16(l_480.i_0),__nv_bfloat16(l_480.i_1),__nv_bfloat16(l_480.i_2),__nv_bfloat16(l_480.i_3),__nv_bfloat16(l_480.i_4),__nv_bfloat16(l_480.i_5),__nv_bfloat16(l_480.i_6),__nv_bfloat16(l_480.i_7),};
+const uint32 l_482 = l_468 * uint32(8);
+const uint32 l_483 = l_469 * uint32(32);
+const uint32 l_484 = l_476 / uint32(32);
+const uint32 l_485 = l_476 % uint32(32);
+const uint32 l_486 = l_482 + l_484;
+const uint32 l_487 = l_483 + l_485;
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_488 = l_39 + l_486;
+const uint32 l_489 = l_40 + l_487;
+const uint32 l_490 = l_489 / uint32(1);
+const uint32 l_491 = l_488 * info.scalars_uint32[10];
+const uint32 l_492 = l_mut_23 + l_491;
+const uint32 l_493 = l_490 * info.scalars_uint32[11];
+const uint32 l_494 = l_492 + l_493;
+const uint32 l_495 = l_494 / uint32(8);
+const bool l_496 = l_488 < info.scalars_uint32[8];
+if (l_496) {
+const uint32 l_497 = info.static_meta[uint32(2)];
+const bool l_498 = l_495 < l_497;
+if (l_498) {
+buffer_2[l_495] = reinterpret_cast< __nv_bfloat16_8 const&>(l_481);
+}
+}
+const uint32 l_499 = uint32(1) + l_80;
+l_mut_61 = l_mut_91;
+l_mut_60 = l_mut_63;
+l_mut_59 = l_mut_62;
+l_mut_58 = l_mut_61;
+l_mut_57 = l_mut_60;
+l_mut_56 = l_mut_59;
+// cast
+for(int t=0; t<frag_acc_72.num_elements; t++) { frag_acc_500.x[t] = float(frag_acc_72.x[t]); }
+const uint32 l_501 = l_mut_56 * uint32(8);
+const uint32 l_502 = l_mut_57 - l_mut_58;
+const uint32 l_503 = l_mut_58 + l_52;
+nvcuda::wmma::store_matrix_sync(reinterpret_cast<float *>(shared_memory_47 + l_503), frag_acc_500, l_501, nvcuda::wmma::mem_row_major);
+const uint32 l_504 = threadIdx.x * uint32(8);
+const uint32 l_505 = uint32(0) * uint32(256);
+const uint32 l_506 = l_504 + l_505;
+const uint32 l_507 = l_506 / uint32(8);
+const uint32 l_508 = l_mut_64 + l_507;
+const uint32 l_509 = l_52 + l_508;
+const float_8 l_510 = shared_memory_47[l_509];
+const __nv_bfloat16_8 l_511 = __nv_bfloat16_8{
+__nv_bfloat16(l_510.i_0),__nv_bfloat16(l_510.i_1),__nv_bfloat16(l_510.i_2),__nv_bfloat16(l_510.i_3),__nv_bfloat16(l_510.i_4),__nv_bfloat16(l_510.i_5),__nv_bfloat16(l_510.i_6),__nv_bfloat16(l_510.i_7),};
+const uint32 l_512 = l_468 * uint32(8);
+const uint32 l_513 = l_499 * uint32(32);
+const uint32 l_514 = l_506 / uint32(32);
+const uint32 l_515 = l_506 % uint32(32);
+const uint32 l_516 = l_512 + l_514;
+const uint32 l_517 = l_513 + l_515;
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_518 = l_39 + l_516;
+const uint32 l_519 = l_40 + l_517;
+const uint32 l_520 = l_519 / uint32(1);
+const uint32 l_521 = l_518 * info.scalars_uint32[10];
+const uint32 l_522 = l_mut_23 + l_521;
+const uint32 l_523 = l_520 * info.scalars_uint32[11];
+const uint32 l_524 = l_522 + l_523;
+const uint32 l_525 = l_524 / uint32(8);
+const bool l_526 = l_518 < info.scalars_uint32[8];
+if (l_526) {
+const uint32 l_527 = info.static_meta[uint32(2)];
+const bool l_528 = l_525 < l_527;
+if (l_528) {
+buffer_2[l_525] = reinterpret_cast< __nv_bfloat16_8 const&>(l_511);
+}
+}
+const uint32 l_529 = uint32(2) + l_80;
+l_mut_61 = l_mut_91;
+l_mut_60 = l_mut_63;
+l_mut_59 = l_mut_62;
+l_mut_58 = l_mut_61;
+l_mut_57 = l_mut_60;
+l_mut_56 = l_mut_59;
+// cast
+for(int t=0; t<frag_acc_73.num_elements; t++) { frag_acc_530.x[t] = float(frag_acc_73.x[t]); }
+const uint32 l_531 = l_mut_56 * uint32(8);
+const uint32 l_532 = l_mut_57 - l_mut_58;
+const uint32 l_533 = l_mut_58 + l_52;
+nvcuda::wmma::store_matrix_sync(reinterpret_cast<float *>(shared_memory_47 + l_533), frag_acc_530, l_531, nvcuda::wmma::mem_row_major);
+const uint32 l_534 = threadIdx.x * uint32(8);
+const uint32 l_535 = uint32(0) * uint32(256);
+const uint32 l_536 = l_534 + l_535;
+const uint32 l_537 = l_536 / uint32(8);
+const uint32 l_538 = l_mut_64 + l_537;
+const uint32 l_539 = l_52 + l_538;
+const float_8 l_540 = shared_memory_47[l_539];
+const __nv_bfloat16_8 l_541 = __nv_bfloat16_8{
+__nv_bfloat16(l_540.i_0),__nv_bfloat16(l_540.i_1),__nv_bfloat16(l_540.i_2),__nv_bfloat16(l_540.i_3),__nv_bfloat16(l_540.i_4),__nv_bfloat16(l_540.i_5),__nv_bfloat16(l_540.i_6),__nv_bfloat16(l_540.i_7),};
+const uint32 l_542 = l_468 * uint32(8);
+const uint32 l_543 = l_529 * uint32(32);
+const uint32 l_544 = l_536 / uint32(32);
+const uint32 l_545 = l_536 % uint32(32);
+const uint32 l_546 = l_542 + l_544;
+const uint32 l_547 = l_543 + l_545;
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_548 = l_39 + l_546;
+const uint32 l_549 = l_40 + l_547;
+const uint32 l_550 = l_549 / uint32(1);
+const uint32 l_551 = l_548 * info.scalars_uint32[10];
+const uint32 l_552 = l_mut_23 + l_551;
+const uint32 l_553 = l_550 * info.scalars_uint32[11];
+const uint32 l_554 = l_552 + l_553;
+const uint32 l_555 = l_554 / uint32(8);
+const bool l_556 = l_548 < info.scalars_uint32[8];
+if (l_556) {
+const uint32 l_557 = info.static_meta[uint32(2)];
+const bool l_558 = l_555 < l_557;
+if (l_558) {
+buffer_2[l_555] = reinterpret_cast< __nv_bfloat16_8 const&>(l_541);
+}
+}
+const uint32 l_559 = uint32(3) + l_80;
+l_mut_61 = l_mut_91;
+l_mut_60 = l_mut_63;
+l_mut_59 = l_mut_62;
+l_mut_58 = l_mut_61;
+l_mut_57 = l_mut_60;
+l_mut_56 = l_mut_59;
+// cast
+for(int t=0; t<frag_acc_74.num_elements; t++) { frag_acc_560.x[t] = float(frag_acc_74.x[t]); }
+const uint32 l_561 = l_mut_56 * uint32(8);
+const uint32 l_562 = l_mut_57 - l_mut_58;
+const uint32 l_563 = l_mut_58 + l_52;
+nvcuda::wmma::store_matrix_sync(reinterpret_cast<float *>(shared_memory_47 + l_563), frag_acc_560, l_561, nvcuda::wmma::mem_row_major);
+const uint32 l_564 = threadIdx.x * uint32(8);
+const uint32 l_565 = uint32(0) * uint32(256);
+const uint32 l_566 = l_564 + l_565;
+const uint32 l_567 = l_566 / uint32(8);
+const uint32 l_568 = l_mut_64 + l_567;
+const uint32 l_569 = l_52 + l_568;
+const float_8 l_570 = shared_memory_47[l_569];
+const __nv_bfloat16_8 l_571 = __nv_bfloat16_8{
+__nv_bfloat16(l_570.i_0),__nv_bfloat16(l_570.i_1),__nv_bfloat16(l_570.i_2),__nv_bfloat16(l_570.i_3),__nv_bfloat16(l_570.i_4),__nv_bfloat16(l_570.i_5),__nv_bfloat16(l_570.i_6),__nv_bfloat16(l_570.i_7),};
+const uint32 l_572 = l_468 * uint32(8);
+const uint32 l_573 = l_559 * uint32(32);
+const uint32 l_574 = l_566 / uint32(32);
+const uint32 l_575 = l_566 % uint32(32);
+const uint32 l_576 = l_572 + l_574;
+const uint32 l_577 = l_573 + l_575;
+// is_in_bounds
+// is_in_bounds_end
+const uint32 l_578 = l_39 + l_576;
+const uint32 l_579 = l_40 + l_577;
+const uint32 l_580 = l_579 / uint32(1);
+const uint32 l_581 = l_578 * info.scalars_uint32[10];
+const uint32 l_582 = l_mut_23 + l_581;
+const uint32 l_583 = l_580 * info.scalars_uint32[11];
+const uint32 l_584 = l_582 + l_583;
+const uint32 l_585 = l_584 / uint32(8);
+const bool l_586 = l_578 < info.scalars_uint32[8];
+if (l_586) {
+const uint32 l_587 = info.static_meta[uint32(2)];
+const bool l_588 = l_585 < l_587;
+if (l_588) {
+buffer_2[l_585] = reinterpret_cast< __nv_bfloat16_8 const&>(l_571);
+}
+}
+
+}
+Backtrace:
+No backtrace available)]
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: core::result::unwrap_failed
+   3: cuda_operations::host::<2>
+   4: <cuda_operations::cuda_half_matmul_accumulates_like_f32::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+FAILED
+
+failures:
+
+failures:
+    cuda_half_matmul_accumulates_like_f32
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.27s
+
+== end 2026-12-24T14:37:27-05:00 rc=101 secs=3 gpu_peak_mib=1400

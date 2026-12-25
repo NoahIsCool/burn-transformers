@@ -1,0 +1,13 @@
+== label tiny_goldens_gpt_oss--cuda_router_logits_and_load_balancing_loss_are_reported
+== binary main-tiny_goldens_gpt_oss
+== args --ignored --exact cuda::cuda_router_logits_and_load_balancing_loss_are_reported --nocapture --test-threads 1
+== start 2026-12-24T13:39:14-05:00 timeout 3600s load 0.99 0.70 0.52
+
+running 1 test
+test cuda::cuda_router_logits_and_load_balancing_loss_are_reported ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+gpt-oss: load-balancing loss gap 2.38e-7; unmasked loss moves by 1.67e-2
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 10.45s
+
+== end 2026-12-24T13:39:25-05:00 rc=0 secs=11 gpu_peak_mib=346

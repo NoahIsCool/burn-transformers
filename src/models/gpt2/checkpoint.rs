@@ -16,7 +16,7 @@ use std::path::Path;
 
 use burn::{
     module::Param,
-    nn::{LayerNorm, Linear},
+    nn::LayerNorm,
     tensor::{Tensor, TensorData, backend::Backend},
 };
 
@@ -28,6 +28,7 @@ use crate::{
         ParameterInstallError, TensorDType, TensorSink, build_load_plan, discover_checkpoint,
         execute_local_load_plan, install_packed_parameter,
     },
+    projection::Projection,
 };
 
 use super::{Gpt2Config, Gpt2ForCausalLm, Gpt2Model};
@@ -502,7 +503,7 @@ fn install_norm<B: Backend>(
 /// Installs a projection weight or bias in the existing checkpoint-native Row layout.
 fn install_linear<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     parameter: &str,
     data: TensorData,
 ) -> Result<(), Gpt2LoadError> {

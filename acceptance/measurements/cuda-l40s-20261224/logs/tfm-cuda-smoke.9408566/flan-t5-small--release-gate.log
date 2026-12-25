@@ -1,0 +1,31 @@
+== label flan-t5-small--release-gate
+== binary flan-flan_t5_small
+== args --ignored --exact flan_t5_small_cuda_matches_official_reference --nocapture --test-threads 1
+== env TRANSFORMERS_FLAN_T5_SMALL_DIR=/project/transformers-validation/models/flan-t5-small-0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab
+== env TRANSFORMERS_FLAN_T5_SMALL_REFERENCE_DIR=/project/transformers-validation/references/acceptance/flan-t5-small-0fc9ddf7-reference.bundle
+== start 2026-12-24T12:59:59-05:00 timeout 1800s load 0.97 0.47 0.18
+
+running 1 test
+test flan_t5_small_cuda_matches_official_reference ... 
+thread 'flan_t5_small_cuda_matches_official_reference' (1468999) panicked at tests/flan_t5_small.rs:772:5:
+assertion `left == right` failed: CUDA/F32: this device rounds F32 matrix inputs to TF32 (a CUDA GPU of compute capability 8.0 or newer), so the F32 release gate cannot qualify it; run it on an F32 device, or measure TF32 execution with tests/backend_parity.rs
+  left: Tf32
+ right: F32
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: core::panicking::assert_failed_inner
+   3: core::panicking::assert_failed::<flan_t5_small::backend_numerics::MatmulPrecision, flan_t5_small::backend_numerics::MatmulPrecision>
+   4: flan_t5_small::run_reference_gate::<burn_cubecl::backend::CubeBackend<cubecl_cuda::runtime::CudaRuntime, f32, i32, u8>>
+   5: <flan_t5_small::flan_t5_small_cuda_matches_official_reference::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+FAILED
+
+failures:
+
+failures:
+    flan_t5_small_cuda_matches_official_reference
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.30s
+
+== end 2026-12-24T13:00:00-05:00 rc=101 secs=1 gpu_peak_mib=1
