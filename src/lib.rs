@@ -59,6 +59,7 @@ pub mod moe;
 pub mod normalization;
 pub mod operations;
 pub mod position;
+pub mod projection;
 #[cfg(feature = "tokenizers")]
 pub mod tokenization;
 pub mod training;
@@ -68,15 +69,16 @@ pub mod transfer;
 
 pub use architecture::{
     ArchitectureConfig, CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput,
-    DecodeState, EncoderOutput, ForwardOptions, HookedModel, LogitsSelection, Seq2SeqInput,
-    Seq2SeqLanguageModel, Seq2SeqOutput, StagedModel, TokenMask,
+    DecodeState, EncoderOutput, ForwardOptions, HookedCausalLanguageModel, HookedModel,
+    LogitsSelection, Seq2SeqInput, Seq2SeqLanguageModel, Seq2SeqOutput, StagedModel, TokenMask,
 };
 pub use error::{Error, Result};
 pub use generation::{
     CausalGenerationOutput, CausalGenerationRequest, FinishReason, GeneratedSequence,
     GenerationConfig, GenerationToken, GenerationTracker, LogitsProcessor, PenaltyScope,
     SamplingStrategy, SplitMix64, TokenHistory, TokenSelection, generate_causal,
-    generate_causal_streaming, upcast_half_precision,
+    generate_causal_streaming, generate_causal_streaming_with_hooks, generate_causal_with_hooks,
+    upcast_half_precision,
 };
 pub use initialization::InitPolicy;
 pub use loaded::{

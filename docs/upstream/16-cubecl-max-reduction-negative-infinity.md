@@ -78,8 +78,8 @@ Use the infinities as floating-point identities, as cubek#457 did
 ### Environment
 
 burn 0.21.0 (features `cpu`, `flex`, `metal`), cubek-reduce 0.2.0, Rust 1.94 nightly
-(2025-12-22), Apple M3 Max, macOS 27. CUDA and ROCm share the kernel source but were not
-run.
+(2025-12-22), Apple M3 Max, macOS 27. CUDA returns the same `-3.4028235e38` for a row of
+`-inf` (NVIDIA L40S, December 24, 2026). ROCm shares the kernel source but was not run.
 
 ## Notes for this crate
 
@@ -89,8 +89,8 @@ run.
   ("expert ID 4 at flattened assignment 29"). The kernel promises in-range, distinct IDs
   for any input, including NaN router logits (`RouteDecision::non_finite_tokens` then flags
   the token); on every CubeCL backend (measured on Metal and the CubeCL CPU backend; CUDA
-  and ROCm run the same kernel source) it broke that promise for every row whose remaining
-  keys were all `-inf` or NaN.
+  has the same reduction defect, and ROCm runs the same kernel source) it broke that promise
+  for every row whose remaining keys were all `-inf` or NaN.
 - Fixed in the crate for every backend: `deterministic_top_k` clamps its ranking keys
   once to the dtype's lowest finite value and retires chosen keys to it, so every key is
   finite and the maximum is exact everywhere (`src/moe/router.rs`, "Finite ranking

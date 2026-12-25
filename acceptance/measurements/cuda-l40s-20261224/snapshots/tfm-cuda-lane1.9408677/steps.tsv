@@ -1,0 +1,49 @@
+label	rc	secs	gpu_peak_mib	result
+cuda_operations--cuda_half_arithmetic_rounds_once	0	3	499	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.16s
+cuda_operations--cuda_half_attention_stays_within_its_rounding_steps	0	3	467	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 2.64s
+cuda_operations--cuda_half_functions_round_once	0	2	467	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 1.11s
+cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once	0	9	691	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 7.86s
+packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them	101	24	691	test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 23.15s
+packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight	101	8	691	test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 8.15s
+packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels	0	3	467	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.18s
+qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache	101	13	0	test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out; finished in 11.59s
+qwen3.5-0.8b--cuda_padded_batch_matches_independent_prefill_decode_and_generation	0	30	2135	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 29.46s
+qwen3.5-0.8b--cuda_public_chat_generation_matches_official_32_tokens	0	18	1973	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 17.98s
+smollm-135m-f16--order-tokens	0	1	0	
+smollm-135m-f16--order-crate	0	7	1013	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 6.92s
+smollm-135m-f16--order	0	83	1699	
+qwen3-4b-bf16--order-tokens	0	1	0	
+qwen3-4b-bf16--order-crate	0	18	8373	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 17.81s
+qwen3-4b-bf16--order	0	115	27127	
+qwen2-7b-bf16--order-tokens	0	1	0	
+qwen2-7b-bf16--order-crate	0	28	15221	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 27.77s
+qwen2-7b-bf16--order	1	21	45273	
+gemma-bf16--order	0	59	14331	
+smollm-135m-f16--population-tokens	0	16	0	
+smollm-135m-f16--population-truth	0	91	1727	
+smollm-135m-f16--population-official-eager	0	93	833	
+smollm-135m-f16--population-official-sdpa	0	75	833	
+smollm-135m-f16--population-burn-default	0	118	981	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 117.18s
+smollm-135m-f16--population-burn-eager	0	127	981	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 127.06s
+smollm-135m-f16--population	0	15	0	
+smollm-135m-bf16--population-tokens	0	17	0	
+smollm-135m-bf16--population-truth	0	89	1727	
+smollm-135m-bf16--population-official-eager	0	91	833	
+smollm-135m-bf16--population-official-sdpa	0	75	833	
+smollm-135m-bf16--population-burn-default	0	118	981	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 117.54s
+smollm-135m-bf16--population-burn-eager	0	143	981	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 142.47s
+smollm-135m-bf16--population	0	14	0	
+qwen3-4b-bf16--population-tokens	0	17	0	
+qwen3-4b-bf16--population-truth	0	55	16027	
+qwen3-4b-bf16--population-official-eager	0	50	8299	
+qwen3-4b-bf16--population-official-sdpa	0	38	8299	
+qwen3-4b-bf16--population-burn-default	0	94	8373	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 93.91s
+qwen3-4b-bf16--population-burn-eager	0	99	8373	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 97.53s
+qwen3-4b-bf16--population	0	15	0	
+qwen2-7b-bf16--population-tokens	0	17	0	
+qwen2-7b-bf16--population-truth	0	82	29929	
+qwen2-7b-bf16--population-official-eager	0	59	15265	
+qwen2-7b-bf16--population-official-sdpa	0	49	15265	
+qwen2-7b-bf16--population-burn-default	0	126	15221	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 124.60s
+qwen2-7b-bf16--population-burn-eager	0	127	15221	test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 126.81s
+qwen2-7b-bf16--population	0	15	0	

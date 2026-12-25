@@ -53,6 +53,8 @@
 //! an initializer; [`InitOverride`]s matching the parameter path then take
 //! precedence, the last match winning. [`ParameterInit::Keep`] leaves a
 //! parameter exactly as constructed (still lazy, if it was).
+//! This crate's [`Projection`](crate::projection::Projection) counts as a
+//! `Linear`; the factors of adapters attached to it are "anything else".
 //!
 //! Besides `N(0, std^2)` and zeros, a parameter can be set to ones or to any
 //! finite constant ([`ParameterInit::Ones`], [`ParameterInit::Constant`]), so

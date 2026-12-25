@@ -1,0 +1,24 @@
+=== job 9409496
+hostname     node-2  
+jobname      tfm-cuda-full-f32   
+start_time   Thu Dec 24 15:14:13 2026
+end_time     Thu Dec 24 15:22:39 2026
+failed       0    
+exit_status  0                   
+ru_wallclock 506          
+maxvmem      42.834G
+=== the other jobs
+9408527 failed 0 exit_status 0 ru_wallclock 572 
+9408566 failed 0 exit_status 30 ru_wallclock 263 
+9408571 failed 0 exit_status 0 ru_wallclock 974 
+9408610 failed 0 exit_status 30 ru_wallclock 653 
+9408611 failed 0 exit_status 30 ru_wallclock 1465 
+9408746 failed 0 exit_status 0 ru_wallclock 488 
+9409241 failed 0 exit_status 0 ru_wallclock 485 
+9409369 failed 0 exit_status 0 ru_wallclock 902 
+9409408 failed 0 exit_status 0 ru_wallclock 765 
+9408747 failed 0 exit_status 0 ru_wallclock 488 
+9408677 failed 0 exit_status 30 ru_wallclock 2380 
+9408678 failed 0 exit_status 30 ru_wallclock 1551 
+9409242 failed 0 exit_status 30 ru_wallclock 844 
+9409243 failed 0 exit_status 30 ru_wallclock 32

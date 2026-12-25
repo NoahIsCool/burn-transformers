@@ -1073,11 +1073,7 @@ fn metal_causal_suffix_matches_eager_reference() {
     let _ = run(AttentionPrecisionMode::BackendDefault);
     let native = run(AttentionPrecisionMode::BackendDefault);
     let eager = run(AttentionPrecisionMode::EagerFp32Softmax);
-    let maximum = native
-        .iter()
-        .zip(&eager)
-        .map(|(native, eager)| (native - eager).abs())
-        .fold(0.0_f32, f32::max);
+    let maximum = crate::models::shared::test_support::max_gap(&native, &eager);
     assert!(
         maximum < 1e-3,
         "native and eager causal suffixes differ by {maximum}"

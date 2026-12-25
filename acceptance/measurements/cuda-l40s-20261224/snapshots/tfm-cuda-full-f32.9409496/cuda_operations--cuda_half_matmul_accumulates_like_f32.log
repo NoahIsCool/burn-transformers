@@ -1,0 +1,15 @@
+== label cuda_operations--cuda_half_matmul_accumulates_like_f32
+== binary main-cuda_operations
+== args --ignored --exact cuda_half_matmul_accumulates_like_f32 --nocapture --test-threads 1
+== start 2026-12-24T15:14:22-05:00 timeout 3600s load 0.25 0.06 0.02
+
+running 1 test
+test cuda_half_matmul_accumulates_like_f32 ... SKIP BF16 matrix products: this GPU has no BF16 tensor cores, and Burn 0.21 asks for them (docs/upstream/18)
+F16 [1, 576] x [576, 49152]: 152 of 49152 outputs are not the exact sum rounded once; mean accumulation error 0.18 units of 2^-24 sum |x||w|, a chain of F32 additions has 0.27
+F16 [64, 576] x [576, 1536]: 214 of 98304 outputs are not the exact sum rounded once; mean accumulation error 0.12 units of 2^-24 sum |x||w|, a chain of F32 additions has 0.27
+F16 [64, 1536] x [1536, 576]: 157 of 36864 outputs are not the exact sum rounded once; mean accumulation error 0.19 units of 2^-24 sum |x||w|, a chain of F32 additions has 0.28
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.01s
+
+== end 2026-12-24T15:14:24-05:00 rc=0 secs=2 gpu_peak_mib=1368

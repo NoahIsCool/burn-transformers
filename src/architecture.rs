@@ -1,8 +1,9 @@
 //! Public architecture contracts and reusable model specifications.
 //!
 //! Contracts separate stateless parameterized computation from mutable decode
-//! sessions. [`HookedModel`] and [`StagedModel`] give experiments one interface
-//! for activation hooks and staged execution across families. Shared
+//! sessions. [`HookedModel`], [`HookedCausalLanguageModel`], and
+//! [`StagedModel`] give experiments one interface for activation hooks, with and
+//! without a decode cache, and for staged execution across families. Shared
 //! specifications describe mixer, normalization, and residual choices without
 //! selecting a checkpoint family. Input/output types make tensor axes and
 //! token-validity semantics explicit; family implementations validate the
@@ -21,8 +22,8 @@ pub use spec::{
     ScoreScale, Seq2SeqSpec, SlidingWindowSpec,
 };
 pub use traits::{
-    ArchitectureConfig, CausalLanguageModel, DecodeState, HookedModel, Seq2SeqLanguageModel,
-    StagedModel,
+    ArchitectureConfig, CausalLanguageModel, DecodeState, HookedCausalLanguageModel, HookedModel,
+    Seq2SeqLanguageModel, StagedModel,
 };
 pub use types::{
     CausalLmInput, CausalLmOutput, DecodeInput, EncoderOutput, ForwardOptions, LogitsSelection,

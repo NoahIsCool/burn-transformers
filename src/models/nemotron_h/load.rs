@@ -11,7 +11,6 @@ use std::path::Path;
 
 use burn::{
     module::Param,
-    nn::Linear,
     tensor::{Tensor, TensorData, backend::Backend},
 };
 use thiserror::Error;
@@ -23,6 +22,7 @@ use crate::{
         ParameterInstallError, TensorSink, execute_local_load_plan, install_packed_parameter,
     },
     normalization::RmsNorm,
+    projection::Projection,
 };
 
 use super::{
@@ -497,7 +497,7 @@ fn parse_expert_target<'a>(
 
 /// Installs a weight or optional bias into a generic linear projection.
 fn install_linear_tensor<B: Backend>(
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     target: &str,
     suffix: &str,
     data: TensorData,
@@ -543,7 +543,7 @@ fn install_next_token_tensor<B: Backend>(
 /// Installs a checkpoint matrix through Burn's column-layout record mapper.
 fn install_linear_weight<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     data: TensorData,
 ) -> Result<(), NemotronHLoadError> {
     install(target, &mut linear.weight, data)
@@ -552,7 +552,7 @@ fn install_linear_weight<B: Backend>(
 /// Installs one enabled linear bias and rejects topology disagreement.
 fn install_linear_bias<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     data: TensorData,
 ) -> Result<(), NemotronHLoadError> {
     let bias = linear

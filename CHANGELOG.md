@@ -45,6 +45,38 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
 
 #### Experiment interface
 
+- Hooks in cached execution: `HookedCausalLanguageModel` adds
+  `prefill_with_hooks` and `decode_with_hooks`, `generate_causal_with_hooks`
+  (and `generate_causal_streaming_with_hooks`) run a complete generation with
+  captures and edits, and `Hooks::run_passes` joins your own decoding loop
+  (`SequencePlan`, `PassLayout`, and `KeyAxis` describe it). Actions address the
+  whole text by column, and as long as edits treat tokens independently, results
+  equal one stateless hooked pass over it. Implemented by the Llama family and
+  Gemma, and dispatched by `AutoCausalLm`
+  (`AutoCausalConfig::supports_cached_hooks`).
+- Selections accept open ranges, `tokens(range)`, and `keys(range)`;
+  `Hooks::edit_at`/`observe_at` pass the `Site` of each call,
+  `Hooks::replace` writes a saved activation back, and `Hooks::unreached`
+  lists actions a generation ended before.
+- `PointInfo::source` (`SourceAxes`) says which axes of a point belong to a
+  fixed source, such as an encoder's tokens, instead of the generated text.
+- `Hooks::gradient` returns the gradient of a loss at an activation captured
+  with `capture_with_grad`; no parameter needs to require gradients. It is the
+  first-order effect of an edit there, so it is zero at padding and at attention
+  links that a query may not use.
+- Grouped-query attention evaluates its eager graph whenever a hook requests
+  scores, the pattern, or the sink probability, so the Llama family, Gemma, and
+  composed attention blocks list these points in every precision mode, and the
+  first two families'
+  `ForwardOptions::attentions` works in stateless and cached passes without a
+  switch. `GroupedQueryAttention::activation_points`,
+  `AttentionProjection::with_hooks`, and `attend_cached_with_hooks` give custom
+  cached attention the same points. A kernel of your own that leaves a costly
+  activation out where `Hooks::needs_point` does not ask for it tells its shape
+  with `Hooks::skip_point`. The new method takes `AttentionPoints`; as a block
+  mixer, the same module lists its points with
+  `HiddenTransform::activation_points(&attention, layer)`.
+- `CausalLmInput::new`, `DecodeInput::new`, and `with_mask` build inputs.
 - `architecture::HookedModel` and `StagedModel`, both implemented by every
   causal family; T5 and modular seq2seq models implement `HookedModel`, with
   `StagedModel` on `T5Encoder` and the modular encoder/decoder stage views.
@@ -196,7 +228,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   shape/dtype/device validation, and explicit capture gradient policy.
 - Stateless activation hooks and discoverable catalogs for Qwen3.5/3.8, T5,
   custom causal/seq2seq models, and shared grouped-query attention. Score and
-  pattern access requires explicit eager attention; pattern edits preserve
+  pattern access required explicit eager attention at first; the hooks in cached
+  generation above lifted that for several families. Pattern edits preserve
   causal and padding exclusions.
 - Explicit hidden-state embed/run/normalize stages for custom, T5 encoder, and
   Qwen backbones; separate self/cross-attention policies with per-layer overrides,
@@ -239,6 +272,11 @@ Items about APIs added during this cycle (GPT-2, GPT-NeoX, hooks, staged
 execution, `ModularLayer`, `InitPolicy`, transfer, and cache steps) affect only
 code written against unreleased sources.
 
+- `projection::Projection` replaces Burn's `Linear` as the matrix type of every
+  model and shared layer. It has the same parameters, names, initialization, and
+  stored records, and it can carry low-rank adapters (`projection::LowRank`),
+  which `operations::linear` adds beside the dense or packed product
+  ([migration](MIGRATION.md#upgrading-from-010)).
 - **Package name.** The Cargo package is `burn-transformers` (was
   `transformers`, a crates.io name that belongs to another publisher), after
   the GitHub repository. `[lib] name = "transformers"` keeps every
@@ -523,7 +561,8 @@ code written against unreleased sources.
   silently became 1, which is plain greedy routing when both are missing.
 - Embedding lookups never see padding sentinels (Llama family, DeepSeek, Muse).
 - MoE routing on CubeCL backends (measured on Metal and the CubeCL CPU
-  backend; CUDA and ROCm run the same cubek-reduce kernel but were not run): a
+  backend; CUDA returns the same wrong maximum, and ROCm runs the same
+  cubek-reduce kernel but was not run): a
   token whose remaining scores were all `-inf` or NaN received an out-of-range
   expert ID, and dispatch rejected it, because Burn 0.21's CubeCL maximum of a
   row of `-inf` is `f32::MIN`; the deterministic top-k now clamps its ranking
@@ -798,7 +837,8 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 - Half-precision variants of the Llama-family and Gemma real-checkpoint gates
   (`TRANSFORMERS_LLAMA_FAMILY_DTYPE`, `TRANSFORMERS_GEMMA_DTYPE`: `bf16` on
   Flex, `f16` on Metal, either in the CUDA variants, where they refuse the F32
-  tolerance overrides whatever the TF32 probe finds; no CUDA run is recorded)
+  tolerance overrides whatever the TF32 probe finds; the
+  [CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24) holds their runs)
   judge a run against the existing F32 (or F64) bundle with per-prompt bounds
   read at run time from an official BF16 twin bundle, which is paired fail
   closed: `1.2` times Transformers' own BF16 maximum and mean deviation, the
@@ -1002,6 +1042,18 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   derivation tests run there. The source also satisfies the Clippy and rustdoc
   lints that Rust 1.100 added, which CI applies because it follows the stable
   toolchain.
+- CUDA has its first recorded runs, all with the library code of `f05357cc`: on
+  an L40S every CUDA test suite and the gates of nine checkpoints, and on a
+  Tesla V100 the F32 gates that fit
+  ([CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24)). Every F32 gate
+  passes (FLAN-T5-small's on the V100 only, because it refuses TF32). Four
+  half-precision gates fail and stay open; their diagnosis is recorded there.
+  New ignored tests cover the rounding of single half-precision operations
+  (`tests/cuda_operations.rs`), packed Q4 and Q8 products
+  (`tests/packed_cuda_kernels.rs`), Qwen3.5-0.8B (`tests/qwen35_cuda.rs`),
+  generation speed (`tests/cuda_benchmarks.rs`), and logit dumps for diagnosis
+  (`tests/cuda_logits.rs`). `scripts/cuda/rerun.sh` repeats the campaign for a
+  later commit on an SGE cluster with one command.
 
 ## [0.1.0] - 2026-09-10
 

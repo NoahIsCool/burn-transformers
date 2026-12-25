@@ -6,9 +6,8 @@
 //!
 //! ```text
 //! decoder.embedding
-//! per layer l: residual.pre, attention.input, attention.{query, key, value},
-//!              [attention.{scores, pattern} under eager attention],
-//!              attention.head_context, attention.output, mlp.input,
+//! per layer l: residual.pre, attention.input, attention.{query, key, value,
+//!              scores, pattern, head_context}, attention.output, mlp.input,
 //!              mlp.pre_activation, mlp.activation, mlp.output, residual.post
 //! decoder.final_norm
 //! ```
@@ -41,15 +40,14 @@ use burn::tensor::{Bool, Tensor, backend::Backend};
 use crate::{
     CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
     architecture::{HookedModel, StagedModel},
-    attention::AttentionPrecisionMode,
     experiment::{ExecutionContext, HiddenState},
-    intervention::{AttentionPoints, Hooks, Layer, PointInfo, PointValidity, Stack},
+    intervention::{Hooks, Layer, PointInfo, PointValidity, Stack},
     models::shared::validate_input,
 };
 
 use super::{
     LlamaForCausalLm,
-    graph::{DecoderBlock, DecoderGraph, HIDDEN_POINTS},
+    graph::{DecoderBlock, DecoderGraph, HIDDEN_POINTS, attention_patterns},
     sequence::{SequenceKeys, backbone, finish},
 };
 
@@ -124,19 +122,21 @@ impl<B: Backend> LlamaForCausalLm<B> {
 
 /// Evaluates the stateless forward pass, capturing attention probabilities on request.
 ///
-/// `options.attentions` requires eager attention in every block; it then
-/// runs one hooked pass that captures every `attention.pattern` point.
+/// `options.attentions` runs one hooked pass that captures every
+/// `attention.pattern` point.
 ///
 /// # Errors
 ///
-/// Returns the errors of the backbone and of [`forward_capturing_attentions`].
+/// Returns the errors of the backbone and of the hooked pass.
 pub(crate) fn forward<B: Backend, G: DecoderGraph<B>>(
     graph: &G,
     input: CausalLmInput<B>,
     options: &ForwardOptions,
 ) -> Result<CausalLmOutput<B>> {
     if options.attentions {
-        return forward_capturing_attentions(graph, input, options);
+        return with_attention_patterns::<B, G>(graph, options, |options, hooks| {
+            forward_with_hooks(graph, input, options, hooks)
+        });
     }
     let backbone = backbone(graph, &input, options.hidden_states, &mut Hooks::new())?;
     finish(graph, input, options, backbone)
@@ -165,49 +165,53 @@ pub(crate) fn forward_with_hooks<B: Backend, G: DecoderGraph<B>>(
     options: &ForwardOptions,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<CausalLmOutput<B>> {
-    let validity = padding_validity(
-        graph,
-        input.token_mask.as_ref().map(|mask| mask.as_tensor()),
-    )?;
+    let mask = input.token_mask.as_ref().map(|mask| mask.as_tensor());
+    let validity = padding_validity(graph, mask, hooks)?;
     hooks.run_with_validity(activation_points(graph), validity, |hooks| {
-        if options.attentions {
-            return Err(Error::BackendCapability(
-                "request attention probabilities through the attention.pattern hook point inside a hooked pass".into(),
-            ));
-        }
+        reject_nested_attentions(options)?;
         let backbone = backbone(graph, &input, options.hidden_states, hooks)?;
         finish(graph, input, options, backbone)
     })
 }
 
-/// Runs the stateless pass and returns every layer's attention probabilities.
+/// Refuses `options.attentions` in a pass whose hooks belong to the caller.
 ///
-/// Probabilities are `[batch, H, token, token]` patterns captured at the
-/// `attention.pattern` points, which exist only under eager attention.
-fn forward_capturing_attentions<B: Backend, G: DecoderGraph<B>>(
-    graph: &G,
-    input: CausalLmInput<B>,
-    options: &ForwardOptions,
-) -> Result<CausalLmOutput<B>> {
-    let eager = graph
-        .blocks()
-        .iter()
-        .all(|block| block.attention_precision() == AttentionPrecisionMode::EagerFp32Softmax);
-    if !eager {
-        return Err(Error::BackendCapability(format!(
-            "{} attention probabilities require with_attention_precision(EagerFp32Softmax); fused kernels do not materialize them",
-            G::LABELS.family
-        )));
+/// # Errors
+///
+/// Returns [`Error::BackendCapability`] when attention output is requested.
+pub(crate) fn reject_nested_attentions(options: &ForwardOptions) -> Result<()> {
+    if options.attentions {
+        return Err(Error::BackendCapability(
+            "request attention probabilities through the attention.pattern hook point inside a hooked pass".into(),
+        ));
     }
+    Ok(())
+}
+
+/// Runs `pass` with captures of every layer's pattern and returns them in the output.
+///
+/// `pass` receives the options without `attentions` and the collection that
+/// holds the captures. A stateless pass returns `[batch, H, token, token]`
+/// probabilities, a cached one `[batch, H, token, position]` over the cache
+/// positions of the longest row, oldest first.
+///
+/// # Errors
+///
+/// Returns the errors of `pass`.
+pub(crate) fn with_attention_patterns<B: Backend, G: DecoderGraph<B>>(
+    graph: &G,
+    options: &ForwardOptions,
+    pass: impl FnOnce(&ForwardOptions, &mut Hooks<'_, B>) -> Result<CausalLmOutput<B>>,
+) -> Result<CausalLmOutput<B>> {
     let mut hooks = Hooks::new();
-    let captures = (0..graph.blocks().len())
-        .map(|index| hooks.capture(Layer::decoder(index).self_attention().pattern()))
+    let captures = attention_patterns(graph.blocks().len())
+        .map(|point| hooks.capture(point))
         .collect::<Vec<_>>();
     let options = ForwardOptions {
         attentions: false,
         ..options.clone()
     };
-    let mut output = forward_with_hooks(graph, input, &options, &mut hooks)?;
+    let mut output = pass(&options, &mut hooks)?;
     output.attentions = captures
         .iter()
         .map(|capture| hooks.get(capture))
@@ -215,15 +219,18 @@ fn forward_capturing_attentions<B: Backend, G: DecoderGraph<B>>(
     Ok(output)
 }
 
-/// Builds zeroing validity masks for every point of a padded batch.
+/// Builds zeroing validity masks for the points of a padded batch.
 ///
 /// Hidden points use `[batch, token, 1]`; queries and head contexts
 /// `[batch, 1, token, 1]`; keys and values likewise over key tokens; and
-/// eager score/pattern planes `[batch, 1, query, key]`. A malformed mask
-/// yields no validity so input validation reports it inside the scope.
+/// score/pattern planes `[batch, 1, query, key]`. The planes are declared only
+/// where `hooks` requests them, because a declared mask makes attention
+/// materialize the plane. A malformed mask yields no validity so input
+/// validation reports it inside the scope.
 fn padding_validity<B: Backend, G: DecoderGraph<B>>(
     graph: &G,
     mask: Option<&Tensor<B, 2, Bool>>,
+    hooks: &Hooks<'_, B>,
 ) -> Result<Vec<PointValidity<B>>> {
     let Some(mask) = mask else {
         return Ok(Vec::new());
@@ -240,13 +247,25 @@ fn padding_validity<B: Backend, G: DecoderGraph<B>>(
         PointValidity::new(Stack::Decoder.embedding(), hidden.clone())?,
         PointValidity::new(Stack::Decoder.final_norm(), hidden.clone())?,
     ];
-    for (index, block) in graph.blocks().iter().enumerate() {
-        let point = Layer::decoder(index);
+    for index in 0..graph.blocks().len() {
+        let layer = Layer::decoder(index);
         for hidden_point in HIDDEN_POINTS {
-            validity.push(PointValidity::new(hidden_point(point), hidden.clone())?);
+            validity.push(PointValidity::new(hidden_point(layer), hidden.clone())?);
         }
-        let eager = block.attention_precision() == AttentionPrecisionMode::EagerFp32Softmax;
-        attention_validity(&mut validity, point.self_attention(), &heads, &plane, eager)?;
+        let attention = layer.self_attention();
+        for point in [
+            attention.query(),
+            attention.key(),
+            attention.value(),
+            attention.head_context(),
+        ] {
+            validity.push(PointValidity::new(point, heads.clone())?);
+        }
+        for point in [attention.scores(), attention.pattern()] {
+            if hooks.is_requested(point.info()) {
+                validity.push(PointValidity::new(point, plane.clone())?);
+            }
+        }
     }
     Ok(validity)
 }
@@ -412,29 +431,6 @@ fn validate_staged_state<B: Backend, G: DecoderGraph<B>>(
                 state.context.evaluated_context, geometry.max_position_embeddings
             ),
         ));
-    }
-    Ok(())
-}
-
-/// Adds validity masks for one layer's attention points.
-fn attention_validity<B: Backend>(
-    validity: &mut Vec<PointValidity<B>>,
-    points: AttentionPoints,
-    heads: &Tensor<B, 4, Bool>,
-    plane: &Tensor<B, 4, Bool>,
-    eager: bool,
-) -> Result<()> {
-    validity.extend([
-        PointValidity::new(points.query(), heads.clone())?,
-        PointValidity::new(points.key(), heads.clone())?,
-        PointValidity::new(points.value(), heads.clone())?,
-        PointValidity::new(points.head_context(), heads.clone())?,
-    ]);
-    if eager {
-        validity.extend([
-            PointValidity::new(points.scores(), plane.clone())?,
-            PointValidity::new(points.pattern(), plane.clone())?,
-        ]);
     }
     Ok(())
 }

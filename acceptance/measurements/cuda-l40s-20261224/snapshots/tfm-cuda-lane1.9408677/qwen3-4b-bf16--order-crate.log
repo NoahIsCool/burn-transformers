@@ -1,0 +1,17 @@
+== label qwen3-4b-bf16--order-crate
+== binary main-cuda_logits
+== args --ignored --exact dump_cuda_logits_of_a_token_file --nocapture --test-threads 1
+== env TRANSFORMERS_DUMP_DIR=/project/transformers-validation/models/Qwen3-4B
+== env TRANSFORMERS_DUMP_DTYPE=bf16
+== env TRANSFORMERS_DUMP_TOKENS=/scratch/9408677.1.gpu/order-qwen3-4b-bf16/tokens.json
+== env TRANSFORMERS_DUMP_OUT=/scratch/9408677.1.gpu/order-qwen3-4b-bf16
+== env TRANSFORMERS_DUMP_RESIDUALS=1
+== start 2026-12-24T13:47:35-05:00 timeout 3600s load 2.06 1.23 0.54
+
+running 1 test
+test dump_cuda_logits_of_a_token_file ... dumped 4 rows, prefill 0, to /scratch/9408677.1.gpu/order-qwen3-4b-bf16
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 17.81s
+
+== end 2026-12-24T13:47:53-05:00 rc=0 secs=18 gpu_peak_mib=8373

@@ -379,6 +379,7 @@ fn active_contexts_skip_inactive_rows() {
         rows.active_contexts().collect::<Vec<_>>(),
         vec![(0, 2), (2, 2)]
     );
+    assert!(!rows.is_inactive());
 }
 
 proptest! {

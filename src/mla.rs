@@ -48,7 +48,7 @@ use core::ops::Range;
 
 use burn::{
     module::Module,
-    nn::{Linear, LinearConfig, LinearLayout},
+    nn::{LinearConfig, LinearLayout},
     tensor::{Bool, Int, Tensor, backend::Backend},
 };
 
@@ -65,6 +65,7 @@ use crate::{
         RopeConfig, RotaryAngles, apply_rotary, apply_rotary_to, interleaved_to_split_half,
         rotary_angles,
     },
+    projection::Projection,
 };
 use geometry::{
     MlaAxis, MlaAxisFault, MlaHeads, MlaMatrix, MlaWidthFault, MlaWidths, VisibilityFault,
@@ -323,21 +324,21 @@ pub(crate) struct MlaMixOutput<B: Backend> {
 #[derive(Module, Debug)]
 pub struct MultiLatentAttention<B: Backend> {
     /// Direct query projection used when `q_lora_rank` is absent.
-    pub q_proj: Option<Linear<B>>,
+    pub q_proj: Option<Projection<B>>,
     /// Query down-projection used by low-rank-query checkpoints.
-    pub q_a_proj: Option<Linear<B>>,
+    pub q_a_proj: Option<Projection<B>>,
     /// Normalization applied between the two query projections.
     pub q_a_layernorm: Option<RmsNorm<B>>,
     /// Query up-projection used by low-rank-query checkpoints.
-    pub q_b_proj: Option<Linear<B>>,
+    pub q_b_proj: Option<Projection<B>>,
     /// Joint KV-latent and shared rotary-key projection.
-    pub kv_a_proj_with_mqa: Linear<B>,
+    pub kv_a_proj_with_mqa: Projection<B>,
     /// Normalization applied to the cacheable KV latent.
     pub kv_a_layernorm: RmsNorm<B>,
     /// Expansion into per-head content keys and values.
-    pub kv_b_proj: Linear<B>,
+    pub kv_b_proj: Projection<B>,
     /// Projection from concatenated per-head values to the residual stream.
-    pub o_proj: Linear<B>,
+    pub o_proj: Projection<B>,
     /// Validated shape metadata excluded from parameter records.
     #[module(skip)]
     pub config: MultiLatentAttentionConfig,
@@ -936,7 +937,7 @@ impl<B: Backend> MultiLatentAttention<B> {
             ));
         }
         let per_head = self.config.qk_nope_head_dim + self.config.value_head_dim;
-        let weight = self.kv_b_proj.weight.val();
+        let weight = self.kv_b_proj.effective_weight()?;
         if weight.dims() != [self.config.kv_lora_rank, heads * per_head] {
             return Err(Error::shape(
                 "mla.kv_b_proj.weight",
@@ -949,7 +950,8 @@ impl<B: Backend> MultiLatentAttention<B> {
         let rotary = self.config.qk_rope_head_dim;
         let value_width = self.config.value_head_dim;
         // Per-head factors of the KV-B expansion, as zero-copy views of its
-        // weight: W^K_h is [content, rank] and W^V_h is [rank, value].
+        // weight (including any adapter): W^K_h is [content, rank] and W^V_h is
+        // [rank, value].
         let per_head_weight = weight.reshape([rank, heads, per_head]).swap_dims(0, 1);
         let key_weight = per_head_weight
             .clone()

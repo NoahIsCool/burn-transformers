@@ -1,0 +1,19 @@
+== label smollm3-3b-f32--batched
+== binary main-llama_family_artifacts
+== args --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM3-3B
+== env TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM3-3B-1fa6fa28
+== env TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM3-3B-1fa6fa28-f32-cpu-eager
+== env TRANSFORMERS_LLAMA_FAMILY_TOLERANCE=0.2
+== start 2026-12-24T13:09:43-05:00 timeout 5400s load 2.03 1.20 0.54
+
+running 1 test
+test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use Tf32 inputs; tolerance 2e-1
+batched row 0: max |Δ| = 1.8222641e-2
+batched row 1: max |Δ| = 1.7089844e-2
+batched row 2: max |Δ| = 1.9076586e-2
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 17.77s
+
+== end 2026-12-24T13:10:01-05:00 rc=0 secs=18 gpu_peak_mib=12245

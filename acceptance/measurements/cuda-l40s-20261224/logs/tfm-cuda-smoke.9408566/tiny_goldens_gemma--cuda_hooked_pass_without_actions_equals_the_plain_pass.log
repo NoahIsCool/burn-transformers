@@ -1,0 +1,12 @@
+== label tiny_goldens_gemma--cuda_hooked_pass_without_actions_equals_the_plain_pass
+== binary main-tiny_goldens_gemma
+== args --ignored --exact cuda::cuda_hooked_pass_without_actions_equals_the_plain_pass --nocapture --test-threads 1
+== start 2026-12-24T12:59:08-05:00 timeout 3600s load 0.93 0.37 0.14
+
+running 1 test
+test cuda::cuda_hooked_pass_without_actions_equals_the_plain_pass ... F32 matrix products use Tf32 inputs; golden bound Bound { absolute: 0.01, relative: 0.01 }
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 3.23s
+
+== end 2026-12-24T12:59:12-05:00 rc=0 secs=4 gpu_peak_mib=469

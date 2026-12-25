@@ -19,7 +19,7 @@ use std::path::Path;
 
 use burn::{
     module::Param,
-    nn::{LayerNorm, Linear},
+    nn::LayerNorm,
     tensor::{Tensor, TensorData, backend::Backend},
 };
 use thiserror::Error;
@@ -30,6 +30,7 @@ use crate::checkpoint::{
     ParameterInstallError, TensorSink, TransformRecord, build_load_plan, execute_local_load_plan,
     install_packed_parameter,
 };
+use crate::projection::Projection;
 
 use super::{GptNeoXConfig, GptNeoXForCausalLm, GptNeoXLayer};
 
@@ -587,7 +588,7 @@ fn install_norm_bias<B: Backend>(
 /// Requires an existing projection bias before installing its rank-one payload.
 fn install_bias<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     data: TensorData,
 ) -> Result<(), GptNeoXLoadError> {
     let bias = linear

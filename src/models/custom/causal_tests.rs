@@ -263,7 +263,7 @@ fn staged_states_reject_foreign_widths_sources_and_positions() {
 fn replaced_vocabulary_head_is_checked_at_projection() {
     let device = Default::default();
     let mut model = ModularCausalLm::<TestBackend>::init(causal_spec(), &device).unwrap();
-    model.lm_head = Some(LinearConfig::new(7, 32).init(&device));
+    model.lm_head = Some(LinearConfig::new(7, 32).init(&device).into());
     match model
         .forward(input(&device), &ForwardOptions::default())
         .unwrap_err()

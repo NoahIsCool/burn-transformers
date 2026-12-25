@@ -181,6 +181,26 @@ activations.
 `scripts/tests/test_gguf_import_record.py` checks it against the tests that it
 names and the text that quotes it. It promotes no checkpoint.
 
+The [CUDA record](cuda-l40s-20261224.json) holds the first recorded runs on
+NVIDIA GPUs: every CUDA suite and the real-checkpoint gates of `f05357cc` on an
+L40S, its F32 gates on a Tesla V100, and the diagnosis of four half-precision
+gates that fail on the L40S. The campaign directory holds the job scripts, one
+log per step, and the hand-written explanations (`narrative.json`);
+[`scripts/cuda/record.py`](../../scripts/cuda/record.py) reads every other
+figure from the logs and refuses a failure without an explanation. `snapshots/`
+holds the jobs that ran other commits with the same library code (single
+operations, Qwen3.5-0.8B, speed, random summation orders, accuracy),
+`diagnosis/` the measurements of one more such job, and `checks/` what was
+computed afterwards, with the scripts. `cluster_jobs` lists every job with its
+status and the reason of each failed step, and `not_run` what is missing. An
+audit before the record was committed added `cluster_jobs`, `checks/` and
+`snapshots/`, and it corrected the explanations of the first three findings, the
+notes on job accounting and on the digests of the weights, and one speed of
+llama.cpp. The names of the cluster's project, users, nodes and queue were then
+replaced by neutral ones; every value read from a log is unchanged.
+`scripts/tests/test_cuda_l40s_record.py` rebuilds the record and compares the
+tables in RELEASE_GATES.md with it. It promotes no checkpoint.
+
 ## Published and repository-only records
 
 The crates.io package carries only part of this directory, because the

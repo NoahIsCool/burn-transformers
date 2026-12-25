@@ -52,9 +52,7 @@
 
 use burn::{
     module::{Initializer, Module},
-    nn::{
-        Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig, LinearLayout,
-    },
+    nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, LinearConfig, LinearLayout},
     tensor::{DType, Int, Tensor, backend::Backend},
 };
 
@@ -69,6 +67,7 @@ use crate::{
     intervention::{Hooks, Layer, PointInfo, Stack},
     operations,
     position::{RotaryAngles, apply_rotary, rotary_angles},
+    projection::Projection,
 };
 
 mod experiment;
@@ -272,7 +271,7 @@ pub struct GptNeoXForCausalLm<B: Backend> {
     /// Affine normalization before the vocabulary head.
     pub final_layer_norm: LayerNorm<B>,
     /// Bias-free vocabulary projection.
-    pub embed_out: Linear<B>,
+    pub embed_out: Projection<B>,
     /// Original validated topology and shared numerical conventions for edited modules.
     #[module(skip)]
     pub(super) config: GptNeoXConfig,
@@ -781,7 +780,13 @@ impl<B: Backend> Expected<'_, B> {
     }
 
     /// Checks runtime `[input, output]` weights and optional `[output]` bias storage.
-    fn linear(&self, linear: &Linear<B>, input: usize, output: usize, label: Label) -> Result<()> {
+    fn linear(
+        &self,
+        linear: &Projection<B>,
+        input: usize,
+        output: usize,
+        label: Label,
+    ) -> Result<()> {
         self.tensor(&linear.weight.val(), [input, output], label)?;
         if let Some(bias) = &linear.bias {
             self.tensor(&bias.val(), [output], label)?;
@@ -800,7 +805,7 @@ fn normal_linear<B: Backend>(
     bias: bool,
     std: f64,
     device: &B::Device,
-) -> Linear<B> {
+) -> Projection<B> {
     let mut layer = operations::init_linear(
         &LinearConfig::new(input, output)
             .with_bias(bias)

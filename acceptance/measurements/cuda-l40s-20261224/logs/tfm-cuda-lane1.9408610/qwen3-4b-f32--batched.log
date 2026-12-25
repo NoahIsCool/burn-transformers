@@ -1,0 +1,19 @@
+== label qwen3-4b-f32--batched
+== binary main-llama_family_artifacts
+== args --ignored --exact cuda::cuda_batched_prefill_matches_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Qwen3-4B
+== env TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Qwen3-4B-531c80e2
+== env TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Qwen3-4B-531c80e2-f32-cpu-eager
+== env TRANSFORMERS_LLAMA_FAMILY_TOLERANCE=0.1
+== start 2026-12-24T13:06:11-05:00 timeout 5400s load 1.01 0.26 0.12
+
+running 1 test
+test cuda::cuda_batched_prefill_matches_the_reference ... F32 matrix products use Tf32 inputs; tolerance 1e-1
+batched row 0: max |Δ| = 3.0218124e-2
+batched row 1: max |Δ| = 8.493662e-3
+batched row 2: max |Δ| = 6.3916445e-3
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 27.23s
+
+== end 2026-12-24T13:06:39-05:00 rc=0 secs=28 gpu_peak_mib=15861

@@ -26,7 +26,7 @@
 
 use burn::{
     module::{Initializer, Module, Param},
-    nn::{Linear, LinearConfig, LinearLayout},
+    nn::{LinearConfig, LinearLayout},
     tensor::{Bool, DType, Tensor, backend::Backend, ops::AttentionModuleOptions},
 };
 
@@ -40,6 +40,7 @@ use crate::{
     Error, Result,
     normalization::{RmsNormRootMode, scale_free_rms_norm},
     operations,
+    projection::Projection,
 };
 
 /// Returns the DIFF Transformer depth schedule `0.8 - 0.6 * exp(-0.3 * layer)`.
@@ -187,13 +188,13 @@ impl DifferentialAttentionConfig {
 #[derive(Module, Debug)]
 pub struct DifferentialAttention<B: Backend> {
     /// Query projection to `query_heads * head_dim`.
-    pub q_proj: Linear<B>,
+    pub q_proj: Projection<B>,
     /// Native key-head projection.
-    pub k_proj: Linear<B>,
+    pub k_proj: Projection<B>,
     /// Native value-head projection.
-    pub v_proj: Linear<B>,
+    pub v_proj: Projection<B>,
     /// Output projection from `query_heads * head_dim`.
-    pub o_proj: Linear<B>,
+    pub o_proj: Projection<B>,
     /// First lambda query vector, `[head_dim]`.
     pub lambda_q1: Param<Tensor<B, 1>>,
     /// First lambda key vector, `[head_dim]`.

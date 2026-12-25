@@ -138,9 +138,8 @@ fn local_import_reorders_qkv_heads_and_preserves_projection_layout() {
 
     let input = Tensor::<TestBackend, 2>::from_floats([[0.0, 1.0, 0.0, 0.0]], &Default::default());
     assert_eq!(
-        attention
-            .q_proj
-            .forward(input)
+        crate::operations::linear(input, &attention.q_proj)
+            .unwrap()
             .into_data()
             .to_vec::<f32>()
             .unwrap(),

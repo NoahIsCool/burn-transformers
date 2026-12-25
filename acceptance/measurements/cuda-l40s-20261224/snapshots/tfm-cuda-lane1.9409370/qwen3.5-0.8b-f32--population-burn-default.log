@@ -1,0 +1,18 @@
+== label qwen3.5-0.8b-f32--population-burn-default
+== binary main-cuda_logits
+== args --ignored --exact dump_cuda_logits_of_a_token_file --nocapture --test-threads 1
+== env TRANSFORMERS_DUMP_DIR=/project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17
+== env TRANSFORMERS_DUMP_DTYPE=f32
+== env TRANSFORMERS_DUMP_TOKENS=/scratch/9409370.1.gpu/population-qwen3.5-0.8b-f32/tokens.json
+== env TRANSFORMERS_DUMP_OUT=/scratch/9409370.1.gpu/population-qwen3.5-0.8b-f32/burn-default
+== env TRANSFORMERS_DUMP_ATTENTION=default
+== env TRANSFORMERS_DUMP_PREFILL=8
+== start 2026-12-24T15:07:32-05:00 timeout 3600s load 1.05 1.23 1.29
+
+running 1 test
+test dump_cuda_logits_of_a_token_file ... dumped 64 rows, prefill 8, to /scratch/9409370.1.gpu/population-qwen3.5-0.8b-f32/burn-default
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 51.01s
+
+== end 2026-12-24T15:08:24-05:00 rc=0 secs=52 gpu_peak_mib=4117

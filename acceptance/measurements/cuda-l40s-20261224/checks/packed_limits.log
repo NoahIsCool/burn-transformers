@@ -1,0 +1,7 @@
+PACKED_FIRST_RUN {"products": 168, "repeated_by_a_correct_kernel": 168, "rejected": 26, "rejected_and_repeated_by_a_correct_kernel": 26}
+PACKED_LIMITS {"scheme": "Q4S", "activations": "F32", "first_limit": 0.002, "largest_relative_error": 0.0008436, "largest_share_of_a_derived_limit": 0.926}
+PACKED_LIMITS {"scheme": "Q4S", "activations": "F16", "first_limit": 0.002, "largest_relative_error": 0.001113, "largest_share_of_a_derived_limit": 0.898}
+PACKED_LIMITS {"scheme": "Q4S", "activations": "BF16", "first_limit": 0.01, "largest_relative_error": 0.008905, "largest_share_of_a_derived_limit": 0.971}
+PACKED_LIMITS {"scheme": "Q8S", "activations": "F32", "first_limit": 0.002, "largest_relative_error": 0.00268, "largest_share_of_a_derived_limit": 0.954}
+PACKED_LIMITS {"scheme": "Q8S", "activations": "F16", "first_limit": 0.002, "largest_relative_error": 0.002966, "largest_share_of_a_derived_limit": 0.949}
+PACKED_LIMITS {"scheme": "Q8S", "activations": "BF16", "first_limit": 0.01, "largest_relative_error": 0.02618, "largest_share_of_a_derived_limit": 0.982}

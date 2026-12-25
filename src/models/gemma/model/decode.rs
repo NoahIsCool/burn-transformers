@@ -19,8 +19,9 @@ use burn::tensor::backend::Backend;
 
 use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, ForwardOptions, Result,
-    architecture::DecodeState,
+    architecture::{DecodeState, HookedCausalLanguageModel},
     cache::{CacheConfig, TensorDecodeState},
+    intervention::Hooks,
     models::llama::{
         LlamaDecodeState,
         model::engine::{self, Phase},
@@ -133,15 +134,52 @@ impl<B: Backend> CausalLanguageModel<B> for GemmaForCausalLm<B> {
         state: &mut Self::State,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
-        let input = CausalLmInput {
-            token_ids: input.token_ids,
-            token_mask: input.token_mask,
-            position_ids: input.position_ids,
-        };
-        engine::forward_cached(self, input, &mut state.inner, options, Phase::Decode)
+        engine::forward_cached(self, input.into(), &mut state.inner, options, Phase::Decode)
+    }
+}
+
+impl<B: Backend> HookedCausalLanguageModel<B> for GemmaForCausalLm<B> {
+    /// Runs [`CausalLanguageModel::prefill`] as one hook pass.
+    fn prefill_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        engine::forward_cached_with_hooks(
+            self,
+            input,
+            &mut state.inner,
+            options,
+            Phase::Prefill,
+            hooks,
+        )
+    }
+
+    /// Runs [`CausalLanguageModel::decode`] as one hook pass.
+    fn decode_with_hooks(
+        &self,
+        input: DecodeInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        engine::forward_cached_with_hooks(
+            self,
+            input.into(),
+            &mut state.inner,
+            options,
+            Phase::Decode,
+            hooks,
+        )
     }
 }
 
 #[cfg(test)]
 #[path = "decode_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hooked_decode_tests.rs"]
+mod hooked_tests;

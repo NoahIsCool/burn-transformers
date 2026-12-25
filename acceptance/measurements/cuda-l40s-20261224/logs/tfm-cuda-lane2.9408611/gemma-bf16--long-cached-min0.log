@@ -1,0 +1,42 @@
+== label gemma-bf16--long-cached-min0
+== binary main-gemma_artifacts
+== args --ignored --exact cuda::cuda_long_context_cached_decode_wraps_the_rings --nocapture --test-threads 1
+== env TRANSFORMERS_GEMMA_DTYPE=bf16
+== env TRANSFORMERS_GEMMA_DIR=/project/transformers-validation/models/gemma-3-4b-it
+== env TRANSFORMERS_GEMMA_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38
+== env TRANSFORMERS_GEMMA_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-f32-cpu-eager
+== env TRANSFORMERS_GEMMA_LONG_REFERENCE_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long
+== env TRANSFORMERS_GEMMA_LONG_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-f32-cpu-eager
+== env TRANSFORMERS_GEMMA_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-bf16-mps-sdpa-7a50e44
+== env TRANSFORMERS_GEMMA_LONG_OFFICIAL_DIRS=/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-eager-7a50e44:/project/transformers-validation/references/T9/gemma-3-4b-it-093f9f38-long-bf16-mps-sdpa-7a50e44
+== env TRANSFORMERS_GEMMA_MIN_GREEDY=0
+== start 2026-12-24T13:10:22-05:00 timeout 5400s load 2.10 1.32 0.61
+
+running 1 test
+test cuda::cuda_long_context_cached_decode_wraps_the_rings ... BF16 bounds of prompt 0: max 1.5275605201721191e1, mean 8.601647198456078e-2 (1.5 and 1.3 times the official envelope 1.0183736801147461e1, 6.61665169112006e-2)
+BF16 bounds of decode rows: max 8.604469299316406e-1, mean 6.04370647072127e-2 (1.5 and 1.3 times the official envelope 5.736312866210938e-1, 4.6490049774778996e-2)
+F32 matrix products use Tf32 inputs; the BF16 run is judged by the official envelope, greedy steps at 1.5275605e1
+load: 439 vision-tower tensors intentionally ignored
+cached: capacity 1245, 29 layers in 1024-slot rings
+cached chunk 0..1000 at position 999: max |Δ| = 5.378265380859375e-1 to the reference (bound 1.5275605201721191e1)
+cached chunk 0..1000 at position 999: max |Δ| = 5.3125e-1 to the stateless pass (provisional tolerance 5e-1)
+
+thread 'cuda::cuda_long_context_cached_decode_wraps_the_rings' (2798994) panicked at tests/support/half_precision_calibration.rs:2323:9:
+cached chunk 0..1000 at position 999: max |Δ| = 5.3125e-1 to the stateless pass exceeds the provisional BF16 self-consistency tolerance 5e-1
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: <gemma_artifacts::half_precision_calibration::HalfPrecisionGate>::check_consistency
+   3: gemma_artifacts::check_long_context_cached::<burn_cubecl::backend::CubeBackend<cubecl_cuda::runtime::CudaRuntime, f32, i32, u8>>
+   4: <gemma_artifacts::cuda::cuda_long_context_cached_decode_wraps_the_rings::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+FAILED
+
+failures:
+
+failures:
+    cuda::cuda_long_context_cached_decode_wraps_the_rings
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 42 filtered out; finished in 22.53s
+
+== end 2026-12-24T13:10:44-05:00 rc=101 secs=22 gpu_peak_mib=8949

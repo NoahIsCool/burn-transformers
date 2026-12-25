@@ -1,0 +1,14 @@
+== label packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight
+== binary tracing-packed_cuda_kernels
+== args --ignored --exact packed_cuda_projections_match_the_dequantized_weight --nocapture --test-threads 1
+== start 2026-12-24T14:23:30-05:00 timeout 3600s load 0.74 0.24 0.16
+
+running 1 test
+test packed_cuda_projections_match_the_dequantized_weight ... F32 matrix products on this device: Tf32
+Q4S: every shape, dtype and row count is right; largest relative error 8.399e-3, largest share of a limit 0.971
+Q8S: every shape, dtype and row count is right; largest relative error 2.618e-2, largest share of a limit 0.982
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 21.35s
+
+== end 2026-12-24T14:23:51-05:00 rc=0 secs=21 gpu_peak_mib=691

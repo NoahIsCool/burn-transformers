@@ -19,7 +19,6 @@ use std::path::Path;
 
 use burn::{
     module::Param,
-    nn::Linear,
     tensor::{Tensor, TensorData, backend::Backend},
 };
 use thiserror::Error;
@@ -30,6 +29,7 @@ use crate::{
         ParameterInstallError, TensorSink, execute_local_load_plan, install_packed_parameter,
     },
     normalization::RmsNorm,
+    projection::Projection,
 };
 
 use super::{
@@ -411,7 +411,7 @@ fn install_feed_forward_tensor<B: Backend>(
 /// Installs the checkpoint-facing weight of one Burn linear layer.
 fn install_linear_weight<B: Backend>(
     target: &str,
-    linear: &mut Linear<B>,
+    linear: &mut Projection<B>,
     data: TensorData,
 ) -> Result<(), T5LoadError> {
     install(target, &mut linear.weight, data)

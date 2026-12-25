@@ -107,6 +107,55 @@ pub struct DecodeInput<B: Backend> {
     pub token_mask: Option<TokenMask<B>>,
 }
 
+impl<B: Backend> CausalLmInput<B> {
+    /// Wraps `[batch, sequence]` tokens without padding, numbered consecutively.
+    #[must_use]
+    pub fn new(token_ids: Tensor<B, 2, Int>) -> Self {
+        Self {
+            token_ids,
+            token_mask: None,
+            position_ids: None,
+        }
+    }
+
+    /// Marks which tokens are valid; the others are padding.
+    #[must_use]
+    pub fn with_mask(mut self, token_mask: TokenMask<B>) -> Self {
+        self.token_mask = Some(token_mask);
+        self
+    }
+}
+
+impl<B: Backend> DecodeInput<B> {
+    /// Wraps `[batch, step]` tokens without padding that continue every row's positions.
+    #[must_use]
+    pub fn new(token_ids: Tensor<B, 2, Int>) -> Self {
+        Self {
+            token_ids,
+            position_ids: None,
+            token_mask: None,
+        }
+    }
+
+    /// Marks which tokens are valid; a row without a valid token keeps its cache unchanged.
+    #[must_use]
+    pub fn with_mask(mut self, token_mask: TokenMask<B>) -> Self {
+        self.token_mask = Some(token_mask);
+        self
+    }
+}
+
+impl<B: Backend> From<DecodeInput<B>> for CausalLmInput<B> {
+    /// Keeps the tensors: a continuation differs from a prompt only in what state it extends.
+    fn from(input: DecodeInput<B>) -> Self {
+        Self {
+            token_ids: input.token_ids,
+            token_mask: input.token_mask,
+            position_ids: input.position_ids,
+        }
+    }
+}
+
 /// Selects which sequence positions are projected to vocabulary logits.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,6 +180,8 @@ pub struct ForwardOptions {
     /// Whether to return the embedding output and every layer hidden state.
     pub hidden_states: bool,
     /// Whether to return materialized attention probability tensors.
+    ///
+    /// A family that cannot provide them reports [`Error::BackendCapability`].
     pub attentions: bool,
     /// Whether to return pre-top-k router logits for MoE layers.
     pub router_logits: bool,
@@ -158,7 +209,11 @@ pub struct CausalLmOutput<B: Backend> {
     pub final_hidden_state: Option<Tensor<B, 3>>,
     /// Embedding and per-layer hidden states when requested.
     pub hidden_states: Vec<Tensor<B, 3>>,
-    /// Per-attention-layer probabilities when requested.
+    /// Per-attention-layer probabilities `[batch, head, query, key]` when requested.
+    ///
+    /// Queries are the columns of this pass. Keys are the same columns in a
+    /// stateless pass, and in a cached one the cache positions of each row, up to
+    /// the longest row; what a query cannot attend to reads zero.
     pub attentions: Vec<Tensor<B, 4>>,
     /// Per-MoE-layer router data when requested.
     pub routers: Vec<RouterDiagnostics<B>>,

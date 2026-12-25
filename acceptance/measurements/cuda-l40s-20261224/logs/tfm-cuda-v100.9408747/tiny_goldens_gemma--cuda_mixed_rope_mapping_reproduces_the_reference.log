@@ -1,0 +1,12 @@
+== label tiny_goldens_gemma--cuda_mixed_rope_mapping_reproduces_the_reference
+== binary main-tiny_goldens_gemma
+== args --ignored --exact cuda::cuda_mixed_rope_mapping_reproduces_the_reference --nocapture --test-threads 1
+== start 2026-12-24T13:38:23-05:00 timeout 3600s load 0.86 0.62 0.49
+
+running 1 test
+test cuda::cuda_mixed_rope_mapping_reproduces_the_reference ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.17s
+
+== end 2026-12-24T13:38:29-05:00 rc=0 secs=6 gpu_peak_mib=346

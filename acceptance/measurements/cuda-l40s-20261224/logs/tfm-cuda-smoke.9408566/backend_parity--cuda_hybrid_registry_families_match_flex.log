@@ -1,0 +1,17 @@
+== label backend_parity--cuda_hybrid_registry_families_match_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_hybrid_registry_families_match_flex --nocapture --test-threads 1
+== start 2026-12-24T12:57:36-05:00 timeout 3600s load 0.51 0.14 0.04
+
+running 1 test
+test cuda::cuda_hybrid_registry_families_match_flex ... CUDA F32 matrix products use Tf32 inputs; bound Bound { absolute: 0.01, relative: 0.01 }
+Qwen3.5: stateless 3.31e-4, unpadded 6.92e-4, cached 3.28e-4, cached vs stateless 0.00e0 (largest relative 6.92e-4, logit scale 0.83)
+Qwen3-MoE: stateless 3.63e-4, unpadded 3.79e-4, cached 3.63e-4, cached vs stateless 0.00e0 (largest relative 3.79e-4, logit scale 0.87)
+DeepSeek-V2: stateless 3.32e-4, unpadded 3.48e-4, cached 2.74e-4, cached vs stateless 1.31e-4 (largest relative 3.48e-4, logit scale 0.77)
+Muse Glimmer: stateless 1.05e-3, unpadded 1.17e-3, cached 1.05e-3, cached vs stateless 0.00e0 (largest relative 1.17e-3, logit scale 0.19)
+Nemotron-H: stateless 4.30e-4, unpadded 4.22e-4, cached 3.56e-4, cached vs stateless 0.00e0 (largest relative 4.30e-4, logit scale 0.81)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 18.92s
+
+== end 2026-12-24T12:57:56-05:00 rc=0 secs=20 gpu_peak_mib=471

@@ -917,7 +917,12 @@ fn empty_and_capture_only_hooks_preserve_imported_parameter_gradients() {
 #[cfg(feature = "autodiff")]
 #[test]
 fn imported_and_inserted_parameters_keep_optimizer_visible_gradients() {
-    use burn::{backend::Autodiff, module::Module, nn::LinearConfig, optim::GradientsParams};
+    use burn::{
+        backend::Autodiff,
+        module::Module,
+        nn::{Linear, LinearConfig},
+        optim::GradientsParams,
+    };
     /// Reverse-mode F32 backend for optimizer-visible parameter-gradient checks.
     type Ad = Autodiff<B>;
     /// Composite trainable module registering the imported GPT-2 backbone and inserted adapter.

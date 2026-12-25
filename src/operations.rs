@@ -4,14 +4,15 @@
 //! primitive from a quantized tensor before dispatch. In contrast, tensor
 //! matrix multiplication retains [`burn::tensor::TensorPrimitive::QFloat`] and
 //! lets CubeCL consume packed values and scales inside its matmul kernel. This
-//! module supplies the narrow projection boundary needed by transformer layers
-//! while continuing to store parameters in Burn's ordinary [`burn::nn::Linear`]
-//! modules.
+//! module supplies the narrow projection boundary needed by transformer layers,
+//! whose parameters live in this crate's [`Projection`] or in Burn's ordinary
+//! [`burn::nn::Linear`].
 //!
 //! For an input with shape `[..., I]`, weight `[I, O]`, and optional bias `[O]`,
 //! [`linear`] evaluates `reshape(x, [-1, I]) @ W + b` and restores
 //! `[..., O]`. Flattening only the activation's leading axes leaves packed
-//! weight block boundaries and packing dimensions unchanged.
+//! weight block boundaries and packing dimensions unchanged. Low-rank adapters
+//! attached to a [`Projection`] add their own terms to that result.
 //!
 //! [`matmul_transposed`] evaluates the same rank-2 product against the transpose
 //! of a row-major `[output, input]` matrix, the readout `h · Eᵀ` of a tied
@@ -113,11 +114,14 @@ use core::ops::Range;
 
 use burn::{
     module::Param,
-    nn::{Linear, LinearConfig, LinearLayout},
+    nn::{LinearConfig, LinearLayout},
     tensor::{DType, Tensor, backend::Backend, module::conv1d, ops::ConvOptions},
 };
 
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    projection::{Projection, ProjectionRef},
+};
 
 /// Initializes a lazy projection whose stored weight is an autodiff leaf.
 ///
@@ -151,8 +155,8 @@ use crate::{Error, Result};
 /// already stores loaded weights contiguously on the same backends). A record
 /// loaded through a Burn recorder therefore keeps the strided `[in, out]` view
 /// of its row-major `[out, in]` payload, exactly as a plain Burn module would.
-pub(crate) fn init_linear<B: Backend>(config: &LinearConfig, device: &B::Device) -> Linear<B> {
-    let mut projection = config.init::<B>(device);
+pub(crate) fn init_linear<B: Backend>(config: &LinearConfig, device: &B::Device) -> Projection<B> {
+    let mut projection = Projection::from(config.init::<B>(device));
     if !matches!(config.layout, LinearLayout::Col) {
         return projection;
     }
@@ -493,7 +497,12 @@ pub(crate) fn depthwise_conv1d<B: Backend>(
     output.reshape([batch, channels, 1])
 }
 
-/// Applies a Burn linear module without dequantizing a packed weight up front.
+/// Applies a projection without dequantizing a packed weight up front.
+///
+/// Accepts a [`Projection`] or Burn's [`burn::nn::Linear`] by reference. Every
+/// active adapter of a [`Projection`] adds `((x D) · s) U` to `x W + b`, in
+/// attachment order and in the activation dtype; without one, the matrix product
+/// and the bias are the only tensor arithmetic.
 ///
 /// Full-precision weights take the ordinary backend matmul path. A `QFloat`
 /// weight reaches the backend's quantized matmul dispatch, which CubeCL can
@@ -518,7 +527,9 @@ pub(crate) fn depthwise_conv1d<B: Backend>(
 /// packed weights under autodiff, mismatched float dtypes, 2-bit packed weights
 /// on CubeCL backends, and (on Metal builds with CubeCL autotuning compiled in)
 /// any packed weight; and [`Error::Configuration`] when the operands live on
-/// different devices.
+/// different devices. An active adapter that has a non-finite scale, does not fit
+/// the weight, or differs from the activations in dtype or device is reported in
+/// the same way, by adapter name.
 ///
 /// Packed weights are inference-only in Burn 0.21: its autodiff backend cannot
 /// differentiate even the activation input of a frozen packed projection. This
@@ -526,10 +537,11 @@ pub(crate) fn depthwise_conv1d<B: Backend>(
 /// before a quantized checkpoint weight, explicitly dequantize that weight on
 /// the inner backend, lift the floating tensor into autodiff, and freeze it.
 /// That workflow uses floating storage and computation during training.
-pub fn linear<B: Backend, const D: usize>(
+pub fn linear<'a, B: Backend, const D: usize>(
     input: Tensor<B, D>,
-    projection: &Linear<B>,
+    projection: impl Into<ProjectionRef<'a, B>>,
 ) -> Result<Tensor<B, D>> {
+    let projection = projection.into();
     if D == 0 {
         return Err(Error::shape(
             "linear.input",
@@ -625,6 +637,8 @@ pub fn linear<B: Backend, const D: usize>(
     output_shape[D - 1] = weight_output;
 
     let flattened = input.reshape([rows, input_width]);
+    projection.validate_adapters(&flattened, weight_output)?;
+    let adapter_input = projection.is_adapted().then(|| flattened.clone());
     let single_rows = packed_rows_need_single_row_products(
         weight.dtype(),
         flattened.dtype(),
@@ -638,6 +652,9 @@ pub fn linear<B: Backend, const D: usize>(
     };
     if let Some(bias) = &projection.bias {
         output = output + bias.val().unsqueeze();
+    }
+    if let Some(adapter_input) = adapter_input {
+        output = projection.add_adapters(output, adapter_input);
     }
     Ok(output.reshape(output_shape))
 }

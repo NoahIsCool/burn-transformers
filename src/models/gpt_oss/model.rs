@@ -53,7 +53,7 @@
 
 use burn::{
     module::Module,
-    nn::{Embedding, EmbeddingConfig, Linear, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{DType, Int, Tensor, activation::softmax, backend::Backend},
 };
 
@@ -72,6 +72,7 @@ use crate::{
     normalization::RmsNorm,
     operations,
     position::{RotaryAngles, RotaryFrequencies, apply_rotary, rotary_angles_from_frequencies},
+    projection::Projection,
 };
 
 use super::architecture::GptOssArchitecture;
@@ -132,7 +133,7 @@ pub(super) trait LayerKeys<B: Backend> {
 #[derive(Module, Debug)]
 pub struct GptOssSparseMlp<B: Backend> {
     /// Router projection `[E, d]` (column layout) with bias `[E]`.
-    pub router: Linear<B>,
+    pub router: Projection<B>,
     /// Routed experts in expert-ID order.
     pub experts: Vec<GatedFeedForward<B>>,
     /// Top-k-then-softmax routing policy.
@@ -475,7 +476,7 @@ pub struct GptOssForCausalLm<B: Backend> {
     /// Embedding, blocks, and final norm.
     pub model: GptOssModel<B>,
     /// Independent vocabulary projection `[V, d]`; `None` when tied to the embedding.
-    pub lm_head: Option<Linear<B>>,
+    pub lm_head: Option<Projection<B>>,
 }
 
 impl<B: Backend> GptOssForCausalLm<B> {

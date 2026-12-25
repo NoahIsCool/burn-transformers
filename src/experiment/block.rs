@@ -31,6 +31,7 @@ use crate::{
     intervention::{Hooks, Layer},
     models::custom::NormLayout,
     operations,
+    projection::Projection,
 };
 
 use super::{ExecutionContext, HiddenTransform};
@@ -192,11 +193,11 @@ impl<B: Backend, M: HiddenTransform<B> + ModuleDisplay, F: HiddenTransform<B> + 
 #[derive(Module, Debug)]
 pub struct WidthAdapter<B: Backend, T: Module<B>> {
     /// Projection into the wrapped module's channel width, absent when widths match.
-    pub input_projection: Option<Linear<B>>,
+    pub input_projection: Option<Projection<B>>,
     /// Ordinary module that computes at `inner_size` channels.
     pub transform: T,
     /// Projection into the next stage's channel width, absent when widths match.
-    pub output_projection: Option<Linear<B>>,
+    pub output_projection: Option<Projection<B>>,
     /// Accepted residual width.
     #[module(skip)]
     pub input_size: usize,
@@ -367,6 +368,19 @@ impl<B: Backend> HiddenTransform<B> for Linear<B> {
     }
 }
 
+impl<B: Backend> HiddenTransform<B> for Projection<B> {
+    /// Applies a tokenwise affine projection, including any attached adapters.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        _context: &ExecutionContext<B>,
+        _layer: Layer,
+        _hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        operations::linear(hidden, self)
+    }
+}
+
 impl<B: Backend> HiddenTransform<B> for crate::feed_forward::DenseFeedForward<B> {
     /// Exposes dense MLP values immediately before and after its configured nonlinearity.
     fn activation_points(&self, layer: Layer) -> Vec<crate::intervention::PointInfo> {
@@ -423,9 +437,9 @@ impl<B: Backend> HiddenTransform<B> for crate::feed_forward::GatedFeedForward<B>
 }
 
 impl<B: Backend> HiddenTransform<B> for crate::attention::GroupedQueryAttention<B> {
-    /// Advertises score/pattern points only when eager attention can materialize their tensor graph.
+    /// Lists every self-attention point, in emission order; every precision mode supports them.
     fn activation_points(&self, layer: Layer) -> Vec<crate::intervention::PointInfo> {
-        self_attention_points(self, layer)
+        self.activation_points(layer.self_attention())
     }
 
     /// Projects position-free (NoPE) self-attention under the layer policy and padding.
@@ -444,27 +458,6 @@ impl<B: Backend> HiddenTransform<B> for crate::attention::GroupedQueryAttention<
         let plan = SelfAttentionPlan::resolve(self, &hidden, context, layer)?;
         let projection = self.project_self(hidden)?;
         plan.attend(self, projection, layer, hooks)
-    }
-}
-
-/// Lists the attention points a grouped-query module can expose at `layer`.
-///
-/// Score and pattern planes exist only in the eager FP32-softmax graph; fused
-/// backend kernels never materialize them.
-pub(super) fn self_attention_points<B: Backend>(
-    attention: &crate::attention::GroupedQueryAttention<B>,
-    layer: Layer,
-) -> Vec<crate::intervention::PointInfo> {
-    let points = layer.self_attention();
-    if attention.precision_mode == crate::attention::AttentionPrecisionMode::EagerFp32Softmax {
-        points.all()
-    } else {
-        vec![
-            points.query().info(),
-            points.key().info(),
-            points.value().info(),
-            points.head_context().info(),
-        ]
     }
 }
 

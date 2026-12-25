@@ -1,0 +1,14 @@
+== label backend_parity--cuda_modular_seq2seq_matches_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_modular_seq2seq_matches_flex --nocapture --test-threads 1
+== start 2026-12-24T12:58:23-05:00 timeout 3600s load 0.72 0.24 0.09
+
+running 1 test
+test cuda::cuda_modular_seq2seq_matches_flex ... CUDA F32 matrix products use Tf32 inputs; bound Bound { absolute: 0.01, relative: 0.01 }
+modular seq2seq (BackendDefault): stateless 7.86e-4, unpadded 3.42e-4, cached 3.42e-4, cached vs stateless 0.00e0 (largest relative 3.42e-4, logit scale 2.41)
+modular seq2seq (EagerFp32Softmax): stateless 7.86e-4, unpadded 3.42e-4, cached 3.42e-4, cached vs stateless 0.00e0 (largest relative 3.42e-4, logit scale 2.41)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 7.31s
+
+== end 2026-12-24T12:58:32-05:00 rc=0 secs=9 gpu_peak_mib=469

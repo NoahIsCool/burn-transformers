@@ -257,7 +257,7 @@ fn init_allocates_every_projection_from_the_validated_widths() {
         assert_eq!(widths.query_width, query_heads * 2);
         assert_eq!(widths.key_value_width, key_value_heads * 2);
         let layer = config.init::<TestBackend>(&device).unwrap();
-        let dims = |linear: &Linear<TestBackend>| linear.weight.val().dims();
+        let dims = |linear: &Projection<TestBackend>| linear.weight.val().dims();
         assert_eq!(dims(&layer.q_proj), [8, widths.query_width]);
         assert_eq!(dims(&layer.k_proj), [8, widths.key_value_width]);
         assert_eq!(dims(&layer.v_proj), [8, widths.key_value_width]);

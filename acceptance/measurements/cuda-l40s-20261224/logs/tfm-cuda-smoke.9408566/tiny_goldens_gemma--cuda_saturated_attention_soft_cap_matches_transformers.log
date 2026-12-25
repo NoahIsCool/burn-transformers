@@ -1,0 +1,16 @@
+== label tiny_goldens_gemma--cuda_saturated_attention_soft_cap_matches_transformers
+== binary main-tiny_goldens_gemma
+== args --ignored --exact cuda::cuda_saturated_attention_soft_cap_matches_transformers --nocapture --test-threads 1
+== start 2026-12-24T12:59:18-05:00 timeout 3600s load 0.94 0.39 0.15
+
+running 1 test
+test cuda::cuda_saturated_attention_soft_cap_matches_transformers ... F32 matrix products use Tf32 inputs; golden bound Bound { absolute: 0.01, relative: 0.01 }
+fused row 0: max |Δ| = 1.3817213e-3; cap 50 vs 0.25 = 3.1966314e-2
+fused row 1: max |Δ| = 1.0530353e-3; cap 50 vs 0.25 = 1.7630972e-2
+eager row 0: max |Δ| = 1.3817213e-3; cap 50 vs 0.25 = 3.1966314e-2
+eager row 1: max |Δ| = 1.0530353e-3; cap 50 vs 0.25 = 1.7630972e-2
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 2.93s
+
+== end 2026-12-24T12:59:21-05:00 rc=0 secs=3 gpu_peak_mib=469
