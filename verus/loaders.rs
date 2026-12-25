@@ -42,11 +42,14 @@
 //!   (`single_token`: none for an empty list, the token for one, an error
 //!   for two or more).
 //!
-//! See `verus/README.md` for the method, toolchain, and command. String
-//! parsing of tensor names, `format!`-built inventories, Burn tensor
-//! construction, dtype sizes, and parameter installation stay in the
-//! unverified wrappers and are covered by each family's checkpoint and load
-//! tests.
+//! Which tensors the DeepSeek-V2, Muse-Glimmer, Qwen3.5, and T5 contracts list,
+//! and in which order, is verified beside each family's schedule, in
+//! `verus/{deepseek_muse,qwen,t5_gpt}.rs`.
+//!
+//! See `verus/README.md` for the method, toolchain, and command. Tensor names
+//! and their parsing, Burn tensor construction, dtype sizes, and parameter
+//! installation stay in the unverified wrappers and are covered by each
+//! family's checkpoint and load tests.
 
 #![allow(unused)]
 // Loop invariants are attributes on `while` statements, which Verus parses as

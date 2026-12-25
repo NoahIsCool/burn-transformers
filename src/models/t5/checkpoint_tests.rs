@@ -130,6 +130,72 @@ fn dense_and_gated_variants_have_exact_historical_keys() {
     }
 }
 
+/// One block per stack lists every parameter name, in order, with its layout policy.
+///
+/// The widths are pairwise distinct, so a swapped name or axis would show.
+#[test]
+fn contract_names_every_parameter_of_both_stacks_in_order() {
+    use super::super::T5FeedForwardProjection::{GatedGelu, Relu};
+
+    /// Heads times head width.
+    const ATTENTION: u64 = 10;
+    for (projection, inputs) in [(GatedGelu, vec!["wi_0", "wi_1"]), (Relu, vec!["wi"])] {
+        let config = T5Config {
+            num_layers: 1,
+            d_kv: 5,
+            ..tiny(projection, false)
+        };
+        let contract = config.checkpoint_contract().unwrap();
+        let mut tensors = Vec::new();
+        let mut mappings = MappingPlan::new();
+        let mut add = |name: String, shape: Vec<u64>, linear: bool| {
+            if linear {
+                mappings.transpose_2d(&name, &name);
+            } else {
+                mappings.map(&name, &name);
+            }
+            tensors.push(ExpectedTensor::new(name, shape));
+        };
+        add("shared.weight".to_owned(), vec![11, 4], false);
+        for (stack, attentions, feed_forward) in [
+            ("encoder", vec!["layer.0.SelfAttention"], "layer.1"),
+            (
+                "decoder",
+                vec!["layer.0.SelfAttention", "layer.1.EncDecAttention"],
+                "layer.2",
+            ),
+        ] {
+            let block = format!("{stack}.block.0");
+            for (sublayer, attention) in attentions.into_iter().enumerate() {
+                for projection in ["q", "k", "v"] {
+                    let name = format!("{block}.{attention}.{projection}.weight");
+                    add(name, vec![4, ATTENTION], true);
+                }
+                let name = format!("{block}.{attention}.o.weight");
+                add(name, vec![ATTENTION, 4], true);
+                if sublayer == 0 {
+                    let name = format!("{block}.{attention}.relative_attention_bias.weight");
+                    add(name, vec![8, 2], false);
+                }
+                let name = format!("{block}.layer.{sublayer}.layer_norm.weight");
+                add(name, vec![4], false);
+            }
+            for input in &inputs {
+                let name = format!("{block}.{feed_forward}.DenseReluDense.{input}.weight");
+                add(name, vec![4, 6], true);
+            }
+            let name = format!("{block}.{feed_forward}.DenseReluDense.wo.weight");
+            add(name, vec![6, 4], true);
+            let name = format!("{block}.{feed_forward}.layer_norm.weight");
+            add(name, vec![4], false);
+            add(format!("{stack}.final_layer_norm.weight"), vec![4], false);
+        }
+        add("lm_head.weight".to_owned(), vec![4, 11], true);
+        assert_eq!(contract.expected_tensors(), tensors);
+        assert_eq!(contract.mappings(), &mappings);
+    }
+}
+
 /// Only the first block of each stack owns a relative-attention bias table.
 #[test]
 fn relative_bias_is_owned_only_by_each_stack_block_zero() {

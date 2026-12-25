@@ -1252,6 +1252,41 @@ fn cycle_preflight_reports_each_fault() {
     );
 }
 
+/// A lead token outside the vocabulary and a misshapen hidden state are reported
+/// exactly, the lead token first, before any cache changes.
+#[test]
+fn cycle_preflight_names_the_lead_token_and_the_hidden_shape() {
+    let device = Default::default();
+    let model = zero_model(&device);
+    let (mut state, hidden) = aligned_state(&model, &device);
+    let mut decoder = Qwen3_5SpeculativeDecoder::new(
+        Qwen3_5SpeculativeConfig::default(),
+        model.config().vocab_size,
+        &device,
+    )
+    .unwrap();
+    let narrow = hidden.narrow(2, 0, 7);
+    for (lead, tensor, expected, actual) in [
+        (8, "qwen.mtp.lead_token", "a token in 0..8", "8"),
+        (
+            7,
+            "qwen.mtp.target_hidden_before_lead",
+            "[1, 1, 8]",
+            "[1, 1, 7]",
+        ),
+    ] {
+        let error = decoder
+            .speculate(&model, lead, narrow.clone(), &[2, 3], 2, &mut state)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            Error::shape(tensor, expected, actual).to_string()
+        );
+    }
+    assert_eq!(state.tensor_state().lengths(), &[2]);
+    assert_eq!(state.tensor_state().mtp_lengths(), Some([1].as_slice()));
+}
+
 /// Selected-token readback rejects negative IDs and a row that did not yield exactly one token.
 #[test]
 fn token_readback_rejects_negative_ids_and_wrong_counts() {

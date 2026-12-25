@@ -5,7 +5,8 @@
 //! Layer `i` of a DeepSeek-V2 checkpoint owns routed experts exactly when
 //! `moe_layer_freq != 0`, `i >= first_k_dense_replace`, and
 //! `i mod moe_layer_freq = 0` ([`sparse_layer`]); configuration validation
-//! requires that some layer qualifies ([`any_sparse_layer`]).
+//! requires that some layer qualifies ([`any_sparse_layer`]), and the size of
+//! the checkpoint contract depends on how many do ([`sparse_layer_count`]).
 //!
 //! # Group-limited routing
 //!
@@ -33,6 +34,18 @@ verus! {
 /// Layer `index` owns routed experts.
 pub open spec fn sparse_spec(index: int, first_dense: int, frequency: int) -> bool {
     frequency != 0 && index >= first_dense && index % frequency == 0
+}
+
+/// Number of the first `layers` layers that own routed experts.
+pub open spec fn sparse_count(layers: int, first_dense: int, frequency: int) -> int
+    decreases layers,
+{
+    if layers <= 0 {
+        0
+    } else {
+        sparse_count(layers - 1, first_dense, frequency)
+            + if sparse_spec(layers - 1, first_dense, frequency) { 1int } else { 0int }
+    }
 }
 
 } // verus!
@@ -77,6 +90,35 @@ pub(crate) fn any_sparse_layer(layers: usize, first_dense: usize, frequency: usi
         index += 1;
     }
     false
+}
+
+/// Returns how many of the first `layers` layers own routed experts.
+///
+/// Proved: exactly the number of layers `i < layers` that satisfy
+/// [`sparse_layer`], hence at most `layers`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(count =>
+    ensures
+        count == sparse_count(layers as int, first_dense as int, frequency as int),
+        count <= layers,
+))]
+pub(crate) fn sparse_layer_count(layers: usize, first_dense: usize, frequency: usize) -> usize {
+    let mut count: usize = 0;
+    let mut index: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            index <= layers,
+            count <= index,
+            count == sparse_count(index as int, first_dense as int, frequency as int),
+        decreases layers - index,
+    ))]
+    while index < layers {
+        if sparse_layer(index, first_dense, frequency) {
+            count += 1;
+        }
+        index += 1;
+    }
+    count
 }
 
 /// Returns the experts eligible under group-limited routing, `(experts / groups) * top_groups`.

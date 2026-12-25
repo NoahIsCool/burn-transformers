@@ -43,6 +43,10 @@ use super::{
     Qwen3_5TextConfig, Qwen3_5TextModel,
 };
 use crate::models::config::{ModelConfig, local::read_local_config};
+use sources::first_unusable_source;
+
+/// Verified choice of the checkpoint layers that edited blocks reuse.
+mod sources;
 
 // Consumer-editable topology, independent of checkpoint parameter ownership.
 
@@ -432,13 +436,16 @@ impl Qwen3_5BackboneRecipe {
                 "at least one block is required",
             ));
         }
-        let mut seen = BTreeSet::new();
+        // Verified: the first block whose source is missing or already taken.
+        let unusable = if pretrained {
+            let sources: Vec<_> = self.layers.iter().map(|layer| layer.source_layer).collect();
+            first_unusable_source(&sources, self.source_config.num_hidden_layers)
+        } else {
+            None
+        };
         let mut configurations = Vec::with_capacity(self.layers.len());
         for (index, layer) in self.layers.iter().enumerate() {
-            if pretrained
-                && let Some(source) = layer.source_layer
-                && (source >= self.source_config.num_hidden_layers || !seen.insert(source))
-            {
+            if unusable == Some(index) {
                 return Err(Error::configuration(
                     format!("qwen.recipe.layers.{index}.source_layer"),
                     "source index must be in range and selected only once; None selects new initialization",

@@ -65,6 +65,16 @@ fn block_helpers_match_their_definitions() {
     assert_eq!(clamp_limits(&[], 4), Vec::<usize>::new());
 }
 
+/// Slot-ordered reads clamp the block's limits; ring-ordered reads keep every key.
+#[test]
+fn read_limits_depend_on_the_key_order() {
+    assert_eq!(read_limits(&[1, 3, 9], 4, true), [1, 3, 4]);
+    assert_eq!(read_limits(&[1, 3, 9], 4, false), [4, 4, 4]);
+    assert_eq!(read_limits(&[], 4, true), Vec::<usize>::new());
+    assert_eq!(read_limits(&[], 4, false), Vec::<usize>::new());
+    assert_eq!(read_limits(&[2, 2], 2, true), [2, 2]);
+}
+
 /// Rotary contexts take the first active row, raised to one, and per-row fallbacks.
 #[test]
 fn rotary_contexts_follow_the_first_active_row() {
@@ -150,6 +160,31 @@ proptest! {
             }
         }
         prop_assert!(maps.gather.iter().all(|&column| column < sequence));
+    }
+
+    /// Every key that a query needs and that the read returned stays below
+    /// its limit, in either key order.
+    #[test]
+    fn read_limits_keep_every_needed_key(
+        rows in proptest::collection::vec((0usize..20, 0usize..6), 1..5),
+        keys in 1usize..30,
+        positional in any::<bool>(),
+    ) {
+        let baselines = rows.iter().map(|&(length, _)| length).collect::<Vec<_>>();
+        let counts = rows.iter().map(|&(_, count)| count).collect::<Vec<_>>();
+        let (block, extent) = batch_extents(&baselines, &counts).unwrap();
+        prop_assume!(block > 0);
+        let limits = key_limits(&baselines, &counts, block, extent);
+        let read = read_limits(&limits, keys, positional);
+        prop_assert_eq!(read.len(), block);
+        for (query, &limit) in read.iter().enumerate() {
+            prop_assert!((1..=keys).contains(&limit));
+            for (&baseline, &count) in baselines.iter().zip(&counts) {
+                if count > query {
+                    prop_assert!((baseline + query + 1).min(keys) <= limit);
+                }
+            }
+        }
     }
 
     /// Block helpers equal the iterator definitions they replaced.
