@@ -38,13 +38,17 @@
 //!
 //! # Verified integer rules
 //!
-//! The integer decisions live in the dependency-free `rules` module and are
-//! checked with Verus (`verus/attention.rs`): the scalar oracle
-//! [`AttentionConnectivity::excludes`] equals the table above, the local rule
-//! excludes exactly the absolute rule's links on every pair of local
-//! positions (with parameters below `K`), mask extents are validated in a
-//! fixed order, and the ordinal query offset `K - Q` never underflows. The
-//! Boolean tensor comparisons that apply these rules remain covered by tests.
+//! Every decision is made in two dependency-free modules that Verus checks
+//! (`verus/attention.rs`). In `links`, the scalar oracle
+//! [`AttentionConnectivity::excludes`] equals the table above, and
+//! `plan_positions` chooses the comparison of local positions that a mask
+//! evaluates: it hides exactly the links that the rule hides, with and without
+//! padding, never shows a later token under causality, and forms no number
+//! above the peak that is checked against the backend. The module `rules`
+//! holds the reductions and the checks of the mask extents, in a fixed order.
+//! What remains here is Burn code: slicing the position vectors, evaluating the
+//! one comparison, and joining it with the padding planes, which tests compare
+//! with the oracle.
 
 use core::{fmt, ops::Range};
 
@@ -53,94 +57,29 @@ use burn::tensor::{Bool, Int, Tensor, backend::Backend};
 use super::{
     mask::{
         aligned_query_positions, audit_plane, check_token_mask, ensure_positions_fit, expand_to,
-        key_positions, signed_length, union_exclusions,
+        key_positions, union_exclusions,
     },
-    rules::{self, LocalRule, MaskGeometryFault, PositionSource},
+    rules::{self, MaskGeometryFault, PositionSource},
 };
 use crate::{Error, Result, architecture::TokenMask};
 
-/// Which keys a query may attend to, measured in token positions.
-///
-/// Families with per-layer local/global schedules choose one rule per layer
-/// and build masks with [`Self::exclusion_mask`] instead of re-implementing
-/// window algebra. [`super::sliding_window_key_range`] gives the matching key
-/// slice for bounded chunked execution.
-///
-/// ```
-/// use burn::backend::Flex;
-/// use transformers::attention::{AttentionConnectivity, MaskGeometry};
-///
-/// // A causal two-token window over three tokens (`true` excludes a link).
-/// let mask = AttentionConnectivity::SlidingWindow { window: 2 }
-///     .exclusion_mask::<Flex>(true, MaskGeometry::new(1, 1, 3, 3), None, None, &Default::default())
-///     .expect("valid geometry")
-///     .expect("causal windows exclude links");
-/// assert_eq!(
-///     mask.into_data().to_vec::<bool>().unwrap(),
-///     [false, true, true, false, false, true, true, false, false],
-/// );
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AttentionConnectivity {
-    /// Every key is visible, subject only to causality and padding.
-    #[default]
-    Global,
-    /// Only the `window` newest positions up to the query are visible.
-    ///
-    /// Query position `p` sees keys `p - window < j`, matching Hugging Face's
-    /// `sliding_window` convention. A window of one sees only the query token.
-    SlidingWindow {
-        /// Number of positions visible to each query, including itself.
-        window: usize,
-    },
-    /// Positions attend only within their aligned chunk of `chunk` tokens.
-    ///
-    /// Query position `p` sees keys `[C * floor(p / C), C * floor(p / C) + C)`.
-    /// Positions are absolute: chunks align to position zero of the whole
-    /// sequence, so a cache that dropped earlier keys must report their count
-    /// through [`MaskGeometry::key_start`].
-    ChunkedLocal {
-        /// Width of each independent attention chunk.
-        chunk: usize,
-    },
-}
+mod links;
+
+pub use links::AttentionConnectivity;
+use links::{ConnectivityFault, PositionFault, PositionRule, connectivity_fault, plan_positions};
 
 impl AttentionConnectivity {
     /// Rejects zero-width windows and chunks, which would exclude every key.
-    pub fn validate(self) -> Result<()> {
-        match self {
-            Self::SlidingWindow { window: 0 } => Err(Error::configuration(
-                "attention.connectivity.window",
-                "must be greater than zero",
-            )),
-            Self::ChunkedLocal { chunk: 0 } => Err(Error::configuration(
-                "attention.connectivity.chunk",
-                "must be greater than zero",
-            )),
-            Self::Global | Self::SlidingWindow { .. } | Self::ChunkedLocal { .. } => Ok(()),
-        }
-    }
-
-    /// Scalar oracle: whether `key_position` is excluded for `query_position`.
     ///
-    /// This is the exact rule the tensor builder vectorizes. Zero-sized
-    /// windows and chunks exclude everything, mirroring [`Self::validate`].
-    #[must_use]
-    pub const fn excludes(self, causal: bool, query_position: usize, key_position: usize) -> bool {
-        if causal && key_position > query_position {
-            return true;
-        }
-        match self {
-            Self::Global => false,
-            // `key + window <= query`, compared as a gap to avoid overflow (verified).
-            Self::SlidingWindow { window } => {
-                rules::window_excludes(query_position, key_position, window)
-            }
-            Self::ChunkedLocal { chunk } => {
-                rules::chunk_excludes(query_position, key_position, chunk)
-            }
-        }
+    /// The decision is the verified `links::connectivity_fault`: a rule passes
+    /// exactly when every token may attend to itself.
+    pub fn validate(self) -> Result<()> {
+        let field = match connectivity_fault(self) {
+            None => return Ok(()),
+            Some(ConnectivityFault::ZeroWindow) => "attention.connectivity.window",
+            Some(ConnectivityFault::ZeroChunk) => "attention.connectivity.chunk",
+        };
+        Err(Error::configuration(field, "must be greater than zero"))
     }
 
     /// Builds padding, causal, and connectivity exclusions for one attention call.
@@ -212,6 +151,7 @@ impl<B: Backend> ExclusionPlan<B> {
             batch,
             query_sequence,
             key_sequence,
+            key_start,
             ..
         } = geometry;
         check_token_masks(
@@ -222,31 +162,31 @@ impl<B: Backend> ExclusionPlan<B> {
             batch,
             device,
         )?;
-        let global = connectivity == AttentionConnectivity::Global;
-        let key_masked = key_mask.is_some();
-        if rules::rejects_short_keys(global, causal, key_masked, query_sequence, key_sequence) {
-            return Err(Error::shape(
+        // Verified: the plan's comparison hides exactly the links that
+        // `connectivity` and `causal` hide, for columns and for ordinals.
+        let plan = plan_positions(
+            connectivity,
+            causal,
+            key_mask.is_some(),
+            query_sequence,
+            key_sequence,
+            key_start,
+        )
+        .map_err(|fault| match fault {
+            PositionFault::ShortKeys => Error::shape(
                 "attention.connectivity",
                 "key sequence at least as long as query sequence",
                 format!("query={query_sequence}, key={key_sequence}"),
-            ));
-        }
-        let rule = PositionRule::new(connectivity, geometry)?;
-        // Global connectivity reduces to `Unrestricted`, so after the check
-        // above the ordinal offset `K - Q` cannot underflow
-        // (`rules::lemma_alignment_admits_ordinals`).
-        let source = rules::position_source(
-            rule == PositionRule::Unrestricted,
-            causal,
-            key_masked,
-            query_sequence,
-            key_sequence,
-        );
-        let positions = match source {
+            ),
+            PositionFault::Overflow => {
+                Error::configuration("attention.positions", "position arithmetic exceeds i64")
+            }
+        })?;
+        let positions = match plan.source {
             PositionSource::Unneeded => None,
             PositionSource::Columns | PositionSource::Ordinals { .. } => {
-                ensure_positions_fit::<B>(device, rule.peak(key_sequence)?)?;
-                Some(match (key_mask, source) {
+                ensure_positions_fit::<B>(device, plan.peak)?;
+                Some(match (key_mask, plan.source) {
                     (Some(mask), PositionSource::Ordinals { query_offset }) => {
                         let ordinals = valid_token_ordinals(mask);
                         let queries = ordinals.clone().narrow(1, query_offset, query_sequence);
@@ -260,7 +200,7 @@ impl<B: Backend> ExclusionPlan<B> {
             }
         };
         Ok(Self {
-            rule,
+            rule: plan.rule,
             causal,
             batch,
             query_valid: query_mask.map(|mask| mask.as_tensor().clone()),
@@ -398,72 +338,6 @@ impl MaskGeometry {
                 "absolute key positions must fit usize",
             )),
         }
-    }
-}
-
-/// Connectivity rewritten for local positions in `[0, K)` with small, exact parameters.
-///
-/// Windows of at least `K` positions, and chunks whose span holds no boundary,
-/// exclude nothing and become [`Self::Unrestricted`]; every remaining parameter
-/// is below `K` (see the module documentation). This is the `i64` form of the
-/// verified `rules::LocalRule`, which excludes exactly the absolute rule's links.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PositionRule {
-    /// No connectivity exclusion.
-    Unrestricted,
-    /// Exclude `key + window <= query`.
-    Window(
-        /// Visible positions per query, `1 <= window < K`.
-        i64,
-    ),
-    /// Exclude links whose `floor((position + phase) / width)` differ.
-    Chunk {
-        /// Frame width, `1 <= width <= K`.
-        width: i64,
-        /// Frame phase, `0 <= phase < width`.
-        phase: i64,
-    },
-}
-
-impl PositionRule {
-    /// Reduces a validated rule over a validated geometry (so `K` fits `i64`).
-    ///
-    /// The verified reductions keep windows below `K` and frames within it, so
-    /// the `i64` conversions cannot fail after [`MaskGeometry::validate`].
-    fn new(connectivity: AttentionConnectivity, geometry: MaskGeometry) -> Result<Self> {
-        let span = geometry.key_sequence;
-        let local = match connectivity {
-            AttentionConnectivity::Global => LocalRule::Unrestricted,
-            AttentionConnectivity::SlidingWindow { window } => rules::reduce_window(window, span),
-            AttentionConnectivity::ChunkedLocal { chunk } => {
-                rules::reduce_chunk(chunk, geometry.key_start, span)
-            }
-        };
-        Ok(match local {
-            LocalRule::Unrestricted => Self::Unrestricted,
-            LocalRule::Window(window) => {
-                Self::Window(signed_length(window, "sliding window exceeds i64")?)
-            }
-            LocalRule::Chunk { width, phase } => Self::Chunk {
-                width: signed_length(width, "chunk frame exceeds i64")?,
-                phase: signed_length(phase, "chunk frame exceeds i64")?,
-            },
-        })
-    }
-
-    /// Largest integer the rule's tensor arithmetic forms from positions below `span`.
-    fn peak(self, span: usize) -> Result<i64> {
-        let span = signed_length(span, "key length exceeds i64")?;
-        // Both addends are below `span`, so the sum is below `2 * span`;
-        // the verified `checked_add` still guards spans beyond `i64::MAX / 2`.
-        let extent = match self {
-            Self::Unrestricted => 0,
-            Self::Window(window) => window,
-            Self::Chunk { phase, .. } => phase,
-        };
-        rules::position_peak(span, extent).ok_or_else(|| {
-            Error::configuration("attention.positions", "position arithmetic exceeds i64")
-        })
     }
 }
 

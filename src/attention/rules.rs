@@ -60,7 +60,7 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
-use super::plan::chunk_of;
+use super::plan::{chunk_of, frame_phase, frame_width};
 
 use super::plan::chunk_frame;
 
@@ -244,6 +244,10 @@ pub fn reduce_window(window: usize, span: usize) -> LocalRule {
         // A surviving rule excludes something: the oldest key from the newest query.
         rule != LocalRule::Unrestricted ==> local_excluded(rule, span - 1, 0),
         local_rule_fits(rule, span as int),
+        rule matches LocalRule::Chunk { width, phase } ==> {
+            &&& width == frame_width(chunk as int, span as int)
+            &&& phase == frame_phase(chunk as int, key_start as int, span as int)
+        },
         forall|query: int, key: int|
             0 <= query < span && 0 <= key < span ==> #[trigger] local_excluded(rule, query, key)
                 == chunk_excluded(key_start + query, key_start + key, chunk as int),

@@ -205,6 +205,24 @@ fn ordinals_skip_padding_holes() {
     );
 }
 
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(64))]
+
+    /// Tensor ordinals equal the verified host ordinals for every padding pattern.
+    #[test]
+    fn tensor_ordinals_equal_the_verified_host_ordinals(
+        rows in proptest::collection::vec(proptest::collection::vec(proptest::bool::ANY, 9), 1..4),
+    ) {
+        let expected = rows
+            .iter()
+            .flat_map(|row| links::token_ordinals(row))
+            .map(|ordinal| ordinal as i32)
+            .collect::<Vec<_>>();
+        let actual = valid_token_ordinals(&token_mask(&rows)).into_data().to_vec::<i32>().unwrap();
+        proptest::prop_assert_eq!(actual, expected);
+    }
+}
+
 /// Global non-causal attention without masks excludes nothing and allocates nothing.
 #[test]
 fn unrestricted_global_attention_needs_no_mask() {
