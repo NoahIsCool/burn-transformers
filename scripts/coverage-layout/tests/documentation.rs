@@ -517,6 +517,39 @@ uninterp spec fn opaque_measure(x: int) -> nat;
     }
 }
 
+/// Constant parameters of proof functions are not constants that lack documentation.
+#[test]
+fn standards_tell_constant_parameters_from_constants_in_verus_blocks() {
+    let fixture = Fixture::new(
+        r#"//! Root.
+verus! {
+/// Documented specification.
+pub open spec fn same<T, const D: usize>(x: [T; D], y: [T; D]) -> bool { x == y }
+/// Documented lemma.
+proof fn lemma_widths<
+    const D: usize,
+    const E: usize,
+>(x: [int; D], y: [int; E]) requires D == E {}
+/// Documented constant.
+pub const WIDTH: usize = 4;
+const UNDOCUMENTED: usize = 5;
+}
+"#,
+    );
+    let report = fixture.standards();
+    assert!(report.complete);
+    assert!(!report.passed);
+    let constants: Vec<_> = report.files[0]
+        .sites
+        .iter()
+        .filter(|site| site.kind == "constant_template")
+        .map(|site| (site.name.as_str(), site.style_present))
+        .collect();
+    assert_eq!(constants, [("WIDTH", true), ("UNDOCUMENTED", false)]);
+    assert!(site(&report, "same").style_present);
+    assert!(site(&report, "lemma_widths").style_present);
+}
+
 /// Mode words are Verus syntax only; another macro's identical prefix stays opaque.
 #[test]
 fn verus_mode_words_are_not_stripped_outside_the_verus_macro() {

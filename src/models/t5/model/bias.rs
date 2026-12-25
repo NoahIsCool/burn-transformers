@@ -48,7 +48,8 @@
 use burn::tensor::{Int, Tensor, TensorData, backend::Backend, module::embedding};
 
 use crate::{
-    Error, Result, models::t5::buckets::displacement_table, position::T5RelativePositionBias,
+    Error, Result, layout, models::t5::buckets::displacement_table,
+    position::T5RelativePositionBias,
 };
 
 /// Builds the `[1, heads, query_length, key_length]` bias for contiguous positions.
@@ -116,8 +117,8 @@ pub(super) fn positional_bias<B: Backend>(
         &device,
     );
     let plane = [batch, queries, keys];
-    let displacement = key_positions.reshape([batch, 1, keys]).expand(plane)
-        - query_positions.reshape([batch, queries, 1]).expand(plane);
+    let displacement = layout::reshape(key_positions, [batch, 1, keys]).expand(plane)
+        - layout::reshape(query_positions, [batch, queries, 1]).expand(plane);
     let index = displacement.clamp(-radius, radius).add_scalar(radius);
     let bucket_ids = ids
         .select(0, index.reshape([batch * queries * keys]))

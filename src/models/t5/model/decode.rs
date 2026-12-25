@@ -72,7 +72,7 @@ use crate::{
         TensorDecodeState, TensorStepWrites,
     },
     intervention::Hooks,
-    operations,
+    layout, operations,
     position::T5RelativePositionBias,
 };
 
@@ -909,10 +909,11 @@ impl<B: Backend> TensorPacker<B> {
         };
         match &self.padded_columns {
             Some(padded) => rectangular.mask_fill(
-                padded
-                    .clone()
-                    .unsqueeze_dim::<3>(2)
-                    .expand([self.batch, self.sequence, width]),
+                layout::insert_axis::<_, 2, 3, _>(padded.clone(), 2).expand([
+                    self.batch,
+                    self.sequence,
+                    width,
+                ]),
                 0.0,
             ),
             None => rectangular,

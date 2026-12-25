@@ -648,7 +648,12 @@ fn check_prompt_length(history: &[u32], prompt_length: usize) -> Result<()> {
 }
 
 /// Reads selected token IDs `[n]` with checked signed-to-unsigned conversion.
+///
+/// CubeCL's CUDA backend cannot read a tensor without elements, so none is read then.
 fn tokens<B: Backend>(selected: Tensor<B, 1, Int>) -> Result<Vec<u32>> {
+    if selected.dims() == [0] {
+        return Ok(Vec::new());
+    }
     selected
         .try_into_data()
         .map_err(|error| {

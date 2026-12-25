@@ -43,7 +43,7 @@ use crate::{
     architecture::TokenMask,
     attention::{AttentionOutputGate, AttentionProjection, GroupedQueryAttention},
     intervention::{Hooks, Layer, Stack},
-    operations,
+    layout, operations,
 };
 
 use super::{T5Block, T5LayerCrossAttention, T5LayerFeedForward, T5LayerSelfAttention, T5Stack};
@@ -129,12 +129,9 @@ impl<B: Backend> SelfAttentionPlan<B> {
         let valid = mask.as_tensor().clone();
         let [batch, tokens] = valid.dims();
         let plane = [batch, 1, tokens, tokens];
-        let invalid_keys = valid
-            .clone()
-            .bool_not()
-            .reshape([batch, 1, 1, tokens])
-            .expand(plane);
-        let valid_queries = valid.reshape([batch, 1, tokens, 1]).expand(plane);
+        let invalid_keys = layout::reshape(valid.clone().bool_not(), [batch, 1, 1, tokens]);
+        let invalid_keys = invalid_keys.expand(plane);
+        let valid_queries = layout::reshape(valid, [batch, 1, tokens, 1]).expand(plane);
         Self {
             excluded: Some(invalid_keys.bool_and(valid_queries)),
             bias,
@@ -202,10 +199,7 @@ pub(super) struct T5StackOutput<B: Backend> {
 /// Costs one `O(batch * key)` negation; heads and queries are broadcast views.
 fn key_exclusions<B: Backend>(mask: &TokenMask<B>) -> Tensor<B, 4, Bool> {
     let [batch, keys] = mask.as_tensor().dims();
-    mask.as_tensor()
-        .clone()
-        .bool_not()
-        .reshape([batch, 1, 1, keys])
+    layout::reshape(mask.as_tensor().clone().bool_not(), [batch, 1, 1, keys])
 }
 
 /// Expands an exclusion plane to the exact `[batch, heads, query, key]` score shape.
@@ -559,10 +553,8 @@ fn project_queries<B: Backend>(
             "cached cross-attention requires ungated attention without query normalization",
         ));
     }
-    let [batch, tokens, _] = hidden.dims();
-    Ok(operations::linear(hidden, &attention.q_proj)?
-        .reshape([batch, tokens, attention.query_heads, attention.head_dim])
-        .swap_dims(1, 2))
+    let queries = operations::linear(hidden, &attention.q_proj)?;
+    Ok(layout::split_heads(queries, attention.query_heads))
 }
 
 #[cfg(test)]

@@ -21,6 +21,25 @@ with mock.patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
     SPEC.loader.exec_module(COMPILER)
 
 
+#: A deeply nested array.
+DEEP = b"[" * 2000 + b"0" + b"]" * 2000
+
+
+def parser_refusing_deep_arrays():
+    """Let the JSON parser fail on :data:`DEEP`; the depth it really takes differs between Python versions."""
+
+    parse = json.loads
+
+    def loads(text, **options):
+        """Parse ``text`` unless it holds the deep array."""
+
+        if DEEP.decode() in text:
+            raise RecursionError("too deep")
+        return parse(text, **options)
+
+    return mock.patch.object(COMPILER.json, "loads", loads)
+
+
 def artifact(path, emit="dep-info"):
     """Construct only the native protocol fields consumed by the wrapper."""
 
@@ -49,9 +68,8 @@ class ArtifactMessageTests(unittest.TestCase):
                 COMPILER.artifact_message(line)
         with mock.patch.object(COMPILER, "MAX_MESSAGE_BYTES", 1), self.assertRaises(COMPILER.CompilerCaptureError):
             COMPILER.artifact_message(b"ab")
-        nested = b'{"nested":' + b"[" * 2000 + b"0" + b"]" * 2000 + b"}"
-        with self.assertRaises(COMPILER.CompilerCaptureError):
-            COMPILER.artifact_message(nested)
+        with parser_refusing_deep_arrays(), self.assertRaises(COMPILER.CompilerCaptureError):
+            COMPILER.artifact_message(b'{"nested":' + DEEP + b"}")
 
     def test_identities_require_dep_info_and_real_compiled_artifacts(self):
         """Files are byte-bound only inside the designated output directory."""
@@ -180,10 +198,11 @@ class CaptureLifecycleTests(unittest.TestCase):
     def test_malformed_deep_and_oversized_messages_are_drained_before_failure(self):
         """A parse failure never strands the child behind a full stderr pipe."""
 
-        for malformed in (b"{\n", b'{"a":' + b"[" * 2000 + b"0" + b"]" * 2000 + b"}\n",
+        for malformed in (b"{\n", b'{"a":' + DEEP + b"}\n",
                           b"x" * (COMPILER.MAX_MESSAGE_BYTES + 1) + b"\n"):
             native = malformed + b"later stderr must still be forwarded\n" + artifact("fixture.d") + artifact("fixture.rmeta", "metadata")
-            code, record, forwarded = self.run_capture(native)
+            with parser_refusing_deep_arrays():
+                code, record, forwarded = self.run_capture(native)
             self.assertEqual((code, record["process_exit_code"]), (1, 0))
             self.assertFalse(record["capture_valid"])
             self.assertNotIn("artifacts", record)

@@ -196,7 +196,8 @@ impl<B: Backend> TokenHistory<B> {
         batch: usize,
         device: &B::Device,
     ) -> Result<Self> {
-        let tokens = Tensor::<B, 2, Int>::zeros([batch, 0], device);
+        // Allocated only: CUDA cannot fill a tensor without elements (`operations::zeros`).
+        let tokens = Tensor::<B, 2, Int>::empty([batch, 0], device);
         Self::build(config, vocabulary_size, tokens, None, None, false)
     }
 

@@ -70,6 +70,7 @@ use crate::cache::tensor::recurrent::{
     RecurrentStateRead,
 };
 use crate::cache::tensor::recurrent::{first_nonuniform_offset, last_snapshot};
+use crate::layout;
 
 use super::{
     KvCacheStorage, TensorCacheBank, TensorCacheError, TensorCacheResult, TensorDecodeState,
@@ -1319,8 +1320,8 @@ fn prepare_recurrent<B: Backend>(
                 let stage = cache.prepare_row_snapshots(
                     layer,
                     row,
-                    matrix.unsqueeze_dim(1),
-                    convolution.unsqueeze_dim(1),
+                    layout::insert_axis(matrix, 1),
+                    layout::insert_axis(convolution, 1),
                 )?;
                 prepared.push(PreparedRecurrent::Stage(group, stage));
             } else {
@@ -1420,8 +1421,8 @@ fn prepare_batch_snapshot_stages<B: Backend>(
     if uniform {
         let stage = cache.prepare_batch_snapshots(
             layer,
-            matrix.unsqueeze_dim(1),
-            convolution.unsqueeze_dim(1),
+            layout::insert_axis(matrix, 1),
+            layout::insert_axis(convolution, 1),
         )?;
         prepared.push(PreparedRecurrent::Stage(group, stage));
         return Ok(());
@@ -1430,17 +1431,17 @@ fn prepare_batch_snapshot_stages<B: Backend>(
     let [_, channels, width] = convolution.dims();
     for row in set_positions(active) {
         let row_range: Range<usize> = row..row + 1;
+        let row_matrix = matrix
+            .clone()
+            .slice([row_range.clone(), 0..heads, 0..rows, 0..columns]);
+        let row_convolution = convolution
+            .clone()
+            .slice([row_range, 0..channels, 0..width]);
         let stage = cache.prepare_row_snapshots(
             layer,
             row,
-            matrix
-                .clone()
-                .slice([row_range.clone(), 0..heads, 0..rows, 0..columns])
-                .unsqueeze_dim(1),
-            convolution
-                .clone()
-                .slice([row_range, 0..channels, 0..width])
-                .unsqueeze_dim(1),
+            layout::insert_axis(row_matrix, 1),
+            layout::insert_axis(row_convolution, 1),
         )?;
         prepared.push(PreparedRecurrent::Stage(group, stage));
     }
