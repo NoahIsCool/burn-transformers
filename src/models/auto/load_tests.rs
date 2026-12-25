@@ -1921,7 +1921,7 @@ fn automatic_nemotron_h_loads_complete_strict_fixture() {
 }
 
 /// A two-encoder-layer, one-decoder-layer gated-GELU T5 with untied embeddings.
-fn tiny_automatic_t5_config() -> T5Config {
+pub(super) fn tiny_automatic_t5_config() -> T5Config {
     T5Config {
         vocab_size: 13,
         d_model: 4,

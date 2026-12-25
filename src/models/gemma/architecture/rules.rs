@@ -148,7 +148,7 @@ pub(crate) fn required_null(nulls: RequiredNulls) -> Option<RequiredField> {
 pub(crate) struct Directives {
     /// `attention_dropout` is not zero.
     pub(crate) dropout: bool,
-    /// `quantization_config` is present.
+    /// `quantization_config` names a format that the checkpoint loader cannot decode.
     pub(crate) quantization: bool,
     /// `use_bidirectional_attention` is set.
     pub(crate) bidirectional: bool,
@@ -170,7 +170,7 @@ pub(crate) struct Directives {
 pub(crate) enum UnsupportedDirective {
     /// Attention dropout is not implemented.
     Dropout,
-    /// Packed checkpoint formats are not implemented.
+    /// The format of the weights is not implemented.
     Quantization,
     /// Bidirectional attention makes an embedding model, not a language model.
     Bidirectional,

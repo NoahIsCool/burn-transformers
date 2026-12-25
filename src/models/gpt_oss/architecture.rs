@@ -26,7 +26,7 @@
 //! | rotary precision | — | cosine/sine rounded to the activation dtype before rotating (`cos.to(x.dtype)`) |
 //! | router | `num_local_experts`, `num_experts_per_tok` | `z = x Wᵀ + b`; top-`K` of `z`; `softmax` over the selected logits; no renormalization or scale |
 //! | experts | `intermediate_size` | `down((clamp(u, ±7) + 1) · g · σ(1.702 g))`, `g = min(gate, 7)`, biased projections |
-//! | weight format | `quantization_config` | absent: dense experts; `quant_method: mxfp4`: MXFP4 expert blocks |
+//! | weight format | `quantization_config` | absent or `quant_method: fp8`: dense experts; `mxfp4`: MXFP4 expert blocks |
 //!
 //! * **Router precision.** Transformers projects the router in the
 //!   activation dtype and runs top-k and softmax there; this crate projects
@@ -46,8 +46,8 @@
 //!   `attention_dropout`, an activation other than `silu`, a `swiglu_limit`
 //!   other than the reference's hard-coded `7.0`, a malformed `layer_types`,
 //!   a `sliding_attention` layer without a window, a zero window, a
-//!   `quantization_config` whose `quant_method` is not `mxfp4`, and any
-//!   geometry whose matrices or routing cannot be formed.
+//!   `quantization_config` whose `quant_method` is neither `mxfp4` nor `fp8`,
+//!   and any geometry whose matrices or routing cannot be formed.
 
 pub(super) mod rules;
 
@@ -322,6 +322,9 @@ fn reject_unsupported(config: &GptOssConfig) -> Result<(), ConfigError> {
 }
 
 /// Derives the expert storage format from `quantization_config`.
+///
+/// FP8 is a format of single matrices, which the checkpoint loader decodes wherever it meets
+/// them. The fused experts have three axes, so an FP8 checkpoint stores them as dense ones.
 fn weight_format(config: &GptOssConfig) -> Result<GptOssWeightFormat, ConfigError> {
     let Some(quantization) = &config.quantization_config else {
         return Ok(GptOssWeightFormat::Dense);
@@ -331,11 +334,12 @@ fn weight_format(config: &GptOssConfig) -> Result<GptOssWeightFormat, ConfigErro
         .and_then(|method| method.as_str())
     {
         Some("mxfp4") => Ok(GptOssWeightFormat::Mxfp4),
+        Some("fp8") => Ok(GptOssWeightFormat::Dense),
         other => Err(ConfigError::new(
             FAMILY,
             "quantization_config",
             format!(
-                "quant_method {other:?} is not supported; gpt-oss loads dense or MXFP4 expert weights"
+                "quant_method {other:?} is not supported; gpt-oss loads dense, FP8, or MXFP4 weights"
             ),
         )),
     }

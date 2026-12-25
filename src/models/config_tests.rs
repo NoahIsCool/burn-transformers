@@ -809,6 +809,44 @@ fn scalar_validators_reject_out_of_range_values() {
     assert!(positive_finite("test", "theta", f64::INFINITY).is_err());
 }
 
+/// Only FP8 is loaded like dense weights; every other format is refused by its name.
+#[test]
+fn weight_formats_other_than_fp8_are_refused_by_name() {
+    use serde_json::json;
+
+    let reason = |directive| undecodable_weights(Some(&directive));
+    assert_eq!(undecodable_weights(None), None);
+    // Every other setting is the checkpoint loader's concern.
+    for settings in [
+        json!({"quant_method": "fp8"}),
+        json!({"quant_method": "fp8", "fmt": "e4m3", "weight_block_size": [0, 0]}),
+    ] {
+        assert_eq!(reason(settings), None);
+    }
+    for method in ["", "FP8", "awq", "bitsandbytes", "compressed-tensors"] {
+        assert_eq!(
+            reason(json!({"quant_method": method, "weight_block_size": [128, 128]})).unwrap(),
+            format!(
+                "weights stored by quant_method `{method}` are not supported; \
+                 load dense or FP8 SafeTensors weights"
+            )
+        );
+    }
+    for unnamed in [
+        json!({}),
+        json!({"load_in_8bit": true}),
+        json!({"quant_method": null}),
+        json!({"quant_method": ["fp8"]}),
+        json!("fp8"),
+        json!(true),
+    ] {
+        assert_eq!(
+            reason(unnamed).unwrap(),
+            "no quant_method names their format; load dense or FP8 SafeTensors weights"
+        );
+    }
+}
+
 /// Loader errors expose their source and format; topology checks back the runtime trait.
 #[test]
 fn load_errors_display_sources_and_back_architecture_validation() {
