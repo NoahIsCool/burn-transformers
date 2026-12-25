@@ -466,7 +466,7 @@ fn mixers() -> Vec<(MixerSpec, HeadForm)> {
                 connectivity: AttentionConnectivity::Global,
                 bias: false,
             }),
-            HeadForm::Absent,
+            HeadForm::Direct,
         ),
         (
             MixerSpec::DeltaNet {
