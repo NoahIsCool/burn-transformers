@@ -162,6 +162,7 @@ fn incomplete_files_are_reported() {
         report.coverage.missing_modules,
         ["model.layers.1.self_attn.q_proj"]
     );
+    assert!(report.coverage.unselected_modules.is_empty());
     assert_eq!(report.coverage.remarks.len(), 1);
     let text = report.to_string();
     for part in [
@@ -176,8 +177,72 @@ fn incomplete_files_are_reported() {
     assert!(
         PeftCoverage::default()
             .to_string()
-            .contains("every module that its configuration selects")
+            .contains("exactly the modules that its configuration selects")
     );
+}
+
+/// Tensors of modules that the configuration does not select are attached and reported.
+///
+/// PEFT ignores such tensors, so both libraries compute different things with the file.
+#[test]
+fn modules_beyond_the_configuration_are_reported() {
+    let base = family("Llama");
+    let layout = base.targets().adapter_layout().unwrap();
+    let full = full_set::<B>("a", &layout, 2, 0.5, 0.0);
+    let mut set = AdapterSet::<B>::new("a").unwrap();
+    for (module, update) in full.modules() {
+        if module.ends_with("q_proj") || module.ends_with("v_proj") {
+            set.insert_module(module, update.clone()).unwrap();
+        }
+    }
+    let folder = tempfile::tempdir().unwrap();
+    save_peft(&set, folder.path(), &PeftOrigin::default()).unwrap();
+    let mut expected = base.copy();
+    expected.targets_mut().attach(&set).unwrap();
+
+    let names = |ending: &str| [0, 1].map(|layer| format!("model.layers.{layer}.{ending}"));
+    let (queries, values) = (names("self_attn.q_proj"), names("self_attn.v_proj"));
+    let all: Vec<String> = set.modules().map(|(module, _)| module.to_owned()).collect();
+    for (options, unselected) in [
+        (json!({"target_modules": ["q_proj"]}), values.to_vec()),
+        (json!({"target_modules": r".*\.v_proj"}), queries.to_vec()),
+        (
+            json!({"target_modules": ["q_proj", "v_proj"], "exclude_modules": ["q_proj"]}),
+            queries.to_vec(),
+        ),
+        (
+            json!({"target_modules": ["q_proj", "v_proj"], "layers_to_transform": [1]}),
+            vec![queries[0].clone(), values[0].clone()],
+        ),
+        (json!({"target_modules": []}), all),
+    ] {
+        let mut config = options.clone();
+        for (option, value) in [
+            ("peft_type", json!("LORA")),
+            ("r", json!(2)),
+            ("lora_alpha", json!(1)),
+        ] {
+            config[option] = value;
+        }
+        fs::write(folder.path().join(CONFIG_FILE), config.to_string()).unwrap();
+        let adapter = PeftAdapter::<B>::load(folder.path(), "a", &Default::default()).unwrap();
+        let mut model = base.copy();
+        let report = adapter.attach_to(model.targets_mut()).unwrap();
+        assert_eq!(report.attached.modules, 4, "{options}");
+        assert_eq!(model.parameters(), expected.parameters(), "{options}");
+        assert!(!report.coverage.is_complete(), "{options}");
+        let only = PeftCoverage {
+            unselected_modules: unselected.clone(),
+            ..PeftCoverage::default()
+        };
+        assert_eq!(report.coverage, only, "{options}");
+        let text = report.to_string();
+        let count = format!("tensors for {} modules", unselected.len());
+        assert!(
+            text.contains(&count) && text.contains(&unselected[0]),
+            "{options}: {text}"
+        );
+    }
 }
 
 /// The kind of names that the file uses decides which modules are missing.

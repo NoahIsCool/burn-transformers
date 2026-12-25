@@ -14,8 +14,9 @@
 //!   option, rank zero, two adapters in one file, or a matrix without entries.
 //! - [`save_peft`] writes every accepted set so that it loads again with the same tensors
 //!   and with scales that differ by at most one unit in the last place.
-//! - The coverage report lists what the options select but the file lacks, by the rule
-//!   "the whole name or its end behind a dot".
+//! - The coverage report lists what the options select but the file lacks, and what the
+//!   file has but the options do not select, by the rule "the whole name or its end
+//!   behind a dot".
 //!
 //! # Byte layout
 //!
@@ -611,8 +612,14 @@ fn check_coverage(adapter: &PeftAdapter<B>, options: &Options, modules: &[Module
                 .map(String::as_str),
         )
         .collect();
+    let unselected: Vec<&str> = modules
+        .iter()
+        .filter(|module| !module.parameter && !options.selects(&module.name))
+        .map(|module| module.name.as_str())
+        .collect();
     let coverage = adapter.coverage(&layout);
     assert_eq!(coverage.missing_modules, missing, "{options:?}");
+    assert_eq!(coverage.unselected_modules, unselected, "{options:?}");
     assert_eq!(coverage.unused_targets, unused, "{options:?}");
     assert!(coverage.remarks.is_empty(), "{:?}", coverage.remarks);
 }
