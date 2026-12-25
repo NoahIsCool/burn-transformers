@@ -28,9 +28,9 @@
 //! state after      those a later token can see         first' ... end ... end + n
 //! ```
 //!
-//! Rows may gain different numbers of tokens, none included. Every row is stored without
-//! its padding, so the joined axis is as long as the longest row, and slots beyond the
-//! end of a shorter one are zero and masked.
+//! Rows may gain different numbers of tokens, none included. The keys of a row stand next
+//! to each other on an axis that all rows share. A shorter row leaves slots of it empty,
+//! which are masked.
 //!
 //! The points of an attention are the same in both cases. Queries, keys, and values are
 //! emitted before the state stores them, so an edit is what every later token attends
@@ -422,9 +422,13 @@ impl<B: Backend> SequenceLayer for AttentionLayer<B> {
 ///
 /// # Cost
 ///
-/// The library copies a state before every cached pass, and a pass joins its keys to a
-/// new tensor. Both the memory and the work per pass therefore grow with the number of
-/// stored tokens, like those of the attention itself. A window bounds them.
+/// A pass joins the stored keys and its own in a new tensor. Memory and work per pass
+/// therefore grow with the number of stored tokens, like those of the attention itself. A
+/// window bounds them. The state keeps at most a quarter more slots than its longest row
+/// has keys.
+///
+/// Rows of different lengths cost a mask per pass. Now and then all keys also have to
+/// move to new slots, for example once after a prompt whose shorter rows end in padding.
 #[derive(Clone, Debug)]
 pub struct KeyValueState<B: Backend> {
     /// Which tokens every row holds.
@@ -437,8 +441,8 @@ pub struct KeyValueState<B: Backend> {
 
 /// Keys and values of the rows, each `[batch, key_value_head, slot, head width]`.
 ///
-/// Slot `s` of a row belongs to its token `first + s`. Slots at or beyond the row's end
-/// hold whatever an earlier, longer row left there, and nothing reads them.
+/// [`Held`] says which slots of a row hold its keys. The others are left from padding, or
+/// from tokens that the row gave up or no longer sees. An attention masks them.
 #[derive(Clone, Debug)]
 struct Stored<B: Backend> {
     /// The keys, as the scores need them: normalized, rotated, and edited.
