@@ -463,6 +463,43 @@ pub(crate) struct FrontierPlan {
     pub(crate) selected: Vec<usize>,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// `plan` holds the finished ranks below `beams` and the `beams` best live ranks, both in order.
+///
+/// `finalized[i]` is the `i`-th finished rank and `selected[i]` the `i`-th
+/// unfinished one, and each list is as long as its ranks and `beams` allow.
+pub(crate) open spec fn frontier_split_correct(
+    plan: FrontierPlan,
+    finished: Seq<bool>,
+    beams: usize,
+) -> bool {
+    let width = if beams <= finished.len() { beams as int } else { finished.len() as int };
+    let live = count_matching(finished, false, 0, finished.len() as int);
+    &&& plan.finalized.len() == count_matching(finished, true, 0, width)
+    &&& forall|i: int| 0 <= i < plan.finalized.len() ==> {
+        let rank = #[trigger] plan.finalized@[i];
+        &&& rank < beams
+        &&& rank < finished.len()
+        &&& finished[rank as int]
+        &&& count_matching(finished, true, 0, rank as int) == i
+    }
+    &&& forall|i: int, j: int| 0 <= i < j < plan.finalized.len()
+        ==> plan.finalized@[i] < plan.finalized@[j]
+    &&& plan.selected.len() == if beams <= live { beams as int } else { live as int }
+    &&& forall|i: int| 0 <= i < plan.selected.len() ==> {
+        let rank = #[trigger] plan.selected@[i];
+        &&& rank < finished.len()
+        &&& !finished[rank as int]
+        &&& count_matching(finished, false, 0, rank as int) == i
+    }
+    &&& forall|i: int, j: int| 0 <= i < j < plan.selected.len()
+        ==> plan.selected@[i] < plan.selected@[j]
+}
+
+} // verus!
+
 /// Splits a ranked candidate frontier into finalized and live successors.
 ///
 /// `finished[r]` says whether the rank-`r` candidate ends its hypothesis (EOS,
@@ -477,34 +514,7 @@ pub(crate) struct FrontierPlan {
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(plan =>
     ensures
-        plan.finalized.len() == count_matching(
-            finished@,
-            true,
-            0,
-            if beams <= finished.len() { beams as int } else { finished.len() as int },
-        ),
-        forall|i: int| 0 <= i < plan.finalized.len() ==> {
-            let rank = #[trigger] plan.finalized@[i];
-            &&& rank < beams
-            &&& rank < finished.len()
-            &&& finished@[rank as int]
-            &&& count_matching(finished@, true, 0, rank as int) == i
-        },
-        forall|i: int, j: int| 0 <= i < j < plan.finalized.len()
-            ==> plan.finalized@[i] < plan.finalized@[j],
-        plan.selected.len() == if beams <= count_matching(finished@, false, 0, finished.len() as int) {
-            beams as int
-        } else {
-            count_matching(finished@, false, 0, finished.len() as int) as int
-        },
-        forall|i: int| 0 <= i < plan.selected.len() ==> {
-            let rank = #[trigger] plan.selected@[i];
-            &&& rank < finished.len()
-            &&& !finished@[rank as int]
-            &&& count_matching(finished@, false, 0, rank as int) == i
-        },
-        forall|i: int, j: int| 0 <= i < j < plan.selected.len()
-            ==> plan.selected@[i] < plan.selected@[j],
+        frontier_split_correct(plan, finished@, beams),
 ))]
 pub(crate) fn partition_frontier(finished: &[bool], beams: usize) -> FrontierPlan {
     let mut finalized: Vec<usize> = Vec::new();

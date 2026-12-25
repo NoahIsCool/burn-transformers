@@ -53,6 +53,21 @@
 //!   the counter, and `SplitMix64::next_u64` returns the draw at its position
 //!   and advances it by one, so the `k`-th draw of a new stream is
 //!   `splitmix64(seed, k)`.
+//! - `src/generation/seq2seq/beams.rs`: which beam continues which. The ranked
+//!   continuations of a source are split into the finished ranks inside the
+//!   beam width and the best live ones (`split_ranked`); a full frontier of
+//!   `K * (E + 1)` distinct continuations always fills all `K` beams
+//!   (`lemma_full_frontiers_fill_every_beam`). `plan_step` gives row
+//!   `source * K + slot` the cached row, token, and position of its successor
+//!   and leaves every other row alone, so a parent always belongs to the same
+//!   source (`lemma_parents_stay_with_their_source`) and the cache of every
+//!   live row holds exactly the tokens of the hypothesis kept there
+//!   (`lemma_cached_rows_hold_their_hypotheses`). The stopping rule
+//!   (`source_stops`), the live rows (`live_rows`), the order of equal scores
+//!   (`tie_order`, that of the flattened score matrix by
+//!   `lemma_tie_order_is_the_flat_order`), and the checks of the configuration
+//!   (`config_fault`), the cache (`expanded_rows`), and the encoder output
+//!   (`encoder_fault`) are exact, each check with its first broken rule.
 //!
 //! Not proved here: the Burn-driven causal, sequence-to-sequence, and
 //! speculative coordinators that call these cores
@@ -81,3 +96,11 @@ pub mod ngram;
 
 #[path = "../src/generation/random.rs"]
 pub mod random;
+
+#[path = "../src/generation/seq2seq/beams.rs"]
+pub mod beams;
+
+/// Mirrors the crate paths `crate::generation::*` used by the nested sources.
+pub mod generation {
+    pub use crate::{bookkeeping, layout};
+}
