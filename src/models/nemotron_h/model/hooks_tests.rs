@@ -2,12 +2,23 @@
 
 use burn::{
     backend::Flex,
+    module::Param,
     tensor::{Bool, Tensor, Tolerance},
 };
 
+#[cfg(feature = "autodiff")]
+use crate::models::shared::expert_conformance::assert_expert_gradients_conform;
 use crate::{
-    architecture::TokenMask, experiment::AttentionPolicy,
-    models::nemotron_h::model::tests::tiny_config,
+    architecture::TokenMask,
+    experiment::AttentionPolicy,
+    models::{
+        nemotron_h::{NemotronHConfig, model::tests::tiny_config},
+        shared::{
+            expert_conformance::{assert_experts_conform, padded},
+            test_support::deterministic_parameters,
+        },
+    },
+    moe::host::{HostExpert, HostGroups, HostLinear, HostRouter, HostScoring, SparseLayer},
 };
 
 use super::*;
@@ -69,6 +80,13 @@ fn activation_points_follow_block_kinds() {
         "decoder.layers.2.residual.post",
         "decoder.layers.3.residual.pre",
         "decoder.layers.3.mlp.input",
+        "decoder.layers.3.mlp.router_logits",
+        "decoder.layers.3.mlp.expert_ids",
+        "decoder.layers.3.mlp.router_weights",
+        "decoder.layers.3.mlp.expert_neurons",
+        "decoder.layers.3.mlp.expert_outputs",
+        "decoder.layers.3.mlp.routed_output",
+        "decoder.layers.3.mlp.shared_output",
         "decoder.layers.3.mlp.output",
         "decoder.layers.3.residual.post",
         "decoder.final_norm",
@@ -80,6 +98,69 @@ fn activation_points_follow_block_kinds() {
             .len(),
         expected.len()
     );
+}
+
+/// Describes the sparse layer of [`tiny_config`] to the host oracle.
+fn sparse_layer<B: Backend>(model: &NemotronHForCausalLm<B>) -> SparseLayer {
+    let moe = model.model.layers[3].moe.as_ref().unwrap();
+    let router = HostRouter {
+        scoring: HostScoring::Sigmoid,
+        // The better of two pairs of experts.
+        groups: Some(HostGroups {
+            groups: 2,
+            kept: 1,
+            best: 2,
+        }),
+        scale: moe.routed_scale,
+        ..HostRouter::softmax(2, moe.renormalize_selected)
+    };
+    let projections = [&moe.fc1_latent_proj, &moe.fc2_latent_proj];
+    let latent = projections.map(|projection| projection.as_ref().map(HostLinear::read));
+    SparseLayer {
+        layer: Layer::decoder(3),
+        router: router.with_bias(moe.correction_bias.val()),
+        experts: moe.routed.iter().map(HostExpert::dense).collect(),
+        latent: match latent {
+            [Some(narrow), Some(widen)] => Some([narrow, widen]),
+            _ => None,
+        },
+        shared: true,
+    }
+}
+
+/// Builds the tiny model with fixed weights and a correction bias that matters.
+fn sparse_model<B: Backend>(latent: Option<usize>) -> NemotronHForCausalLm<B> {
+    let config = NemotronHConfig {
+        moe_latent_size: latent,
+        ..tiny_config(false)
+    };
+    let model = NemotronHForCausalLm::<B>::init(config, &Default::default()).unwrap();
+    let mut model = deterministic_parameters(model, 61);
+    let moe = model.model.layers[3].moe.as_mut().unwrap();
+    let bias = Tensor::from_floats([0.1, -0.2, 0.05, 0.02], &Default::default());
+    moe.correction_bias = Param::from_tensor(bias).set_require_grad(false);
+    model
+}
+
+/// Every expert point follows its equation, in the residual and in a narrower latent space.
+#[test]
+fn expert_points_conform() {
+    let rows = padded(&[3, 17, 8, 25], &[5, 30, 9]);
+    for latent in [None, Some(5)] {
+        let model = sparse_model(latent);
+        let layer = sparse_layer(&model);
+        assert_eq!(layer.latent.is_some(), latent.is_some());
+        assert_experts_conform(&model, &[layer], &rows, 1e-5);
+    }
+}
+
+/// Gradients at the neurons and outputs of experts are the effect of edits.
+#[cfg(feature = "autodiff")]
+#[test]
+fn expert_gradients_conform() {
+    let model = sparse_model::<burn::backend::Autodiff<TestBackend>>(Some(5));
+    let rows = padded(&[3, 17, 8, 25], &[5, 30, 9]);
+    assert_expert_gradients_conform(&model, Layer::decoder(3), &rows);
 }
 
 /// Empty hooks leave every output bit-identical to the plain forward pass.

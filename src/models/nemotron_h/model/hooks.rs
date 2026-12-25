@@ -11,17 +11,17 @@
 //! | Mamba-2 | `L.mixer_input()`, `L.mixer_output()` |
 //! | attention | `L.mixer_input()`, query, key, value, (scores, pattern), head context, `L.mixer_output()` |
 //! | dense MLP | `L.mlp_input()`, `L.mlp_pre_activation()`, `L.mlp_activation()`, `L.mlp_output()` |
-//! | sparse MoE | `L.mlp_input()`, `L.mlp_output()` |
+//! | sparse MoE | `L.mlp_input()`, the points of [`NemotronHMoe::activation_points`], `L.mlp_output()` |
 //!
 //! `mixer_*` are the crate's `attention.input`/`attention.output` points,
 //! used for every sequence mixer. Attention query/key/value and head-context
 //! points come from the shared attention module; scores and patterns appear
 //! only when the block's attention is configured with
 //! [`AttentionPrecisionMode::EagerFp32Softmax`], because backend kernels never
-//! materialize them. A MoE block exposes its combined routed-plus-shared
-//! output; individual experts run on gathered token subsets and have no
-//! token-aligned activations. The stack adds `Stack::Decoder.embedding()`
-//! before block zero and `Stack::Decoder.final_norm()` after the last block.
+//! materialize them. A MoE block shows its router, every selected expert, and
+//! the routed and shared branches before their sum. The stack adds
+//! `Stack::Decoder.embedding()` before block zero and
+//! `Stack::Decoder.final_norm()` after the last block.
 //!
 //! Hooks run on the stateless graph only. Cached prefill/decode and the MTP
 //! stage are separate execution paths and never invoke them.
@@ -53,6 +53,8 @@ use crate::{
     },
 };
 
+#[cfg(doc)]
+use super::NemotronHMoe;
 use super::{
     BlockContext, BlockMixer, INPUT_NAMES, NemotronHForCausalLm, NemotronHModel, PARAMETERS,
 };
@@ -90,8 +92,10 @@ impl<B: Backend> NemotronHModel<B> {
                     layer.mlp_activation().info(),
                     layer.mlp_output().info(),
                 ]),
-                Ok(BlockMixer::Moe(_)) => {
-                    points.extend([layer.mlp_input().info(), layer.mlp_output().info()]);
+                Ok(BlockMixer::Moe(moe)) => {
+                    points.push(layer.mlp_input().info());
+                    points.extend(moe.activation_points(layer));
+                    points.push(layer.mlp_output().info());
                 }
                 // An invalid topology fails when the block executes.
                 Err(_) => {}
