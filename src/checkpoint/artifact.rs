@@ -11,6 +11,11 @@
 //! snapshot, its repository's own `blobs`). Index aliases and defective byte-total
 //! exceptions require explicit architecture policy; matching names or
 //! total element counts alone never establish compatible tensor wiring.
+//!
+//! For a checkpoint with FP8 matrices, discovery also records how large the blocks are that
+//! share one scale, which only `config.json` says.
+
+mod block_size;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -23,10 +28,14 @@ use std::{
 use serde::{Deserialize, Deserializer, Serialize, de};
 use sha2::{Digest, Sha256};
 
+pub use block_size::Fp8BlockSize;
+
 use super::{
     ArtifactSelection, CheckpointError, IndexAliasSizeAccounting, IndexTensorAlias, LoadOptions,
     Result, TensorDType,
-    accounting::{IndexTotalSizeEvidence, PinnedControlFile, PinnedIndexTotalSizePolicy},
+    accounting::{
+        IndexTotalSizeEvidence, PinnedControlFile, PinnedIndexTotalSizePolicy, index_total_agrees,
+    },
     containment::{ContainmentError, open_resolved, resolve_contained},
     gguf::{self, GgufImport, is_gguf_name},
     layout::{
@@ -50,6 +59,10 @@ pub enum ArtifactSource {
         /// Root-relative index filename.
         relative_path: String,
         /// Optional `metadata.total_size` declared by the index.
+        ///
+        /// It equals [`CheckpointManifest::indexed_tensor_bytes`]. A checkpoint with FP8
+        /// matrices may declare two bytes for each element of the listed tensors instead,
+        /// as DeepSeek-V3 does.
         declared_total_size: Option<u64>,
     },
     /// A single SafeTensors file was selected directly.
@@ -190,7 +203,7 @@ pub struct CheckpointManifest {
     pub index_aliases: Vec<ResolvedIndexTensorAlias>,
     /// Alias-size convention proven against an index, or `None` for one file.
     pub index_alias_size_accounting: Option<IndexAliasSizeAccounting>,
-    /// Byte total validated against index metadata under the recorded convention.
+    /// Byte total of the indexed tensors under the recorded convention.
     ///
     /// This equals [`Self::tensor_bytes`] for unsharded artifacts and indexes
     /// using physical accounting. Logical accounting additionally counts the
@@ -200,6 +213,10 @@ pub struct CheckpointManifest {
     pub tensor_bytes: u64,
     /// Sum of complete shard file lengths.
     pub artifact_bytes: u64,
+    /// Blocks that share one scale, for a checkpoint with FP8 matrices.
+    ///
+    /// It is `Some` exactly if a tensor is stored as [`TensorDType::F8_E4M3`].
+    pub fp8_block_size: Option<Fp8BlockSize>,
 }
 
 impl CheckpointManifest {
@@ -385,6 +402,7 @@ fn discover_single(
     let tensor_bytes = shard.data_bytes;
     let artifact_bytes = shard.file_bytes;
     let tensors = shard.tensors.clone();
+    let fp8_block_size = block_size::fp8_block_size(&root, relative_path, &tensors)?;
     Ok(CheckpointManifest {
         root,
         source: ArtifactSource::Single {
@@ -397,6 +415,7 @@ fn discover_single(
         indexed_tensor_bytes: tensor_bytes,
         tensor_bytes,
         artifact_bytes,
+        fp8_block_size,
     })
 }
 
@@ -603,7 +622,13 @@ fn discover_index_document(
         .as_ref()
         .and_then(|metadata| metadata.total_size);
     if let Some(declared) = declared_total_size
-        && declared != indexed_tensor_bytes
+        && !index_total_agrees(
+            declared,
+            indexed_tensor_bytes,
+            &tensors,
+            &resolved_aliases,
+            options.index_alias_size_accounting,
+        )?
     {
         let Some(policy) = policy else {
             return Err(CheckpointError::TotalSizeMismatch {
@@ -623,6 +648,7 @@ fn discover_index_document(
         )?;
     }
 
+    let fp8_block_size = block_size::fp8_block_size(&root, relative_path, &tensors)?;
     Ok(CheckpointManifest {
         root,
         source: ArtifactSource::Index {
@@ -636,6 +662,7 @@ fn discover_index_document(
         indexed_tensor_bytes,
         tensor_bytes,
         artifact_bytes,
+        fp8_block_size,
     })
 }
 

@@ -258,7 +258,7 @@ where
 /// strings, in increasing order and at least one token length apart. Each
 /// token is ASCII, so every start and end is a character boundary of `input`
 /// and the slices below cannot panic.
-fn normalize_positive_infinity(input: &str) -> String {
+pub(crate) fn normalize_positive_infinity(input: &str) -> String {
     /// JSON literal written in place of each legacy token.
     const REPLACEMENT: &str = "null";
     let mut normalized = String::with_capacity(input.len());

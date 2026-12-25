@@ -1287,7 +1287,13 @@ fn validate_manifest_index_provenance(
                 )));
             }
             if let Some(declared) = declared_total_size
-                && *declared != expected_indexed_bytes
+                && !super::accounting::index_total_agrees(
+                    *declared,
+                    expected_indexed_bytes,
+                    &manifest.tensors,
+                    &manifest.index_aliases,
+                    recorded,
+                )?
             {
                 let Some(policy) = total_size_policy else {
                     return Err(CheckpointError::TotalSizeMismatch {

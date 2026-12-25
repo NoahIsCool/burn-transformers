@@ -112,8 +112,8 @@ mod report;
 mod runtime;
 
 pub use artifact::{
-    ArtifactSource, CheckpointManifest, ResolvedIndexTensorAlias, ShardInventory, TensorInventory,
-    discover_checkpoint,
+    ArtifactSource, CheckpointManifest, Fp8BlockSize, ResolvedIndexTensorAlias, ShardInventory,
+    TensorInventory, discover_checkpoint,
 };
 pub(crate) use artifact::{automatic_gguf, discover_checkpoint_with_index_total_size_policy};
 pub(crate) use budget::require_source_tensors;

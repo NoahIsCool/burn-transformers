@@ -162,7 +162,7 @@ pub enum CheckpointError {
     /// JSON metadata could not be decoded.
     #[error("invalid {kind} JSON in `{path}`: {message}")]
     InvalidJson {
-        /// Either `SafeTensors header` or `checkpoint index`.
+        /// `SafeTensors header`, `checkpoint index`, or `model configuration`.
         kind: &'static str,
         /// Input path.
         path: PathBuf,
@@ -282,6 +282,8 @@ pub enum CheckpointError {
         reason: String,
     },
     /// The index total-size field disagreed with validated physical tensors and aliases.
+    ///
+    /// For a checkpoint with FP8 matrices, it was not two bytes per element either.
     #[error(
         "checkpoint index declares {declared} tensor bytes, validated index entries describe {observed}"
     )]

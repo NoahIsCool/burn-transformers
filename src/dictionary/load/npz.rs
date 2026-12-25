@@ -287,6 +287,7 @@ fn manifest(
         indexed_tensor_bytes: end,
         tensor_bytes: end,
         artifact_bytes: length,
+        fp8_block_size: None,
     })
 }
 

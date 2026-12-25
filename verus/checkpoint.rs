@@ -100,6 +100,10 @@
 //! - `src/checkpoint/budget/offer.rs`: `offered_sources` is the number of tensors plus
 //!   aliases, limited to `usize::MAX`, and the limit never changes whether a requirement
 //!   is met (`lemma_the_limit_never_changes_a_verdict`);
+//! - `src/checkpoint/accounting/index_total.rs`: `total_describes` accepts the total that an
+//!   index declares exactly when it is the stored bytes or, given the number of elements of a
+//!   checkpoint with FP8 matrices, two bytes for each, compared as integers
+//!   (`lemma_only_fp8_relaxes_the_total`);
 //! - `src/checkpoint/hazard/range.rs`: `range_exceeds` holds exactly when both dtypes are
 //!   castable and the first one's largest finite value is strictly larger, which the proof
 //!   compares as exact integers `(2^(m+1) - 1) * 2^(bias - m)` (`lemma_ranges_are_ordered`);
@@ -312,6 +316,9 @@ pub mod sightings;
 
 #[path = "../src/checkpoint/budget/offer.rs"]
 pub mod offer;
+
+#[path = "../src/checkpoint/accounting/index_total.rs"]
+pub mod index_total;
 
 #[path = "../src/checkpoint/hazard/range.rs"]
 pub mod range;
