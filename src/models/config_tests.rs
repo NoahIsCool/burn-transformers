@@ -626,6 +626,32 @@ fn proportional_validators_accept_the_same_configs() {
     assert!(error.reason.contains("(0, 1]"), "{error}");
 }
 
+/// A head too wide for `f64` keeps its exact width, so an odd one is still refused.
+///
+/// `f64` holds every integer only up to `2^53`; multiplying `2^53 + 1` by a
+/// factor of one rounded the width to an even number and accepted it.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn odd_heads_beyond_exact_floating_point_are_refused() {
+    let odd = (1_usize << 53) + 1;
+    for factor in [None, Some(1.0)] {
+        let rope = RopeParameters {
+            partial_rotary_factor: factor,
+            ..RopeParameters::default()
+        };
+        let error = rope.validate_for("test", odd, 128, None).unwrap_err();
+        assert_eq!(error.field, "head_dim");
+        assert!(error.reason.contains("must be even"), "{error}");
+        rope.validate_for("test", odd + 1, 128, None).unwrap();
+        // The translator refuses the same width at the same field.
+        let context = |head_dim| rope::RopeContext::new("test", head_dim, 128);
+        let error = rope.to_rope_config(&context(odd)).unwrap_err();
+        assert!(error.to_string().contains("test.head_dim"), "{error}");
+        let exact = rope.to_rope_config(&context(odd + 1)).unwrap();
+        assert_eq!(exact.rotary_dimension(), odd + 1);
+    }
+}
+
 /// Every `validate_for` rejection names the field that violates its invariant.
 #[test]
 fn rope_validation_rejections_name_their_fields() {
