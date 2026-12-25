@@ -43,11 +43,23 @@
 //! case compares the gated delta rule's recurrent, snapshot, and chunked
 //! kernels with one and two heads, with masked and with strided inputs.
 //!
+//! # Low-rank adapters
+//!
+//! The adapted cases ([`every_adapted_family_matches_flex`]) attach two adapters
+//! to every matrix of a model. They repeat the comparisons with one adapter per
+//! row, as the requests of a server would use them, and decode one row that uses
+//! both. The weights lie in memory as a loaded checkpoint's do on an accelerator,
+//! because kernels may depend on that. Each case first compares with an
+//! accelerated model without adapters and requires ten times the TF32 bound
+//! below, so a kernel that leaves the adapters out cannot pass. The CubeCL CPU
+//! backend has no adapted case.
+//!
 //! # Running
 //!
-//! The Flex-against-Flex run [`every_family_matches_itself_on_flex`] is an
-//! ordinary test: it proves the copy is exact (stateless and cached logits
-//! agree bit for bit) and exercises every comparison on CPU. The accelerator
+//! The Flex-against-Flex runs [`every_family_matches_itself_on_flex`] and
+//! [`every_adapted_family_matches_itself_on_flex`] are
+//! ordinary tests: they prove the copy is exact (stateless and cached logits
+//! agree bit for bit) and exercise every comparison on CPU. The accelerator
 //! tests are ignored, gated by backend feature, and print each case's
 //! measured deviations:
 //!
@@ -156,6 +168,7 @@ use backend_numerics::{
 };
 use burn::{
     backend::Flex,
+    module::Module,
     nn::LinearConfig,
     tensor::{Bool, Tensor, TensorData, backend::Backend},
 };
@@ -163,6 +176,10 @@ use transformers::{
     ArchitectureConfig, AutoCausalConfig, AutoCausalLm, AutoSeq2SeqConfig, CausalLanguageModel,
     CausalLmInput, CausalLmOutput, DecodeInput, DecodeState, ForwardOptions, LogitsSelection,
     Result, Seq2SeqInput, Seq2SeqLanguageModel, TokenMask,
+    adapter::{
+        AdapterFactors, AdapterSet, AdapterTargets, ExpertStack, ModulePath, ProjectionTree,
+        RowScales, StackAxes,
+    },
     architecture::{
         Activation, AttentionOptions, AttentionSpec, ClampedSwiGluSpec, DecoderLayerSpec,
         DecoderSpec, DenseFeedForwardSpec, DifferentialAttentionSpec, FeedForwardSpec, Mamba2Spec,
@@ -247,17 +264,29 @@ fn seeded<T>(build: impl FnOnce() -> T) -> T {
     build()
 }
 
+/// Builds a seeded Flex model and its parameter-identical copy on the accelerator.
+fn seeded_pair<A: Backend, M: Module<Reference>, N: Module<A>>(
+    reference: impl FnOnce() -> Result<M>,
+    accelerated: impl FnOnce() -> Result<N>,
+) -> (M, N) {
+    seeded(|| {
+        let reference = reference().unwrap();
+        let accelerated = copy_parameters(&reference, accelerated().unwrap(), identity);
+        (reference, accelerated)
+    })
+}
+
 /// Bound for two F32 backends that differ only in reduction order; see the module documentation.
 const F32_BOUND: Bound = Bound {
     absolute: 2e-5,
     relative: 2e-5,
 };
 
-/// A two-row token batch with its validity mask.
+/// A token batch with its validity mask.
 struct Batch {
-    /// `[2, columns]` token IDs; masked positions hold token 0.
+    /// `[rows, columns]` token IDs; masked positions hold token 0.
     tokens: Vec<Vec<i64>>,
-    /// `[2, columns]` validity, true for a real token.
+    /// `[rows, columns]` validity, true for a real token.
     valid: Vec<Vec<bool>>,
 }
 
@@ -292,6 +321,19 @@ impl Batch {
         Self { tokens, valid }
     }
 
+    /// The first row alone, without padding.
+    fn single(columns: usize, vocabulary: usize) -> Self {
+        let mut batch = Self::new(columns, 0, vocabulary);
+        batch.tokens.truncate(1);
+        batch.valid.truncate(1);
+        batch
+    }
+
+    /// Number of rows.
+    fn rows(&self) -> usize {
+        self.tokens.len()
+    }
+
     /// Number of columns.
     fn columns(&self) -> usize {
         self.tokens[0].len()
@@ -302,7 +344,7 @@ impl Batch {
         self.valid.iter().flatten().any(|&valid| !valid)
     }
 
-    /// Columns `range` of both rows as a model input, masked only when padded.
+    /// Columns `range` of every row as a model input, masked only when padded.
     fn input<B: Backend>(
         &self,
         range: std::ops::Range<usize>,
@@ -318,7 +360,7 @@ impl Batch {
             .iter()
             .flat_map(|row| row[range.clone()].iter().copied())
             .collect();
-        let shape = [2, range.len()];
+        let shape = [self.rows(), range.len()];
         let token_mask = self.padded().then(|| {
             TokenMask::new(Tensor::<B, 2, Bool>::from_data(
                 TensorData::new(valid, shape),
@@ -332,15 +374,15 @@ impl Batch {
         }
     }
 
-    /// Column `column` of both rows as one unmasked decode step.
+    /// Column `column` of every row as one unmasked decode step.
     fn step<B: Backend>(&self, column: usize, device: &B::Device) -> DecodeInput<B> {
         assert!(
             self.valid.iter().all(|row| row[column]),
             "decode steps are valid"
         );
-        let tokens = vec![self.tokens[0][column], self.tokens[1][column]];
+        let tokens: Vec<i64> = self.tokens.iter().map(|row| row[column]).collect();
         DecodeInput {
-            token_ids: Tensor::from_data(TensorData::new(tokens, [2, 1]), device),
+            token_ids: Tensor::from_data(TensorData::new(tokens, [self.rows(), 1]), device),
             position_ids: None,
             token_mask: None,
         }
@@ -461,14 +503,14 @@ impl Report {
     }
 }
 
-/// Runs the ragged batch's cached prefill and decode steps; returns each step's `[2, V]` logits.
+/// Runs a batch's cached prefill and decode steps; returns each step's `[rows, V]` logits.
 fn cached_steps<B: Backend, M: CausalLanguageModel<B>>(
     model: &M,
     batch: &Batch,
     device: &B::Device,
 ) -> Vec<Vec<f32>> {
     let mut state = model
-        .new_decode_state_for(CacheConfig::new(2, CAPACITY).unwrap(), device)
+        .new_decode_state_for(CacheConfig::new(batch.rows(), CAPACITY).unwrap(), device)
         .unwrap();
     let options = ForwardOptions::default();
     let prefill = model
@@ -957,13 +999,10 @@ fn registry_pair<A: Backend>(
     config: &RegistryConfig,
     device: &A::Device,
 ) -> (AutoCausalLm<Reference>, AutoCausalLm<A>) {
-    let flex_device = Default::default();
-    let (reference, accelerated) = seeded(|| {
-        let reference = config.build::<Reference>(&flex_device);
-        let accelerated = copy_parameters(&reference, config.build::<A>(device), identity);
-        (reference, accelerated)
-    });
-    (reference, accelerated)
+    seeded_pair(
+        || Ok(config.build(&Default::default())),
+        || Ok(config.build(device)),
+    )
 }
 
 /// Compares registry cases under default and, where available, eager attention.
@@ -1185,23 +1224,30 @@ fn modular_single_head_decoder() -> DecoderSpec {
     ])
 }
 
-/// The modular causal decoders under both attention modes on the accelerator.
-fn modular_causal_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
-    let flex_device = Default::default();
-    let mut largest = Report::default();
-    for (name, spec) in [
+/// The two modular causal decoders.
+fn modular_causal_cases() -> [(&'static str, DecoderSpec); 2] {
+    [
         ("modular causal", modular_decoder()),
         ("single-head modular causal", modular_single_head_decoder()),
-    ] {
-        let (reference, accelerated) = seeded(|| {
-            let reference = ModularCausalLm::<Reference>::init(spec.clone(), &flex_device).unwrap();
-            let accelerated = copy_parameters(
-                &reference,
-                ModularCausalLm::<A>::init(spec, device).unwrap(),
-                identity,
-            );
-            (reference, accelerated)
-        });
+    ]
+}
+
+/// Builds a seeded Flex model and its parameter-identical copy on the accelerator.
+fn modular_causal_pair<A: Backend>(
+    spec: &DecoderSpec,
+    device: &A::Device,
+) -> (ModularCausalLm<Reference>, ModularCausalLm<A>) {
+    seeded_pair(
+        || ModularCausalLm::init(spec.clone(), &Default::default()),
+        || ModularCausalLm::init(spec.clone(), device),
+    )
+}
+
+/// The modular causal decoders under both attention modes on the accelerator.
+fn modular_causal_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
+    let mut largest = Report::default();
+    for (name, spec) in modular_causal_cases() {
+        let (reference, accelerated) = modular_causal_pair::<A>(&spec, device);
         for mode in [
             AttentionPrecisionMode::BackendDefault,
             AttentionPrecisionMode::EagerFp32Softmax,
@@ -1233,19 +1279,19 @@ fn modular_seq2seq() -> Seq2SeqSpec {
     }
 }
 
+/// Builds a seeded Flex model and its parameter-identical copy on the accelerator.
+fn modular_seq2seq_pair<A: Backend>(
+    device: &A::Device,
+) -> (ModularSeq2SeqLm<Reference>, ModularSeq2SeqLm<A>) {
+    seeded_pair(
+        || ModularSeq2SeqLm::init(modular_seq2seq(), &Default::default()),
+        || ModularSeq2SeqLm::init(modular_seq2seq(), device),
+    )
+}
+
 /// The modular encoder-decoder under both attention modes on the accelerator.
 fn modular_seq2seq_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
-    let flex_device = Default::default();
-    let (reference, accelerated) = seeded(|| {
-        let reference =
-            ModularSeq2SeqLm::<Reference>::init(modular_seq2seq(), &flex_device).unwrap();
-        let accelerated = copy_parameters(
-            &reference,
-            ModularSeq2SeqLm::<A>::init(modular_seq2seq(), device).unwrap(),
-            identity,
-        );
-        (reference, accelerated)
-    });
+    let (reference, accelerated) = modular_seq2seq_pair::<A>(device);
     let mut largest = Report::default();
     for mode in [
         AttentionPrecisionMode::BackendDefault,
@@ -1278,18 +1324,22 @@ fn t5() -> T5Config {
     }
 }
 
+/// Builds a seeded Flex T5 and its parameter-identical copy on the accelerator.
+fn t5_pair<A: Backend>(
+    device: &A::Device,
+) -> (
+    T5ForConditionalGeneration<Reference>,
+    T5ForConditionalGeneration<A>,
+) {
+    seeded_pair(
+        || T5ForConditionalGeneration::init(t5(), &Default::default()),
+        || T5ForConditionalGeneration::init(t5(), device),
+    )
+}
+
 /// T5 on the accelerator.
 fn t5_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
-    let flex_device = Default::default();
-    let (reference, accelerated) = seeded(|| {
-        let reference = T5ForConditionalGeneration::<Reference>::init(t5(), &flex_device).unwrap();
-        let accelerated = copy_parameters(
-            &reference,
-            T5ForConditionalGeneration::<A>::init(t5(), device).unwrap(),
-            identity,
-        );
-        (reference, accelerated)
-    });
+    let (reference, accelerated) = t5_pair::<A>(device);
     let report = compare_seq2seq(&reference, &accelerated, device, 32);
     report.check("T5", bound);
     report
@@ -1308,18 +1358,17 @@ fn gpt2() -> Gpt2Config {
     }
 }
 
+/// Builds a seeded Flex GPT-2 and its parameter-identical copy on the accelerator.
+fn gpt2_pair<A: Backend>(device: &A::Device) -> (Gpt2ForCausalLm<Reference>, Gpt2ForCausalLm<A>) {
+    seeded_pair(
+        || Gpt2ForCausalLm::init(gpt2(), &Default::default()),
+        || Gpt2ForCausalLm::init(gpt2(), device),
+    )
+}
+
 /// GPT-2 under eager and fused attention on the accelerator (stateless only).
 fn gpt2_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
-    let flex_device = Default::default();
-    let (reference, accelerated) = seeded(|| {
-        let reference = Gpt2ForCausalLm::<Reference>::init(gpt2(), &flex_device).unwrap();
-        let accelerated = copy_parameters(
-            &reference,
-            Gpt2ForCausalLm::<A>::init(gpt2(), device).unwrap(),
-            identity,
-        );
-        (reference, accelerated)
-    });
+    let (reference, accelerated) = gpt2_pair::<A>(device);
     let mut largest = Report::default();
     for mode in [
         AttentionPrecisionMode::EagerFp32Softmax,
@@ -1353,18 +1402,19 @@ fn gpt_neox() -> GptNeoXConfig {
     }
 }
 
+/// Builds a seeded Flex GPT-NeoX and its parameter-identical copy on the accelerator.
+fn gpt_neox_pair<A: Backend>(
+    device: &A::Device,
+) -> (GptNeoXForCausalLm<Reference>, GptNeoXForCausalLm<A>) {
+    seeded_pair(
+        || GptNeoXForCausalLm::init(gpt_neox(), &Default::default()),
+        || GptNeoXForCausalLm::init(gpt_neox(), device),
+    )
+}
+
 /// GPT-NeoX under eager and fused attention on the accelerator (stateless only).
 fn gpt_neox_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
-    let flex_device = Default::default();
-    let (reference, accelerated) = seeded(|| {
-        let reference = GptNeoXForCausalLm::<Reference>::init(gpt_neox(), &flex_device).unwrap();
-        let accelerated = copy_parameters(
-            &reference,
-            GptNeoXForCausalLm::<A>::init(gpt_neox(), device).unwrap(),
-            identity,
-        );
-        (reference, accelerated)
-    });
+    let (reference, accelerated) = gpt_neox_pair::<A>(device);
     let mut largest = Report::default();
     for mode in [
         AttentionPrecisionMode::EagerFp32Softmax,
@@ -1543,6 +1593,221 @@ fn delta_rule_kernels_match_flex<A: Backend>(device: &A::Device, bound: Bound) -
     largest
 }
 
+/// The adapters of the adapted cases, with the phases of their factors.
+const ADAPTERS: [(&str, f32); 2] = [("first", 0.3), ("second", 2.1)];
+
+/// Rank of every adapter in the adapted cases.
+const ADAPTER_RANK: usize = 2;
+
+/// Scale of every adapter in the adapted cases.
+const ADAPTER_SCALE: f64 = 0.25;
+
+/// Attaches [`ADAPTERS`] to every matrix of a model that can carry them.
+///
+/// Their factors are [`wave`] values, equal on every backend, so nothing is drawn or copied.
+fn attach_adapters<B: Backend>(model: &mut impl AdapterTargets<B>, device: &B::Device) {
+    let layout = model.adapter_layout().unwrap();
+    let rank = ADAPTER_RANK;
+    for (name, phase) in ADAPTERS {
+        let mut set = AdapterSet::new(name).unwrap();
+        for (index, (module, target)) in layout.modules().enumerate() {
+            let phase = phase + index as f32;
+            let (input, output) = (target.input(), target.output());
+            let factors = match target.stack() {
+                None => AdapterFactors::Matrix {
+                    down: upload(wave(input * rank, phase), [input, rank], device),
+                    up: upload(wave(rank * output, phase + 0.4), [rank, output], device),
+                },
+                Some(ExpertStack { experts, axes }) => {
+                    let (first, second) = match axes {
+                        StackAxes::InputOutput => (input, output),
+                        StackAxes::OutputInput => (output, input),
+                    };
+                    AdapterFactors::Stacked {
+                        first: upload(
+                            wave(experts * first * rank, phase),
+                            [experts, first, rank],
+                            device,
+                        ),
+                        second: upload(
+                            wave(experts * rank * second, phase + 0.4),
+                            [experts, rank, second],
+                            device,
+                        ),
+                    }
+                }
+            };
+            set.insert(module, factors, ADAPTER_SCALE).unwrap();
+        }
+        model.attach(&set).unwrap();
+    }
+}
+
+/// Lays out every projection's weight as loading a checkpoint on an accelerator does.
+///
+/// That is a transposed view of `[output, input]` memory, where [`copy_parameters`]
+/// uploads `[input, output]` memory. Kernels may serve only one of the two orders.
+fn store_as_loaded<B: Backend>(model: &mut impl ProjectionTree<B>) {
+    model
+        .visit_projections_mut(&ModulePath::root(), &mut |_, projection| {
+            projection.weight = projection.weight.clone().map(|weight| {
+                let device = weight.device();
+                Tensor::from_data(weight.transpose().into_data(), &device).transpose()
+            });
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Compares a pair of models in which the two rows of a batch use different adapters.
+///
+/// The comparison runs twice. First the accelerated model has no adapters, and every
+/// deviation must exceed the widest bound ([`TF32_BOUND`]) tenfold, so that a kernel
+/// which leaves them out cannot pass the second run, in which both models have them.
+fn check_adapted<A, M, N>(
+    case: &str,
+    (reference, accelerated): (&mut M, &mut N),
+    device: &A::Device,
+    bound: Bound,
+    compare: impl Fn(&M, &N) -> Report,
+) -> Report
+where
+    A: Backend,
+    M: AdapterTargets<Reference>,
+    N: AdapterTargets<A>,
+{
+    let rows = RowScales::one_each(&ADAPTERS.map(|(name, _)| Some(name)));
+    store_as_loaded(reference);
+    store_as_loaded(accelerated);
+    attach_adapters(reference, &Default::default());
+    reference.set_row_scales(&rows).unwrap();
+    let missing = compare(reference, accelerated);
+    for gap in [missing.stateless, missing.unpadded, missing.cached] {
+        // A family without a decode cache reports no cached values, whose scale is zero.
+        if gap.scale > 0.0 {
+            eprintln!(
+                "{case}: the adapters move values of scale {:.2} by up to {:.2e}",
+                gap.scale, gap.deviation
+            );
+            assert!(
+                gap.deviation > 10.0 * TF32_BOUND.allowed(gap.scale),
+                "{case}"
+            );
+        }
+    }
+    attach_adapters(accelerated, device);
+    accelerated.set_row_scales(&rows).unwrap();
+    let report = compare(reference, accelerated);
+    report.check(&format!("{case} (an adapter per row)"), bound);
+    report
+}
+
+/// Compares a causal pair on two rows with an adapter each, then on one row with both.
+///
+/// A single row is a case of its own because it can take other kernels than several rows.
+fn check_adapted_causal<A, M, N>(
+    case: &str,
+    (mut reference, mut accelerated): (M, N),
+    device: &A::Device,
+    vocabulary: usize,
+    bound: Bound,
+) -> Report
+where
+    A: Backend,
+    M: CausalLanguageModel<Reference> + AdapterTargets<Reference>,
+    N: CausalLanguageModel<A> + AdapterTargets<A>,
+{
+    let report = check_adapted(
+        case,
+        (&mut reference, &mut accelerated),
+        device,
+        bound,
+        |reference, accelerated| compare_causal(reference, accelerated, device, vocabulary),
+    );
+    reference.clear_row_scales().unwrap();
+    accelerated.clear_row_scales().unwrap();
+    let row = Batch::single(COLUMNS, vocabulary);
+    let expected = cached_steps(&reference, &row, &Default::default());
+    let actual = cached_steps(&accelerated, &row, device);
+    let cached = actual
+        .iter()
+        .zip(&expected)
+        .map(|(actual, expected)| Gap::measure(actual, expected))
+        .fold(Gap::default(), Gap::max);
+    let case = format!("{case} (one row, both adapters)");
+    eprintln!(
+        "{case}: cached {:.2e} (logit scale {:.2})",
+        cached.deviation, cached.scale
+    );
+    bound.check(cached, &case);
+    report.merge(Report {
+        cached,
+        ..Report::default()
+    })
+}
+
+/// Runs every family with adapters on the accelerator and returns the largest measurement.
+///
+/// Adapters change projections, not attention, so one attention mode per family is enough.
+fn every_adapted_family_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
+    let mut largest = Report::default();
+    for (name, config) in registry_cases() {
+        let pair = registry_pair::<A>(&config, device);
+        let vocabulary = pair.0.config().vocabulary_size();
+        largest = largest.merge(check_adapted_causal(name, pair, device, vocabulary, bound));
+    }
+    for (name, spec) in modular_causal_cases() {
+        let pair = modular_causal_pair::<A>(&spec, device);
+        largest = largest.merge(check_adapted_causal(name, pair, device, 32, bound));
+    }
+    let (mut reference, mut accelerated) = modular_seq2seq_pair::<A>(device);
+    largest = largest.merge(check_adapted(
+        "modular seq2seq",
+        (&mut reference, &mut accelerated),
+        device,
+        bound,
+        |reference, accelerated| compare_seq2seq(reference, accelerated, device, 32),
+    ));
+    let (mut reference, mut accelerated) = t5_pair::<A>(device);
+    largest = largest.merge(check_adapted(
+        "T5",
+        (&mut reference, &mut accelerated),
+        device,
+        bound,
+        |reference, accelerated| compare_seq2seq(reference, accelerated, device, 32),
+    ));
+    let (mut reference, mut accelerated) = gpt2_pair::<A>(device);
+    largest = largest.merge(check_adapted(
+        "GPT-2",
+        (&mut reference, &mut accelerated),
+        device,
+        bound,
+        |reference, accelerated| {
+            compare_stateless(
+                |input, options| reference.forward(input, options),
+                |input, options| accelerated.forward(input, options),
+                device,
+                32,
+            )
+        },
+    ));
+    let (mut reference, mut accelerated) = gpt_neox_pair::<A>(device);
+    largest.merge(check_adapted(
+        "GPT-NeoX",
+        (&mut reference, &mut accelerated),
+        device,
+        bound,
+        |reference, accelerated| {
+            compare_stateless(
+                |input, options| reference.forward(input, options),
+                |input, options| accelerated.forward(input, options),
+                device,
+                32,
+            )
+        },
+    ))
+}
+
 /// Runs every family on the accelerator and returns the largest measurement.
 fn every_family_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
     [
@@ -1570,6 +1835,19 @@ fn every_family_matches_itself_on_flex() {
     let device = Default::default();
     let largest = every_family_matches_flex::<Reference>(&device, F32_BOUND);
     delta_rule_kernels_match_flex::<Reference>(&device, F32_BOUND);
+    assert_eq!(largest.stateless.deviation, 0.0, "stateless copy is exact");
+    assert_eq!(largest.unpadded.deviation, 0.0, "unpadded copy is exact");
+    assert_eq!(largest.cached.deviation, 0.0, "cached copy is exact");
+}
+
+/// Flex with adapters against a parameter copy with the same adapters.
+///
+/// As without adapters, both runs compute the same bits. This also proves on the CPU
+/// that every adapted case would notice an accelerator that ignores its adapters.
+#[test]
+fn every_adapted_family_matches_itself_on_flex() {
+    let device = Default::default();
+    let largest = every_adapted_family_matches_flex::<Reference>(&device, F32_BOUND);
     assert_eq!(largest.stateless.deviation, 0.0, "stateless copy is exact");
     assert_eq!(largest.unpadded.deviation, 0.0, "unpadded copy is exact");
     assert_eq!(largest.cached.deviation, 0.0, "cached copy is exact");
@@ -2519,6 +2797,13 @@ mod metal {
         super::gpt_neox_matches_flex::<Metal>(&Default::default(), metal_bound());
     }
 
+    /// Metal: every family with low-rank adapters.
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_adapted_families_match_flex() {
+        super::every_adapted_family_matches_flex::<Metal>(&Default::default(), metal_bound());
+    }
+
     /// Metal: the gated delta rule's recurrent, snapshot, and chunked kernels.
     #[test]
     #[ignore = "requires a Metal device"]
@@ -2601,6 +2886,13 @@ mod cuda {
     #[ignore = "requires a CUDA device"]
     fn cuda_gpt_neox_matches_flex() {
         super::gpt_neox_matches_flex::<Cuda>(&Default::default(), cuda_bound());
+    }
+
+    /// CUDA: every family with low-rank adapters.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_adapted_families_match_flex() {
+        super::every_adapted_family_matches_flex::<Cuda>(&Default::default(), cuda_bound());
     }
 
     /// CUDA: the gated delta rule's recurrent, snapshot, and chunked kernels.
