@@ -348,6 +348,17 @@ fn text_argument<'a>(
     display_within(budget, value, operation).map(Cow::Owned)
 }
 
+/// [`text_argument`] for an argument that may be missing.
+fn optional_text_argument<'a>(
+    budget: &RenderBudget,
+    value: Option<&'a Value>,
+    operation: &str,
+) -> Result<Option<Cow<'a, str>>, Error> {
+    value
+        .map(|value| text_argument(budget, value, operation))
+        .transpose()
+}
+
 // Bounded operators.
 
 /// The engine operators the bounded filters delegate to.
@@ -936,8 +947,9 @@ fn install_copying_builtins(environment: &mut Environment<'_>, budget: &Arc<Rend
             name,
             move |state: &State<'_, '_>,
                   value: Value,
-                  test: Option<Cow<'_, str>>,
+                  test: Option<Value>,
                   arguments: Rest<Value>| {
+                let test = optional_text_argument(&shared, test.as_ref(), name)?;
                 let value = charge_copy(&shared, value, 1, name)?;
                 if reject {
                     filters::reject(state, value, test, arguments)
@@ -953,9 +965,11 @@ fn install_copying_builtins(environment: &mut Environment<'_>, budget: &Arc<Rend
             name,
             move |state: &State<'_, '_>,
                   value: Value,
-                  attribute: Cow<'_, str>,
-                  test: Option<Cow<'_, str>>,
+                  attribute: Value,
+                  test: Option<Value>,
                   arguments: Rest<Value>| {
+                let attribute = text_argument(&shared, &attribute, name)?;
+                let test = optional_text_argument(&shared, test.as_ref(), name)?;
                 let value = charge_copy(&shared, value, 1, name)?;
                 if reject {
                     filters::rejectattr(state, value, attribute, test, arguments)
@@ -976,7 +990,8 @@ fn install_copying_builtins(environment: &mut Environment<'_>, budget: &Arc<Rend
     let shared = Arc::clone(budget);
     environment.add_filter(
         "groupby",
-        move |value: Value, attribute: Option<Cow<'_, str>>, kwargs: Kwargs| {
+        move |value: Value, attribute: Option<Value>, kwargs: Kwargs| {
+            let attribute = optional_text_argument(&shared, attribute.as_ref(), "groupby")?;
             let value = charge_copy(&shared, value, 3, "groupby")?;
             containers::grouped(value, attribute.as_deref(), kwargs)
         },

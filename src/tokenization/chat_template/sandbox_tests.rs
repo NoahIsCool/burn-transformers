@@ -285,6 +285,18 @@ fn printing_builtins_are_bounded() {
     for test in ["startingwith('x')", "endingwith('x')"] {
         assert_limited(&format!("{doubled}{{{{ d is {test} }}}}"), SMALL);
     }
+    // The name of an attribute or test may be any value, which is printed as well.
+    for filter in [
+        "select(d)",
+        "reject(d)",
+        "selectattr(d)",
+        "rejectattr(d)",
+        "selectattr('a', d)",
+        "rejectattr('a', d)",
+        "groupby(d)",
+    ] {
+        assert_limited(&format!("{doubled}{{{{ [1] | {filter} }}}}"), SMALL);
+    }
     assert_limited(&format!("{doubled}{{{{ d }}}}"), SMALL);
     assert_limited(&format!("{doubled}{{{{ d | join('') }}}}"), SMALL);
     assert_limited(&format!("{doubled}{{{{ d ~ '' }}}}"), SMALL);
@@ -302,6 +314,12 @@ fn printing_builtins_are_bounded() {
             "True|True",
         ),
         ("{{ [1] | pprint }}", "[\n    1,\n]"),
+        (
+            "{{ [[1], [0]] | selectattr(0) }}|{{ [[1], [0]] | rejectattr(0, 'odd') }}|\
+             {{ [1, 0] | select(none) }}|{{ [1, 0] | reject('odd') }}|\
+             {{ [[1, 'a']] | groupby(0) | length }}",
+            "[[1]]|[[0]]|[1]|[0]|1",
+        ),
     ];
     for (source, expected) in cases {
         assert_eq!(render_with(source, SMALL).unwrap(), expected, "{source}");
