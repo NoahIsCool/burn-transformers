@@ -171,8 +171,10 @@ fn yarn_validation_reports_expansion_temperature_and_transition_errors() {
     };
     validate(2.0, 128, None, 1.0, 32.0).unwrap();
     validate(2.0, 128, Some(1.0), 1.0, 32.0).unwrap();
-    // Like Hugging Face and the shared YarnConfig, a factor of one (no extension) is valid.
+    // Like Hugging Face and the shared YarnConfig, a factor of one (no extension) is valid,
+    // and so are equal transition bounds.
     validate(1.0, 128, None, 1.0, 32.0).unwrap();
+    validate(2.0, 128, None, 1.0, 1.0).unwrap();
     for factor in [0.999, 0.0, f64::NAN, f64::INFINITY] {
         assert_configuration_field(
             validate(factor, 128, None, 1.0, 32.0),
@@ -191,7 +193,6 @@ fn yarn_validation_reports_expansion_temperature_and_transition_errors() {
     }
     for (slow, fast) in [
         (0.0, 32.0),
-        (1.0, 1.0),
         (2.0, 1.0),
         (f64::NAN, 32.0),
         (1.0, f64::INFINITY),

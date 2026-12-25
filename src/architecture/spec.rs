@@ -365,7 +365,7 @@ impl PositionEncodingSpec {
     /// Returns `None` for non-rotary encodings. Every scaling variant passes
     /// through its shared runtime constructor with the same defaults and bounds
     /// as checkpoint configs (for YaRN: factor at least one,
-    /// `0 < beta_slow < beta_fast`, `theta > 1`).
+    /// `0 < beta_slow <= beta_fast`, `theta > 1`).
     pub fn rope_config(&self, head_dim: usize) -> Result<Option<RopeConfig>> {
         self.rope_config_at(head_dim, "position")
     }

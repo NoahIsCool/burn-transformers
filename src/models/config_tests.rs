@@ -237,8 +237,18 @@ fn yarn_validates_one_sided_beta_overrides_against_defaults() {
     assert!(invalid_fast.validate_for("test", 8, 128, None).is_err());
 
     let mut invalid_slow = base.clone();
-    invalid_slow.beta_slow = Some(32.0);
-    assert!(invalid_slow.validate_for("test", 8, 128, None).is_err());
+    invalid_slow.beta_slow = Some(32.5);
+    let error = invalid_slow
+        .validate_for("test", 8, 128, None)
+        .expect_err("above the default beta_fast of 32");
+    assert_eq!(
+        (error.field, error.reason.as_str()),
+        ("beta_fast", "must be at least beta_slow")
+    );
+
+    let mut equal = base.clone();
+    equal.beta_slow = Some(32.0);
+    equal.validate_for("test", 8, 128, None).unwrap();
 
     let mut valid_fast = base.clone();
     valid_fast.beta_fast = Some(24.0);

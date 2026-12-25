@@ -749,11 +749,11 @@ impl RopeParameters {
                 let slow = self.beta_slow.unwrap_or(1.0);
                 positive_finite(architecture, "beta_fast", fast)?;
                 positive_finite(architecture, "beta_slow", slow)?;
-                if fast <= slow {
+                if fast < slow {
                     return Err(ConfigError::new(
                         architecture,
                         "beta_fast",
-                        "must be greater than beta_slow",
+                        "must be at least beta_slow",
                     ));
                 }
             }
