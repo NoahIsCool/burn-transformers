@@ -618,3 +618,61 @@ Burn's `reshape`.
 
 It exited with status 0 and reported no crash, timeout, leak, or out-of-memory
 input.
+
+## 2026-12-25: deep templates on a small stack (CHAT-8..13)
+
+MiniJinja parses, compiles, prints, compares, and drops by native recursion,
+and a stack overflow aborts the process, so the renderer now limits how deep a
+template and its values nest (see [README.md](README.md#fixed-findings)). The
+`chat_templates` harness renders on a thread with 1 MiB of stack, half of what
+Rust gives a spawned thread, writes 32 nesting constructs up to 2,047 times
+each, nests values in loops, and fails when the renderer had to catch a panic
+of MiniJinja. Two seeds cover the new forms.
+
+The campaigns ran on the Linux x86-64 build host, which other builds shared,
+with `cargo-fuzz 0.13.2`, `rustc 1.103.0-nightly (9431e4e32 2026-12-23)`, no
+sanitizer, debug assertions, overflow checks, and the unchanged lockfile
+(SHA-256 `c962d13f5bb1dde3458a96e33cff4533ea17e93152162d32a70568a1953158b1`):
+`cargo +nightly fuzz run -s none chat_templates <fresh corpus>
+fuzz/seeds/chat_templates -- -seed=<seed> -max_len=4096 -timeout=10
+-rss_limit_mb=2048 -max_total_time=60 -print_final_stats=1` with
+`RAYON_NUM_THREADS=1`. The last one added `-D`, which builds without
+optimization and needs the most stack.
+
+| Source | Seed | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `18fe5688` with a first version of the harness | 20261225 | 1 | 725 | 725 | 8427 | 17876 | 235 | 100 MB |
+| `3b69039a`, `fuzz/src` tree `5abfd38800e8feb318eb3804ff9bea0dfa48d323` | 20261225 | 61 | 27,715 | 454 | 10844 | 31988 | 1,516 | 100 MB |
+| the same, unoptimized (`-D`) | 20261226 | 61 | 2,617 | 42 | 23461 | 56675 | 449 | 100 MB |
+
+The first one stopped at a 15-byte input that wrote a line of more than 65,535
+characters with a mistake at its end (CHAT-12, fixed in `3b69039a`).
+The other two exited with status 0 and wrote no crash, timeout, or
+out-of-memory artifact.
+
+## 2026-12-25: jumps and values that the guard did not follow (CHAT-14..16)
+
+A review of the fix above found templates of 142 and 160 bytes that still
+overflowed the stack, because MiniJinja ran something else than they say (see
+[README.md](README.md#fixed-findings)). The `chat_templates` harness had put
+statements inside each other only by chance. It now opens and closes 15
+statements inside each other, with `loop(...)`, `break`, `caller`, and stores in
+them. Three new seeds each made the library without the fix fail, optimized and
+not: `misplaced-loop` and `renamed-dict` overflowed the stack, and
+`misplaced-break` made MiniJinja panic.
+
+The campaigns ran on the same host as above, with the same tools, lockfile, and
+command.
+
+| Source | Seed | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `db8a2b4e` (not fixed) with the new harness, but weaker seeds | 20261227 | 3 | 1,266 | 422 | 8948 | 20904 | 326 | 99 MB |
+| the same, unoptimized (`-D`) | 20261228 | 61 | 1,670 | 27 | 24369 | 59901 | 390 | 100 MB |
+| `59b3dfa3`, `fuzz/src` tree `9cd1548919611c77e492e63833fd73421a16ee00` | 20261227 | 61 | 25,708 | 421 | 10915 | 30501 | 1,334 | 100 MB |
+| the same, unoptimized (`-D`) | 20261228 | 64 | 1,753 | 27 | 24563 | 61686 | 414 | 99 MB |
+
+The first one stopped at a 27-byte input, a mutation of a seed: `loop(...)` in a
+`{% block %}` made MiniJinja take more operands than there were. The second one
+found nothing in its minute, because neither of its new seeds failed by itself;
+all three committed ones do. The campaigns with the fix exited with status 0 and
+wrote no crash, timeout, or out-of-memory artifact.
