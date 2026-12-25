@@ -42,7 +42,7 @@ mod tiny_goldens;
 use burn::{
     backend::Flex,
     module::{Module, ModuleMapper, Param},
-    nn::{Embedding, LayerNorm, Linear},
+    nn::{Embedding, LayerNorm},
     tensor::{
         Int, Tensor, TensorData,
         backend::{Backend, BackendTypes},
@@ -82,6 +82,7 @@ use transformers::{
         qwen3_moe::{Qwen3MoeConfig, Qwen3MoeForCausalLm},
     },
     normalization::RmsNorm,
+    projection::Projection,
 };
 
 /// Deterministic F32 CPU backend.
@@ -269,9 +270,9 @@ where
     Box::new(move |input, hooks| Ok(model.forward_with_hooks(input, &options, hooks)?.logits))
 }
 
-/// A linear projection.
-fn linear(module: &Linear<Cpu>) -> Map {
-    let module = module.clone();
+/// A linear projection, computed by Burn's module instead of this library's.
+fn linear(module: &Projection<Cpu>) -> Map {
+    let module = module.clone().into_linear().unwrap();
     Box::new(move |input| module.forward(input))
 }
 
@@ -337,7 +338,7 @@ fn rows(module: &Embedding<Cpu>, scale: f64) -> Option<Embed> {
 /// Attention and MLP that read normalized inputs and add their outputs unchanged.
 fn pre_norm(
     attention_norm: &RmsNorm<Cpu>,
-    heads: Option<&Linear<Cpu>>,
+    heads: Option<&Projection<Cpu>>,
     mlp_norm: &RmsNorm<Cpu>,
     dense: Option<Dense>,
 ) -> (Option<Attention>, Option<Mlp>) {
@@ -357,7 +358,7 @@ fn pre_norm(
 /// The same with a normalization of each output.
 fn sandwich(
     attention: [&RmsNorm<Cpu>; 2],
-    heads: Option<&Linear<Cpu>>,
+    heads: Option<&Projection<Cpu>>,
     mlp: [&RmsNorm<Cpu>; 2],
     dense: Option<Dense>,
 ) -> (Option<Attention>, Option<Mlp>) {
@@ -630,7 +631,7 @@ fn seeded<B: Backend, M: Module<B>>(model: Result<M>) -> M {
 /// Attention and MLP that read inputs with LayerNorm.
 fn layer_norm_block(
     attention_norm: &LayerNorm<Cpu>,
-    heads: &Linear<Cpu>,
+    heads: &Projection<Cpu>,
     mlp_norm: &LayerNorm<Cpu>,
     mlp: &DenseFeedForward<Cpu>,
 ) -> (Option<Attention>, Option<Mlp>) {
