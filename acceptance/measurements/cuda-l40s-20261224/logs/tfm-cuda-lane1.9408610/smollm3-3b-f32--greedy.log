@@ -1,0 +1,28 @@
+== label smollm3-3b-f32--greedy
+== binary main-llama_family_artifacts
+== args --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM3-3B
+== env TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM3-3B-1fa6fa28
+== env TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM3-3B-1fa6fa28-f32-cpu-eager
+== env TRANSFORMERS_LLAMA_FAMILY_TOLERANCE=0.2
+== start 2026-12-24T13:10:01-05:00 timeout 5400s load 2.03 1.24 0.56
+
+running 1 test
+test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs; tolerance 2e-1
+greedy: greedy step 1: margin 2.954979e-1 is a tie at tolerance 2e-1; skipped
+greedy: greedy step 2: margin 1.0883331e-2 is a tie at tolerance 2e-1; skipped
+greedy: greedy step 4: margin 1.3261223e-1 is a tie at tolerance 2e-1; skipped
+greedy: greedy step 5: margin 3.543892e-1 is a tie at tolerance 2e-1; skipped
+greedy: greedy step 8: margin 2.9730606e-1 is a tie at tolerance 2e-1; skipped
+greedy: greedy step 11: margin 6.311226e-2 is a tie at tolerance 2e-1; skipped
+greedy: greedy step 23: margin 1.7200089e-1 is a tie at tolerance 2e-1; skipped
+greedy: greedy step 25: margin 3.117981e-1 is a tie at tolerance 2e-1; skipped
+greedy: greedy step 26: margin 2.2836494e-1 is a tie at tolerance 2e-1; skipped
+greedy: greedy step 28: margin 2.9909706e-1 is a tie at tolerance 2e-1; skipped
+greedy: 22 of 32 greedy tokens decisive and matching (smallest decisive margin 4.0584564e-1), 10 ties skipped
+cached decode: 32 decode rows from position 5: max |Δ| = 4.186058044433594e-2 to the decode truth, at step 15 (tolerance 2e-1)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 22.26s
+
+== end 2026-12-24T13:10:24-05:00 rc=0 secs=23 gpu_peak_mib=12245

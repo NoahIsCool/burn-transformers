@@ -1,0 +1,29 @@
+== label qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache
+== binary main-qwen35_cuda
+== args --ignored --exact cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache --nocapture --test-threads 1
+== env TRANSFORMERS_QWEN35_DIR=/project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17
+== env TRANSFORMERS_QWEN35_REFERENCE_DIR=/project/transformers-validation/references/acceptance
+== start 2026-12-24T14:23:55-05:00 timeout 3600s load 0.83 0.30 0.19
+
+running 1 test
+test cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache ... q8 for Flex-F32: tensors=186, payload_bytes=528715776, artifact_bytes=528849013
+q8 for CUDA-F16: tensors=186, payload_bytes=528715776, artifact_bytes=528849013
+
+thread 'cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache' (44850) panicked at tests/qwen35_cuda.rs:244:9:
+q8: the two files hold different codes or scales
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: qwen35_cuda::cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache
+   3: <qwen35_cuda::cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache::{closure#0} as core::ops::function::FnOnce<()>>::call_once
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.
+FAILED
+
+failures:
+
+failures:
+    cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 10 filtered out; finished in 17.94s
+
+== end 2026-12-24T14:24:13-05:00 rc=101 secs=18 gpu_peak_mib=0

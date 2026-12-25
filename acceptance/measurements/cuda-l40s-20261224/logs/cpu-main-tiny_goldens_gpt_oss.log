@@ -1,0 +1,16 @@
+
+running 11 tests
+test cuda::cuda_batched_cached_decode_matches_reference_logits ... ignored, requires a CUDA device
+test cuda::cuda_cached_greedy_continuation_matches_transformers ... ignored, requires a CUDA device
+test cuda::cuda_eager_sink_attention_matches_transformers ... ignored, requires a CUDA device
+test cuda::cuda_router_logits_and_load_balancing_loss_are_reported ... ignored, requires a CUDA device
+test cuda::cuda_stateless_logits_and_hidden_states_match_transformers ... ignored, requires a CUDA device
+test fixture_config_round_trips ... ok
+test stateless_logits_and_hidden_states_match_transformers ... ok
+test eager_sink_attention_matches_transformers ... ok
+test router_logits_and_load_balancing_loss_are_reported ... ok
+test cached_greedy_continuation_matches_transformers ... ok
+test batched_cached_decode_matches_reference_logits ... ok
+
+test result: ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.06s
+

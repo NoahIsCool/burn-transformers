@@ -1,0 +1,22 @@
+
+running 17 tests
+test cuda::cuda_batched_cached_decode_matches_reference_logits ... ignored, requires a CUDA device
+test cuda::cuda_cached_greedy_continuation_matches_transformers ... ignored, requires a CUDA device
+test cuda::cuda_chunked_ragged_steps_match_the_reference ... ignored, requires a CUDA device
+test cuda::cuda_hooked_pass_without_actions_equals_the_plain_pass ... ignored, requires a CUDA device
+test cuda::cuda_mixed_rope_mapping_reproduces_the_reference ... ignored, requires a CUDA device
+test cuda::cuda_multimodal_wrappers_load_without_a_final_soft_cap ... ignored, requires a CUDA device
+test cuda::cuda_saturated_attention_soft_cap_matches_transformers ... ignored, requires a CUDA device
+test cuda::cuda_stateless_logits_and_hidden_states_match_transformers ... ignored, requires a CUDA device
+test fixtures_load_as_the_gemma_family ... ok
+test saturated_attention_soft_cap_matches_transformers ... ok
+test hooked_pass_without_actions_equals_the_plain_pass ... ok
+test transformers_5_2_mixed_rope_mapping_reproduces_the_reference ... ok
+test stateless_logits_and_hidden_states_match_transformers ... ok
+test cached_greedy_continuation_matches_transformers ... ok
+test chunked_ragged_steps_match_the_reference ... ok
+test multimodal_wrappers_load_through_the_registry_without_a_final_soft_cap ... ok
+test batched_cached_decode_matches_stateless_and_reference_logits ... ok
+
+test result: ok. 9 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 0.04s
+

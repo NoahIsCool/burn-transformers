@@ -1,0 +1,21 @@
+== label flan-t5-small--release-gate
+== binary flan-flan_t5_small
+== args --ignored --exact flan_t5_small_cuda_matches_official_reference --nocapture --test-threads 1
+== env TRANSFORMERS_FLAN_T5_SMALL_DIR=/project/transformers-validation/models/flan-t5-small-0fc9ddf78a1e988dac52e2dac162b0ede4fd74ab
+== env TRANSFORMERS_FLAN_T5_SMALL_REFERENCE_DIR=/project/transformers-validation/references/acceptance/flan-t5-small-0fc9ddf7-reference.bundle
+== start 2026-12-24T13:39:34-05:00 timeout 1800s load 0.92 0.70 0.53
+
+running 1 test
+test flan_t5_small_cuda_matches_official_reference ... FLAN-T5-small CUDA/F32: load=0.455s stateless=4.605s cached32=2.897s teacher32=1.265s boundary512=4.396s beam=1.068s
+FLAN-T5-small CUDA/F32 encoder: cosine=1.000000000000 max_abs=0.000000494 failures_1e-4=0 actual_f32le_sha256=75837db9b962fe3d6f3a36a2d5ddfd73a9b6d86aac33bc7e7701bc58ea34c07b
+FLAN-T5-small CUDA/F32 decoder: cosine=0.999999999999 max_abs=0.000008821 failures_1e-4=0 actual_f32le_sha256=0e883aa6e45a89d5c1c7d5e91468cd6dce7fb2e7e814ab972df3357b52db6a02
+FLAN-T5-small CUDA/F32 first: cosine=1.000000000000 max_abs=0.000034332 failures_1e-4=0 actual_f32le_sha256=736dc196f5b6436413028be94a085a667d7ab8ec29d8f37f0b623ece42afaad2
+FLAN-T5-small CUDA/F32 cached: cosine=1.000000000000 max_abs=0.000049591 failures_1e-4=0 actual_f32le_sha256=c0949606b51d44728d9dbe963d1576b62c34b0c0ea9df09dfcd3c9c227edfbb4
+FLAN-T5-small CUDA/F32 teacher: cosine=1.000000000000 max_abs=0.000026703 failures_1e-4=0 actual_f32le_sha256=6eed1c5309ea17f4cbc107a3c11a78b0d93ea4160deb9ac4bd49db319cc35953
+FLAN-T5-small CUDA/F32 padded: cosine=1.000000000000 max_abs=0.000022888 failures_1e-4=0 actual_f32le_sha256=482a5fc9319389c6a187cd08af2da0389b64db0ff363a5e06e8431e904c28dc3
+FLAN-T5-small CUDA/F32 boundary: cosine=1.000000000000 max_abs=0.000083923 failures_1e-4=0 actual_f32le_sha256=3da6182eca64240260b170e231f8d64e6f506d4faf38630c647e842b1ae42961
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 17.25s
+
+== end 2026-12-24T13:39:51-05:00 rc=0 secs=17 gpu_peak_mib=952

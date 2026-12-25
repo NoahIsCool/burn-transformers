@@ -1,0 +1,26 @@
+== label tiny_goldens_llama--cuda_cached_greedy_continuation_matches_transformers
+== binary main-tiny_goldens_llama
+== args --ignored --exact cuda::cuda_cached_greedy_continuation_matches_transformers --nocapture --test-threads 1
+== start 2026-12-24T12:58:42-05:00 timeout 3600s load 0.80 0.29 0.11
+
+running 1 test
+test cuda::cuda_cached_greedy_continuation_matches_transformers ... F32 matrix products use Tf32 inputs; golden bound Bound { absolute: 0.01, relative: 0.01 }
+llama3: greedy step 5: margin 2.4526715e-3 is a tie at tolerance 2.0135801e-2; skipped
+llama3: 5 of 6 greedy tokens decisive and matching (smallest decisive margin 1.252231e-1), 1 ties skipped
+llama-bias-tied: greedy step 5: margin 1.3379097e-2 is a tie at tolerance 2.3519201e-2; skipped
+llama-bias-tied: 5 of 6 greedy tokens decisive and matching (smallest decisive margin 1.1972141e-1), 1 ties skipped
+qwen2: greedy step 1: margin 8.790374e-3 is a tie at tolerance 2.2336736e-2; skipped
+qwen2: greedy step 2: margin 3.0462265e-2 is a tie at tolerance 2.462104e-2; skipped
+qwen2: 4 of 6 greedy tokens decisive and matching (smallest decisive margin 1.6188586e-1), 2 ties skipped
+qwen3: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 5.2817404e-2), 0 ties skipped
+mistral-sliding: greedy step 1: margin 3.7823677e-2 is a tie at tolerance 2.0509852e-2; skipped
+mistral-sliding: 5 of 6 greedy tokens decisive and matching (smallest decisive margin 7.140207e-2), 1 ties skipped
+smollm3: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 2.1855819e-1), 0 ties skipped
+olmo2: greedy step 1: margin 6.605387e-4 is a tie at tolerance 1.99618e-2; skipped
+olmo2: greedy step 5: margin 1.6113698e-2 is a tie at tolerance 1.9411812e-2; skipped
+olmo2: 4 of 6 greedy tokens decisive and matching (smallest decisive margin 7.7782035e-2), 2 ties skipped
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 3.71s
+
+== end 2026-12-24T12:58:46-05:00 rc=0 secs=4 gpu_peak_mib=469

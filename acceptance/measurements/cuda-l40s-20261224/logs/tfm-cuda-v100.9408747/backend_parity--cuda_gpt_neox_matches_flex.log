@@ -1,0 +1,14 @@
+== label backend_parity--cuda_gpt_neox_matches_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_gpt_neox_matches_flex --nocapture --test-threads 1
+== start 2026-12-24T13:35:33-05:00 timeout 3600s load 0.42 0.36 0.39
+
+running 1 test
+test cuda::cuda_gpt_neox_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+GPT-NeoX (EagerFp32Softmax): stateless 4.47e-8, unpadded 3.73e-8, cached 0.00e0, cached vs stateless 0.00e0 (largest relative 4.47e-8, logit scale 0.26)
+GPT-NeoX (BackendDefault): stateless 4.47e-8, unpadded 3.73e-8, cached 0.00e0, cached vs stateless 0.00e0 (largest relative 4.47e-8, logit scale 0.26)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 4.01s
+
+== end 2026-12-24T13:35:37-05:00 rc=0 secs=4 gpu_peak_mib=346

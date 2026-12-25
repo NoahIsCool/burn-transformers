@@ -1,0 +1,28 @@
+== label backend_parity--cuda_delta_rule_kernels_match_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_delta_rule_kernels_match_flex --nocapture --test-threads 1
+== start 2026-12-24T13:35:07-05:00 timeout 3600s load 0.00 0.28 0.36
+
+running 1 test
+test cuda::cuda_delta_rule_kernels_match_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+gated delta rule, 1 head(s), Masked, recurrent: max |Δ| 5.96e-8 (scale 0.69)
+gated delta rule, 1 head(s), Masked, snapshots: max |Δ| 1.19e-7 (scale 1.00)
+gated delta rule, 1 head(s), Masked, chunked: max |Δ| 2.98e-8 (scale 0.69)
+gated delta rule, 1 head(s), Masked, recurrent vs chunked: max |Δ| 5.96e-8 (scale 0.69)
+gated delta rule, 1 head(s), Strided, recurrent: max |Δ| 5.96e-8 (scale 0.69)
+gated delta rule, 1 head(s), Strided, snapshots: max |Δ| 1.19e-7 (scale 0.92)
+gated delta rule, 1 head(s), Strided, chunked: max |Δ| 2.98e-8 (scale 0.69)
+gated delta rule, 1 head(s), Strided, recurrent vs chunked: max |Δ| 5.96e-8 (scale 0.69)
+gated delta rule, 2 head(s), Masked, recurrent: max |Δ| 7.45e-8 (scale 0.78)
+gated delta rule, 2 head(s), Masked, snapshots: max |Δ| 1.19e-7 (scale 1.00)
+gated delta rule, 2 head(s), Masked, chunked: max |Δ| 5.96e-8 (scale 0.78)
+gated delta rule, 2 head(s), Masked, recurrent vs chunked: max |Δ| 1.19e-7 (scale 0.78)
+gated delta rule, 2 head(s), Strided, recurrent: max |Δ| 5.96e-8 (scale 0.72)
+gated delta rule, 2 head(s), Strided, snapshots: max |Δ| 1.19e-7 (scale 0.92)
+gated delta rule, 2 head(s), Strided, chunked: max |Δ| 5.96e-8 (scale 0.72)
+gated delta rule, 2 head(s), Strided, recurrent vs chunked: max |Δ| 5.96e-8 (scale 0.72)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 6.24s
+
+== end 2026-12-24T13:35:14-05:00 rc=0 secs=7 gpu_peak_mib=344

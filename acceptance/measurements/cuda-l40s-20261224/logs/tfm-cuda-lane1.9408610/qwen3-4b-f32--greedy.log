@@ -1,0 +1,19 @@
+== label qwen3-4b-f32--greedy
+== binary main-llama_family_artifacts
+== args --ignored --exact cuda::cuda_cached_greedy_matches_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/Qwen3-4B
+== env TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/Qwen3-4B-531c80e2
+== env TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/Qwen3-4B-531c80e2-f32-cpu-eager
+== env TRANSFORMERS_LLAMA_FAMILY_TOLERANCE=0.1
+== start 2026-12-24T13:06:39-05:00 timeout 5400s load 1.48 0.44 0.19
+
+running 1 test
+test cuda::cuda_cached_greedy_matches_the_reference ... F32 matrix products use Tf32 inputs; tolerance 1e-1
+greedy: greedy step 5: margin 1.1731529e-1 is a tie at tolerance 1e-1; skipped
+greedy: 31 of 32 greedy tokens decisive and matching (smallest decisive margin 7.9367065e-1), 1 ties skipped
+cached decode: 32 decode rows from position 5: max |Δ| = 4.296875e-2 to the decode truth, at step 26 (tolerance 1e-1)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 31.64s
+
+== end 2026-12-24T13:07:11-05:00 rc=0 secs=32 gpu_peak_mib=15861

@@ -1,0 +1,8 @@
+== label smollm-135m-f16--population-truth
+== command env HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HOME=/scratch/9408677.1.gpu/hf PYTHONNOUSERSITE=1 /share/pkg.8/academic-ml/fall-2026/install/fall-2026-pyt/bin/python /project/transformers-validation/jobs/shortfalls-a0af2273/half_precision_population.py official --model-dir /project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 --tokens /scratch/9408677.1.gpu/population-smollm-135m-f16/tokens.json --dtype f64 --attention eager --output /scratch/9408677.1.gpu/population-smollm-135m-f16/truth-f64
+== start 2026-12-24T13:51:54-05:00 timeout 3600s load 2.52 1.98 1.03
+
+Loading weights:   0%|          | 0/272 [00:00<?, ?it/s]
+Loading weights: 100%|██████████| 272/272 [00:00<00:00, 4244.80it/s]
+OFFICIAL {"torch": "2.13.0+cu132", "transformers": "5.16.1", "device": "NVIDIA L40S", "dtype": "f64", "attention": "eager", "peak_bytes": 1107382272}
+== end 2026-12-24T13:53:25-05:00 rc=0 secs=91 gpu_peak_mib=1727

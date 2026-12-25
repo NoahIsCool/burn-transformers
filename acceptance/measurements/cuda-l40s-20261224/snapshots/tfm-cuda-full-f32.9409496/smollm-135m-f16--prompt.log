@@ -1,0 +1,25 @@
+== label smollm-135m-f16--prompt
+== binary main-llama_family_artifacts
+== args --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_LLAMA_FAMILY_DTYPE=f16
+== env TRANSFORMERS_LLAMA_FAMILY_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4
+== env TRANSFORMERS_LLAMA_FAMILY_REFERENCE_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723
+== env TRANSFORMERS_LLAMA_FAMILY_DECODE_TRUTH_DIR=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f32-cpu-eager
+== env TRANSFORMERS_LLAMA_FAMILY_OFFICIAL_DIRS=/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-cpu-sdpa-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-eager-7a50e44:/project/transformers-validation/references/T9/SmolLM-135M-1d461723-f16-mps-sdpa-7a50e44
+== start 2026-12-24T15:15:40-05:00 timeout 5400s load 0.79 0.27 0.10
+
+running 1 test
+test cuda::cuda_prompt_logits_match_the_reference ... F16 bounds of prompt 0: max 4.72314453125e-1, mean 3.8483640445376145e-2 (1.7 and 1.7 times the official envelope 2.7783203125e-1, 2.2637435556103615e-2)
+F16 bounds of prompt 1: max 3.759289264678955e-1, mean 2.0465659945473894e-2 (1.7 and 1.7 times the official envelope 2.2113466262817383e-1, 1.2038623497337586e-2)
+F16 bounds of prompt 2: max 4.5865707397460936e-1, mean 4.382662903660675e-2 (1.7 and 1.7 times the official envelope 2.6979827880859375e-1, 2.5780370021533383e-2)
+F16 bounds of decode rows: max 1.6354808807373047e-1, mean 2.0802009491984318e-2 (1.7 and 1.7 times the official envelope 9.620475769042969e-2, 1.2236476171755481e-2)
+F16 bounds of prompt 1 decoded rows: max 3.759289264678955e-1, mean 2.4538780032368146e-2 (1.7 and 1.7 times the official envelope 2.2113466262817383e-1, 1.4434576489628322e-2)
+F32 matrix products use F32 inputs; the F16 run is judged by the official envelope, greedy steps at 4.7231445e-1
+prompt 0: 5 tokens, max |Δ| = 3.6376953125e-1 at position 0 (bound 4.72314453125e-1), mean |Δ| = 3.701120859416814e-2 (bound 3.8483640445376145e-2)
+prompt 1: 18 tokens, max |Δ| = 1.5863466262817383e-1 at position 0 (bound 3.759289264678955e-1), mean |Δ| = 1.2778662402226457e-2 (bound 2.0465659945473894e-2)
+prompt 2: 8 tokens, max |Δ| = 2.8108787536621094e-1 at position 0 (bound 4.5865707397460936e-1), mean |Δ| = 2.3093683304984607e-2 (bound 4.382662903660675e-2)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 9.65s
+
+== end 2026-12-24T15:15:51-05:00 rc=0 secs=11 gpu_peak_mib=730

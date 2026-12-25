@@ -1,0 +1,4 @@
+BIAS_ROUNDING {"torch": "2.10.0", "device": "cpu", "activations": "BF16", "outputs": 16384, "differ_from_one_rounding": 3, "differ_from_two_roundings": 4993}
+BIAS_ROUNDING {"torch": "2.10.0", "device": "cpu", "activations": "F16", "outputs": 16384, "differ_from_one_rounding": 29, "differ_from_two_roundings": 4923}
+BIAS_ROUNDING {"torch": "2.10.0", "device": "mps", "activations": "BF16", "outputs": 16384, "differ_from_one_rounding": 0, "differ_from_two_roundings": 4934}
+BIAS_ROUNDING {"torch": "2.10.0", "device": "mps", "activations": "F16", "outputs": 16384, "differ_from_one_rounding": 0, "differ_from_two_roundings": 5007}
