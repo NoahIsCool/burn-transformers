@@ -177,6 +177,14 @@ burn 0.21.0, burn-std 0.21.0, cubecl 0.10.0. Metal: Rust 1.99.1, Apple M3 Max, m
   of 116 gradients were wrong on an RTX 3090, and in a tiny Nemotron-H 6 of 71.
   `operations::depthwise_conv1d` therefore sums a single column over its own dimension when
   gradients are recorded, which gives a new, dense gradient.
+- A reshape that removes dimensions meets the defect in its backward pass, which adds them again
+  to the gradient: if the new shape ends in one element and the gradient arrives as a view, the
+  gradient of the input is wrong. On Metal a reshape from `[2, 4, 10, 1, 1]` to `[2, 4, 10, 1]`
+  whose result is then transposed returned zeros for most elements. In the crate this could
+  happen for an edited decay of a recurrent layer with one token per chunk or one head, and for
+  attention heads with one channel. `layout::reshape` sends such a tensor, and so its gradient,
+  through a single dimension. The assumption about `reshape` that the proofs use states the
+  condition for both passes.
 - `tests/backend_parity.rs` now decodes batches after a prompt of one token and after prompts
   whose rows hold one token each in different columns, passes the inputs as slices that stay
   views, and compares Mamba-2's kernels with one, three, and five tokens.

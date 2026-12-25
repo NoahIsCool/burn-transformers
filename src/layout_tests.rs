@@ -128,6 +128,59 @@ fn assert_transposed_tensors_gain_an_axis<B: Backend>() {
     }
 }
 
+/// Checks the gradient that comes back through functions that remove dimensions.
+///
+/// The backward pass adds the dimensions again. The gradient arrives as a transposed view and as
+/// a new tensor, whose rows CubeCL pads on CUDA and ROCm.
+#[cfg(feature = "autodiff")]
+fn assert_gradients_keep_their_order<B: Backend>() {
+    use burn::backend::Autodiff;
+
+    /// The numbers in row-major order.
+    fn numbers<B: Backend, const D: usize>(tensor: Tensor<B, D>) -> Vec<f32> {
+        tensor
+            .into_data()
+            .convert::<f32>()
+            .to_vec()
+            .expect("floats")
+    }
+
+    /// Compares the gradient of the loss that weighs result `i` with `i + 1` with its definition.
+    fn check<B: Backend, const D: usize, const E: usize>(
+        shape: [usize; D],
+        function: impl Fn(Tensor<Autodiff<B>, D>) -> Tensor<Autodiff<B>, E>,
+    ) {
+        for exchanged in [false, true] {
+            let last = if exchanged { E - 1 } else { 0 };
+            let function = |tensor| function(tensor).swap_dims(0, last);
+            let tensor = Tensor::zeros(shape, &Default::default()).require_grad();
+            let result = function(tensor.clone());
+            let weights = numbered::<Autodiff<B>, E>(result.dims()).float() + 1.0;
+            let gradients = (result * weights).sum().backward();
+            let gradient = tensor.grad(&gradients).expect("a gradient");
+            assert_eq!(gradient.dims(), shape);
+            // The function applied to `0, 1, …` names the element that every result holds.
+            let mut expected = vec![0.0; shape.iter().product()];
+            let sources = numbers(function(numbered::<Autodiff<B>, D>(shape).float()));
+            for (index, source) in sources.into_iter().enumerate() {
+                expected[source as usize] += index as f32 + 1.0;
+            }
+            assert_eq!(
+                numbers(gradient),
+                expected,
+                "{shape:?} to {E} dimensions, exchanged: {exchanged}"
+            );
+        }
+    }
+    check::<B, _, _>([2, 4, 10, 1, 1], |tensor| reshape(tensor, [2, 4, 10, 1]));
+    check::<B, _, _>([2, 3, 1], |tensor| reshape(tensor, [6, 1]));
+    check::<B, _, _>([3, 1, 1, 2], |tensor| reshape(tensor, [3, 2, 1]));
+    check::<B, _, _>([2, 5, 1], |tensor| reshape(tensor, [2, 5]));
+    check::<B, _, _>([4, 1], |tensor| insert_axis::<_, 2, 3, _>(tensor, 1));
+    check::<B, _, _>([3, 1, 5, 1], join_heads);
+    check::<B, _, _>([3, 2, 5, 1], |tensor| repeat_heads(tensor, 3));
+}
+
 /// Runs every check above on a GPU backend.
 #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
 fn assert_views_are_reshaped<B: Backend>() {
@@ -135,6 +188,8 @@ fn assert_views_are_reshaped<B: Backend>() {
     assert_columns_become_heads::<B>();
     assert_columns_can_be_split::<B>();
     assert_transposed_tensors_gain_an_axis::<B>();
+    #[cfg(feature = "autodiff")]
+    assert_gradients_keep_their_order::<B>();
 }
 
 /// Views that end in an extent of one keep their rows when dimensions are added.
@@ -159,6 +214,13 @@ fn a_single_column_can_be_split() {
 #[test]
 fn a_transposed_tensor_gains_an_axis_anywhere() {
     assert_transposed_tensors_gain_an_axis::<Flex>();
+}
+
+/// Gradients come back in the order of the elements.
+#[cfg(feature = "autodiff")]
+#[test]
+fn gradients_keep_their_order() {
+    assert_gradients_keep_their_order::<Flex>();
 }
 
 /// Views keep their elements on Metal, where Burn's own `reshape` reads other ones.

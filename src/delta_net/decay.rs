@@ -101,10 +101,10 @@ impl<B: Backend> ChunkProducts<B> {
         let width = shape[3];
         let between = segment_products(factors.clone());
         // Column 0 starts after token 0, whose own factor is missing from it.
-        let after_first = between.clone().narrow(4, 0, 1).reshape(shape);
+        let after_first = layout::reshape(between.clone().narrow(4, 0, 1), shape);
         Self {
             from_start: after_first * factors.narrow(3, 0, 1),
-            to_end: between.clone().narrow(3, width - 1, 1).reshape(shape),
+            to_end: layout::reshape(between.clone().narrow(3, width - 1, 1), shape),
             between,
         }
     }
