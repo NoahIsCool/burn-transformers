@@ -5,7 +5,7 @@ concepts than it has neurons. A *sparse dictionary* takes an activation apart in
 concepts instead. It holds many directions \\( d_j \\), usually far more than the
 activation has channels, and writes each activation as a sum of only a few of them:
 
-\\[ x \approx b + \sum_j f_j \, d_j \\]
+\\[ x \approx b + \sum_j f_j d_j \\]
 
 The numbers \\( f_j \\) are the *features* of the activation. Almost all of them are zero,
 and the others often stand for something that you can name.
@@ -119,6 +119,9 @@ collects the places where one feature is active:
 ```
 
 ### Change them
+
+This removes one feature from every token. `strongest` is the first entry of
+`features.top(0, last, 1)`, the strongest feature of the last token:
 
 ```rust,ignore
 {{#include ../../examples/sparse_dictionary.rs:cause}}
@@ -238,8 +241,9 @@ fn features_of<B: Backend>(
 > small random dictionaries, but no published one has been run with this library. Compare
 > the explained variance with the publisher's before you rely on a result.
 
-- **Use the exact model that the dictionary was trained on.** The loader prints its name but
-  cannot check yours. A dictionary for a base model does not fit its chat version.
+- **Use the exact model that the dictionary was trained on.** `published.model` holds its
+  name, if the files state it, but the library cannot check yours. The chat version of a base
+  model is another model.
 - **Leave out padding and, in most cases, the first token.** In many models the first token's
   activation is far larger than all others and would dominate every average.
 

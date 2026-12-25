@@ -112,7 +112,8 @@ cargo run --release --locked --features tokenizers --example llama_generate -- \
 
 A GGUF file is a complete model, made for programs such as llama.cpp and LM Studio. Pass
 the path of the file in place of a folder. This works for all families that `AutoCausalLm`
-loads, and in every example of this chapter except `flan_t5_small`:
+loads, and in the examples `llama_generate`, `gemma_generate`, `logit_lens`,
+`activation_patching`, and `steering`:
 
 ```sh
 cargo run --release --locked --features tokenizers --example logit_lens -- MODEL.gguf

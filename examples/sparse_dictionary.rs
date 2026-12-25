@@ -194,29 +194,28 @@ where
         percent(loss.recovered()),
     );
 
-    // ANCHOR: cause
     // Cause and effect: remove the last token's strongest feature everywhere.
-    if let Some(strongest) = features.top(0, last, 1).first() {
-        let mut hooks = Hooks::new();
-        attached.ablate(&mut hooks, strongest.feature)?;
-        let ablated = run(&mut hooks)?;
-        // ANCHOR_END: cause
-        println!(
-            "\nafter the last token of the first row the model predicts {}, without feature {} {}",
-            prediction(clean, last, sample.name),
-            strongest.feature,
-            prediction(ablated, last, sample.name),
-        );
-        println!(
-            "\nfeature {} is most active on the last token of",
-            strongest.feature
-        );
-        for (text, value) in most_active(&features, strongest.feature, sample)
-            .iter()
-            .take(6)
-        {
-            println!("  {text:<16} {value:.2}");
-        }
+    let Some(strongest) = features.top(0, last, 1).first().copied() else {
+        return Ok((statistics, loss));
+    };
+    // ANCHOR: cause
+    let mut hooks = Hooks::new();
+    attached.ablate(&mut hooks, strongest.feature)?;
+    let ablated = run(&mut hooks)?;
+    // ANCHOR_END: cause
+    println!(
+        "\nafter the last token of the first row the model predicts {}, without feature {} {}",
+        prediction(clean, last, sample.name),
+        strongest.feature,
+        prediction(ablated, last, sample.name),
+    );
+    println!(
+        "\nfeature {} is most active on the last token of",
+        strongest.feature
+    );
+    let places = most_active(&features, strongest.feature, sample);
+    for (text, value) in places.iter().take(6) {
+        println!("  {text:<16} {value:.2}");
     }
     Ok((statistics, loss))
 }
