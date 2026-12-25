@@ -321,6 +321,10 @@ pub trait AdapterTargets<B: Backend>: ProjectionTree<B> {
     /// the merged and the original value, which for F16 is up to one part in a
     /// thousand of that.
     ///
+    /// The adapter still acts in every row of a batch, as it did in the weights, even
+    /// if other adapters have [row scales](Self::set_row_scales) by now. Set those
+    /// again to choose its rows.
+    ///
     /// # Errors
     ///
     /// Returns an error if the model lacks one of the projections, if an adapter of

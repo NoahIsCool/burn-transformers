@@ -103,24 +103,26 @@ fn a_merged_weight_is_rounded_once() {
     assert!(improved > 0, "rounding twice would have been as good");
 }
 
+/// Applies the projections of a chain one after the other.
+fn run<const D: usize>(model: &Chain<B>, input: &Tensor<B, D>) -> Tensor<B, D> {
+    model
+        .layers
+        .iter()
+        .fold(input.clone(), |hidden, projection| {
+            crate::operations::linear(hidden, projection).unwrap()
+        })
+}
+
 /// F32 and F64 weights keep their dtype, and the function of the model stays the same.
 #[test]
 fn merging_keeps_the_function_and_the_dtype() {
     for dtype in [DType::F32, DType::F64] {
         let mut model = adapted(dtype);
         let input = matrix::<B>(3, 6, 0.4).cast(dtype);
-        let run = |model: &Chain<B>| {
-            model
-                .layers
-                .iter()
-                .fold(input.clone(), |hidden, projection| {
-                    crate::operations::linear(hidden, projection).unwrap()
-                })
-        };
-        let attached = run(&model);
+        let attached = run(&model, &input);
         model.merge("a", BaseWeights::Discard).unwrap();
         assert_eq!(model.layers[0].weight.val().dtype(), dtype);
-        let deviation = (run(&model) - attached).abs().max().into_scalar();
+        let deviation = (run(&model, &input) - attached).abs().max().into_scalar();
         assert!(deviation <= 1e-5, "{dtype:?}: {deviation}");
     }
 }
@@ -263,6 +265,31 @@ fn row_scales_must_be_cleared_before_a_merge() {
     assert_eq!(stored(&model), before);
     model.clear_row_scales().unwrap();
     assert!(model.merge("a", BaseWeights::Discard).is_ok());
+}
+
+/// An adapter that comes out of the weights acts in every row, as it did there, although
+/// another one has a scale per row by then. The next table decides about both.
+#[test]
+fn an_unmerged_adapter_acts_in_every_row() {
+    let mut model = adapted(DType::F32);
+    let layout = model.adapter_layout().unwrap();
+    model.attach(&full_set("b", &layout, 1, 0.5, 5.0)).unwrap();
+    let merged = model.merge("a", BaseWeights::Keep).unwrap();
+    let rows = RowScales::one_each(&[Some("b"), None]);
+    model.set_row_scales(&rows).unwrap();
+
+    let input = matrix::<B>(6, 6, 0.4).reshape([2, 3, 6]);
+    let before = run(&model, &input);
+    model.unmerge(&merged).unwrap();
+    let deviation = (run(&model, &input) - before.clone())
+        .abs()
+        .max()
+        .into_scalar();
+    assert!(deviation <= 1e-5, "{deviation}");
+
+    model.set_row_scales(&rows).unwrap();
+    let change = (run(&model, &input) - before).abs().max().into_scalar();
+    assert!(change > 1e-2, "{change}");
 }
 
 /// A sum beyond the range of F16 is found before any weight changes.
