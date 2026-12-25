@@ -40,6 +40,7 @@ use crate::{
     Error, Result,
     architecture::NormalizationSpec,
     intervention::{Capture, Hooks, Layer, Point, PointInfo, Selection, Site},
+    layout,
     normalization::{RmsNormRootMode, scale_free_rms_norm},
 };
 
@@ -561,17 +562,17 @@ fn register_heads<'a, B: Backend>(
     mut step: impl FnMut(Tensor<B, 3>, &Site) -> Result<Change<B>> + 'a,
 ) {
     let edit = move |heads: Tensor<B, 4>, site: &Site| {
-        let shape = heads.dims();
-        let joined = join_heads(heads.clone());
+        let [_, count, _, _] = heads.dims();
+        let joined = layout::join_heads(heads.clone());
         Ok(match step(joined.clone(), site)? {
             Change::Keep => heads,
             Change::Add(change) => {
                 check_same_form(&joined, &change)?;
-                heads + split_heads(change, shape)
+                heads + layout::split_heads(change, count)
             }
             Change::Replace(replacement) => {
                 check_same_form(&joined, &replacement)?;
-                split_heads(replacement, shape)
+                layout::split_heads(replacement, count)
             }
         })
     };
@@ -580,27 +581,6 @@ fn register_heads<'a, B: Backend>(
         Some(head) => hooks.try_edit_at(selection.head(head), edit),
         None => hooks.try_edit_at(selection, edit),
     }
-}
-
-/// `[batch, head, token, channel]` to `[batch, token, head · channel]`.
-fn join_heads<B: Backend>(heads: Tensor<B, 4>) -> Tensor<B, 3> {
-    let [batch, count, tokens, channels] = heads.dims();
-    if count == 1 {
-        return heads.reshape([batch, tokens, channels]);
-    }
-    heads
-        .swap_dims(1, 2)
-        .reshape([batch, tokens, count * channels])
-}
-
-/// Inverse of [`join_heads`] for the original `[batch, head, token, channel]` shape.
-fn split_heads<B: Backend>(
-    joined: Tensor<B, 3>,
-    [batch, count, tokens, channels]: [usize; 4],
-) -> Tensor<B, 4> {
-    joined
-        .reshape([batch, tokens, count, channels])
-        .swap_dims(1, 2)
 }
 
 /// Handle to a site's activation, retained by [`ActivationSite::capture`].
@@ -649,7 +629,7 @@ impl SiteCapture {
                     Error::configuration("dictionary.site", "a sum needs at least one point")
                 })?
             }
-            PointCaptures::Heads(handle) => join_heads(hooks.get(handle)?),
+            PointCaptures::Heads(handle) => layout::join_heads(hooks.get(handle)?),
         };
         self.site.normalize(combined)
     }

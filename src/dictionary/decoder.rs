@@ -15,7 +15,7 @@ use burn::{
     tensor::{IndexingUpdateOp, Tensor, backend::Backend},
 };
 
-use crate::Result;
+use crate::{Result, layout};
 
 use super::{
     activation::{Selection, indices_tensor},
@@ -109,11 +109,8 @@ fn combine_selected<B: Backend>(selection: &Selection<B>, weight: &Tensor<B, 2>)
                 .clone()
                 .slice([range.clone(), 0..kept])
                 .reshape([rows * kept]);
-            let values = selection
-                .values
-                .clone()
-                .slice([range, 0..kept])
-                .reshape([rows, 1, kept]);
+            let values = selection.values.clone().slice([range, 0..kept]);
+            let values = layout::insert_axis::<_, 2, 3, _>(values, 1);
             let directions = weight
                 .clone()
                 .select(0, indices)

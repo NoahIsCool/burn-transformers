@@ -343,11 +343,10 @@ What has been checked:
   changes the activations as described below, and an adapted dictionary has the
   same effect in the unprocessed model
   ([test](tests/sparse_dictionary_models.rs)).
-- On a CUDA GPU (RTX 3090) all formats, operations, and gradients, and
-  dictionaries inside a small model, agree with the CPU within the precision of
-  its matrix products
-  ([record](RELEASE_GATES.md#checks-added-since-v01)). The same tests exist for
-  Metal but have not been run there.
+- On a CUDA GPU (RTX 3090) and on Metal (Apple M3 Max) all formats, operations,
+  and gradients, and dictionaries inside a small model, agree with the CPU
+  within the precision of their matrix products
+  ([record](RELEASE_GATES.md#checks-added-since-v01)).
 
 No published weights have been run yet. Before you rely on a dictionary,
 compare its explained variance with the publisher's; `ReconstructionStatistics`

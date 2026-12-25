@@ -243,7 +243,10 @@ exactly the same features on every backend. On an RTX 3090 (compute capability
 tests passed. Relative to the largest magnitude of the compared values,
 dictionaries by themselves deviated by at most `5.5e-4` and those inside the
 model by `1.1e-3`. The formats stayed within `4.9e-3` of their reference
-values. Metal has not been run.
+values. Metal multiplies in F32 and is held to the F32 bound: on an Apple M3 Max
+all tests passed, with relative deviations of at most `2.0e-7` for dictionaries
+by themselves and `4.9e-7` inside the model, and the formats within `1.7e-6` of
+their reference values.
 
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:

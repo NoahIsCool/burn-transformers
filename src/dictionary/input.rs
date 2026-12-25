@@ -6,7 +6,7 @@
 
 use burn::tensor::{Bool, DType, Tensor, backend::Backend};
 
-use crate::{Error, Result, TokenMask, architecture::tensor_bool_values};
+use crate::{Error, Result, TokenMask, architecture::tensor_bool_values, layout};
 
 use super::config::{InputNormalization, InputPolicy, LAYER_NORM_EPSILON};
 
@@ -58,7 +58,8 @@ impl TokenGrid {
     /// Restores `[batch, token, channel]` from rows.
     pub(super) fn restore<B: Backend>(self, rows: Tensor<B, 2>) -> Tensor<B, 3> {
         let [_, channels] = rows.dims();
-        rows.reshape([self.batch, self.tokens, channels])
+        // One feature read from many is a view with one channel (see `layout::reshape`).
+        layout::reshape(rows, [self.batch, self.tokens, channels])
     }
 
     /// [`Self::restore`] after setting the rows of excluded tokens to zero.
@@ -340,12 +341,9 @@ fn excluded_tokens<B: Backend>(
         TokenGrid { batch, tokens },
         Some(&activation.device()),
     )?;
-    let excluded = mask.as_tensor().clone().bool_not();
-    Ok(Some(
-        excluded
-            .reshape([batch, tokens, 1])
-            .expand(activation.dims()),
-    ))
+    // In cached generation the mask can be one column of a wider one.
+    let excluded = layout::insert_axis::<_, 2, 3, _>(mask.as_tensor().clone().bool_not(), 2);
+    Ok(Some(excluded.expand(activation.dims())))
 }
 
 /// Host copy of a mask as one flag per flattened token; all true without a mask.
