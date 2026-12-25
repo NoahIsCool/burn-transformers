@@ -11,7 +11,7 @@
 //!   `alpha / r` or `alpha / √r`.
 //! - A broken folder is refused: a factor without its partner, another rank than the
 //!   options say, a tensor of another kind, an infinite entry, integers, a refused
-//!   option, rank zero, or two adapters in one file.
+//!   option, rank zero, two adapters in one file, or a matrix without entries.
 //! - [`save_peft`] writes every accepted set so that it loads again with the same tensors
 //!   and with scales that differ by at most one unit in the last place.
 //! - The coverage report lists what the options select but the file lacks, by the rule
@@ -132,10 +132,12 @@ enum Fault {
     ZeroRank,
     /// The last factor belongs to an adapter of another name.
     TwoNames,
+    /// One factor has no inputs or no outputs.
+    Empty,
 }
 
 /// Every fault.
-const FAULTS: [Fault; 8] = [
+const FAULTS: [Fault; 9] = [
     Fault::Partner,
     Fault::Rank,
     Fault::Stranger,
@@ -144,6 +146,7 @@ const FAULTS: [Fault; 8] = [
     Fault::Option,
     Fault::ZeroRank,
     Fault::TwoNames,
+    Fault::Empty,
 ];
 
 /// The options of a described folder.
@@ -665,6 +668,15 @@ fn break_folder(
             if let Some(tensor) = tensors.last_mut() {
                 let stem = tensor.name.trim_end_matches(".weight");
                 tensor.name = format!("{}.other.weight", stem.trim_end_matches(".default"));
+            }
+            present
+        }
+        Fault::Empty => {
+            let index = bytes.below(tensors.len().max(1));
+            if let Some(tensor) = tensors.get_mut(index) {
+                // Every module has `lora_A: [rows, input]`, then `lora_B: [output, rows]`.
+                tensor.shape[1 - index % 2] = 0;
+                tensor.values.clear();
             }
             present
         }

@@ -482,3 +482,23 @@ host shared with other builds (load average about 12 on 20 threads):
 
 It exited with status 0 and reported no crash, timeout, leak, or out-of-memory
 input.
+
+## 2026-12-24: `peft_adapters` with factors that have no entries
+
+The first campaign found nothing although the loader then panicked: factors of a
+stacked parameter whose width was zero passed its checks and failed in a reshape.
+The library's property test met that case; the harness could not, because it had no
+way to describe a matrix without entries. The loader now refuses such factors, and
+the harness has a ninth fault that writes them. The second campaign ran the command
+of the first on a fresh corpus, on the same shared host and tools (load average 13
+to 16), with `src` tree `2325b28b5d4cfc9dfb5b241f3119857baf476e0b`, `fuzz/src` tree
+`75513e858cf2fa648e69db46875a8df0480f1f4f`, and the `fuzz/fuzz_targets` tree and
+lockfile of the first. Later changes in `src` concern how adapted projections are
+evaluated, not how files are read.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `peft_adapters` | 601 | 279,227 | 464 | 11871 | 38793 | 1,539 | 448 MiB |
+
+It exited with status 0 and reported no crash, timeout, leak, or out-of-memory
+input.
