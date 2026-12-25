@@ -105,7 +105,8 @@ use crate::{
     },
     intervention::{AttentionPoints, Hooks, KeyAxis, Stack},
     models::shared::{
-        EmptyRows, StatefulContract, StatefulRows, patterns::with_attention_patterns,
+        EmptyRows, StatefulContract, StatefulRows,
+        patterns::{reject_nested_attentions, with_attention_patterns},
         prepare_stateful_rows, select_hidden_with_last_columns, validate_logits_selection,
     },
     operations,
@@ -118,7 +119,7 @@ use super::super::{
 };
 use super::{
     LlamaForCausalLm,
-    experiment::{activation_points, reject_nested_attentions},
+    experiment::activation_points,
     graph::{
         DecoderBlock, DecoderGraph, GraphLabels, LayerKeys, RotaryTables, attention_patterns,
         normalize_final,
