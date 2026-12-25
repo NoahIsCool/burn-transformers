@@ -1,10 +1,10 @@
-//! Hooks in cached Qwen3.5 passes, for every kind of block.
+//! Hooks and added layers in cached Qwen3.5 passes, for every kind of block.
 //!
 //! Most checks are `models::shared::hook_conformance`; this file chooses the texts. The tiny
 //! models cover both mixers in one stack and each of them alone. Their recurrences evaluate a
 //! prompt in chunks of three tokens, which every longer text crosses. The other tests are
-//! about what only this family has: a recurrent state that later passes continue from, and a
-//! block whose mixer never ran.
+//! about what only this family has: a recurrent state that later passes continue from,
+//! proposals that a transaction may take back, and a block whose mixer never ran.
 
 use burn::tensor::Tolerance;
 use proptest::{prelude::*, sample::Index};
@@ -12,16 +12,19 @@ use proptest::{prelude::*, sample::Index};
 use super::*;
 use crate::{
     LogitsSelection,
+    architecture::HookedModel,
     intervention::{Layer, SequencePlan, random_actions::random_actions},
     models::{
         llama::model::test_support::{B, assert_close, host, input, ints, mask, max_gap},
         shared::{
+            extension_conformance::assert_components_conform,
             hook_conformance::{
                 HookCase, assert_abandoned_passes_leave_the_cache,
                 assert_cached_attentions_conform, assert_cached_hooks_conform,
-                assert_explicit_positions_conform, assert_generation_hooks_conform,
-                assert_half_precision_hooks_conform, assert_mixing_edits_conform,
-                assert_padding_links_conform, assert_random_actions_conform,
+                assert_every_split_conforms, assert_explicit_positions_conform,
+                assert_generation_hooks_conform, assert_half_precision_hooks_conform,
+                assert_mixing_edits_conform, assert_padding_links_conform,
+                assert_proposals_conform, assert_random_actions_conform,
                 assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
             },
             test_support::deterministic_parameters,
@@ -190,6 +193,16 @@ fn interior_padding_conforms() {
     }
 }
 
+/// An edit in any pass reaches all later ones, for every way to split a padded text.
+#[test]
+fn every_split_conforms() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), Some(11), Some(4)],
+        &[Some(12), Some(5), Some(30), Some(9), None],
+    ];
+    assert_every_split_conforms(&tiny_model(Schedule::Hybrid, 35), &rows);
+}
+
 /// Attention probabilities hold one tensor for each block that attends.
 #[test]
 fn cached_attentions_conform() {
@@ -283,8 +296,10 @@ fn unrequested_matrices_stay_fused() {
         &[None, Some(8), Some(25), Some(11), Some(4), Some(29)],
         &[12, 5, 30, 9, 21, 7].map(Some),
     ];
-    let case = HookCase::new(&rows, 3);
-    assert_unrequested_matrices_stay_fused(&tiny_model(Schedule::Attention, 53), &case);
+    for schedule in Schedule::ATTENDING {
+        let case = HookCase::new(&rows, 3);
+        assert_unrequested_matrices_stay_fused(&tiny_model(schedule, 53), &case);
+    }
 }
 
 /// A skipped all-padding chunk keeps the address of every later token.
@@ -318,7 +333,9 @@ fn cached_calls_use_explicit_positions() {
 fn gradients_through_the_cache_conform() {
     use burn::{backend::Autodiff, module::AutodiffModule};
 
-    use crate::models::shared::hook_conformance::assert_cached_gradients_conform;
+    use crate::models::shared::hook_conformance::{
+        assert_cached_gradients_conform, assert_cached_recurrence_gradients_conform,
+    };
     let rows: [&[Option<i64>]; 2] = [
         &[None, None, Some(8), Some(25), Some(11), Some(4), Some(29)],
         &DENSE[1].map(Some),
@@ -328,9 +345,29 @@ fn gradients_through_the_cache_conform() {
     for schedule in Schedule::ATTENDING {
         assert_cached_gradients_conform(&model(schedule), &case);
     }
+    for schedule in [Schedule::Hybrid, Schedule::Recurrence] {
+        assert_cached_recurrence_gradients_conform(&model(schedule), &case);
+    }
 }
 
 // Added layers.
+
+/// Layers can wrap and replace every block, mixer, and feed-forward network.
+#[test]
+fn every_component_conforms() {
+    let rows = [
+        [None, Some(12), Some(5), Some(30), Some(9), Some(21)].to_vec(),
+        [Some(17), Some(8), Some(25), Some(11), Some(4), None].to_vec(),
+    ];
+    for schedule in Schedule::ALL {
+        let model = tiny_model(schedule, 60);
+        let expected = (0..schedule.layers().len()).map(Layer::decoder);
+        let expected = expected.flat_map(|layer| [layer.block(), layer.attention(), layer.mlp()]);
+        let components = HookedModel::components(&model).unwrap();
+        assert_eq!(components, expected.collect::<Vec<_>>());
+        assert_components_conform(&model, &rows, 4);
+    }
+}
 
 /// A pass whose mixers never ran adds tokens to the cache that change no recurrent state.
 ///
@@ -424,7 +461,25 @@ fn a_cut_state_forgets_in_every_later_pass() {
     assert_eq!(cut[1..], [0.0; 3], "from the cut on");
 }
 
-// The prediction head.
+// Proposals.
+
+/// A commit keeps the edits of the proposals it accepts, in both kinds of cache.
+#[test]
+fn proposals_conform() {
+    for schedule in Schedule::ALL {
+        let model = tiny_model(schedule, 63);
+        assert_proposals_conform(
+            &model,
+            DENSE.each_ref().map(|row| row.as_slice()),
+            || {
+                let config = CacheConfig::new(2, 8).unwrap();
+                let device = Default::default();
+                Qwen3_5DecodeState::new_with_staging(&model, config, 2, 3, &device).unwrap()
+            },
+            |state| &mut state.tensors,
+        );
+    }
+}
 
 /// The MTP cache takes no hooks, and hooked passes of the target leave it alone.
 #[test]

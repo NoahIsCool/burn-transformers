@@ -18,6 +18,10 @@
 //! Further functions check the same contract for
 //!
 //! - random actions on random texts ([`assert_random_actions_conform`]),
+//! - edits inside every kind of mixer in every split of one text
+//!   ([`assert_every_split_conforms`]),
+//! - edits of proposals that a transaction accepts or takes back
+//!   ([`assert_proposals_conform`]),
 //! - edits that combine rows, heads, or channels ([`assert_mixing_edits_conform`]),
 //! - passes that fail after they wrote to the cache
 //!   ([`assert_abandoned_passes_leave_the_cache`]) and calls that are refused
@@ -29,11 +33,16 @@
 //!   ([`assert_generation_hooks_conform`]),
 //! - [`ForwardOptions::attentions`] ([`assert_cached_attentions_conform`]), and
 //! - gradients that reach activations of earlier passes through the cache
-//!   (`assert_cached_gradients_conform`).
+//!   (`assert_cached_gradients_conform`, and `assert_cached_recurrence_gradients_conform`
+//!   inside recurrent mixers).
 //!
 //! Scores need care: a stateless pass scores every key before its causal mask
 //! hides the later ones, while a cached pass never sees them. Scores are therefore
 //! compared only at links whose stateless probability is positive.
+//!
+//! Not every block has an attention. Checks about attention patterns look them up in the
+//! model's catalog, and recurrent mixers take part with their
+//! [`RecurrencePoints`](crate::intervention::RecurrencePoints).
 
 use core::ops::Range;
 use std::{cell::RefCell, iter};
@@ -49,7 +58,7 @@ use crate::{
     CausalGenerationRequest, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions,
     GenerationConfig, LogitsSelection, Result,
     architecture::{DecodeState, HookedCausalLanguageModel, TokenMask, bool_tensor_from_values},
-    cache::CacheConfig,
+    cache::{CacheConfig, TensorDecodeState},
     generation::generate_causal_with_hooks,
     intervention::{
         Axis, DynamicActivation, DynamicCapture, Hooks, Layer, Point, PointInfo, SequencePlan,
@@ -72,6 +81,8 @@ pub(crate) struct HookCase {
     chunk: usize,
     /// Largest number of later columns per pass; one, as in generation, by default.
     step: usize,
+    /// The first column after each pass, for a split that `chunk` and `step` cannot describe.
+    ends: Option<Vec<usize>>,
     /// Number of leading passes that run without hooks, before the sequence starts.
     plain: usize,
     /// Cache capacity per row.
@@ -90,10 +101,24 @@ impl HookCase {
             prompt,
             chunk: prompt,
             step: 1,
+            ends: None,
             plain: 0,
             capacity: columns,
             tolerance: 2e-5,
         }
+    }
+
+    /// Returns the text once for every way to split its columns into passes.
+    fn every_split(&self) -> impl Iterator<Item = Self> {
+        let columns = self.columns();
+        // Bit `i` of a number says whether a pass ends after column `i`; one always ends last.
+        (0..1_u32 << (columns - 1)).map(move |cuts| {
+            let is_end = |end: &usize| *end == columns || cuts >> (end - 1) & 1 == 1;
+            Self {
+                ends: Some((1..=columns).filter(is_end).collect()),
+                ..self.clone()
+            }
+        })
     }
 
     /// Continues after the prompt in passes of at most `step` columns.
@@ -121,6 +146,10 @@ impl HookCase {
 
     /// Returns the column ranges of the passes.
     fn passes(&self) -> Vec<Range<usize>> {
+        if let Some(ends) = &self.ends {
+            let starts = iter::once(&0).chain(ends);
+            return starts.zip(ends).map(|(&start, &end)| start..end).collect();
+        }
         let chunks = (0..self.prompt)
             .step_by(self.chunk)
             .map(|start| start..(start + self.chunk).min(self.prompt));
@@ -194,6 +223,7 @@ pub(crate) fn random_cases(vocabulary: usize) -> impl Strategy<Value = HookCase>
                 prompt,
                 chunk,
                 step,
+                ends: None,
                 plain: 0,
                 capacity: columns,
                 tolerance: 2e-5,
@@ -389,6 +419,14 @@ fn read_all(hooks: &TestHooks<'_>, captures: &[DynamicCapture]) -> Vec<Captured>
             }
         })
         .collect()
+}
+
+/// Returns the attention pattern of every block of a catalog that attends, in block order.
+fn pattern_points(catalog: &[PointInfo]) -> Vec<Point<4>> {
+    let patterns = catalog.iter();
+    let patterns = patterns.filter(|point| point.name.ends_with("attention.pattern"));
+    let patterns = patterns.map(|point| Point::try_from(point.clone()));
+    patterns.collect::<Result<_>>().unwrap()
 }
 
 /// Whether captures of `point` have one entry per token, so that passes can be joined.
@@ -620,14 +658,8 @@ fn assert_edits_conform<M: HookedCausalLanguageModel<TestBackend>>(
         });
         assert_effect(&context, &edited);
     }
-    let patterns = catalog
-        .iter()
-        .filter(|point| point.name.ends_with("attention.pattern"))
-        .cloned()
-        .collect::<Vec<_>>();
-    if let Some(pattern) = patterns.last() {
+    if let Some(point) = pattern_points(catalog).pop() {
         // The last prompt column holds a token of every row and is visible to later queries.
-        let point = Point::<4>::try_from(pattern.clone()).unwrap();
         let key = case.prompt - 1;
         let edited = assert_actions_agree("knockout", model, case, |hooks| {
             hooks.edit(point.keys(key..key + 1).head(0), |links| links.zeros_like());
@@ -790,6 +822,112 @@ pub(crate) fn assert_mixing_edits_conform<M: HookedCausalLanguageModel<TestBacke
     });
 }
 
+/// Picks one point of every kind that lies inside the mixers of a model and takes edits.
+fn points_inside_mixers<M: HookedCausalLanguageModel<TestBackend>>(model: &M) -> Vec<PointInfo> {
+    let mut points = model.cached_activation_points().unwrap();
+    points.retain(|point| {
+        point.name.contains(".attention.") && follows_tokens(point) && !point.is_read_only()
+    });
+    one_of_each_kind(&points)
+}
+
+/// Asserts that an edit inside a mixer acts on all later passes, however the text is split.
+///
+/// Edits one point of every kind below `attention.` at all columns but the first and the last,
+/// and compares every split of `rows` with one stateless pass. Each split runs twice: with
+/// `prefill` for every pass that it accepts, and with `decode` alone. A mixer may have a
+/// kernel for each.
+pub(crate) fn assert_every_split_conforms<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    rows: &[&[Option<i64>]],
+) {
+    let columns = rows[0].len();
+    let text = HookCase::new(rows, columns);
+    for point in points_inside_mixers(model) {
+        let register = |hooks: &mut TestHooks<'_>| bend(hooks, &point, 1..columns - 1);
+        let mut hooks = Hooks::new();
+        register(&mut hooks);
+        let complete = stateless(model, &text, &mut hooks).unwrap();
+        for split in text.every_split() {
+            for prompt in [columns, 0] {
+                let split = HookCase {
+                    prompt,
+                    ..split.clone()
+                };
+                let mut hooks = Hooks::new();
+                register(&mut hooks);
+                let outputs = in_passes(model, &split, &mut hooks).unwrap();
+                let context = format!("bent {}, {:?}", point.name, split.passes());
+                assert_outputs_agree(&context, &split, outputs, &complete);
+            }
+        }
+    }
+}
+
+/// Asserts that a transaction keeps what actions did to the accepted tokens, and nothing else.
+///
+/// Both `rows` hold a prompt of three tokens, some proposals, and a last token. One pass
+/// reads all proposals and edits the second of them inside a mixer. Then the first row keeps
+/// some of them, and the second row as many as the first rejects. What the last token sees
+/// has to be what a stateless pass over each row's accepted text gives, in which the edit is
+/// missing if its token was rejected.
+///
+/// `new_state` allocates a decode state with room for the proposals, and `tensors` borrows
+/// the tensors of one.
+pub(crate) fn assert_proposals_conform<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    rows: [&[i64]; 2],
+    new_state: impl Fn() -> M::State,
+    tensors: impl Fn(&mut M::State) -> &mut TensorDecodeState<TestBackend>,
+) {
+    let prompt = 3;
+    let last = rows[0].len() - 1;
+    let proposals = last - prompt;
+    let texts = rows.map(|row| row.iter().copied().map(Some).collect::<Vec<_>>());
+    let text = HookCase::new(&texts.each_ref().map(Vec::as_slice), prompt);
+    let run = |columns, state: &mut M::State, mut hooks: TestHooks<'_>| {
+        let input = continuation(text.input(columns));
+        let output = model.decode_with_hooks(input, state, &all_outputs(), &mut hooks);
+        output.unwrap().logits
+    };
+    for point in points_inside_mixers(model) {
+        for kept in 0..=proposals {
+            let accepted = [kept, proposals - kept];
+            let mut state = new_state();
+            run(0..prompt, &mut state, Hooks::new());
+            let mark = tensors(&mut state).begin_transaction().unwrap();
+            let mut hooks = Hooks::new();
+            bend(&mut hooks, &point, 1..2);
+            let staged = run(prompt..last, &mut state, hooks);
+            let committed = tensors(&mut state).commit_prefixes(mark, &accepted, None);
+            committed.unwrap();
+            let next = run(last..last + 1, &mut state, Hooks::new());
+            for (row, accepted) in accepted.into_iter().enumerate() {
+                let mut tokens = texts[row][..prompt + accepted].to_vec();
+                tokens.push(texts[row][last]);
+                let mut hooks = Hooks::new();
+                if accepted > 1 {
+                    bend(&mut hooks, &point, prompt + 1..prompt + 2);
+                }
+                let alone = HookCase::new(&[&tokens], prompt);
+                let complete = stateless(model, &alone, &mut hooks).unwrap().logits;
+                // The accepted proposals are the first ones of the pass, or none.
+                let vocabulary = complete.dims()[2];
+                let mut actual = host(staged.clone().narrow(0, row, 1));
+                actual.truncate(accepted * vocabulary);
+                actual.extend(host(next.clone().narrow(0, row, 1)));
+                assert_agrees(
+                    &format!("bent {}, row {row} keeps {accepted}", point.name),
+                    &actual,
+                    &host(complete.narrow(1, prompt, accepted + 1)),
+                    alone.tolerance,
+                    |_| true,
+                );
+            }
+        }
+    }
+}
+
 /// The error of a callback that fails on purpose.
 fn deliberate() -> Error {
     Error::Generation("deliberate".into())
@@ -926,7 +1064,8 @@ pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<T
 
 /// Asserts that attention keeps its fused kernel in every pass that needs no attention matrix.
 ///
-/// In F16 that kernel rounds once and the eager graph after every product, so the
+/// Looks at the first attention of the model. In F16 the fused kernel rounds once and the
+/// eager graph after every product, so the
 /// bits of the outputs tell which of them ran. Compared are plain passes, passes
 /// with captures elsewhere, and passes before the first selected key exists. The
 /// text needs a row with padding, for which stateless passes declare validity.
@@ -940,7 +1079,7 @@ pub(crate) fn assert_unrequested_matrices_stay_fused<M: HookedCausalLanguageMode
         .iter()
         .filter(|point| !point.axes.contains(&Axis::Key) && !point.name.ends_with("probability"));
     let elsewhere = elsewhere.cloned().collect::<Vec<_>>();
-    let pattern = Layer::decoder(0).self_attention().pattern();
+    let pattern = pattern_points(&catalog).swap_remove(0);
     let last = case.columns() - 1;
     // Logits of all tokens, one entry per pass, in the stateless pass and in cached passes.
     let logits = |register: &dyn Fn(&mut TestHooks<'_>)| {
@@ -1029,8 +1168,8 @@ fn assert_generation_conforms<M: HookedCausalLanguageModel<TestBackend>>(
             let residual = Layer::decoder(0).residual_post();
             hooks.edit(residual.tokens(columns..), |hidden| hidden * 0.5 + 0.25);
         }
-        let pattern = Layer::decoder(1).self_attention().pattern();
-        if catalog.contains(&pattern.info()) {
+        let patterns = pattern_points(&catalog);
+        if let Some(pattern) = patterns.get(patterns.len() / 2) {
             hooks.edit(pattern.keys(columns - 1..columns), |links| {
                 links.zeros_like()
             });
@@ -1100,14 +1239,19 @@ pub(crate) fn assert_padding_links_conform<M: HookedCausalLanguageModel<TestBack
         &[Some(5), None, None, None],
     ];
     let case = HookCase::new(&rows, 1);
-    let pattern = Layer::decoder(1).self_attention().pattern();
+    let patterns = pattern_points(&model.cached_activation_points().unwrap());
+    assert!(!patterns.is_empty(), "the model does not attend");
     let register = |hooks: &mut TestHooks<'_>| {
-        [
-            hooks.capture(pattern.tokens(2..)),
-            hooks.capture(pattern.tokens(2..3)),
-            hooks.capture(pattern.keys(3..)),
-            hooks.capture(pattern.keys(2..4)),
-        ]
+        let mut captures = Vec::new();
+        for pattern in &patterns {
+            captures.extend([
+                hooks.capture(pattern.tokens(2..)),
+                hooks.capture(pattern.tokens(2..3)),
+                hooks.capture(pattern.keys(3..)),
+                hooks.capture(pattern.keys(2..4)),
+            ]);
+        }
+        captures
     };
     let mut reference = Hooks::new();
     let expected = register(&mut reference);
@@ -1241,7 +1385,10 @@ where
     let last = case.columns() - 1;
     let loss = |logits: Tensor<Ad, 3>| logits.powi_scalar(2).sum();
     let layer = Layer::decoder(0);
-    let attention = Layer::decoder(1).self_attention();
+    let catalog = model.cached_activation_points().unwrap();
+    let blocks = (1..catalog.len()).map(|index| Layer::decoder(index).self_attention());
+    let mut attentions = blocks.filter(|block| catalog.contains(&block.pattern().info()));
+    let attention = attentions.next().expect("a block after the first attends");
     let places = [attention.key(), attention.value(), attention.pattern()];
     let register = |hooks: &mut Hooks<'_, Ad>| {
         let hidden = hooks.capture_with_grad(layer.residual_post());
@@ -1289,6 +1436,54 @@ where
             |_| true,
         );
         assert_gradient_is_the_effect_of_an_edit(model, case, point, expected);
+    }
+}
+
+/// Asserts that gradients inside recurrent mixers are the same through a cache and without one.
+///
+/// The loss is that of [`assert_cached_gradients_conform`], which reaches the tokens of
+/// earlier passes through the recurrent state here. `recurrence_conformance` compares the
+/// stateless gradients with differences of the equations.
+#[cfg(feature = "autodiff")]
+pub(crate) fn assert_cached_recurrence_gradients_conform<M>(model: &M, case: &HookCase)
+where
+    M: HookedCausalLanguageModel<burn::backend::Autodiff<TestBackend>>,
+{
+    /// Compares the gradients at a point of known rank.
+    fn typed<M, const D: usize>(model: &M, case: &HookCase, point: &PointInfo)
+    where
+        M: HookedCausalLanguageModel<burn::backend::Autodiff<TestBackend>>,
+    {
+        let typed = Point::<D>::try_from(point.clone()).expect("catalog point has this rank");
+        let gradient = |cached: bool| {
+            let mut hooks = Hooks::new();
+            let capture = hooks.capture_with_grad(&typed);
+            let logits = if cached {
+                let (_, last) = in_passes(model, case, &mut hooks).unwrap().pop().unwrap();
+                last.logits
+            } else {
+                stateless(model, case, &mut hooks).unwrap().logits
+            };
+            let last = logits.dims()[1] - 1;
+            let loss = logits.narrow(1, last, 1).powi_scalar(2).sum();
+            host(hooks.gradient(&capture, &loss.backward()).unwrap())
+        };
+        let expected = gradient(false);
+        let largest = expected.iter().map(|x| x.abs()).fold(0.0, f32::max);
+        assert!(largest > 1e-4, "the loss barely depends on {}", point.name);
+        let context = format!("gradient at {}", point.name);
+        let tolerance = 10.0 * case.tolerance;
+        assert_agrees(&context, &gradient(true), &expected, tolerance, |_| true);
+    }
+    let mut recurrences = model.cached_activation_points().unwrap();
+    recurrences.retain(|point| point.name.contains(".recurrence."));
+    assert!(!recurrences.is_empty(), "the model has no recurrence");
+    for point in &recurrences {
+        match point.rank() {
+            3 => typed::<M, 3>(model, case, point),
+            4 => typed::<M, 4>(model, case, point),
+            rank => panic!("no point of a recurrence has rank {rank}: {}", point.name),
+        }
     }
 }
 
