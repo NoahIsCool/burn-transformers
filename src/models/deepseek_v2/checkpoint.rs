@@ -7,6 +7,10 @@
 //! `noaux_tc` routers additionally require the gate's F32
 //! `e_score_correction_bias` (`[n_routed_experts]`), which selects experts
 //! but never weights them.
+//!
+//! Which tensors a configuration expects, and in which order, is decided by
+//! the private `inventory` module, which Verus verifies in place through
+//! `verus/deepseek_muse.rs`; this module gives every entry its names and shape.
 
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +19,6 @@ use crate::checkpoint::{
 };
 
 use super::{ConfigError, DeepseekTopKMethod, DeepseekV2Config, Validate};
-use crate::models::config::{MoeInventory, moe_inventory};
 
 /// Family identifier retained in checked checkpoint-dimension errors.
 const FAMILY: &str = "deepseek_v2";
@@ -69,28 +72,26 @@ impl DeepseekV2Config {
     /// [`MAX_CHECKPOINT_TENSORS`](crate::models::config::MAX_CHECKPOINT_TENSORS)
     /// with checked arithmetic before any contract or graph is built.
     pub(crate) fn checkpoint_tensor_count(&self) -> Option<usize> {
-        let layers = self.num_hidden_layers;
-        let sparse_layers = (0..layers)
-            .filter(|&layer| self.is_moe_layer(layer))
-            .count();
-        let bias = usize::from(self.attention_bias);
-        let query = if self.q_lora_rank.is_some() {
-            3 + bias
-        } else {
-            1
-        };
-        let router = 1 + usize::from(self.topk_method == DeepseekTopKMethod::NoAuxTc);
-        // The Verus-verified total is exact or `None` on overflow.
-        moe_inventory(MoeInventory {
-            fixed: 3,
-            layers,
-            per_layer: 2 + query + 4 + 2 * bias,
-            sparse_layers,
-            per_sparse_layer: router + 3,
+        // Verified: exactly the length of the list that the contract walks,
+        // or `None` when that exceeds `usize`.
+        tensor_count(&self.topology(self.q_lora_rank.map(|rank| rank as u64)))
+    }
+
+    /// Returns the counts and switches that decide which tensors exist.
+    ///
+    /// `query_rank` is the width of the low-rank query path, if there is one.
+    fn topology(&self, query_rank: Option<u64>) -> Topology {
+        Topology {
+            layers: self.num_hidden_layers,
+            first_dense: self.first_k_dense_replace,
+            frequency: self.moe_layer_freq,
             experts: self.n_routed_experts,
-            per_expert: 3,
-            per_dense_layer: 3,
-        })
+            query_rank,
+            attention_bias: self.attention_bias,
+            // `noaux_tc` routers ship their selection-only bias with the gate.
+            correction_bias: self.topk_method == DeepseekTopKMethod::NoAuxTc,
+            tied: self.tie_word_embeddings,
+        }
     }
 
     /// Derives the exact tensor contract from validated architecture metadata.
@@ -100,165 +101,51 @@ impl DeepseekV2Config {
     ) -> Result<DeepseekV2CheckpointContract, ConfigError> {
         self.validate()?;
         let d = Dimensions::try_from(self)?;
-        // Validation proved the count fits the artifact limit.
-        let mut expected = Vec::with_capacity(self.checkpoint_tensor_count().unwrap_or(0));
+        // Validation proved that the list's length fits the artifact limit.
+        let entries = inventory(&self.topology(d.query_rank));
+        let mut expected = Vec::with_capacity(entries.len());
         let mut mappings = MappingPlan::new();
-        add(
-            &mut expected,
-            &mut mappings,
-            "model.embed_tokens.weight",
-            vec![d.vocab, d.hidden],
-        );
-        for layer_index in 0..self.num_hidden_layers {
-            let layer = format!("model.layers.{layer_index}");
-            for suffix in ["input_layernorm.weight", "post_attention_layernorm.weight"] {
-                add(
+        for entry in entries {
+            match entry {
+                Entry::Embedding => add(
                     &mut expected,
                     &mut mappings,
-                    &format!("{layer}.{suffix}"),
-                    vec![d.hidden],
-                );
-            }
-            let attention = format!("{layer}.self_attn");
-            match d.query_rank {
-                None => add(
-                    &mut expected,
-                    &mut mappings,
-                    &format!("{attention}.q_proj.weight"),
-                    vec![d.query, d.hidden],
+                    "model.embed_tokens.weight",
+                    vec![d.vocab, d.hidden],
                 ),
-                Some(rank) => {
-                    add(
-                        &mut expected,
-                        &mut mappings,
-                        &format!("{attention}.q_a_proj.weight"),
-                        vec![rank, d.hidden],
-                    );
-                    if self.attention_bias {
-                        add(
-                            &mut expected,
-                            &mut mappings,
-                            &format!("{attention}.q_a_proj.bias"),
-                            vec![rank],
-                        );
-                    }
-                    add(
-                        &mut expected,
-                        &mut mappings,
-                        &format!("{attention}.q_a_layernorm.weight"),
-                        vec![rank],
-                    );
-                    add(
-                        &mut expected,
-                        &mut mappings,
-                        &format!("{attention}.q_b_proj.weight"),
-                        vec![d.query, rank],
-                    );
-                }
-            }
-            add(
-                &mut expected,
-                &mut mappings,
-                &format!("{attention}.kv_a_proj_with_mqa.weight"),
-                vec![d.compressed, d.hidden],
-            );
-            if self.attention_bias {
-                add(
-                    &mut expected,
-                    &mut mappings,
-                    &format!("{attention}.kv_a_proj_with_mqa.bias"),
-                    vec![d.compressed],
-                );
-            }
-            add(
-                &mut expected,
-                &mut mappings,
-                &format!("{attention}.kv_a_layernorm.weight"),
-                vec![d.kv_rank],
-            );
-            add(
-                &mut expected,
-                &mut mappings,
-                &format!("{attention}.kv_b_proj.weight"),
-                vec![d.expanded_kv, d.kv_rank],
-            );
-            add(
-                &mut expected,
-                &mut mappings,
-                &format!("{attention}.o_proj.weight"),
-                vec![d.hidden, d.output_heads],
-            );
-            if self.attention_bias {
-                add(
-                    &mut expected,
-                    &mut mappings,
-                    &format!("{attention}.o_proj.bias"),
-                    vec![d.hidden],
-                );
-            }
-
-            let source_mlp = format!("{layer}.mlp");
-            if self.is_moe_layer(layer_index) {
-                add_mapped(
-                    &mut expected,
-                    &mut mappings,
-                    &format!("{source_mlp}.gate.weight"),
-                    &format!("{layer}.sparse_mlp.routed.router.weight"),
-                    vec![d.experts, d.hidden],
-                );
-                // `noaux_tc` routers ship their selection-only bias with the gate.
-                if self.topk_method == DeepseekTopKMethod::NoAuxTc {
+                Entry::Layer(layer, tensor) => {
+                    let LayerParameter {
+                        source,
+                        target,
+                        shape,
+                    } = layer_parameter(tensor, &d);
                     add_mapped(
                         &mut expected,
                         &mut mappings,
-                        &format!("{source_mlp}.gate.e_score_correction_bias"),
-                        &format!("{layer}.sparse_mlp.routed.correction_bias"),
-                        vec![d.experts],
+                        &format!("model.layers.{layer}.{source}"),
+                        &format!("model.layers.{layer}.{target}"),
+                        shape,
                     );
                 }
-                for expert in 0..self.n_routed_experts {
-                    add_gated_mlp_mapped(
-                        &mut expected,
-                        &mut mappings,
-                        &format!("{source_mlp}.experts.{expert}"),
-                        &format!("{layer}.sparse_mlp.routed.routed.{expert}"),
-                        d.hidden,
-                        d.moe_intermediate,
-                    );
+                Entry::Norm => add(
+                    &mut expected,
+                    &mut mappings,
+                    "model.norm.weight",
+                    vec![d.hidden],
+                ),
+                Entry::Head(storage) => {
+                    expected.push(ExpectedTensor::new(
+                        "lm_head.weight",
+                        vec![d.vocab, d.hidden],
+                    ));
+                    match storage {
+                        HeadStorage::Embedding => {
+                            mappings.alias("model.embed_tokens.weight", "lm_head.weight")
+                        }
+                        HeadStorage::Own => mappings.map("lm_head.weight", "lm_head.weight"),
+                    };
                 }
-                add_gated_mlp_mapped(
-                    &mut expected,
-                    &mut mappings,
-                    &format!("{source_mlp}.shared_experts"),
-                    &format!("{layer}.sparse_mlp.shared_experts"),
-                    d.hidden,
-                    d.shared_intermediate,
-                );
-            } else {
-                add_gated_mlp_mapped(
-                    &mut expected,
-                    &mut mappings,
-                    &source_mlp,
-                    &format!("{layer}.dense_mlp"),
-                    d.hidden,
-                    d.intermediate,
-                );
             }
-        }
-        add(
-            &mut expected,
-            &mut mappings,
-            "model.norm.weight",
-            vec![d.hidden],
-        );
-        expected.push(ExpectedTensor::new(
-            "lm_head.weight",
-            vec![d.vocab, d.hidden],
-        ));
-        if self.tie_word_embeddings {
-            mappings.alias("model.embed_tokens.weight", "lm_head.weight");
-        } else {
-            mappings.map("lm_head.weight", "lm_head.weight");
         }
         Ok(DeepseekV2CheckpointContract { expected, mappings })
     }
@@ -267,6 +154,10 @@ impl DeepseekV2Config {
 mod dimensions; // Verified latent-attention width arithmetic of the tensor contract.
 
 use dimensions::{DimensionInputs, Dimensions, checkpoint_dimensions};
+
+mod inventory; // Verified list of expected tensors, its order, and its length.
+
+use inventory::{Entry, HeadStorage, LayerTensor, MlpMatrix, Topology, inventory, tensor_count};
 
 impl TryFrom<&DeepseekV2Config> for Dimensions {
     /// Configuration failure from a dimension sum or product.
@@ -293,27 +184,97 @@ impl TryFrom<&DeepseekV2Config> for Dimensions {
     }
 }
 
-/// Adds the three matrices of one bias-free SwiGLU network.
-fn add_gated_mlp_mapped(
-    expected: &mut Vec<ExpectedTensor>,
-    mappings: &mut MappingPlan,
-    source_prefix: &str,
-    target_prefix: &str,
-    hidden: u64,
-    intermediate: u64,
-) {
-    for (suffix, shape) in [
-        ("gate_proj.weight", vec![intermediate, hidden]),
-        ("up_proj.weight", vec![intermediate, hidden]),
-        ("down_proj.weight", vec![hidden, intermediate]),
-    ] {
-        add_mapped(
-            expected,
-            mappings,
-            &format!("{source_prefix}.{suffix}"),
-            &format!("{target_prefix}.{suffix}"),
-            shape,
-        );
+/// Names below `model.layers.{index}.` and checkpoint shape of one layer tensor.
+struct LayerParameter {
+    /// Checkpoint name.
+    source: String,
+    /// Model parameter name.
+    target: String,
+    /// Checkpoint axes, `[output, input]` for a matrix.
+    shape: Vec<u64>,
+}
+
+/// Returns the names and the shape of one decoder-layer tensor.
+///
+/// Only the feed-forward names differ between checkpoint and model: a sparse
+/// layer's `mlp` is the model's `sparse_mlp`, a dense layer's its `dense_mlp`.
+fn layer_parameter(tensor: LayerTensor, d: &Dimensions) -> LayerParameter {
+    let renamed = |source: String, target: String, shape: Vec<u64>| LayerParameter {
+        source,
+        target,
+        shape,
+    };
+    let unchanged = |name: &str, shape| renamed(name.to_owned(), name.to_owned(), shape);
+    match tensor {
+        LayerTensor::InputNorm => unchanged("input_layernorm.weight", vec![d.hidden]),
+        LayerTensor::PostAttentionNorm => {
+            unchanged("post_attention_layernorm.weight", vec![d.hidden])
+        }
+        LayerTensor::Query => unchanged("self_attn.q_proj.weight", vec![d.query, d.hidden]),
+        LayerTensor::QueryDown { rank } => {
+            unchanged("self_attn.q_a_proj.weight", vec![rank, d.hidden])
+        }
+        LayerTensor::QueryDownBias { rank } => unchanged("self_attn.q_a_proj.bias", vec![rank]),
+        LayerTensor::QueryNorm { rank } => unchanged("self_attn.q_a_layernorm.weight", vec![rank]),
+        LayerTensor::QueryUp { rank } => {
+            unchanged("self_attn.q_b_proj.weight", vec![d.query, rank])
+        }
+        LayerTensor::KeyValueDown => unchanged(
+            "self_attn.kv_a_proj_with_mqa.weight",
+            vec![d.compressed, d.hidden],
+        ),
+        LayerTensor::KeyValueDownBias => {
+            unchanged("self_attn.kv_a_proj_with_mqa.bias", vec![d.compressed])
+        }
+        LayerTensor::KeyValueNorm => unchanged("self_attn.kv_a_layernorm.weight", vec![d.kv_rank]),
+        LayerTensor::KeyValueUp => {
+            unchanged("self_attn.kv_b_proj.weight", vec![d.expanded_kv, d.kv_rank])
+        }
+        LayerTensor::Output => unchanged("self_attn.o_proj.weight", vec![d.hidden, d.output_heads]),
+        LayerTensor::OutputBias => unchanged("self_attn.o_proj.bias", vec![d.hidden]),
+        LayerTensor::Router => renamed(
+            "mlp.gate.weight".to_owned(),
+            "sparse_mlp.routed.router.weight".to_owned(),
+            vec![d.experts, d.hidden],
+        ),
+        LayerTensor::CorrectionBias => renamed(
+            "mlp.gate.e_score_correction_bias".to_owned(),
+            "sparse_mlp.routed.correction_bias".to_owned(),
+            vec![d.experts],
+        ),
+        LayerTensor::Expert { expert, matrix } => {
+            let (suffix, shape) = gated_mlp_matrix(matrix, d.hidden, d.moe_intermediate);
+            renamed(
+                format!("mlp.experts.{expert}.{suffix}"),
+                format!("sparse_mlp.routed.routed.{expert}.{suffix}"),
+                shape,
+            )
+        }
+        LayerTensor::Shared(matrix) => {
+            let (suffix, shape) = gated_mlp_matrix(matrix, d.hidden, d.shared_intermediate);
+            renamed(
+                format!("mlp.shared_experts.{suffix}"),
+                format!("sparse_mlp.shared_experts.{suffix}"),
+                shape,
+            )
+        }
+        LayerTensor::Dense(matrix) => {
+            let (suffix, shape) = gated_mlp_matrix(matrix, d.hidden, d.intermediate);
+            renamed(
+                format!("mlp.{suffix}"),
+                format!("dense_mlp.{suffix}"),
+                shape,
+            )
+        }
+    }
+}
+
+/// Returns the name and the shape of one matrix of a bias-free SwiGLU network.
+fn gated_mlp_matrix(matrix: MlpMatrix, hidden: u64, intermediate: u64) -> (&'static str, Vec<u64>) {
+    match matrix {
+        MlpMatrix::Gate => ("gate_proj.weight", vec![intermediate, hidden]),
+        MlpMatrix::Up => ("up_proj.weight", vec![intermediate, hidden]),
+        MlpMatrix::Down => ("down_proj.weight", vec![hidden, intermediate]),
     }
 }
 

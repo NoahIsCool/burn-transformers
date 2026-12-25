@@ -231,6 +231,149 @@ fn tensor_count_matches_the_contract_for_every_branch() {
     }
 }
 
+/// A dense and a sparse layer list every parameter name, in order, with its own source name.
+///
+/// Query LoRA, projection biases, and the correction bias are all present, and
+/// the widths are pairwise distinct, so a swapped name or axis would show.
+#[test]
+fn contract_names_every_parameter_of_a_dense_and_a_sparse_layer_in_order() {
+    let config = DeepseekV2Config {
+        num_hidden_layers: 2,
+        first_k_dense_replace: 1,
+        n_routed_experts: 2,
+        num_experts_per_tok: 1,
+        v_head_dim: 100,
+        q_lora_rank: Some(6),
+        attention_bias: true,
+        scoring_func: super::super::DeepseekScoringFunction::Sigmoid,
+        topk_method: DeepseekTopKMethod::NoAuxTc,
+        max_position_embeddings: 32,
+        rope_scaling: None,
+        ..Default::default()
+    };
+    let contract = config.checkpoint_contract(Default::default()).unwrap();
+    let attention = [
+        ("input_layernorm.weight", vec![2048]),
+        ("post_attention_layernorm.weight", vec![2048]),
+        ("self_attn.q_a_proj.weight", vec![6, 2048]),
+        ("self_attn.q_a_proj.bias", vec![6]),
+        ("self_attn.q_a_layernorm.weight", vec![6]),
+        // 16 heads of 128 content and 64 rotary channels.
+        ("self_attn.q_b_proj.weight", vec![3072, 6]),
+        // Rank 512 plus 64 rotary channels.
+        ("self_attn.kv_a_proj_with_mqa.weight", vec![576, 2048]),
+        ("self_attn.kv_a_proj_with_mqa.bias", vec![576]),
+        ("self_attn.kv_a_layernorm.weight", vec![512]),
+        // 16 heads of 128 content and 100 value channels.
+        ("self_attn.kv_b_proj.weight", vec![3648, 512]),
+        ("self_attn.o_proj.weight", vec![2048, 1600]),
+        ("self_attn.o_proj.bias", vec![2048]),
+    ];
+    let mut expected = vec![(
+        "model.embed_tokens.weight".to_owned(),
+        "model.embed_tokens.weight".to_owned(),
+        vec![102_400, 2048],
+    )];
+    for (layer, feed_forward) in [
+        (
+            0,
+            vec![
+                ("mlp.gate_proj", "dense_mlp.gate_proj", vec![10_944, 2048]),
+                ("mlp.up_proj", "dense_mlp.up_proj", vec![10_944, 2048]),
+                ("mlp.down_proj", "dense_mlp.down_proj", vec![2048, 10_944]),
+            ],
+        ),
+        (
+            1,
+            vec![
+                ("mlp.gate", "sparse_mlp.routed.router", vec![2, 2048]),
+                (
+                    "mlp.gate.e_score_correction_bias",
+                    "sparse_mlp.routed.correction_bias",
+                    vec![2],
+                ),
+                (
+                    "mlp.experts.0.gate_proj",
+                    "sparse_mlp.routed.routed.0.gate_proj",
+                    vec![1408, 2048],
+                ),
+                (
+                    "mlp.experts.0.up_proj",
+                    "sparse_mlp.routed.routed.0.up_proj",
+                    vec![1408, 2048],
+                ),
+                (
+                    "mlp.experts.0.down_proj",
+                    "sparse_mlp.routed.routed.0.down_proj",
+                    vec![2048, 1408],
+                ),
+                (
+                    "mlp.experts.1.gate_proj",
+                    "sparse_mlp.routed.routed.1.gate_proj",
+                    vec![1408, 2048],
+                ),
+                (
+                    "mlp.experts.1.up_proj",
+                    "sparse_mlp.routed.routed.1.up_proj",
+                    vec![1408, 2048],
+                ),
+                (
+                    "mlp.experts.1.down_proj",
+                    "sparse_mlp.routed.routed.1.down_proj",
+                    vec![2048, 1408],
+                ),
+                (
+                    "mlp.shared_experts.gate_proj",
+                    "sparse_mlp.shared_experts.gate_proj",
+                    vec![2816, 2048],
+                ),
+                (
+                    "mlp.shared_experts.up_proj",
+                    "sparse_mlp.shared_experts.up_proj",
+                    vec![2816, 2048],
+                ),
+                (
+                    "mlp.shared_experts.down_proj",
+                    "sparse_mlp.shared_experts.down_proj",
+                    vec![2048, 2816],
+                ),
+            ],
+        ),
+    ] {
+        for (name, shape) in &attention {
+            let name = format!("model.layers.{layer}.{name}");
+            expected.push((name.clone(), name, shape.clone()));
+        }
+        for (source, target, shape) in feed_forward {
+            // The correction bias is a buffer without a `.weight` suffix.
+            let suffix = if source.ends_with("bias") {
+                ""
+            } else {
+                ".weight"
+            };
+            expected.push((
+                format!("model.layers.{layer}.{source}{suffix}"),
+                format!("model.layers.{layer}.{target}{suffix}"),
+                shape,
+            ));
+        }
+    }
+    for (name, shape) in [
+        ("model.norm.weight", vec![2048]),
+        ("lm_head.weight", vec![102_400, 2048]),
+    ] {
+        expected.push((name.to_owned(), name.to_owned(), shape));
+    }
+    let mut mappings = MappingPlan::new();
+    let mut tensors = Vec::new();
+    for (source, target, shape) in expected {
+        mappings.map(source, &target);
+        tensors.push(ExpectedTensor::new(target, shape));
+    }
+    assert_eq!(contract.expected_tensors(), tensors);
+    assert_eq!(contract.mappings(), &mappings);
+}
+
 /// Layers times experts beyond the artifact limit fail validation before any contract exists.
 ///
 /// Regression for CFG-COUNT-1: `n_routed_experts = 2^40` and

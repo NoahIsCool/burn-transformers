@@ -45,7 +45,17 @@
 //!   membership (`listed`), and schedule existence (`any_sparse_layer`: some
 //!   block `i < L` is sparse).
 //!
-//! Both planning files are dependency-free, so they are included as plain
+//! It also verifies `src/models/qwen3_5/checkpoint/inventory.rs`, the ordered
+//! tensor list of the Qwen3.5 checkpoint contract. For every layer schedule
+//! with `D` DeltaNet and `F` full-attention layers, projection bias `b`, tie,
+//! and loaded multi-token-prediction depth `M`, `inventory` is exactly the
+//! embedding, each layer's tensors in order (`layer_list`, `push_layer`), the
+//! final norm, the head, and then the MTP stage (`push_mtp`): `3 + 14 D +
+//! (11 + 4 b) F` entries, plus `4 + (11 + 4 b) M` with an MTP stage, none
+//! repeated and at most `7 + 15 (D + F + M)`. An `mtp.` entry exists exactly
+//! for a loaded stage, and only a tied head reads another entry's storage.
+//!
+//! The planning files are dependency-free, so they are included as plain
 //! modules; the shared ragged-block plan (`src/models/shared/block_plan.rs`,
 //! whose `row_maps` and `increasing_below` the Qwen3.5 plan reuses) is
 //! included at its crate path and re-verified here, with `verus/models.rs`
@@ -64,16 +74,24 @@
 #[path = "../src/models/shared/block_plan.rs"]
 pub mod shared_block_plan;
 
-/// Mirrors the crate path `crate::models::shared::block_plan` used by the Qwen3.5 plan.
+/// Mirrors the crate paths `crate::models::shared::block_plan`, used by the
+/// Qwen3.5 plan, and `crate::models::qwen3_5::plan`, used by its inventory.
 pub mod models {
     /// Model-independent family glue.
     pub mod shared {
         pub use crate::shared_block_plan as block_plan;
     }
+    /// The family's proven schedule.
+    pub mod qwen3_5 {
+        pub use crate::qwen3_5_plan as plan;
+    }
 }
 
 #[path = "../src/models/qwen3_5/plan.rs"]
 pub mod qwen3_5_plan;
+
+#[path = "../src/models/qwen3_5/checkpoint/inventory.rs"]
+pub mod qwen3_5_inventory;
 
 #[path = "../src/models/qwen3_moe/plan.rs"]
 pub mod qwen3_moe_plan;

@@ -51,6 +51,15 @@
 //! their head counts agree, and `positions_within` accepts staged positions
 //! exactly when they lie in the evaluated context.
 //!
+//! `src/models/t5/checkpoint/inventory.rs` is the ordered tensor list of the
+//! T5 checkpoint contract. For every pair of depths `E` and `D`, dense or gated
+//! network (`g = 1`), and tie, `inventory` is exactly the shared embedding,
+//! the encoder's blocks (`block_list`, `push_block`, `push_stack`) and norm,
+//! the decoder's, and the head: `4 + E (8 + g) + [E > 0] + D (13 + g) +
+//! [D > 0]` entries, none repeated. Each nonempty stack owns one
+//! relative-position table, in block zero, and only a tied head reads another
+//! entry's storage.
+//!
 //! For the GPT families it verifies `src/models/gpt2/extents.rs`
 //! (`first_invalid_extent`: the first extent outside `1..=i32::MAX`;
 //! `intermediate_width`: GPT-2's MLP width rule `n_inner` or `4 d`; and
@@ -78,6 +87,9 @@ pub mod packing;
 
 #[path = "../src/models/t5/buckets.rs"]
 pub mod buckets;
+
+#[path = "../src/models/t5/checkpoint/inventory.rs"]
+pub mod t5_inventory;
 
 #[path = "../src/models/gpt2/extents.rs"]
 pub mod extents;

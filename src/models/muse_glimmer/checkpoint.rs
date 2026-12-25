@@ -11,6 +11,10 @@
 //! All matrices retain official `[output, input]` checkpoint order. Burn's
 //! `LinearLayout::Col` record mapper performs the single runtime transpose when
 //! each streamed parameter is installed.
+//!
+//! Which tensors a configuration expects, and in which order, is decided by
+//! the private `inventory` module, which Verus verifies in place through
+//! `verus/deepseek_muse.rs`; this module gives every entry its names and shape.
 
 use serde::{Deserialize, Serialize};
 
@@ -133,27 +137,25 @@ impl MuseGlimmerTextConfig {
         self.validate()?;
         let dimensions = Dimensions::try_from(self)?;
         let mut builder = ContractBuilder::new(options.source);
-        builder.language(
-            "embed_tokens.weight",
-            vec![dimensions.vocab, dimensions.hidden],
-        );
-        for layer_index in 0..self.num_hidden_layers {
-            builder.decoder_layer(layer_index, self, dimensions);
-        }
-        builder.language("norm.weight", vec![dimensions.hidden]);
-        builder.expected.push(ExpectedTensor::new(
-            "lm_head.weight",
-            vec![dimensions.vocab, dimensions.hidden],
-        ));
-        if self.tie_word_embeddings {
-            builder
-                .mappings
-                .alias("model.embed_tokens.weight", "lm_head.weight");
-            builder
-                .allow_unexpected
-                .push(KeyMatcher::exact("lm_head.weight"));
-        } else {
-            builder.mappings.map("lm_head.weight", "lm_head.weight");
+        for entry in inventory(
+            self.num_hidden_layers,
+            self.attention_bias,
+            self.tie_word_embeddings,
+        ) {
+            match entry {
+                Entry::Embedding => builder.language(
+                    "embed_tokens.weight",
+                    vec![dimensions.vocab, dimensions.hidden],
+                ),
+                Entry::Layer(layer, tensor) => {
+                    let (suffix, shape) = layer_parameter(tensor, &dimensions);
+                    builder.language(&format!("layers.{layer}.{suffix}"), shape);
+                }
+                Entry::Norm => builder.language("norm.weight", vec![dimensions.hidden]),
+                Entry::Head(storage) => {
+                    builder.head(storage, vec![dimensions.vocab, dimensions.hidden]);
+                }
+            }
         }
         Ok(builder.finish())
     }
@@ -162,6 +164,10 @@ impl MuseGlimmerTextConfig {
 mod dimensions; // Verified attention-width arithmetic of the tensor contract.
 
 use dimensions::{DimensionInputs, Dimensions, checkpoint_dimensions};
+
+mod inventory; // Verified list of expected tensors, its order, and its length.
+
+use inventory::{Entry, HeadStorage, LayerTensor, inventory};
 
 impl TryFrom<&MuseGlimmerTextConfig> for Dimensions {
     /// Contextual multiplication failure.
@@ -236,68 +242,53 @@ impl ContractBuilder {
         });
     }
 
-    /// Adds every tensor owned by one sandwich-normalized decoder layer.
-    fn decoder_layer(
-        &mut self,
-        index: usize,
-        config: &MuseGlimmerTextConfig,
-        dimensions: Dimensions,
-    ) {
-        let layer = format!("layers.{index}");
-        for norm in [
-            "input_layernorm",
-            "post_attention_layernorm",
-            "pre_feedforward_layernorm",
-            "post_feedforward_layernorm",
-        ] {
-            self.language(&format!("{layer}.{norm}.weight"), vec![dimensions.hidden]);
-        }
-        let attention = format!("{layer}.self_attn");
-        for (projection, shape) in [
-            ("q_proj.weight", vec![dimensions.query, dimensions.hidden]),
-            (
-                "k_proj.weight",
-                vec![dimensions.key_value, dimensions.hidden],
-            ),
-            (
-                "v_proj.weight",
-                vec![dimensions.key_value, dimensions.hidden],
-            ),
-            (
-                "gate_proj.weight",
-                vec![dimensions.query, dimensions.hidden],
-            ),
-            ("o_proj.weight", vec![dimensions.hidden, dimensions.query]),
-        ] {
-            self.language(&format!("{attention}.{projection}"), shape);
-        }
-        if config.attention_bias {
-            for (projection, shape) in [
-                ("q_proj.bias", vec![dimensions.query]),
-                ("k_proj.bias", vec![dimensions.key_value]),
-                ("v_proj.bias", vec![dimensions.key_value]),
-                ("o_proj.bias", vec![dimensions.hidden]),
-            ] {
-                self.language(&format!("{attention}.{projection}"), shape);
+    /// Adds the vocabulary head, which has the same name in both namespaces.
+    ///
+    /// A tied head reads the embedding's storage; a checkpoint may still
+    /// contain its redundant copy.
+    fn head(&mut self, storage: HeadStorage, shape: Vec<u64>) {
+        self.expected
+            .push(ExpectedTensor::new("lm_head.weight", shape));
+        match storage {
+            HeadStorage::Embedding => {
+                self.mappings
+                    .alias("model.embed_tokens.weight", "lm_head.weight");
+                self.allow_unexpected
+                    .push(KeyMatcher::exact("lm_head.weight"));
+            }
+            HeadStorage::Own => {
+                self.mappings.map("lm_head.weight", "lm_head.weight");
             }
         }
-        let mlp = format!("{layer}.mlp");
-        for (projection, shape) in [
-            (
-                "gate_proj.weight",
-                vec![dimensions.intermediate, dimensions.hidden],
-            ),
-            (
-                "up_proj.weight",
-                vec![dimensions.intermediate, dimensions.hidden],
-            ),
-            (
-                "down_proj.weight",
-                vec![dimensions.hidden, dimensions.intermediate],
-            ),
-        ] {
-            self.language(&format!("{mlp}.{projection}"), shape);
-        }
+    }
+}
+
+/// Returns the name below `layers.{index}.` and the checkpoint shape of one layer tensor.
+fn layer_parameter(tensor: LayerTensor, dimensions: &Dimensions) -> (&'static str, Vec<u64>) {
+    let Dimensions {
+        hidden,
+        intermediate,
+        query,
+        key_value,
+        ..
+    } = *dimensions;
+    match tensor {
+        LayerTensor::InputNorm => ("input_layernorm.weight", vec![hidden]),
+        LayerTensor::PostAttentionNorm => ("post_attention_layernorm.weight", vec![hidden]),
+        LayerTensor::PreFeedForwardNorm => ("pre_feedforward_layernorm.weight", vec![hidden]),
+        LayerTensor::PostFeedForwardNorm => ("post_feedforward_layernorm.weight", vec![hidden]),
+        LayerTensor::Query => ("self_attn.q_proj.weight", vec![query, hidden]),
+        LayerTensor::Key => ("self_attn.k_proj.weight", vec![key_value, hidden]),
+        LayerTensor::Value => ("self_attn.v_proj.weight", vec![key_value, hidden]),
+        LayerTensor::Gate => ("self_attn.gate_proj.weight", vec![query, hidden]),
+        LayerTensor::Output => ("self_attn.o_proj.weight", vec![hidden, query]),
+        LayerTensor::QueryBias => ("self_attn.q_proj.bias", vec![query]),
+        LayerTensor::KeyBias => ("self_attn.k_proj.bias", vec![key_value]),
+        LayerTensor::ValueBias => ("self_attn.v_proj.bias", vec![key_value]),
+        LayerTensor::OutputBias => ("self_attn.o_proj.bias", vec![hidden]),
+        LayerTensor::MlpGate => ("mlp.gate_proj.weight", vec![intermediate, hidden]),
+        LayerTensor::MlpUp => ("mlp.up_proj.weight", vec![intermediate, hidden]),
+        LayerTensor::MlpDown => ("mlp.down_proj.weight", vec![hidden, intermediate]),
     }
 }
 
