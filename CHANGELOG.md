@@ -99,6 +99,22 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   through the shared `Layer::router_logits`, `router_weights`,
   `routed_output`, and `shared_output` constructors, whose expert axes are
   `Axis::EXPERT` and `Axis::EXPERT_SLOT`.
+- Points inside expert layers: `Layer::expert_ids`, `expert_neurons`, and
+  `expert_outputs` show, for each slot of a token, which expert runs, what its
+  output projection reads, and what it adds to the layer's output. Qwen3-MoE,
+  gpt-oss, DeepSeek-V2 and V3, Nemotron-H, and composed models emit them with all
+  router points, which were missing in the last two (DeepSeek lacked
+  `router_weights`). `SparseMoe` and `NemotronHMoe` have `activation_points` and
+  `forward_with_hooks` for models of your own.
+- Points inside recurrent mixers: `Layer::recurrence()` (`RecurrencePoints`) names
+  what each token of a Gated DeltaNet or Mamba-2 layer writes into the state, lets
+  decay, and reads: `query`, `key`, `value`, `write`, `read`, `time_step`, `decay`,
+  `write_strength`, `head_output`, and `output_gate`. Qwen3.5, Nemotron-H, and
+  composed models emit them. Every way to run `GatedDeltaNet` and `Mamba2` has a
+  variant with hooks, stateful calls, ragged rows, and snapshots included.
+- `Hooks::apply_read_only` emits a derived point that takes no edits,
+  `PointInfo::is_read_only` tells such points of a catalog apart, and
+  `Hooks::is_edited` tells a kernel whether an activation may come back changed.
 - `Hooks::capture_dynamic`/`get_dynamic` with `DynamicActivation`,
   `Point::<D>::try_from(PointInfo)`, `PointInfo::rank`, `Layer::new`,
   `Layer::mixer_input`/`mixer_output`, and `Stack::layer`.
@@ -556,10 +572,17 @@ code written against unreleased sources.
   prefills, Qwen3.5's included, were wrong there; Flex was exact. The chunked
   kernel misread single-head factors passed as strided views on the same
   backends. Both were measured on Metal and the CubeCL CPU backend; CUDA and
-  ROCm share the reshape code but were not run with the defect.
+  ROCm share the reshape code but were not run with the defect. For the same
+  reason a mask of one token cut from a longer mask, key heads of one channel
+  repeated for more value heads, and the snapshots of a convolution history of
+  one column were misread (measured on CUDA). In training, the input of a text
+  of one token received a wrong gradient through the causal convolution, as in
+  Mamba-2 (measured on CUDA and the CubeCL CPU backend).
 - Mamba-2: padding cleared by replacement; the reference `dt` graph; the chunk
   scan for a first Nemotron-H prompt token; padded Nemotron-H queries stay
-  inside their row's keys.
+  inside their row's keys. With heads of one number, CubeCL backends misread
+  the operands of the chunk scan and the state snapshots (measured on CUDA),
+  and with chunks of one token they refused the backward pass of the scan.
 - DeepSeek: F16/BF16 decoding with an inactive row no longer panics; inactive
   rows keep F32 router logits; the balance loss scale.
 - DeepSeek-V2 accepts `null` or absent `n_group` and `topk_group` with greedy
