@@ -31,7 +31,8 @@ fn compacted_slots_are_read_by_column_and_written_back() {
     let layout = PassLayout::<Cpu>::compacted(4, slots, &[5, 0], &Default::default()).unwrap();
     assert_eq!((layout.columns(), layout.context()), (4, 7));
     assert_eq!(layout.lengths(), [5, 0]);
-    assert_eq!(layout.row_slots(1), Some(&[Some(2), None][..]));
+    let grid = layout.grid().expect("two slots differ from their columns");
+    assert_eq!(grid.slots()[grid.per_row()..], [Some(2), None]);
     let view = layout.tokens().unwrap();
     let stored =
         Tensor::<Cpu, 3>::from_floats([[[1.0], [2.0]], [[3.0], [99.0]]], &Default::default());
@@ -72,7 +73,7 @@ fn full_passes_need_no_conversion() {
         PassLayout::compacted(2, every, &[4, 1], &device).unwrap(),
     ] {
         assert!(layout.tokens().is_none());
-        assert_eq!(layout.row_slots(1), None);
+        assert_eq!(layout.grid(), None);
         assert_eq!((layout.columns(), layout.context()), (2, 6));
     }
     // A stateful model may run a pass in which one row has nothing to add.

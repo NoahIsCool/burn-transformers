@@ -6,6 +6,7 @@ use burn::tensor::{Tensor, backend::Backend};
 
 use super::{
     Axis, PointInfo, Site, SourceAxes,
+    block::{CoverFault, covered_columns},
     capture::{Finished, JoinPlan, Recording, Saved},
     selection::{ResolvedSlice, first_ill_formed_slice, resolve_slice},
     sequence::Sequence,
@@ -206,45 +207,40 @@ impl<'a, B: Backend> Entry<'a, B> {
         let Some(sequence) = sequence else {
             return Ok(());
         };
-        let axes = [(self.token, &self.columns), (self.key, &self.keys)];
-        for (dimension, range) in axes {
-            if let Some(dimension) = dimension
-                && !is_plannable(range, sequence.limit())
-            {
-                return Err(self.misplaced(
-                    dimension,
-                    range,
-                    format!(
-                        "lies beyond the {} columns this sequence can reach",
-                        sequence.limit()
-                    ),
-                ));
-            }
+        let (start, limit) = (sequence.start(), sequence.limit());
+        let beyond = format!("lies beyond the {limit} columns this sequence can reach");
+        if let Some(dimension) = self.token {
+            let donor = matches!(self.action, Action::Replace(_));
+            self.columns = match covered_columns(tokens.as_ref(), start, limit, donor) {
+                Ok(columns) => columns,
+                Err(CoverFault::Beyond) => {
+                    return Err(self.misplaced(dimension, &self.columns, beyond));
+                }
+                Err(CoverFault::Cached) => {
+                    return Err(self.misplaced(
+                        dimension,
+                        &self.columns,
+                        format!(
+                            "starts among the {start} columns that were cached before the first hooked pass; their activations are not computed again"
+                        ),
+                    ));
+                }
+                Err(CoverFault::Unplaced) => {
+                    return Err(Error::configuration(
+                        &self.point.name,
+                        format!(
+                            "{start} columns were cached before the first hooked pass, so the replacement must say which tokens it covers; select them, as in tokens({start}..)"
+                        ),
+                    ));
+                }
+            };
         }
-        let start = sequence.start();
-        if let Some(dimension) = self.token
-            && self.columns.start < start
-        {
-            if tokens.is_some() {
-                return Err(self.misplaced(
-                    dimension,
-                    &self.columns,
-                    format!(
-                        "starts among the {start} columns that were cached before the first hooked pass; their activations are not computed again"
-                    ),
-                ));
+        match self.key {
+            Some(dimension) if !is_plannable(&self.keys, limit) => {
+                Err(self.misplaced(dimension, &self.keys, beyond))
             }
-            if matches!(self.action, Action::Replace(_)) {
-                return Err(Error::configuration(
-                    &self.point.name,
-                    format!(
-                        "{start} columns were cached before the first hooked pass, so the replacement must say which tokens it covers; select them, as in tokens({start}..)"
-                    ),
-                ));
-            }
-            self.columns.start = start;
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Reports a selection that the planned sequence cannot serve.
