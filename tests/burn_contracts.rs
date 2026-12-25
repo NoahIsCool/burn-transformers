@@ -548,18 +548,18 @@ fn expand<B: Backend, const D: usize, K: BasicOps<B> + Kind>() {
 
 /// Runs a check for one to five dimensions and every kind of element.
 macro_rules! check_every_tensor_type {
-    ($check:ident, $backend:ty) => {
+    ($check:ident, $backend:ty) => {{
         check_every_tensor_type!(@ranks $check, $backend, Float);
         check_every_tensor_type!(@ranks $check, $backend, Int);
         check_every_tensor_type!(@ranks $check, $backend, Bool);
-    };
-    (@ranks $check:ident, $backend:ty, $kind:ty) => {
+    }};
+    (@ranks $check:ident, $backend:ty, $kind:ty) => {{
         $check::<$backend, 1, $kind>();
         $check::<$backend, 2, $kind>();
         $check::<$backend, 3, $kind>();
         $check::<$backend, 4, $kind>();
         $check::<$backend, 5, $kind>();
-    };
+    }};
 }
 
 /// The check of every assumed operation on one backend, with the operation's name.
