@@ -459,13 +459,18 @@ fn callbacks_at_other_points_receive_columns_too() {
     );
 }
 
-/// A capture of a few tokens has a buffer of its own: a view would keep the complete activation.
+/// A partial capture has a buffer of its own: a view would keep the complete activation.
+///
+/// Flex returns every slice as a view, and flattening copies it, except when it is a
+/// contiguous prefix of the buffer. The first batch row is one, so there only the
+/// engine's explicit copy separates the capture from the activation.
 #[test]
 fn partial_captures_do_not_keep_the_activation_in_memory() {
     let states = tensor(vec![1.0; 2 * 64 * 8], [2, 64, 8]);
     let mut hooks = Hooks::<Cpu>::new();
-    let part = hooks.capture(hidden().tokens(..1));
     let whole = hooks.capture(hidden());
+    let row = hooks.capture(hidden().batch(0));
+    let token = hooks.capture(hidden().token(0));
     hooks
         .run(vec![hidden().info()], |hooks| hooks.apply(hidden(), states))
         .unwrap();
@@ -474,7 +479,8 @@ fn partial_captures_do_not_keep_the_activation_in_memory() {
         captured.into_primitive().tensor().bytes().len()
     };
     assert_eq!(bytes(&whole), 4 * 2 * 64 * 8);
-    assert_eq!(bytes(&part), 4 * 2 * 8);
+    assert_eq!(bytes(&row), 4 * 64 * 8);
+    assert_eq!(bytes(&token), 4 * 2 * 8);
 }
 
 /// One cached pass on its own addresses its input columns and all cache positions.
