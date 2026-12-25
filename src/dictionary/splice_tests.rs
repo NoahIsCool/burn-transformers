@@ -343,6 +343,71 @@ fn captures_report_the_tokens_in_scope() {
     assert!((measured - squared_error / 4.0).abs() < 1e-5, "{measured}");
 }
 
+/// Setting an activation to zero leaves tokens out of scope as they are, alone and in the third run
+/// of the loss recovered.
+#[test]
+fn zero_keeps_excluded_tokens() {
+    let dictionary = lossless(4);
+    let attached = AttachedDictionary::new(&dictionary, LAYER.residual_post()).with_mask(mask());
+    let rows = matrix(555, 6, 4);
+    let expected = rows
+        .iter()
+        .zip(INCLUDED)
+        .flat_map(|(row, included)| row.iter().map(move |x| if included { 0.0 } else { *x }))
+        .collect::<Vec<_>>();
+    let mut hooks = Hooks::new();
+    attached.zero(&mut hooks).unwrap();
+    let written = values(emit(&mut hooks, batch(&rows, DType::F32)).unwrap());
+    assert_eq!(written, expected);
+
+    let mut runs = Vec::new();
+    let losses = attached
+        .spliced_loss(|hooks| {
+            runs.push(values(emit(hooks, batch(&rows, DType::F32))?));
+            Ok(runs.len() as f64)
+        })
+        .unwrap();
+    assert_eq!(
+        (losses.clean, losses.spliced, losses.ablated),
+        (1.0, 2.0, 3.0)
+    );
+    assert_eq!(runs[0], rows.concat());
+    // The dictionary reconstructs everything, so only the third run differs.
+    assert_close(&runs[1], &rows.concat(), F32_TOLERANCE);
+    assert_eq!(runs[2], expected);
+}
+
+/// Tokens out of scope do not reach the dictionary, which would refuse NaN when it ranks features.
+#[test]
+fn excluded_tokens_never_reach_a_ranking_rule() {
+    let rule = FeatureActivation::TopK { k: 3 };
+    let reference = Reference::new(556, [4, 8, 4], rule, InputPolicy::default());
+    let dictionary = reference.autoencoder::<Cpu>(DType::F32);
+    let mut rows = matrix(557, 6, 4);
+    rows[1].fill(f64::NAN);
+    let attached = AttachedDictionary::new(&dictionary, LAYER.residual_post());
+    let mut hooks = Hooks::new();
+    let everything = attached.capture(&mut hooks);
+    let captured = attached.with_mask(mask()).capture(&mut hooks);
+    emit(&mut hooks, batch(&rows, DType::F32)).unwrap();
+
+    let mut statistics = ReconstructionStatistics::new();
+    captured.record(&hooks, &mut statistics).unwrap();
+    assert_eq!(statistics.tokens(), 4);
+    let included = rows.iter().zip(INCLUDED).filter(|(_, included)| *included);
+    let expected = included
+        .map(|(row, _)| {
+            let output = reference.token(row).reconstruction;
+            let error = row.iter().zip(output).map(|(x, y)| (x - y).powi(2));
+            error.sum::<f64>()
+        })
+        .sum::<f64>();
+    let measured = statistics.mean_squared_error().unwrap();
+    assert!((measured - expected / 4.0).abs() < 1e-5, "{measured}");
+    // Without the mask the ranking meets NaN.
+    assert!(everything.record(&hooks, &mut statistics).is_err());
+}
+
 /// Problems that are known when an action is registered are reported then, and register nothing.
 #[test]
 fn invalid_actions_are_refused_at_registration() {

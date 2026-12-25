@@ -494,6 +494,21 @@ fn normalizing_the_decoder_preserves_the_function() {
     }
 }
 
+/// Norms of half-precision rows are finite where the sum of squares is not a half-precision number.
+#[test]
+fn norms_of_large_half_precision_rows_are_finite() {
+    let mut reference = reference(FeatureActivation::Relu, InputPolicy::default());
+    reference.decoder = vec![vec![200.0; WIDTH]; FEATURES];
+    reference.decoder[1] = vec![0.0; WIDTH];
+    let mut expected = vec![400.0; FEATURES];
+    expected[1] = 0.0;
+    for dtype in [DType::F16, DType::BF16, DType::F32] {
+        let norms = reference.autoencoder::<Cpu>(dtype).decoder_norms();
+        assert_eq!(norms.dtype(), dtype);
+        assert_eq!(values(norms), expected, "{dtype:?}");
+    }
+}
+
 /// The batch budget counts tokens in scope, and padding cannot win a place.
 #[test]
 fn batch_selection_ignores_padding() {

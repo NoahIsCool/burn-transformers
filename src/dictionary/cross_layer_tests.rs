@@ -295,6 +295,8 @@ fn passes_enforce_layer_order() {
 }
 
 /// Excluded tokens write nothing to any layer and are zero in every result.
+///
+/// Their activations, here NaN, reach no rule: ranking rules would refuse to compare them.
 #[test]
 fn excluded_tokens_are_zero_in_every_layer() {
     let mut poisoned = activations(84);
@@ -307,20 +309,22 @@ fn excluded_tokens_are_zero_in_every_layer() {
         TensorData::from(flags),
         &Default::default(),
     ));
-    let module = CrossLayerReference::new(FeatureActivation::Relu, true).module::<Cpu>();
     let clean = upload_all(&activations(84));
     let poisoned = upload_all(&poisoned);
-    let expected = module.forward(&clean, &clean, None).unwrap();
-    let output = module.forward(&poisoned, &poisoned, Some(&mask)).unwrap();
-    for layer in 0..LAYERS {
-        for (masked, clean, width) in [
-            (&output.features, &expected.features, FEATURES),
-            (&output.predictions, &expected.predictions, WIDTH),
-            (&output.errors, &expected.errors, WIDTH),
-        ] {
-            let mut clean = values(clean[layer].clone());
-            clean[3 * width..4 * width].fill(0.0);
-            assert_eq!(values(masked[layer].clone()), clean);
+    for rule in rules() {
+        let module = CrossLayerReference::new(rule, true).module::<Cpu>();
+        let expected = module.forward(&clean, &clean, None).unwrap();
+        let output = module.forward(&poisoned, &poisoned, Some(&mask)).unwrap();
+        for layer in 0..LAYERS {
+            for (masked, clean, width) in [
+                (&output.features, &expected.features, FEATURES),
+                (&output.predictions, &expected.predictions, WIDTH),
+                (&output.errors, &expected.errors, WIDTH),
+            ] {
+                let mut clean = values(clean[layer].clone());
+                clean[3 * width..4 * width].fill(0.0);
+                assert_eq!(values(masked[layer].clone()), clean, "{rule:?}");
+            }
         }
     }
 }
