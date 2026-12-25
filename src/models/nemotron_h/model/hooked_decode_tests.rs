@@ -21,12 +21,14 @@ use proptest::{prelude::*, sample::Index};
 use super::*;
 use crate::{
     architecture::HookedModel,
+    checkpoint::LoadOptions,
     extension::ExtendedModel,
     intervention::{SequencePlan, random_actions::random_actions},
     models::{
+        config::parse_text_config,
         llama::model::test_support::{B, assert_close, host, input, ints, mask, max_gap},
         nemotron_h::{
-            NemotronHBlockType, NemotronHConfig,
+            NemotronHBlockType, NemotronHCheckpointOptions, NemotronHConfig,
             model::tests::{tiny_config, with_dt_bias},
         },
         shared::{
@@ -39,10 +41,12 @@ use crate::{
                 assert_padding_links_conform, assert_proposals_conform,
                 assert_random_actions_conform, assert_refused_calls_conform,
                 assert_unread_positions_conform, assert_unrequested_matrices_stay_fused,
+                official::OfficialRuns,
                 random_runs,
                 sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
             test_support::deterministic_parameters,
+            tiny_checkpoints::stored_tensors,
         },
     },
 };
@@ -183,6 +187,23 @@ const PADDED: [[Option<i64>; 8]; 3] = [
 ];
 
 // The shared contract.
+
+/// Points show what the official code computes under their names, and edits do what they do there.
+#[test]
+fn official_activations_and_edits_are_reproduced() {
+    let official = OfficialRuns::read("nemotron-h");
+    let config: NemotronHConfig = parse_text_config(&official.config()).unwrap();
+    let options = NemotronHCheckpointOptions::default();
+    let contract = config.checkpoint_contract(options).unwrap();
+    let tensors = stored_tensors(contract.expected_tensors(), contract.mappings());
+    let checkpoint = official.checkpoint(&tensors);
+    let mut model = Model::init(config, &Default::default()).unwrap();
+    model
+        .load_checkpoint(&checkpoint, &LoadOptions::default())
+        .unwrap();
+    // The prompt has six columns, and a chunk of the official scan four.
+    official.assert_reproduced_by(&model);
+}
 
 /// A dense batch: slots are columns and keys are chronological.
 #[test]

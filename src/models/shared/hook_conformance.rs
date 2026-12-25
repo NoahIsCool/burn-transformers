@@ -40,6 +40,9 @@
 //!   (`assert_cached_gradients_conform`, and `assert_cached_recurrence_gradients_conform`
 //!   inside recurrent mixers).
 //!
+//! All of these compare a model with itself. [`OfficialRuns`](official::OfficialRuns) compares
+//! its points, and what edits of them do, with the official code.
+//!
 //! Scores need care: a stateless pass scores every key before its causal mask
 //! hides the later ones, while a cached pass never sees them. Scores are therefore
 //! compared only at links whose stateless probability is positive.
@@ -77,6 +80,7 @@ use crate::{
     },
 };
 
+pub(crate) mod official;
 pub(crate) mod sessions;
 
 /// Hook collection on the test backend.

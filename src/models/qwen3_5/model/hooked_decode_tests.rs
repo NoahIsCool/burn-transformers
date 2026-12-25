@@ -13,9 +13,12 @@ use super::*;
 use crate::{
     LogitsSelection,
     architecture::HookedModel,
+    checkpoint::LoadOptions,
     intervention::{Layer, SequencePlan, random_actions::random_actions},
     models::{
+        config::parse_text_config,
         llama::model::test_support::{B, assert_close, host, input, ints, mask, max_gap},
+        qwen3_5::{Qwen3_5CheckpointOptions, Qwen3_5CheckpointSource},
         shared::{
             extension_conformance::assert_components_conform,
             hook_conformance::{
@@ -25,10 +28,13 @@ use crate::{
                 assert_generation_hooks_conform, assert_half_precision_hooks_conform,
                 assert_mixing_edits_conform, assert_padding_links_conform,
                 assert_proposals_conform, assert_random_actions_conform,
-                assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
+                assert_refused_calls_conform, assert_unrequested_matrices_stay_fused,
+                official::OfficialRuns,
+                random_cases,
                 sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
             test_support::deterministic_parameters,
+            tiny_checkpoints::stored_tensors,
         },
     },
 };
@@ -165,6 +171,32 @@ const PADDED: [[Option<i64>; 8]; 3] = [
 ];
 
 // The shared contract.
+
+/// Points show what the official code computes under their names, and edits do what they do there.
+#[test]
+fn official_activations_and_edits_are_reproduced() {
+    let official = OfficialRuns::read("qwen3-5");
+    let config: Qwen3_5TextConfig = parse_text_config(&official.config()).unwrap();
+    let options = Qwen3_5CheckpointOptions {
+        source: Qwen3_5CheckpointSource::TextOnly,
+        ..Default::default()
+    };
+    let contract = config.checkpoint_contract(options).unwrap();
+    let tensors = stored_tensors(contract.expected_tensors(), contract.mappings());
+    let checkpoint = official.checkpoint(&tensors);
+    let mut model = Model::init(config, &Default::default()).unwrap();
+    model
+        .load_checkpoint(&checkpoint, &LoadOptions::default())
+        .unwrap();
+    official.assert_reproduced_by(&model);
+    // The passes above fit into one chunk of a recurrence. Now they cross its borders.
+    for layer in &mut model.model.layers {
+        if let Some(recurrence) = &mut layer.linear_attn {
+            recurrence.rule_config.chunk_size = 3;
+        }
+    }
+    official.assert_reproduced_by(&model);
+}
 
 /// A dense batch: slots are columns and keys are chronological.
 #[test]
