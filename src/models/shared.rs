@@ -13,7 +13,8 @@
 //!   vocabulary projection;
 //! * [`rows`] validates stateful calls and plans per-row compaction and
 //!   scatter with a constant number of kernels per tensor;
-//! * [`patterns`] returns the attention patterns of a pass through hooks;
+//! * [`patterns`] returns the attention patterns of a pass through hooks, and
+//!   [`padding`] tells hooks which tokens of a complete pass are padding;
 //! * [`checks`] batches every validation statistic into one device-to-host
 //!   readback;
 //! * [`plan`] holds the dependency-free index planning, verified in place by
@@ -65,6 +66,7 @@ pub(crate) mod load_audit;
 pub(crate) mod logits;
 #[cfg(test)]
 pub(crate) mod mixer_host;
+pub(crate) mod padding;
 pub(crate) mod patterns;
 pub(crate) mod plan;
 #[cfg(test)]
