@@ -159,6 +159,22 @@ pub(crate) fn transpose_plan(rows: usize, columns: usize, available: usize) -> T
     }
 }
 
+/// One write of the tiled walk, named by the counters of its nested loops.
+#[cfg(verus_keep_ghost)]
+#[verus_verify]
+pub(crate) struct Visit {
+    /// Band of target rows, one per thread.
+    pub(crate) band: int,
+    /// Block of target rows within the band.
+    pub(crate) block: int,
+    /// Target row within the block.
+    pub(crate) local: int,
+    /// Tile of source rows.
+    pub(crate) tile: int,
+    /// Source row within the tile.
+    pub(crate) offset: int,
+}
+
 #[cfg(verus_keep_ghost)]
 verus! {
 
@@ -251,20 +267,6 @@ proof fn band_count_bounds(
         requires
             band_columns <= columns,
     ;
-}
-
-/// One write of the tiled walk, named by the counters of its nested loops.
-pub(crate) struct Visit {
-    /// Band of target rows, one per thread.
-    pub(crate) band: int,
-    /// Block of target rows within the band.
-    pub(crate) block: int,
-    /// Target row within the block.
-    pub(crate) local: int,
-    /// Tile of source rows.
-    pub(crate) tile: int,
-    /// Source row within the tile.
-    pub(crate) offset: int,
 }
 
 /// Specification: the source column, and so the target row, that a visit reads.

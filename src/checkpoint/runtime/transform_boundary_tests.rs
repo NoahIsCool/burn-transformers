@@ -803,7 +803,10 @@ fn overflowing_read_counters_are_named() {
 
 /// Keeps the tensors that a plan installs, in order.
 #[derive(Default)]
-struct InstalledTensors(Vec<TensorData>);
+struct InstalledTensors(
+    /// Payloads in the order in which the sink received them.
+    Vec<TensorData>,
+);
 
 impl TensorSink for InstalledTensors {
     /// Installing never fails.

@@ -224,10 +224,9 @@ pub(crate) fn estimate_after_binding(
     }
 }
 
-#[cfg(verus_keep_ghost)]
-verus! {
-
 /// Specification: the running totals as mathematical integers.
+#[cfg(verus_keep_ghost)]
+#[verus_verify]
 pub struct Totals {
     /// Staged tensors.
     pub count: nat,
@@ -238,6 +237,9 @@ pub struct Totals {
     /// Estimated manifest bytes.
     pub manifest: nat,
 }
+
+#[cfg(verus_keep_ghost)]
+verus! {
 
 /// Specification: the totals that a session's counters stand for.
 pub open spec fn totals(stats: BurnpackStagingStats) -> Totals {
