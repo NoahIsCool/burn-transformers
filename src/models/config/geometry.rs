@@ -13,9 +13,9 @@
 //!   heads form equal groups over the key/value heads (`sound_geometry`).
 //! * [`matrix_fault`] decides whether the embedding table (`V · H` elements)
 //!   and the feed-forward projections (`H · I` elements) can be formed at all.
-//!   Burn initializes parameters lazily, so an element count beyond `usize`
-//!   would otherwise surface as a panic at the first use of the parameter. The
-//!   attention projections have their own check
+//!   Burn initializes parameters lazily, so a larger element count would
+//!   otherwise overflow only at the first use of the parameter. The attention
+//!   projections have their own check
 //!   ([`crate::attention::GroupedQueryAttentionConfig::validate`]).
 //! * [`inventory_fault`] decides whether a checkpoint contract of a known
 //!   length fits the artifact tensor limit; an unrepresentable length never

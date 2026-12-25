@@ -682,8 +682,8 @@ fn decoder_validation_checks_projection_sizes_at_the_residual_width() {
 
 /// Tables and dense projections are accepted up to the last matrix that `usize` counts.
 ///
-/// Burn creates parameters lazily, so a larger one used to pass validation and
-/// failed only when the parameter was first read.
+/// Burn creates parameters lazily, so a larger one used to pass validation, and
+/// its element count overflowed when the parameter was first read.
 #[test]
 fn unrepresentable_matrices_are_rejected_at_their_field() {
     let vocabulary = |vocabulary_size| DecoderSpec {
@@ -720,6 +720,105 @@ fn unrepresentable_matrices_are_rejected_at_their_field() {
         // Only the stack knows the residual width that makes the matrix too large.
         spec.layers[0].validate(0).unwrap();
         assert_configuration_field(spec.validate(), "layers[0].feed_forward.intermediate_size");
+    }
+}
+
+/// Recurrent mixers are accepted up to the last projection and convolution that `usize` counts.
+#[test]
+fn unrepresentable_recurrent_matrices_are_rejected_with_their_mixer() {
+    /// A mixer with one free width and one free convolution kernel.
+    type Mixer = fn(usize, usize) -> MixerSpec;
+    let delta: Mixer = |value_head_dim, convolution_kernel| MixerSpec::DeltaNet {
+        key_heads: 1,
+        value_heads: 1,
+        key_head_dim: 1,
+        value_head_dim,
+        convolution_kernel,
+    };
+    let mamba: Mixer = |head_dim, convolution_kernel| {
+        MixerSpec::Mamba2(Mamba2Spec {
+            heads: 1,
+            head_dim,
+            state_dim: 1,
+            convolution_kernel,
+            group_size: 1,
+        })
+    };
+    // The fixture's residual stream has 32 channels. DeltaNet projects them to
+    // `value_head_dim + 2` channels, Mamba-2 to `2 * head_dim + 3`; with a
+    // width of two, both mixers convolve four channels.
+    let widest = usize::MAX / 32;
+    for (mixer, last) in [(delta, widest - 2), (mamba, (widest - 3) / 2)] {
+        for (accepted, refused) in [
+            (mixer(last, 4), mixer(last + 1, 4)),
+            (mixer(2, usize::MAX / 4), mixer(2, usize::MAX / 4 + 1)),
+        ] {
+            let mut spec = decoder();
+            spec.layers[0].mixer = accepted;
+            spec.validate().unwrap();
+            spec.layers[0].mixer = refused;
+            assert_configuration_field(spec.validate(), "layers[0].mixer");
+        }
+        // Only the stack knows the residual width that makes the projection too large.
+        mixer(last + 1, 4).validate("mixer").unwrap();
+    }
+}
+
+/// A T5 bias is accepted up to the last `[buckets, heads]` table that can be built.
+///
+/// `usize` must count its elements and `i64` hold its bucket IDs. A larger table
+/// used to pass validation, although `init` refused it.
+#[test]
+fn unrepresentable_bias_tables_are_rejected_at_their_buckets() {
+    /// A mixer of some heads with a causal T5 bias of some buckets.
+    type Mixer = fn(usize, usize) -> MixerSpec;
+    /// A causal T5 bias whose saturation distance fits every bucket count.
+    fn bias(buckets: usize) -> PositionEncodingSpec {
+        PositionEncodingSpec::T5RelativeBias {
+            buckets,
+            max_distance: usize::MAX,
+            bidirectional: false,
+        }
+    }
+    let grouped: Mixer = |query_heads, buckets| {
+        MixerSpec::Attention(AttentionSpec {
+            query_heads,
+            key_value_heads: query_heads,
+            head_dim: 1,
+            query_key_norm: false,
+            output_gate: false,
+            position: bias(buckets),
+        })
+    };
+    let latent: Mixer = |query_heads, buckets| {
+        MixerSpec::Mla(MlaSpec {
+            query_heads,
+            content_head_dim: 4,
+            rotary_head_dim: 2,
+            value_head_dim: 4,
+            key_value_lora_rank: 2,
+            query_lora_rank: None,
+            position: bias(buckets),
+            score_scale: ScoreScale::Auto,
+            connectivity: AttentionConnectivity::Global,
+        })
+    };
+    let signed_ids = usize::try_from(i64::MAX);
+    for mixer in [grouped, latent] {
+        let last = usize::MAX / 4;
+        mixer(4, last).validate("mixer").unwrap();
+        assert_configuration_field(
+            mixer(4, last + 1).validate("mixer"),
+            "mixer.position.buckets",
+        );
+        // With one head the bucket IDs are the tighter bound on 64-bit targets.
+        if let Ok(last) = signed_ids {
+            mixer(1, last).validate("mixer").unwrap();
+            assert_configuration_field(
+                mixer(1, last + 1).validate("mixer"),
+                "mixer.position.buckets",
+            );
+        }
     }
 }
 

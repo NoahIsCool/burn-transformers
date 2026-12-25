@@ -72,8 +72,8 @@ mod choices;
 
 pub use self::choices::ScoreScale;
 use self::choices::{
-    GateChoice, OptionFacts, OptionFault, StackPairFault, gate_choice, matrix_fits, option_fault,
-    stack_pair_fault,
+    GateChoice, OptionFacts, OptionFault, StackPairFault, delta_net_matrices_fit, gate_choice,
+    mamba2_matrices_fit, matrix_fits, option_fault, stack_pair_fault,
 };
 use super::constraints::{
     ExpertCheck, HeadCheck, MlaCheck, StackCheck, attention_heads, cross_projection_fits,
@@ -93,7 +93,7 @@ use crate::{
     position::{
         DynamicNtkScaling, LinearRopeScaling, Llama3RopeScaling, LongRopeScaling,
         ProportionalRopeScaling, RopeConfig, RopeConfigError, RopeScaling as RuntimeRopeScaling,
-        T5BucketError, T5RelativePositionBuckets, YarnConfig,
+        T5BucketError, T5RelativePositionBiasConfig, T5RelativePositionBuckets, YarnConfig,
     },
 };
 
@@ -362,11 +362,33 @@ impl PositionEncodingSpec {
     /// Delegates to the shared constructors used at initialization:
     /// [`Self::rope_config`] for RoPE over `head_dim` channels and
     /// [`Self::t5_buckets`] for T5 relative buckets. Errors name the spec field
-    /// below `field`, such as `layers[0].mixer.position.rotary_dim`.
+    /// below `field`, such as `layers[0].mixer.position.rotary_dim`. The size of
+    /// a T5 table also depends on the number of heads, so [`MixerSpec::validate`]
+    /// checks it.
     pub fn validate(&self, head_dim: usize, field: &str) -> Result<()> {
         self.rope_config_at(head_dim, field)?;
         self.t5_buckets_at(field)?;
         Ok(())
+    }
+
+    /// Validates the encoding of `heads` attention heads with `head_dim` rotatable channels each.
+    ///
+    /// Adds to [`Self::validate`] that the `[buckets, heads]` table of a T5 bias
+    /// can be built: the shared bias configuration, which also builds it, checks
+    /// that `i64` holds the bucket IDs and that `usize` counts the elements.
+    fn validate_for_heads(&self, heads: usize, head_dim: usize, field: &str) -> Result<()> {
+        self.validate(head_dim, field)?;
+        let Some(buckets) = self.t5_buckets_at(field)? else {
+            return Ok(());
+        };
+        T5RelativePositionBiasConfig::new(
+            heads,
+            buckets.num_buckets(),
+            buckets.max_distance(),
+            buckets.is_bidirectional(),
+        )
+        .validate()
+        .map_err(|error| Error::configuration(format!("{field}.buckets"), reason_of(error)))
     }
 
     /// Builds the shared RoPE policy for heads of `head_dim` channels.
@@ -678,8 +700,11 @@ impl AttentionSpec {
         self.grouped_query_config(hidden_size, options, norm)
             .validate()
             .map_err(|error| nested(field, error))?;
-        self.position
-            .validate(self.head_dim, &format!("{field}.position"))
+        self.position.validate_for_heads(
+            self.query_heads,
+            self.head_dim,
+            &format!("{field}.position"),
+        )
     }
 
     /// The shared grouped-query attention configuration this spec describes.
@@ -902,8 +927,11 @@ impl MlaSpec {
             .map_err(|error| nested(field, error))?;
         // MLA rotates only its decoupled rotary sub-head; the content
         // channels are never position-encoded.
-        self.position
-            .validate(self.rotary_head_dim, &format!("{field}.position"))
+        self.position.validate_for_heads(
+            self.query_heads,
+            self.rotary_head_dim,
+            &format!("{field}.position"),
+        )
     }
 }
 
@@ -1068,10 +1096,13 @@ impl MixerSpec {
     ///
     /// Each executable mixer is also checked by its shared component
     /// configuration (grouped-query attention, MLA, or Gated DeltaNet), so a
-    /// mixer that validates can be constructed. This width-independent form
-    /// uses residual width one; [`DecoderSpec::validate`] repeats the component
-    /// checks at the stack's real width and mixer normalization, which also
-    /// bounds projection sizes.
+    /// mixer that validates can be constructed; only a Mamba-2 kernel below two
+    /// is left to construction (see [`Self::Mamba2`]). This width-independent
+    /// form uses residual width one; [`DecoderSpec::validate`] repeats the
+    /// component checks at the stack's real width and mixer normalization, which
+    /// also bounds projection sizes. The shared attention and T5 bias
+    /// configurations check that `usize` counts the elements of their matrices;
+    /// for the recurrent mixers that is checked here.
     pub fn validate(&self, field: &str) -> Result<()> {
         self.validate_in_block(field, 1, VALIDATION_NORM)
     }
@@ -1219,7 +1250,19 @@ impl MixerSpec {
                 }
                 self.delta_net_config(hidden_size, norm.epsilon())
                     .map_or(Ok(()), |config| config.validate())
-                    .map_err(|error| nested(field, error))
+                    .map_err(|error| nested(field, error))?;
+                recurrent_matrices(
+                    field,
+                    hidden_size,
+                    delta_net_matrices_fit(
+                        hidden_size,
+                        *key_heads,
+                        *value_heads,
+                        *key_head_dim,
+                        *value_head_dim,
+                        *convolution_kernel,
+                    ),
+                )
             }
             Self::Mamba2(spec) => {
                 if !mamba2_dimensions(
@@ -1234,10 +1277,34 @@ impl MixerSpec {
                         "Mamba2 dimensions must be non-zero and group_size must divide heads",
                     ));
                 }
-                Ok(())
+                recurrent_matrices(
+                    field,
+                    hidden_size,
+                    mamba2_matrices_fit(
+                        hidden_size,
+                        spec.heads,
+                        spec.head_dim,
+                        spec.state_dim,
+                        spec.group_size,
+                        spec.convolution_kernel,
+                    ),
+                )
             }
         }
     }
+}
+
+/// Reports a recurrent mixer whose matrices do not `fit`, as decided by the private `choices` module.
+fn recurrent_matrices(field: &str, hidden_size: usize, fit: bool) -> Result<()> {
+    if fit {
+        return Ok(());
+    }
+    Err(Error::configuration(
+        field,
+        format!(
+            "at a residual width of {hidden_size}, a projection or the convolution has more elements than usize counts"
+        ),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1725,10 +1792,10 @@ pub struct DecoderSpec {
 impl DecoderSpec {
     /// Validates global dimensions, the readout multipliers, and every layer specification.
     ///
-    /// The embedding table is checked last. Like every attention and
-    /// feed-forward projection of the layers, it must have no more elements
-    /// than `usize` counts; Burn creates parameters lazily, so a larger table
-    /// would fail only when it is first read.
+    /// The embedding table is checked last. Like every projection of the
+    /// layers, it must have no more elements than `usize` counts; Burn creates
+    /// parameters lazily, so the count would otherwise overflow only when the
+    /// table is first read.
     pub fn validate(&self) -> Result<()> {
         let failure = match stack_dimensions(
             self.vocabulary_size,

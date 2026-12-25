@@ -46,7 +46,7 @@
 //! * `moe_inventory`: with `L` layers of which `S <= L` are sparse and `E`
 //!   experts, the result is
 //!   `Some(fixed + L·p_l + S·(p_s + E·p_e) + (L - S)·p_d)` exactly when that
-//!   total fits `usize`, and `None` otherwise.
+//!   total fits `usize`, and `None` otherwise;
 //!
 //! and to `src/models/config/rope/rules.rs`, the decisions about serialized
 //! RoPE metadata:
@@ -87,6 +87,10 @@
 //!   scale depends on the position encoding
 //!   (`lemma_stated_scales_ignore_the_position`);
 //! * `matrix_fits`: exactly when `usize` counts the elements of a matrix;
+//! * `delta_net_matrices_fit` and `mamba2_matrices_fit`: exactly when it counts
+//!   the elements of a recurrent mixer's widest projection and of its
+//!   convolution. The mixer's other matrices are no larger
+//!   (`lemma_delta_net_matrices_fit`, `lemma_mamba2_matrices_fit`);
 //! * `stack_pair_fault`: an encoder and a decoder form one model exactly when
 //!   the encoder has no final soft cap and both have the same residual width,
 //!   the soft cap being reported first.

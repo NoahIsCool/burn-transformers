@@ -663,11 +663,13 @@ code written against unreleased sources.
   `MAX_CHECKPOINT_TENSORS` fail validation; `gemma::MAX_LAYERS` re-exports
   `MAX_LAYERS`, so its value drops from 2^20 to 2^18. The Llama family, Gemma,
   gpt-oss, and the modular `DecoderSpec` reject embedding and feed-forward
-  matrices whose element count exceeds `usize`; such a configuration used to
-  pass validation and failed only when a parameter was created. RoPE validation
-  refuses an odd `head_dim` above 2^53, whose rotated width used to be rounded
-  to an even one. Qwen3-MoE validation, contract building, and model
-  initialization process `mlp_only_layers` in `O(L + M)` instead of
+  matrices whose element count exceeds `usize`, and `DecoderSpec` rejects such
+  DeltaNet and Mamba-2 matrices; these configurations used to pass validation,
+  and the count overflowed only when a parameter was first read. `DecoderSpec`
+  validation also refuses the oversized T5 bias tables that only `init` refused.
+  RoPE validation refuses an odd `head_dim` above 2^53, whose rotated width used
+  to be rounded to an even one. Qwen3-MoE validation, contract building, and
+  model initialization process `mlp_only_layers` in `O(L + M)` instead of
   `O(L · M)` (a 2^16-block override list validated in 0.01 s instead of 5.9 s
   in debug).
 - Configs written by Transformers 5, which spell infinity as
@@ -771,7 +773,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 25 Verus harnesses (2,288 verified, 0 errors, over 99 source files) prove
+- 25 Verus harnesses (2,301 verified, 0 errors, over 99 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE

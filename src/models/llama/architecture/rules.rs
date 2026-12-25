@@ -324,7 +324,7 @@ pub(crate) open spec fn slides(variant: LlamaVariant, fields: ScheduleFields, la
     }
 }
 
-/// `layer` is the first of `end` layers that slides.
+/// `layer` is the first layer that slides.
 pub(crate) open spec fn first_sliding(
     variant: LlamaVariant,
     fields: ScheduleFields,

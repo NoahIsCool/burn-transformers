@@ -21,7 +21,11 @@
 //! returns exactly the documented multiplier, and only the legacy
 //! [`ScoreScale::Auto`] depends on the position encoding
 //! (`lemma_stated_scales_ignore_the_position`). [`matrix_fits`] holds exactly
-//! when `usize` counts the elements of a matrix.
+//! when `usize` counts the elements of a matrix. [`delta_net_matrices_fit`] and
+//! [`mamba2_matrices_fit`] hold exactly when it counts those of a recurrent
+//! mixer's widest projection and of its convolution, and every other matrix of
+//! the mixer is no larger (`lemma_delta_net_matrices_fit`,
+//! `lemma_mamba2_matrices_fit`).
 
 #[cfg(not(verus_keep_ghost))]
 use serde::{Deserialize, Serialize};
@@ -110,8 +114,8 @@ impl ScoreScale {
 
 /// Returns whether `usize` counts the elements of a `rows` by `columns` matrix.
 ///
-/// Burn creates parameters lazily, so a larger matrix would pass construction
-/// and fail when its parameter is first read.
+/// Burn creates parameters lazily, so a larger matrix would pass construction,
+/// and its element count would overflow when the parameter is first read.
 ///
 /// Verified: holds exactly when `rows * columns` fits `usize`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -121,6 +125,283 @@ impl ScoreScale {
 ))]
 pub(super) fn matrix_fits(rows: usize, columns: usize) -> bool {
     rows.checked_mul(columns).is_some()
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Query, key, and value channels of a Gated DeltaNet mixer.
+pub(crate) open spec fn delta_net_channels(
+    key_heads: int,
+    value_heads: int,
+    key_head_dim: int,
+    value_head_dim: int,
+) -> int {
+    2 * (key_heads * key_head_dim) + value_heads * value_head_dim
+}
+
+/// Convolved channels of a Mamba-2 mixer: its inner width, and `B` and `C` of every group.
+pub(crate) open spec fn mamba2_channels(
+    heads: int,
+    head_dim: int,
+    state_dim: int,
+    group_size: int,
+) -> int {
+    heads * head_dim + 2 * ((heads / group_size) * state_dim)
+}
+
+/// Projected channels of a Mamba-2 mixer: the gate, the convolved channels, and one step per head.
+pub(crate) open spec fn mamba2_projection(
+    heads: int,
+    head_dim: int,
+    state_dim: int,
+    group_size: int,
+) -> int {
+    heads * head_dim + mamba2_channels(heads, head_dim, state_dim, group_size) + heads
+}
+
+/// `usize` counts the elements of a recurrent mixer's two largest matrices.
+///
+/// These are the projection from `hidden` to `projected` channels, and the
+/// kernels of `kernel` tokens over the `convolved` channels among them. The
+/// other matrices are no larger (`lemma_delta_net_matrices_fit`,
+/// `lemma_mamba2_matrices_fit`).
+pub(crate) open spec fn recurrent_matrices_fit(
+    hidden: int,
+    projected: int,
+    convolved: int,
+    kernel: int,
+) -> bool {
+    &&& projected <= usize::MAX
+    &&& hidden * projected <= usize::MAX
+    &&& convolved * kernel <= usize::MAX
+}
+
+/// The remaining matrices of an accepted DeltaNet mixer fit as well.
+///
+/// The gate and the output projection connect the residual stream with the
+/// value channels; the decay and the update strength have one channel per
+/// value head.
+pub(crate) proof fn lemma_delta_net_matrices_fit(
+    hidden: int,
+    key_heads: int,
+    value_heads: int,
+    key_head_dim: int,
+    value_head_dim: int,
+    kernel: int,
+)
+    requires
+        hidden >= 0,
+        key_heads >= 0,
+        value_heads >= 0,
+        key_head_dim >= 0,
+        value_head_dim >= 1,
+        ({
+            let channels = delta_net_channels(key_heads, value_heads, key_head_dim, value_head_dim);
+            recurrent_matrices_fit(hidden, channels, channels, kernel)
+        }),
+    ensures
+        hidden * (value_heads * value_head_dim) <= usize::MAX,
+        hidden * value_heads <= usize::MAX,
+{
+    let channels = delta_net_channels(key_heads, value_heads, key_head_dim, value_head_dim);
+    let values = value_heads * value_head_dim;
+    assert(key_heads * key_head_dim >= 0) by (nonlinear_arith)
+        requires
+            key_heads >= 0,
+            key_head_dim >= 0,
+    ;
+    assert(value_heads <= values) by (nonlinear_arith)
+        requires
+            values == value_heads * value_head_dim,
+            value_heads >= 0,
+            value_head_dim >= 1,
+    ;
+    assert(hidden * value_heads <= hidden * values && hidden * values <= hidden * channels)
+        by (nonlinear_arith)
+        requires
+            hidden >= 0,
+            value_heads <= values,
+            values <= channels,
+    ;
+}
+
+/// The output projection of an accepted Mamba-2 mixer fits as well.
+pub(crate) proof fn lemma_mamba2_matrices_fit(
+    hidden: int,
+    heads: int,
+    head_dim: int,
+    state_dim: int,
+    group_size: int,
+    kernel: int,
+)
+    requires
+        hidden >= 0,
+        heads >= 0,
+        head_dim >= 0,
+        state_dim >= 0,
+        group_size >= 1,
+        recurrent_matrices_fit(
+            hidden,
+            mamba2_projection(heads, head_dim, state_dim, group_size),
+            mamba2_channels(heads, head_dim, state_dim, group_size),
+            kernel,
+        ),
+    ensures
+        hidden * (heads * head_dim) <= usize::MAX,
+{
+    lemma_mamba2_channels_are_projected(heads, head_dim, state_dim, group_size);
+    let inner = heads * head_dim;
+    let projected = mamba2_projection(heads, head_dim, state_dim, group_size);
+    assert(hidden * inner <= hidden * projected) by (nonlinear_arith)
+        requires
+            hidden >= 0,
+            inner <= projected,
+    ;
+}
+
+/// The convolved channels include the inner width and are themselves projected.
+pub(crate) proof fn lemma_mamba2_channels_are_projected(
+    heads: int,
+    head_dim: int,
+    state_dim: int,
+    group_size: int,
+)
+    requires
+        heads >= 0,
+        head_dim >= 0,
+        state_dim >= 0,
+        group_size >= 1,
+    ensures
+        0 <= heads / group_size <= heads,
+        0 <= (heads / group_size) * state_dim,
+        0 <= heads * head_dim <= mamba2_channels(heads, head_dim, state_dim, group_size),
+        mamba2_channels(heads, head_dim, state_dim, group_size) <= mamba2_projection(
+            heads,
+            head_dim,
+            state_dim,
+            group_size,
+        ),
+{
+    let groups = heads / group_size;
+    vstd::arithmetic::div_mod::lemma_div_pos_is_pos(heads, group_size);
+    vstd::arithmetic::div_mod::lemma_div_is_ordered_by_denominator(heads, 1, group_size);
+    vstd::arithmetic::div_mod::lemma_div_basics(heads);
+    assert(0 <= groups * state_dim) by (nonlinear_arith)
+        requires
+            0 <= groups,
+            0 <= state_dim,
+    ;
+    assert(0 <= heads * head_dim) by (nonlinear_arith)
+        requires
+            0 <= heads,
+            0 <= head_dim,
+    ;
+}
+
+} // verus!
+
+/// Returns whether `usize` counts the elements of every matrix of a Gated DeltaNet mixer.
+///
+/// Verified: exactly when `recurrent_matrices_fit` holds for the query, key,
+/// and value channels, which are projected from `hidden_size` channels and
+/// then convolved over `kernel` tokens.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(fits =>
+    ensures
+        fits == ({
+            let channels = delta_net_channels(
+                key_heads as int,
+                value_heads as int,
+                key_head_dim as int,
+                value_head_dim as int,
+            );
+            recurrent_matrices_fit(hidden_size as int, channels, channels, kernel as int)
+        }),
+))]
+pub(super) fn delta_net_matrices_fit(
+    hidden_size: usize,
+    key_heads: usize,
+    value_heads: usize,
+    key_head_dim: usize,
+    value_head_dim: usize,
+    kernel: usize,
+) -> bool {
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(key_heads * key_head_dim >= 0) by (nonlinear_arith);
+        assert(value_heads * value_head_dim >= 0) by (nonlinear_arith);
+    }
+    let Some(key_width) = key_heads.checked_mul(key_head_dim) else {
+        return false;
+    };
+    let Some(value_width) = value_heads.checked_mul(value_head_dim) else {
+        return false;
+    };
+    let Some(query_key_width) = key_width.checked_mul(2) else {
+        return false;
+    };
+    let Some(channels) = query_key_width.checked_add(value_width) else {
+        return false;
+    };
+    matrix_fits(hidden_size, channels) && matrix_fits(channels, kernel)
+}
+
+/// Returns whether `usize` counts the elements of every matrix of a Mamba-2 mixer.
+///
+/// Verified: exactly when heads are grouped at all and
+/// `recurrent_matrices_fit` holds for the channels projected from
+/// `hidden_size` channels and for those of them that are convolved over
+/// `kernel` tokens.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(fits =>
+    ensures
+        fits == (group_size >= 1 && recurrent_matrices_fit(
+            hidden_size as int,
+            mamba2_projection(heads as int, head_dim as int, state_dim as int, group_size as int),
+            mamba2_channels(heads as int, head_dim as int, state_dim as int, group_size as int),
+            kernel as int,
+        )),
+))]
+pub(super) fn mamba2_matrices_fit(
+    hidden_size: usize,
+    heads: usize,
+    head_dim: usize,
+    state_dim: usize,
+    group_size: usize,
+    kernel: usize,
+) -> bool {
+    if group_size == 0 {
+        return false;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        lemma_mamba2_channels_are_projected(
+            heads as int,
+            head_dim as int,
+            state_dim as int,
+            group_size as int,
+        );
+    }
+    let Some(inner) = heads.checked_mul(head_dim) else {
+        return false;
+    };
+    let Some(state) = (heads / group_size).checked_mul(state_dim) else {
+        return false;
+    };
+    let Some(state_channels) = state.checked_mul(2) else {
+        return false;
+    };
+    let Some(convolved) = inner.checked_add(state_channels) else {
+        return false;
+    };
+    let Some(gated) = inner.checked_add(convolved) else {
+        return false;
+    };
+    let Some(projected) = gated.checked_add(heads) else {
+        return false;
+    };
+    matrix_fits(hidden_size, projected) && matrix_fits(convolved, kernel)
 }
 
 /// The attention options whose validity depends on one another.
