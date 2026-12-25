@@ -937,7 +937,9 @@ fn deliberate() -> Error {
 ///
 /// Before the pass that `failing` picks, another one reads all remaining columns
 /// with infinite keys and values and then fails. The passes after it are shorter,
-/// so they read slots that it has written.
+/// so they read slots that it has written. What its attention returns is zeroed: a
+/// router refuses scores that are not finite, and every layer has to write its keys
+/// before the pass fails.
 pub(crate) fn assert_abandoned_passes_leave_the_cache<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
@@ -962,6 +964,9 @@ pub(crate) fn assert_abandoned_passes_leave_the_cache<M: HookedCausalLanguageMod
                 {
                     let point = Point::<4>::try_from(point.clone()).unwrap();
                     hooks.edit(point, |stored| stored * f32::INFINITY);
+                } else if point.name.ends_with(".attention.output") {
+                    let point = Point::<3>::try_from(point.clone()).unwrap();
+                    hooks.edit(point, |output| output.zeros_like());
                 }
             }
             hooks.try_edit(Stack::Decoder.final_norm(), |_| Err(deliberate()));
