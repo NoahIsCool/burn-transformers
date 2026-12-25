@@ -121,7 +121,6 @@ impl HookCase {
     ///
     /// [`assert_unrequested_matrices_stay_fused`] then expects that reading them changes
     /// nothing at all.
-    #[expect(dead_code, reason = "the tests of DeepSeek use it from a later change on")]
     pub(crate) fn with_computed_matrices(mut self) -> Self {
         self.computes_matrices = true;
         self

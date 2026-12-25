@@ -35,7 +35,7 @@ use super::{MlaProjection, MultiLatentAttention};
 use crate::{
     Error, Result,
     attention::heads::{HeadInputs, add_head_change, project_head_change},
-    intervention::{AttentionPoints, Hooks},
+    intervention::{AttentionPoints, Hooks, Point},
     operations,
     position::{RotaryAngles, apply_rotary_to, interleaved_to_split_half},
     projection::{Projection, ProjectionRef},
@@ -125,10 +125,6 @@ pub(crate) struct EmittedProjection<B: Backend> {
     /// Keys and values of the projected tokens, if an action reads or changes them.
     pub(crate) expanded: Option<ExpandedKeys<B>>,
     /// Whether an action may have changed `expanded` to something no latent expresses.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "cached passes with hooks follow")
-    )]
     pub(crate) is_changed: bool,
 }
 
@@ -275,7 +271,8 @@ impl<B: Backend> MultiLatentAttention<B> {
     ///
     /// The kernels read what this returns. Keys and values are expanded only for an action
     /// that reads or changes them; otherwise hooks learn their shapes, and a kernel can work
-    /// on the latents alone. A capture does not count as a change.
+    /// on the latents alone. A capture does not count as a change, and the kernels read the
+    /// same tensors with it as without it.
     ///
     /// # Errors
     ///
@@ -291,11 +288,13 @@ impl<B: Backend> MultiLatentAttention<B> {
         let dtype = projection.query_content.dtype();
         let device = projection.query_content.device();
         projection.normalized_latent =
-            hooks.apply(points.kv_latent(), projection.normalized_latent)?;
+            emit(points.kv_latent(), projection.normalized_latent, hooks)?;
         if hooks.needs_point(points.query().info()) {
             let query = hooks.apply(points.query(), projection.query())?;
-            projection.query_content = query.clone().narrow(3, 0, content);
-            projection.query_rotary = query.narrow(3, content, rotary);
+            if hooks.is_edited(points.query().info()) {
+                projection.query_content = query.clone().narrow(3, 0, content);
+                projection.query_rotary = query.narrow(3, content, rotary);
+            }
         } else {
             let shape = [batch, heads, queries, content + rotary];
             hooks.skip_point(points.query(), shape, dtype, &device)?;
@@ -322,8 +321,8 @@ impl<B: Backend> MultiLatentAttention<B> {
             &projection.head_changes,
         )?;
         let expanded = ExpandedKeys {
-            keys: hooks.apply(key, expanded.keys)?,
-            values: hooks.apply(value, expanded.values)?,
+            keys: emit(key, expanded.keys, hooks)?,
+            values: emit(value, expanded.values, hooks)?,
         };
         Ok(EmittedProjection {
             projection,
@@ -331,6 +330,21 @@ impl<B: Backend> MultiLatentAttention<B> {
             is_changed,
         })
     }
+}
+
+/// Emits an activation and returns the tensor itself unless an action may have changed it.
+///
+/// A capture reads a copy whose padding is zero, and that copy can lie in memory in another
+/// order. The order decides in which sequence some CPU kernels add products, so continuing
+/// with the copy could change the last bit of a result.
+fn emit<B: Backend, const D: usize>(
+    point: Point<D>,
+    activation: Tensor<B, D>,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<Tensor<B, D>> {
+    let is_edited = hooks.is_edited(point.info());
+    let emitted = hooks.apply(point, activation.clone())?;
+    Ok(if is_edited { emitted } else { activation })
 }
 
 /// Returns `f(x'_h) − f(x)` in F32, `[batch, head, token, width]`.

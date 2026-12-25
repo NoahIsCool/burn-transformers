@@ -190,10 +190,6 @@ impl<B: Backend> BlockLayout<B> {
     /// A padding query sees no key, so attention returns zero for it, unless an action made
     /// a key or a value infinite: `0 · ∞` is not a number. An action can repair what the
     /// tokens read, but none reaches padding.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the DeepSeek decoder uses it from a later change on")
-    )]
     pub(crate) fn zero_padding(&self, block: Tensor<B, 3>) -> Tensor<B, 3> {
         let Some(valid) = &self.query_valid else {
             return block;
@@ -213,10 +209,6 @@ impl<B: Backend> BlockLayout<B> {
     ///
     /// Returns the errors of [`PassLayout::compacted`], which a planned block never
     /// causes: the valid columns of a row increase.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the DeepSeek decoder uses it from a later change on")
-    )]
     pub(crate) fn pass_layout(
         &self,
         rows: &StatefulRows,

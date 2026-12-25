@@ -10,9 +10,9 @@ use super::{
 use crate::{
     checkpoint::quantization::SymmetricQuantization,
     intervention::{KeyAxis, PassLayout, Point, SequencePlan},
-    projection::test_support::packed,
+    projection::test_support::{Cast, packed},
 };
-use burn::backend::Flex;
+use burn::{backend::Flex, module::Param};
 
 /// Deterministic F32 CPU backend of these tests.
 type Cpu = Flex<f32, i32>;
@@ -37,7 +37,8 @@ fn visibility() -> PositionalVisibility<Cpu> {
     PositionalVisibility::causal_columns(3, Some(mask), &Default::default()).unwrap()
 }
 
-/// Projects the test states and attends with one kernel; the caller owns the scope.
+/// Projects the test states, in the layer's dtype, and attends with one kernel; the caller owns
+/// the scope.
 ///
 /// The absorbed kernel cannot use changed keys and values, so a call that changes them
 /// falls back to the bounded kernel, as a model does.
@@ -47,7 +48,9 @@ fn attend(
     hooks: &mut Hooks<'_, Cpu>,
 ) -> Result<Tensor<Cpu, 3>> {
     let points = points();
-    let projection = layer.project_with_angles_and_hooks(states(), &angles(), points, hooks)?;
+    let dtype = layer.kv_a_layernorm.weight.val().dtype();
+    let (states, angles) = (states().cast(dtype), angles().to_dtype(dtype));
+    let projection = layer.project_with_angles_and_hooks(states, &angles, points, hooks)?;
     let visibility = visibility();
     let exclusion = visibility.exclusion(2, layer.config.num_heads, 0..3, 0..3);
     if kernel == Kernel::Attend {
@@ -182,6 +185,57 @@ fn kernels_agree_at_every_point_and_captures_change_nothing() {
                     assert_near(actual, expected.clone(), 1.0e-5);
                 }
             }
+        }
+    }
+}
+
+/// In half precision every kernel keeps the dtype, and the scores differ by their rounding only.
+///
+/// The reference computes `q (W cᵀ)` and the absorbed kernel `(q W) cᵀ`. Such a chain of sums
+/// with `n` terms in all is off by at most `γ = n u / (1 − n u)` times the chain of the absolute
+/// values, `u` being half the relative distance between neighboring numbers. Here `n` counts
+/// the rank, the channels of a key, and one addition and two roundings for the scale.
+#[test]
+fn half_precision_scores_differ_by_rounding_only() {
+    for dtype in [DType::F16, DType::BF16] {
+        let layer = layer(Some(4)).map(&mut Cast(dtype));
+        let scores = KERNELS.map(|kernel| {
+            let mut hooks = Hooks::new();
+            let scores = hooks.capture(points().scores());
+            let captures: Vec<_> = layer
+                .activation_points(points())
+                .into_iter()
+                .map(|point| hooks.capture_dynamic(point))
+                .collect();
+            run(&layer, kernel, &mut hooks).unwrap();
+            for capture in &captures {
+                let values = hooks.get_dynamic(capture).unwrap().values;
+                assert_eq!(values.dtype(), dtype, "{kernel:?} {}", capture.point().name);
+            }
+            hooks.get(&scores).unwrap().cast(DType::F32)
+        });
+
+        let absolute = |tensor: Tensor<Cpu, 4>| tensor.abs().cast(DType::F32);
+        let parts = layer
+            .project_with_angles(states().cast(dtype), &angles().to_dtype(dtype))
+            .unwrap();
+        let mut expansion = layer.clone().map(&mut Cast(DType::F32));
+        expansion.kv_b_proj.weight = Param::from_tensor(expansion.kv_b_proj.weight.val().abs());
+        let latents = parts.normalized_latent.abs().cast(DType::F32);
+        let (keys, _) = expansion.expand_latents(latents).unwrap();
+        let content = absolute(parts.query_content).matmul(keys.swap_dims(2, 3));
+        let rotary =
+            absolute(parts.query_rotary).matmul(absolute(parts.rotated_key).swap_dims(2, 3));
+        let chain = (content + rotary) * layer.config.softmax_scale;
+
+        let config = &layer.config;
+        let terms = config.kv_lora_rank + config.qk_nope_head_dim + config.qk_rope_head_dim + 3;
+        let rounding = terms as f64 * dtype.finfo().unwrap().epsilon / 2.0;
+        let bound = chain * (2.0 * rounding / (1.0 - rounding));
+        let [reference, others @ ..] = scores;
+        for (scores, kernel) in others.into_iter().zip([Kernel::Bounded, Kernel::Absorbed]) {
+            let excess = (scores - reference.clone()).abs() - bound.clone();
+            assert!(excess.max().into_scalar() <= 0.0, "{dtype:?} {kernel:?}");
         }
     }
 }

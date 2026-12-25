@@ -82,7 +82,7 @@ use crate::{
     projection::Projection,
 };
 pub use expansion::MlaHeadChanges;
-pub(crate) use expansion::{ExpandedKeys, MlaHistory};
+pub(crate) use expansion::{EmittedProjection, ExpandedKeys, MlaHistory};
 use geometry::{
     MlaAxis, MlaAxisFault, MlaHeads, MlaMatrix, MlaWidthFault, MlaWidths, VisibilityFault,
     broadcasts_over, chunk_key_end, compressed_width, expanded_width, mla_axis_fault, mla_widths,

@@ -3,8 +3,8 @@
 //! A block evaluates the same equations in every pass. Complete, staged, and cached passes
 //! differ only in where attention finds its keys, which [`LayerKeys`] abstracts.
 //! [`SequenceKeys`] serves complete and staged passes, in which every token attends to the
-//! tokens of the pass itself. The [`decode`](super::decode) module serves passes that also
-//! attend to a cache.
+//! tokens of the pass itself. The [`decode`] module serves passes that also attend to a
+//! cache.
 
 use burn::tensor::{Bool, Int, Tensor, backend::Backend};
 

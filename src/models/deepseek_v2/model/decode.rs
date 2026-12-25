@@ -14,7 +14,7 @@
 //! # Batched execution
 //!
 //! A call packs every row's valid tokens into one `[B, T]` block
-//! (`T = max_b n_b`, see the `batch` module), runs each layer once for the
+//! (`T = max_b n_b`, a `BlockLayout`), runs each layer once for the
 //! whole batch, and scatters results back to the rectangular `[B, S]` layout
 //! with exact zeros at padding and for rows without tokens. Fully valid
 //! inputs (unmasked prefill, one-token decode of every row) need no packing.
@@ -28,39 +28,63 @@
 //! poison attention. Multi-token calls use the bounded reference (unabsorbed)
 //! equations; one-token decode uses absorbed MLA.
 //!
+//! # Hooks
+//!
+//! Every call can run as one pass of a [`Hooks`] collection
+//! ([`HookedCausalLanguageModel`](crate::HookedCausalLanguageModel)). Its layout
+//! names the input column of every entry of the packed block, so actions address
+//! the caller's columns, and attention matrices run over the cache positions of
+//! the longest row.
+//!
+//! Actions at the projections run before a layer stores its tokens, so the
+//! cache holds what they return and later tokens see it. An edited latent is
+//! stored as it is. An edited key or value, or a head that reads another state,
+//! has no latent; the `expanded` module describes what the state holds then.
+//! Such a layer uses the reference equations. Captures alone change nothing
+//! about the kernels, except that scores and patterns need the plane they
+//! consist of.
+//!
 //! # Atomicity
 //!
 //! Every input, capacity, and cursor check runs before any model work. The
-//! step's cache writes are published together, after logits and requested
-//! diagnostics succeed, with [`TensorDecodeState::publish_step`](crate::cache::TensorDecodeState::publish_step). A later
+//! step's cache writes are published together, after logits, requested
+//! diagnostics, and all hooks succeed, with [`TensorDecodeState::publish_step`](crate::cache::TensorDecodeState::publish_step). A later
 //! failure leaves every length and every readable cache position unchanged;
 //! only slots beyond a row's length may hold the abandoned latents, which no
 //! read can reach and the next write overwrites (logical atomicity).
 
-use burn::tensor::{Int, Tensor, backend::Backend};
+use burn::tensor::{DType, Int, Tensor, backend::Backend};
 
 use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions, Result,
-    architecture::{DecodeState as ArchitectureDecodeState, TokenMask},
+    architecture::{DecodeState as ArchitectureDecodeState, HookedCausalLanguageModel, TokenMask},
     attention::AttentionExecutionPolicy,
     cache::{
         CacheConfig, KvBatchReadPlan, KvBatchSegment, KvCacheStorage, NativeKvCacheSpec,
         TensorCacheError, TensorCacheMark, TensorDecodeState, TensorStepWrites, TransactionalCache,
     },
-    intervention::{AttentionPoints, Hooks},
-    models::shared::{
-        EmptyRows, StatefulContract, StatefulRows,
-        block::BlockLayout,
-        block_plan::{first_uncacheable_context, rotary_contexts},
-        ensure_same_device, prepare_stateful_rows, select_hidden_with_last_columns,
-        validate_logits_selection,
+    intervention::{AttentionPoints, Hooks, KeyAxis},
+    layout,
+    mla::{EmittedProjection, ExpandedKeys, MlaHeadChanges},
+    models::{
+        llama::model::graph::attention_patterns,
+        shared::{
+            EmptyRows, StatefulContract, StatefulRows,
+            block::BlockLayout,
+            block_plan::{first_uncacheable_context, rotary_contexts},
+            ensure_same_device,
+            patterns::{reject_nested_attentions, with_attention_patterns},
+            prepare_stateful_rows, select_hidden_with_last_columns, validate_logits_selection,
+        },
     },
+    operations,
     position::{RotaryAngles, RotaryFrequencies, rotary_angles_from_frequencies},
 };
 
 use super::{
     BackboneOutput, DeepseekV2ForCausalLm, INPUT_NAMES, LayerKeys, MlaHistory, MlaProjection,
     MultiLatentAttention, PositionalVisibility, ROUTER_DTYPE, Routes,
+    expanded::{ExpandedKeyStore, ExpandedStep},
 };
 use crate::models::deepseek_v2::plan::{LatentBytes, LatentFault, latent_cache_bytes};
 
@@ -76,6 +100,9 @@ pub enum MlaExecutionPath {
     /// Expanded per-head content keys and values, used for prefill/chunking.
     ReferenceUnabsorbed,
     /// Compressed-cache associative factorization, used for one-token decode.
+    ///
+    /// A layer with an edited key or value in its cache uses the reference equations
+    /// instead.
     AbsorbedDecode,
 }
 
@@ -118,6 +145,8 @@ pub struct DeepseekV2DecodeState<B: Backend> {
     rope_width: usize,
     /// Verified total and per-token byte counts of the latent planes.
     bytes: LatentBytes,
+    /// Keys and values of the layers in which an action edited some.
+    expanded: ExpandedKeyStore<B>,
     /// Kernel selected by the most recent successful stateful operation.
     last_path: Option<MlaExecutionPath>,
 }
@@ -162,27 +191,8 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
             )));
         }
         let layers = model.model.layers.len();
-        // Verified: one layer's elements fit `i32::MAX` and the whole cache's
-        // bytes fit `usize`; the result is the exact total and, because a
-        // state always holds a row and a slot, the exact per-token bytes of
-        // the planes allocated below from the same `layers`, `width`, and
-        // `dtype`.
-        let bytes =
-            match latent_cache_bytes(batch_size, config.capacity(), width, layers, dtype.size()) {
-                Ok(bytes) => bytes,
-                Err(LatentFault::LayerTooLarge) => {
-                    return Err(Error::configuration(
-                        "deepseek_v2.decode_state",
-                        "one layer cache exceeds the portable signed tensor-index limit",
-                    ));
-                }
-                Err(LatentFault::BytesOverflow) => {
-                    return Err(Error::configuration(
-                        "deepseek_v2.decode_state",
-                        "cache byte count overflows usize",
-                    ));
-                }
-            };
+        // The planes allocated below have the same `layers`, `width`, and `dtype`.
+        let bytes = latent_bytes(batch_size, config.capacity(), width, layers, dtype)?;
         // In-place staging writes speculative proposals into the full-history
         // slots beyond each committed length: transactions cost no memory.
         let spec = NativeKvCacheSpec::latent(layers, width, KvCacheStorage::Full, dtype)?
@@ -196,6 +206,7 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
             kv_rank,
             rope_width,
             bytes,
+            expanded: ExpandedKeyStore::new(model.config(), config, batch_size, dtype),
             last_path: None,
         })
     }
@@ -214,23 +225,40 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
 
     /// Returns exact physical bytes allocated by all cache tensors.
     ///
-    /// This is `batch * capacity * bytes_per_token`, computed once by the
-    /// verified allocation preflight, so it cannot overflow.
+    /// This is `batch * capacity * bytes_per_token`. The verified allocation preflight
+    /// computed it for the latents and for every layer that
+    /// [holds its keys and values](Self::expanded_layers).
     #[must_use]
-    pub const fn allocated_bytes(&self) -> usize {
-        self.bytes.total
+    pub fn allocated_bytes(&self) -> usize {
+        let expanded = self.expanded.bytes().map(|bytes| bytes.total);
+        expanded.fold(self.bytes.total, usize::saturating_add)
     }
 
     /// Returns bytes needed for one additional logical token across all layers.
     ///
-    /// This is `(kv_rank + rope_width) * layers * scalar_bytes`, computed once
-    /// by the verified allocation preflight.
+    /// This is `(kv_rank + rope_width) * layers * scalar_bytes`, and
+    /// `heads * (key + value) * scalar_bytes` more for every layer that
+    /// [holds its keys and values](Self::expanded_layers).
     #[must_use]
-    pub const fn bytes_per_token(&self) -> usize {
-        self.bytes.per_token
+    pub fn bytes_per_token(&self) -> usize {
+        let expanded = self.expanded.bytes().map(|bytes| bytes.per_token);
+        expanded.fold(self.bytes.per_token, usize::saturating_add)
+    }
+
+    /// Lists the layers that hold the keys and values of every head beside the latents.
+    ///
+    /// An action edited a key, a value, or the state that a single head reads, and no latent
+    /// describes the result. Such a layer takes the memory of an ordinary KV cache and
+    /// decodes with the reference equations, until none of its tokens has such an edit
+    /// anymore.
+    pub fn expanded_layers(&self) -> impl Iterator<Item = usize> + '_ {
+        self.expanded.held()
     }
 
     /// Returns the MLA path selected by the most recent successful call.
+    ///
+    /// It is [`MlaExecutionPath::AbsorbedDecode`] if every layer used the absorbed
+    /// equations.
     #[must_use]
     pub const fn last_execution_path(&self) -> Option<MlaExecutionPath> {
         self.last_path
@@ -258,7 +286,7 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
             .keys(layer)?
             .clone();
         let [batch, _, capacity, width] = plane.dims();
-        Ok(plane.reshape([batch, capacity, width]))
+        Ok(layout::reshape(plane, [batch, capacity, width]))
     }
 
     /// Returns the latent group's validated specification.
@@ -277,6 +305,7 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
         if spec.layers() != model.model.layers.len()
             || self.kv_rank != model.config().kv_lora_rank
             || self.rope_width != model.config().qk_rope_head_dim
+            || !self.expanded.fits(model.config())
             || spec.dtype() != weight.dtype()
             || *self.tensors.device() != weight.device()
         {
@@ -286,6 +315,45 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
         }
         Ok(())
     }
+
+    /// Publishes a pass: its latents, the layers it expanded, and its kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`TensorDecodeState::publish_step`]; nothing is published then.
+    fn publish(&mut self, step: StepWrites<B>) -> Result<()> {
+        self.tensors.publish_step(step.latents)?;
+        self.expanded.publish(step.expanded);
+        self.last_path = Some(step.path);
+        Ok(())
+    }
+}
+
+/// Returns the size of `layers` planes `[batch, capacity, width]` that can be allocated.
+///
+/// Verified: one plane's elements fit `i32::MAX`, the bytes of all of them fit `usize`, and
+/// the result is their exact total and, because a state always holds a row and a slot, the
+/// exact bytes per token.
+///
+/// # Errors
+///
+/// Returns a configuration error for extents beyond one of these limits.
+pub(super) fn latent_bytes(
+    batch: usize,
+    capacity: usize,
+    width: usize,
+    layers: usize,
+    dtype: DType,
+) -> Result<LatentBytes> {
+    latent_cache_bytes(batch, capacity, width, layers, dtype.size()).map_err(|fault| {
+        let reason = match fault {
+            LatentFault::LayerTooLarge => {
+                "one layer cache exceeds the portable signed tensor-index limit"
+            }
+            LatentFault::BytesOverflow => "cache byte count overflows usize",
+        };
+        Error::configuration("deepseek_v2.decode_state", reason)
+    })
 }
 
 impl<B: Backend> ArchitectureDecodeState<B> for DeepseekV2DecodeState<B> {
@@ -307,18 +375,23 @@ impl<B: Backend> ArchitectureDecodeState<B> for DeepseekV2DecodeState<B> {
     /// Clears logical lengths and every physical cache element.
     fn reset(&mut self) -> Result<()> {
         self.tensors.reset()?;
+        self.expanded.retain(self.tensors.working_lengths());
         self.last_path = None;
         Ok(())
     }
 
     /// Reorders or duplicates rows while preserving each row's committed prefix.
     fn reorder(&mut self, indices: &[usize]) -> Result<()> {
-        self.tensors.reorder(indices).map_err(Into::into)
+        self.tensors.reorder(indices)?;
+        self.expanded.reorder(indices, self.tensors.device());
+        self.expanded.retain(self.tensors.working_lengths());
+        Ok(())
     }
 
     /// Shortens rows; the full-history latents of the kept prefix are unchanged.
     fn truncate(&mut self, requested: &[usize]) -> Result<()> {
         self.tensors.truncate(requested)?;
+        self.expanded.retain(self.tensors.working_lengths());
         self.last_path = None;
         Ok(())
     }
@@ -346,12 +419,16 @@ impl<B: Backend> TransactionalCache for DeepseekV2DecodeState<B> {
         mark: Self::Mark,
         accepted_tokens: usize,
     ) -> core::result::Result<(), Self::Error> {
-        self.tensors.commit_uniform_prefix(mark, accepted_tokens)
+        self.tensors.commit_uniform_prefix(mark, accepted_tokens)?;
+        self.expanded.retain(self.tensors.working_lengths());
+        Ok(())
     }
 
     /// Discards every proposal; committed latents are untouched.
     fn rollback(&mut self, mark: Self::Mark) -> core::result::Result<(), Self::Error> {
-        self.tensors.rollback(mark)
+        self.tensors.rollback(mark)?;
+        self.expanded.retain(self.tensors.working_lengths());
+        Ok(())
     }
 }
 
@@ -387,7 +464,7 @@ impl<B: Backend> CausalLanguageModel<B> for DeepseekV2ForCausalLm<B> {
         state: &mut Self::State,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
-        self.forward_with_decode_state(input, state, options, StatefulPhase::Prefill)
+        self.forward_cached(input, state, options, StatefulPhase::Prefill)
     }
 
     /// Advances active rows, using absorbed MLA for a single-token step.
@@ -397,17 +474,42 @@ impl<B: Backend> CausalLanguageModel<B> for DeepseekV2ForCausalLm<B> {
         state: &mut Self::State,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
-        self.forward_with_decode_state(
-            CausalLmInput {
-                token_ids: input.token_ids,
-                token_mask: input.token_mask,
-                position_ids: input.position_ids,
-            },
-            state,
-            options,
-            StatefulPhase::Decode,
-        )
+        self.forward_cached(input.into(), state, options, StatefulPhase::Decode)
     }
+}
+
+impl<B: Backend> HookedCausalLanguageModel<B> for DeepseekV2ForCausalLm<B> {
+    /// Runs [`CausalLanguageModel::prefill`] as one hook pass.
+    fn prefill_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        self.forward_cached_with_hooks(input, state, options, StatefulPhase::Prefill, hooks)
+    }
+
+    /// Runs [`CausalLanguageModel::decode`] as one hook pass.
+    fn decode_with_hooks(
+        &self,
+        input: DecodeInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        self.forward_cached_with_hooks(input.into(), state, options, StatefulPhase::Decode, hooks)
+    }
+}
+
+/// What a pass writes into the decode state, unreachable until it is published.
+struct StepWrites<B: Backend> {
+    /// Latents and rotary keys of every layer.
+    latents: TensorStepWrites<B>,
+    /// Keys and values of the expanded layers.
+    expanded: ExpandedStep<B>,
+    /// Equations that the layers used.
+    path: MlaExecutionPath,
 }
 
 /// Keys of a cached pass: the latents in the decode state and those of the pass itself.
@@ -418,7 +520,7 @@ struct CachedKeys<'s, B: Backend> {
     /// The state being extended; only this pass writes it.
     state: &'s mut DeepseekV2DecodeState<B>,
     /// The pending writes of the pass.
-    step: TensorStepWrites<B>,
+    step: StepWrites<B>,
     /// Read plan of the latents, through the writes of the pass.
     plan: KvBatchReadPlan<B>,
     /// Packing of the pass's tokens.
@@ -431,27 +533,66 @@ struct CachedKeys<'s, B: Backend> {
     policy: AttentionExecutionPolicy,
     /// Equations that the phase of the call selects.
     path: MlaExecutionPath,
+    /// Whether every layer has attended, and so stored its tokens.
+    attended: Vec<bool>,
 }
 
-impl<B: Backend> CachedKeys<'_, B> {
-    /// Stores the latents of one layer's tokens and reads those of all its tokens.
+impl<'s, B: Backend> CachedKeys<'s, B> {
+    /// Starts a pass that appends the tokens of `rows`, packed as `layout`.
     ///
-    /// A token takes `[normalized latent | rotated shared key]`. The read has the slots
+    /// # Errors
+    ///
+    /// Returns the errors of the cache.
+    fn new(
+        state: &'s mut DeepseekV2DecodeState<B>,
+        rows: &StatefulRows,
+        layout: &'s BlockLayout<B>,
+        angles: RotaryAngles<B>,
+        policy: AttentionExecutionPolicy,
+        path: MlaExecutionPath,
+    ) -> Result<Self> {
+        let counts = &rows.token_counts;
+        let latents = state.tensors.step(counts)?;
+        Ok(Self {
+            plan: state.tensors.kv_read_plan_through(&latents, LATENT_GROUP)?,
+            step: StepWrites {
+                expanded: ExpandedStep::new(state.working_lengths(), counts, layout.block())?,
+                latents,
+                path,
+            },
+            layout,
+            angles,
+            visibility: None,
+            policy,
+            path,
+            attended: vec![false; state.spec().layers()],
+            state,
+        })
+    }
+
+    /// Stores what one layer keeps of its tokens and reads that of all its tokens.
+    ///
+    /// `latents` is `[batch, block, rank]` and `rotary` holds the rotated shared keys. A
+    /// token takes `[normalized latent | rotated shared key]`. The read has the slots
     /// `[0, E)` with `E = max_b (L_b + n_b)`.
     ///
     /// # Errors
     ///
     /// Returns the errors of the cache.
-    fn record(&mut self, layer: usize, projection: &MlaProjection<B>) -> Result<KvBatchSegment<B>> {
-        let latent = projection.normalized_latent.clone();
-        let [batch, block, _] = latent.dims();
-        let rotary = projection.rotated_key.clone();
-        let rotary = rotary.reshape([batch, block, self.state.rope_width]);
-        let latent = Tensor::cat(vec![latent, rotary], 2);
-        let tensors = &mut self.state.tensors;
-        tensors.write_latent_ahead(&mut self.step, LATENT_GROUP, layer, latent)?;
+    fn record(
+        &mut self,
+        layer: usize,
+        latents: Tensor<B, 3>,
+        rotary: Tensor<B, 4>,
+    ) -> Result<KvBatchSegment<B>> {
+        let [batch, block, _] = latents.dims();
+        let rotary = layout::reshape(rotary, [batch, block, self.state.rope_width]);
+        let latent = Tensor::cat(vec![latents, rotary], 2);
+        let (tensors, step) = (&mut self.state.tensors, &mut self.step.latents);
+        tensors.write_latent_ahead(step, LATENT_GROUP, layer, latent)?;
+        self.attended[layer] = true;
         tensors
-            .read_kv_through(&self.step, LATENT_GROUP, layer, &self.plan)?
+            .read_kv_through(step, LATENT_GROUP, layer, &self.plan)?
             .materialize()
             .ok_or_else(|| Error::Cache("DeepSeek step read no cached keys".into()))
     }
@@ -460,17 +601,78 @@ impl<B: Backend> CachedKeys<'_, B> {
     ///
     /// Slots without a token may hold stale bytes; they are zeroed so that `0 * NaN`
     /// cannot occur.
-    fn compressed(&self, segment: &KvBatchSegment<B>) -> MlaHistory<B> {
-        let (rank, rope_width) = (self.state.kv_rank, self.state.rope_width);
+    fn compressed(segment: &KvBatchSegment<B>, rank: usize) -> (Tensor<B, 3>, Tensor<B, 4>) {
         let plane = segment.masked_values();
-        let [batch, _, keys, _] = plane.dims();
-        MlaHistory::Latents {
-            latents: plane
-                .clone()
-                .narrow(3, 0, rank)
-                .reshape([batch, keys, rank]),
-            rotary: plane.narrow(3, rank, rope_width),
+        let [batch, _, keys, width] = plane.dims();
+        let latents = plane.clone().narrow(3, 0, rank);
+        let rotary = plane.narrow(3, rank, width - rank);
+        (layout::reshape(latents, [batch, keys, rank]), rotary)
+    }
+
+    /// Stores the keys and values of one layer's tokens and returns those of all its tokens.
+    ///
+    /// The first time, the latents in `segment` give those of the earlier tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the expansion and of the cache.
+    fn expand(
+        &mut self,
+        layer: usize,
+        attention: &MultiLatentAttention<B>,
+        emitted: &EmittedProjection<B>,
+        segment: &KvBatchSegment<B>,
+    ) -> Result<ExpandedKeys<B>> {
+        let projection = &emitted.projection;
+        let fresh = match &emitted.expanded {
+            Some(expanded) => expanded.clone(),
+            None => attention.expand_keys(
+                projection.normalized_latent.clone(),
+                projection.rotated_key.clone(),
+                &projection.head_changes,
+            )?,
+        };
+        let rank = self.state.kv_rank;
+        let past = |tokens| {
+            let (latents, rotary) = Self::compressed(segment, rank);
+            attention.expand_keys(
+                latents.narrow(1, 0, tokens),
+                rotary.narrow(2, 0, tokens),
+                &MlaHeadChanges::default(),
+            )
+        };
+        let step = &mut self.step.expanded;
+        if emitted.is_changed {
+            step.mark_edited(layer);
         }
+        self.state
+            .expanded
+            .append(step, layer, fresh, past, segment)
+    }
+
+    /// Ends the pass and returns what it writes.
+    ///
+    /// All layers of a state hold the same tokens. A layer whose attention an added layer
+    /// replaces has no latents, so the pass stores zeros for it. Nothing reads them: a
+    /// decode state of an extended model works only with the same replacements. Such a
+    /// layer has no keys and values either, because only its own attention expands them.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the cache.
+    fn finish(mut self) -> Result<StepWrites<B>> {
+        let [batch, block] = [self.state.tensors.batch_size(), self.layout.block()];
+        let device = self.state.tensors.device().clone();
+        let place = (&device, self.state.spec().dtype());
+        for layer in 0..self.attended.len() {
+            if !self.attended[layer] {
+                debug_assert!(!self.state.expanded.holds(layer));
+                let latents = Tensor::zeros([batch, block, self.state.kv_rank], place);
+                let rotary = Tensor::zeros([batch, 1, block, self.state.rope_width], place);
+                self.record(layer, latents, rotary)?;
+            }
+        }
+        Ok(self.step)
     }
 }
 
@@ -485,7 +687,11 @@ impl<B: Backend> LayerKeys<B> for CachedKeys<'_, B> {
         None
     }
 
-    /// Attends to the cached latents and those of the pass.
+    /// Attends to the cached tokens and those of the pass.
+    ///
+    /// The actions at the projections run first, on the tokens of the pass, and the cache
+    /// stores what they return. A layer that holds its keys and values, or edits some now,
+    /// uses the reference equations, and every other one those of the phase.
     fn attend(
         &mut self,
         layer: usize,
@@ -494,82 +700,171 @@ impl<B: Backend> LayerKeys<B> for CachedKeys<'_, B> {
         points: AttentionPoints,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        let projection = attention
-            .emit_projection(projection, points, hooks)?
-            .projection;
-        let segment = self.record(layer, &projection)?;
-        let history = self.compressed(&segment);
+        let emitted = attention.emit_projection(projection, points, hooks)?;
+        let projection = &emitted.projection;
+        let segment = self.record(
+            layer,
+            projection.normalized_latent.clone(),
+            projection.rotated_key.clone(),
+        )?;
+        let history = if emitted.is_changed || self.state.expanded.holds(layer) {
+            self.step.path = MlaExecutionPath::ReferenceUnabsorbed;
+            MlaHistory::Expanded(self.expand(layer, attention, &emitted, &segment)?)
+        } else {
+            let (latents, rotary) = Self::compressed(&segment, self.state.kv_rank);
+            MlaHistory::Latents { latents, rotary }
+        };
         let layout = self.layout;
         let visibility = self
             .visibility
             .get_or_insert_with(|| layout.visibility(&segment, true));
-        match (self.path, history) {
-            (MlaExecutionPath::AbsorbedDecode, MlaHistory::Latents { latents, rotary }) => {
+        let axis = || {
+            let valid = segment.key_valid().cloned();
+            Ok(KeyAxis::chronological(
+                segment.key_positions().clone(),
+                valid,
+            ))
+        };
+        let (policy, path) = (self.policy, self.path);
+        let output = hooks.with_keys(axis, |hooks| match history {
+            MlaHistory::Latents { latents, rotary } if path == MlaExecutionPath::AbsorbedDecode => {
                 let [batch, heads, queries, _] = projection.query_content.dims();
                 let keys = latents.dims()[1];
                 let excluded = visibility.exclusion(batch, heads, 0..queries, 0..keys);
-                attention.mix_absorbed(&projection, latents, rotary, Some(excluded), points, hooks)
+                let excluded = Some(excluded);
+                attention.mix_absorbed(projection, latents, rotary, excluded, points, hooks)
             }
-            (_, history) => attention.mix_unabsorbed(
-                &projection,
-                history,
-                visibility,
-                self.policy,
-                points,
-                hooks,
-            ),
-        }
+            history => {
+                attention.mix_unabsorbed(projection, history, visibility, policy, points, hooks)
+            }
+        })?;
+        // An action can make a key infinite, and the entries without a token then hold no
+        // number. No action can repair them, and the router refuses such a state.
+        Ok(match hooks.has_work() {
+            true => layout.zero_padding(output),
+            false => output,
+        })
     }
 }
 
 impl<B: Backend> DeepseekV2ForCausalLm<B> {
     /// Evaluates a masked rectangular segment against the cache in one batched pass.
-    fn forward_with_decode_state(
+    ///
+    /// `options.attentions` captures the pattern of every layer over the cache positions of
+    /// the longest row.
+    ///
+    /// # Errors
+    ///
+    /// Returns input, cache, and model errors, which leave the state untouched.
+    fn forward_cached(
         &self,
         input: CausalLmInput<B>,
         state: &mut DeepseekV2DecodeState<B>,
         options: &ForwardOptions,
         phase: StatefulPhase,
     ) -> Result<CausalLmOutput<B>> {
-        if options.attentions {
-            return Err(Error::BackendCapability(
-                "cached DeepSeek attention-probability capture is unavailable".into(),
-            ));
+        let rows = self.check_call(&input, state, options, phase)?;
+        if !options.attentions {
+            let mut hooks = Hooks::new();
+            return self.append_rows(&input, &rows, state, options, phase, &mut hooks);
         }
+        let layers = self.model.layers.len();
+        if rows.is_inactive() {
+            let mut output = self.inactive_output(&input, &rows, options)?;
+            let positions = state.working_lengths().iter().copied().max().unwrap_or(0);
+            let heads = self.config().num_attention_heads;
+            let shape = [rows.batch, heads, rows.sequence, positions];
+            let place = (state.tensors.device(), state.spec().dtype());
+            output.attentions = vec![operations::zeros(shape, place); layers];
+            return Ok(output);
+        }
+        with_attention_patterns(attention_patterns(layers), options, |options, hooks| {
+            self.append_rows(&input, &rows, state, options, phase, hooks)
+        })
+    }
+
+    /// Runs [`Self::forward_cached`] as one pass of the caller's hooks.
+    ///
+    /// The pass belongs to the sequence that `hooks` is processing, if any, and is a scope
+    /// of its own otherwise. A decode call in which no row has a token computes nothing:
+    /// its columns count as skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward_cached`], those of the registration and of the
+    /// actions, and a capability error for `options.attentions`. All of them leave the
+    /// state untouched.
+    fn forward_cached_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut DeepseekV2DecodeState<B>,
+        options: &ForwardOptions,
+        phase: StatefulPhase,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        hooks.discard_results();
+        reject_nested_attentions(options)?;
+        let rows = self.check_call(&input, state, options, phase)?;
+        self.append_rows(&input, &rows, state, options, phase, hooks)
+    }
+
+    /// Validates one call against the model, the state, and the options.
+    fn check_call(
+        &self,
+        input: &CausalLmInput<B>,
+        state: &DeepseekV2DecodeState<B>,
+        options: &ForwardOptions,
+        phase: StatefulPhase,
+    ) -> Result<StatefulRows> {
         state.validate_for_model(self)?;
-        let rows = prepare_stateful_input(self, &input, state, phase)?;
+        let rows = prepare_stateful_input(self, input, state, phase)?;
         validate_logits_selection(&options.logits, rows.sequence)?;
+        Ok(rows)
+    }
+
+    /// Appends validated rows to the cache in one hook pass and publishes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns model, cache, and hook errors; nothing is published then.
+    fn append_rows(
+        &self,
+        input: &CausalLmInput<B>,
+        rows: &StatefulRows,
+        state: &mut DeepseekV2DecodeState<B>,
+        options: &ForwardOptions,
+        phase: StatefulPhase,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
         let device = input.token_ids.device();
-        let Some(layout) = BlockLayout::<B>::new(&rows, state.working_lengths(), &device)? else {
+        let lengths = state.working_lengths().to_vec();
+        let Some(layout) = BlockLayout::<B>::new(rows, &lengths, &device)? else {
             // Every row is finished: nothing to evaluate or append.
-            return self.inactive_output(&input, &rows, options);
+            hooks.skip_columns(rows.sequence)?;
+            return self.inactive_output(input, rows, options);
         };
-        // Masked columns are never validated, so padding entries receive the
-        // valid token 0 and position 0 instead of whatever sentinel they hold.
-        let tokens = layout.compact_inert(input.token_ids.clone(), 0);
-        let positions = match &input.position_ids {
-            Some(position_ids) => layout.compact_inert(position_ids.clone(), 0),
-            None => layout.implicit_positions(),
-        };
-        let step = state.tensors.step(&rows.token_counts)?;
-        let path = phase.execution_path(rows.sequence);
-        let mut keys = CachedKeys {
-            plan: state.tensors.kv_read_plan_through(&step, LATENT_GROUP)?,
-            step,
-            layout: &layout,
-            angles: self.cached_rotary_tables(positions, &rows)?,
-            visibility: None,
-            policy: self.model.execution_policy,
-            path,
-            state,
-        };
-        let states = self
-            .model
-            .run(tokens, &mut keys, options, &mut Hooks::new())?;
-        let CachedKeys { state, step, .. } = keys;
-        let output = self.finish_cached(states.scattered(&layout), &input, &rows, options)?;
-        state.tensors.publish_step(step)?;
-        state.last_path = Some(path);
+        let (output, step) = hooks.run_pass(
+            || self.activation_points(),
+            || layout.pass_layout(rows, &lengths, &device),
+            |hooks| {
+                // Masked columns are never validated, so padding entries receive the
+                // valid token 0 and position 0 instead of whatever sentinel they hold.
+                let tokens = layout.compact_inert(input.token_ids.clone(), 0);
+                let positions = match &input.position_ids {
+                    Some(position_ids) => layout.compact_inert(position_ids.clone(), 0),
+                    None => layout.implicit_positions(),
+                };
+                let angles = self.cached_rotary_tables(positions, rows)?;
+                let path = phase.execution_path(rows.sequence);
+                let policy = self.model.execution_policy;
+                let mut keys = CachedKeys::new(state, rows, &layout, angles, policy, path)?;
+                let states = self.model.run(tokens, &mut keys, options, hooks)?;
+                let step = keys.finish()?;
+                let output = self.finish_cached(states.scattered(&layout), input, rows, options)?;
+                Ok((output, step))
+            },
+        )?;
+        state.publish(step)?;
         Ok(output)
     }
 
@@ -752,3 +1047,8 @@ fn uncacheable_rotary_context(context: usize, limit: usize) -> Error {
 #[path = "decode_tests.rs"]
 /// Batched-versus-per-row and cached-versus-stateless parity, lifecycle, and atomicity.
 mod tests;
+
+#[cfg(test)]
+#[path = "hooked_decode_tests.rs"]
+/// Hooks and added layers in cached passes, against passes over complete texts.
+mod hooked_tests;

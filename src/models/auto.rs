@@ -824,7 +824,7 @@ causal_registry! {
         config: DeepseekV2Config,
         state: DeepseekV2DecodeState,
         experiments: supported,
-        cached_hooks: pending,
+        cached_hooks: supported,
     },
     // Muse Glimmer dense decoder with sliding/full hybrid attention.
     MuseGlimmer {

@@ -311,7 +311,7 @@ impl<B: Backend> DeepseekV2Moe<B> {
             )
         })?;
         let input_dtype = input.dtype();
-        let flat_input = input.clone().reshape([tokens, hidden]);
+        let flat_input = layout::reshape(input.clone(), [tokens, hidden]);
         let logits = router_logits(
             input.clone(),
             &self.routed.router,
@@ -320,7 +320,7 @@ impl<B: Backend> DeepseekV2Moe<B> {
         let (logits, decision) = route(
             hooks.as_deref_mut(),
             &self.routed.router_config(),
-            logits.reshape([tokens, experts]),
+            layout::reshape(logits, [tokens, experts]),
             self.routed.correction_bias.as_ref().map(Param::val),
         )?;
         // The reference keeps weighted expert contributions and their sum in
@@ -338,19 +338,17 @@ impl<B: Backend> DeepseekV2Moe<B> {
             RoutedExpertPrecision::uniform(ROUTER_DTYPE),
             hooks.as_deref_mut(),
         )?;
-        let routed_hidden = dispatch
-            .hidden_state
-            .cast(input_dtype)
-            .reshape([batch, sequence, hidden]);
+        let routed_hidden = dispatch.hidden_state.cast(input_dtype);
+        let routed_hidden = layout::reshape(routed_hidden, [batch, sequence, hidden]);
         let shared_hidden = self.shared_experts.forward(input)?;
         let [routed_hidden, shared_hidden] = branches(hooks, routed_hidden, shared_hidden)?;
         Ok(DeepseekMoeOutput {
             hidden_state: routed_hidden.clone() + shared_hidden,
             routed: SparseMoeOutput {
                 hidden_state: routed_hidden,
-                router_logits: logits.reshape([batch, sequence, experts]),
-                selected_experts: decision.experts.reshape([batch, sequence, top_k]),
-                selected_weights: decision.weights.reshape([batch, sequence, top_k]),
+                router_logits: layout::reshape(logits, [batch, sequence, experts]),
+                selected_experts: layout::reshape(decision.experts, [batch, sequence, top_k]),
+                selected_weights: layout::reshape(decision.weights, [batch, sequence, top_k]),
                 expert_token_counts: dispatch.expert_token_counts,
                 evaluated_experts: dispatch.evaluated_experts,
             },
@@ -498,9 +496,9 @@ pub(super) fn auxiliary_loss<B: Backend>(
         None => (assignments, probabilities),
     };
     // count[b, e]: selections of expert e by row b's valid tokens.
-    let counts = assignments.sum_dim(1).sum_dim(2).reshape([batch, experts]);
+    let counts = layout::reshape(assignments.sum_dim(1).sum_dim(2), [batch, experts]);
     // mass[b, e]: summed probability of expert e over row b's valid tokens.
-    let mass = probabilities.sum_dim(1).reshape([batch, experts]);
+    let mass = layout::reshape(probabilities.sum_dim(1), [batch, experts]);
     let experts = experts as f64;
     let top_k = top_k as f64;
     let tokens = valid.sum_dim(1).reshape([batch, 1]);

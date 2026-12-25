@@ -75,6 +75,8 @@ use crate::models::{
 
 /// External compressed MLA caches and batched transactional prefill/decode execution.
 mod decode;
+/// Keys and values of the layers whose latents no longer describe them.
+mod expanded;
 /// Activation hooks and staged execution (`HookedModel`, `StagedModel`).
 mod hooks;
 /// Routed-plus-shared expert block, router policies, and balance losses.
