@@ -30,7 +30,7 @@ use burn::tensor::{DType, Tensor, backend::Backend};
 use crate::{
     Error, Result,
     architecture::NormalizationSpec,
-    intervention::{Capture, Hooks, Layer, Point, PointInfo},
+    intervention::{Capture, Hooks, Layer, Point, PointInfo, Selection, Site},
     normalization::{RmsNormRootMode, scale_free_rms_norm},
 };
 
@@ -238,37 +238,55 @@ impl ActivationSite {
     /// of the same points returns the original values. Read it with
     /// [`SiteCapture::get`].
     pub fn capture<B: Backend>(&self, hooks: &mut Hooks<'_, B>) -> SiteCapture {
-        self.capture_impl(hooks, false)
+        self.capture_impl(hooks, false, false)
+    }
+
+    /// Retains the activation of a complete text, from its first column on.
+    ///
+    /// A sequence that continues a filled cache cannot offer that and is
+    /// refused, whereas [`Self::capture`] starts with the first column after it.
+    pub(super) fn capture_from_start<B: Backend>(&self, hooks: &mut Hooks<'_, B>) -> SiteCapture {
+        self.capture_impl(hooks, false, true)
     }
 
     /// Retains the activation of the next run together with its gradient graph.
     pub fn capture_with_grad<B: Backend>(&self, hooks: &mut Hooks<'_, B>) -> SiteCapture {
-        self.capture_impl(hooks, true)
+        self.capture_impl(hooks, true, false)
     }
 
     /// Registers one capture per point.
-    fn capture_impl<B: Backend>(&self, hooks: &mut Hooks<'_, B>, with_grad: bool) -> SiteCapture {
+    ///
+    /// `from_start` selects the columns from zero on explicitly.
+    fn capture_impl<B: Backend>(
+        &self,
+        hooks: &mut Hooks<'_, B>,
+        with_grad: bool,
+        from_start: bool,
+    ) -> SiteCapture {
         let handles = match &self.form {
             SiteForm::Sum(points) => PointCaptures::Sum(
                 points
                     .iter()
                     .map(|point| {
+                        let selection = select(point, from_start);
                         if with_grad {
-                            hooks.capture_with_grad(point.clone())
+                            hooks.capture_with_grad(selection)
                         } else {
-                            hooks.capture(point.clone())
+                            hooks.capture(selection)
                         }
                     })
                     .collect(),
             ),
             SiteForm::Heads { point, head } => {
-                let handle = match (head, with_grad) {
-                    (Some(head), true) => hooks.capture_with_grad(point.head(*head)),
-                    (Some(head), false) => hooks.capture(point.head(*head)),
-                    (None, true) => hooks.capture_with_grad(point.clone()),
-                    (None, false) => hooks.capture(point.clone()),
-                };
-                PointCaptures::Heads(handle)
+                let mut selection = select(point, from_start);
+                if let Some(head) = head {
+                    selection = selection.head(*head);
+                }
+                PointCaptures::Heads(if with_grad {
+                    hooks.capture_with_grad(selection)
+                } else {
+                    hooks.capture(selection)
+                })
             }
         };
         SiteCapture {
@@ -286,9 +304,20 @@ impl ActivationSite {
         hooks: &mut Hooks<'a, B>,
         mut read: impl FnMut(Tensor<B, 3>) -> Result<()> + 'a,
     ) {
-        let site = self.clone();
-        self.register(hooks, move |activation| {
-            read(site.normalize(activation)?)?;
+        self.try_read_at(hooks, move |activation, _| read(activation));
+    }
+
+    /// [`Self::try_read`], knowing which columns of the text the activation covers.
+    ///
+    /// During a generation `read` runs once per model call, with the tokens of that call.
+    pub fn try_read_at<'a, B: Backend>(
+        &self,
+        hooks: &mut Hooks<'a, B>,
+        mut read: impl FnMut(Tensor<B, 3>, &Site) -> Result<()> + 'a,
+    ) {
+        let form = self.clone();
+        self.register(hooks, move |activation, site| {
+            read(form.normalize(activation)?, site)?;
             Ok(Change::Keep)
         });
     }
@@ -308,8 +337,25 @@ impl ActivationSite {
         hooks: &mut Hooks<'a, B>,
         mut edit: impl FnMut(Tensor<B, 3>) -> Result<Tensor<B, 3>> + 'a,
     ) -> Result<()> {
-        self.try_change(hooks, move |activation| {
-            edit(activation).map(Change::Replace)
+        self.try_edit_at(hooks, move |activation, _| edit(activation))
+    }
+
+    /// [`Self::try_edit`], knowing which columns of the text the activation covers.
+    ///
+    /// During a generation `edit` runs once per model call, with the tokens of
+    /// that call. The result equals one pass over the complete text if `edit`
+    /// treats each token on its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_edit`].
+    pub fn try_edit_at<'a, B: Backend>(
+        &self,
+        hooks: &mut Hooks<'a, B>,
+        mut edit: impl FnMut(Tensor<B, 3>, &Site) -> Result<Tensor<B, 3>> + 'a,
+    ) -> Result<()> {
+        self.try_change(hooks, move |activation, site| {
+            edit(activation, site).map(Change::Replace)
         })
     }
 
@@ -321,7 +367,7 @@ impl ActivationSite {
     pub(super) fn try_change<'a, B: Backend>(
         &self,
         hooks: &mut Hooks<'a, B>,
-        change: impl FnMut(Tensor<B, 3>) -> Result<Change<B>> + 'a,
+        change: impl FnMut(Tensor<B, 3>, &Site) -> Result<Change<B>> + 'a,
     ) -> Result<()> {
         self.require_writable()?;
         self.register(hooks, change);
@@ -346,12 +392,21 @@ impl ActivationSite {
     fn register<'a, B: Backend>(
         &self,
         hooks: &mut Hooks<'a, B>,
-        step: impl FnMut(Tensor<B, 3>) -> Result<Change<B>> + 'a,
+        step: impl FnMut(Tensor<B, 3>, &Site) -> Result<Change<B>> + 'a,
     ) {
         match &self.form {
             SiteForm::Sum(points) => register_sum(points, hooks, step),
             SiteForm::Heads { point, head } => register_heads(point, *head, hooks, step),
         }
+    }
+}
+
+/// Selects a complete point, naming its columns from zero on if `from_start` is set.
+fn select<const D: usize>(point: &Point<D>, from_start: bool) -> Selection<D> {
+    if from_start {
+        point.tokens(0..)
+    } else {
+        Selection::from(point)
     }
 }
 
@@ -362,7 +417,7 @@ impl ActivationSite {
 fn register_sum<'a, B: Backend>(
     points: &[Point<3>],
     hooks: &mut Hooks<'a, B>,
-    mut step: impl FnMut(Tensor<B, 3>) -> Result<Change<B>> + 'a,
+    mut step: impl FnMut(Tensor<B, 3>, &Site) -> Result<Change<B>> + 'a,
 ) {
     let Some((last, earlier)) = points.split_last() else {
         return;
@@ -381,7 +436,7 @@ fn register_sum<'a, B: Backend>(
         });
     }
     let single = earlier.is_empty();
-    hooks.try_edit(last.clone(), move |value: Tensor<B, 3>| {
+    hooks.try_edit_at(last.clone(), move |value: Tensor<B, 3>, site| {
         let before = if single {
             None
         } else {
@@ -391,7 +446,7 @@ fn register_sum<'a, B: Backend>(
             Some(before) => before.clone() + value.clone(),
             None => value.clone(),
         };
-        Ok(match step(total.clone())? {
+        Ok(match step(total.clone(), site)? {
             Change::Keep => value,
             Change::Add(change) => {
                 check_same_form(&value, &change)?;
@@ -457,12 +512,12 @@ fn register_heads<'a, B: Backend>(
     point: &Point<4>,
     head: Option<usize>,
     hooks: &mut Hooks<'a, B>,
-    mut step: impl FnMut(Tensor<B, 3>) -> Result<Change<B>> + 'a,
+    mut step: impl FnMut(Tensor<B, 3>, &Site) -> Result<Change<B>> + 'a,
 ) {
-    let edit = move |heads: Tensor<B, 4>| {
+    let edit = move |heads: Tensor<B, 4>, site: &Site| {
         let shape = heads.dims();
         let joined = join_heads(heads.clone());
-        Ok(match step(joined.clone())? {
+        Ok(match step(joined.clone(), site)? {
             Change::Keep => heads,
             Change::Add(change) => {
                 check_same_form(&joined, &change)?;
@@ -475,8 +530,8 @@ fn register_heads<'a, B: Backend>(
         })
     };
     match head {
-        Some(head) => hooks.try_edit(point.head(head), edit),
-        None => hooks.try_edit(point.clone(), edit),
+        Some(head) => hooks.try_edit_at(point.head(head), edit),
+        None => hooks.try_edit_at(point.clone(), edit),
     }
 }
 

@@ -495,6 +495,11 @@ impl<'a, B: Backend> CrossLayerPass<'a, B> {
         })
     }
 
+    /// Changes the tokens in scope, for the next pass that begins at layer zero.
+    pub(super) fn set_mask(&mut self, mask: Option<TokenMask<B>>) {
+        self.mask = mask;
+    }
+
     /// Encodes the input activation of `layer` and adds its contributions to later sums.
     ///
     /// # Errors

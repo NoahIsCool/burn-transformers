@@ -157,6 +157,50 @@ attached.edit(&mut hooks, &[edit])?; // changes the MLP outputs of layers 3 and 
 let changed = model.forward_with_hooks(input, &ForwardOptions::default(), &mut hooks)?;
 ```
 
+## While the model generates
+
+The same actions work in `generate_causal_with_hooks`
+([rules](EXPERIMENTS.md#steer-and-read-generated-text)). Each model call holds
+a part of the text only, but features depend on one token alone, so the result
+is that of one pass over the complete text:
+
+<!-- doctest-context generation
+use burn::tensor::backend::Backend;
+use transformers::{
+    CausalGenerationRequest, Result, TokenMask, architecture::HookedCausalLanguageModel,
+    dictionary::{AttachedDictionary, load::LoadedDictionary},
+    generation::generate_causal_with_hooks, intervention::Hooks,
+};
+
+fn fragment<B: Backend, M: HookedCausalLanguageModel<B>>(
+    model: &M,
+    request: CausalGenerationRequest<B>,
+    beginning_of_text: i64,
+    attached: AttachedDictionary<'_, B, LoadedDictionary<B>>,
+) -> Result<()> {
+    __FRAGMENT__
+    Ok(())
+}
+-->
+<!-- doctest generation -->
+```rust
+// Every token but the one that begins the text; padding often has the same ID.
+let mask = TokenMask::new(request.prompt.token_ids.clone().not_equal_elem(beginning_of_text));
+let attached = attached.with_prompt_mask(mask);
+
+let mut hooks = Hooks::new();
+attached.steer(&mut hooks, 4_021, 60.0)?;
+let captured = attached.capture(&mut hooks);
+let output = generate_causal_with_hooks(model, request, &mut hooks)?;
+let features = captured.features(&hooks)?; // [batch, columns processed, features]
+```
+
+`with_prompt_mask` covers the columns of the prompt, padding included; all
+generated tokens are in scope. The mask of `with_mask` belongs to one model
+call and is refused by the next. In a batch, a row that has ended reads zero
+from there on: give `captured.with_mask` a mask of the complete text to leave
+those columns out.
+
 ## Padding and the first token
 
 `attached.with_mask(mask)` limits a dictionary to the tokens that a

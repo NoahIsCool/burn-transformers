@@ -244,7 +244,7 @@ fn heads_are_read_and_added_to_in_place() {
         let added = matrix(16, 2, 2 * covered.len());
         let change = tensor(&added.concat(), [1, 2, 2 * covered.len()], DType::F32);
         let mut hooks = Hooks::new();
-        site.try_change(&mut hooks, move |_| Ok(Change::Add(change.clone())))
+        site.try_change(&mut hooks, move |_, _| Ok(Change::Add(change.clone())))
             .unwrap();
         let written = values(emit_heads(&mut hooks, heads).unwrap());
         for (index, (written, source)) in written.into_iter().zip(source).enumerate() {

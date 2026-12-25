@@ -30,15 +30,28 @@
 //! would otherwise be encoded, counted, and rewritten, and for tokens on which
 //! a dictionary was not trained, often the first one.
 //!
+//! # Generation
+//!
+//! The same actions work in
+//! [`generate_causal_with_hooks`](crate::generation::generate_causal_with_hooks),
+//! where every model call holds only a part of the text: features depend on
+//! one token alone, so the result is that of one pass over the complete text.
+//! Limit such an attachment with `with_prompt_mask`: a mask made for one model
+//! call does not fit the others.
+//!
+//! Rows end at different lengths. From there on a row reads zero, which a
+//! dictionary would encode like any activation; exclude those columns with
+//! `with_mask` on the capture.
+//!
 //! # Several dictionaries
 //!
 //! Actions run in registration order at each point. Dictionaries at different
 //! layers can share one collection, and a capture registered after an edit of
 //! the same activation sees the edited values.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, ops::Range, rc::Rc};
 
-use burn::tensor::{Tensor, backend::Backend};
+use burn::tensor::{Int, Tensor, backend::Backend};
 
 use crate::{Error, Result, TokenMask, intervention::Hooks};
 
@@ -189,6 +202,82 @@ impl<B: Backend> ActivationDictionary<B> for Transcoder<B> {
     }
 }
 
+// Tokens in scope.
+
+/// Tokens that an attached dictionary reads and changes.
+#[derive(Clone, Debug)]
+enum TokenScope<B: Backend> {
+    /// Every token.
+    All,
+    /// Those that a mask of the model call's own columns includes.
+    Call(
+        /// `[batch, token]`, `true` in scope.
+        TokenMask<B>,
+    ),
+    /// Those that a mask of the text's first columns includes, and every later one.
+    Prompt(
+        /// `[batch, prompt column]`, `true` in scope.
+        TokenMask<B>,
+    ),
+}
+
+impl<B: Backend> TokenScope<B> {
+    /// Mask of the tokens in `columns` of the text, or `None` if all are in scope.
+    fn mask(&self, columns: &Range<usize>) -> Option<TokenMask<B>> {
+        let mask = match self {
+            Self::All => return None,
+            Self::Call(mask) => return Some(mask.clone()),
+            Self::Prompt(mask) => mask.as_tensor(),
+        };
+        let [batch, prompt] = mask.dims();
+        let (held, later) = split_columns(columns, prompt);
+        if held.is_empty() {
+            return None;
+        }
+        let held = mask.clone().slice([0..batch, held]);
+        if later == 0 {
+            return Some(TokenMask::new(held));
+        }
+        let later = Tensor::<B, 2, Int>::zeros([batch, later], &mask.device()).equal_elem(0);
+        Some(TokenMask::new(Tensor::cat(vec![held, later], 1)))
+    }
+
+    /// Retains `site` for [`Self::of_text`].
+    fn capture(&self, site: &ActivationSite, hooks: &mut Hooks<'_, B>) -> SiteCapture {
+        match self {
+            // The mask counts from the first column of the text.
+            Self::Prompt(_) => site.capture_from_start(hooks),
+            Self::All | Self::Call(_) => site.capture(hooks),
+        }
+    }
+
+    /// Mask of a complete captured text, `[batch, token, channel]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a shape error for a text that ends before the mask of its prompt.
+    fn of_text(&self, activation: &Tensor<B, 3>) -> Result<Option<TokenMask<B>>> {
+        let [batch, tokens, _] = activation.dims();
+        if let Self::Prompt(mask) = self
+            && mask.as_tensor().dims()[1] > tokens
+        {
+            return Err(Error::shape(
+                "dictionary.token_mask",
+                format!("[{batch}, at most {tokens}]"),
+                format!("{:?}", mask.as_tensor().dims()),
+            ));
+        }
+        Ok(self.mask(&(0..tokens)))
+    }
+}
+
+/// Splits columns of a text into those of its prompt and the number of later ones.
+fn split_columns(columns: &Range<usize>, prompt: usize) -> (Range<usize>, usize) {
+    let held = columns.start.min(prompt)..columns.end.min(prompt);
+    let later = columns.len() - held.len();
+    (held, later)
+}
+
 // One dictionary in a model.
 
 /// A dictionary together with the activations it reads and writes.
@@ -228,8 +317,8 @@ pub struct AttachedDictionary<'d, B: Backend, D: ?Sized> {
     source: ActivationSite,
     /// Activation that is reconstructed or predicted, if it is another one.
     target: Option<ActivationSite>,
-    /// Tokens in scope; all without a mask.
-    mask: Option<TokenMask<B>>,
+    /// Tokens in scope.
+    scope: TokenScope<B>,
 }
 
 impl<B: Backend, D: ?Sized> Clone for AttachedDictionary<'_, B, D> {
@@ -239,7 +328,7 @@ impl<B: Backend, D: ?Sized> Clone for AttachedDictionary<'_, B, D> {
             dictionary: self.dictionary,
             source: self.source.clone(),
             target: self.target.clone(),
-            mask: self.mask.clone(),
+            scope: self.scope.clone(),
         }
     }
 }
@@ -251,7 +340,7 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
             dictionary,
             source: site.into(),
             target: None,
-            mask: None,
+            scope: TokenScope::All,
         }
     }
 
@@ -270,9 +359,49 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
     /// Limits the dictionary to the tokens that `mask` includes, `[batch, token]`.
     ///
     /// A mask belongs to one batch; attach the dictionary again for the next.
+    /// It covers the tokens of one model call. A generation makes many, with
+    /// other tokens; use [`Self::with_prompt_mask`] there.
     #[must_use]
     pub fn with_mask(mut self, mask: TokenMask<B>) -> Self {
-        self.mask = Some(mask);
+        self.scope = TokenScope::Call(mask);
+        self
+    }
+
+    /// Limits the dictionary to the prompt tokens that `mask` includes, and all generated ones.
+    ///
+    /// `mask` is `[batch, prompt column]`, padding included, like the mask of
+    /// the generation request. If it excludes the whole prompt, the dictionary
+    /// acts on the generated tokens only.
+    ///
+    /// ```
+    /// use burn::tensor::backend::Backend;
+    /// use transformers::{
+    ///     CausalGenerationOutput, CausalGenerationRequest, Result, TokenMask,
+    ///     architecture::HookedCausalLanguageModel,
+    ///     dictionary::{AttachedDictionary, SparseAutoencoder},
+    ///     generation::generate_causal_with_hooks,
+    ///     intervention::{Hooks, Layer},
+    /// };
+    ///
+    /// /// Generates while one feature is steered in every token but the one that begins the text.
+    /// fn steered<B: Backend, M: HookedCausalLanguageModel<B>>(
+    ///     model: &M,
+    ///     request: CausalGenerationRequest<B>,
+    ///     beginning: i64,
+    ///     dictionary: &SparseAutoencoder<B>,
+    ///     feature: usize,
+    /// ) -> Result<CausalGenerationOutput> {
+    ///     let mask = request.prompt.token_ids.clone().not_equal_elem(beginning);
+    ///     let attached = AttachedDictionary::new(dictionary, Layer::decoder(8).residual_post())
+    ///         .with_prompt_mask(TokenMask::new(mask));
+    ///     let mut hooks = Hooks::new();
+    ///     attached.steer(&mut hooks, feature, 8.0)?;
+    ///     generate_causal_with_hooks(model, request, &mut hooks)
+    /// }
+    /// ```
+    #[must_use]
+    pub fn with_prompt_mask(mut self, mask: TokenMask<B>) -> Self {
+        self.scope = TokenScope::Prompt(mask);
         self
     }
 
@@ -296,8 +425,11 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
     /// Retains the source and target activations of the next run.
     pub fn capture(&self, hooks: &mut Hooks<'_, B>) -> DictionaryCapture<'d, B, D> {
         DictionaryCapture {
-            source: self.source.capture(hooks),
-            target: self.target.as_ref().map(|target| target.capture(hooks)),
+            source: self.scope.capture(&self.source, hooks),
+            target: self
+                .target
+                .as_ref()
+                .map(|target| self.scope.capture(target, hooks)),
             attached: self.clone(),
         }
     }
@@ -317,13 +449,13 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
         'd: 'h,
     {
         ResolvedEdits::new(edits, self.dictionary.features())?;
-        let (dictionary, edits, mask) = (self.dictionary, edits.to_vec(), self.mask.clone());
-        self.connect(hooks, move |input, target| {
-            let input = zero_excluded_tokens(input, mask.as_ref())?;
+        let (dictionary, edits) = (self.dictionary, edits.to_vec());
+        self.connect(hooks, move |input, target, mask| {
+            let input = zero_excluded_tokens(input, mask)?;
             let output = dictionary
                 .predict_edited(input, &edits)?
                 .cast(target.dtype());
-            keep_excluded_tokens(target, output, mask.as_ref()).map(Change::Replace)
+            keep_excluded_tokens(target, output, mask).map(Change::Replace)
         })
     }
 
@@ -337,11 +469,11 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
         'd: 'h,
     {
         ResolvedEdits::new(edits, self.dictionary.features())?;
-        let (dictionary, edits, mask) = (self.dictionary, edits.to_vec(), self.mask.clone());
-        self.connect(hooks, move |input, target| {
-            let input = zero_excluded_tokens(input, mask.as_ref())?;
+        let (dictionary, edits) = (self.dictionary, edits.to_vec());
+        self.connect(hooks, move |input, target, mask| {
+            let input = zero_excluded_tokens(input, mask)?;
             let effect = dictionary.edit_effect(input, &edits)?.cast(target.dtype());
-            zero_excluded_tokens(effect, mask.as_ref()).map(Change::Add)
+            zero_excluded_tokens(effect, mask).map(Change::Add)
         })
     }
 
@@ -375,7 +507,7 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
     ///
     /// Returns a configuration error for a read-only target.
     pub fn zero(&self, hooks: &mut Hooks<'_, B>) -> Result<()> {
-        zero_site(self.target(), self.mask.clone(), hooks)
+        zero_site(self.target(), self.scope.clone(), hooks)
     }
 
     /// Runs a model three times and returns its loss with the target activation
@@ -401,15 +533,19 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
 
     /// Registers a change of the target that depends on the source.
     ///
-    /// `change` receives both activations. Nothing is registered on failure.
+    /// `change` receives both activations and the mask of their tokens.
+    /// Nothing is registered on failure.
     fn connect<'h>(
         &self,
         hooks: &mut Hooks<'h, B>,
-        mut change: impl FnMut(Tensor<B, 3>, Tensor<B, 3>) -> Result<Change<B>> + 'h,
+        mut change: impl FnMut(Tensor<B, 3>, Tensor<B, 3>, Option<&TokenMask<B>>) -> Result<Change<B>>
+        + 'h,
     ) -> Result<()> {
+        let scope = self.scope.clone();
         let Some(target) = &self.target else {
-            return self.source.try_change(hooks, move |activation| {
-                change(activation.clone(), activation)
+            return self.source.try_change(hooks, move |activation, site| {
+                let mask = scope.mask(&site.columns);
+                change(activation.clone(), activation, mask.as_ref())
             });
         };
         target.require_writable()?;
@@ -420,14 +556,14 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
             *sink.borrow_mut() = Some(input);
             Ok(())
         });
-        target.try_change(hooks, move |activation| {
+        target.try_change(hooks, move |activation, site| {
             let input = held.borrow_mut().take().ok_or_else(|| {
                 Error::configuration(
                     "dictionary.site",
                     "the model computed the target activation before the source activation",
                 )
             })?;
-            change(input, activation)
+            change(input, activation, scope.mask(&site.columns).as_ref())
         })
     }
 }
@@ -435,12 +571,12 @@ impl<'d, B: Backend, D: ActivationDictionary<B> + ?Sized> AttachedDictionary<'d,
 /// Sets an activation to zero on the tokens in scope.
 fn zero_site<B: Backend>(
     site: &ActivationSite,
-    mask: Option<TokenMask<B>>,
+    scope: TokenScope<B>,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<()> {
-    site.try_edit(hooks, move |activation| {
+    site.try_edit_at(hooks, move |activation, site| {
         let zeros = activation.zeros_like();
-        keep_excluded_tokens(activation, zeros, mask.as_ref())
+        keep_excluded_tokens(activation, zeros, scope.mask(&site.columns).as_ref())
     })
 }
 
@@ -473,6 +609,17 @@ pub struct DictionaryCapture<'d, B: Backend, D: ?Sized> {
 }
 
 impl<B: Backend, D: ActivationDictionary<B> + ?Sized> DictionaryCapture<'_, B, D> {
+    /// Reads the tokens that `mask` includes instead, `[batch, column]` of the captured text.
+    ///
+    /// Use it after a generation whose rows ended at different lengths. A row
+    /// with `n` generated tokens holds `n − 1` columns after its prompt,
+    /// because the model never reads the last one; the rest are zeros.
+    #[must_use]
+    pub fn with_mask(mut self, mask: TokenMask<B>) -> Self {
+        self.attached.scope = TokenScope::Call(mask);
+        self
+    }
+
     /// The activation that is encoded, detached, `[batch, token, input channel]`.
     ///
     /// # Errors
@@ -498,9 +645,9 @@ impl<B: Backend, D: ActivationDictionary<B> + ?Sized> DictionaryCapture<'_, B, D
     ///
     /// As [`Self::input`], and for an activation the dictionary cannot read.
     pub fn features(&self, hooks: &Hooks<'_, B>) -> Result<SparseFeatures> {
-        self.attached
-            .dictionary
-            .encode_sparse(self.input(hooks)?, self.attached.mask.as_ref())
+        let input = self.input(hooks)?;
+        let mask = self.attached.scope.of_text(&input)?;
+        self.attached.dictionary.encode_sparse(input, mask.as_ref())
     }
 
     /// Adds how well the dictionary reproduces the target to `statistics`.
@@ -513,10 +660,11 @@ impl<B: Backend, D: ActivationDictionary<B> + ?Sized> DictionaryCapture<'_, B, D
         hooks: &Hooks<'_, B>,
         statistics: &mut ReconstructionStatistics,
     ) -> Result<()> {
-        let mask = self.attached.mask.as_ref();
-        let input = zero_excluded_tokens(self.input(hooks)?, mask)?;
+        let input = self.input(hooks)?;
+        let mask = self.attached.scope.of_text(&input)?;
+        let input = zero_excluded_tokens(input, mask.as_ref())?;
         let output = self.attached.dictionary.predict_edited(input, &[])?;
-        record_output(self.target(hooks)?, output, mask, statistics)
+        record_output(self.target(hooks)?, output, mask.as_ref(), statistics)
     }
 }
 
@@ -552,8 +700,8 @@ pub struct AttachedCrossLayerTranscoder<'d, B: Backend> {
     transcoder: &'d CrossLayerTranscoder<B>,
     /// Source and target of every layer.
     sites: Vec<(ActivationSite, ActivationSite)>,
-    /// Tokens in scope; all without a mask.
-    mask: Option<TokenMask<B>>,
+    /// Tokens in scope.
+    scope: TokenScope<B>,
 }
 
 impl<'d, B: Backend> AttachedCrossLayerTranscoder<'d, B> {
@@ -579,14 +727,25 @@ impl<'d, B: Backend> AttachedCrossLayerTranscoder<'d, B> {
         Ok(Self {
             transcoder,
             sites,
-            mask: None,
+            scope: TokenScope::All,
         })
     }
 
     /// Limits the transcoder to the tokens that `mask` includes, `[batch, token]`.
+    ///
+    /// As [`AttachedDictionary::with_mask`], for one model call.
     #[must_use]
     pub fn with_mask(mut self, mask: TokenMask<B>) -> Self {
-        self.mask = Some(mask);
+        self.scope = TokenScope::Call(mask);
+        self
+    }
+
+    /// Limits the transcoder to the prompt tokens that `mask` includes, and all generated ones.
+    ///
+    /// As [`AttachedDictionary::with_prompt_mask`].
+    #[must_use]
+    pub fn with_prompt_mask(mut self, mask: TokenMask<B>) -> Self {
+        self.scope = TokenScope::Prompt(mask);
         self
     }
 
@@ -602,7 +761,10 @@ impl<'d, B: Backend> AttachedCrossLayerTranscoder<'d, B> {
             captures: self
                 .sites
                 .iter()
-                .map(|(source, target)| (source.capture(hooks), target.capture(hooks)))
+                .map(|(source, target)| {
+                    let source = self.scope.capture(source, hooks);
+                    (source, self.scope.capture(target, hooks))
+                })
                 .collect(),
             attached: self.clone(),
         }
@@ -622,13 +784,12 @@ impl<'d, B: Backend> AttachedCrossLayerTranscoder<'d, B> {
     where
         'd: 'h,
     {
-        let mask = self.mask.clone();
         self.connect(
             hooks,
-            CrossLayerPass::new(self.transcoder, edits, self.mask.as_ref())?,
-            move |pass, layer, target| {
+            CrossLayerPass::new(self.transcoder, edits, None)?,
+            |pass, layer, target, mask| {
                 let output = pass.prediction(layer)?.cast(target.dtype());
-                keep_excluded_tokens(target, output, mask.as_ref()).map(Change::Replace)
+                keep_excluded_tokens(target, output, mask).map(Change::Replace)
             },
         )
     }
@@ -648,8 +809,8 @@ impl<'d, B: Backend> AttachedCrossLayerTranscoder<'d, B> {
     {
         self.connect(
             hooks,
-            CrossLayerPass::edit_effects(self.transcoder, edits, self.mask.as_ref())?,
-            |pass, layer, target| {
+            CrossLayerPass::edit_effects(self.transcoder, edits, None)?,
+            |pass, layer, target, _| {
                 Ok(match pass.effect(layer)? {
                     Some(effect) => Change::Add(effect.cast(target.dtype())),
                     None => Change::Keep,
@@ -667,7 +828,7 @@ impl<'d, B: Backend> AttachedCrossLayerTranscoder<'d, B> {
         self.require_writable()?;
         self.sites
             .iter()
-            .try_for_each(|(_, target)| zero_site(target, self.mask.clone(), hooks))
+            .try_for_each(|(_, target)| zero_site(target, self.scope.clone(), hooks))
     }
 
     /// Loss with all targets intact, replaced by their predictions, and set to zero.
@@ -696,11 +857,20 @@ impl<'d, B: Backend> AttachedCrossLayerTranscoder<'d, B> {
     }
 
     /// Feeds every source to `pass` and lets `change` decide about every target.
+    ///
+    /// `change` receives the pass, the layer, the target activation, and the
+    /// mask of its tokens.
     fn connect<'h>(
         &self,
         hooks: &mut Hooks<'h, B>,
         pass: CrossLayerPass<'d, B>,
-        change: impl Fn(&mut CrossLayerPass<'d, B>, usize, Tensor<B, 3>) -> Result<Change<B>> + 'h,
+        change: impl Fn(
+            &mut CrossLayerPass<'d, B>,
+            usize,
+            Tensor<B, 3>,
+            Option<&TokenMask<B>>,
+        ) -> Result<Change<B>>
+        + 'h,
     ) -> Result<()>
     where
         'd: 'h,
@@ -709,11 +879,20 @@ impl<'d, B: Backend> AttachedCrossLayerTranscoder<'d, B> {
         // Reading layer zero restarts the pass, so every run begins afresh.
         let (pass, change) = (Rc::new(RefCell::new(pass)), Rc::new(change));
         for (layer, (source, target)) in self.sites.iter().enumerate() {
-            let reader = Rc::clone(&pass);
-            source.try_read(hooks, move |input| reader.borrow_mut().read(layer, input));
+            let (reader, scope) = (Rc::clone(&pass), self.scope.clone());
+            source.try_read_at(hooks, move |input, site| {
+                let mut pass = reader.borrow_mut();
+                if layer == 0 {
+                    // Another model call may hold other tokens of the text.
+                    pass.set_mask(scope.mask(&site.columns));
+                }
+                pass.read(layer, input)
+            });
             let (writer, change) = (Rc::clone(&pass), Rc::clone(&change));
-            target.try_change(hooks, move |activation| {
-                change(&mut writer.borrow_mut(), layer, activation)
+            let scope = self.scope.clone();
+            target.try_change(hooks, move |activation, site| {
+                let mask = scope.mask(&site.columns);
+                change(&mut writer.borrow_mut(), layer, activation, mask.as_ref())
             })?;
         }
         Ok(())
@@ -730,6 +909,15 @@ pub struct CrossLayerCapture<'d, B: Backend> {
 }
 
 impl<B: Backend> CrossLayerCapture<'_, B> {
+    /// Reads the tokens that `mask` includes instead, `[batch, column]` of the captured text.
+    ///
+    /// As [`DictionaryCapture::with_mask`].
+    #[must_use]
+    pub fn with_mask(mut self, mask: TokenMask<B>) -> Self {
+        self.attached.scope = TokenScope::Call(mask);
+        self
+    }
+
     /// Active features that each layer reads, in layer order.
     ///
     /// # Errors
@@ -741,11 +929,11 @@ impl<B: Backend> CrossLayerCapture<'_, B> {
             .iter()
             .enumerate()
             .map(|(layer, (source, _))| {
-                self.attached.transcoder.encode_sparse(
-                    layer,
-                    source.get(hooks)?,
-                    self.attached.mask.as_ref(),
-                )
+                let input = source.get(hooks)?;
+                let mask = self.attached.scope.of_text(&input)?;
+                self.attached
+                    .transcoder
+                    .encode_sparse(layer, input, mask.as_ref())
             })
             .collect()
     }
@@ -759,18 +947,22 @@ impl<B: Backend> CrossLayerCapture<'_, B> {
     ///
     /// As [`Self::features`].
     pub fn statistics(&self, hooks: &Hooks<'_, B>) -> Result<Vec<ReconstructionStatistics>> {
-        let mask = self.attached.mask.as_ref();
-        let mut pass = CrossLayerPass::new(self.attached.transcoder, &[], mask)?;
+        let mut pass = CrossLayerPass::new(self.attached.transcoder, &[], None)?;
         self.captures
             .iter()
             .enumerate()
             .map(|(layer, (source, target))| {
-                pass.read(layer, source.get(hooks)?)?;
+                let input = source.get(hooks)?;
+                let mask = self.attached.scope.of_text(&input)?;
+                if layer == 0 {
+                    pass.set_mask(mask.clone());
+                }
+                pass.read(layer, input)?;
                 let mut statistics = ReconstructionStatistics::new();
                 record_output(
                     target.get(hooks)?,
                     pass.prediction(layer)?,
-                    mask,
+                    mask.as_ref(),
                     &mut statistics,
                 )?;
                 Ok(statistics)
@@ -782,3 +974,7 @@ impl<B: Backend> CrossLayerCapture<'_, B> {
 #[cfg(test)]
 #[path = "splice_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "splice_generation_tests.rs"]
+mod generation_tests;
