@@ -10,9 +10,10 @@ and what the import must recover, namely the SHA-256 of every original tensor.
 those of the original one and, where Transformers implements the architecture,
 with the logits stored here.
 
-Weights are multiples of 1/1024 below one, so storing them as F16 loses
-nothing. The exception are logarithms that the converter exponentiates; these
-tensors are listed with their values because the round trip rounds them.
+Weights are multiples of 1/32 below two, so storing them as F16 loses nothing
+and the files compress well. The exception are logarithms that the converter
+exponentiates; these tensors are listed with their values because the round trip
+rounds them.
 
 Only the converter's tokenizer hook is replaced: it needs the tokenizer files
 of a known model, while these models have a toy vocabulary of 48 tokens.
@@ -63,6 +64,9 @@ TOKENS = (*SPECIAL_TOKENS, *CHARACTERS, *(merge.replace(" ", "") for merge in ME
 
 #: Input of the reference logits: longer than every sliding window.
 TOKEN_IDS = (1, 22, 10, 7, 39, 41, 5, 30, 17, 44, 3, 12)
+
+#: Weights are multiples of the inverse of this number.
+WEIGHT_STEPS = 32
 
 #: Epsilon of DeepSeek's norms of latent queries and keys. Its code fixes this
 #: value whatever the configuration says, and every released configuration gives
@@ -579,7 +583,10 @@ def rounded(name: str) -> bool:
 
 
 def draw(case: Case, name: str, shape: tuple[int, ...], generator: Any, torch: Any) -> Any:
-    """Draw the weights of one tensor as multiples of 1/1024 below one or two."""
+    """Draw the weights of one tensor as multiples of a step, from above -1 to below 1.5.
+
+    None is a negative zero, whose sign is lost in a norm that is stored as ``1 + w``.
+    """
 
     if rounded(name):
         return torch.log(1.0 + 15.0 * torch.rand(shape, generator=generator))
@@ -588,7 +595,8 @@ def draw(case: Case, name: str, shape: tuple[int, ...], generator: Any, torch: A
         values = 0.1 * noise + (0.0 if zero_centered(case, name) else 1.0)
     else:
         values = 0.2 * noise
-    return (values * 1024.0).round().clamp(-1023, 1535).div(1024.0)
+    steps = (values * WEIGHT_STEPS).round() + 0.0
+    return steps.clamp(1 - WEIGHT_STEPS, 3 * WEIGHT_STEPS // 2 - 1).div(WEIGHT_STEPS)
 
 
 def restore_softmax_scale(model: Any) -> None:

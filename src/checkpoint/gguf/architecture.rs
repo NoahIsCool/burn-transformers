@@ -210,6 +210,8 @@ pub(super) enum ValueChange {
     ///
     /// `w` is recovered as the F32 difference, which is exact for `1 + w` of
     /// at least one half. Evaluating `1 + w` then gives the stored scale again.
+    /// What the converter's own sum rounded away stays lost: the last bits of a
+    /// small `w`, and the sign of a zero.
     SubtractOne,
     /// The converter stored `-exp(w)`.
     ///

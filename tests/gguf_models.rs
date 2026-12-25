@@ -7,7 +7,7 @@
 //! that the converter did:
 //!
 //! 1. It lists exactly the original tensors, with their shapes and values. The
-//!    weights are multiples of 1/1024 that F16 holds exactly. Only the
+//!    weights are multiples of 1/32, which F16 holds exactly. Only the
 //!    logarithms that the converter exponentiates come back rounded.
 //! 2. The imported model computes the same logits as the original checkpoint
 //!    under its original configuration. All settings that change a logit are
