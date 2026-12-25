@@ -2913,6 +2913,7 @@ fn tokenizers_beyond_the_model_vocabulary_fail_the_bundle() {
 fn checkpoints_load_with_a_special_token_that_has_no_row() {
     use tokenizers::{AddedToken, Tokenizer, models::wordlevel::WordLevel};
 
+    /// Embedding rows of the tiny checkpoint, and words of its tokenizer.
     const ROWS: u32 = 96;
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_goldens/llama3");
     let root = tempfile::tempdir().expect("temporary model root");
