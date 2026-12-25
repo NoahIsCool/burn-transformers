@@ -120,15 +120,16 @@ you set `load_tokenizer: false`.
 If a text causes this, it contains a special token that the model cannot read, such as
 `<image_soft_token>` in the text-only Gemma 3 270M. Take the token out of the text.
 
-If loading causes it, `tokenizer.json` belongs to another model, or it got new tokens
-and the model was not resized for them:
+If loading causes it, or a token that is not in your text, `tokenizer.json` belongs to
+another model, or it got new tokens and the model was not resized for them:
 
 - **A new token for padding:** set `"pad_token"` in `tokenizer_config.json` to a token
   that the model has, such as the value of `"eos_token"`. If an error then names
   `pad_token_id`, give that entry of `config.json` or `generation_config.json` the ID of
   the same token.
 - **Any other new token:** set `load_tokenizer: false`, open the tokenizer with
-  `LocalTokenizer::from_directory`, and keep the token out of your inputs.
+  `LocalTokenizer::from_directory`, and keep the token out of your inputs. Chat
+  templates can write it too.
 
 **"is not rectangular"** or **"no pad token is declared"**
 

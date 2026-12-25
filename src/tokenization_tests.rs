@@ -13,6 +13,7 @@ use tempfile::TempDir;
 use tokenizers::{
     AddedToken, PaddingParams, PaddingStrategy, Tokenizer, TruncationParams,
     models::{bpe::BPE, wordlevel::WordLevel},
+    normalizers::Replace,
     pre_tokenizers::{byte_level::ByteLevel, whitespace::Whitespace},
     processors::template::TemplateProcessing,
 };
@@ -207,6 +208,49 @@ fn a_refused_text_names_a_token_that_only_the_post_processor_knows() {
     assert!(error.contains("token `<start>` with ID 9"), "{error}");
 }
 
+/// The refusal names the token without the spaces that it takes from the text.
+#[test]
+fn a_refused_text_names_the_token_without_its_spaces() {
+    let directory = fixture_with(base_config(), |tokenizer| {
+        let token = AddedToken::from("<image>", true).lstrip(true).rstrip(true);
+        tokenizer.add_special_tokens(&[token]);
+    });
+    let tokenizer = LocalTokenizer::from_directory(directory.path())
+        .and_then(|tokenizer| tokenizer.for_model_vocabulary(6))
+        .unwrap();
+    let error = tokenizer
+        .encode("hello \n <image> \t world", &content_only(None))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("token `<image>` with ID 6"), "{error}");
+}
+
+/// A template that lists more IDs than names is refused by an error too.
+#[test]
+fn a_refused_text_may_contain_a_token_without_a_name() {
+    let directory = fixture(base_config());
+    write_post_processor(
+        &directory,
+        serde_json::json!({
+            "type": "TemplateProcessing",
+            "single": [
+                {"Sequence": {"id": "A", "type_id": 0}},
+                {"SpecialToken": {"id": "<eos>", "type_id": 0}}
+            ],
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}],
+            "special_tokens": {"<eos>": {"id": "<eos>", "ids": [3, 9], "tokens": ["<eos>"]}}
+        }),
+    );
+    let tokenizer = LocalTokenizer::from_directory(directory.path())
+        .and_then(|tokenizer| tokenizer.for_model_vocabulary(6))
+        .unwrap();
+    let error = tokenizer
+        .encode("hello", &EncodeOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("with ID 9, outside"), "{error}");
+}
+
 /// A message in a chat cannot smuggle the token past the check either.
 #[cfg(feature = "chat-templates")]
 #[test]
@@ -303,6 +347,67 @@ fn a_tokenizer_that_fits_is_not_examined_further() {
             .build()
             .expect("post-processor");
         tokenizer.with_post_processor(Some(template));
+    });
+    assert_eq!(bind(&directory, 6), Ok(()));
+}
+
+/// Replaces the post-processor in the `tokenizer.json` of `directory` by raw JSON.
+fn write_post_processor(directory: &TempDir, post_processor: Value) {
+    let path = directory.path().join("tokenizer.json");
+    let mut json: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    json["post_processor"] = post_processor;
+    fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+}
+
+/// A tokenizer that does not fit is refused by an error if its template makes the dependency panic.
+#[test]
+fn a_malformed_template_is_refused_without_a_panic() {
+    let directory = fixture_with(base_config(), |tokenizer| {
+        tokenizer.add_special_tokens(&[AddedToken::from("<image>", true)]);
+    });
+    assert_eq!(bind(&directory, 6), Ok(()));
+    let content = serde_json::json!({"Sequence": {"id": "A", "type_id": 0}});
+    // The table of the template lacks the token that it names.
+    let unknown = serde_json::json!({"SpecialToken": {"id": "<bos>", "type_id": 0}});
+    // A single text has no second sequence.
+    let second = serde_json::json!({"Sequence": {"id": "B", "type_id": 0}});
+    for piece in [unknown, second] {
+        write_post_processor(
+            &directory,
+            serde_json::json!({
+                "type": "TemplateProcessing",
+                "single": [piece, content],
+                "pair": [content],
+                "special_tokens": {}
+            }),
+        );
+        let error = bind(&directory, 6).unwrap_err();
+        assert!(error.contains("template is malformed"), "{error}");
+        assert_eq!(bind(&directory, 7), Ok(()));
+    }
+}
+
+/// A special token that the normalizer writes into ordinary text needs a row.
+#[test]
+fn a_special_token_that_a_normalizer_can_write_needs_a_row() {
+    for (normalized, fits) in [(true, false), (false, true)] {
+        let directory = fixture_with(base_config(), |tokenizer| {
+            let replace = Replace::new("\n", "<line>").expect("normalizer");
+            tokenizer.with_normalizer(Some(replace));
+            let token = AddedToken::from("<line>", true).normalized(normalized);
+            tokenizer.add_special_tokens(&[token]);
+        });
+        assert_eq!(
+            bind(&directory, 6).is_ok(),
+            fits,
+            "normalized: {normalized}"
+        );
+        assert_eq!(bind(&directory, 7), Ok(()));
+    }
+    // Without a normalizer, only a text that spells the token out contains it.
+    let directory = fixture_with(base_config(), |tokenizer| {
+        let token = AddedToken::from("<line>", true).normalized(true);
+        tokenizer.add_special_tokens(&[token]);
     });
     assert_eq!(bind(&directory, 6), Ok(()));
 }

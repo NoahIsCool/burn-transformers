@@ -113,6 +113,7 @@
 use std::{
     collections::BTreeMap,
     fmt, fs,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
 };
 
@@ -122,7 +123,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Map;
 use serde_json::Value;
 use tokenizers::{
-    DecodeStream, Encoding, Model, PostProcessor, Tokenizer, TruncationDirection,
+    AddedToken, DecodeStream, Encoding, Model, PostProcessor, Tokenizer, TruncationDirection,
     decoders::DecoderWrapper, models::ModelWrapper, normalizers::NormalizerWrapper,
     pre_tokenizers::PreTokenizerWrapper, processors::PostProcessorWrapper,
 };
@@ -741,23 +742,26 @@ impl LocalTokenizer {
     /// narrower rule that some published checkpoints need. A special token may
     /// lie outside if only a text that spells it out contains it, and encoding
     /// such a text fails. Tokens that [`SpecialTokens::named`] lists still need
-    /// a row, and so do those that the tokenizer adds by itself.
+    /// a row, and so do tokens of the vocabulary that the tokenizer adds by
+    /// itself.
     pub fn validate_model_vocabulary(&self, model_vocabulary_size: usize) -> Result<()> {
         self.check_largest_id(model_vocabulary_size, |_| true)
     }
 
     /// Ties this tokenizer to a model with `model_vocabulary_size` embedding rows.
     ///
-    /// Nearly every tokenizer fits its model completely, and nothing else is
+    /// Nearly every vocabulary fits its model completely, and nothing else is
     /// asked of it. In any other, a token must index a row if an encoded text
     /// can contain it without spelling it out. These are the tokenizer model's
     /// own vocabulary with its unknown token, added tokens that are not
-    /// special, tokens that the post-processor adds, and special tokens with a
-    /// role ([`SpecialTokens::named`]). A tokenizer that breaks this rule
-    /// belongs to another model, or got new tokens for which the model was not
-    /// resized. The remaining special tokens may lie outside the table. From
-    /// here on [`Self::encode_batch`] checks every ID and refuses a text with
-    /// such a token, so no encoded ID can index outside the table.
+    /// special, special tokens that a normalizer may write or that the
+    /// post-processor adds, and special tokens with a role
+    /// ([`SpecialTokens::named`]). A tokenizer that breaks this rule belongs to
+    /// another model, or got new tokens for which the model was not resized.
+    /// The remaining special tokens may lie outside the table, and so may an ID
+    /// that the post-processor adds although the vocabulary lacks it. From here
+    /// on [`Self::encode_batch`] checks every ID and refuses a text with such a
+    /// token, so no encoded ID can index outside the table.
     pub(crate) fn for_model_vocabulary(mut self, model_vocabulary_size: usize) -> Result<Self> {
         if self
             .validate_model_vocabulary(model_vocabulary_size)
@@ -766,16 +770,23 @@ impl LocalTokenizer {
             let added = self.tokenizer.get_added_tokens_decoder();
             let model = self.tokenizer.get_model();
             // An empty text receives just what the post-processor adds to every text.
-            let template = self
-                .tokenizer
-                .post_process(Encoding::default(), None, true)
-                .map_err(|error| Error::Tokenizer(format!("failed to post-process: {error}")))?;
+            // The `tokenizers` crate panics on some malformed templates, such as one
+            // that names a token missing from its own table.
+            let template = catch_unwind(AssertUnwindSafe(|| {
+                self.tokenizer.post_process(Encoding::default(), None, true)
+            }))
+            .unwrap_or_else(|_| Err("its template is malformed".into()))
+            .map_err(|error| Error::Tokenizer(format!("failed to post-process: {error}")))?;
             let has_role = |id| {
                 let mut roles = self.metadata.special_tokens.named();
                 roles.any(|(_, token)| token.id == id)
             };
+            // A token matched after the normalizer can stem from ordinary text.
+            let normalizes = self.tokenizer.get_normalizer().is_some();
+            let is_spelled_out =
+                |token: &AddedToken| token.special && !(token.normalized && normalizes);
             self.check_largest_id(model_vocabulary_size, |id| {
-                !added.get(&id).is_some_and(|token| token.special)
+                !added.get(&id).is_some_and(is_spelled_out)
                     || model.id_to_token(id).is_some()
                     || template.get_ids().contains(&id)
                     || has_role(id)
@@ -931,8 +942,15 @@ impl LocalTokenizer {
         if let Some(rows) = self.model_vocabulary_size
             && let Some(position) = ids.iter().position(|&id| !id_fits_vocabulary(id, rows))
         {
-            // The post-processor may add tokens that the vocabulary does not know.
-            let (token, id) = (&encoding.get_tokens()[position], ids[position]);
+            let id = ids[position];
+            // The vocabulary has the token without the spaces that it may take from
+            // the text. Only the encoding names a token that the post-processor
+            // adds under an ID of its own, unless the template omits the name.
+            let token = self
+                .tokenizer
+                .id_to_token(id)
+                .or_else(|| encoding.get_tokens().get(position).cloned())
+                .unwrap_or_default();
             return Err(Error::Tokenizer(format!(
                 "batch row {index} contains the token `{token}` with ID {id}, outside model vocabulary size {rows}"
             )));
