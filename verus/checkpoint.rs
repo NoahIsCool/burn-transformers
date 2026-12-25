@@ -1,5 +1,5 @@
-//! Verus harness for the checkpoint loader's pure layout, naming, scheduling,
-//! and packing logic.
+//! Verus harness for the checkpoint loader's pure layout, naming, planning, conversion,
+//! packing, and staging logic.
 //!
 //! Verifies, in place, the specifications attached to these sources.
 //!
@@ -43,6 +43,9 @@
 //! - `extend_concatenation` adds a source's axis length to the running target
 //!   shape exactly when the source agrees on every other axis and the sum
 //!   fits, and leaves the shape unchanged on either error;
+//! - the blocks that the sources of a concatenation write hold every target element
+//!   exactly once (`lemma_concatenated_blocks_cover_once`): no two writes overlap and no
+//!   element is left unwritten;
 //! - `checked_host_product` and `dense_byte_len` compute host element and byte
 //!   counts or report the overflowing running product.
 //!
@@ -53,7 +56,9 @@
 //!   is a whole number of bytes); `is_float` and `is_castable_float` hold for
 //!   exactly the floating-point and the F16/BF16/F32/F64 formats; and
 //!   `converts_in_place_to` holds exactly for identity and the BF16 <-> F16
-//!   casts, so an in-place conversion never changes the scalar width.
+//!   casts, so an in-place conversion never changes the scalar width;
+//! - a dtype of at least one byte never leaves a partial last byte
+//!   (`lemma_whole_byte_scalars_fill_whole_bytes`).
 //!
 //! # Untrusted names (`src/checkpoint/lexical.rs`)
 //!
@@ -76,11 +81,32 @@
 //!   writes two lowercase digits per byte, high nibble first, that decode back
 //!   to the byte (so the spelling is injective and every SHA-256 digest the
 //!   loader records passes `is_lowercase_sha256`);
+//! - `tensor_name_violation` names the first broken rule for the key of an artifact entry
+//!   (nonempty, not the artifact's reserved key, within the length limit) and returns
+//!   `None` exactly when none is broken;
+//! - `comes_before` is the byte order of `str`, which is strict and transitive
+//!   (`lemma_byte_order_is_strict`, `lemma_byte_order_is_transitive`);
 //! - the byte helpers behind these rules are exact: `contains`,
 //!   `is_ascii_letter` (`A..=Z` and `a..=z`), `is_lowercase_hex_digit`,
 //!   `lowercase_hex_digit` (the digit whose value is the nibble),
-//!   `only_digits`, `only_zeros`, and `equal_at` (an in-bounds range equal to
-//!   the expected bytes).
+//!   `only_digits`, `only_zeros`, `equals`, `starts_with`, and `equal_at` (an in-bounds
+//!   range equal to the expected bytes).
+//!
+//! # What a checkpoint offers
+//!
+//! - `src/checkpoint/namespace/sightings.rs`: `layout_of` reads every tensor name and
+//!   decides for one of the two language layouts exactly when some name belongs to it and
+//!   none to the other, and it tells a checkpoint with neither from one with both;
+//! - `src/checkpoint/budget/offer.rs`: `offered_sources` is the number of tensors plus
+//!   aliases, limited to `usize::MAX`, and the limit never changes whether a requirement
+//!   is met (`lemma_the_limit_never_changes_a_verdict`);
+//! - `src/checkpoint/hazard/range.rs`: `range_exceeds` holds exactly when both dtypes are
+//!   castable and the first one's largest finite value is strictly larger, which the proof
+//!   compares as exact integers `(2^(m+1) - 1) * 2^(bias - m)` (`lemma_ranges_are_ordered`);
+//!   `wider_dtypes` offers exactly the wider alternatives in their documented order; and
+//!   `first_match` finds a declared hazard exactly when a planned tensor takes its dtype,
+//!   with the first such declaration, its first tensor, and the exact number of tensors
+//!   (`first_and_count`).
 //!
 //! # Planning and execution
 //!
@@ -114,14 +140,40 @@
 //!   mapped shape is a rearrangement of the probe, recovering a bijection
 //!   `axes` with `output[k] == input[axes[k]]`; its helper `position` returns
 //!   the first index of a value, `None` exactly when the value does not occur;
-//! - `src/checkpoint/runtime/rounding.rs`: `round_shifted` returns the integer
-//!   nearest `significand / 2^shift` with ties to even (within half a unit, an
-//!   exact tie gives an even result), bounded by `2^(53 - shift)`
-//!   (`lemma_round_shifted_bounds`), for every shift the binary64-to-16-bit
-//!   narrowing uses.
+//! - `src/checkpoint/runtime/rounding.rs`: `round_f64_bits` narrows a binary64 pattern to
+//!   BF16 or F16 correctly in every case. It keeps the sign, maps infinity to infinity and
+//!   a NaN to the quiet NaN with the same top payload bits, and rounds every finite value
+//!   to the pattern of the nearest value, an exact tie to the even pattern, with overflow
+//!   to infinity as IEEE 754 defines it. At most one pattern qualifies
+//!   (`lemma_nearest_pattern_is_unique`), no other is closer
+//!   (`lemma_nearest_pattern_is_closest`), and a representable value is returned unchanged
+//!   (`lemma_representable_magnitude_is_exact`). Its rounding step `round_shifted` returns
+//!   the integer nearest to `significand / 2^shift` with ties to even;
+//! - `src/checkpoint/runtime/convert/pairs.rs`: `conversion` has a kernel exactly for equal
+//!   whole-byte dtypes, whose bits it keeps, and for two distinct castable floats, always
+//!   with the scalar widths of the two dtypes; `accepts_cast`, the rule of plan validation,
+//!   accepts nothing else but equal sub-byte dtypes, which Burn cannot store
+//!   (`lemma_validated_pairs_are_convertible`); an in-place conversion keeps the scalar
+//!   width (`lemma_in_place_keeps_the_width`); and `decodes_mxfp4` accepts exactly the
+//!   dtypes of an MXFP4 pair and a castable target;
+//! - `src/checkpoint/runtime/transform/checks.rs`: `is_transposed` holds exactly for
+//!   exchanged matrix dimensions; `check_concatenation` accepts exactly the sources that
+//!   share a dtype and all dimensions but the axis and whose axis lengths sum to the
+//!   target's, naming the first broken rule and source otherwise, so that the blocks of the
+//!   accepted sources hold every target element exactly once
+//!   (`lemma_accepted_sources_write_every_element_once`); `equivalence_pair` gives
+//!   the exact size of an alias and its owner within the memory bound; the read counters
+//!   and staging peaks (`counters_after_read`, `peak_after_staging`) are exact or name the
+//!   first overflow; and `first_invalid_bool` finds the first byte that is no `bool`.
 //!
 //! # Quantized storage
 //!
+//! - `src/checkpoint/quantization/config/grid.rs`: a `QuantizationGroupSize` is 32, 64, or
+//!   128 wherever it exists (a proved invariant of the type), which `group_size` accepts
+//!   exactly, and `MAX` is the largest of the three (`lemma_max_is_the_largest_size`);
+//!   `qmax`, `code_width`, and `packed_layout` agree, and no code of a grid is the reserved
+//!   one (`lemma_grid_avoids_the_reserved_code`); rows of whole groups fill whole `u32`
+//!   words (`lemma_whole_groups_fill_words`);
 //! - `src/checkpoint/quantization/packing.rs`: Q8/Q4 packed lengths
 //!   (`packed_len`: `n` and `ceil(n / 2)`, never above `n`), the
 //!   two's-complement nibble and byte encodings and their inverses
@@ -159,14 +211,55 @@
 //!   count, its payload, and the new staged total are within their limits,
 //!   naming the first breached limit otherwise; `first_limit_violation`
 //!   accepts session limits exactly when each lies in `[1, cap]` and otherwise
-//!   names the first zero or over-cap limit, every earlier one admissible.
+//!   names the first zero or over-cap limit, every earlier one admissible;
+//! - `src/checkpoint/quantization/burnpack/spool.rs`: a payload starts exactly at the
+//!   committed length of the staging file (`append_offset`) and passes the length check
+//!   exactly when the file grew by its length (`check_append`); the length after a commit,
+//!   or after truncating the file to the payload's start, is again the committed one
+//!   (`lemma_append_settles`), and the ranges of all committed payloads tile that length
+//!   (`lemma_commit_extends_tiling`), so no two share a byte (`lemma_ranges_are_disjoint`)
+//!   and every byte has one owner (`lemma_byte_has_an_owner`);
+//! - `src/checkpoint/quantization/burnpack/totals.rs`: after an admitted append,
+//!   `totals_after_append` returns the exact totals, which are within every limit; a
+//!   nonempty inventory passes the step-by-step check exactly when its number, largest
+//!   payload, and sums fit (`lemma_inventory_fits_by_sums`), and the order of the tensors
+//!   never matters (`lemma_inventory_order_is_irrelevant`); `entry_estimate` and
+//!   `shard_estimate` are exact sums or name the overflow, and `estimate_after_binding` is
+//!   the largest of its three values;
+//! - `src/checkpoint/quantization/burnpack/reads.rs`: `byte_vector_fault` accepts exactly a
+//!   U8 vector of the expected length whose data, once read, has that many bytes, and
+//!   `manifest_length` exactly a U8 vector within the limit; payload lengths, scale counts,
+//!   and owned bytes (`payload_length`, `scale_count`, `owned_bytes`) are exact; and one
+//!   read or one valid payload changes exactly its own counters of an audit
+//!   (`audit_after_read`, `audit_after_validation`), so that counting each complete read
+//!   first keeps valid payloads within reads (`lemma_valid_payloads_were_read`);
+//! - `src/checkpoint/quantization/burnpack/inventory.rs`: `key_fault` accepts exactly the
+//!   files that store every tensor of their manifest and nothing else but the manifest
+//!   itself (`lemma_accepted_names_agree`), and reports a missing tensor before an
+//!   unexpected one, in one pass over both sorted lists: `seek` finds a name exactly when
+//!   it is in the list, although it looks only from the previous name's position on;
+//! - `src/checkpoint/quantization/manifest/records.rs`: `metadata_fault` accepts exactly
+//!   the entries whose counts and layout are those of the shape, which `canonical_counts`
+//!   derives, and names the first field that differs; `block_fault` accepts exactly the
+//!   matrices whose rows end on groups and whose blocks are the recorded groups
+//!   (`lemma_aligned_blocks_are_the_recorded_groups`), and `group_aligned` its first two
+//!   rules; `format_fault` and `digest_fault` give every payload a digest exactly when the
+//!   checkpoint is bound (`lemma_digests_follow_provenance`);
+//! - `src/checkpoint/quantization/manifest/source.rs`: `source_float_dtype` accepts exactly
+//!   the castable dtypes and `source_tensor_dtype` is its inverse, distinct formats keep
+//!   distinct names (`lemma_names_are_distinct`), and `byte_width` is the stored width;
+//! - `src/checkpoint/quantization/load/overlay.rs`: `recorded_dtype_admitted` accepts a
+//!   content-bound entry exactly for the planned dtype and a legacy entry also for the
+//!   common dtype of its sources; `staged_payload` admits exactly the payloads within the
+//!   plan's memory bound; and the overlay's counters (`counters_after_read`,
+//!   `counters_after_install`) are exact or name the first overflow.
 //!
 //! See `verus/README.md` for the method, toolchain, and command. Tensor copies
 //! driven by these plans, file I/O, error mapping, the string-keyed planner
-//! bookkeeping around the ledger (name lookups and the consumed-source set),
-//! and the bit assembly of the floating-point rounding encoder (sign, exponent
-//! field, NaN payload; checked exhaustively at every 16-bit midpoint and
-//! against independent oracles) remain covered by tests rather than proofs.
+//! bookkeeping around the ledger (name lookups and the consumed-source set), and the
+//! link between the rounding encoder's integer model and the host's `f64` values
+//! (checked exhaustively at every 16-bit midpoint and against independent oracles)
+//! remain covered by tests rather than proofs.
 
 // Loop invariants are attributes on `while` expressions, which rustc accepts
 // only with this feature; it applies solely under Verus.
@@ -185,6 +278,15 @@ pub mod layout;
 #[path = "../src/checkpoint/lexical.rs"]
 pub mod lexical;
 
+#[path = "../src/checkpoint/namespace/sightings.rs"]
+pub mod sightings;
+
+#[path = "../src/checkpoint/budget/offer.rs"]
+pub mod offer;
+
+#[path = "../src/checkpoint/hazard/range.rs"]
+pub mod range;
+
 #[path = "../src/checkpoint/runtime/permutation.rs"]
 pub mod permutation;
 
@@ -193,6 +295,12 @@ pub mod schedule;
 
 #[path = "../src/checkpoint/runtime/rounding.rs"]
 pub mod rounding;
+
+#[path = "../src/checkpoint/runtime/convert/pairs.rs"]
+pub mod pairs;
+
+#[path = "../src/checkpoint/runtime/transform/checks.rs"]
+pub mod checks;
 
 #[path = "../src/checkpoint/mapping/aliases.rs"]
 pub mod aliases;
@@ -208,3 +316,44 @@ pub mod counts;
 
 #[path = "../src/checkpoint/quantization/staging.rs"]
 pub mod staging;
+
+#[path = "../src/checkpoint/quantization/burnpack/spool.rs"]
+pub mod spool;
+
+#[path = "../src/checkpoint/quantization/burnpack/totals.rs"]
+pub mod totals;
+
+#[path = "../src/checkpoint/quantization/burnpack/reads.rs"]
+pub mod reads;
+
+#[path = "../src/checkpoint/quantization/burnpack/inventory.rs"]
+pub mod inventory;
+
+#[path = "../src/checkpoint/quantization/config/grid.rs"]
+pub mod grid;
+
+#[path = "../src/checkpoint/quantization/manifest/records.rs"]
+pub mod records;
+
+#[path = "../src/checkpoint/quantization/manifest/source.rs"]
+pub mod source;
+
+#[path = "../src/checkpoint/quantization/load/overlay.rs"]
+pub mod overlay;
+
+/// The crate paths under which the included sources refer to each other.
+pub mod checkpoint {
+    pub use crate::{layout, lexical};
+    /// Names of `src/checkpoint/dtype.rs`.
+    pub mod dtype {
+        pub use crate::dtype_scalar::*;
+    }
+    /// Names of `src/checkpoint/quantization.rs`.
+    pub mod quantization {
+        pub use crate::{counts, packing, staging};
+        /// Names of `src/checkpoint/quantization/config.rs`.
+        pub mod config {
+            pub use crate::grid::*;
+        }
+    }
+}
