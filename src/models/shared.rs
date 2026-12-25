@@ -29,6 +29,10 @@
 //! * [`scaling`] rounds scalar multipliers (Gemma's `sqrt(d)` embedding
 //!   scale) to an activation dtype exactly as the references' scalar tensors
 //!   are rounded, and applies `c · tanh(z / c)` logit soft caps;
+//! * [`speculation`] holds the verified decisions of one speculative-decoding
+//!   cycle, shared by Qwen3.5 and Nemotron-H;
+//! * [`staging`] marks the layers whose attention a staged pass overrides
+//!   (verified);
 //! * [`load_audit`] holds the verified counter arithmetic that
 //!   [`LoadedModel`](crate::LoadedModel) audits use for every loaded family.
 //!

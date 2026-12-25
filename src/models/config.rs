@@ -864,10 +864,11 @@ pub const MAX_CHECKPOINT_TENSORS: usize = 10_000_000;
 /// Measured for every family by the configuration tests
 /// (`every_dense_contract_fits_the_artifact_limit_at_the_layer_bound`):
 /// Llama-family layouts list 9 tensors per layer (16 with every projection
-/// bias), Gemma 11 to 13, GPT-NeoX and Muse 12, GPT-2 16, gpt-oss 17, T5 23
-/// (one encoder and one decoder layer), and Qwen3.5 up to 25 (one decoder
-/// and one multi-token-prediction layer). Thirty-two leaves headroom for new
-/// optional tensors; the test fails if a contract outgrows it.
+/// bias), Gemma 11 to 13, GPT-NeoX and Muse 12 (Muse 16 with projection
+/// biases), GPT-2 16, gpt-oss 17, T5 23 (one encoder and one decoder layer),
+/// and Qwen3.5 up to 25 (one decoder and one multi-token-prediction layer; 30
+/// with projection biases). Thirty-two leaves headroom for new optional
+/// tensors; the test fails if a contract outgrows it.
 const MAX_TENSORS_PER_LAYER: usize = 32;
 
 /// The largest accepted layer count of one stack, `2^18` (262,144).
