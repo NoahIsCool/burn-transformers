@@ -51,13 +51,16 @@
 //! both. The weights lie in memory as a loaded checkpoint's do on an accelerator,
 //! because kernels may depend on that. Each case first compares with an
 //! accelerated model without adapters and requires ten times the TF32 bound
-//! below, so a kernel that leaves the adapters out cannot pass. The CubeCL CPU
-//! backend has no adapted case.
+//! below, so a kernel that leaves the adapters out cannot pass. One more case
+//! packs the matrices beside the adapters, as a quantized checkpoint does
+//! ([`packed_adapted_model_matches_flex`]). The CubeCL CPU backend has no adapted
+//! case.
 //!
 //! # Running
 //!
-//! The Flex-against-Flex runs [`every_family_matches_itself_on_flex`] and
-//! [`every_adapted_family_matches_itself_on_flex`] are
+//! The Flex-against-Flex runs [`every_family_matches_itself_on_flex`],
+//! [`every_adapted_family_matches_itself_on_flex`], and
+//! [`packed_adapted_model_matches_itself_on_flex`] are
 //! ordinary tests: they prove the copy is exact (stateless and cached logits
 //! agree bit for bit) and exercise every comparison on CPU. The accelerator
 //! tests are ignored, gated by backend feature, and print each case's
@@ -194,6 +197,13 @@ use transformers::{
     },
     attention::{AttentionConnectivity, AttentionPrecisionMode, depth_lambda_init},
     cache::CacheConfig,
+    checkpoint::{
+        PackedInstall, PackedLayoutPolicy, install_packed_parameter,
+        quantization::{
+            QuantizationGroupSize, SymmetricQuantization, WeightQuantizationConfig,
+            quantize_tensor_data,
+        },
+    },
     delta_net::{
         DeltaRuleConfig, DeltaRuleInput, chunked_gated_delta_rule, recurrent_gated_delta_rule,
         recurrent_gated_delta_rule_with_snapshots,
@@ -1814,6 +1824,78 @@ fn every_adapted_family_matches_flex<A: Backend>(device: &A::Device, bound: Boun
     ))
 }
 
+/// DeepSeek-V2 whose matrices all have an input width that the quantizer can pack.
+fn wide_deepseek_v2() -> DeepseekV2Config {
+    DeepseekV2Config {
+        hidden_size: 32,
+        intermediate_size: 64,
+        moe_intermediate_size: 32,
+        kv_lora_rank: 32,
+        q_lora_rank: Some(32),
+        qk_nope_head_dim: 12,
+        qk_rope_head_dim: 4,
+        v_head_dim: 16,
+        ..deepseek_v2()
+    }
+}
+
+/// Replaces every matrix by packed codes, as loading a quantized checkpoint does.
+///
+/// Returns how many matrices the backend keeps packed. The others hold the numbers that
+/// the codes stand for, which is every matrix on Flex.
+fn install_packed<B: Backend>(
+    model: &mut impl ProjectionTree<B>,
+    scheme: SymmetricQuantization,
+) -> usize {
+    let config = WeightQuantizationConfig {
+        scheme,
+        group_size: QuantizationGroupSize::new(32).unwrap(),
+    };
+    let policy = PackedLayoutPolicy::DequantizeWhenInexact;
+    let mut packed = 0;
+    model
+        .visit_projections_mut(&ModulePath::root(), &mut |_, projection| {
+            // Checkpoints store `[output, input]`, with blocks along the input axis.
+            let matrix = projection.weight.val().transpose().into_data();
+            let codes = quantize_tensor_data(&matrix, config).unwrap();
+            let codes = codes.into_burn_qfloat_data().unwrap();
+            let weight = &mut projection.weight;
+            let installed = install_packed_parameter(weight, codes, policy).unwrap();
+            packed += usize::from(installed == PackedInstall::Packed);
+            Ok(())
+        })
+        .unwrap();
+    packed
+}
+
+/// Compares packed matrices with adapters on the accelerator with the same numbers on Flex.
+///
+/// DeepSeek-V2 reads its matrices in every way that a family does: in products with
+/// activations, in the router's F32 product, and cut by head in the cached step of latent
+/// attention. `keeps_packed` tells whether the accelerator can compute with packed codes.
+fn packed_adapted_model_matches_flex<A: Backend>(
+    device: &A::Device,
+    bound: Bound,
+    keeps_packed: bool,
+) -> Report {
+    let config = RegistryConfig::DeepseekV2(wide_deepseek_v2());
+    let mut largest = Report::default();
+    for scheme in [SymmetricQuantization::Q8, SymmetricQuantization::Q4] {
+        let (mut reference, mut accelerated) = registry_pair::<A>(&config, device);
+        assert_eq!(install_packed(&mut reference, scheme), 0);
+        let packed = install_packed(&mut accelerated, scheme);
+        assert_eq!(packed > 0, keeps_packed, "{packed} packed matrices");
+        largest = largest.merge(check_adapted_causal(
+            &format!("DeepSeek-V2 packed as {scheme:?}"),
+            (reference, accelerated),
+            device,
+            32,
+            bound,
+        ));
+    }
+    largest
+}
+
 /// Runs every family on the accelerator and returns the largest measurement.
 fn every_family_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
     [
@@ -1854,6 +1936,16 @@ fn every_family_matches_itself_on_flex() {
 fn every_adapted_family_matches_itself_on_flex() {
     let device = Default::default();
     let largest = every_adapted_family_matches_flex::<Reference>(&device, F32_BOUND);
+    assert_eq!(largest.stateless.deviation, 0.0, "stateless copy is exact");
+    assert_eq!(largest.unpadded.deviation, 0.0, "unpadded copy is exact");
+    assert_eq!(largest.cached.deviation, 0.0, "cached copy is exact");
+}
+
+/// Flex with the numbers of packed codes and with adapters against a copy of itself.
+#[test]
+fn packed_adapted_model_matches_itself_on_flex() {
+    let device = Default::default();
+    let largest = packed_adapted_model_matches_flex::<Reference>(&device, F32_BOUND, false);
     assert_eq!(largest.stateless.deviation, 0.0, "stateless copy is exact");
     assert_eq!(largest.unpadded.deviation, 0.0, "unpadded copy is exact");
     assert_eq!(largest.cached.deviation, 0.0, "cached copy is exact");
@@ -2820,6 +2912,13 @@ mod metal {
         super::every_adapted_family_matches_flex::<Metal>(&Default::default(), metal_bound());
     }
 
+    /// Metal: packed matrices with low-rank adapters.
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_packed_adapted_model_matches_flex() {
+        super::packed_adapted_model_matches_flex::<Metal>(&Default::default(), metal_bound(), true);
+    }
+
     /// Metal: the gated delta rule's recurrent, snapshot, and chunked kernels.
     #[test]
     #[ignore = "requires a Metal device"]
@@ -2909,6 +3008,13 @@ mod cuda {
     #[ignore = "requires a CUDA device"]
     fn cuda_adapted_families_match_flex() {
         super::every_adapted_family_matches_flex::<Cuda>(&Default::default(), cuda_bound());
+    }
+
+    /// CUDA: packed matrices with low-rank adapters.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_packed_adapted_model_matches_flex() {
+        super::packed_adapted_model_matches_flex::<Cuda>(&Default::default(), cuda_bound(), true);
     }
 
     /// CUDA: the gated delta rule's recurrent, snapshot, and chunked kernels.

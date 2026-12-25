@@ -1137,6 +1137,44 @@ fn router_projections_weigh_adapters_per_row() {
     }
 }
 
+/// A packed router multiplies with the numbers that its codes stand for, adapters included.
+#[test]
+fn packed_router_projections_are_unpacked_for_f32() {
+    use crate::{
+        checkpoint::quantization::SymmetricQuantization,
+        projection::test_support::{adapter, matrix, packed},
+    };
+    use burn::tensor::Tolerance;
+    let input = matrix::<TestBackend>(3, 64, 0.9);
+    let fp32 = RouterProjectionPrecision::Fp32;
+    for scheme in [SymmetricQuantization::Q4, SymmetricQuantization::Q8] {
+        let mut router = packed::<TestBackend>([64, 4], scheme, 0.3);
+        let numbers = router.dense_weight(DType::F32).expect("numbers");
+        let expected = input.clone().matmul(numbers).into_data();
+        let logits = router_logits(input.clone(), &router, fp32).expect("logits");
+        assert_eq!(logits.into_data(), expected);
+
+        router.adapters.push(adapter("style", [64, 2, 4], 0.5, 1.0));
+        let adapted = router_logits(input.clone(), &router, fp32).expect("adapted");
+        let expected = input
+            .clone()
+            .matmul(router.dense_weight(DType::F32).expect("sum"));
+        adapted
+            .into_data()
+            .assert_approx_eq::<f32>(&expected.into_data(), Tolerance::absolute(1e-5));
+    }
+}
+
+/// Where a packed router cannot be unpacked, routing fails with a reason instead of a panic.
+#[cfg(feature = "autodiff")]
+#[test]
+fn packed_routers_are_refused_on_an_autodiff_backend() {
+    let router = crate::projection::test_support::packed_on_autodiff([64, 4]);
+    let input = crate::projection::test_support::matrix(3, 64, 0.9);
+    let error = router_logits(input, &router, RouterProjectionPrecision::Fp32).unwrap_err();
+    assert!(error.to_string().contains("inner backend"), "{error}");
+}
+
 /// Keeping every group is the identity, so group-limited routing then equals greedy routing.
 ///
 /// Nemotron-H configures `n_group = topk_group = 1`; any `top_groups ==

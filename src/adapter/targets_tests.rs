@@ -2,7 +2,7 @@
 
 use burn::{
     backend::Flex,
-    tensor::{Int, Tensor},
+    tensor::{DType, Int, Tensor},
 };
 
 use super::*;
@@ -281,6 +281,52 @@ fn batch_rows_use_their_own_adapters() {
             assert!(differs || deviation <= allowed, "{name}, row {request}");
         }
     }
+}
+
+/// Beside packed matrices, adapters give what they give beside the unpacked numbers.
+///
+/// Families read their matrices in different ways: routers multiply in F32, and latent
+/// attention cuts one matrix by head once its cache is filled.
+#[test]
+fn packed_matrices_carry_adapters_in_every_family() {
+    let mut dense_only = Vec::new();
+    for family in families() {
+        let name = family.name();
+        let packed = family.packed();
+        let tokens = prompt(4, 6);
+        if let Err(error) = packed.logits(tokens.clone()) {
+            let error = error.to_string();
+            assert!(error.contains("must share device and dtype"), "{error}");
+            dense_only.push(name);
+            continue;
+        }
+        let mut dense = with_two(packed.unpacked());
+        let mut packed = with_two(packed);
+        for (path, data) in weights(packed.targets()) {
+            assert!(matches!(data.dtype, DType::QFloat(_)), "{name}, {path}");
+        }
+        for batched in [false, true] {
+            if batched {
+                for model in [&mut packed, &mut dense] {
+                    model.targets_mut().set_row_scales(&requests()).unwrap();
+                }
+            }
+            let expected = dense.logits(tokens.clone()).unwrap();
+            let allowed = allowance(expected.clone());
+            let deviation = gap(packed.logits(tokens.clone()).unwrap(), expected);
+            assert!(deviation <= allowed, "{name}: {deviation} > {allowed}");
+            let Some(expected) = dense.decoded(tokens.clone()) else {
+                continue;
+            };
+            let decoded = packed.decoded(tokens.clone()).expect("a cache").unwrap();
+            let deviation = gap(decoded, expected.unwrap());
+            assert!(
+                deviation <= allowed,
+                "{name}, cached: {deviation} > {allowed}"
+            );
+        }
+    }
+    assert_eq!(dense_only, ["GPT-NeoX"], "it refuses mixed dtypes");
 }
 
 /// A batch of another size is an error in every family, never a guess.

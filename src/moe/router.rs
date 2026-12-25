@@ -529,8 +529,9 @@ fn prune_groups<B: Backend>(
 ///
 /// Returns the shape and dtype errors of [`crate::operations::linear`] for
 /// model-dtype projection. The F32 projection returns a shape error for a
-/// rank-zero input or when its weight does not match the activation width, and an
-/// error naming the adapter for one that does not fit the weight or the batch.
+/// rank-zero input or when its weight does not match the activation width, the
+/// errors of [`crate::operations::unpack`] for a packed weight, and an error naming
+/// the adapter for one that does not fit the weight or the batch.
 pub fn router_logits<'a, B: Backend, const D: usize>(
     input: Tensor<B, D>,
     router: impl Into<ProjectionRef<'a, B>>,
@@ -560,7 +561,8 @@ pub fn router_logits<'a, B: Backend, const D: usize>(
             let rows = crate::operations::leading_rows("moe.router.input", &shape)?;
             router.fit_adapters(&input.device(), &shape, experts)?;
             let states = input.cast(DType::F32).reshape([rows, width]);
-            let mut logits = states.clone().matmul(weight.cast(DType::F32));
+            let weight = crate::operations::unpack(weight, DType::F32)?;
+            let mut logits = states.clone().matmul(weight);
             if let Some(bias) = &router.bias {
                 logits = logits + bias.val().cast(DType::F32).unsqueeze();
             }

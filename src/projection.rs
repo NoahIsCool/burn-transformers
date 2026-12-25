@@ -41,8 +41,11 @@
 //! must never read [`Projection::weight`] for its values and ignore the adapters:
 //! either they add each adapter's products themselves, or they call
 //! [`Projection::effective_weight`], or [`Projection::dense_weight`] where a packed
-//! weight has to be unpacked. Both include the adapters. Reading that field for its
-//! shape, dtype or device is fine: adapters change none of them.
+//! weight has to be unpacked. Both include the adapters. A kernel that reads the
+//! field takes its numbers from [`operations::unpack`](crate::operations::unpack),
+//! because GPUs can neither slice nor correctly convert a packed weight in Burn 0.21.
+//! Reading the field for its shape, dtype or device is fine: adapters change none of
+//! them.
 //!
 //! # Burn integration
 //!
@@ -72,7 +75,7 @@ use burn::{
     },
 };
 
-use crate::{Error, Result};
+use crate::{Error, Result, operations};
 use rows::InputRows;
 
 pub use low_rank::{LowRank, LowRankRecord, LowRankRecordItem};
@@ -156,15 +159,15 @@ impl<B: Backend> Projection<B> {
     /// Like [`Self::effective_weight`], but a packed weight is unpacked, with or
     /// without adapters, which are then added to the unpacked numbers. A dense
     /// weight that already has `dtype` and no active adapter is returned as it is.
-    /// The weight and the factors are converted before they are combined.
+    /// The weight and the factors are converted before they are combined, so no
+    /// precision is lost to a narrower stored dtype.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::BackendCapability`] for a packed weight on an autodiff
-    /// backend, which cannot unpack it (call this on the inner backend instead),
-    /// [`Error::Configuration`] when an active adapter has a scale per batch row, and
-    /// the shape, device and scale errors of [`LowRank::new`] for an adapter that
-    /// does not fit the weight.
+    /// Returns the errors of [`operations::unpack`] for a packed weight on an autodiff
+    /// backend, [`Error::Configuration`] when an active adapter has a scale per batch
+    /// row, and the shape, device and scale errors of [`LowRank::new`] for an adapter
+    /// that does not fit the weight.
     pub fn dense_weight(&self, dtype: DType) -> Result<Tensor<B, 2>> {
         ProjectionRef::from(self).dense_weight(dtype)
     }
@@ -275,14 +278,7 @@ impl<'a, B: Backend> ProjectionRef<'a, B> {
     ///
     /// Returns the errors of [`Projection::dense_weight`].
     pub fn dense_weight(&self, dtype: DType) -> Result<Tensor<B, 2>> {
-        let weight = self.weight.val();
-        if matches!(weight.dtype(), DType::QFloat(_)) && B::ad_enabled(&weight.device()) {
-            return Err(Error::BackendCapability(
-                "Burn 0.21's autodiff backend cannot unpack a packed Q4/Q8 weight; read its numbers from the model on the inner backend"
-                    .into(),
-            ));
-        }
-        self.effective_weight_in(dtype)
+        self.merge_into(operations::unpack(self.weight.val(), dtype)?)
     }
 
     /// Returns the dtype of the activations that this map takes, if its operands tell it.
@@ -370,19 +366,6 @@ impl<'a, B: Backend> ProjectionRef<'a, B> {
         self.active_adapters().fold(output, |output, adapter| {
             output + adapter.term(activations.clone())
         })
-    }
-
-    /// Returns [`Projection::effective_weight`] evaluated in `dtype`.
-    ///
-    /// The weight and the factors are converted before they are combined, so no
-    /// precision is lost to a narrower stored dtype. A packed weight is
-    /// dequantized by that conversion.
-    ///
-    /// # Errors
-    ///
-    /// Returns the errors of [`Projection::effective_weight`].
-    pub(crate) fn effective_weight_in(&self, dtype: DType) -> Result<Tensor<B, 2>> {
-        self.merge_into(self.weight.val().cast(dtype))
     }
 
     /// Adds every active adapter's dense update to `weight`, in `weight`'s dtype.

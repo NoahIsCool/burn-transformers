@@ -2,7 +2,12 @@
 
 use burn::{
     module::{Module, ModuleMapper, ModuleVisitor, Param},
-    tensor::{DType, Tensor, TensorData, backend::Backend, bf16, f16},
+    tensor::{
+        DType, Tensor, TensorData,
+        backend::Backend,
+        bf16, f16,
+        quantization::{QuantLevel, QuantScheme, QuantValue},
+    },
 };
 
 use super::{LowRank, Projection};
@@ -46,6 +51,18 @@ pub(crate) fn packed<B: Backend>(
     let weight = Tensor::<B, 2>::from_data(data, &Default::default()).transpose();
     assert!(matches!(weight.dtype(), DType::QFloat(_)));
     Projection::new(Param::from_tensor(weight), None)
+}
+
+/// Packs a matrix to 8 bits with one scale per row, for any width up to 255.
+///
+/// The CPU backend accepts such blocks. GPUs store them in words of 32 bits, which the
+/// widths of [`packed`] respect.
+pub(crate) fn pack_rows<B: Backend, const D: usize>(matrix: Tensor<B, D>) -> Tensor<B, D> {
+    let width = u8::try_from(matrix.dims()[D - 1]).expect("a small matrix");
+    let scheme = QuantScheme::default()
+        .with_value(QuantValue::Q8S)
+        .with_level(QuantLevel::block([width]));
+    matrix.quantize_dynamic(&scheme)
 }
 
 /// Packed projection on an autodiff backend, which has no operation that unpacks it.

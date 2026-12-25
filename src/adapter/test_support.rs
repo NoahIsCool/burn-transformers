@@ -4,13 +4,13 @@
 //! whose configurations cover every kind of projection and use different widths
 //! wherever the architecture allows it, so that a transposed or exchanged matrix
 //! rarely fits by accident. Their weights come from a written checkpoint, which goes
-//! through the family's own loader.
+//! through the family's own loader. [`Family::packed`] packs the matrices afterwards.
 
 use std::{fs, path::Path};
 
 use burn::{
     backend::Flex,
-    module::{Module, ModuleVisitor, Param},
+    module::{Module, ModuleMapper, ModuleVisitor, Param},
     tensor::{DType, Int, Tensor, TensorData, backend::Backend},
 };
 use serde_json::{Map, Value, json};
@@ -57,7 +57,11 @@ use crate::{
         shared::test_support::deterministic_parameters,
         t5::{T5Config, T5FeedForwardProjection, T5ForConditionalGeneration},
     },
-    projection::{Projection, test_support::matrix},
+    operations::unpack,
+    projection::{
+        Projection,
+        test_support::{matrix, pack_rows},
+    },
     projection_tree,
 };
 
@@ -84,8 +88,9 @@ const PROMPT: usize = 3;
 
 /// Projections in a list, as the smallest model that adapters can be attached to.
 ///
-/// Its modules are named `layers.0`, `layers.1` and so on. Tests of packed weights use
-/// it, because packing needs widths that the tiny families do not have.
+/// Its modules are named `layers.0`, `layers.1` and so on. Tests of weights that are
+/// packed as in a quantized checkpoint use it, because such blocks need widths that the
+/// tiny families do not have.
 #[derive(Module, Debug)]
 pub(crate) struct Chain<B: Backend> {
     /// The projections, applied one after the other.
@@ -157,6 +162,12 @@ pub(crate) trait Family {
     /// Returns a copy with the same weights and adapters.
     fn copy(&self) -> Box<dyn Family>;
 
+    /// Returns a copy whose projection matrices are packed to 8 bits.
+    fn packed(&self) -> Box<dyn Family>;
+
+    /// Returns a copy whose packed matrices are the numbers that their codes stand for.
+    fn unpacked(&self) -> Box<dyn Family>;
+
     /// Returns the paths of all projections as Burn's own visitor finds them.
     fn module_paths(&self) -> Vec<String>;
 
@@ -211,6 +222,23 @@ where
         })
     }
 
+    /// Packs the matrices of a clone.
+    fn packed(&self) -> Box<dyn Family> {
+        Box::new(Self {
+            model: self.model.clone().map(&mut Matrices::new(pack_rows)),
+            ..*self
+        })
+    }
+
+    /// Unpacks the matrices of a clone.
+    fn unpacked(&self) -> Box<dyn Family> {
+        let numbers = |matrix| unpack(matrix, DType::F32).expect("a CPU matrix");
+        Box::new(Self {
+            model: self.model.clone().map(&mut Matrices::new(numbers)),
+            ..*self
+        })
+    }
+
     /// Walks the module with Burn's visitor, which knows nothing about adapters.
     fn module_paths(&self) -> Vec<String> {
         let mut paths = Paths::default();
@@ -247,6 +275,50 @@ impl ModuleVisitor<TestBackend> for Paths {
     /// Leaves the current field.
     fn exit_module(&mut self, _name: &str, _container: &str) {
         self.stack.pop();
+    }
+}
+
+/// Replaces the matrix of every projection and nothing else.
+struct Matrices {
+    /// Computes the new matrix.
+    change: fn(Tensor<TestBackend, 2>) -> Tensor<TestBackend, 2>,
+    /// Whether the mapper is at the weight of a projection.
+    at_weight: bool,
+}
+
+impl Matrices {
+    /// Creates a mapper that applies one function.
+    fn new(change: fn(Tensor<TestBackend, 2>) -> Tensor<TestBackend, 2>) -> Self {
+        Self {
+            change,
+            at_weight: false,
+        }
+    }
+}
+
+impl ModuleMapper<TestBackend> for Matrices {
+    /// Notes whether the parameter that follows is the weight of a projection.
+    fn enter_module(&mut self, name: &str, container: &str) {
+        self.at_weight = container == "Struct:Linear" && name == "weight";
+    }
+
+    /// Leaves the current field.
+    fn exit_module(&mut self, _name: &str, _container: &str) {
+        self.at_weight = false;
+    }
+
+    /// Changes the matrix; the rank in the type is that of every parameter's visit.
+    fn map_float<const D: usize>(
+        &mut self,
+        param: Param<Tensor<TestBackend, D>>,
+    ) -> Param<Tensor<TestBackend, D>> {
+        if !self.at_weight {
+            return param;
+        }
+        param.map(|weight| {
+            let matrix = Tensor::from_primitive(weight.into_primitive());
+            Tensor::from_primitive((self.change)(matrix).into_primitive())
+        })
     }
 }
 

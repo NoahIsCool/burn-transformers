@@ -9,7 +9,7 @@ use burn::{
 use super::*;
 use crate::intervention::{Hooks, Layer};
 use crate::position::{RopeScaling, YarnConfig};
-use crate::projection::test_support::adapter;
+use crate::projection::test_support::{adapter, pack_rows};
 
 /// Deterministic F32 CPU backend for latent-attention projections and scalar references.
 type TestBackend = Flex<f32, i32>;
@@ -1184,6 +1184,27 @@ fn folded_absorbed_decode_matches_per_head_and_expanded_paths() {
         .to_vec::<f32>()
         .unwrap();
     assert!(probabilities.iter().all(|value| *value == 0.0));
+}
+
+/// The absorbed path computes with the numbers that a packed expansion matrix stands for.
+#[test]
+fn absorbed_decode_unpacks_a_packed_expansion() {
+    let (mut mla, device) = deterministic_wide_mla(4, 5);
+    let packed = mla.kv_b_proj.weight.clone().map(pack_rows);
+    assert!(matches!(packed.val().dtype(), DType::QFloat(_)));
+    let numbers = operations::unpack(packed.val(), DType::F32).unwrap();
+    let hidden = Tensor::<TestBackend, 3>::ones([2, 6, 8], &device) * 0.3;
+    let history = mla.project_self(hidden.clone()).unwrap();
+    let query = mla.project(hidden.clone().narrow(1, 5, 1), hidden).unwrap();
+    let [actual, expected] = [packed, Param::from_tensor(numbers)].map(|weight| {
+        mla.kv_b_proj.weight = weight;
+        let (latent, key) = (&history.normalized_latent, &history.rotated_key);
+        mla.mix_absorbed(&query, latent.clone(), key.clone(), None, false)
+            .unwrap()
+            .hidden_state
+            .into_data()
+    });
+    assert_eq!(actual, expected);
 }
 
 /// Single-tensor rotation equals the former self-paired rotation exactly.

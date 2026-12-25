@@ -115,7 +115,10 @@ use core::ops::Range;
 use burn::{
     module::Param,
     nn::{LinearConfig, LinearLayout},
-    tensor::{DType, Tensor, backend::Backend, module::conv1d, ops::ConvOptions},
+    tensor::{
+        DType, FloatDType, Tensor, TensorPrimitive, backend::Backend, module::conv1d,
+        ops::ConvOptions, quantization::QuantStore,
+    },
 };
 
 use crate::{
@@ -659,6 +662,50 @@ pub fn linear<'a, B: Backend, const D: usize>(
         output = output + bias.val().unsqueeze();
     }
     Ok(output.reshape(output_shape))
+}
+
+/// Returns a packed quantized tensor as floating-point numbers of `dtype`.
+///
+/// A tensor that is not packed is only converted. Use this function rather than Burn's
+/// `dequantize()` or `cast()`, which are wrong for most packed weights on GPUs. A block of
+/// numbers with a common scale lies along the input axis of a projection, so its weight is
+/// a transposed view of the packed matrix. For such a view Burn 0.21's CubeCL kernel puts
+/// the numbers of one storage word side by side along the output axis, where they do not
+/// belong (`docs/upstream/07-cubecl-packed-quantized-matmul.md`). This function unpacks
+/// the matrix as it is stored and transposes the result.
+///
+/// The numbers are computed in F32, `x = scale · q`, whatever the backend's default is,
+/// and then rounded once to `dtype`.
+///
+/// # Errors
+///
+/// Returns [`Error::BackendCapability`] for a packed tensor on an autodiff backend, which
+/// cannot unpack it in Burn 0.21. Unpack it on the inner backend instead.
+pub fn unpack<B: Backend, const D: usize>(
+    tensor: Tensor<B, D>,
+    dtype: DType,
+) -> Result<Tensor<B, D>> {
+    let DType::QFloat(scheme) = tensor.dtype() else {
+        return Ok(tensor.cast(dtype));
+    };
+    if B::ad_enabled(&tensor.device()) {
+        return Err(Error::BackendCapability(
+            "Burn 0.21's autodiff backend cannot unpack Q4/Q8 weights; unpack them on the inner backend and lift the result with from_inner"
+                .into(),
+        ));
+    }
+    // Neighbours along this axis share a storage word. Schemes count it from the last axis.
+    let packed = match scheme.store {
+        QuantStore::PackedU32(from_last) | QuantStore::PackedNative(from_last) => D - 1 - from_last,
+        QuantStore::Native => D - 1,
+    };
+    let stored = tensor.swap_dims(packed, D - 1);
+    let TensorPrimitive::QFloat(stored) = stored.into_primitive() else {
+        unreachable!("swapping two axes does not unpack a tensor");
+    };
+    let numbers = TensorPrimitive::Float(B::dequantize(stored, FloatDType::F32));
+    let numbers = Tensor::<B, D>::from_primitive(numbers).cast(dtype);
+    Ok(numbers.swap_dims(packed, D - 1))
 }
 
 /// Multiplies the last axis of `input` by the transpose of a `[output, input]` matrix.

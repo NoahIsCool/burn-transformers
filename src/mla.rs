@@ -909,6 +909,9 @@ impl<B: Backend> MultiLatentAttention<B> {
     /// `all_latents` is `[batch, key, rank]` and `all_rotary_keys` is
     /// `[batch, 1, key, rotary]`. Heads fold into GEMM rows, so each cached
     /// scalar is read once per call regardless of the head count.
+    ///
+    /// Each head reads its own columns of `kv_b_proj`. Backends cannot cut a packed
+    /// Q4/Q8 matrix that way, so it is unpacked for the duration of the call.
     pub(crate) fn mix_absorbed(
         &self,
         projection: &MlaProjection<B>,
@@ -951,7 +954,9 @@ impl<B: Backend> MultiLatentAttention<B> {
         let value_width = self.config.value_head_dim;
         // Per-head factors of the KV-B expansion, as zero-copy views of its
         // weight: W^K_h is [content, rank] and W^V_h is [rank, value].
-        let per_head_weight = weight.reshape([rank, heads, per_head]).swap_dims(0, 1);
+        let per_head_weight = operations::unpack(weight, all_latents.dtype())?
+            .reshape([rank, heads, per_head])
+            .swap_dims(0, 1);
         let key_weight = per_head_weight
             .clone()
             .narrow(2, 0, content)
