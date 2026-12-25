@@ -590,8 +590,8 @@ fn llama_family(name: &'static str, config: LlamaFamilyConfig) -> Box<dyn Family
 }
 
 /// Gemma 3 text model with one local and one global layer and an untied head.
-fn gemma() -> Box<dyn Family> {
-    let config = GemmaConfig {
+pub(crate) fn gemma_config() -> GemmaConfig {
+    GemmaConfig {
         vocab_size: 32,
         hidden_size: 12,
         intermediate_size: 18,
@@ -606,10 +606,14 @@ fn gemma() -> Box<dyn Family> {
         bos_token_id: None,
         eos_token_id: None,
         ..GemmaConfig::new(GemmaVariant::Gemma3Text)
-    };
+    }
+}
+
+/// Wraps the Gemma 3 text model.
+fn gemma() -> Box<dyn Family> {
     causal(
         "Gemma 3",
-        GemmaForCausalLm::init(config, &Default::default()).expect("tiny Gemma"),
+        GemmaForCausalLm::init(gemma_config(), &Default::default()).expect("tiny Gemma"),
         checkpoint!(GemmaForCausalLm<TestBackend>, |model: &GemmaForCausalLm<
             TestBackend,
         >| model
