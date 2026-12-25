@@ -43,7 +43,8 @@ use serde::{Deserialize, Serialize};
 
 use super::architecture::GptOssArchitecture;
 use crate::models::config::{
-    ConfigError, MAX_LAYERS, ModelConfig, RopeParameters, RopeType, TokenIds, Validate,
+    ConfigError, ExtentDefaults, MAX_LAYERS, ModelConfig, ModelExtents, RopeParameters, RopeType,
+    StatedExtents, TokenIds, Validate, resolve_extents,
 };
 
 /// Family name used in configuration errors.
@@ -57,6 +58,18 @@ pub(super) const SWIGLU_LIMIT: f64 = 7.0;
 
 /// Default `rope_theta` of `GptOssConfig` (`default_theta`).
 const DEFAULT_ROPE_THETA: f64 = 150_000.0;
+
+/// Default widths, depth, heads, and trained context of `GptOssConfig` (gpt-oss-120b).
+const EXTENT_DEFAULTS: ExtentDefaults = ExtentDefaults {
+    vocab_size: 201_088,
+    hidden_size: 2880,
+    intermediate_size: 2880,
+    layers: 36,
+    query_heads: 64,
+    key_value_heads: Some(8),
+    head_dim: Some(64),
+    max_positions: 131_072,
+};
 
 /// A gpt-oss `config.json` with every reference default made explicit.
 ///
@@ -292,26 +305,39 @@ where
 impl SerializedGptOssConfig {
     /// Fills absent fields from the reference constructor's defaults.
     fn resolve(self) -> GptOssConfig {
-        let hidden_size = self.hidden_size.unwrap_or(2880);
-        let num_attention_heads = self.num_attention_heads.unwrap_or(64);
-        let num_hidden_layers = self.num_hidden_layers.unwrap_or(36);
-        GptOssConfig {
-            vocab_size: self.vocab_size.unwrap_or(201_088),
+        // The Verus-verified resolution: an explicit `null` falls back to the
+        // query heads and to `hidden_size / num_attention_heads`, as the
+        // constructor does.
+        let ModelExtents {
+            vocab_size,
             hidden_size,
-            intermediate_size: self.intermediate_size.unwrap_or(2880),
+            intermediate_size,
+            layers: num_hidden_layers,
+            query_heads: num_attention_heads,
+            key_value_heads: num_key_value_heads,
+            head_dim,
+            max_positions: max_position_embeddings,
+        } = resolve_extents(
+            StatedExtents {
+                vocab_size: self.vocab_size,
+                hidden_size: self.hidden_size,
+                intermediate_size: self.intermediate_size,
+                layers: self.num_hidden_layers,
+                query_heads: self.num_attention_heads,
+                key_value_heads: self.num_key_value_heads,
+                head_dim: self.head_dim,
+                max_positions: self.max_position_embeddings,
+            },
+            EXTENT_DEFAULTS,
+        );
+        GptOssConfig {
+            vocab_size,
+            hidden_size,
+            intermediate_size,
             num_hidden_layers,
             num_attention_heads,
-            // An explicit `null` falls back to the query heads, as the constructor does.
-            num_key_value_heads: self
-                .num_key_value_heads
-                .unwrap_or(Some(8))
-                .unwrap_or(num_attention_heads),
-            head_dim: self.head_dim.unwrap_or(Some(64)).unwrap_or_else(|| {
-                crate::models::shared::decoder_plan::derived_head_dim(
-                    hidden_size,
-                    num_attention_heads,
-                )
-            }),
+            num_key_value_heads,
+            head_dim,
             num_local_experts: self.num_local_experts.unwrap_or(128),
             num_experts_per_tok: self.num_experts_per_tok.unwrap_or(4),
             sliding_window: self.sliding_window.unwrap_or(Some(128)),
@@ -328,7 +354,7 @@ impl SerializedGptOssConfig {
             tie_word_embeddings: self.tie_word_embeddings.unwrap_or(false),
             hidden_act: self.hidden_act.unwrap_or_else(|| "silu".into()),
             initializer_range: self.initializer_range.unwrap_or(0.02),
-            max_position_embeddings: self.max_position_embeddings.unwrap_or(131_072),
+            max_position_embeddings,
             rms_norm_eps: self.rms_norm_eps.unwrap_or(1e-5),
             rope_parameters: self
                 .rope_parameters

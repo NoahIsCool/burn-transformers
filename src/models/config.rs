@@ -18,7 +18,8 @@
 //! checkpoint contract are usable, and `plan` holds the rules for single
 //! fields (multimodal RoPE sections, head divisibility, token-ID ranges, the
 //! trained context and its precedence, and the lexer of the legacy `Infinity`
-//! normalization).
+//! normalization). A third, `defaults`, resolves the extents that a document
+//! leaves out; it is verified through `verus/llama.rs`.
 //!
 //! Counts read from an untrusted `config.json` are bounded before anything
 //! proportional to them is allocated, so that no family describes a
@@ -27,6 +28,7 @@
 //! contract), [`MAX_EXPERTS`] per MoE layer, and, for checkpoint layouts with
 //! one tensor set per routed expert, the exact size of the whole contract.
 
+mod defaults;
 mod geometry;
 mod plan;
 pub mod rope;
@@ -38,6 +40,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub(crate) use defaults::{ExtentDefaults, ModelExtents, StatedExtents, resolve_extents};
 use geometry::{
     GeometryFault, InventoryFault, MatrixFault, geometry_fault, inventory_fault, matrix_fault,
 };
@@ -1025,6 +1028,23 @@ impl DecoderGeometry<'_> {
             )),
         }
     }
+}
+
+/// Reads each serialized `layer_types` entry as its sliding flag, `None` for an unknown name.
+///
+/// Transformers names two kinds of decoder layer: `sliding_attention`, whose
+/// queries see a window of the newest keys, and `full_attention`, whose queries
+/// see every earlier key. What follows from the flags, and which fault comes
+/// first, is decided by the families' Verus-verified schedule rules.
+pub(crate) fn sliding_layer_flags(types: &[String]) -> Vec<Option<bool>> {
+    types
+        .iter()
+        .map(|kind| match kind.as_str() {
+            "sliding_attention" => Some(true),
+            "full_attention" => Some(false),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Validates that the embedding table and the feed-forward projections can be formed.

@@ -1,8 +1,32 @@
-//! Verus harness for the Llama-family schedule, cache layout, and
-//! batched-step planning.
+//! Verus harness for the Llama family's translation rules, schedule, cache
+//! layout, and batched-step planning, and for the resolution of absent
+//! configuration extents.
 //!
 //! Verifies, in place, the specifications attached to
-//! `src/models/llama/plan.rs` and to the shared planning it re-exports
+//! `src/models/llama/architecture/rules.rs`, which decides how an untrusted
+//! configuration becomes a topology:
+//!
+//! - `layer_schedule` returns a schedule exactly when no `ScheduleFault`
+//!   applies, and otherwise the first one in the documented order. A schedule
+//!   has one entry per layer; the layer rotates exactly when the explicit
+//!   `no_rope_layers` list or SmolLM3's period says so, and it has a window
+//!   exactly when `layer_types` or the variant's default rule makes it slide,
+//!   which is then the one positive window that `applied_window` selects;
+//! - `lemma_schedule_fits_one_ring`: `plan_ring` accepts the reach of every
+//!   accepted schedule at every cache capacity, so the decode cache of a
+//!   validated model never meets conflicting windows or a chunked layer;
+//! - `attention_bias` and `mlp_bias` give each projection the bias that the
+//!   variant's reference gives it, and refuse exactly the serialized flags
+//!   that the reference would silently ignore;
+//!
+//! to `src/models/config/defaults.rs`, shared by the Llama family, Gemma, and
+//! gpt-oss: `resolve_extents` applies a constructor default exactly when the
+//! key is absent, derives the key/value heads and the head width exactly for an
+//! explicit `null` or an absent key without a default, and keeps every stated
+//! number, zero included; `lemma_derived_heads_fit` shows that derived heads
+//! divide evenly and span at most the residual width;
+//!
+//! and to `src/models/llama/plan.rs` with the shared planning it re-exports
 //! (`src/models/shared/decoder_plan.rs`, and `signed_indices` of
 //! `src/models/shared/plan.rs`):
 //!
@@ -82,14 +106,24 @@ pub mod shared_decoder_plan;
 #[path = "../src/models/shared/plan.rs"]
 pub mod shared_plan;
 
-/// Mirrors the crate paths `crate::models::shared::*` used by the family plan.
+/// Mirrors the crate paths `crate::models::*` used by the included files.
 pub mod models {
     /// Model-independent family glue.
     pub mod shared {
         pub use crate::shared_decoder_plan as decoder_plan;
         pub use crate::shared_plan as plan;
     }
+    /// The Llama family.
+    pub mod llama {
+        pub use crate::plan;
+    }
 }
 
 #[path = "../src/models/llama/plan.rs"]
 pub mod plan;
+
+#[path = "../src/models/llama/architecture/rules.rs"]
+pub mod rules;
+
+#[path = "../src/models/config/defaults.rs"]
+pub mod defaults;

@@ -68,18 +68,22 @@
 //!   OLMo 2 also rotates queries and keys in F32 and rounds afterwards, while
 //!   the others round the cosine/sine tables to the activation dtype first.
 //!   All of these coincide in F32.
+//! * **Verified rules.** The bias rows, the window rule, and the whole
+//!   NoPE/sliding schedule with its fault order are decided by the private
+//!   `rules` module, which Verus verifies in place through `verus/llama.rs`.
+//!   It also proves that the decode cache can store every accepted schedule.
 //! * **Rejected.** Non-zero `attention_dropout` (training dropout is not
 //!   implemented), activations other than `silu`/`swish`/`gelu`/
 //!   `gelu_pytorch_tanh`/`gelu_new`/`relu`, a zero `sliding_window`, a
 //!   `quantization_config`, and any geometry whose matrices cannot be formed.
 
+pub(super) mod rules;
+
 use burn::tensor::DType;
 use serde::{Deserialize, Serialize};
 
+use self::rules::{AttentionBias, LayerRules, ScheduleFault, ScheduleFields};
 use super::config::{FAMILY, LlamaFamilyConfig, LlamaVariant};
-use super::plan::{
-    first_set, interval_rotary_flags, listed_rotary_flags, nope_sliding_flags, suffix_sliding_flags,
-};
 use crate::{
     architecture::Activation,
     attention::{
@@ -87,8 +91,8 @@ use crate::{
     },
     feed_forward::GatedFeedForwardConfig,
     models::config::{
-        ConfigError, DecoderGeometry, PartialRotary, RopeContext, decoder_matrices, nonzero,
-        positive_finite,
+        ConfigError, DecoderGeometry, PartialRotary, RopeContext, decoder_matrices,
+        positive_finite, sliding_layer_flags,
     },
     normalization::{RmsNormConfig, RmsNormRootMode},
     position::RopeConfig,
@@ -382,52 +386,41 @@ fn activation(config: &LlamaFamilyConfig, family: &'static str) -> Result<Activa
 }
 
 /// Derives the attention projection biases of `variant`.
+///
+/// The Verus-verified [`rules::attention_bias`] decides; a serialized flag
+/// that contradicts a hard-coded bias is the only fault.
 fn projection_bias(
     config: &LlamaFamilyConfig,
     variant: LlamaVariant,
 ) -> Result<ProjectionBias, ConfigError> {
-    let family = variant.model_type();
-    match variant {
-        LlamaVariant::Mistral => {
-            if config.attention_bias == Some(true) {
-                return Err(ConfigError::new(
-                    family,
-                    "attention_bias",
-                    "the Mistral reference has bias-free projections and ignores this field",
-                ));
-            }
-            Ok(ProjectionBias::uniform(false))
-        }
-        LlamaVariant::Qwen2 => {
-            if config.attention_bias == Some(false) {
-                return Err(ConfigError::new(
-                    family,
-                    "attention_bias",
-                    "the Qwen2 reference always biases q/k/v and ignores this field",
-                ));
-            }
-            Ok(ProjectionBias::query_key_value_only())
-        }
-        LlamaVariant::Llama | LlamaVariant::Qwen3 | LlamaVariant::SmolLm3 | LlamaVariant::Olmo2 => {
-            Ok(ProjectionBias::uniform(
-                config.attention_bias.unwrap_or(false),
-            ))
-        }
+    match rules::attention_bias(variant, config.attention_bias) {
+        Some(AttentionBias::Uniform(biased)) => Ok(ProjectionBias::uniform(biased)),
+        Some(AttentionBias::QueryKeyValue) => Ok(ProjectionBias::query_key_value_only()),
+        None => Err(ConfigError::new(
+            variant.model_type(),
+            "attention_bias",
+            match variant {
+                LlamaVariant::Qwen2 => {
+                    "the Qwen2 reference always biases q/k/v and ignores this field"
+                }
+                _ => "the Mistral reference has bias-free projections and ignores this field",
+            },
+        )),
     }
 }
 
 /// Derives whether the SwiGLU projections carry biases.
+///
+/// The Verus-verified [`rules::mlp_bias`] decides; `true` is a fault for every
+/// variant whose reference never reads the flag.
 fn mlp_bias(config: &LlamaFamilyConfig, variant: LlamaVariant) -> Result<bool, ConfigError> {
-    let serialized = config.mlp_bias.unwrap_or(false);
-    match variant {
-        LlamaVariant::Llama | LlamaVariant::SmolLm3 => Ok(serialized),
-        _ if serialized => Err(ConfigError::new(
+    rules::mlp_bias(variant, config.mlp_bias).ok_or_else(|| {
+        ConfigError::new(
             variant.model_type(),
             "mlp_bias",
             "this reference has bias-free MLP projections and ignores this field",
-        )),
-        _ => Ok(false),
-    }
+        )
+    })
 }
 
 /// Returns the query/key normalization scope of `variant`.
@@ -458,164 +451,91 @@ fn rope(config: &LlamaFamilyConfig, family: &'static str) -> Result<RopeConfig, 
 }
 
 /// Derives the per-layer rotary and sliding-window schedule.
+///
+/// The Verus-verified [`rules::layer_schedule`] decides which rule applies,
+/// what follows for each layer, and which fault comes first; this function
+/// supplies the serialized fields and words the fault.
 fn layer_schedule(
     config: &LlamaFamilyConfig,
     variant: LlamaVariant,
 ) -> Result<Vec<LlamaLayerSchedule>, ConfigError> {
-    let family = variant.model_type();
-    let layers = config.num_hidden_layers;
-    let rotary = rotary_flags(config, variant)?;
-    let sliding = sliding_flags(config, variant, &rotary)?;
-    let window = sliding_window(config, variant);
-    if window == Some(0) {
-        return Err(ConfigError::new(
-            family,
-            "sliding_window",
-            "must be nonzero",
-        ));
-    }
-    // Without a window, the first sliding layer (if any) is the error.
-    if let (None, Some(layer)) = (window, first_set(&sliding)) {
-        return Err(ConfigError::new(
-            family,
-            "layer_types",
-            format!("layer {layer} is sliding_attention but no sliding_window applies"),
-        ));
-    }
-    Ok((0..layers)
-        .map(|layer| LlamaLayerSchedule {
-            rotary: rotary[layer],
-            connectivity: match (sliding[layer], window) {
-                (true, Some(window)) => AttentionConnectivity::SlidingWindow { window },
-                _ => AttentionConnectivity::Global,
+    let layer_types = config.layer_types.as_deref().map(sliding_layer_flags);
+    let fields = ScheduleFields {
+        layers: config.num_hidden_layers,
+        sliding_window: config.sliding_window,
+        use_sliding_window: config.use_sliding_window,
+        max_window_layers: config.max_window_layers,
+        layer_types: layer_types.as_deref(),
+        no_rope_layers: config.no_rope_layers.as_deref(),
+        no_rope_layer_interval: config.no_rope_layer_interval,
+    };
+    let LayerRules { rotary, windows } = rules::layer_schedule(variant, fields)
+        .map_err(|fault| schedule_error(config, variant.model_type(), fault))?;
+    Ok(rotary
+        .into_iter()
+        .zip(windows)
+        .map(|(rotary, window)| LlamaLayerSchedule {
+            rotary,
+            connectivity: match window {
+                Some(window) => AttentionConnectivity::SlidingWindow { window },
+                None => AttentionConnectivity::Global,
             },
         })
         .collect())
 }
 
-/// Returns the window the variant's reference applies to sliding layers.
-fn sliding_window(config: &LlamaFamilyConfig, variant: LlamaVariant) -> Option<usize> {
-    match variant {
-        LlamaVariant::Mistral | LlamaVariant::SmolLm3 => config.sliding_window,
-        LlamaVariant::Qwen2 | LlamaVariant::Qwen3 => config
-            .use_sliding_window
-            .then_some(config.sliding_window)
-            .flatten(),
-        LlamaVariant::Llama | LlamaVariant::Olmo2 => None,
-    }
-}
-
-/// Returns one rotary flag per layer: SmolLM3's NoPE schedule, otherwise all `true`.
-fn rotary_flags(
+/// Words the first violated schedule rule at the serialized field that broke it.
+fn schedule_error(
     config: &LlamaFamilyConfig,
-    variant: LlamaVariant,
-) -> Result<Vec<bool>, ConfigError> {
-    let family = variant.model_type();
-    let layers = config.num_hidden_layers;
-    let explicit = match &config.no_rope_layers {
-        Some(flags) => {
-            let parsed = if flags.len() == layers {
-                listed_rotary_flags(flags)
-            } else {
-                None
-            };
-            let Some(parsed) = parsed else {
-                return Err(ConfigError::new(
-                    family,
-                    "no_rope_layers",
-                    format!("must list {layers} flags, each 0 (NoPE) or 1 (RoPE)"),
-                ));
-            };
-            Some(parsed)
-        }
-        None => None,
-    };
-    if variant != LlamaVariant::SmolLm3 {
-        if explicit
-            .as_ref()
-            .is_some_and(|flags| flags.contains(&false))
-        {
-            return Err(ConfigError::new(
-                family,
-                "no_rope_layers",
-                "NoPE layers are a SmolLM3 feature; this reference rotates every layer",
-            ));
-        }
-        return Ok(vec![true; layers]);
-    }
-    if let Some(flags) = explicit {
-        return Ok(flags);
-    }
-    let interval = config.no_rope_layer_interval.unwrap_or(0);
-    nonzero(family, "no_rope_layer_interval", interval)?;
-    Ok(interval_rotary_flags(layers, interval))
-}
-
-/// Returns one sliding flag per layer from `layer_types` or the variant's default rule.
-fn sliding_flags(
-    config: &LlamaFamilyConfig,
-    variant: LlamaVariant,
-    rotary: &[bool],
-) -> Result<Vec<bool>, ConfigError> {
-    let family = variant.model_type();
-    let layers = config.num_hidden_layers;
-    if let Some(types) = &config.layer_types {
-        if variant == LlamaVariant::Mistral {
-            return Err(ConfigError::new(
-                family,
-                "layer_types",
-                "Mistral ignores layer_types; an alternating schedule is a Ministral checkpoint",
-            ));
-        }
-        let flags = parse_layer_types(types, layers, family)?;
-        if matches!(variant, LlamaVariant::Llama | LlamaVariant::Olmo2) && flags.contains(&true) {
-            return Err(ConfigError::new(
-                family,
-                "layer_types",
-                "this reference ignores layer_types and has no sliding-window layers",
-            ));
-        }
-        return Ok(flags);
-    }
-    let window = sliding_window(config, variant);
-    Ok(match variant {
-        LlamaVariant::Mistral => vec![window.is_some(); layers],
-        LlamaVariant::Qwen2 | LlamaVariant::Qwen3 => {
-            let first = config.max_window_layers.unwrap_or(layers);
-            suffix_sliding_flags(layers, first, window.is_some())
-        }
-        LlamaVariant::SmolLm3 => {
-            nope_sliding_flags(rotary, config.use_sliding_window && window.is_some())
-        }
-        LlamaVariant::Llama | LlamaVariant::Olmo2 => vec![false; layers],
-    })
-}
-
-/// Parses `full_attention`/`sliding_attention` into per-layer sliding flags.
-fn parse_layer_types(
-    types: &[String],
-    layers: usize,
     family: &'static str,
-) -> Result<Vec<bool>, ConfigError> {
-    if types.len() != layers {
-        return Err(ConfigError::new(
+    fault: ScheduleFault,
+) -> ConfigError {
+    let layers = config.num_hidden_layers;
+    let layer_types = config.layer_types.as_deref().unwrap_or_default();
+    match fault {
+        ScheduleFault::MalformedRotaryList => ConfigError::new(
+            family,
+            "no_rope_layers",
+            format!("must list {layers} flags, each 0 (NoPE) or 1 (RoPE)"),
+        ),
+        ScheduleFault::UnreadNopeLayer => ConfigError::new(
+            family,
+            "no_rope_layers",
+            "NoPE layers are a SmolLM3 feature; this reference rotates every layer",
+        ),
+        ScheduleFault::MissingInterval => {
+            ConfigError::new(family, "no_rope_layer_interval", "must be nonzero")
+        }
+        ScheduleFault::UnreadLayerTypes => ConfigError::new(
             family,
             "layer_types",
-            format!("must list {layers} entries, found {}", types.len()),
-        ));
+            "Mistral ignores layer_types; an alternating schedule is a Ministral checkpoint",
+        ),
+        ScheduleFault::LayerTypesLength => ConfigError::new(
+            family,
+            "layer_types",
+            format!("must list {layers} entries, found {}", layer_types.len()),
+        ),
+        ScheduleFault::UnknownLayerType { layer } => ConfigError::new(
+            family,
+            "layer_types",
+            format!(
+                "`{}` is not full_attention or sliding_attention",
+                layer_types[layer]
+            ),
+        ),
+        ScheduleFault::UnreadSlidingLayer => ConfigError::new(
+            family,
+            "layer_types",
+            "this reference ignores layer_types and has no sliding-window layers",
+        ),
+        ScheduleFault::ZeroWindow => ConfigError::new(family, "sliding_window", "must be nonzero"),
+        ScheduleFault::MissingWindow { layer } => ConfigError::new(
+            family,
+            "layer_types",
+            format!("layer {layer} is sliding_attention but no sliding_window applies"),
+        ),
     }
-    types
-        .iter()
-        .map(|kind| match kind.as_str() {
-            "full_attention" => Ok(false),
-            "sliding_attention" => Ok(true),
-            other => Err(ConfigError::new(
-                family,
-                "layer_types",
-                format!("`{other}` is not full_attention or sliding_attention"),
-            )),
-        })
-        .collect()
 }
 
 #[cfg(test)]
