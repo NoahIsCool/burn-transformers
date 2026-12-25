@@ -14,8 +14,10 @@
 //! `s` in row `s * beams + k`. At each later step,
 //! [`DecodeState::reorder_within_groups`] gathers or duplicates parent rows
 //! inside each source's group of `beams` rows before selected tokens enter
-//! [`Seq2SeqLanguageModel::decode`]. A reorder never moves a hypothesis to
-//! another source (the row arithmetic is verified with Verus), and the rows of
+//! [`Seq2SeqLanguageModel::decode`]. Which beam continues which is decided on
+//! integers in `seq2seq/beams.rs`, whose Verus proofs show that a reorder never
+//! moves a hypothesis to another source and that every row's cache holds the
+//! tokens of the hypothesis kept for it. The rows of
 //! one source start as identical copies of its encoder output, so the encoder
 //! output is expanded once and never re-gathered; a model may likewise keep
 //! per-source state such as projected cross-attention keys and values in
@@ -68,10 +70,18 @@ use crate::{
 
 use super::bookkeeping::{
     RowSpanError, beam_row, fill_beam_expansion, frontier_capacity, matrix_row_span,
-    partition_frontier, required_cache_capacity,
 };
 use super::metadata::{self, extract_last_logits};
 use super::probability_accumulation_dtype;
+
+mod beams;
+
+pub use beams::EarlyStopping;
+use beams::{
+    CacheFault, ConfigFault, Continuation, EncoderFault, PenaltyFault, StepPlan, Successor,
+    config_fault, encoder_fault, expanded_rows, is_end_token, live_rows, plan_step, source_stops,
+    split_ranked, tie_order,
+};
 
 /// Name reported when a beam row-gather index cannot be uploaded.
 const BEAM_ROWS: &str = "beam_search.row_indices";
@@ -118,38 +128,6 @@ impl Default for BeamSearchConfig {
             pad_token_id: 0,
         }
     }
-}
-
-/// When beam search stops a source row, mirroring Transformers' `early_stopping`.
-///
-/// All three rules wait for a full finished pool of `num_beams` hypotheses
-/// and differ in how they decide that no live beam can still improve it. With
-/// `c` the best live beam's cumulative log probability, `lp` the length
-/// penalty, `w` the worst finished score, and `n` the live beam's generated
-/// length, the heuristic stops once `c / n^lp <= w`, while "never" stops only
-/// once `c / L^lp < w` for every reachable length `L`. Serializes exactly like
-/// Transformers' `GenerationConfig.early_stopping`: [`Self::Eager`] as `true`,
-/// [`Self::Heuristic`] as `false`, and [`Self::Never`] as `"never"`.
-///
-/// ```
-/// use transformers::generation::EarlyStopping;
-///
-/// let never: EarlyStopping = serde_json::from_str("\"never\"").unwrap();
-/// assert_eq!(never, EarlyStopping::Never);
-/// assert_eq!(EarlyStopping::from(false), EarlyStopping::Heuristic);
-/// assert_eq!(serde_json::to_string(&EarlyStopping::Eager).unwrap(), "true");
-/// ```
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum EarlyStopping {
-    /// `true`: stop as soon as `num_beams` finished hypotheses exist.
-    Eager,
-    /// `false` (the Transformers default): stop once the best live beam, scored
-    /// at its current generated length, cannot beat the worst finished score.
-    #[default]
-    Heuristic,
-    /// `"never"`: stop only when no live beam can beat the worst finished score
-    /// at any reachable length; identical to searching to the length bound.
-    Never,
 }
 
 impl From<bool> for EarlyStopping {
@@ -201,65 +179,63 @@ impl<'de> Deserialize<'de> for EarlyStopping {
 impl BeamSearchConfig {
     /// Validates beam geometry and token IDs against a vocabulary.
     pub fn validate(&self, vocabulary_size: usize) -> Result<()> {
-        if vocabulary_size == 0 {
-            return Err(Error::Generation(
-                "beam-search vocabulary_size must be greater than zero".into(),
-            ));
-        }
-        if self.max_new_tokens == 0 {
-            return Err(Error::Generation(
-                "beam-search max_new_tokens must be greater than zero".into(),
-            ));
-        }
-        if self.num_beams == 0 {
-            return Err(Error::Generation(
-                "beam-search num_beams must be greater than zero".into(),
-            ));
-        }
-        if self.num_beams > vocabulary_size {
-            return Err(Error::Generation(format!(
+        let fault = config_fault(
+            vocabulary_size,
+            self.max_new_tokens,
+            self.num_beams,
+            self.num_return_sequences,
+            self.penalty_fault(),
+            self.pad_token_id,
+            &self.eos_token_ids,
+        );
+        let Some(fault) = fault else {
+            return Ok(());
+        };
+        Err(Error::Generation(match fault {
+            ConfigFault::EmptyVocabulary => {
+                "beam-search vocabulary_size must be greater than zero".into()
+            }
+            ConfigFault::NoNewTokens => {
+                "beam-search max_new_tokens must be greater than zero".into()
+            }
+            ConfigFault::NoBeams => "beam-search num_beams must be greater than zero".into(),
+            ConfigFault::BeamsExceedVocabulary => format!(
                 "beam-search num_beams {} exceeds vocabulary size {vocabulary_size}",
                 self.num_beams
-            )));
-        }
-        if self.num_return_sequences == 0 || self.num_return_sequences > self.num_beams {
-            return Err(Error::Generation(format!(
+            ),
+            ConfigFault::ReturnCount => format!(
                 "beam-search num_return_sequences must be in 1..={}, found {}",
                 self.num_beams, self.num_return_sequences
-            )));
-        }
-        if !self.length_penalty.is_finite() {
-            return Err(Error::Generation(format!(
+            ),
+            ConfigFault::Penalty(PenaltyFault::NotFinite) => format!(
                 "beam-search length_penalty must be finite, found {}",
                 self.length_penalty
-            )));
-        }
-        let maximum_normalizer = (self.max_new_tokens as f64).powf(self.length_penalty);
-        if !maximum_normalizer.is_finite() || maximum_normalizer == 0.0 {
-            return Err(Error::Generation(format!(
+            ),
+            ConfigFault::Penalty(PenaltyFault::NotRepresentable) => format!(
                 "beam-search length_penalty {} is not numerically representable through length {}",
                 self.length_penalty, self.max_new_tokens
-            )));
-        }
-        if u32::try_from(vocabulary_size - 1).is_err() {
-            return Err(Error::Generation(format!(
+            ),
+            ConfigFault::VocabularyExceedsTokenIds => format!(
                 "beam-search vocabulary size {vocabulary_size} exceeds the u32 token-ID domain"
-            )));
-        }
-        if self.pad_token_id as usize >= vocabulary_size {
-            return Err(Error::Generation(format!(
+            ),
+            ConfigFault::PadOutsideVocabulary => format!(
                 "beam-search PAD token {} is outside vocabulary size {vocabulary_size}",
                 self.pad_token_id
-            )));
+            ),
+            ConfigFault::EosOutsideVocabulary { token_id } => format!(
+                "beam-search EOS token {token_id} is outside vocabulary size {vocabulary_size}"
+            ),
+        }))
+    }
+
+    /// Checks that the penalty and the normalizer of the longest hypothesis are usable numbers.
+    fn penalty_fault(&self) -> Option<PenaltyFault> {
+        if !self.length_penalty.is_finite() {
+            return Some(PenaltyFault::NotFinite);
         }
-        for &token in &self.eos_token_ids {
-            if token as usize >= vocabulary_size {
-                return Err(Error::Generation(format!(
-                    "beam-search EOS token {token} is outside vocabulary size {vocabulary_size}"
-                )));
-            }
-        }
-        Ok(())
+        let maximum_normalizer = (self.max_new_tokens as f64).powf(self.length_penalty);
+        (!maximum_normalizer.is_finite() || maximum_normalizer == 0.0)
+            .then_some(PenaltyFault::NotRepresentable)
     }
 }
 
@@ -473,28 +449,35 @@ impl PreparedRequest {
             decoder_sequence,
             "decoder prompt",
         )?;
-        let expanded_batch = source_batch
-            .checked_mul(request.search.num_beams)
-            .ok_or_else(|| Error::Generation("expanded beam batch overflows usize".into()))?;
-        if request.cache.sequence_count() != expanded_batch {
-            return Err(Error::Generation(format!(
-                "beam-search cache tracks {} rows, expected source batch {source_batch} * {} beams = {expanded_batch}",
-                request.cache.sequence_count(),
-                request.search.num_beams
-            )));
-        }
-        let maximum_prompt = decoder_prompt_lengths.iter().copied().max().unwrap_or(0);
-        let required_capacity =
-            required_cache_capacity(maximum_prompt, request.search.max_new_tokens).ok_or_else(
-                || Error::Generation("beam-search cache capacity overflows usize".into()),
-            )?;
-        if request.cache.capacity() < required_capacity {
-            return Err(Error::Generation(format!(
-                "beam-search cache capacity {} is smaller than required decoder prompt {maximum_prompt} + {} - 1 fed-back tokens = {required_capacity}",
-                request.cache.capacity(),
-                request.search.max_new_tokens
-            )));
-        }
+        let expanded_batch = expanded_rows(
+            source_batch,
+            request.search.num_beams,
+            request.cache.sequence_count(),
+            request.cache.capacity(),
+            &decoder_prompt_lengths,
+            request.search.max_new_tokens,
+        )
+        .map_err(|fault| {
+            Error::Generation(match fault {
+                CacheFault::RowsOverflow => "expanded beam batch overflows usize".into(),
+                CacheFault::RowCount { expected } => format!(
+                    "beam-search cache tracks {} rows, expected source batch {source_batch} * {} beams = {expected}",
+                    request.cache.sequence_count(),
+                    request.search.num_beams
+                ),
+                CacheFault::CapacityOverflow => {
+                    "beam-search cache capacity overflows usize".into()
+                }
+                CacheFault::Capacity {
+                    longest_prompt,
+                    required,
+                } => format!(
+                    "beam-search cache capacity {} is smaller than required decoder prompt {longest_prompt} + {} - 1 fed-back tokens = {required}",
+                    request.cache.capacity(),
+                    request.search.max_new_tokens
+                ),
+            })
+        })?;
 
         let initial_next_positions = decoder_positions
             .map(|values| {
@@ -549,16 +532,14 @@ struct Candidate {
     cumulative_log_probability: f64,
 }
 
-/// Decoder inputs for the next step, built while selecting successors.
-struct StepPlan {
-    /// Parent row gathered into each destination row by the cache reorder.
-    parent_indices: Vec<usize>,
-    /// Next token for each row; PAD for inactive rows.
-    tokens: Vec<i64>,
-    /// Whether each row carries a real token this step.
-    valid: Vec<bool>,
-    /// Explicit next positions when the request supplies decoder positions.
-    positions: Option<Vec<i64>>,
+impl Candidate {
+    /// The candidate without its scores.
+    const fn continuation(&self) -> Continuation {
+        Continuation {
+            parent_slot: self.parent_slot,
+            token_id: self.token_id,
+        }
+    }
 }
 
 /// Mutable search state: live beams, finished pools, and per-source status.
@@ -619,11 +600,8 @@ impl<'a> BeamSearch<'a> {
 
     /// Rows whose live hypothesis belongs to an unfinished source.
     fn active_rows(&self) -> Vec<bool> {
-        self.active
-            .iter()
-            .enumerate()
-            .map(|(row, beam)| beam.is_some() && !self.done[row / self.config.num_beams])
-            .collect()
+        let occupied: Vec<bool> = self.active.iter().map(Option::is_some).collect();
+        live_rows(&occupied, &self.done, self.config.num_beams)
     }
 
     /// Whether every source has stopped.
@@ -642,32 +620,36 @@ impl<'a> BeamSearch<'a> {
 
     /// Ranks every unfinished source's candidates and plans the next decode.
     fn advance(&mut self, step: usize, probabilities: &[f64]) -> Result<StepPlan> {
-        let expanded_batch = self.active.len();
-        let mut plan = StepPlan {
-            parent_indices: (0..expanded_batch).collect(),
-            tokens: vec![i64::from(self.config.pad_token_id); expanded_batch],
-            valid: vec![false; expanded_batch],
-            positions: self.has_positions.then(|| vec![0; expanded_batch]),
-        };
-        let mut next_active = vec![None; expanded_batch];
+        let mut next_active = vec![None; self.active.len()];
+        let mut successors = Vec::with_capacity(self.done.len());
         for source in 0..self.done.len() {
-            if !self.done[source] {
-                self.advance_source(source, step, probabilities, &mut plan, &mut next_active)?;
-            }
+            successors.push(if self.done[source] {
+                Vec::new()
+            } else {
+                self.advance_source(source, step, probabilities, &mut next_active)?
+            });
         }
         self.active = next_active;
-        Ok(plan)
+        plan_step(
+            self.config.num_beams,
+            self.config.pad_token_id,
+            self.has_positions,
+            &successors,
+        )
+        .ok_or_else(|| Error::Generation("explicit beam position disappeared".into()))
     }
 
     /// Finalizes EOS/length candidates of one source and selects its live successors.
+    ///
+    /// Returns the successors best first and stores their hypotheses in
+    /// `next_active`. The list is empty if the source stops here.
     fn advance_source(
         &mut self,
         source: usize,
         step: usize,
         probabilities: &[f64],
-        plan: &mut StepPlan,
         next_active: &mut [Option<BeamHypothesis>],
-    ) -> Result<()> {
+    ) -> Result<Vec<Successor>> {
         let beams = self.config.num_beams;
         let capacity =
             frontier_capacity(beams, self.config.eos_token_ids.len()).ok_or_else(|| {
@@ -688,20 +670,18 @@ impl<'a> BeamSearch<'a> {
         }
 
         let at_length_limit = step + 1 == self.config.max_new_tokens;
-        let finished = candidates
+        let ranked = candidates
             .iter()
-            .map(|candidate| {
-                at_length_limit || self.config.eos_token_ids.contains(&candidate.token_id)
-            })
+            .map(Candidate::continuation)
             .collect::<Vec<_>>();
         // Transformers 5.2 masks finished candidates below the current beam
         // width. Those extra frontier rows are only backups for selecting
-        // enough non-finished successors; `partition_frontier` (verified)
-        // keeps finished ranks below `beams` and the `beams` best live ranks.
-        let frontier = partition_frontier(&finished, beams);
+        // enough non-finished successors; `split_ranked` (verified) keeps
+        // finished ranks below `beams` and the `beams` best live ranks.
+        let frontier = split_ranked(&ranked, &self.config.eos_token_ids, beams, at_length_limit);
         for &rank in &frontier.finalized {
             let candidate = candidates[rank];
-            let reason = if self.config.eos_token_ids.contains(&candidate.token_id) {
+            let reason = if is_end_token(candidate.token_id, &self.config.eos_token_ids) {
                 FinishReason::EndOfSequence {
                     token_id: candidate.token_id,
                 }
@@ -738,10 +718,9 @@ impl<'a> BeamSearch<'a> {
                     self.config.length_penalty,
                 )
             });
-        let rule_stops = match self.config.early_stopping {
-            EarlyStopping::Eager => pool_full,
-            // Live beams now hold `step + 1` generated tokens.
-            EarlyStopping::Heuristic => best_live.is_some_and(|best| {
+        // Live beams now hold `step + 1` generated tokens.
+        let heuristic_final = self.config.early_stopping == EarlyStopping::Heuristic
+            && best_live.is_some_and(|best| {
                 heuristic_pool_is_final(
                     &self.completed[source],
                     beams,
@@ -749,33 +728,35 @@ impl<'a> BeamSearch<'a> {
                     step + 1,
                     self.config.length_penalty,
                 )
-            }),
-            EarlyStopping::Never => false,
-        };
-        if at_length_limit || selected.is_empty() || rule_stops || no_live_beam_can_improve {
+            });
+        if source_stops(
+            self.config.early_stopping,
+            at_length_limit,
+            selected.len(),
+            pool_full,
+            heuristic_final,
+            no_live_beam_can_improve,
+        ) {
             self.done[source] = true;
-            return Ok(());
+            return Ok(Vec::new());
         }
 
+        let mut successors = Vec::with_capacity(selected.len());
         for (slot, candidate) in selected.into_iter().enumerate() {
             let destination = beam_row(source, beams, slot)
                 .ok_or_else(|| Error::Generation("beam destination index overflow".into()))?;
             let parent = self.active[candidate.parent_global]
                 .as_ref()
                 .ok_or_else(|| Error::Generation("selected beam parent disappeared".into()))?;
-            if let Some(positions) = &mut plan.positions {
-                positions[destination] = parent.next_position.ok_or_else(|| {
-                    Error::Generation("explicit beam position disappeared".into())
-                })?;
-            }
-            plan.parent_indices[destination] = candidate.parent_global;
-            plan.tokens[destination] = i64::from(candidate.token_id);
-            plan.valid[destination] = true;
+            successors.push(Successor {
+                continuation: candidate.continuation(),
+                position: parent.next_position,
+            });
             let ordinal = self.next_ordinal()?;
             next_active[destination] =
                 Some(extend_candidate(&self.active, &candidate, None, ordinal)?);
         }
-        Ok(())
+        Ok(successors)
     }
 }
 
@@ -962,8 +943,7 @@ fn candidate_order(left: &Candidate, right: &Candidate) -> core::cmp::Ordering {
     right
         .cumulative_log_probability
         .total_cmp(&left.cumulative_log_probability)
-        .then_with(|| left.parent_slot.cmp(&right.parent_slot))
-        .then_with(|| left.token_id.cmp(&right.token_id))
+        .then_with(|| tie_order(left.continuation(), right.continuation()))
 }
 
 /// Materializes a candidate by extending its parent's token and score vectors.
@@ -1172,43 +1152,39 @@ fn validate_input_metadata<B: Backend>(
 
 /// Verifies model-produced encoder batch geometry.
 fn validate_encoder_batch<B: Backend>(encoder: &EncoderOutput<B>, batch: usize) -> Result<()> {
-    let [observed_batch, source, hidden] = encoder.hidden_state.dims();
-    if observed_batch != batch || source == 0 || hidden == 0 {
-        return Err(Error::shape(
+    let hidden = encoder.hidden_state.dims();
+    let mask = encoder
+        .token_mask
+        .as_ref()
+        .map(|mask| mask.as_tensor().dims());
+    let states: Vec<_> = encoder.hidden_states.iter().map(Tensor::dims).collect();
+    let attentions: Vec<_> = encoder.attentions.iter().map(Tensor::dims).collect();
+    let Some(fault) = encoder_fault(batch, hidden, mask, &states, &attentions) else {
+        return Ok(());
+    };
+    let [_, source, width] = hidden;
+    Err(match fault {
+        EncoderFault::HiddenState => Error::shape(
             "beam_search.encoder_output",
             format!("[{batch}, nonzero_source, nonzero_hidden]"),
-            format!("{:?}", encoder.hidden_state.dims()),
-        ));
-    }
-    if let Some(mask) = &encoder.token_mask
-        && mask.as_tensor().dims() != [batch, source]
-    {
-        return Err(Error::shape(
+            format!("{hidden:?}"),
+        ),
+        EncoderFault::TokenMask => Error::shape(
             "beam_search.encoder_output.token_mask",
             format!("[{batch}, {source}]"),
-            format!("{:?}", mask.as_tensor().dims()),
-        ));
-    }
-    for (index, state) in encoder.hidden_states.iter().enumerate() {
-        if state.dims() != [batch, source, hidden] {
-            return Err(Error::shape(
-                format!("beam_search.encoder_output.hidden_states[{index}]"),
-                format!("[{batch}, {source}, {hidden}]"),
-                format!("{:?}", state.dims()),
-            ));
-        }
-    }
-    for (index, attention) in encoder.attentions.iter().enumerate() {
-        let [attention_batch, heads, query, key] = attention.dims();
-        if attention_batch != batch || heads == 0 || query != source || key != source {
-            return Err(Error::shape(
-                format!("beam_search.encoder_output.attentions[{index}]"),
-                format!("[{batch}, nonzero_heads, {source}, {source}]"),
-                format!("{:?}", attention.dims()),
-            ));
-        }
-    }
-    Ok(())
+            format!("{:?}", mask.unwrap_or_default()),
+        ),
+        EncoderFault::CapturedState(index) => Error::shape(
+            format!("beam_search.encoder_output.hidden_states[{index}]"),
+            format!("[{batch}, {source}, {width}]"),
+            format!("{:?}", states[index]),
+        ),
+        EncoderFault::Attention(index) => Error::shape(
+            format!("beam_search.encoder_output.attentions[{index}]"),
+            format!("[{batch}, nonzero_heads, {source}, {source}]"),
+            format!("{:?}", attentions[index]),
+        ),
+    })
 }
 
 /// Computes row-wise log-softmax in at least F32 and copies it to the host.

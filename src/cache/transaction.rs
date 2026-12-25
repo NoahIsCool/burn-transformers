@@ -6,8 +6,11 @@
 //!
 //! Allocation identity distinguishes active, stale, and foreign marks, including
 //! cloned handles. The arithmetic itself is the Verus-verified ledger in
-//! `lengths.rs`, shared with the tensor-backed decode state. These integer transactions do not journal tensor values: ring
-//! and recurrent caches must stage their proposed data outside committed storage.
+//! `lengths.rs`, shared with the tensor-backed decode state, and
+//! `transaction/lifecycle.rs` proves which mark may end a transaction and which
+//! tokens a ring holds after every step. These integer transactions do not
+//! journal tensor values: ring and recurrent caches must stage their proposed
+//! data outside committed storage.
 
 use core::fmt;
 use std::sync::Arc;
@@ -15,6 +18,11 @@ use std::sync::Arc;
 use super::lengths::{LengthLedger, LengthViolation};
 use super::state::length_error;
 use super::{DecodeStateError, SequenceLengths};
+
+mod lifecycle;
+
+pub use lifecycle::TransactionError;
+use lifecycle::check_finishing_mark;
 
 /// A single-use logical checkpoint for speculative cache writes.
 ///
@@ -130,14 +138,8 @@ impl SequenceLengths {
 
     /// Checks that a mark names the active transaction and its original logical lengths.
     pub(crate) fn check_mark(&self, mark: &CacheMark) -> Result<(), TransactionError> {
-        let token = self
-            .transaction
-            .as_ref()
-            .ok_or(TransactionError::NoActiveTransaction)?;
-        if *token != mark.token || self.ledger.committed() != mark.baseline_lengths {
-            return Err(TransactionError::StaleOrForeignMark);
-        }
-        Ok(())
+        let issued_here = self.transaction.as_ref().map(|token| *token == mark.token);
+        check_finishing_mark(issued_here, self.ledger.committed(), &mark.baseline_lengths)
     }
 
     /// Plans a ragged commit through the verified ledger without publishing it.
@@ -213,61 +215,6 @@ fn commit_error(violation: LengthViolation) -> DecodeStateError {
         violation => length_error(violation, "commit"),
     }
 }
-
-/// Invalid transition in a [`TransactionalCache`] lifecycle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum TransactionError {
-    /// A second mark was requested before finishing the active transaction.
-    AlreadyActive,
-    /// Commit or rollback was requested without an active transaction.
-    NoActiveTransaction,
-    /// The supplied mark does not identify the active transaction.
-    StaleOrForeignMark,
-    /// Ragged commit counts did not match the tracked sequence count.
-    SequenceCountMismatch {
-        /// Expected number of accepted-prefix counts.
-        expected: usize,
-        /// Supplied number of counts.
-        actual: usize,
-    },
-    /// A commit attempted to retain more tokens than were appended.
-    PrefixExceedsAppended {
-        /// Affected sequence index.
-        sequence: usize,
-        /// Requested accepted-prefix length.
-        accepted: usize,
-        /// Number of tokens appended since the mark.
-        appended: usize,
-    },
-}
-
-impl fmt::Display for TransactionError {
-    /// Formats the rejected transaction transition with sequence/count context when available.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AlreadyActive => formatter.write_str("a cache transaction is already active"),
-            Self::NoActiveTransaction => formatter.write_str("no cache transaction is active"),
-            Self::StaleOrForeignMark => {
-                formatter.write_str("cache mark is stale or belongs to another transaction")
-            }
-            Self::SequenceCountMismatch { expected, actual } => write!(
-                formatter,
-                "expected {expected} accepted-prefix counts, received {actual}"
-            ),
-            Self::PrefixExceedsAppended {
-                sequence,
-                accepted,
-                appended,
-            } => write!(
-                formatter,
-                "sequence {sequence} cannot accept {accepted} tokens from an appended suffix of {appended}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for TransactionError {}
 
 #[cfg(test)]
 #[path = "transaction_tests.rs"]

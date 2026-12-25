@@ -557,7 +557,13 @@ code written against unreleased sources.
 - Attention: bottom-right causal alignment for non-square causal calls on
   autotuned CubeCL flash kernels; `i32` position wraparound in connectivity
   masks; sliding windows wider than the key span no longer exclude every key;
-  bounded attention validates its full masks.
+  bounded attention validates its full masks. A causal mask with more queries
+  than keys returns a configuration error on a device whose default integers
+  are unsigned; its leading rows have negative positions, and Burn panicked
+  while converting them. With a key mask, more keys than the device's default
+  integers can count, such as 128 with `i8`, return a configuration error too;
+  the running count behind their positions overflowed inside Burn in every row
+  without padding.
 - Sampling thresholds are scaled by the realized probability total, so the
   selected index always has positive mass.
 - RoPE: YaRN's wide correction ranges follow Transformers' `d - 1` clamp;
@@ -674,6 +680,9 @@ code written against unreleased sources.
   sliding windows in encoder stacks are rejected; earlier block records still
   load; range contexts are validated once.
 - Generation: seq2seq loads report generation constraints beam search ignores.
+  `prompt_lookup_draft` tries only n-gram sizes that fit the history; it used
+  to count down from `max_ngram`, which for a bound like `usize::MAX` never
+  ended.
 - Tokenization: content is truncated before special tokens; chat-template tags
   are scanned like MiniJinja's lexer.
 - Checkpoints: alias collisions are detected regardless of order; an index
