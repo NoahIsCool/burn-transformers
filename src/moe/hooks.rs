@@ -276,7 +276,9 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
     /// Emits one vector per row of the layer and returns it in the shape that it came in.
     ///
     /// The channels are the last axis. The axes before it, together, run over the rows.
-    /// They move only if something needs the point.
+    /// They move only if something needs the point. A layer that is given every column goes
+    /// on with what the point showed, so padding that reads zero is zero from there on. Packed
+    /// tokens have no such rows and return only to take an edit.
     ///
     /// # Errors
     ///
@@ -294,11 +296,12 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
             self.hooks.skip_point(point, shape, dtype, &device)?;
             return Ok(vectors);
         }
-        let edited = self.hooks.is_edited(point.info());
+        let packed = matches!(self.rows, LayerRows::Tokens(_));
+        let unchanged = packed && !self.hooks.is_edited(point.info());
         let rows = shape[..D - 1].iter().product();
         let columns = self.to_columns(vectors.clone().reshape([rows, channels]))?;
         let shown = self.hooks.apply(point, columns)?;
-        if !edited {
+        if unchanged {
             return Ok(vectors);
         }
         Ok(layout::reshape(self.to_rows(shown)?, shape))

@@ -16,7 +16,7 @@ use super::*;
 use crate::{
     architecture::Activation,
     feed_forward::{ClampedSwiGlu, DenseFeedForwardConfig},
-    intervention::Axis,
+    intervention::{Axis, Padding},
     models::shared::test_support::{
         deterministic_parameters, floats, halve_token, mask_from_rows, max_gap,
     },
@@ -523,6 +523,36 @@ fn padding_takes_no_edit() {
             assert_eq!(hidden, !valid, "row {row}, token {token}");
         }
     }
+}
+
+/// A complete pass routes the scores that a capture shows, with zeros at padding.
+///
+/// The computed scores of padding differ in the last bit or in the sign of a zero between
+/// passes. Different experts would then get a padded token, and with it other numbers of
+/// rows, which changes how some backends round the rows of real tokens.
+#[test]
+fn padding_is_routed_by_the_scores_that_a_capture_shows() {
+    let moe = sparse(&SparseMoeConfig::new(6, 7, 5, 2), 46);
+    let input = states::<TestBackend>([2, 3, 6]);
+    let mask = mask_from_rows(&[vec![false, true, true], vec![true, true, false]]);
+    let point = LAYER.router_logits();
+    let padding = Padding::new(mask.as_tensor().clone());
+    let validity = vec![padding.validity(point.info()).unwrap()];
+    let mut hooks = Hooks::new();
+    let scores = hooks.capture(&point);
+    let output = hooks.run_with_validity(moe.activation_points(LAYER), validity, |hooks| {
+        let mut hooks = MoeHooks::new(hooks, LAYER, [2, 3], Some(&mask))?;
+        moe.forward_with_unit(input, None, Some(&mut hooks))
+    });
+    let output = output.unwrap();
+    let scores = hooks.get(&scores).unwrap();
+    assert_eq!(output.router_logits.into_data(), scores.clone().into_data());
+    let [first, second] = [[0, 0], [1, 2]].map(|[row, token]| {
+        let at = [row..row + 1, token..token + 1];
+        assert_eq!(floats(scores.clone().slice(at.clone())), [0.0; 5]);
+        output.selected_experts.clone().slice(at).into_data()
+    });
+    assert_eq!(first, second, "equal scores choose equal experts");
 }
 
 /// Edited scores choose other experts, and every later point shows these.
