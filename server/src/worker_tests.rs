@@ -94,6 +94,30 @@ async fn dropping_a_submission_cancels_its_requests() {
     assert_eq!(count_tokens(&mut next, 1).await, [Some(2)]);
 }
 
+/// Whoever comes right after a client left can have its places.
+#[tokio::test]
+async fn abandoned_places_are_free_at_once() {
+    let (client, _worker) = start(1, 1);
+    // One request runs and one waits, so there is no place for another.
+    let mut full = client
+        .submit(vec![request(&[5], FOREVER); 2])
+        .await
+        .unwrap();
+    assert!(soon(full.next()).await.is_some());
+    let refusal = client.submit(vec![request(&[6], 2)]).await.unwrap_err();
+    assert!(
+        matches!(refusal, Refusal::Engine(SubmitError::QueueFull { .. })),
+        "{refusal:?}"
+    );
+    for _ in 0..20 {
+        drop(full);
+        full = client
+            .submit(vec![request(&[6], FOREVER); 2])
+            .await
+            .expect("both places are free");
+    }
+}
+
 /// One canceled request does not disturb the others of its submission.
 #[tokio::test]
 async fn single_requests_can_be_canceled() {

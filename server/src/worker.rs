@@ -23,9 +23,10 @@
 //! # Clients that leave
 //!
 //! Dropping a [`Submission`] is all it takes to cancel its requests: the
-//! worker notices the closed channel before the next step. This covers clients
-//! that disconnect, while their requests still wait as well as later, because
-//! the task that serves a connection is dropped together with it.
+//! worker notices the closed channel before the next step, and before the next
+//! submission, which may need the places. This covers clients that disconnect,
+//! while their requests still wait as well as later, because the task that
+//! serves a connection is dropped together with it.
 
 use std::{
     collections::HashMap,
@@ -289,6 +290,7 @@ fn serve<B, P>(
         while let Some(command) = next {
             match command {
                 Command::Submit { requests, reply } => {
+                    cancel_abandoned(&mut engine, &mut listeners);
                     let accepted = submit(&mut engine, requests, &mut listeners);
                     // If the client left meanwhile, its channel is closed now.
                     let _ = reply.send(accepted);
@@ -301,13 +303,7 @@ fn serve<B, P>(
             }
             next = commands.try_recv().ok();
         }
-        listeners.retain(|&request, listener| {
-            let open = !listener.events.is_closed();
-            if !open {
-                engine.cancel(request);
-            }
-            open
-        });
+        cancel_abandoned(&mut engine, &mut listeners);
         if !engine.is_idle() {
             let start = Instant::now();
             let events = engine.step();
@@ -335,6 +331,22 @@ fn serve<B, P>(
             busy,
         };
     }
+}
+
+/// Cancels every request whose events nobody will read any more.
+fn cancel_abandoned<B, P>(engine: &mut Engine<B, P>, listeners: &mut HashMap<RequestId, Listener>)
+where
+    B: Backend,
+    P: Deref,
+    P::Target: CausalLanguageModel<B>,
+{
+    listeners.retain(|&request, listener| {
+        let open = !listener.events.is_closed();
+        if !open {
+            engine.cancel(request);
+        }
+        open
+    });
 }
 
 /// Submits all requests, or none if the engine refuses one of them.

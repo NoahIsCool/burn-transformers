@@ -5,7 +5,8 @@
 //!    memory that request bodies can take.
 //! 2. Its body is read, within limits of size and time.
 //! 3. It is understood and turned into tokens on a thread for blocking work,
-//!    because a long text takes a while to tokenize.
+//!    because a long text takes a while to tokenize. This cannot be
+//!    interrupted, so the permit stays with it, even if the client leaves.
 //! 4. The engine accepts or refuses it.
 //! 5. The answer is collected, or streamed as server-sent events by a task of
 //!    its own.
@@ -128,7 +129,8 @@ impl Record {
 impl Drop for Record {
     /// Counts and logs the request, and lets another one in.
     fn drop(&mut self) {
-        // First, so that whoever sees the counters change can count on the permit.
+        // First, so that whoever sees the counters change can count on the
+        // permit, unless work still holds it; see `with_permit`.
         drop(self.permit.take());
         let time = self.start.elapsed();
         if self.outcome == Outcome::Finished {
@@ -188,17 +190,39 @@ async fn prepare(
     record.permit = Some(permit.map_err(|_| ApiError::busy())?);
     let body = read_body(request, app.policy.max_body).await?;
     let shared = Arc::clone(app);
-    let work = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
+    let work = move || -> Result<_, ApiError> {
         let job = understand(&shared, form, &body)?;
         let requests = engine_requests(&shared.model, &job)?;
         Ok((job, requests))
-    });
-    let (job, requests) = work
-        .await
-        .map_err(|_| ApiError::internal("the request could not be processed"))??;
+    };
+    let (permit, understood) = with_permit(record.permit.take(), work).await?;
+    record.permit = permit;
+    let (job, requests) = understood?;
     record.usage.prompt = job.prompts.iter().map(Vec::len).sum();
     let submission = app.engine.submit(requests).await.map_err(refused)?;
     Ok((job, submission))
+}
+
+/// Does work that takes a while on a thread for blocking work.
+///
+/// Such work goes on when nobody waits for it any more. Its permit therefore
+/// goes with it and is free again only when the work is done: otherwise clients
+/// that leave early could start more of it than there are permits, and with it
+/// take more memory than the permits allow.
+///
+/// # Errors
+///
+/// Returns an error if the work panicked; the permit is free then.
+async fn with_permit<T: Send + 'static>(
+    permit: Option<OwnedSemaphorePermit>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<(Option<OwnedSemaphorePermit>, T), ApiError> {
+    let done = tokio::task::spawn_blocking(move || {
+        let result = work();
+        (permit, result)
+    });
+    done.await
+        .map_err(|_| ApiError::internal("the request could not be processed"))
 }
 
 /// Reads a JSON body within the limits of size and time.

@@ -2,12 +2,15 @@
 //!
 //! What a working model answers is tested from outside, in `tests/http.rs`.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::mpsc as blocking};
 
 use axum::body::Body;
 use proptest::prelude::*;
 use serde_json::json;
-use tokio::net::TcpListener;
+use tokio::{
+    net::TcpListener,
+    sync::{Semaphore, oneshot},
+};
 
 use super::*;
 use crate::{
@@ -141,6 +144,37 @@ async fn slow_bodies_are_given_up() {
         .unwrap();
     let error = read_body(request, 10).await.unwrap_err();
     assert_eq!(error.status, 408);
+}
+
+/// Work whose client has left keeps its permit until it is done.
+#[tokio::test]
+async fn abandoned_work_keeps_its_permit() {
+    let permits = Arc::new(Semaphore::new(1));
+    let permit = || Arc::clone(&permits).try_acquire_owned().ok();
+    let (begun, has_begun) = oneshot::channel();
+    let (finish, may_finish) = blocking::channel::<()>();
+    let mut work = Box::pin(with_permit(permit(), move || {
+        begun.send(()).unwrap();
+        // Ends with an error if the test fails first.
+        may_finish.recv()
+    }));
+    tokio::select! {
+        _ = &mut work => panic!("the work waits for this test"),
+        begun = soon(has_begun) => begun.unwrap(),
+    }
+    drop(work);
+    assert_eq!(permits.available_permits(), 0);
+    finish.send(()).unwrap();
+    assert!(soon(permits.acquire()).await.is_ok());
+    assert_eq!(permits.available_permits(), 1);
+
+    // Work that ends in the usual way returns it, and a panic frees it.
+    let (held, result) = with_permit(permit(), || 7).await.unwrap();
+    assert_eq!((permits.available_permits(), result), (0, 7));
+    drop(held);
+    let error = with_permit::<()>(permit(), || panic!("injected panic")).await;
+    assert_eq!(error.unwrap_err().status, 500);
+    assert_eq!(permits.available_permits(), 1);
 }
 
 proptest! {
