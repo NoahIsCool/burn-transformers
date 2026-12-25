@@ -1,7 +1,7 @@
 //! Threshold and ranking rules, their gradients, and their NaN reports.
 
 use super::*;
-use crate::dictionary::test_support::{Cpu, assert_close, matrix, sorted, tensor, upload, values};
+use crate::dictionary::test_support::{Cpu, matrix, sorted, tensor, upload, values};
 
 /// Pre-activations below, at, just above, and far above a threshold of one half.
 const AROUND_THRESHOLD: [f64; 5] = [-1.0, 0.25, 0.5, 0.500_000_1, 2.0];
@@ -128,6 +128,7 @@ mod gradients {
     use burn::backend::Autodiff;
 
     use super::*;
+    use crate::dictionary::test_support::assert_close;
 
     /// Differentiable F32 backend.
     type Ad = Autodiff<Cpu>;
