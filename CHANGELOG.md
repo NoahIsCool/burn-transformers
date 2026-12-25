@@ -37,9 +37,17 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   truncated gpt-oss-20b; see the
   [model status page](ARCHITECTURE_COMPATIBILITY.md). No new checkpoint is
   advertised as supported.
-- DeepSeek-V2 runs V3-style sigmoid `noaux_tc` routing with a correction bias
-  and V2 group-limited routing. `GptNeoXForCausalLm` is the one GPT-NeoX
-  model name.
+- DeepSeek-V3 and Moonlight (`deepseek_v3`) in the DeepSeek family, with
+  V3's own values for absent configuration keys (`DeepseekV2Config::deepseek_v3`)
+  and its sigmoid `noaux_tc` routing with a correction bias. Draft layers
+  (`num_nextn_predict_layers`) and stored rotary frequencies are skipped by name
+  and listed in the load report. A file that the reference code cannot run, or
+  that the two reference codes read differently, is refused with the key at
+  fault. Validated on tiny Transformers goldens and on the tensor lists of the
+  published models; no published weights have been run. DeepSeek-V3, V3.1, and
+  R1 are published in FP8, which the loader does not read yet.
+- DeepSeek-V2 runs V2's group-limited routing. `GptNeoXForCausalLm` is the one
+  GPT-NeoX model name.
 - `NemotronHConfig::attention_window` (never serialized) opts Nemotron-H's
   attention into a sliding window for experiments; the pinned graph has none.
 
@@ -607,6 +615,9 @@ code written against unreleased sources.
   that was a parse error. A `topk_group` without `n_group` is accepted too.
   Group-limited routing without its groups is now refused; a missing key
   silently became 1, which is plain greedy routing when both are missing.
+- The norms of DeepSeek's latent queries and keys use the fixed epsilon `1e-6`
+  of the reference code instead of `rms_norm_eps`. DeepSeek-V2-Lite and
+  DeepSeek-V3 state the same value there, Moonlight states `1e-5`.
 - Embedding lookups never see padding sentinels (Llama family, DeepSeek, Muse).
 - MoE routing on CubeCL backends (measured on Metal and the CubeCL CPU
   backend; CUDA returns the same wrong maximum, and ROCm runs the same

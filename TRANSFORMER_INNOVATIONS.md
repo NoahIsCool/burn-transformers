@@ -219,7 +219,7 @@ checkpoint column above uses them. They make no checkpoint claim.
 | [Clamped SwiGLU experts](#innovation-clamped-swiglu) | gpt-oss tiny golden; `gpt_oss_clamped_experts_match_the_family` | gpt-oss; custom specs (`FeedForwardSpec::ClampedSwiGlu`, `FeedForwardSpec::ClampedMixtureOfExperts`) |
 | [Chunked-local connectivity](#innovation-sliding-attention) | Scalar mask oracle, property tests, fuzzing | Custom specs and shared attention |
 | [Differential attention](#innovation-differential-attention) | Transformers DiffLlama | Custom specs and shared attention |
-| [Sigmoid, group-limited, and correction-biased routing](#innovation-router-policies) | Transformers Mixtral, Qwen3-MoE, DeepSeek-V2/V3, and gpt-oss routing goldens | DeepSeek-V2 (`noaux_tc`, `group_limited_greedy`); custom specs |
+| [Sigmoid, group-limited, and correction-biased routing](#innovation-router-policies) | Transformers Mixtral, Qwen3-MoE, DeepSeek-V2/V3, and gpt-oss routing goldens; DeepSeek-V3 and Moonlight tiny goldens | DeepSeek (`noaux_tc`, `group_limited_greedy`); custom specs |
 | [Mamba-2 in modular specs](#innovation-mamba2) | Bit-exact against the shared kernel; stateless versus cached and padded rows | Custom causal stacks and seq2seq decoders |
 
 ## Mathematical and technical descriptions
@@ -1149,12 +1149,17 @@ loss. Lightning sets both group counts to one. Its group-pruning stage is
 therefore the identity, not a one-class one-hot operation: every expert remains
 eligible before the final top-six selection.
 
-DeepSeek-V3-style routing uses the same mechanism (`scoring_func: sigmoid`,
-`topk_method: noaux_tc`) and is executable through the DeepSeek family and the
-shared router, validated on tiny Transformers goldens only.
+DeepSeek-V3 and Moonlight use the same mechanism (`scoring_func: sigmoid`,
+`topk_method: noaux_tc`) and run in the DeepSeek family. V3 first ranks eight
+groups of experts by the sum of their two best corrected scores and keeps four.
+Experts of the other groups score minus infinity, as in DeepSeek's
+`modeling_deepseek.py`. With a score of zero, which Transformers 5.2 gives them,
+they would beat an eligible expert whose corrected score is negative. Both are
+validated on tiny Transformers goldens only.
 
 **Implementation:** the shared router in [`moe/router.rs`](src/moe/router.rs),
-configured by [`NemotronHMoe`](src/models/nemotron_h/model.rs).
+configured by [`NemotronHMoe`](src/models/nemotron_h/model.rs) and
+[`DeepseekV2Moe`](src/models/deepseek_v2/model/moe.rs).
 **Reference:** [NVIDIA's Lightning recipe](https://docs.nvidia.com/nemotron/nightly/nemotron/lightning35/pretrain.html).
 
 <a id="innovation-router-aux-loss"></a>
