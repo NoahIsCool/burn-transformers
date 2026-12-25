@@ -1090,6 +1090,69 @@ fn ragged_rows_match_independent_compact_runs() {
     }
 }
 
+/// Every row keeps its own adapter weights when rows of different modes are regrouped.
+#[test]
+fn mixed_mode_rows_keep_their_adapter_weights() {
+    use crate::projection::test_support::adapter;
+    let device = Default::default();
+    let mut mixer = config().init::<TestBackend>(&device).unwrap();
+    let [_, inner] = mixer.in_proj.weight.dims();
+    let [expanded, _] = mixer.out_proj.weight.dims();
+    let weights = [1.0, -0.5, 0.0];
+    // Clones share parameters only after those have been drawn.
+    let _ = mixer
+        .forward(waves([1, 1, 8], 0.0, 0.1), None, Mamba2Mode::Recurrent)
+        .expect("draws every parameter");
+    mixer
+        .in_proj
+        .adapters
+        .push(adapter("style", [8, 2, inner], 0.1, 1.0));
+    mixer
+        .out_proj
+        .adapters
+        .push(adapter("style", [expanded, 2, 8], 0.1, 2.0));
+    let alone: Vec<_> = weights
+        .iter()
+        .map(|&weight| {
+            let mut single = mixer.clone();
+            single.in_proj.adapters[0].strength = weight;
+            single.out_proj.adapters[0].strength = weight;
+            single
+        })
+        .collect();
+    for projection in [&mut mixer.in_proj, &mut mixer.out_proj] {
+        projection.adapters[0].set_row_weights(&weights).unwrap();
+    }
+    let hidden = waves([3, 3, 8], 6.0, 0.5);
+    let state = Mamba2State::zeros(&config(), 3, DType::F32, &device).unwrap();
+    for modes in [
+        [
+            Mamba2Mode::Recurrent,
+            Mamba2Mode::ChunkedPrefill,
+            Mamba2Mode::Recurrent,
+        ],
+        [Mamba2Mode::ChunkedPrefill; 3],
+    ] {
+        let plan = modes.map(|mode| Mamba2Row { tokens: 3, mode });
+        let (output, _) = mixer.forward_rows(hidden.clone(), &plan, &state).unwrap();
+        for (row, single) in alone.iter().enumerate() {
+            let (expected, _) = single
+                .forward_with_state(
+                    hidden.clone().narrow(0, row, 1),
+                    None,
+                    &Mamba2State::zeros(&config(), 1, DType::F32, &device).unwrap(),
+                    modes[row],
+                )
+                .unwrap();
+            output
+                .clone()
+                .narrow(0, row, 1)
+                .into_data()
+                .assert_approx_eq::<f32>(&expected.into_data(), Tolerance::absolute(2e-6));
+        }
+    }
+}
+
 /// Rows in different modes run as separate groups and return in batch order.
 #[test]
 fn mixed_mode_rows_match_per_row_execution() {

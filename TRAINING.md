@@ -185,6 +185,33 @@ random or locally loaded Qwen prefix. It checks task and intermediate-loss
 gradients, unchanged backbone tensors, and an identical next optimizer update
 after resume. The fixture reports training-set accuracy only.
 
+To train a small LoRA adapter beside the frozen weights, attach a new one and
+freeze everything else:
+
+<!-- doctest-context train-lora
+use burn::tensor::backend::AutodiffBackend;
+use transformers::{
+    AutoCausalLm, Result,
+    adapter::{AdapterTargets, LoraConfig, train_only_adapters},
+};
+
+fn fragment<B: AutodiffBackend>(mut model: AutoCausalLm<B>) -> Result<AutoCausalLm<B>> {
+    __FRAGMENT__
+    Ok(model)
+}
+-->
+<!-- doctest train-lora -->
+```rust
+let config = LoraConfig::new(8, 16.0).with_modules(["q_proj", "v_proj"]);
+let adapter = config.init("style", &model)?;
+model.attach(&adapter)?;
+let model = train_only_adapters(model, |_| true)?;
+```
+
+The modules have the names of the checkpoint. [lora_train.rs](examples/lora_train.rs)
+trains such an adapter and saves it for PEFT, and [lora.rs](examples/lora.rs) runs
+it: off, on, merged, and for one row of a batch.
+
 To start from pretrained weights of a known family, initialize the model from
 its configuration and call its `load_checkpoint` method. For the advertised
 Qwen3.5 family, create the model with

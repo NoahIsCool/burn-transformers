@@ -58,15 +58,15 @@ pub(super) const ENCODER_SLIDING_WINDOW: &str = "defines a trailing (past-only) 
 #[derive(Module, Debug)]
 pub struct ModularLayer<B: Backend> {
     /// Sequence mixer.
-    mixer: ModularMixer<B>,
+    pub(super) mixer: ModularMixer<B>,
     /// Dense or sparse feed-forward operation, or its absence in attention-only blocks.
-    feed_forward: ModularFeedForward<B>,
+    pub(super) feed_forward: ModularFeedForward<B>,
     /// Mixer-side normalization parameters.
     mixer_norm: NormLayout<B>,
     /// Feed-forward-side normalization parameters.
     feed_forward_norm: NormLayout<B>,
     /// Decoder-to-encoder attention, absent from causal-only and encoder layers.
-    cross_attention: Option<ModularAttention<B>>,
+    pub(super) cross_attention: Option<ModularAttention<B>>,
     /// Independent cross-attention normalization using the mixer convention.
     cross_attention_norm: Option<NormLayout<B>>,
     /// Residual width consumed and returned by this block.

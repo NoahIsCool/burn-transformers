@@ -87,6 +87,7 @@ use crate::{
         hooks::{MoeHooks, branches, route, sparse_points},
         router_logits,
     },
+    projection::rows::flattened_rows,
 };
 
 use super::super::{DeepseekScoringFunction, DeepseekTopKMethod, DeepseekV2Config};
@@ -290,6 +291,7 @@ impl<B: Backend> DeepseekV2Moe<B> {
             )
         })?;
         let input_dtype = input.dtype();
+        let token_rows = flattened_rows(&self.routed.routed, [batch, sequence], &input.device());
         let flat_input = input.clone().reshape([tokens, hidden]);
         let logits = router_logits(
             input.clone(),
@@ -307,6 +309,7 @@ impl<B: Backend> DeepseekV2Moe<B> {
         // residual dtype, avoiding one rounding event per expert in F16/BF16.
         let dispatch = dispatch_routed_experts(
             flat_input,
+            token_rows.as_ref(),
             decision.weights.clone(),
             decision.experts.clone(),
             Some(decision.non_finite_tokens),

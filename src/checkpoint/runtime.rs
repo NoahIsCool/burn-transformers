@@ -43,6 +43,7 @@ pub use packed_install::{
 use schedule::execution_group_indices;
 pub(super) use source::reopen_error;
 pub use source::{LocalShardSource, SourceStats, SourceTensor, TensorSource};
+pub(crate) use storage_order::keeps_transposed_storage;
 #[cfg(test)]
 pub(super) use transform::dequantize_mxfp4;
 

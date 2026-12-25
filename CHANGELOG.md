@@ -120,6 +120,16 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   and `output_gate`); and the divisors of the norms (`Layer::attention_norm_scale`,
   `mlp_norm_scale`, their `post` forms, and `Stack::final_norm_scale`).
   `PointInfo::size(axis)` tells the number of heads, neurons, or channels.
+- Low-rank adapters (`adapter`) in every model, composed models, and models with
+  added layers. `AdapterTargets` attaches an `AdapterSet` by the module names of
+  the checkpoint, swaps, weakens, merges, and removes it, and `RowScales` gives
+  every row of a batch its own adapters. `LoraConfig` and `train_only_adapters`
+  train a new one in a frozen model; `PeftAdapter` and `save_peft` read and write
+  folders of PEFT 0.18.1. On CPUs, thirteen tiny models and SmolLM-135M agree with
+  PEFT; [the gates](RELEASE_GATES.md) list what differs on an RTX 3090.
+  Points at single heads include adapters that differ from row to row; the matrices of
+  `AttentionWeights` cannot, so asking for them then returns an error.
+  Examples: `lora`, `lora_train`.
 - `training::unpack_weights` turns a model with packed Q4/Q8 weights into a
   floating-point one, for gradients at its activations; `operations::unpack` and
   `Projection::dense_weight` do it for one matrix.
@@ -173,6 +183,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `write_strength`, `head_output`, and `output_gate`. Qwen3.5, Nemotron-H, and
   composed models emit them. Every way to run `GatedDeltaNet` and `Mamba2` has a
   variant with hooks, stateful calls, ragged rows, and snapshots included.
+  `Mamba2::forward_rows` now projects all rows at once, so one-token passes that mix
+  modes can round differently than before.
 - `Hooks::apply_read_only` emits a derived point that takes no edits,
   `PointInfo::is_read_only` tells such points of a catalog apart, and
   `Hooks::is_edited` tells a kernel whether an activation may come back changed.
@@ -621,6 +633,8 @@ code written against unreleased sources.
   - Attention chunks with a single query row, in multi-head latent attention
     and in connectivity masks, and the masked delta rule over one token. A
     search for such views found these; no wrong result was observed.
+- A quantized DeepSeek-V2 no longer panics at its first cached step on a GPU, and
+  packed router and projection matrices are unpacked in the order they are stored.
 - CUDA: four calls worked on a tensor without elements. Burn 0.21 answers that
   with an error on this backend, often only when some other tensor is read
   later ([docs/upstream/20](docs/upstream/20-cubecl-cuda-empty-tensors.md)).

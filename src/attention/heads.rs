@@ -33,6 +33,13 @@
 //! than the captured tensor. The change is evaluated in F32 and rounded once to the
 //! layer's dtype, so an edited head agrees with a projection of the edited state up to
 //! that rounding.
+//!
+//! # Adapters
+//!
+//! `W_Q[h]` and `W_O[h]` include the attached adapters. One that has a scale `g_b` for
+//! every batch row `b` is another matrix in each row, `g_b D U`. Its factors are split
+//! instead: head `h` owns columns of `U` in `W_Q` and rows of `D` in `W_O`, and
+//! `g_b (c_h D[h]) U` never forms a matrix of the projection's size.
 
 use burn::tensor::{DType, Tensor, backend::Backend};
 
@@ -41,7 +48,7 @@ use crate::{
     Error, Result,
     intervention::{AttentionPoints, Hooks, Point},
     layout, operations,
-    projection::{Projection, ProjectionRef},
+    projection::{LowRank, Projection, ProjectionRef, rows::InputRows},
 };
 
 /// The matrices of one attention layer, head by head.
@@ -184,7 +191,11 @@ impl<B: Backend> HeadProjections<'_, B> {
             .into_iter()
             .find_map(|projection| projection.activation_dtype())
             .unwrap_or(packed);
-        let input = |projection, heads| input_matrices(projection, heads, dtype);
+        let input = |projection: ProjectionRef<'_, B>, heads| {
+            projection
+                .dense_weight(dtype)
+                .map(|weight| split_columns(weight, heads))
+        };
         let bias = |projection: ProjectionRef<'_, B>, heads: usize| {
             projection.bias().map(|bias| {
                 let width = bias.dims()[0] / heads;
@@ -196,7 +207,7 @@ impl<B: Backend> HeadProjections<'_, B> {
             query: input(self.query, self.heads)?,
             key: input(self.key, self.key_value_heads)?,
             value: input(self.value, self.key_value_heads)?,
-            output: output_matrices(self.output, self.heads, dtype)?,
+            output: split_rows(self.output.dense_weight(dtype)?, self.heads),
             gate: gate.map(|gate| input(gate, self.heads)).transpose()?,
             query_bias: bias(self.query, self.heads),
             key_bias: bias(self.key, self.key_value_heads),
@@ -326,8 +337,8 @@ impl<B: Backend> GroupedQueryAttention<B> {
         }
         let changes = hooks.is_edited(point.info());
         let dtype = context.dtype();
-        let weight = output_matrices((&self.o_proj).into(), self.query_heads, dtype)?;
-        let outputs = context.matmul(weight.unsqueeze());
+        let heads = HeadProducts::of_output(&self.o_proj, self.query_heads, dtype)?;
+        let outputs = heads.multiply(context)?;
         let read = hooks.apply(point, outputs.clone())?;
         if !changes {
             return Ok(output);
@@ -362,34 +373,85 @@ fn project_each_head<B: Backend>(
     if !changes {
         return Ok(projected);
     }
-    let weight = input_matrices(projection.into(), heads, DType::F32)?;
-    let change = (read.cast(DType::F32) - copies.cast(DType::F32)).matmul(weight.unsqueeze());
+    let change = HeadProducts::of_input(projection, heads, DType::F32)?
+        .multiply(read.cast(DType::F32) - copies.cast(DType::F32))?;
     let change = change.swap_dims(1, 2).reshape(projected.dims());
     Ok((projected.cast(DType::F32) + change).cast(dtype))
 }
 
-/// Splits the matrix `[channel, heads · width]` of an input projection into `[head, channel, width]`.
-fn input_matrices<B: Backend>(
-    projection: ProjectionRef<'_, B>,
-    heads: usize,
-    dtype: DType,
-) -> Result<Tensor<B, 3>> {
-    let weight = projection.dense_weight(dtype)?;
-    let [channels, width] = weight.dims();
-    Ok(weight
-        .reshape([channels, heads, width / heads])
-        .swap_dims(0, 1))
+/// A projection taken apart by head, for products with another state in every head.
+struct HeadProducts<'a, B: Backend> {
+    /// Matrices of the heads, `[head, input, output]`, with all adapters but the following.
+    matrices: Tensor<B, 3>,
+    /// Adapters with a scale per batch row, each with its factors `[head, input, rank]` and
+    /// `[head, rank, output]`. The factor that all heads share is there once.
+    by_row: Vec<(&'a LowRank<B>, [Tensor<B, 3>; 2])>,
 }
 
-/// Splits the matrix `[heads · width, channel]` of an output projection into `[head, width, channel]`.
-fn output_matrices<B: Backend>(
-    projection: ProjectionRef<'_, B>,
-    heads: usize,
-    dtype: DType,
-) -> Result<Tensor<B, 3>> {
-    let weight = projection.dense_weight(dtype)?;
-    let [width, channels] = weight.dims();
-    Ok(weight.reshape([heads, width / heads, channels]))
+impl<'a, B: Backend> HeadProducts<'a, B> {
+    /// Splits a projection `[channel, heads · width]` of hidden states, evaluated in `dtype`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`ProjectionRef::matrix_and_row_adapters`].
+    fn of_input(projection: &'a Projection<B>, heads: usize, dtype: DType) -> Result<Self> {
+        let projection = ProjectionRef::from(projection);
+        let (matrix, adapters) = projection.matrix_and_row_adapters(dtype)?;
+        let factors = |adapter: &LowRank<B>| {
+            let up = split_columns(adapter.up.val().cast(dtype), heads);
+            [split_rows(adapter.down.val().cast(dtype), 1), up]
+        };
+        Ok(Self {
+            matrices: split_columns(matrix, heads),
+            by_row: adapters.into_iter().map(|a| (a, factors(a))).collect(),
+        })
+    }
+
+    /// Splits a projection `[heads · width, channel]` of contexts, evaluated in `dtype`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`ProjectionRef::matrix_and_row_adapters`].
+    fn of_output(projection: &'a Projection<B>, heads: usize, dtype: DType) -> Result<Self> {
+        let projection = ProjectionRef::from(projection);
+        let (matrix, adapters) = projection.matrix_and_row_adapters(dtype)?;
+        let factors = |adapter: &LowRank<B>| {
+            let down = split_rows(adapter.down.val().cast(dtype), heads);
+            [down, split_rows(adapter.up.val().cast(dtype), 1)]
+        };
+        Ok(Self {
+            matrices: split_rows(matrix, heads),
+            by_row: adapters.into_iter().map(|a| (a, factors(a))).collect(),
+        })
+    }
+
+    /// Multiplies `[batch, head, token, input]` states by the matrix of their head.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming an adapter whose scales do not describe this batch.
+    fn multiply(&self, states: Tensor<B, 4>) -> Result<Tensor<B, 4>> {
+        let rows = InputRows::of(&states.dims());
+        let mut product = states.clone().matmul(self.matrices.clone().unsqueeze());
+        for (adapter, [down, up]) in &self.by_row {
+            adapter.validate_rows(rows)?;
+            let narrow = states.clone().matmul(down.clone().unsqueeze());
+            product = product + adapter.scaled(narrow).matmul(up.clone().unsqueeze());
+        }
+        Ok(product)
+    }
+}
+
+/// Gives every head its columns of a matrix: `[rows, heads · columns]` to `[head, rows, columns]`.
+fn split_columns<B: Backend>(matrix: Tensor<B, 2>, heads: usize) -> Tensor<B, 3> {
+    let [rows, columns] = matrix.dims();
+    layout::reshape::<B, 2, 3, _>(matrix, [rows, heads, columns / heads]).swap_dims(0, 1)
+}
+
+/// Gives every head its rows of a matrix: `[heads · rows, columns]` to `[head, rows, columns]`.
+fn split_rows<B: Backend>(matrix: Tensor<B, 2>, heads: usize) -> Tensor<B, 3> {
+    let [rows, columns] = matrix.dims();
+    layout::reshape(matrix, [heads, rows / heads, columns])
 }
 
 #[cfg(test)]

@@ -416,7 +416,7 @@ fn clamped_experts_honor_the_layer_weighting_precision() {
 
         let shared = clamped
             .experts
-            .shared_output(row.clone(), Some(&clamped.glu))
+            .shared_output(row.clone(), Some(&clamped.glu), None)
             .unwrap()
             .unwrap();
         let mut expected_fp32 = Tensor::<TestBackend, 2>::zeros([1, 8], (&device, DType::F16));
@@ -521,7 +521,7 @@ fn clamped_experts_sum_several_ungated_shared_experts() {
         .unwrap();
     clamped
         .experts
-        .shared_output(flat, Some(&clamped.glu))
+        .shared_output(flat, Some(&clamped.glu), None)
         .unwrap()
         .expect("two shared experts")
         .into_data()

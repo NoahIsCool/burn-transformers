@@ -879,6 +879,7 @@ class ReleaseGateTests(unittest.TestCase):
             "!/examples/mechanistic/**/result.json", "!/examples/mechanistic/**/*.result.json",
             "!/examples/mechanistic/*/evidence/**", "!/examples/mechanistic/*/results/**",
             f"!/{'/'.join(GATES.package_contents.GGUF_MODELS)}/**",
+            f"!/{'/'.join(GATES.package_contents.LORA_GOLDENS)}/**",
             *(f"!/{'/'.join(GATES.package_contents.TINY_GOLDENS)}/*/{name}"
               for name in GATES.package_contents.TINY_GOLDEN_MODEL_FILES),
             *(f"!/{path}" for path in GATES.package_contents.MODEL_TESTS),
@@ -922,6 +923,7 @@ class ReleaseGateTests(unittest.TestCase):
 
         base = "Cargo.toml\nCargo.lock\nREADME.md\nsrc/lib.rs\n"
         for entry in ("tests/fixtures/gguf_models/llama3.json", "tests/gguf_models.rs",
+                      "tests/fixtures/lora_goldens/gpt2/first/adapter_model.safetensors", "tests/lora_goldens.rs",
                       "tests/fixtures/tiny_goldens/llama3/golden.json",
                       "tests/fixtures/tiny_goldens/llama3/model.safetensors",
                       "tests/support/tiny_goldens.rs", "tests/tiny_goldens_llama.rs"):

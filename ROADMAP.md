@@ -346,6 +346,9 @@ milestones above or the advertised checkpoint support:
   transcoders load from local files, attach to the activation that their files
   name, and work as hooks in every causal family; training uses native Burn
   ([DICTIONARIES.md](DICTIONARIES.md)). Running published weights is open.
+- **Low-rank adapters.** Every matrix of every model can carry LoRA adapters,
+  addressed by checkpoint module names, with scales per row for mixed batches,
+  exact or approximate unmerging, training in a frozen model, and PEFT files.
 - **New families.** The dense-decoder Llama family (`llama`, `mistral`,
   `qwen2`, `qwen3`, `smollm3`, `olmo2`), Gemma 2/3 text, and gpt-oss, each with
   tiny Transformers goldens and real-checkpoint gates that passed on Flex and
@@ -363,7 +366,7 @@ milestones above or the advertised checkpoint support:
 - **Batched cached execution.** Every family decodes ragged batches in one
   pass per step through atomic cache step writes.
 - **Verification.** 26 Verus harnesses (3,092 verified, 0 errors), checked in
-  CI on every source change, and fifteen fuzz targets.
+  CI on every source change, and sixteen fuzz targets.
 
 Open work carried forward: hooks in the cached passes of the families whose
 registry entry says `cached_hooks: pending`, T5 staged views on the

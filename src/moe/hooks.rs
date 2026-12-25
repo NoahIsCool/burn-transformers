@@ -45,6 +45,7 @@ use crate::{
     architecture::TokenMask,
     intervention::{Hooks, Layer, Point, PointInfo},
     operations,
+    projection::rows::row_view,
 };
 
 /// Lists the points that a sparse layer emits, in emission order.
@@ -236,14 +237,19 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         let [neurons_point, outputs_point] = points;
         let outputs = if needed[0] {
             check_equal_neurons(experts)?;
-            let neurons = rows.evaluate(|expert, input| experts.neurons(expert, input))?;
+            let neurons = rows.evaluate(experts, |expert, input, batch_rows| {
+                experts.neurons(expert, input, batch_rows)
+            })?;
             let neurons = self.emit_rows(neurons_point, neurons, &layout)?;
-            rows.map_experts(|expert, range| {
+            rows.map_experts(experts, |expert, range, batch_rows| {
                 let neurons = neurons.clone().slice([range]);
-                operations::linear(neurons, experts.output_projection(expert))
+                let projection = row_view(experts.output_projection(expert), batch_rows)?;
+                operations::linear(neurons, projection.as_ref())
             })?
         } else {
-            rows.evaluate(|expert, input| experts.run(expert, input))?
+            rows.evaluate(experts, |expert, input, batch_rows| {
+                experts.run(expert, input, batch_rows)
+            })?
         };
         let weights = rows.weights.clone().select(0, rows.order.clone());
         let contributions =

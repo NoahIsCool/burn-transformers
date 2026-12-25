@@ -157,6 +157,15 @@ pub(super) fn prefers_contiguous_matrices<B: Backend>(device: &B::Device) -> boo
     is_flex_primitive::<B::FloatTensorPrimitive>()
 }
 
+/// Whether an install of this matrix keeps the checkpoint's `[output, input]` storage.
+///
+/// Code that replaces a loaded weight by a computed one, such as a merged adapter,
+/// uses this to build the storage order that [`stored_for_mapper`] would have chosen.
+pub(crate) fn keeps_transposed_storage<B: Backend>(parameter: &Param<Tensor<B, 2>>) -> bool {
+    let device = parameter.lazy_device();
+    !prefers_contiguous_matrices::<B>(&device) && mapper_transposes(parameter, &device)
+}
+
 /// Whether `P` is the float tensor primitive of the Burn Flex CPU backend.
 #[cfg(feature = "flex")]
 fn is_flex_primitive<P: 'static>() -> bool {

@@ -559,3 +559,62 @@ rates are lower:
 | `gguf_imports` | 901 | 74,760 | 82 | 32517 | 74808 | 1724 | 553 MiB |
 
 Both exited with status 0 and wrote no artifact.
+
+## 2026-12-24: `peft_adapters`, a new target, with AddressSanitizer
+
+The target came with the loader for PEFT adapter folders. Its first campaign ran
+on x86-64 Linux, where AddressSanitizer works, on `src` tree
+`ca689c7ad227e1edc312a3bf96a2e70e121f85d2`, `fuzz/src` tree
+`7edee923278a9e994ae8f5cfa17799bca760f4f4`, `fuzz/fuzz_targets` tree
+`2be736f856349b340aceca624cfeea5369ebabd3`, and the fuzz lockfile with SHA-256
+`c962d13f5bb1dde3458a96e33cff4533ea17e93152162d32a70568a1953158b1`. One doc
+comment in `src` changed afterwards. The tools were `cargo-fuzz 0.13.2` and
+`rustc 1.103.0-nightly (9431e4e32 2026-12-23)`, with `RAYON_NUM_THREADS=1`, on a
+host shared with other builds (load average about 12 on 20 threads):
+`cargo +nightly fuzz run peft_adapters <fresh corpus> fuzz/seeds/peft_adapters
+-- -max_total_time=600 -max_len=4096 -timeout=10 -rss_limit_mb=2048
+-print_final_stats=1`.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `peft_adapters` | 601 | 245,413 | 408 | 11808 | 38518 | 1,459 | 453 MiB |
+
+It exited with status 0 and reported no crash, timeout, leak, or out-of-memory
+input.
+
+## 2026-12-24: `peft_adapters` with factors that have no entries
+
+The first campaign found nothing although the loader then panicked: factors of a
+stacked parameter whose width was zero passed its checks and failed in a reshape.
+The library's property test met that case; the harness could not, because it had no
+way to describe a matrix without entries. The loader now refuses such factors, and
+the harness has a ninth fault that writes them. The second campaign ran the command
+of the first on a fresh corpus, on the same shared host and tools (load average 13
+to 16), with `src` tree `2325b28b5d4cfc9dfb5b241f3119857baf476e0b`, `fuzz/src` tree
+`75513e858cf2fa648e69db46875a8df0480f1f4f`, and the `fuzz/fuzz_targets` tree and
+lockfile of the first. Later changes in `src` concern how adapted projections are
+evaluated, not how files are read.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `peft_adapters` | 601 | 279,227 | 464 | 11871 | 38793 | 1,539 | 448 MiB |
+
+## 2026-12-25: `peft_adapters` with tensors that a configuration does not select
+
+A review found that the loader attached the tensors of modules that the folder's
+configuration does not select, and called such a file complete, while PEFT ignores
+those tensors. The coverage report now names these modules, and the harness checks
+the list. The third campaign ran the command of the first on a fresh corpus, with
+the same host and tools (load average 27 at the start), on the exact files of commit
+`1378b1f16ba9` in `src`, `fuzz/src`, `fuzz/fuzz_targets`, and `fuzz/seeds`. The fuzz
+lockfile has the SHA-256
+`44c2affd7e43382fbf487033b3710b5b7c836df128b8851ff10a9b297a937ef2`. A later change
+in `src` separates the factors of stacked experts with `layout::reshape` instead of
+Burn's `reshape`.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `peft_adapters` | 601 | 281,974 | 469 | 11803 | 38908 | 1,480 | 463 MiB |
+
+It exited with status 0 and reported no crash, timeout, leak, or out-of-memory
+input.

@@ -31,6 +31,7 @@ pub mod gguf_imports;
 pub mod logits_processing;
 pub mod masks;
 pub mod modular_specs;
+pub mod peft_adapters;
 pub mod rope_parameters;
 pub mod safetensors_headers;
 

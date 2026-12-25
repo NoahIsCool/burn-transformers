@@ -56,6 +56,7 @@
 //! `tests/llama_family_artifacts.rs`. Real-checkpoint Metal/F16 acceptance is
 //! a separate gate.
 
+mod adapter;
 mod architecture;
 mod checkpoint;
 mod config;

@@ -41,7 +41,10 @@ use crate::{
     feed_forward::{ClampedSwiGlu, GatedFeedForward, GatedFeedForwardConfig},
     intervention::{Hooks, Layer, PointInfo},
     layout, operations,
-    projection::Projection,
+    projection::{
+        Projection,
+        rows::{RowMap, RowScaled, flattened_rows, row_view},
+    },
 };
 
 mod assignment;
@@ -437,6 +440,8 @@ pub(crate) const MIN_DISPATCH_BLOCK_ASSIGNMENTS: usize = 16_384;
 struct RoutedRows<B: Backend> {
     /// Token states `[tokens, width]`.
     input: Tensor<B, 2>,
+    /// Batch row of every token, if some adapter of an expert weighs rows differently.
+    batch_rows: Option<RowMap<B>>,
     /// Mixture weight of every flattened assignment, `[tokens * K]`.
     weights: Tensor<B, 1>,
     /// The verified order of the assignments and the range of each expert.
@@ -471,8 +476,10 @@ impl<B: Backend> RoutedRows<B> {
     /// # Errors
     ///
     /// Returns the errors of [`read_assignment_plan`] for routes to `experts` experts.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         input: Tensor<B, 2>,
+        batch_rows: Option<RowMap<B>>,
         weights: Tensor<B, 2>,
         selected_experts: Tensor<B, 2, Int>,
         non_finite_tokens: Option<Tensor<B, 1, Bool>>,
@@ -501,6 +508,7 @@ impl<B: Backend> RoutedRows<B> {
             order: Tensor::from_data(order, &input.device()),
             weights: weights.reshape([assignments]),
             input,
+            batch_rows,
             slots,
             // The plan's offsets are ordered pairwise, which is the precondition of
             // the block planners; the blocks partition the experts into runs.
@@ -533,20 +541,43 @@ impl<B: Backend> RoutedRows<B> {
         self.input.clone().select(0, block.tokens.clone())
     }
 
+    /// Returns the batch row of every state that `expert` evaluates, if it needs them.
+    ///
+    /// Almost no expert does, and listing them takes a device operation. `tokens` names
+    /// the flattened token of every state.
+    fn rows_for(
+        &self,
+        experts: &impl ExpertBank<B>,
+        expert: usize,
+        tokens: impl FnOnce() -> Tensor<B, 1, Int>,
+    ) -> Option<RowMap<B>> {
+        self.batch_rows
+            .as_ref()
+            .filter(|_| experts.has_row_weights(expert))
+            .map(|rows| rows.select(tokens()))
+    }
+
     /// Lets every expert that has rows in a block compute from its part of `inputs`.
     ///
-    /// `inputs` are those of [`Self::gather_inputs`]. `compute(expert, input, local)` gets
-    /// the expert's `[rows, width]` states and their place `local` within the block. The
-    /// results are joined in dispatch order.
+    /// `inputs` are those of [`Self::gather_inputs`]. `compute(expert, input, rows, local)`
+    /// gets the expert's `[rows, width]` states, their batch rows from
+    /// [`Self::rows_for`], and their place `local` within the block. The results are
+    /// joined in dispatch order.
     ///
     /// # Errors
     ///
     /// Returns the first error of `compute`.
     fn evaluate_block(
         &self,
+        experts: &impl ExpertBank<B>,
         block: &DispatchBlock<B>,
         inputs: &Tensor<B, 2>,
-        mut compute: impl FnMut(usize, Tensor<B, 2>, Range<usize>) -> Result<Tensor<B, 2>>,
+        mut compute: impl FnMut(
+            usize,
+            Tensor<B, 2>,
+            Option<&RowMap<B>>,
+            Range<usize>,
+        ) -> Result<Tensor<B, 2>>,
     ) -> Result<Tensor<B, 2>> {
         let mut results = Vec::with_capacity(block.experts.len());
         for expert in block.experts.clone() {
@@ -555,7 +586,10 @@ impl<B: Backend> RoutedRows<B> {
                 assignment::block_expert_rows(&self.plan.offsets, block.experts.start, expert);
             if count > 0 {
                 let input = inputs.clone().narrow(0, local, count);
-                results.push(compute(expert, input, local..local + count)?);
+                let rows = self.rows_for(experts, expert, || {
+                    block.tokens.clone().narrow(0, local, count)
+                });
+                results.push(compute(expert, input, rows.as_ref(), local..local + count)?);
             }
         }
         Ok(Tensor::cat(results, 0))
@@ -568,6 +602,7 @@ impl<B: Backend> RoutedRows<B> {
 
     /// Lets every expert compute from its input rows, block by block.
     ///
+    /// `compute(expert, input, rows)` is that of [`Self::evaluate_block`].
     /// Returns the `[tokens * K, ..]` results of all rows in dispatch order.
     ///
     /// # Errors
@@ -575,13 +610,16 @@ impl<B: Backend> RoutedRows<B> {
     /// Returns the first error of `compute`.
     fn evaluate(
         &self,
-        mut compute: impl FnMut(usize, Tensor<B, 2>) -> Result<Tensor<B, 2>>,
+        experts: &impl ExpertBank<B>,
+        mut compute: impl FnMut(usize, Tensor<B, 2>, Option<&RowMap<B>>) -> Result<Tensor<B, 2>>,
     ) -> Result<Tensor<B, 2>> {
         let results = self
             .blocks()
             .map(|block| {
                 let inputs = self.gather_inputs(&block);
-                self.evaluate_block(&block, &inputs, |expert, input, _| compute(expert, input))
+                self.evaluate_block(experts, &block, &inputs, |expert, input, rows, _| {
+                    compute(expert, input, rows)
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Tensor::cat(results, 0))
@@ -589,6 +627,7 @@ impl<B: Backend> RoutedRows<B> {
 
     /// Lets every expert that has rows compute from their range in the dispatch order.
     ///
+    /// `compute(expert, range, rows)` also gets the batch rows from [`Self::rows_for`].
     /// Returns the `[tokens * K, ..]` results of all rows, joined in that order.
     ///
     /// # Errors
@@ -596,7 +635,8 @@ impl<B: Backend> RoutedRows<B> {
     /// Returns the first error of `compute`.
     fn map_experts(
         &self,
-        mut compute: impl FnMut(usize, Range<usize>) -> Result<Tensor<B, 2>>,
+        experts: &impl ExpertBank<B>,
+        mut compute: impl FnMut(usize, Range<usize>, Option<&RowMap<B>>) -> Result<Tensor<B, 2>>,
     ) -> Result<Tensor<B, 2>> {
         let ranges = self
             .plan
@@ -605,8 +645,16 @@ impl<B: Backend> RoutedRows<B> {
             .map(|bounds| bounds[0]..bounds[1]);
         let results = ranges
             .enumerate()
-            .filter(|(_, rows)| !rows.is_empty())
-            .map(|(expert, rows)| compute(expert, rows))
+            .filter(|(_, range)| !range.is_empty())
+            .map(|(expert, range)| {
+                let rows = self.rows_for(experts, expert, || {
+                    self.order
+                        .clone()
+                        .narrow(0, range.start, range.len())
+                        .div_scalar(self.slots)
+                });
+                compute(expert, range, rows.as_ref())
+            })
             .collect::<Result<Vec<_>>>()?;
         Ok(Tensor::cat(results, 0))
     }
@@ -622,13 +670,16 @@ impl<B: Backend> RoutedRows<B> {
 /// of at most `max(tokens, MIN_DISPATCH_BLOCK_ASSIGNMENTS)` routed rows (an expert is
 /// never split), which bounds peak memory without changing that order. A `[tokens]`
 /// non-finite flag tensor can ride along with the ID transfer; any flagged token is a
-/// contextual error.
+/// contextual error. `batch_rows` names the batch row of every token; experts need it
+/// only if [`ExpertBank::has_row_weights`].
 ///
 /// With `hooks`, a pass in which something needs [`Layer::expert_neurons`] or
 /// [`Layer::expert_outputs`] computes all contributions first and holds them per token
 /// and slot (see [`hooks`]). Every other pass runs as if there were none.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_routed_experts<B: Backend>(
     flat_input: Tensor<B, 2>,
+    batch_rows: Option<&RowMap<B>>,
     flat_weights: Tensor<B, 2>,
     selected_experts: Tensor<B, 2, Int>,
     non_finite_tokens: Option<Tensor<B, 1, Bool>>,
@@ -639,6 +690,7 @@ pub(crate) fn dispatch_routed_experts<B: Backend>(
     let budget = flat_input.dims()[0].max(MIN_DISPATCH_BLOCK_ASSIGNMENTS);
     dispatch_routed_experts_in_blocks(
         flat_input,
+        batch_rows,
         flat_weights,
         selected_experts,
         non_finite_tokens,
@@ -661,6 +713,7 @@ pub(crate) fn dispatch_routed_experts<B: Backend>(
 #[allow(clippy::too_many_arguments)]
 fn dispatch_routed_experts_in_blocks<B: Backend>(
     flat_input: Tensor<B, 2>,
+    batch_rows: Option<&RowMap<B>>,
     flat_weights: Tensor<B, 2>,
     selected_experts: Tensor<B, 2, Int>,
     non_finite_tokens: Option<Tensor<B, 1, Bool>>,
@@ -674,6 +727,7 @@ fn dispatch_routed_experts_in_blocks<B: Backend>(
     let device = flat_input.device();
     let rows = RoutedRows::new(
         flat_input,
+        batch_rows.cloned(),
         flat_weights,
         selected_experts,
         non_finite_tokens,
@@ -710,11 +764,12 @@ fn dispatch_routed_experts_in_blocks<B: Backend>(
             .clone()
             .select(0, block.assignments.clone())
             .unsqueeze_dim::<2>(1);
-        let contributions = rows.evaluate_block(&block, &inputs, |expert, input, local| {
-            let output = experts.run(expert, input)?;
+        let compute = |expert, input, batch_rows: Option<&RowMap<B>>, local: Range<usize>| {
+            let output = experts.run(expert, input, batch_rows)?;
             let weights = weights.clone().narrow(0, local.start, local.len());
             Ok(weighted_expert_contribution(output, weights, precision))
-        })?;
+        };
+        let contributions = rows.evaluate_block(experts, &block, &inputs, compute)?;
         // The gathered rows live until the sum has its memory. Freed earlier, they leave a
         // hole that the sum takes, and the next block needs new pages: 9% of the time of a
         // dispatch in two blocks on Flex.
@@ -942,7 +997,18 @@ impl<B: Backend> SparseMoe<B> {
             precision,
             None,
             None,
+            None,
         )
+    }
+
+    /// Returns the batch row of every token of a flattened `[batch, sequence]` input,
+    /// if some adapter of an expert or of the shared branch weighs rows differently.
+    fn token_rows(&self, shape: [usize; 2], device: &B::Device) -> Option<RowMap<B>> {
+        flattened_rows(self.routed.iter().chain(&self.shared), shape, device).or_else(|| {
+            self.shared_expert_gate
+                .has_row_weights()
+                .then(|| RowMap::flattened(shape, device))
+        })
     }
 
     /// Validates dispatch shapes, then evaluates only the experts named by
@@ -956,7 +1022,8 @@ impl<B: Backend> SparseMoe<B> {
     /// gradients still flow through expert parameters, selected router
     /// probabilities, and the residual input. `precision` fixes the
     /// multiplication and accumulation dtypes independently of expert
-    /// execution. `hooks` see the experts as [`dispatch_routed_experts`] says.
+    /// execution. `rows` is the result of [`Self::token_rows`], and `hooks` see the
+    /// experts as [`dispatch_routed_experts`] says.
     /// [`Self::forward_with_unit`] is the production caller; the test-only
     /// `dispatch_selected_experts_with_precision` calls it without a unit.
     ///
@@ -975,6 +1042,7 @@ impl<B: Backend> SparseMoe<B> {
         non_finite_tokens: Option<Tensor<B, 1, Bool>>,
         precision: RoutedExpertPrecision,
         unit: Option<&ClampedSwiGlu>,
+        rows: Option<&RowMap<B>>,
         hooks: Option<&mut MoeHooks<'_, '_, B>>,
     ) -> Result<RoutedExpertDispatch<B>> {
         let [tokens, hidden] = flat_input.dims();
@@ -1023,6 +1091,7 @@ impl<B: Backend> SparseMoe<B> {
         }
         dispatch_routed_experts(
             flat_input,
+            rows,
             flat_weights,
             selected_experts,
             non_finite_tokens,
@@ -1148,6 +1217,7 @@ impl<B: Backend> SparseMoe<B> {
             )
         })?;
         let residual_dtype = input.dtype();
+        let rows = self.token_rows([batch, sequence], &input.device());
         let flat_input = input.clone().reshape([tokens, hidden]);
         let logits = router_logits(input, &self.router, self.routing.projection)?;
         // Routing ranks and normalizes in FP32: casting before top-k could
@@ -1177,9 +1247,10 @@ impl<B: Backend> SparseMoe<B> {
             Some(decision.non_finite_tokens),
             precision,
             unit,
+            rows.as_ref(),
             hooks.as_deref_mut(),
         )?;
-        let hidden_state = match self.shared_output(flat_input, unit)? {
+        let hidden_state = match self.shared_output(flat_input, unit, rows.as_ref())? {
             Some(shared) => {
                 let [routed, shared] = hooks::branches(hooks, dispatch.hidden_state, shared)?;
                 routed + shared
@@ -1200,16 +1271,20 @@ impl<B: Backend> SparseMoe<B> {
     /// Sums the always-active shared experts and applies the optional sigmoid gate.
     ///
     /// Each shared expert evaluates `unit` when it is given, as the routed
-    /// experts do. Returns `None` without allocating when there are no shared
-    /// experts.
+    /// experts do. `rows` is the result of [`Self::token_rows`]. Returns `None`
+    /// without allocating when there are no shared experts.
     pub(crate) fn shared_output(
         &self,
         flat_input: Tensor<B, 2>,
         unit: Option<&ClampedSwiGlu>,
+        rows: Option<&RowMap<B>>,
     ) -> Result<Option<Tensor<B, 2>>> {
-        let evaluate = |expert: &GatedFeedForward<B>| match unit {
-            Some(glu) => expert.forward_clamped(flat_input.clone(), glu),
-            None => expert.forward(flat_input.clone()),
+        let evaluate = |expert: &GatedFeedForward<B>| {
+            let expert = row_view(expert, rows)?;
+            match unit {
+                Some(glu) => expert.forward_clamped(flat_input.clone(), glu),
+                None => expert.forward(flat_input.clone()),
+            }
         };
         let mut experts = self.shared.iter();
         let Some(first) = experts.next() else {
@@ -1220,7 +1295,10 @@ impl<B: Backend> SparseMoe<B> {
             sum = sum + evaluate(expert)?;
         }
         Ok(Some(match &self.shared_expert_gate {
-            Some(gate) => sum * activation::sigmoid(operations::linear(flat_input, gate)?),
+            Some(gate) => {
+                let gate = row_view(gate, rows)?;
+                sum * activation::sigmoid(operations::linear(flat_input, gate.as_ref())?)
+            }
             None => sum,
         }))
     }

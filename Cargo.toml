@@ -30,9 +30,11 @@ include = [
     # reference outputs and the integration tests that need them. The unit
     # tests read only the configurations of the tiny goldens.
     "!/tests/fixtures/gguf_models/**",
+    "!/tests/fixtures/lora_goldens/**",
     "!/tests/fixtures/tiny_goldens/*/golden.json",
     "!/tests/fixtures/tiny_goldens/*/model.safetensors",
     "!/tests/gguf_models.rs",
+    "!/tests/lora_goldens.rs",
     "!/tests/sparse_dictionary_backends.rs",
     "!/tests/sparse_dictionary_goldens.rs",
     "!/tests/sparse_dictionary_models.rs",
@@ -209,6 +211,14 @@ required-features = ["std", "flex", "tokenizers"]
 [[example]]
 name = "logit_attribution"
 required-features = ["std", "flex", "tokenizers"]
+
+[[example]]
+name = "lora"
+required-features = ["std", "flex", "tokenizers"]
+
+[[example]]
+name = "lora_train"
+required-features = ["std", "flex", "autodiff", "tokenizers"]
 
 [[example]]
 name = "mla_encoder_decoder"

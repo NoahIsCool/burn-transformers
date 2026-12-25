@@ -792,6 +792,88 @@ fn only_the_added_layers_train() {
     assert_eq!(gradients.len(), 5);
 }
 
+/// Adapters address the original model, whether they come before or after the layers.
+#[test]
+fn adapters_attach_to_the_original_model() {
+    use crate::adapter::{AdapterTargets, RowScales, test_support::full_set};
+
+    let tokens = ints([[3, 17, 8, 25], [12, 5, 30, 9]]);
+    let mut extended = extend(LlamaVariant::Llama, 21);
+    add_everywhere(&mut extended);
+    let plain = logits(&extended, tokens.clone());
+    let layout = extended.adapter_layout().unwrap();
+    assert_eq!(layout, extended.model().adapter_layout().unwrap());
+    assert_eq!(extended.activation_dtype(), DType::F32);
+    let set = full_set("style", &layout, 2, 0.5, 0.0);
+    extended.attach(&set).unwrap();
+    let adapted = logits(&extended, tokens.clone());
+    assert!(max_gap(&adapted, &plain) > 1e-3);
+
+    let mut model = tiny_model(LlamaVariant::Llama, 21);
+    model.attach(&set).unwrap();
+    let mut other = ExtendedModel::new(model);
+    add_everywhere(&mut other);
+    assert_eq!(logits(&other, tokens.clone()), adapted);
+
+    // The second row alone uses the adapter, also after a prompt pass.
+    let scales = RowScales::one_each(&[None, Some("style")]);
+    extended.set_row_scales(&scales).unwrap();
+    let mixed = logits(&extended, tokens.clone());
+    let half = mixed.len() / 2;
+    assert!(max_gap(&mixed[..half], &plain[..half]) < 1e-5);
+    assert!(max_gap(&mixed[half..], &adapted[half..]) < 1e-5);
+    let options = ForwardOptions::default();
+    let cache = CacheConfig::new(2, 4).unwrap();
+    let mut state = extended
+        .new_decode_state_for(cache, &Default::default())
+        .unwrap();
+    let prompt = tokens.clone().slice([0..2, 0..3]);
+    extended
+        .prefill(input(prompt, None, None), &mut state, &options)
+        .unwrap();
+    let step = DecodeInput::new(tokens.clone().slice([0..2, 3..4]));
+    let step = host(extended.decode(step, &mut state, &options).unwrap().logits);
+    let width = step.len() / 2;
+    let last = |row: usize| &mixed[(row + 1) * half - width..(row + 1) * half];
+    assert!(max_gap(&step[..width], last(0)) < 1e-5);
+    assert!(max_gap(&step[width..], last(1)) < 1e-5);
+
+    extended.detach("style").unwrap();
+    assert_eq!(logits(&extended, tokens), plain);
+}
+
+/// Training an adapter leaves the original matrices and the added layers alone.
+#[cfg(feature = "autodiff")]
+#[test]
+fn adapters_train_behind_added_layers() {
+    use crate::{
+        CausalLmInput,
+        adapter::{AdapterTargets, LoraConfig, train_only_adapters},
+        models::llama::LlamaForCausalLm,
+    };
+    use burn::{backend::Autodiff, module::AutodiffModule, optim::GradientsParams, tensor::Int};
+
+    /// The differentiable test backend.
+    type Ad = Autodiff<B>;
+    let model = LlamaForCausalLm::<Ad>::from_inner(tiny_model(LlamaVariant::Llama, 22));
+    let mut model = ExtendedModel::<Ad, _, Probe<Ad>>::new(model);
+    model
+        .insert(Layer::decoder(1).residual_post(), low_rank(1))
+        .unwrap();
+    let config = LoraConfig::new(2, 4.0).with_modules(["q_proj"]);
+    let set = config.init("style", &model).unwrap();
+    let adapted = model.attach(&set).unwrap().projections;
+    let model = train_only_adapters(model, |_| true).unwrap();
+    let tokens = Tensor::<Ad, 2, Int>::from_data([[3, 17, 8, 25]], &Default::default());
+    let output = model
+        .forward(CausalLmInput::new(tokens), &ForwardOptions::default())
+        .unwrap();
+    let loss = output.logits.powi_scalar(2).mean();
+    let gradients = GradientsParams::from_grads(loss.backward(), &model);
+    // Two factors for every adapted projection.
+    assert_eq!(gradients.len(), 2 * adapted);
+}
+
 // Rejected places and misbehaving layers.
 
 /// A layer needs a place that exists and holds one state per token.

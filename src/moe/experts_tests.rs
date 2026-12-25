@@ -63,8 +63,8 @@ fn dense(dtype: DType) -> Vec<DenseFeedForward<Flex>> {
 fn assert_halves_compose(bank: &impl ExpertBank<Flex>, dtype: DType) {
     assert_eq!(bank.count(), 2);
     for expert in 0..bank.count() {
-        let whole = bank.run(expert, states(dtype)).unwrap();
-        let neurons = bank.neurons(expert, states(dtype)).unwrap();
+        let whole = bank.run(expert, states(dtype), None).unwrap();
+        let neurons = bank.neurons(expert, states(dtype), None).unwrap();
         assert_eq!(neurons.dims(), [ROWS, NEURONS]);
         assert_eq!(neurons.dtype(), dtype);
         let composed = operations::linear(neurons, bank.output_projection(expert)).unwrap();
@@ -79,7 +79,7 @@ fn assert_halves_compose(bank: &impl ExpertBank<Flex>, dtype: DType) {
 /// Asserts that the first half follows the equation of the expert.
 fn assert_neurons_match(bank: &impl ExpertBank<Flex>, expected: &[HostExpert]) {
     for (expert, expected) in expected.iter().enumerate() {
-        let neurons = bank.neurons(expert, states(DType::F32)).unwrap();
+        let neurons = bank.neurons(expert, states(DType::F32), None).unwrap();
         let rows = states(DType::F32).into_data().to_vec::<f32>().unwrap();
         for (row, neurons) in rows.chunks(WIDTH).zip(neurons.iter_dim(0)) {
             let input = row.iter().map(|&x| f64::from(x)).collect::<Vec<_>>();
@@ -137,8 +137,14 @@ fn both_halves_refuse_an_invalid_unit() {
     let experts = &gated(Activation::Silu, DType::F32);
     let unit = Some(&ClampedSwiGlu::new(0.0));
     let bank = GatedExperts { experts, unit };
-    let whole = bank.run(0, states(DType::F32)).unwrap_err().to_string();
-    let half = bank.neurons(0, states(DType::F32)).unwrap_err().to_string();
+    let whole = bank
+        .run(0, states(DType::F32), None)
+        .unwrap_err()
+        .to_string();
+    let half = bank
+        .neurons(0, states(DType::F32), None)
+        .unwrap_err()
+        .to_string();
     assert!(whole.contains("feed_forward.glu.limit"), "{whole}");
     assert_eq!(half, whole);
 }
