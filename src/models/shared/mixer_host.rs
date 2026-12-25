@@ -91,6 +91,22 @@ pub(crate) fn states<B: Backend>(shape: [usize; 3], seed: u64) -> Tensor<B, 3> {
     Tensor::from_data(TensorData::new(values, shape), &Default::default())
 }
 
+/// Returns the gradient of a weighted sum of a mixer's outputs with respect to its text.
+///
+/// `mix` maps `[batch, token, channel]` states to the outputs, whose weights look random.
+#[cfg(all(feature = "autodiff", feature = "cpu"))]
+pub(crate) fn text_gradient<B: AutodiffBackend>(
+    text: Tensor<B, 3>,
+    mix: impl FnOnce(Tensor<B, 3>) -> Tensor<B, 3>,
+) -> Vec<f32> {
+    let text = text.require_grad();
+    let output = mix(text.clone());
+    let weights = states(output.dims(), 7);
+    let gradients = (output * weights).sum().backward();
+    let gradient = text.grad(&gradients).unwrap();
+    gradient.into_data().to_vec().unwrap()
+}
+
 /// Numbers of one point for one text: `[token][head][channel]`, with a single channel where the
 /// point has one number per head.
 pub(crate) type Grid = Vec<Vec<Vec<f64>>>;

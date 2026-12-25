@@ -878,8 +878,7 @@ impl<B: Backend> GatedDeltaNet<B> {
             RuleKernel::Snapshots => {
                 let (values, final_state, states) = rule.recurrence(true);
                 let snapshots = convolution_snapshots.map(|convolution| GatedDeltaNetSnapshots {
-                    // One state per token, in token order.
-                    recurrent: Tensor::stack(states, 1),
+                    recurrent: stack_states(states),
                     convolution,
                 });
                 (values, final_state, snapshots)
@@ -1211,9 +1210,18 @@ pub fn recurrent_gated_delta_rule_with_snapshots<B: Backend>(
     config.validate()?;
     let prepared = PreparedDeltaRule::new(input, config.qk_l2_epsilon)?;
     let (values, _, states) = prepared.recurrence(true);
-    // `recurrence(true)` returns one state per token in token order.
-    let states = Tensor::stack::<5>(states, 1);
+    let states = stack_states(states);
     Ok(DeltaRuleSnapshots { values, states })
+}
+
+/// Joins the states after every token, `[batch, heads, key_width, value_width]` each and in
+/// token order, along a new token axis at position 1.
+///
+/// This is Burn's `stack` with [`insert_axis`], because states of one number per head can be
+/// views that end in a unit axis.
+fn stack_states<B: Backend>(states: Vec<Tensor<B, 4>>) -> Tensor<B, 5> {
+    let states = states.into_iter().map(|state| insert_axis(state, 1));
+    Tensor::cat(states.collect(), 1)
 }
 
 /// Evaluates a blockwise-parallel formulation for prompt prefill.

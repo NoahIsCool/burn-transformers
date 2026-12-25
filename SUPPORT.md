@@ -95,7 +95,10 @@ meet it, and those cases deviate from Flex by up to `0.58`; any other graph
 that reshapes such a view can return wrong values on this backend, or die of
 SIGFPE on x86-64. That includes hooks at the points of a recurrence with one
 number per head and token (`decay`, `write_strength`, and `time_step`), because
-the engine flattens what it shows. The crate does not work around it.
+the engine flattens what it shows. Backward passes meet it too: for five
+tokens, the gradient with respect to the input of a tiny gated DeltaNet was off
+by up to `0.70`, and that of a tiny Mamba-2 layer by up to `1.81`. The crate
+does not work around it.
 
 CI's `cpu-parity` job runs the passing cases on x86-64 `ubuntu-latest`, where
 all of them pass within the same bounds except DeepSeek-V2. That case meets

@@ -2151,4 +2151,33 @@ mod cubecl_cpu {
             }
         }
     }
+
+    /// The gradient of a text of one token matches Flex.
+    ///
+    /// Burn 0.21 would misread the gradient of the convolution's only output column; see
+    /// [`depthwise_conv1d`](crate::operations::depthwise_conv1d). Longer texts, and the chunked
+    /// algorithm, which pads a text to whole chunks, meet a defect of this backend alone in the
+    /// backward pass (`docs/upstream/15-cubecl-cpu-reshape-copy.md`).
+    #[cfg(feature = "autodiff")]
+    #[test]
+    #[ignore = "slow: the CubeCL CPU backend compiles every kernel at run time; run with --include-ignored"]
+    fn cubecl_cpu_gradient_of_one_token_matches_flex() {
+        use burn::{backend::Autodiff, tensor::backend::AutodiffBackend};
+
+        use crate::models::shared::mixer_host::text_gradient;
+
+        /// Returns the gradient of one token in each of two rows.
+        fn gradient<B: AutodiffBackend>() -> Vec<f32> {
+            let config = config();
+            let mixer = mamba2::<B>(&config, 3).no_grad();
+            let state = Mamba2State::zeros(&config, 2, DType::F32, &Default::default()).unwrap();
+            text_gradient(states([2, 1, config.hidden_size], 5), |text| {
+                let mixed = mixer.forward_with_state(text, None, &state, Mamba2Mode::Recurrent);
+                mixed.unwrap().0
+            })
+        }
+        let expected = gradient::<Autodiff<TestBackend>>();
+        let gap = max_gap(&gradient::<Autodiff<Cpu>>(), &expected);
+        assert!(gap <= 1e-5, "{gap}");
+    }
 }

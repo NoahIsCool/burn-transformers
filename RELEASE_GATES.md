@@ -152,13 +152,15 @@ run their Metal checks on it too, each after asserting with the matrix probe
 that it multiplies in F32. Its delta-rule case is part of
 `cargo test --features cpu` and fails if `trailing_unit_axis` is reverted; a
 lib unit test pins the upstream reshape decisions that workaround rests on,
-and two router unit tests check the top-k on CubeCL's reduction. Three more lib
+and two router unit tests check the top-k on CubeCL's reduction. Five more lib
 tests are in the `cubecl_cpu` modules of `src/moe/hooks_tests.rs`, which checks
 the activation points of an expert layer against their equations, and of
 `src/delta_net_tests.rs` and `src/mamba2_tests.rs`, which compare the recurrent
 mixers with Flex, also where a view ends in an axis of size one: a head, state,
 or chunk of one element, and one column of a mask or of a convolution history.
-These three and the family and golden cases are ignored because they take
+With the `autodiff` feature those two modules also compare the gradient of a
+text of one token, which Burn 0.21's own convolution would misread.
+These five and the family and golden cases are ignored because they take
 minutes (the backend compiles every kernel shape with LLVM at first launch: on
 the Apple M3 Max, debug, one test thread, the parity cases took 405 to 420 s
 over two runs, the golden modules 73 s, and the delta-rule guard alone about
@@ -168,7 +170,7 @@ the disk of the other Linux tests; it builds (`--no-run`) and runs in separate
 steps, each test in its own process. Locally, the same selection is:
 
 ```sh
-cargo test --locked --no-default-features --features std,flex,cpu \
+cargo test --locked --no-default-features --features std,flex,cpu,autodiff \
   --lib --test backend_parity --test tiny_goldens_llama --test tiny_goldens_gemma \
   --test tiny_goldens_gpt_oss cpu -- --include-ignored --nocapture --test-threads 1 \
   --skip cpu_nemotron_h_matches_flex --skip cpu_modular_causal_matches_flex \

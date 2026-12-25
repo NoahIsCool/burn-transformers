@@ -1934,11 +1934,21 @@ fn scan_block<B: Backend>(
     );
 
     // Outputs carried from each chunk's entry state: [b, h, c, l, p].
-    let off_diagonal = entry
-        .matmul(across_group(c.swap_dims(3, 4)))
-        .reshape([batch, heads, chunks, head_dim, width])
-        .swap_dims(3, 4)
-        * scales(from_start);
+    let carried = entry.matmul(across_group(c.swap_dims(3, 4)));
+    let carried = if width == 1 {
+        // The product is `[.., p, 1]`, and `[.., 1, p]` has the same order. After a swap, or with
+        // `p = 1`, its gradient could be a view that ends in one element, which CubeCL backends
+        // reshape wrongly in the backward pass (see `delta_net::trailing_unit_axis`). On the way
+        // through one axis the gradient is copied in its order, and the product not at all.
+        carried
+            .flatten::<1>(0, 5)
+            .reshape([batch, heads, chunks, 1, head_dim])
+    } else {
+        carried
+            .reshape([batch, heads, chunks, head_dim, width])
+            .swap_dims(3, 4)
+    };
+    let off_diagonal = carried * scales(from_start);
     Ok((diagonal + off_diagonal, terminal))
 }
 
@@ -1999,15 +2009,10 @@ impl<B: Backend> BlockDecays<B> {
 /// Its first step is `identity`: the initial state of the block stands where the first chunk's
 /// local state would stand, and nothing decays before it.
 fn behind_initial_state<B: Backend>(totals: Tensor<B, 4>, identity: f64) -> Tensor<B, 4> {
-    let [batch, heads, chunks, _] = totals.dims();
+    let [batch, heads, ..] = totals.dims();
     let place = (&totals.device(), totals.dtype());
-    let first = Tensor::full([batch, heads, 1], identity, place);
-    Tensor::cat(vec![first, totals.reshape([batch, heads, chunks])], 2).reshape([
-        batch,
-        heads,
-        1,
-        chunks + 1,
-    ])
+    let first = Tensor::full([batch, heads, 1, 1], identity, place);
+    Tensor::cat(vec![first, totals.swap_dims(2, 3)], 3)
 }
 
 /// Triangular tables for stable segmented sums over one chunk width, built once per scan.

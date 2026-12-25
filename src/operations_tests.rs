@@ -1542,6 +1542,58 @@ fn other_depthwise_convolutions_are_burn_conv1d() {
     );
 }
 
+/// Under autodiff a single output column has the values and gradients of Burn's `conv1d`.
+///
+/// Its gradient takes a detour that keeps it dense, which must change nothing on Flex. What the
+/// detour prevents shows only on CubeCL backends: see
+/// `cubecl_cpu_gradient_of_one_token_matches_flex` in `delta_net_tests.rs` and `mamba2_tests.rs`.
+#[cfg(feature = "autodiff")]
+#[test]
+fn differentiated_single_columns_match_conv1d_bitwise() {
+    use burn::{
+        backend::Autodiff,
+        tensor::{module::conv1d, ops::ConvOptions},
+    };
+
+    /// Differentiable CPU backend, which convolves through Burn's `conv1d`.
+    type Ad = Autodiff<Flex>;
+    /// Bits of the output and of the gradients of input, weight, and bias.
+    type Bits = [Vec<u64>; 4];
+
+    let [batch, channels, kernel] = [2, 5, 3];
+    /// Differentiates a weighted sum of the output with its channels last, as the mixers use it.
+    fn differentiate(
+        shapes: [[usize; 3]; 2],
+        convolve: impl FnOnce(Tensor<Ad, 3>, Tensor<Ad, 3>, Tensor<Ad, 1>) -> Tensor<Ad, 3>,
+    ) -> Bits {
+        let [input, weight] = shapes.map(|shape| Tensor::from_inner(irregular(shape)));
+        let [input, weight] = [input, weight].map(Tensor::require_grad);
+        let bias = Tensor::<Ad, 1>::from_inner(irregular([shapes[1][0]])).require_grad();
+        let output = convolve(input.clone(), weight.clone(), bias.clone());
+        let last = output.clone().swap_dims(1, 2);
+        let factors = Tensor::from_inner(irregular(last.dims()).add_scalar(0.5));
+        let gradients = (last * factors).sum().backward();
+        [
+            bit_pattern(output.inner()),
+            bit_pattern(input.grad(&gradients).unwrap()),
+            bit_pattern(weight.grad(&gradients).unwrap()),
+            bit_pattern(bias.grad(&gradients).unwrap()),
+        ]
+    }
+    // One column and three.
+    for width in [kernel, kernel + 2] {
+        let shapes = [[batch, channels, width], [channels, 1, kernel]];
+        let actual = differentiate(shapes, |input, weight, bias| {
+            super::depthwise_conv1d(input, weight, Some(bias), channels)
+        });
+        let expected = differentiate(shapes, |input, weight, bias| {
+            let options = ConvOptions::new([1], [0], [1], channels);
+            conv1d(input, weight, Some(bias), options)
+        });
+        assert_eq!(actual, expected, "width {width}");
+    }
+}
+
 /// Release-mode timing of the decode column against Burn Flex's depthwise `conv1d`.
 ///
 /// Shapes are a Lightning Mamba-2 layer (10,240 channels, with bias) and a

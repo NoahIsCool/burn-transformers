@@ -2296,16 +2296,22 @@ mod cubecl_cpu {
         test_support::{mask_from_rows, max_gap},
     };
 
+    /// A mixer whose convolution remembers one column.
+    ///
+    /// It has as many key heads as value heads: shared ones meet a defect of this backend alone
+    /// (`docs/upstream/15-cubecl-cpu-reshape-copy.md`) if a row is padded.
+    fn config() -> GatedDeltaNetConfig {
+        GatedDeltaNetConfig {
+            convolution_kernel: 2,
+            ..GatedDeltaNetConfig::new(5, 4, 4, 3, 2)
+        }
+    }
+
     /// Reads a prompt with snapshots and then its last token alone.
     ///
     /// Returns both outputs, and the states and histories after every token of the prompt.
     fn run<B: Backend>() -> [Vec<f32>; 4] {
-        // As many key heads as value heads: shared ones meet a defect of this backend alone
-        // (`docs/upstream/15-cubecl-cpu-reshape-copy.md`) if a row is padded.
-        let config = GatedDeltaNetConfig {
-            convolution_kernel: 2,
-            ..GatedDeltaNetConfig::new(5, 4, 4, 3, 2)
-        };
+        let config = config();
         let mixer = delta_net::<B>(config, 3);
         let tokens = 17;
         let text = states::<B>([2, tokens, 5], 5);
@@ -2347,6 +2353,36 @@ mod cubecl_cpu {
         for ((actual, expected), name) in run::<Cpu>().iter().zip(run::<TestBackend>()).zip(names) {
             let gap = max_gap(actual, &expected);
             assert!(gap <= 1e-5, "{name}: {gap}");
+        }
+    }
+
+    /// The gradient of a text of one token matches Flex.
+    ///
+    /// Burn 0.21 would misread the gradient of the convolution's only output column; see
+    /// [`depthwise_conv1d`](crate::operations::depthwise_conv1d). Longer texts meet a defect of
+    /// this backend alone in the backward pass (`docs/upstream/15-cubecl-cpu-reshape-copy.md`).
+    #[cfg(feature = "autodiff")]
+    #[test]
+    #[ignore = "slow: the CubeCL CPU backend compiles every kernel at run time; run with --include-ignored"]
+    fn cubecl_cpu_gradient_of_one_token_matches_flex() {
+        use burn::{backend::Autodiff, module::Module, tensor::backend::AutodiffBackend};
+
+        use crate::models::shared::mixer_host::text_gradient;
+
+        /// Returns the gradient of one token in each of two rows.
+        fn gradient<B: AutodiffBackend>(mode: DeltaNetMode) -> Vec<f32> {
+            let config = config();
+            let mixer = delta_net::<B>(config, 3).no_grad();
+            let mut state = GatedDeltaNetState::zeros(&config, 2, &Default::default()).unwrap();
+            text_gradient(states([2, 1, config.hidden_size], 5), |text| {
+                let mixed = mixer.forward_with_state(text, None, &mut state, mode);
+                mixed.unwrap()
+            })
+        }
+        for mode in [DeltaNetMode::Recurrent, DeltaNetMode::ChunkedPrefill] {
+            let expected = gradient::<Autodiff<TestBackend>>(mode);
+            let gap = max_gap(&gradient::<Autodiff<Cpu>>(mode), &expected);
+            assert!(gap <= 1e-5, "{gap}: {mode:?}");
         }
     }
 }

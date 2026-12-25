@@ -518,12 +518,12 @@ fn zero_decay_cuts_what_came_before() {
     }
 }
 
-/// Gradients at every point are the slopes of the equations, also where a decay is zero.
+/// Gradients at every point are the slopes of the equations, also where a decay is zero or where
+/// every chunk has one token.
 #[cfg(feature = "autodiff")]
 #[test]
 fn gradients_follow_the_equations() {
     use crate::models::shared::mixer_host::{Ad, assert_gradients_conform};
-    let mixer = mamba2::<Ad>(&config(), 17);
     let valid = [vec![true; 10], [vec![false; 2], vec![true; 8]].concat()];
     let text = states::<Ad>([2, 10, 5], 36);
     let mask = TokenMask::new(crate::architecture::bool_tensor_from_values(
@@ -531,7 +531,16 @@ fn gradients_follow_the_equations() {
         [2, 10],
         &text.device(),
     ));
-    for mode in MODES {
+    let one_token = Mamba2Config {
+        chunk_size: 1,
+        ..config()
+    };
+    for (config, mode) in [
+        (config(), Mamba2Mode::Recurrent),
+        (config(), Mamba2Mode::ChunkedPrefill),
+        (one_token, Mamba2Mode::ChunkedPrefill),
+    ] {
+        let mixer = mamba2::<Ad>(&config, 17);
         let host = HostMamba2::read(&mixer, mode);
         let rows = Row::of(&host, &Host::read(text.clone()), &valid);
         for cut in [None, Some(6)] {
