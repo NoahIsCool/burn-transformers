@@ -756,11 +756,11 @@ code written against unreleased sources.
 - Packaging: the source archive now includes `verus/*.rs` and
   `verus/README.md`, which `tests/verus_harness.rs` reads, so `cargo test`
   passes from the extracted archive (all three Verus structure tests failed
-  there before). The package gate now runs the archive's test suite. Its
-  listing check had rejected the committed tiny-golden `.safetensors`
-  fixtures as weights since they were added, so the gate failed before
-  packaging; it now admits them (regular files of at most 1 MiB under
-  `tests/fixtures/tiny_goldens/<case>/`) and still rejects any other weight.
+  there before). The package gate now runs the archive's test suite. The tiny
+  test models (`tests/fixtures/tiny_goldens`, `tests/fixtures/gguf_models`) and
+  the integration tests that load them are only in the repository, because
+  random weights hardly compress; the unit tests of the loaders write their own
+  small checkpoints, so they also run from the archive.
 - Dependencies: the lockfiles take the fixes for ten RustSec advisories that
   CI reported on December 21 (`serde_json`, `url`, `rustls-webpki`,
   `webpki-roots`, `rustix`, `tokio`, `quinn-udp`, and `zstd-sys`) and replace

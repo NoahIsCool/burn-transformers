@@ -40,6 +40,7 @@ use crate::{
             Qwen3_5CheckpointOptions, Qwen3_5CheckpointSource, Qwen3_5LayerType, Qwen3_5TextConfig,
         },
         qwen3_moe::{Qwen3MoeCheckpointOptions, Qwen3MoeConfig},
+        shared::tiny_checkpoints::{stored_tensors, tiny_checkpoint},
         t5::T5FeedForwardProjection,
     },
 };
@@ -54,42 +55,10 @@ type TestBackend = Flex<f32, i32>;
 /// automatic-loader fixtures use untied embeddings so every logical target
 /// is represented by one physical `Map` operation.
 fn write_contract_checkpoint(root: &Path, expected: &[ExpectedTensor], mappings: &MappingPlan) {
-    let mut tensors = Vec::new();
-    for operation in mappings.operations() {
-        match operation {
-            TensorOperation::Map {
-                source,
-                target,
-                transform,
-            } => {
-                let target_shape = expected
-                    .iter()
-                    .find(|tensor| tensor.name == *target)
-                    .unwrap_or_else(|| panic!("mapping target `{target}` must be expected"))
-                    .shape
-                    .clone();
-                let source_shape = match transform {
-                    TensorTransform::Identity => target_shape,
-                    TensorTransform::Transpose2d => {
-                        assert_eq!(target_shape.len(), 2, "transpose fixture must be rank two");
-                        vec![target_shape[1], target_shape[0]]
-                    }
-                };
-                tensors.push((source.clone(), source_shape));
-            }
-            TensorOperation::Alias { .. } => {}
-            TensorOperation::Split { .. }
-            | TensorOperation::Concatenate { .. }
-            | TensorOperation::DequantizeMxfp4 { .. } => {
-                panic!("automatic family fixture supports map and alias contracts only")
-            }
-        }
-    }
-
     let mut offset = 0_u64;
     let mut header = Map::new();
-    for (name, shape) in tensors {
-        let elements = shape.iter().copied().product::<u64>();
+    for (name, shape) in stored_tensors(expected, mappings) {
+        let elements = shape.iter().map(|extent| *extent as u64).product::<u64>();
         let end = offset
             .checked_add(elements.checked_mul(4).expect("fixture byte size"))
             .expect("fixture data offset");
@@ -2609,7 +2578,6 @@ fn automatic_loads_attach_unsupported_generation_settings() {
 /// Every Llama-family `model_type` loads strictly through the one registry entry.
 #[test]
 fn llama_family_aliases_load_through_one_registry_entry() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_goldens");
     for (case, model_type) in [
         ("llama3", "llama"),
         ("mistral-sliding", "mistral"),
@@ -2618,8 +2586,9 @@ fn llama_family_aliases_load_through_one_registry_entry() {
         ("smollm3", "smollm3"),
         ("olmo2", "olmo2"),
     ] {
+        let root = tiny_checkpoint(case);
         let loaded = AutoCausalLm::<TestBackend>::load_local(
-            fixtures.join(case),
+            &*root,
             &fixture_options("fixture/tiny-goldens", case),
             &Default::default(),
         )
@@ -2832,7 +2801,7 @@ fn nemotron_applies_pinned_accounting_only_with_complete_provenance() {
 fn tokenizers_beyond_the_model_vocabulary_fail_the_bundle() {
     use tokenizers::{Tokenizer, models::wordlevel::WordLevel};
 
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_goldens/llama3");
+    let fixture = tiny_checkpoint("llama3");
     let root = tempfile::tempdir().expect("temporary model root");
     for file in ["config.json", "model.safetensors"] {
         std::fs::copy(fixture.join(file), root.path().join(file)).unwrap();
@@ -2906,7 +2875,7 @@ fn a_hugging_face_cache_snapshot_loads_in_place() {
     let directory = tempfile::tempdir().expect("temporary folders");
     let plain = directory.path().join("plain");
     std::fs::create_dir_all(plain.join("additional_chat_templates")).unwrap();
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_goldens/llama3");
+    let fixture = tiny_checkpoint("llama3");
     for file in ["config.json", "model.safetensors"] {
         std::fs::copy(fixture.join(file), plain.join(file)).unwrap();
     }

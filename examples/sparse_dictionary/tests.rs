@@ -8,42 +8,67 @@ fn parse(line: &str) -> Result<BTreeMap<String, String>, Failure> {
     arguments(line.split_whitespace().map(str::to_owned))
 }
 
-/// Folder of a committed checkpoint with 32 residual channels and 96 tokens.
-fn tiny_llama() -> String {
-    format!(
-        "{}/tests/fixtures/tiny_goldens/llama3",
+/// Writes named F32 tensors with small numbers that differ between and within them.
+fn write_tensors(path: &Path, shapes: &[(String, Vec<usize>)]) {
+    let tensors: Vec<Vec<u8>> = shapes
+        .iter()
+        .enumerate()
+        .map(|(seed, (_, shape))| {
+            (0..shape.iter().product::<usize>())
+                .map(|index| ((index * 37 + index / 101 + seed) % 101) as f32 / 505.0 - 0.1)
+                .flat_map(f32::to_le_bytes)
+                .collect()
+        })
+        .collect();
+    let views = shapes.iter().zip(&tensors).map(|((name, shape), bytes)| {
+        let view = TensorView::new(Dtype::F32, shape.clone(), bytes).unwrap();
+        (name.as_str(), view)
+    });
+    std::fs::write(path, serialize(views, None).unwrap()).unwrap();
+}
+
+/// Writes a Llama checkpoint with 32 residual channels, 4 layers, and 96 tokens.
+///
+/// Its configuration is the one of the committed reference model `llama3`.
+fn write_model(folder: &Path) {
+    let config = format!(
+        "{}/tests/fixtures/tiny_goldens/llama3/config.json",
         env!("CARGO_MANIFEST_DIR")
-    )
+    );
+    std::fs::copy(config, folder.join("config.json")).unwrap();
+    let mut shapes = vec![
+        ("model.embed_tokens.weight".to_owned(), vec![96, 32]),
+        ("model.norm.weight".to_owned(), vec![32]),
+        ("lm_head.weight".to_owned(), vec![96, 32]),
+    ];
+    for layer in 0..4 {
+        for (name, shape) in [
+            ("input_layernorm", vec![32]),
+            ("self_attn.q_proj", vec![32, 32]),
+            ("self_attn.k_proj", vec![16, 32]),
+            ("self_attn.v_proj", vec![16, 32]),
+            ("self_attn.o_proj", vec![32, 32]),
+            ("post_attention_layernorm", vec![32]),
+            ("mlp.gate_proj", vec![64, 32]),
+            ("mlp.up_proj", vec![64, 32]),
+            ("mlp.down_proj", vec![32, 64]),
+        ] {
+            shapes.push((format!("model.layers.{layer}.{name}.weight"), shape));
+        }
+    }
+    write_tensors(&folder.join("model.safetensors"), &shapes);
 }
 
 /// Writes a SAELens dictionary with 64 features for the tiny checkpoint.
 fn write_dictionary(folder: &Path) {
-    let values = |count: usize, seed: usize| -> Vec<u8> {
-        (0..count)
-            .map(|index| ((index * 37 + seed) % 101) as f32 / 505.0 - 0.1)
-            .flat_map(f32::to_le_bytes)
-            .collect()
-    };
     let shapes = [
         ("W_enc", vec![32, 64]),
         ("W_dec", vec![64, 32]),
         ("b_enc", vec![64]),
         ("b_dec", vec![32]),
-    ];
-    let tensors: Vec<_> = shapes
-        .into_iter()
-        .enumerate()
-        .map(|(seed, (name, shape))| (name, values(shape.iter().product(), seed), shape))
-        .collect();
-    let views = tensors.iter().map(|(name, bytes, shape)| {
-        let view = TensorView::new(Dtype::F32, shape.clone(), bytes).unwrap();
-        (*name, view)
-    });
-    std::fs::write(
-        folder.join("sae_weights.safetensors"),
-        serialize(views, None).unwrap(),
-    )
-    .unwrap();
+    ]
+    .map(|(name, shape)| (name.to_owned(), shape));
+    write_tensors(&folder.join("sae_weights.safetensors"), &shapes);
     let config = serde_json::json!({
         "architecture": "standard",
         "d_in": 32,
@@ -72,11 +97,12 @@ fn the_demonstration_meets_its_own_requirements() {
 /// A checkpoint and a dictionary on disk go through the same report.
 #[test]
 fn local_files_are_loaded_and_reported() {
-    let folder = tempfile::tempdir().unwrap();
+    let (model, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    write_model(model.path());
     write_dictionary(folder.path());
     let line = format!(
         "--model {} --dictionary {} --tokens 5,9,13,17,21",
-        tiny_llama(),
+        model.path().display(),
         folder.path().display()
     );
     let report = |line: &str| published(&parse(line).unwrap());
