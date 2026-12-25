@@ -29,7 +29,7 @@ use super::{
     selection::{ResolvedSlice, selection_ranges},
     window::{OPEN_END, close_range, split_axis, window_part},
 };
-use crate::{Error, Result};
+use crate::{Error, Result, layout};
 
 /// A conversion of one stored axis to its addresses.
 pub(super) struct AxisConversion<'s, B: Backend> {
@@ -95,20 +95,14 @@ struct Block<const D: usize> {
 impl<const D: usize> Block<D> {
     /// Reads the block.
     fn read<B: Backend>(&self, activation: Tensor<B, D>) -> Tensor<B, D> {
-        if self.whole {
-            activation
-        } else {
-            activation.slice(self.ranges.clone())
-        }
+        layout::read_block(activation, self.ranges.clone())
     }
 
     /// Returns the activation with the block replaced by `values`.
+    ///
+    /// Verified: every element outside the block keeps its value.
     fn write<B: Backend>(&self, activation: Tensor<B, D>, values: Tensor<B, D>) -> Tensor<B, D> {
-        if self.whole {
-            values
-        } else {
-            activation.slice_assign(self.ranges.clone(), values)
-        }
+        layout::write_block(activation, self.ranges.clone(), values)
     }
 
     /// Reads the block into a buffer of its own, detached from the gradient graph.

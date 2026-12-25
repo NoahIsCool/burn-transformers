@@ -13,7 +13,10 @@
 use burn::tensor::{Bool, Int};
 
 use super::*;
-use crate::intervention::{PointValidity, Stack};
+use crate::{
+    intervention::{PointValidity, Stack},
+    layout,
+};
 
 impl<B: Backend> T5ForConditionalGeneration<B> {
     /// Declares padding invariants without registering extra capture/edit actions.
@@ -55,7 +58,7 @@ impl<B: Backend> T5ForConditionalGeneration<B> {
             .as_ref()
             .map(|mask| mask.as_tensor().clone().int().bool())
             .unwrap_or_else(|| Tensor::<B, 2, Bool>::ones([batch, sources], &target.device()));
-        let hidden_mask = target.clone().unsqueeze_dim::<3>(2);
+        let hidden_mask = layout::insert_axis::<_, 2, 3, _>(target.clone(), 2);
         let mut validity = vec![
             PointValidity::new(Stack::Decoder.embedding(), hidden_mask.clone())?,
             PointValidity::new(Stack::Decoder.final_norm(), hidden_mask.clone())?,
@@ -119,8 +122,8 @@ fn attention_validity<B: Backend>(
 ) -> Result<()> {
     let [batch, queries] = query.dims();
     let keys = key.dims()[1];
-    let query_mask = query.clone().reshape([batch, 1, queries, 1]);
-    let key_mask = key.clone().reshape([batch, 1, keys, 1]);
+    let query_mask = layout::reshape(query.clone(), [batch, 1, queries, 1]);
+    let key_mask = layout::reshape(key.clone(), [batch, 1, keys, 1]);
     validity.extend([
         PointValidity::new(points.query(), query_mask.clone())?,
         PointValidity::new(points.key(), key_mask.clone())?,
@@ -128,7 +131,7 @@ fn attention_validity<B: Backend>(
         PointValidity::new(points.head_context(), query_mask.clone())?,
     ]);
     if precision == AttentionPrecisionMode::EagerFp32Softmax {
-        let plane = query_mask.bool_and(key.clone().reshape([batch, 1, 1, keys]));
+        let plane = query_mask.bool_and(layout::reshape(key.clone(), [batch, 1, 1, keys]));
         validity.extend([
             PointValidity::new(points.scores(), plane.clone())?,
             PointValidity::new(points.pattern(), plane)?,

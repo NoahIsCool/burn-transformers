@@ -1,5 +1,9 @@
 //! Local Hugging Face tokenizer artifacts and bounded chat-template rendering.
 //!
+//! [`LocalTokenizer::from_directory`] opens the `tokenizer.json` of a model
+//! folder, and [`LocalTokenizer::from_gguf`] rebuilds the same tokenizer from
+//! the entries of a GGUF file.
+//!
 //! Tokenization is intentionally an optional host-side concern. The runtime
 //! opens only files below a caller-selected model directory and never invokes
 //! Hub APIs. Encoded masks use the crate-wide semantic convention `true ==
@@ -100,7 +104,7 @@
 
 use std::{
     collections::BTreeMap,
-    fmt, fs,
+    fmt,
     path::{Path, PathBuf},
 };
 
@@ -118,6 +122,10 @@ use tokenizers::{
 use crate::{
     CausalLmInput, Error, Result,
     architecture::{TokenMask, bool_tensor_from_values},
+    checkpoint::{
+        containment::{contained_regular_file, read_bounded},
+        gguf::GgufModel,
+    },
 };
 
 // Submodules document themselves with `//!`; an outer `///` here would make
@@ -127,6 +135,7 @@ mod calendar; // Proleptic-Gregorian civil time for `strftime_now` (Verus-verifi
 mod catalog; // Chat-template discovery and selection in Hugging Face's precedence.
 #[cfg(feature = "chat-templates")]
 mod chat_template; // Hugging Face-compatible template environment and `strftime`.
+mod gguf; // The tokenizer that a GGUF model contains.
 mod layout; // Truncation-budget and padding arithmetic (Verus-verified).
 #[cfg(feature = "chat-templates")]
 mod pycompat; // Python `str`/`dict` semantics, printing, and filters for templates.
@@ -141,6 +150,8 @@ use layout::{
 };
 use vocabulary::{declared_special_id, id_fits_vocabulary, reconcile_special_id};
 
+/// Name of the file that holds the pipeline and the vocabulary.
+const TOKENIZER_FILE: &str = "tokenizer.json";
 /// Maximum accepted tokenizer JSON size in bytes before parsing.
 const MAX_TOKENIZER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Maximum accepted auxiliary metadata file size in bytes.
@@ -643,6 +654,8 @@ pub struct LocalTokenizer {
     metadata: TokenizerMetadata,
     /// Source model directory used for diagnostics and artifact resolution.
     root: PathBuf,
+    /// File below `root` that the pipeline and the vocabulary come from.
+    source: PathBuf,
 }
 
 impl fmt::Debug for LocalTokenizer {
@@ -651,6 +664,7 @@ impl fmt::Debug for LocalTokenizer {
         formatter
             .debug_struct("LocalTokenizer")
             .field("root", &self.root)
+            .field("source", &self.source)
             .field("metadata", &self.metadata)
             .finish_non_exhaustive()
     }
@@ -676,18 +690,11 @@ impl LocalTokenizer {
                 reason: "tokenizer root must be a directory".into(),
             });
         }
-        let tokenizer_path = contained_file(&root, "tokenizer.json", true, MAX_TOKENIZER_BYTES)?
-            .ok_or_else(|| Error::Artifact {
-                path: root.join("tokenizer.json"),
-                reason: "required tokenizer artifact is missing".into(),
-            })?;
-        let mut tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|error| {
-            Error::Tokenizer(format!(
-                "failed to decode {}: {error}",
-                tokenizer_path.display()
-            ))
+        let source = root.join(TOKENIZER_FILE);
+        let tokenizer = read_pipeline(&root, true)?.ok_or_else(|| Error::Artifact {
+            path: source.clone(),
+            reason: "required tokenizer artifact is missing".into(),
         })?;
-        clear_serialized_batch_policy(&mut tokenizer)?;
         let tokenizer_config = read_optional_json(&root, "tokenizer_config.json")?;
         let special_map = read_optional_json(&root, "special_tokens_map.json")?;
         let metadata = normalize_metadata(
@@ -700,12 +707,80 @@ impl LocalTokenizer {
             tokenizer,
             metadata,
             root,
+            source,
         })
+    }
+
+    /// Rebuilds the tokenizer that a GGUF model contains.
+    ///
+    /// A GGUF file holds the tokens of its model with their merges or scores,
+    /// the special tokens, and the chat templates. The rules that split a text
+    /// into words it only names (`tokenizer.ggml.pre`). For the names of the
+    /// supported models this crate has the rules of the original
+    /// `tokenizer.json`, so that a text gets the same token IDs as in Hugging
+    /// Face's `transformers`. Supported are the vocabularies `gpt2` (byte
+    /// tokens), `llama` (`SentencePiece`), and `gemma4`.
+    ///
+    /// Two properties of added tokens get lost in the conversion:
+    ///
+    /// - The flags `lstrip`, `rstrip`, `single_word`, and `normalized`. Here
+    ///   such a token is found wherever its exact text occurs, and the spaces
+    ///   around it stay. If the original sets one of the flags, some texts get
+    ///   other token IDs, and the file does not show it.
+    /// - Which of them are special. Converters mark all tokens that look like
+    ///   `<|this|>`, so that decoding without special tokens leaves out a few
+    ///   that the original keeps.
+    ///
+    /// If the folder of the file also contains a `tokenizer.json` that has the
+    /// same tokens, this original encodes and decodes instead, and nothing gets
+    /// lost. The special tokens and the chat templates always come from the
+    /// GGUF file. [`Self::source`] tells which file was used.
+    ///
+    /// Decoding never removes the spaces before punctuation, which a file
+    /// requests with `tokenizer.ggml.clean_spaces` and a `tokenizer_config.json`
+    /// with `clean_up_tokenization_spaces`.
+    ///
+    /// Without that original, the flags of the file decide whether a BOS or EOS
+    /// token surrounds every text, as they do in llama.cpp. Some files ask for a
+    /// BOS token that the original leaves out: all of Gemma 4, and those of
+    /// DeepSeek-V2 from older converters. Clear
+    /// [`EncodeOptions::add_special_tokens`] to encode without it. Rendered chats
+    /// are not affected, because their template writes the special tokens.
+    ///
+    /// ```no_run
+    /// use transformers::{
+    ///     EncodeOptions, LocalTokenizer,
+    ///     checkpoint::{ArtifactLimits, gguf::GgufModel},
+    /// };
+    ///
+    /// let model = GgufModel::open("model-Q4_K_M.gguf", &ArtifactLimits::default())?;
+    /// let tokenizer = LocalTokenizer::from_gguf(&model)?;
+    /// let encoded = tokenizer.encode("Hello, world!", &EncodeOptions::default())?;
+    /// println!("{:?}", encoded.token_ids());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file contains no tokenizer, contradicts
+    /// itself, or needs rules that are not known here. The way out of the last
+    /// case is to put the model's original `tokenizer.json` into the folder of
+    /// the file.
+    pub fn from_gguf(model: &GgufModel) -> Result<Self> {
+        gguf::open(model)
     }
 
     /// Returns the canonical model directory used for every artifact lookup.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Returns the file that the vocabulary and the splitting rules come from.
+    ///
+    /// This is the `tokenizer.json` in [`Self::root`] or a GGUF file; see
+    /// [`Self::from_gguf`].
+    pub fn source(&self) -> &Path {
+        &self.source
     }
 
     /// Returns normalized tokenizer metadata and special-token IDs.
@@ -1056,69 +1131,28 @@ fn clear_serialized_batch_policy(tokenizer: &mut Tokenizer) -> Result<()> {
     Ok(())
 }
 
-/// Whether nothing, not even a dangling symlink, exists at `path`.
+/// Reads the pipeline and the vocabulary of `tokenizer.json` below a canonical root.
 ///
-/// One `lstat` settles the common case of an absent optional artifact, which
-/// `canonicalize` would decide only after resolving every path component.
-/// Dangling and looping symlinks exist here; resolving them reports them.
-fn is_absent(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-}
-
-/// Resolves an artifact path relative to `root` and ensures symlinks cannot escape it.
-///
-/// Returns `None` only for an absent optional artifact; the resolved file
-/// must be a regular file of at most `maximum_bytes`.
-fn contained_file(
-    root: &Path,
-    name: &str,
-    required: bool,
-    maximum_bytes: u64,
-) -> Result<Option<PathBuf>> {
-    let candidate = root.join(name);
-    if !required && is_absent(&candidate) {
+/// Returns `None` only if the file is absent and not `required`.
+fn read_pipeline(root: &Path, required: bool) -> Result<Option<Tokenizer>> {
+    let Some(path) = contained_regular_file(root, TOKENIZER_FILE, MAX_TOKENIZER_BYTES, required)?
+    else {
         return Ok(None);
-    }
-    let canonical = match candidate.canonicalize() {
-        Ok(path) => path,
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound && !required => {
-            return Ok(None);
-        }
-        Err(source) => return Err(Error::io(candidate, source)),
     };
-    if !canonical.starts_with(root) {
-        return Err(Error::Artifact {
-            path: candidate,
-            reason: "artifact symlink escapes the canonical tokenizer root".into(),
-        });
-    }
-    let metadata = canonical
-        .metadata()
-        .map_err(|source| Error::io(&canonical, source))?;
-    if !metadata.is_file() {
-        return Err(Error::Artifact {
-            path: canonical,
-            reason: "artifact must be a regular file".into(),
-        });
-    }
-    if metadata.len() > maximum_bytes {
-        return Err(Error::Artifact {
-            path: canonical,
-            reason: format!(
-                "artifact size {} exceeds safety limit {maximum_bytes}",
-                metadata.len()
-            ),
-        });
-    }
-    Ok(Some(canonical))
+    let serialized = read_bounded(&path, MAX_TOKENIZER_BYTES)?;
+    let mut tokenizer = Tokenizer::from_bytes(&serialized).map_err(|error| {
+        Error::Tokenizer(format!("failed to decode {}: {error}", path.display()))
+    })?;
+    clear_serialized_batch_policy(&mut tokenizer)?;
+    Ok(Some(tokenizer))
 }
 
 /// Reads a small optional JSON metadata artifact with contextual errors.
 fn read_optional_json(root: &Path, name: &str) -> Result<Option<Value>> {
-    let Some(path) = contained_file(root, name, false, MAX_METADATA_BYTES)? else {
+    let Some(path) = contained_regular_file(root, name, MAX_METADATA_BYTES, false)? else {
         return Ok(None);
     };
-    let bytes = fs::read(&path).map_err(|source| Error::io(&path, source))?;
+    let bytes = read_bounded(&path, MAX_METADATA_BYTES)?;
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|source| Error::json(path, source))

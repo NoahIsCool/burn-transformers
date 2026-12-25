@@ -781,9 +781,11 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertIn("/tests/**", include)
         self.assertIn("/verus/*.rs", include)
         self.assertIn("/verus/README.md", include)
+        self.assertIn("/verus/assumed/burn.rs", include)
         base = "Cargo.toml\nCargo.lock\nREADME.md\nsrc/lib.rs\n"
         self.assertEqual(GATES.validate_package_listing(base + "verus/cache.rs\nverus/README.md\n"), 6)
-        for entry in ("verus/nested/cache.rs", "verus/notes.txt", "verus/.verus-log/root.air"):
+        self.assertEqual(GATES.validate_package_listing(base + "verus/assumed/burn.rs\n"), 5)
+        for entry in ("verus/nested/cache.rs", "verus/assumed/other.rs", "verus/notes.txt", "verus/.verus-log/root.air"):
             with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "verus/"):
                 GATES.validate_package_listing(base + entry + "\n")
 
@@ -876,6 +878,8 @@ class ReleaseGateTests(unittest.TestCase):
             "!/examples/mechanistic/**/*.png", "!/examples/mechanistic/**/*.svg",
             "!/examples/mechanistic/**/result.json", "!/examples/mechanistic/**/*.result.json",
             "!/examples/mechanistic/*/evidence/**", "!/examples/mechanistic/*/results/**",
+            f"!/{'/'.join(GATES.package_contents.GGUF_MODELS)}/**",
+            f"!/{'/'.join(GATES.package_contents.GGUF_MODELS_TEST)}",
         })
         for campaign in GATES.package_contents.PUBLISHED_CAMPAIGNS:
             if not GATES.package_contents.is_packaged_archive(GATES.CRATE):
@@ -910,6 +914,17 @@ class ReleaseGateTests(unittest.TestCase):
                       "examples/mechanistic/clock_and_pizza_training/results/alpha0-paper/protocol.json"):
             with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "repository-only evidence"):
                 GATES.validate_package_listing(base + entry + "\n")
+
+    def test_package_listing_rejects_the_gguf_models(self):
+        """The model fixtures and their test fail the listing check; the tokenizers' pass."""
+
+        base = "Cargo.toml\nCargo.lock\nREADME.md\nsrc/lib.rs\n"
+        for entry in ("tests/fixtures/gguf_models/llama3.json", "tests/gguf_models.rs"):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "repository-only test models"):
+                GATES.validate_package_listing(base + entry + "\n")
+        for entry in ("tests/fixtures/gguf_tokenizers/goldens.json", "tests/gguf_tokenizers.rs"):
+            with self.subTest(entry=entry):
+                self.assertEqual(GATES.validate_package_listing(base + entry + "\n"), 5)
 
     def run_package_fixture(self, crate, archive_bytes):
         """Run the real package gate over a fixture crate whose archive has ``archive_bytes``.
@@ -1130,16 +1145,26 @@ class ReleaseGateTests(unittest.TestCase):
             self.assertFalse((crate / "target").exists())
 
     def test_verus_gate_checks_the_version_then_every_harness_without_cheating(self):
-        """One version probe, then each verus/*.rs in order with the pinned flags."""
+        """One version probe, then each verus/*.rs in order with the pinned flags.
+
+        Only the harness for code that calls Burn runs through the tool that lists assumptions.
+        """
 
         commands = GATES.command_plan("verus", Path("/tmp/output"), "stable", "1.92.0", True, verus="/opt/verus")
         self.assertEqual(commands[0], ["/opt/verus", "--version"])
         harnesses = sorted((GATES.CRATE / "verus").glob("*.rs"))
         self.assertEqual(len(commands), 1 + len(harnesses))
+        assuming = []
         for command, harness in zip(commands[1:], harnesses):
-            self.assertEqual(command, ["/opt/verus", "--crate-type", "lib", "--no-cheating",
-                                       "--triggers-mode", "silent", str(harness)])
             self.assertFalse(GATES.command_compiles(command))
+            if command[0] == "/opt/verus":
+                self.assertEqual(command, ["/opt/verus", "--crate-type", "lib", "--no-cheating",
+                                           "--triggers-mode", "silent", str(harness)])
+            else:
+                self.assertEqual(command, [sys.executable, str(GATES.CRATE / "scripts/verus_assumptions.py"),
+                                           "--verus", "/opt/verus", str(harness)])
+                assuming.append(harness.name)
+        self.assertEqual(assuming, ["tensors.rs"])
 
     def test_verus_result_lines_must_report_zero_errors(self):
         """Only one clean result line is a pass; errors and missing results fail."""
@@ -1203,6 +1228,39 @@ class ReleaseGateTests(unittest.TestCase):
             self.assertIn("--no-cheating", evidence["flags"])
             self.assertEqual(set(evidence["inputs"]["alpha.rs"]["sources"]), {"src/alpha.rs"})
             self.assertEqual(len(evidence["inputs"]["beta.rs"]["harness"]["sha256"]), 64)
+
+    def test_verus_gate_records_what_the_tensor_proofs_assume(self):
+        """The evidence names every assumption about Burn and the bytes of the file that states it."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory)
+            verus_crate(crate, {"alpha.rs": 10, "tensors.rs": 5})
+            (crate / "verus/assumed").mkdir()
+            (crate / "verus/assumed/burn.rs").write_text("//! Assumptions.\n")
+
+            def run(command, **kwargs):
+                """Answer like Verus, and like the assumptions tool for the tensor harness."""
+
+                if command[-1].endswith("tensors.rs"):
+                    kwargs["stdout"].write("assumes verus/assumed/burn.rs:7 slice\n"
+                                           "assumes verus/assumed/burn.rs:9 reshape\n")
+                return fake_verus({"alpha.rs": 10, "tensors.rs": 5})(command, **kwargs)
+
+            status, _, output, _ = self.run_verus_fixture(crate, run)
+            self.assertEqual(status, 0)
+            evidence = json.loads((output / "verus.json").read_text())
+            self.assertEqual(evidence["assumptions"], {"tensors.rs": ["slice", "reshape"]})
+            self.assertEqual(set(evidence["inputs"]["tensors.rs"]["assumptions"]), {"verus/assumed/burn.rs"})
+            self.assertNotIn("assumptions", evidence["inputs"]["alpha.rs"])
+        with tempfile.TemporaryDirectory() as directory:
+            crate = Path(directory)
+            verus_crate(crate, {"tensors.rs": 5})
+            (crate / "verus/assumed").mkdir()
+            (crate / "verus/assumed/burn.rs").write_text("//! Assumptions.\n")
+            status, result, output, _ = self.run_verus_fixture(crate, fake_verus({"tensors.rs": 5}))
+            self.assertEqual(status, 1)
+            self.assertIn("lists no assumption", result["gates"][-1]["validation_error"])
+            self.assertFalse((output / "verus.json").exists())
 
     def test_verus_gate_rejects_counts_that_drift_from_the_readme(self):
         """A proof change without a table update fails and names the harness to update."""

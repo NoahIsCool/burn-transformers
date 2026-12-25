@@ -57,7 +57,7 @@ use super::{
     },
     rules::{self, LocalRule, MaskGeometryFault, PositionSource},
 };
-use crate::{Error, Result, architecture::TokenMask};
+use crate::{Error, Result, architecture::TokenMask, layout};
 
 /// Which keys a query may attend to, measured in token positions.
 ///
@@ -283,20 +283,18 @@ impl<B: Backend> ExclusionPlan<B> {
         let keys = key_range.len();
         let plane = [batch, 1, rows, keys];
         let query_invalid = self.query_valid.as_ref().map(|valid| {
-            valid
+            let invalid = valid
                 .clone()
                 .slice([0..batch, query_range.clone()])
-                .bool_not()
-                .reshape([batch, 1, rows, 1])
-                .expand(plane)
+                .bool_not();
+            layout::reshape(invalid, [batch, 1, rows, 1]).expand(plane)
         });
         let key_invalid = self.key_valid.as_ref().map(|valid| {
-            valid
+            let invalid = valid
                 .clone()
                 .slice([0..batch, key_range.clone()])
-                .bool_not()
-                .reshape([batch, 1, 1, keys])
-                .expand(plane)
+                .bool_not();
+            layout::reshape(invalid, [batch, 1, 1, keys]).expand(plane)
         });
         let positional = self.positions.as_ref().and_then(|(queries, all_keys)| {
             positional_exclusion(
@@ -511,8 +509,8 @@ fn positional_exclusion<B: Backend>(
     let plane = [query_batch.max(key_batch), 1, query_sequence, key_sequence];
     // A position column against a position row: each comparison broadcasts to
     // one Boolean plane without materializing integer planes.
-    let query = query_positions.reshape([query_batch, 1, query_sequence, 1]);
-    let key = key_positions.reshape([key_batch, 1, 1, key_sequence]);
+    let query = layout::reshape(query_positions, [query_batch, 1, query_sequence, 1]);
+    let key = layout::reshape(key_positions, [key_batch, 1, 1, key_sequence]);
     let causal_exclusion = causal.then(|| {
         audit_plane(plane);
         key.clone().greater(query.clone())

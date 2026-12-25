@@ -46,7 +46,7 @@
 use burn::{
     module::{Initializer, Module},
     nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
-    tensor::{Bool, DType, Tensor, backend::Backend},
+    tensor::{DType, Tensor, backend::Backend},
 };
 
 use crate::{CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result, projection::Projection};
@@ -57,6 +57,7 @@ use crate::{
         DenseFeedForward, DenseFeedForwardConfig, GatedFeedForward, GatedFeedForwardConfig,
     },
     intervention::{AttentionPoints, Hooks, Layer, PointInfo},
+    layout,
     normalization::{RmsNorm, RmsNormConfig},
     operations,
     position::{T5RelativePositionBias, T5RelativePositionBiasConfig},
@@ -998,13 +999,8 @@ impl<B: Backend> TargetPadding<B> {
 /// at padded positions cannot leak; gradients of padded entries are zero.
 fn zero_invalid_positions<B: Backend>(hidden: Tensor<B, 3>, mask: &TokenMask<B>) -> Tensor<B, 3> {
     let shape = hidden.dims();
-    let invalid: Tensor<B, 3, Bool> = mask
-        .as_tensor()
-        .clone()
-        .bool_not()
-        .unsqueeze_dim::<3>(2)
-        .expand(shape);
-    hidden.mask_fill(invalid, 0.0)
+    let invalid = layout::insert_axis::<_, 2, 3, _>(mask.as_tensor().clone().bool_not(), 2);
+    hidden.mask_fill(invalid.expand(shape), 0.0)
 }
 
 /// Rejects diagnostics that the fused Burn attention boundary cannot expose.

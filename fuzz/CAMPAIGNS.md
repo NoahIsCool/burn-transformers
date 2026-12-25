@@ -502,3 +502,57 @@ evaluated, not how files are read.
 
 It exited with status 0 and reported no crash, timeout, leak, or out-of-memory
 input.
+
+## 2026-12-24: GGUF headers and imports
+
+The GGUF import added the targets `gguf_headers` and `gguf_imports`. Their first
+recorded campaigns ran on Linux (x86-64) with AddressSanitizer:
+
+```sh
+RAYON_NUM_THREADS=1 cargo +nightly fuzz run TARGET <fresh corpus> \
+  fuzz/seeds/TARGET -- -max_len=4096 -timeout=10 -rss_limit_mb=2048 \
+  -print_final_stats=1 -max_total_time=SECONDS
+```
+
+Source: the exact files of commit `4c59098d568a` below `src/`, `fuzz/src`,
+`fuzz/fuzz_targets`, and `fuzz/seeds`, compared file by file. Toolchain:
+`cargo-fuzz 0.13.2` and `rustc 1.103.0-nightly (9431e4e32 2026-12-23)`. Cargo ran
+offline, with the versions of the committed lockfile (SHA-256
+`c962d13f5bb1dde3458a96e33cff4533ea17e93152162d32a70568a1953158b1`); 17 of its
+597 packages came from copies of another machine's registry cache. Both campaigns
+ran at the same time on a host that also built other software (load average about
+15), so the rates are concurrent rates.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `gguf_headers` | 301 | 4,766,545 | 15,835 | 1712 | 5354 | 917 | 369 MiB |
+| `gguf_imports` | 901 | 99,916 | 110 | 32460 | 74579 | 1878 | 599 MiB |
+
+Both exited with status 0 and wrote no crash, timeout, or out-of-memory
+artifact. `gguf_imports` is slow because it computes logits with every damaged
+model that still loads. Its longest inputs had 33 bytes, which describe two or
+three pieces of damage; three are the most that the harness puts into one file.
+
+After more changes to the import, both were repeated with the same command,
+host, and tools on the exact files of commit `ea2c7f62c0f6` in the same four
+folders:
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `gguf_headers` | 301 | 5,879,521 | 19,533 | 1710 | 5357 | 947 | 355 MiB |
+| `gguf_imports` | 901 | 111,596 | 123 | 32340 | 76970 | 1901 | 604 MiB |
+
+Both again exited with status 0 and wrote no artifact.
+
+Later the import learned to name the settings that it assumes and to account for
+every entry of a file. On 2026-12-25 both campaigns ran once more with the same
+command, host, tools, and lockfile, on the exact files of commit `075ae45819e5`
+in the same four folders. The host was busier (load average about 65), so the
+rates are lower:
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `gguf_headers` | 301 | 3,540,143 | 11,761 | 1702 | 5344 | 908 | 349 MiB |
+| `gguf_imports` | 901 | 74,760 | 82 | 32517 | 74808 | 1724 | 553 MiB |
+
+Both exited with status 0 and wrote no artifact.

@@ -6,15 +6,18 @@
 //! rejection, and contiguous non-overlapping ranges make the inventory safe to
 //! consume before expensive backend allocation.
 //!
-//! Index paths remain inside the canonical local root. Index aliases and defective
-//! byte-total exceptions require explicit architecture policy; matching names or
+//! Every file is reached through the shared containment rule, so index paths and
+//! links remain inside the canonical local root (or, for a Hugging Face cache
+//! snapshot, its repository's own `blobs`). Index aliases and defective byte-total
+//! exceptions require explicit architecture policy; matching names or
 //! total element counts alone never establish compatible tensor wiring.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::{ErrorKind, Read},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -24,6 +27,8 @@ use super::{
     ArtifactSelection, CheckpointError, IndexAliasSizeAccounting, IndexTensorAlias, LoadOptions,
     Result, TensorDType,
     accounting::{IndexTotalSizeEvidence, PinnedControlFile, PinnedIndexTotalSizePolicy},
+    containment::{ContainmentError, open_resolved, resolve_contained},
+    gguf::{self, GgufImport, is_gguf_name},
     layout::{
         DataSectionError, TilingError, data_section, element_count, tensor_file_offset,
         validate_contiguous_tiling,
@@ -52,6 +57,19 @@ pub enum ArtifactSource {
         /// Root-relative tensor filename.
         relative_path: String,
     },
+    /// A GGUF model is imported.
+    ///
+    /// The manifest then lists the tensors of the checkpoint that the model
+    /// was converted from. Each file is a shard; its data section, and the
+    /// offsets in it, are those that the decoded tensors would have in a
+    /// SafeTensors file, while [`ShardInventory::file_bytes`] and
+    /// [`ShardInventory::header_bytes`] describe the file itself.
+    Gguf {
+        /// Root-relative name of the selected file.
+        relative_path: String,
+        /// Configuration of the model and origin of its tensors.
+        import: Arc<GgufImport>,
+    },
 }
 
 /// Validated metadata for one tensor in a checkpoint.
@@ -66,6 +84,9 @@ pub struct TensorInventory {
     /// Stored scalar dtype.
     pub dtype: TensorDType,
     /// Half-open byte range relative to the shard's data section.
+    ///
+    /// For a GGUF model it is relative to the decoded tensors of the file, as
+    /// if they were stored one after the other.
     pub data_offsets: [u64; 2],
     /// Exact byte length derived from shape and dtype.
     pub byte_len: u64,
@@ -111,7 +132,7 @@ impl TensorInventory {
     }
 }
 
-/// Validated metadata for one SafeTensors shard.
+/// Validated metadata for one SafeTensors shard or one file of a GGUF model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardInventory {
     /// Root-relative path recorded in the checkpoint manifest.
@@ -120,9 +141,10 @@ pub struct ShardInventory {
     pub path: PathBuf,
     /// Complete shard file size.
     pub file_bytes: u64,
-    /// JSON header size, excluding the eight-byte length prefix.
+    /// JSON header size, excluding the eight-byte length prefix, or the size
+    /// of a GGUF header.
     pub header_bytes: u64,
-    /// Size of the validated tensor-data section.
+    /// Size of the validated tensor-data section, for GGUF after decoding.
     pub data_bytes: u64,
     /// Optional user metadata stored under `__metadata__`.
     pub metadata: BTreeMap<String, String>,
@@ -132,7 +154,19 @@ pub struct ShardInventory {
 
 impl ShardInventory {
     /// Returns the absolute byte offset at which one tensor begins.
+    ///
+    /// # Errors
+    ///
+    /// A GGUF file does not contain the original tensors, which the import
+    /// decodes and rearranges, so they have no position in it.
     pub fn tensor_file_offset(&self, tensor: &TensorInventory) -> Result<u64> {
+        if is_gguf_name(&self.relative_path) {
+            return Err(CheckpointError::InvalidDataOffsets {
+                tensor: tensor.name.clone(),
+                shard: self.relative_path.clone(),
+                reason: "a GGUF file does not contain the decoded tensor".into(),
+            });
+        }
         tensor_file_offset(self.header_bytes, tensor.data_offsets[0]).ok_or(
             CheckpointError::ArithmeticOverflow {
                 context: "computing tensor file offset",
@@ -189,10 +223,11 @@ impl CheckpointManifest {
     }
 }
 
-/// Discovers and fully validates local SafeTensors headers below `root`.
+/// Discovers and fully validates local checkpoint headers below `root`.
 ///
-/// This function performs pass one of loading. It never reads tensor payload bytes;
-/// each shard is held only while its bounded JSON header is decoded.
+/// This function performs pass one of loading. It never reads the payloads of
+/// weights; each shard is held only while its bounded header is decoded. (Some
+/// GGUF models keep a few settings in tensors, which are read here.)
 pub fn discover_checkpoint(
     root: impl AsRef<Path>,
     options: &LoadOptions,
@@ -235,6 +270,7 @@ fn discover_checkpoint_with_policy(
         ArtifactSelection::Auto => discover_auto(root, options, policy),
         ArtifactSelection::Index(path) => discover_index(root, path, options, policy),
         ArtifactSelection::Single(path) => discover_single(root, path, options),
+        ArtifactSelection::Gguf(path) => gguf::discover(&root, path, &options.limits),
     }
 }
 
@@ -253,7 +289,7 @@ fn discover_checkpoint_with_policy(
 /// explicitly (an explicit index selection reports the precise index error).
 /// The selected artifact still passes the same containment and metadata checks
 /// as an explicitly named file; directory enumeration does not authorize its
-/// paths.
+/// paths. GGUF models are considered only in a root without SafeTensors files.
 fn discover_auto(
     root: PathBuf,
     options: &LoadOptions,
@@ -277,28 +313,7 @@ fn discover_auto(
         (false, false) => {}
     }
 
-    let mut indexes = Vec::new();
-    let mut singles = Vec::new();
-    let entries = fs::read_dir(&root)
-        .map_err(|error| CheckpointError::io("list checkpoint root", &root, error))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| {
-            CheckpointError::io("read checkpoint directory entry", &root, error)
-        })?;
-        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-            continue;
-        };
-        if name.ends_with(".safetensors.index.json") {
-            indexes.push(name);
-        } else if name.ends_with(".safetensors") {
-            singles.push(name);
-        }
-    }
-    indexes.sort();
-    indexes.dedup();
-    singles.sort();
-    singles.dedup();
-
+    let (indexes, singles) = list_safetensors(&root)?;
     match indexes.as_slice() {
         [only] => return discover_index(root, only, options, policy),
         [] => {}
@@ -309,11 +324,47 @@ fn discover_auto(
         }
     }
     match singles.as_slice() {
-        [] => Err(CheckpointError::ArtifactNotFound { root }),
+        [] => match gguf::only_model(&root)? {
+            Some(name) => gguf::discover(&root, &name, &options.limits),
+            None => Err(CheckpointError::ArtifactNotFound { root }),
+        },
         [only] => discover_single(root, only, options),
         _ => Err(CheckpointError::AmbiguousArtifacts {
             candidates: singles,
         }),
+    }
+}
+
+/// Lists the SafeTensors indexes and files directly below `root`, sorted.
+fn list_safetensors(root: &Path) -> Result<(Vec<String>, Vec<String>)> {
+    let mut indexes = Vec::new();
+    let mut singles = Vec::new();
+    let entries = fs::read_dir(root)
+        .map_err(|error| CheckpointError::io("list checkpoint root", root, error))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|error| CheckpointError::io("read checkpoint directory entry", root, error))?;
+        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+            continue;
+        };
+        if name.ends_with(".safetensors.index.json") {
+            indexes.push(name);
+        } else if name.ends_with(".safetensors") {
+            singles.push(name);
+        }
+    }
+    indexes.sort();
+    singles.sort();
+    Ok((indexes, singles))
+}
+
+/// Returns the GGUF model that automatic discovery would import from `root`.
+///
+/// There is one only if the folder has no SafeTensors files.
+pub(crate) fn automatic_gguf(root: &Path) -> Result<Option<String>> {
+    match list_safetensors(root)? {
+        (indexes, singles) if indexes.is_empty() && singles.is_empty() => gguf::only_model(root),
+        _ => Ok(None),
     }
 }
 
@@ -637,7 +688,7 @@ pub(super) fn validate_manifest_index_total_size_policy(
                 reason: "pinned accounting requires index metadata.total_size".into(),
             });
         }
-        ArtifactSource::Single { .. } => {
+        ArtifactSource::Single { .. } | ArtifactSource::Gguf { .. } => {
             return Err(CheckpointError::IndexTotalSizePolicyMismatch {
                 reason: "pinned index accounting cannot apply to an unsharded artifact".into(),
             });
@@ -671,8 +722,7 @@ fn read_pinned_control_identity(
     expected: &PinnedControlFile,
 ) -> Result<(u64, String)> {
     let path = resolve_local_file(root, &expected.relative_path, "checkpoint control file")?;
-    let file = File::open(&path)
-        .map_err(|error| CheckpointError::io("open checkpoint control file", &path, error))?;
+    let (file, _) = open_artifact(&path, "open checkpoint control file")?;
     let read_limit = expected.bytes.saturating_add(1);
     let capacity = usize::try_from(read_limit).map_err(|_| CheckpointError::LimitExceeded {
         kind: "pinned control-file byte",
@@ -728,21 +778,27 @@ pub(super) fn validated_index_alias_policy(
 
 // Portable paths and bounded SafeTensors metadata validation.
 
-/// Resolves an untrusted relative filename to a regular file inside the root.
+/// Resolves an untrusted relative filename to a regular file the root may use.
 ///
-/// Canonical containment rejects symlink escapes after the portable path check.
-/// The runtime source repeats containment checks when opening payloads.
-fn resolve_local_file(root: &Path, untrusted: &str, kind: &'static str) -> Result<PathBuf> {
+/// After the portable path check, the shared containment rule
+/// ([`resolve_contained`]) follows links: they may lead only below the root or,
+/// in a Hugging Face cache snapshot, into the `blobs` folder of the same
+/// repository. The runtime source repeats the rule when opening payloads.
+pub(super) fn resolve_local_file(
+    root: &Path,
+    untrusted: &str,
+    kind: &'static str,
+) -> Result<PathBuf> {
     validate_relative_path(untrusted)?;
-    let joined = root.join(untrusted);
-    let canonical = fs::canonicalize(&joined)
-        .map_err(|error| CheckpointError::io("canonicalize checkpoint artifact", &joined, error))?;
-    if !canonical.starts_with(root) {
-        return Err(CheckpointError::PathEscapesRoot {
+    let canonical = resolve_contained(root, untrusted).map_err(|error| match error {
+        ContainmentError::Unresolved { path, source } => {
+            CheckpointError::io("canonicalize checkpoint artifact", path, source)
+        }
+        ContainmentError::Escapes { location } => CheckpointError::PathEscapesRoot {
             root: root.to_path_buf(),
-            path: canonical,
-        });
-    }
+            path: location,
+        },
+    })?;
     let metadata = fs::metadata(&canonical)
         .map_err(|error| CheckpointError::io("inspect checkpoint artifact", &canonical, error))?;
     if !metadata.is_file() {
@@ -756,6 +812,11 @@ fn resolve_local_file(root: &Path, untrusted: &str, kind: &'static str) -> Resul
         });
     }
     Ok(canonical)
+}
+
+/// Opens a resolved artifact, refusing a path that was replaced since its resolution.
+pub(super) fn open_artifact(path: &Path, operation: &'static str) -> Result<(File, Metadata)> {
+    open_resolved(path).map_err(|fault| CheckpointError::io(operation, path, fault.into_io()))
 }
 
 /// Rejects absolute, parent, drive-prefixed, NUL, and nonportable artifact paths.
@@ -813,12 +874,8 @@ fn inspect_shard(
     path: PathBuf,
     options: &LoadOptions,
 ) -> Result<ShardInventory> {
-    let mut file = File::open(&path)
-        .map_err(|error| CheckpointError::io("open SafeTensors shard", &path, error))?;
-    let file_bytes = file
-        .metadata()
-        .map_err(|error| CheckpointError::io("inspect SafeTensors shard", &path, error))?
-        .len();
+    let (mut file, metadata) = open_artifact(&path, "open SafeTensors shard")?;
+    let file_bytes = metadata.len();
     if file_bytes < 8 {
         return Err(CheckpointError::TruncatedFile {
             path,
@@ -1271,12 +1328,8 @@ where
 /// The reader allows at most one byte beyond the configured bound to detect a file
 /// that grows after its initial metadata check; such growth is rejected.
 fn read_index(path: &Path, options: &LoadOptions) -> Result<RawIndexDocument> {
-    let file = File::open(path)
-        .map_err(|error| CheckpointError::io("open checkpoint index", path, error))?;
-    let size = file
-        .metadata()
-        .map_err(|error| CheckpointError::io("inspect checkpoint index", path, error))?
-        .len();
+    let (file, metadata) = open_artifact(path, "open checkpoint index")?;
+    let size = metadata.len();
     if size > options.limits.max_index_bytes {
         return Err(CheckpointError::LimitExceeded {
             kind: "checkpoint index byte",
