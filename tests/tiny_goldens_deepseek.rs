@@ -1,4 +1,4 @@
-//! DeepSeek-V3 parity with Transformers 5.2 on tiny random-weight checkpoints.
+//! DeepSeek-V2 and V3 parity with Transformers 5.2 on tiny random-weight checkpoints.
 //!
 //! Each fixture under `tests/fixtures/tiny_goldens/<case>` holds a seeded F32
 //! checkpoint, its `config.json`, and a `golden.json` produced by
@@ -8,15 +8,19 @@
 //! positions, their full-vocabulary logits, row 0's per-layer hidden states,
 //! and a cached greedy continuation.
 //!
-//! All cases have four layers, of which the first is dense, latent keys and
-//! values, sigmoid experts with a correction bias, and an `rms_norm_eps` of
-//! `1e-3`. The reference ignores that epsilon in the norms of latent queries
-//! and keys, which always use `1e-6`.
+//! All cases have four layers, latent keys and values, and an `rms_norm_eps`
+//! of `1e-3`. The reference ignores that epsilon in the norms of latent
+//! queries and keys, which always use `1e-6`. The first layer is dense, and
+//! the experts of the others have sigmoid scores and a correction bias, except
+//! where the table says otherwise.
 //!
 //! | Case | Queries | RoPE | Experts |
 //! | --- | --- | --- | --- |
+//! | `deepseek-v2` | latent | plain | the best 3 of 8, softmax scores |
 //! | `deepseek-v3` | latent | YaRN with a softmax scale | 3 of 8, from 2 of 4 groups |
-//! | `deepseek-v3-pruned` | direct | plain | 4 of 16, from 2 of 4 groups, mostly negative scores |
+//! | `deepseek-v3-dense` | direct | YaRN whose correction range is empty | none |
+//! | `deepseek-v3-narrow-ramp` | latent | YaRN of Kimi K2, whose correction range is one channel wide | 3 of 8 in one group |
+//! | `deepseek-v3-pruned` | latent, biased attention | plain | 4 of 16, from 2 of 4 groups, mostly negative scores |
 //! | `moonlight` | direct | plain | 6 of 8 in one group, two shared experts |
 //!
 //! # Experts of pruned groups
@@ -25,13 +29,14 @@
 //! (`modeling_deepseek.py`, line 457) enforces this with a score of minus
 //! infinity for all others. Transformers 5.2.0 uses zero, so that it prefers
 //! a pruned expert to an eligible one whose corrected score is negative. The
-//! two agree in the first and the third case. In `deepseek-v3-pruned` the
-//! generator replaces that constant of Transformers by DeepSeek's; with zero,
-//! the logits of every token change, by up to `0.47`.
+//! two agree in every case but `deepseek-v3-pruned`. There the generator
+//! replaces that constant of Transformers by DeepSeek's, and records it in
+//! `golden.json`; with zero, the logits change by up to `0.59`.
 //!
 //! Every case is loaded through the strict automatic loader and checked for
 //!
-//! 1. full-vocabulary logits at every valid position of both rows;
+//! 1. full-vocabulary logits at every valid position of both rows, also when
+//!    attention probabilities are returned, which another path computes;
 //! 2. every hidden state of row 0 (Transformers reports the embedding, each
 //!    block output but the last, and the final-normalized states);
 //! 3. stateless-versus-cached agreement: a batched prefill of the first six
@@ -59,19 +64,20 @@
 //!
 //! Both sides run F32 with different matmul and reduction orders; through
 //! four blocks of width 32 the largest observed logit deviation over the
-//! three cases is `9.3e-7` (logits have magnitude below `1.8`), and that of a
-//! hidden state `1.6e-6`. The F32 tolerance is `1e-5` absolute: far above that
+//! six cases is `9.3e-7` (logits have magnitude below `1.8`), and that of a
+//! hidden state `1.7e-6`. The F32 tolerance is `1e-5` absolute: far above that
 //! noise and far below any architectural error. A wrong choice of experts
 //! moves logits by `1e-2` or more, so passing proves every routing decision.
 //! Metal is held to the accelerator F32 tolerance of
 //! `tests/support/tiny_goldens.rs`, `1e-5` plus `1e-5` of the compared
-//! magnitude; on an Apple M3 Max its largest deviations over the three cases
-//! are `1.0e-6` for logits and `1.4e-6` for hidden states. A CUDA GPU that
+//! magnitude; on an Apple M3 Max its largest deviations over the six cases
+//! are `8.4e-7` for logits and `1.7e-6` for hidden states. A CUDA GPU that
 //! rounds F32 matrix inputs to TF32 (compute capability 8.0 or newer) is held
 //! to the TF32 bound of `tests/support/backend_numerics.rs`, `1e-2` plus
-//! `1e-2` of the compared set's largest magnitude; an older GPU multiplies in
-//! F32 and meets the accelerator F32 tolerance. The bound is chosen by probing
-//! the device.
+//! `1e-2` of the compared set's largest magnitude; on an NVIDIA RTX 3090 the
+//! largest deviations over the six cases are `2.7e-3` for logits and `6.3e-3`
+//! for hidden states. An older GPU multiplies in F32 and meets the accelerator
+//! F32 tolerance. The bound is chosen by probing the device.
 
 #![cfg(feature = "flex")]
 
@@ -80,18 +86,26 @@ mod backend_numerics;
 #[path = "support/tiny_goldens.rs"]
 mod tiny_goldens;
 
-use backend_numerics::Bound;
+use backend_numerics::{Bound, host};
 use burn::{backend::Flex, tensor::backend::Backend};
 use tiny_goldens::{
-    F32_TOLERANCE, Golden, check_cached, check_greedy, check_stateless, fixture, load,
+    F32_TOLERANCE, Golden, all_logits, check_all_logits, check_cached, check_greedy,
+    check_stateless, fixture, load,
 };
-use transformers::models::AutoCausalConfigRef;
+use transformers::{ForwardOptions, models::AutoCausalConfigRef};
 
 /// Deterministic F32 CPU backend.
 type B = Flex<f32, i32>;
 
 /// Every DeepSeek fixture case.
-const CASES: [&str; 3] = ["deepseek-v3", "deepseek-v3-pruned", "moonlight"];
+const CASES: [&str; 6] = [
+    "deepseek-v2",
+    "deepseek-v3",
+    "deepseek-v3-dense",
+    "deepseek-v3-narrow-ramp",
+    "deepseek-v3-pruned",
+    "moonlight",
+];
 
 /// Stateless logits and hidden states match the reference at every valid position.
 fn stateless_logits_and_hidden_states<A: Backend>(device: &A::Device, bound: Bound) {
@@ -105,6 +119,25 @@ fn stateless_logits_and_hidden_states<A: Backend>(device: &A::Device, bound: Bou
         };
         assert_eq!(config.model_type, golden.model_type);
         assert_eq!(config.rms_norm_eps, 1e-3);
+    }
+}
+
+/// The path that returns attention probabilities gives the reference's logits, too.
+fn logits_beside_attention_probabilities<A: Backend>(device: &A::Device, bound: Bound) {
+    for case in CASES {
+        let golden = Golden::case(case);
+        let model = load::<A>(&fixture(case), device);
+        let options = ForwardOptions {
+            attentions: true,
+            ..all_logits()
+        };
+        let output = model.forward(golden.input(device), &options).unwrap();
+        assert_eq!(output.attentions.len(), 4, "{case}: one plane per layer");
+        let gap = check_all_logits(&golden, &host(output.logits), bound, case);
+        eprintln!(
+            "{case}: largest logit gap beside probabilities {:.2e}",
+            gap.deviation
+        );
     }
 }
 
@@ -130,6 +163,12 @@ fn cached_greedy_continuation<A: Backend>(device: &A::Device, bound: Bound) {
 #[test]
 fn stateless_logits_and_hidden_states_match_transformers() {
     stateless_logits_and_hidden_states::<B>(&Default::default(), F32_TOLERANCE);
+}
+
+/// Returning attention probabilities does not change the logits.
+#[test]
+fn logits_beside_attention_probabilities_match_transformers() {
+    logits_beside_attention_probabilities::<B>(&Default::default(), F32_TOLERANCE);
 }
 
 /// Batched ragged prefill and decode reproduce the stateless and reference logits.
@@ -158,6 +197,17 @@ mod metal {
     fn metal_stateless_logits_and_hidden_states_match_transformers() {
         let device = Default::default();
         super::stateless_logits_and_hidden_states::<Metal>(&device, golden_bound::<Metal>(&device));
+    }
+
+    /// Metal/F32: logits beside attention probabilities.
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_logits_beside_attention_probabilities_match_transformers() {
+        let device = Default::default();
+        super::logits_beside_attention_probabilities::<Metal>(
+            &device,
+            golden_bound::<Metal>(&device),
+        );
     }
 
     /// Metal/F32: batched ragged prefill and decode.
@@ -191,6 +241,17 @@ mod cuda {
     fn cuda_stateless_logits_and_hidden_states_match_transformers() {
         let device = Default::default();
         super::stateless_logits_and_hidden_states::<Cuda>(&device, golden_bound::<Cuda>(&device));
+    }
+
+    /// CUDA: logits beside attention probabilities.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_logits_beside_attention_probabilities_match_transformers() {
+        let device = Default::default();
+        super::logits_beside_attention_probabilities::<Cuda>(
+            &device,
+            golden_bound::<Cuda>(&device),
+        );
     }
 
     /// CUDA: batched ragged prefill and decode.
