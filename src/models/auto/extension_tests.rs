@@ -14,6 +14,7 @@ use crate::{
     CausalGenerationOutput, CausalGenerationRequest, CausalLmOutput, Seq2SeqInput,
     architecture::{DecodeState, MaskedInput},
     attention::GroupedQueryAttentionConfig,
+    experiment::{AttentionPolicy, ExecutionContext},
     extension::{AttentionLayer, ExtendedModel, LayerStep, TokenLayer},
     generate_causal,
     generation::generate_causal_with_hooks,
@@ -21,7 +22,7 @@ use crate::{
     models::{
         gpt_neox::{GptNeoXConfig, GptNeoXForCausalLm},
         gpt2::{Gpt2Config, Gpt2ForCausalLm},
-        t5::T5ForConditionalGeneration,
+        t5::{T5Encoder, T5EncoderRecipe, T5ForConditionalGeneration},
     },
 };
 
@@ -222,7 +223,7 @@ fn a_family_without_cached_hooks_refuses_layers_before_a_prompt() {
             let Err(Error::BackendCapability(reason)) = refused else {
                 panic!("{name}: expected a capability error, found {refused:?}");
             };
-            for part in ["run only in complete passes", name] {
+            for part in ["do not run in cached passes", name] {
                 assert!(reason.contains(part), "{name}: {reason}");
             }
         }
@@ -316,7 +317,15 @@ fn a_loaded_bundle_generates_text_with_its_layers() {
 
 // Inserted layers.
 
-/// Three tokens per row behind and in front of padding: `[[-, t, t, t], [t, t, -, -]]`.
+/// Two rows, of which one has padding in front of its tokens and the other behind them.
+fn padded_rows() -> CausalLmInput<TestBackend> {
+    padded(
+        [[0, 7, 8, 5], [12, 5, 0, 0]],
+        [[false, true, true, true], [true, true, false, false]],
+    )
+}
+
+/// Rows of tokens with a mask.
 fn padded<const S: usize>(ids: [[i32; S]; 2], valid: [[bool; S]; 2]) -> CausalLmInput<TestBackend> {
     CausalLmInput {
         token_mask: Some(TokenMask::new(Tensor::from_data(
@@ -390,12 +399,7 @@ fn at_tokens(
 /// An inserted layer equals an edit wherever a causal family takes one.
 #[test]
 fn an_inserted_layer_equals_an_edit_in_every_family() {
-    let input = || {
-        padded(
-            [[0, 7, 8, 5], [12, 5, 0, 0]],
-            [[false, true, true, true], [true, true, false, false]],
-        )
-    };
+    let input = padded_rows;
     let mask = input().token_mask.unwrap();
     let read = |output: CausalLmOutput<TestBackend>| at_tokens(output.logits, &mask);
     for (family, model) in families() {
@@ -419,10 +423,7 @@ fn an_inserted_layer_equals_an_edit_in_every_family() {
 #[test]
 fn an_inserted_layer_equals_an_edit_in_both_stacks_of_t5() {
     let input = || Seq2SeqInput {
-        encoder: padded(
-            [[0, 7, 8, 5], [12, 5, 0, 0]],
-            [[false, true, true, true], [true, true, false, false]],
-        ),
+        encoder: padded_rows(),
         decoder: padded(
             [[0, 4, 9], [0, 5, 0]],
             [[true, true, true], [true, true, false]],
@@ -438,6 +439,42 @@ fn an_inserted_layer_equals_an_edit_in_both_stacks_of_t5() {
     for stack in ["encoder.", "decoder."] {
         assert!(points.iter().any(|point| point.name.starts_with(stack)));
     }
+}
+
+/// The encoder of T5 alone, two blocks deep.
+fn t5_encoder() -> T5Encoder<TestBackend> {
+    let config = T5Config {
+        num_layers: 2,
+        ..tiny_t5()
+    };
+    let recipe = T5EncoderRecipe::from_config(config).unwrap();
+    deterministic_parameters(recipe.init(&Default::default()).unwrap(), 6)
+}
+
+/// The layers of an encoder that stands alone run in its complete and in its staged passes.
+#[test]
+fn an_encoder_alone_takes_layers() {
+    let model = t5_encoder();
+    let mask = padded_rows().token_mask.unwrap();
+    assert_inserted_layers_equal_edits("t5 encoder", &model, padded_rows, |state| {
+        at_tokens(state.hidden_state, &mask)
+    });
+
+    let mut extended = extendable(model);
+    extended
+        .insert(Layer::encoder(0).residual_post(), BEND)
+        .unwrap();
+    let options = ForwardOptions::default();
+    let mut hooks = Hooks::new();
+    let complete = extended.forward_with_hooks(padded_rows(), &options, &mut hooks);
+    let state = extended.embed(padded_rows()).unwrap();
+    let state = extended.run_layers(state, 0..2).unwrap();
+    let staged = extended.normalize(state).unwrap();
+    let gap = max_difference(
+        at_tokens(staged.hidden, &mask),
+        at_tokens(complete.unwrap().hidden_state, &mask),
+    );
+    assert!(gap < 1e-5, "{gap}");
 }
 
 /// Shows the position of every token, counted from one.
@@ -500,6 +537,128 @@ fn layers_of_t5_see_the_text_of_their_own_stack() {
     });
     assert_eq!(encoder, [0.0, 1.0, 2.0, 1.0, 0.0, 0.0]);
     assert_eq!(decoder, [1.0, 2.0, 3.0, 1.0, 2.0, 0.0]);
+}
+
+// Attention policies.
+
+/// The addresses of the layers that ran, each with the causality of its attention policy, if it
+/// has one, and with that of its cross-attention policy.
+type Told = Arc<Mutex<Vec<(Layer, Option<bool>, bool)>>>;
+
+/// Returns its input and notes the policies that the caller gave it.
+#[derive(Module, Debug)]
+struct Listener<B: Backend> {
+    /// One entry per run, shared by every copy of the layer.
+    #[module(skip)]
+    told: Told,
+    /// Keeps the backend; the layer has no parameters.
+    backend: core::marker::PhantomData<B>,
+}
+
+impl<B: Backend> TokenLayer for Listener<B> {
+    /// Any backend.
+    type Backend = B;
+
+    /// Notes the policies.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        step: &mut LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let own = step.attention_policy().map(|policy| policy.causal);
+        let cross = step.context()?.cross_attention_for(step.layer()).causal;
+        self.told.lock().unwrap().push((step.layer(), own, cross));
+        Ok(hidden)
+    }
+}
+
+/// Requires that the policies for one of five added layers reach it and no other one.
+///
+/// The layers belong to two models around `model` and outnumber its blocks, so that no
+/// address could stand for a block. The blocks run one by one, and the last layer runs
+/// after the final norm: a policy has to outlast every stage before. A policy for a layer
+/// that nobody added is refused, with `refusal` in the message.
+fn assert_policies_reach_added_layers<M>(name: &str, model: M, refusal: &str)
+where
+    M: HookedModel<TestBackend, Input = CausalLmInput<TestBackend>> + StagedModel<TestBackend>,
+    M: Module<TestBackend> + ModuleDisplay,
+{
+    /// The context of a staged run.
+    type Context = ExecutionContext<TestBackend>;
+    /// Runs every stage of a model, with a context that `choose` gave policies.
+    fn run<M: StagedModel<TestBackend>>(
+        model: &M,
+        choose: impl FnOnce(Context) -> Context,
+    ) -> Result<()> {
+        let mut state = model.embed(padded_rows())?;
+        state.context = choose(state.context);
+        for block in 0..model.num_layers() {
+            state = model.run_layers(state, block..block + 1)?;
+        }
+        model.normalize(state).map(drop)
+    }
+    let told = Told::default();
+    let listener = || Listener {
+        told: Arc::clone(&told),
+        backend: core::marker::PhantomData,
+    };
+    let (stack, blocks) = (model.stack(), model.num_layers());
+    assert!(blocks < 5, "{name} has {blocks} blocks");
+    let mut inner = ExtendedModel::new(model.clone());
+    for block in [0, 0, 0, blocks - 1] {
+        let place = stack.layer(block).residual_post();
+        inner.insert(place, listener()).unwrap();
+    }
+    let mut outer = ExtendedModel::new(inner);
+    outer.insert(stack.final_norm(), listener()).unwrap();
+    let causal = AttentionPolicy::causal;
+    for chosen in 0..5 {
+        let layer = stack.added(chosen);
+        let outcome = run(&outer, |context| {
+            // The later one of two policies for a layer counts.
+            context
+                .with_layer_attention(layer, AttentionPolicy::bidirectional())
+                .with_layer_attention(layer, causal())
+                .with_layer_cross_attention(layer, causal())
+        });
+        outcome.unwrap_or_else(|error| panic!("{name}: {error}"));
+        let seen = core::mem::take(&mut *told.lock().unwrap());
+        let expected = (0..5).map(|number| {
+            let own = number == chosen;
+            // Without a policy, a cross-attention sees its whole source.
+            (stack.added(number), own.then_some(true), own)
+        });
+        assert_eq!(seen, expected.collect::<Vec<_>>(), "{name}");
+    }
+    let refused = |outcome: Result<()>, expected: &str| {
+        let message = outcome.expect_err(name).to_string();
+        assert!(message.contains(expected), "{name}: {message}");
+    };
+    let nobody = stack.added(5);
+    let own = |context: Context| context.with_layer_attention(nobody, causal());
+    refused(run(&outer, own), refusal);
+    let cross = |context: Context| context.with_layer_cross_attention(nobody, causal());
+    refused(run(&outer, cross), "cross-attention");
+    // The model has a block with this index, but no added layer.
+    let first = |context: Context| context.with_layer_attention(stack.added(0), causal());
+    refused(run(&model, first), refusal);
+}
+
+/// A staged run may give any added layer a policy of its own, in every family.
+#[test]
+fn policies_reach_added_layers_in_every_family() {
+    for (family, model) in families() {
+        let name = family.model_type();
+        assert_policies_reach_added_layers(name, model, ".execution.layer_attention");
+    }
+    assert_policies_reach_added_layers("t5 encoder", t5_encoder(), "t5.encoder.attention");
+    // These two take no policies for their own blocks, and still pass on those of added layers.
+    let device = Default::default();
+    let refusal = "attention policies, cross-attention, and encoders are not supported";
+    let gpt2 = Gpt2ForCausalLm::init(tiny_gpt2(), &device).unwrap();
+    assert_policies_reach_added_layers("gpt2", gpt2, refusal);
+    let neox = GptNeoXForCausalLm::init(tiny_gpt_neox(), &device).unwrap();
+    assert_policies_reach_added_layers("gpt_neox", neox, refusal);
 }
 
 /// An added attention sees later tokens in an encoder, but not in a decoder, and never padding.
@@ -605,12 +764,7 @@ where
 /// A padded pass masks only what an action reads, and a layer gets what the model computed.
 #[test]
 fn padding_costs_nothing_without_an_action_in_any_family() {
-    let input = || {
-        padded(
-            [[0, 7, 8, 5], [12, 5, 0, 0]],
-            [[false, true, true, true], [true, true, false, false]],
-        )
-    };
+    let input = padded_rows;
     let options = ForwardOptions::default();
     let read = Layer::decoder(0).residual_pre();
     let place = Layer::decoder(0).residual_post();
@@ -689,12 +843,7 @@ where
 /// The built-in points read zero at padding in the families that the guide names, not in others.
 #[test]
 fn padding_of_captures_is_zero_only_where_the_guide_says_so() {
-    let input = || {
-        padded(
-            [[0, 7, 8, 5], [12, 5, 0, 0]],
-            [[false, true, true, true], [true, true, false, false]],
-        )
-    };
+    let input = padded_rows;
     for (family, model) in families() {
         let masked = matches!(
             family,

@@ -524,12 +524,14 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// The position that every token has for the model, `[batch, token]`.
     ///
     /// These are the `position_ids` of the input, or [`Self::positions`] when it has
-    /// none, and zero at padding. A cached pass gives those of its new tokens.
+    /// none, and zero at padding. A cached pass gives those of its new tokens. Between
+    /// the blocks of a staged run they are the positions of the
+    /// [`HiddenState`](crate::experiment::HiddenState).
     ///
-    /// Between the blocks of a staged run they are the positions of the
-    /// [`HiddenState`](crate::experiment::HiddenState). The two differ only for a model
-    /// that numbers padding as well, such as GPT-2, over a batch with padding in front
-    /// and without `position_ids`: the staged run then gives the model's own numbers.
+    /// GPT-2 and GPT-NeoX are an exception. Without `position_ids` they number padding
+    /// too, so the tokens behind padding in front of a row have other positions there
+    /// than this method gives in a complete pass. A staged run gives the model's own.
+    /// Give such a batch its `position_ids`, and everything agrees.
     #[must_use]
     pub fn position_ids(&self) -> Tensor<B, 2, Int> {
         match self.tokens.caller.positions() {
@@ -559,8 +561,9 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// It carries [`Self::position_ids`] and the mask, and in a staged run everything
     /// else that the caller put into the state's context. Its
     /// [`attention_for`](ExecutionContext::attention_for) returns the policy of
-    /// [`Self::layer`]: one that the caller gave this address, or else the one of the
-    /// block whose attention the layer replaces or wraps, or else that of the pass.
+    /// [`Self::layer`]: one that the caller gave this address, or else, for a layer that
+    /// replaces or wraps a computation, the one of the block that the computation belongs
+    /// to, or else that of the whole run.
     ///
     /// A transform that lets tokens see each other computes the wrong thing in a
     /// cached pass, which holds only the new tokens; implement
@@ -592,11 +595,12 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
 
     /// Which tokens an attention of this layer may connect, if the caller chose that.
     ///
-    /// A staged run may give the model's blocks attention policies through its
+    /// A staged run may give the blocks of the model and the added layers attention
+    /// policies, with [`ExecutionContext::with_layer_attention`] on the context of its
     /// [`HiddenState`](crate::experiment::HiddenState). Such a policy takes the place of
     /// the layer's own rule for which token sees which, but never shows padding. As in
     /// [`Self::context`], it is the one for [`Self::layer`], or else the one for the block
-    /// whose attention the layer replaces or wraps, or else that of the whole run.
+    /// whose computation the layer replaces or wraps, or else that of the whole run.
     ///
     /// Returns `None` when the caller gave none, and in every pass of the whole model.
     #[must_use]

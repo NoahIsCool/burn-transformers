@@ -307,9 +307,13 @@ impl<B: Backend> GptOssForCausalLm<B> {
                 "gpt-oss is decoder-only and has no cross-attention",
             ));
         }
-        if state.context.layer_attention.iter().any(|(layer, _)| {
-            layer.stack() != Stack::Decoder || layer.index() >= self.model.layers.len()
-        }) {
+        let blocks = self.model.layers.len();
+        if state
+            .context
+            .layer_attention
+            .iter()
+            .any(|(layer, _)| !layer.is_built_in(Stack::Decoder, blocks))
+        {
             return Err(Error::configuration(
                 "gpt_oss.execution.layer_attention",
                 "attention overrides must address existing decoder layers",

@@ -363,7 +363,7 @@ fn validate_staged_state<B: Backend, G: DecoderGraph<B>>(
         .context
         .layer_attention
         .iter()
-        .any(|(layer, _)| layer.stack() != Stack::Decoder || layer.index() >= layers)
+        .any(|(layer, _)| !layer.is_built_in(Stack::Decoder, layers))
     {
         return Err(Error::configuration(
             labels.field("execution.layer_attention"),

@@ -468,7 +468,11 @@ fn t5_recipe_rejects_incompatible_staged_contexts_before_callbacks() {
     let mut state = base.clone();
     state.context.cross_attention = Some(AttentionPolicy::bidirectional());
     cases.push((state, "cross-attention"));
-    for layer in [Layer::decoder(0), Layer::encoder(3)] {
+    for layer in [
+        Layer::decoder(0),
+        Layer::encoder(3),
+        Stack::Encoder.added(0),
+    ] {
         let mut state = base.clone();
         state.context = state
             .context

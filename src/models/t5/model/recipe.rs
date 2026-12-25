@@ -444,9 +444,13 @@ impl<B: Backend> T5Encoder<B> {
                 "continuation cursor exceeds encoder depth",
             ));
         }
-        if state.context.layer_attention.iter().any(|(layer, _)| {
-            layer.stack() != Stack::Encoder || layer.index() >= self.encoder.block.len()
-        }) {
+        let blocks = self.encoder.block.len();
+        if state
+            .context
+            .layer_attention
+            .iter()
+            .any(|(layer, _)| !layer.is_built_in(Stack::Encoder, blocks))
+        {
             return Err(Error::configuration(
                 "t5.encoder.attention",
                 "per-layer attention policy names a layer outside this encoder",
