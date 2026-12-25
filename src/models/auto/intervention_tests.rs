@@ -119,7 +119,8 @@ fn tiny_family_model(
 
 /// Largest absolute elementwise difference between two equally shaped tensors.
 fn max_difference(left: Tensor<TestBackend, 3>, right: Tensor<TestBackend, 3>) -> f32 {
-    (left - right).abs().max().into_scalar()
+    let host = |tensor: Tensor<TestBackend, 3>| tensor.into_data().to_vec::<f32>().unwrap();
+    crate::models::shared::test_support::max_gap(&host(left), &host(right))
 }
 
 /// Captures every advertised point through a generic [`HookedModel`] bound.
@@ -290,6 +291,96 @@ fn every_registered_causal_family_dispatches_experiments_through_the_auto_enum()
     }
 }
 
+/// Hooks run in the cached passes and generations of every family that declares them.
+///
+/// A pending family must refuse the call by name, say which model types accept
+/// it, and leave its state unchanged. A collection without actions asks for
+/// nothing, so it generates with every family.
+#[test]
+fn every_registered_causal_family_dispatches_cached_hooks_through_the_auto_enum() {
+    use crate::{
+        CausalGenerationRequest,
+        architecture::{DecodeState, HookedCausalLanguageModel},
+        generate_causal,
+        generation::generate_causal_with_hooks,
+        models::shared::hook_conformance::{
+            HookCase, assert_cached_hooks_conform, assert_generation_hooks_conform,
+        },
+    };
+    let device = Default::default();
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(3), Some(8), Some(5), Some(7), Some(4)],
+        &[Some(6), Some(2), Some(9), Some(1), Some(4), Some(8)],
+    ];
+    for &family in AutoCausalConfig::ALL {
+        let model = deterministic_parameters(tiny_family_model(family, &device), 11);
+        let request = CausalGenerationRequest {
+            prompt: registry_tokens([[1, 2], [3, 4]], &device),
+            cache: CacheConfig::new(2, 5).unwrap(),
+            generation: GenerationConfig {
+                max_new_tokens: 3,
+                ..GenerationConfig::default()
+            },
+            prefill_chunk_size: None,
+            vocabulary_size: model.config().vocabulary_size(),
+        };
+        let plain = generate_causal(&model, request.clone()).unwrap();
+        let hooked = generate_causal_with_hooks(&model, request, &mut Hooks::new()).unwrap();
+        assert_eq!(hooked, plain, "{}", family.model_type());
+        if family.supports_cached_hooks() {
+            let _untracked = assert_cached_hooks_conform(&model, &HookCase::new(&rows, 4));
+            let prompt = [&rows[0][..4], &rows[1][..4]];
+            let vocabulary = model.config().vocabulary_size();
+            let prompt = HookCase::new(&prompt, 4);
+            let _lengths = assert_generation_hooks_conform(&model, &prompt, 3, vocabulary);
+            continue;
+        }
+        let refused = |error: Error| {
+            let reason = match &error {
+                Error::BackendCapability(reason) => reason,
+                error => panic!("{error}"),
+            };
+            for part in [family.model_type(), "cached passes"] {
+                assert!(reason.contains(part), "{error}");
+            }
+            for accepted in ["llama", "mistral", "qwen3", "gemma2", "gemma3_text"] {
+                assert!(reason.contains(accepted), "{accepted}: {error}");
+            }
+        };
+        let options = ForwardOptions::default();
+        let cache = CacheConfig::new(2, 4).unwrap();
+        let mut state = model.new_decode_state(cache, 2, &device).unwrap();
+        let tokens = registry_tokens([[1, 2], [3, 4]], &device);
+        let step = DecodeInput::new(tokens.token_ids.clone());
+        let mut hooks = Hooks::new();
+        let hidden = Layer::decoder(0).residual_post();
+        let earlier = hooks.capture(&hidden);
+        let refill = |hooks: &mut Hooks<'_, TestBackend>| {
+            let emit = |hooks: &mut Hooks<'_, TestBackend>| {
+                hooks.apply(hidden.clone(), Tensor::ones([1, 1, 1], &device))
+            };
+            hooks.run(vec![hidden.info()], emit).unwrap();
+            assert!(hooks.get(&earlier).is_ok());
+        };
+        refused(model.cached_activation_points().unwrap_err());
+        refill(&mut hooks);
+        refused(
+            model
+                .prefill_with_hooks(tokens, &mut state, &options, &mut hooks)
+                .unwrap_err(),
+        );
+        assert!(hooks.get(&earlier).is_err(), "captures of another call");
+        refill(&mut hooks);
+        refused(
+            model
+                .decode_with_hooks(step, &mut state, &options, &mut hooks)
+                .unwrap_err(),
+        );
+        assert!(hooks.get(&earlier).is_err(), "captures of another call");
+        assert_eq!(state.lengths(), [0, 0]);
+    }
+}
+
 /// The families whose hook implementations have landed are registered as supported.
 #[test]
 fn registry_declares_the_families_with_hook_implementations() {
@@ -301,6 +392,13 @@ fn registry_declares_the_families_with_hook_implementations() {
     for model_type in ["nemotron_h", "qwen3_5_text", "qwen3_moe", "llama"] {
         assert!(supported.contains(&model_type), "{model_type}");
     }
+    // Hooks in cached passes. Extend this list and the guides' with every family.
+    let cached = AutoCausalConfig::ALL
+        .iter()
+        .filter(|family| family.supports_cached_hooks())
+        .map(|family| family.model_type())
+        .collect::<Vec<_>>();
+    assert_eq!(cached, ["llama", "gemma2"]);
 }
 
 /// A loaded bundle is itself a hooked and staged model, delegating to its model.

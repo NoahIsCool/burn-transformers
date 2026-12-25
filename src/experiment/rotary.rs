@@ -44,10 +44,7 @@ use crate::{
     position::{RopeConfig, apply_rotary, rotary_angles},
 };
 
-use super::{
-    ExecutionContext, HiddenTransform,
-    block::{SelfAttentionPlan, self_attention_points},
-};
+use super::{ExecutionContext, HiddenTransform, block::SelfAttentionPlan};
 
 /// Grouped-query self-attention whose queries and keys are rotated by position.
 ///
@@ -115,9 +112,9 @@ impl<B: Backend> RotaryAttention<B> {
 }
 
 impl<B: Backend> HiddenTransform<B> for RotaryAttention<B> {
-    /// Advertises the same Q/K/V/head-context (and eager score/pattern) points as plain GQA.
+    /// Lists the points of the wrapped attention; queries and keys are read after rotation.
     fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
-        self_attention_points(&self.attention, layer)
+        self.attention.activation_points(layer.self_attention())
     }
 
     /// Rotates projected queries and keys by the context's positions, then attends.

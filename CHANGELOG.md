@@ -45,6 +45,38 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
 
 #### Experiment interface
 
+- Hooks in cached execution: `HookedCausalLanguageModel` adds
+  `prefill_with_hooks` and `decode_with_hooks`, `generate_causal_with_hooks`
+  (and `generate_causal_streaming_with_hooks`) run a complete generation with
+  captures and edits, and `Hooks::run_passes` joins your own decoding loop
+  (`SequencePlan`, `PassLayout`, and `KeyAxis` describe it). Actions address the
+  whole text by column, and as long as edits treat tokens independently, results
+  equal one stateless hooked pass over it. Implemented by the Llama family and
+  Gemma, and dispatched by `AutoCausalLm`
+  (`AutoCausalConfig::supports_cached_hooks`).
+- Selections accept open ranges, `tokens(range)`, and `keys(range)`;
+  `Hooks::edit_at`/`observe_at` pass the `Site` of each call,
+  `Hooks::replace` writes a saved activation back, and `Hooks::unreached`
+  lists actions a generation ended before.
+- `PointInfo::source` (`SourceAxes`) says which axes of a point belong to a
+  fixed source, such as an encoder's tokens, instead of the generated text.
+- `Hooks::gradient` returns the gradient of a loss at an activation captured
+  with `capture_with_grad`; no parameter needs to require gradients. It is the
+  first-order effect of an edit there, so it is zero at padding and at attention
+  links that a query may not use.
+- Grouped-query attention evaluates its eager graph whenever a hook requests
+  scores, the pattern, or the sink probability, so the Llama family, Gemma, and
+  composed attention blocks list these points in every precision mode, and the
+  first two families'
+  `ForwardOptions::attentions` works in stateless and cached passes without a
+  switch. `GroupedQueryAttention::activation_points`,
+  `AttentionProjection::with_hooks`, and `attend_cached_with_hooks` give custom
+  cached attention the same points. A kernel of your own that leaves a costly
+  activation out where `Hooks::needs_point` does not ask for it tells its shape
+  with `Hooks::skip_point`. The new method takes `AttentionPoints`; as a block
+  mixer, the same module lists its points with
+  `HiddenTransform::activation_points(&attention, layer)`.
+- `CausalLmInput::new`, `DecodeInput::new`, and `with_mask` build inputs.
 - `architecture::HookedModel` and `StagedModel`, both implemented by every
   causal family; T5 and modular seq2seq models implement `HookedModel`, with
   `StagedModel` on `T5Encoder` and the modular encoder/decoder stage views.
@@ -196,7 +228,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   shape/dtype/device validation, and explicit capture gradient policy.
 - Stateless activation hooks and discoverable catalogs for Qwen3.5/3.8, T5,
   custom causal/seq2seq models, and shared grouped-query attention. Score and
-  pattern access requires explicit eager attention; pattern edits preserve
+  pattern access required explicit eager attention at first; the hooks in cached
+  generation above lifted that for several families. Pattern edits preserve
   causal and padding exclusions.
 - Explicit hidden-state embed/run/normalize stages for custom, T5 encoder, and
   Qwen backbones; separate self/cross-attention policies with per-layer overrides,

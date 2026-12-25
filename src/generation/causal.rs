@@ -18,12 +18,23 @@
 //! EOS, a stop sequence, or its length limit, subsequent rectangular decode
 //! calls carry a padding ID with a false mask entry, so that row neither changes
 //! its cache nor influences token penalties.
+//!
+//! # Hooks
+//!
+//! [`generate_causal_with_hooks`] runs the same loop with activation hooks in
+//! every model call. All calls are passes of one sequence (see
+//! [`Hooks::run_passes`]): with `P` prompt columns, padding included, column
+//! `P + i` holds generated token `i` of every row. The last generated token is
+//! never fed back, so at most `P + max_new_tokens - 1` columns are processed.
 
 use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
 
 use crate::{
-    CausalLanguageModel, CausalLmInput, DecodeInput, Error, ForwardOptions, LogitsSelection,
-    Result, TokenMask, architecture::bool_tensor_from_values, cache::CacheConfig,
+    CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions,
+    LogitsSelection, Result, TokenMask,
+    architecture::{HookedCausalLanguageModel, bool_tensor_from_values},
+    cache::CacheConfig,
+    intervention::{Hooks, SequencePlan},
 };
 
 use super::bookkeeping::{advance_active_positions, prefill_chunk_end, required_cache_capacity};
@@ -118,6 +129,212 @@ where
 pub fn generate_causal_streaming<B, M, F>(
     model: &M,
     request: CausalGenerationRequest<B>,
+    on_token: F,
+) -> Result<CausalGenerationOutput>
+where
+    B: Backend,
+    M: CausalLanguageModel<B>,
+    F: FnMut(GenerationToken) -> Result<()>,
+{
+    let prepared = prepare_request(&request)?;
+    generate(model, &mut Plain, request, prepared, on_token)
+}
+
+/// Generates a complete continuation while `hooks` observe and change activations.
+///
+/// Every model call of the request is one pass of a single hook scope. Actions
+/// address the whole text by column: the prompt's columns first (left padding
+/// included), then one column per generated token. An edit applies wherever
+/// its tokens are processed, so an edit without a token selection steers the
+/// prompt and every generated token, and edited keys and values stay in the
+/// cache. A capture finally holds what one stateless pass over the complete
+/// text would have captured, provided that edits treat each token on its own
+/// (see [`Hooks::edit`]).
+///
+/// The model never reads the last token of a row. A row of `n` generated tokens
+/// therefore has activations for the first `n - 1` of them, and reads zero in
+/// later columns while other rows continue.
+///
+/// ```
+/// use burn::tensor::{Tensor, backend::Backend};
+/// use transformers::{
+///     CausalGenerationRequest, Result,
+///     architecture::HookedCausalLanguageModel,
+///     generation::generate_causal_with_hooks,
+///     intervention::{Hooks, Layer},
+/// };
+///
+/// /// Adds `direction` to every generated token's residual stream and returns what layer `layer` wrote.
+/// ///
+/// /// Nothing is returned for a generation of one token, which the model never reads.
+/// fn steer<B: Backend, M: HookedCausalLanguageModel<B>>(
+///     model: &M,
+///     request: CausalGenerationRequest<B>,
+///     layer: usize,
+///     direction: Tensor<B, 3>,
+/// ) -> Result<(Vec<u32>, Option<Tensor<B, 3>>)> {
+///     let prompt = request.prompt.token_ids.dims()[1];
+///     let residual = Layer::decoder(layer).residual_post();
+///     let mut hooks = Hooks::new();
+///     hooks.edit(residual.tokens(prompt..), move |hidden| hidden + direction.clone());
+///     let steered = hooks.capture(residual.tokens(prompt..));
+///     let output = generate_causal_with_hooks(model, request, &mut hooks)?;
+///     Ok((output.sequences[0].token_ids.clone(), hooks.get(&steered).ok()))
+/// }
+/// ```
+///
+/// Generation may stop before it reaches a selected token. That is not an
+/// error: [`Hooks::unreached`] lists the affected actions. Because the last token
+/// is never read, `tokens(prompt..prompt + max_new_tokens)` always counts as
+/// unreached; leave the range open to capture as much as there is. Without
+/// registered actions this is [`generate_causal`].
+///
+/// # Errors
+///
+/// Returns the errors of [`generate_causal`], hook registration errors before
+/// any model call, and [`Error::Intervention`] for failing actions. Captures
+/// are available only after success.
+pub fn generate_causal_with_hooks<B, M>(
+    model: &M,
+    request: CausalGenerationRequest<B>,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<CausalGenerationOutput>
+where
+    B: Backend,
+    M: HookedCausalLanguageModel<B>,
+{
+    generate_causal_streaming_with_hooks(model, request, hooks, |_| Ok(()))
+}
+
+/// Generates with hooks and invokes `on_token` exactly once per emitted ID.
+///
+/// Combines [`generate_causal_with_hooks`] and [`generate_causal_streaming`].
+/// An error from `on_token` cancels the generation and discards its captures.
+///
+/// # Errors
+///
+/// Returns the errors of both functions.
+pub fn generate_causal_streaming_with_hooks<B, M, F>(
+    model: &M,
+    request: CausalGenerationRequest<B>,
+    hooks: &mut Hooks<'_, B>,
+    on_token: F,
+) -> Result<CausalGenerationOutput>
+where
+    B: Backend,
+    M: HookedCausalLanguageModel<B>,
+    F: FnMut(GenerationToken) -> Result<()>,
+{
+    hooks.discard_results();
+    let prepared = prepare_request(&request)?;
+    if hooks.is_empty() {
+        return generate(model, &mut Plain, request, prepared, on_token);
+    }
+    let prompt = request.prompt.token_ids.dims()[1];
+    let columns = prompt.saturating_add(request.generation.max_new_tokens);
+    let plan = SequencePlan::new(columns);
+    hooks.run_passes(model.cached_activation_points()?, plan, |hooks| {
+        generate(model, &mut Hooked(hooks), request, prepared, on_token)
+    })
+}
+
+/// How the generation loop calls its model: plainly, or as hook passes.
+trait Passes<B: Backend, M: CausalLanguageModel<B>> {
+    /// Processes prompt columns in which every row holds a token.
+    fn prefill(
+        &mut self,
+        model: &M,
+        input: CausalLmInput<B>,
+        state: &mut M::State,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>>;
+
+    /// Processes columns in which some rows may hold no token.
+    fn decode(
+        &mut self,
+        model: &M,
+        input: DecodeInput<B>,
+        state: &mut M::State,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>>;
+
+    /// Passes over `columns` columns in which no row holds a token.
+    fn skip(&mut self, columns: usize) -> Result<()>;
+}
+
+/// Model calls without hooks.
+struct Plain;
+
+impl<B: Backend, M: CausalLanguageModel<B>> Passes<B, M> for Plain {
+    /// Calls [`CausalLanguageModel::prefill`].
+    fn prefill(
+        &mut self,
+        model: &M,
+        input: CausalLmInput<B>,
+        state: &mut M::State,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>> {
+        model.prefill(input, state, options)
+    }
+
+    /// Calls [`CausalLanguageModel::decode`].
+    fn decode(
+        &mut self,
+        model: &M,
+        input: DecodeInput<B>,
+        state: &mut M::State,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>> {
+        model.decode(input, state, options)
+    }
+
+    /// Does nothing: padding never reaches the cache.
+    fn skip(&mut self, _columns: usize) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Model calls as consecutive passes of one hook scope.
+struct Hooked<'h, 'a, B: Backend>(
+    /// The collection whose [`Hooks::run_passes`] scope is open.
+    &'h mut Hooks<'a, B>,
+);
+
+impl<B: Backend, M: HookedCausalLanguageModel<B>> Passes<B, M> for Hooked<'_, '_, B> {
+    /// Calls [`HookedCausalLanguageModel::prefill_with_hooks`].
+    fn prefill(
+        &mut self,
+        model: &M,
+        input: CausalLmInput<B>,
+        state: &mut M::State,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>> {
+        model.prefill_with_hooks(input, state, options, self.0)
+    }
+
+    /// Calls [`HookedCausalLanguageModel::decode_with_hooks`].
+    fn decode(
+        &mut self,
+        model: &M,
+        input: DecodeInput<B>,
+        state: &mut M::State,
+        options: &ForwardOptions,
+    ) -> Result<CausalLmOutput<B>> {
+        model.decode_with_hooks(input, state, options, self.0)
+    }
+
+    /// Counts the columns, so that later tokens keep their address.
+    fn skip(&mut self, columns: usize) -> Result<()> {
+        self.0.skip_columns(columns)
+    }
+}
+
+/// Runs a validated request to completion, calling the model through `passes`.
+fn generate<B, M, F>(
+    model: &M,
+    passes: &mut impl Passes<B, M>,
+    request: CausalGenerationRequest<B>,
+    prepared: PreparedRequest,
     mut on_token: F,
 ) -> Result<CausalGenerationOutput>
 where
@@ -130,7 +347,7 @@ where
         prompt_lengths,
         prompt_valid,
         mut next_positions,
-    } = prepare_request(&request)?;
+    } = prepared;
     let device = request.prompt.token_ids.device();
     let vocabulary_size = request.vocabulary_size;
     let processor =
@@ -154,6 +371,7 @@ where
     };
     let prompt_logits = prefill_prompt(
         model,
+        passes,
         request.prompt,
         &mut state,
         &options,
@@ -189,7 +407,8 @@ where
         let position_ids = next_positions
             .as_ref()
             .map(|positions| position_column::<B>(positions, &device));
-        let output = model.decode(
+        let output = passes.decode(
+            model,
             DecodeInput {
                 token_ids: decode_ids,
                 position_ids,
@@ -304,6 +523,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn prefill_prompt<B, M>(
     model: &M,
+    passes: &mut impl Passes<B, M>,
     prompt: CausalLmInput<B>,
     state: &mut M::State,
     options: &ForwardOptions,
@@ -317,7 +537,7 @@ where
 {
     let [batch, sequence] = prompt.token_ids.dims();
     let Some(chunk_size) = chunk_size else {
-        return Ok(model.prefill(prompt, state, options)?.logits);
+        return Ok(passes.prefill(model, prompt, state, options)?.logits);
     };
     if chunk_size == 0 {
         return Err(Error::Generation(
@@ -325,7 +545,7 @@ where
         ));
     }
     if chunk_size >= sequence {
-        return Ok(model.prefill(prompt, state, options)?.logits);
+        return Ok(passes.prefill(model, prompt, state, options)?.logits);
     }
     let expected_mask_values = metadata::rectangle_size(batch, sequence, "prompt mask")?;
     if prompt_valid.len() != expected_mask_values {
@@ -343,6 +563,7 @@ where
         let active = chunk_activity(prompt_valid, batch, sequence, start, end);
         let call = chunk_call(&active);
         if call == ChunkCall::Skip {
+            passes.skip(end - start)?;
             start = end;
             continue;
         }
@@ -358,7 +579,8 @@ where
         // Architecture prefill contracts reject a completely inactive row,
         // whereas decode explicitly treats it as a cache no-op.
         let output = if call == ChunkCall::Prefill {
-            model.prefill(
+            passes.prefill(
+                model,
                 CausalLmInput {
                     token_ids,
                     token_mask,
@@ -368,7 +590,8 @@ where
                 options,
             )?
         } else {
-            model.decode(
+            passes.decode(
+                model,
                 DecodeInput {
                     token_ids,
                     token_mask,
@@ -591,3 +814,7 @@ fn finish_output(
 #[cfg(test)]
 #[path = "causal_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "causal_hooked_tests.rs"]
+mod hooked_tests;
