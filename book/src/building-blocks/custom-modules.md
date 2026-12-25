@@ -71,6 +71,9 @@ correct for unpadded input.
 
 `block.run(...)` runs the block alone, and `block.run_with_hooks(...)` with hooks.
 
+On a GPU, take care when your layer adds a dimension to a tensor
+([GPU habits](./backends.md#gpu-habits)).
+
 ## Ready-made parts
 
 | Part | Use |

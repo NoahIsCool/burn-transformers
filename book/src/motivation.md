@@ -26,7 +26,7 @@ compute. An experiment that silently did nothing is worse than one that failed.
 | If you want | Consider |
 | --- | --- |
 | The largest set of interpretability tools and models, in Python | [TransformerLens](https://github.com/TransformerLensOrg/TransformerLens) or [nnsight](https://github.com/ndif-team/nnsight) |
-| Interpretability in Rust with sparse autoencoders or transcoders | [candle-mi](https://github.com/mi-for-the-rust-of-us/candle-mi), built on Candle |
+| Interpretability in Rust on RWKV or diffusion models, or with published transcoders that were already tried on real models | [candle-mi](https://github.com/mi-for-the-rust-of-us/candle-mi), built on Candle. This library [loads such transcoders](./sparse-dictionaries.md#use-a-published-one) too, but none has been run with it yet |
 | To serve a model to many users | A dedicated inference server; this library has no server or continuous batching |
 
 This comparison dates from December 2026.

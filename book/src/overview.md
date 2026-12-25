@@ -7,7 +7,7 @@ burn-transformers is a Rust library for transformer experiments, built on the
 - **change it**: ablate, patch, or steer activations while the model runs;
 - **build your own**: describe an architecture as data, choose each block's
   mixer, and train it with Burn's optimizers;
-- **use real checkpoints**: load local Hugging Face files and generate text.
+- **use real checkpoints**: load local Hugging Face or GGUF files and generate text.
 
 *Ablating* an activation switches it off, *patching* copies it from another run, and
 *steering* adds a direction to it. A *hook* is a function that the model calls on an

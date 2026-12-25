@@ -49,6 +49,7 @@ update every place that quotes it:
 | `guide` | All [Basic workflow](./basic-workflow/index.md) chapters |
 | `compare_mixers` | [Comparing architectures](./comparing-architectures.md) |
 | `llama_generate`, `flan_t5_small`, `logit_lens`, `activation_patching`, `steering` | [Working with checkpoints](./checkpoints/index.md) |
+| `sparse_dictionary` | [Sparse dictionaries](./sparse-dictionaries.md) |
 
 `guide` writes its two figures to `target/guide/`; copy them to `book/src/images/`.
 

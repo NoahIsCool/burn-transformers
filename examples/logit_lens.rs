@@ -1,11 +1,12 @@
 //! The logit lens on a real checkpoint: watch a prediction form, block by block.
 //!
 //! ```text
-//! cargo run --release --locked --features tokenizers --example logit_lens -- MODEL_DIR ["PROMPT"]
+//! cargo run --release --locked --features tokenizers --example logit_lens -- MODEL ["PROMPT"]
 //! ```
 //!
-//! `MODEL_DIR` is a local checkpoint of any family that `AutoCausalLm` loads;
-//! nothing is downloaded. For every block `L`, the lens (nostalgebraist, 2020,
+//! `MODEL` is a checkpoint folder or a GGUF file, of any family that
+//! `AutoCausalLm` loads; nothing is downloaded. For every block `L`, the lens
+//! (nostalgebraist, 2020,
 //! <https://www.lesswrong.com/posts/AcKRB8wDpdaN6v6ru/interpreting-gpt-the-logit-lens>)
 //! reads the residual stream `h_L` as if no later block existed:
 //! `softmax(unembed(final_norm(h_L)))` at the prompt's last token.
@@ -44,7 +45,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let mut arguments = std::env::args().skip(1);
     let root = arguments
         .next()
-        .ok_or("usage: logit_lens MODEL_DIR [\"PROMPT\"]")?;
+        .ok_or("usage: logit_lens MODEL [\"PROMPT\"]")?;
     let prompt = arguments.next().unwrap_or_else(|| PROMPT.into());
 
     // ANCHOR: load
@@ -59,7 +60,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let model = AutoCausalLm::<Cpu>::load_local(&root, &options, &device)?;
     let tokenizer = model
         .tokenizer()
-        .ok_or("the model directory has no tokenizer.json")?;
+        .ok_or("the model comes without a tokenizer")?;
     let input = tokenizer
         .encode(&prompt, &EncodeOptions::default())?
         .to_causal_input(&device)?;

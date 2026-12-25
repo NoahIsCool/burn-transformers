@@ -46,6 +46,14 @@ but no supported checkpoint. Nothing has run on AMD GPUs.
 
 If a result matters, compare a few logits with the original implementation first.
 
-## Not planned
+### GGUF files
 
-Vision and audio, GGUF, AWQ, GPTQ, multi-GPU execution, and a server.
+`AutoCausalLm` loads these families from
+[GGUF files](./checkpoints/index.md#gguf-files) too. All of it is experimental. Most files
+hold rounded weights, so a result for a published model does not carry over to its GGUF
+file.
+
+## Not available
+
+Vision and audio, AWQ and GPTQ files, computing with the packed weights of a GGUF file,
+multi-GPU execution, and a server.

@@ -28,6 +28,7 @@
   - [The logit lens](./checkpoints/logit-lens.md)
   - [Activation patching](./checkpoints/patching.md)
   - [Steering](./checkpoints/steering.md)
+- [Sparse dictionaries](./sparse-dictionaries.md)
 - [Comparing architectures](./comparing-architectures.md)
 - [Fine-tuning and adapters](./fine-tuning.md)
 - [Performance and precision](./performance.md)

@@ -1,11 +1,11 @@
 //! Activation patching on a real checkpoint, written once for every causal family.
 //!
 //! ```text
-//! cargo run --release --locked --features tokenizers --example activation_patching -- MODEL_DIR
+//! cargo run --release --locked --features tokenizers --example activation_patching -- MODEL
 //! ```
 //!
-//! `MODEL_DIR` is a local checkpoint whose `config.json` names a `model_type`
-//! in `AutoCausalLm::MODEL_TYPES`: the Llama family (Llama, Mistral, Qwen2,
+//! `MODEL` is a checkpoint folder or a GGUF file, of a `model_type` in
+//! `AutoCausalLm::MODEL_TYPES`: the Llama family (Llama, Mistral, Qwen2,
 //! Qwen3, SmolLM, OLMo 2), Gemma 2 and 3, Qwen3.5, Qwen3-MoE, DeepSeek-V2,
 //! Nemotron-H, gpt-oss, and Muse Glimmer. Nothing is downloaded.
 //! `AutoCausalLm` does not dispatch GPT-2 or GPT-NeoX checkpoints; load
@@ -68,7 +68,7 @@ const DISTRACTOR: &str = " John";
 fn main() -> Result<(), Box<dyn StdError>> {
     let root = std::env::args()
         .nth(1)
-        .ok_or("usage: activation_patching MODEL_DIR")?;
+        .ok_or("usage: activation_patching MODEL")?;
     let device = Default::default();
     let options = AutoLoadOptions {
         checkpoint: LoadOptions {
@@ -80,7 +80,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let model = AutoCausalLm::<Cpu>::load_local(&root, &options, &device)?;
     let tokenizer = model
         .tokenizer()
-        .ok_or("the model directory has no tokenizer.json")?;
+        .ok_or("the model comes without a tokenizer")?;
 
     // Both prompts must align token by token; patching starts where they differ.
     let clean = tokenizer.encode(CLEAN, &EncodeOptions::default())?;

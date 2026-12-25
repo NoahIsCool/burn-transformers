@@ -6,7 +6,8 @@
 //! 1. the strongest features `f_j` at each token,
 //! 2. how much of the activation's variance the sum explains, and how much of
 //!    the model's next-token loss survives when the sum replaces the activation,
-//! 3. what the model predicts after one feature is removed.
+//! 3. what the model predicts after one feature is removed, and which tokens
+//!    make that feature most active.
 //!
 //! Without arguments nothing is loaded. The example trains a small transformer
 //! to count: in `+3 7 0 3 +1 4 5 6 +2 8 0 2`, every digit is the digit before it
@@ -34,7 +35,11 @@
 //!
 //! Activations are F32 on the CPU, `[batch, token, channel]`.
 
-use std::{collections::BTreeMap, error::Error as StdError, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error as StdError,
+    path::Path,
+};
 
 use burn::{
     backend::{Autodiff, Flex},
@@ -54,7 +59,7 @@ use transformers::{
     dictionary::{
         ActivationDictionary, ActivationSite, AttachedDictionary, BlockLayouts, FeatureActivation,
         InputPolicy, PublishedSite, ReconstructionStatistics, SparseAutoencoder,
-        SparseAutoencoderConfig, SplicedLoss,
+        SparseAutoencoderConfig, SparseFeatures, SplicedLoss,
         load::{self, DictionaryLoadOptions, PublishedDictionary},
     },
     intervention::Hooks,
@@ -147,6 +152,7 @@ where
         transformers::Result::Ok(output.logits)
     };
 
+    // ANCHOR: read
     // Features of the unmodified model.
     let mut hooks = Hooks::new();
     let captured = attached.capture(&mut hooks);
@@ -154,6 +160,7 @@ where
     let features = captured.features(&hooks)?;
     let mut statistics = ReconstructionStatistics::new();
     captured.record(&hooks, &mut statistics)?;
+    // ANCHOR_END: read
     println!("{:<16} strongest features", "token");
     let first_row = tokens.clone().into_data();
     for (position, token) in first_row.iter::<i64>().take(last + 1).enumerate() {
@@ -166,11 +173,13 @@ where
         println!("{name:<16} {}", strongest.collect::<String>().trim_end());
     }
 
+    // ANCHOR: fidelity
     // Fidelity: the activation as it is, replaced by the dictionary's output, and set to zero.
     let loss = attached.spliced_loss(|hooks| {
         let loss = next_token_loss(run(hooks)?, tokens.clone(), sample.first_predicted)?;
         Ok(f64::from(loss.into_scalar()))
     })?;
+    // ANCHOR_END: fidelity
     println!(
         "\n{:.1} of {} features active per token; explained variance {}",
         features.mean_active(),
@@ -185,20 +194,62 @@ where
         percent(loss.recovered()),
     );
 
+    // ANCHOR: cause
     // Cause and effect: remove the last token's strongest feature everywhere.
     if let Some(strongest) = features.top(0, last, 1).first() {
         let mut hooks = Hooks::new();
         attached.ablate(&mut hooks, strongest.feature)?;
         let ablated = run(&mut hooks)?;
+        // ANCHOR_END: cause
         println!(
             "\nafter the last token of the first row the model predicts {}, without feature {} {}",
             prediction(clean, last, sample.name),
             strongest.feature,
             prediction(ablated, last, sample.name),
         );
+        println!(
+            "\nfeature {} is most active on the last token of",
+            strongest.feature
+        );
+        for (text, value) in most_active(&features, strongest.feature, sample)
+            .iter()
+            .take(6)
+        {
+            println!("  {text:<16} {value:.2}");
+        }
     }
     Ok((statistics, loss))
 }
+
+// ANCHOR: meaning
+/// Where a feature is active, strongest first: each token after up to three before it.
+///
+/// Equal texts are listed once, with the largest value.
+fn most_active(
+    features: &SparseFeatures,
+    feature: usize,
+    sample: &Sample<'_>,
+) -> Vec<(String, f64)> {
+    let [rows, length, _] = features.shape();
+    let tokens = sample.input.token_ids.clone().into_data();
+    let names: Vec<String> = tokens.iter::<i64>().map(sample.name).collect();
+    let mut found = Vec::new();
+    for row in 0..rows {
+        for position in 0..length {
+            let active = features.token(row, position).unwrap_or_default();
+            if let Some(active) = active.iter().find(|active| active.feature == feature) {
+                let start = position.saturating_sub(3);
+                let text = &names[row * length + start..=row * length + position];
+                found.push((text.join(" "), active.value));
+            }
+        }
+    }
+    found.sort_by(|left, right| right.1.total_cmp(&left.1));
+    let mut seen = BTreeSet::new();
+    found.retain(|(text, _)| seen.insert(text.clone()));
+    found
+}
+// ANCHOR_END: meaning
 
 /// Formats a fraction that may be undefined.
 fn percent(fraction: Option<f64>) -> String {
@@ -246,10 +297,12 @@ const SEED: u64 = 20_261_224;
 fn demonstration() -> Result<(), Failure> {
     Cpu::seed(&Default::default(), SEED);
     let model = train_model(200)?;
+    // ANCHOR: site
     // Published dictionaries name their activation like this. It is the residual
     // stream that the MLP reads, after attention has added the latest step.
     let published: PublishedSite = "blocks.0.hook_resid_mid".parse()?;
     let site = architecture().published_site(published)?;
+    // ANCHOR_END: site
     let dictionary = train_dictionary(&model, &site, 400)?;
 
     println!("\n{published}, in sentences held out from both:\n");
@@ -264,7 +317,9 @@ fn demonstration() -> Result<(), Failure> {
             step => format!("+{}", step - DIGITS + 1),
         },
     };
+    // ANCHOR: attach
     let attached = AttachedDictionary::new(&dictionary, site);
+    // ANCHOR_END: attach
     let (statistics, loss) = report(&model, &sample, &attached)?;
     if statistics.explained_variance() < Some(0.9) || loss.recovered() < Some(0.9) {
         return Err("the dictionary must explain and recover at least 90 %".into());
@@ -373,6 +428,7 @@ fn train_model(steps: usize) -> Result<ModularCausalLm<Cpu>, Failure> {
     Ok(model.valid())
 }
 
+// ANCHOR: train
 /// Trains a TopK sparse autoencoder on one activation of the frozen model.
 fn train_dictionary(
     model: &ModularCausalLm<Cpu>,
@@ -405,6 +461,7 @@ fn train_dictionary(
     println!("dictionary: squared error {last:.4} per token after {steps} steps");
     Ok(dictionary.valid())
 }
+// ANCHOR_END: train
 
 // With local files.
 

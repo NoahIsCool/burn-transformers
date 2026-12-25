@@ -1,8 +1,9 @@
 # Working with checkpoints
 
-The library reads Hugging Face model directories from your disk. It never
-downloads anything, so fetch the files first, into a plain folder. The Hugging Face
-cache holds links to files elsewhere, and the library refuses those.
+The library reads models from your disk and never downloads anything. This chapter keeps
+its model in a folder of its own, so fetch the files first. If the model you want is already
+in the Hugging Face cache, or you have it as a GGUF file, see
+[Models you already have](#models-you-already-have).
 
 ```sh
 hf download HuggingFaceTB/SmolLM-135M --exclude "onnx/*" \
@@ -73,6 +74,85 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 experiments. `loaded.model()` is the model itself, which `generate_causal` and
 `generate_causal_with_hooks` take.
 
+## Models you already have
+
+`load_local` also takes a model that another program left on your disk. No copy is made.
+
+### In the Hugging Face cache
+
+Python's Transformers keeps its downloads in a shared cache, and so does `hf download`
+without `--local-dir`. `HubCache` finds a model there by its name:
+
+```rust,no_run
+use burn::backend::Flex;
+use transformers::{AutoCausalLm, AutoLoadOptions, checkpoint::HubCache};
+
+type B = Flex<f32, i32>;
+
+fn main() -> transformers::Result<()> {
+    let snapshot = HubCache::from_env()?.snapshot("HuggingFaceTB/SmolLM-135M", None)?;
+    let options = AutoLoadOptions::default();
+    let loaded = AutoCausalLm::<B>::load_local(&snapshot, &options, &Default::default())?;
+    println!("{:?}", loaded.source().revision()); // the exact commit
+    Ok(())
+}
+```
+
+`None` stands for the branch `main` as it was when you downloaded it. For a tag or a
+commit, write `Some("…")`. Keep the printed commit with your results.
+
+The examples `llama_generate` and `gemma_generate` take such a name in place of a folder:
+
+```sh
+cargo run --release --locked --features tokenizers --example llama_generate -- \
+  HuggingFaceTB/SmolLM-135M "The capital of France is" 24
+```
+
+### GGUF files
+
+A GGUF file is a complete model, made for programs such as llama.cpp and LM Studio. Pass
+the path of the file in place of a folder. This works for all families that `AutoCausalLm`
+loads, and in every example of this chapter except `flan_t5_small`:
+
+```sh
+cargo run --release --locked --features tokenizers --example logit_lens -- MODEL.gguf
+```
+
+You get the same type of model with the same activation points, so every experiment runs
+unchanged. Its results can still differ, for two reasons:
+
+- **The weights are not the published ones.** Most GGUF files store them rounded to between
+  2 and 8 bits. With an 8-bit file of SmolLM-135M, the [steering](./steering.md) example
+  already writes other sentences. To make a statement about the published model, load its
+  original files.
+- **The file leaves some settings out.** The library then assumes what llama.cpp assumes. For
+  example, Mistral 7B v0.1 attends only to the last 4,096 tokens, but its GGUF file does not
+  say so.
+
+Print both facts with your results:
+
+```rust
+# use burn::tensor::backend::Backend;
+use transformers::{AutoCausalLm, LoadedModel};
+
+/// Prints how a GGUF file stored the weights, and the settings that it left out.
+fn describe<B: Backend>(loaded: &LoadedModel<AutoCausalLm<B>>) {
+    if let Some(origin) = &loaded.load_report().gguf {
+        for storage in &origin.storage {
+            println!("{} tensors in {}", storage.tensors, storage.tensor_type);
+        }
+        println!("assumed: {:?}", origin.assumed);
+    }
+}
+```
+
+The weights are unpacked while they load, by default to F32. A 4-bit file then needs about
+seven times its size in memory. The example
+[gguf_inspect](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/gguf_inspect.rs)
+lists what a file contains without loading it, and the
+[activation guide](https://github.com/NoahIsCool/burn-transformers/blob/main/EXPERIMENTS.md#load-a-gguf-file)
+describes the remaining differences, such as those of the tokenizer.
+
 ## Generating
 
 This function continues a text. It starts from the generation settings that come with
@@ -131,7 +211,7 @@ example streams a reply.
 ## GPT-2 and Pythia
 
 Many interpretability papers study GPT-2 or Pythia. `AutoCausalLm` does not load them,
-but they have types of their own. GPT-2's repository holds its weights in seven
+but they have types of their own, which read SafeTensors files. GPT-2's repository holds its weights in seven
 formats, so name the files you need:
 
 ```sh
@@ -251,5 +331,6 @@ with `let AutoSeq2SeqLm::T5(mut model) = loaded.into_model() else { … };`.
 - [The logit lens](./logit-lens.md): watch a prediction form.
 - [Activation patching](./patching.md): find where the model keeps a fact.
 - [Steering](./steering.md): change what the model writes.
+- [Sparse dictionaries](../sparse-dictionaries.md): split an activation into features.
 - [Supported models](../supported-models.md): which families load, and how well
   they are tested.

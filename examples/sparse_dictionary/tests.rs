@@ -202,3 +202,26 @@ fn uniform_predictions_cost_the_logarithm_of_the_vocabulary() {
     let loss = next_token_loss(logits, tokens, 2).unwrap().into_scalar();
     assert!((loss - 7_f32.ln()).abs() < 1e-6, "{loss}");
 }
+
+/// The list of a feature starts with its largest value and holds each text once, with at most
+/// three tokens before the one on which the feature is active.
+#[test]
+fn the_places_of_a_feature_are_ranked_and_distinct() {
+    let device = Default::default();
+    let second = [[0.0_f32, 0.5, 0.0, 0.0, 0.9], [0.0, 0.7, 0.0, 0.0, 0.2]];
+    let second = Tensor::<Cpu, 2>::from_data(second, &device).unsqueeze_dim::<3>(2);
+    let features = Tensor::cat(vec![second.zeros_like(), second], 2);
+    let features = SparseFeatures::from_dense(features, None).unwrap();
+    let sample = Sample {
+        input: unpadded(Tensor::from_data(
+            [[1, 2, 3, 4, 5], [1, 2, 6, 7, 8]],
+            &device,
+        )),
+        first_predicted: 1,
+        name: &|token| token.to_string(),
+    };
+    let expected = [("2 3 4 5", 0.9_f32), ("1 2", 0.7), ("2 6 7 8", 0.2)]
+        .map(|(text, value)| (text.to_owned(), f64::from(value)));
+    assert_eq!(most_active(&features, 1, &sample), expected);
+    assert!(most_active(&features, 0, &sample).is_empty());
+}

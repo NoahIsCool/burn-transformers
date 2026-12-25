@@ -16,6 +16,7 @@ These need no download and run on a CPU in seconds to a few minutes.
 | [activation_workbench](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/activation_workbench.rs) | Capture, ablate, and restore activations, insert an adapter, run one experiment on three model families, and steer a model while it generates | `--example activation_workbench` |
 | [attention_head_attribution](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/attention_head_attribution.rs) | Split the logits of a one-layer model exactly into one share for the input and one for each head | `--example attention_head_attribution` |
 | [custom_composition](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/custom_composition.rs) | [Your own sequence mixer](./building-blocks/custom-modules.md) and blocks of different widths | `--features autodiff --example custom_composition -- --train` |
+| [sparse_dictionary](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/sparse_dictionary.rs) | [Take an activation apart into features](./sparse-dictionaries.md), then remove one | `--features autodiff --example sparse_dictionary` |
 | [t5_classifier](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/t5_classifier.rs) | An edited T5 encoder with an adapter and a classification head | `--features autodiff --example t5_classifier -- --train` |
 | [mla_encoder_decoder](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/mla_encoder_decoder.rs) | Latent attention in an encoder-decoder, with edits to the compressed states | `--features autodiff --example mla_encoder_decoder -- --train` |
 | [qwen_prefix](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/qwen_prefix.rs) | The first blocks of a Qwen3.5 model with a new head, on random weights. Use `MODEL_DIR 4` instead of `--random` to load four blocks of a Qwen3.5 checkpoint | `--example qwen_prefix -- --random` |
@@ -24,17 +25,20 @@ These need no download and run on a CPU in seconds to a few minutes.
 
 ## Use a checkpoint
 
-These take a local model directory ([Working with checkpoints](./checkpoints/index.md)).
+Nothing is downloaded. `MODEL_DIR` stands for a checkpoint folder. `MODEL` can also be a GGUF
+file, and in `llama_generate` and `gemma_generate` the name of a model in the Hugging Face
+cache ([Working with checkpoints](./checkpoints/index.md)).
 
 | Example | What it shows | Arguments |
 | --- | --- | --- |
-| [llama_generate](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/llama_generate.rs) | Load, tokenize, and generate | `--features tokenizers --example llama_generate -- MODEL_DIR` |
-| [gemma_generate](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/gemma_generate.rs) | The same for Gemma 2 and 3, whose sliding-window blocks keep a smaller cache | `--features tokenizers --example gemma_generate -- MODEL_DIR` |
-| [logit_lens](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/logit_lens.rs) | [Watch a prediction form](./checkpoints/logit-lens.md) | `--features tokenizers --example logit_lens -- MODEL_DIR` |
-| [activation_patching](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/activation_patching.rs) | [Find where a model keeps a fact](./checkpoints/patching.md) | `--features tokenizers --example activation_patching -- MODEL_DIR` |
-| [steering](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/steering.rs) | [Push generated text in a direction](./checkpoints/steering.md), for the Llama family and Gemma only | `--features tokenizers --example steering -- MODEL_DIR` |
+| [llama_generate](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/llama_generate.rs) | Load, tokenize, and generate | `--features tokenizers --example llama_generate -- MODEL` |
+| [gemma_generate](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/gemma_generate.rs) | The same for Gemma 2 and 3, whose sliding-window blocks keep a smaller cache | `--features tokenizers --example gemma_generate -- MODEL` |
+| [logit_lens](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/logit_lens.rs) | [Watch a prediction form](./checkpoints/logit-lens.md) | `--features tokenizers --example logit_lens -- MODEL` |
+| [activation_patching](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/activation_patching.rs) | [Find where a model keeps a fact](./checkpoints/patching.md) | `--features tokenizers --example activation_patching -- MODEL` |
+| [steering](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/steering.rs) | [Push generated text in a direction](./checkpoints/steering.md), for the Llama family and Gemma only | `--features tokenizers --example steering -- MODEL` |
 | [flan_t5_small](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/flan_t5_small.rs) | [Translate with beam search](./checkpoints/index.md#encoder-decoder-models) | `--features tokenizers --example flan_t5_small -- MODEL_DIR` |
 | [qwen35_chat](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/qwen35_chat.rs) | A streaming chat reply from Qwen3.5 on an Apple GPU | `--no-default-features --features std,metal,chat-templates --example qwen35_chat -- MODEL_DIR` |
+| [gguf_inspect](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/gguf_inspect.rs) | What a GGUF file holds and what the library would assume, without loading the weights | `--example gguf_inspect -- MODEL.gguf` |
 
 ## Reproduce a paper
 

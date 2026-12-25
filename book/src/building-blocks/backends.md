@@ -111,3 +111,24 @@ later too, such as the convolutions of DeltaNet and Mamba-2.
 A GPU runs behind your program. Reading a value back (`into_scalar`, `into_data`,
 printing a tensor) makes the program wait for it. Compute on the device as long
 as you can and read back one small result at the end.
+
+**Take care when your own layer adds a dimension.** With Burn 0.21 on a GPU, `reshape` and
+`unsqueeze_dim` can give wrong numbers, without an error. It happens when they add a
+dimension to a tensor whose last axis has one element and that comes from `swap_dims`,
+`slice`, or `expand`. On NVIDIA and AMD GPUs, a newly made tensor can be affected too. A
+typical case is a single token with the channels before it. Put the new dimensions in front
+first, then reshape:
+
+```rust
+use burn::tensor::{Tensor, backend::Backend};
+
+/// `[batch, channel, token]` to `[batch, head, channel, token]`, right on every backend.
+fn split_heads<B: Backend>(x: Tensor<B, 3>, heads: usize) -> Tensor<B, 4> {
+    let [batch, channels, tokens] = x.dims();
+    x.unsqueeze::<4>().reshape([batch, heads, channels / heads, tokens])
+}
+```
+
+The library's own layers take this route where they need it, and Burn 0.22 no longer has the
+problem. To check a layer of yours, compare its output on the GPU with the CPU, for one
+token as well.

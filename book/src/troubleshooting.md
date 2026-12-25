@@ -34,6 +34,11 @@ do not contain all of them.
 GPUs older than Ampere cannot multiply BF16 matrices with Burn 0.21. Load the checkpoint
 in [F32 or F16](./checkpoints/index.md#loading).
 
+**Your own layer gives very different numbers on a GPU than on the CPU**
+
+With Burn 0.21, `reshape` and `unsqueeze_dim` can go wrong there when they add a dimension
+([GPU habits](./building-blocks/backends.md#gpu-habits)).
+
 ## Hooks
 
 **"activation point is unavailable on this execution path"**
@@ -68,11 +73,12 @@ for each new token.
 
 ## Loading
 
-**"resolves outside the model source root"**
+**"resolves outside the model source root"** or **"resolves outside repository root"**
 
-The folder holds links to files elsewhere, as the Hugging Face cache does. Download the
-files into a plain folder with `--local-dir`
-([Working with checkpoints](./checkpoints/index.md)).
+The folder holds a link to a file elsewhere, and the library does not follow such links.
+Copy the file into the folder. The links of the Hugging Face cache are the exception: pass
+[the cached model itself](./checkpoints/index.md#in-the-hugging-face-cache), not a folder of
+your own links to it.
 
 **"mapping source tensor … does not exist"** or **"strict checkpoint validation failed"**
 

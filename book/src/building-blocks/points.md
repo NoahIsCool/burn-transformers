@@ -85,8 +85,9 @@ These differences matter when you compare numbers:
   `hook_attn_scores`.
 - In a gated feed-forward layer, `mlp_activation()` is the gate alone. `hook_post` is
   the product that enters the output projection.
-- `hook_resid_mid` has no counterpart. In a pre-norm block it is `residual_pre()` plus
-  `attention_output()`.
+- `hook_resid_mid` has no point of its own. In a pre-norm block it is `residual_pre()` plus
+  `attention_output()`. A [sparse dictionary](../sparse-dictionaries.md) can still be
+  attached there, by the TransformerLens name.
 - This library keeps the checkpoint's weights. So does TransformerLens 4, until you
   call `enable_compatibility_mode()`. That call changes the weights, as
   `HookedTransformer.from_pretrained` did in version 3 and older. It moves the residual

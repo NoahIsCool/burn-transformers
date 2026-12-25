@@ -1,12 +1,12 @@
 //! Activation steering on a real checkpoint: add a direction, change the story.
 //!
 //! ```text
-//! cargo run --release --locked --features tokenizers --example steering -- MODEL_DIR ["PROMPT"]
+//! cargo run --release --locked --features tokenizers --example steering -- MODEL ["PROMPT"]
 //! ```
 //!
-//! `MODEL_DIR` is a local checkpoint of the Llama family or Gemma, whose cached
-//! generation takes hooks; other families return an error so far. Nothing is
-//! downloaded. The steering vector is the difference of means used by
+//! `MODEL` is a checkpoint folder or a GGUF file, of the Llama family or Gemma,
+//! whose cached generation takes hooks; other families return an error so far.
+//! Nothing is downloaded. The steering vector is the difference of means used by
 //! Rimsky et al., "Steering Llama 2 via Contrastive Activation Addition"
 //! (<https://arxiv.org/abs/2312.06681>): run prompts that end happily and prompts
 //! that end sadly, average the residual stream at each prompt's last token, and
@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let mut arguments = std::env::args().skip(1);
     let root = arguments
         .next()
-        .ok_or("usage: steering MODEL_DIR [\"PROMPT\"]")?;
+        .ok_or("usage: steering MODEL [\"PROMPT\"]")?;
     let prompt = arguments.next().unwrap_or_else(|| PROMPT.into());
     let device = Default::default();
     let options = AutoLoadOptions {
@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let model = loaded.model();
     let tokenizer = loaded
         .tokenizer()
-        .ok_or("the model directory has no tokenizer.json")?;
+        .ok_or("the model comes without a tokenizer")?;
 
     // Two thirds of the way up, a middle layer that is late enough to hold sentiment
     // and early enough for later blocks to act on it. Other layers are worth trying.
