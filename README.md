@@ -12,7 +12,8 @@ real-checkpoint gates.
   captures, ablates, patches, and steers activations on every built-in family,
   on a model loaded from disk, and on your own compositions; `StagedModel`
   splits a causal stack into resumable stages (T5 and modular encoder-decoder
-  models expose it on their encoder and decoder stage views).
+  models expose it on their encoder and decoder stage views). `ExtendedModel` puts
+  layers of your own into any of these models.
 - **Shared, model-independent mechanisms.** Grouped-query, latent, sliding,
   chunked-local, differential, and sink attention; every Hugging Face RoPE
   rule; Gated DeltaNet and Mamba-2 mixers; dense, gated, clamped, and sparse
@@ -190,6 +191,11 @@ fn steer_generation<B: Backend, M: HookedCausalLanguageModel<B>>(
 family and Gemma; the others return an error until their cached passes emit
 their points
 ([details](EXPERIMENTS.md#steer-and-read-generated-text)).
+
+Computations of your own can also become part of a loaded model. `ExtendedModel`
+inserts your Burn module after any activation, or lets it replace or wrap an
+attention, an MLP, or a block; it then trains, saves, and generates with the model
+([adding layers](EXPERIMENTS.md#add-layers-to-a-loaded-model)).
 
 ### 4. Build your own model
 

@@ -64,6 +64,38 @@ hooks.edit(Layer::decoder(0).residual_post(), |hidden| {
 The callback executes the adapter. The containing module registers its
 parameters for optimization and checkpointing. Do not create a new adapter
 inside the callback or leave learned tensors in an unregistered closure.
+
+If the adapter should stay in the model, let the model own it: implement
+`extension::TokenLayer` for it and
+[add it to the model](EXPERIMENTS.md#add-layers-to-a-loaded-model). An
+`ExtendedModel` is a Burn module whose parameters are those of the model and of
+the added layers. Freeze the first and train the second:
+
+<!-- doctest-context freeze-extended
+use burn::{module::ModuleDisplay, tensor::backend::AutodiffBackend};
+use transformers::{
+    HookedCausalLanguageModel, Result,
+    extension::{ExtendedModel, TokenLayer},
+    intervention::Layer,
+};
+
+fn fragment<B: AutodiffBackend, M, L>(model: M, adapter: L) -> Result<ExtendedModel<B, M, L>>
+where
+    M: HookedCausalLanguageModel<B> + ModuleDisplay,
+    L: TokenLayer<Backend = B>,
+{
+    __FRAGMENT__
+    Ok(model)
+}
+-->
+<!-- doctest freeze-extended -->
+```rust
+let mut model = ExtendedModel::new(model.no_grad());
+model.insert(Layer::decoder(0).residual_post(), adapter)?;
+```
+
+`model.layers().to_vec().into_record()` saves the added layers without the model.
+
 Build a fresh forward graph for every update. After computing your scalar loss,
 the update is standard Burn:
 

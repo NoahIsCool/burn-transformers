@@ -131,6 +131,10 @@ name = "activation_workbench"
 required-features = ["std", "flex"]
 
 [[example]]
+name = "added_layers"
+required-features = ["std", "flex", "autodiff"]
+
+[[example]]
 name = "attention_head_attribution"
 required-features = ["std", "flex"]
 
