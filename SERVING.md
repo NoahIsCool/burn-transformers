@@ -85,7 +85,26 @@ works without. A model that was not trained to end its turns may also need a
 Memory for `slots + spare-rows` rows of `context` tokens is reserved at the
 start and does not grow. One row of a standard decoder takes
 `2 × layers × key-value heads × head size × context` numbers of the chosen
-precision.
+precision. If the rows do not fit, the server ends with an error. The
+computation needs some memory as well: if a GPU runs out of it later, the
+answers in progress fail with status 500, and the server goes on.
+
+### How many slots?
+
+- On a GPU, a model call costs nearly the same for many rows as for one. A
+  GeForce RTX 3090 (without tensor cores) took 1.5 to 1.9 times as long for 32
+  answers at once as for one, each with 128 tokens from SmolLM-135M. Idle slots
+  cost memory, not time, so use many, but leave some memory for the
+  computation.
+- On a CPU, the work grows with the rows, and small models gain only from
+  larger batches. With eight rows in a call, a token took half as long as alone
+  for SmolLM-135M and a third for Qwen3.5-0.8B. With two or four rows, the
+  smaller model gained nothing.
+- While long prompts are read, a smaller `--prompt-step` keeps the answers in
+  progress steadier, which matters most on a CPU.
+
+These numbers are from 2026-12-24, in F32; the CPU was an Apple M3 Max with six
+threads.
 
 ### Requests
 
@@ -162,6 +181,8 @@ differently, so where two candidates are that close, the choice can differ.
   CORS headers.
 - Prompts, answers, and keys are never logged. The log has token counts,
   times, and outcomes; `--log debug` adds methods, paths, and status codes.
+- If a request fails inside the server, the client learns only that. The
+  reason is in the log.
 - Bodies are limited to `--max-body` bytes (4 MiB) and 30 seconds. The server
   does not limit how slowly a client sends its request *headers* or reads a
   streamed answer, and a stream that nobody reads keeps one of the
@@ -238,9 +259,17 @@ while !engine.is_idle() {
 ```
 
 `submit` refuses requests that do not fit, and all requests once the queue is
-full. `cancel` ends one early. A failed model call ends the requests that took
-part in it and nothing else. The engine is synchronous and holds no thread;
+full. `cancel` ends one early. A model call that rejects its input ends the
+requests that took part in it and nothing else. A failure of the device, such
+as too little memory, ends all running requests, because a GPU reports it late
+and does not say whose it was; waiting requests are then served from an empty
+state. The engine is synchronous and holds no thread;
 [`server/src/worker.rs`](server/src/worker.rs) shows how to give it one.
+
+On a GPU, the engine installs a panic hook through its `DeviceWatch`, because
+Burn 0.21 does not report an allocation that failed
+([SUPPORT.md](SUPPORT.md#memory-of-a-gpu)). The hook calls the one before it. If
+your program sets another hook later, call the previous one from it.
 
 ### Prompt reuse
 

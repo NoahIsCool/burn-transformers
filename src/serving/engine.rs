@@ -20,12 +20,20 @@
 //!
 //! # Failures
 //!
-//! A failed model call ends the requests that took part in it; their rows are
-//! emptied, and all others go on. After every step the engine compares the
-//! token count of each row with the state's own count. A mismatch, or a row
-//! operation that fails, means that the rows can no longer be trusted: the
-//! engine then ends every running request with an error and restarts from an
-//! empty state. Requests that were still waiting are not affected.
+//! A model call that rejects its input, such as a wrong shape, ends the
+//! requests that took part in it; their rows are emptied, and all others go
+//! on.
+//!
+//! A failure of the device is another matter. GPU backends compute in the
+//! background. A kernel that could not run is reported once, to whoever reads
+//! from the device next, and a buffer that did not fit in memory is not
+//! reported at all, so the engine asks its [`DeviceWatch`] after every read. By
+//! then any row may lack its results. The engine therefore starts over: it
+//! ends every running request with the error, empties the whole state, and
+//! asks the device whether that worked. It does the same when a row operation
+//! fails, and when the token count of some row, compared after every step,
+//! differs from the state's own count. Requests that were still waiting are
+//! not affected.
 
 use core::{fmt, ops::Deref, ops::Range};
 use std::{collections::HashMap, sync::Arc};
@@ -41,6 +49,7 @@ use crate::{
 };
 
 use super::{
+    device::DeviceWatch,
     request::{Event, Request, RequestId, SubmitError},
     scheduler::{Limits, Prompt, RowChange, Scheduler},
     selection::{Chooser, choose},
@@ -147,6 +156,21 @@ fn usual_call_overhead<B: Backend>(device: &B::Device) -> usize {
         0
     } else {
         64
+    }
+}
+
+/// Returns whether an error may be a failure of the device.
+///
+/// It can then belong to anything computed since the last successful read,
+/// not only to the call that returned it. Every failed read in this crate is
+/// an [`Error::BackendCapability`].
+fn may_come_from_device(error: &Error) -> bool {
+    match error {
+        Error::BackendCapability(_) => true,
+        Error::Intervention {
+            cause: Some(cause), ..
+        } => may_come_from_device(cause),
+        _ => false,
     }
 }
 
@@ -289,6 +313,8 @@ where
     broken: Option<Arc<Error>>,
     /// Device of the model's inputs.
     device: B::Device,
+    /// Notices what the device could not do.
+    watch: DeviceWatch<B>,
 }
 
 impl<B, P> fmt::Debug for Engine<B, P>
@@ -320,10 +346,13 @@ where
     /// # Errors
     ///
     /// Returns an error for an invalid configuration, a context that the
-    /// model does not support, a state that cannot be allocated, and a model
-    /// whose decode state lacks the row operations of [`DecodeState`].
+    /// model does not support, a state that does not fit in memory, and a
+    /// model whose decode state lacks the row operations of [`DecodeState`].
+    ///
+    /// On a GPU backend this installs a panic hook; see [`DeviceWatch`].
     pub fn new(model: P, config: EngineConfig, device: &B::Device) -> Result<Self> {
         let rows = config.validate()?;
+        let mut watch = DeviceWatch::start(device);
         let mut state =
             model.new_decode_state_for(CacheConfig::new(rows, config.context)?, device)?;
         // Fail now, not in the middle of a request, if an operation is missing.
@@ -332,6 +361,7 @@ where
         state.clear_rows(&[0])?;
         state.copy_rows_within(&[RowCopy::whole(0, 0)])?;
         state.reusable_prefix(0, 0)?;
+        watch.finish("allocate the decode state")?;
         let limits = Limits {
             rows,
             slots: config.slots,
@@ -354,6 +384,7 @@ where
             statistics: EngineStatistics::default(),
             broken: None,
             device: device.clone(),
+            watch,
         })
     }
 
@@ -384,10 +415,10 @@ where
 
     /// Returns the error that stopped the engine for good, if there was one.
     ///
-    /// Failed model calls do not stop an engine. It stops when the decode
-    /// state fails in a way that even emptying it does not repair, such as a
-    /// lost device. All its requests have ended by then, and it accepts no
-    /// new ones; only a new engine can go on.
+    /// Failed model calls do not stop an engine. It stops when even the empty
+    /// decode state cannot be restored, for example because the device is
+    /// lost. All its requests have ended by then, and it accepts no new ones;
+    /// only a new engine can go on.
     pub fn failure(&self) -> Option<&Error> {
         self.broken.as_deref()
     }
@@ -498,8 +529,9 @@ where
 
     /// Computes the planned tokens of every row, the first half of a step.
     ///
-    /// A failed model call is reported in `events` and costs only the requests
-    /// in it. An error means that the rows can no longer be trusted.
+    /// A model call that rejects its input is reported in `events` and costs
+    /// only the requests in it. An error means that the rows can no longer be
+    /// trusted.
     fn advance_rows(&mut self, events: &mut Vec<Event>) -> Result<Scores<B>> {
         self.change_rows()?;
         let plan = self.scheduler.plan();
@@ -519,6 +551,7 @@ where
                     }
                     scores.calls.push(logits);
                 }
+                Err(error) if may_come_from_device(&error) => return Err(error),
                 Err(error) => {
                     let rows: Vec<usize> = working.collect();
                     self.fail(&rows, &Arc::new(error), events)?;
@@ -639,6 +672,10 @@ where
     }
 
     /// Chooses and reports the tokens that are due, the second half of a step.
+    ///
+    /// An error means that the rows can no longer be trusted: the scores could
+    /// not be read, or something was lost that they depend on, and the reason
+    /// may lie in any earlier computation.
     fn emit(&mut self, scores: Scores<B>, events: &mut Vec<Event>) -> Result<()> {
         let mut requests = Vec::with_capacity(scores.due.len());
         let mut choosers = Vec::with_capacity(scores.due.len());
@@ -653,13 +690,8 @@ where
                 Err(error) => self.fail(&[row], &Arc::new(error), events)?,
             }
         }
-        let results = match choose(&scores.calls, &places, &mut choosers) {
-            Ok(results) => results,
-            Err(error) => {
-                let rows: Vec<usize> = requests.iter().map(|&(row, _)| row).collect();
-                return self.fail(&rows, &Arc::new(error), events);
-            }
-        };
+        let results = choose(&scores.calls, &places, &mut choosers)?;
+        self.watch.check("compute a step")?;
         for (((row, request), chooser), result) in requests.into_iter().zip(choosers).zip(results) {
             let chosen = match result {
                 Ok(chosen) => chosen,
@@ -751,10 +783,13 @@ where
         let every_row: Vec<usize> = (0..rows).collect();
         // The rows are emptied by the reset below, whether or not this works.
         let _ = self.fail(&every_row, &error, events);
+        // Errors that are still to be reported belong to what is given up here.
+        let _ = self.watch.finish("end the running requests");
         let reset = self
             .state
             .focus_rows(0..rows)
-            .and_then(|()| self.state.reset());
+            .and_then(|()| self.state.reset())
+            .and_then(|()| self.watch.finish("empty the decode state"));
         if let Err(reset) = reset {
             let reset = Arc::new(reset);
             for request in self.scheduler.abandon_queue() {

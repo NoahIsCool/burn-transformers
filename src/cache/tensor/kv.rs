@@ -1689,8 +1689,15 @@ fn select_batch<B: Backend>(tensor: &mut Tensor<B, 4>, indices: &Tensor<B, 1, In
 }
 
 /// Replaces a tensor with same-shape zeros, preserving dtype and device.
+///
+/// The old tensor is released first, so the zeros can take its memory. Without
+/// that, a device whose memory a cache nearly fills could never reset it.
 fn zero_tensor<B: Backend, const D: usize>(tensor: &mut Tensor<B, D>) {
-    tensor.inplace(|value| value.zeros_like());
+    tensor.inplace(|value| {
+        let (shape, dtype, device) = (value.shape(), value.dtype(), value.device());
+        drop(value);
+        Tensor::zeros(shape, (&device, dtype))
+    });
 }
 
 /// Clears one batch row of a rank-four tensor without changing its shape.

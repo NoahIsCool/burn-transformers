@@ -146,7 +146,7 @@ pub enum Event {
     Failed {
         /// The request.
         request: RequestId,
-        /// What went wrong; shared by all requests of one failed model call.
+        /// What went wrong; shared by all requests that ended for this reason.
         error: Arc<Error>,
     },
 }

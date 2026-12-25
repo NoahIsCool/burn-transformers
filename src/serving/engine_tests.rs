@@ -17,9 +17,12 @@ use crate::{
     FinishReason,
     models::auto::tests::{tiny_auto_causal_models, tiny_modular},
     models::{custom::ModularCausalLm, shared::test_support::deterministic_parameters},
-    serving::test_support::{
-        Alone, Faults, FaultyModel, POISON, TOLERANCE, TestBackend, alone, cases_or, set_faults,
-        settings,
+    serving::{
+        device::tests::exclusively,
+        test_support::{
+            Alone, Faults, FaultyModel, POISON, Symptom, TOLERANCE, TestBackend, alone, cases_or,
+            set_faults, settings,
+        },
     },
 };
 
@@ -503,6 +506,11 @@ fn run_with_faults(faults: Faults) -> ([Outcome; 3], u64, Option<String>) {
     set_faults(Faults::default());
     let model = FaultyModel::new();
     let mut engine = faulty_engine(&model);
+    let _guard = (faults.symptom == Symptom::SilentLoss).then(exclusively);
+    if faults.symptom == Symptom::SilentLoss {
+        // Flex has no device thread, so its watch would count nothing.
+        engine.watch = DeviceWatch::start(&Default::default()).with_hook();
+    }
     let mut outcomes = HashMap::new();
     let prompts = [&RUNNING[..], &[4, POISON, 5, 6, 7], &WAITING[..]];
     let mut ids = Vec::new();
@@ -558,6 +566,46 @@ fn a_failed_call_ends_only_its_requests() {
     assert_eq!((failures, refusal), (1, None));
 }
 
+/// A device reports failures late or not at all, so they end every running request.
+#[test]
+fn a_device_failure_restarts_the_engine() {
+    for symptom in [Symptom::DeviceError, Symptom::SilentLoss] {
+        let (outcomes, failures, refusal) = run_with_faults(Faults {
+            call: true,
+            symptom,
+            ..Default::default()
+        });
+        let [running, poisoned, waiting] = outcomes;
+        assert!(undisturbed(&RUNNING).starts_with(&running.token_ids));
+        assert!(running.error.unwrap().contains("injected fault"));
+        // No token was chosen from what the failed call left behind.
+        assert!(poisoned.token_ids.is_empty(), "{symptom:?}");
+        assert!(poisoned.error.unwrap().contains("injected fault"));
+        assert_eq!(waiting.token_ids, undisturbed(&WAITING));
+        assert_eq!((failures, refusal), (2, None), "{symptom:?}");
+    }
+}
+
+/// A failed read is recognized inside the error of a hook as well.
+#[test]
+fn errors_tell_whether_the_device_may_have_failed() {
+    let read = || Error::BackendCapability("failed to read".into());
+    let point = "decoder.layers.0.output";
+    for (error, expected) in [
+        (read(), true),
+        (Error::intervention_caused_by(point, "hook", read()), true),
+        (Error::Cache("full".into()), false),
+        (Error::shape("hidden", "[1, 2]", "[2, 1]"), false),
+        (Error::intervention(point, "hook"), false),
+        (
+            Error::intervention_caused_by(point, "hook", Error::Cache("full".into())),
+            false,
+        ),
+    ] {
+        assert_eq!(may_come_from_device(&error), expected, "{error}");
+    }
+}
+
 /// If a failed row cannot be emptied, all rows are given up, but not the queue.
 #[test]
 fn rows_that_cannot_be_emptied_restart_the_engine() {
@@ -593,18 +641,21 @@ fn a_call_that_computes_nothing_restarts_the_engine() {
 /// Without a working state every request fails and new ones are refused.
 #[test]
 fn an_engine_that_cannot_restart_refuses_requests() {
-    let (outcomes, failures, refusal) = run_with_faults(Faults {
-        call: true,
-        clear: true,
-        reset: true,
-        ..Default::default()
-    });
-    for outcome in outcomes {
-        assert!(outcome.error.unwrap().contains("injected fault"));
+    for symptom in [Symptom::Refusal, Symptom::SilentLoss] {
+        let (outcomes, failures, refusal) = run_with_faults(Faults {
+            call: true,
+            clear: true,
+            reset: true,
+            symptom,
+            ..Default::default()
+        });
+        for outcome in outcomes {
+            assert!(outcome.error.unwrap().contains("injected fault"));
+        }
+        assert_eq!(failures, 3);
+        let refusal = refusal.unwrap();
+        assert!(refusal.contains("decode state failed"), "{refusal}");
     }
-    assert_eq!(failures, 3);
-    let refusal = refusal.unwrap();
-    assert!(refusal.contains("decode state failed"), "{refusal}");
 }
 
 /// A failed copy of a shared beginning gives up the rows, not the queue.

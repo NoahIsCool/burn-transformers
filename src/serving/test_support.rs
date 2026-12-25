@@ -36,6 +36,7 @@ use crate::{
         AutoCausalDecodeState, AutoCausalLm, auto::tests::tiny_auto_causal_models,
         shared::test_support::deterministic_parameters,
     },
+    serving::device::tests::panic_on,
 };
 
 /// Backend of the serving tests.
@@ -90,11 +91,7 @@ pub(super) fn alone<M: CausalLanguageModel<TestBackend>>(
         let values: Vec<i64> = tokens.iter().map(|&token| i64::from(token)).collect();
         Tensor::from_data(TensorData::new(values, [1, tokens.len()]), &device)
     };
-    let prompt_input = CausalLmInput {
-        token_ids: ids(prompt),
-        token_mask: None,
-        position_ids: None,
-    };
+    let prompt_input = CausalLmInput::new(ids(prompt));
     let cache = CacheConfig::new(1, capacity).unwrap();
     let options = ForwardOptions {
         logits: LogitsSelection::Last,
@@ -151,11 +148,7 @@ pub(super) fn alone<M: CausalLanguageModel<TestBackend>>(
             answer.finish_reason = reason.clone();
             break;
         }
-        let input = DecodeInput {
-            token_ids: ids(&tokens),
-            token_mask: None,
-            position_ids: None,
-        };
+        let input = DecodeInput::new(ids(&tokens));
         output = model.decode(input, &mut state, &options).unwrap();
     }
     let request = CausalGenerationRequest {
@@ -315,6 +308,18 @@ pub(super) fn settings(vocabulary: u32) -> impl Strategy<Value = GenerationConfi
 /// Token whose presence in a model call triggers [`Faults`] of that call.
 pub(super) const POISON: u32 = 31;
 
+/// How a fault shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Symptom {
+    /// The operation refuses its input.
+    #[default]
+    Refusal,
+    /// The operation returns an error of the device.
+    DeviceError,
+    /// The operation succeeds, but a device thread has panicked.
+    SilentLoss,
+}
+
 /// What goes wrong in a [`FaultyModel`] or its state.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Faults {
@@ -328,6 +333,8 @@ pub(super) struct Faults {
     pub(super) reset: bool,
     /// Rows cannot be copied.
     pub(super) copy: bool,
+    /// How all of these show, except for [`idle_call`](Self::idle_call).
+    pub(super) symptom: Symptom,
 }
 
 thread_local! {
@@ -340,12 +347,19 @@ pub(super) fn set_faults(faults: Faults) {
     FAULTS.set(faults);
 }
 
-/// Returns an error if `wanted`.
+/// Shows the chosen [`Symptom`] if a fault is `wanted`.
 fn injected(wanted: bool) -> Result<()> {
-    if wanted {
-        Err(Error::Cache("injected fault".into()))
-    } else {
-        Ok(())
+    if !wanted {
+        return Ok(());
+    }
+    let message = "injected fault";
+    match FAULTS.get().symptom {
+        Symptom::Refusal => Err(Error::Cache(message.into())),
+        Symptom::DeviceError => Err(Error::BackendCapability(message.into())),
+        Symptom::SilentLoss => {
+            panic_on("DSD-0-0", message);
+            Ok(())
+        }
     }
 }
 
@@ -441,6 +455,11 @@ impl DecodeState<TestBackend> for FaultyState {
     /// Forwards to the working state.
     fn keeps_every_prefix(&self) -> bool {
         self.inner.keeps_every_prefix()
+    }
+
+    /// Forwards to the working state.
+    fn decode_matches_prefill(&self) -> bool {
+        self.inner.decode_matches_prefill()
     }
 
     /// Forwards to the working state.

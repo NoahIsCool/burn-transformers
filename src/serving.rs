@@ -25,6 +25,7 @@
 //!   testable (and provable) by themselves.
 //! - `selection` turns the scores of unrelated requests into tokens with one
 //!   device read per step.
+//! - `device` notices work that a GPU backend loses without an error.
 //! - `engine` runs the plans on any
 //!   [`CausalLanguageModel`](crate::CausalLanguageModel) through the row
 //!   operations of its [`DecodeState`](crate::DecodeState).
@@ -42,6 +43,7 @@
 //! prompt, and of the states where prompts were seen to part. See
 //! [`EngineConfig::spare_rows`].
 
+mod device;
 mod engine;
 mod plan;
 mod request;
@@ -50,5 +52,6 @@ mod selection;
 #[cfg(test)]
 mod test_support;
 
+pub use device::DeviceWatch;
 pub use engine::{Engine, EngineConfig, EngineStatistics};
 pub use request::{Event, ModelVariant, Request, RequestId, SubmitError};

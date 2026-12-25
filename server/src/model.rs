@@ -9,7 +9,7 @@ use std::{
 use burn::tensor::backend::Backend;
 use transformers::{
     AutoCausalLm, AutoLoadOptions, GenerationConfig, LocalTokenizer, SamplingStrategy,
-    checkpoint::LoadOptions,
+    checkpoint::LoadOptions, serving::DeviceWatch,
 };
 
 use crate::{Options, ServerError};
@@ -75,7 +75,13 @@ pub fn load<B: Backend>(
         },
         ..AutoLoadOptions::default()
     };
+    let mut watch = DeviceWatch::<B>::start(device);
     let parts = AutoCausalLm::<B>::load_local(&options.model, &load_options, device)
+        .and_then(|model| {
+            // A GPU backend does not say by itself that the weights do not fit.
+            watch.finish("take in the weights")?;
+            Ok(model)
+        })
         .map_err(failed(format!("cannot load the model in {directory}")))?
         .into_named_parts();
     for (setting, value) in &parts.unsupported_generation_settings {

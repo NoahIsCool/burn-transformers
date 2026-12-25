@@ -124,8 +124,9 @@ impl<B: Backend> Chooser<B> {
 /// `places[i] = (c, r)` names the row that request `i` reads; places are in
 /// ascending order. The result has one entry per request. A failure that
 /// concerns only some requests (a setting this backend cannot process, a
-/// non-finite score) is reported for those; the outer error means that no
-/// token could be read at all.
+/// non-finite score) is reported for those. The outer error means that no
+/// token could be read at all, for a reason that may lie in the choice or in
+/// anything the device computed before it.
 pub(crate) fn choose<B: Backend>(
     logits: &[Tensor<B, 2>],
     places: &[(usize, usize)],

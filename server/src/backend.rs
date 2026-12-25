@@ -70,8 +70,13 @@ fn start_on<B: BurnBackend>(options: Options) -> Result<(Client, Worker, Model),
         config.queue = options.queue;
         config.prompt_tokens = options.prompt_step;
         let engine = Engine::new(Box::new(weights), config, &device).map_err(|source| {
+            // The two numbers that decide how much memory it takes.
+            let rows = options.slots.saturating_add(options.spare_rows);
             ServerError::Model {
-                context: "cannot create the engine".into(),
+                context: format!(
+                    "cannot create an engine with {rows} rows of {} tokens",
+                    model.context
+                ),
                 source,
             }
         })?;
