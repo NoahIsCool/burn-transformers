@@ -193,9 +193,12 @@ their points
 ([details](EXPERIMENTS.md#steer-and-read-generated-text)).
 
 Computations of your own can also become part of a loaded model. `ExtendedModel`
-inserts your Burn module after any activation, or lets it replace or wrap an
-attention, an MLP, or a block; it then trains, saves, and generates with the model
-([adding layers](EXPERIMENTS.md#add-layers-to-a-loaded-model)).
+inserts your Burn module after any `[batch, token, channel]` activation, and the
+module then trains and saves with the model. In the Llama family and Gemma it can
+also replace or wrap an attention, an MLP, or a block, and it runs while the model
+generates text
+([adding layers](EXPERIMENTS.md#add-layers-to-a-loaded-model)). Activations of
+another shape, such as those of single attention heads, take hooks.
 
 ### 4. Build your own model
 
