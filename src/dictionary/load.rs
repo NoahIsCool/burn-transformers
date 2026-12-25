@@ -98,6 +98,8 @@ mod llama_scope;
 mod npy;
 mod npz;
 mod parameters;
+#[cfg(all(test, unix))]
+mod published_tests;
 mod saelens;
 mod settings;
 mod sparsify;

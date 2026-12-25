@@ -265,14 +265,22 @@ settings and replaces activation functions it has dropped by ReLU, so a file
 that loads there can be refused here. The settings are returned in
 `published.settings`.
 
-What has been checked: for each format, small random dictionaries agree with an
-independent PyTorch implementation of the reference equations
-([generator](scripts/generate_dictionary_goldens.py),
-[test](tests/sparse_dictionary_goldens.rs)), and 49 configuration files of
-published dictionaries are read, or refused, as intended
-([list](tests/fixtures/published_dictionary_configs.json)). No published
-weights have been run yet. Before you rely on a dictionary, compare its
-explained variance with the publisher's; `ReconstructionStatistics` computes it.
+What has been checked:
+
+- For each format, small random dictionaries agree with an independent PyTorch
+  implementation of the reference equations
+  ([generator](scripts/generate_dictionary_goldens.py),
+  [test](tests/sparse_dictionary_goldens.rs)).
+- 49 configuration files of published dictionaries are read, or refused, as
+  intended ([list](tests/fixtures/published_dictionary_configs.json)).
+- The names, shapes, and dtypes in 148 published weight files pass the
+  loaders' checks, except for one file that is refused as intended
+  ([list](tests/fixtures/published_dictionary_weights.json)). Only their
+  headers were read.
+
+No published weights have been run yet. Before you rely on a dictionary,
+compare its explained variance with the publisher's; `ReconstructionStatistics`
+computes it.
 
 Refused with an explanation: crosscoders, SAELens' `abstopk`, `temporal`,
 `befond`, and `matching_pursuit` architectures, its `covariance_whitening` and

@@ -305,6 +305,8 @@ pub(super) fn install<S: TensorSink<Error = DictionaryParameterError>>(
         ));
     }
     require_one_float_dtype(&plans)?;
+    #[cfg(test)]
+    super::test_support::stop_if_only_checking()?;
     let mut sink = Sink {
         module,
         host: HostTensors::default(),

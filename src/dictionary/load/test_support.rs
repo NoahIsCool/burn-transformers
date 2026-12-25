@@ -6,6 +6,7 @@
 //! `tests/fixtures/sparse_dictionaries.json`.
 
 use std::{
+    cell::Cell,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -17,6 +18,7 @@ use serde_json::{Map, Value};
 
 use super::super::test_support::{Cpu, F32_TOLERANCE, Matrix, assert_close, tensor, values};
 use super::{DictionaryLoadOptions, LoadedDictionary};
+use crate::{Error, Result};
 
 // Files.
 
@@ -328,11 +330,11 @@ pub(super) struct PublishedConfig {
     /// Loader to which it belongs.
     format: String,
     /// Hugging Face repository.
-    repository: String,
+    pub(super) repository: String,
     /// Path in the repository.
-    path: String,
+    pub(super) path: String,
     /// What the loader must read from it, or `refused: ` and a part of the reason.
-    expected: String,
+    pub(super) expected: String,
     /// Contents of a JSON file.
     #[serde(default)]
     pub(super) json: Map<String, Value>,
@@ -341,14 +343,19 @@ pub(super) struct PublishedConfig {
     pub(super) text: String,
 }
 
-/// Checks what a loader reads from the published configuration files of `format`.
-///
-/// `summarize` parses one file and describes the result in the words of the
-/// fixture, `tests/fixtures/published_dictionary_configs.json`.
-pub(super) fn check_published_configs(
-    format: &str,
-    summarize: impl Fn(&PublishedConfig) -> crate::Result<String>,
-) {
+impl PublishedConfig {
+    /// Contents of the file.
+    pub(super) fn contents(&self) -> String {
+        if self.json.is_empty() {
+            self.text.clone()
+        } else {
+            Value::Object(self.json.clone()).to_string()
+        }
+    }
+}
+
+/// All files of the fixture `tests/fixtures/published_dictionary_configs.json`.
+pub(super) fn published_configs() -> Vec<PublishedConfig> {
     /// The fixture.
     #[derive(serde::Deserialize)]
     struct Fixture {
@@ -357,9 +364,21 @@ pub(super) fn check_published_configs(
     }
     let fixture = include_str!("../../../tests/fixtures/published_dictionary_configs.json");
     let Fixture { files } = serde_json::from_str(fixture).unwrap();
-    let files: Vec<_> = files.iter().filter(|file| file.format == format).collect();
+    files
+}
+
+/// Checks what a loader reads from the published configuration files of `format`.
+///
+/// `summarize` parses one file and describes the result in the words of the
+/// fixture.
+pub(super) fn check_published_configs(
+    format: &str,
+    summarize: impl Fn(&PublishedConfig) -> Result<String>,
+) {
+    let mut files = published_configs();
+    files.retain(|file| file.format == format);
     assert!(!files.is_empty(), "no file of the format `{format}`");
-    for file in files {
+    for file in &files {
         let name = format!("{}/{}", file.repository, file.path);
         match (file.expected.strip_prefix("refused: "), summarize(file)) {
             (None, Ok(summary)) => assert_eq!(summary, file.expected, "{name}"),
@@ -369,6 +388,44 @@ pub(super) fn check_published_configs(
             }
             (_, outcome) => panic!("{name}: expected {}, found {outcome:?}", file.expected),
         }
+    }
+}
+
+// Loaders without numbers.
+
+thread_local! {
+    /// Whether [`stop_if_only_checking`] stops loaders on this thread.
+    static ONLY_CHECKING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Reason with which [`stop_if_only_checking`] stops a loader.
+const CHECKED: &str = "every tensor passed its checks";
+
+/// Called by [`install`](super::weights::install) before it reads the first number.
+///
+/// # Errors
+///
+/// Returns an error inside [`only_check`].
+pub(super) fn stop_if_only_checking() -> Result<()> {
+    if ONLY_CHECKING.get() {
+        return Err(Error::configuration("dictionary.load", CHECKED));
+    }
+    Ok(())
+}
+
+/// Runs a loader until it has checked every tensor, so that it reads no number.
+///
+/// # Errors
+///
+/// Returns the error with which the loader refuses a file.
+pub(super) fn only_check<T>(load: impl FnOnce() -> Result<T>) -> Result<()> {
+    ONLY_CHECKING.set(true);
+    let outcome = load();
+    ONLY_CHECKING.set(false);
+    match outcome {
+        Ok(_) => panic!("the loader went on after its checks"),
+        Err(Error::Configuration { reason, .. }) if reason == CHECKED => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -386,7 +443,7 @@ pub(super) fn defaults() -> DictionaryLoadOptions {
 
 /// Message of the error that a loader must return.
 #[track_caller]
-pub(super) fn refusal<T>(result: crate::Result<T>) -> String {
+pub(super) fn refusal<T>(result: Result<T>) -> String {
     match result {
         Ok(_) => panic!("the file must be refused"),
         Err(error) => error.to_string(),
