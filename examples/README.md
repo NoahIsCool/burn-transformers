@@ -191,7 +191,7 @@ Hugging Face cache, such as `google/gemma-2-2b-it`.
 | [gemma_generate.rs](gemma_generate.rs) | Gemma 2, Gemma 3 text, or the text tower of multimodal Gemma 3 | `--features tokenizers --example gemma_generate -- MODEL ["PROMPT"] [MAX_NEW_TOKENS]` |
 | [flan_t5_small.rs](flan_t5_small.rs) | The pinned FLAN-T5-small revision; cache-aware four-beam translation | `--no-default-features --features std,flex,tokenizers --example flan_t5_small -- MODEL_DIR "PROMPT"` |
 | [qwen35_chat.rs](qwen35_chat.rs) | The pinned Qwen3.5-0.8B revision on Metal; chat-template rendering | see [the Qwen profile](../QWEN3_5_0_8B_RELEASE.md) |
-| [gguf_inspect.rs](gguf_inspect.rs) | Any GGUF file; lists its metadata and tensors without loading it | `--example gguf_inspect -- MODEL.gguf` |
+| [gguf_inspect.rs](gguf_inspect.rs) | Any GGUF file; lists its metadata, its tensors, and what an import would assume, without loading it | `--example gguf_inspect -- MODEL.gguf` |
 
 Prefix each row with `cargo run --release --locked`. The Llama and Gemma
 examples require the `tokenizers` feature, cast weights to F32, and run on the

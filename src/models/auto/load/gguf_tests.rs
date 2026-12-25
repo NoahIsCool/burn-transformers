@@ -163,7 +163,10 @@ fn a_split_model_loads_from_any_part() {
 
 /// Collects the dtype of every floating-point parameter.
 #[derive(Default)]
-struct DTypes(Vec<DType>);
+struct DTypes(
+    /// One dtype per parameter, in the order in which they are visited.
+    Vec<DType>,
+);
 
 impl ModuleVisitor<Cpu> for DTypes {
     /// Records the dtype of one parameter.
