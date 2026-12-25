@@ -5,7 +5,7 @@ use proptest::prelude::*;
 use super::*;
 use crate::checkpoint::{
     CheckpointEquivalenceRecord, DTypePolicy, ExpectedTensor, Fp8Record, IndexTensorAlias,
-    LoadOptions, LoadPlan, MappingPlan, PlannedTransform, build_load_plan,
+    KeyMatcher, LoadOptions, LoadPlan, PlannedTransform, build_load_plan,
     fp8_fixture::{Matrix, Stored, any_block, any_scale_dtype, discover},
 };
 
@@ -354,6 +354,39 @@ fn other_weights_become_bf16_if_none_of_them_is() {
     assert_eq!(plain, ([f32; 4], vec![]));
 }
 
+/// Tensors that the model does not read have no say in the dtype of those that it reads.
+///
+/// An FP8 matrix among them needs no scales either.
+#[test]
+fn unread_tensors_do_not_change_the_dtypes() {
+    let (bf16, f32) = (TensorDType::BF16, TensorDType::F32);
+    let options = LoadOptions {
+        allow_unexpected: vec![KeyMatcher::prefix("image.")],
+        ..LoadOptions::default()
+    };
+    let planned = |mut tensors: Vec<Stored>, unread: Stored| {
+        tensors.extend([Stored::floats("norm", f32, &[7], &[1.0; 7]), unread]);
+        let (_root, manifest) = discover(&[tensors], Some([2, 3]));
+        let mut mapping = MappingPlan::new();
+        mapping.map("a.weight", "matrix").map("norm", "norm");
+        let expected = [
+            ExpectedTensor::new("matrix", [5, 7]),
+            ExpectedTensor::new("norm", [7]),
+        ];
+        let plan = build_load_plan(&manifest, &expected, &mapping, &options).unwrap();
+        let dtypes: Vec<_> = plan.tensors.iter().map(|tensor| tensor.dtype).collect();
+        (dtypes, plan.report.fp8.map(|record| record.matrices))
+    };
+    // No weight of the model itself is in BF16.
+    let image = Stored::floats("image.weight", bf16, &[2], &[0.5; 2]);
+    let stored = matrix().stored("a.weight").to_vec();
+    assert_eq!(planned(stored, image), (vec![bf16, bf16], Some(1)));
+    // No matrix of the model itself is in FP8.
+    let image = matrix().stored_codes("image.weight");
+    let twin = matrix().twin("a.weight");
+    assert_eq!(planned(vec![twin], image), (vec![f32, f32], None));
+}
+
 /// The report sums up the decoded matrices, each once, and lists no dtype conversion.
 #[test]
 fn reports_count_every_decoded_matrix_once() {
@@ -382,7 +415,7 @@ fn reports_count_every_decoded_matrix_once() {
         ExpectedTensor::new("p", [6, 7]),
     ];
     let options = LoadOptions {
-        allow_unexpected: vec![crate::checkpoint::KeyMatcher::prefix("draft.")],
+        allow_unexpected: vec![KeyMatcher::prefix("draft.")],
         ..policy(DTypePolicy::Cast(TensorDType::F32))
     };
     let report = build_load_plan(&manifest, &expected, &mapping, &options)
@@ -450,6 +483,26 @@ fn concatenations_treat_fp8_as_bf16() {
     );
     let error = plan(TensorDType::F32).unwrap_err().to_string();
     assert!(error.contains("mixes F8_E4M3 and F32"), "{error}");
+
+    // The parts of a concatenation count among the weights that the model reads.
+    let tensors = [
+        matrix().stored("a.weight").to_vec(),
+        matrix().stored("b.weight").to_vec(),
+        vec![vector("norm")],
+    ]
+    .concat();
+    let (_root, manifest) = discover(&[tensors], Some([2, 3]));
+    let mut mapping = MappingPlan::new();
+    mapping.concatenate(["a.weight".into(), "b.weight".into()], "p", 0);
+    mapping.map("norm", "norm");
+    let expected = [
+        ExpectedTensor::new("p", [10, 7]),
+        ExpectedTensor::new("norm", [2]),
+    ];
+    let plan = build_load_plan(&manifest, &expected, &mapping, &LoadOptions::default()).unwrap();
+    for tensor in &plan.tensors {
+        assert_eq!(tensor.dtype, TensorDType::BF16, "{}", tensor.target);
+    }
 }
 
 /// Two copies of a matrix are planned as two comparisons, of the codes and of the scales.

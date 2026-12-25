@@ -14,8 +14,8 @@ use super::super::{
 };
 use super::*;
 use crate::checkpoint::{
-    CheckpointManifest, DTypePolicy, ExpectedTensor, IndexTensorAlias, LoadOptions, LoadPlan,
-    MappingPlan, PlannedTensorEquivalence, PlannedTransform, build_load_plan,
+    CheckpointManifest, DTypePolicy, ExpectedTensor, IndexTensorAlias, KeyMatcher, LoadOptions,
+    LoadPlan, MappingPlan, PlannedTensorEquivalence, PlannedTransform, build_load_plan,
     fp8_fixture::{Matrix, Parameters, Stored, any_block, any_scale_dtype, discover},
 };
 
@@ -248,7 +248,7 @@ fn sections_with_other_scales_are_decoded_on_their_own() {
         ExpectedTensor::new("upper", [3, 7]),
     ];
     let options = LoadOptions {
-        allow_unexpected: vec![crate::checkpoint::KeyMatcher::exact("other")],
+        allow_unexpected: vec![KeyMatcher::exact("other")],
         ..cast(TensorDType::F32)
     };
     let mut plan = build_load_plan(&manifest, &expected, &mapping, &options).unwrap();

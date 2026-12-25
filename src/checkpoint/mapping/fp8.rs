@@ -33,10 +33,15 @@
 //!   routers, the norms, and the output matrix are all in F32. An F32 embedding makes F32
 //!   activations, which no BF16 matrix can be multiplied by. Every weight becomes BF16 then,
 //!   as in the editions of these models without FP8.
+//!
+//! Only tensors that the model reads count. An image encoder or a draft layer that is skipped
+//! may be stored in any dtype.
+
+use std::slice;
 
 use super::{
-    CheckpointError, CheckpointManifest, PlannedFp8, PlannedSource, Result, TensorDType,
-    TensorInventory,
+    CheckpointError, CheckpointManifest, MappingPlan, PlannedFp8, PlannedSource, Result,
+    TensorDType, TensorInventory, TensorOperation,
 };
 use crate::checkpoint::fp8::fp8_geometry;
 
@@ -120,22 +125,29 @@ pub(super) fn find_scales<'a>(
     Err(invalid(tensor, reason))
 }
 
-/// Whether the checkpoint has FP8 matrices and none of its other weights is in BF16.
+/// Whether the model reads FP8 matrices, and none of its other weights is stored in BF16.
 ///
-/// The scales of the matrices are not weights, so their dtype does not count.
-pub(super) fn lacks_bf16(manifest: &CheckpointManifest) -> bool {
-    let is_fp8 = |name: &str| {
-        (manifest.tensors.get(name)).is_some_and(|tensor| tensor.dtype == TensorDType::F8_E4M3)
-    };
-    let is_scales = |name: &str| {
-        name.strip_suffix("_scale_inv").is_some_and(is_fp8)
-            || (name.strip_suffix(".scale")).is_some_and(|stem| is_fp8(&format!("{stem}.weight")))
-    };
-    let mut tensors = manifest.tensors.values();
-    tensors
-        .clone()
-        .any(|tensor| tensor.dtype == TensorDType::F8_E4M3)
-        && !tensors.any(|tensor| tensor.dtype == TensorDType::BF16 && !is_scales(&tensor.name))
+/// The scales of the matrices are not weights. No mapping names them, so they do not count.
+pub(super) fn lacks_bf16(manifest: &CheckpointManifest, mappings: &MappingPlan) -> bool {
+    let mut reads_fp8 = false;
+    for operation in mappings.operations() {
+        let sources = match operation {
+            TensorOperation::Map { source, .. } | TensorOperation::Split { source, .. } => {
+                slice::from_ref(source)
+            }
+            TensorOperation::Concatenate { sources, .. } => sources,
+            // An alias reads nothing, and MXFP4 blocks have no dtype of their own.
+            TensorOperation::Alias { .. } | TensorOperation::DequantizeMxfp4 { .. } => &[],
+        };
+        for tensor in sources.iter().filter_map(|name| manifest.tensor(name)) {
+            match tensor.dtype {
+                TensorDType::BF16 => return false,
+                TensorDType::F8_E4M3 => reads_fp8 = true,
+                _ => {}
+            }
+        }
+    }
+    reads_fp8
 }
 
 /// Builds the error for a matrix that cannot be decoded.

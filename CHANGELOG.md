@@ -303,19 +303,20 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   beside `<stem>.weight`), and in F32, BF16, F16, or `F8_E8M0`. The matrix
   becomes BF16 unless another dtype is requested; each weight is rounded once to
   F32 and once to that dtype, as DeepSeek's converter to BF16 does. If none of
-  the other weights is in BF16, as in `Qwen3-30B-A3B-FP8`, `DTypePolicy::Auto`
-  makes them BF16, too. A matrix without scales, or with a grid that does not
-  fit, fails when the load is planned (`CheckpointError::InvalidFp8Matrix`). A
-  NaN code or an unusable scale fails when it is read, and the error says where
-  it is. New fields describe the format: `CheckpointManifest::fp8_block_size`
-  (`Fp8BlockSize`, from `quantization_config.weight_block_size`),
-  `PlannedSource::fp8` (`PlannedFp8`), and `LoadReport::fp8` (`Fp8Record`). The
-  index may declare two bytes per element, as DeepSeek's does, and four published
-  indexes of Qwen3 with a wrong total size are recognized by their digests.
-  Llama-family, Gemma, and gpt-oss configurations accept `quant_method: fp8`.
-  Activations are not rounded to 8 bits, so logits equal those of the BF16 copy
-  and not those of the official FP8 kernels. Validated on tiny goldens and on the
-  headers of 16 published checkpoints; no published FP8 weights have been run.
+  the other weights that the model reads is in BF16, as in `Qwen3-30B-A3B-FP8`,
+  `DTypePolicy::Auto` makes them BF16, too. A matrix without scales, or with a
+  grid that does not fit, fails when the load is planned
+  (`CheckpointError::InvalidFp8Matrix`). A NaN code or an unusable scale fails
+  when it is read, and the error says where it is. New fields describe the
+  format: `CheckpointManifest::fp8_block_size` (`Fp8BlockSize`, from
+  `quantization_config.weight_block_size`), `PlannedSource::fp8` (`PlannedFp8`),
+  and `LoadReport::fp8` (`Fp8Record`). The index may declare two bytes per
+  element, as DeepSeek's does, and four published indexes of Qwen3 with a wrong
+  total size are recognized by their digests. Llama-family, Gemma, and gpt-oss
+  configurations accept `quant_method: fp8`. Activations are not rounded to 8
+  bits, so logits equal those of the BF16 copy and not those of the official FP8
+  kernels. Validated on tiny goldens and on the headers of 16 published
+  checkpoints; no published FP8 weights have been run.
 - A Llama-family checkpoint with tied embeddings may store its output matrix as
   well, as the FP8 editions of Qwen3-0.6B, 1.7B, and 4B do. It must equal the
   embedding byte for byte.

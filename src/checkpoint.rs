@@ -53,8 +53,9 @@
 //!   the parameter's dtype, each time to the nearest value with ties to even.
 //!   [`DTypePolicy::Auto`] and [`DTypePolicy::Preserve`] take the matrix for
 //!   BF16, because that is what DeepSeek's converter writes: the same values,
-//!   bit for bit. `Auto` also makes the other weights BF16 if none of them is
-//!   stored so, because the model uses them together with the matrices.
+//!   bit for bit. If none of the other weights that the model reads is stored
+//!   in BF16, `Auto` converts those to BF16 as well, because the model uses them
+//!   together with the matrices.
 //! - [`LoadReport::fp8`] says how much was decoded.
 //!
 //! A matrix without its scales, a grid of scales that does not fit it, a scale
