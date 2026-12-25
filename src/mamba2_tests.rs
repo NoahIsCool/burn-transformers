@@ -2092,3 +2092,63 @@ fn convolution_silu_is_rounded_once_in_half_precision() {
         }
     }
 }
+
+#[cfg(feature = "cpu")]
+mod cubecl_cpu {
+    //! The mixer on Burn's CubeCL CPU backend, which reshapes views by the rules of the GPU
+    //! backends.
+
+    use burn::backend::Cpu;
+
+    use super::*;
+    use crate::models::shared::{
+        mixer_host::{mamba2, states},
+        test_support::{mask_from_rows, max_gap},
+    };
+
+    /// Returns the output and the last state of eight tokens, the first row padded if asked.
+    fn run<B: Backend>(config: &Mamba2Config, mode: Mamba2Mode, padded: bool) -> [Vec<f32>; 2] {
+        let mixer = mamba2::<B>(config, 3);
+        let text = states::<B>([2, 8, config.hidden_size], 5);
+        let mask = padded.then(|| {
+            let first = (0..8).map(|token| token >= 3).collect();
+            mask_from_rows(&[first, vec![true; 8]])
+        });
+        let state = Mamba2State::zeros(config, 2, DType::F32, &Default::default()).unwrap();
+        let (output, state) = mixer
+            .forward_with_state(text, mask.as_ref(), &state, mode)
+            .unwrap();
+        let state = state.recurrent.into_data().to_vec().unwrap();
+        [output.into_data().to_vec().unwrap(), state]
+    }
+
+    /// Both algorithms match Flex, also where an axis of the scan has one element.
+    ///
+    /// Heads and states of one number and chunks of one token make views that end in such an
+    /// axis. Burn 0.21 would lose their strides if [`reshape`] did not flatten them first.
+    #[test]
+    #[ignore = "slow: the CubeCL CPU backend compiles every kernel at run time; run with --include-ignored"]
+    fn cubecl_cpu_matches_flex() {
+        let one_number = Mamba2Config {
+            num_heads: 2,
+            head_dim: 1,
+            state_size: 1,
+            groups: 1,
+            ..config()
+        };
+        let one_token = Mamba2Config {
+            chunk_size: 1,
+            ..config()
+        };
+        for (config, padded) in [(config(), true), (one_number, false), (one_token, false)] {
+            for mode in [Mamba2Mode::Recurrent, Mamba2Mode::ChunkedPrefill] {
+                let expected = run::<TestBackend>(&config, mode, padded);
+                let actual = run::<Cpu>(&config, mode, padded);
+                for (actual, expected) in actual.iter().zip(&expected) {
+                    let gap = max_gap(actual, expected);
+                    assert!(gap <= 1e-5, "{gap}: {mode:?}, padded {padded}, {config:?}");
+                }
+            }
+        }
+    }
+}

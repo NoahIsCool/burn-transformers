@@ -48,11 +48,12 @@ so pointing those variables at another LLVM has no effect.
 
 No library code depends on `cpu`; it gates tests only: the CubeCL CPU
 validation below (`cpu` modules in `tests/backend_parity.rs`, the three
-`tests/tiny_goldens_*.rs` suites, and `src/moe/router_tests.rs`), and three
-test reports that record whether it is enabled (`cfg!(feature = "cpu")` in
-`tests/muse_glimmer_artifacts.rs`, `tests/qwen35_benchmarks.rs`, and
-`tests/support/benchmark_identity.rs`). On such a host, omit the feature:
-lint with
+`tests/tiny_goldens_*.rs` suites, and four unit test files of the library:
+`src/moe/router_tests.rs`, `src/moe/hooks_tests.rs`, `src/delta_net_tests.rs`,
+and `src/mamba2_tests.rs`), and three test reports that record whether it is
+enabled (`cfg!(feature = "cpu")` in `tests/muse_glimmer_artifacts.rs`,
+`tests/qwen35_benchmarks.rs`, and `tests/support/benchmark_identity.rs`). On
+such a host, omit the feature: lint with
 `--no-default-features --features std,flex,cuda,rocm,tokenizers,chat-templates,autodiff,train`,
 which compiles the same crate code, or build inside a container with a newer
 userland (Singularity or Apptainer with an Ubuntu 22.04 image, for example).
@@ -91,8 +92,10 @@ or expanded view at the wrong coordinates (fixed in Burn 0.22;
 group-limited router, the rotary de-interleave of multi-head latent attention,
 and a masked gated DeltaNet whose key heads are shared by several value heads
 meet it, and those cases deviate from Flex by up to `0.58`; any other graph
-that reshapes such a view can return wrong values on this backend. The crate
-does not work around it.
+that reshapes such a view can return wrong values on this backend. So do hooks
+at the points of a recurrence with one number per head and token (`decay`,
+`write_strength`, and `time_step`), because the engine flattens what it shows.
+The crate does not work around it.
 
 CI's `cpu-parity` job runs the passing cases on x86-64 `ubuntu-latest`, where
 all of them pass within the same bounds except DeepSeek-V2. That case meets

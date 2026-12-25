@@ -2282,3 +2282,71 @@ fn convolution_silu_is_rounded_once_in_half_precision() {
         }
     }
 }
+
+#[cfg(feature = "cpu")]
+mod cubecl_cpu {
+    //! The mixer on Burn's CubeCL CPU backend, which reshapes views by the rules of the GPU
+    //! backends.
+
+    use burn::backend::Cpu;
+
+    use super::*;
+    use crate::models::shared::{
+        mixer_host::{delta_net, states},
+        test_support::{mask_from_rows, max_gap},
+    };
+
+    /// Reads a prompt with snapshots and then its last token alone.
+    ///
+    /// Returns both outputs, and the states and histories after every token of the prompt.
+    fn run<B: Backend>() -> [Vec<f32>; 4] {
+        // As many key heads as value heads: shared ones meet a defect of this backend alone
+        // (`docs/upstream/15-cubecl-cpu-reshape-copy.md`) if a row is padded.
+        let config = GatedDeltaNetConfig {
+            convolution_kernel: 2,
+            ..GatedDeltaNetConfig::new(5, 4, 4, 3, 2)
+        };
+        let mixer = delta_net::<B>(config, 3);
+        let tokens = 17;
+        let text = states::<B>([2, tokens, 5], 5);
+        let second = (0..tokens).map(|token| token >= 3).collect();
+        let mask = mask_from_rows::<B>(&[vec![true; tokens], second]);
+        let part = |start, length| {
+            let mask = mask.as_tensor().clone().narrow(1, start, length);
+            (text.clone().narrow(1, start, length), TokenMask::new(mask))
+        };
+
+        let mut state =
+            GatedDeltaNetState::zeros(&config, 2, &Default::default()).expect("valid state");
+        let (prompt, valid) = part(0, tokens - 1);
+        let (prompt, seen) = mixer
+            .forward_with_snapshots(prompt, Some(&valid), &mut state)
+            .expect("valid pass");
+        let (last, valid) = part(tokens - 1, 1);
+        let last = mixer
+            .forward_with_state(last, Some(&valid), &mut state, DeltaNetMode::Recurrent)
+            .expect("valid pass");
+        [
+            prompt.into_data(),
+            last.into_data(),
+            seen.recurrent.into_data(),
+            seen.convolution.into_data(),
+        ]
+        .map(|data| data.to_vec().expect("f32 tensor data"))
+    }
+
+    /// The recurrence matches Flex, also where a view ends in an axis of one element.
+    ///
+    /// The last token comes with its column of the prompt's mask, whose rows lie a whole prompt
+    /// apart, and a kernel of two keeps a history of one column. Burn 0.21 would lose their
+    /// strides if [`insert_axis`] did not prepend the new axis.
+    #[test]
+    #[ignore = "slow: the CubeCL CPU backend compiles every kernel at run time; run with --include-ignored"]
+    fn cubecl_cpu_matches_flex() {
+        let names = ["prompt", "last token", "states", "histories"];
+        for ((actual, expected), name) in run::<Cpu>().iter().zip(run::<TestBackend>()).zip(names) {
+            let gap = max_gap(actual, &expected);
+            assert!(gap <= 1e-5, "{name}: {gap}");
+        }
+    }
+}

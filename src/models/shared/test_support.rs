@@ -113,7 +113,7 @@ pub(super) fn mask<const R: usize, const C: usize>(
 }
 
 /// Builds a token mask from a row-major host vector.
-pub(crate) fn mask_from_rows(rows: &[Vec<bool>]) -> TokenMask<TestBackend> {
+pub(crate) fn mask_from_rows<B: Backend>(rows: &[Vec<bool>]) -> TokenMask<B> {
     let batch = rows.len();
     let sequence = rows.first().map_or(0, Vec::len);
     let values = rows.iter().flatten().copied().collect::<Vec<_>>();
@@ -161,6 +161,28 @@ pub(crate) fn register_failing_edit<B: Backend>(hooks: &mut Hooks<'_, B>, point:
         4 => typed::<B, 4>(hooks, point),
         5 => typed::<B, 5>(hooks, point),
         rank => panic!("no activation point has rank {rank}: {}", point.name),
+    }
+}
+
+/// Registers an edit that halves everything a point of one layer shows at one token.
+///
+/// # Panics
+///
+/// Panics for a rank other than three and four, which the points of experts and recurrences have.
+pub(crate) fn halve_token<B: Backend>(hooks: &mut Hooks<'_, B>, point: &PointInfo, token: usize) {
+    /// Installs the edit at a point of known rank `D`.
+    fn typed<B: Backend, const D: usize>(
+        hooks: &mut Hooks<'_, B>,
+        point: &PointInfo,
+        token: usize,
+    ) {
+        let point = Point::<D>::try_from(point.clone()).expect("catalog point has this rank");
+        hooks.edit(point.token(token), |shown| shown * 0.5);
+    }
+    match point.rank() {
+        3 => typed::<B, 3>(hooks, point, token),
+        4 => typed::<B, 4>(hooks, point, token),
+        rank => panic!("{} has rank {rank}", point.name),
     }
 }
 

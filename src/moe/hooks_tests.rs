@@ -78,11 +78,11 @@ fn sparse<B: Backend>(config: &SparseMoeConfig, seed: u64) -> SparseMoe<B> {
 /// Runs a layer once with nothing registered and once with all captures.
 ///
 /// Every bit of the output must agree. Returns what the captures saw.
-fn capture(
-    moe: &SparseMoe<TestBackend>,
+fn capture<B: Backend>(
+    moe: &SparseMoe<B>,
     unit: Option<&ClampedSwiGlu>,
-    input: &Tensor<TestBackend, 3>,
-    mask: Option<&TokenMask<TestBackend>>,
+    input: &Tensor<B, 3>,
+    mask: Option<&TokenMask<B>>,
     oracle: &SparseLayer,
 ) -> LayerValues {
     let plain = moe.forward_with_unit(input.clone(), unit, None).unwrap();
@@ -542,7 +542,7 @@ fn gradients_are_the_effect_of_edits() {
     let input = states::<Ad>([2, 4, 6]);
     let valid = [vec![false, true, true, true], vec![true, true, true, false]];
     let mask = TokenMask::new(Tensor::from_inner(
-        mask_from_rows(&valid).as_tensor().clone(),
+        mask_from_rows::<TestBackend>(&valid).as_tensor().clone(),
     ));
     let loss = |output: Tensor<Ad, 3>| output.powi_scalar(2).sum();
 
@@ -692,6 +692,54 @@ proptest! {
             let weight = f64::from(weights.at(&[token])[slot]);
             let expected = expert.output(&expected).iter().map(|y| weight * y).collect::<Vec<_>>();
             assert_close("outputs", outputs.at(&place), &expected, TOLERANCE);
+        }
+    }
+}
+
+#[cfg(feature = "cpu")]
+mod cubecl_cpu {
+    //! The points on Burn's CubeCL CPU backend, which shares its kernels and its handling of
+    //! strided views with the GPU backends.
+
+    use burn::backend::Cpu;
+
+    use super::*;
+    use crate::{models::shared::test_support::halve_token, moe::host::wide};
+
+    /// Every point follows its equation, and an edit of any moves the output as on Flex.
+    #[test]
+    #[ignore = "slow: the CubeCL CPU backend compiles every kernel at run time; run with --include-ignored"]
+    fn cubecl_cpu_experts_follow_their_equations() {
+        /// The layer of the test on one backend, with its input.
+        fn layer<B: Backend>() -> (SparseMoe<B>, Tensor<B, 3>) {
+            let mut config = SparseMoeConfig::new(6, 7, 5, 3);
+            config.shared_experts = 2;
+            config.shared_expert_gate = true;
+            (sparse(&config, 21), states([2, 5, 6]))
+        }
+        /// The output after an edit that halves what a point shows at one token.
+        fn halved<B: Backend>(point: &PointInfo) -> Host {
+            let (moe, input) = layer::<B>();
+            let mut hooks = Hooks::new();
+            halve_token(&mut hooks, point, 2);
+            Host::read(run(&moe, None, &input, None, &mut hooks).unwrap())
+        }
+
+        let valid = [
+            vec![false, false, true, true, true],
+            vec![true, true, true, true, false],
+        ];
+        let (moe, input) = layer::<Cpu>();
+        let oracle = SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(3, true));
+        let mask = mask_from_rows(&valid);
+        let values = capture(&moe, None, &input, Some(&mask), &oracle);
+        oracle.assert_matches(&values, &valid, TOLERANCE);
+        for point in moe.activation_points(LAYER) {
+            if !point.is_read_only() {
+                let expected = wide(&halved::<TestBackend>(&point).values);
+                let actual = halved::<Cpu>(&point);
+                assert_close(&point.name, &actual.values, &expected, TOLERANCE);
+            }
         }
     }
 }

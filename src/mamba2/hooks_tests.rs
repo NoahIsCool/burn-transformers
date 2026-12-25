@@ -9,10 +9,12 @@ use proptest::prelude::*;
 
 use super::*;
 use crate::{
-    intervention::{Layer, Point},
+    intervention::Layer,
     models::shared::{
         mixer_host::{Call, Cast, HostMamba2, Row, mamba2, states},
-        test_support::{assert_edit_failures_propagate, floats, mask_from_rows, max_gap},
+        test_support::{
+            assert_edit_failures_propagate, floats, halve_token, mask_from_rows, max_gap,
+        },
     },
     moe::host::Host,
 };
@@ -267,17 +269,6 @@ fn rows_in_different_modes_share_the_points() {
     }
 }
 
-/// Registers an edit that halves everything a point shows at one token.
-fn half_at<B: Backend>(hooks: &mut Hooks<'_, B>, point: &PointInfo, token: usize) {
-    if point.rank() == 3 {
-        let point = Point::<3>::try_from(point.clone()).unwrap();
-        hooks.edit(point.token(token), |x| x * 0.5);
-    } else {
-        let point = Point::<4>::try_from(point.clone()).unwrap();
-        hooks.edit(point.token(token), |x| x * 0.5);
-    }
-}
-
 /// An edit stays in the state, so later calls see it as one call over the whole text does.
 #[test]
 fn an_edit_reaches_later_calls() {
@@ -288,7 +279,7 @@ fn an_edit_reaches_later_calls() {
         let edited = |tokens: core::ops::Range<usize>, state: &Mamba2State<TestBackend>| {
             let mut hooks = Hooks::new();
             if tokens.contains(&3) {
-                half_at(&mut hooks, &point, 3);
+                halve_token(&mut hooks, &point, 3);
             }
             let text = text.clone().slice([0..1, tokens]);
             mix(&mixer, text, state, mode, &mut hooks)
@@ -344,10 +335,10 @@ fn snapshots_follow_edits() {
 
     for point in mixer.activation_points(points()) {
         let mut hooks = Hooks::new();
-        half_at(&mut hooks, &point, 3);
+        halve_token(&mut hooks, &point, 3);
         let (output, snapshots) = run(&mut hooks);
         let mut hooks = Hooks::new();
-        half_at(&mut hooks, &point, 3);
+        halve_token(&mut hooks, &point, 3);
         let (expected, last) = scope(&mixer, &mut hooks, |hooks| {
             mixer.forward_rows_with_hooks(text.clone(), &rows, &state, points(), hooks)
         });

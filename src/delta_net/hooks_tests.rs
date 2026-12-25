@@ -12,7 +12,7 @@ use crate::{
     intervention::Layer,
     models::shared::{
         mixer_host::{Call, Cast, HostDeltaNet, Row, delta_net, states},
-        test_support::{floats, mask_from_rows, max_gap, register_failing_edit},
+        test_support::{floats, halve_token, mask_from_rows, max_gap, register_failing_edit},
     },
     moe::host::Host,
 };
@@ -184,7 +184,7 @@ fn an_edit_reaches_later_calls() {
         let edited = |tokens: core::ops::Range<usize>, state: &mut GatedDeltaNetState<_>| {
             let mut hooks = Hooks::new();
             if tokens.contains(&3) {
-                half_at(&mut hooks, &point, 3);
+                halve_token(&mut hooks, &point, 3);
             }
             let text = text.clone().slice([0..1, tokens]);
             mix(
@@ -203,18 +203,6 @@ fn an_edit_reaches_later_calls() {
         assert!(max_gap(&floats(actual), &floats(expected)) < 2e-6);
         assert!(max_gap(&floats(state.recurrent), &floats(whole.recurrent)) < 1e-6);
         assert!(max_gap(&floats(state.convolution), &floats(whole.convolution)) < 1e-6);
-    }
-}
-
-/// Registers an edit that halves everything a point shows at one token.
-fn half_at<B: Backend>(hooks: &mut Hooks<'_, B>, point: &PointInfo, token: usize) {
-    use crate::intervention::Point;
-    if point.rank() == 3 {
-        let point = Point::<3>::try_from(point.clone()).unwrap();
-        hooks.edit(point.token(token), |x| x * 0.5);
-    } else {
-        let point = Point::<4>::try_from(point.clone()).unwrap();
-        hooks.edit(point.token(token), |x| x * 0.5);
     }
 }
 
@@ -254,10 +242,10 @@ fn snapshots_follow_edits() {
 
     for point in mixer.activation_points(points()) {
         let mut hooks = Hooks::new();
-        half_at(&mut hooks, &point, 3);
+        halve_token(&mut hooks, &point, 3);
         let (output, snapshots, last) = run(&mut hooks);
         let mut hooks = Hooks::new();
-        half_at(&mut hooks, &point, 3);
+        halve_token(&mut hooks, &point, 3);
         let mut state = empty(&mixer, 2);
         let expected = scope(&mixer, &mut hooks, |hooks| {
             let (text, mask, state) = (text.clone(), Some(&mask), &mut state);
