@@ -315,6 +315,7 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
     let key_value_heads = single_nonzero(fields, KEY_VALUE_HEADS, &heads)?;
     let width = single_nonzero(fields, WIDTH, &widths)?;
 
+    fields.assume("mlp_hidden_act");
     let mut config = decoder.config("nemotron_h");
     config.extend(object(json!({
         "layers_block_type": kinds,
@@ -418,10 +419,11 @@ fn mixture_of_experts(
         return Err(fields.unsupported("softmax router scores"));
     }
     let normalized = fields.optional_flag("expert_weights_norm")?;
-    let groups = fields.optional_count("expert_group_count")?.unwrap_or(1);
-    let used_groups = fields
-        .optional_count("expert_group_used_count")?
-        .unwrap_or(1);
+    let scale = expert_scale(fields)?;
+    let groups = fields.optional_count("expert_group_count")?;
+    let groups = fields.or_assume("n_group", groups, 1);
+    let used_groups = fields.optional_count("expert_group_used_count")?;
+    let used_groups = fields.or_assume("topk_group", used_groups, 1);
     config.extend(object(json!({
         "n_routed_experts": experts,
         "num_experts_per_tok": used,
@@ -429,8 +431,8 @@ fn mixture_of_experts(
         "n_shared_experts": fields.optional_count("expert_shared_count")?.unwrap_or(1),
         "moe_shared_expert_intermediate_size": fields.count("expert_shared_feed_forward_length")?,
         "moe_latent_size": fields.optional_count("moe_latent_size")?.filter(|&size| size > 0),
-        "norm_topk_prob": normalized.unwrap_or(false),
-        "routed_scaling_factor": expert_scale(fields)?,
+        "norm_topk_prob": fields.or_assume("norm_topk_prob", normalized, false),
+        "routed_scaling_factor": fields.or_assume("routed_scaling_factor", scale, 1.0),
         "n_group": groups.max(1),
         "topk_group": used_groups.max(1),
     })));

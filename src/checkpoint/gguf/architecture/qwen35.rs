@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Architecture, Configured, Fields, Geometry, Pieces, Rule, Stored, ValueChange, changed,
-    decoder::{Decoder, object, rope_parameters},
+    decoder::{Decoder, ROPE, object, rope_parameters},
     llama::{FEED_FORWARD, VALUE_OUTPUT, attention_bias},
     rule, same, shifted,
 };
@@ -256,6 +256,7 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
     geometry.linear_value_heads = value_heads;
     geometry.linear_value_width = inner / value_heads;
 
+    fields.assume("hidden_act");
     let mut config = decoder.config("qwen3_5_text");
     config.extend(object(json!({
         "intermediate_size": decoder.feed_forward(fields)?,
@@ -284,9 +285,11 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
 fn rotary(fields: &mut Fields<'_>, decoder: &Decoder) -> Result<Map<String, Value>> {
     /// Frequencies for the time, height, and width of an image patch.
     const SECTIONS: &str = "rope.dimension_sections";
+    /// Part of the head width that is rotated.
+    const FRACTION: &str = "rope_parameters.partial_rotary_factor";
     let dimensions = fields.optional_count("rope.dimension_count")?;
-    let dimensions = dimensions.unwrap_or(decoder.head_width);
-    let mut rope = rope_parameters(fields, dimensions, decoder.context)?;
+    let dimensions = fields.or_assume(FRACTION, dimensions, decoder.head_width);
+    let mut rope = rope_parameters(fields, ROPE, dimensions, decoder.context)?;
     let sections = fields.counts(SECTIONS)?;
     let sections = fields.required(SECTIONS, sections)?;
     let [time, height, width, 0] = sections[..] else {

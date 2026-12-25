@@ -18,11 +18,61 @@ use crate::checkpoint::{CheckpointError, Result};
 /// Prefix of the entries that describe the tokenizer.
 const PREFIX: &str = "tokenizer.ggml.";
 
+/// Entry of the default chat template; the others append their names to it.
+const TEMPLATE: &str = "tokenizer.chat_template";
+
 /// Names the type of an entry that is a text.
 const TEXT: &str = "a UTF-8 string";
 
 /// Value of `tokenizer.ggml.model` for vocabularies of `SentencePiece`.
 pub(crate) const SENTENCE_PIECE: &str = "llama";
+
+/// Value of `tokenizer.ggml.model` for tokens that are spelled in bytes.
+pub(crate) const BYTE_LEVEL: &str = "gpt2";
+
+/// Value of `tokenizer.ggml.model` for the vocabulary of Gemma 4.
+pub(crate) const GEMMA_4: &str = "gemma4";
+
+/// Entries `tokenizer.ggml.…` that are read whatever the kind of the vocabulary.
+///
+/// [`reads`] adds those that only some kinds have. Some of them only decide
+/// that the tokenizer cannot be rebuilt. An entry that is missing here is
+/// reported to the user as unused, so [`value`] checks that every entry that is
+/// looked up is known.
+const ENTRIES: [&str; 26] = [
+    "add_bos_token",
+    "add_eos_token",
+    "add_space_prefix",
+    "bos_token_id",
+    "cls_token_id",
+    "dna_auto_tags",
+    "eom_token_id",
+    ENDING,
+    "eot_token_id",
+    "fim_pad_token_id",
+    "fim_rep_token_id",
+    "fim_sep_token_id",
+    "mask_token_id",
+    "metaspace.prepend_scheme",
+    "model",
+    "normalizer.lowercase",
+    "normalizer.nfc",
+    "normalizer.strip_accents",
+    "padding_token_id",
+    "precompiled_charsmap",
+    "remove_extra_whitespaces",
+    "seperator_token_id",
+    "suppress_tokens",
+    "token_type",
+    "tokens",
+    "unknown_token_id",
+];
+
+/// Beginnings of entries that change the characters of a text.
+///
+/// An unknown one would give a text other tokens, so it cannot be left out.
+#[cfg(feature = "tokenizers")]
+const CHANGES: [&str; 2] = ["normalizer.", "metaspace."];
 
 /// Texts that end a generation in every vocabulary (`special_eog_ids`).
 const ENDS: [&str; 24] = [
@@ -133,6 +183,11 @@ impl<'a> Vocabulary<'a> {
             model,
             tokens,
         }))
+    }
+
+    /// Returns the kind of tokenizer.
+    pub(crate) const fn model(&self) -> &'a str {
+        self.model
     }
 
     /// Returns the number of tokens.
@@ -247,11 +302,6 @@ impl<'a> Vocabulary<'a> {
 /// What only the tokenizer needs.
 #[cfg(feature = "tokenizers")]
 impl<'a> Vocabulary<'a> {
-    /// Returns the kind of tokenizer.
-    pub(crate) const fn model(&self) -> &'a str {
-        self.model
-    }
-
     /// Returns the architecture of the model, if the file names one.
     pub(crate) fn architecture(&self) -> Option<&'a str> {
         self.source
@@ -350,22 +400,25 @@ impl<'a> Vocabulary<'a> {
         value(self.source, key).is_some()
     }
 
+    /// Returns an unknown setting that changes the characters of a text.
+    pub(crate) fn unknown_change(&self) -> Option<&'a str> {
+        self.source
+            .metadata()
+            .iter()
+            .filter(|(key, _)| !reads(Some(self.model), key))
+            .filter_map(|(key, _)| key.strip_prefix(PREFIX))
+            .find(|key| CHANGES.iter().any(|prefix| key.starts_with(prefix)))
+    }
+
     /// Reads the names and the texts of all chat templates.
     ///
     /// The file also lists the names (`tokenizer.chat_templates`), which says
     /// nothing that the entries themselves do not.
     pub(crate) fn chat_templates(&self) -> Result<Vec<(&'a str, &'a str)>> {
-        /// Entry of the default template; the others append their names to it.
-        const TEMPLATE: &str = "tokenizer.chat_template";
         let mut templates = Vec::new();
         for (key, value) in self.source.metadata().iter() {
-            let name = match key.strip_prefix(TEMPLATE) {
-                Some("") => "default",
-                Some(rest) => match rest.strip_prefix('.') {
-                    Some(name) => name,
-                    None => continue,
-                },
-                None => continue,
+            let Some(name) = template_name(key) else {
+                continue;
             };
             let template = value.as_str().ok_or_else(|| {
                 self.source.error(GgufError::MetadataType {
@@ -387,6 +440,44 @@ impl<'a> Vocabulary<'a> {
     }
 }
 
+/// Lists the entries about the tokenizer that nothing reads.
+///
+/// `vocabulary` is the token list of `source`, if it has one.
+pub(super) fn unread(source: &GgufModel, vocabulary: Option<&Vocabulary>) -> Vec<String> {
+    let kind = vocabulary.map(Vocabulary::model);
+    source
+        .metadata()
+        .iter()
+        .map(|(key, _)| key)
+        .filter(|key| key.starts_with("tokenizer.") && !reads(kind, key))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether an entry about the tokenizer is read in a vocabulary of a kind.
+///
+/// Without a vocabulary only the entry that says so is read.
+fn reads(kind: Option<&str>, key: &str) -> bool {
+    let Some(kind) = kind else {
+        return key.strip_prefix(PREFIX) == Some("model");
+    };
+    match key.strip_prefix(PREFIX) {
+        Some("pre") => kind == BYTE_LEVEL,
+        Some("merges") => matches!(kind, BYTE_LEVEL | GEMMA_4),
+        Some("scores") => kind == SENTENCE_PIECE,
+        Some(key) => ENTRIES.contains(&key),
+        None => template_name(key).is_some(),
+    }
+}
+
+/// Returns the name of the chat template that an entry holds.
+fn template_name(key: &str) -> Option<&str> {
+    match key.strip_prefix(TEMPLATE)? {
+        "" => Some("default"),
+        rest => rest.strip_prefix('.'),
+    }
+}
+
 /// Returns the complete name of a tokenizer entry.
 fn full(key: &str) -> String {
     format!("{PREFIX}{key}")
@@ -394,6 +485,10 @@ fn full(key: &str) -> String {
 
 /// Looks up a tokenizer entry.
 fn value<'a>(source: &'a GgufModel, key: &str) -> Option<&'a GgufValue> {
+    debug_assert!(
+        ENTRIES.contains(&key) || matches!(key, "pre" | "merges" | "scores"),
+        "`{key}` would be reported as unused"
+    );
     source.metadata().get(&full(key))
 }
 

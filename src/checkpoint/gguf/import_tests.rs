@@ -6,7 +6,10 @@ use serde_json::json;
 use super::*;
 use crate::checkpoint::{
     ArtifactSelection, LoadOptions,
-    gguf::test_support::{GgufBuilder, counting, tiny_decoder, with_tokens},
+    gguf::{
+        architecture::Rule,
+        test_support::{GgufBuilder, counting, tiny_decoder, with_tokens},
+    },
 };
 
 /// Translates a file with the default limits.
@@ -102,6 +105,36 @@ fn absent_token_numbers_become_null() {
     );
 }
 
+/// The record names what the file leaves open, with the values in use.
+#[test]
+fn assumed_settings_have_the_values_of_the_configuration() {
+    let import = import(&tiny_decoder("llama")).unwrap();
+    let configuration = config(&import);
+    let rope = &configuration["rope_parameters"];
+    assert_eq!(
+        json!(import.record().assumed),
+        json!({
+            "hidden_act": configuration["hidden_act"],
+            "rope_parameters.rope_type": rope["rope_type"],
+            "sliding_window": null,
+        })
+    );
+    assert_eq!(configuration["hidden_act"], "silu");
+    assert_eq!(rope["rope_type"], "default");
+
+    // A path can end at an object, and one beside the configuration is unset.
+    let paths = ["rope_parameters", "rope_parameters.mscale", "hidden_act.x"];
+    let found = with_values(paths.map(String::from).into(), &configuration);
+    assert_eq!(
+        json!(found),
+        json!({
+            "rope_parameters": rope,
+            "rope_parameters.mscale": null,
+            "hidden_act.x": null,
+        })
+    );
+}
+
 /// The architecture must be named and known.
 #[test]
 fn unknown_architectures_are_refused() {
@@ -186,6 +219,42 @@ fn global_entries_are_used_reported_or_refused() {
     }
 }
 
+/// Entries about the tokenizer or the parts that nothing reads are reported.
+#[test]
+fn unread_tokenizer_entries_are_reported() {
+    let reported = [
+        "split.unheard_of",
+        "tokenizer.chat_templates",
+        "tokenizer.chat_template_of_another_kind",
+        "tokenizer.ggml.add_sep_token",
+        "tokenizer.ggml.clean_spaces",
+        "tokenizer.ggml.scores",
+        "tokenizer.ggml.token_type_count",
+        "tokenizer.ggml.unheard_of",
+        "tokenizer.huggingface.json",
+        "tokenizer.rwkv.world",
+    ];
+    let mut builder = with_tokens(tiny_decoder("llama"));
+    for key in reported {
+        builder = builder.bool(key, false);
+    }
+    let read = [
+        "tokenizer.chat_template",
+        "tokenizer.chat_template.tool_use",
+        "tokenizer.ggml.add_space_prefix",
+        "tokenizer.ggml.dna_auto_tags",
+        "tokenizer.ggml.normalizer.nfc",
+        "tokenizer.ggml.suppress_tokens",
+    ];
+    for key in read {
+        builder = builder.string(key, "");
+    }
+    let import = import(&builder).unwrap();
+    let mut expected = reported;
+    expected.sort_unstable();
+    assert_eq!(import.record().unused_metadata, expected);
+}
+
 /// A tensor without a rule stays visible under its own name.
 #[test]
 fn unknown_tensors_keep_their_names() {
@@ -220,21 +289,23 @@ fn original_tensors_have_one_source() {
     assert!(reason.contains("as `blk.0.attn_q.weight`"), "{reason}");
 }
 
+/// A gpt-oss model with two experts and the given tensors in F32.
+fn mixture(tensors: &[(&str, &[u64])]) -> GgufBuilder {
+    let mut builder = tiny_decoder("gpt-oss")
+        .u32("gpt-oss.expert_count", 2)
+        .u32("gpt-oss.expert_used_count", 1)
+        .u32("gpt-oss.expert_feed_forward_length", 12)
+        .u32("gpt-oss.attention.sliding_window", 16);
+    for (name, shape) in tensors {
+        let elements = shape.iter().product::<u64>() as usize;
+        builder = builder.tensor_f32(name, shape, &counting(0, elements));
+    }
+    builder
+}
+
 /// The parts of an original tensor must agree and be complete.
 #[test]
 fn incomplete_originals_are_refused() {
-    let mixture = |tensors: &[(&str, &[u64])]| {
-        let mut builder = tiny_decoder("gpt-oss")
-            .u32("gpt-oss.expert_count", 2)
-            .u32("gpt-oss.expert_used_count", 1)
-            .u32("gpt-oss.expert_feed_forward_length", 12)
-            .u32("gpt-oss.attention.sliding_window", 16);
-        for (name, shape) in tensors {
-            let elements = shape.iter().product::<u64>() as usize;
-            builder = builder.tensor_f32(name, shape, &counting(0, elements));
-        }
-        builder
-    };
     let gate = ("blk.0.ffn_gate_exps.weight", &[2, 12, 8][..]);
     let up = "blk.0.ffn_up_exps.weight";
     assert!(import(&mixture(&[gate, (up, &[2, 12, 8])])).is_ok());
@@ -245,6 +316,73 @@ fn incomplete_originals_are_refused() {
     );
     let other = refusal(&mixture(&[gate, (up, &[2, 12, 9])]));
     assert!(other.contains("a [2, 9, 24] tensor, but"), "{other}");
+}
+
+/// The run of `elements` elements from `begin` on, as an original tensor.
+fn run(begin: u64, elements: u64) -> Piece {
+    Piece {
+        name: format!("from {begin}"),
+        shape: vec![elements],
+        change: ValueChange::None,
+        begin,
+        placement: Placement::contiguous(0, elements).unwrap(),
+    }
+}
+
+/// Rules with mistakes, for a tensor of 64 elements in blocks of 32.
+static FAULTY: Architecture = Architecture {
+    name: "faulty",
+    configure: |_| unreachable!("only the rules are used"),
+    rules: &[&[
+        Rule {
+            stored: "incomplete",
+            original: &["from 0"],
+            build: |_| Ok(vec![run(0, 32)]),
+        },
+        Rule {
+            stored: "cut",
+            original: &["from 0", "from 16"],
+            build: |_| Ok(vec![run(0, 16), run(16, 48)]),
+        },
+        Rule {
+            stored: "outside",
+            original: &["from 32"],
+            build: |_| Ok(vec![run(32, 64)]),
+        },
+    ]],
+    draft_rules: &[],
+};
+
+/// What a rule returns is checked, so a mistake in one does not drop, shift,
+/// or cut stored values.
+#[test]
+fn mistakes_in_a_rule_are_noticed() {
+    for (name, expected) in [
+        ("incomplete", "32 of its 64 elements are used"),
+        (
+            "cut",
+            "its part for `from 0` does not consist of whole q8_0 blocks",
+        ),
+        (
+            "outside",
+            "its part for `from 32` does not consist of whole q8_0 blocks",
+        ),
+    ] {
+        let blocks = vec![0; 2 * 34];
+        let builder = GgufBuilder::new().tensor(name, &[2, 32], GgufTensorType::Q8_0, blocks);
+        let (_folder, model) = builder.open();
+        let mut assembly = Assembly {
+            model: &model,
+            architecture: &FAULTY,
+            geometry: Geometry::default(),
+            max_tensors: 2,
+            stored: Vec::new(),
+            recipes: BTreeMap::new(),
+            storage: BTreeMap::new(),
+        };
+        let reason = assembly.add(0, model.tensor(name).unwrap()).unwrap_err();
+        assert!(reason.to_string().contains(expected), "{reason}");
+    }
 }
 
 /// Tensors that are empty, of an unknown type, or cut inside a block are refused.
@@ -280,6 +418,15 @@ fn plain_dtypes_are_kept() {
     let shifted = tiny_decoder("gemma2").without("output_norm.weight");
     let shifted = half(shifted, "output_norm.weight", &[8]);
     assert_eq!(dtype(&shifted, name), TensorDType::F32);
+
+    // F32 also holds the values of both parts of a joint tensor.
+    let (gate, up) = ("blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight");
+    let joint = "model.layers.0.mlp.experts.gate_up_proj";
+    let shape = [2, 12, 8];
+    let first = half(mixture(&[]), gate, &shape);
+    let mixed = first.clone().tensor_f32(up, &shape, &counting(0, 192));
+    assert_eq!(dtype(&mixed, joint), TensorDType::F32);
+    assert_eq!(dtype(&half(first, up, &shape), joint), TensorDType::F16);
 }
 
 /// The dtype of most weights decides, unless they are stored in blocks.
@@ -327,6 +474,31 @@ fn the_number_of_original_tensors_is_bounded() {
     );
 }
 
+/// Experts are counted before they are listed, whatever the caller allows.
+#[test]
+fn the_number_of_experts_is_bounded_before_they_are_listed() {
+    let builder = tiny_decoder("qwen3moe")
+        .u32("qwen3moe.expert_count", 262_145)
+        .u32("qwen3moe.expert_used_count", 2);
+    let (_folder, model) = builder.open();
+    let limits = ArtifactLimits {
+        max_tensors: usize::MAX,
+        ..ArtifactLimits::default()
+    };
+    let error = GgufImport::new(&model, &limits).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CheckpointError::LimitExceeded {
+                actual: 262_145,
+                limit: 262_144,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
 /// The inventory lists tensors in file order without gaps.
 #[test]
 fn the_inventory_describes_a_checkpoint() {
@@ -365,6 +537,12 @@ fn the_inventory_describes_a_checkpoint() {
     }
     assert_eq!((shard.data_bytes, manifest.tensor_bytes), (end, end));
     assert_eq!(manifest.indexed_tensor_bytes, end);
+    // A decoded tensor has no place in the file.
+    for tensor in shard.tensors.values() {
+        let reason = shard.tensor_file_offset(tensor).unwrap_err().to_string();
+        assert!(reason.contains("GGUF"), "{reason}");
+        assert!(reason.contains(&tensor.name), "{reason}");
+    }
 }
 
 proptest! {

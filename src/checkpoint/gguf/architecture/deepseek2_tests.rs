@@ -1,10 +1,11 @@
 //! Tests of latent attention, router functions, and `YaRN` magnitudes.
 
 use super::{
-    super::tests::{configured, refusal, trace},
+    super::tests::{assumed, configured, refusal, trace},
     *,
 };
 use crate::checkpoint::gguf::{
+    GgufTensorType,
     architecture::Geometry,
     test_support::{GgufBuilder, tiny_decoder},
 };
@@ -123,6 +124,64 @@ fn router_settings_are_translated() {
     );
 }
 
+/// Files of GLM-4.7-Flash without a router function have sigmoid scores.
+///
+/// llama.cpp recognizes them by 47 blocks, or 48 with the draft block, and
+/// their vocabulary.
+#[test]
+fn old_files_of_glm_have_sigmoid_routers() {
+    let scoring = |blocks: u32, tokens: u64| {
+        let builder = biased(tiny())
+            .without("deepseek2.block_count")
+            .u32("deepseek2.block_count", blocks)
+            .without("token_embd.weight");
+        let zeros = vec![0; tokens as usize * 8 * 2];
+        let embedding = builder.tensor(
+            "token_embd.weight",
+            &[tokens, 8],
+            GgufTensorType::F16,
+            zeros,
+        );
+        configured(&embedding).map(|model| model.config["scoring_func"].clone())
+    };
+    for blocks in [47, 48] {
+        assert_eq!(scoring(blocks, 154_880).unwrap(), "sigmoid");
+    }
+    for (blocks, tokens) in [(46, 154_880), (49, 154_880), (47, 154_881)] {
+        // These have softmax scores, for which the bias has no meaning.
+        assert!(scoring(blocks, tokens).is_err());
+    }
+}
+
+/// Entries of the experts that are absent or not in the format are named.
+#[test]
+fn router_settings_without_an_entry_are_assumed() {
+    let open = [
+        "hidden_act",
+        "n_group",
+        "rope_parameters.rope_type",
+        "routed_scaling_factor",
+        "scoring_func",
+        "topk_group",
+    ];
+    assert_eq!(assumed(&tiny()), open);
+    let stated = |groups, used| {
+        tiny()
+            .u32("deepseek2.expert_group_count", groups)
+            .u32("deepseek2.expert_group_used_count", used)
+            .u32("deepseek2.expert_gating_func", 1)
+            .f32("deepseek2.expert_weights_scale", 1.0)
+    };
+    let always = ["hidden_act", "rope_parameters.rope_type"];
+    assert_eq!(assumed(&stated(1, 1)), always);
+    // With several groups the method decides whether they matter.
+    let grouped = stated(4, 2);
+    assert_eq!(assumed(&grouped), [&always[..], &["topk_method"]].concat());
+    let config = configured(&grouped).unwrap().config;
+    assert_eq!(config["n_group"], 4);
+    assert_eq!(config["topk_group"], 2);
+}
+
 /// Both magnitude settings come from the one entry that the file has.
 #[test]
 fn the_magnitude_belongs_to_yarn() {
@@ -133,6 +192,9 @@ fn the_magnitude_belongs_to_yarn() {
     assert_eq!(rope["rope_type"], "yarn");
     assert_eq!(rope["mscale"], 0.707);
     assert_eq!(rope["mscale_all_dim"], 0.707);
+    let open = assumed(&yarn(Some(0.0707)));
+    assert!(open.contains(&"rope_parameters.mscale".into()));
+    assert!(!open.contains(&"rope_parameters.mscale_all_dim".into()));
     let missing = refusal(&yarn(None));
     assert!(
         missing.contains("yarn_log_multiplier` is missing"),

@@ -3,7 +3,7 @@
 use proptest::prelude::*;
 
 use super::{
-    super::tests::{Origin, configured, refusal, trace},
+    super::tests::{Origin, assumed, configured, refusal, trace},
     *,
 };
 use crate::checkpoint::gguf::test_support::{GgufBuilder, tiny_decoder};
@@ -206,6 +206,40 @@ fn the_configuration_describes_the_delta_nets() {
             "partial_rotary_factor": 0.5,
         })
     );
+}
+
+/// Without an entry every fourth layer has attention, as in llama.cpp, and the
+/// draft block after them is not part of that order.
+#[test]
+fn every_fourth_layer_has_attention_by_default() {
+    let model = |blocks| {
+        tiny()
+            .without("qwen35.block_count")
+            .u32("qwen35.block_count", blocks)
+    };
+    let kinds = |attention: &[usize], layers| {
+        let mut kinds = vec!["linear_attention"; layers];
+        for &layer in attention {
+            kinds[layer - 1] = "full_attention";
+        }
+        json!(kinds)
+    };
+    let config = configured(&model(9)).unwrap().config;
+    assert_eq!(config["full_attention_interval"], 4);
+    assert_eq!(config["layer_types"], kinds(&[4, 8], 9));
+    let drafted = model(5).u32("qwen35.nextn_predict_layers", 1);
+    let config = configured(&drafted).unwrap().config;
+    assert_eq!(config["layer_types"], kinds(&[4], 4));
+}
+
+/// The activation and the scaling of RoPE are not in the file. The kinds of the
+/// layers are not assumptions, because each kind has tensors of its own.
+#[test]
+fn qwen35_names_what_its_file_leaves_open() {
+    let open = ["hidden_act", "rope_parameters.rope_type"];
+    assert_eq!(assumed(&tiny()), open);
+    let whole = assumed(&tiny().without("qwen35.rope.dimension_count"));
+    assert!(whole.contains(&"rope_parameters.partial_rotary_factor".into()));
 }
 
 /// Attention layers follow an interval or a list, and never a draft block.

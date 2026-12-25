@@ -3,6 +3,10 @@
 //! Every read marks its key. [`Fields::finish`] then refuses the model if an
 //! entry of the architecture was never read, because such an entry describes a
 //! feature that the import would otherwise drop.
+//!
+//! The opposite also occurs: the family has a setting that the file does not
+//! state. If the tensors do not reveal it either, the rules name it with
+//! [`Fields::assume`], and the report of the import lists it.
 
 use std::collections::BTreeSet;
 
@@ -22,6 +26,15 @@ const MAX_COUNT: u64 = i32::MAX as u64;
 /// `tensor_data_layout` about the converter's source.
 const WITHOUT_EFFECT: [&str; 2] = ["rope.scaling.finetuned", "tensor_data_layout"];
 
+/// What the rules of an architecture noticed besides the configuration.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::checkpoint::gguf) struct Remarks {
+    /// Full names of present entries that have no effect.
+    pub(in crate::checkpoint::gguf) unused: Vec<String>,
+    /// Settings of the configuration that the file leaves open.
+    pub(in crate::checkpoint::gguf) assumed: BTreeSet<String>,
+}
+
 /// Reads metadata entries `<architecture>.<key>` and facts about tensors.
 pub(in crate::checkpoint::gguf) struct Fields<'a> {
     /// Model whose headers are read.
@@ -30,26 +43,23 @@ pub(in crate::checkpoint::gguf) struct Fields<'a> {
     architecture: &'a str,
     /// Keys read so far, without the prefix.
     read: BTreeSet<String>,
-    /// Full names of present entries that have no effect.
-    unused: Vec<String>,
+    /// Entries without effect and settings that the file leaves open.
+    remarks: Remarks,
 }
 
 impl<'a> Fields<'a> {
     /// Starts reading the entries of `architecture`.
-    pub(in crate::checkpoint::gguf) const fn new(
-        model: &'a GgufModel,
-        architecture: &'a str,
-    ) -> Self {
+    pub(in crate::checkpoint::gguf) fn new(model: &'a GgufModel, architecture: &'a str) -> Self {
         Self {
             model,
             architecture,
             read: BTreeSet::new(),
-            unused: Vec::new(),
+            remarks: Remarks::default(),
         }
     }
 
-    /// Refuses unread entries and returns the names of those without effect.
-    pub(in crate::checkpoint::gguf) fn finish(mut self) -> Result<Vec<String>> {
+    /// Refuses unread entries and returns what else the rules noticed.
+    pub(in crate::checkpoint::gguf) fn finish(mut self) -> Result<Remarks> {
         for key in WITHOUT_EFFECT {
             self.without_effect(key);
         }
@@ -65,7 +75,7 @@ impl<'a> Fields<'a> {
             .map(|(key, _)| format!("`{key}`"))
             .collect();
         if unread.is_empty() {
-            return Ok(self.unused);
+            return Ok(self.remarks);
         }
         Err(self.unsupported(format!(
             "this crate's model has no counterpart for the metadata {}",
@@ -125,8 +135,35 @@ impl<'a> Fields<'a> {
     /// Marks an entry as read that does not change what the model computes.
     pub(super) fn without_effect(&mut self, key: &str) {
         if self.value(key).is_some() {
-            self.unused.push(self.full(key));
+            self.remarks.unused.push(self.full(key));
         }
+    }
+
+    /// Records that the file does not tell a setting of the original model.
+    ///
+    /// `setting` is its path in `config.json`, with dots between the names. The
+    /// configuration gives it the value with which llama.cpp runs the model.
+    /// The report names both, because the original may have another value.
+    pub(super) fn assume(&mut self, setting: impl Into<String>) {
+        self.remarks.assumed.insert(setting.into());
+    }
+
+    /// Returns the value that the file states, or else assumes `default`.
+    pub(super) fn or_assume<T>(
+        &mut self,
+        setting: impl Into<String>,
+        stated: Option<T>,
+        default: T,
+    ) -> T {
+        stated.unwrap_or_else(|| {
+            self.assume(setting);
+            default
+        })
+    }
+
+    /// Withdraws the assumption about a setting that something else decides.
+    pub(super) fn settle(&mut self, setting: &str) {
+        self.remarks.assumed.remove(setting);
     }
 
     /// Reads a count that may be absent.

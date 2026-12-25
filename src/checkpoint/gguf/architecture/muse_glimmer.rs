@@ -5,12 +5,15 @@
 //! them by `qk_scale_factor`. The converter instead writes norm weights: that
 //! factor for every query channel and ones for the keys. The import checks
 //! that all of them have this form and takes the factor from them.
+//!
+//! The converter drops the activation, the epsilon of the norms after the
+//! sublayers, and a list of rotary bases per layer.
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     Architecture, Configured, Fields, Rule, configuration,
-    decoder::{Decoder, layer_types, object, rope_parameters, sliding_layers},
+    decoder::{Decoder, ROPE, layer_types, object, rope_parameters, sliding_layers},
     fields::shortest_decimal,
     gemma,
     llama::{ENDS, FEED_FORWARD, ROTARY_QUERY_KEY, VALUE_OUTPUT, attention_bias},
@@ -49,14 +52,16 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
     let decoder = Decoder::read(fields)?;
     decoder.equal_value_width(fields)?;
     let key_value_heads = decoder.key_value_heads(fields)?;
-    let rope = rope_parameters(fields, decoder.head_width, decoder.context)?;
+    let rope = rope_parameters(fields, ROPE, decoder.head_width, decoder.context)?;
     if rope.get("rope_type") != Some(&json!("default")) {
         return Err(fields.unsupported("scaling of the rotary embedding"));
     }
-    let theta = match fields.optional_number("rope.freq_base_swa")? {
-        Some(theta) => json!(theta),
-        None => rope.get("rope_theta").cloned().unwrap_or_default(),
-    };
+    let theta = fields.optional_number("rope.freq_base_swa")?;
+    let shared = rope.get("rope_theta").cloned().unwrap_or_default();
+    let theta = fields.or_assume("layer_rope_theta", theta.map(Value::from), shared);
+    for setting in ["hidden_activation", "post_norm_eps"] {
+        fields.assume(setting);
+    }
     let sliding = sliding_layers(fields, decoder.blocks(), 4)?;
     let thetas: Vec<_> = sliding
         .iter()

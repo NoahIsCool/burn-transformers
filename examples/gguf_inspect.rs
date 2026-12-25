@@ -9,12 +9,16 @@
 //! Each metadata line shows the entry's key, type, and value (arrays of more than
 //! 256 elements are cut), and each tensor line its name, row-major shape, storage
 //! type, byte length, and, for a split model, its part.
+//!
+//! The last section says whether this crate can load the model, and which
+//! settings of the original configuration it assumes because the file does not
+//! tell them.
 
 use std::{collections::BTreeMap, env, error::Error, process::ExitCode};
 
 use transformers::checkpoint::{
     ArtifactLimits,
-    gguf::{GgufModel, GgufValue},
+    gguf::{GgufImport, GgufModel, GgufValue},
 };
 
 /// Longest array that is printed in full, such as one entry per layer.
@@ -33,10 +37,12 @@ fn main() -> Result<ExitCode> {
         eprintln!("usage: gguf_inspect MODEL.gguf");
         return Ok(ExitCode::from(2));
     };
-    let model = GgufModel::open(&path, &ArtifactLimits::default())?;
+    let limits = ArtifactLimits::default();
+    let model = GgufModel::open(&path, &limits)?;
     print_files(&model);
     print_metadata(&model);
     print_tensors(&model);
+    print_import(&model, &limits);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -119,5 +125,18 @@ fn print_tensors(model: &GgufModel) {
     println!("\n# Storage types");
     for (name, (tensors, scalars, bytes)) in totals {
         println!("{name}\t{tensors} tensors\t{scalars} scalars\t{bytes} bytes");
+    }
+}
+
+/// Prints what an import assumes, or why the model cannot be imported.
+fn print_import(model: &GgufModel, limits: &ArtifactLimits) {
+    println!("\n# Import");
+    match GgufImport::new(model, limits) {
+        Ok(import) => {
+            for (setting, value) in &import.record().assumed {
+                println!("assumed\t{setting}\t{value}");
+            }
+        }
+        Err(error) => println!("not possible: {error}"),
     }
 }

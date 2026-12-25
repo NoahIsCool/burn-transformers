@@ -19,6 +19,7 @@
 
 use std::{
     borrow::Cow,
+    collections::HashSet,
     path::{Path, PathBuf},
 };
 
@@ -43,7 +44,9 @@ use super::{
 };
 use crate::{
     Error, Result,
-    checkpoint::gguf::{GgufError, GgufModel, SENTENCE_PIECE, TokenKind, Vocabulary},
+    checkpoint::gguf::{
+        BYTE_LEVEL, GEMMA_4, GgufError, GgufModel, SENTENCE_PIECE, TokenKind, Vocabulary,
+    },
 };
 
 mod pieces; // The merges of `SentencePiece` vocabularies.
@@ -51,14 +54,17 @@ mod splitting; // How byte-level vocabularies split a text into words.
 
 use splitting::Splitting;
 
-/// Value of `tokenizer.ggml.model` for tokens that are spelled in bytes.
-const BYTE_LEVEL: &str = "gpt2";
-
-/// Value of `tokenizer.ggml.model` for the vocabulary of Gemma 4.
-const GEMMA_4: &str = "gemma4";
-
 /// Setting that joins accents to their letters before anything else.
 const COMPOSES: &str = "normalizer.nfc";
+
+/// Setting that says how a space gets in front of a text.
+const SCHEME: &str = "metaspace.prepend_scheme";
+
+/// Setting that puts a space in front of a text or not.
+const PREFIXED: &str = "add_space_prefix";
+
+/// Table by which T5's kind of tokenizer replaces characters.
+const REPLACEMENTS: &str = "precompiled_charsmap";
 
 /// Stands for a space in vocabularies that are spelled in characters.
 const SPACE: char = '\u{2581}';
@@ -188,22 +194,24 @@ impl<'a> Tokens<'a> {
     /// lists the symbols of the line break and the tab as added tokens, and
     /// decoding turns them into the characters that they stand for. A
     /// vocabulary needs the symbols of all bytes. If one of them is missing and
-    /// its character is an added token, this token is the symbol.
+    /// its character is an added token, the first such token is the symbol.
     fn restore_symbols(&mut self) {
-        let decoded: Vec<(u32, String)> = self
+        let single = |text: &str| {
+            let mut characters = text.chars();
+            characters.next().filter(|_| characters.next().is_none())
+        };
+        let mut listed: HashSet<char> = self
             .iter()
-            .filter(|(_, _, kind)| matches!(kind, TokenKind::Control | TokenKind::UserDefined))
-            .filter_map(|(id, text, _)| match text.as_bytes() {
-                &[byte] => Some((id, symbol(byte)?.into())),
-                _ => None,
-            })
+            .filter_map(|(_, text, _)| single(text))
             .collect();
-        for (id, symbol) in decoded {
-            if self.iter().any(|(_, text, _)| text == symbol) {
-                continue;
-            }
-            if let Some(Some((text, _))) = self.entries.get_mut(id as usize) {
-                *text = symbol.into();
+        for (text, kind) in self.entries.iter_mut().flatten() {
+            let added = matches!(kind, TokenKind::Control | TokenKind::UserDefined);
+            if added
+                && let &[byte] = text.as_bytes()
+                && let Some(symbol) = symbol(byte)
+                && listed.insert(symbol)
+            {
+                *text = String::from(symbol).into();
             }
         }
     }
@@ -274,10 +282,18 @@ struct Builder<'a> {
 impl Builder<'_> {
     /// Builds the complete pipeline.
     fn build(&self) -> Result<Tokenizer> {
+        let unsupported =
+            |key: &str| self.refuse(format!("`tokenizer.ggml.{key}` is not supported"));
         for key in UNKNOWN_CHANGES {
             if self.vocabulary.flag(key)? == Some(true) {
-                return Err(self.refuse(format!("`tokenizer.ggml.{key}` is not supported")));
+                return Err(unsupported(key));
             }
+        }
+        if let Some(key) = self.vocabulary.unknown_change() {
+            return Err(unsupported(key));
+        }
+        if self.vocabulary.has(REPLACEMENTS) {
+            return Err(unsupported(REPLACEMENTS));
         }
         let (mut tokenizer, begins) = match self.vocabulary.model() {
             BYTE_LEVEL => self.byte_level()?,
@@ -305,6 +321,10 @@ impl Builder<'_> {
     ///
     /// Also returns whether a text begins with the BOS token by default.
     fn byte_level(&self) -> Result<(Tokenizer, bool)> {
+        let scheme = self.vocabulary.text(SCHEME)?.unwrap_or("never");
+        if self.vocabulary.flag(PREFIXED)? == Some(true) || scheme != "never" {
+            return Err(self.refuse("a space in front of a text is not supported for byte tokens"));
+        }
         let Some(name) = self.vocabulary.text("pre")? else {
             return Err(self.refuse("the file does not name its rules for splitting a text"));
         };
@@ -338,10 +358,7 @@ impl Builder<'_> {
     /// scheme and do not double a space. Files that were converted before the
     /// scheme was recorded count as older, as they do in llama.cpp.
     fn character_level(&self) -> Result<Tokenizer> {
-        /// How a space gets in front of the text.
-        const SCHEME: &str = "metaspace.prepend_scheme";
-        let composes = self.vocabulary.flag(COMPOSES)? == Some(true);
-        if composes || self.vocabulary.has("precompiled_charsmap") {
+        if self.vocabulary.flag(COMPOSES)? == Some(true) {
             return Err(self.refuse("normalizing a text is only supported for byte tokens"));
         }
         let scheme = match self.vocabulary.text(SCHEME)? {
@@ -356,7 +373,7 @@ impl Builder<'_> {
         };
         let scored = self.vocabulary.model() == SENTENCE_PIECE;
         let prefixed = scheme != Some(PrependScheme::Never)
-            && (self.vocabulary.flag("add_space_prefix")?).unwrap_or(scored || scheme.is_some());
+            && (self.vocabulary.flag(PREFIXED)?).unwrap_or(scored || scheme.is_some());
 
         let numbers = self.numbers()?;
         let merges = if scored {

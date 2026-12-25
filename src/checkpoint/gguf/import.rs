@@ -21,7 +21,7 @@
 //! which holds the values of every block type exactly.
 
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     fmt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -34,7 +34,7 @@ use super::{
     architecture::{Architecture, Configured, Fields, Geometry, Piece, Stored, ValueChange},
     model::FileIdentity,
     placement::Placement,
-    vocabulary::Vocabulary,
+    vocabulary::{Vocabulary, unread},
 };
 use crate::checkpoint::{
     ArtifactLimits, ArtifactSource, CheckpointError, CheckpointManifest, GgufRecord,
@@ -43,6 +43,16 @@ use crate::checkpoint::{
 
 /// Version of ggml's block layouts (`GGML_QNT_VERSION`).
 const BLOCK_LAYOUT_VERSION: u64 = 2;
+
+/// Largest number of original tensors of an import, whatever the caller allows.
+///
+/// A mixture stores one tensor for all experts of a block, and an expert may
+/// take a few bytes of it. The original has tensors of its own for every
+/// expert, and their names, shapes, and origins take about 1 kB each. Without
+/// this bound a file of 100 MB could make the import use 10 GB. For
+/// comparison, Kimi K2 has 384 experts of three matrices in each of 60 blocks,
+/// which are 69,120 tensors.
+const MAX_ORIGINAL_TENSORS: usize = 1 << 18;
 
 /// Beginnings of entries that change what a model computes, whatever its
 /// architecture, and what they describe.
@@ -56,14 +66,21 @@ const GLOBAL_FEATURES: [(&str, &str); 4] = [
     ("lilicorr.", "a corrector for drafted tokens"),
 ];
 
-/// Beginnings of the global entries that are read for the file, model, or tokenizer.
-const GLOBAL_USED: [&str; 5] = [
+/// Entries outside the architecture's own that are read for the file and the model.
+const GLOBAL_USED: [&str; 7] = [
     "general.alignment",
     "general.architecture",
-    "general.sampling.",
-    "split.",
-    "tokenizer.",
+    "general.quantization_version",
+    "general.type",
+    "split.count",
+    "split.no",
+    "split.tensors.count",
 ];
+
+/// Beginnings of the entries that are reported elsewhere if nothing reads them:
+/// the defaults for sampling with those defaults, and the tokenizer's by
+/// [`unread`].
+const REPORTED_ELSEWHERE: [&str; 2] = ["general.sampling.", "tokenizer."];
 
 /// A GGUF model in the form of the checkpoint that it was converted from.
 ///
@@ -158,15 +175,21 @@ impl GgufImport {
             mut config,
             geometry,
         } = (architecture.configure)(&mut fields)?;
-        unused.extend(fields.finish()?);
+        let remarks = fields.finish()?;
+        unused.extend(remarks.unused);
+        let max_tensors = limits.max_tensors.min(MAX_ORIGINAL_TENSORS);
+        check_count(geometry.experts, max_tensors)?;
+        let vocabulary = Vocabulary::read(model)?;
+        unused.extend(unread(model, vocabulary.as_ref()));
         unused.sort();
-        add_token_ids(model, &mut config)?;
+        add_token_ids(vocabulary, &mut config)?;
+        let config = Value::Object(config);
 
         let mut assembly = Assembly {
             model,
             architecture,
             geometry,
-            max_tensors: limits.max_tensors,
+            max_tensors,
             stored: Vec::new(),
             recipes: BTreeMap::new(),
             storage: BTreeMap::new(),
@@ -194,7 +217,7 @@ impl GgufImport {
                 .iter()
                 .map(|file| file.identity.clone())
                 .collect(),
-            config: Value::Object(config).to_string(),
+            config: config.to_string(),
             record: GgufRecord {
                 files: model
                     .files()
@@ -205,6 +228,7 @@ impl GgufImport {
                 architecture: architecture.name.into(),
                 storage,
                 weight_dtype: assembly.weight_dtype(),
+                assumed: with_values(remarks.assumed, &config),
                 unused_metadata: unused,
             },
             stored: assembly.stored,
@@ -274,6 +298,7 @@ impl GgufImport {
                 architecture: String::new(),
                 storage: Vec::new(),
                 weight_dtype: recipe.dtype,
+                assumed: BTreeMap::new(),
                 unused_metadata: Vec::new(),
             },
             stored: vec!["stored".to_owned()],
@@ -286,6 +311,36 @@ impl GgufImport {
             )]),
         }
     }
+}
+
+/// Looks up the settings at the given paths of a configuration.
+///
+/// A path is a list of names joined by dots. A setting that the configuration
+/// does not have is `null`, which is how a `config.json` spells an unset one.
+fn with_values(paths: BTreeSet<String>, config: &Value) -> BTreeMap<String, Value> {
+    let value = |path: &str| {
+        let mut names = path.split('.');
+        names.try_fold(config, |object, name| object.get(name))
+    };
+    paths
+        .into_iter()
+        .map(|path| {
+            let value = value(&path).cloned().unwrap_or_default();
+            (path, value)
+        })
+        .collect()
+}
+
+/// Refuses a number of original tensors that is too large.
+fn check_count(tensors: u64, limit: usize) -> Result<()> {
+    if tensors > limit as u64 {
+        return Err(CheckpointError::LimitExceeded {
+            kind: "original tensor",
+            actual: tensors,
+            limit: limit as u64,
+        });
+    }
+    Ok(())
 }
 
 /// Finds the rules for the model's architecture.
@@ -350,9 +405,10 @@ fn check_global_entries(model: &GgufModel, architecture: &Architecture) -> Resul
             }
         }
         let used = key.starts_with(&own)
-            || key == KIND
-            || key == LAYOUT
-            || GLOBAL_USED.iter().any(|prefix| key.starts_with(prefix));
+            || GLOBAL_USED.contains(&key)
+            || REPORTED_ELSEWHERE
+                .iter()
+                .any(|prefix| key.starts_with(prefix));
         if !used {
             unused.push(key.to_owned());
         }
@@ -364,8 +420,7 @@ fn check_global_entries(model: &GgufModel, architecture: &Architecture) -> Resul
 ///
 /// Families fill in the numbers of their published models for absent entries,
 /// so a token that the file does not name is written as `null`.
-fn add_token_ids(model: &GgufModel, config: &mut Map<String, Value>) -> Result<()> {
-    let vocabulary = Vocabulary::read(model)?;
+fn add_token_ids(vocabulary: Option<Vocabulary>, config: &mut Map<String, Value>) -> Result<()> {
     let (mut beginning, mut ends, mut padding) = (None, Vec::new(), None);
     if let Some(vocabulary) = vocabulary {
         let rows = config.get("vocab_size").and_then(Value::as_u64);
@@ -514,12 +569,8 @@ impl Assembly<'_> {
             tensor_type: kind,
             placement: piece.placement,
         };
-        if self.recipes.len() >= self.max_tensors && !self.recipes.contains_key(&piece.name) {
-            return Err(CheckpointError::LimitExceeded {
-                kind: "original tensor",
-                actual: self.recipes.len() as u64 + 1,
-                limit: self.max_tensors as u64,
-            });
+        if !self.recipes.contains_key(&piece.name) {
+            check_count(self.recipes.len() as u64 + 1, self.max_tensors)?;
         }
         let conflict = match self.recipes.entry(piece.name) {
             Entry::Vacant(entry) => {

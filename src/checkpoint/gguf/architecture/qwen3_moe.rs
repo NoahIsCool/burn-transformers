@@ -5,7 +5,8 @@ use serde_json::json;
 use super::{
     Architecture, Configured, Fields, Rule,
     decoder::{
-        Decoder, Gating, expert_scale, experts as expert_count, gating, object, rope_parameters,
+        Decoder, Gating, ROPE, expert_scale, experts as expert_count, gating, object,
+        rope_parameters,
     },
     expert_pairs, experts,
     llama::{ENDS, NORMS, PLAIN_QUERY_KEY, QUERY_KEY_NORMS, VALUE_OUTPUT, attention_bias},
@@ -65,8 +66,9 @@ pub(super) const EXPERTS: &[Rule] = &[
 
 /// Translates the metadata.
 ///
-/// llama.cpp always normalizes the weights of the selected experts here, so
-/// the converter does not store that setting.
+/// llama.cpp always normalizes the weights of the selected experts here, uses
+/// `SiLU`, and has no sliding window, so the converter does not store these
+/// settings.
 fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
     let decoder = Decoder::read(fields)?;
     decoder.equal_value_width(fields)?;
@@ -81,11 +83,14 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
     if gating(fields)? == Some(Gating::Sigmoid) {
         return Err(fields.unsupported("sigmoid router scores"));
     }
-    let scale = expert_scale(fields)?;
-    if scale != 1.0 {
+    if let Some(scale) = expert_scale(fields)?.filter(|&scale| scale != 1.0) {
         return Err(fields.unsupported(format!("expert weights scaled by {scale}")));
     }
-    let rope = rope_parameters(fields, decoder.head_width, decoder.context)?;
+    let rope = rope_parameters(fields, ROPE, decoder.head_width, decoder.context)?;
+    let normalized = fields.optional_flag("expert_weights_norm")?;
+    for setting in ["hidden_act", "use_sliding_window"] {
+        fields.assume(setting);
+    }
     let mut config = decoder.config("qwen3_moe");
     config.extend(object(json!({
         "intermediate_size": feed_forward,
@@ -102,7 +107,7 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         "moe_intermediate_size": expert_width,
         "num_experts": experts,
         "num_experts_per_tok": used,
-        "norm_topk_prob": fields.optional_flag("expert_weights_norm")?.unwrap_or(true),
+        "norm_topk_prob": fields.or_assume("norm_topk_prob", normalized, true),
     })));
     let mut geometry = decoder.geometry(key_value_heads);
     geometry.experts = experts;

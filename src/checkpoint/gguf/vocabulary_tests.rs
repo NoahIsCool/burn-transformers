@@ -73,6 +73,50 @@ fn a_vocabulary_needs_a_model_and_tokens() {
     );
 }
 
+/// What is read depends on the kind of the vocabulary; the rest is listed.
+#[test]
+fn unread_entries_depend_on_the_kind() {
+    let conditional = ["tokenizer.ggml.merges", "tokenizer.ggml.pre"];
+    let scores = "tokenizer.ggml.scores";
+    let unread = |model: &str| {
+        let mut builder = listed(model, &["a"])
+            .string("tokenizer.chat_template", "D")
+            .u32("tokenizer.ggml.eos_token_id", 0)
+            .bool("tokenizer.ggml.clean_spaces", true)
+            .bool(scores, true);
+        for key in conditional {
+            builder = builder.bool(key, true);
+        }
+        let (_folder, model) = builder.open();
+        let vocabulary = Vocabulary::read(&model).unwrap();
+        super::unread(&model, vocabulary.as_ref())
+    };
+    let clean = "tokenizer.ggml.clean_spaces";
+    let [merges, pre] = conditional;
+    let sorted = |mut keys: Vec<String>| {
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(sorted(unread("gpt2")), [clean, scores]);
+    assert_eq!(sorted(unread("llama")), [clean, merges, pre]);
+    assert_eq!(sorted(unread("gemma4")), [clean, pre, scores]);
+    assert_eq!(sorted(unread("bert")), [clean, merges, pre, scores]);
+    // Without a vocabulary there is no tokenizer.
+    assert_eq!(
+        sorted(unread("no_vocab")),
+        [
+            "tokenizer.chat_template",
+            clean,
+            "tokenizer.ggml.eos_token_id",
+            merges,
+            pre,
+            scores,
+            "tokenizer.ggml.tokens",
+        ]
+    );
+    assert!(ENTRIES.is_sorted());
+}
+
 /// A role names an existing token, or none.
 #[test]
 fn roles_name_existing_tokens() {

@@ -178,7 +178,10 @@ fn unread_entries_are_refused() {
     read(&mut fields);
     assert_eq!(
         fields.finish().unwrap(),
-        ["x.remark", "x.rope.scaling.finetuned"]
+        Remarks {
+            unused: vec!["x.remark".into(), "x.rope.scaling.finetuned".into()],
+            assumed: BTreeSet::new(),
+        }
     );
 
     let (_folder, model) = builder.u32("x.new_feature", 1).open();
@@ -188,6 +191,28 @@ fn unread_entries_are_refused() {
     assert!(
         refusal.contains("no counterpart for the metadata `x.new_feature`"),
         "{refusal}"
+    );
+}
+
+/// A setting is an assumption if the file does not state it and nothing else
+/// decides it.
+#[test]
+fn settings_without_a_value_are_assumed() {
+    let (_folder, model) = GgufBuilder::new().u32("x.stated", 3).open();
+    let mut fields = Fields::new(&model, "x");
+    let stated = fields.optional_count("stated").unwrap();
+    assert_eq!(fields.or_assume("stated", stated, 5), 3);
+    let absent = fields.optional_count("absent").unwrap();
+    assert_eq!(fields.or_assume("absent", absent, 5), 5);
+    fields.assume("rope.kind");
+    fields.assume(String::from("rope.kind"));
+    fields.assume("decided");
+    fields.settle("decided");
+    fields.settle("never assumed");
+    let assumed = fields.finish().unwrap().assumed;
+    assert_eq!(
+        assumed.into_iter().collect::<Vec<_>>(),
+        ["absent", "rope.kind"]
     );
 }
 

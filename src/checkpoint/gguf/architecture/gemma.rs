@@ -4,13 +4,15 @@
 //! is not stored: llama.cpp derives it from the head width, except for the two
 //! 27B models, which it recognizes by their number of layers. The import
 //! follows it, so a file of another model with a different factor would be
-//! read as llama.cpp reads it.
+//! read as llama.cpp reads it. Neither are the activation and the order of
+//! sliding and global layers: every second layer of Gemma 2 and every sixth of
+//! Gemma 3 is global.
 
 use serde_json::json;
 
 use super::{
     Architecture, Configured, Fields, Rule,
-    decoder::{Decoder, layer_types, object, rope_parameters, sliding_layers},
+    decoder::{DEFAULT_THETA, Decoder, ROPE, layer_types, object, rope_parameters, sliding_layers},
     llama::{FEED_FORWARD, PLAIN_QUERY_KEY, VALUE_OUTPUT, attention_bias},
     rule, same, shifted,
 };
@@ -101,6 +103,9 @@ fn common(
     } else {
         decoder.head_width
     };
+    for setting in ["hidden_activation", "query_pre_attn_scalar"] {
+        fields.assume(setting);
+    }
     let mut config = decoder.config(model_type);
     config.extend(object(json!({
         "intermediate_size": decoder.feed_forward(fields)?,
@@ -118,22 +123,33 @@ fn common(
 }
 
 /// Translates the metadata of `gemma2`, whose layers all share one RoPE.
+///
+/// Its converter also passes over `use_bidirectional_attention`, which that of
+/// Gemma 3 turns into an entry.
 fn gemma2(fields: &mut Fields<'_>) -> Result<Configured> {
     let (decoder, mut model) = common(fields, "gemma2", 46)?;
-    let rope = rope_parameters(fields, decoder.head_width, decoder.context)?;
+    fields.assume("use_bidirectional_attention");
+    let rope = rope_parameters(fields, ROPE, decoder.head_width, decoder.context)?;
     if let Some(theta) = fields.optional_number("rope.freq_base_swa")?
         && rope.get("rope_theta") != Some(&json!(theta))
     {
         return Err(fields.unsupported("another rotary base in the sliding-window layers"));
     }
     let sliding = sliding_layers(fields, decoder.blocks(), 2)?;
+    let window = fields.optional_count("attention.sliding_window")?;
     model.config.extend(object(json!({
         "rope_parameters": rope,
-        "sliding_window": fields.optional_count("attention.sliding_window")?.unwrap_or(4096),
+        "sliding_window": fields.or_assume("sliding_window", window, 4096),
         "layer_types": layer_types(&sliding),
-        "attn_logit_softcapping": fields.optional_number("attn_logit_softcapping")?.unwrap_or(50.0),
-        "final_logit_softcapping": fields.optional_number("final_logit_softcapping")?.unwrap_or(30.0),
     })));
+    for (cap, default) in [
+        ("attn_logit_softcapping", 50.0),
+        ("final_logit_softcapping", 30.0),
+    ] {
+        let stated = fields.optional_number(cap)?;
+        let value = fields.or_assume(cap, stated, default);
+        model.config.insert(cap.into(), json!(value));
+    }
     Ok(model)
 }
 
@@ -142,25 +158,34 @@ fn gemma2(fields: &mut Fields<'_>) -> Result<Configured> {
 /// Its sliding-window layers have their own rotary base and are never scaled.
 /// Without a window every layer sees the whole context.
 fn gemma3(fields: &mut Fields<'_>) -> Result<Configured> {
-    /// Width of the sliding window.
-    const WINDOW: &str = "attention.sliding_window";
+    /// Path of the rotary embedding of the layers that see the whole context.
+    const GLOBAL: &str = "rope_parameters.full_attention";
     let (decoder, mut model) = common(fields, "gemma3_text", 62)?;
-    let global = rope_parameters(fields, decoder.head_width, decoder.context)?;
-    let local = fields.optional_number("rope.freq_base_swa")?;
-    let window = fields.optional_count(WINDOW)?.unwrap_or(0);
+    let global = rope_parameters(fields, GLOBAL, decoder.head_width, decoder.context)?;
+    let theta = fields.optional_number("rope.freq_base_swa")?;
+    let theta = fields.or_assume(
+        "rope_parameters.sliding_attention.rope_theta",
+        theta,
+        DEFAULT_THETA,
+    );
+    fields.assume("rope_parameters.sliding_attention.rope_type");
     let sliding = sliding_layers(fields, decoder.blocks(), 6)?;
-    let (window, sliding) = if window == 0 {
-        (decoder.context, vec![false; sliding.len()])
-    } else {
-        (window, sliding)
+    let global_only = (decoder.context, vec![false; sliding.len()]);
+    let (window, sliding) = match fields.optional_count("attention.sliding_window")? {
+        Some(0) => {
+            fields.settle("layer_types");
+            global_only
+        }
+        Some(window) => (window, sliding),
+        None => {
+            fields.assume("layer_types");
+            global_only
+        }
     };
     model.config.extend(object(json!({
         "rope_parameters": {
             "full_attention": global,
-            "sliding_attention": {
-                "rope_type": "default",
-                "rope_theta": local.unwrap_or(10_000.0),
-            },
+            "sliding_attention": { "rope_type": "default", "rope_theta": theta },
         },
         "sliding_window": window,
         "layer_types": layer_types(&sliding),

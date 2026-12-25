@@ -6,18 +6,28 @@
 
 use std::collections::BTreeMap;
 
-use super::*;
+use super::{fields::Remarks, *};
 use crate::checkpoint::gguf::test_support::{GgufBuilder, tiny_decoder};
 
 /// Translates the metadata of a file, refusing unread entries.
-pub(super) fn configured(builder: &GgufBuilder) -> Result<Configured> {
+fn translated(builder: &GgufBuilder) -> Result<(Configured, Remarks)> {
     let (_folder, model) = builder.open();
     let name = model.metadata().get("general.architecture").unwrap();
     let architecture = Architecture::named(name.as_str().unwrap()).unwrap();
     let mut fields = Fields::new(&model, architecture.name);
     let configured = (architecture.configure)(&mut fields)?;
-    fields.finish()?;
-    Ok(configured)
+    Ok((configured, fields.finish()?))
+}
+
+/// Returns the configuration and the sizes that the metadata describe.
+pub(super) fn configured(builder: &GgufBuilder) -> Result<Configured> {
+    translated(builder).map(|(configured, _)| configured)
+}
+
+/// Returns the settings that a file leaves open, in alphabetical order.
+pub(super) fn assumed(builder: &GgufBuilder) -> Vec<String> {
+    let (_, remarks) = translated(builder).unwrap();
+    remarks.assumed.into_iter().collect()
 }
 
 /// Returns why the metadata of a file are refused.

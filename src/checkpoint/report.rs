@@ -8,7 +8,10 @@
 //! A strictly valid report establishes loading consistency, not reference parity
 //! or advertised checkpoint support.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::{ResolvedIndexTensorAlias, TensorDType};
 
@@ -31,7 +34,19 @@ pub struct GgufRecord {
     /// Dtype that weights get under [`DTypePolicy::Auto`](super::DTypePolicy::Auto):
     /// the half-precision type in which most of them are stored, or else F32.
     pub weight_dtype: TensorDType,
-    /// Metadata entries that were not used, such as names and licenses.
+    /// Settings of the original model that neither the metadata nor the tensors
+    /// tell, with the values that the import uses.
+    ///
+    /// A name such as `rope_parameters.rope_type` is a path in the model's
+    /// `config.json`, and `null` stands for a setting that is not made. The
+    /// values are those with which llama.cpp runs the model. If the original
+    /// configuration states another one, the imported model computes something
+    /// else than the original: a Mistral model whose attention is limited to a
+    /// sliding window is imported with unlimited attention, because the
+    /// converter drops the window.
+    pub assumed: BTreeMap<String, Value>,
+    /// Metadata entries that were not used, such as names and licenses, or
+    /// settings that this crate's tokenizer does not have.
     ///
     /// An entry of the architecture that the model here cannot represent is an
     /// error and never listed.

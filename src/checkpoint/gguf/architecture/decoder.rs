@@ -191,10 +191,10 @@ pub(super) fn experts(fields: &mut Fields<'_>) -> Result<u64> {
 
 /// Reads the factor of the weights with which experts are combined.
 ///
-/// llama.cpp reads zero, which old converters wrote, as "not scaled".
-pub(super) fn expert_scale(fields: &mut Fields<'_>) -> Result<f64> {
+/// llama.cpp reads zero, which old converters wrote, as "not stated".
+pub(super) fn expert_scale(fields: &mut Fields<'_>) -> Result<Option<f64>> {
     let scale = fields.optional_number("expert_weights_scale")?;
-    Ok(scale.filter(|&scale| scale != 0.0).unwrap_or(1.0))
+    Ok(scale.filter(|&scale| scale != 0.0))
 }
 
 /// Router scores that a mixture of experts can use, as the format counts them.
@@ -223,6 +223,7 @@ pub(super) fn gating(fields: &mut Fields<'_>) -> Result<Option<Gating>> {
 ///
 /// The file states one value per block or a period `p`: every `p`-th layer
 /// then sees the whole context, and a period of zero lets every layer slide.
+/// Without either, the default period is an assumption about `layer_types`.
 pub(super) fn sliding_layers(
     fields: &mut Fields<'_>,
     blocks: u64,
@@ -234,7 +235,8 @@ pub(super) fn sliding_layers(
         let sliding = fields.flags(PATTERN, blocks)?;
         return fields.required(PATTERN, sliding);
     }
-    let period = fields.optional_count(PATTERN)?.unwrap_or(default_period);
+    let period = fields.optional_count(PATTERN)?;
+    let period = fields.or_assume("layer_types", period, default_period);
     Ok((0..blocks)
         .map(|block| period == 0 || block % period + 1 < period)
         .collect())
@@ -254,16 +256,26 @@ pub(super) fn layer_types(sliding: &[bool]) -> Vec<&'static str> {
         .collect()
 }
 
-/// Default rotary base of llama.cpp and Hugging Face.
-const DEFAULT_THETA: f64 = 10_000.0;
+/// Rotary base of llama.cpp and of most families without a stated one.
+pub(super) const DEFAULT_THETA: f64 = 10_000.0;
 
-/// Reads the rotary embedding of `width` dimensions as `rope_parameters`.
+/// Path of the rotary embedding in the configuration of most families.
+pub(super) const ROPE: &str = "rope_parameters";
+
+/// Reads the rotary embedding of `width` dimensions as the object at the path
+/// `at` of the configuration, which is [`ROPE`] or a part of it.
 ///
 /// llama.cpp's defaults apply: no scaling, base 10,000, and for `YaRN` the
 /// model's context as the original one. Its slopes and magnitudes have the
 /// same defaults as in Hugging Face, so they are stated only if the file does.
+///
+/// The converter writes nothing for a scaling that llama.cpp does not know,
+/// such as dynamic NTK, and it has no entry for the two parameters from which
+/// `YaRN`'s magnitude can follow. So the absence of a scaling and of these
+/// parameters are assumptions, like the default base.
 pub(super) fn rope_parameters(
     fields: &mut Fields<'_>,
+    at: &str,
     width: u64,
     context: u64,
 ) -> Result<Map<String, Value>> {
@@ -275,8 +287,9 @@ pub(super) fn rope_parameters(
         )));
     }
     let theta = fields.optional_number("rope.freq_base")?;
-    let mut rope = scaling(fields, context)?;
-    rope.insert("rope_theta".into(), json!(theta.unwrap_or(DEFAULT_THETA)));
+    let theta = fields.or_assume(format!("{at}.rope_theta"), theta, DEFAULT_THETA);
+    let mut rope = scaling(fields, at, context)?;
+    rope.insert("rope_theta".into(), json!(theta));
     Ok(rope)
 }
 
@@ -285,23 +298,24 @@ pub(super) fn rope_parameters(
 /// Only `YaRN` uses the original context, so elsewhere that entry has no
 /// effect. Its other settings are read for `YaRN` only, which makes them an
 /// error elsewhere.
-pub(super) fn scaling(fields: &mut Fields<'_>, context: u64) -> Result<Map<String, Value>> {
+fn scaling(fields: &mut Fields<'_>, at: &str, context: u64) -> Result<Map<String, Value>> {
     /// Context of the model before it was extended.
     const ORIGINAL_CONTEXT: &str = "rope.scaling.original_context_length";
-    let kind = fields
-        .optional_text("rope.scaling.type")?
-        .unwrap_or("linear");
+    let kind = fields.optional_text("rope.scaling.type")?;
     let factor = fields.optional_number("rope.scaling.factor")?;
     // The name of the factor before the scaling had a type.
-    let old_factor = fields.optional_number("rope.scale_linear")?;
+    let factor = factor.or(fields.optional_number("rope.scale_linear")?);
+    if kind.is_none() && factor.is_none() {
+        fields.assume(format!("{at}.rope_type"));
+    }
     // llama.cpp reads zero as "not scaled".
-    let factor = factor.or(old_factor).filter(|&factor| factor != 0.0);
+    let factor = factor.filter(|&factor| factor != 0.0);
     fields.only_number(
         "rope.scaling.attn_factor",
         1.0,
         "a magnitude factor of the rotary embedding is not supported",
     )?;
-    match (kind, factor) {
+    match (kind.unwrap_or("linear"), factor) {
         ("none", _) | ("linear", None | Some(1.0)) => {
             fields.without_effect(ORIGINAL_CONTEXT);
             Ok(object(json!({ "rope_type": "default" })))
@@ -329,6 +343,11 @@ pub(super) fn scaling(fields: &mut Fields<'_>, context: u64) -> Result<Map<Strin
             ] {
                 if let Some(number) = fields.optional_number(key)? {
                     rope.insert(name.into(), json!(number));
+                }
+            }
+            if !rope.contains_key("attention_factor") {
+                for name in ["mscale", "mscale_all_dim"] {
+                    fields.assume(format!("{at}.{name}"));
                 }
             }
             if let Some(truncate) = fields.optional_flag("rope.scaling.yarn_truncate")? {

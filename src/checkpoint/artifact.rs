@@ -28,7 +28,7 @@ use super::{
     Result, TensorDType,
     accounting::{IndexTotalSizeEvidence, PinnedControlFile, PinnedIndexTotalSizePolicy},
     containment::{ContainmentError, open_resolved, resolve_contained},
-    gguf::{self, GgufImport},
+    gguf::{self, GgufImport, is_gguf_name},
     layout::{
         DataSectionError, TilingError, data_section, element_count, tensor_file_offset,
         validate_contiguous_tiling,
@@ -84,6 +84,9 @@ pub struct TensorInventory {
     /// Stored scalar dtype.
     pub dtype: TensorDType,
     /// Half-open byte range relative to the shard's data section.
+    ///
+    /// For a GGUF model it is relative to the decoded tensors of the file, as
+    /// if they were stored one after the other.
     pub data_offsets: [u64; 2],
     /// Exact byte length derived from shape and dtype.
     pub byte_len: u64,
@@ -129,7 +132,7 @@ impl TensorInventory {
     }
 }
 
-/// Validated metadata for one SafeTensors shard.
+/// Validated metadata for one SafeTensors shard or one file of a GGUF model.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardInventory {
     /// Root-relative path recorded in the checkpoint manifest.
@@ -138,9 +141,10 @@ pub struct ShardInventory {
     pub path: PathBuf,
     /// Complete shard file size.
     pub file_bytes: u64,
-    /// JSON header size, excluding the eight-byte length prefix.
+    /// JSON header size, excluding the eight-byte length prefix, or the size
+    /// of a GGUF header.
     pub header_bytes: u64,
-    /// Size of the validated tensor-data section.
+    /// Size of the validated tensor-data section, for GGUF after decoding.
     pub data_bytes: u64,
     /// Optional user metadata stored under `__metadata__`.
     pub metadata: BTreeMap<String, String>,
@@ -150,7 +154,19 @@ pub struct ShardInventory {
 
 impl ShardInventory {
     /// Returns the absolute byte offset at which one tensor begins.
+    ///
+    /// # Errors
+    ///
+    /// A GGUF file does not contain the original tensors, which the import
+    /// decodes and rearranges, so they have no position in it.
     pub fn tensor_file_offset(&self, tensor: &TensorInventory) -> Result<u64> {
+        if is_gguf_name(&self.relative_path) {
+            return Err(CheckpointError::InvalidDataOffsets {
+                tensor: tensor.name.clone(),
+                shard: self.relative_path.clone(),
+                reason: "a GGUF file does not contain the decoded tensor".into(),
+            });
+        }
         tensor_file_offset(self.header_bytes, tensor.data_offsets[0]).ok_or(
             CheckpointError::ArithmeticOverflow {
                 context: "computing tensor file offset",

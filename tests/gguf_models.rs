@@ -10,11 +10,13 @@
 //!    weights are multiples of 1/32, which F16 holds exactly. Only the
 //!    logarithms that the converter exponentiates come back rounded.
 //! 2. The imported model computes the same logits as the original checkpoint
-//!    under its original configuration. All settings that change a logit are
-//!    set to unusual values in the fixtures, so a wrong or missing setting
-//!    fails this test.
+//!    under its original configuration. The settings that a file holds have
+//!    unusual values in the fixtures, so that a mistake in reading them shows.
 //! 3. Where Transformers 5.2 implements the architecture, the logits also equal
 //!    those that it computed.
+//! 4. The converter drops some settings without a word. An import cannot
+//!    restore them, but it names every one of them together with the value that
+//!    it assumes.
 
 #![cfg(feature = "flex")]
 
@@ -28,7 +30,8 @@ use safetensors::{Dtype, tensor::TensorView};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use transformers::{
-    AutoCausalLm, AutoLoadOptions, CausalLmInput, ForwardOptions, LoadedModel, LogitsSelection,
+    AutoCausalLm, AutoLoadOptions, CausalLmInput, Error, ForwardOptions, LoadedModel,
+    LogitsSelection,
     checkpoint::{
         ArtifactLimits, ArtifactSelection, ArtifactSource, CheckpointManifest, DTypePolicy,
         LoadOptions, LocalShardSource, PlannedSource, TensorDType, TensorSource,
@@ -122,6 +125,9 @@ const THREE_FULL_LAYERS: &str = r#"["full_attention","full_attention","full_atte
 struct Golden {
     /// Original configuration.
     config: Value,
+    /// Settings that the converter dropped, each with a change of the
+    /// configuration from which it makes the same files.
+    unstored: BTreeMap<String, Value>,
     /// Names and contents of the GGUF files.
     files: Vec<(String, Vec<u8>)>,
     /// Original tensors by name.
@@ -174,6 +180,7 @@ impl Golden {
         let object = |key: &str| document[key].as_object().unwrap().clone();
         Self {
             config: document["config"].clone(),
+            unstored: object("unstored").into_iter().collect(),
             files: object("files")
                 .into_iter()
                 .map(|(name, content)| (name, base64::decode(content.as_str().unwrap())))
@@ -199,6 +206,15 @@ impl Golden {
                 .collect(),
             logits: (!document["logits"].is_null()).then(|| floats(&document["logits"])),
         }
+    }
+
+    /// Names the family of DeepSeek-V3 as this crate does, which reads both
+    /// generations with one.
+    fn with_known_family(mut self) -> Self {
+        if self.config["model_type"] == "deepseek_v3" {
+            self.config["model_type"] = "deepseek_v2".into();
+        }
+        self
     }
 
     /// Replaces the files by what llama.cpp's own tools would write.
@@ -342,6 +358,11 @@ fn imports_recover_every_original_tensor() {
 
 /// Loads a model in F32 without a tokenizer.
 fn load(path: &Path) -> LoadedModel<AutoCausalLm<Cpu>> {
+    try_load(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+}
+
+/// Loads a model as [`load`] does, or explains why this crate refuses it.
+fn try_load(path: &Path) -> Result<LoadedModel<AutoCausalLm<Cpu>>, Error> {
     let options = AutoLoadOptions {
         checkpoint: LoadOptions {
             dtype_policy: DTypePolicy::Cast(TensorDType::F32),
@@ -351,7 +372,6 @@ fn load(path: &Path) -> LoadedModel<AutoCausalLm<Cpu>> {
         ..AutoLoadOptions::default()
     };
     AutoCausalLm::load_local(path, &options, &Default::default())
-        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
 /// Computes the logits after every token.
@@ -439,10 +459,8 @@ fn settings(model: &LoadedModel<AutoCausalLm<Cpu>>) -> Value {
 }
 
 /// Compares an imported model with its original and returns every deviation.
-fn deviations(case: &str, mut golden: Golden) -> Vec<String> {
-    if golden.config["model_type"] == "deepseek_v3" {
-        golden.config["model_type"] = "deepseek_v2".into();
-    }
+fn deviations(case: &str, golden: Golden) -> Vec<String> {
+    let golden = golden.with_known_family();
     let folder = tempfile::tempdir().unwrap();
     let file = golden.write_gguf(folder.path()).to_owned();
     let manifest = discover(folder.path(), &file);
@@ -491,4 +509,70 @@ fn imported_models_reproduce_the_original_logits() {
         .flat_map(|(case, _)| deviations(case, Golden::read(case)))
         .collect();
     assert!(deviations.is_empty(), "{deviations:#?}");
+}
+
+/// Applies a change to the settings of the text model, descending into objects.
+fn changed(config: &Value, change: &Value) -> Value {
+    /// Replaces settings and those inside of objects.
+    fn merge(settings: &mut Value, change: &Value) {
+        for (name, value) in change.as_object().expect("an object") {
+            let setting = &mut settings[name];
+            if setting.is_object() && value.is_object() {
+                merge(setting, value);
+            } else {
+                *setting = value.clone();
+            }
+        }
+    }
+
+    let mut config = config.clone();
+    if config["text_config"].is_object() {
+        merge(&mut config["text_config"], change);
+    } else {
+        merge(&mut config, change);
+    }
+    config
+}
+
+/// An import names exactly the settings that the converter dropped.
+///
+/// The converter makes the same files from every changed configuration, so
+/// nothing but the record of the import can tell a user about the difference.
+/// The change matters: this crate refuses the changed original or computes
+/// other logits. Only dynamic NTK scaling has no effect, because it starts
+/// beyond the context for which a model was trained, and this crate goes no
+/// further than that.
+#[test]
+fn imports_name_the_settings_that_files_lack() {
+    for (case, _) in CASES {
+        let golden = Golden::read(case).with_known_family();
+        let folder = tempfile::tempdir().unwrap();
+        let manifest = discover(folder.path(), golden.write_gguf(folder.path()));
+        let ArtifactSource::Gguf { import, .. } = &manifest.source else {
+            panic!("{case}: not a GGUF source");
+        };
+        let assumed: Vec<_> = import.record().assumed.keys().collect();
+        let dropped: Vec<_> = golden.unstored.keys().collect();
+        assert_eq!(assumed, dropped, "{case}");
+
+        let original = tempfile::tempdir().unwrap();
+        write_original(&golden, &manifest, original.path());
+        let expected = logits(&load(original.path()), &golden.token_ids);
+        for (setting, change) in &golden.unstored {
+            let config = changed(&golden.config, change).to_string();
+            fs::write(original.path().join("config.json"), config).unwrap();
+            let model = match try_load(original.path()) {
+                Ok(model) => model,
+                Err(Error::Configuration { .. }) => continue,
+                Err(error) => panic!("{case}: {setting}: {error}"),
+            };
+            let difference = largest_difference(&expected, &logits(&model, &golden.token_ids));
+            let dynamic = change["rope_parameters"]["rope_type"] == "dynamic";
+            assert_eq!(
+                difference == 0.0,
+                dynamic,
+                "{case}: {setting}: {difference}"
+            );
+        }
+    }
 }

@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::{
     Architecture, Configured, Fields, Pieces, Rule, Stored,
-    decoder::{Decoder, experts, layer_types, object, rope_parameters, sliding_layers},
+    decoder::{Decoder, ROPE, experts, layer_types, object, rope_parameters, sliding_layers},
     llama::{ENDS, PLAIN_QUERY_KEY, VALUE_OUTPUT, attention_bias},
     rule, same, stack,
 };
@@ -86,6 +86,9 @@ const OWN: &[Rule] = &[
 /// hence a missing key means `false` here. (At the pinned commit llama.cpp
 /// writes the key but does not read it. It always rounds the range, so its
 /// frequencies differ from those of the original.)
+///
+/// The order of sliding and global layers is not stored either: every second
+/// layer is global, as in both checkpoints.
 fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
     /// Width of one expert, which the original calls `intermediate_size`.
     const WIDTH: &str = "expert_feed_forward_length";
@@ -99,9 +102,10 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
     if declared != width {
         return Err(fields.invalid(WIDTH, format!("`feed_forward_length` is {declared}")));
     }
-    let mut rope = rope_parameters(fields, decoder.head_width, decoder.context)?;
-    if rope.get("rope_type") == Some(&json!("yarn")) {
-        rope.entry("truncate").or_insert(json!(false));
+    let mut rope = rope_parameters(fields, ROPE, decoder.head_width, decoder.context)?;
+    if rope.get("rope_type") == Some(&json!("yarn")) && !rope.contains_key("truncate") {
+        fields.assume("rope_parameters.truncate");
+        rope.insert("truncate".into(), json!(false));
     }
     if let Some(theta) = fields.optional_number("rope.freq_base_swa")?
         && rope.get("rope_theta") != Some(&json!(theta))
@@ -109,6 +113,7 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         return Err(fields.unsupported("another rotary base in the sliding-window layers"));
     }
     let sliding = sliding_layers(fields, decoder.blocks(), 2)?;
+    fields.assume("hidden_act");
     let mut config = decoder.config("gpt_oss");
     config.extend(object(json!({
         "intermediate_size": width,

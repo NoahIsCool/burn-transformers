@@ -2,21 +2,25 @@
 
 use burn::{
     backend::Flex,
-    tensor::{Int, Tensor},
+    module::{Module, ModuleVisitor, Param},
+    tensor::{DType, Int, Tensor, f16},
 };
 
 use super::*;
 use crate::{
     AutoCausalLm, AutoSeq2SeqLm, CausalLmInput, ForwardOptions, LoadedModel, SamplingStrategy,
     checkpoint::{
-        ArtifactLimits, CheckpointError, DTypePolicy, LoadPlan, LoadReport, TensorDType,
+        ArtifactLimits, CheckpointError, DTypePolicy, LoadReport, TensorDType,
         gguf::{
-            GgufError,
+            GgufError, GgufTensorType,
             test_support::{GgufBuilder, tiny_decoder, with_tokens},
         },
     },
     models::{
-        auto::{AutoCausalConfig, detect_model_type, family::CausalFamily},
+        auto::{
+            AutoCausalConfig, detect_model_type,
+            family::{CausalFamily, PlannedCheckpoint},
+        },
         config::ModelConfig,
         deepseek_v2::DeepseekV2ForCausalLm,
         gemma::GemmaForCausalLm,
@@ -155,6 +159,71 @@ fn a_split_model_loads_from_any_part() {
     half.checkpoint.dtype_policy = DTypePolicy::Cast(TensorDType::F16);
     let model = load(folder.path(), &half).unwrap();
     assert_eq!(model.load_report().dtype_converted.len(), 20);
+}
+
+/// Collects the dtype of every floating-point parameter.
+#[derive(Default)]
+struct DTypes(Vec<DType>);
+
+impl ModuleVisitor<Cpu> for DTypes {
+    /// Records the dtype of one parameter.
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Cpu, D>>) {
+        self.0.push(parameter.val().dtype());
+    }
+}
+
+/// Stores the matrices of a model in F16 and leaves the norms in F32, as the
+/// converter does.
+fn with_half_matrices(mut builder: GgufBuilder) -> GgufBuilder {
+    for tensor in &mut builder.tensors {
+        if tensor.shape.len() == 2 {
+            let (values, []) = tensor.payload.as_chunks() else {
+                panic!("{} is not F32", tensor.name);
+            };
+            let halves = values
+                .iter()
+                .map(|bytes| f16::from_f32(f32::from_le_bytes(*bytes)));
+            tensor.payload = halves.flat_map(f16::to_le_bytes).collect();
+            tensor.type_id = GgufTensorType::F16.id();
+        }
+    }
+    builder
+}
+
+/// All parameters get the dtype in which most weights are stored, although the
+/// file stores the norms in another one, unless the caller wants a dtype.
+#[test]
+fn stored_types_become_one_parameter_dtype() {
+    let mixed = folder(&[("tiny.gguf", &with_half_matrices(tiny()))]);
+    let plain = folder(&[("tiny.gguf", &tiny())]);
+    let cast = |dtype_policy| {
+        let mut options = AutoLoadOptions::default();
+        options.checkpoint.dtype_policy = dtype_policy;
+        options
+    };
+    let full = cast(DTypePolicy::Cast(TensorDType::F32));
+    for (folder, options, stored, expected) in [
+        (
+            &mixed,
+            cast(DTypePolicy::Auto),
+            TensorDType::F16,
+            DType::F16,
+        ),
+        (
+            &plain,
+            cast(DTypePolicy::Auto),
+            TensorDType::F32,
+            DType::F32,
+        ),
+        (&mixed, full, TensorDType::F16, DType::F32),
+    ] {
+        let model = load(folder.path(), &options).unwrap();
+        let record = model.load_report().gguf.as_ref().unwrap();
+        assert_eq!(record.weight_dtype, stored);
+        let mut found = DTypes::default();
+        model.model().visit(&mut found);
+        assert_eq!(found.0, [expected; 20]);
+    }
 }
 
 /// SafeTensors files take precedence, and several GGUF models need a choice.
@@ -405,13 +474,13 @@ fn limits_apply_to_the_header() {
 }
 
 /// Plans the load of a model without reading its weights.
-fn plan<F: CausalFamily<Cpu>>(model: &GgufSelection) -> Result<LoadPlan> {
+fn plan<F: CausalFamily<Cpu>>(model: &GgufSelection) -> Result<PlannedCheckpoint> {
     let config = F::Config::from_json_str(&model.config)?;
-    Ok(F::plan_checkpoint(&config, &model.root, &model.options)?.plan)
+    F::plan_checkpoint(&config, &model.root, &model.options)
 }
 
-/// Imports everything except the weights, and returns the strict load plan.
-fn import(path: &Path) -> Result<LoadPlan> {
+/// Imports everything except the weights, up to the strict load plan.
+fn import(path: &Path) -> Result<PlannedCheckpoint> {
     let options = AutoLoadOptions::default();
     let selection = GgufSelection::find(path, &options)?.expect("a GGUF file");
     let model = selected_model(&selection.root, &selection.options)?.expect("the same file");
@@ -462,14 +531,17 @@ fn real_files_are_accounted_for() {
     for path in &files {
         println!("{}", path.display());
         match import(path) {
-            Ok(plan) => {
+            Ok(PlannedCheckpoint { manifest, plan }) => {
                 let parameters = plan.parameter_count();
                 let record = plan.report.gguf.expect("GGUF record");
-                let tensors: u64 = record.storage.iter().map(|kind| kind.tensors).sum();
+                let stored: u64 = record.storage.iter().map(|kind| kind.tensors).sum();
                 println!(
-                    "  {}: {tensors} tensors, {parameters} parameters, unused {:?}",
-                    record.architecture, record.unused_metadata
+                    "  {}: {stored} tensors hold {} original ones with {parameters} parameters",
+                    record.architecture,
+                    manifest.tensors.len()
                 );
+                println!("  assumed {}", json!(record.assumed));
+                println!("  unused {:?}", record.unused_metadata);
             }
             Err(error) => {
                 println!("  {error}");

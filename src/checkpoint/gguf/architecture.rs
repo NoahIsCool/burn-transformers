@@ -9,7 +9,9 @@
 //! - `configure` reads the metadata through [`Fields`] and writes the text of
 //!   the `config.json` that the converter started from, so that the family's
 //!   own configuration parser and validation apply. An entry that it does not
-//!   read is an error: nothing about the model is dropped silently.
+//!   read is an error: nothing about the model is dropped silently. A setting
+//!   that the converter dropped gets the value that llama.cpp uses, and
+//!   [`Fields::assume`] names it for the report.
 //! - `rules` say, for every stored tensor, which original tensor(s) it belongs
 //!   to and how its elements map there. A stored tensor without a rule keeps
 //!   its GGUF name, which the strict load plan then reports as unexpected.
@@ -21,7 +23,11 @@
 //! a builder. The builders in this file cover the usual rewrites; an unusual
 //! one is a function from [`Stored`] to [`Piece`]s next to its architecture.
 //! Verify the rules against a file written by the official converter
-//! (`scripts/generate_gguf_model_goldens.py`).
+//! (`scripts/generate_gguf_model_goldens.py`). With `--sweep` the same script
+//! changes every setting of the original configuration. If the file stays the
+//! same, the converter drops the setting. Then the rules must assume it, unless
+//! something else in the file reveals it or no model computes with it, and the
+//! script fails until the case says which of the three holds.
 
 mod decoder;
 mod deepseek2;

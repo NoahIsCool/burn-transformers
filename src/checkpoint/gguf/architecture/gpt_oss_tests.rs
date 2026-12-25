@@ -1,7 +1,7 @@
 //! Tests of the joint expert matrices of gpt-oss.
 
 use super::{
-    super::tests::{configured, refusal, trace},
+    super::tests::{assumed, configured, refusal, trace},
     *,
 };
 use crate::checkpoint::gguf::{
@@ -106,6 +106,17 @@ fn settings_are_translated() {
     assert_eq!(config["num_local_experts"], 2);
     assert_eq!(config["num_experts_per_tok"], 1);
     assert_eq!(config["attention_bias"], false);
+    let mut open = vec![
+        "hidden_act",
+        "layer_types",
+        "rope_parameters.mscale",
+        "rope_parameters.mscale_all_dim",
+        "rope_parameters.truncate",
+    ];
+    assert_eq!(assumed(&yarn), open);
+    open.pop();
+    let stated = yarn.bool("gpt-oss.rope.scaling.yarn_truncate", false);
+    assert_eq!(assumed(&stated), open);
     let plain = configured(&tiny()).unwrap().config;
     assert!(plain["rope_parameters"].get("truncate").is_none());
 

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::{
     Architecture, Configured, Fields, Pieces, Rule, Stored,
-    decoder::{Decoder, Gating, expert_scale, experts, gating, object, rope_parameters},
+    decoder::{Decoder, Gating, ROPE, expert_scale, experts, gating, object, rope_parameters},
     fields::shortest_decimal,
     llama::{ENDS, FEED_FORWARD, NORMS},
     qwen3_moe::EXPERTS,
@@ -149,7 +149,7 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
             format!("{rotary} of {} dimensions are rotated", decoder.head_width),
         ));
     };
-    let mut rope = rope_parameters(fields, rotary, decoder.context)?;
+    let mut rope = rope_parameters(fields, ROPE, rotary, decoder.context)?;
     match rope.get("rope_type").and_then(Value::as_str) {
         Some("yarn") => {
             // The file holds a tenth of the original setting in F32.
@@ -157,6 +157,7 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
             let magnitude = json!(shortest_decimal(magnitude as f32));
             rope.insert("mscale".into(), magnitude.clone());
             rope.insert("mscale_all_dim".into(), magnitude);
+            fields.settle("rope_parameters.mscale_all_dim");
         }
         // The logarithm of a factor of one is zero.
         Some("default") => fields.without_effect(MAGNITUDE),
@@ -166,29 +167,35 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
     let experts = experts(fields)?;
     let used = fields.count("expert_used_count")?;
     let expert_width = fields.uniform_count("expert_feed_forward_length", decoder.blocks())?;
-    let groups = fields.optional_count("expert_group_count")?.unwrap_or(0);
-    let used_groups = fields
-        .optional_count("expert_group_used_count")?
-        .unwrap_or(0);
-    let gating = gating(fields)?.unwrap_or({
-        // llama.cpp's rule for files of GLM-4.7-Flash without this entry.
-        if matches!(decoder.layers, 47 | 48) && decoder.vocabulary == 154_880 {
-            Gating::Sigmoid
-        } else {
-            Gating::Softmax
-        }
-    });
+    let groups = fields.optional_count("expert_group_count")?;
+    let groups = fields.or_assume("n_group", groups, 1);
+    let used_groups = fields.optional_count("expert_group_used_count")?;
+    let used_groups = fields.or_assume("topk_group", used_groups, 1);
+    // llama.cpp's rule for files of GLM-4.7-Flash without this entry.
+    let glm = matches!(decoder.layers, 47 | 48) && decoder.vocabulary == 154_880;
+    let default = if glm {
+        Gating::Sigmoid
+    } else {
+        Gating::Softmax
+    };
+    let stated = gating(fields)?;
+    let gating = fields.or_assume("scoring_func", stated, default);
     let normalized = fields
         .optional_flag("expert_weights_norm")?
         .unwrap_or(false);
     let scale = expert_scale(fields)?;
+    let scale = fields.or_assume("routed_scaling_factor", scale, 1.0);
     let dense_blocks = fields
         .optional_count("leading_dense_block_count")?
         .unwrap_or(0);
     let biased = fields.has(&format!("blk.{dense_blocks}.exp_probs_b.bias"));
     let (scoring, selection) = match (gating, biased) {
         (Gating::Sigmoid, true) => ("sigmoid", "noaux_tc"),
-        (Gating::Softmax, false) if groups > 1 => ("softmax", "group_limited_greedy"),
+        (Gating::Softmax, false) if groups > 1 => {
+            // The original code can also ignore the groups that it states.
+            fields.assume("topk_method");
+            ("softmax", "group_limited_greedy")
+        }
         (Gating::Softmax, false) => ("softmax", "greedy"),
         (Gating::Sigmoid, false) => {
             return Err(fields.unsupported("sigmoid router scores without a selection bias"));
@@ -204,6 +211,7 @@ fn configure(fields: &mut Fields<'_>) -> Result<Configured> {
         )));
     }
 
+    fields.assume("hidden_act");
     let query_rank = fields.optional_count("attention.q_lora_rank")?;
     let mut config = decoder.config("deepseek_v2");
     config.extend(object(json!({

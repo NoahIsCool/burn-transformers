@@ -1,6 +1,8 @@
 //! Tests of the settings that all decoders share.
 
-use super::*;
+use std::collections::BTreeSet;
+
+use super::{super::fields::Remarks, *};
 use crate::checkpoint::gguf::test_support::{GgufBuilder, tiny_decoder};
 
 /// Reads something from the entries of a file.
@@ -169,10 +171,10 @@ fn expert_settings_are_checked() {
     assert!(too_many.contains("exceeds"), "{too_many}");
 
     let scale = |builder: GgufBuilder| read(&builder, expert_scale);
-    assert_eq!(scale(GgufBuilder::new()), Ok(1.0));
+    assert_eq!(scale(GgufBuilder::new()), Ok(None));
     let stated = |scale| GgufBuilder::new().f32("llama.expert_weights_scale", scale);
-    assert_eq!(scale(stated(0.0)), Ok(1.0));
-    assert_eq!(scale(stated(2.5)), Ok(2.5));
+    assert_eq!(scale(stated(0.0)), Ok(None));
+    assert_eq!(scale(stated(2.5)), Ok(Some(2.5)));
 
     let function = |number| {
         let builder = GgufBuilder::new().u32("llama.expert_gating_func", number);
@@ -217,11 +219,29 @@ fn sliding_layers_follow_a_period_or_a_list() {
     );
 }
 
+/// Without a pattern the order of sliding and global layers is an assumption.
+#[test]
+fn an_absent_pattern_is_assumed() {
+    let assumed = |builder: GgufBuilder| {
+        let (_folder, model) = builder.open();
+        let mut fields = Fields::new(&model, "llama");
+        sliding_layers(&mut fields, 6, 3).unwrap();
+        fields.finish().unwrap().assumed
+    };
+    let pattern = "llama.attention.sliding_window_pattern";
+    assert_eq!(
+        assumed(GgufBuilder::new()),
+        BTreeSet::from(["layer_types".to_owned()])
+    );
+    assert!(assumed(GgufBuilder::new().u32(pattern, 2)).is_empty());
+    assert!(assumed(GgufBuilder::new().bools(pattern, &[true; 6])).is_empty());
+}
+
 /// Reads the rotary embedding of four dimensions, refusing unread entries.
-fn rope(builder: GgufBuilder) -> std::result::Result<(Value, Vec<String>), String> {
+fn rope(builder: GgufBuilder) -> std::result::Result<(Value, Remarks), String> {
     let (_folder, model) = builder.open();
     let mut fields = Fields::new(&model, "llama");
-    rope_parameters(&mut fields, 4, 64)
+    rope_parameters(&mut fields, "rope", 4, 64)
         .and_then(|rope| Ok((Value::Object(rope), fields.finish()?)))
         .map_err(|error| error.to_string())
 }
@@ -238,8 +258,12 @@ fn rotary_scaling_is_translated() {
         .f32("llama.rope.scaling.attn_factor", 1.0)
         .u32("llama.rope.dimension_count", 4)
         .u32("llama.rope.scaling.original_context_length", 32);
-    let remark = "llama.rope.scaling.original_context_length".to_owned();
-    assert_eq!(rope(neutral), Ok((plain.clone(), vec![remark])));
+    let (neutral, remarks) = rope(neutral).unwrap();
+    assert_eq!(neutral, plain);
+    assert_eq!(
+        remarks.unused,
+        ["llama.rope.scaling.original_context_length"]
+    );
     let unscaled = GgufBuilder::new().f32("llama.rope.scale_linear", 0.0);
     assert_eq!(rope(unscaled).unwrap().0, plain);
 
@@ -268,22 +292,45 @@ fn rotary_scaling_is_translated() {
         .f32("llama.rope.scaling.yarn_beta_fast", 24.0)
         .f32("llama.rope.scaling.yarn_beta_slow", 1.5)
         .bool("llama.rope.scaling.yarn_truncate", false);
+    let (long, remarks) = rope(long).unwrap();
     assert_eq!(
-        rope(long).unwrap(),
-        (
-            json!({
-                "rope_type": "yarn",
-                "factor": 2.5,
-                "original_max_position_embeddings": 32,
-                "attention_factor": 1.25,
-                "beta_fast": 24.0,
-                "beta_slow": 1.5,
-                "truncate": false,
-                "rope_theta": 10_000.0,
-            }),
-            Vec::new()
-        )
+        long,
+        json!({
+            "rope_type": "yarn",
+            "factor": 2.5,
+            "original_max_position_embeddings": 32,
+            "attention_factor": 1.25,
+            "beta_fast": 24.0,
+            "beta_slow": 1.5,
+            "truncate": false,
+            "rope_theta": 10_000.0,
+        })
     );
+    assert!(remarks.unused.is_empty());
+}
+
+/// What the entries of the rotary embedding leave open is named.
+#[test]
+fn missing_rotary_settings_are_assumed() {
+    let based = || GgufBuilder::new().f32("llama.rope.freq_base", 5000.0);
+    let factor = |factor| based().f32("llama.rope.scaling.factor", factor);
+    let yarn = || factor(2.5).string("llama.rope.scaling.type", "yarn");
+    for (builder, expected) in [
+        (
+            GgufBuilder::new(),
+            &["rope.rope_theta", "rope.rope_type"][..],
+        ),
+        (based(), &["rope.rope_type"]),
+        (based().string("llama.rope.scaling.type", "none"), &[]),
+        (factor(4.0), &[]),
+        // An old converter states in this way that there is no scaling.
+        (factor(0.0), &[]),
+        (yarn(), &["rope.mscale", "rope.mscale_all_dim"]),
+        (yarn().f32("llama.rope.scaling.yarn_attn_factor", 1.25), &[]),
+    ] {
+        let (_, remarks) = rope(builder).unwrap();
+        assert_eq!(remarks.assumed.into_iter().collect::<Vec<_>>(), expected);
+    }
 }
 
 /// Rotary embeddings that cannot be represented are refused.

@@ -1,7 +1,7 @@
 //! Tests of the block kinds and the mixture settings of Nemotron-H.
 
 use super::{
-    super::tests::{configured, refusal, trace},
+    super::tests::{assumed, configured, refusal, trace},
     *,
 };
 use crate::checkpoint::gguf::{
@@ -139,14 +139,30 @@ fn mixtures_describe_their_experts() {
     }
     assert_eq!(config["moe_latent_size"], Value::Null);
     assert_eq!(config["routed_scaling_factor"], 1.0);
+    assert_eq!(config["norm_topk_prob"], false);
+    assert_eq!(
+        assumed(&mixture()),
+        [
+            "mlp_hidden_act",
+            "n_group",
+            "norm_topk_prob",
+            "routed_scaling_factor",
+            "topk_group",
+        ]
+    );
 
     let stated = mixture()
         .i32s("nemotron_h_moe.expert_feed_forward_length", &[0, 7, 0])
         .u32("nemotron_h_moe.moe_latent_size", 3)
         .f32("nemotron_h_moe.expert_weights_scale", 2.5)
         .bool("nemotron_h_moe.expert_weights_norm", true)
-        .u32("nemotron_h_moe.expert_gating_func", 2);
+        .u32("nemotron_h_moe.expert_gating_func", 2)
+        .u32("nemotron_h_moe.expert_group_count", 4)
+        .u32("nemotron_h_moe.expert_group_used_count", 2);
+    assert_eq!(assumed(&stated), ["mlp_hidden_act"]);
     let config = configured(&stated).unwrap().config;
+    assert_eq!(config["n_group"], 4);
+    assert_eq!(config["topk_group"], 2);
     assert_eq!(config["moe_intermediate_size"], 7);
     assert_eq!(config["moe_latent_size"], 3);
     assert_eq!(config["routed_scaling_factor"], 2.5);

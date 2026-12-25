@@ -3,7 +3,9 @@
 //!
 //! The converters write Llama, Mistral, SmolLM, and many fine-tunes as
 //! `llama`. A Mistral checkpoint's sliding window is not stored, because
-//! llama.cpp runs those models with full attention; so does the import.
+//! llama.cpp runs those models with full attention; so does the import. The
+//! same holds for the optional windows of Qwen2, Qwen3, and `SmolLM3`, and for
+//! the activation of all five, which llama.cpp takes to be `SiLU`.
 //!
 //! `rope_freqs.weight` holds the frequency factors of Llama 3's rotary
 //! embedding. Its parameters are not stored, but all released models use the
@@ -16,7 +18,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Architecture, Configured, Fields, Rule, configuration,
-    decoder::{Decoder, object, rope_parameters},
+    decoder::{Decoder, ROPE, object, rope_parameters},
     keys, plain_query_key_value, queries, rotary_query_key_value, rule, same,
 };
 use crate::checkpoint::Result;
@@ -199,8 +201,14 @@ pub(super) const FEED_FORWARD: &[Rule] = &[
 
 /// Reads what all five architectures have in common.
 ///
-/// Expert counts of zero occur in old files of dense models.
-fn dense(fields: &mut Fields<'_>, model_type: &str) -> Result<(Decoder, Configured)> {
+/// `window` names the setting that would limit attention to a sliding window,
+/// if the family has one that the file does not state. Expert counts of zero
+/// occur in old files of dense models.
+fn dense(
+    fields: &mut Fields<'_>,
+    model_type: &str,
+    window: Option<&str>,
+) -> Result<(Decoder, Configured)> {
     /// What a nonzero number of experts means here.
     const EXPERTS: &str = "a mixture of experts in this architecture is not supported";
     let decoder = Decoder::read(fields)?;
@@ -209,7 +217,10 @@ fn dense(fields: &mut Fields<'_>, model_type: &str) -> Result<(Decoder, Configur
     fields.only_count("expert_used_count", 0, EXPERTS)?;
     fields.without_effect("attention.layer_norm_epsilon");
     let key_value_heads = decoder.key_value_heads(fields)?;
-    let rope = rope_parameters(fields, decoder.head_width, decoder.context)?;
+    let rope = rope_parameters(fields, ROPE, decoder.head_width, decoder.context)?;
+    for setting in window.into_iter().chain(["hidden_act"]) {
+        fields.assume(setting);
+    }
     let mut config = decoder.config(model_type);
     config.extend(object(json!({
         "intermediate_size": decoder.feed_forward(fields)?,
@@ -232,7 +243,7 @@ pub(super) fn attention_bias(fields: &Fields<'_>) -> bool {
 
 /// Translates the metadata of `llama`.
 fn llama(fields: &mut Fields<'_>) -> Result<Configured> {
-    let (decoder, mut model) = dense(fields, "llama")?;
+    let (decoder, mut model) = dense(fields, "llama", Some("sliding_window"))?;
     model
         .config
         .insert("attention_bias".into(), json!(attention_bias(fields)));
@@ -243,7 +254,7 @@ fn llama(fields: &mut Fields<'_>) -> Result<Configured> {
         let factors = fields.values(FREQUENCY_FACTORS, decoder.head_width / 2)?;
         let rope = model
             .config
-            .get("rope_parameters")
+            .get(ROPE)
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
@@ -252,20 +263,21 @@ fn llama(fields: &mut Fields<'_>) -> Result<Configured> {
                 "`{FREQUENCY_FACTORS}` together with another scaling of the rotary embedding"
             )));
         }
+        fields.settle("rope_parameters.rope_type");
         let scaled = frequency_factors(&rope, &factors, decoder.context);
-        model.config.insert("rope_parameters".into(), scaled.into());
+        model.config.insert(ROPE.into(), scaled.into());
     }
     Ok(model)
 }
 
 /// Translates the metadata of `qwen2`, whose projections have fixed biases.
 fn qwen2(fields: &mut Fields<'_>) -> Result<Configured> {
-    dense(fields, "qwen2").map(|(_, model)| model)
+    dense(fields, "qwen2", Some("use_sliding_window")).map(|(_, model)| model)
 }
 
 /// Translates the metadata of `qwen3`.
 fn qwen3(fields: &mut Fields<'_>) -> Result<Configured> {
-    let (_, mut model) = dense(fields, "qwen3")?;
+    let (_, mut model) = dense(fields, "qwen3", Some("use_sliding_window"))?;
     model
         .config
         .insert("attention_bias".into(), json!(attention_bias(fields)));
@@ -276,7 +288,7 @@ fn qwen3(fields: &mut Fields<'_>) -> Result<Configured> {
 ///
 /// Without a stored pattern every fourth layer has no RoPE, as in llama.cpp.
 fn smollm3(fields: &mut Fields<'_>) -> Result<Configured> {
-    let (decoder, mut model) = dense(fields, "smollm3")?;
+    let (decoder, mut model) = dense(fields, "smollm3", Some("use_sliding_window"))?;
     model.config.extend(object(json!({
         "attention_bias": attention_bias(fields),
         "mlp_bias": fields.has("blk.0.ffn_gate.bias"),
@@ -286,6 +298,8 @@ fn smollm3(fields: &mut Fields<'_>) -> Result<Configured> {
         // Despite its name, the original list has a one where a layer uses RoPE.
         let layers: Vec<_> = rotary.into_iter().map(u64::from).collect();
         model.config.insert("no_rope_layers".into(), json!(layers));
+    } else {
+        fields.assume("no_rope_layer_interval");
     }
     Ok(model)
 }
@@ -297,7 +311,7 @@ fn olmo2(fields: &mut Fields<'_>) -> Result<Configured> {
         0,
         "OLMo 3's sliding-window attention is not supported",
     )?;
-    let (_, mut model) = dense(fields, "olmo2")?;
+    let (_, mut model) = dense(fields, "olmo2", None)?;
     model
         .config
         .insert("attention_bias".into(), json!(attention_bias(fields)));

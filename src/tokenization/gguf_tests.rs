@@ -203,6 +203,20 @@ fn scored_pieces_are_merged() {
     assert_eq!(special.unk.as_ref().unwrap().content, "<unk>");
 }
 
+/// Without tokens for bytes, a run of unknown characters is one token.
+#[test]
+fn unknown_characters_are_joined() {
+    let builder = GgufBuilder::new()
+        .string("general.architecture", "llama")
+        .string("tokenizer.ggml.model", "llama")
+        .strings("tokenizer.ggml.tokens", &["<unk>", "\u{2581}", "a"])
+        .i32s("tokenizer.ggml.token_type", &[2, 1, 1])
+        .f32s("tokenizer.ggml.scores", &[0.0, -1.0, -2.0])
+        .bool("tokenizer.ggml.add_bos_token", false);
+    let tokenizer = open(&builder).unwrap();
+    assert_eq!(ids(&tokenizer, "éüa ü"), [1, 0, 2, 1, 0]);
+}
+
 /// The schemes for the first space.
 #[test]
 fn the_first_space_follows_the_scheme() {
@@ -277,16 +291,32 @@ fn unknown_rules_are_refused_with_advice() {
             "`tokenizer.ggml.normalizer.lowercase` is not supported",
         ),
         (
+            bytes().bool("tokenizer.ggml.normalizer.unheard_of", false),
+            "`tokenizer.ggml.normalizer.unheard_of` is not supported",
+        ),
+        (
+            spelled("llama").bool("tokenizer.ggml.metaspace.unheard_of", false),
+            "`tokenizer.ggml.metaspace.unheard_of` is not supported",
+        ),
+        (
+            bytes().bool("tokenizer.ggml.add_space_prefix", true),
+            "a space in front of a text is not supported for byte tokens",
+        ),
+        (
+            bytes().string("tokenizer.ggml.metaspace.prepend_scheme", "first"),
+            "a space in front of a text is not supported for byte tokens",
+        ),
+        (
+            bytes().raw("tokenizer.ggml.precompiled_charsmap", 9, &[0; 12]),
+            "`tokenizer.ggml.precompiled_charsmap` is not supported",
+        ),
+        (
             spelled("llama").bool("tokenizer.ggml.normalizer.nfc", true),
             "normalizing a text is only supported for byte tokens",
         ),
         (
-            spelled("llama").raw(
-                "tokenizer.ggml.precompiled_charsmap",
-                9,
-                &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-            ),
-            "normalizing a text is only supported for byte tokens",
+            spelled("llama").raw("tokenizer.ggml.precompiled_charsmap", 9, &[0; 12]),
+            "`tokenizer.ggml.precompiled_charsmap` is not supported",
         ),
         (equal, "all its scores are equal"),
     ] {
@@ -295,8 +325,73 @@ fn unknown_rules_are_refused_with_advice() {
         assert!(reason.contains(advice), "{reason}");
         assert!(reason.contains("model.gguf"), "{reason}");
     }
-    let off = bytes().bool("tokenizer.ggml.normalizer.lowercase", false);
+    let off = bytes()
+        .bool("tokenizer.ggml.normalizer.lowercase", false)
+        .bool("tokenizer.ggml.add_space_prefix", false)
+        .string("tokenizer.ggml.metaspace.prepend_scheme", "never");
     assert!(open(&off).is_ok());
+}
+
+/// The first added token of an invisible byte becomes its symbol if that is missing.
+#[test]
+fn missing_symbols_are_restored_once() {
+    let mut tokens = TOKENS.map(str::to_owned).to_vec();
+    let mut kinds = vec![1; tokens.len()];
+    kinds[..3].fill(3);
+    // Two line breaks, a listed and a missing symbol, and a token that is not added.
+    for (text, kind) in [
+        ("\n", 4),
+        ("\n", 4),
+        ("\t", 3),
+        ("\u{109}", 1),
+        ("\u{7f}", 3),
+        ("\r", 1),
+        ("!", 4),
+    ] {
+        tokens.push(text.into());
+        kinds.push(kind);
+    }
+    let first = TOKENS.len();
+    let builder = bytes()
+        .without("tokenizer.ggml.tokens")
+        .without("tokenizer.ggml.token_type")
+        .strings("tokenizer.ggml.tokens", &tokens)
+        .i32s("tokenizer.ggml.token_type", &kinds);
+    let (_folder, model) = builder.open();
+    let vocabulary = Vocabulary::read(&model).unwrap().unwrap();
+    let read = Tokens::read(&vocabulary).unwrap();
+    let texts: Vec<_> = read.iter().map(|(_, text, _)| text.to_owned()).collect();
+    assert_eq!(texts[..first], tokens[..first]);
+    let restored = ["\u{10a}", "\n", "\t", "\u{109}", "\u{121}", "\r", "!"];
+    assert_eq!(texts[first..], restored);
+}
+
+/// The time for a file grows with its size, also if all its tokens are one byte.
+///
+/// The file has 300,000 of them, and the symbol of the byte comes last. When
+/// all tokens were searched again for each, that took minutes.
+#[test]
+fn many_tokens_of_one_byte_are_refused_soon() {
+    /// Number of tokens before the symbol.
+    const COUNT: usize = 300_000;
+    let mut tokens = vec!["\n"; COUNT];
+    let mut kinds = vec![4; COUNT];
+    tokens.push("\u{10a}");
+    kinds.push(1);
+    let builder = bytes()
+        .without("tokenizer.ggml.tokens")
+        .without("tokenizer.ggml.token_type")
+        .strings("tokenizer.ggml.tokens", &tokens)
+        .i32s("tokenizer.ggml.token_type", &kinds);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(refusal(&builder)));
+    let reason = receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the file must be refused within a minute");
+    assert!(
+        reason.contains("tokens 0 and 1 have the same text"),
+        "{reason}"
+    );
 }
 
 /// Files without a tokenizer say so.

@@ -62,6 +62,11 @@ pub struct ArtifactLimits {
     /// Maximum number of shards referenced by an index, or of parts of a GGUF model.
     pub max_shards: usize,
     /// Maximum total tensor count across all shards.
+    ///
+    /// For a GGUF model the bound holds for the stored tensors and for the
+    /// original ones that they are made into. The import stops at 262,144
+    /// original tensors in any case, because each of them takes about 1 kB of
+    /// memory, however small it is.
     pub max_tensors: usize,
     /// Maximum rank of one tensor.
     pub max_rank: usize,

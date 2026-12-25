@@ -3,7 +3,7 @@
 use proptest::prelude::*;
 
 use super::{
-    super::tests::{configured, refusal},
+    super::tests::{assumed, configured, refusal},
     *,
 };
 use crate::checkpoint::gguf::test_support::{GgufBuilder, tiny_decoder};
@@ -145,6 +145,32 @@ fn features_without_counterpart_are_refused() {
     assert!(configured(&old).is_ok());
 }
 
+/// The activation, windows, and unknown scalings of RoPE are not in the file.
+#[test]
+fn dense_models_name_what_their_files_leave_open() {
+    let unscaled = "rope_parameters.rope_type";
+    for (architecture, expected) in [
+        ("llama", &["hidden_act", unscaled, "sliding_window"][..]),
+        ("qwen2", &["hidden_act", unscaled, "use_sliding_window"]),
+        ("qwen3", &["hidden_act", unscaled, "use_sliding_window"]),
+        ("olmo2", &["hidden_act", unscaled]),
+        (
+            "smollm3",
+            &[
+                "hidden_act",
+                "no_rope_layer_interval",
+                unscaled,
+                "use_sliding_window",
+            ],
+        ),
+    ] {
+        assert_eq!(assumed(&tiny_decoder(architecture)), expected);
+    }
+    // Stored factors decide how the frequencies are scaled.
+    let factors = with_factors(&[1.0, 3.0]);
+    assert_eq!(assumed(&factors), ["hidden_act", "sliding_window"]);
+}
+
 /// `SmolLM3` lists the layers with RoPE only when the file does.
 #[test]
 fn smollm3_reads_its_rope_pattern() {
@@ -152,6 +178,7 @@ fn smollm3_reads_its_rope_pattern() {
     assert_eq!(regular["no_rope_layer_interval"], 4);
     assert!(!regular.contains_key("no_rope_layers"));
     let listed = tiny_decoder("smollm3").bools("smollm3.attention.rope_pattern", &[true, false]);
+    assert!(!assumed(&listed).contains(&"no_rope_layer_interval".into()));
     let listed = configured(&listed).unwrap().config;
     assert_eq!(listed["no_rope_layers"], json!([1, 0]));
 }

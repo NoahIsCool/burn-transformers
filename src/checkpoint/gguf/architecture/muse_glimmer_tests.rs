@@ -1,7 +1,7 @@
 //! Tests of the settings that Muse Glimmer files store as norm weights.
 
 use super::{
-    super::tests::{configured, refusal},
+    super::tests::{assumed, configured, refusal},
     *,
 };
 use crate::checkpoint::gguf::test_support::{GgufBuilder, tiny_decoder};
@@ -63,7 +63,16 @@ fn only_sliding_layers_are_rotated() {
         config["layer_types"],
         json!(["sliding_attention", "full_attention"])
     );
+    let mut open = vec![
+        "hidden_activation",
+        "layer_rope_theta",
+        "post_norm_eps",
+        "rope_parameters.rope_type",
+    ];
+    assert_eq!(assumed(&model(2)), open);
     let own = model(2).f32("muse-glimmer.rope.freq_base_swa", 500_000.0);
+    open.remove(1);
+    assert_eq!(assumed(&own), open);
     let config = configured(&own).unwrap().config;
     assert_eq!(config["layer_rope_theta"], json!([500_000.0, 0.0]));
     let scaled = refusal(&model(2).f32("muse-glimmer.rope.scaling.factor", 2.0));
