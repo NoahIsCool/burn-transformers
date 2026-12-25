@@ -491,3 +491,30 @@ The first one stopped at a 15-byte input that wrote a line of more than 65,535
 characters with a mistake at its end (CHAT-12, fixed in `3b69039a`).
 The other two exited with status 0 and wrote no crash, timeout, or
 out-of-memory artifact.
+
+## 2026-12-25: jumps and values that the guard did not follow (CHAT-14..16)
+
+A review of the fix above found templates of 142 and 160 bytes that still
+overflowed the stack, because MiniJinja ran something else than they say (see
+[README.md](README.md#fixed-findings)). The `chat_templates` harness had put
+statements inside each other only by chance. It now opens and closes 15
+statements inside each other, with `loop(...)`, `break`, `caller`, and stores in
+them. Three new seeds each made the library without the fix fail, optimized and
+not: `misplaced-loop` and `renamed-dict` overflowed the stack, and
+`misplaced-break` made MiniJinja panic.
+
+The campaigns ran on the same host as above, with the same tools, lockfile, and
+command.
+
+| Source | Seed | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `db8a2b4e` (not fixed) with the new harness, but weaker seeds | 20261227 | 3 | 1,266 | 422 | 8948 | 20904 | 326 | 99 MB |
+| the same, unoptimized (`-D`) | 20261228 | 61 | 1,670 | 27 | 24369 | 59901 | 390 | 100 MB |
+| `59b3dfa3`, `fuzz/src` tree `9cd1548919611c77e492e63833fd73421a16ee00` | 20261227 | 61 | 25,708 | 421 | 10915 | 30501 | 1,334 | 100 MB |
+| the same, unoptimized (`-D`) | 20261228 | 64 | 1,753 | 27 | 24563 | 61686 | 414 | 99 MB |
+
+The first one stopped at a 27-byte input, a mutation of a seed: `loop(...)` in a
+`{% block %}` made MiniJinja take more operands than there were. The second one
+found nothing in its minute, because neither of its new seeds failed by itself;
+all three committed ones do. The campaigns with the fix exited with status 0 and
+wrote no crash, timeout, or out-of-memory artifact.

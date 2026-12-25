@@ -42,6 +42,10 @@
 //!    renderer refuses constructs and values that nest too deeply, so the
 //!    generator repeats every nesting construct ([`NESTINGS`]) up to 2,047
 //!    times and builds nested values in loops (finding CHAT-8, fixed).
+//!    MiniJinja's jumps, captures, and macros can also run something else than
+//!    the template says, which no limit on its text sees, so the generator puts
+//!    statements inside each other ([`STATEMENTS`]) with `loop(...)`, `break`,
+//!    `caller`, and stores in them (findings CHAT-14 and CHAT-15, fixed).
 //!
 //! Hangs and memory blow-ups beyond these limits surface as libFuzzer timeouts
 //! or RSS-limit failures.
@@ -197,6 +201,57 @@ const FRAGMENTS: &[&str] = &[
     "{{ [ns] == [ns] }}{{ {'n': ns} }}{{ [ns.l, ns.l] | unique | sort | first }}",
     "{% for a in [ns.l] recursive %}{{ loop.changed(a) }}{{ loop([[a]]) }}{% endfor %}",
     "{{ ('%(a)9999d' * 5000) | format({'a': 1}) }}",
+    "{{ loop([ns.l]) }}",
+    "{% do loop([a]) %}",
+    "{% do ns.l %}",
+    "{% break %}",
+    "{% continue %}",
+    "{% set ns.l = [ns.l] %}",
+    "{% set ns.l = [x] %}",
+    "{% set ns.l = [a] %}",
+    "{% set ns.l = 0 %}",
+    "{{ ns.l }}",
+    "{{ ns.l == [ns.l] }}",
+    "{{ [ns.l, ns.l] | sort | length }}",
+    "{{ ns.l | tojson | length }}",
+    "{{ m([ns.l]) }}",
+    "{{ caller([ns.l]) }}",
+    "{{ m(**{'caller': ns.l}) }}",
+    "{% set ns.f = m %}",
+    "{% set ns.l = ns.f([ns.l]) %}",
+    "{% set ns.l = loop %}",
+    "{{ loop.cycle(*ns.l) }}",
+    "{% if loop.cycle() %}{% endif %}",
+    "{% set d = dict %}",
+    "{% from [] import dict as d %}",
+    "{% set ns.l = d(l=ns.l) %}",
+    "{{ self.b() }}",
+    "{{ [1] | select(ns.l) | list }}",
+];
+
+/// Statements that enclose others, each with its end tag.
+///
+/// MiniJinja compiles `loop(...)`, `break`, and `continue` to jumps that do not
+/// look at what they cross, keeps captures and variables of these statements
+/// on stacks, and runs blocks, macros, and call blocks apart from the text
+/// around them. The generator closes what it opened, so most of the templates
+/// it writes with this table compile.
+const STATEMENTS: [(&str, &str); 15] = [
+    ("{% block b %}", "{% endblock %}"),
+    ("{% for a in range(5000) recursive %}", "{% endfor %}"),
+    ("{% for a in [ns.l, [1]] recursive %}", "{% endfor %}"),
+    ("{% for a in range(300) %}", "{% endfor %}"),
+    ("{% for a in [] %}{% else %}", "{% endfor %}"),
+    ("{% if ns.l %}", "{% endif %}"),
+    ("{% with a = ns.l %}", "{% endwith %}"),
+    ("{% set a %}", "{% endset %}"),
+    ("{% filter upper %}", "{% endfilter %}"),
+    ("{% autoescape true %}", "{% endautoescape %}"),
+    ("{% macro m(x) %}", "{% endmacro %}"),
+    ("{% macro n(x) %}", "{% endmacro %}"),
+    ("{% call(x) m(ns.l) %}", "{% endcall %}"),
+    ("{% call n(a) %}", "{% endcall %}"),
+    ("{% block c %}", "{% endblock %}"),
 ];
 
 /// A construct that can hold itself, written to any depth.
@@ -390,12 +445,23 @@ const TEXTS: &[&str] = &[
 ];
 
 /// Decodes `count` fragments into a template, mixing table entries, nests, and raw input text.
+///
+/// Statements of [`STATEMENTS`] that are still open at the end are closed.
 fn template(bytes: &mut Bytes<'_>, count: usize) -> String {
     let mut text = String::new();
+    let mut open = Vec::new();
     for _ in 0..count {
         let selector = bytes.byte();
-        if selector < FIRST_NESTING {
+        if selector < FIRST_STATEMENT {
             text.push_str(FRAGMENTS[usize::from(selector) % FRAGMENTS.len()]);
+        } else if selector < FIRST_NESTING {
+            let index = usize::from(selector - FIRST_STATEMENT) % (STATEMENTS.len() + 1);
+            if let Some((start, end)) = STATEMENTS.get(index) {
+                text.push_str(start);
+                open.push(*end);
+            } else if let Some(end) = open.pop() {
+                text.push_str(end);
+            }
         } else if selector < FIRST_RAW {
             let nesting = &NESTINGS[usize::from(selector - FIRST_NESTING)];
             let depth = u16::from_le_bytes([bytes.byte(), bytes.byte()]);
@@ -405,9 +471,12 @@ fn template(bytes: &mut Bytes<'_>, count: usize) -> String {
             text.push_str(&String::from_utf8_lossy(bytes.take(length)));
         }
     }
+    text.extend(open.into_iter().rev());
     text
 }
 
+/// First fragment selector that opens a statement of [`STATEMENTS`] or closes the innermost one.
+const FIRST_STATEMENT: u8 = 160;
 /// First fragment selector that writes a nest from [`NESTINGS`].
 const FIRST_NESTING: u8 = 192;
 /// First fragment selector that copies raw input bytes.
@@ -799,6 +868,9 @@ fn check(problem: &Problem) {
 /// template's fragment count (0..=23)
 /// and fragments, the tool template's count (1..=8) and fragments, up to three
 /// messages, then the template name, documents, thinking value, and pinned time.
+/// A fragment selector of 160..=191 opens a statement of [`STATEMENTS`], or
+/// closes the innermost open one if `selector % 16` is 15; what is still open
+/// at the end of the template is closed there.
 /// A fragment selector of 192..=223 writes an entry of [`NESTINGS`] with the
 /// depth `n % 2048` for the next two bytes `n` (little endian), without its
 /// closing text if `n` is at least 32,768. A selector of at least 224 copies
