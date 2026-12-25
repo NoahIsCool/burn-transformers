@@ -270,6 +270,55 @@ fn the_least_valuable_row_is_empty_or_oldest() {
     });
 }
 
+/// Repeated exchanges make the running rows neighbours, with as few exchanges and moved tokens as possible.
+#[test]
+fn gathering_takes_the_fewest_exchanges() {
+    /// Token counts of rows.
+    const HELD: [usize; 3] = [0, 1, 5];
+    for count in 0..=6_u32 {
+        for (free, held) in (0..1_u32 << count)
+            .flat_map(|free| (0..3_usize.pow(count)).map(move |held| (free, held)))
+        {
+            let mut rows: Vec<RowOffer> = (0..count)
+                .map(|row| RowOffer {
+                    free: free >> row & 1 == 1,
+                    held: HELD[held / 3_usize.pow(row) % 3],
+                    usable: 0,
+                    branching: false,
+                    last_used: 0,
+                })
+                .collect();
+            let context = format!("{rows:?}");
+            let running = rows.iter().filter(|offer| !offer.free).count();
+            // Exchanges, tokens to move, and start of every possible range.
+            let (exchanges, tokens, start) = (0..=rows.len() - running)
+                .map(|start| {
+                    let misplaced: Vec<usize> = (0..rows.len())
+                        .filter(|row| (start..start + running).contains(row) == rows[*row].free)
+                        .map(|row| rows[row].held)
+                        .collect();
+                    (misplaced.len() / 2, misplaced.iter().sum::<usize>(), start)
+                })
+                .min()
+                .unwrap();
+            let mut taken = (0, 0);
+            while let Some((outside, gap)) = gather(&rows) {
+                assert!(!rows[outside].free && rows[gap].free, "{context}");
+                taken.0 += 1;
+                taken.1 += rows[outside].held + rows[gap].held;
+                assert!(taken.0 <= exchanges, "{context}");
+                rows.swap(outside, gap);
+            }
+            assert_eq!(taken, (exchanges, tokens), "{context}");
+            let gathered = rows.iter().enumerate().all(|(row, offer)| {
+                let inside = (start..start + running).contains(&row);
+                offer.free != inside
+            });
+            assert!(gathered, "{context}: {rows:?}");
+        }
+    }
+}
+
 /// A pause is the largest one that creates no single-token piece.
 #[test]
 fn cut_points_never_create_single_token_pieces() {

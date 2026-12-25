@@ -1505,7 +1505,10 @@ one token for every generating row and a bounded number of prompt tokens,
 taken from the waiting prompts in turn. Rows are grouped into model calls of
 least total cost $\sum_c (o + r_c\,\ell_c)$, where call $c$ covers $r_c$
 neighbouring rows of at most $\ell_c$ new tokens and $o$ is the fixed cost of
-a call.
+a call. A request takes its row for what the row holds, so before each step the
+generating and reading rows change places with free ones until they are
+neighbours. This takes at most one exchange for each request that arrives or
+ends, and no kept state is lost.
 
 A prompt starts from the longest beginning that some row still represents. If
 another request is just computing a longer common beginning, the prompt waits

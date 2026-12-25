@@ -3,8 +3,9 @@
 //! One decode state with a fixed number of rows is allocated once; every
 //! running request occupies one row. A [`step`](Engine::step) first applies
 //! the row changes the scheduler asks for (emptying a finished row, copying a
-//! shared prompt beginning), then runs the planned model calls, then chooses
-//! the next token of every request that is due, with a single device read.
+//! shared prompt beginning, bringing the running rows together), then runs the
+//! planned model calls, then chooses the next token of every request that is
+//! due, with a single device read.
 //!
 //! # A model call
 //!
@@ -93,9 +94,9 @@ pub struct EngineConfig {
     /// Cost of launching one model call, in units of one computed token.
     ///
     /// The engine uses it to decide between one call over several rows, which
-    /// pads short rows and computes idle rows in between, and several calls.
-    /// It affects speed only. `None` takes a value that suits the backend:
-    /// 0 on the Flex CPU backend and 64 on all others.
+    /// pads those with fewer new tokens, and several calls. It affects speed
+    /// only. `None` takes a value that suits the backend: 0 on the Flex CPU
+    /// backend and 64 on all others.
     pub call_overhead: Option<usize>,
 }
 
@@ -141,10 +142,10 @@ impl EngineConfig {
 
 /// Returns what launching a model call costs, in units of one computed token.
 ///
-/// A CPU spends its time on the tokens, not on launching. A row without work
-/// costs the Flex backend as much as one with work, so it is best left out:
-/// for SmolLM-135M, two calls with one row each take half as long as one call
-/// over both and an idle row in between.
+/// A CPU spends its time on the tokens, not on launching. Padding costs the
+/// Flex backend as much as tokens do, so it is best left out: for SmolLM-135M,
+/// two calls with one row each take half as long as one call over both and a
+/// row without work in between.
 ///
 /// On an accelerator a call has a large fixed cost, mostly for launching
 /// kernels and reading all weights. For Qwen3.5-0.8B in F16 on Metal,
@@ -186,6 +187,10 @@ pub struct EngineStatistics {
     pub prompt_tokens: u64,
     /// Prompt tokens copied from other rows instead.
     pub reused_tokens: u64,
+    /// Exchanges of two rows that brought running requests together.
+    ///
+    /// Requests whose rows are neighbours share a model call.
+    pub row_swaps: u64,
     /// Tokens generated.
     pub generated_tokens: u64,
     /// Requests that ended with a finish reason.
@@ -579,6 +584,13 @@ where
                 }) => {
                     self.state
                         .copy_rows_within(&[RowCopy::prefix(source, destination, tokens)])?;
+                }
+                Some(RowChange::Swap(one, other)) => {
+                    self.statistics.row_swaps += 1;
+                    self.state.copy_rows_within(&[
+                        RowCopy::whole(one, other),
+                        RowCopy::whole(other, one),
+                    ])?;
                 }
             }
         }

@@ -6,7 +6,7 @@
 //! holds. A request that was given a wrong row, a wrong prefix, or a token too
 //! many therefore ends with another answer than the same request alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proptest::prelude::*;
 
@@ -117,6 +117,12 @@ struct Simulation {
     prompt_tokens: usize,
     /// Prompt tokens copied so far.
     copied_tokens: usize,
+    /// Requests that had a row after the latest changes.
+    running: BTreeSet<RequestId>,
+    /// How often a request has received a row or has left one so far.
+    turnover: usize,
+    /// Exchanges of rows so far.
+    exchanges: usize,
     /// Steps taken.
     steps: usize,
 }
@@ -138,6 +144,9 @@ impl Simulation {
             admitted: None,
             prompt_tokens: 0,
             copied_tokens: 0,
+            running: BTreeSet::new(),
+            turnover: 0,
+            exchanges: 0,
             steps: 0,
         }
     }
@@ -218,12 +227,37 @@ impl Simulation {
                         self.copied_tokens += tokens;
                     }
                 }
+                Some(RowChange::Swap(one, other)) => {
+                    let runs = |row| self.scheduler.request(row).is_some();
+                    assert_ne!(runs(one), runs(other), "a needless exchange");
+                    self.rows.swap(one, other);
+                    self.exchanges += 1;
+                }
             }
             changes.extend(change);
             assert!(changes.len() <= 3 * self.limits.rows, "endless changes");
         }
         self.check_rows();
+        self.check_neighbours();
         changes
+    }
+
+    /// Running requests have neighbouring rows, after at most one exchange per arrival and end.
+    fn check_neighbours(&mut self) {
+        let rows: Vec<usize> = (0..self.limits.rows)
+            .filter(|&row| self.scheduler.request(row).is_some())
+            .collect();
+        assert!(
+            rows.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "requests run in the rows {rows:?}"
+        );
+        let running = rows
+            .iter()
+            .filter_map(|&row| self.scheduler.request(row))
+            .collect();
+        self.turnover += self.running.symmetric_difference(&running).count();
+        self.running = running;
+        assert!(self.exchanges <= self.turnover, "too many exchanges");
     }
 
     /// Every row holds what the scheduler believes, and what its request needs.
@@ -722,15 +756,17 @@ fn a_shared_beginning_outlives_other_requests() {
     // last of these gets its row, ends first, and leaves an ordinary row.
     let kept = |row: &SimulatedRow| row.tokens.len() == SHARED.len();
     let kept = simulation.rows.iter().position(kept);
-    for (other, answer) in [(20, 6), (21, 6), (22, 2)] {
-        simulation.submit(ModelVariant::Base, &[other, 0, 1, 0], answer);
-    }
+    let last = [(20, 6), (21, 6), (22, 2)]
+        .map(|(other, answer)| simulation.submit(ModelVariant::Base, &[other, 0, 1, 0], answer))[2];
     simulation.step();
     assert_eq!(simulation.scheduler.running(), 3);
+    assert_eq!(simulation.scheduler.row_of(last.unwrap()), kept);
     simulation.finish();
+    let ordinary = |row: &SimulatedRow| row.tokens[0].0 == 22;
+    let ordinary = simulation.rows.iter().position(ordinary);
     let next = simulation.submit(ModelVariant::Base, &[23, 0, 1, 0], 2);
     simulation.step();
-    assert_eq!(simulation.scheduler.row_of(next.unwrap()), kept);
+    assert_eq!(simulation.scheduler.row_of(next.unwrap()), ordinary);
     simulation.finish();
     assert_eq!(computed_by(&mut simulation, &with_end([0, 1, 0]), 2), 11);
 }
@@ -867,6 +903,83 @@ fn a_beginning_shared_by_simultaneous_requests_is_kept() {
     simulation.finish();
     let prompt = [&SHARED[..], &[0, 1, 0]].concat();
     assert_eq!(computed_by(&mut simulation, &prompt, 3), 3);
+}
+
+/// Computes `4 + number` prompt tokens for each number, so that every row holds one prompt.
+fn fill_rows(simulation: &mut Simulation, numbers: Range<usize>) {
+    for (row, number) in numbers.enumerate() {
+        computed_by(simulation, &distinct(number, &[]), 1);
+        assert_eq!(simulation.rows[row].tokens.len(), 4 + number);
+    }
+}
+
+/// Returns `4 + number` tokens that no other number has, and the tokens in `end`.
+fn distinct(number: usize, end: &[u32]) -> Vec<u32> {
+    let token = 10 + u32::try_from(number).unwrap();
+    [&vec![token; 4 + number][..], end].concat()
+}
+
+/// Requests that run together get neighbouring rows, and no kept state is lost.
+#[test]
+fn running_requests_become_neighbours() {
+    // Two conversations go on in distant rows. Moving the shorter one, and
+    // what is in its way, takes the least work.
+    let mut simulation = Simulation::new(limits(2, 3), Memory::Latest);
+    fill_rows(&mut simulation, 0..5);
+    for number in [0, 4] {
+        simulation.submit(ModelVariant::Base, &distinct(number, &[1, 0, 1]), 1);
+    }
+    let (changes, plan) = simulation.step();
+    assert_eq!(changes, [RowChange::Swap(0, 3)]);
+    assert_eq!(plan.tokens, [0, 0, 0, 3, 3]);
+    assert!(matches!(plan.calls[..], [Range { start: 3, end: 5 }]));
+    simulation.finish();
+    for number in [1, 2, 3] {
+        let prompt = distinct(number, &[0, 1, 0]);
+        assert_eq!(computed_by(&mut simulation, &prompt, 1), 3);
+    }
+
+    // The gap that a finished request leaves is closed.
+    let mut simulation = Simulation::new(limits(3, 0), Memory::Full);
+    for (number, answer) in [(2, 4), (0, 2), (1, 4)] {
+        simulation.submit(ModelVariant::Base, &distinct(number, &[]), answer);
+    }
+    assert_eq!(simulation.step().1.tokens, [6, 4, 5]);
+    assert_eq!(simulation.step().1.tokens, [1, 1, 1]);
+    let (changes, plan) = simulation.step();
+    assert_eq!(changes, [RowChange::Swap(2, 1)]);
+    assert_eq!(plan.tokens, [1, 1, 0]);
+    simulation.finish();
+}
+
+/// A request that waits for another one's prompt still finds it after the other one has moved.
+#[test]
+fn followers_find_a_leader_that_moved() {
+    let mut simulation = Simulation::new(limits(3, 1), Memory::Latest);
+    fill_rows(&mut simulation, 0..4);
+    simulation.submit(ModelVariant::Base, &distinct(3, &[1, 1, 1]), 3);
+    for end in [[0, 0, 0], [1, 1, 1]] {
+        let prompt = distinct(0, &[&SHARED[..], &end].concat());
+        simulation.submit(ModelVariant::Base, &prompt, 1);
+    }
+    let (changes, plan) = simulation.step();
+    // The follower waits in the row used longest ago, beside its leader.
+    // Exchanging the leader then costs less than exchanging the first request.
+    assert_eq!(
+        changes,
+        [RowChange::Clear { row: 1 }, RowChange::Swap(0, 2)]
+    );
+    assert_eq!(plan.tokens, [0, 0, 8, 3]);
+    // One copy of the shared beginning is kept, and the follower starts from another.
+    let (changes, plan) = simulation.step();
+    let copy = |source, destination| RowChange::Copy {
+        source,
+        destination,
+        tokens: 4 + SHARED.len(),
+    };
+    assert_eq!(changes, [copy(2, 0), copy(0, 1)]);
+    assert_eq!(plan.tokens, [0, 3, 3, 1]);
+    simulation.finish();
 }
 
 /// Returns the first token that the simulated model gives after a prompt.

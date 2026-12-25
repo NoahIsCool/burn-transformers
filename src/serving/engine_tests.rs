@@ -185,6 +185,8 @@ struct Coverage {
     shared_calls: usize,
     /// Prompt tokens taken from other rows.
     reused_tokens: usize,
+    /// Exchanges of rows.
+    row_swaps: u64,
 }
 
 /// Runs a scenario and compares every request with its answer alone.
@@ -325,6 +327,7 @@ fn check<M: CausalLanguageModel<TestBackend>>(
             prompt_tokens as u64
         );
     }
+    coverage.row_swaps = statistics.row_swaps;
     coverage
 }
 
@@ -396,6 +399,7 @@ fn run_scenarios<M: CausalLanguageModel<TestBackend>>(
             sum.skipped += covered.skipped;
             sum.shared_calls += covered.shared_calls;
             sum.reused_tokens += covered.reused_tokens;
+            sum.row_swaps += covered.row_swaps;
             total.set(sum);
             Ok(())
         })
@@ -842,7 +846,7 @@ fn canceling_frees_the_slot() {
     assert_eq!(statistics.finished_requests, 1);
 }
 
-/// The CPU backend leaves out a row without work, where another would compute it.
+/// The CPU backend reads a prompt in a call of its own, where another pads the running requests.
 #[test]
 fn the_cost_of_a_call_depends_on_the_backend() {
     set_faults(Faults::default());
@@ -854,17 +858,19 @@ fn the_cost_of_a_call_depends_on_the_backend() {
             ..EngineConfig::new(FAULTY_VOCABULARY, CONTEXT)
         };
         let mut engine = Engine::new(&model, config, &Default::default()).unwrap();
-        // The request in the middle ends with the first step of four.
-        for (token, tokens) in [(1, 4), (3, 1), (5, 4)] {
-            engine
-                .submit(Request::new(vec![token, token + 1], greedy(tokens)))
-                .unwrap();
-        }
+        // The second request arrives after the first of four steps.
+        engine.submit(Request::new(vec![1, 2], greedy(4))).unwrap();
+        engine.step();
+        engine
+            .submit(Request::new(vec![3, 4, 5, 6], greedy(3)))
+            .unwrap();
         engine.run(|_| {});
-        engine.statistics().model_calls
+        let statistics = engine.statistics();
+        assert_eq!(statistics.steps, 4);
+        statistics.model_calls
     };
-    assert_eq!(calls(None), 1 + 3 * 2);
-    assert_eq!(calls(Some(0)), 1 + 3 * 2);
+    assert_eq!(calls(None), 1 + 2 + 2);
+    assert_eq!(calls(Some(0)), 1 + 2 + 2);
     assert_eq!(calls(Some(64)), 4);
     #[cfg(feature = "autodiff")]
     assert_eq!(
@@ -987,6 +993,60 @@ fn reused_tokens_are_reported() {
         (statistics.prompt_tokens, statistics.reused_tokens),
         (12, 8)
     );
+}
+
+/// Requests that go on in distant rows are brought together and share their calls.
+#[test]
+fn distant_requests_share_calls() {
+    set_faults(Faults::default());
+    let model = FaultyModel::new();
+    let config = EngineConfig {
+        slots: 2,
+        spare_rows: 3,
+        minimum_reuse: 4,
+        call_overhead: Some(0),
+        ..EngineConfig::new(FAULTY_VOCABULARY, CONTEXT)
+    };
+    let mut engine = Engine::new(&model, config, &Default::default()).unwrap();
+    let prompt = |number: u32, end: &[u32]| -> Vec<u32> {
+        (10 * number + 2..10 * number + 8)
+            .chain(end.iter().copied())
+            .collect()
+    };
+    // Five finished conversations, one in each row.
+    for number in 1..=5 {
+        engine
+            .submit(Request::new(prompt(number, &[]), greedy(1)))
+            .unwrap();
+        engine.run(|_| ());
+    }
+    let before = engine.statistics();
+    assert_eq!((before.row_swaps, before.reused_tokens), (0, 0));
+
+    // The first and the last one go on.
+    let longer = [1, 5].map(|number| prompt(number, &[71, 72, 73]));
+    let ids = longer.clone().map(|prompt| {
+        engine
+            .submit(Request::new(prompt, greedy(6)))
+            .expect("the queue has room")
+    });
+    let mut outcomes = HashMap::new();
+    engine.run(|event| record(&mut outcomes, event));
+    let after = engine.statistics();
+    assert_eq!(after.row_swaps, 1);
+    assert_eq!(after.reused_tokens, 2 * 6);
+    assert_eq!(after.steps - before.steps, 6);
+    assert_eq!(after.model_calls - before.model_calls, 6);
+    for (id, prompt) in ids.iter().zip(&longer) {
+        assert_eq!(outcomes[id].token_ids, undisturbed(prompt));
+    }
+
+    // The conversation that made room is still there.
+    engine
+        .submit(Request::new(prompt(4, &[71, 72, 73]), greedy(1)))
+        .unwrap();
+    engine.run(|_| ());
+    assert_eq!(engine.statistics().reused_tokens, 3 * 6);
 }
 
 /// Without requests a step does nothing, and the summary shows the load.

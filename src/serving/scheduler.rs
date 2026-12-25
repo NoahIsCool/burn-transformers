@@ -57,13 +57,23 @@
 //! one because the next-token scores come from the last prompt token, and one
 //! more for the reason given at [`prompt_chunk`]. Contents computed with
 //! another [`ModelVariant`] never match.
+//!
+//! # Rows that run together
+//!
+//! A new request takes the row whose contents are worth least, and a
+//! conversation continues in the row that has it, wherever these rows are. So
+//! that one model call can serve all running requests without computing idle
+//! rows, running rows then change places with free ones until they are
+//! neighbours ([`gather`]). An exchange keeps the contents of both rows, so
+//! nothing is lost for reuse. It takes at most one exchange for each request
+//! that arrives and one for each that ends.
 
 use core::ops::Range;
 use std::collections::VecDeque;
 
 use super::{
     plan::{
-        Placement, RowOffer, common_prefix, cut_point, least_valuable, place, plan_calls,
+        Placement, RowOffer, common_prefix, cut_point, gather, least_valuable, place, plan_calls,
         prompt_chunk,
     },
     request::{ModelVariant, RequestId},
@@ -204,6 +214,13 @@ pub(crate) enum RowChange {
         /// Leading tokens to keep.
         tokens: usize,
     },
+    /// Exchange the whole contents of two rows.
+    Swap(
+        /// One row.
+        usize,
+        /// The other row.
+        usize,
+    ),
 }
 
 /// The work of one step.
@@ -333,7 +350,7 @@ impl Scheduler {
     /// its row and [`plan`](Self::plan) may be called.
     ///
     /// Order: copies of states worth keeping, then rows whose wait has ended,
-    /// then new requests.
+    /// then new requests, then exchanges that bring the running rows together.
     pub(crate) fn next_change(
         &mut self,
         reusable: impl Fn(usize, usize) -> usize,
@@ -355,7 +372,9 @@ impl Scheduler {
                 return Some(change);
             }
         }
-        None
+        let (running, free) = gather(&self.keepsakes())?;
+        self.exchange(running, free);
+        Some(RowChange::Swap(running, free))
     }
 
     /// Chooses the tokens and the model calls of the next step.
@@ -652,6 +671,24 @@ impl Scheduler {
             }
             _ => Start::Now(now),
         })
+    }
+
+    /// Moves the request of the row `running` to the row `free`, whose contents take its place.
+    ///
+    /// Requests that wait for the moved one follow it to its new row. None
+    /// waits for the free row, because waits that have ended are resolved first.
+    fn exchange(&mut self, running: usize, free: usize) {
+        self.rows.swap(running, free);
+        for row in &mut self.rows {
+            if let Phase::Prompt(PromptPhase {
+                follow: Some(follow),
+                ..
+            }) = &mut row.phase
+                && follow.row == running
+            {
+                follow.row = free;
+            }
+        }
     }
 
     /// Returns what every row is worth without regard to any prompt.

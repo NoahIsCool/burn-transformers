@@ -36,6 +36,12 @@
 //! [`place`] chooses the row of a new request and the row whose state it
 //! starts from, and [`cut_point`] where a prompt must pause so that a request
 //! with the same beginning can copy its state.
+//!
+//! A row is chosen for its contents, so running requests end up scattered
+//! among rows that only keep old states. That is slow, because a call covers
+//! neighbouring rows: it either computes the idle rows in between too, or
+//! covers fewer requests. [`gather`] names the exchanges of rows that bring
+//! the running ones together.
 
 use core::ops::Range;
 
@@ -215,6 +221,44 @@ pub(crate) fn least_valuable(offers: &[RowOffer], except: Option<usize>) -> Opti
         .filter(|&(row, offer)| offer.free && Some(row) != except)
         .min_by_key(|&(row, offer)| (offer.held > 0, offer.branching, offer.last_used, row))
         .map(|(row, _)| row)
+}
+
+/// Returns an exchange of two rows that brings the running rows closer together.
+///
+/// The goal is one range of rows that holds every running row (one that is
+/// not `free`) and nothing else. Among all ranges of that size, the function
+/// aims for the one that takes the fewest exchanges, among those the one with
+/// the fewest `held` tokens to move, and then the lowest. The result is the
+/// first running row outside this range and the first free row inside it.
+///
+/// `None` means that the running rows are neighbours. Otherwise, exchanging
+/// the two rows lowers the number of exchanges still needed by one, so
+/// carrying out one result after the other reaches the goal.
+///
+/// Takes `O(rows)` time if the running rows are neighbours, otherwise
+/// `O(rows^2)`.
+pub(crate) fn gather(rows: &[RowOffer]) -> Option<(usize, usize)> {
+    let running = rows.iter().filter(|offer| !offer.free).count();
+    let first = rows.iter().position(|offer| !offer.free)?;
+    let last = rows.iter().rposition(|offer| !offer.free)?;
+    if last - first + 1 == running {
+        return None;
+    }
+    // A row is out of place if it runs outside the range or is free inside it.
+    let misplaced = |range: Range<usize>| {
+        rows.iter()
+            .enumerate()
+            .filter(move |&(row, offer)| range.contains(&row) == offer.free)
+    };
+    let start = (0..=rows.len() - running).min_by_key(|&start| {
+        misplaced(start..start + running).fold((0_usize, 0_usize), |(count, tokens), (_, offer)| {
+            (count + 1, tokens.saturating_add(offer.held))
+        })
+    })?;
+    let range = start..start + running;
+    let (outside, _) = misplaced(range.clone()).find(|(_, offer)| !offer.free)?;
+    let (gap, _) = misplaced(range).find(|(_, offer)| offer.free)?;
+    Some((outside, gap))
 }
 
 /// Returns the largest point up to `shared` at which a prompt may pause.

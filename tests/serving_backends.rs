@@ -375,6 +375,8 @@ fn serve<A: Backend>(
         "{name}: no call was shared: {statistics:?}"
     );
     assert!(full > 1, "{name}: the slots were taken in {full} steps");
+    // The requests end at different times, and the rows of the others close up.
+    assert!(statistics.row_swaps > 0, "{name}: {statistics:?}");
     finished
 }
 
