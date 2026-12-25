@@ -37,6 +37,7 @@ use super::{
         decodes_fp8, decodes_mxfp4, validate_cast, with_scalar_conversion,
     },
     fp8::{planned_geometry, read_values},
+    tensor_data,
 };
 use crate::checkpoint::layout::{
     AxisViewError, SlicePlanError, axis_elements, axis_view, check_slice_plan, element_count,
@@ -1008,11 +1009,7 @@ fn make_tensor_data(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(TensorData::from_bytes_vec(
-        bytes,
-        burn_shape,
-        burn_dtype(dtype)?,
-    ))
+    Ok(tensor_data(bytes, burn_shape, burn_dtype(dtype)?))
 }
 
 /// Reserves and initializes exactly one target tensor output buffer.

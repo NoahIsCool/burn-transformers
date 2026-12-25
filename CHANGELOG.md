@@ -974,6 +974,9 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   to 45.5 GB and load time 25.6 s to 10.7 s, with the same first-token argmax.
   Values, layouts, and Flex are unchanged. This is a one-run measurement from
   the commit, not yet an acceptance record.
+- The loader gives Burn the finished buffer of a tensor instead of a copy, so
+  the host holds no more than `LoadPlan::required_host_staging_bytes` promises.
+  A BF16 matrix of 96 MiB took 192 MiB while it was loaded, and now takes 96.
 
 ### Verification
 

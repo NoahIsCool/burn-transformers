@@ -168,6 +168,7 @@ pub use report::{
 };
 #[cfg(test)]
 pub(crate) use runtime::packed_sink_support;
+pub(crate) use runtime::tensor_data;
 pub use runtime::{
     ExecutionFailure, ExecutionFailureCause, ExecutionOutcome, ExecutionResult, ExecutionStats,
     LocalShardSource, PackedInstall, PackedLayoutPolicy, ParameterInstallError, SourceStats,

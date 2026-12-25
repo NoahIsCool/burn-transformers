@@ -16,6 +16,7 @@
 
 mod convert;
 mod fp8;
+mod hand_off;
 mod packed_install;
 #[cfg(test)]
 pub(crate) mod packed_sink_support;
@@ -38,6 +39,7 @@ use burn::{
     },
 };
 
+pub(crate) use hand_off::tensor_data;
 pub use packed_install::{
     PackedInstall, PackedLayoutPolicy, install_packed_parameter, packed_layout_is_exact,
 };
