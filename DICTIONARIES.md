@@ -235,10 +235,12 @@ and rules that rank features return an error that names it.
 ## Where a dictionary attaches
 
 Published names follow [TransformerLens](https://github.com/TransformerLensOrg/TransformerLens)
-or the modules of Hugging Face Transformers. `L` is the layer. SAELens files
-give a module without `.output`, as in `model.layers.11`, and mean its output:
+or the modules of Hugging Face Transformers. `L` is the layer. circuit-tracer
+adds `mlp.hook_in` and `mlp.hook_out` to TransformerLens' models, and SAELens
+the first of them. SAELens files give a module without `.output`, as in
+`model.layers.11`, and mean its output:
 
-| TransformerLens, `blocks.L.…` | Hugging Face, `layers.L.…` | this library |
+| hook, `blocks.L.…` | Hugging Face, `layers.L.…` | this library |
 | --- | --- | --- |
 | `hook_resid_pre` | `input` | `residual_pre` |
 | `hook_resid_mid` | | `residual_pre + attention_output` |
@@ -293,7 +295,9 @@ let attached = AttachedDictionary::new(&dictionary, Layer::decoder(8).residual_p
 
 For a model composed from a `DecoderSpec`, pass the specification to `attach`.
 For a model of your own, implement `BlockLayouts`, or pass one `BlockLayout` if
-all blocks are alike.
+all blocks are alike. T5 and other encoder-decoder models do not state their
+structure; select their activations as above, for example
+`Layer::encoder(8).residual_post()`.
 
 ## Formats
 

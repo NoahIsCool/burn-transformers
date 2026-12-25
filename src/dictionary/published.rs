@@ -6,6 +6,7 @@
 //! | source | example | meaning |
 //! | --- | --- | --- |
 //! | TransformerLens (SAELens, Gemma Scope, circuit-tracer) | `blocks.8.hook_resid_pre` | a hook of its own model code |
+//! | circuit-tracer (also SAELens) | `blocks.8.mlp.hook_in` | a hook that it adds around TransformerLens' MLP |
 //! | Hugging Face modules (Gemma Scope 2) | `model.layers.12.self_attn.o_proj.input` | input or output of a module |
 //! | Hugging Face modules (`sparsify`) | `layers.5.mlp` | output of a module; a transcoder also reads its input |
 //! | Gemma Scope folders | `gemma-scope-2b-pt-mlp`, `layer_12/...` | kind of repository and layer |
@@ -19,7 +20,9 @@
 //! returns a merely similar activation.
 //!
 //! Names follow TransformerLens 2.16.1 (commit `a634e5757cd2`) and the module
-//! names of Hugging Face Transformers.
+//! names of Hugging Face Transformers. Only `mlp.hook_in` and `mlp.hook_out`
+//! come from circuit-tracer (commit `61bb62fea3e1`,
+//! `replacement_model_transformerlens.py`); SAELens adds the first one too.
 
 use core::{fmt, str::FromStr};
 
