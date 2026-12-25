@@ -5,24 +5,28 @@
 //! their shard. This module rechecks the plan against that immutable inventory and
 //! seeks directly to each requested interval. The default local source never maps
 //! or buffers a complete shard: it owns one file handle and returns one payload.
+//! A GGUF model has no such intervals; its import assembles each payload from the
+//! stored tensors (`checkpoint::gguf`), under the same checks and counters.
 //!
-//! Checkpoint directories are an untrusted boundary. Shard paths are canonicalized
-//! again at open time to prevent a replaced symlink from escaping the repository
-//! after discovery. File and header lengths are also compared with pass one. A
+//! Checkpoint directories are an untrusted boundary. The shared containment rule
+//! (`checkpoint::containment`) is applied again at open time, so a symlink replaced
+//! after discovery cannot redirect a read: the shard's name must still lead to the
+//! inventoried file. File and header lengths are also compared with pass one. A
 //! same-size in-place weight mutation is intentionally treated like any other
 //! local file mutation; provenance hashes, recorded by the caller's acceptance
 //! manifest, are the mechanism for cryptographic identity.
 
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{Read, Seek, SeekFrom},
+    path::Path,
 };
 
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
-
 use super::super::{
-    CheckpointError, CheckpointManifest, PlannedSource, Result, TensorDType, TensorInventory,
+    ArtifactSource, CheckpointError, CheckpointManifest, PlannedSource, Result, TensorDType,
+    TensorInventory,
+    containment::{OpenFault, ReopenFault, reopen_contained},
+    gguf::GgufReader,
     layout::{element_count, tensor_file_offset},
 };
 
@@ -39,6 +43,15 @@ pub struct SourceStats {
     pub max_open_shards: usize,
     /// Shard-open sequence, including a shard reopened after switching away.
     pub shard_open_order: Vec<String>,
+}
+
+impl SourceStats {
+    /// Counts the opening of a shard by a source that keeps one open at a time.
+    fn count_open(&mut self, relative_path: &str) {
+        self.shard_open_order.push(relative_path.to_owned());
+        self.shard_opens = self.shard_open_order.len() as u64;
+        self.max_open_shards = 1;
+    }
 }
 
 /// One validated SafeTensors payload returned by a [`TensorSource`].
@@ -170,7 +183,7 @@ pub trait TensorSource {
     }
 }
 
-/// Local SafeTensors source backed by a validated [`CheckpointManifest`].
+/// Local SafeTensors or GGUF source backed by a validated [`CheckpointManifest`].
 ///
 /// Repeated reads from the same shard reuse one file handle. Switching shards drops
 /// that handle before opening the next, making `max_open_shards <= 1` a structural
@@ -180,6 +193,8 @@ pub struct LocalShardSource<'a> {
     manifest: &'a CheckpointManifest,
     /// Sole live shard handle, replaced when a read switches shards.
     open: Option<OpenShard>,
+    /// Sole live handle and the buffers for reading a GGUF model.
+    gguf: GgufReader,
     /// Cumulative read and open-handle accounting.
     stats: SourceStats,
 }
@@ -191,6 +206,7 @@ impl<'a> LocalShardSource<'a> {
         Self {
             manifest,
             open: None,
+            gguf: GgufReader::default(),
             stats: SourceStats::default(),
         }
     }
@@ -219,49 +235,10 @@ impl<'a> LocalShardSource<'a> {
                 reason: "plan references a shard absent from the manifest".into(),
             }
         })?;
-        let canonical =
-            fs::canonicalize(&shard.path).map_err(|error| CheckpointError::ArtifactChanged {
-                path: shard.path.clone(),
-                reason: format!("cannot canonicalize shard: {error}"),
-            })?;
-        if canonical != shard.path || !canonical.starts_with(&self.manifest.root) {
-            return Err(CheckpointError::ArtifactChanged {
-                path: shard.path.clone(),
-                reason: format!("canonical path is now `{}`", canonical.display()),
-            });
-        }
-
-        let path_metadata =
-            fs::symlink_metadata(&canonical).map_err(|error| CheckpointError::ArtifactChanged {
-                path: canonical.clone(),
-                reason: format!("cannot inspect shard path without following links: {error}"),
-            })?;
-        if path_metadata.file_type().is_symlink() || !path_metadata.is_file() {
-            return Err(CheckpointError::ArtifactChanged {
-                path: canonical.clone(),
-                reason: "shard path is no longer a regular non-symlink file".into(),
-            });
-        }
-        let mut file = File::open(&canonical)
-            .map_err(|error| CheckpointError::io("open checkpoint shard", &canonical, error))?;
-        let opened_metadata = file
-            .metadata()
-            .map_err(|error| CheckpointError::io("inspect checkpoint shard", &canonical, error))?;
-        if !opened_metadata.is_file() {
-            return Err(CheckpointError::ArtifactChanged {
-                path: canonical.clone(),
-                reason: "opened shard is no longer a regular file".into(),
-            });
-        }
-        #[cfg(unix)]
-        if path_metadata.dev() != opened_metadata.dev()
-            || path_metadata.ino() != opened_metadata.ino()
-        {
-            return Err(CheckpointError::ArtifactChanged {
-                path: canonical.clone(),
-                reason: "shard path changed between no-follow inspection and open".into(),
-            });
-        }
+        let canonical = shard.path.clone();
+        let (mut file, opened_metadata) =
+            reopen_contained(&self.manifest.root, relative_path, &canonical)
+                .map_err(|fault| reopen_error(&canonical, fault))?;
         let current_bytes = opened_metadata.len();
         if current_bytes != shard.file_bytes {
             return Err(CheckpointError::ArtifactChanged {
@@ -306,21 +283,38 @@ impl<'a> LocalShardSource<'a> {
             });
         }
 
-        self.stats.shard_opens =
-            self.stats
-                .shard_opens
-                .checked_add(1)
-                .ok_or(CheckpointError::ArithmeticOverflow {
-                    context: "counting runtime shard opens",
-                })?;
-        self.stats.max_open_shards = self.stats.max_open_shards.max(1);
-        self.stats.shard_open_order.push(relative_path.to_owned());
+        self.stats.count_open(relative_path);
         self.open = Some(OpenShard {
             relative_path: relative_path.to_owned(),
             file,
             data_start,
         });
         Ok(())
+    }
+
+    /// Checks a payload against its descriptor and counts it.
+    fn finish_payload(&mut self, source: &PlannedSource, bytes: Vec<u8>) -> Result<SourceTensor> {
+        let payload = SourceTensor::new(
+            source.name.clone(),
+            source.shape.clone(),
+            source.dtype,
+            bytes,
+        )?;
+        self.stats.tensor_reads =
+            self.stats
+                .tensor_reads
+                .checked_add(1)
+                .ok_or(CheckpointError::ArithmeticOverflow {
+                    context: "counting runtime tensor reads",
+                })?;
+        self.stats.payload_bytes_read = self
+            .stats
+            .payload_bytes_read
+            .checked_add(payload.byte_len() as u64)
+            .ok_or(CheckpointError::ArithmeticOverflow {
+                context: "summing runtime payload bytes",
+            })?;
+        Ok(payload)
     }
 }
 
@@ -347,8 +341,18 @@ impl TensorSource for LocalShardSource<'_> {
     ///
     /// The offset is relative to the validated data-section start. Allocation and
     /// byte counters use checked arithmetic; the source retains only one shard handle.
+    ///
+    /// A GGUF import assembles the tensor instead; the counters then show the
+    /// bytes that it returns, not those of the stored blocks.
     fn read_tensor(&mut self, source: &PlannedSource) -> Result<SourceTensor> {
         let _ = self.validate_tensor_descriptor(source)?;
+        if let ArtifactSource::Gguf { import, .. } = &self.manifest.source {
+            let stats = &mut self.stats;
+            let bytes = self
+                .gguf
+                .read(import, &source.name, |file| stats.count_open(file))?;
+            return self.finish_payload(source, bytes);
+        }
         self.ensure_open(&source.shard)?;
 
         let byte_len = source.data_offsets[1]
@@ -409,30 +413,13 @@ impl TensorSource for LocalShardSource<'_> {
             ));
         }
 
-        let payload = SourceTensor::new(
-            source.name.clone(),
-            source.shape.clone(),
-            source.dtype,
-            bytes,
-        )?;
-        self.stats.tensor_reads =
-            self.stats
-                .tensor_reads
-                .checked_add(1)
-                .ok_or(CheckpointError::ArithmeticOverflow {
-                    context: "counting runtime tensor reads",
-                })?;
-        self.stats.payload_bytes_read = self.stats.payload_bytes_read.checked_add(byte_len).ok_or(
-            CheckpointError::ArithmeticOverflow {
-                context: "summing runtime payload bytes",
-            },
-        )?;
-        Ok(payload)
+        self.finish_payload(source, bytes)
     }
 
     /// Releases the current shard handle while retaining accumulated audit counters.
     fn close(&mut self) -> Result<()> {
         self.open = None;
+        self.gguf.close();
         Ok(())
     }
 
@@ -450,6 +437,38 @@ struct OpenShard {
     file: File,
     /// Absolute byte offset immediately after the SafeTensors header.
     data_start: u64,
+}
+
+/// Explains why an inventoried file could not be opened again.
+pub(in crate::checkpoint) fn reopen_error(path: &Path, fault: ReopenFault) -> CheckpointError {
+    let changed = |reason: String| CheckpointError::ArtifactChanged {
+        path: path.to_path_buf(),
+        reason,
+    };
+    match fault {
+        ReopenFault::Unresolved(error) => changed(format!("cannot canonicalize shard: {error}")),
+        ReopenFault::Moved { canonical } => {
+            changed(format!("canonical path is now `{}`", canonical.display()))
+        }
+        ReopenFault::Open(OpenFault::Inspect(error)) => changed(format!(
+            "cannot inspect shard path without following links: {error}"
+        )),
+        ReopenFault::Open(OpenFault::NotRegular) => {
+            changed("shard path is no longer a regular non-symlink file".into())
+        }
+        ReopenFault::Open(OpenFault::Open(error)) => {
+            CheckpointError::io("open checkpoint shard", path, error)
+        }
+        ReopenFault::Open(OpenFault::InspectOpened(error)) => {
+            CheckpointError::io("inspect checkpoint shard", path, error)
+        }
+        ReopenFault::Open(OpenFault::OpenedNotRegular) => {
+            changed("opened shard is no longer a regular file".into())
+        }
+        ReopenFault::Open(OpenFault::Replaced) => {
+            changed("shard path changed between no-follow inspection and open".into())
+        }
+    }
 }
 
 /// Revalidates a mutable public load-plan source against immutable discovery data.

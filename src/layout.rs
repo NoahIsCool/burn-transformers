@@ -24,7 +24,7 @@ use burn::tensor::{BasicOps, Tensor, backend::Backend};
 #[cfg(verus_keep_ghost)]
 use burn::tensor::{
     broadcasts, elements, extendable, extents, fits, holds, nonempty, place, prepends, relative,
-    repeated, same_order, swapped, taken_literally, within,
+    repeated, same_order, swapped, within,
 };
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
@@ -241,7 +241,8 @@ fn place_units<B: Backend, const D: usize, K: BasicOps<B>>(
 /// extent can be one. Burn 0.21's CubeCL backends reshape a view (a slice, or a transposed or
 /// expanded tensor) by computing new strides, and `burn_std::tensor::split_strides` never
 /// gets past a last dimension of extent one: the result reads other elements of the buffer,
-/// or beyond its end (`docs/upstream/19-cubecl-reshape-unit-axis.md`).
+/// or beyond its end (`docs/upstream/19-cubecl-reshape-unit-axis.md`). CUDA and ROCm treat most
+/// new tensors like views as well, because CubeCL pads their rows.
 ///
 /// Two reshapes are right for every view: one that only puts dimensions of extent one in
 /// front, and one that keeps the number of dimensions. So such a tensor first gets its new
@@ -249,7 +250,8 @@ fn place_units<B: Backend, const D: usize, K: BasicOps<B>>(
 /// most cases this is the new shape, and Burn's `reshape` then has nothing left to do;
 /// otherwise it splits or joins the other dimensions.
 ///
-/// The proof covers tensors without an empty dimension; an empty tensor is left to Burn.
+/// The proof covers tensors without an empty dimension. An empty tensor is left to Burn, whose
+/// CubeCL backends can fail for one (see the contract of `reshape` in `verus/assumed/burn.rs`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(reshaped =>
     requires
@@ -418,13 +420,12 @@ pub(crate) fn split_heads<B: Backend, K: BasicOps<B>>(
 
 /// Joins the heads of `[batch, heads, tokens, width]` into channels: `[batch, tokens, heads * width]`.
 ///
-/// There must be at least one head and one channel. `heads * width` must fit `isize`, which it
-/// does whenever the tensor has elements.
+/// No dimension may be empty.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(joined =>
     requires
-        addressable(tensor.shape()),
-        0 < tensor.shape()[1] * tensor.shape()[3] <= isize::MAX,
+        nonempty(tensor.shape()),
+        elements(tensor.shape()) <= isize::MAX,
     ensures
         is_joined(joined, tensor),
 ))]
@@ -434,8 +435,14 @@ pub(crate) fn join_heads<B: Backend, K: BasicOps<B>>(tensor: Tensor<B, 4, K>) ->
     let rows = tensor.swap_dims(1, 2);
     #[cfg(verus_keep_ghost)]
     proof! {
-        let channels = (heads * width) as usize;
         assert(tensor.shape() =~= seq![batch, heads, tokens, width]);
+        assert(batch == tensor.shape()[0] && heads == tensor.shape()[1]);
+        assert(tokens == tensor.shape()[2] && width == tensor.shape()[3]);
+        lemma_extents_fit(tensor.shape());
+        lemma_places(tensor.shape(), cell(0, 0, 0, 0));
+        assert(0 < heads * width <= batch * heads * tokens * width) by (nonlinear_arith)
+            requires batch > 0, heads > 0, tokens > 0, width > 0;
+        let channels = (heads * width) as usize;
         assert(rows.shape() =~= seq![batch, tokens, heads, width]);
         lemma_same_elements(batch, tokens, heads, width, channels);
         assert forall|b: int, h: int, t: int, c: int|
@@ -534,11 +541,6 @@ pub(crate) open spec fn cell(first: int, second: int, third: int, fourth: int) -
 /// Index of an element among copies of heads.
 pub(crate) open spec fn copy(batch: int, head: int, number: int, token: int, channel: int) -> Seq<int> {
     seq![batch, head, number, token, channel]
-}
-
-/// Whether every extent fits `isize`, as it does for every tensor with elements.
-pub(crate) open spec fn addressable(shape: Seq<usize>) -> bool {
-    forall|d: int| 0 <= d < shape.len() ==> #[trigger] shape[d] <= isize::MAX
 }
 
 /// Whether the range is all of dimension `d`.

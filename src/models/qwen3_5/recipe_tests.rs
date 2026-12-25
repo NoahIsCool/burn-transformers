@@ -832,12 +832,72 @@ fn qwen_local_recipe_config_is_bounded_and_does_not_require_weight_files() {
         .set_len(16 * 1024 * 1024 + 1)
         .unwrap();
     let error = Qwen3_5BackboneRecipe::from_local_config(directory.path()).unwrap_err();
-    assert!(error.to_string().contains("16 MiB"));
+    assert!(
+        error
+            .to_string()
+            .contains("exceeds the 16777216-byte limit")
+    );
     fs::write(&path, serde_json::to_vec(&tiny_config()).unwrap()).unwrap();
     let recipe = Qwen3_5BackboneRecipe::from_local_config(directory.path()).unwrap();
     assert_eq!(recipe.source_config(), &tiny_config());
     assert!(!directory.path().join("model.safetensors").exists());
     assert!(recipe.init_random::<B>(&Default::default()).is_ok());
+}
+
+/// The configuration obeys the link rule that all checkpoint readers share.
+///
+/// In a Hugging Face cache it is a link into the `blobs` folder of the same
+/// repository. A link to any other place is refused, and a named pipe is
+/// reported at once: opening one would wait for a writer forever.
+#[cfg(unix)]
+#[test]
+fn recipe_configs_obey_the_shared_link_rule() {
+    use std::{os::unix::fs::symlink, process::Command, sync::mpsc, thread, time::Duration};
+
+    let hub = tempfile::tempdir().unwrap();
+    let repository = hub.path().join("models--org--model");
+    let snapshot = repository.join("snapshots/0123abcd");
+    fs::create_dir_all(&snapshot).unwrap();
+    fs::create_dir(repository.join("blobs")).unwrap();
+    let json = serde_json::to_vec(&tiny_config()).unwrap();
+    fs::write(repository.join("blobs/aa11"), &json).unwrap();
+    let config = snapshot.join("config.json");
+    symlink("../../blobs/aa11", &config).unwrap();
+    let recipe = Qwen3_5BackboneRecipe::from_local_config(&snapshot).unwrap();
+    assert_eq!(recipe.source_config(), &tiny_config());
+
+    let outside = hub.path().join("private.json");
+    fs::write(&outside, &json).unwrap();
+    fs::remove_file(&config).unwrap();
+    symlink(&outside, &config).unwrap();
+    let error = Qwen3_5BackboneRecipe::from_local_config(&snapshot).unwrap_err();
+    assert!(
+        matches!(&error, Error::Artifact { path, .. } if *path == outside.canonicalize().unwrap()),
+        "{error}"
+    );
+    let error = recipe
+        .load_pretrained::<B>(&snapshot, &Default::default(), &Default::default())
+        .unwrap_err();
+    assert!(matches!(error, Error::Artifact { .. }), "{error}");
+
+    fs::remove_file(&config).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&config)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let result = Qwen3_5BackboneRecipe::from_local_config(&snapshot);
+        sender.send(result.map(drop))
+    });
+    let error = receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("a named pipe must not be opened")
+        .unwrap_err();
+    assert!(error.to_string().contains("regular file"), "{error}");
 }
 
 /// Explicit source layout loads successfully while two automatic embedding namespaces fail.

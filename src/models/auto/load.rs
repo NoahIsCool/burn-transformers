@@ -42,8 +42,8 @@
 //! of the selected architecture contract and shared checkpoint planner.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
 };
 
@@ -54,8 +54,11 @@ use crate::{
     Error, GenerationConfig, LoadedModel, ModelSourceMetadata, ModelTokenizer, Result,
     SamplingStrategy,
     checkpoint::{
-        CheckpointManifest, ExecutionOutcome, LoadOptions, LoadPlan, TensorSink,
-        execute_local_load_plan,
+        ArtifactSelection, CheckpointManifest, EnclosingSnapshot, ExecutionOutcome, LoadOptions,
+        LoadPlan, TensorSink,
+        containment::{contained_regular_file, read_bounded},
+        enclosing_snapshot, execute_local_load_plan,
+        gguf::GgufModel,
         quantization::{
             AuditedQuantizedExecutionOutcome, QuantizedBurnpackArtifact,
             execute_local_quantized_load_plan_audited,
@@ -70,17 +73,17 @@ use super::{
     family::{CausalFamily, PlannedCheckpoint},
 };
 use crate::models::{
-    config::{ModelConfig, TokenIds},
+    config::{ModelConfig, TokenIds, local::read_local_config},
     t5::{T5CheckpointLoadError, T5Config, T5ForConditionalGeneration},
 };
 use burn::tensor::backend::Backend;
 
+mod gguf; // What a GGUF model states instead of separate files.
 mod report; // Verified reporting rules for unapplied generation defaults.
 
+use gguf::GgufSelection;
 use report::{reported_min_new_tokens, reported_no_repeat_ngram, single_token};
 
-/// Maximum accepted architecture JSON size, in bytes, before and after reading.
-const MAX_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum accepted generation-default JSON size, in bytes, before and after reading.
 const MAX_GENERATION_CONFIG_BYTES: u64 = 1024 * 1024;
 
@@ -92,7 +95,7 @@ const PACKED_CAUSAL_MODEL_TYPES: &[&str] = &["muse_glimmer_text", "qwen3_5_text"
 /// Host-side policy for automatic local model loading.
 #[derive(Debug, Clone)]
 pub struct AutoLoadOptions {
-    /// Strict SafeTensors discovery, dtype, and exception policy.
+    /// Strict checkpoint discovery, dtype, and exception policy.
     ///
     /// Its default [`DTypePolicy::Auto`](crate::checkpoint::DTypePolicy::Auto)
     /// keeps the checkpoint's float dtype (for example BF16) whatever the
@@ -107,13 +110,21 @@ pub struct AutoLoadOptions {
     pub checkpoint: LoadOptions,
     /// Explicit normalized generation defaults, bypassing local defaults when set.
     pub generation: Option<GenerationConfig>,
-    /// Load `tokenizer.json` when the crate feature and artifact are both present.
+    /// Load the tokenizer when the crate feature and the artifact are both present.
+    ///
+    /// The artifact is `tokenizer.json` or the vocabulary of a GGUF file. A
+    /// vocabulary of an unknown kind is an error; without this option the model
+    /// still loads.
     pub load_tokenizer: bool,
     /// Load Qwen's optional 15-tensor MTP graph instead of the base LM alone.
     pub qwen_mtp: bool,
     /// Optional packed weight sidecar; relative paths resolve below the model root.
     pub quantized_burnpack: Option<PathBuf>,
     /// Optional upstream repository recorded in [`ModelSourceMetadata`].
+    ///
+    /// When neither this nor [`Self::revision`] is set, a model loaded from a
+    /// Hugging Face cache snapshot records the repository and commit that the
+    /// cache folders name.
     pub repository: Option<String>,
     /// Optional immutable upstream revision recorded in source metadata.
     pub revision: Option<String>,
@@ -135,17 +146,45 @@ impl Default for AutoLoadOptions {
 }
 
 impl<B: Backend> AutoCausalLm<B> {
-    /// Strictly loads one supported causal model from an existing local directory.
+    /// Strictly loads one supported causal model from local files.
     ///
     /// The method never contacts a model hub. Configuration, tokenizer, and all
     /// SafeTensors files must already exist below `root`. It returns a
     /// [`LoadedModel`] only after the load report has no unexplained mismatch.
+    ///
+    /// # Hugging Face cache
+    ///
+    /// `root` may be a snapshot folder of the Hugging Face cache, which
+    /// [`HubCache`](crate::checkpoint::HubCache) finds by repository name. Its
+    /// files are links into the `blobs` folder of the same repository, the one
+    /// place outside `root` that links may lead to; [`LoadedModel::source`]
+    /// then names the repository and commit even if `options` do not.
+    ///
+    /// # GGUF
+    ///
+    /// `root` may also be a `.gguf` file (any part of a split model), or a
+    /// folder without SafeTensors files that contains exactly one GGUF model.
+    /// Configuration, defaults for sampling, and tokenizer then come from the
+    /// file, and its tensors are converted back to the original checkpoint's;
+    /// see [`checkpoint::gguf`](crate::checkpoint::gguf). Quantized blocks are
+    /// decoded to F32 by default. [`LoadReport::gguf`] and
+    /// [`ModelSourceMetadata::file`] record the origin of such a model.
+    ///
+    /// [`LoadReport::gguf`]: crate::checkpoint::LoadReport::gguf
     pub fn load_local(
         root: impl AsRef<Path>,
         options: &AutoLoadOptions,
         device: &B::Device,
     ) -> Result<LoadedModel<Self>> {
-        let (root, json) = read_required_config(root.as_ref())?;
+        let selection = GgufSelection::find(root.as_ref(), options)?;
+        let (root, json, options) = match &selection {
+            Some(gguf) => (gguf.root.clone(), gguf.config.clone(), &gguf.options),
+            None => {
+                let (root, json) = read_local_config(root.as_ref())?;
+                (root, json, options)
+            }
+        };
+        let options = &*with_snapshot_identity(&root, options);
         let model_type = detect_model_type(&json)?;
         validate_causal_options(&model_type, options)?;
         Self::load_registered_family(&model_type, &root, &json, options, device)
@@ -193,16 +232,22 @@ where
     let config = F::Config::from_json_str(json)?;
     let tokens = F::token_metadata(&config);
     let vocabulary_size = tokens.vocabulary_size;
+    let gguf = gguf::selected_model(root, options)?;
     let generation = resolve_generation_defaults(
         GenerationConsumer::Causal,
-        root,
+        gguf.as_ref()
+            .map_or(DefaultsSource::Folder(root), DefaultsSource::Gguf),
         tokens.eos,
         tokens.pad,
         vocabulary_size,
         options.generation.as_ref(),
     )?;
     let source = source_metadata(root, model_type, options)?;
-    let tokenizer = load_optional_tokenizer(root, options.load_tokenizer)?;
+    let tokenizer = match &gguf {
+        Some(model) => gguf::load_tokenizer(model, options.load_tokenizer)?,
+        None => load_optional_tokenizer(root, options.load_tokenizer)?,
+    };
+    drop(gguf);
     let PlannedCheckpoint { manifest, plan } = F::plan_checkpoint(&config, root, options)?;
     let mut model = F::init_for_load(config, options, device)?;
     let outcome = execute_causal_plan(root, &manifest, &plan, options, &mut model)?;
@@ -307,7 +352,14 @@ impl<B: Backend> AutoSeq2SeqLm<B> {
                 PACKED_CAUSAL_MODEL_TYPES.join(", ")
             )));
         }
-        let (root, json) = read_required_config(root.as_ref())?;
+        if gguf::is_gguf_file(root.as_ref()) {
+            return Err(Error::Artifact {
+                path: root.as_ref().to_path_buf(),
+                reason: "encoder-decoder models cannot be imported from GGUF".into(),
+            });
+        }
+        let (root, json) = read_local_config(root.as_ref())?;
+        let options = &*with_snapshot_identity(&root, options);
         let model_type = detect_model_type(&json)?;
         if model_type != "t5" {
             return Err(Error::UnsupportedArchitecture(format!(
@@ -320,7 +372,7 @@ impl<B: Backend> AutoSeq2SeqLm<B> {
         let vocabulary_size = config.vocab_size;
         let generation = resolve_generation_defaults(
             GenerationConsumer::Seq2SeqBeamSearch,
-            &root,
+            DefaultsSource::Folder(&root),
             config.eos_token_id.as_ref(),
             config.pad_token_id.as_ref(),
             vocabulary_size,
@@ -354,6 +406,32 @@ impl<B: Backend> AutoSeq2SeqLm<B> {
     }
 }
 
+/// Completes the options with the repository and commit that a cache snapshot names.
+///
+/// The folders of the Hugging Face cache state both. They are recorded unless
+/// the options name either one: a caller who states only one of them describes
+/// something else than the snapshot, so the other stays open instead of being
+/// mixed in. Like options set by hand, they are labels, not proof of content;
+/// a policy that depends on them (Nemotron-H's pinned index accounting) also
+/// checks the digests of the files it was reviewed for.
+fn with_snapshot_identity<'a>(
+    root: &Path,
+    options: &'a AutoLoadOptions,
+) -> Cow<'a, AutoLoadOptions> {
+    if options.repository.is_some() || options.revision.is_some() {
+        return Cow::Borrowed(options);
+    }
+    let snapshot = enclosing_snapshot(root);
+    match snapshot.as_ref().and_then(EnclosingSnapshot::identity) {
+        Some((repository, revision)) => Cow::Owned(AutoLoadOptions {
+            repository: Some(repository),
+            revision: Some(revision.to_owned()),
+            ..options.clone()
+        }),
+        None => Cow::Borrowed(options),
+    }
+}
+
 /// Builds validated source metadata before expensive tensor materialization.
 fn source_metadata(
     root: &Path,
@@ -367,38 +445,13 @@ fn source_metadata(
     if let Some(revision) = &options.revision {
         source = source.with_revision(revision.clone())?;
     }
+    if let ArtifactSelection::Gguf(name) = &options.checkpoint.artifact {
+        source = source.with_file(name.clone())?;
+    }
     Ok(source)
 }
 
 // Contained artifact discovery and generation-default normalization.
-
-/// Reads a required bounded `config.json` and returns its canonical root.
-fn read_required_config(root: &Path) -> Result<(PathBuf, String)> {
-    let root = root
-        .canonicalize()
-        .map_err(|source| Error::io(root, source))?;
-    if !root.is_dir() {
-        return Err(Error::Artifact {
-            path: root,
-            reason: "model source root must be a directory".into(),
-        });
-    }
-    let path =
-        contained_regular_file(&root, "config.json", MAX_CONFIG_BYTES, true)?.ok_or_else(|| {
-            Error::Artifact {
-                path: root.join("config.json"),
-                reason: "required config.json was not resolved".into(),
-            }
-        })?;
-    let json = fs::read_to_string(&path).map_err(|source| Error::io(&path, source))?;
-    if json.len() as u64 > MAX_CONFIG_BYTES {
-        return Err(Error::Artifact {
-            path,
-            reason: format!("config exceeds {MAX_CONFIG_BYTES} bytes while being read"),
-        });
-    }
-    Ok((root, json))
-}
 
 /// Loads a tokenizer only when both its feature and primary artifact are present.
 #[cfg(feature = "tokenizers")]
@@ -442,6 +495,47 @@ impl GenerationConsumer {
     }
 }
 
+/// Where a load finds the checkpoint's own generation defaults.
+#[derive(Clone, Copy)]
+enum DefaultsSource<'a> {
+    /// `generation_config.json` in a model folder.
+    Folder(
+        /// Canonical or caller-supplied folder.
+        &'a Path,
+    ),
+    /// Metadata of a GGUF model.
+    Gguf(
+        /// Opened model.
+        &'a GgufModel,
+    ),
+}
+
+impl DefaultsSource<'_> {
+    /// Reads the defaults, if the checkpoint states any.
+    fn read(self) -> Result<Option<CheckpointDefaults>> {
+        match self {
+            Self::Folder(root) => {
+                Ok(
+                    read_generation_config(root)?.map(|config| CheckpointDefaults {
+                        config,
+                        unsupported: BTreeMap::new(),
+                    }),
+                )
+            }
+            Self::Gguf(model) => gguf::generation_defaults(model).map(Some),
+        }
+    }
+}
+
+/// Generation defaults as a checkpoint states them.
+#[derive(Debug)]
+struct CheckpointDefaults {
+    /// Settings in the terms of `generation_config.json`.
+    config: LocalGenerationConfig,
+    /// Settings that `generation_config.json` cannot express, by name.
+    unsupported: BTreeMap<String, Value>,
+}
+
 /// Generation defaults resolved for one load, plus checkpoint settings left unapplied.
 #[derive(Debug, Clone, PartialEq)]
 struct ResolvedGenerationDefaults {
@@ -462,7 +556,7 @@ fn normalize_generation_defaults(
 ) -> Result<GenerationConfig> {
     resolve_generation_defaults(
         GenerationConsumer::Causal,
-        root,
+        DefaultsSource::Folder(root),
         model_eos,
         model_pad,
         vocabulary_size,
@@ -474,10 +568,10 @@ fn normalize_generation_defaults(
 /// Resolves generation defaults for `consumer` and reports the checkpoint settings left unapplied.
 ///
 /// Precedence: an explicit configuration wins outright (and reads no file);
-/// otherwise `generation_config.json` overrides the model config's token IDs.
+/// otherwise the checkpoint's own defaults override the model config's token IDs.
 fn resolve_generation_defaults(
     consumer: GenerationConsumer,
-    root: &Path,
+    source: DefaultsSource<'_>,
     model_eos: Option<&TokenIds>,
     model_pad: Option<&TokenIds>,
     vocabulary_size: usize,
@@ -497,9 +591,10 @@ fn resolve_generation_defaults(
         ..GenerationConfig::default()
     };
     let mut unsupported = BTreeMap::new();
-    if let Some(local) = read_generation_config(root)? {
-        apply_local_generation_config(&mut config, &local, vocabulary_size, consumer)?;
-        unsupported = local.unsupported_settings(consumer, &config);
+    if let Some(local) = source.read()? {
+        apply_local_generation_config(&mut config, &local.config, vocabulary_size, consumer)?;
+        unsupported = local.unsupported;
+        unsupported.extend(local.config.unsupported_settings(consumer, &config));
     }
     config.validate(vocabulary_size)?;
     Ok(ResolvedGenerationDefaults {
@@ -764,56 +859,10 @@ fn read_generation_config(root: &Path) -> Result<Option<LocalGenerationConfig>> 
     else {
         return Ok(None);
     };
-    let bytes = fs::read(&path).map_err(|source| Error::io(&path, source))?;
-    if bytes.len() as u64 > MAX_GENERATION_CONFIG_BYTES {
-        return Err(Error::Artifact {
-            path,
-            reason: format!(
-                "generation config exceeds {MAX_GENERATION_CONFIG_BYTES} bytes while being read"
-            ),
-        });
-    }
+    let bytes = read_bounded(&path, MAX_GENERATION_CONFIG_BYTES)?;
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|source| Error::json(path, source))
-}
-
-/// Resolves one fixed child path and enforces containment, type, and byte limits.
-fn contained_regular_file(
-    root: &Path,
-    name: &str,
-    max_bytes: u64,
-    required: bool,
-) -> Result<Option<PathBuf>> {
-    let canonical_root = root
-        .canonicalize()
-        .map_err(|source| Error::io(root, source))?;
-    let supplied = canonical_root.join(name);
-    let path = match supplied.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => return Ok(None),
-        Err(error) => return Err(Error::io(supplied, error)),
-    };
-    if !path.starts_with(&canonical_root) {
-        return Err(Error::Artifact {
-            path,
-            reason: format!("{name} resolves outside the model source root"),
-        });
-    }
-    let metadata = fs::metadata(&path).map_err(|source| Error::io(&path, source))?;
-    if !metadata.is_file() {
-        return Err(Error::Artifact {
-            path,
-            reason: format!("{name} must be a regular file"),
-        });
-    }
-    if metadata.len() > max_bytes {
-        return Err(Error::Artifact {
-            path,
-            reason: format!("{name} exceeds the {max_bytes}-byte limit"),
-        });
-    }
-    Ok(Some(path))
 }
 
 /// Converts and canonicalizes a scalar-or-vector token field.

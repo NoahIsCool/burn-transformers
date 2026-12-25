@@ -861,18 +861,20 @@ fn huge_decay_input_keeps_both_paths_finite() {
     chunked_state.assert_approx_eq::<f32>(&recurrent_state, Tolerance::rel_abs(1e-4, 1e-5));
 }
 
-/// A width-one convolution has no history and runs in both modes.
-#[test]
-fn unit_convolution_kernel_runs_without_history() {
+/// Checks a mixer whose convolution has a width of one, so that its history has no elements.
+///
+/// Both modes and the snapshots must give the outputs of the stateless call, and no operation on
+/// the empty history may disturb what is read afterwards.
+fn assert_unit_kernel_runs_without_history<B: Backend>(tolerance: Tolerance<f32>) {
     let device = Default::default();
-    TestBackend::seed(&device, 11);
+    B::seed(&device, 11);
     let mut config = GatedDeltaNetConfig::new(4, 1, 2, 2, 2);
     config.convolution_kernel = 1;
-    let mixer = config.init::<TestBackend>(&device).unwrap();
-    let hidden = (Tensor::<TestBackend, 1, Int>::arange(0..24, &device).float() * 0.2)
+    let mixer = config.init::<B>(&device).unwrap();
+    let hidden = (Tensor::<B, 1, Int>::arange(0..24, &device).float() * 0.2)
         .cos()
         .reshape([1, 6, 4]);
-    let stateless = mixer.forward(hidden.clone(), None).unwrap();
+    let stateless = mixer.forward(hidden.clone(), None).unwrap().into_data();
     let mut state = GatedDeltaNetState::zeros(&config, 1, &device).unwrap();
     let mut decoded = Vec::new();
     for index in 0..6 {
@@ -889,10 +891,32 @@ fn unit_convolution_kernel_runs_without_history() {
     }
     // 2 * (1 key head * 2) + 2 value heads * 2 = 8 convolution channels.
     assert_eq!(state.convolution.dims(), [1, 8, 0]);
-    stateless.into_data().assert_approx_eq::<f32>(
-        &Tensor::cat(decoded, 1).into_data(),
-        Tolerance::rel_abs(1e-4, 1e-5),
-    );
+    stateless.assert_approx_eq::<f32>(&Tensor::cat(decoded, 1).into_data(), tolerance);
+
+    let mut state = GatedDeltaNetState::zeros(&config, 1, &device).unwrap();
+    let (output, snapshots) = mixer
+        .forward_with_snapshots(hidden, None, &mut state)
+        .unwrap();
+    assert_eq!(snapshots.convolution.dims(), [1, 6, 8, 0]);
+    assert_eq!(state.convolution.dims(), [1, 8, 0]);
+    stateless.assert_approx_eq::<f32>(&output.into_data(), tolerance);
+}
+
+/// A width-one convolution has no history and runs in both modes.
+#[test]
+fn unit_convolution_kernel_runs_without_history() {
+    assert_unit_kernel_runs_without_history::<TestBackend>(Tolerance::rel_abs(1e-4, 1e-5));
+}
+
+/// A width-one convolution runs on CUDA, which fails on most operations without elements.
+///
+/// Most NVIDIA GPUs round the factors of an F32 matrix product to the 11 significant bits of
+/// TF32, and the two modes multiply different matrices.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_unit_convolution_kernel_runs_without_history() {
+    assert_unit_kernel_runs_without_history::<burn::backend::Cuda>(Tolerance::rel_abs(4e-3, 1e-3));
 }
 
 /// Right, left (with carried state), and interior padding reproduce the compacted row.

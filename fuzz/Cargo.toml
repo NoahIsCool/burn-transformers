@@ -69,6 +69,20 @@ doc = false
 bench = false
 
 [[bin]]
+name = "gguf_headers"
+path = "fuzz_targets/gguf_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gguf_imports"
+path = "fuzz_targets/gguf_imports.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "logits_processing"
 path = "fuzz_targets/logits_processing.rs"
 test = false

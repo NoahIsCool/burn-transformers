@@ -729,9 +729,10 @@ def validate_package_listing(listing: str, root: Path = CRATE) -> int:
     symlink. Check its actual listing instead of assuming `.gitignore` prevails
     over an explicit package include. Compiler metadata warnings are not paths.
     Weight files are rejected except the tiny golden fixtures under ``root``
-    that the packaged tests read (see ``is_tiny_golden_fixture``), and so is
-    repository-only evidence: unpublished acceptance campaign directories and
-    recorded mechanistic-study outputs (see ``package_contents.py``).
+    that the packaged tests read (see ``is_tiny_golden_fixture``), and so are
+    repository-only files: unpublished acceptance campaign directories,
+    recorded mechanistic-study outputs, and the GGUF model fixtures with their
+    test (see ``package_contents.py``).
     """
 
     allowed_files = {"Cargo.toml", "Cargo.toml.orig", "Cargo.lock", "deny.toml",
@@ -755,6 +756,8 @@ def validate_package_listing(listing: str, root: Path = CRATE) -> int:
         if ((path.parts[0] == "acceptance" and not package_contents.is_published_evidence(path))
                 or package_contents.is_example_output(path)):
             raise ValueError(f"repository-only evidence in source package: {raw}")
+        if package_contents.is_gguf_model_test(path):
+            raise ValueError(f"repository-only test models in source package: {raw}")
         root_doc = len(path.parts) == 1 and path.suffix == ".md"
         if raw not in allowed_files and not root_doc and path.parts[0] not in allowed_roots:
             raise ValueError(f"unallowlisted package entry: {raw}")

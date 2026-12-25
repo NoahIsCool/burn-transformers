@@ -1,14 +1,18 @@
 //! Loads a local Llama-family checkpoint, tokenizes a prompt, and generates text.
 //!
 //! Any `llama`, `mistral`, `qwen2`, `qwen3`, `smollm3`, or `olmo2` checkpoint
-//! directory works: the automatic registry reads `config.json`, strictly loads
+//! works: the automatic registry reads `config.json`, strictly loads
 //! every SafeTensors weight (cast to F32 while streaming), and loads
-//! `tokenizer.json`. Nothing is downloaded. Generation uses the checkpoint's
-//! `generation_config.json` defaults with the requested token budget, one
-//! batched prefill, and cached single-token decode steps on the CPU.
+//! `tokenizer.json`. A GGUF file contains all of these itself. Nothing is
+//! downloaded. Generation uses the checkpoint's defaults with the requested
+//! token budget, one batched prefill, and cached single-token decode steps on
+//! the CPU.
+//!
+//! `MODEL` is a checkpoint folder, a GGUF file, or the name of a model that is
+//! already in the Hugging Face cache: `org/name`, or `org/name@revision`.
 //!
 //! ```text
-//! cargo run --release --locked --features tokenizers --example llama_generate -- MODEL_DIR ["PROMPT"] [MAX_NEW_TOKENS]
+//! cargo run --release --locked --features tokenizers --example llama_generate -- MODEL ["PROMPT"] [MAX_NEW_TOKENS]
 //! ```
 
 use std::{env, error::Error as StdError, path::PathBuf};
@@ -17,7 +21,7 @@ use burn::backend::Flex;
 use transformers::{
     AutoCausalLm, AutoLoadOptions, CausalGenerationRequest, EncodeOptions, Error,
     cache::CacheConfig,
-    checkpoint::{DTypePolicy, LoadOptions, TensorDType},
+    checkpoint::{DTypePolicy, HubCache, LoadOptions, TensorDType},
     generate_causal,
 };
 
@@ -26,7 +30,8 @@ type Cpu = Flex<f32, i32>;
 
 /// Loads the model, generates a continuation, and prints it.
 fn main() -> Result<(), Box<dyn StdError>> {
-    let (root, text, max_new_tokens) = arguments()?;
+    let (model, text, max_new_tokens) = arguments()?;
+    let root = locate(&model)?;
     let device = Default::default();
     let options = AutoLoadOptions {
         checkpoint: LoadOptions {
@@ -38,7 +43,7 @@ fn main() -> Result<(), Box<dyn StdError>> {
     let loaded = AutoCausalLm::<Cpu>::load_local(&root, &options, &device)?;
     let tokenizer = loaded
         .tokenizer()
-        .ok_or_else(|| Error::Tokenizer("the model directory has no tokenizer.json".into()))?;
+        .ok_or_else(|| Error::Tokenizer("the model comes without a tokenizer".into()))?;
     let prompt = tokenizer
         .encode(&text, &EncodeOptions::default())?
         .to_causal_input::<Cpu>(&device)?;
@@ -62,11 +67,25 @@ fn main() -> Result<(), Box<dyn StdError>> {
     Ok(())
 }
 
-/// Parses `MODEL_DIR [PROMPT] [MAX_NEW_TOKENS]`.
-fn arguments() -> Result<(PathBuf, String, usize), Box<dyn StdError>> {
-    let usage = "usage: llama_generate MODEL_DIR [PROMPT] [MAX_NEW_TOKENS]";
+/// Finds `MODEL`: a path, or `org/name[@revision]` in the Hugging Face cache.
+fn locate(model: &str) -> transformers::Result<PathBuf> {
+    let path = PathBuf::from(model);
+    if path.exists() {
+        return Ok(path);
+    }
+    let (repository, revision) = match model.split_once('@') {
+        Some((repository, revision)) => (repository, Some(revision)),
+        None => (model, None),
+    };
+    let snapshot = HubCache::from_env()?.snapshot(repository, revision)?;
+    Ok(snapshot.path().to_path_buf())
+}
+
+/// Parses `MODEL [PROMPT] [MAX_NEW_TOKENS]`.
+fn arguments() -> Result<(String, String, usize), Box<dyn StdError>> {
+    let usage = "usage: llama_generate MODEL [PROMPT] [MAX_NEW_TOKENS]";
     let mut arguments = env::args().skip(1);
-    let root = arguments.next().map(PathBuf::from).ok_or(usage)?;
+    let model = arguments.next().ok_or(usage)?;
     let prompt = arguments
         .next()
         .unwrap_or_else(|| "The three primary colors are".into());
@@ -77,5 +96,5 @@ fn arguments() -> Result<(PathBuf, String, usize), Box<dyn StdError>> {
     if max_new_tokens == 0 || arguments.next().is_some() {
         return Err(usage.into());
     }
-    Ok((root, prompt, max_new_tokens))
+    Ok((model, prompt, max_new_tokens))
 }

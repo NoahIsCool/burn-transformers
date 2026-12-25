@@ -185,6 +185,16 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `CausalLanguageModel::new_decode_state_for` and
   `Seq2SeqLanguageModel::new_decode_state_for` size a decode state from its
   `CacheConfig` alone.
+- Hugging Face cache: `load_local` opens a snapshot folder of the cache, whose
+  files are links into `blobs`, and `checkpoint::HubCache` finds it by the name
+  of the model without a network. Every reader follows the same rule: a link may
+  lead into the `blobs` of the same model, and to nothing else outside of the
+  folder.
+- GGUF: `AutoCausalLm::load_local` also loads a GGUF file, split or not, for 14
+  architectures and 17 block types, with its tokenizer, chat template, and
+  defaults for sampling (`checkpoint::gguf`). `LoadReport::gguf` tells the origin
+  of the weights and names every setting that the file does not hold and the
+  import had to assume. Example: `gguf_inspect`.
 - Errors: `Error::CacheConfig` and `Error::Rope`, so `?` works on
   `CacheConfig::new` and `RopeConfig::new`; `Error::CheckpointPlan`, with a
   `From<CheckpointError>` conversion, for discovery and planning failures, and
@@ -521,12 +531,21 @@ code written against unreleased sources.
     prompts padded to a fixed width. Rows after the first read a wrong key
     position. The logits of a tiny Llama were off by `0.83` at a scale of
     `1.3`, and those of a tiny Gemma 2 by `3.2` at `25.6`.
-  - Mamba-2: a prompt of one token, and a longer one whose last scan block
+  - Mamba-2: a prompt of one token, and some longer ones whose last scan block
     holds one token. Nemotron-H then stopped with "non-finite router score",
     and composed decoders returned slightly wrong logits.
   - Attention chunks with a single query row, in multi-head latent attention
     and in connectivity masks, and the masked delta rule over one token. A
     search for such views found these; no wrong result was observed.
+- CUDA: four calls worked on a tensor without elements. Burn 0.21 answers that
+  with an error on this backend, often only when some other tensor is read
+  later ([docs/upstream/20](docs/upstream/20-cubecl-cuda-empty-tensors.md)).
+  ROCm has a similar check and was not run.
+  - Every call of the gated delta rule with a convolution of width one.
+  - `LogitsProcessor::process` without a history.
+  - Attention probabilities of a cached Llama or Gemma call in which no row has
+    a token, before anything is cached.
+  - The speculative decoder of Nemotron-H, when it reads an empty selection.
 - Attention: bottom-right causal alignment for non-square causal calls on
   autotuned CubeCL flash kernels; `i32` position wraparound in connectivity
   masks; sliding windows wider than the key span no longer exclude every key;
@@ -731,6 +750,9 @@ code written against unreleased sources.
 - Chat templates: the renderer reads `\r\n` and `\r` in template source as
   `\n`, as Jinja2 does, and keeps the newline right after `{% raw %}`, which
   Jinja2 does not trim and MiniJinja did.
+- `Qwen3_5BackboneRecipe` reads `config.json` under the same rule for links as
+  `load_local`. It followed a link to any file, and a named pipe in place of the
+  file blocked it forever.
 - Packaging: the source archive now includes `verus/*.rs` and
   `verus/README.md`, which `tests/verus_harness.rs` reads, so `cargo test`
   passes from the extracted archive (all three Verus structure tests failed
@@ -795,7 +817,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 26 Verus harnesses (2,107 verified, 0 errors, over 89 source files) prove
+- 26 Verus harnesses (2,108 verified, 0 errors, over 89 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE
@@ -861,11 +883,11 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   defect and is an expected failure in CI; this backend is validated for
   testing, not supported for inference
   ([SUPPORT.md](SUPPORT.md#cubecl-cpu-backend-validation)).
-- Thirteen fuzz targets (new: logits processing, chat templates, RoPE
-  parameters, SafeTensors headers, attention connectivity, modular specs,
-  dictionary files, and the MTP bank of cache transactions) and property suites
-  for generation, RoPE, and connectivity; open findings are kept as ignored
-  reproducers.
+- Fifteen fuzz targets (new: logits processing, chat templates, RoPE
+  parameters, SafeTensors headers, GGUF headers and imports, attention
+  connectivity, modular specs, dictionary files, and the MTP bank of cache
+  transactions) and property suites for generation, RoPE, and connectivity;
+  open findings are kept as ignored reproducers.
 - Ignored real-checkpoint gates for the Llama family, Gemma (including a
   long-context bundle), and gpt-oss, on Flex, Metal, and CUDA (FLAN-T5-small's
   release gate gained a CUDA variant too), and artifact-gated tokenizer and

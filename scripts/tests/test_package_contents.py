@@ -73,6 +73,25 @@ class EvidencePolicyTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertFalse(CONTENTS.is_example_output(PurePosixPath(path)))
 
+    def test_gguf_models_are_repository_only_with_their_test(self):
+        """Only the model fixtures and the one test that loads them stay in Git."""
+
+        for path in ("tests/fixtures/gguf_models",
+                     "tests/fixtures/gguf_models/llama3.json",
+                     "tests/fixtures/gguf_models/nested/model.json",
+                     "tests/gguf_models.rs"):
+            with self.subTest(path=path):
+                self.assertTrue(CONTENTS.is_gguf_model_test(PurePosixPath(path)))
+        for path in ("tests/gguf_tokenizers.rs",
+                     "tests/fixtures/gguf_blocks.json",
+                     "tests/fixtures/gguf_models.json",
+                     "tests/fixtures/gguf_tokenizers/goldens.json",
+                     "src/checkpoint/gguf/model.rs",
+                     "examples/tests/gguf_models.rs",
+                     "scripts/generate_gguf_model_goldens.py"):
+            with self.subTest(path=path):
+                self.assertFalse(CONTENTS.is_gguf_model_test(PurePosixPath(path)))
+
     def test_archive_is_recognized_by_cargo_original_manifest(self):
         """Only an extracted archive carries Cargo.toml.orig beside its manifest."""
 
@@ -179,8 +198,9 @@ class RepositoryEvidenceTests(unittest.TestCase):
         root = self.fixture(archive=True)
         present = root / "acceptance/measurements/campaign/present.log"
         self.assertEqual(repository_evidence.repository_evidence(present, root), present)
-        with self.assertRaisesRegex(unittest.SkipTest, "acceptance/measurements/campaign/missing.log is repository-only"):
-            repository_evidence.repository_evidence(root / "acceptance/measurements/campaign/missing.log", root)
+        for name in ("acceptance/measurements/campaign/missing.log", "tests/fixtures/gguf_models"):
+            with self.subTest(name=name), self.assertRaisesRegex(unittest.SkipTest, f"{name} is repository-only"):
+                repository_evidence.repository_evidence(root / name, root)
 
     def test_published_records_are_never_skipped(self):
         """Asking to skip a published record is a programming error in either tree."""

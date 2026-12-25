@@ -231,7 +231,7 @@ fn template_file_limits_hold_at_their_boundaries() {
     let (_directory, root) = template_root(&[("additional_chat_templates/one.jinja", b"abcd")]);
     let (file, reason) = artifact_failure(read_template_files(&root, limits));
     assert_eq!(file, "one.jinja");
-    assert!(reason.contains("exceeds safety limit 3"), "{reason}");
+    assert!(reason.ends_with("exceeds the 3-byte limit"), "{reason}");
 
     let (_directory, root) = template_root(&[
         ("additional_chat_templates/a.jinja", b"a"),

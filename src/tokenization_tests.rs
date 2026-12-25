@@ -397,18 +397,6 @@ fn local_artifact_errors_identify_the_failing_file() {
         LocalTokenizer::from_directory(&artifact).unwrap_err(),
         Error::Artifact { .. }
     ));
-    assert!(
-        matches!(contained_file(&root, "tokenizer.json", true, 3).unwrap_err(), Error::Artifact { reason, .. } if reason.contains("exceeds safety limit"))
-    );
-    fs::create_dir(root.join("directory.json")).unwrap();
-    assert!(
-        matches!(contained_file(&root, "directory.json", true, 100).unwrap_err(), Error::Artifact { reason, .. } if reason.contains("regular file"))
-    );
-    assert!(
-        contained_file(&root, "absent.json", false, 100)
-            .unwrap()
-            .is_none()
-    );
 
     let directory = fixture(base_config());
     fs::write(directory.path().join("tokenizer_config.json"), b"{").unwrap();
@@ -417,38 +405,40 @@ fn local_artifact_errors_identify_the_failing_file() {
     );
 }
 
-/// Symlink containment is enforced for tokenizer and optional metadata files alike.
+/// Requires that loading a folder fails because a link leads to `target`.
+#[cfg(unix)]
+#[track_caller]
+fn assert_outside(directory: &Path, name: &str, target: &Path) {
+    let error = LocalTokenizer::from_directory(directory).unwrap_err();
+    assert!(
+        matches!(&error, Error::Artifact { path, reason }
+            if *path == target.canonicalize().unwrap()
+                && *reason == format!("{name} resolves outside the model source root")),
+        "{error}"
+    );
+}
+
+/// Links out of the folder are refused for the tokenizer and for optional files.
+///
+/// The error names the file that the link leads to, like that of every reader.
 #[cfg(unix)]
 #[test]
 fn local_artifacts_reject_escaping_symlinks() {
     use std::os::unix::fs::symlink;
 
     let outside = fixture(base_config());
+    let tokenizer = outside.path().join("tokenizer.json");
     let root = TempDir::new().unwrap();
-    symlink(
-        outside.path().join("tokenizer.json"),
-        root.path().join("tokenizer.json"),
-    )
-    .unwrap();
-    let error = LocalTokenizer::from_directory(root.path()).unwrap_err();
-    assert!(matches!(error, Error::Artifact { reason, .. } if reason.contains("symlink escapes")));
+    symlink(&tokenizer, root.path().join("tokenizer.json")).unwrap();
+    assert_outside(root.path(), "tokenizer.json", &tokenizer);
 
+    let metadata = outside.path().join("tokenizer_config.json");
     let inside = fixture(base_config());
-    symlink(
-        outside.path().join("tokenizer_config.json"),
-        inside.path().join("special_tokens_map.json"),
-    )
-    .unwrap();
-    let error = LocalTokenizer::from_directory(inside.path()).unwrap_err();
-    assert!(
-        matches!(error, Error::Artifact { path, reason } if path.ends_with("special_tokens_map.json") && reason.contains("symlink escapes"))
-    );
+    symlink(&metadata, inside.path().join("special_tokens_map.json")).unwrap();
+    assert_outside(inside.path(), "special_tokens_map.json", &metadata);
 }
 
 /// A dangling optional metadata symlink is absent, as a missing file is.
-///
-/// The lstat fast path sees the link itself, so resolving it decides: its
-/// `NotFound` means "absent" for an optional artifact.
 #[cfg(unix)]
 #[test]
 fn dangling_optional_metadata_artifacts_are_absent() {
@@ -456,12 +446,6 @@ fn dangling_optional_metadata_artifacts_are_absent() {
     let root = directory.path().canonicalize().unwrap();
     let dangling = root.join("special_tokens_map.json");
     std::os::unix::fs::symlink(root.join("missing.json"), &dangling).unwrap();
-    assert!(!is_absent(&dangling));
-    assert!(
-        contained_file(&root, "special_tokens_map.json", false, MAX_METADATA_BYTES)
-            .unwrap()
-            .is_none()
-    );
     let tokenizer = LocalTokenizer::from_directory(&root).unwrap();
     assert_eq!(
         tokenizer.metadata().tokenizer_class.as_deref(),
@@ -483,29 +467,6 @@ fn optional_artifacts_that_cannot_be_resolved_are_errors() {
         matches!(&error, Error::Io { path, source }
             if path.ends_with("special_tokens_map.json")
                 && source.kind() != std::io::ErrorKind::NotFound),
-        "{error}"
-    );
-}
-
-/// Only a missing path is absent: an optional artifact below a regular file is an I/O error.
-#[cfg(unix)]
-#[test]
-fn optional_artifacts_below_regular_files_are_errors() {
-    let directory = fixture(base_config());
-    let root = directory.path().canonicalize().unwrap();
-    let nested = root.join("tokenizer.json/nested.json");
-    assert!(!is_absent(&nested));
-    assert!(is_absent(&root.join("missing.json")));
-    let error = contained_file(
-        &root,
-        "tokenizer.json/nested.json",
-        false,
-        MAX_METADATA_BYTES,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(&error, Error::Io { path, source }
-            if path.ends_with("nested.json") && source.kind() != std::io::ErrorKind::NotFound),
         "{error}"
     );
 }
@@ -2003,24 +1964,22 @@ fn template_file_symlinks_are_contained() {
     let outside = template_file_fixture(None, &[("templates/tool_use.jinja", b"OUTSIDE")]);
     let escaping_file =
         template_file_fixture(None, &[("additional_chat_templates/rag.jinja", b"R")]);
-    symlink(
-        outside.path().join("templates/tool_use.jinja"),
-        escaping_file
-            .path()
-            .join("additional_chat_templates/tool_use.jinja"),
-    )
-    .unwrap();
     let escaping_directory = fixture(base_config());
-    symlink(
-        outside.path().join("templates"),
-        escaping_directory.path().join("additional_chat_templates"),
-    )
-    .unwrap();
-    for directory in [&escaping_file, &escaping_directory] {
-        assert!(matches!(
-            LocalTokenizer::from_directory(directory.path()).unwrap_err(),
-            Error::Artifact { reason, .. } if reason.contains("symlink escapes")
-        ));
+    for (directory, name, target) in [
+        (
+            &escaping_file,
+            "additional_chat_templates/tool_use.jinja",
+            "templates/tool_use.jinja",
+        ),
+        (
+            &escaping_directory,
+            "additional_chat_templates",
+            "templates",
+        ),
+    ] {
+        let target = outside.path().join(target);
+        symlink(&target, directory.path().join(name)).unwrap();
+        assert_outside(directory.path(), name, &target);
     }
     let outside_directory =
         template_file_fixture(None, &[("additional_chat_templates/rag.jinja", b"R")]);

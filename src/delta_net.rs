@@ -417,7 +417,7 @@ impl<B: Backend> GatedDeltaNetState<B> {
         }
         let convolution_channels = config.convolution_channels()?;
         Ok(Self {
-            convolution: Tensor::zeros(
+            convolution: operations::zeros(
                 [
                     batch_size,
                     convolution_channels,
@@ -486,7 +486,7 @@ fn convolution_snapshots<B: Backend>(
     let sequence = timeline - width;
     let device = joined.device();
     if width == 0 {
-        return Tensor::zeros([batch, sequence, channels, 0], (&device, joined.dtype()));
+        return operations::zeros([batch, sequence, channels, 0], (&device, joined.dtype()));
     }
     // v_t: valid columns among 0..=t, `[batch, sequence]`.
     let valid_through = match token_mask {
@@ -814,7 +814,7 @@ impl<B: Backend> GatedDeltaNet<B> {
         if history_width == 0 {
             // No temporal taps: the empty history is preserved as-is and
             // padding cannot leak into neighbouring tokens.
-            let empty = Tensor::zeros(
+            let empty = operations::zeros(
                 [batch, channels, 0],
                 (&projected.device(), projected.dtype()),
             );

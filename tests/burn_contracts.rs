@@ -5,8 +5,8 @@
 //! would make those proofs worthless, so every assumed operation has a test here with the name
 //! `<operation>_does_what_the_proofs_assume`. It evaluates the contract, clause by clause and
 //! for every element, on the real operation: with random arguments that satisfy the
-//! precondition, for one to five dimensions, also with empty dimensions, for floating-point,
-//! integer, and Boolean tensors, and for tensors that are views of others.
+//! precondition, for one to five dimensions, also empty ones where the contract allows them, for
+//! floating-point, integer, and Boolean tensors, and for tensors that are views of others.
 //!
 //! The functions in [`model`] repeat the definitions of that file as ordinary Rust. The value
 //! that a proof calls `x.at(index)` is the element that `to_data` returns at the row-major
@@ -78,11 +78,9 @@ mod model {
         swapped
     }
 
-    /// Whether `reshape` takes every extent of `to` as it is written.
-    pub fn taken_literally(from: &[usize], to: &[usize]) -> bool {
-        to.iter()
-            .enumerate()
-            .all(|(dimension, extent)| *extent > 0 || from.get(dimension) == Some(&0))
+    /// Whether `reshape` takes every extent as it is written.
+    pub fn taken_literally(to: &[usize]) -> bool {
+        to.iter().all(|extent| *extent > 0)
     }
 
     /// Whether a tensor of this shape has no empty dimension.
@@ -93,7 +91,7 @@ mod model {
     /// Whether `reshape` can add dimensions anywhere to every tensor of this shape, also to a
     /// view.
     pub fn extendable(shape: &[usize]) -> bool {
-        nonempty(shape) && (shape.last() != Some(&1) || elements(shape) == 1)
+        shape.last() != Some(&1) || elements(shape) == 1
     }
 
     /// Whether `to` is `from` behind added dimensions of extent one.
@@ -104,8 +102,9 @@ mod model {
 
     /// What `reshape` requires.
     pub fn reshapes(from: &[usize], to: &[usize]) -> bool {
-        elements(to) == elements(from)
-            && taken_literally(from, to)
+        nonempty(from)
+            && elements(to) == elements(from)
+            && taken_literally(to)
             && (to.len() <= from.len() || extendable(from) || prepends(from, to))
     }
 
@@ -244,38 +243,58 @@ impl<V> Known<V> {
 fn known<'a, B: Backend, const D: usize, K: BasicOps<B> + Kind + 'a>(
     tensors: impl IntoIterator<Item = &'a Tensor<B, D, K>>,
 ) -> Vec<Known<K::Value>> {
+    let tensors = tensors.into_iter().collect::<Vec<_>>();
+    // A tensor without elements has nothing to read, and CubeCL's CUDA backend fails to read it.
+    let filled = |tensor: &&Tensor<B, D, K>| model::nonempty(&tensor.dims());
     let transaction = tensors
-        .into_iter()
+        .iter()
+        .copied()
+        .filter(filled)
         .fold(Transaction::default(), |transaction, tensor| {
             K::register(transaction, tensor.clone())
         });
-    let read = |data: TensorData| {
-        let shape = data.shape.to_vec();
-        // The data of an empty tensor need not be aligned, which `to_vec` would reject.
-        let values = if model::elements(&shape) == 0 {
-            Vec::new()
-        } else {
-            data.convert::<K::Value>()
-                .to_vec()
-                .expect("converted elements")
-        };
-        Known { shape, values }
-    };
-    transaction.execute().into_iter().map(read).collect()
+    let mut read = if tensors.iter().any(filled) {
+        transaction.execute()
+    } else {
+        Vec::new()
+    }
+    .into_iter();
+    tensors
+        .iter()
+        .map(|tensor| {
+            if !filled(tensor) {
+                return Known {
+                    shape: tensor.dims().to_vec(),
+                    values: Vec::new(),
+                };
+            }
+            let data: TensorData = read.next().expect("one result per tensor");
+            Known {
+                shape: data.shape.to_vec(),
+                values: data
+                    .convert::<K::Value>()
+                    .to_vec()
+                    .expect("converted elements"),
+            }
+        })
+        .collect()
 }
 
 /// Creates a tensor with a buffer of its own.
+///
+/// A tensor without elements is allocated only: CubeCL's CUDA backend rejects its upload.
 fn contiguous<B: Backend, const D: usize, K: BasicOps<B> + Kind>(
     shape: [usize; D],
     seed: usize,
 ) -> Tensor<B, D, K> {
+    let device = <B as BackendTypes>::Device::default();
+    if !model::nonempty(&shape) {
+        return Tensor::empty(shape, &device);
+    }
     let values = (0..model::elements(&shape))
         .map(|number| K::value(seed, number))
         .collect::<Vec<_>>();
-    Tensor::from_data(
-        TensorData::new(values, shape),
-        &<B as BackendTypes>::Device::default(),
-    )
+    Tensor::from_data(TensorData::new(values, shape), &device)
 }
 
 /// Elements before an aligned part of a larger tensor: 512 bytes for elements of four bytes.
@@ -380,22 +399,14 @@ fn ranges<const D: usize>(shape: [usize; D], ends: [(Index, Index); D]) -> [Rang
     ranges
 }
 
-/// A random shape with the same number of elements that `reshape` takes literally.
-///
-/// Returns `None` if there is none, because the empty dimensions of `from` lie beyond `D2`.
-fn regrouped<const D2: usize>(from: &[usize], draws: [Index; 8]) -> Option<[usize; D2]> {
+/// A random shape with the same number of elements as a shape that has no empty dimension.
+fn regrouped<const D2: usize>(from: &[usize], draws: [Index; 8]) -> [usize; D2] {
     let mut to = [1; D2];
-    if model::elements(from) == 0 {
-        for (dimension, extent) in to.iter_mut().enumerate() {
-            *extent = from.get(dimension).copied().unwrap_or(2);
-        }
-        return (model::elements(&to) == 0).then_some(to);
-    }
     let factors = from.iter().copied().filter(|extent| *extent > 1);
     for (factor, draw) in factors.zip(draws) {
         to[draw.index(D2)] *= factor;
     }
-    Some(to)
+    to
 }
 
 /// Contract of `dims`.
@@ -423,18 +434,17 @@ fn reshape<B: Backend, const D: usize, K: BasicOps<B> + Kind>() {
 /// If there are more dimensions, half of the cases put them in front, which is the only way
 /// for shapes that are not extendable.
 fn reshape_to<B: Backend, const D: usize, const D2: usize, K: BasicOps<B> + Kind>() {
-    let arguments = (shapes::<D>(), any::<[Index; 8]>(), any::<bool>());
+    let shapes = uniform::<_, D>(1_usize..=3);
+    let arguments = (shapes, any::<[Index; 8]>(), any::<bool>());
     for_arguments::<B, _>(arguments, |(from, draws, in_front)| {
         let to = if D2 > D && (in_front || !model::extendable(&from)) {
             let mut to = [1; D2];
             to[D2 - D..].copy_from_slice(&from);
-            Some(to)
+            to
         } else {
             regrouped::<D2>(&from, draws)
         };
-        let Some(to) = to.filter(|to| model::reshapes(&from, to)) else {
-            return;
-        };
+        assert!(model::reshapes(&from, &to));
         check_operation::<B, D, D2, K>(
             from,
             |tensor| tensor.reshape(to),
@@ -652,28 +662,20 @@ fn rocm_does_what_the_proofs_assume() {
     check_every_contract::<burn::backend::Rocm>();
 }
 
-/// The shapes with `rank` dimensions and `elements` elements, for zero with extents up to two.
+/// The shapes with `rank` dimensions and `elements` elements, of which there is at least one.
 fn shapes_with(rank: usize, elements: usize) -> Vec<Vec<usize>> {
-    let extents = 0..=if elements == 0 { 2 } else { elements };
     let mut shapes = vec![Vec::new()];
     for _ in 0..rank {
         shapes = shapes
             .iter()
             .flat_map(|shape: &Vec<usize>| {
-                extents
-                    .clone()
-                    .map(|extent| [shape.as_slice(), &[extent]].concat())
+                (1..=elements).map(|extent| [shape.as_slice(), &[extent]].concat())
             })
-            .filter(|shape| elements == 0 || is_divisor(model::elements(shape), elements))
+            .filter(|shape| elements.is_multiple_of(model::elements(shape)))
             .collect();
     }
     shapes.retain(|shape| model::elements(shape) == elements);
     shapes
-}
-
-/// Whether `divisor` divides `number`; zero divides nothing.
-fn is_divisor(divisor: usize, number: usize) -> bool {
-    divisor != 0 && number.is_multiple_of(divisor)
 }
 
 /// Memory offset of every element, in row-major order.
@@ -732,7 +734,7 @@ fn view_strides(shape: &[usize]) -> Vec<Vec<usize>> {
 ///
 /// They decide on the host, with `reshape_action`, whether new strides for the same memory
 /// can express a reshape. This compares that decision with the contract for every view with
-/// up to three dimensions of extents zero to three, and every shape with up to four.
+/// up to three dimensions of extents one to three, and every shape with up to four.
 ///
 /// Dimensions of extent one in front of any view are part of the contract. The library also
 /// relies on that where it calls Burn's `unsqueeze` or `unsqueeze_dim(0)`.
@@ -743,7 +745,7 @@ fn cubecl_reshapes_views_as_the_proofs_assume() {
             shapes
                 .iter()
                 .flat_map(|shape: &Vec<usize>| {
-                    (0..=3).map(|extent| [shape.as_slice(), &[extent]].concat())
+                    (1..=3).map(|extent| [shape.as_slice(), &[extent]].concat())
                 })
                 .collect::<Vec<_>>()
         });
@@ -792,10 +794,31 @@ fn cubecl_misreads_a_view_that_ends_in_one() {
     assert_eq!(offsets(&to, &new), [0, 1]);
 }
 
+/// Two steps that each add a dimension are enough where CubeCL pads the rows of new tensors.
+///
+/// CUDA and ROCm give a row of three F32 values the space of four, so that a matrix `[2, 3]`
+/// has the strides `[4, 1]`. The first added dimension is right, but the result ends in an
+/// extent of one, and the second one reads other elements. Both at once are right.
+#[test]
+fn cubecl_misreads_a_padded_matrix_after_two_steps() {
+    let reshape = |from: &[usize], strides: &[usize], to: &[usize]| {
+        kept_view(from, strides, to).expect("a reshape in place")
+    };
+    let expected = [0, 1, 2, 4, 5, 6];
+    assert_eq!(offsets(&[2, 3], &[4, 1]), expected);
+    let first = reshape(&[2, 3], &[4, 1], &[2, 3, 1]);
+    assert_eq!(offsets(&[2, 3, 1], &first), expected);
+    assert!(!model::reshapes(&[2, 3, 1], &[2, 3, 1, 1]));
+    let second = reshape(&[2, 3, 1], &first, &[2, 3, 1, 1]);
+    assert_eq!(offsets(&[2, 3, 1, 1], &second), [0, 1, 2, 3, 4, 5]);
+    let both = reshape(&[2, 3], &[4, 1], &[2, 3, 1, 1]);
+    assert_eq!(offsets(&[2, 3, 1, 1], &both), expected);
+}
+
 /// `reshape` reads a zero as the old extent, which is why its contract excludes most zeros.
 #[test]
 fn reshape_does_not_take_every_zero_literally() {
-    assert!(!model::taken_literally(&[2, 3], &[0, 3]));
+    assert!(!model::taken_literally(&[0, 3]));
     let tensor = contiguous::<Flex, 2, Float>([2, 3], 0);
     assert_eq!(tensor.reshape([0, 3]).dims(), [2, 3]);
 }

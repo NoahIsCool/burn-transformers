@@ -8,16 +8,68 @@
 //! A strictly valid report establishes loading consistency, not reference parity
 //! or advertised checkpoint support.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::{ResolvedIndexTensorAlias, TensorDType};
+
+/// Origin and storage of weights that were imported from a GGUF model.
+///
+/// The import undoes what the converter to GGUF changed, so every other part
+/// of a [`LoadReport`] speaks of the original tensors. This record says what
+/// was actually read. Weights in block types were quantized: they are decoded
+/// exactly, but they are not the weights of the original checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufRecord {
+    /// Files relative to the checkpoint root, in the order of their parts.
+    pub files: Vec<String>,
+    /// Version of the file format.
+    pub version: u32,
+    /// Architecture that the file names (`general.architecture`).
+    pub architecture: String,
+    /// Number and size of the imported tensors per storage type.
+    pub storage: Vec<GgufStorageRecord>,
+    /// Dtype that weights get under [`DTypePolicy::Auto`](super::DTypePolicy::Auto):
+    /// the half-precision type in which most of them are stored, or else F32.
+    pub weight_dtype: TensorDType,
+    /// Settings of the original model that neither the metadata nor the tensors
+    /// tell, with the values that the import uses.
+    ///
+    /// A name such as `rope_parameters.rope_type` is a path in the model's
+    /// `config.json`, and `null` stands for a setting that is not made. The
+    /// values are those with which llama.cpp runs the model. If the original
+    /// configuration states another one, the imported model computes something
+    /// else than the original: a Mistral model whose attention is limited to a
+    /// sliding window is imported with unlimited attention, because the
+    /// converter drops the window.
+    pub assumed: BTreeMap<String, Value>,
+    /// Metadata entries that were not used, such as names and licenses, or
+    /// settings that this crate's tokenizer does not have.
+    ///
+    /// An entry of the architecture that the model here cannot represent is an
+    /// error and never listed.
+    pub unused_metadata: Vec<String>,
+}
+
+/// Imported tensors that are stored in one GGUF tensor type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GgufStorageRecord {
+    /// ggml's name of the type, such as `q4_K`.
+    pub tensor_type: String,
+    /// Number of tensors in the file, which can each hold several original ones.
+    pub tensors: u64,
+    /// Bytes that they occupy in the file.
+    pub bytes: u64,
+}
 
 /// Conservative memory figures computed before parameter allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MemoryEstimate {
-    /// Sum of complete SafeTensors shard file sizes.
+    /// Sum of complete shard file sizes.
     pub artifact_bytes: u64,
-    /// Sum of source tensor payload bytes.
+    /// Sum of source tensor payload bytes, after decoding if the source is GGUF.
     pub checkpoint_tensor_bytes: u64,
     /// Bytes allocated for unique, non-aliased target parameters.
     pub target_parameter_bytes: u64,
@@ -37,7 +89,7 @@ pub struct MemoryEstimate {
     pub largest_equivalence_pair_bytes: u64,
     /// Conservative pass-two host bound for transforms and equivalence preflight.
     ///
-    /// [`crate::checkpoint::build_load_plan`] sets it to the maximum of three
+    /// [`crate::checkpoint::build_load_plan`] sets it to the maximum of these
     /// terms: the largest shard plus the largest materialized output, the
     /// largest alias/owner payload pair compared for exact equivalence, and the
     /// largest MXFP4 decode (`blocks + scales + output`). It over-approximates
@@ -45,7 +97,9 @@ pub struct MemoryEstimate {
     /// output, only the source for an in-place equal-width cast, both MXFP4
     /// sources and the output, or one equivalence pair.
     /// [`crate::checkpoint::LoadPlan::required_host_staging_bytes`] computes
-    /// that per-operation figure exactly. The runtime checks every planned
+    /// that per-operation figure exactly. For a GGUF source a fourth term adds
+    /// the buffers in which blocks are decoded to the most expensive operation.
+    /// The runtime checks every planned
     /// operation against this field before reading any payload and fails with
     /// [`crate::checkpoint::CheckpointError::MemoryEstimateExceeded`] when an
     /// operation needs more. Architecture loaders may raise it to budget for
@@ -177,6 +231,9 @@ pub struct LoadReport {
     pub unexpected: Vec<String>,
     /// Pre-allocation memory estimate, when planning reached that stage.
     pub memory: Option<MemoryEstimate>,
+    /// Origin of the weights if they were imported from GGUF.
+    #[serde(default)]
+    pub gguf: Option<GgufRecord>,
 }
 
 impl LoadReport {

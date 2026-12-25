@@ -356,8 +356,8 @@ milestones above or the advertised checkpoint support:
   `architecture::spec` "Not expressible" table).
 - **Batched cached execution.** Every family decodes ragged batches in one
   pass per step through atomic cache step writes.
-- **Verification.** 26 Verus harnesses (2,107 verified, 0 errors), checked in
-  CI on every source change, and thirteen fuzz targets.
+- **Verification.** 26 Verus harnesses (2,108 verified, 0 errors), checked in
+  CI on every source change, and fifteen fuzz targets.
 
 Open work carried forward: hooks in the cached passes of the families whose
 registry entry says `cached_hooks: pending`, T5 staged views on the

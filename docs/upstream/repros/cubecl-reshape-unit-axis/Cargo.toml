@@ -4,8 +4,14 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+default = ["metal"]
+metal = ["burn/metal"]
+# `cargo run --no-default-features --features cuda`
+cuda = ["burn/cuda"]
+
 [dependencies]
-burn = { version = "=0.21.0", default-features = false, features = ["std", "metal", "flex"] }
+burn = { version = "=0.21.0", default-features = false, features = ["std", "flex"] }
 
 # Standalone: never join an enclosing workspace.
 [workspace]

@@ -26,6 +26,9 @@ include = [
     "!/examples/mechanistic/*/evidence/**",
     "!/examples/mechanistic/*/results/**",
     "/tests/**",
+    # Tiny models of random weights, which hardly compress, and their test.
+    "!/tests/fixtures/gguf_models/**",
+    "!/tests/gguf_models.rs",
     "/scripts/**/*.py",
     "/scripts/COVERAGE_EVIDENCE.md",
     "/scripts/WHOLE_FILE_COVERAGE.md",
@@ -162,6 +165,10 @@ required-features = ["std", "flex", "tokenizers"]
 [[example]]
 name = "gemma_generate"
 required-features = ["std", "flex", "tokenizers"]
+
+[[example]]
+name = "gguf_inspect"
+required-features = ["std"]
 
 [[example]]
 name = "greater_than"
