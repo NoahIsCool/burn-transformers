@@ -605,6 +605,7 @@ fn discover_index_document(
     if let Some(declared) = declared_total_size
         && declared != indexed_tensor_bytes
     {
+        refuse_fp8(&tensors)?;
         let Some(policy) = policy else {
             return Err(CheckpointError::TotalSizeMismatch {
                 declared,
@@ -637,6 +638,24 @@ fn discover_index_document(
         tensor_bytes,
         artifact_bytes,
     })
+}
+
+/// Refuses tensors that are stored in FP8.
+///
+/// Such a matrix needs its scales, a second tensor that this version does not
+/// apply. Discovery asks only when the index total is wrong, because the
+/// indexes of these files count two bytes per element: their real reason is
+/// the format, not the total. Planning asks for every tensor that a model reads.
+pub(super) fn refuse_fp8<'a>(
+    tensors: impl IntoIterator<Item = (&'a String, &'a TensorInventory)>,
+) -> Result<()> {
+    let mut tensors = tensors.into_iter();
+    match tensors.find(|(_, tensor)| tensor.dtype == TensorDType::F8_E4M3) {
+        Some((name, _)) => Err(CheckpointError::Fp8Weights {
+            tensor: name.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Authenticates and validates a policy against freshly discovered evidence.

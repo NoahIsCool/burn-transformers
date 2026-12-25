@@ -1,36 +1,88 @@
 //! Integer plans for joining the keys of a pass to those of the earlier tokens.
 //!
 //! A row of the state holds the keys of consecutive cache positions `first..end`,
-//! oldest first, in the slots `0..end - first` of its tensors. A pass adds `n` tokens,
-//! which lie in some slots of the pass and take the positions `end..end + n`. Under a
-//! window of `W` tokens a query at position `p` sees the keys `p + 1 - W..=p`, so that
-//! nothing before the window of the pass's first query is needed any more:
+//! oldest first, in consecutive slots of its tensors. A pass adds `n` tokens, which lie
+//! in some slots of the pass and take the positions `end..end + n`. Under a window of
+//! `W` tokens a query at position `p` sees the keys `p + 1 - W..=p`, so that nothing
+//! before the window of the pass's first query is needed any more:
 //!
 //! ```text
 //! before   first ................... end
 //! after           first' ........... end ...... end + n      first' = max(first, end + 1 - W)
 //! ```
 //!
-//! [`Join::plan`] says where every key of the longer rows comes from. Rows may differ
-//! in length, so the joined axis is as wide as the longest one and the slots beyond a
-//! row's end are empty. Everything here works on integers; the
-//! [parent module](super) moves the tensors.
+//! # Appending and gathering
+//!
+//! All rows share one axis of slots, so rows of different lengths leave some of them
+//! empty. The cheapest join puts the pass behind the stored slots as it is. That works
+//! while every row that gains tokens has its latest key in the last stored slot. The
+//! shorter of two rows then has its empty slots in front, which cost nothing but room:
+//!
+//! ```text
+//! stored   a b c d e        pass   f        appended   a b c d e f
+//!          . . . k l               m                   . . . k l m
+//! ```
+//!
+//! Otherwise [`Join::plan`] names the source of every slot, and all keys are copied to an
+//! axis on which every row ends at the last slot. This happens
+//!
+//! * once after a prompt with padding behind its shorter rows,
+//! * after rows went back by different numbers of tokens, or when a row goes on that had
+//!   paused while others moved on, and
+//! * when the axis is more than a quarter longer than the longest row. A finished row stays
+//!   where it is while the others move on, so its slots are given back only then. A new
+//!   axis lasts for at least a quarter of its length, so that the copies cost a constant
+//!   amount per token, however long the text is.
+//!
+//! Everything here works on integers; the [parent module](super) moves the tensors.
 
 use core::num::NonZeroUsize;
 
-/// The cache positions `first..end` whose keys one row holds.
+/// The cache positions `first..end` whose keys one row holds, and where.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Held {
     /// The oldest position with a key.
     pub(super) first: usize,
     /// The number of tokens that the row has seen, one past the latest position.
     pub(super) end: usize,
+    /// The slot of the oldest key. The others follow it. Without a key it means nothing.
+    pub(super) start: usize,
 }
 
 impl Held {
     /// Returns the number of keys.
     pub(super) const fn keys(self) -> usize {
         self.end - self.first
+    }
+
+    /// Returns the slot behind the latest key.
+    const fn stop(self) -> usize {
+        self.start + self.keys()
+    }
+
+    /// Returns the row without the keys before the position `oldest <= end`.
+    fn without_older(self, oldest: usize) -> Self {
+        let first = self.first.max(oldest);
+        Self {
+            first,
+            end: self.end,
+            start: self.start + (first - self.first),
+        }
+    }
+
+    /// Returns the row after a pass that adds `tokens`, with its oldest key in slot `start`.
+    const fn extended(self, tokens: usize, start: usize) -> Self {
+        Self {
+            first: self.first,
+            end: self.end + tokens,
+            start,
+        }
+    }
+
+    /// Returns the cache position whose key lies in `slot`, or `None` for an empty slot.
+    fn position_at(self, slot: usize) -> Option<usize> {
+        let ordinal = slot.checked_sub(self.start)?;
+        (ordinal < self.keys()).then(|| self.first + ordinal)
     }
 }
 
@@ -57,19 +109,18 @@ pub(super) fn rewound(held: Held, length: usize, window: Option<NonZeroUsize>) -
     (length <= held.end && found).then_some(Held {
         first: held.first.min(length),
         end: length,
+        start: held.start,
     })
 }
 
 /// How the tensors of the joined keys are put together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Assembly {
-    /// Every row keeps the same slots, and every slot of the pass holds a token.
-    ///
     /// The joined keys are `stored[skip..skip + kept] ++ pass`.
     Append {
-        /// Stored slots that every row drops in front.
+        /// Stored slots in front that hold no key which a row still needs.
         skip: usize,
-        /// Stored slots that every row keeps.
+        /// Stored slots that stay.
         kept: usize,
     },
     /// Row-major `[batch, width]` slots of `stored ++ pass ++ [empty]`.
@@ -84,7 +135,7 @@ pub(super) enum Assembly {
 pub(super) struct Join {
     /// What every row holds after the pass.
     pub(super) held: Vec<Held>,
-    /// Slots of the joined key axis, the most keys that any row holds.
+    /// Slots of the joined key axis, at most a quarter more than the longest row has keys.
     pub(super) width: usize,
     /// Where the keys come from.
     pub(super) assembly: Assembly,
@@ -109,62 +160,75 @@ impl Join {
         slots: usize,
         window: Option<NonZeroUsize>,
     ) -> Result<Self, usize> {
-        let mut joined = Vec::with_capacity(held.len());
+        let mut kept = Vec::with_capacity(held.len());
         for (row, (before, tokens)) in held.iter().zip(tokens).enumerate() {
             if before.first > oldest_visible(before.end, window) {
                 return Err(row);
             }
             let query = before.end.saturating_sub(usize::from(tokens.is_empty()));
-            joined.push(Held {
-                first: before.first.max(oldest_visible(query, window)),
-                end: before.end + tokens.len(),
-            });
+            kept.push(before.without_older(oldest_visible(query, window)));
         }
-        let width = joined.iter().map(|row| row.keys()).max().unwrap_or(0);
-        let assembly = Self::append(held, &joined, tokens, slots)
-            .unwrap_or_else(|| Self::gather(held, &joined, stored, tokens, slots, width));
-        Ok(Self {
-            held: joined,
-            width,
-            assembly,
+        let lengths = kept.iter().zip(tokens);
+        let lengths = lengths.map(|(row, tokens)| row.keys() + tokens.len());
+        let longest = lengths.max().unwrap_or(0);
+        Ok(Self::append(&kept, tokens, slots)
+            .filter(|join| join.width <= longest + longest / 4)
+            .unwrap_or_else(|| Self::gather(&kept, stored, tokens, slots, longest)))
+    }
+
+    /// Returns the join that puts the pass behind the stored slots, if every row allows it.
+    ///
+    /// `kept` is what the rows keep of their stored keys. The new tokens of a row must lie
+    /// next to each other, directly behind its keys if it has some.
+    fn append(kept: &[Held], tokens: &[Vec<usize>], slots: usize) -> Option<Self> {
+        let holding = || kept.iter().filter(|row| row.keys() > 0);
+        let skip = holding().map(|row| row.start).min().unwrap_or(0);
+        let stop = holding().map(|row| row.stop()).max().unwrap_or(0);
+        let mut held = Vec::with_capacity(kept.len());
+        for (row, tokens) in kept.iter().zip(tokens) {
+            let first = tokens.first().copied().unwrap_or(0);
+            let adjacent = tokens.iter().copied().eq(first..first + tokens.len());
+            let new = row.keys() == 0;
+            let continued = new || tokens.is_empty() || (row.stop() == stop && first == 0);
+            if !adjacent || !continued {
+                return None;
+            }
+            let start = if new { stop + first } else { row.start };
+            held.push(row.extended(tokens.len(), start - skip));
+        }
+        Some(Self {
+            held,
+            width: stop - skip + slots,
+            assembly: Assembly::Append {
+                skip,
+                kept: stop - skip,
+            },
         })
     }
 
-    /// Returns the simple assembly when all rows are alike and the pass has no gap.
-    fn append(
-        before: &[Held],
-        after: &[Held],
-        tokens: &[Vec<usize>],
-        slots: usize,
-    ) -> Option<Assembly> {
-        let (old, new) = (before.first()?, after.first()?);
-        let alike =
-            before.iter().all(|row| row == old) && tokens.iter().all(|row| row.len() == slots);
-        // Equal rows that gain equally many tokens also drop equally many.
-        alike.then(|| Assembly::Append {
-            skip: new.first - old.first,
-            kept: old.end - new.first,
-        })
-    }
-
-    /// Lists the source of every joined slot.
+    /// Lists the source of every slot of an axis on which each row ends at the last slot.
     fn gather(
-        before: &[Held],
-        after: &[Held],
+        kept: &[Held],
         stored: usize,
         tokens: &[Vec<usize>],
         slots: usize,
         width: usize,
-    ) -> Assembly {
+    ) -> Self {
         let empty = stored + slots;
-        let mut sources = Vec::with_capacity(before.len() * width);
-        for ((before, after), tokens) in before.iter().zip(after).zip(tokens) {
-            let kept = after.first - before.first..before.keys();
-            sources.extend(kept);
+        let mut held = Vec::with_capacity(kept.len());
+        let mut sources = Vec::with_capacity(kept.len() * width);
+        for (row, tokens) in kept.iter().zip(tokens) {
+            let start = width - row.keys() - tokens.len();
+            sources.extend(core::iter::repeat_n(empty, start));
+            sources.extend(row.start..row.stop());
             sources.extend(tokens.iter().map(|slot| stored + slot));
-            sources.extend(core::iter::repeat_n(empty, width - after.keys()));
+            held.push(row.extended(tokens.len(), start));
         }
-        Assembly::Gather(sources)
+        Self {
+            held,
+            width,
+            assembly: Assembly::Gather(sources),
+        }
     }
 
     /// Returns whether a slot of some row holds no key.
@@ -172,9 +236,10 @@ impl Join {
         self.held.iter().any(|row| row.keys() != self.width)
     }
 
-    /// Returns whether joined slot `k` holds cache position `k` in every row with one.
+    /// Returns whether joined slot `k` holds cache position `k` in every row with a key there.
     pub(super) fn is_chronological(&self) -> bool {
-        self.held.iter().all(|row| row.first == 0)
+        let mut rows = self.held.iter();
+        rows.all(|row| row.keys() == 0 || row.start == row.first)
     }
 
     /// Returns whether every query of the pass sees exactly the joined keys up to its own.
@@ -183,24 +248,32 @@ impl Join {
     /// describes the attention. A window narrower than the joined keys would hide the
     /// oldest ones from the later queries.
     pub(super) fn is_causal(&self, window: Option<NonZeroUsize>) -> bool {
+        // Only appended rows without a gap tell that the pass has none either.
         matches!(self.assembly, Assembly::Append { .. })
+            && !self.has_gaps()
             && window.is_none_or(|window| self.width <= window.get())
     }
 
     /// Returns the row-major `[batch, width]` cache positions of the joined slots.
     ///
-    /// Those of empty slots go on counting and mean nothing.
+    /// Those of empty slots read zero and mean nothing.
     pub(super) fn key_positions(&self) -> Vec<usize> {
-        let rows = self.held.iter();
-        rows.flat_map(|row| row.first..row.first + self.width)
-            .collect()
+        let positions = self.positions().map(|position| position.unwrap_or(0));
+        positions.collect()
     }
 
     /// Returns row-major `[batch, width]` flags of the joined slots that hold a key.
     pub(super) fn occupied(&self) -> Vec<bool> {
-        let rows = self.held.iter();
-        rows.flat_map(|row| (0..self.width).map(|slot| slot < row.keys()))
+        self.positions()
+            .map(|position| position.is_some())
             .collect()
+    }
+
+    /// Goes over the joined slots, row by row, and names the cache position of each key.
+    fn positions(&self) -> impl Iterator<Item = Option<usize>> {
+        let width = self.width;
+        let rows = self.held.iter();
+        rows.flat_map(move |row| (0..width).map(move |slot| row.position_at(slot)))
     }
 }
 

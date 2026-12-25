@@ -2,7 +2,7 @@
 
 use burn::{
     module::{Module, Param, ParamId, list_param_ids},
-    nn::{Linear, LinearConfig},
+    nn::{Linear, LinearConfig, LinearLayout},
     record::{BinBytesRecorder, FullPrecisionSettings, Recorder},
     tensor::{
         DType, Tensor,
@@ -14,7 +14,7 @@ use burn::{
 use super::super::{ExtendedModel, LayerStep, TokenLayer, test_support::*};
 use crate::{
     Result,
-    intervention::Layer,
+    intervention::{Layer, Stack},
     models::llama::{
         LlamaForCausalLm, LlamaVariant,
         model::test_support::{B, host, ints, max_gap, tiny_model},
@@ -70,10 +70,25 @@ struct Factors<B: Backend> {
 impl<B: Backend> Factors<B> {
     /// Leaves the random matrices of a layer with `rank` channels pending.
     fn pending(rank: usize) -> Self {
-        let device = Default::default();
+        Self::stored(rank, LinearLayout::Row)
+    }
+
+    /// Stores the matrices transposed, as the attentions and MLPs of this crate do.
+    #[cfg(feature = "autodiff")]
+    fn in_columns(rank: usize) -> Self {
+        Self::stored(rank, LinearLayout::Col)
+    }
+
+    /// Leaves random matrices in a layout pending.
+    fn stored(rank: usize, layout: LinearLayout) -> Self {
+        let matrix = |from, to| {
+            LinearConfig::new(from, to)
+                .with_layout(layout)
+                .init(&Default::default())
+        };
         Self {
-            read: LinearConfig::new(WIDTH, rank).init(&device),
-            write: LinearConfig::new(rank, WIDTH).init(&device),
+            read: matrix(WIDTH, rank),
+            write: matrix(rank, WIDTH),
         }
     }
 }
@@ -153,6 +168,33 @@ fn only_copies_get_new_identifiers() {
     assert_eq!(weight(2), weight(0));
 }
 
+/// A layer that takes the place of another keeps its parameters unless they are taken.
+///
+/// Those of the old layer are free. An optimizer keeps its state by identifier, so it goes
+/// on when a changed copy of a layer takes the place of the layer in a training.
+#[test]
+fn an_exchanged_layer_shares_no_parameter() {
+    let weight = |seed| values(seed, [WIDTH, WIDTH]);
+    let mut model = extended([Affine::new(weight(1)), Affine::new(weight(2))]);
+    let first = Stack::Decoder.added(0);
+    let ids = |model: &ExtendedModel<B, LlamaForCausalLm<B>, Affine<B>>| {
+        [0, 1].map(|index| model.layers()[index].weight.id)
+    };
+    let before = ids(&model);
+
+    let mut changed = model.layers()[0].clone();
+    changed.bias = Some(values(3, [WIDTH]));
+    model.set_layer(first, changed).unwrap();
+    assert!(model.layers()[0].bias.is_some());
+    assert_eq!(ids(&model), before);
+
+    let other = model.layers()[1].clone();
+    model.set_layer(first, other).unwrap();
+    let after = ids(&model);
+    assert!(!before.contains(&after[0]));
+    assert_eq!(after[1], before[1]);
+}
+
 /// Two fields of one layer with one identifier still share one, but not with the model.
 #[test]
 fn ties_inside_a_layer_stay() {
@@ -195,17 +237,22 @@ fn ties_inside_a_layer_stay() {
 }
 
 /// Integer and Boolean parameters get identifiers of their own as well.
+///
+/// Loading passes over them on its way to the floating-point parameters behind them, whose
+/// types it restores.
 #[test]
 fn every_kind_of_parameter_is_separated() {
-    /// Holds one parameter of each kind and returns its input.
+    /// Holds parameters of every kind and returns its input.
     #[derive(Module, Debug)]
     struct Mixed<B: Backend> {
-        /// A floating-point parameter.
-        float: Param<Tensor<B, 1>>,
         /// An integer parameter.
         integer: Param<Tensor<B, 1, burn::tensor::Int>>,
+        /// A floating-point parameter behind it.
+        second: Param<Tensor<B, 1>>,
         /// A Boolean parameter.
         boolean: Param<Tensor<B, 1, burn::tensor::Bool>>,
+        /// A floating-point parameter behind that.
+        last: Param<Tensor<B, 1>>,
     }
     impl<B: Backend> TokenLayer for Mixed<B> {
         /// Any backend.
@@ -221,10 +268,12 @@ fn every_kind_of_parameter_is_separated() {
         }
     }
     let device = Default::default();
+    let half = |seed| Param::from_tensor(values::<B, 1>(seed, [3]).val().cast(DType::F16));
     let layer = Mixed::<B> {
-        float: values(1, [3]),
         integer: Param::initialized(ParamId::new(), Tensor::from_data([4, 5], &device)),
+        second: half(1),
         boolean: Param::initialized(ParamId::new(), Tensor::from_data([true, false], &device)),
+        last: half(2),
     };
     let model = extended([layer.clone(), layer.clone()]);
     let ids = list_param_ids(&model.layers()[1]);
@@ -245,7 +294,11 @@ fn every_kind_of_parameter_is_separated() {
     restored
         .load_layers(through_bytes(model.layers().to_vec()))
         .unwrap();
-    assert_eq!(list_param_ids(&restored.layers()[1]), ids);
+    let restored = &restored.layers()[1];
+    assert_eq!(list_param_ids(restored), ids);
+    for (name, float) in [("second", &restored.second), ("last", &restored.last)] {
+        assert_eq!(float.val().dtype(), DType::F16, "{name}");
+    }
 }
 
 /// A copy of packed weights stays packed.
@@ -403,6 +456,123 @@ mod training {
         }
     }
 
+    /// A copy that takes the place of an added layer trains like one that was added.
+    ///
+    /// Assigning it would give the model the updates. The check before training says so.
+    #[test]
+    fn exchanged_layers_train_on_their_own() {
+        let donor = original();
+        let before = read(source(&donor));
+        let copy = source(&donor).clone();
+        let model = donor.no_grad();
+        let weight = |seed| values(seed, [WIDTH, WIDTH]);
+        let expected = train(with_matrices(model.clone(), [copy.clone(), weight(2)]));
+
+        let mut exchanged = with_matrices(model, [weight(1), weight(2)]);
+        let mut assigned = exchanged.clone();
+        assigned.layers_mut()[0] = Affine::new(copy.clone());
+        let reported = error(validate_trainable_module(&assigned));
+        assert!(reported.contains("duplicate parameter"), "{reported}");
+
+        let address = Stack::Decoder.added(0);
+        exchanged.set_layer(address, Affine::new(copy)).unwrap();
+        let trained = train(exchanged);
+        assert_eq!(read(source(trained.model())), before, "the model is frozen");
+        for (actual, expected) in trained.layers().iter().zip(expected.layers()) {
+            let gap = max_gap(&read(&actual.weight), &read(&expected.weight));
+            assert!(gap < 1e-6, "{gap}");
+        }
+        assert!(max_gap(&read(&trained.layers()[0].weight), &before) > 1e-3);
+    }
+
+    /// A model that takes over the weight of an added layer does not take over its training.
+    #[test]
+    fn a_model_may_get_the_weight_of_a_layer() {
+        let weight = |seed| values(seed, [WIDTH, WIDTH]);
+        let model = with_matrices(original(), [weight(1), weight(2)]);
+        let taken = model.layers()[0].weight.clone();
+        let kept = model.layers()[1].weight.id;
+        let model = model.map_model(|mut model| {
+            model.model.layers[0].self_attn.q_proj.weight = taken.clone();
+            model.no_grad()
+        });
+        let [first, second] = [0, 1].map(|index| model.layers()[index].weight.id);
+        assert_ne!(first, taken.id);
+        assert_eq!(
+            second, kept,
+            "only a shared parameter needs a new identifier"
+        );
+        assert_eq!(read(&model.layers()[0].weight), read(&taken));
+        let trained = train(model);
+        assert_eq!(read(source(trained.model())), read(&taken));
+        assert!(max_gap(&read(&trained.layers()[0].weight), &read(&taken)) > 1e-3);
+    }
+
+    /// Freezing the model after the backward pass takes no gradient from the layers.
+    #[test]
+    fn the_model_may_change_before_the_optimizer_steps() {
+        let weight = |seed| values(seed, [WIDTH, WIDTH]);
+        let model = with_matrices(original(), [weight(1), weight(2)]);
+        let tokens = Tensor::<Ad, 2, Int>::from_data([[3, 17, 8, 25]], &Default::default());
+        let output = model
+            .forward(CausalLmInput::new(tokens), &ForwardOptions::default())
+            .unwrap();
+        let gradients = output.logits.powi_scalar(2).mean().backward();
+        let model = model.map_model(Module::no_grad);
+        assert_eq!(GradientsParams::from_grads(gradients, &model).len(), 2);
+    }
+
+    /// The model that `valid()` returns forgets that it stores a matrix transposed.
+    ///
+    /// The record of the model that trains fits every model with the same layers. The
+    /// record of the other one does not, nor does the other one take this record.
+    #[test]
+    fn records_of_the_inner_model_are_refused_with_the_reason() {
+        /// Writes the layers of a model into the bytes of a file.
+        fn save<B: Backend>(model: &ExtendedModel<B, LlamaForCausalLm<B>, Factors<B>>) -> Vec<u8> {
+            let record = model.layers().to_vec().into_record();
+            let recorder = BinBytesRecorder::<FullPrecisionSettings>::default();
+            Recorder::<B>::record(&recorder, record, ()).unwrap()
+        }
+        /// Loads the bytes into the layers of a model.
+        fn load<B: Backend>(
+            model: &mut ExtendedModel<B, LlamaForCausalLm<B>, Factors<B>>,
+            bytes: Vec<u8>,
+        ) -> Result<()> {
+            let recorder = BinBytesRecorder::<FullPrecisionSettings>::default();
+            let record = Recorder::<B>::load(&recorder, bytes, &Default::default());
+            model.load_layers(record.unwrap())
+        }
+        let place = Layer::decoder(1).residual_post();
+        let mut training = ExtendedModel::new(original());
+        training
+            .insert(place.clone(), Factors::in_columns(4))
+            .unwrap();
+        let tokens = Tensor::<Ad, 2, Int>::from_data([[3, 17, 8, 25]], &Default::default());
+        let expected = training
+            .forward(CausalLmInput::new(tokens), &ForwardOptions::default())
+            .unwrap();
+        let expected = host(expected.logits.inner());
+
+        let mut restored = ExtendedModel::new(tiny_model(LlamaVariant::Llama, 31));
+        restored.insert(place, Factors::in_columns(4)).unwrap();
+        load(&mut restored, save(&training)).unwrap();
+        assert_close(&logits(&restored, ints([[3, 17, 8, 25]])), &expected);
+
+        let mut inner = training.valid();
+        let (outer_record, inner_record) = (save(&training), save(&inner));
+        for refused in [
+            load(&mut inner, outer_record),
+            load(&mut training, inner_record.clone()),
+            load(&mut restored, inner_record),
+        ] {
+            let refused = error(refused);
+            for part in ["read.weight has the shape", "transpose", "valid()"] {
+                assert!(refused.contains(part), "{refused}");
+            }
+        }
+    }
+
     /// A copy is as trainable as its source was.
     #[test]
     fn copies_of_frozen_weights_stay_frozen() {
@@ -501,7 +671,7 @@ fn records_that_do_not_fit_are_refused() {
             &[2, 2],
             [
                 "decoder.added.1",
-                "read.weight has the shape [16, 3] here and [16, 2] in the record",
+                "read.weight has the shape [16, 3] here and [16, 2] in the record; add the same layers",
             ],
         ),
     ] {
@@ -527,6 +697,42 @@ fn records_that_do_not_fit_are_refused() {
     assert!(model.layers()[0].bias.is_some());
 }
 
+/// The error names the parameter that the record lacks, not the next one of its shape.
+#[test]
+fn a_missing_parameter_is_named() {
+    /// Holds two parameters that it may do without, and returns its input.
+    #[derive(Module, Debug)]
+    struct Pair<B: Backend> {
+        /// The first.
+        first: Option<Param<Tensor<B, 1>>>,
+        /// The second.
+        second: Option<Param<Tensor<B, 1>>>,
+    }
+    impl<B: Backend> TokenLayer for Pair<B> {
+        /// Any backend.
+        type Backend = B;
+
+        /// Changes nothing.
+        fn forward(
+            &self,
+            hidden: Tensor<B, 3>,
+            _step: &mut LayerStep<'_, '_, B>,
+        ) -> Result<Tensor<B, 3>> {
+            Ok(hidden)
+        }
+    }
+    let pair = |first: bool, second: bool| Pair::<B> {
+        first: first.then(|| values(1, [3])),
+        second: second.then(|| values(2, [3])),
+    };
+    let mut model = extended([pair(true, true)]);
+    for (saved, missing) in [(pair(false, true), "first"), (pair(true, false), "second")] {
+        let refused = error(model.load_layers(through_bytes(vec![saved])));
+        let expected = format!("the record has no parameter {missing};");
+        assert!(refused.contains(&expected), "{refused}");
+    }
+}
+
 /// One record may fill two places; the second layer then gets identifiers of its own.
 #[test]
 fn a_record_loaded_twice_gives_two_layers() {
@@ -547,6 +753,22 @@ fn a_record_loaded_twice_gives_two_layers() {
     assert_ne!(second.weight.id, layer.weight.id);
     let expected = extended([layer.clone(), layer]);
     assert_close(&logits(&model, tokens.clone()), &logits(&expected, tokens));
+}
+
+/// Two layers that were saved with one weight of the model each get a weight of their own.
+#[test]
+fn loaded_copies_of_one_weight_are_separated() {
+    let mut model = extended([
+        Affine::new(values(2, [WIDTH, WIDTH])),
+        Affine::new(values(3, [WIDTH, WIDTH])),
+    ]);
+    // These copies never joined a model, so they still have the identifier of the original.
+    let weight = &model.model().model.layers[0].self_attn.q_proj.weight;
+    let (id, saved) = (weight.id, vec![Affine::new(weight.clone()); 2]);
+    model.load_layers(through_bytes(saved)).unwrap();
+    let [first, second] = [0, 1].map(|index| model.layers()[index].weight.id);
+    assert_ne!(first, second);
+    assert!(![first, second].contains(&id));
 }
 
 /// A recorder returns F32, and the layer still computes in the type it had.

@@ -248,7 +248,12 @@ fn staged_states_reject_foreign_widths_overrides_and_source_positions() {
         other => panic!("expected a shape error, found {other:?}"),
     }
 
-    for layer in [Layer::encoder(1), Layer::decoder(1)] {
+    for layer in [
+        Layer::encoder(1),
+        Layer::decoder(1),
+        Stack::Encoder.added(0),
+        Stack::Decoder.added(0),
+    ] {
         let mut overridden = state.clone();
         overridden.context = overridden
             .context

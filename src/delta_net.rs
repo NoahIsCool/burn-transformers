@@ -1483,9 +1483,11 @@ impl<B: Backend> ChunkDecays<B> {
                 }
             }
             Decay::Factor(factor) => {
-                let last = factor.dims()[2] - 1;
+                let [chunks, batch, width, heads, _] = factor.dims();
+                let last = width - 1;
                 // `[chunks, batch, heads, C]`, and back to `[chunks, batch, C, heads, 1]`.
-                let products = ChunkProducts::new(factor.squeeze_dim::<4>(4).swap_dims(2, 3));
+                let factor = layout::reshape(factor, [chunks, batch, width, heads]);
+                let products = ChunkProducts::new(factor.swap_dims(2, 3));
                 let token_minor = |products: Tensor<B, 4>| {
                     layout::insert_axis::<_, 4, 5, _>(products, 4).swap_dims(2, 3)
                 };

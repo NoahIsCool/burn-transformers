@@ -60,7 +60,7 @@ fn optional_query_lora_changes_only_its_projection_contract() {
     );
 }
 
-/// `noaux_tc` requires exactly one F32-shaped selection bias per sparse layer.
+/// `noaux_tc` requires exactly one F32 selection bias per sparse layer.
 #[test]
 fn noaux_routing_maps_one_correction_bias_per_sparse_layer() {
     let mut config = DeepseekV2Config::default();
@@ -84,6 +84,15 @@ fn noaux_routing_maps_one_correction_bias_per_sparse_layer() {
         .find(|tensor| tensor.name == "model.layers.1.sparse_mlp.routed.correction_bias")
         .unwrap();
     assert_eq!(bias.shape, vec![64]);
+    // It alone has a fixed type, so that a cast of the weights does not round it.
+    for tensor in contract.expected_tensors() {
+        let fixed = tensor.name.ends_with(".correction_bias");
+        assert_eq!(
+            tensor.dtype,
+            fixed.then_some(TensorDType::F32),
+            "{tensor:?}"
+        );
+    }
     assert!(
         contract
             .mappings()
@@ -185,6 +194,38 @@ fn overflowing_fused_widths_are_contract_errors() {
     assert_eq!(error.reason, "dimension product overflows usize");
 }
 
+/// A stack without experts lists a dense MLP per layer, whatever its expert settings say.
+///
+/// Regression: such a stack was refused, although Transformers runs it and
+/// public V3 files state it.
+#[test]
+fn a_stack_without_experts_lists_only_dense_blocks() {
+    for base in [DeepseekV2Config::default(), DeepseekV2Config::deepseek_v3()] {
+        let config = DeepseekV2Config {
+            num_hidden_layers: 3,
+            num_nextn_predict_layers: 0,
+            first_k_dense_replace: 3,
+            moe_intermediate_size: 0,
+            n_shared_experts: 0,
+            n_routed_experts: 0,
+            num_experts_per_tok: 0,
+            ..base
+        };
+        let contract = config.checkpoint_contract(Default::default()).unwrap();
+        let names: Vec<_> = contract
+            .expected_tensors()
+            .iter()
+            .map(|tensor| tensor.name.as_str())
+            .collect();
+        assert_eq!(Some(names.len()), config.checkpoint_tensor_count());
+        let mlps = names.iter().filter(|name| name.contains("mlp."));
+        assert_eq!(mlps.clone().count(), 3 * 3, "{names:?}");
+        for name in mlps {
+            assert!(name.contains(".dense_mlp."), "{name}");
+        }
+    }
+}
+
 /// The validation-time count equals the contract's length for every optional branch.
 ///
 /// Validation bounds the inventory with [`DeepseekV2Config::checkpoint_tensor_count`]
@@ -219,6 +260,14 @@ fn tensor_count_matches_the_contract_for_every_branch() {
             moe_layer_freq: 2,
             ..base.clone()
         },
+        DeepseekV2Config {
+            first_k_dense_replace: 3,
+            ..base.clone()
+        },
+        DeepseekV2Config {
+            moe_layer_freq: 5,
+            ..base.clone()
+        },
         noaux,
         DeepseekV2Config::default(),
     ];
@@ -236,7 +285,8 @@ fn tensor_count_matches_the_contract_for_every_branch() {
 /// A dense and a sparse layer list every parameter name, in order, with its own source name.
 ///
 /// Query LoRA, projection biases, and the correction bias are all present, and
-/// the widths are pairwise distinct, so a swapped name or axis would show.
+/// the widths are pairwise distinct, so a swapped name or axis would show. The
+/// correction bias alone has a fixed type.
 #[test]
 fn contract_names_every_parameter_of_a_dense_and_a_sparse_layer_in_order() {
     let config = DeepseekV2Config {
@@ -370,7 +420,13 @@ fn contract_names_every_parameter_of_a_dense_and_a_sparse_layer_in_order() {
     let mut tensors = Vec::new();
     for (source, target, shape) in expected {
         mappings.map(source, &target);
-        tensors.push(ExpectedTensor::new(target, shape));
+        let fixed = target.ends_with("correction_bias");
+        let tensor = ExpectedTensor::new(target, shape);
+        tensors.push(if fixed {
+            tensor.with_dtype(TensorDType::F32)
+        } else {
+            tensor
+        });
     }
     assert_eq!(contract.expected_tensors(), tensors);
     assert_eq!(contract.mappings(), &mappings);

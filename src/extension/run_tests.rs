@@ -131,6 +131,20 @@ fn attentions_are_those_of_the_original_blocks() {
     }
 }
 
+/// Asking for patterns switches no layer off, not even beside a row that has ended.
+#[test]
+fn attentions_change_no_logits() {
+    let mut model = extend(LlamaVariant::Llama, 41);
+    let place = Layer::decoder(0).residual_post();
+    model.insert(place, low_rank(1)).unwrap();
+    let expected = call_everything(&model, &ForwardOptions::default());
+    let actual = call_everything(&model, &with_attentions());
+    for (call, ((actual, _), (expected, _))) in actual.iter().zip(&expected).enumerate() {
+        let gap = max_gap(actual, expected);
+        assert!(gap < 1e-5, "call {call}: {gap}");
+    }
+}
+
 /// A replaced attention has no pattern to return, however deep it lies and whatever is called.
 #[test]
 fn attentions_are_refused_where_a_layer_replaces_one() {
@@ -236,16 +250,6 @@ impl<B: Backend> TokenLayer for Recorder<B> {
         let states = hidden.clone().into_data().to_vec().unwrap();
         self.seen.lock().unwrap().push(states);
         Ok(hidden)
-    }
-}
-
-/// Two rows of four columns: two tokens behind padding, and three in front of it.
-fn padded_text<B: Backend>() -> CausalLmInput<B> {
-    let device = Default::default();
-    let valid = [[false, false, true, true], [true, true, true, false]];
-    CausalLmInput {
-        token_mask: Some(crate::TokenMask::new(Tensor::from_data(valid, &device))),
-        ..CausalLmInput::new(Tensor::from_data([[0, 0, 8, 25], [12, 5, 30, 0]], &device))
     }
 }
 
@@ -623,6 +627,67 @@ fn a_wrapper_cannot_hide_a_failed_attention() {
     assert!(max_gap(&host(continued.logits), &host(complete.logits)) < 1e-5);
 }
 
+/// Returns its input and shows it, but only in passes without a cache.
+#[derive(Module, Debug)]
+struct Shy<B: Backend> {
+    /// Keeps the backend; the layer has no parameters.
+    backend: core::marker::PhantomData<B>,
+}
+
+impl<B: Backend> SequenceLayer for Shy<B> {
+    /// Any backend.
+    type Backend = B;
+    /// Tells a cached pass from a complete one.
+    type State = Count;
+
+    /// Counts nothing.
+    fn new_state(&self, cache: &CacheConfig, _device: &B::Device) -> Result<Count> {
+        Ok(Count(vec![0; cache.sequence_count()]))
+    }
+
+    /// Lists the input.
+    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        vec![latents(layer).info()]
+    }
+
+    /// Emits the input in a complete pass.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        state: Option<&mut Count>,
+        step: &mut LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        match state {
+            None => step.apply(latents(step.layer()), hidden),
+            Some(_) => Ok(hidden),
+        }
+    }
+}
+
+/// A cached pass that never reaches the place of a layer fails, as a complete one does.
+#[test]
+fn a_cached_pass_may_not_miss_a_layer() {
+    let shy = Shy {
+        backend: core::marker::PhantomData,
+    };
+    let mut model = ExtendedModel::new(tiny_model(LlamaVariant::Llama, 48));
+    let address = model
+        .insert(Layer::decoder(0).residual_post(), shy)
+        .unwrap();
+    let mut model = ExtendedModel::new(model);
+    model.insert(latents(address), Counting::NEW).unwrap();
+    let options = ForwardOptions::default();
+    let prompt = || input(tokens(), None, None);
+    model.forward(prompt(), &options).unwrap();
+    let cache = CacheConfig::new(2, 8).unwrap();
+    let mut state = model
+        .new_decode_state_for(cache, &Default::default())
+        .unwrap();
+    let refused = error(model.prefill(prompt(), &mut state, &options));
+    assert!(refused.contains("the added layer did not run"), "{refused}");
+    assert_eq!(state.lengths(), [0, 0]);
+}
+
 /// The layers hear of a rollback only when the cache can follow it and every row is long enough.
 #[test]
 fn a_refused_rollback_reaches_no_layer() {
@@ -678,9 +743,11 @@ fn a_state_of_other_layers_is_refused_by_every_call() {
                 .new_decode_state_for(cache, &Default::default())
                 .unwrap();
             let step = || DecodeInput::new(ints([[4], [6]]));
+            let idle = step().with_mask(mask([[false], [false]]));
             let hooks = &mut Hooks::new();
             let results = [
                 other.prefill(input(tokens(), None, None), &mut state, &options),
+                other.decode(idle, &mut state, &with_attentions()),
                 other.decode(step(), &mut state, &options),
                 other.prefill_with_hooks(
                     input(tokens(), None, None),

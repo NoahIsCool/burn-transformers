@@ -430,8 +430,9 @@ impl ClampedSwiGlu {
 /// that underflows to zero below about `x = -17.3` erases SiLU values near
 /// `-5e-7`.
 ///
-/// `Relu`, `ReluSquared` and the exact `Gelu` use Burn's operations as they
-/// are.
+/// The exact `Gelu` is evaluated the same way, and its gradient is exact on
+/// every backend (see the private helper `exact_gelu`). `Relu` and
+/// `ReluSquared` use Burn's operations as they are.
 pub fn apply_activation<B: Backend, const D: usize>(
     input: Tensor<B, D>,
     activation_kind: Activation,
@@ -439,10 +440,34 @@ pub fn apply_activation<B: Backend, const D: usize>(
     match activation_kind {
         Activation::Relu => activation::relu(input),
         Activation::Silu => silu(input),
-        Activation::Gelu => activation::gelu(input),
+        Activation::Gelu => evaluate_in_f32(input, exact_gelu),
         Activation::GeluTanh => evaluate_in_f32(input, activation::gelu_approximate),
         Activation::ReluSquared => activation::relu(input).square(),
     }
+}
+
+/// Exact GELU `x Φ(x) = x (1 + erf(x / √2)) / 2`, with an exact gradient on every backend.
+///
+/// `Φ` is the distribution function of the standard normal distribution, so the
+/// derivative is `Φ(x) + x exp(-x² / 2) / √(2π)`. Burn 0.21 computes this derivative on
+/// Flex. On the CubeCL backends (Metal, CUDA, ROCm, CPU) it pairs the exact value with
+/// the derivative of the *tanh approximation*, which is off by up to 8.7e-4 near
+/// `|x| = 2` (`docs/upstream/21-cubecl-gelu-tanh-derivative.md`; fixed in Burn 0.23).
+///
+/// Where gradients are recorded, the formula is therefore written out with `erf`,
+/// whose derivative `2 exp(-u²) / √π` Burn computes exactly. These are the operations
+/// that Burn's own GELU consists of on those backends, so the values stay the same.
+/// Without gradients Burn's GELU runs as it is.
+fn exact_gelu<B: Backend, const D: usize>(input: Tensor<B, D>) -> Tensor<B, D> {
+    if !B::ad_enabled(&input.device()) {
+        return activation::gelu(input);
+    }
+    let doubled_distribution = input
+        .clone()
+        .div_scalar(core::f64::consts::SQRT_2)
+        .erf()
+        .add_scalar(1.0);
+    (input * doubled_distribution).div_scalar(2.0)
 }
 
 /// SiLU `x * sigmoid(x) = x / (1 + exp(-x))`, rounded once in F16 and BF16.

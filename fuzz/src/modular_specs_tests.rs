@@ -99,6 +99,7 @@ fn executable_mixers_construct_run_and_match_their_cache() {
             position: PositionEncodingSpec::None,
             score_scale: ScoreScale::Auto,
             connectivity: AttentionConnectivity::Global,
+            latent_norm_epsilon: None,
         }),
         MixerSpec::DifferentialAttention(DifferentialAttentionSpec {
             query_heads: 2,

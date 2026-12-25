@@ -291,6 +291,15 @@ pub enum CheckpointError {
         /// Sum derived from validated tensors.
         observed: u64,
     },
+    /// The weights are stored in FP8, as DeepSeek publishes V3 and R1.
+    #[error(
+        "the weights are stored in FP8, which this version does not read: `{tensor}` has the dtype {dtype}. A copy in BF16, F16, or F32 is needed",
+        dtype = TensorDType::F8_E4M3
+    )]
+    Fp8Weights {
+        /// One tensor stored in this format.
+        tensor: String,
+    },
     /// A family-owned exception did not match its complete pinned provenance.
     #[error("checkpoint index total-size policy mismatch: {reason}")]
     IndexTotalSizePolicyMismatch {
@@ -374,9 +383,9 @@ pub enum CheckpointError {
         parameters: usize,
     },
     /// Strict validation found unexplained missing or unexpected keys.
-    #[error(
-        "strict checkpoint validation failed: {missing} missing, {unexpected} unexpected tensors"
-    )]
+    ///
+    /// The message names the first of them, and `report` lists all.
+    #[error("{}", strict_validation_message(*.missing, *.unexpected, .report))]
     StrictValidation {
         /// Number of unexplained expected tensors.
         missing: usize,
@@ -441,6 +450,40 @@ pub enum CheckpointError {
         /// Bound recorded in [`super::MemoryEstimate`].
         planned: u64,
     },
+}
+
+/// Renders the message of [`CheckpointError::StrictValidation`].
+///
+/// It states both counts and names up to three tensors of each kind, since a
+/// checkpoint can have tens of thousands of them. What the family adds
+/// ([`LoadReport::hint`]) comes last.
+fn strict_validation_message(missing: usize, unexpected: usize, report: &LoadReport) -> String {
+    /// Tensors that are named of each kind.
+    const NAMED: usize = 3;
+    let mut message = format!(
+        "strict checkpoint validation failed: {missing} missing, {unexpected} unexpected tensors"
+    );
+    for (kind, names) in [
+        ("missing", &report.missing),
+        ("unexpected", &report.unexpected),
+    ] {
+        if names.is_empty() {
+            continue;
+        }
+        let named: Vec<_> = names
+            .iter()
+            .take(NAMED)
+            .map(|name| format!("`{name}`"))
+            .collect();
+        message += &format!("; {kind}: {}", named.join(", "));
+        if names.len() > NAMED {
+            message += ", ...";
+        }
+    }
+    if let Some(hint) = &report.hint {
+        message += &format!(". {hint}");
+    }
+    message
 }
 
 impl CheckpointError {

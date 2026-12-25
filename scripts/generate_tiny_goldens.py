@@ -7,7 +7,9 @@ scaling variants, attention bias, Q/K normalization, sliding windows, NoPE
 layers, soft-capping, sandwich norms, attention sinks, mixture-of-experts
 routing, latent attention, post-normalization). Weights are drawn from a seeded distribution that
 is wider than the library default so logits are informative, then saved with
-``save_pretrained`` as F32 SafeTensors next to ``golden.json``.
+``save_pretrained`` as F32 SafeTensors next to ``golden.json``. One case replaces
+a constant of Transformers and records that in its golden
+(:func:`pruned_with_negative_infinity`).
 
 The golden records the exact inputs and explicit position IDs, full-vocabulary
 F32 logits for every position of an unpadded row and a left-padded row,
@@ -209,13 +211,69 @@ CASES: dict[str, tuple[str, dict[str, Any], str]] = {
         "deepseek_v3",
         DEEPSEEK_V3
         | {
-            "q_lora_rank": None,
+            "q_lora_rank": 20,
+            "attention_bias": True,
             "n_routed_experts": 16,
             "n_group": 4,
             "topk_group": 2,
             "num_experts_per_tok": 4,
         },
-        "DeepSeek-V3 whose corrected scores are mostly negative, so that a wrong score of pruned experts selects them.",
+        "DeepSeek-V3 with biased attention, whose corrected scores are mostly negative, so that a wrong score of pruned experts selects them.",
+    ),
+    "deepseek-v3-narrow-ramp": (
+        "deepseek_v3",
+        DEEPSEEK_V3
+        | {
+            "q_lora_rank": 20,
+            "n_routed_experts": 8,
+            "n_group": 1,
+            "topk_group": 1,
+            "num_experts_per_tok": 3,
+            "max_position_embeddings": 131072,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 50000.0,
+                "factor": 32.0,
+                "beta_fast": 1.0,
+                "beta_slow": 1.0,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+                "original_max_position_embeddings": 4096,
+            },
+        },
+        "DeepSeek-V3 with the YaRN settings of Kimi K2, whose equal betas give a correction range of one channel.",
+    ),
+    "deepseek-v3-dense": (
+        "deepseek_v3",
+        DEEPSEEK_V3
+        | {
+            "q_lora_rank": None,
+            "first_k_dense_replace": 4,
+            "n_routed_experts": None,
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "rope_theta": 10000.0,
+                "factor": 4.0,
+                "beta_fast": 4.0,
+                "beta_slow": 4.0,
+                "mscale": 1.0,
+                "mscale_all_dim": 1.0,
+                "original_max_position_embeddings": 16,
+            },
+        },
+        "DeepSeek-V3 without experts, with YaRN whose correction range is empty.",
+    ),
+    "deepseek-v2": (
+        "deepseek_v2",
+        DEEPSEEK_V3
+        | {
+            "q_lora_rank": 20,
+            "n_routed_experts": 8,
+            "topk_method": "greedy",
+            "num_experts_per_tok": 3,
+            "norm_topk_prob": False,
+        },
+        "DeepSeek-V2: latent queries, keys, and values, plain RoPE, and softmax experts chosen greedily.",
     ),
     "moonlight": (
         "deepseek_v3",
@@ -240,11 +298,20 @@ CASES: dict[str, tuple[str, dict[str, Any], str]] = {
 CORRECTION_BIASES: dict[str, tuple[float, float]] = {
     "deepseek-v3": (0.0, 0.2),
     "deepseek-v3-pruned": (-0.6, 0.2),
+    "deepseek-v3-narrow-ramp": (0.0, 0.2),
     "moonlight": (0.0, 0.2),
 }
 
 #: Cases whose pruned experts score minus infinity, see :func:`pruned_with_negative_infinity`.
 NEGATIVE_INFINITY = {"deepseek-v3-pruned"}
+
+#: What that function changes in Transformers, as ``golden.json`` records it.
+REPLACED_CONSTANT = {
+    "where": "transformers.models.deepseek_v3.modeling_deepseek_v3.DeepseekV3MoE.route_tokens_to_experts",
+    "meaning": "score of the experts of pruned groups",
+    "released": "0.0",
+    "used": "-inf",
+}
 
 
 def file_sha256(path: Path) -> str:
@@ -386,7 +453,8 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
             "torch": torch.__version__,
             "attention_implementation": "eager",
             "dtype": "float32",
-        },
+        }
+        | ({"replaced_constant": REPLACED_CONSTANT} if name in NEGATIVE_INFINITY else {}),
         "checkpoint_sha256": file_sha256(directory / "model.safetensors"),
         "input_ids": ids.tolist(),
         "attention_mask": mask.tolist(),

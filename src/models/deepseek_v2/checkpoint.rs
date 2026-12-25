@@ -4,9 +4,12 @@
 //! linear mapper consumes that checkpoint orientation directly. The contract
 //! keeps every expert independent, maps the single widened shared expert to its
 //! own three matrices, and never treats expert-bank tensors as fused storage.
-//! `noaux_tc` routers additionally require the gate's F32
+//! `noaux_tc` routers additionally require the gate's
 //! `e_score_correction_bias` (`[n_routed_experts]`), which selects experts
-//! but never weights them.
+//! but never weights them. It is always an F32 parameter, also in a model that
+//! is cast to F16 or BF16, because a rounded bias can select other experts.
+//! DeepSeek's `inference/model.py` (since commit `4592be48c0` of 2025-08-26) and
+//! Transformers keep it in F32, too.
 //!
 //! A checkpoint may hold two kinds of tensors that no parameter reads. The
 //! layers behind the decoder, `model.layers.N.*` for the
@@ -23,8 +26,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{
-    CheckpointManifest, ExpectedTensor, KeyMatcher, LoadOptions, LoadPlan, MappingPlan,
-    build_load_plan,
+    CheckpointError, CheckpointManifest, ExpectedTensor, KeyMatcher, LoadOptions, LoadPlan,
+    MappingPlan, TensorDType, build_load_plan,
 };
 
 use super::{ConfigError, DeepseekTopKMethod, DeepseekV2Config, Validate};
@@ -42,6 +45,10 @@ pub struct DeepseekV2CheckpointContract {
     mappings: MappingPlan,
     /// Tensors of the draft layers and stored rotary frequencies.
     allow_unexpected: Vec<KeyMatcher>,
+    /// Number of decoder layers.
+    layers: usize,
+    /// Number of draft layers behind them.
+    draft_layers: usize,
 }
 
 impl DeepseekV2CheckpointContract {
@@ -68,6 +75,11 @@ impl DeepseekV2CheckpointContract {
     /// The tensors of [`Self::allow_unexpected`] are added to the caller's own
     /// exceptions. Those that the checkpoint contains are listed in
     /// [`LoadReport::allowlisted_ignored`](crate::checkpoint::LoadReport::allowlisted_ignored).
+    ///
+    /// # Errors
+    ///
+    /// As [`build_load_plan`]. If the checkpoint has layers that the
+    /// configuration does not count, the error names the key that counts them.
     pub fn build_load_plan(
         &self,
         manifest: &CheckpointManifest,
@@ -77,7 +89,33 @@ impl DeepseekV2CheckpointContract {
         options
             .allow_unexpected
             .extend_from_slice(&self.allow_unexpected);
-        build_load_plan(manifest, &self.expected, &self.mappings, &options)
+        let plan = build_load_plan(manifest, &self.expected, &self.mappings, &options);
+        plan.map_err(|mut error| {
+            if let CheckpointError::StrictValidation { report, .. } = &mut error {
+                report.hint = self.explain_layers(&report.unexpected);
+            }
+            error
+        })
+    }
+
+    /// Explains unexpected tensors of layers behind the counted ones.
+    ///
+    /// Published models with draft layers count them in
+    /// `num_nextn_predict_layers`. A copy whose configuration lost that key
+    /// still holds their tensors.
+    fn explain_layers(&self, unexpected: &[String]) -> Option<String> {
+        let (layers, drafts) = (self.layers, self.draft_layers);
+        let uncounted = unexpected.iter().any(|name| {
+            let layer = name.strip_prefix("model.layers.");
+            let layer = layer.and_then(|rest| rest.split('.').next()?.parse::<usize>().ok());
+            layer.is_some_and(|layer| layer >= layers)
+        });
+        uncounted.then(|| {
+            format!(
+                "The configuration counts {layers} layers (`num_hidden_layers`) and {drafts} draft \
+                 layers behind them (`num_nextn_predict_layers`), but the checkpoint has more"
+            )
+        })
     }
 }
 
@@ -153,14 +191,15 @@ impl DeepseekV2Config {
                         source,
                         target,
                         shape,
+                        dtype,
                     } = layer_parameter(tensor, &d);
-                    add_mapped(
-                        &mut expected,
-                        &mut mappings,
-                        &format!("model.layers.{layer}.{source}"),
-                        &format!("model.layers.{layer}.{target}"),
-                        shape,
-                    );
+                    let target = format!("model.layers.{layer}.{target}");
+                    let mut parameter = ExpectedTensor::new(&target, shape);
+                    if let Some(dtype) = dtype {
+                        parameter = parameter.with_dtype(dtype);
+                    }
+                    expected.push(parameter);
+                    mappings.map(format!("model.layers.{layer}.{source}"), target);
                 }
                 Entry::Norm => add(
                     &mut expected,
@@ -186,6 +225,8 @@ impl DeepseekV2Config {
             expected,
             mappings,
             allow_unexpected: self.unread_tensors(),
+            layers: self.num_hidden_layers,
+            draft_layers: self.num_nextn_predict_layers,
         })
     }
 }
@@ -204,14 +245,18 @@ impl TryFrom<&DeepseekV2Config> for Dimensions {
 
     /// Converts all host dimensions to checked checkpoint extents with the
     /// verified [`checkpoint_dimensions`].
+    ///
+    /// In a stack without expert layers the numbers of experts describe no
+    /// tensor and are not validated, so they count as zero.
     fn try_from(config: &DeepseekV2Config) -> Result<Self, Self::Error> {
+        let of_experts = |extent| if config.has_experts() { extent } else { 0 };
         checkpoint_dimensions(DimensionInputs {
             vocab: config.vocab_size,
             hidden: config.hidden_size,
             intermediate: config.intermediate_size,
-            moe_intermediate: config.moe_intermediate_size,
-            shared_experts: config.n_shared_experts,
-            routed_experts: config.n_routed_experts,
+            moe_intermediate: of_experts(config.moe_intermediate_size),
+            shared_experts: of_experts(config.n_shared_experts),
+            routed_experts: of_experts(config.n_routed_experts),
             attention_heads: config.num_attention_heads,
             qk_nope: config.qk_nope_head_dim,
             qk_rope: config.qk_rope_head_dim,
@@ -223,7 +268,7 @@ impl TryFrom<&DeepseekV2Config> for Dimensions {
     }
 }
 
-/// Names below `model.layers.{index}.` and checkpoint shape of one layer tensor.
+/// Names below `model.layers.{index}.`, checkpoint shape, and fixed type of one layer tensor.
 struct LayerParameter {
     /// Checkpoint name.
     source: String,
@@ -231,17 +276,22 @@ struct LayerParameter {
     target: String,
     /// Checkpoint axes, `[output, input]` for a matrix.
     shape: Vec<u64>,
+    /// Numeric type that the parameter keeps when the model is cast to another one.
+    dtype: Option<TensorDType>,
 }
 
 /// Returns the names and the shape of one decoder-layer tensor.
 ///
 /// Only the feed-forward names differ between checkpoint and model: a sparse
 /// layer's `mlp` is the model's `sparse_mlp`, a dense layer's its `dense_mlp`.
+/// Only the router's correction bias has a fixed type (see the module
+/// documentation).
 fn layer_parameter(tensor: LayerTensor, d: &Dimensions) -> LayerParameter {
     let renamed = |source: String, target: String, shape: Vec<u64>| LayerParameter {
         source,
         target,
         shape,
+        dtype: None,
     };
     let unchanged = |name: &str, shape| renamed(name.to_owned(), name.to_owned(), shape);
     match tensor {
@@ -276,11 +326,14 @@ fn layer_parameter(tensor: LayerTensor, d: &Dimensions) -> LayerParameter {
             "sparse_mlp.routed.router.weight".to_owned(),
             vec![d.experts, d.hidden],
         ),
-        LayerTensor::CorrectionBias => renamed(
-            "mlp.gate.e_score_correction_bias".to_owned(),
-            "sparse_mlp.routed.correction_bias".to_owned(),
-            vec![d.experts],
-        ),
+        LayerTensor::CorrectionBias => LayerParameter {
+            dtype: Some(TensorDType::F32),
+            ..renamed(
+                "mlp.gate.e_score_correction_bias".to_owned(),
+                "sparse_mlp.routed.correction_bias".to_owned(),
+                vec![d.experts],
+            )
+        },
         LayerTensor::Expert { expert, matrix } => {
             let (suffix, shape) = gated_mlp_matrix(matrix, d.hidden, d.moe_intermediate);
             renamed(
@@ -326,18 +379,6 @@ fn add(
 ) {
     expected.push(ExpectedTensor::new(name, shape));
     mappings.map(name, name);
-}
-
-/// Adds a source-to-field rename.
-fn add_mapped(
-    expected: &mut Vec<ExpectedTensor>,
-    mappings: &mut MappingPlan,
-    source: &str,
-    target: &str,
-    shape: Vec<u64>,
-) {
-    expected.push(ExpectedTensor::new(target, shape));
-    mappings.map(source, target);
 }
 
 #[cfg(test)]

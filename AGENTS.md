@@ -6,9 +6,9 @@ them throughout implementation while following the current priorities in
 
 ## Project Structure & Module Organization
 
-This Rust/Burn crate targets transformer experimentation. Prioritize activation inspection, intervention, and composition; inference validates implementations. Follow `ROADMAP.md`: interfaces in v0.2, training in v0.3. Shared mathematics lives in `src/attention.rs`, `src/cache/`, and related modules; family wiring belongs in `src/models/`. Keep reusable operations free of model-name branches and decode caches external to parameters.
+This crate implements the popular open-weight models in Rust on Burn, for two uses. Interpretability comes first: activation inspection, intervention, and composition. Hosting comes second, as efficiently as llama.cpp does it. As much as practical is proven with Verus. `ROADMAP.md` states the purpose in full and the order of the work. Shared mathematics lives in `src/attention.rs`, `src/cache/`, and related modules; family wiring belongs in `src/models/`. Keep reusable operations free of model-name branches and decode caches external to parameters.
 
-Unit tests use sibling `*_tests.rs` files. Integration tests and fixtures live in `tests/`; runnable experiments live in `examples/`. Document consumer workflows in `EXPERIMENTS.md` and `TRAINING.md`. `scripts/` contains release and reference tooling, `fuzz/` contains fuzz targets, and `acceptance/` stores measurement evidence. `models/` and `target/` are ignored local storage.
+Unit tests use sibling `*_tests.rs` files. Integration tests and fixtures live in `tests/`; runnable experiments live in `examples/`. Document consumer workflows in `EXPERIMENTS.md` and `TRAINING.md`. `scripts/` contains release and reference tooling, `fuzz/` contains fuzz targets, and `acceptance/` stores measurement evidence. `verus/` holds the proof harnesses and, in `verus/README.md`, their rules. `models/` and `target/` are ignored local storage.
 
 ## Implementation Workflow & Dependency Policy
 
@@ -102,6 +102,26 @@ CUDA/ROCm compile checks on equipped hosts. Follow `RELEASE_GATES.md` for exact
 commands, tolerances, coverage measurement rules, and additional hardware gates.
 Report failed, skipped, or unavailable checks explicitly; never present unrun
 checks or old-source measurements as current validation.
+
+## Verification with Verus
+
+- Prove pure logic wherever it is practical: geometry and size arithmetic, plans,
+  index and range calculations, validation rules, and state machines. Write such
+  logic as functions on integers and plain data, without Burn types, and let the
+  code that computes with tensors call them.
+- Annotate the functions that run, in `src/`, behind `cfg(verus_keep_ghost)`, so
+  that ordinary builds do not see a proof. A proof about a copy or a model of the
+  code does not count.
+- State what a caller relies on, in terms of a definition that is simpler than the
+  code. A contract that repeats the body proves nothing.
+- Assume nothing in a harness or in `src/`. The only assumptions are the contracts of
+  Burn's tensor operations in `verus/assumed/burn.rs`. Each one needs a test against
+  Burn in `tests/burn_contracts.rs`.
+- Plant mistakes in proven code and check that the prover rejects them.
+- Run `python3 scripts/check_release.py --gate verus` with the pinned release after
+  every change to annotated code, and keep the totals in the documents current.
+  `verus/README.md` explains the harnesses, the rules for proof code, and what stays
+  unproven.
 
 ## Commit & Pull Request Guidelines
 

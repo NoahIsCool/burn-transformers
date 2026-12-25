@@ -238,6 +238,7 @@ fn shared_mla_runs_in_encoder_decoder_and_exposes_compressed_activations() {
         position: PositionEncodingSpec::None,
         score_scale: ScoreScale::Auto,
         connectivity: AttentionConnectivity::Global,
+        latent_norm_epsilon: None,
     });
     let model = ModularSeq2SeqLm::<B>::init(
         Seq2SeqSpec {
@@ -431,7 +432,11 @@ fn open_custom_module_and_both_width_adapters_receive_nonzero_gradients() {
 #[test]
 fn staged_models_reject_invalid_attention_addresses_before_callbacks() {
     let model = causal(NormPlacement::Pre);
-    for invalid in [Layer::encoder(0), Layer::decoder(1)] {
+    for invalid in [
+        Layer::encoder(0),
+        Layer::decoder(1),
+        Stack::Decoder.added(0),
+    ] {
         let mut state = model.embed(input([[1, 2, 3]])).unwrap();
         state.context = state
             .context

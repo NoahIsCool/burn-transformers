@@ -6,7 +6,7 @@
 //!
 //! with weight `W: [I, O]`, optional bias `b: [O]`, and one low-rank term per
 //! attached adapter `a` ([`LowRank`], `D_a: [I, r_a]`, `U_a: [r_a, O]`), added in
-//! attachment order. [`operations::linear`](crate::operations::linear) evaluates
+//! attachment order. [`operations::linear`] evaluates
 //! it.
 //!
 //! # Without adapters
@@ -23,7 +23,7 @@
 //! device: evaluation reports a mismatch instead of converting on every call. A
 //! frozen base with trainable factors is the usual LoRA training setup, but Burn
 //! 0.21 cannot differentiate through a *packed* base (see
-//! [`operations`](crate::operations)).
+//! [`operations`]).
 //!
 //! # Loading base weights
 //!
@@ -81,7 +81,7 @@ const CONTAINER: &str = "Struct:Linear";
 
 /// A linear map `y = x W + b + Σ_a s_a (x D_a) U_a` with optional adapters.
 ///
-/// Evaluate it with [`operations::linear`](crate::operations::linear). Convert
+/// Evaluate it with [`operations::linear`]. Convert
 /// Burn's module with [`From`] and back with [`Projection::into_linear`]. See the
 /// [module documentation](self) for the contracts.
 #[derive(Clone, Debug)]
@@ -124,7 +124,7 @@ impl<B: Backend> Projection<B> {
     /// Without an active adapter this is the stored weight itself, whether dense
     /// or packed, with no tensor operation. Otherwise every call forms one dense
     /// `[input, output]` product per active adapter, so prefer
-    /// [`operations::linear`](crate::operations::linear) wherever a product with
+    /// [`operations::linear`] wherever a product with
     /// activations is enough. Factors are converted to the weight's dtype.
     /// Gradients flow to the weight and to the factors.
     ///

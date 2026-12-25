@@ -267,7 +267,7 @@ against the equations behind the names:
 | Llama, Mistral, Qwen2, Qwen3, SmolLM3 | as emitted | RMSNorm | `mlp.hook_post` |
 | OLMo 2 | normalized, then emitted | the residual stream | `mlp.hook_post`, `mlp.output`, `self_attn.output`, `ln2.hook_normalized` |
 | Gemma 2, Gemma 3 | normalized, then emitted | RMSNorm | `mlp.hook_post`, `mlp.output`, `self_attn.output`, `embed_tokens.output` |
-| gpt-oss, Qwen3-MoE, DeepSeek-V2 | as emitted | RMSNorm | `mlp.hook_pre` and `mlp.hook_post`; in dense layers only the latter |
+| gpt-oss, Qwen3-MoE, DeepSeek-V2 and V3 | as emitted | RMSNorm | `mlp.hook_pre` and `mlp.hook_post`; in dense layers only the latter |
 | Qwen3.5 | as emitted | RMSNorm | `mlp.hook_post`, `attn.hook_z` |
 | Muse Glimmer | normalized after they are emitted | RMSNorm | `mlp.hook_post`, `attn.hook_z`, `embed_tokens.output`, `hook_attn_out`, `hook_mlp_out`, `hook_resid_mid`, `hook_mlp_in`, `ln2.hook_normalized` |
 | Nemotron-H | as emitted | RMSNorm | `hook_resid_mid`, all names of the sublayer that a block does not have, `attn.hook_z` of Mamba blocks, `mlp.hook_pre` and `mlp.hook_post` of expert blocks |

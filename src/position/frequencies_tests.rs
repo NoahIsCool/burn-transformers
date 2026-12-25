@@ -322,6 +322,30 @@ fn yarn_degenerate_band_is_widened_like_the_reference() {
     );
 }
 
+/// Equal rotation counts give a ramp that is one index wide, or none.
+///
+/// The correction dimension of `beta` rotations is
+/// `d ln(L / (2 pi beta)) / (2 ln theta)`. For Kimi K2's settings it is 19.16.
+/// The golden cases `*_equal_betas*` compare the frequencies of the first three
+/// settings and of a similar fourth one with Transformers.
+#[test]
+fn equal_yarn_bounds_give_a_narrow_or_an_empty_ramp() {
+    let range = |original, beta, truncate, theta, dimension| {
+        let yarn = YarnConfig::new(4.0, original)
+            .and_then(|yarn| yarn.with_betas(beta, beta))
+            .expect("equal bounds are valid")
+            .with_truncate(truncate);
+        yarn_correction_range(yarn, theta, dimension)
+    };
+    assert_eq!(range(4096, 1.0, true, 50_000.0, 64), (19.0, 20.0));
+    // The dimension -0.14 is rounded to -1 and 0, and the lower end is clamped.
+    assert_eq!(range(32, 6.0, true, 10_000.0, 16), (0.0, 0.001));
+    let (low, high) = range(32, 1.0, false, 10_000.0, 16);
+    assert!((low - 1.413_9).abs() < 1e-4 && high == low + 0.001);
+    // The ramp may also end before the first pair, and then nothing is scaled.
+    assert_eq!(range(32, 32.0, true, 10_000.0, 16), (0.0, -1.0));
+}
+
 /// Zero evaluated context is rejected for every policy, including context-free ones.
 #[test]
 fn zero_context_is_rejected() {
@@ -481,14 +505,20 @@ proptest::proptest! {
         theta in 2.0f64..1.0e7,
         factor in 1.0f64..64.0,
         original in 16usize..100_000,
+        beta in 1e-3f64..1.0e5,
     ) {
         let dimension = 2 * pairs;
         let base = inverse_frequencies(config(dimension, theta, RopeScaling::None), 1)
             .expect("base");
+        let equal_betas = YarnConfig::new(factor, original)
+            .and_then(|yarn| yarn.with_betas(beta, beta))
+            .expect("equal bounds");
         let policies: Vec<RopeScaling> = vec![
             LinearRopeScaling::new(factor).expect("linear").into(),
             YarnConfig::new(factor, original).expect("yarn").into(),
             YarnConfig::new(factor, original).expect("yarn").with_truncate(false).into(),
+            equal_betas.into(),
+            equal_betas.with_truncate(false).into(),
             Llama3RopeScaling::new(factor, 1.0, 4.0, original).expect("llama3").into(),
             ProportionalRopeScaling::new(0.5, factor).expect("proportional").into(),
         ];

@@ -1,4 +1,4 @@
-//! External compressed-latent cache and batched stateful DeepSeek-V2 execution.
+//! External compressed-latent cache and batched stateful DeepSeek execution.
 //!
 //! # Storage
 //!
@@ -82,9 +82,10 @@ use crate::{
 };
 
 use super::{
-    BackboneOutput, DeepseekV2ForCausalLm, INPUT_NAMES, LayerKeys, MlaHistory, MlaProjection,
+    BackboneOutput, DeepseekV2ForCausalLm, LayerKeys, MlaHistory, MlaProjection,
     MultiLatentAttention, PositionalVisibility, ROUTER_DTYPE, Routes,
     expanded::{ExpandedKeyStore, ExpandedStep},
+    input_names,
 };
 use crate::models::deepseek_v2::plan::{LatentBytes, LatentFault, latent_cache_bytes};
 
@@ -163,10 +164,11 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
         batch_size: usize,
         device: &B::Device,
     ) -> Result<Self> {
+        let field = |part: &str| format!("{}.decode_state{part}", model.config().family());
         let limit = model.config().max_position_embeddings;
         if config.capacity() > limit {
             return Err(Error::configuration(
-                "deepseek_v2.decode_state.capacity",
+                field(".capacity"),
                 format!(
                     "{} exceeds max_position_embeddings {limit}",
                     config.capacity()
@@ -175,15 +177,15 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
         }
         if config.capacity() > i32::MAX as usize {
             return Err(Error::configuration(
-                "deepseek_v2.decode_state.capacity",
+                field(".capacity"),
                 "must fit Burn's portable signed position-index range",
             ));
         }
         let kv_rank = model.config().kv_lora_rank;
         let rope_width = model.config().qk_rope_head_dim;
-        let width = kv_rank.checked_add(rope_width).ok_or_else(|| {
-            Error::configuration("deepseek_v2.decode_state", "cache width overflows usize")
-        })?;
+        let width = kv_rank
+            .checked_add(rope_width)
+            .ok_or_else(|| Error::configuration(field(""), "cache width overflows usize"))?;
         let dtype = model.model.embed_tokens.weight.val().dtype();
         if !dtype.is_float() || !B::supports_dtype(device, dtype) {
             return Err(Error::BackendCapability(format!(
@@ -192,7 +194,14 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
         }
         let layers = model.model.layers.len();
         // The planes allocated below have the same `layers`, `width`, and `dtype`.
-        let bytes = latent_bytes(batch_size, config.capacity(), width, layers, dtype)?;
+        let bytes = latent_bytes(
+            batch_size,
+            config.capacity(),
+            width,
+            layers,
+            dtype,
+            model.config().family(),
+        )?;
         // In-place staging writes speculative proposals into the full-history
         // slots beyond each committed length: transactions cost no memory.
         let spec = NativeKvCacheSpec::latent(layers, width, KvCacheStorage::Full, dtype)?
@@ -337,13 +346,15 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
 ///
 /// # Errors
 ///
-/// Returns a configuration error for extents beyond one of these limits.
+/// Returns a configuration error, at the decode state of `family`, for extents beyond one of
+/// these limits.
 pub(super) fn latent_bytes(
     batch: usize,
     capacity: usize,
     width: usize,
     layers: usize,
     dtype: DType,
+    family: &str,
 ) -> Result<LatentBytes> {
     latent_cache_bytes(batch, capacity, width, layers, dtype.size()).map_err(|fault| {
         let reason = match fault {
@@ -352,7 +363,7 @@ pub(super) fn latent_bytes(
             }
             LatentFault::BytesOverflow => "cache byte count overflows usize",
         };
-        Error::configuration("deepseek_v2.decode_state", reason)
+        Error::configuration(format!("{family}.decode_state"), reason)
     })
 }
 
@@ -994,7 +1005,7 @@ fn prepare_stateful_input<B: Backend>(
     phase: StatefulPhase,
 ) -> Result<StatefulRows> {
     ensure_same_device(
-        "deepseek_v2.model",
+        &format!("{}.model", model.config().family()),
         &model.model.embed_tokens.weight.lazy_device(),
         state.tensors.device(),
         DECODE_STATE,
@@ -1006,7 +1017,7 @@ fn prepare_stateful_input<B: Backend>(
         baselines,
         state.tensors.capacity(),
         &StatefulContract {
-            names: INPUT_NAMES,
+            names: input_names(model.config()),
             owner: DECODE_STATE,
             vocabulary: model.config().vocab_size,
             position_limit: Some(model.config().max_position_embeddings),

@@ -238,11 +238,15 @@ fn place_units<B: Backend, const D: usize, K: BasicOps<B>>(
 /// Gives the elements of any tensor another shape, in the same row-major order.
 ///
 /// Use this function, and not Burn's `reshape`, to add dimensions to a tensor whose last
-/// extent can be one. Burn 0.21's CubeCL backends reshape a view (a slice, or a transposed or
-/// expanded tensor) by computing new strides, and `burn_std::tensor::split_strides` never
-/// gets past a last dimension of extent one: the result reads other elements of the buffer,
-/// or beyond its end (`docs/upstream/19-cubecl-reshape-unit-axis.md`). CUDA and ROCm treat most
-/// new tensors like views as well, because CubeCL pads their rows.
+/// extent can be one, or to remove dimensions if the new last extent can be one.
+///
+/// # Added dimensions
+///
+/// Burn 0.21's CubeCL backends reshape a view (a slice, or a transposed or expanded tensor) by
+/// computing new strides, and `burn_std::tensor::split_strides` never gets past a last
+/// dimension of extent one: the result reads other elements of the buffer, or beyond its end
+/// (`docs/upstream/19-cubecl-reshape-unit-axis.md`). CUDA and ROCm treat most new tensors like
+/// views as well, because CubeCL pads their rows.
 ///
 /// Two reshapes are right for every view: one that only puts dimensions of extent one in
 /// front, and one that keeps the number of dimensions. So such a tensor first gets its new
@@ -250,12 +254,21 @@ fn place_units<B: Backend, const D: usize, K: BasicOps<B>>(
 /// most cases this is the new shape, and Burn's `reshape` then has nothing left to do;
 /// otherwise it splits or joins the other dimensions.
 ///
+/// # Removed dimensions
+///
+/// The backward pass gives the gradient the shape of the tensor again, so it adds the
+/// dimensions that this function removes, and the gradient can be a view too. If the new shape
+/// ends in an extent of one, the elements therefore go through a single dimension on their way,
+/// and so does the gradient. Dimensions can be added anywhere to a tensor with one long
+/// dimension.
+///
 /// The proof covers tensors without an empty dimension. An empty tensor is left to Burn, whose
 /// CubeCL backends can fail for one (see the contract of `reshape` in `verus/assumed/burn.rs`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(reshaped =>
     requires
         D > 0,
+        E > 0,
         nonempty(tensor.shape()),
         nonempty(shape@),
         elements(shape@) == elements(tensor.shape()),
@@ -273,8 +286,24 @@ pub(crate) fn reshape<B: Backend, const D: usize, const E: usize, K: BasicOps<B>
     proof! {
         lemma_extents_fit(shape@);
         assert(tensor.shape().last() == dims[D - 1]);
+        assert(shape@.last() == shape[E - 1]);
     }
-    if E <= D || dims[D - 1] != 1 || element_count(&shape) == 1 {
+    let count = element_count(&shape);
+    if E < D && shape[E - 1] == 1 && count != 1 {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_one_dimension(count);
+            assert([count]@ =~= seq![count]);
+        }
+        let line: Tensor<B, 1, K> = tensor.reshape([count]);
+        let reshaped = line.reshape(shape);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            lemma_order_is_transitive(tensor, line, reshaped);
+        }
+        return reshaped;
+    }
+    if E <= D || dims[D - 1] != 1 || count == 1 {
         return tensor.reshape(shape);
     }
     let mut leading = [1; E];
@@ -440,6 +469,9 @@ pub(crate) fn join_heads<B: Backend, K: BasicOps<B>>(tensor: Tensor<B, 4, K>) ->
         assert(tokens == tensor.shape()[2] && width == tensor.shape()[3]);
         lemma_extents_fit(tensor.shape());
         lemma_places(tensor.shape(), cell(0, 0, 0, 0));
+        lemma_places(seq![batch, tokens, heads, width], cell(0, 0, 0, 0));
+        assert(batch * tokens * heads * width == batch * heads * tokens * width)
+            by (nonlinear_arith);
         assert(0 < heads * width <= batch * heads * tokens * width) by (nonlinear_arith)
             requires batch > 0, heads > 0, tokens > 0, width > 0;
         let channels = (heads * width) as usize;
@@ -462,21 +494,21 @@ pub(crate) fn join_heads<B: Backend, K: BasicOps<B>>(tensor: Tensor<B, 4, K>) ->
             lemma_same_place(batch, tokens, heads, width, channels, b, t, h, c);
         }
     }
-    rows.reshape([batch, tokens, heads * width])
+    reshape(rows, [batch, tokens, heads * width])
 }
 
 /// Gives every head of `[batch, heads, tokens, width]` to `count` consecutive heads.
 ///
 /// Query heads that share keys and values read them this way: query head `h` reads the
-/// shared head `h / count`. Unless `count` is one, no dimension may be empty.
+/// shared head `h / count`. Unless `count` is one, no dimension may be empty, and the number of
+/// repeated elements must fit in an `isize`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(repeated =>
     requires
         count != 1 ==> {
             &&& count > 0
             &&& nonempty(tensor.shape())
-            &&& elements(tensor.shape()) <= isize::MAX
-            &&& tensor.shape()[1] * count <= isize::MAX
+            &&& elements(tensor.shape()) * count <= isize::MAX
         },
     ensures
         is_repeated(repeated, tensor, count as int),
@@ -505,6 +537,9 @@ pub(crate) fn repeat_heads<B: Backend, K: BasicOps<B>>(
         assert([batch, heads, 1, tokens, width]@ =~= seq![batch, heads, 1, tokens, width]);
         lemma_extents_fit(tensor.shape());
         lemma_unit_axis_elements(batch, heads, tokens, width);
+        let every = elements(tensor.shape());
+        assert(every <= every * count && heads * count <= every * count) by (nonlinear_arith)
+            requires 0 < heads <= every, count > 0;
         assert(count <= heads * count) by (nonlinear_arith)
             requires heads > 0, count > 0;
         assert(heads * count > 0) by (nonlinear_arith)
@@ -520,9 +555,13 @@ pub(crate) fn repeat_heads<B: Backend, K: BasicOps<B>>(
     proof! {
         lemma_copies(tensor, single, copies);
         lemma_repeated_elements(batch, heads, count, tokens, width);
+        lemma_places(tensor.shape(), cell(0, 0, 0, 0));
+        lemma_place_of_five(copies.shape(), copy(0, 0, 0, 0, 0));
+        assert(batch * heads * count * tokens * width == batch * heads * tokens * width * count)
+            by (nonlinear_arith);
         lemma_copies_in_order(tensor, copies);
     }
-    copies.reshape([batch, heads * count, tokens, width])
+    reshape(copies, [batch, heads * count, tokens, width])
 }
 
 #[cfg(verus_keep_ghost)]
@@ -959,6 +998,15 @@ pub(crate) proof fn lemma_no_dimensions(shape: Seq<usize>)
         elements(shape.take(0)) == 1,
 {
     reveal(elements);
+}
+
+/// A single dimension has as many elements as its extent.
+pub(crate) proof fn lemma_one_dimension(count: usize)
+    ensures
+        elements(seq![count]) == count,
+{
+    reveal_with_fuel(elements, 2);
+    assert(seq![count].drop_last() =~= Seq::<usize>::empty());
 }
 
 /// Leading dimensions have at least one element, and at most as many as all of them.

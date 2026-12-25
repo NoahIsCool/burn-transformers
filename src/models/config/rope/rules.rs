@@ -830,7 +830,7 @@ pub(crate) struct ParameterFacts<'a> {
     pub(crate) beta_fast: bool,
     /// YaRN's slow boundary, 1 when absent, is finite and positive.
     pub(crate) beta_slow: bool,
-    /// The fast boundary exceeds the slow one.
+    /// The fast boundary is at least the slow one.
     pub(crate) beta_order: bool,
     /// `short_factor`.
     pub(crate) short_table: FactorTable,
@@ -877,7 +877,7 @@ pub(crate) enum ParameterFault {
     BetaFast,
     /// YaRN's slow boundary is out of range.
     BetaSlow,
-    /// YaRN's fast boundary does not exceed the slow one.
+    /// YaRN's fast boundary is below the slow one.
     BetaOrder,
     /// LongRoPE needs the short table.
     MissingShortTable,

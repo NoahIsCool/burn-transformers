@@ -10,7 +10,7 @@
 | Repro | [`repros/cubecl-reshape-unit-axis`](repros/cubecl-reshape-unit-axis) |
 | Patch | [`patches/19-cubecl-reshape-unit-axis.patch`](patches/19-cubecl-reshape-unit-axis.patch) for 0.21.0 (burn#5071 and the guard for views without elements); [`patches/v0.22.0/19-reshape-empty-view.patch`](patches/v0.22.0/19-reshape-empty-view.patch) (the guard alone) |
 | Patch verified | Yes. With the patched burn-std 0.21.0 the repro's wrong cases go from 5 of 8 → 0 on an Apple M3 Max (Metal), and from 6 of 8 → 0 on an NVIDIA RTX 3090. On the host, the 265,756 reshapes of small views contain no wrong one with either patch (0.21.0: 978 wrong and 2,145 panics before; 0.22.0: 2,145 panics before). |
-| Workarounds an upstream fix removes | With 0.22.0: the detour in `layout::reshape` (`src/layout.rs`), which can then call Burn's `reshape` for every tensor with elements. With a fix of the panic: nothing in the crate, which gives no views without elements new dimensions. `tests/burn_contracts.rs` pins both decisions (`cubecl_misreads_a_view_that_ends_in_one`) and fails when Burn is upgraded, as a reminder. |
+| Workarounds an upstream fix removes | With 0.22.0: the detour in `layout::reshape` (`src/layout.rs`), which can then call Burn's `reshape` for every tensor with elements, and the sum over a single column in `operations::depthwise_conv1d` (`src/operations.rs`). With a fix of the panic: nothing in the crate, which gives no views without elements new dimensions. `tests/burn_contracts.rs` pins both decisions (`cubecl_misreads_a_view_that_ends_in_one`) and fails when Burn is upgraded, as a reminder. |
 
 ## Issue draft for the panic (still present on `main`)
 
@@ -169,6 +169,22 @@ burn 0.21.0, burn-std 0.21.0, cubecl 0.10.0. Metal: Rust 1.99.1, Apple M3 Max, m
   (`verus/tensors.rs`), and the conditions above are part of the stated assumption about Burn
   (`verus/assumed/burn.rs`), which `tests/burn_contracts.rs` checks on the host for every
   small view and on each backend.
+- Burn's own backward pass of `conv1d` has such a reshape as well
+  (`burn-cubecl-0.21.0/src/kernel/conv/backward_data/fallback.rs`, line 104): it appends a dimension
+  to the gradient of the output, `[batch, channels, columns]`. If the convolution has one output
+  column and its result is transposed before use, that gradient is a view that ends in one
+  element, and the gradient of the input is wrong. In a tiny Qwen3.5 with prompts of one token, 56
+  of 116 gradients were wrong on an RTX 3090, and in a tiny Nemotron-H 6 of 71.
+  `operations::depthwise_conv1d` therefore sums a single column over its own dimension when
+  gradients are recorded, which gives a new, dense gradient.
+- A reshape that removes dimensions meets the defect in its backward pass, which adds them again
+  to the gradient: if the new shape ends in one element and the gradient arrives as a view, the
+  gradient of the input is wrong. On Metal a reshape from `[2, 4, 10, 1, 1]` to `[2, 4, 10, 1]`
+  whose result is then transposed returned zeros for most elements. In the crate this could
+  happen for an edited decay of a recurrent layer with one token per chunk or one head, and for
+  attention heads with one channel. `layout::reshape` sends such a tensor, and so its gradient,
+  through a single dimension. The assumption about `reshape` that the proofs use states the
+  condition for both passes.
 - `tests/backend_parity.rs` now decodes batches after a prompt of one token and after prompts
   whose rows hold one token each in different columns, passes the inputs as slices that stay
   views, and compares Mamba-2's kernels with one, three, and five tokens.

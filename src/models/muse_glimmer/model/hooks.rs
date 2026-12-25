@@ -230,13 +230,15 @@ impl<B: Backend> MuseGlimmerModel<B> {
                 "Muse decoder blocks do not define cross-attention",
             ));
         }
-        let addresses: Vec<_> = context
-            .layer_attention
-            .iter()
-            .map(|(layer, _)| (layer.stack() == Stack::Decoder).then_some(layer.index()))
-            .collect();
+        let blocks = self.layers.len();
+        let block = |layer: &Layer| {
+            let built_in = layer.is_built_in(Stack::Decoder, blocks);
+            built_in.then_some(layer.index())
+        };
+        let policies = context.layer_attention.iter();
+        let addresses: Vec<_> = policies.map(|(layer, _)| block(layer)).collect();
         // Verified: no marks exactly when some override misses this stack.
-        let Some(marked) = overridden_layers(&addresses, self.layers.len()) else {
+        let Some(marked) = overridden_layers(&addresses, blocks) else {
             return Err(Error::configuration(
                 "muse_glimmer.execution.layer_attention",
                 "override addresses an unavailable Muse decoder layer",

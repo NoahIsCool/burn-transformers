@@ -79,8 +79,8 @@ TOKEN_IDS = (1, 22, 10, 7, 39, 41, 5, 30, 17, 44, 3, 12)
 WEIGHT_STEPS = 32
 
 #: Epsilon of DeepSeek's norms of latent queries and keys. Its code fixes this
-#: value whatever the configuration says, and every released configuration gives
-#: the same one for the other norms, so these cases do, too.
+#: value whatever the configuration says. DeepSeek-V2 and V3 state the same one
+#: for the other norms, and so do these cases; Moonlight states 1e-5.
 LATENT_NORM_EPSILON = 1e-6
 
 #: Settings that the tiny models share unless a case overrides them.
@@ -528,6 +528,33 @@ CASES: dict[str, Case] = {
             "topk_method",
         ),
     ),
+    "deepseek-dense": Case(
+        "Latent attention with biases and direct queries, and no experts.",
+        {
+            "head_dim": None,
+            "rms_norm_eps": LATENT_NORM_EPSILON,
+            "num_key_value_heads": 4,
+            "q_lora_rank": None,
+            "kv_lora_rank": 8,
+            "qk_nope_head_dim": 6,
+            "qk_rope_head_dim": 4,
+            "v_head_dim": 5,
+            "attention_bias": True,
+            "first_k_dense_replace": 2,
+            "n_routed_experts": None,
+            # Without experts these have no meaning. The converter writes them.
+            "moe_intermediate_size": 1408,
+            "n_shared_experts": 2,
+            "num_experts_per_tok": 6,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+        },
+        "deepseek_v2",
+        unstored={
+            "hidden_act": {"hidden_act": "gelu"},
+            "rope_parameters.rope_type": {"rope_parameters": DYNAMIC_SCALING},
+        },
+        implied=("head_dim", "topk_method"),
+    ),
     "nemotron-h": Case(
         "State-space, attention, and feed-forward layers without positions.",
         {
@@ -828,6 +855,8 @@ def restore_softmax_scale(model: Any) -> None:
     """
 
     rope = model.config.rope_parameters
+    if rope["rope_type"] != "yarn":
+        return
     magnitude = 1.0 + 0.1 * rope["mscale_all_dim"] * math.log(rope["factor"])
     for layer in model.model.layers:
         layer.self_attn.scaling *= magnitude**2

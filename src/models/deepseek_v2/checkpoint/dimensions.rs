@@ -1,4 +1,4 @@
-//! Checked DeepSeek-V2 checkpoint tensor widths.
+//! Checked DeepSeek-V2 and V3 checkpoint tensor widths.
 //!
 //! Multi-head latent attention fuses several projections, and the contract
 //! derives each fused width from configuration extents, in `usize`:
@@ -167,7 +167,7 @@ pub(super) open spec fn first_overflow(inputs: DimensionInputs) -> Option<Dimens
 
 } // verus!
 
-/// Computes every DeepSeek-V2 checkpoint width from configuration extents.
+/// Computes every checkpoint width of the DeepSeek-V2 family from configuration extents.
 ///
 /// Succeeds exactly when every sum and product fits `usize`, including the
 /// per-head intermediates `n + r` and `n + v` even when `H = 0` makes the

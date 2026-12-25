@@ -170,6 +170,8 @@ pub(super) struct ExpandedKeyStore<B: Backend> {
     batch: usize,
     /// Dtype of the latents, keys, and values.
     dtype: DType,
+    /// Name of the model's generation in errors.
+    family: &'static str,
 }
 
 impl<B: Backend> ExpandedKeyStore<B> {
@@ -186,6 +188,7 @@ impl<B: Backend> ExpandedKeyStore<B> {
             config,
             batch,
             dtype,
+            family: model.family(),
         }
     }
 
@@ -253,7 +256,14 @@ impl<B: Backend> ExpandedKeyStore<B> {
     /// of the allocation.
     fn open(&self, device: &B::Device) -> Result<ExpandedLayer<B>> {
         let width = self.shape.width();
-        let bytes = latent_bytes(self.batch, self.config.capacity(), width, 1, self.dtype)?;
+        let bytes = latent_bytes(
+            self.batch,
+            self.config.capacity(),
+            width,
+            1,
+            self.dtype,
+            self.family,
+        )?;
         let spec = NativeKvCacheSpec::latent(1, width, KvCacheStorage::Full, self.dtype)?;
         Ok(ExpandedLayer {
             shape: self.shape,

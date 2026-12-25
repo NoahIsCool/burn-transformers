@@ -35,7 +35,7 @@
   "attention_implementation": "eager",
   "dtype": "float32",
   "script": "scripts/generate_tiny_goldens.py",
-  "script_sha256": "dcbcab90c5bc1edef02f64a79898a9b5e3913d6a2d480a977463b901d8f6e318",
+  "script_sha256": "c5363f8e079b050fb0419cf06dad1984ab0d52b003da490ec7ec8c0ec97967a2",
   "torch": "2.10.0",
   "transformers": "5.2.0"
  },

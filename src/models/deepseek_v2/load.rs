@@ -1,4 +1,4 @@
-//! Burn parameter installation for strict DeepSeek-V2 SafeTensors plans.
+//! Burn parameter installation for strict DeepSeek SafeTensors plans.
 //!
 //! Pass one validates every shard header and the complete family inventory.
 //! Pass two gives this sink one transformed tensor at a time. Linear parameters
@@ -33,13 +33,13 @@ use super::{
 #[non_exhaustive]
 pub enum DeepseekV2LoadError {
     /// The target is not part of the executable graph.
-    #[error("unknown DeepSeek-V2 parameter target `{target}`")]
+    #[error("unknown DeepSeek parameter target `{target}`")]
     UnknownTarget {
         /// Unrecognized internal parameter name.
         target: String,
     },
     /// A layer or expert index was malformed or out of range.
-    #[error("invalid DeepSeek-V2 target `{target}`: {reason}")]
+    #[error("invalid DeepSeek target `{target}`: {reason}")]
     InvalidIndex {
         /// Malformed target name.
         target: String,
@@ -47,7 +47,7 @@ pub enum DeepseekV2LoadError {
         reason: String,
     },
     /// The configured topology lacks a parameter required by the target.
-    #[error("DeepSeek-V2 target `{target}` requires missing component `{component}`")]
+    #[error("DeepSeek target `{target}` requires missing component `{component}`")]
     MissingComponent {
         /// Parameter being installed.
         target: String,
@@ -55,7 +55,7 @@ pub enum DeepseekV2LoadError {
         component: &'static str,
     },
     /// Tensor metadata disagreed with the statically ranked Burn field.
-    #[error("cannot install DeepSeek-V2 parameter `{target}`: {source}")]
+    #[error("cannot install DeepSeek parameter `{target}`: {source}")]
     Parameter {
         /// Internal parameter target.
         target: String,
@@ -64,7 +64,7 @@ pub enum DeepseekV2LoadError {
         source: ParameterInstallError,
     },
     /// A tied-parameter alias violated the embedding/head contract.
-    #[error("invalid DeepSeek-V2 alias `{target}` -> `{source_target}`: {reason}")]
+    #[error("invalid DeepSeek alias `{target}` -> `{source_target}`: {reason}")]
     InvalidAlias {
         /// Alias target.
         target: String,

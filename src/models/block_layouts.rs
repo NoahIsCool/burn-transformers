@@ -12,7 +12,7 @@
 //! | OLMo 2 | sequential | before the point | none | gated | direct | tokens |
 //! | Gemma 2, Gemma 3 | sequential | before the point | RMS | gated | direct | scaled |
 //! | gpt-oss | sequential | none | RMS | experts | direct | tokens |
-//! | Qwen3-MoE, DeepSeek-V2 | sequential | none | RMS | gated or experts | direct | tokens |
+//! | Qwen3-MoE, DeepSeek-V2 and V3 | sequential | none | RMS | gated or experts | direct | tokens |
 //! | Qwen3.5 | sequential | none | RMS | gated | gated or absent | tokens |
 //! | Muse Glimmer | sequential | after the point | RMS | gated | gated | scaled |
 //! | Nemotron-H | single | none | RMS | plain, experts, or absent | direct or absent | tokens |

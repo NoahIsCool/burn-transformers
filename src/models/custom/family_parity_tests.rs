@@ -524,6 +524,15 @@ const DEEPSEEK_ROPE_HEAD_DIM: usize = 4;
 /// Content (non-rotary) query/key width of the DeepSeek-V2 fixtures.
 const DEEPSEEK_CONTENT_HEAD_DIM: usize = 3;
 
+/// Epsilon of the norms of the blocks in the DeepSeek-V2 fixtures.
+///
+/// It differs from [`DEEPSEEK_LATENT_NORM_EPSILON`], as in Moonlight, and by
+/// enough to be seen in the logits.
+const DEEPSEEK_NORM_EPSILON: f64 = 1e-3;
+
+/// Epsilon that DeepSeek's code fixes for the norms of the latents.
+const DEEPSEEK_LATENT_NORM_EPSILON: f64 = 1e-6;
+
 /// The rotary policy of one DeepSeek-V2 fixture and its modular translation.
 struct LatentRope {
     /// Family metadata (`config.rope_scaling`); `None` is unscaled RoPE.
@@ -561,9 +570,10 @@ fn deepseek_yarn_magnitude(factor: f64, multiplier: f64) -> f64 {
 ///
 /// Block 0 is latent attention with a dense SwiGLU MLP; block 1 is latent
 /// attention with one shared and four routed experts. Both use the rotary
-/// policy `rope`.
-fn deepseek_v2_pair(
+/// policy `rope`. The twin's latent norms use `latent_norm_epsilon`.
+fn deepseek_v2_pair_with(
     rope: LatentRope,
+    latent_norm_epsilon: Option<f64>,
 ) -> (
     DeepseekV2ForCausalLm<TestBackend>,
     ModularCausalLm<TestBackend>,
@@ -595,7 +605,7 @@ fn deepseek_v2_pair(
         scoring_func: DeepseekScoringFunction::Softmax,
         hidden_act: "silu".into(),
         max_position_embeddings: 32,
-        rms_norm_eps: 1e-6,
+        rms_norm_eps: DEEPSEEK_NORM_EPSILON,
         tie_word_embeddings: false,
         rope_theta: Some(10_000.0),
         rope_scaling: rope.family,
@@ -621,8 +631,9 @@ fn deepseek_v2_pair(
         },
         score_scale: rope.score_scale,
         connectivity: AttentionConnectivity::Global,
+        latent_norm_epsilon,
     });
-    let norm = rms_with(1e-6);
+    let norm = rms_with(DEEPSEEK_NORM_EPSILON);
     let spec = DecoderSpec {
         vocabulary_size: 32,
         hidden_size: 8,
@@ -702,11 +713,37 @@ fn deepseek_v2_pair(
     (family, custom)
 }
 
+/// Builds the pair of [`deepseek_v2_pair_with`] with DeepSeek's latent norms.
+fn deepseek_v2_pair(
+    rope: LatentRope,
+) -> (
+    DeepseekV2ForCausalLm<TestBackend>,
+    ModularCausalLm<TestBackend>,
+) {
+    deepseek_v2_pair_with(rope, Some(DEEPSEEK_LATENT_NORM_EPSILON))
+}
+
 /// DeepSeek-V2: latent attention with a decoupled two-pair rotary sub-head, then dense and expert MLPs.
+///
+/// The norms of the blocks and of the latents have different epsilons.
 #[test]
 fn deepseek_v2_latent_attention_blocks_match_the_family() {
     let (family, custom) = deepseek_v2_pair(LatentRope::unscaled());
     assert_causal_parity(&family, &custom, &Default::default());
+}
+
+/// Negative control: latent norms with the epsilon of the block are detectable.
+///
+/// Before [`MlaSpec::latent_norm_epsilon`] a composed block could not do
+/// anything else, and matched DeepSeek only where both epsilons are `1e-6`.
+#[test]
+fn deepseek_v2_latent_parity_detects_the_epsilon_of_the_block() {
+    let (family, custom) = deepseek_v2_pair_with(LatentRope::unscaled(), None);
+    assert_detectable(
+        &family,
+        &custom,
+        "latent norms with the epsilon of the block",
+    );
 }
 
 /// DeepSeek-V2 YaRN: the serialized `mscale`/`mscale_all_dim` pair maps to explicit spec fields.

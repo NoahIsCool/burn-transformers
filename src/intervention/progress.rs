@@ -419,11 +419,20 @@ pub(crate) enum Event {
     /// A pass begins.
     Begin,
     /// The running pass computes elements that an action selects.
-    Expect(int),
+    Expect(
+        /// The action's position in the order of registration.
+        int,
+    ),
     /// The running pass has handed an action its activation.
-    Visit(int),
-    /// The running pass ends; tells whether it counts.
-    End(bool),
+    Visit(
+        /// The action's position in the order of registration.
+        int,
+    ),
+    /// The running pass ends.
+    End(
+        /// Whether the pass counts.
+        bool,
+    ),
 }
 
 /// What a history leaves behind.
@@ -439,6 +448,11 @@ pub(crate) struct Account {
     /// Actions that any pass has visited.
     pub(crate) seen: Set<int>,
 }
+
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
 
 /// The account after one more event, or `None` where the event cannot happen.
 pub(crate) open spec fn next(sequence: bool, actions: int, account: Account, event: Event) -> Option<Account> {

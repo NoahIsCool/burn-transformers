@@ -211,6 +211,84 @@ fn activations_match_closed_form_goldens() {
     assert!((erf_gelu(1.0) - tanh_gelu(1.0)).abs() > 1e-4);
 }
 
+/// Compares the gradient of the exact GELU with its closed form, and the value with Burn's GELU.
+///
+/// Returns the largest error of the gradient that Burn itself gives. On the CubeCL
+/// backends that is the derivative of another function, the tanh approximation
+/// (`docs/upstream/21-cubecl-gelu-tanh-derivative.md`).
+#[cfg(feature = "autodiff")]
+fn assert_the_exact_gelu_has_an_exact_gradient<A>() -> f64
+where
+    A: burn::tensor::backend::AutodiffBackend,
+{
+    let device = Default::default();
+    let inputs: Vec<f32> = (-48..=48).map(|step| step as f32 / 16.0).collect();
+    let derivative = |x: f64| {
+        let density = (-x * x / 2.0).exp() / (2.0 * core::f64::consts::PI).sqrt();
+        0.5 * (1.0 + erf(x / 2.0_f64.sqrt())) + x * density
+    };
+    let error = |function: &dyn Fn(Tensor<A, 1>) -> Tensor<A, 1>| {
+        let input = Tensor::<A, 1>::from_floats(inputs.as_slice(), &device).require_grad();
+        let gradients = function(input.clone()).sum().backward();
+        let gradient = input.grad(&gradients).expect("a gradient of the input");
+        let gradient = gradient.into_data().convert::<f32>().to_vec::<f32>();
+        let gradient = gradient.expect("F32 values");
+        let errors = inputs.iter().zip(gradient);
+        errors
+            .map(|(&x, actual)| (f64::from(actual) - derivative(f64::from(x))).abs())
+            .fold(0.0, f64::max)
+    };
+    let ours = error(&|input| apply_activation(input, Activation::Gelu));
+    assert!(ours < 5e-7, "the gradient is off by {ours:e}");
+
+    let input = Tensor::<A, 1>::from_floats(inputs.as_slice(), &device);
+    let host = |output: Tensor<A, 1>| {
+        let values = output.into_data().convert::<f32>().to_vec::<f32>();
+        values.expect("F32 values")
+    };
+    assert_eq!(
+        host(apply_activation(input.clone(), Activation::Gelu)),
+        host(burn::tensor::activation::gelu(input)),
+        "recording gradients changes the value"
+    );
+    error(&burn::tensor::activation::gelu)
+}
+
+/// The exact GELU and its gradient match their closed forms.
+#[cfg(feature = "autodiff")]
+#[test]
+fn the_exact_gelu_has_an_exact_gradient() {
+    let burn = assert_the_exact_gelu_has_an_exact_gradient::<burn::backend::Autodiff<Flex>>();
+    assert!(
+        burn < 5e-7,
+        "Burn's own gradient on Flex is off by {burn:e}"
+    );
+}
+
+/// On Metal too, where Burn 0.21 differentiates the tanh approximation instead.
+///
+/// Once Burn's gradient is exact, the last assertion fails and `exact_gelu` can go.
+#[cfg(all(feature = "metal", feature = "autodiff", target_os = "macos"))]
+#[test]
+#[ignore = "requires a Metal device"]
+fn metal_exact_gelu_has_an_exact_gradient() {
+    use burn::backend::{Autodiff, Metal};
+
+    let burn = assert_the_exact_gelu_has_an_exact_gradient::<Autodiff<Metal>>();
+    assert!(burn > 5e-4, "Burn's own gradient is off by {burn:e} only");
+}
+
+/// On CUDA too, where Burn 0.21 differentiates the tanh approximation instead.
+#[cfg(all(feature = "cuda", feature = "autodiff"))]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_exact_gelu_has_an_exact_gradient() {
+    use burn::backend::{Autodiff, Cuda};
+
+    let burn = assert_the_exact_gelu_has_an_exact_gradient::<Autodiff<Cuda>>();
+    assert!(burn > 5e-4, "Burn's own gradient is off by {burn:e} only");
+}
+
 /// Maclaurin-series error function, accurate to about 1e-12 on `[-3, 3]`.
 fn erf(x: f64) -> f64 {
     let mut term = x;

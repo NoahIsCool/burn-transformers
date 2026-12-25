@@ -292,6 +292,7 @@ fn mixer(draw: &mut Draw<'_, '_>) -> MixerSpec {
                 position: position(draw, rotary_head_dim),
                 score_scale: score_scale(draw),
                 connectivity: connectivity(draw),
+                latent_norm_epsilon: draw.flag().then(|| draw.float(&[1e-6, 1e-5, 0.0, -1.0])),
             })
         }
         6 => {

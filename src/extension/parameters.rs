@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 
 use burn::{
-    module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId},
+    module::{Module, ModuleMapper, ModuleVisitor, Param, ParamId, list_param_ids},
     tensor::{Bool, DType, Int, Tensor, backend::Backend},
 };
 
@@ -63,6 +63,19 @@ impl OwnParameters {
         let layer = layer.map(self);
         layer.visit(self);
         layer
+    }
+
+    /// Makes the parameters of `layer` its own if it shares one of them.
+    ///
+    /// Unlike [`Self::claim`], this leaves a layer without a shared parameter exactly as
+    /// it is, so that gradients which wait for the optimizer still find it.
+    pub(super) fn separate<B: Backend, L: Module<B>>(&mut self, layer: L) -> L {
+        let shares = |id: &ParamId| self.taken.contains(id);
+        if list_param_ids(&layer).iter().any(shares) {
+            self.claim(layer)
+        } else {
+            layer
+        }
     }
 
     /// Returns the identifier under which the joining layer owns the parameter `id`.
@@ -141,6 +154,17 @@ impl<B: Backend> ModuleMapper<B> for OwnParameters {
 
 // Records.
 
+/// What to do about a record of other layers.
+pub(super) const SAME_LAYERS: &str =
+    "add the same layers at the same places in the same order before loading them";
+
+/// What to do about a matrix that is transposed in a record.
+///
+/// Burn stores a matrix of its column layout transposed, and a parameter knows how to
+/// turn it for a record and back. The parameters that `valid()` and `from_inner()` make
+/// lost that knowledge in Burn 0.21. If the matrix is square, nothing shows it.
+const TRANSPOSED: &str = "one is the transpose of the other, as when only one of the two models was made with Burn's valid() or from_inner(); save and load the layers of the model that trains";
+
 /// Loads `record` into a copy of `layer` that keeps the types of its parameters.
 ///
 /// A recorder returns every floating-point parameter in the backend's default type,
@@ -150,8 +174,8 @@ impl<B: Backend> ModuleMapper<B> for OwnParameters {
 ///
 /// # Errors
 ///
-/// Returns the first parameter that differs in shape or is missing on one side, in
-/// words that follow the name of the layer.
+/// Returns the first parameter that differs in shape or is missing on one side, and what
+/// to do about it, in words that follow the name of the layer.
 pub(super) fn load<B: Backend, L: Module<B>>(
     layer: &L,
     record: L::Record,
@@ -239,14 +263,23 @@ impl<B: Backend> ModuleVisitor<B> for Inventory {
 /// that the record lacks. Element types may differ. Returns `None` when all fit.
 fn first_difference(expected: &[Parameter], found: &[Parameter]) -> Option<String> {
     expected.iter().enumerate().find_map(|(index, expected)| {
-        match found.get(index).filter(|found| found.path == expected.path) {
-            None => Some(format!("the record has no parameter {}", expected.path)),
-            Some(found) if found.shape != expected.shape => Some(format!(
-                "{} has the shape {:?} here and {:?} in the record",
-                expected.path, expected.shape, found.shape
-            )),
-            Some(_) => None,
-        }
+        let path = &expected.path;
+        let Some(found) = found.get(index).filter(|found| found.path == *path) else {
+            return Some(format!("the record has no parameter {path}; {SAME_LAYERS}"));
+        };
+        let (here, there) = (&expected.shape, &found.shape);
+        let remedy = match (here.as_slice(), there.as_slice()) {
+            _ if here == there => return None,
+            ([rows, columns], [there_rows, there_columns])
+                if [rows, columns] == [there_columns, there_rows] =>
+            {
+                TRANSPOSED
+            }
+            _ => SAME_LAYERS,
+        };
+        Some(format!(
+            "{path} has the shape {here:?} here and {there:?} in the record; {remedy}"
+        ))
     })
 }
 

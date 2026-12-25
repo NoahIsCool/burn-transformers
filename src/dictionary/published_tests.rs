@@ -453,6 +453,7 @@ fn mixers() -> Vec<(MixerSpec, HeadForm)> {
                 position: PositionEncodingSpec::None,
                 score_scale: ScoreScale::Auto,
                 connectivity: AttentionConnectivity::Global,
+                latent_norm_epsilon: None,
             }),
             HeadForm::Direct,
         ),
