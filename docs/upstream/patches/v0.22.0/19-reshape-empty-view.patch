@@ -1,0 +1,16 @@
+--- a/crates/burn-std/src/tensor/mod.rs
++++ b/crates/burn-std/src/tensor/mod.rs
+@@ -244,6 +244,13 @@
+         return ReshapeAnalysis::IsContiguous;
+     }
+ 
++    // Without elements no stride is ever applied. The products compared below are zero from the
++    // empty dimension on, so they would match further new dimensions with old ones that are not
++    // there.
++    if shape.contains(&0) {
++        return ReshapeAnalysis::IsContiguous;
++    }
++
+     if shape_new_rank < shape_rank {
+         return ReshapeAnalysis::SmallerRank;
+     }

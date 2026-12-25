@@ -40,7 +40,7 @@ use core::{cell::OnceCell, ops::Range};
 use burn::tensor::{Bool, IndexingUpdateOp, Int, Tensor, TensorData, backend::Backend};
 
 use super::window::{misplaced_slot, occupied_slots};
-use crate::{Error, Result};
+use crate::{Error, Result, layout};
 
 /// Where a callback's activation lies in the sequence it belongs to.
 ///
@@ -545,12 +545,8 @@ fn spread<B: Backend, const D: usize>(
     let mut broadcast = [1; D];
     broadcast[batch] = rows;
     broadcast[dim] = slots;
-    let grid = if batch < dim {
-        grid.reshape(broadcast)
-    } else {
-        grid.transpose().reshape(broadcast)
-    };
-    Ok(grid.expand(shape))
+    let grid = if batch < dim { grid } else { grid.transpose() };
+    Ok(layout::reshape(grid, broadcast).expand(shape))
 }
 
 #[cfg(test)]

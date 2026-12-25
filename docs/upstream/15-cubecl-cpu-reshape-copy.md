@@ -9,8 +9,8 @@
 | Related upstream issues | cubecl#1670 / #1671 |
 | Repro | [`repros/cubecl-cpu-reshape-copy`](repros/cubecl-cpu-reshape-copy) |
 | Patch | [`patches/15-cubecl-cpu-reshape-copy.patch`](patches/15-cubecl-cpu-reshape-copy.patch) (`crates/cubecl-std/src/tensor/contiguous/launch.rs`, relative to the cubecl repository root; the same guard as cubecl#1671) |
-| Patch verified | Yes, on an Apple M3 Max: the repro's 5 of 7 wrong cases → 0 of 7; through this crate, the CubeCL CPU parity cases for Nemotron-H and both modular causal decoders pass `F32_BOUND` (largest deviations `1.8e-7` and `2.8e-7`) instead of deviating by `3.2e-1` and `5.8e-1` |
-| Workarounds an upstream fix removes | None in the crate (deliberately; see "Notes for this crate"). A Burn upgrade re-enables the ignored tests `cpu::cpu_nemotron_h_matches_flex`, `cpu::cpu_modular_causal_matches_flex`, and the reproducer `cpu::cpu_reshaped_strided_views_match_flex` in `tests/backend_parity.rs`, and ends DeepSeek-V2's expected failure on x86-64 ([report 17](17-cubecl-cpu-x86-sigfpe.md)) |
+| Patch verified | Yes, on an Apple M3 Max: the repro's 5 of 7 wrong cases → 0 of 7; through this crate, the CubeCL CPU parity cases for Nemotron-H and both modular causal decoders pass `F32_BOUND` (largest deviations `1.8e-7` and `2.8e-7`) instead of deviating by `3.2e-1` and `5.8e-1`, and so does the case for Mamba-2's kernels (`3.6e-7` instead of `5.1e-1`) |
+| Workarounds an upstream fix removes | None in the crate (deliberately; see "Notes for this crate"). A Burn upgrade re-enables the ignored tests `cpu::cpu_nemotron_h_matches_flex`, `cpu::cpu_modular_causal_matches_flex`, `cpu::cpu_mamba2_kernels_match_flex`, and the reproducer `cpu::cpu_reshaped_strided_views_match_flex` in `tests/backend_parity.rs`, and ends DeepSeek-V2's expected failure on x86-64 ([report 17](17-cubecl-cpu-x86-sigfpe.md)) |
 
 ## Issue draft (not to be filed: fixed in v0.22.0)
 

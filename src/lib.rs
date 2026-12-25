@@ -51,6 +51,7 @@ pub mod feed_forward;
 pub mod generation;
 pub mod initialization;
 pub mod intervention;
+pub(crate) mod layout;
 pub mod loaded;
 pub mod mamba2;
 pub mod mla;

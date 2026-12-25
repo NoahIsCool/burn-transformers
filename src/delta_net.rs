@@ -64,7 +64,7 @@ use burn::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, Result, architecture::TokenMask, normalization::RmsNormConfig, operations,
+    Error, Result, architecture::TokenMask, layout, normalization::RmsNormConfig, operations,
     projection::Projection,
 };
 
@@ -496,8 +496,9 @@ fn convolution_snapshots<B: Backend>(
             .expand([batch, sequence]),
     };
     let offsets = Tensor::<B, 1, Int>::arange(0..width as i64, &device).reshape([1, 1, width]);
-    let index = (valid_through.reshape([batch, sequence, 1]) + offsets)
-        .reshape([batch, sequence, 1, width])
+    // With one token, `valid_through` is one expanded column (see `layout::reshape`).
+    let first = layout::reshape(valid_through, [batch, sequence, 1]);
+    let index = layout::reshape(first + offsets, [batch, sequence, 1, width])
         .expand([batch, sequence, channels, width]);
     joined
         .reshape([batch, 1, channels, timeline])
@@ -942,10 +943,7 @@ impl<B: Backend> TokenCompaction<B> {
     /// Reorders `[batch, channels, sequence]` columns into compacted order.
     fn compact(&self, values: Tensor<B, 3>, channels: usize) -> Tensor<B, 3> {
         let [batch, sequence] = self.source.dims();
-        let index = self
-            .source
-            .clone()
-            .unsqueeze_dim::<3>(1)
+        let index = layout::insert_axis::<_, 2, 3, _>(self.source.clone(), 1)
             .expand([batch, channels, sequence]);
         values.gather(2, index)
     }
@@ -953,10 +951,7 @@ impl<B: Backend> TokenCompaction<B> {
     /// Returns compacted `[batch, channels, sequence]` columns to their original positions.
     fn restore(&self, values: Tensor<B, 3>, channels: usize) -> Tensor<B, 3> {
         let [batch, sequence] = self.destination.dims();
-        let index = self
-            .destination
-            .clone()
-            .unsqueeze_dim::<3>(1)
+        let index = layout::insert_axis::<_, 2, 3, _>(self.destination.clone(), 1)
             .expand([batch, channels, sequence]);
         values.gather(2, index)
     }
@@ -973,9 +968,7 @@ impl<B: Backend> TokenCompaction<B> {
             + self.valid_counts.clone().expand([batch, width]);
         joined.gather(
             2,
-            offsets
-                .unsqueeze_dim::<3>(1)
-                .expand([batch, channels, width]),
+            layout::insert_axis::<_, 2, 3, _>(offsets, 1).expand([batch, channels, width]),
         )
     }
 }
@@ -994,15 +987,8 @@ fn mask_hidden<B: Backend>(
     let Some(mask) = token_mask else {
         return hidden;
     };
-    let dtype = hidden.dtype();
-    hidden
-        * mask
-            .as_tensor()
-            .clone()
-            .int()
-            .float()
-            .cast(dtype)
-            .unsqueeze_dim::<3>(2)
+    let valid = mask.as_tensor().clone().int().float().cast(hidden.dtype());
+    hidden * layout::insert_axis::<_, 2, 3, _>(valid, 2)
 }
 
 /// Applies Qwen's output RMSNorm before its SiLU gate with exact cast points.
@@ -1209,8 +1195,8 @@ impl<B: Backend> ChunkOperands<B> {
             query: arrange(prepared.query.clone()),
             key: arrange(prepared.key.clone()),
             value: arrange(prepared.value.clone()),
-            beta: arrange(trailing_unit_axis(prepared.beta.clone())),
-            log_decay: arrange(trailing_unit_axis(prepared.log_decay.clone())),
+            beta: arrange(layout::insert_axis(prepared.beta.clone(), 3)),
+            log_decay: arrange(layout::insert_axis(prepared.log_decay.clone(), 3)),
             chunk: plan.chunk,
             chunks: plan.chunks,
             padded: plan.padded,
@@ -1586,11 +1572,11 @@ impl<B: Backend> PreparedDeltaRule<B> {
 
         if let Some(mask) = input.token_mask {
             // `[batch, sequence, 1]` validity broadcasts over heads.
-            let head_mask = mask.unsqueeze_dim::<3>(2);
+            let head_mask = layout::insert_axis::<_, 2, 3, _>(mask, 2);
             // Explicit F32 indicators: a reduced-precision device default must
             // not create a mixed-dtype product with the F32 operands.
             let head_indicator = head_mask.clone().cast(FloatDType::F32);
-            let feature_indicator = head_indicator.clone().unsqueeze_dim::<4>(3);
+            let feature_indicator = layout::insert_axis::<_, 3, 4, _>(head_indicator.clone(), 3);
             query = query * feature_indicator.clone();
             key = key * feature_indicator.clone();
             value = value * feature_indicator;
@@ -1638,8 +1624,8 @@ impl<B: Backend> PreparedDeltaRule<B> {
         };
         // The per-head scalars as `[batch, sequence, heads, 1]`, so that
         // `token` yields one token's `[batch, heads, 1, 1]` factors.
-        let beta = trailing_unit_axis(self.beta.clone());
-        let log_decay = trailing_unit_axis(self.log_decay.clone());
+        let beta = layout::insert_axis(self.beta.clone(), 3);
+        let log_decay = layout::insert_axis(self.log_decay.clone(), 3);
         for index in 0..sequence {
             let query = token(&self.query, index);
             let key = token(&self.key, index);
@@ -1661,31 +1647,6 @@ impl<B: Backend> PreparedDeltaRule<B> {
             .cast(self.output_dtype);
         (values, state, states)
     }
-}
-
-/// Appends a unit axis, `[batch, sequence, heads]` to `[batch, sequence, heads, 1]`.
-///
-/// The unit axis is prepended and then permuted to the end. Prepending is the
-/// one reshape Burn 0.21's CubeCL backends handle for any strides (a
-/// broadcast that keeps them); the permutation only reorders them. Inserting
-/// unit axes behind a strided tensor's trailing unit axis is not safe there:
-/// `burn_std::tensor::split_strides` starts from that axis's stride and never
-/// moves past it. The recurrence once unsqueezed each token's swapped
-/// `[batch, heads, 1]` slice, whose unit axis has stride `heads`; the result
-/// received strides `[heads², heads, heads, heads]` and read the wrong rows
-/// for every batch above one on Metal (and, through the same CubeCL reshape,
-/// on CUDA and ROCm) while Flex was exact. Reshaping the unswapped
-/// `[batch, 1, heads]` slice instead is still unsafe with one head whenever
-/// CubeCL slices it as an aligned view rather than a copy: its strides then
-/// become all ones. The chunked kernel's operands had the same flaw: with one
-/// head and factors passed as a transposed view (unmasked, so never copied),
-/// `unsqueeze_dim(3)` of `[batch, sequence, 1]` gave the token axis the unit
-/// axis's stride. Both kernels now take their factors through this function.
-/// `cubecl_reshape_decisions_justify_the_trailing_unit_axis_workaround`
-/// (`delta_net_tests.rs`) pins both CubeCL reshape decisions on the CPU, so a
-/// Burn upgrade that changes either one fails `cargo test`.
-fn trailing_unit_axis<B: Backend>(tensor: Tensor<B, 3>) -> Tensor<B, 4> {
-    tensor.unsqueeze_dim::<4>(0).permute([1, 2, 3, 0])
 }
 
 /// Normalizes the last axis using the FLA-compatible sum-of-squares convention.

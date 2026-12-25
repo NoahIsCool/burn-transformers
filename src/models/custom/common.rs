@@ -17,6 +17,7 @@ use crate::{
     attention::AttentionConnectivity,
     experiment::{EncoderContext, ExecutionContext, HiddenState, read_int_scalars},
     intervention::Stack,
+    layout,
     moe::{SparseMoeOutput, load_balancing_loss},
 };
 
@@ -313,8 +314,8 @@ pub(super) fn mask_hidden<B: Backend>(
     hidden: Tensor<B, 3>,
     mask: Tensor<B, 2, Bool>,
 ) -> Tensor<B, 3> {
-    let dtype = hidden.dtype();
-    hidden * mask.float().cast(dtype).unsqueeze_dim(2)
+    let valid = mask.float().cast(hidden.dtype());
+    hidden * layout::insert_axis::<_, 2, 3, _>(valid, 2)
 }
 
 /// Creates a token mask from a rectangular host validity vector.
