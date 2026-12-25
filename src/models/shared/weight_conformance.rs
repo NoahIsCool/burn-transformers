@@ -11,7 +11,7 @@
 //! | values, gates and head outputs | the matrices and biases of every head |
 //! | neurons and MLP outputs | the matrices and biases of every neuron |
 //! | the outputs of sparse layers | each expert's matrices and the router's |
-//! | the residual stream | the sum of all branches, with the norms after them |
+//! | the residual stream after every branch | the sum of the branches, with the norms after them |
 //! | the logits | the last residual state, and the sum over its parts |
 //! | a logit lens after any number of blocks | the state that a staged run reached |
 //!
@@ -333,13 +333,22 @@ impl<B: Backend, M: ModelWeights<B>> Block<'_, '_, B, M> {
             "norms belong to a branch, not to {layer}"
         );
         let mut state = entering.clone();
-        for branch in [layer.attention(), layer.cross(), layer.mlp()] {
+        // What a branch leaves behind; after the last one, that is the output of the block.
+        let branches = [
+            (layer.attention(), Some(layer.residual_mid())),
+            (layer.cross(), Some(layer.residual_mid_cross())),
+            (layer.mlp(), None),
+        ];
+        for (branch, sum) in branches {
             let reads = if self.anatomy.parallel {
                 entering.clone()
             } else {
                 state.clone()
             };
             state = self.add_branch(branch, reads, state);
+            if let Some(sum) = sum.and_then(|point| self.run.read(point)) {
+                assert_close(&format!("the state after {branch}"), state.clone(), &sum);
+            }
         }
         state
     }
