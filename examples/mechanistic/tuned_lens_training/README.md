@@ -38,8 +38,8 @@ linear(self.final_norm.forward(translated), &self.unembedding)
     .expect("the frozen readout accepts normalized residuals")
 ```
 
-`linear` is `transformers::operations::linear`. The model's vocabulary projection is a
-`Projection` of this library, which has no `forward` like that of Burn's `Linear`.
+`linear` comes from `transformers::operations`. It evaluates the vocabulary projection,
+which is the library's `Projection`, not Burn's `Linear`.
 
 `Hooks::capture` selects raw residual states from the pretrained transformer.
 These detached activations can be cached because the backbone is frozen.

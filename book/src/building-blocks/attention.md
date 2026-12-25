@@ -3,9 +3,8 @@
 ## Reading scores and patterns
 
 Attention patterns take memory proportional to the square of the sequence length, and
-the default kernels do not hand them out. On the CPU, they work through a long text in
-small pieces. On Metal and CUDA, they compute the full scores of a layer and then drop
-them. Most layers therefore return the pattern only when you want it:
+the backends' own kernels do not return them. Most layers therefore give you a pattern
+only when you ask for it:
 
 - **Checkpoints of the Llama family and Gemma** need no setting, and neither do the
   [attention parts](./custom-modules.md#ready-made-parts) in blocks of your own. Hook
@@ -15,7 +14,7 @@ them. Most layers therefore return the pattern only when you want it:
 
 | Mode | Pattern available to hooks | Speed and memory |
 | --- | --- | --- |
-| `BackendDefault` | Only where no setting is needed | Whatever the backend does best |
+| `BackendDefault` | Only where no setting is needed | Whatever the backend does best. On the CPU, a long text without gradients never needs the full tensor. Metal and CUDA compute it in every layer and drop it at once |
 | `EagerFp32Softmax` | Yes | Every layer computes its full `[batch, head, query, key]` tensor. Only captures and recorded gradients keep it |
 
 On a model built from a spec, switch it with one call:
