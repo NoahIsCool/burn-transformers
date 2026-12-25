@@ -489,7 +489,7 @@ impl DocumentationWalker<'_> {
                 )
                 && (matches!(&pair[1], TokenTree::Ident(name) if name != "fn")
                     || matches!(&pair[1], TokenTree::Punct(punct) if punct.as_char() == '$'))
-                && !keyword_continues_type(&trees, index)
+                && !keyword_declares_nothing(&trees, index)
                 && let Some(span) = self.span(pair[0].span())
                 && !self.declaration_template(&trees, index, span.clone())
             {
@@ -924,18 +924,24 @@ fn prefix_start(trees: &[TokenTree], index: usize) -> usize {
         .map_or(0, |previous| previous + 1)
 }
 
-/// Whether a declaration keyword is part of a type rather than a declaration.
+/// Whether a declaration keyword is part of a type or a parameter list and declares no item.
 ///
 /// Proc-macro tokens split the lifetime `'static` into a `'` punct and the
-/// `static` keyword, and a raw pointer spells `*const T`; neither declares an
-/// item, so neither may become an opaque declaration finding.
-fn keyword_continues_type(trees: &[TokenTree], index: usize) -> bool {
-    index
+/// `static` keyword, and a raw pointer spells `*const T`. A constant parameter,
+/// as in `<T, const N: usize>`, follows `<` or a comma, which no item does.
+/// None of these may become an opaque declaration finding.
+fn keyword_declares_nothing(trees: &[TokenTree], index: usize) -> bool {
+    let previous = index
         .checked_sub(1)
-        .and_then(|previous| trees.get(previous))
-        .is_some_and(|previous| {
-            matches!(previous, TokenTree::Punct(punct) if punct.as_char() == '\'' || punct.as_char() == '*')
-        })
+        .and_then(|previous| trees.get(previous));
+    let Some(TokenTree::Punct(previous)) = previous else {
+        return false;
+    };
+    match previous.as_char() {
+        '\'' | '*' => true,
+        '<' | ',' => matches!(&trees[index], TokenTree::Ident(keyword) if keyword == "const"),
+        _ => false,
+    }
 }
 
 /// Verus mode and modifier words that may precede `fn` inside `verus!`.

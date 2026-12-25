@@ -60,6 +60,7 @@ use crate::{
     attention::{AttentionConnectivity, MaskGeometry},
     experiment::{AttentionPolicy, ExecutionContext},
     intervention::{Layer, Stack},
+    layout,
     position::{
         RopeConfig, RotaryAngles, RotaryFrequencies, T5RelativePositionBias,
         T5RelativePositionBuckets, rotary_angles_from_frequencies,
@@ -377,8 +378,8 @@ impl<'a, B: Backend> StackPass<'a, B> {
         // The verified table bounds `2R + 1 <= i32::MAX`, so the radius fits
         // `i64` and every slot fits the backend integer dtype.
         let radius = table.radius as i64;
-        let keys = positions.clone().reshape([rows, 1, tokens]).expand(plane);
-        let queries = positions.reshape([rows, tokens, 1]).expand(plane);
+        let keys = layout::reshape(positions.clone(), [rows, 1, tokens]).expand(plane);
+        let queries = layout::reshape(positions, [rows, tokens, 1]).expand(plane);
         let slots = (keys - queries).clamp(-radius, radius) + radius;
         Ok(lookup
             .select(0, slots.reshape([rows * tokens * tokens]))
@@ -505,12 +506,9 @@ impl<'a, B: Backend> StackPass<'a, B> {
         if let Some(plane) = &self.tables.borrow().source_padding {
             return plane.clone();
         }
-        let plane = source.token_mask.map(|mask| {
-            mask.as_tensor()
-                .clone()
-                .bool_not()
-                .reshape([batch, 1, 1, keys])
-        });
+        let plane = source
+            .token_mask
+            .map(|mask| layout::reshape(mask.as_tensor().clone().bool_not(), [batch, 1, 1, keys]));
         self.tables.borrow_mut().source_padding = Some(plane.clone());
         plane
     }

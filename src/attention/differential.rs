@@ -37,7 +37,7 @@ use super::{
     widths::{PairedWidthError, ProjectionWidths, paired_projection_widths},
 };
 use crate::{
-    Error, Result,
+    Error, Result, layout,
     normalization::{RmsNormRootMode, scale_free_rms_norm},
     operations,
     projection::Projection,
@@ -244,22 +244,16 @@ impl<B: Backend> DifferentialAttention<B> {
                 ),
             ));
         }
-        let heads_first = |projected: Tensor<B, 3>, heads| {
-            let [batch, sequence, _] = projected.dims();
-            projected
-                .reshape([batch, sequence, heads, self.head_dim])
-                .swap_dims(1, 2)
-        };
         Ok(AttentionProjection {
-            query: heads_first(
+            query: layout::split_heads(
                 operations::linear(query_hidden, &self.q_proj)?,
                 self.query_heads,
             ),
-            key: heads_first(
+            key: layout::split_heads(
                 operations::linear(key_value_hidden.clone(), &self.k_proj)?,
                 self.key_value_heads,
             ),
-            value: heads_first(
+            value: layout::split_heads(
                 operations::linear(key_value_hidden, &self.v_proj)?,
                 self.key_value_heads,
             ),
@@ -309,7 +303,7 @@ impl<B: Backend> DifferentialAttention<B> {
                 "differential attention has no output gate",
             ));
         }
-        let [batch, query_heads, query_sequence, head_dim] = query.dims();
+        let [_, query_heads, _, head_dim] = query.dims();
         if query_heads != self.query_heads
             || head_dim != self.head_dim
             || key.dims()[1] != self.key_value_heads
@@ -359,12 +353,7 @@ impl<B: Backend> DifferentialAttention<B> {
             self.norm_epsilon,
             RmsNormRootMode::MultiplyByReciprocalSqrt,
         )? * (1.0 - self.lambda_init);
-        let flattened = normalized.swap_dims(1, 2).reshape([
-            batch,
-            query_sequence,
-            self.query_heads * self.head_dim,
-        ]);
-        operations::linear(flattened, &self.o_proj)
+        operations::linear(layout::join_heads(normalized), &self.o_proj)
     }
 }
 

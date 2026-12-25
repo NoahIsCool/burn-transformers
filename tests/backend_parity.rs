@@ -10,13 +10,22 @@
 //!    fills all [`COLUMNS`] columns and row 1 is left-padded by [`PADDING`]
 //!    masked columns;
 //! 2. **unpadded** stateless logits of two full rows without a mask;
-//! 3. **cached** logits: a batched prefill of the ragged batch's first
-//!    [`PREFILL`] columns (rows of 5 and 2 valid tokens), then one-token
-//!    decode steps through the remaining columns, against Flex's own cached
-//!    run;
+//! 3. **cached** logits of the three runs of [`cached_runs`], against Flex's own
+//!    cached runs. Each run is a batched prefill and then one-token decode
+//!    steps through the remaining columns: the ragged batch after
+//!    [`PREFILL`] columns (rows of 5 and 2 valid tokens), full rows after a
+//!    prompt of one token, and rows with one token each in different columns
+//!    of the prompt, one of which ends early, so that its steps pass masks;
 //! 4. **self-consistency** on the accelerator: each cached step against the
 //!    accelerator's own stateless logits at the same column, after which the
 //!    cached lengths must count valid tokens only.
+//!
+//! The token IDs and masks of a decode step are one-column slices of wider
+//! matrices ([`one_column`]), which accelerators keep as views. A view that
+//! ends in an extent of one is what Burn's CubeCL reshape misreads when it
+//! gains a dimension (see `src/layout.rs`). The key positions of the third
+//! run's prompt are such a view too: every row reads the one position of its
+//! only cached key from the same element.
 //!
 //! Encoder-decoder models (T5 and the modular seq2seq model) encode a
 //! left-padded source and compare encoder states at valid positions,
@@ -36,12 +45,13 @@
 //! encoder-decoder, and two modular causal decoders: one with a layer of each
 //! mixer kind (RoPE attention, MLA, differential attention, gated DeltaNet
 //! with routed experts, Mamba-2) and one whose every mixer and router has a
-//! single head or a single selected expert. Single-head axes are the unit axes
-//! that Burn's CubeCL reshape has mishandled (see `trailing_unit_axis` in
-//! `src/delta_net.rs`). Sliding windows (3 or 4) lie below the cache capacity
-//! [`CAPACITY`], so their ring caches wrap during decoding. A kernel-level
-//! case compares the gated delta rule's recurrent, snapshot, and chunked
-//! kernels with one and two heads, with masked and with strided inputs.
+//! single head or a single selected expert. Single-head axes are unit axes,
+//! which Burn's CubeCL reshape can mishandle (see `src/layout.rs`). Sliding
+//! windows (3 or 4) lie below the cache capacity
+//! [`CAPACITY`], so their ring caches wrap during decoding. Two kernel-level
+//! cases compare the gated delta rule's recurrent, snapshot, and chunked
+//! kernels with one and two heads, with masked and with strided inputs, and
+//! Mamba-2's chunked scan and recurrence over one, three, and five tokens.
 //!
 //! # Low-rank adapters
 //!
@@ -75,9 +85,9 @@
 //! CubeCL CPU backend, which compiles the GPU backends' kernels to host code.
 //! Its delta-rule case, `cpu::cpu_delta_rule_kernels_match_flex`, is an
 //! ordinary test: the backend shares the GPU backends' reshape, so it checks
-//! the DeltaNet reshape workaround without a GPU (it fails when
-//! `trailing_unit_axis` is reverted to `unsqueeze_dim(3)`). The family cases
-//! are ignored for their run time, and two of them for a CubeCL CPU copy
+//! `layout::insert_axis` without a GPU (it fails when that is replaced by
+//! Burn's `unsqueeze_dim`). The family cases
+//! are ignored for their run time, and three cases for a CubeCL CPU copy
 //! defect of Burn 0.21; the module documents both and the command that runs
 //! every passing case:
 //!
@@ -112,12 +122,15 @@
 //! that stays near `1e-6` of the logit scale; "Measured" below records Metal.
 //! The bound is `2e-5` absolute plus `2e-5` of the scale: its relative part
 //! is about seventeen times the largest relative Metal deviation (`1.2e-6`),
-//! and its absolute floor alone twice the largest absolute one (`9.5e-6` at
-//! scale `25.6`), leaving room for other GPUs' reduction orders while staying
-//! three orders of magnitude below any real kernel fault (a wrong
+//! and its absolute floor alone twice the largest absolute one (`9.7e-6` at
+//! scale `25.6`), leaving room for other GPUs' reduction orders. A wrong
 //! mask, cache slot, ring offset, rotary layout, or routing decision moves
-//! logits by `1e-2` of their scale or more; the DeltaNet reshape defect moved
-//! them by `0.5`).
+//! logits by `1e-2` of their scale or more, and the DeltaNet reshape defect
+//! moved them by `0.5`. Not every fault is that visible: the wrong step sizes
+//! that Mamba-2 once read for a prompt of one token moved the logits of the
+//! five-mixer decoder by at most `2.5e-4`. Kernels that treat a segment of one
+//! token in their own way therefore also have the cases of their own above,
+//! where the same fault changes values of the kernel's own scale.
 //!
 //! **TF32 tensor cores** (`TF32_BOUND`: CUDA GPUs of compute capability 8.0 or
 //! newer). Burn 0.21 multiplies F32 matrices there with TF32 inputs; the
@@ -138,12 +151,15 @@
 //!
 //! On Metal (Apple M3 Max, Burn 0.21.0, macOS 27), every case passes
 //! [`F32_BOUND`]. The largest absolute deviations over the four comparisons
-//! are `9.5e-6` for Gemma 2 (logit scale `25.6`), `7.6e-6` for Gemma 3 text,
+//! are `9.7e-6` for Gemma 2 (logit scale `25.6`), `7.6e-6` for Gemma 3 text,
 //! SmolLM3, and the tied Llama (scales `35` to `38`), `1.4e-6` for T5, `1.2e-6`
 //! for OLMo 2 and Muse Glimmer, and at most `4.2e-7` for every other family,
 //! modular decoder, and attention mode; the largest relative deviation is
-//! `1.2e-6` (Muse Glimmer, scale `0.19`). The gated delta rule's kernels
-//! deviate by at most `6e-8`.
+//! `1.2e-6` (Muse Glimmer, scale `0.19`). The kernels of the gated delta rule
+//! deviate by at most `1.2e-7`, and those of Mamba-2 by at most `3.0e-7`.
+//!
+//! The figures for CUDA are from runs with only the first cached run and without
+//! the Mamba-2 kernels.
 //!
 //! On CUDA (Burn 0.21.0, driver 610.57.04) an L40S probes as a TF32 device and
 //! passes [`TF32_BOUND`]: the largest absolute deviation is `9.9e-3` for Gemma
@@ -154,13 +170,13 @@
 //! `acceptance/measurements/cuda-l40s-20261224/`.
 //!
 //! On the CubeCL CPU backend (the same machine, debug build), every case but
-//! the two the `cpu` module ignores for an upstream defect passes
-//! [`F32_BOUND`]: the largest absolute deviations are `6.7e-6` for SmolLM3
-//! and Gemma 3 text (scales `37.5` and `37.9`), `5.7e-6` for Gemma 2 and the
-//! tied Llama, `1.0e-6` for OLMo 2, `9.5e-7` for T5, and at most `4.8e-7` for
-//! every other family and attention mode; the largest relative deviation is
-//! `9.2e-7` (OLMo 2, scale `1.12`), and the gated delta rule's kernels deviate
-//! by at most `6e-8`.
+//! the three the `cpu` module ignores for an upstream defect passes
+//! [`F32_BOUND`]: the largest absolute deviations are `7.6e-6` for SmolLM3
+//! (scale `37.5`), `6.7e-6` for Gemma 2 and Gemma 3 text (scales `25.6` and
+//! `37.9`), `5.7e-6` for the tied Llama, `1.1e-6` for OLMo 2, `9.5e-7` for T5,
+//! and at most `4.8e-7` for every other family and attention mode; the largest
+//! relative deviation is `9.9e-7` (OLMo 2, scale `1.12`), and the gated delta
+//! rule's kernels deviate by at most `6e-8`.
 
 #![cfg(feature = "flex")]
 
@@ -179,7 +195,7 @@ use burn::{
     backend::Flex,
     module::Module,
     nn::LinearConfig,
-    tensor::{Bool, DType, Tensor, TensorData, backend::Backend},
+    tensor::{BasicOps, Bool, DType, Element, Tensor, TensorData, backend::Backend},
 };
 use transformers::{
     ArchitectureConfig, AutoCausalConfig, AutoCausalLm, AutoSeq2SeqConfig, CausalLanguageModel,
@@ -208,6 +224,7 @@ use transformers::{
         DeltaRuleConfig, DeltaRuleInput, chunked_gated_delta_rule, recurrent_gated_delta_rule,
         recurrent_gated_delta_rule_with_snapshots,
     },
+    mamba2::{Mamba2, Mamba2Config, Mamba2Mode, Mamba2State, TimeStepClamp},
     models::{
         config::TokenIds,
         custom::{ModularCausalLm, ModularSeq2SeqLm},
@@ -234,8 +251,14 @@ const COLUMNS: usize = 10;
 /// Masked leading columns of the ragged batch's second row.
 const PADDING: usize = 3;
 
-/// Columns prefilled before cached one-token decoding.
+/// Columns prefilled before cached one-token decoding of the ragged batch.
 const PREFILL: usize = 5;
+
+/// Columns before and after the one that [`one_column`] slices out.
+///
+/// For elements of one to four bytes, this is a multiple of every
+/// accelerator's memory alignment, which is at most 512 bytes.
+const MARGIN: usize = 512;
 
 /// Decode-cache capacity: above every sliding window, so ring caches wrap.
 const CAPACITY: usize = 16;
@@ -297,6 +320,24 @@ const F32_BOUND: Bound = Bound {
     absolute: 2e-5,
     relative: 2e-5,
 };
+
+/// Returns one value per row as a slice of a wider matrix, which accelerators keep as a view.
+///
+/// CubeCL copies a slice unless it begins and ends at a multiple of the
+/// device's memory alignment. The rows of this one lie `2 · MARGIN + 1`
+/// elements apart, and every element between them is `filler`.
+fn one_column<B: Backend, K: BasicOps<B>, E: Element>(
+    values: &[E],
+    filler: E,
+    device: &B::Device,
+) -> Tensor<B, 2, K> {
+    let (rows, width) = (values.len(), 2 * MARGIN + 1);
+    let mut matrix = vec![filler; rows * width];
+    for (row, value) in values.iter().enumerate() {
+        matrix[row * width + MARGIN] = *value;
+    }
+    Tensor::from_data(TensorData::new(matrix, [rows, width]), device).narrow(1, MARGIN, 1)
+}
 
 /// A token batch with its validity mask.
 struct Batch {
@@ -390,17 +431,50 @@ impl Batch {
         }
     }
 
-    /// Column `column` of every row as one unmasked decode step.
-    fn step<B: Backend>(&self, column: usize, device: &B::Device) -> DecodeInput<B> {
-        assert!(
-            self.valid.iter().all(|row| row[column]),
-            "decode steps are valid"
-        );
+    /// Returns this batch without the tokens of `row` in `columns`.
+    fn without(mut self, row: usize, columns: std::ops::Range<usize>) -> Self {
+        self.tokens[row][columns.clone()].fill(0);
+        self.valid[row][columns].fill(false);
+        self
+    }
+
+    /// Returns the first `columns` columns.
+    fn first(&self, columns: usize) -> Self {
+        Self {
+            tokens: self
+                .tokens
+                .iter()
+                .map(|row| row[..columns].to_vec())
+                .collect(),
+            valid: self
+                .valid
+                .iter()
+                .map(|row| row[..columns].to_vec())
+                .collect(),
+        }
+    }
+
+    /// Returns this batch with the columns of `row` in reverse order.
+    fn reversed(mut self, row: usize) -> Self {
+        self.tokens[row].reverse();
+        self.valid[row].reverse();
+        self
+    }
+
+    /// Column `column` of every row as one decode step, with a mask only if `masked`.
+    fn step<B: Backend>(&self, column: usize, masked: bool, device: &B::Device) -> DecodeInput<B> {
         let tokens: Vec<i64> = self.tokens.iter().map(|row| row[column]).collect();
+        let valid: Vec<bool> = self.valid.iter().map(|row| row[column]).collect();
+        assert!(
+            masked || !valid.contains(&false),
+            "steps without a mask are valid"
+        );
+        // What lies beside the mask in memory is the opposite of its last row.
+        let filler = !valid[valid.len() - 1];
         DecodeInput {
-            token_ids: Tensor::from_data(TensorData::new(tokens, [self.rows(), 1]), device),
+            token_ids: one_column(&tokens, 0, device),
             position_ids: None,
-            token_mask: None,
+            token_mask: masked.then(|| TokenMask::new(one_column(&valid, filler, device))),
         }
     }
 
@@ -436,6 +510,67 @@ impl Batch {
             })
             .collect()
     }
+
+    /// Returns the rows of `[2, width]` values that have a token in `column`.
+    fn active_rows(&self, values: &[f32], column: usize, width: usize) -> Vec<f32> {
+        assert_eq!(values.len(), 2 * width, "compared shape");
+        values
+            .chunks_exact(width)
+            .zip(&self.valid)
+            .filter(|(_, valid)| valid[column])
+            .flat_map(|(row, _)| row.iter().copied())
+            .collect()
+    }
+}
+
+/// A batch that a causal model reads through its cache: a prompt, then one token per row and step.
+struct CachedRun {
+    /// The whole text.
+    batch: Batch,
+    /// The prompt. Its rows hold the tokens of the text's first columns, but maybe in others.
+    prompt: Batch,
+}
+
+impl CachedRun {
+    /// A run whose prompt is the first `columns` columns of `batch`.
+    fn new(batch: Batch, columns: usize) -> Self {
+        let prompt = batch.first(columns);
+        Self { batch, prompt }
+    }
+
+    /// Whether some row has no token in some decode step, so that the steps need masks.
+    fn masked(&self) -> bool {
+        self.batch
+            .valid
+            .iter()
+            .any(|row| row[self.prompt.columns()..].contains(&false))
+    }
+}
+
+/// The cached runs of every causal model.
+///
+/// 1. The ragged batch: its rows have different lengths, and each step adds
+///    one token to both.
+/// 2. Full rows after a prompt of one token, which gives the kernels that only
+///    read prompts a single column.
+/// 3. Rows whose prompt has two columns and one token, the first row's in the
+///    first column and the second row's in the second. The cache then holds
+///    one key per row, at the same position, and needs a mask nevertheless.
+///    The first row ends two columns before the second, so the last steps
+///    leave it alone.
+fn cached_runs(vocabulary: usize) -> [CachedRun; 3] {
+    let late = Batch::new(COLUMNS, 1, vocabulary)
+        .without(0, 0..1)
+        .without(0, COLUMNS - 2..COLUMNS);
+    let prompt = late.first(2).reversed(0);
+    [
+        CachedRun::new(Batch::new(COLUMNS, PADDING, vocabulary), PREFILL),
+        CachedRun::new(Batch::new(COLUMNS, 0, vocabulary), 1),
+        CachedRun {
+            batch: late,
+            prompt,
+        },
+    ]
 }
 
 /// Logit-selection options requesting every position.
@@ -519,23 +654,32 @@ impl Report {
     }
 }
 
-/// Runs a batch's cached prefill and decode steps; returns each step's `[rows, V]` logits.
+/// Runs a cached prefill and its decode steps; returns the `[rows, V]` logits of each.
 fn cached_steps<B: Backend, M: CausalLanguageModel<B>>(
     model: &M,
-    batch: &Batch,
+    run: &CachedRun,
     device: &B::Device,
 ) -> Vec<Vec<f32>> {
+    let batch = &run.batch;
     let mut state = model
         .new_decode_state_for(CacheConfig::new(batch.rows(), CAPACITY).unwrap(), device)
         .unwrap();
     let options = ForwardOptions::default();
     let prefill = model
-        .prefill(batch.input(0..PREFILL, device), &mut state, &options)
+        .prefill(
+            run.prompt.input(0..run.prompt.columns(), device),
+            &mut state,
+            &options,
+        )
         .unwrap();
     let mut steps = vec![host(prefill.logits)];
-    for column in PREFILL..batch.columns() {
+    for column in run.prompt.columns()..batch.columns() {
         let output = model
-            .decode(batch.step(column, device), &mut state, &options)
+            .decode(
+                batch.step(column, run.masked(), device),
+                &mut state,
+                &options,
+            )
             .unwrap();
         steps.push(host(output.logits));
     }
@@ -565,20 +709,23 @@ where
         device,
         vocabulary,
     );
-    let ragged = Batch::new(COLUMNS, PADDING, vocabulary);
-    let stateless = host(
-        accelerated
-            .forward(ragged.input(0..COLUMNS, device), &all_positions())
-            .unwrap()
-            .logits,
-    );
-    let flex = cached_steps(reference, &ragged, &Default::default());
-    let steps = cached_steps(accelerated, &ragged, device);
-    for (step, (actual, expected)) in steps.iter().zip(&flex).enumerate() {
-        report.cached = report.cached.max(Gap::measure(actual, expected));
-        let column = PREFILL - 1 + step;
-        let own = ragged.column(&stateless, column, vocabulary);
-        report.self_consistency = report.self_consistency.max(Gap::measure(actual, &own));
+    for run in cached_runs(vocabulary) {
+        let stateless = host(
+            accelerated
+                .forward(run.batch.input(0..COLUMNS, device), &all_positions())
+                .unwrap()
+                .logits,
+        );
+        let flex = cached_steps(reference, &run, &Default::default());
+        let steps = cached_steps(accelerated, &run, device);
+        for (step, (actual, expected)) in steps.iter().zip(&flex).enumerate() {
+            let column = run.prompt.columns() - 1 + step;
+            let active = |values: &[f32]| run.batch.active_rows(values, column, vocabulary);
+            let actual = active(actual);
+            let own = active(&run.batch.column(&stateless, column, vocabulary));
+            report.cached = report.cached.max(Gap::measure(&actual, &active(expected)));
+            report.self_consistency = report.self_consistency.max(Gap::measure(&actual, &own));
+        }
     }
     report
 }
@@ -662,7 +809,12 @@ impl Seq2SeqRun {
         let mut steps = vec![host(prefill.decoder.logits)];
         for column in TARGET_PREFILL..TARGET_COLUMNS {
             let output = model
-                .decode(&encoded, target.step(column, device), &mut state, &options)
+                .decode(
+                    &encoded,
+                    target.step(column, false, device),
+                    &mut state,
+                    &options,
+                )
                 .unwrap();
             steps.push(host(output.decoder.logits));
         }
@@ -1043,13 +1195,50 @@ fn check_registry<A: Backend>(
     largest
 }
 
+/// Checks a cached call before the prompt in which no row has a token yet.
+///
+/// The requested attention probabilities then cover no position. CubeCL's CUDA backend fails on
+/// most operations on a tensor without elements, but only when anything is read next
+/// (`docs/upstream/20-cubecl-cuda-empty-tensors.md`), so the logits are read here.
+fn assert_idle_calls_before_the_prompt_give_zeros<B: Backend>(
+    cases: impl IntoIterator<Item = (&'static str, RegistryConfig)>,
+    device: &B::Device,
+) {
+    let options = ForwardOptions {
+        attentions: true,
+        ..ForwardOptions::default()
+    };
+    for (name, config) in cases {
+        let model = config.build::<B>(device);
+        let mut state = model
+            .new_decode_state_for(CacheConfig::new(2, CAPACITY).unwrap(), device)
+            .unwrap();
+        let idle = Batch::new(1, 0, model.config().vocabulary_size())
+            .without(0, 0..1)
+            .without(1, 0..1)
+            .step(0, true, device);
+        let output = model.decode(idle, &mut state, &options).unwrap();
+        assert!(!output.attentions.is_empty(), "{name}");
+        for attentions in &output.attentions {
+            assert_eq!(attentions.dims()[2..], [1, 0], "{name}");
+        }
+        assert!(
+            host(output.logits).iter().all(|&logit| logit == 0.0),
+            "{name}"
+        );
+        assert_eq!(DecodeState::lengths(&state), [0, 0], "{name}");
+    }
+}
+
 /// Llama family, every tiny-golden variant, on the accelerator.
 fn llama_family_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
+    assert_idle_calls_before_the_prompt_give_zeros::<A>(json_cases(LLAMA_FAMILY), device);
     check_registry::<A>(json_cases(LLAMA_FAMILY), device, bound)
 }
 
 /// Gemma 2 and Gemma 3 text on the accelerator.
 fn gemma_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
+    assert_idle_calls_before_the_prompt_give_zeros::<A>(json_cases(GEMMA), device);
     check_registry::<A>(json_cases(GEMMA), device, bound)
 }
 
@@ -1570,9 +1759,9 @@ impl DeltaRuleRun {
 ///
 /// The batch of two rows exercises every per-row slice of the token-by-token
 /// recurrence, where Burn 0.21's CubeCL reshape of a transposed token slice
-/// once read the wrong rows for every batch above one (see
-/// `trailing_unit_axis` in `src/delta_net.rs`); one head makes that axis a
-/// unit axis. Each kernel's values and states are compared with Flex, and the
+/// once read the wrong rows for every batch above one (see `insert_axis` in
+/// `src/layout.rs`); one head makes that axis a unit axis. Each kernel's
+/// values and states are compared with Flex, and the
 /// accelerator's recurrent and chunked results with each other.
 fn delta_rule_kernels_match_flex<A: Backend>(device: &A::Device, bound: Bound) -> Gap {
     let mut largest = Gap::default();
@@ -1742,7 +1931,7 @@ where
     );
     reference.clear_row_scales().unwrap();
     accelerated.clear_row_scales().unwrap();
-    let row = Batch::single(COLUMNS, vocabulary);
+    let row = CachedRun::new(Batch::single(COLUMNS, vocabulary), PREFILL);
     let expected = cached_steps(&reference, &row, &Default::default());
     let actual = cached_steps(&accelerated, &row, device);
     let cached = actual
@@ -1896,6 +2085,116 @@ fn packed_adapted_model_matches_flex<A: Backend>(
     largest
 }
 
+/// Results of a Mamba-2 mixer's chunked scan and of its recurrence.
+struct Mamba2Run {
+    /// Outputs, selective state, and convolution state of the chunked scan.
+    chunked: Vec<f32>,
+    /// The same of the token-by-token recurrence.
+    recurrent: Vec<f32>,
+}
+
+impl Mamba2Run {
+    /// Feeds `tokens` tokens of two rows to `mixer`, from a state that is not zero.
+    ///
+    /// If `masked`, the second row begins with a padding token.
+    fn new<B: Backend>(mixer: &Mamba2<B>, tokens: usize, masked: bool, device: &B::Device) -> Self {
+        let config = mixer.config();
+        let selective = [2, config.num_heads, config.head_dim, config.state_size];
+        let convolution = [
+            2,
+            config.convolution_channels().unwrap(),
+            config.convolution_kernel - 1,
+        ];
+        let state = Mamba2State {
+            recurrent: upload(wave(selective.iter().product(), 7.0), selective, device),
+            convolution: upload(wave(convolution.iter().product(), 8.0), convolution, device),
+        };
+        let hidden: Tensor<B, 3> = upload(
+            wave(2 * tokens * config.hidden_size, 9.0),
+            [2, tokens, config.hidden_size],
+            device,
+        );
+        let mask = masked.then(|| {
+            let valid = (0..2 * tokens).map(|index| index != tokens);
+            TokenMask::new(Tensor::<B, 2, Bool>::from_data(
+                TensorData::new(valid.collect::<Vec<_>>(), [2, tokens]),
+                device,
+            ))
+        });
+        let run = |mode| {
+            let (output, state) = mixer
+                .forward_with_state(hidden.clone(), mask.as_ref(), &state, mode)
+                .unwrap();
+            [host(output), host(state.recurrent), host(state.convolution)].concat()
+        };
+        Self {
+            chunked: run(Mamba2Mode::ChunkedPrefill),
+            recurrent: run(Mamba2Mode::Recurrent),
+        }
+    }
+}
+
+/// Mamba-2's chunked scan and recurrence on the accelerator, with chunks of two tokens.
+///
+/// One token is a scan over a single column, whose step sizes end in an extent
+/// of one; Burn 0.21's CubeCL reshape then read them from the wrong places
+/// (see `insert_axis` in `src/layout.rs`). Three and five tokens end with a
+/// chunk that is not full. Outputs and states are compared with Flex, and the
+/// accelerator's scan with its recurrence.
+fn mamba2_kernels_match_flex<A: Backend>(device: &A::Device, bound: Bound) -> Gap {
+    let mut largest = Gap::default();
+    for heads in [1, 2] {
+        let config = Mamba2Config {
+            hidden_size: 8,
+            num_heads: heads,
+            head_dim: 4,
+            state_size: 4,
+            groups: 1,
+            convolution_kernel: 3,
+            chunk_size: 2,
+            time_step_clamp: TimeStepClamp::unclamped(),
+            normalization_epsilon: 1e-5,
+            projection_bias: false,
+            convolution_bias: true,
+        };
+        let (reference, accelerated) = seeded(|| {
+            let reference = config.init::<Reference>(&Default::default()).unwrap();
+            let accelerated =
+                copy_parameters(&reference, config.init::<A>(device).unwrap(), identity);
+            (reference, accelerated)
+        });
+        for tokens in [1, 3, 5] {
+            for masked in [false, true] {
+                let flex = Mamba2Run::new(&reference, tokens, masked, &Default::default());
+                let actual = Mamba2Run::new(&accelerated, tokens, masked, device);
+                let gaps = [
+                    ("chunked", Gap::measure(&actual.chunked, &flex.chunked)),
+                    (
+                        "recurrent",
+                        Gap::measure(&actual.recurrent, &flex.recurrent),
+                    ),
+                    (
+                        "recurrent vs chunked",
+                        Gap::measure(&actual.recurrent, &actual.chunked),
+                    ),
+                ];
+                for (label, gap) in gaps {
+                    let mask = if masked { "masked" } else { "unmasked" };
+                    let case =
+                        format!("Mamba-2, {heads} head(s), {tokens} token(s), {mask}, {label}");
+                    eprintln!(
+                        "{case}: max |Δ| {:.2e} (scale {:.2})",
+                        gap.deviation, gap.scale
+                    );
+                    bound.check(gap, &case);
+                    largest = largest.max(gap);
+                }
+            }
+        }
+    }
+    largest
+}
+
 /// Runs every family on the accelerator and returns the largest measurement.
 fn every_family_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
     [
@@ -1923,6 +2222,7 @@ fn every_family_matches_itself_on_flex() {
     let device = Default::default();
     let largest = every_family_matches_flex::<Reference>(&device, F32_BOUND);
     delta_rule_kernels_match_flex::<Reference>(&device, F32_BOUND);
+    mamba2_kernels_match_flex::<Reference>(&device, F32_BOUND);
     assert_eq!(largest.stateless.deviation, 0.0, "stateless copy is exact");
     assert_eq!(largest.unpadded.deviation, 0.0, "unpadded copy is exact");
     assert_eq!(largest.cached.deviation, 0.0, "cached copy is exact");
@@ -2925,6 +3225,13 @@ mod metal {
     fn metal_delta_rule_kernels_match_flex() {
         super::delta_rule_kernels_match_flex::<Metal>(&Default::default(), metal_bound());
     }
+
+    /// Metal: Mamba-2's chunked scan and recurrence.
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_mamba2_kernels_match_flex() {
+        super::mamba2_kernels_match_flex::<Metal>(&Default::default(), metal_bound());
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -3023,6 +3330,13 @@ mod cuda {
     fn cuda_delta_rule_kernels_match_flex() {
         super::delta_rule_kernels_match_flex::<Cuda>(&Default::default(), cuda_bound());
     }
+
+    /// CUDA: Mamba-2's chunked scan and recurrence.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_mamba2_kernels_match_flex() {
+        super::mamba2_kernels_match_flex::<Cuda>(&Default::default(), cuda_bound());
+    }
 }
 
 /// The CubeCL CPU bound: the backend must multiply F32 matrices in F32, so [`F32_BOUND`] applies.
@@ -3051,11 +3365,10 @@ mod cpu {
     //! # The DeltaNet reshape guard
     //!
     //! The backend shares the GPU backends' reshape decisions, so it also
-    //! reproduces on the CPU the reshape defect that `trailing_unit_axis` in
-    //! `src/delta_net.rs` works around (unsqueezing a strided token slice
-    //! behind its unit axis reads the wrong rows):
-    //! [`cpu_delta_rule_kernels_match_flex`] fails if the workaround is
-    //! reverted or a kernel reintroduces such a reshape.
+    //! reproduces on the CPU the reshape defect that `src/layout.rs` works
+    //! around (unsqueezing a strided token slice behind its unit axis reads
+    //! the wrong rows): [`cpu_delta_rule_kernels_match_flex`] fails if the
+    //! workaround is reverted or a kernel reintroduces such a reshape.
     //!
     //! # A CubeCL CPU copy defect
     //!
@@ -3069,13 +3382,14 @@ mod cpu {
     //! reproducer. It is not worked around in the crate: reshaping a permuted
     //! or broadcast view is the ordinary way to materialize it, used
     //! throughout the crate, and the defect is confined to an unsupported
-    //! backend. Two cases meet it and are ignored until the pin moves:
+    //! backend. Three cases meet it and are ignored until the pin moves:
     //! Nemotron-H ([`cpu_nemotron_h_matches_flex`]: its group-limited
-    //! router flattens an expanded group mask) and the modular causal
+    //! router flattens an expanded group mask), the modular causal
     //! decoders ([`cpu_modular_causal_matches_flex`]: multi-head latent
     //! attention de-interleaves rotary pairs, and the masked gated DeltaNet
-    //! with grouped key heads copies a strided view). With cubecl-std's fix
-    //! applied both pass the F32 bound. DeepSeek-V2 meets it as well, but
+    //! with grouped key heads copies a strided view), and Mamba-2's kernels
+    //! ([`cpu_mamba2_kernels_match_flex`]). With cubecl-std's fix
+    //! applied they pass the F32 bound. DeepSeek-V2 meets it as well, but
     //! passes on arm64 macOS by luck; it fails on x86-64
     //! ([`cpu_deepseek_v2_matches_flex`]).
     //!
@@ -3085,11 +3399,12 @@ mod cpu {
     //! the `cpu` feature builds, `cargo test --features cpu` runs it (60 to
     //! 80 s in a debug build on the machine below). The family cases are
     //! ignored for their run time: the backend compiles every kernel shape
-    //! with LLVM when it is first launched, and on an Apple M3 Max (debug
-    //! build, one test thread, other jobs running) the passing cases took
-    //! 405 to 420 s over two runs, 277 to 290 s of it the four hybrid
-    //! families (then one test, now one per family), and the CubeCL CPU modules of the three tiny-golden suites
-    //! another 73 s, far beyond a two-minute budget for ordinary tests.
+    //! with LLVM when it is first launched. With one cached run per model
+    //! instead of today's three, the passing cases took 405 to 420 s on an
+    //! Apple M3 Max (debug build, one test thread, other jobs running), 277 to
+    //! 290 s of it the four hybrid families, and the CubeCL CPU modules of the
+    //! three tiny-golden suites another 73 s, far beyond a two-minute budget
+    //! for ordinary tests.
     //! Parallel test threads gave no speed-up (441 s for the parity cases),
     //! since every test's CubeCL CPU runtime occupies all cores, and a release
     //! build saved little (313 s on parallel threads). Run every passing case,
@@ -3098,7 +3413,8 @@ mod cpu {
     //! ```text
     //! cargo test --locked --features cpu --test backend_parity cpu:: -- --include-ignored \
     //!   --skip cpu_nemotron_h_matches_flex --skip cpu_modular_causal_matches_flex \
-    //!   --skip cpu_reshaped_strided_views_match_flex --nocapture --test-threads 1
+    //!   --skip cpu_mamba2_kernels_match_flex --skip cpu_reshaped_strided_views_match_flex \
+    //!   --nocapture --test-threads 1
     //! ```
     //!
     //! CI runs the same selection on `ubuntu-latest` (`.github/workflows/ci.yml`),
@@ -3252,6 +3568,13 @@ mod cpu {
     #[test]
     fn cpu_delta_rule_kernels_match_flex() {
         super::delta_rule_kernels_match_flex::<Cpu>(&Default::default(), cpu_bound());
+    }
+
+    /// CubeCL CPU: Mamba-2's chunked scan and recurrence; fails on Burn 0.21 through the CubeCL CPU copy defect.
+    #[test]
+    #[ignore = "Burn 0.21's CubeCL CPU copies reshaped strided views wrongly; see docs/upstream/15-cubecl-cpu-reshape-copy.md"]
+    fn cpu_mamba2_kernels_match_flex() {
+        super::mamba2_kernels_match_flex::<Cpu>(&Default::default(), cpu_bound());
     }
 
     /// Three reshapes of strided views, each evaluated on `B`, row-major.

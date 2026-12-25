@@ -110,7 +110,7 @@ use super::{
     grouping,
     mask::{bottom_right_causal_mask, union_exclusions},
 };
-use crate::{Error, Result};
+use crate::{Error, Result, layout};
 
 /// Tensors consumed by one attention evaluation over native KV heads.
 pub(crate) struct Operands<B: Backend> {
@@ -274,7 +274,7 @@ pub fn repeat_key_value<B: Backend>(
     tensor: Tensor<B, 4>,
     query_heads: usize,
 ) -> Result<Tensor<B, 4>> {
-    let [batch, key_value_heads, sequence, head_dim] = tensor.dims();
+    let [_, key_value_heads, _, _] = tensor.dims();
     let Some(groups) = grouping::head_groups(query_heads, key_value_heads) else {
         return Err(Error::configuration(
             "attention.head_grouping",
@@ -283,13 +283,8 @@ pub fn repeat_key_value<B: Backend>(
             ),
         ));
     };
-    if groups == 1 {
-        return Ok(tensor);
-    }
-    Ok(tensor
-        .unsqueeze_dim::<5>(2)
-        .expand([batch, key_value_heads, groups, sequence, head_dim])
-        .reshape([batch, query_heads, sequence, head_dim]))
+    // Verified: query head `h` gets the KV head `h / groups`.
+    Ok(layout::repeat_heads(tensor, groups))
 }
 
 // ---------------------------------------------------------------------------

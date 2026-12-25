@@ -54,6 +54,8 @@ import json
 import re
 import sys
 from datetime import datetime, timezone
+from functools import reduce
+from operator import add
 from pathlib import Path
 
 NUMBER = r"[0-9.]+(?:e[+-]?[0-9]+)?"
@@ -151,8 +153,9 @@ def condensed(report: dict[str, object]) -> dict[str, object]:
     """
     kept = dict(report)
     if "kernels" in kept:
-        kept["matrix_product_microseconds"] = sum(
-            kernel["microseconds"] for kernel in kept["kernels"] if kernel["name"].startswith("matmul_entry"))
+        # From Python 3.12 on, `sum` compensates rounding errors, which changes the last digit.
+        kept["matrix_product_microseconds"] = reduce(add, (
+            kernel["microseconds"] for kernel in kept["kernels"] if kernel["name"].startswith("matmul_entry")), 0)
     if "blocks" in kept:
         kept["blocks"] = [
             {name: value for name, value in block.items() if name not in BLOCK_TABLES}

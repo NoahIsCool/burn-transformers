@@ -25,7 +25,7 @@
 
 use burn::tensor::{DType, FloatDType, Int, Tensor, TensorData, backend::Backend};
 
-use crate::{Error, Result};
+use crate::{Error, Result, layout};
 
 use super::index_plan::{mrope_section_total, rotary_operand_fits, split_half_width_fits};
 use super::{RopeConfig, RotaryFrequencies, mrope_frequency_axis};
@@ -100,7 +100,8 @@ pub fn rotary_angles_from_frequencies<B: Backend>(
     validate_position_shape(&position_ids)?;
     let device = position_ids.device();
     let frequency = frequency_row::<B>(frequencies, &device);
-    let angle = position_ids.cast(FloatDType::F32).unsqueeze_dim::<3>(2) * frequency;
+    let positions = layout::insert_axis::<_, 2, 3, _>(position_ids.cast(FloatDType::F32), 2);
+    let angle = positions * frequency;
     Ok(finish_angles(frequencies, angle))
 }
 
@@ -153,13 +154,12 @@ pub fn mrope_angles<B: Backend>(
     let device = position_ids.device();
     let frequency = frequency_row::<B>(&frequencies, &device);
     let axis_angle = |axis| {
-        position_ids
+        let positions = position_ids
             .clone()
             .narrow(0, axis, 1)
             .squeeze_dim::<2>(0)
-            .cast(FloatDType::F32)
-            .unsqueeze_dim::<3>(2)
-            * frequency.clone()
+            .cast(FloatDType::F32);
+        layout::insert_axis::<_, 2, 3, _>(positions, 2) * frequency.clone()
     };
     // One-hot F32 masks select, for every complex frequency, the axis whose
     // position drives it; the three products then sum to the selected angle.

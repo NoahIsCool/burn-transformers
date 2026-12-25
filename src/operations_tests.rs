@@ -6,13 +6,45 @@ use burn::{
     backend::Flex,
     module::Param,
     nn::{Linear, LinearConfig},
-    tensor::{DType, Tensor, TensorData, f16},
+    tensor::{DType, Tensor, TensorData, backend::Backend, f16},
 };
 
-use super::{linear, matmul_transposed, unpack};
+use super::{linear, matmul_transposed, unpack, zeros};
 use crate::checkpoint::quantization::{
     QuantizationGroupSize, SymmetricQuantization, WeightQuantizationConfig, quantize_tensor_data,
 };
+
+/// Checks that [`zeros`] gives the shape and dtype it is asked for, with and without elements.
+///
+/// Whatever is read last shows whether creating the empty tensors disturbed the backend.
+fn assert_zeros_keep_shape_and_dtype<B: Backend>() {
+    let device: B::Device = Default::default();
+    for shape in [[0, 3], [2, 0], [0, 0], [2, 3]] {
+        for dtype in [DType::F32, DType::F16] {
+            let created: Tensor<B, 2> = zeros(shape, (&device, dtype));
+            assert_eq!((created.dims(), created.dtype()), (shape, dtype));
+        }
+    }
+    let last: Tensor<B, 2> = zeros([2, 3], &device);
+    assert_eq!(
+        last.into_data().convert::<f32>().to_vec::<f32>().unwrap(),
+        [0.0; 6]
+    );
+}
+
+/// Zeros have the requested shape and dtype, also when a dimension is empty.
+#[test]
+fn zeros_keep_shape_and_dtype() {
+    assert_zeros_keep_shape_and_dtype::<Flex>();
+}
+
+/// Tensors without elements can be created on CUDA, where Burn's own `zeros` breaks the next read.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_zeros_may_have_no_elements() {
+    assert_zeros_keep_shape_and_dtype::<burn::backend::Cuda>();
+}
 
 /// Open user modules receive contextual errors rather than a backend matmul panic.
 #[test]
