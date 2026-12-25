@@ -583,8 +583,8 @@ fuzz/seeds/decode_state_files -max_total_time=300 -seed=20261224 -max_len=512
 It exited with status 0 and wrote no crash, timeout, or out-of-memory artifact.
 Coverage was read afterwards by replaying the corpus with `-runs=0`. An earlier
 campaign of the same length on a draft of these sources executed 1,331,004
-inputs, also without a finding. No sanitizer ran, so the sanitizer requirement
-of `RELEASE_GATES.md` stays open for this target too.
+inputs, also without a finding. No sanitizer ran in these two; "decode states and
+generation with AddressSanitizer" below has campaigns with one.
 
 ## 2026-12-24: `peft_adapters`, a new target, with AddressSanitizer
 
@@ -624,6 +624,38 @@ evaluated, not how files are read.
 | Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `peft_adapters` | 601 | 279,227 | 464 | 11871 | 38793 | 1,539 | 448 MiB |
+
+## 2026-12-25: decode states and generation with AddressSanitizer
+
+The targets whose code changed with copying, saving, and serving decode states
+ran with AddressSanitizer, on Linux x86-64:
+
+```sh
+RAYON_NUM_THREADS=1 cargo +nightly fuzz run TARGET <fresh corpus> \
+  fuzz/seeds/TARGET -- -max_len=512 -timeout=10 -rss_limit_mb=2048 \
+  -print_final_stats=1 -seed=20261225 -max_total_time=300
+```
+
+Source trees: `67231d9521dd` of `src`, `ec58c66ce566` of `fuzz/src`,
+`58fda5575d65` of `fuzz/fuzz_targets`, and `16d3b92e1307` of `fuzz/seeds`, with
+the versions of the committed lockfile (SHA-256
+`c962d13f5bb1dde3458a96e33cff4533ea17e93152162d32a70568a1953158b1`). Toolchain:
+`cargo-fuzz 0.13.2` and `rustc 1.103.0-nightly (9431e4e32 2026-12-23)`. The host
+also built and tested other software (load average between 12 and 54), so the
+rates are concurrent rates.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `decode_state_files`, `-len_control=0` | 301 | 265,101 | 880 | 5925 | 19551 | 913 files | 500 MiB |
+| `cache_transactions`, `-len_control=0` | 301 | 5,914 | 19 | 6176 | 37088 | 1009 files | 599 MiB |
+| `cache_transactions` | 301 | 13,390 | 44 | 6193 | 35407 | 1054 files | 574 MiB |
+| `generation` | 301 | 779,101 | 2,588 | 3287 | 8690 | 1794 files | 494 MiB |
+| `logits_processing` | 301 | 184,789 | 613 | 4413 | 12935 | 535 files | 564 MiB |
+
+All ran for their full time and wrote no crash, timeout, or out-of-memory
+artifact. `-len_control=0` offers long inputs from the start. An input of
+`cache_transactions` is a sequence of operations on tensors, so a long one takes
+long, and more so with the sanitizer.
 
 ## 2026-12-25: `peft_adapters` with tensors that a configuration does not select
 

@@ -347,9 +347,9 @@ cargo test --locked --features metal --lib model_tests::accelerators -- --ignore
 cargo test --locked --features cuda --lib model_tests::accelerators -- --ignored --test-threads 1
 ```
 
-On 2026-12-24, 400 histories of each kind passed on CUDA (GeForce RTX 3090,
-driver 595.58, in 86 s) and on CubeCL CPU (Apple M3 Max, in 177 s next to other
-work), both with debug builds and F32. Metal has not been run. The
+400 histories of each kind passed on CUDA (GeForce RTX 3090, driver 595.58,
+2026-12-25, in 98 s) and on CubeCL CPU (Apple M3 Max, 2026-12-24, in 177 s next
+to other work), both with debug builds and F32. Metal has not been run. The
 CubeCL CPU selection above includes the test.
 
 **Serving on accelerators.** `tests/serving_backends.rs` runs the engine of
@@ -371,13 +371,16 @@ cargo test --locked --features metal --test serving_backends -- --ignored --noca
 cargo test --locked --features cuda --test serving_backends -- --ignored --nocapture --test-threads 1
 ```
 
-It passed in F32 on CUDA (GeForce RTX 3090, 2026-12-25), with all 312 tokens
-decisive, and on CubeCL CPU (x86-64 Linux, 2026-12-25, in nine minutes next to
-other work), which serves with free rows only and without filters, with 155 of
-156. The CUDA run used CubeCL 0.10 with tensor cores switched off, because
-their kernels include NVIDIA's `crt/mma.h`, which that machine lacks; with a
-complete toolkit, F32 products on this GPU use TF32 inputs and get the wider
-bound. Metal has not been run.
+The suite prints how many tokens were decisive, that is, how many the scores
+allowed no other token for. On 2026-12-25 it passed in F32
+
+- on CUDA (GeForce RTX 3090) with 132 of 312 decisive, because this GPU rounds
+  the inputs of F32 products to TF32 and gets the wider bound; with tensor cores
+  switched off in CubeCL, all 312 were decisive;
+- on CubeCL CPU (x86-64 Linux, in nine minutes next to other work), which serves
+  with free rows only and without filters, with 155 of 156.
+
+Metal has not been run.
 
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:
@@ -412,11 +415,13 @@ update the table in the same commit.
 `rope_parameters`, `safetensors_headers`, `fp8_matrices`, `gguf_headers`,
 `gguf_imports`, `attention_connectivity`, `modular_specs`, `decode_state_files`,
 and `peft_adapters`. [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) records them.
-`dictionary_files`, `fp8_matrices`, `peft_adapters`, and the two GGUF targets ran
-with AddressSanitizer on Linux. The other eight targets added or extended after v0.1
-ran without a sanitizer, because the nightly AddressSanitizer runtime deadlocks
-on macOS 27; their sanitizer requirement stays open until they run on a host
-where it works. Open findings are kept as ignored reproducers
+`dictionary_files`, `fp8_matrices`, the two GGUF targets, `cache_transactions`,
+`generation`, `logits_processing`, `decode_state_files`, and `peft_adapters` ran
+with AddressSanitizer on Linux. `chat_templates`, `rope_parameters`,
+`safetensors_headers`, `attention_connectivity`, and `modular_specs` ran without
+a sanitizer, because the nightly AddressSanitizer runtime deadlocks on macOS 27;
+their sanitizer requirement stays open until they run on a host where it works.
+Open findings are kept as ignored reproducers
 (`cargo test --manifest-path fuzz/Cargo.toml --lib -- --ignored`).
 
 ### Experimental real-checkpoint gates

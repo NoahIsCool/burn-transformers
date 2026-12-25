@@ -103,20 +103,44 @@ answers in progress fail with status 500, and the server goes on.
 
 ### How many slots?
 
-- On a GPU, a model call costs nearly the same for many rows as for one. A
-  GeForce RTX 3090 (without tensor cores) took 1.5 to 1.9 times as long for 32
-  answers at once as for one, each with 128 tokens from SmolLM-135M. Idle slots
-  cost memory, not time, so use many, but leave some memory for the
-  computation.
+- On a GPU, a model call costs little more for many rows than for one. A
+  GeForce RTX 3090 took 1.5 to 2.5 times as long for 32 answers at once as for
+  one, each with 128 tokens from SmolLM-135M. So use many slots, but leave some
+  memory for the computation.
 - On a CPU, the work grows with the rows, and small models gain only from
   larger batches. With eight rows in a call, a token took half as long as alone
   for SmolLM-135M and a third for Qwen3.5-0.8B. With two or four rows, the
   smaller model gained nothing.
+- Idle slots and spare rows cost memory, not time: the engine moves the answers
+  in progress to neighbouring rows, and a model call computes only these.
 - While long prompts are read, a smaller `--prompt-step` keeps the answers in
   progress steadier, which matters most on a CPU.
 
-These numbers are from 2026-12-24, in F32; the CPU was an Apple M3 Max with six
-threads.
+The numbers for the GPU are from 2026-12-25, in F32 and F16; those for the CPU
+from 2026-12-24, in F32 on an Apple M3 Max with six threads.
+
+### The first requests on an NVIDIA GPU
+
+CubeCL, the library that runs the model on the GPU, compiles each GPU program
+when it is needed for the first time. The first request after a start therefore
+takes long, and so do the first ones with a longer prompt or more answers at
+once. For 16 new tokens, SmolLM-135M on the RTX 3090 took about 10 seconds at
+the first request and 1 to 4 seconds at each of seven larger ones, but at most
+0.5 seconds when they were repeated.
+
+To keep the compiled programs, write a file `cubecl.toml` into the folder in
+which you start the server, and name a folder that only you can write to:
+
+```toml
+[compilation]
+cache = { file = "/path/to/programs" }
+```
+
+From the second start on, each of the same first requests took at most 0.6
+seconds. CubeCL finds a stored program by its name and settings, not by its
+code. Use an empty folder after every update of the server, and one folder for
+each model of GPU. Otherwise the server can run outdated programs and give
+wrong answers.
 
 ### Requests
 
