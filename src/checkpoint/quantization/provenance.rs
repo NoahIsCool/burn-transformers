@@ -43,7 +43,7 @@ use super::{
     hash_workers::{hash_worker_count, worker_share},
 };
 use crate::checkpoint::{
-    CheckpointManifest, LoadPlan, PlannedSource, PlannedTensor, PlannedTransform,
+    ArtifactSource, CheckpointManifest, LoadPlan, PlannedSource, PlannedTensor, PlannedTransform,
     artifact::deserialize_unique_map,
     containment::{OpenFault, ReopenFault, reopen_contained},
     lexical::{canonical_components, is_lowercase_sha256, lexical_path_violation, spell_lower_hex},
@@ -202,7 +202,22 @@ pub fn load_plan_sha256(plan: &LoadPlan) -> String {
     hex_digest(hasher.finalize())
 }
 
+/// Refuses a checkpoint whose files a sidecar cannot be bound to.
+///
+/// A sidecar identifies the SafeTensors shards that it belongs to and leaves
+/// everything that is not packed to them. A GGUF model has no such shards.
+pub(super) fn require_safetensors(manifest: &CheckpointManifest) -> Result<()> {
+    match &manifest.source {
+        ArtifactSource::Gguf { relative_path, .. } => Err(QuantizationError::GgufCheckpoint {
+            file: relative_path.clone(),
+        }),
+        ArtifactSource::Single { .. } | ArtifactSource::Index { .. } => Ok(()),
+    }
+}
+
 /// Hashes every complete local shard and combines it with the exact load-plan digest.
+///
+/// A GGUF model is refused before any of it is read.
 ///
 /// Paths and opened files are revalidated against the discovery manifest before
 /// bytes enter SHA-256. Callers doing conversion should hash once before and once
@@ -230,6 +245,7 @@ pub(crate) fn hash_local_checkpoint_provenance_audited(
 ) -> std::result::Result<(BurnpackProvenance, ProvenanceHashStats), ProvenanceHashFailure> {
     let mut checkpoint_shards = BTreeMap::new();
     let mut stats = ProvenanceHashStats::default();
+    require_safetensors(manifest).map_err(|error| ProvenanceHashFailure { error, stats })?;
     let mut first_error = None;
     let workers = hash_worker_count(
         manifest.shards.len(),
