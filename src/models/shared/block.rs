@@ -33,8 +33,8 @@ use crate::{
 
 use super::{
     block_plan::{
-        RowMaps, batch_extents, clamp_limits, identity_layout, implicit_positions, key_limits,
-        query_slots, query_validity, row_maps,
+        RowMaps, batch_extents, identity_layout, implicit_positions, key_limits, query_slots,
+        query_validity, read_limits, row_maps,
     },
     plan::signed_indices,
 };
@@ -198,17 +198,12 @@ impl<B: Backend> BlockLayout<B> {
         positional: bool,
     ) -> PositionalVisibility<B> {
         let keys = segment.key_positions().dims()[1];
-        let limits = if positional {
-            clamp_limits(&self.key_limits, keys)
-        } else {
-            vec![keys; self.block]
-        };
         PositionalVisibility::cached(
             self.query_slots.clone(),
             self.query_valid.clone(),
             segment.key_positions().clone(),
             segment.key_valid().cloned(),
-            limits,
+            read_limits(&self.key_limits, keys, positional),
         )
     }
 }

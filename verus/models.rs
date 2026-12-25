@@ -48,7 +48,8 @@
 //! - `row_maps` gathers exactly the valid columns into the first `n` block
 //!   entries (padding entries gather `c_0`, or `0` for an empty row) and
 //!   scatters each valid column back to its entry, every other column to the
-//!   zero row `T`;
+//!   zero row `T`, so gathering any row and scattering it again keeps its
+//!   valid columns and zeroes all others;
 //! - `batch_extents` returns exactly the widest row `T = max_b n_b` and the
 //!   furthest cache end `E = max_b (L_b + n_b)` (both attained, zero for no
 //!   rows), failing only on a length mismatch or an overflowing end;
@@ -61,7 +62,9 @@
 //! - `identity_layout`, `query_validity`, and `implicit_positions` decide the
 //!   identity packing, the validity `k < n_b`, and the implicit positions
 //!   `L_b + k` (zero at padding) exactly; `clamp_limits` keeps limits
-//!   nondecreasing and in `1..=K`;
+//!   nondecreasing and in `1..=K`, and `read_limits` never drops a key below
+//!   a query's limit: slot-ordered reads keep the clamped limits, ring-ordered
+//!   reads keep every key;
 //! - `rotary_contexts` returns the first active row's context (at least one),
 //!   whether every active context equals it, and each row's own context;
 //!   `first_uncacheable_context` names the first active row with cached keys
@@ -90,16 +93,43 @@
 //! crate path, because their plans reuse its counting vocabulary, and
 //! re-verify it.
 //!
+//! It verifies the host decisions behind every family's input checks and
+//! logits requests, which live next to the Burn code that carries them out:
+//!
+//! - `src/models/shared/checks/readback.rs`, the bookkeeping of the fused
+//!   validation readback: each registration of a `CheckList` takes the next
+//!   slots (two for a value range, one for a row count, `B·S` for a mask), so
+//!   handles never share a slot and stay inside the readback;
+//!   `first_failed` returns the first registered check that the readback
+//!   violates and nothing exactly when all hold; `Readout` returns each
+//!   handle's own values and exactly the valid columns of every mask row.
+//!   Lemmas state what the reductions decide: attained extremes lie in
+//!   `0..limit` exactly when every element does, and the smallest row count is
+//!   positive exactly when every row has a valid token and equals the width
+//!   exactly when no row is padded;
+//! - `src/models/shared/checks/layout.rs`: `layout_fault` returns the first
+//!   violated rule in the order empty grid, device of the tokens, device then
+//!   grid of the mask, device then grid of the positions; without a fault all
+//!   supplied tensors cover one non-empty grid on the model's device;
+//! - `src/models/shared/input/policy.rs`: `position_source` picks a tensor
+//!   program that computes, at every column of every row, the documented
+//!   position for any combination of explicit positions, mask, numbering, and
+//!   padding policy (ordinals of a dense row are its columns);
+//! - `src/models/shared/logits/columns.rs`: `column_read` picks a tensor
+//!   program that reads exactly the requested columns of every row, and the
+//!   first maximum of the scores `m[t] ? t : -1` is the row's last valid
+//!   column (column `0` of a row without a valid token).
+//!
 //! See `verus/README.md` for the method, toolchain, and command.
 //!
 //! The planning files are dependency-free, so each is included as a single
-//! module. Burn tensor programs driven by these plans (selection,
+//! module. Burn tensor programs driven by these plans (reductions, selection,
 //! concatenation, gathers and scatters, cache writes, attention, and the fused
-//! validation readback itself), the readback slot
-//! bookkeeping of `DeferredChecks`, and the shape preconditions established by
-//! the unverified callers (`[batch, sequence]` host buffers and one cursor per
-//! row, checked there at runtime) remain covered by the Rust tests in
-//! `src/models/shared/*_tests.rs` and every family's parity suite.
+//! validation readback itself) and the shape preconditions established by
+//! the unverified callers (`[batch, sequence]` host buffers, one cursor per
+//! row, and a readback of one value per registered element, checked there at
+//! runtime) remain covered by the Rust tests below `src/models/shared/` and
+//! every family's parity suite.
 //! `verus/nemotron.rs` includes the same planning file at its crate path and
 //! re-verifies it alongside the Nemotron-H plans.
 
@@ -119,3 +149,24 @@ pub mod block_plan;
 
 #[path = "../src/models/shared/decoder_plan.rs"]
 pub mod decoder_plan;
+
+/// Mirrors the crate path `crate::models::shared::plan` that the check and
+/// selection files use.
+pub mod models {
+    /// Model-independent family glue.
+    pub mod shared {
+        pub use crate::plan;
+    }
+}
+
+#[path = "../src/models/shared/checks/readback.rs"]
+pub mod readback;
+
+#[path = "../src/models/shared/checks/layout.rs"]
+pub mod layout;
+
+#[path = "../src/models/shared/input/policy.rs"]
+pub mod policy;
+
+#[path = "../src/models/shared/logits/columns.rs"]
+pub mod columns;
