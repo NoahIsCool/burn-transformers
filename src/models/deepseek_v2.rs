@@ -15,6 +15,16 @@
 //! use the analogous `q_lora_rank` bottleneck or a direct projection. These ranks
 //! must remain explicit: inferring ordinary QKV shapes from `hidden_size` would load
 //! valid DeepSeek weights into the wrong matrices.
+//!
+//! # Numeric types
+//!
+//! The correction bias of V3's experts is an F32 parameter under every
+//! [`DTypePolicy`](crate::checkpoint::DTypePolicy), as in both references.
+//! Moonlight stores it in BF16, like its other weights. It therefore needs
+//! [`DTypePolicy::Auto`](crate::checkpoint::DTypePolicy::Auto), the default, or
+//! [`DTypePolicy::Cast`](crate::checkpoint::DTypePolicy::Cast).
+//! [`DTypePolicy::Preserve`](crate::checkpoint::DTypePolicy::Preserve) never
+//! converts a tensor and refuses this file.
 
 use serde::{Deserialize, Serialize};
 

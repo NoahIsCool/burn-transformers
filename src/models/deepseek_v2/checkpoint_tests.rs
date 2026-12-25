@@ -60,7 +60,7 @@ fn optional_query_lora_changes_only_its_projection_contract() {
     );
 }
 
-/// `noaux_tc` requires exactly one F32-shaped selection bias per sparse layer.
+/// `noaux_tc` requires exactly one F32 selection bias per sparse layer.
 #[test]
 fn noaux_routing_maps_one_correction_bias_per_sparse_layer() {
     let mut config = DeepseekV2Config::default();
@@ -84,6 +84,15 @@ fn noaux_routing_maps_one_correction_bias_per_sparse_layer() {
         .find(|tensor| tensor.name == "model.layers.1.sparse_mlp.routed.correction_bias")
         .unwrap();
     assert_eq!(bias.shape, vec![64]);
+    // It alone has a fixed type, so that a cast of the weights does not round it.
+    for tensor in contract.expected_tensors() {
+        let fixed = tensor.name.ends_with(".correction_bias");
+        assert_eq!(
+            tensor.dtype,
+            fixed.then_some(TensorDType::F32),
+            "{tensor:?}"
+        );
+    }
     assert!(
         contract
             .mappings()

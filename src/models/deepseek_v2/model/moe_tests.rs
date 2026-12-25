@@ -218,7 +218,10 @@ fn noaux_decisions_match_independent_values() {
 }
 
 /// Rounds every parameter of a module to one dtype.
-struct RoundedTo(DType);
+struct RoundedTo(
+    /// The dtype.
+    DType,
+);
 
 impl ModuleMapper<TestBackend> for RoundedTo {
     /// Rounds one parameter.
