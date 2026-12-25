@@ -12,6 +12,11 @@
 //! cannot allocate or mutate model parameters. Tied aliases resolve to one owner,
 //! while dtype conversion follows each architecture's precision contract.
 //!
+//! A mapping names a matrix that is stored as FP8 like any other tensor. The planner finds
+//! its scales, consumes them with it, and records both in one [`PlannedSource`], whose
+//! values count as BF16 (see `mapping/fp8.rs`). The executor decodes them when it reads the
+//! source, so no operation, family, or sink needs a rule for FP8.
+//!
 //! A mapping plan also carries the numeric-range hazards its family declares
 //! ([`super::RangeHazard`]). The planner checks the finished plan's dtypes
 //! against them under the caller's [`super::RangeHazardPolicy`], so the
@@ -20,6 +25,8 @@
 
 mod aliases;
 mod allowlist;
+mod buffers;
+mod fp8;
 mod ledger;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,13 +35,14 @@ use serde::{Deserialize, Serialize};
 
 use aliases::{AliasLink, AliasWalk, walk_alias_chain};
 use allowlist::Allowlist;
+use buffers::{OutputBuffer, decoding_bytes, staged_bytes};
 use ledger::{TargetLedger, TargetState, open_ledger};
 
 use super::{
     AliasRecord, ArtifactSource, CheckpointEquivalenceRecord, CheckpointError, CheckpointManifest,
-    DTypeConversion, DTypePolicy, IndexAliasSizeAccounting, IndexTensorAlias, LoadOptions,
-    LoadReport, MemoryEstimate, RangeHazard, Result, TensorDType, TensorInventory, TransformRecord,
-    check_range_hazards,
+    DTypeConversion, DTypePolicy, Fp8Record, IndexAliasSizeAccounting, IndexTensorAlias,
+    LoadOptions, LoadReport, MemoryEstimate, RangeHazard, Result, TensorDType, TensorInventory,
+    TransformRecord, check_range_hazards,
     layout::{ConcatError, SectionError, extend_concatenation, section_starts},
 };
 
@@ -354,7 +362,10 @@ impl MappingPlan {
 }
 
 /// One source tensor and its validated byte location.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A matrix that is stored as FP8 also names the tensor with its scales. The executor reads
+/// both and decodes them, so the values of the source are those of the matrix.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct PlannedSource {
     /// Checkpoint tensor name.
     pub name: String,
@@ -366,10 +377,68 @@ pub struct PlannedSource {
     pub dtype: TensorDType,
     /// Half-open range relative to the shard data section.
     pub data_offsets: [u64; 2],
+    /// Scales of a matrix that is stored as FP8, and `None` for every other tensor.
+    ///
+    /// A [`TensorSource`](super::TensorSource) never sees them: it is asked for the codes and
+    /// for the scales one after the other, each time with a descriptor without this entry.
+    pub fp8: Option<Box<PlannedFp8>>,
+}
+
+/// What the executor needs besides the codes to decode a matrix that is stored as FP8.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlannedFp8 {
+    /// The tensor with one factor for every block of the matrix.
+    pub scales: PlannedSource,
+    /// Rows and columns of a block, or `None` if one factor belongs to the whole matrix.
+    pub block_size: Option<[u64; 2]>,
+}
+
+impl PlannedSource {
+    /// Returns the dtype that the values of this source count as: BF16 for an FP8 matrix.
+    ///
+    /// BF16 is the dtype of the copies that DeepSeek's converter writes and that Transformers
+    /// decodes into. The [`DTypePolicy`] starts from it, as from the stored dtype of any
+    /// other tensor.
+    pub(super) fn value_dtype(&self) -> TensorDType {
+        if self.fp8.is_some() {
+            TensorDType::BF16
+        } else {
+            self.dtype
+        }
+    }
+
+    /// Returns the bytes held while this source is read into a payload of `payload` bytes.
+    fn reading_bytes(&self, payload: u64) -> Result<u64> {
+        let Some(fp8) = &self.fp8 else {
+            return Ok(payload);
+        };
+        let codes = self.dtype.tensor_storage_bytes(&self.shape)?;
+        let scales = fp8.scales.dtype.tensor_storage_bytes(&fp8.scales.shape)?;
+        let widened = TensorDType::F32.tensor_storage_bytes(&fp8.scales.shape)?;
+        decoding_bytes(codes, scales, widened, payload).ok_or(CheckpointError::ArithmeticOverflow {
+            context: "computing the staging bound of an FP8 matrix",
+        })
+    }
+
+    /// Returns the descriptor of the stored tensor alone, without the scales.
+    pub(super) fn as_stored(&self) -> Self {
+        Self {
+            fp8: None,
+            ..self.clone()
+        }
+    }
+
+    /// Describes every stored tensor that this source is read from: itself and its scales.
+    pub(super) fn stored_tensors(&self) -> impl Iterator<Item = Self> {
+        let scales = self.fp8.as_ref().map(|fp8| fp8.scales.clone());
+        std::iter::once(self.as_stored()).chain(scales)
+    }
 }
 
 impl From<&TensorInventory> for PlannedSource {
     /// Copies a discovered tensor descriptor without changing its axes or byte range.
+    ///
+    /// The descriptor of an FP8 matrix does not know its scales; the planner adds them.
     fn from(tensor: &TensorInventory) -> Self {
         Self {
             name: tensor.name.clone(),
@@ -377,6 +446,7 @@ impl From<&TensorInventory> for PlannedSource {
             shape: tensor.shape.clone(),
             dtype: tensor.dtype,
             data_offsets: tensor.data_offsets,
+            fp8: None,
         }
     }
 }
@@ -432,6 +502,9 @@ pub struct PlannedTensor {
 /// These work items are executed before the first [`crate::checkpoint::TensorSink`]
 /// mutation. The alias payload is redundant model state, while `owner` is the
 /// canonical checkpoint tensor consumed by the architecture mapping.
+///
+/// Two copies of a matrix that is stored as FP8 give two work items, one for their codes and
+/// one for their scales. If both are equal, so are the decoded matrices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedTensorEquivalence {
     /// Redundant physical checkpoint tensor.
@@ -491,6 +564,11 @@ impl PlannedTensor {
     /// ([`TensorDType::converts_in_place_to`]) reuses its source buffer, so it
     /// needs only the source. The runtime enforces this same figure against
     /// [`MemoryEstimate::peak_host_staging_bytes`] before any source read.
+    ///
+    /// A matrix that is stored as FP8 needs the codes, the scales as stored, the scales in
+    /// F32, and the decoded copy together while it is decoded. Only the copy remains for the
+    /// transformation, and an identity transfer hands it on as the output. A concatenation
+    /// has its output allocated all the time.
     pub fn staging_bytes(&self) -> Result<u64> {
         let output = self.dtype.tensor_storage_bytes(&self.shape)?;
         if matches!(self.transform, PlannedTransform::DequantizeMxfp4) {
@@ -505,23 +583,43 @@ impl PlannedTensor {
             }
             return Ok(total);
         }
-        let mut largest_source = 0_u64;
+        // The output is held at any rate, also if a hand-made plan lists no source.
+        let mut largest = output;
         for source in &self.sources {
-            largest_source = largest_source.max(source.dtype.tensor_storage_bytes(&source.shape)?);
+            let payload_dtype = self.payload_dtype(source);
+            let buffer = match self.transform {
+                PlannedTransform::Concatenate { .. } => OutputBuffer::BeforeSources,
+                PlannedTransform::Identity if payload_dtype.converts_in_place_to(self.dtype) => {
+                    OutputBuffer::Payload
+                }
+                _ => OutputBuffer::AfterPayload,
+            };
+            let payload = payload_dtype.tensor_storage_bytes(&source.shape)?;
+            let reading = source.reading_bytes(payload)?;
+            let staged = staged_bytes(reading, payload, output, buffer).ok_or(
+                CheckpointError::ArithmeticOverflow {
+                    context: "computing runtime staging bound",
+                },
+            )?;
+            largest = largest.max(staged);
         }
-        let in_place = matches!(self.transform, PlannedTransform::Identity)
-            && self
-                .sources
-                .first()
-                .is_some_and(|source| source.dtype.converts_in_place_to(self.dtype));
-        if in_place {
-            return Ok(largest_source);
+        Ok(largest)
+    }
+
+    /// Returns the dtype of the payload that `source`, one of this target's, is read as.
+    ///
+    /// A tensor keeps its stored dtype. An FP8 matrix is decoded straight into the target's
+    /// dtype. Only the sections of a split get F32, because they share one payload and may
+    /// have different dtypes. The values are the same either way: each is the product
+    /// rounded once to F32, and that value rounded once to the target.
+    pub(super) fn payload_dtype(&self, source: &PlannedSource) -> TensorDType {
+        if source.fp8.is_none() {
+            source.dtype
+        } else if matches!(self.transform, PlannedTransform::Slice { .. }) {
+            TensorDType::F32
+        } else {
+            self.dtype
         }
-        largest_source
-            .checked_add(output)
-            .ok_or(CheckpointError::ArithmeticOverflow {
-                context: "computing runtime staging bound",
-            })
     }
 }
 
@@ -606,6 +704,7 @@ fn build_load_plan_with_policy(
     if let ArtifactSource::Gguf { import, .. } = &manifest.source {
         report.gguf = Some(import.record().clone());
     }
+    report.fp8 = fp8_record(&primary)?;
     report.checkpoint_aliases = manifest.index_aliases.clone();
     report.equivalence_planned = equivalences
         .iter()
@@ -676,7 +775,8 @@ fn build_load_plan_with_policy(
 /// [`TargetLedger`], so a target collision is rejected regardless of
 /// declaration order.
 /// Each source is consumed through [`consume`], so no checkpoint tensor is used
-/// twice. Nothing here touches model parameters: a rejected plan is discarded.
+/// twice, and the scales of an FP8 matrix are consumed with it ([`Self::take_source`]).
+/// Nothing here touches model parameters: a rejected plan is discarded.
 struct PlanBuilder<'a> {
     /// Discovered checkpoint inventory that sources are resolved against.
     manifest: &'a CheckpointManifest,
@@ -725,31 +825,39 @@ impl PlanBuilder<'_> {
         }
     }
 
+    /// Consumes a stored tensor and describes how its values are read.
+    ///
+    /// The scales of a matrix that is stored as FP8 are found, checked, and consumed too.
+    fn take_source(&mut self, name: &str) -> Result<PlannedSource> {
+        consume(&mut self.consumed, name)?;
+        let tensor = source_tensor(self.manifest, name)?;
+        let source = fp8::planned_source(self.manifest, tensor)?;
+        if let Some(fp8) = &source.fp8 {
+            consume(&mut self.consumed, &fp8.scales.name)?;
+        }
+        Ok(source)
+    }
+
     /// Plans an identity copy, rename, or rank-two transpose of one source.
     fn plan_map(&mut self, source: &str, target: &str, transform: TensorTransform) -> Result<()> {
-        consume(&mut self.consumed, source)?;
-        let source_tensor = source_tensor(self.manifest, source)?;
+        let source = self.take_source(source)?;
         let (shape, planned_transform) = match transform {
-            TensorTransform::Identity => (source_tensor.shape.clone(), PlannedTransform::Identity),
+            TensorTransform::Identity => (source.shape.clone(), PlannedTransform::Identity),
             TensorTransform::Transpose2d => {
-                let [rows, columns] = source_tensor.shape.as_slice() else {
+                let [rows, columns] = source.shape.as_slice() else {
                     return Err(CheckpointError::InvalidMapping {
                         message: format!(
-                            "transpose source `{source}` has rank {}, expected rank 2",
-                            source_tensor.shape.len()
+                            "transpose source `{}` has rank {}, expected rank 2",
+                            source.name,
+                            source.shape.len()
                         ),
                     });
                 };
                 (vec![*columns, *rows], PlannedTransform::Transpose2d)
             }
         };
-        self.claim_primary(
-            target,
-            vec![source_tensor.into()],
-            planned_transform,
-            shape,
-            source_tensor.dtype,
-        )
+        let dtype = source.value_dtype();
+        self.claim_primary(target, vec![source], planned_transform, shape, dtype)
     }
 
     /// Plans consecutive sections of one fused source along `axis`.
@@ -757,21 +865,20 @@ impl PlanBuilder<'_> {
     /// Section starts come from the verified [`section_starts`], which requires
     /// the lengths to sum exactly to the axis length.
     fn plan_split(&mut self, source: &str, axis: usize, targets: &[(String, u64)]) -> Result<()> {
-        consume(&mut self.consumed, source)?;
-        let source_tensor = source_tensor(self.manifest, source)?;
-        let axis_len =
-            *source_tensor
-                .shape
-                .get(axis)
-                .ok_or_else(|| CheckpointError::InvalidMapping {
-                    message: format!(
-                        "split axis {axis} is out of bounds for `{source}` rank {}",
-                        source_tensor.shape.len()
-                    ),
-                })?;
+        let source = self.take_source(source)?;
+        let name = &source.name;
+        let axis_len = *source
+            .shape
+            .get(axis)
+            .ok_or_else(|| CheckpointError::InvalidMapping {
+                message: format!(
+                    "split axis {axis} is out of bounds for `{name}` rank {}",
+                    source.shape.len()
+                ),
+            })?;
         if targets.is_empty() {
             return Err(CheckpointError::InvalidMapping {
-                message: format!("split of `{source}` has no targets"),
+                message: format!("split of `{name}` has no targets"),
             });
         }
         let lengths = targets
@@ -784,43 +891,42 @@ impl PlanBuilder<'_> {
             },
             SectionError::LengthMismatch { total } => CheckpointError::InvalidMapping {
                 message: format!(
-                    "split sections for `{source}` sum to {total}, axis {axis} has length {axis_len}"
+                    "split sections for `{name}` sum to {total}, axis {axis} has length {axis_len}"
                 ),
             },
         })?;
         for ((target, length), start) in targets.iter().zip(starts) {
-            let mut shape = source_tensor.shape.clone();
+            let mut shape = source.shape.clone();
             shape[axis] = *length;
             self.claim_primary(
                 target,
-                vec![source_tensor.into()],
+                vec![source.clone()],
                 PlannedTransform::Slice {
                     axis,
                     start,
                     length: *length,
                 },
                 shape,
-                source_tensor.dtype,
+                source.value_dtype(),
             )?;
         }
         Ok(())
     }
 
     /// Plans a concatenation whose sources agree on dtype and every other axis.
+    ///
+    /// An FP8 matrix counts as BF16 here too, so it can stand beside BF16 sources.
     fn plan_concatenate(&mut self, sources: &[String], target: &str, axis: usize) -> Result<()> {
         if sources.is_empty() {
             return Err(CheckpointError::InvalidMapping {
                 message: format!("concatenation for `{target}` has no sources"),
             });
         }
-        let source_tensors = sources
+        let sources = sources
             .iter()
-            .map(|source| {
-                consume(&mut self.consumed, source)?;
-                source_tensor(self.manifest, source)
-            })
+            .map(|source| self.take_source(source))
             .collect::<Result<Vec<_>>>()?;
-        let first = source_tensors[0];
+        let first = &sources[0];
         if axis >= first.shape.len() {
             return Err(CheckpointError::InvalidMapping {
                 message: format!(
@@ -832,8 +938,8 @@ impl PlanBuilder<'_> {
         }
         let mut shape = first.shape.clone();
         shape[axis] = 0;
-        for tensor in &source_tensors {
-            if tensor.dtype != first.dtype {
+        for tensor in &sources {
+            if tensor.value_dtype() != first.value_dtype() {
                 return Err(CheckpointError::InvalidMapping {
                     message: format!(
                         "concatenation for `{target}` mixes {} and {}",
@@ -859,16 +965,9 @@ impl PlanBuilder<'_> {
                 }
             }
         }
-        self.claim_primary(
-            target,
-            source_tensors
-                .into_iter()
-                .map(PlannedSource::from)
-                .collect(),
-            PlannedTransform::Concatenate { axis },
-            shape,
-            first.dtype,
-        )
+        let dtype = first.value_dtype();
+        let transform = PlannedTransform::Concatenate { axis };
+        self.claim_primary(target, sources, transform, shape, dtype)
     }
 
     /// Plans an MXFP4 dequantization of `blocks` and `scales` into `target`.
@@ -1061,6 +1160,10 @@ impl PlanBuilder<'_> {
 /// discovery, and a physically present key becomes a pass-two comparison. Both
 /// index-only and physical aliases count as consumed checkpoint entries rather
 /// than generic allowlisted omissions.
+///
+/// If both copies are stored as FP8, their scales are compared as well, and the alias's
+/// scales count as consumed; the policy may declare the scales too, but need not. A copy in
+/// FP8 and one in another dtype are refused, even if the decoded values agree.
 fn plan_tensor_equivalences(
     manifest: &CheckpointManifest,
     options: &LoadOptions,
@@ -1077,55 +1180,29 @@ fn plan_tensor_equivalences(
     }
 
     let mut planned = Vec::new();
-    for (alias, owner) in declared {
+    for (alias, owner) in &declared {
         if index_only.get(alias.as_str()) == Some(&owner.as_str()) {
             continue;
         }
-        let Some(alias_tensor) = manifest.tensors.get(&alias) else {
+        let Some(alias_tensor) = manifest.tensors.get(alias) else {
             continue;
         };
-        let owner_tensor = manifest.tensors.get(&owner).ok_or_else(|| {
+        let owner_tensor = manifest.tensors.get(owner).ok_or_else(|| {
             CheckpointError::TensorEquivalenceMismatch {
                 alias: alias.clone(),
                 owner: owner.clone(),
                 reason: "declared owner is absent from the physical tensor inventory".into(),
             }
         })?;
-        if alias_tensor.shape != owner_tensor.shape {
-            return Err(CheckpointError::TensorEquivalenceMismatch {
-                alias,
-                owner,
-                reason: format!(
-                    "shape {:?} differs from owner shape {:?}",
-                    alias_tensor.shape, owner_tensor.shape
-                ),
-            });
+        planned.push(plan_equivalence(alias_tensor, owner_tensor, consumed)?);
+        if alias_tensor.dtype == TensorDType::F8_E4M3 {
+            let scales = fp8::find_scales(manifest, alias_tensor)?;
+            let owner_scales = fp8::find_scales(manifest, owner_tensor)?;
+            // A declared pair of scales has its own turn in this loop.
+            if declared.get(&scales.name) != Some(&owner_scales.name) {
+                planned.push(plan_equivalence(scales, owner_scales, consumed)?);
+            }
         }
-        if alias_tensor.dtype != owner_tensor.dtype {
-            return Err(CheckpointError::TensorEquivalenceMismatch {
-                alias,
-                owner,
-                reason: format!(
-                    "dtype {} differs from owner dtype {}",
-                    alias_tensor.dtype, owner_tensor.dtype
-                ),
-            });
-        }
-        if alias_tensor.byte_len != owner_tensor.byte_len {
-            return Err(CheckpointError::TensorEquivalenceMismatch {
-                alias,
-                owner,
-                reason: format!(
-                    "payload length {} differs from owner length {}",
-                    alias_tensor.byte_len, owner_tensor.byte_len
-                ),
-            });
-        }
-        consume(consumed, &alias)?;
-        planned.push(PlannedTensorEquivalence {
-            alias: alias_tensor.into(),
-            owner: owner_tensor.into(),
-        });
     }
     planned.sort_by(|left, right| {
         left.alias
@@ -1134,6 +1211,43 @@ fn plan_tensor_equivalences(
             .then_with(|| left.owner.name.cmp(&right.owner.name))
     });
     Ok(planned)
+}
+
+/// Plans the comparison of one stored tensor with its owner, and consumes the tensor.
+///
+/// Their shapes, dtypes, and lengths must agree already.
+fn plan_equivalence(
+    alias: &TensorInventory,
+    owner: &TensorInventory,
+    consumed: &mut BTreeSet<String>,
+) -> Result<PlannedTensorEquivalence> {
+    let reason = if alias.shape != owner.shape {
+        format!(
+            "shape {:?} differs from owner shape {:?}",
+            alias.shape, owner.shape
+        )
+    } else if alias.dtype != owner.dtype {
+        format!(
+            "dtype {} differs from owner dtype {}",
+            alias.dtype, owner.dtype
+        )
+    } else if alias.byte_len != owner.byte_len {
+        format!(
+            "payload length {} differs from owner length {}",
+            alias.byte_len, owner.byte_len
+        )
+    } else {
+        consume(consumed, &alias.name)?;
+        return Ok(PlannedTensorEquivalence {
+            alias: alias.into(),
+            owner: owner.into(),
+        });
+    };
+    Err(CheckpointError::TensorEquivalenceMismatch {
+        alias: alias.name.clone(),
+        owner: owner.name.clone(),
+        reason,
+    })
 }
 
 /// Rechecks index-only alias and size provenance before compiling a public manifest.
@@ -1435,17 +1549,21 @@ fn resolve_dtype(
 // Auditable transformations and conservative host/parameter storage accounting.
 
 /// Builds deterministic provenance records for renames, layout changes, casts, and ties.
+///
+/// MXFP4 and FP8 are decoded straight into the target's dtype. That is not a cast, so it
+/// does not count among the dtype conversions; [`fp8_record`] sums up the FP8 matrices.
 fn create_report(primary: &[PlannedTensor], aliases: &[PlannedTensor]) -> LoadReport {
     let mut report = LoadReport::new();
     for tensor in primary {
-        let source_dtype = tensor.sources[0].dtype;
-        // MXFP4 decoding writes the target dtype directly; it is a transform,
-        // not a cast of its integer sources.
         let decoded = matches!(tensor.transform, PlannedTransform::DequantizeMxfp4);
-        if source_dtype != tensor.dtype && !decoded {
+        let cast = tensor
+            .sources
+            .iter()
+            .find(|source| source.fp8.is_none() && source.dtype != tensor.dtype);
+        if let Some(source) = cast.filter(|_| !decoded) {
             report.dtype_converted.push(DTypeConversion {
                 target: tensor.target.clone(),
-                source: source_dtype,
+                source: source.dtype,
                 target_dtype: tensor.dtype,
             });
         }
@@ -1487,13 +1605,43 @@ fn create_report(primary: &[PlannedTensor], aliases: &[PlannedTensor]) -> LoadRe
     report
 }
 
+/// Sums up the FP8 matrices that a plan decodes, `None` if there are none.
+///
+/// The sections of a split share one matrix, which counts once. All matrices of a
+/// checkpoint have the same block size.
+fn fp8_record(primary: &[PlannedTensor]) -> Result<Option<Fp8Record>> {
+    let mut matrices = BTreeMap::new();
+    let mut block_size = None;
+    for source in primary.iter().flat_map(|tensor| &tensor.sources) {
+        if let Some(fp8) = &source.fp8 {
+            matrices.insert(&source.name, checked_elements(&source.shape)?);
+            block_size = fp8.block_size;
+        }
+    }
+    if matrices.is_empty() {
+        return Ok(None);
+    }
+    let elements = matrices
+        .values()
+        .try_fold(0_u64, |sum, &elements| sum.checked_add(elements))
+        .ok_or(CheckpointError::ArithmeticOverflow {
+            context: "summing the elements of FP8 matrices",
+        })?;
+    Ok(Some(Fp8Record {
+        matrices: matrices.len() as u64,
+        elements,
+        block_size,
+    }))
+}
+
 /// Estimates logical, uniquely owned, and conservative temporary storage separately.
 ///
 /// Aliases add logical bytes without new parameter storage. The temporary bound is
 /// the maximum of largest-shard-plus-output and the largest physical equivalence
 /// pair; it does not include backend queues, activations, or allocator overhead.
-/// A GGUF file can be smaller than one of its decoded tensors, so for such a
-/// source every operation is also counted with its buffers.
+/// Decoding MXFP4 or FP8 reads two tensors, which can lie in different shards, and a GGUF
+/// file can be smaller than one of its decoded tensors. So these operations are also
+/// counted with their own buffers.
 fn estimate_memory(
     manifest: &CheckpointManifest,
     primary: &[PlannedTensor],
@@ -1569,12 +1717,11 @@ fn estimate_memory(
         .ok_or(CheckpointError::ArithmeticOverflow {
             context: "estimating peak host staging bytes",
         })?;
-    // SafeTensors MXFP4 decoding holds two sources, which may live in different shards.
     let mut decoding_staging_bytes = 0_u64;
-    for tensor in primary
-        .iter()
-        .filter(|tensor| matches!(tensor.transform, PlannedTransform::DequantizeMxfp4))
-    {
+    for tensor in primary.iter().filter(|tensor| {
+        matches!(tensor.transform, PlannedTransform::DequantizeMxfp4)
+            || tensor.sources.iter().any(|source| source.fp8.is_some())
+    }) {
         decoding_staging_bytes = decoding_staging_bytes.max(tensor.staging_bytes()?);
     }
     if let ArtifactSource::Gguf { import, .. } = &manifest.source {

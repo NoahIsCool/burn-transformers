@@ -54,7 +54,8 @@
 //! - `TensorDType::bits` returns exactly the SafeTensors width of each dtype
 //!   (only F4 and the F6 formats are narrower than a byte; every other width
 //!   is a whole number of bytes); `is_float` and `is_castable_float` hold for
-//!   exactly the floating-point and the F16/BF16/F32/F64 formats; and
+//!   exactly the floating-point and the F16/BF16/F32/F64 formats;
+//!   `holds_fp8_scales` holds exactly for F32, BF16, F16, and F8_E8M0; and
 //!   `converts_in_place_to` holds exactly for identity and the BF16 <-> F16
 //!   casts, so an in-place conversion never changes the scalar width;
 //! - a dtype of at least one byte never leaves a partial last byte
@@ -131,6 +132,11 @@
 //!   declared first; `resolve` turns exactly a declared alias into a resolved
 //!   one; and `is_produced` holds exactly for primaries and resolved aliases,
 //!   the complement being the targets reported missing;
+//! - `src/checkpoint/mapping/buffers.rs`: `staged_bytes` is exactly the most that an
+//!   operation holds while it reads a source or transforms its payload, for each time at
+//!   which the output is allocated, and `decoding_bytes` the exact sum of the four buffers
+//!   that decoding an FP8 matrix needs, or they report the overflow; a source that is not
+//!   decoded counts once (`lemma_plain_sources_count_once`);
 //! - `src/checkpoint/runtime/schedule.rs`: `execution_group_indices` returns
 //!   exactly the group of each leader (a classless target, or the first
 //!   target of its shared-source class) in index order, and those groups
@@ -158,8 +164,8 @@
 //!   with the scalar widths of the two dtypes; `accepts_cast`, the rule of plan validation,
 //!   accepts nothing else but equal sub-byte dtypes, which Burn cannot store
 //!   (`lemma_validated_pairs_are_convertible`); an in-place conversion keeps the scalar
-//!   width (`lemma_in_place_keeps_the_width`); and `decodes_mxfp4` accepts exactly the
-//!   dtypes of an MXFP4 pair and a castable target;
+//!   width (`lemma_in_place_keeps_the_width`); and `decodes_mxfp4` and `decodes_fp8` accept
+//!   exactly the dtypes of an MXFP4 or FP8 pair and a castable target;
 //! - `src/checkpoint/runtime/transform/checks.rs`: `is_transposed` holds exactly for
 //!   exchanged matrix dimensions; `check_concatenation` accepts exactly the sources that
 //!   share a dtype and all dimensions but the axis and whose axis lengths sum to the
@@ -346,6 +352,9 @@ pub mod aliases;
 
 #[path = "../src/checkpoint/mapping/ledger.rs"]
 pub mod ledger;
+
+#[path = "../src/checkpoint/mapping/buffers.rs"]
+pub mod buffers;
 
 #[path = "../src/checkpoint/quantization/packing.rs"]
 pub mod packing;

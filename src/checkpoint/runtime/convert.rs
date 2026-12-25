@@ -33,8 +33,8 @@ mod pairs;
 
 use burn::tensor::{bf16, f16};
 
-pub(super) use pairs::decodes_mxfp4;
 use pairs::{Conversion, ConversionFault, accepts_cast, conversion};
+pub(super) use pairs::{decodes_fp8, decodes_mxfp4};
 
 use super::rounding::{BFLOAT16, BINARY16, round_f64_bits};
 use super::tiles::{PARALLEL_MIN_SCALARS, TILE_EDGE, transpose_plan};

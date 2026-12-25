@@ -5,8 +5,8 @@ use std::{fs::File, io::Write, sync::atomic::AtomicUsize};
 use super::super::hash_workers::MAX_HASH_WORKERS;
 use super::*;
 use crate::checkpoint::{
-    ExpectedTensor, LoadOptions, LoadReport, MappingPlan, MemoryEstimate, PlannedTensorEquivalence,
-    TensorDType, build_load_plan, discover_checkpoint,
+    ExpectedTensor, LoadOptions, LoadReport, MappingPlan, MemoryEstimate, PlannedFp8,
+    PlannedTensorEquivalence, TensorDType, build_load_plan, discover_checkpoint,
 };
 
 /// Constructs a plan exercising source, transform, equivalence, and alias domains.
@@ -17,6 +17,7 @@ fn fixture_plan() -> LoadPlan {
         shape: vec![2, 4],
         dtype: TensorDType::BF16,
         data_offsets: [128, 144],
+        fp8: None,
     };
     let redundant = PlannedSource {
         name: "external.tied_weight".into(),
@@ -75,6 +76,57 @@ fn canonical_plan_digest_is_stable_and_semantically_sensitive() {
     let mut report_only = plan.clone();
     report_only.report.applied.push("diagnostic-only".into());
     assert_eq!(load_plan_sha256(&report_only), digest);
+}
+
+/// The digest of an FP8 matrix covers its scales and its block size.
+///
+/// The fixed digests come from Python's `hashlib` over the fields in their documented order,
+/// which also gives the digest of [`canonical_plan_digest_is_stable_and_semantically_sensitive`].
+#[test]
+fn fp8_digests_bind_the_scales_and_the_block_size() {
+    let mut plan = fixture_plan();
+    let source = &mut plan.tensors[0].sources[0];
+    source.dtype = TensorDType::F8_E4M3;
+    source.data_offsets = [128, 136];
+    let without_scales = load_plan_sha256(&plan);
+    let source = &mut plan.tensors[0].sources[0];
+    source.fp8 = Some(Box::new(PlannedFp8 {
+        scales: PlannedSource {
+            name: "external.weight_scale_inv".into(),
+            shard: "model-00002-of-00002.safetensors".into(),
+            shape: vec![1, 2],
+            dtype: TensorDType::F32,
+            data_offsets: [0, 8],
+            fp8: None,
+        },
+        block_size: Some([2, 3]),
+    }));
+    let digest = load_plan_sha256(&plan);
+    assert_eq!(
+        digest,
+        "c25196de4e4d8821739206c48cf96f2672855a832f195afedc45c764f820f9ac"
+    );
+    assert_ne!(digest, without_scales);
+
+    let changes: [fn(&mut PlannedFp8); 9] = [
+        |fp8| fp8.scales.name.push('x'),
+        |fp8| fp8.scales.shard.push('x'),
+        |fp8| fp8.scales.shape.reverse(),
+        |fp8| fp8.scales.dtype = TensorDType::BF16,
+        |fp8| fp8.scales.data_offsets[0] += 1,
+        |fp8| fp8.scales.data_offsets[1] += 1,
+        // Both blocks give one row and two columns of scales, but other weights to each.
+        |fp8| fp8.block_size = Some([2, 2]),
+        |fp8| fp8.block_size = Some([3, 3]),
+        |fp8| fp8.block_size = None,
+    ];
+    let mut digests = std::collections::BTreeSet::from([digest]);
+    for change in changes {
+        let mut changed = plan.clone();
+        change(changed.tensors[0].sources[0].fp8.as_mut().unwrap());
+        assert!(digests.insert(load_plan_sha256(&changed)));
+    }
+    assert!(digests.contains("c4ecdb9d55f71fa4d8d679eb58f38cf2df8a5a460f7d1ab46376a8f37f9ae282"));
 }
 
 /// V2 digest spelling is canonical and rejects missing or malformed source identity.

@@ -2089,6 +2089,7 @@ fn in_memory_cast_transpose_data(
         shape: vec![rows, columns],
         dtype: source_dtype,
         data_offsets: [0, payload_bytes],
+        fp8: None,
     };
     let target = PlannedTensor {
         target: "target".into(),
@@ -3491,6 +3492,7 @@ fn scheduled_source(name: &str, shard: &str, start: u64) -> PlannedSource {
         shape: vec![1],
         dtype: TensorDType::F32,
         data_offsets: [start, start + 4],
+        fp8: None,
     }
 }
 
@@ -3511,7 +3513,7 @@ fn scheduled_tensor(
 
 /// Only a well-formed unary slice joins a fused-source group.
 #[test]
-fn shared_slice_keys_require_exactly_one_slice_source() {
+fn shared_slices_have_exactly_one_source() {
     let slice = PlannedTransform::Slice {
         axis: 0,
         start: 0,
@@ -3519,16 +3521,13 @@ fn shared_slice_keys_require_exactly_one_slice_source() {
     };
     let source = scheduled_source("fused", "a.safetensors", 0);
     let unary = scheduled_tensor("q", vec![source.clone()], slice.clone());
-    assert_eq!(
-        shared_slice_key(&unary),
-        Some(SharedSourceKey::from(&source))
-    );
+    assert_eq!(shared_slice_source(&unary), Some(&source));
     let binary = scheduled_tensor("k", vec![source.clone(), source.clone()], slice.clone());
-    assert_eq!(shared_slice_key(&binary), None);
+    assert_eq!(shared_slice_source(&binary), None);
     let sourceless = scheduled_tensor("v", Vec::new(), slice);
-    assert_eq!(shared_slice_key(&sourceless), None);
+    assert_eq!(shared_slice_source(&sourceless), None);
     let identity = scheduled_tensor("o", vec![source], PlannedTransform::Identity);
-    assert_eq!(shared_slice_key(&identity), None);
+    assert_eq!(shared_slice_source(&identity), None);
 }
 
 /// Builds a planned F32 identity target of `elements` values from one physical source.

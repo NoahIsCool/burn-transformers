@@ -3365,7 +3365,7 @@ fn alias_before_primary_target_is_a_collision_for_every_operation() {
 #[test]
 fn planner_rejects_float_casts_outside_the_runtime_formats() {
     let (_temp, manifest) = fixture_manifest(&[
-        FixtureTensor::new("fp8", TensorDType::F8_E4M3, [4]),
+        FixtureTensor::new("fp8", TensorDType::F8_E5M2, [4]),
         FixtureTensor::new("half", TensorDType::BF16, [4]),
     ]);
     let generic = [
@@ -3388,7 +3388,7 @@ fn planner_rejects_float_casts_outside_the_runtime_formats() {
     assert!(matches!(
         build_load_plan(&manifest, &generic, &identity, &cast_fp8_source),
         Err(CheckpointError::UnsupportedDTypeConversion {
-            source_dtype: TensorDType::F8_E4M3,
+            source_dtype: TensorDType::F8_E5M2,
             target_dtype: TensorDType::BF16
         })
     ));
@@ -3404,11 +3404,11 @@ fn planner_rejects_float_casts_outside_the_runtime_formats() {
             &LoadOptions::default()
         ),
         Err(CheckpointError::UnsupportedDTypeConversion {
-            source_dtype: TensorDType::F8_E4M3,
+            source_dtype: TensorDType::F8_E5M2,
             target_dtype: TensorDType::BF16
         })
     ));
-    // FP8 storage loads unchanged when no conversion is requested.
+    // Such storage is planned unchanged when no conversion is requested.
     let plan = build_load_plan(&manifest, &generic, &identity, &LoadOptions::default()).unwrap();
     assert!(plan.report.dtype_converted.is_empty());
 }

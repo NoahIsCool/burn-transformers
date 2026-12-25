@@ -619,6 +619,13 @@ fn hash_tensor(hasher: &mut Sha256, tensor: &PlannedTensor) {
 }
 
 /// Hashes one immutable SafeTensors descriptor with unambiguous field boundaries.
+///
+/// The scales and the block size of an FP8 matrix follow its descriptor, because they decide
+/// about its values. The block size comes from `config.json`, which is not hashed itself.
+/// Nothing is added for any other source, so the digests of plans without FP8 matrices, and
+/// the packed files that record them, stay as they were. The two forms cannot be confused:
+/// the executor accepts the dtype `F8_E4M3` only with scales in a tensor's sources, and only
+/// without them in a comparison of two stored copies.
 fn hash_source(hasher: &mut Sha256, source: &PlannedSource) {
     hash_str(hasher, &source.name);
     hash_str(hasher, &source.shard);
@@ -626,6 +633,10 @@ fn hash_source(hasher: &mut Sha256, source: &PlannedSource) {
     hash_str(hasher, source.dtype.as_str());
     hasher.update(source.data_offsets[0].to_le_bytes());
     hasher.update(source.data_offsets[1].to_le_bytes());
+    if let Some(fp8) = &source.fp8 {
+        hash_source(hasher, &fp8.scales);
+        hash_shape(hasher, fp8.block_size.as_slice().as_flattened());
+    }
 }
 
 /// Explains why an inventoried shard could not be opened again for hashing.

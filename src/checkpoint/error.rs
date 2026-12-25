@@ -281,6 +281,17 @@ pub enum CheckpointError {
         /// Shape, dtype, descriptor, or raw-payload mismatch.
         reason: String,
     },
+    /// A tensor stored as FP8 (`F8_E4M3`) had no usable scales or did not fit them.
+    ///
+    /// The planner and the executor raise it before any payload is read. A scale or a code
+    /// that cannot be used is found while decoding, as [`Self::InvalidTensorPayload`].
+    #[error("FP8 tensor `{tensor}` cannot be decoded: {reason}")]
+    InvalidFp8Matrix {
+        /// Checkpoint tensor with the codes.
+        tensor: String,
+        /// Missing or ambiguous scales, or the rule on dtypes and shapes that is broken.
+        reason: String,
+    },
     /// The index total-size field disagreed with validated physical tensors and aliases.
     ///
     /// For a checkpoint with FP8 matrices, it was not two bytes per element either.

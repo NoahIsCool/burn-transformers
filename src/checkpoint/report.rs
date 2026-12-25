@@ -64,6 +64,23 @@ pub struct GgufStorageRecord {
     pub bytes: u64,
 }
 
+/// Matrices that were stored as FP8 and decoded for the model.
+///
+/// Every weight of such a matrix is one `F8_E4M3` byte times the scale of its block. The
+/// product is rounded once to F32 and that value once to the parameter's dtype, so the model
+/// holds the values of the BF16 copy that DeepSeek's converter writes, and not the bytes of
+/// the checkpoint. Decoding is no dtype conversion: [`LoadReport::dtype_converted`] does not
+/// list these matrices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Fp8Record {
+    /// Number of decoded matrices. One that is split into several parameters counts once.
+    pub matrices: u64,
+    /// Number of weights in them.
+    pub elements: u64,
+    /// Rows and columns of a block with one scale, or `None` for one scale per matrix.
+    pub block_size: Option<[u64; 2]>,
+}
+
 /// Conservative memory figures computed before parameter allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct MemoryEstimate {
@@ -92,10 +109,12 @@ pub struct MemoryEstimate {
     /// [`crate::checkpoint::build_load_plan`] sets it to the maximum of these
     /// terms: the largest shard plus the largest materialized output, the
     /// largest alias/owner payload pair compared for exact equivalence, and the
-    /// largest MXFP4 decode (`blocks + scales + output`). It over-approximates
+    /// largest operation that decodes MXFP4 (`blocks + scales + output`) or FP8
+    /// ([`PlannedTensor::staging_bytes`](crate::checkpoint::PlannedTensor::staging_bytes)
+    /// lists its buffers). It over-approximates
     /// what the executor stages for any single operation: one source and its
-    /// output, only the source for an in-place equal-width cast, both MXFP4
-    /// sources and the output, or one equivalence pair.
+    /// output, only the source for an in-place equal-width cast, the buffers of
+    /// a decoding, or one equivalence pair.
     /// [`crate::checkpoint::LoadPlan::required_host_staging_bytes`] computes
     /// that per-operation figure exactly. For a GGUF source a fourth term adds
     /// the buffers in which blocks are decoded to the most expensive operation.
@@ -234,6 +253,9 @@ pub struct LoadReport {
     /// Origin of the weights if they were imported from GGUF.
     #[serde(default)]
     pub gguf: Option<GgufRecord>,
+    /// Matrices that were decoded from FP8, if the model uses any.
+    #[serde(default)]
+    pub fp8: Option<Fp8Record>,
 }
 
 impl LoadReport {
