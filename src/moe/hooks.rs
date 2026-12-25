@@ -43,7 +43,7 @@ use super::{
 use crate::{
     Error, Result,
     architecture::TokenMask,
-    intervention::{Hooks, Layer, Point, PointInfo},
+    intervention::{Axis, Hooks, Layer, Point, PointInfo},
     operations,
     projection::rows::row_view,
 };
@@ -65,6 +65,57 @@ pub(crate) fn sparse_points(layer: Layer, shared: bool) -> Vec<PointInfo> {
         points.extend([layer.routed_output().info(), layer.shared_output().info()]);
     }
     points
+}
+
+/// Lists [`sparse_points`] with the extents that the layer fixes.
+///
+/// `slots` of the `experts` run for each token and write vectors of `width` channels. The
+/// router scores every expert. Their neurons have one number if no consumer changed some
+/// of the experts. A layer without experts states nothing.
+pub(crate) fn sized_sparse_points<B: Backend>(
+    layer: Layer,
+    shared: bool,
+    experts: &impl ExpertBank<B>,
+    slots: usize,
+    width: usize,
+) -> Vec<PointInfo> {
+    let points = sparse_points(layer, shared);
+    if experts.count() == 0 {
+        return points;
+    }
+    let neurons = common_neurons(experts, width);
+    let sized = |point: PointInfo| {
+        let channels = if point == layer.expert_neurons().info() {
+            neurons
+        } else {
+            Some(width)
+        };
+        let point = point
+            .with_size(Axis::EXPERT, experts.count())
+            .with_size(Axis::EXPERT_SLOT, slots);
+        match channels {
+            Some(channels) => point.with_size(Axis::Channel, channels),
+            None => point,
+        }
+    };
+    points.into_iter().map(sized).collect()
+}
+
+/// Returns how many neurons every expert has, or `None` if their numbers differ.
+///
+/// The experts write vectors of `width` channels, so their output matrices have `width`
+/// elements per neuron. Counting elements draws no parameter. A weight that was not
+/// loaded yet does not say which of its axes holds the neurons, because a checkpoint may
+/// store it transposed.
+fn common_neurons<B: Backend>(experts: &impl ExpertBank<B>, width: usize) -> Option<usize> {
+    let neurons = |expert| {
+        let weight = &experts.output_projection(expert).weight;
+        weight.lazy_shape().num_elements().checked_div(width)
+    };
+    let first = neurons(0)?;
+    (1..experts.count())
+        .all(|expert| neurons(expert) == Some(first))
+        .then_some(first)
 }
 
 /// Routes `[token, expert]` scores, showing them and the decision to the hooks, if any.

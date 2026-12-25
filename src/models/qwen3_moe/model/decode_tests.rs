@@ -19,10 +19,16 @@ use crate::{
     DecodeState, LogitsSelection,
     architecture::{RouterDiagnostics, TokenMask},
     checkpoint::TensorSink,
+    intervention::Layer,
     models::{
         config::{RopeParameters, RopeType},
         qwen3_moe::{Qwen3MoeCheckpointOptions, Qwen3MoeConfig},
-        shared::{implicit_position_ids, rows::concat_rows},
+        shared::{
+            implicit_position_ids,
+            routed_decoder::{Diagnostics, RoutedLayer},
+            rows::concat_rows,
+            select_hidden_with_last_columns,
+        },
     },
     position::{apply_rotary, rotary_angles},
 };
@@ -41,7 +47,8 @@ fn per_row_forward<B: Backend>(
     let prepared = prepare_stateful_input(model, &input, state, phase)?;
     validate_logits_selection(&options.logits, prepared.sequence)?;
     let device = input.token_ids.device();
-    let retain_routers = model.retains_router_logits(options);
+    let requested = model.requested(options);
+    let retain_routers = requested.router_logits || requested.auxiliary_loss;
     let sparse_layers = model
         .model
         .layers
@@ -131,7 +138,7 @@ fn per_row_forward<B: Backend>(
                 .post_attention_layernorm
                 .forward(hidden_after_attention.clone());
             let (mlp, logits) =
-                layer.feed_forward(normalized, None, Layer::decoder(index), None)?;
+                layer.mlp(normalized, None, Layer::decoder(index), &mut Hooks::new())?;
             hidden = hidden_after_attention + mlp;
             diagnostics.push(hidden.clone());
             routers.extend(logits);
@@ -153,21 +160,17 @@ fn per_row_forward<B: Backend>(
         .collect::<Result<Vec<_>>>()?;
     let router_logits = router_rows
         .into_iter()
-        .map(|rows| concat_rows(rows, "router_logits"))
+        .map(|rows| concat_rows(rows, "router_logits").map(Some))
         .collect::<Result<Vec<_>>>()?;
     let selected =
-        select_hidden_with_last_columns(hidden.clone(), prepared.last_columns(), &options.logits)?;
-    let output = model.finish_selected(
-        &input,
-        options,
-        selected,
-        options.hidden_states.then_some(hidden.clone()),
-        Qwen3MoeBackboneOutput {
-            hidden,
-            hidden_states,
-            router_logits,
-        },
-    )?;
+        select_hidden_with_last_columns(hidden, prepared.last_columns(), &options.logits)?;
+    let kept = Diagnostics {
+        hidden_states,
+        router_logits,
+    };
+    let output = kept.into_output(model.project_logits(selected)?, requested, |routers| {
+        model.auxiliary_loss(routers, input.token_mask.as_ref())
+    })?;
     state.tensors.publish_step(writes)?;
     Ok(output)
 }
@@ -673,9 +676,7 @@ fn decode_state_rejects_unaddressable_capacities() {
 /// A state from another geometry, or a request for cached probabilities, is
 /// rejected without touching either cache, and no transaction can be opened.
 ///
-/// The foreign two-layer state stays empty after the rejected prefill. The
-/// attention-probability request is refused after a committed one-token
-/// prefill, and the row keeps its length and readable KV slots bit-for-bit.
+/// The foreign two-layer state stays empty after the rejected prefill.
 /// Qwen3-MoE states allocate no speculative staging, so `begin_transaction`
 /// fails with `StagingDisabled`: the ordinary-call transaction guard can
 /// never observe an open transaction.
@@ -715,41 +716,13 @@ fn stateful_calls_reject_foreign_states_and_cannot_open_transactions() {
         Err(TensorCacheError::StagingDisabled)
     ));
     assert!(!state.tensors.has_active_transaction());
-
-    model
-        .prefill(
-            masked_input(&[vec![true]], 1, &device),
-            &mut state,
-            &ForwardOptions::default(),
-        )
-        .unwrap();
-    let committed = readable_cache(&state);
-    let error = model
-        .prefill(
-            masked_input(&[vec![true]], 2, &device),
-            &mut state,
-            &ForwardOptions {
-                attentions: true,
-                ..Default::default()
-            },
-        )
-        .expect_err("cached attention probabilities are unavailable");
-    assert!(
-        matches!(
-            &error,
-            Error::BackendCapability(message)
-                if message == "Qwen3 MoE cached attention probability capture is unavailable"
-        ),
-        "{error:?}"
-    );
-    assert_eq!(state.lengths(), &[1]);
-    assert_eq!(readable_cache(&state), committed);
 }
 
-/// An all-finished decode returns rectangular zero traces and zero router logits.
+/// An all-finished decode returns rectangular zero traces, router logits, and attentions.
 ///
 /// No block runs, so the hidden-state trace (embedding, three blocks, final
-/// norm) and the two sparse layers' router logits are exact zeros with the
+/// norm), the two sparse layers' router logits, and every attention pattern over
+/// the two cached positions of the longest row are exact zeros with the
 /// shapes an active call would have, and the cache is unchanged.
 #[test]
 fn all_finished_decode_returns_zero_traces_and_routers() {
@@ -781,6 +754,7 @@ fn all_finished_decode_returns_zero_traces_and_routers() {
                 logits: LogitsSelection::All,
                 hidden_states: true,
                 router_logits: true,
+                attentions: true,
                 ..Default::default()
             },
         )
@@ -789,6 +763,11 @@ fn all_finished_decode_returns_zero_traces_and_routers() {
     assert_eq!(readable_cache(&state), cache);
     assert_eq!(output.hidden_states.len(), 5);
     assert_eq!(output.routers.len(), 2);
+    assert_eq!(output.attentions.len(), 3);
+    for pattern in output.attentions {
+        assert_eq!(pattern.dims(), [2, 2, 2, 2]);
+        assert_eq!(pattern.abs().sum().into_scalar(), 0.0);
+    }
     let zero = |tensor: Tensor<TestBackend, 3>, shape: [usize; 3]| {
         assert_eq!(tensor.dims(), shape);
         assert!(
@@ -818,7 +797,8 @@ fn stateful_calls_reject_a_bank_with_an_extra_group() {
     let mut state = model
         .new_decode_state(CacheConfig::new(1, 8).unwrap(), 1, &device)
         .unwrap();
-    state.tensors.main_mut().add_native_kv(state.spec).unwrap();
+    let spec = state.layout.full.unwrap().spec;
+    state.tensors.main_mut().add_native_kv(spec).unwrap();
     let error = model
         .prefill(
             masked_input(&[vec![true, true]], 1, &device),

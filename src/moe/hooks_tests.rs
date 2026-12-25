@@ -203,6 +203,75 @@ fn the_catalog_follows_the_emission_order() {
     }
 }
 
+/// Returns the shape of the activation at `point` in a pass over three tokens.
+fn shape_at(moe: &SparseMoe<TestBackend>, point: &PointInfo) -> Vec<usize> {
+    let seen = RefCell::new(Vec::new());
+    let mut hooks = Hooks::new();
+    match point.rank() {
+        3 => hooks.observe(Point::<3>::try_from(point.clone()).unwrap(), |x| {
+            seen.borrow_mut().extend(x.dims());
+        }),
+        _ => hooks.observe(Point::<4>::try_from(point.clone()).unwrap(), |x| {
+            seen.borrow_mut().extend(x.dims());
+        }),
+    }
+    run(moe, None, &states([1, 3, 6]), None, &mut hooks).unwrap();
+    drop(hooks);
+    seen.into_inner()
+}
+
+/// The catalog states every extent of an activation except its rows and tokens.
+#[test]
+fn the_catalog_states_what_the_layer_fixes() {
+    let mut config = SparseMoeConfig::new(6, 7, 4, 2);
+    config.shared_experts = 1;
+    let mut moe = sparse::<TestBackend>(&config, 4);
+    let stated = |moe: &SparseMoe<TestBackend>, point: Point<4>| {
+        let points = moe.activation_points(LAYER);
+        let point = points.iter().find(|entry| **entry == point.info()).unwrap();
+        [Axis::EXPERT_SLOT, Axis::Channel].map(|axis| point.size(axis))
+    };
+    let points = moe.activation_points(LAYER);
+    assert_eq!(points.len(), 7);
+    for point in &points {
+        let fixed = point.axes.iter().zip(shape_at(&moe, point));
+        for (axis, extent) in fixed {
+            let input = matches!(axis, Axis::Batch | Axis::Token);
+            assert_eq!(
+                point.size(*axis),
+                (!input).then_some(extent),
+                "{}",
+                point.name
+            );
+        }
+    }
+
+    // Unequal experts still write vectors of one width, but their neurons have none in common.
+    moe.routed[1] = sparse(&SparseMoeConfig::new(6, 9, 4, 2), 5).routed[1].clone();
+    assert_eq!(stated(&moe, LAYER.expert_neurons()), [Some(2), None]);
+    assert_eq!(stated(&moe, LAYER.expert_outputs()), [Some(2), Some(6)]);
+
+    // Nothing is known about a layer without experts, which no pass can run.
+    moe.routed.clear();
+    assert_eq!(stated(&moe, LAYER.expert_outputs()), [None, None]);
+}
+
+/// Listing the points of a layer whose weights were not loaded yet draws no parameter.
+#[test]
+fn the_catalog_leaves_parameters_uninitialized() {
+    let config = SparseMoeConfig::new(6, 7, 4, 2);
+    let moe = config.init::<TestBackend>(&Default::default()).unwrap();
+    let points = moe.activation_points(LAYER);
+    assert_eq!(points[3], LAYER.expert_neurons().info());
+    assert_eq!(points[3].size(Axis::Channel), Some(7));
+    assert_eq!(points[4].size(Axis::Channel), Some(6));
+    for expert in &moe.routed {
+        for projection in [&expert.gate_proj, &expert.up_proj, &expert.down_proj] {
+            assert!(!projection.weight.is_initialized());
+        }
+    }
+}
+
 /// Which half of an expert ran, on how many rows.
 type Call = (usize, &'static str, usize);
 

@@ -15,7 +15,7 @@ use super::super::test_support::{
     tiny_model,
 };
 use super::*;
-use crate::TokenMask;
+use crate::{DecodeState, LogitsSelection, TokenMask};
 
 /// Absolute tolerance between cached and stateless F32 logits.
 const TOLERANCE: f32 = 2e-5;
@@ -308,6 +308,7 @@ fn inactive_rows_decode_to_zeros_without_state_change() {
             &ForwardOptions {
                 hidden_states: true,
                 router_logits: true,
+                attentions: true,
                 ..ForwardOptions::default()
             },
         )
@@ -316,6 +317,12 @@ fn inactive_rows_decode_to_zeros_without_state_change() {
     assert!(host(idle.logits).iter().all(|&value| value == 0.0));
     assert_eq!(idle.hidden_states.len(), 3 + 2);
     assert_eq!(idle.routers.len(), 3);
+    // Patterns run over the four cached positions of the longest row.
+    assert_eq!(idle.attentions.len(), 3);
+    for pattern in idle.attentions {
+        assert_eq!(pattern.dims(), [2, 4, 1, 4]);
+        assert!(host(pattern).iter().all(|&value| value == 0.0));
+    }
     // Every logits selection keeps its shape; unrequested outputs stay empty.
     for (logits, selected) in [
         (LogitsSelection::All, 1),
@@ -854,14 +861,6 @@ fn incompatible_states_and_requests_are_refused() {
             .is_err()
     );
     let mut cache = state(&model, 1, 8);
-    let attentions = ForwardOptions {
-        attentions: true,
-        ..ForwardOptions::default()
-    };
-    assert!(matches!(
-        model.prefill(input(row(&[1, 2]), None, None), &mut cache, &attentions),
-        Err(Error::BackendCapability(_))
-    ));
     assert!(
         model
             .prefill(

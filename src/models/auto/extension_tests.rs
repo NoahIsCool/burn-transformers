@@ -913,7 +913,10 @@ fn padding_of_captures_is_zero_only_where_the_guide_says_so() {
     for (family, model) in families() {
         let masked = matches!(
             family,
-            AutoCausalConfig::Llama | AutoCausalConfig::Gemma | AutoCausalConfig::GptOss
+            AutoCausalConfig::Llama
+                | AutoCausalConfig::Gemma
+                | AutoCausalConfig::Qwen3Moe
+                | AutoCausalConfig::GptOss
         );
         let unmasked = unmasked_points(&model, input());
         let name = family.model_type();

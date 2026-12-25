@@ -332,13 +332,15 @@ impl<B: Backend> GroupedQueryAttention<B> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
         let point = points.head_output();
+        let ([batch, heads, tokens, _], dtype) = (context.dims(), context.dtype());
         if !hooks.needs_point(point.info()) {
+            let shape = [batch, heads, tokens, output.dims()[2]];
+            hooks.skip_point(point, shape, dtype, &output.device())?;
             return Ok(output);
         }
         let changes = hooks.is_edited(point.info());
-        let dtype = context.dtype();
-        let heads = HeadProducts::of_output(&self.o_proj, self.query_heads, dtype)?;
-        let outputs = heads.multiply(context)?;
+        let products = HeadProducts::of_output(&self.o_proj, self.query_heads, dtype)?;
+        let outputs = products.multiply(context)?;
         let read = hooks.apply(point, outputs.clone())?;
         if !changes {
             return Ok(output);

@@ -13,12 +13,11 @@
 //! E_j(u) = down_j((clamp(up_j u, ±7) + 1) · g · σ(1.702 g)),   g = min(gate_j u, 7)
 //! ```
 //!
-//! The decoder layer's crate-private `forward` is the only implementation
-//! of that equation. The stateless pass, the hooked pass, staged execution, and the
-//! batched cached step differ only in where attention finds its keys, which
-//! the private `LayerKeys` trait abstracts: the `sequence` submodule attends
-//! over the input's own tokens with causal/sliding/padding masks, and the
-//! `decode` submodule attends over full-storage and sliding-ring KV caches.
+//! The code of the first three lines is shared with Qwen3-MoE. This module names the
+//! norms, the attention, and the experts that they run. Complete, hooked, staged, and
+//! cached passes all use that one block and differ only in where attention finds its keys:
+//! the `sequence` submodule attends over the input's own tokens with causal, sliding, and
+//! padding masks, and the `decode` submodule over full-storage and sliding-ring KV caches.
 //!
 //! # Shared components
 //!
@@ -48,8 +47,8 @@
 //! Padding never consumes a position: implicit positions are valid-token
 //! ordinals, and a padded key is excluded from every query. A padded query
 //! still attends to the valid keys up to its ordinal, and the sinks give
-//! every row probability mass, so padded outputs stay finite; they are
-//! unspecified, and hooked passes zero them at every activation point.
+//! every row probability mass, so padded outputs stay finite. They are
+//! unspecified. In a hooked pass, every point that an action reads is zero there.
 
 use burn::{
     module::Module,
@@ -59,27 +58,34 @@ use burn::{
 
 use crate::{
     CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result, TokenMask,
-    architecture::{Activation, ModelWeights, RouterDiagnostics},
-    attention::{
-        AttentionConnectivity, AttentionPrecisionMode, AttentionProjection, GroupedQueryAttention,
-    },
+    architecture::{Activation, ModelWeights},
+    attention::{AttentionConnectivity, AttentionPrecisionMode, GroupedQueryAttention},
     feed_forward::{ClampedSwiGlu, GatedFeedForward},
-    intervention::{AttentionPoints, Hooks, Layer, PointInfo, Stack},
+    intervention::{Hooks, Layer, PointInfo},
+    layout,
     moe::{
         RoutedExpertPrecision, RouterConfig, deterministic_top_k, dispatch_routed_experts,
         experts::GatedExperts,
-        hooks::{MoeHooks, route, sparse_points},
+        hooks::{MoeHooks, route, sized_sparse_points},
         load_balancing_loss, router_logits,
     },
     normalization::RmsNorm,
     operations,
-    position::{RotaryAngles, RotaryFrequencies, apply_rotary, rotary_angles_from_frequencies},
+    position::{RotaryAngles, RotaryFrequencies, rotary_angles_from_frequencies},
     projection::{Projection, rows::flattened_rows},
 };
 
 use super::architecture::GptOssArchitecture;
 use super::config::GptOssConfig;
-use crate::models::shared::{InputContract, InputNames, select_hidden, validate_input};
+use crate::models::{
+    llama::model::graph::attention_patterns,
+    shared::{
+        InputContract, InputNames,
+        patterns::with_attention_patterns,
+        routed_decoder::{Diagnostics, MlpOutput, Requested, RoutedLayer, RoutedStack},
+        select_hidden, validate_input,
+    },
+};
 
 mod decode;
 mod experiment;
@@ -101,31 +107,7 @@ pub(super) const INPUT_NAMES: InputNames<'static> = InputNames {
 /// Owner named when an input lives on another device than the parameters.
 const PARAMETERS: &str = "gpt-oss model parameters";
 
-// The shared block.
-
-/// Where one attention call finds its keys and values.
-///
-/// Implementations own the masks and rotary tables of one call; the block
-/// projects and rotates, then hands the projection over.
-pub(super) trait LayerKeys<B: Backend> {
-    /// Rotary tables of this call, in the activation dtype.
-    fn angles(&self) -> &RotaryAngles<B>;
-
-    /// Which `[batch, token]` columns of this call hold a token, or `None` if all of them do.
-    fn token_mask(&self) -> Option<TokenMask<B>>;
-
-    /// Attends the rotated `projection` for block `layer`.
-    ///
-    /// Returns the output-projected `[batch, token, d]` attention output.
-    fn attend(
-        &mut self,
-        layer: usize,
-        attention: &GroupedQueryAttention<B>,
-        projection: AttentionProjection<B>,
-        points: AttentionPoints,
-        hooks: &mut Hooks<'_, B>,
-    ) -> Result<Tensor<B, 3>>;
-}
+// One block.
 
 /// The routed feed-forward network of one block: a biased router and `E` experts.
 ///
@@ -184,10 +166,23 @@ impl<B: Backend> GptOssSparseMlp<B> {
     /// Lists the points of [`Self::forward_with_hooks`] for `layer`, in emission order.
     ///
     /// They are the router's scores, the experts that it chooses, and their weights,
-    /// neurons, and weighted outputs (see [`Layer::router_logits`]).
+    /// neurons, and weighted outputs (see [`Layer::router_logits`]). Every entry states
+    /// the extents that the module fixes, without drawing a parameter.
     #[must_use]
     pub fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
-        sparse_points(layer, false)
+        // The router's matrix has one row of `d` elements per expert.
+        let elements = self.router.weight.lazy_shape().num_elements();
+        let width = elements.checked_div(self.experts.len()).unwrap_or(0);
+        let slots = self.routing.experts_per_token;
+        sized_sparse_points(layer, false, &self.bank(), slots, width)
+    }
+
+    /// Returns the experts with their clamped unit.
+    fn bank(&self) -> GatedExperts<'_, B> {
+        GatedExperts {
+            experts: &self.experts,
+            unit: Some(&self.glu),
+        }
     }
 
     /// Routes and evaluates `[batch, token, d]` states, emitting the expert points of `layer`.
@@ -238,16 +233,13 @@ impl<B: Backend> GptOssSparseMlp<B> {
             decision.weights.cast(dtype),
             decision.experts,
             Some(decision.non_finite_tokens),
-            &GatedExperts {
-                experts: &self.experts,
-                unit: Some(&self.glu),
-            },
+            &self.bank(),
             RoutedExpertPrecision::uniform(dtype),
             Some(&mut hooks),
         )?;
         Ok((
-            dispatch.hidden_state.reshape([batch, tokens, hidden]),
-            logits.reshape([batch, tokens, experts]),
+            layout::reshape(dispatch.hidden_state, [batch, tokens, hidden]),
+            layout::reshape(logits, [batch, tokens, experts]),
         ))
     }
 }
@@ -284,78 +276,55 @@ impl<B: Backend> GptOssDecoderLayer<B> {
         })
     }
 
-    /// Runs block `index` on `[batch, token, d]` states, emitting its hook points.
-    ///
-    /// Returns the block output and the block's raw router logits. Points
-    /// are emitted in [`Self::activation_points`] order; with empty hooks
-    /// every emission is a no-op.
-    pub(super) fn forward(
-        &self,
-        hidden: Tensor<B, 3>,
-        index: usize,
-        keys: &mut impl LayerKeys<B>,
-        hooks: &mut Hooks<'_, B>,
-    ) -> Result<(Tensor<B, 3>, Tensor<B, 3>)> {
-        let layer = Layer::decoder(index);
-        let residual = hooks.apply(layer.residual_pre(), hidden)?;
-        let input = hooks.apply(
-            layer.attention_input(),
-            self.input_layernorm.forward(residual.clone()),
-        )?;
-        let mut projection = self.self_attn.project_self(input)?;
-        (projection.query, projection.key) =
-            apply_rotary(projection.query, projection.key, keys.angles())?;
-        let attention = keys.attend(
-            index,
-            &self.self_attn,
-            projection,
-            layer.self_attention(),
-            hooks,
-        )?;
-        let attention = hooks.apply(layer.attention_output(), attention)?;
-        let hidden = residual + attention;
-        let input = hooks.apply(
-            layer.mlp_input(),
-            self.post_attention_layernorm.forward(hidden.clone()),
-        )?;
-        let token_mask = keys.token_mask();
-        let (mlp, router_logits) =
-            self.mlp
-                .forward_padded(input, token_mask.as_ref(), layer, hooks)?;
-        let mlp = hooks.apply(layer.mlp_output(), mlp)?;
-        Ok((
-            hooks.apply(layer.residual_post(), hidden + mlp)?,
-            router_logits,
-        ))
-    }
-
     /// Lists the points this block emits as block `index`, in emission order.
     ///
-    /// Score and pattern points exist only under
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`]; with sinks the pattern
-    /// rows sum to `1 - p_sink`.
+    /// They follow the residual stream through both branches: each norm's divisor and
+    /// result, the points of [`GroupedQueryAttention::activation_points`] with the
+    /// probability of the sinks, those of [`GptOssSparseMlp::activation_points`], and what
+    /// each branch adds. The pattern leaves out the sink, so its rows sum to `1 - p_sink`.
+    /// Every entry states the extents that the block fixes.
     #[must_use]
     pub fn activation_points(&self, index: usize) -> Vec<PointInfo> {
-        let layer = Layer::decoder(index);
-        let attention = layer.self_attention();
-        let mut points = vec![
-            layer.residual_pre().info(),
-            layer.attention_input().info(),
-            attention.query().info(),
-            attention.key().info(),
-            attention.value().info(),
-        ];
-        if self.self_attn.precision_mode == AttentionPrecisionMode::EagerFp32Softmax {
-            points.extend([attention.scores().info(), attention.pattern().info()]);
-        }
-        points.extend([
-            attention.head_context().info(),
-            layer.attention_output().info(),
-            layer.mlp_input().info(),
-        ]);
-        points.extend(self.mlp.activation_points(layer));
-        points.extend([layer.mlp_output().info(), layer.residual_post().info()]);
-        points
+        RoutedLayer::points(self, index)
+    }
+}
+
+impl<B: Backend> RoutedLayer<B> for GptOssDecoderLayer<B> {
+    /// Returns the norm of what attention reads.
+    fn attention_norm(&self) -> &RmsNorm<B> {
+        &self.input_layernorm
+    }
+
+    /// Returns the self-attention with learned sinks.
+    fn attention(&self) -> &GroupedQueryAttention<B> {
+        &self.self_attn
+    }
+
+    /// Returns the norm of what the experts read.
+    fn mlp_norm(&self) -> &RmsNorm<B> {
+        &self.post_attention_layernorm
+    }
+
+    /// Returns the number of experts, which every block has.
+    fn experts(&self) -> Option<usize> {
+        Some(self.mlp.experts.len())
+    }
+
+    /// Runs the routed experts and returns the router's raw scores.
+    fn mlp(
+        &self,
+        input: Tensor<B, 3>,
+        tokens: Option<&TokenMask<B>>,
+        layer: Layer,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<MlpOutput<B>> {
+        let (output, logits) = self.mlp.forward_padded(input, tokens, layer, hooks)?;
+        Ok((output, Some(logits)))
+    }
+
+    /// Lists the points of the routed experts.
+    fn mlp_points(&self, layer: Layer) -> Vec<PointInfo> {
+        self.mlp.activation_points(layer)
     }
 }
 
@@ -376,16 +345,6 @@ pub struct GptOssModel<B: Backend> {
     /// Validated executable topology derived from `config`.
     #[module(skip)]
     pub architecture: GptOssArchitecture,
-}
-
-/// Final states and requested diagnostics of one backbone pass.
-pub(super) struct Backbone<B: Backend> {
-    /// Final-normalized states `[batch, token, d]`.
-    pub(super) hidden: Tensor<B, 3>,
-    /// Embedding, every block output, and the final states, when requested.
-    pub(super) hidden_states: Vec<Tensor<B, 3>>,
-    /// Raw `[batch, token, E]` router logits of every block, when requested.
-    pub(super) router_logits: Vec<Tensor<B, 3>>,
 }
 
 impl<B: Backend> GptOssModel<B> {
@@ -433,14 +392,22 @@ impl<B: Backend> GptOssModel<B> {
             .to_dtype(self.activation_dtype()))
     }
 
-    /// Runs embedding, every block, and the final norm inside the caller's hook scope.
-    fn forward(
+    /// Borrows the parts that the shared passes run.
+    const fn stack(&self) -> RoutedStack<'_, B, GptOssDecoderLayer<B>> {
+        RoutedStack {
+            embedding: &self.embed_tokens,
+            layers: self.layers.as_slice(),
+            norm: &self.norm,
+        }
+    }
+
+    /// Runs a complete pass over the input's own tokens inside the caller's hook scope.
+    fn run(
         &self,
         input: &CausalLmInput<B>,
-        retain_hidden_states: bool,
-        retain_router_logits: bool,
+        requested: Requested,
         hooks: &mut Hooks<'_, B>,
-    ) -> Result<Backbone<B>> {
+    ) -> Result<(Tensor<B, 3>, Diagnostics<B>)> {
         let device = self.embed_tokens.weight.lazy_device();
         let validated = validate_input(input, &device, &self.input_contract())?;
         let positions = validated.require_positions(INPUT_NAMES.position_ids)?;
@@ -449,44 +416,8 @@ impl<B: Backend> GptOssModel<B> {
         // fused causal path and build no plane.
         let padding = input.token_mask.as_ref().filter(|_| !validated.fully_valid);
         let mut keys = SequenceKeys::new(self, angles, padding, input.token_ids.dims())?;
-        let mut hidden = hooks.apply(
-            Stack::Decoder.embedding(),
-            self.embed_tokens.forward(input.token_ids.clone()),
-        )?;
-        let mut hidden_states = Vec::new();
-        let mut router_logits = Vec::new();
-        for (index, layer) in self.layers.iter().enumerate() {
-            if retain_hidden_states {
-                hidden_states.push(hidden.clone());
-            }
-            let (output, logits) = layer.forward(hidden, index, &mut keys, hooks)?;
-            hidden = output;
-            if retain_router_logits {
-                router_logits.push(logits);
-            }
-        }
-        if retain_hidden_states {
-            hidden_states.push(hidden.clone());
-        }
-        let hidden = hooks.apply(Stack::Decoder.final_norm(), self.norm.forward(hidden))?;
-        if retain_hidden_states {
-            hidden_states.push(hidden.clone());
-        }
-        Ok(Backbone {
-            hidden,
-            hidden_states,
-            router_logits,
-        })
-    }
-
-    /// Lists every point of a complete pass, in emission order.
-    fn activation_points(&self) -> Vec<PointInfo> {
-        let mut points = vec![Stack::Decoder.embedding().info()];
-        for (index, layer) in self.layers.iter().enumerate() {
-            points.extend(layer.activation_points(index));
-        }
-        points.push(Stack::Decoder.final_norm().info());
-        points
+        self.stack()
+            .run(input.token_ids.clone(), &mut keys, requested, hooks)
     }
 }
 
@@ -538,11 +469,11 @@ impl<B: Backend> GptOssForCausalLm<B> {
 
     /// Selects the attention operation graph of every layer.
     ///
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`] materializes scores, runs
-    /// softmax (with the sink column) in F32 as the eager reference does, and
-    /// exposes the score and pattern hook points and
-    /// [`ForwardOptions::attentions`]; the default backend graph uses fused
-    /// kernels with the sink folded in as an extra key.
+    /// [`AttentionPrecisionMode::EagerFp32Softmax`] materializes scores and runs
+    /// softmax (with the sink column) in F32 as the eager reference does. The default
+    /// backend graph uses fused kernels with the sink folded in as an extra key. It
+    /// materializes the scores of a layer only when an action, or
+    /// [`ForwardOptions::attentions`], reads them, the pattern, or the sinks' probability.
     #[must_use]
     pub fn with_attention_precision(mut self, mode: AttentionPrecisionMode) -> Self {
         for layer in &mut self.model.layers {
@@ -558,104 +489,56 @@ impl<B: Backend> GptOssForCausalLm<B> {
     /// `output_router_logits`) returns every block's raw router logits;
     /// `options.auxiliary_losses` returns the reference's stack-wide
     /// load-balancing objective, without its training coefficient.
-    /// `options.attentions` requires
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`].
+    /// `options.attentions` captures every block's attention pattern, which
+    /// materializes the attention matrices.
     ///
     /// # Errors
     ///
-    /// Returns input validation errors (see `models::shared`), routing
-    /// errors, or a capability error for attention capture under fused
-    /// kernels.
+    /// Returns input validation errors (see `models::shared`) and routing errors.
     pub fn forward(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
         if options.attentions {
-            return self.forward_capturing_attentions(input, options);
+            let patterns = attention_patterns(self.model.layers.len());
+            return with_attention_patterns(patterns, options, |options, hooks| {
+                self.forward_with_hooks(input, options, hooks)
+            });
         }
-        let backbone = self.model.forward(
-            &input,
-            options.hidden_states,
-            self.retains_router_logits(options),
-            &mut Hooks::new(),
-        )?;
-        self.finish(input, options, backbone)
+        self.run(input, options, &mut Hooks::new())
     }
 
-    /// Returns whether a call needs every block's router logits.
-    fn retains_router_logits(&self, options: &ForwardOptions) -> bool {
-        options.router_logits || options.auxiliary_losses || self.config().output_router_logits
-    }
-
-    /// Projects the requested positions and assembles the output.
-    fn finish(
+    /// Runs the stateless pass inside the caller's hook scope.
+    fn run(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
-        backbone: Backbone<B>,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<CausalLmOutput<B>> {
-        let selected = select_hidden(
-            backbone.hidden.clone(),
-            input.token_mask.as_ref(),
-            &options.logits,
-        )?;
-        let logits = self.project_logits(selected)?;
-        let final_hidden_state = options.hidden_states.then_some(backbone.hidden);
-        self.assemble(
-            logits,
-            final_hidden_state,
-            backbone.hidden_states,
-            backbone.router_logits,
-            input.token_mask.as_ref(),
-            options,
-        )
+        let requested = self.requested(options);
+        let (hidden, kept) = self.model.run(&input, requested, hooks)?;
+        let tokens = input.token_mask.as_ref();
+        let logits = self.project_logits(select_hidden(hidden, tokens, &options.logits)?)?;
+        kept.into_output(logits, requested, |routers| {
+            self.auxiliary_loss(routers, tokens)
+        })
     }
 
-    /// Builds the output with router diagnostics and the auxiliary loss as requested.
+    /// Reads what a call returns beside its logits.
+    const fn requested(&self, options: &ForwardOptions) -> Requested {
+        Requested::new(options, self.config().output_router_logits)
+    }
+
+    /// Computes the load-balancing loss over the `routers` that ran.
     ///
-    /// `router_logits` are rectangular `[batch, token, E]` tensors aligned
-    /// with `token_mask`, which excludes padding from the loss.
-    pub(super) fn assemble(
+    /// Their `[batch, token, E]` scores align with `tokens`, which excludes padding.
+    fn auxiliary_loss(
         &self,
-        logits: Tensor<B, 3>,
-        final_hidden_state: Option<Tensor<B, 3>>,
-        hidden_states: Vec<Tensor<B, 3>>,
-        router_logits: Vec<Tensor<B, 3>>,
-        token_mask: Option<&TokenMask<B>>,
-        options: &ForwardOptions,
-    ) -> Result<CausalLmOutput<B>> {
-        let load_balancing_loss = options
-            .auxiliary_losses
-            .then(|| {
-                gpt_oss_load_balancing_loss(
-                    &router_logits,
-                    self.architecture().experts_per_token,
-                    token_mask,
-                )
-            })
-            .transpose()?;
-        let routers = if options.router_logits || self.config().output_router_logits {
-            router_logits
-                .into_iter()
-                .map(|logits| RouterDiagnostics {
-                    logits: Some(logits),
-                    // The reference objective spans every block; it is returned once below.
-                    load_balancing_loss: None,
-                    z_loss: None,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Ok(CausalLmOutput {
-            logits,
-            final_hidden_state,
-            hidden_states,
-            attentions: Vec::new(),
-            routers,
-            load_balancing_loss,
-        })
+        routers: &[Tensor<B, 3>],
+        tokens: Option<&TokenMask<B>>,
+    ) -> Result<Tensor<B, 1>> {
+        gpt_oss_load_balancing_loss(routers, self.architecture().experts_per_token, tokens)
     }
 
     /// Applies the independent or tied vocabulary projection to `[batch, token, d]`.

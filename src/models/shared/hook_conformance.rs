@@ -805,7 +805,9 @@ fn deliberate() -> Error {
 ///
 /// Before the pass that `failing` picks, another one reads all remaining columns
 /// with infinite keys and values and then fails. The passes after it are shorter,
-/// so they read slots that it has written.
+/// so they read slots that it has written. What its attention returns is zeroed: a
+/// router refuses scores that are not finite, and every layer has to write its keys
+/// before the pass fails.
 pub(crate) fn assert_abandoned_passes_leave_the_cache<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
@@ -830,6 +832,9 @@ pub(crate) fn assert_abandoned_passes_leave_the_cache<M: HookedCausalLanguageMod
                 {
                     let point = Point::<4>::try_from(point.clone()).unwrap();
                     hooks.edit(point, |stored| stored * f32::INFINITY);
+                } else if point.name.ends_with(".attention.output") {
+                    let point = Point::<3>::try_from(point.clone()).unwrap();
+                    hooks.edit(point, |output| output.zeros_like());
                 }
             }
             hooks.try_edit(Stack::Decoder.final_norm(), |_| Err(deliberate()));
@@ -904,10 +909,15 @@ impl ModuleMapper<TestBackend> for Cast {
 
 /// Asserts the contract for F16 and BF16 copies of the model, up to eight units of rounding.
 ///
-/// Both evaluation orders round every result to the narrow type, which nearly always
-/// gives the same number: on x86-64 and on AArch64 the tiny models agree bit for bit.
 /// Every activation must keep the dtype that it has in the stateless pass, also
 /// where the hook engine fills in zeros for tokens and keys that a pass lacks.
+///
+/// Flex forms a BF16 product as an F32 sum that it rounds once, so BF16 passes of any length
+/// agree bit for bit. So do nearly all F16 models on AArch64. On x86-64, Flex rounds the F16
+/// product of a single row after every term, which moves the outputs of single heads and,
+/// more, the experts: their number of tokens differs between passes, and what differs
+/// travels through all later blocks. Some random models exceed the limit there, so choose
+/// one that stays well below it.
 pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
@@ -932,15 +942,19 @@ pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<T
 
 /// Asserts that attention keeps its fused kernel in every pass that needs no attention matrix.
 ///
-/// In F16 that kernel rounds once and the eager graph after every product, so the
+/// In BF16 that kernel rounds once and the eager graph after every product, so the
 /// bits of the outputs tell which of them ran. Compared are plain passes, passes
 /// with captures elsewhere, and passes before the first selected key exists. The
 /// text needs a row with padding, for which stateless passes declare validity.
+///
+/// F16 would tell more than that. A captured activation reads zero at padding, which may
+/// then choose other experts, and on x86-64 the F16 result of a token depends on whether it
+/// is alone in its expert (see [`assert_half_precision_hooks_conform`]).
 pub(crate) fn assert_unrequested_matrices_stay_fused<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
 ) {
-    let model = model.clone().map(&mut Cast(DType::F16));
+    let model = model.clone().map(&mut Cast(DType::BF16));
     let catalog = model.cached_activation_points().unwrap();
     let elsewhere = catalog
         .iter()

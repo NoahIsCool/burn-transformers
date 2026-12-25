@@ -1121,10 +1121,22 @@ impl<B: Backend> SparseMoe<B> {
     /// They are [`Layer::router_logits`], [`Layer::expert_ids`],
     /// [`Layer::router_weights`], [`Layer::expert_neurons`], and
     /// [`Layer::expert_outputs`]. A layer with shared experts adds
-    /// [`Layer::routed_output`] and [`Layer::shared_output`].
+    /// [`Layer::routed_output`] and [`Layer::shared_output`]. Each entry states the
+    /// extents that the layer fixes: its experts, how many of them run for a token,
+    /// their neurons, and the width of what they write.
     #[must_use]
     pub fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
-        hooks::sparse_points(layer, !self.shared.is_empty())
+        let experts = GatedExperts {
+            experts: &self.routed,
+            unit: None,
+        };
+        hooks::sized_sparse_points(
+            layer,
+            !self.shared.is_empty(),
+            &experts,
+            self.experts_per_token,
+            self.hidden_size,
+        )
     }
 
     /// Routes and dispatches like [`Self::forward`] while emitting the points of `layer`.
