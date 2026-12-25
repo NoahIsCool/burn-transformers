@@ -59,7 +59,7 @@ use vstd::prelude::*;
 /// Most containers a value may nest when MiniJinja compares, prints, or drops it.
 ///
 /// Without optimization, a render that uses a value of this depth needs at
-/// most 373,639 bytes of stack, 1.8 KiB per level, and 678,175 bytes inside
+/// most 374,247 bytes of stack, 1.8 KiB per level, and 678,175 bytes inside
 /// the deepest calls the sandbox lets run (see the table in [`depth`](super::depth)).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const VALUE_NESTING: usize = 208;
@@ -77,8 +77,8 @@ const UNBOUNDED: usize = 209;
 ///
 /// A sweep evaluates each flow once and carries a value along every chain
 /// that stands in source order, so most templates need a few; one with a
-/// growing value needs 209. Of 146 published templates, the largest has 8,028
-/// flows and needs 17 sweeps, 136,476 evaluations.
+/// growing value needs 209. Of 146 published templates, the largest has 8,157
+/// flows and needs 17 sweeps, 138,669 evaluations.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub(crate) const SOLVE_STEPS: usize = 4_194_304;
 

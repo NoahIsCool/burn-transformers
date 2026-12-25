@@ -75,7 +75,7 @@ use super::{
 const NESTED_CALLS: usize = CHAT_TEMPLATE_RECURSION_LIMIT / 6;
 /// Most flows that are copied for each of those calls, 4 MiB; with more, every deep place gets a check.
 ///
-/// The published templates that need the copies have at most 1,403.
+/// The published templates that need the copies have at most 1,487.
 const UNROLLED_FLOWS: usize = 131_072;
 /// Levels of a macro that is used as a value: a map with the list of its parameters.
 const MACRO: usize = 2;
@@ -810,7 +810,7 @@ impl<'a> Values<'a> {
     /// Clears the places in `deep` whose value only grows from one macro call to the next one inside it.
     ///
     /// The sandbox ends a render at [`NESTED_CALLS`] nested calls, so such a
-    /// value stays bounded (see [`calls`]).
+    /// value stays bounded (see [`calls`](super::calls)).
     fn bound_by_calls(&self, deep: &mut [bool]) {
         let scopes = self.call_scopes();
         let copies = self.flows.recorded().len() * (NESTED_CALLS + 1);

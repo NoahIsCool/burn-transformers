@@ -47,13 +47,14 @@
 //! | Build       | Platform               | Syntax  | Values  | Calls   |
 //! |-------------|------------------------|---------|---------|---------|
 //! | unoptimized | Linux x86-64, Rust 1.95 | 825,951 | 350,679 | 653,159 |
-//! | unoptimized | macOS arm64, Rust 1.99 | 893,591 | 373,639 | 678,175 |
+//! | unoptimized | macOS arm64, Rust 1.99 | 893,591 | 374,247 | 678,175 |
 //! | optimized   | Linux x86-64, Rust 1.95 | 310,031 | 125,591 | 195,015 |
 //! | optimized   | macOS arm64, Rust 1.99 | 330,303 | 132,111 | 187,695 |
 //!
 //! A 2 MiB stack is thus at least 2.3 times what a render needs without
-//! optimization, and 6.3 times with it. The tests run the deepest templates
-//! on 1 MiB.
+//! optimization, and 6.3 times with it. Rust 1.92, the oldest supported
+//! release, and 1.97 need no more on Linux: at most 825,903 and 300,047 bytes.
+//! The tests run the deepest templates on 1 MiB.
 //!
 //! # Verified behavior
 //!
