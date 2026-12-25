@@ -4,16 +4,22 @@ use std::{fs::File, io::Write, path::Path};
 
 use burn::{
     backend::Flex,
-    tensor::{Int, Tensor, TensorData},
+    tensor::{DType, Int, Tensor, TensorData, bf16},
 };
+use safetensors::{Dtype, tensor::TensorView};
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
 use super::*;
 use crate::{
     CausalLmInput, ForwardOptions,
-    checkpoint::{CheckpointError, KeyMatcher, TensorOperation, TensorSink},
-    models::deepseek_v2::{DeepseekV2Config, model::tests_support::tiny_config},
+    checkpoint::{
+        CheckpointError, DTypePolicy, KeyMatcher, TensorDType, TensorOperation, TensorSink,
+    },
+    models::deepseek_v2::{
+        DeepseekV2Config,
+        model::tests_support::{reference_v3_config, tiny_config},
+    },
 };
 
 /// CPU backend with F32 tensor values and I32 token indices for deterministic fixtures.
@@ -64,6 +70,119 @@ fn write_checkpoint(
         .unwrap();
     file.write_all(&header).unwrap();
     file.write_all(&vec![0; offset as usize]).unwrap();
+}
+
+/// Writes a complete artifact of one type, zero except for the correction biases of eight experts.
+fn write_with_bias(
+    root: &Path,
+    contract: &super::super::DeepseekV2CheckpointContract,
+    dtype: Dtype,
+    bias: &[u8],
+) {
+    let tensors: Vec<_> = contract
+        .mappings()
+        .operations()
+        .iter()
+        .map(|operation| {
+            let TensorOperation::Map { source, target, .. } = operation else {
+                panic!("an untied model only renames tensors: {operation:?}");
+            };
+            let mut expected = contract.expected_tensors().iter();
+            let shape = &expected
+                .find(|tensor| &tensor.name == target)
+                .unwrap()
+                .shape;
+            let shape: Vec<_> = shape.iter().map(|&extent| extent as usize).collect();
+            let content = if source.ends_with(".e_score_correction_bias") {
+                bias.to_vec()
+            } else {
+                vec![0; bias.len() / 8 * shape.iter().product::<usize>()]
+            };
+            (source, shape, content)
+        })
+        .collect();
+    let views = tensors.iter().map(|(name, shape, content)| {
+        let view = TensorView::new(dtype, shape.clone(), content).unwrap();
+        (name.as_str(), view)
+    });
+    let file = safetensors::serialize(views, None).unwrap();
+    std::fs::write(root.join("model.safetensors"), file).unwrap();
+}
+
+/// The bias that selects experts keeps every bit, whatever type the weights get.
+///
+/// Regression: a cast to F16 or BF16 rounded it, which can select other
+/// experts. Moonlight stores it in BF16, and F32 holds those values exactly.
+/// Only the policy that never converts has to refuse such a file.
+#[test]
+fn the_correction_bias_is_never_rounded() {
+    /// Values that neither half-precision format holds.
+    const BIAS: [f32; 8] = [
+        0.123_456_7,
+        0.337_448_5,
+        0.551_440_3,
+        0.765_432_1,
+        -0.123_456_7,
+        -0.337_448_5,
+        -0.551_440_3,
+        -0.765_432_1,
+    ];
+    let config = reference_v3_config();
+    let contract = config.checkpoint_contract(Default::default()).unwrap();
+    let load = |stored, bias: &[u8], dtype_policy| {
+        let folder = TempDir::new().unwrap();
+        write_with_bias(folder.path(), &contract, stored, bias);
+        let mut model =
+            DeepseekV2ForCausalLm::<TestBackend>::init(config.clone(), &Default::default())
+                .unwrap();
+        let options = LoadOptions {
+            dtype_policy,
+            ..Default::default()
+        };
+        model.load_checkpoint(folder.path(), &options).map(|_| {
+            let experts = &model.model.layers[1].sparse_mlp.as_ref().unwrap().routed;
+            let bias = experts.correction_bias.as_ref().unwrap();
+            (experts.router.weight.dtype(), bias.val().into_data())
+        })
+    };
+
+    let full: Vec<_> = BIAS.iter().flat_map(|value| value.to_le_bytes()).collect();
+    for (policy, weights) in [
+        (DTypePolicy::Auto, DType::F32),
+        (DTypePolicy::Preserve, DType::F32),
+        (DTypePolicy::Cast(TensorDType::F16), DType::F16),
+        (DTypePolicy::Cast(TensorDType::BF16), DType::BF16),
+    ] {
+        let (found, bias) = load(Dtype::F32, &full, policy).unwrap();
+        assert_eq!(found, weights, "{policy:?}");
+        assert_eq!(bias, TensorData::from(BIAS), "{policy:?}");
+    }
+
+    let short = BIAS.map(bf16::from_f32);
+    let stored: Vec<_> = short.iter().flat_map(|value| value.to_le_bytes()).collect();
+    for (policy, weights) in [
+        (DTypePolicy::Auto, DType::BF16),
+        (DTypePolicy::Cast(TensorDType::F16), DType::F16),
+        (DTypePolicy::Cast(TensorDType::BF16), DType::BF16),
+    ] {
+        let (found, bias) = load(Dtype::BF16, &stored, policy).unwrap();
+        assert_eq!(found, weights, "{policy:?}");
+        assert_eq!(
+            bias,
+            TensorData::from(short.map(bf16::to_f32)),
+            "{policy:?}"
+        );
+    }
+    let error = load(Dtype::BF16, &stored, DTypePolicy::Preserve).unwrap_err();
+    let DeepseekV2CheckpointLoadError::Checkpoint(CheckpointError::DTypeMismatch {
+        tensor,
+        observed: TensorDType::BF16,
+        expected: TensorDType::F32,
+    }) = error
+    else {
+        panic!("{error}");
+    };
+    assert_eq!(tensor, "model.layers.1.sparse_mlp.routed.correction_bias");
 }
 
 /// Invalid target syntax is rejected before model indexing.
@@ -167,6 +286,8 @@ fn local_loader_streams_tied_and_untied_checkpoints() {
 /// only looks similar: a layer behind the declared draft layers, a tensor of
 /// the draft layer under a decoder block, and draft layers that the
 /// configuration does not declare. Exceptions of the caller are added to these.
+/// For a layer that the configuration does not count, the error names the key
+/// that is probably missing.
 #[test]
 fn draft_layers_and_stored_frequencies_are_skipped() {
     let load_with = |draft_layers, extra: &[&str], options: &LoadOptions| {
@@ -201,15 +322,24 @@ fn draft_layers_and_stored_frequencies_are_skipped() {
     let outcome = load_with(2, &with_vision, &vision).unwrap();
     assert_eq!(outcome.report.allowlisted_ignored, with_vision);
 
-    for (draft_layers, name) in [
-        (2, "model.layers.4.eh_proj.weight"),
-        (2, "model.layers.20.eh_proj.weight"),
-        (2, "model.layers.1.eh_proj.weight"),
-        (2, "model.layers.1.self_attn.rotary_emb.inv_freq.weight"),
-        (0, "model.layers.2.eh_proj.weight"),
-        (0, "model.layers.2.self_attn.rotary_emb.inv_freq"),
+    for (draft_layers, uncounted, name) in [
+        (2, true, "model.layers.4.eh_proj.weight"),
+        (2, true, "model.layers.20.eh_proj.weight"),
+        (2, false, "model.layers.1.eh_proj.weight"),
+        (
+            2,
+            false,
+            "model.layers.1.self_attn.rotary_emb.inv_freq.weight",
+        ),
+        (2, false, "model.layers.x.weight"),
+        (0, true, "model.layers.2.eh_proj.weight"),
+        (0, true, "model.layers.2.self_attn.rotary_emb.inv_freq"),
     ] {
         let error = load(draft_layers, &[name]).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(name), "{message}");
+        let key = format!("{draft_layers} draft layers behind them (`num_nextn_predict_layers`)");
+        assert_eq!(message.contains(&key), uncounted, "{message}");
         let DeepseekV2CheckpointLoadError::Checkpoint(CheckpointError::StrictValidation {
             report,
             ..

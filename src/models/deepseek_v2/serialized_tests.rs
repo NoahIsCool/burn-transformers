@@ -11,6 +11,14 @@ fn read(document: &Value) -> DeepseekV2Config {
     serde_json::from_value(document.clone()).expect("the document parses")
 }
 
+/// Returns the message about a document that cannot be read.
+fn refusal(document: Value) -> String {
+    match serde_json::from_value::<DeepseekV2Config>(document) {
+        Ok(config) => panic!("this must be refused: {config:?}"),
+        Err(error) => error.to_string(),
+    }
+}
+
 /// Returns the keys and values that a configuration is saved with.
 fn saved(config: &DeepseekV2Config) -> Map<String, Value> {
     match serde_json::to_value(config).expect("a configuration serializes") {
@@ -184,10 +192,12 @@ fn an_empty_file_is_the_preset_of_its_generation() {
 
 /// A `null` is read as a value. It never brings a default back.
 ///
-/// Three groups of keys: numbers and names, for which `null` is an error;
-/// optional settings, for which it means none; and the number of key and value
-/// heads, for which it means one per query head, as in both classes of
-/// Transformers.
+/// Five groups of keys: numbers and names, for which `null` is an error;
+/// optional settings, for which it means none; numbers of experts and of draft
+/// layers, for which it means zero; the layout of the rotary channels, for which
+/// it means false; and the number of key and value heads, for which it means one
+/// per query head, as in both classes of Transformers. A `deepseek_v3` file
+/// cannot take back its RoPE base, because no reference can run such a file.
 #[test]
 fn a_stated_null_is_not_an_absent_key() {
     let optional = [
@@ -200,6 +210,12 @@ fn a_stated_null_is_not_an_absent_key() {
         "bos_token_id",
         "eos_token_id",
     ];
+    let counts = [
+        "n_routed_experts",
+        "n_shared_experts",
+        "num_experts_per_tok",
+        "num_nextn_predict_layers",
+    ];
     for model_type in [V2, V3] {
         let full = saved(&distinct(model_type));
         for key in full.keys() {
@@ -209,6 +225,14 @@ fn a_stated_null_is_not_an_absent_key() {
             let mut expected = full.clone();
             if key == "num_key_value_heads" {
                 expected.insert(key.clone(), full["num_attention_heads"].clone());
+            } else if counts.contains(&key.as_str()) {
+                expected.insert(key.clone(), json!(0));
+            } else if key == "rope_interleave" {
+                expected.insert(key.clone(), json!(false));
+            } else if key == "rope_theta" && model_type == V3 {
+                let error = parsed.expect_err("a V3 file without a base").to_string();
+                assert!(error.contains("`rope_theta` is null"), "{error}");
+                continue;
             } else if key == "rope_theta" {
                 expected.remove(key);
             } else if optional.contains(&key.as_str()) {
@@ -222,20 +246,181 @@ fn a_stated_null_is_not_an_absent_key() {
     }
 }
 
+/// The keys with a second name in Transformers, and another value that both could hold.
+fn second_names() -> [(&'static str, &'static str, Value); 3] {
+    [
+        ("num_local_experts", "n_routed_experts", json!(64)),
+        ("num_mtp_layers", "num_nextn_predict_layers", json!(2)),
+        (
+            "rope_parameters",
+            "rope_scaling",
+            json!({"rope_type": "linear", "factor": 2.0}),
+        ),
+    ]
+}
+
 /// Every name that Transformers uses for a key is read like the key itself.
+///
+/// A file may also state both names. Equal values are one statement, and a
+/// `null` beside a value says nothing, under either name.
 #[test]
 fn other_names_of_a_key_are_read() {
-    for (name, key) in [
-        ("num_local_experts", "n_routed_experts"),
-        ("num_mtp_layers", "num_nextn_predict_layers"),
-        ("rope_parameters", "rope_scaling"),
-    ] {
-        let expected = saved(&distinct(V3));
-        let mut file = expected.clone();
-        let value = file.remove(key).expect(key);
-        file.insert(name.into(), value);
-        assert_eq!(saved(&read(&Value::Object(file))), expected, "{name}");
+    for (name, key, _) in second_names() {
+        for model_type in [V2, V3] {
+            let expected = saved(&distinct(model_type));
+            let value = expected[key].clone();
+            for (first, second) in [
+                (None, Some(value.clone())),
+                (Some(value.clone()), Some(value.clone())),
+                (Some(value.clone()), Some(Value::Null)),
+                (Some(Value::Null), Some(value.clone())),
+            ] {
+                let mut file = expected.clone();
+                file.remove(key).expect(key);
+                let case = format!("{model_type}: {key} {first:?}, {name} {second:?}");
+                file.extend(first.map(|value| (key.to_owned(), value)));
+                file.extend(second.map(|value| (name.to_owned(), value)));
+                assert_eq!(saved(&read(&Value::Object(file))), expected, "{case}");
+            }
+        }
     }
+}
+
+/// Two names of one key with two values are refused, and the message names both.
+#[test]
+fn two_names_with_different_values_are_refused() {
+    for (name, key, other) in second_names() {
+        for model_type in [V2, V3] {
+            let mut file = saved(&distinct(model_type));
+            assert_ne!(file[key], other, "{key} must differ");
+            file.insert(name.into(), other.clone());
+            let error = refusal(Value::Object(file));
+            let expected = format!(
+                "`{key}` and `{name}` are two names of one setting, but they state different values"
+            );
+            assert!(error.starts_with(&expected), "{error}");
+        }
+    }
+}
+
+/// Two mappings that write the same RoPE differently are equal.
+#[test]
+fn the_two_rope_names_are_compared_by_meaning() {
+    let config = read(&json!({
+        "rope_scaling": {"type": "linear", "factor": 2},
+        "rope_parameters": {"rope_type": "linear", "factor": 2.0, "rope_theta": null},
+    }));
+    assert_eq!(config.rope_scaling.unwrap().factor, Some(2.0));
+}
+
+/// The `YaRN` mapping of the published V3 files with the given extra keys.
+fn yarn(extra: &Value) -> Value {
+    let mut keys = json!({
+        "type": "yarn",
+        "factor": 40,
+        "original_max_position_embeddings": 4096,
+        "beta_fast": 32,
+        "beta_slow": 1,
+        "mscale": 1.0,
+        "mscale_all_dim": 1.0,
+    });
+    let extra = extra.as_object().expect("extra keys are an object").clone();
+    keys.as_object_mut().unwrap().extend(extra);
+    keys
+}
+
+/// A V3 file may repeat what other keys say, but not contradict it.
+///
+/// Transformers lets each of these keys win over the value that it derives, and
+/// DeepSeek's code never reads them. A `deepseek_v2` file is read as before.
+#[test]
+fn repeated_settings_of_a_v3_file_must_agree() {
+    let preset = json!({"max_position_embeddings": 163_840, "rope_scaling": yarn(&json!({}))});
+    for (key, same, other, reason) in [
+        (
+            "head_dim",
+            json!(64),
+            json!(192),
+            "`head_dim` is 192, but `qk_rope_head_dim` is 64; \
+             Transformers reads the first and DeepSeek's code the second",
+        ),
+        (
+            "qk_head_dim",
+            json!(192),
+            json!(256),
+            "`qk_head_dim` is 256, but `qk_nope_head_dim` and `qk_rope_head_dim` add up to 192; \
+             Transformers reads the first and DeepSeek's code the second",
+        ),
+        (
+            "partial_rotary_factor",
+            json!(1.0),
+            json!(0.5),
+            "`partial_rotary_factor` is 0.5, but a full rotation of `qk_rope_head_dim` is 1; \
+             Transformers reads the first and DeepSeek's code the second",
+        ),
+        (
+            "original_max_position_embeddings",
+            json!(4096),
+            json!(8192),
+            "`original_max_position_embeddings` is 8192, but inside the RoPE mapping it is 4096; \
+             Transformers reads the first and DeepSeek's code the second",
+        ),
+    ] {
+        let file = |model_type: &str, value: &Value| {
+            let mut file = preset.clone();
+            file["model_type"] = json!(model_type);
+            file[key] = value.clone();
+            file
+        };
+        let without = {
+            let mut file = preset.clone();
+            file["model_type"] = json!(V3);
+            read(&file)
+        };
+        assert_eq!(read(&file(V3, &same)), without, "{key}");
+        assert_eq!(read(&file(V3, &Value::Null)), without, "{key}");
+        assert_eq!(refusal(file(V3, &other)), reason);
+        read(&file(V2, &other));
+        // The same V2 file runs as V3 if it chooses its experts like V3.
+        let mut routed = file(V2, &other);
+        for (key, value) in [("scoring_func", "sigmoid"), ("topk_method", "noaux_tc")] {
+            routed[key] = json!(value);
+        }
+        assert_eq!(refusal(routed), reason);
+    }
+}
+
+/// Without `YaRN` a trained context has no effect in either reference.
+#[test]
+fn a_trained_context_without_yarn_is_not_compared() {
+    for rope in [
+        Value::Null,
+        json!({"type": "linear", "factor": 2.0, "original_max_position_embeddings": 512}),
+    ] {
+        read(&json!({
+            "model_type": V3,
+            "rope_scaling": rope,
+            "original_max_position_embeddings": 64,
+        }));
+    }
+}
+
+/// A `null` base is accepted where the RoPE mapping states the base, as in Transformers.
+#[test]
+fn a_null_base_needs_another_statement_of_the_base() {
+    let file = |rope: Value| json!({"model_type": V3, "rope_theta": null, "rope_scaling": rope});
+    let nested = read(&file(yarn(&json!({"rope_theta": 50_000.0}))));
+    assert_eq!(nested.rope_theta, None);
+    assert_eq!(nested.rope_scaling.unwrap().rope_theta, Some(50_000.0));
+    for rope in [Value::Null, yarn(&json!({}))] {
+        assert_eq!(
+            refusal(file(rope)),
+            "`rope_theta` is null, and no reference can run a model without a RoPE base; state \
+             the base, or remove the key for a base of 10000"
+        );
+    }
+    let v2 = read(&json!({"model_type": V2, "rope_theta": null}));
+    assert_eq!(v2.rope_theta, None);
 }
 
 /// A type that nobody knows is kept, so that validation can name it.

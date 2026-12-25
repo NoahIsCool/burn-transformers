@@ -34,6 +34,7 @@ use super::{
     AliasRecord, ArtifactSource, CheckpointEquivalenceRecord, CheckpointError, CheckpointManifest,
     DTypeConversion, DTypePolicy, IndexAliasSizeAccounting, IndexTensorAlias, LoadOptions,
     LoadReport, MemoryEstimate, RangeHazard, Result, TensorDType, TensorInventory, TransformRecord,
+    artifact::refuse_fp8,
     check_range_hazards,
     layout::{ConcatError, SectionError, extend_concatenation, section_starts},
 };
@@ -1289,6 +1290,7 @@ fn validate_manifest_index_provenance(
             if let Some(declared) = declared_total_size
                 && *declared != expected_indexed_bytes
             {
+                refuse_fp8(&manifest.tensors)?;
                 let Some(policy) = total_size_policy else {
                     return Err(CheckpointError::TotalSizeMismatch {
                         declared: *declared,
@@ -1344,15 +1346,20 @@ fn consume(consumed: &mut BTreeSet<String>, source: &str) -> Result<()> {
 }
 
 /// Looks up a required physical source and reports its missing checkpoint key.
+///
+/// A source in FP8 is refused here, before a wrong shape or dtype can hide
+/// the reason ([`refuse_fp8`]).
 fn source_tensor<'a>(
     manifest: &'a CheckpointManifest,
     source: &str,
 ) -> Result<&'a TensorInventory> {
-    manifest
-        .tensor(source)
-        .ok_or_else(|| CheckpointError::MissingMappingSource {
+    let (name, tensor) = manifest.tensors.get_key_value(source).ok_or_else(|| {
+        CheckpointError::MissingMappingSource {
             tensor: source.to_owned(),
-        })
+        }
+    })?;
+    refuse_fp8([(name, tensor)])?;
+    Ok(tensor)
 }
 
 /// Requires exact axis-by-axis equality rather than equal flattened element counts.

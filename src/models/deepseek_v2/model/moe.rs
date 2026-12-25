@@ -19,15 +19,23 @@
 //! | --- | --- | --- | --- | --- | --- |
 //! | `softmax` | `greedy` | `softmax(z)` | all | `s_S`, renormalized iff `K > 1` and `norm_topk_prob`, else `* routed_scaling_factor` | DeepSeek-V2-Lite `MoEGate` |
 //! | `softmax` | `group_limited_greedy` | `softmax(z)` | best `topk_group` of `n_group` groups by group max; others scored `0` | as above | DeepSeek-V2 `MoEGate` |
-//! | `sigmoid` | `noaux_tc` | `sigmoid(z)` | best groups by the sum of their two largest `s + b`; no others; top-`K` of `s + b` | `s_S`, renormalized iff `norm_topk_prob`, then `* routed_scaling_factor` | DeepSeek-V3 `MoEGate` |
+//! | `sigmoid` | `noaux_tc` | `sigmoid(z)` | best groups by the sum of their two largest `s + b`; no others; top-`K` of `s + b` | `s_S`, renormalized iff `norm_topk_prob` (refused for `K = 1`), then `* routed_scaling_factor` | DeepSeek-V3 `MoEGate` |
 //!
 //! `b` is the frozen F32 `e_score_correction_bias`, used for selection only.
 //! It can make `s + b` negative, and then it matters what the experts of the
 //! other groups score. DeepSeek-V3's `modeling_deepseek.py`, the main branch
 //! of Transformers (at `f49b28ca`), and llama.cpp use minus infinity, as this
-//! module does. Transformers 5.2 (`DeepseekV3MoE`) and DeepSeek's
-//! `inference/model.py` use `0`, which selects experts of a rejected group
-//! whenever fewer than `K` eligible experts have a positive `s + b`.
+//! module does. So does `inference/model.py` in DeepSeek's GitHub repository
+//! since commit `1398800ebf` of 2025-02-14. Transformers 5.2 (`DeepseekV3MoE`)
+//! and the older `inference/model.py` in the Hugging Face repository (at the
+//! pinned revision `e815299b`) use `0`, which selects experts of a rejected
+//! group whenever fewer than `K` eligible experts have a positive `s + b`.
+//!
+//! With sigmoid scores a single expert per token cannot be renormalized: its
+//! two references disagree, and validation refuses it. DeepSeek's code keeps
+//! `s_S`, and Transformers turns it into 1. Without renormalization both weight
+//! the expert by `s_S * routed_scaling_factor`.
+//!
 //! Greedy selection never reads `n_group` and `topk_group`, so a file may omit
 //! them or state `null`; the group-limited methods require both.
 //! Renormalization divides by `sum + 1e-20`, as both references do. Ties
@@ -191,12 +199,6 @@ pub(super) fn router_config(config: &DeepseekV2Config) -> Result<RouterConfig> {
 impl<B: Backend> DeepseekV2Moe<B> {
     /// Allocates the single-process expert topology and its routing policy.
     pub(super) fn init(config: &DeepseekV2Config, device: &B::Device) -> Result<Self> {
-        if config.ep_size != 1 {
-            return Err(Error::BackendCapability(
-                "DeepSeek expert-parallel checkpoints require distributed execution, which is deferred from v1"
-                    .into(),
-            ));
-        }
         let router = router_config(config)?;
         let mut routed = SparseMoeConfig::new(
             config.hidden_size,
@@ -212,7 +214,7 @@ impl<B: Backend> DeepseekV2Moe<B> {
             .checked_mul(config.n_shared_experts)
             .ok_or_else(|| {
                 Error::configuration(
-                    "deepseek_v2.shared_experts",
+                    format!("{}.shared_experts", config.family()),
                     "intermediate width product overflows usize",
                 )
             })?;

@@ -228,6 +228,7 @@ fn score_scales_resolve_per_mixer_and_position() {
         position: t5.clone(),
         score_scale,
         connectivity: AttentionConnectivity::Global,
+        latent_norm_epsilon: None,
     };
     let latent_scale =
         |score_scale| match &built(&block(MixerSpec::Mla(mla(score_scale))), &device).mixer {
@@ -651,6 +652,7 @@ fn mla_block() -> DecoderLayerSpec {
         },
         score_scale: ScoreScale::Auto,
         connectivity: AttentionConnectivity::Global,
+        latent_norm_epsilon: None,
     }))
 }
 

@@ -2061,6 +2061,11 @@ fn strict_mismatch_report_preserves_all_keys() {
         ..LoadOptions::default()
     };
     let error = build_load_plan(&manifest, &expected, &mappings, &options).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "strict checkpoint validation failed: 1 missing, 1 unexpected tensors; missing: \
+         `missing`; unexpected: `surprise`"
+    );
     let CheckpointError::StrictValidation { report, .. } = error else {
         panic!("unexpected error")
     };
@@ -2068,6 +2073,34 @@ fn strict_mismatch_report_preserves_all_keys() {
     assert_eq!(report.allowlisted_ignored, ["vision.block"]);
     assert_eq!(report.missing, ["missing"]);
     assert_eq!(report.unexpected, ["surprise"]);
+}
+
+/// The message names three tensors of a kind at most, and nothing of a kind that is complete.
+#[test]
+fn strict_mismatch_message_names_the_first_tensors() {
+    let names = ["a", "b", "c", "d"];
+    let stored = names.map(|name| FixtureTensor::new(name, TensorDType::F16, [1]));
+    let message = |stored: &[FixtureTensor<'_>], expected: &[&str]| {
+        let (_temp, manifest) = fixture_manifest(stored);
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&name| ExpectedTensor::new(name, [1]))
+            .collect();
+        let mut mappings = MappingPlan::new();
+        mappings.map("a", "a");
+        build_load_plan(&manifest, &expected, &mappings, &LoadOptions::default())
+            .unwrap_err()
+            .to_string()
+    };
+    let prefix = "strict checkpoint validation failed:";
+    assert_eq!(
+        message(&stored, &["a"]),
+        format!("{prefix} 0 missing, 3 unexpected tensors; unexpected: `b`, `c`, `d`")
+    );
+    assert_eq!(
+        message(&stored[..1], &["a", "z", "y", "x", "w"]),
+        format!("{prefix} 4 missing, 0 unexpected tensors; missing: `w`, `x`, `y`, ...")
+    );
 }
 
 #[test]
@@ -3218,7 +3251,7 @@ fn alias_before_primary_target_is_a_collision_for_every_operation() {
 #[test]
 fn planner_rejects_float_casts_outside_the_runtime_formats() {
     let (_temp, manifest) = fixture_manifest(&[
-        FixtureTensor::new("fp8", TensorDType::F8_E4M3, [4]),
+        FixtureTensor::new("fp8", TensorDType::F8_E5M2, [4]),
         FixtureTensor::new("half", TensorDType::BF16, [4]),
     ]);
     let generic = [
@@ -3241,7 +3274,7 @@ fn planner_rejects_float_casts_outside_the_runtime_formats() {
     assert!(matches!(
         build_load_plan(&manifest, &generic, &identity, &cast_fp8_source),
         Err(CheckpointError::UnsupportedDTypeConversion {
-            source_dtype: TensorDType::F8_E4M3,
+            source_dtype: TensorDType::F8_E5M2,
             target_dtype: TensorDType::BF16
         })
     ));
@@ -3257,13 +3290,83 @@ fn planner_rejects_float_casts_outside_the_runtime_formats() {
             &LoadOptions::default()
         ),
         Err(CheckpointError::UnsupportedDTypeConversion {
-            source_dtype: TensorDType::F8_E4M3,
+            source_dtype: TensorDType::F8_E5M2,
             target_dtype: TensorDType::BF16
         })
     ));
-    // FP8 storage loads unchanged when no conversion is requested.
+    // Without a conversion the plan keeps the stored format.
     let plan = build_load_plan(&manifest, &generic, &identity, &LoadOptions::default()).unwrap();
     assert!(plan.report.dtype_converted.is_empty());
+}
+
+/// Weights in DeepSeek's FP8 are refused for that reason, wherever it is noticed.
+///
+/// Regression: the published folders of V3 and R1 failed at the index total,
+/// which counts two bytes for each element, and with a corrected total as tens
+/// of thousands of unexpected tensors.
+#[test]
+fn fp8_weights_are_refused_with_the_reason() {
+    /// The only shard.
+    const SHARD: &str = "part.safetensors";
+    let stored = [
+        FixtureTensor::new("a.weight", TensorDType::BF16, [4]),
+        FixtureTensor::new("b.weight", TensorDType::F8_E4M3, [4]),
+        FixtureTensor::new("b.weight_scale_inv", TensorDType::F32, [1]),
+        FixtureTensor::new("c.weight", TensorDType::F8_E4M3, [4]),
+    ];
+    let folder = TempDir::new().unwrap();
+    write_shard(folder.path(), SHARD, &stored);
+    let index = stored.each_ref().map(|tensor| (tensor.name, SHARD));
+    let discover = |total: u64| {
+        write_index(folder.path(), &index, Some(total));
+        discover_checkpoint(folder.path(), &LoadOptions::default())
+    };
+    let refuses = |error: CheckpointError| {
+        assert!(
+            matches!(&error, CheckpointError::Fp8Weights { tensor } if tensor == "b.weight"),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("in FP8, which this version does not read: `b.weight`"));
+    };
+    let two_bytes_each = 2 * (4 + 4 + 1 + 4);
+    refuses(discover(two_bytes_each).unwrap_err());
+
+    // A plan refuses the first of these tensors that it reads, whatever type is asked for.
+    let mut manifest = discover(stored.iter().map(FixtureTensor::bytes).sum()).unwrap();
+    let expected = stored
+        .each_ref()
+        .map(|tensor| ExpectedTensor::new(tensor.name, tensor.shape.clone()));
+    let mappings = MappingPlan::identity(&expected);
+    for dtype_policy in [
+        DTypePolicy::Auto,
+        DTypePolicy::Preserve,
+        DTypePolicy::Cast(TensorDType::BF16),
+    ] {
+        let options = LoadOptions {
+            dtype_policy,
+            ..LoadOptions::default()
+        };
+        refuses(build_load_plan(&manifest, &expected, &mappings, &options).unwrap_err());
+    }
+    // It does not refuse a file for tensors that no parameter reads.
+    let read = &expected[..1];
+    let options = LoadOptions {
+        allow_unexpected: vec![KeyMatcher::prefix("b."), KeyMatcher::prefix("c.")],
+        ..LoadOptions::default()
+    };
+    build_load_plan(&manifest, read, &MappingPlan::identity(read), &options).unwrap();
+
+    // Planning checks the total of a manifest again.
+    let ArtifactSource::Index {
+        declared_total_size,
+        ..
+    } = &mut manifest.source
+    else {
+        panic!("not an index");
+    };
+    *declared_total_size = Some(two_bytes_each);
+    refuses(build_load_plan(&manifest, read, &MappingPlan::identity(read), &options).unwrap_err());
 }
 
 /// A nested index resolves co-located shards and records root-relative shard paths.
