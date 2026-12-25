@@ -16,6 +16,11 @@ Rust integration tests load the checkpoint with the crate's strict loader and
 compare against these values, so architecture parity runs in ordinary
 ``cargo test`` without large downloads.
 
+The cases of ``FP8`` are saved as publishers of FP8 weights do it: 8-bit codes
+with one scale for each block. Their reference is the same official
+implementation in F32, with the weights that the codes and scales stand for.
+PyTorch's own ``float8_e4m3fn`` dtype encodes and decodes them.
+
 Python is used because the reference is the official PyTorch implementation.
 The script never contacts a model hub: architectures are built from local
 configuration objects of the installed ``transformers`` package.
@@ -32,10 +37,12 @@ import contextlib
 import hashlib
 import inspect
 import json
+import math
 import os
+import tempfile
 import textwrap
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from unittest import mock
 
 # Keep the reference deterministic and local before importing ML packages.
@@ -231,7 +238,58 @@ CASES: dict[str, tuple[str, dict[str, Any], str]] = {
         },
         "Moonlight: DeepSeek-V3 with direct queries, plain RoPE, two shared experts, and one group of experts.",
     ),
+    "qwen3-fp8": (
+        "qwen3",
+        {},
+        "Qwen3 in one file of FP8 matrices, each with a single BF16 scale, and BF16 vectors and embeddings.",
+    ),
+    "qwen3-moe-fp8": (
+        "qwen3_moe",
+        {"num_experts": 6, "num_experts_per_tok": 2, "moe_intermediate_size": 20, "norm_topk_prob": True},
+        "Qwen3-MoE in shards of FP8 matrices with F32 scales, whose other weights are all F32.",
+    ),
 }
+
+#: DeepSeek-V3 as its authors publish it, with the settings of the case in F32.
+CASES["deepseek-v3-fp8"] = (
+    "deepseek_v3",
+    CASES["deepseek-v3"][1],
+    "DeepSeek-V3 in shards of FP8 matrices with F32 scales, BF16 vectors, and a draft layer.",
+)
+
+
+class Fp8Form(NamedTuple):
+    """How a case stores its weights in FP8, see :func:`publish_fp8`."""
+
+    #: Rows and columns that share a scale, or ``None`` for one scale per matrix.
+    block_size: tuple[int, int] | None
+    #: PyTorch's name of the dtype of the scales.
+    scales: str
+    #: PyTorch's name of the dtype of every weight that is not in FP8.
+    others: str
+    #: Whether the tensors lie in two files with an index.
+    sharded: bool = True
+    #: Whether the index counts two bytes for each element, as DeepSeek's do.
+    counts_elements: bool = False
+    #: Whether a draft layer follows the model's own layers.
+    draft: bool = False
+
+
+#: Case name -> how its weights are stored, for the cases in FP8.
+#:
+#: The block sizes cut blocks off at both edges of most matrices. The published ones,
+#: 128 by 128, are larger than any matrix here and would leave one block in each.
+FP8: dict[str, Fp8Form] = {
+    "deepseek-v3-fp8": Fp8Form((16, 16), "float32", "bfloat16", counts_elements=True, draft=True),
+    "qwen3-fp8": Fp8Form(None, "bfloat16", "bfloat16", sharded=False),
+    "qwen3-moe-fp8": Fp8Form((12, 10), "float32", "float32"),
+}
+
+#: Ends of the names of matrices that publishers leave out of FP8.
+NOT_IN_FP8 = ("embed_tokens.weight", "lm_head.weight", "mlp.gate.weight", "eh_proj.weight", "shared_head.head.weight")
+
+#: Largest finite value of ``float8_e4m3fn``.
+FP8_LARGEST = 448.0
 
 #: Case name -> mean and standard deviation of the experts' correction biases.
 #:
@@ -241,6 +299,7 @@ CORRECTION_BIASES: dict[str, tuple[float, float]] = {
     "deepseek-v3": (0.0, 0.2),
     "deepseek-v3-pruned": (-0.6, 0.2),
     "moonlight": (0.0, 0.2),
+    "deepseek-v3-fp8": (0.0, 0.2),
 }
 
 #: Cases whose pruned experts score minus infinity, see :func:`pruned_with_negative_infinity`.
@@ -328,6 +387,160 @@ def initialize(model: Any, case: str, model_type: str, torch: Any) -> None:
                 buffer.normal_(*CORRECTION_BIASES[case])
 
 
+def checkpoint_files(case: str) -> list[str]:
+    """Names of the files that hold a case's weights, with their index if there is one."""
+
+    if case in FP8 and FP8[case].sharded:
+        shards = [f"model-{number:05}-of-00002.safetensors" for number in (1, 2)]
+        return [*shards, "model.safetensors.index.json"]
+    return ["model.safetensors"]
+
+
+def checkpoint_sha256(case: str, directory: Path) -> Any:
+    """Hash a case's weights: one digest for one file, and otherwise a digest for each."""
+
+    files = checkpoint_files(case)
+    if len(files) == 1:
+        return file_sha256(directory / files[0])
+    return {name: file_sha256(directory / name) for name in files}
+
+
+def quantize_fp8(weight: Any, form: Fp8Form, torch: Any) -> tuple[Any, Any, Any]:
+    """Store a matrix in FP8, and return its codes, its scales, and the values they stand for.
+
+    This is ``Fp8Quantize`` of Transformers 5.2.0 for blocks that may be cut off at the edges:
+    each block is multiplied by the number that takes its largest magnitude to
+    ``FP8_LARGEST``, and rounded to ``float8_e4m3fn``. The reciprocal is stored, by which a
+    reader multiplies. The values are products in F32, rounded once.
+    """
+
+    rows, columns = weight.shape
+    height, width = form.block_size or (rows, columns)
+    scales = torch.ones(math.ceil(rows / height), math.ceil(columns / width), dtype=torch.float32)
+    codes = torch.zeros(rows, columns, dtype=torch.float8_e4m3fn)
+    for row in range(scales.shape[0]):
+        for column in range(scales.shape[1]):
+            part = (slice(row * height, (row + 1) * height), slice(column * width, (column + 1) * width))
+            factor = FP8_LARGEST / weight[part].abs().max()
+            codes[part] = (weight[part] * factor).clamp(-FP8_LARGEST, FP8_LARGEST).to(torch.float8_e4m3fn)
+            scales[row, column] = 1.0 / factor
+    scales = scales.to(getattr(torch, form.scales))
+    expanded = scales.to(torch.float32).repeat_interleave(height, 0).repeat_interleave(width, 1)
+    values = codes.to(torch.float32) * expanded[:rows, :columns]
+    return codes, scales.reshape(()) if form.block_size is None else scales, values
+
+
+def store_fp8(tensors: dict[str, Any], form: Fp8Form, torch: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return the tensors that a publisher of FP8 stores, and the F32 weights they stand for.
+
+    Every matrix except those of ``NOT_IN_FP8`` becomes codes, and scales whose name ends in
+    ``_scale_inv``. The other weights are stored in ``form.others``, but the correction biases
+    of experts stay in F32.
+    """
+
+    stored, values = {}, {}
+    for name, weight in tensors.items():
+        if weight.ndim == 2 and not name.endswith(NOT_IN_FP8):
+            stored[name], stored[f"{name}_scale_inv"], values[name] = quantize_fp8(weight, form, torch)
+        else:
+            keeps_f32 = name.endswith("e_score_correction_bias")
+            stored[name] = weight.to(torch.float32 if keeps_f32 else getattr(torch, form.others))
+            values[name] = stored[name].to(torch.float32)
+    return stored, values
+
+
+def draft_layer(tensors: dict[str, Any], layer: int, torch: Any) -> dict[str, Any]:
+    """Draw the tensors of the draft layer that DeepSeek-V3 stores after its last layer.
+
+    It has the tensors of the layer before it, an embedding and an output matrix of its own,
+    and a projection of two normalized states. A causal model does not read any of them, so
+    their values only have to differ from those of the model.
+    """
+
+    previous = f"model.layers.{layer - 1}."
+    names = [name for name in tensors if name.startswith(previous)]
+    shapes = {name.removeprefix(previous): tensors[name].shape for name in names}
+    vocabulary, hidden = tensors["model.embed_tokens.weight"].shape
+    shapes |= {
+        "embed_tokens.weight": (vocabulary, hidden),
+        "enorm.weight": (hidden,),
+        "hnorm.weight": (hidden,),
+        "eh_proj.weight": (hidden, 2 * hidden),
+        "shared_head.norm.weight": (hidden,),
+        "shared_head.head.weight": (vocabulary, hidden),
+    }
+    generator = torch.Generator().manual_seed(4321)
+    return {
+        f"model.layers.{layer}.{name}": torch.randn(tuple(shape), generator=generator)
+        for name, shape in sorted(shapes.items())
+    }
+
+
+def write_fp8(stored: dict[str, Any], case: str, directory: Path) -> None:
+    """Write the tensors of a case into its files, with an index if there are two.
+
+    The tensors are sorted by name. The second file starts with the scales of the last matrix
+    of the first one, so that this pair lies in two files, as 155 pairs of DeepSeek-V3 do.
+    """
+
+    from safetensors.torch import save_file
+
+    form, files, order = FP8[case], checkpoint_files(case), sorted(stored)
+    shards = [order]
+    if form.sharded:
+        half = range(len(order) // 2, len(order))
+        cut = next(at for at in half if order[at] == f"{order[at - 1]}_scale_inv")
+        shards = [order[:cut], order[cut:]]
+        element_bytes = [2 if form.counts_elements else tensor.element_size() for tensor in stored.values()]
+        size = sum(tensor.numel() * count for tensor, count in zip(stored.values(), element_bytes))
+        weight_map = {name: file for file, names in zip(files, shards) for name in names}
+        index = {"metadata": {"total_size": size}, "weight_map": weight_map}
+        (directory / files[-1]).write_text(json.dumps(index, indent=1, sort_keys=True) + "\n")
+    for file, names in zip(files, shards):
+        save_file({name: stored[name] for name in names}, directory / file, metadata={"format": "pt"})
+
+
+def publish_fp8(model: Any, case: str, directory: Path, torch: Any) -> tuple[Any, dict[str, int]]:
+    """Write a model as its publisher would in FP8, and return the model that the files stand for.
+
+    The returned model comes from Transformers' own loader, which gets the same weights in F32.
+    With it come the numbers of matrices and elements in FP8, without those of a draft layer.
+    """
+
+    import transformers
+    from safetensors.torch import load_file, save_file
+
+    form = FP8[case]
+    with tempfile.TemporaryDirectory() as folder:
+        plain = Path(folder)
+        model.save_pretrained(plain, safe_serialization=True)
+        settings = json.loads((plain / "config.json").read_text())
+        tensors = load_file(plain / "model.safetensors")
+        stored, values = store_fp8(tensors, form, torch)
+        save_file(values, plain / "model.safetensors", metadata={"format": "pt"})
+        decoded, loading = transformers.AutoModelForCausalLM.from_pretrained(
+            plain, dtype=torch.float32, attn_implementation="eager", output_loading_info=True
+        )
+    if any(loading.values()):
+        raise RuntimeError(f"{case}: Transformers did not load every weight: {loading}")
+    codes = [tensor for tensor in stored.values() if tensor.dtype == torch.float8_e4m3fn]
+
+    settings["dtype"] = "bfloat16"
+    settings["quantization_config"] = {
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "quant_method": "fp8",
+        "weight_block_size": form.block_size,
+    }
+    if form.draft:
+        settings["num_nextn_predict_layers"] = 1
+        draft = draft_layer(tensors, settings["num_hidden_layers"], torch)
+        stored |= store_fp8(draft, form, torch)[0]
+    write_fp8(stored, case, directory)
+    (directory / "config.json").write_text(json.dumps(settings, indent=2, sort_keys=True) + "\n")
+    return decoded.eval(), {"matrices": len(codes), "elements": sum(tensor.numel() for tensor in codes)}
+
+
 def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]:
     """Build one case, write its checkpoint and golden, and return a summary."""
 
@@ -344,6 +557,12 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
     model = transformers.AutoModelForCausalLM.from_config(config, torch_dtype=torch.float32)
     model.eval()
     initialize(model, name, model_type, torch)
+
+    directory = output / name
+    directory.mkdir(parents=True, exist_ok=True)
+    fp8 = {}
+    if name in FP8:
+        model, fp8["fp8"] = publish_fp8(model, name, directory, torch)
 
     ids, mask, positions = golden_inputs(torch)
     pruning = pruned_with_negative_infinity() if name in NEGATIVE_INFINITY else contextlib.nullcontext()
@@ -368,11 +587,10 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
         if moved < 0.1:
             raise RuntimeError(f"{name}: a score of zero moves the logits by only {moved}")
 
-    directory = output / name
-    directory.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(directory, safe_serialization=True)
-    for extra in ("generation_config.json",):
-        (directory / extra).unlink(missing_ok=True)
+    if name not in FP8:
+        model.save_pretrained(directory, safe_serialization=True)
+        for extra in ("generation_config.json",):
+            (directory / extra).unlink(missing_ok=True)
 
     golden = {
         "schema_version": 1,
@@ -387,7 +605,7 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
             "attention_implementation": "eager",
             "dtype": "float32",
         },
-        "checkpoint_sha256": file_sha256(directory / "model.safetensors"),
+        "checkpoint_sha256": checkpoint_sha256(name, directory),
         "input_ids": ids.tolist(),
         "attention_mask": mask.tolist(),
         "position_ids": positions.tolist(),
@@ -397,6 +615,7 @@ def generate_case(name: str, output: Path, script_sha256: str) -> dict[str, Any]
         "hidden_states_row0": float_list(torch.stack([state[0] for state in output_full.hidden_states])),
         "greedy_prompt": prompt[0].tolist(),
         "greedy_tokens": greedy[0, GREEDY_PROMPT:].tolist(),
+        **fp8,
     }
     (directory / "golden.json").write_text(json.dumps(golden, indent=1, sort_keys=True) + "\n")
     return {"case": name, "parameters": sum(p.numel() for p in model.parameters())}

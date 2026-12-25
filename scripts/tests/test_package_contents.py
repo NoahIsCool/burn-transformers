@@ -85,6 +85,8 @@ class EvidencePolicyTests(unittest.TestCase):
                      "tests/fixtures/tiny_goldens/llama3",
                      "tests/fixtures/tiny_goldens/llama3/golden.json",
                      "tests/fixtures/tiny_goldens/llama3/model.safetensors",
+                     "tests/fixtures/tiny_goldens/qwen3-moe-fp8/model-00001-of-00002.safetensors",
+                     "tests/fixtures/tiny_goldens/qwen3-moe-fp8/model.safetensors.index.json",
                      "tests/support/tiny_goldens.rs",
                      "tests/tiny_goldens_gemma.rs",
                      "tests/sparse_dictionary_goldens.rs"):

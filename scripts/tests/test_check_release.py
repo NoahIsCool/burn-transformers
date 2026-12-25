@@ -924,6 +924,8 @@ class ReleaseGateTests(unittest.TestCase):
         for entry in ("tests/fixtures/gguf_models/llama3.json", "tests/gguf_models.rs",
                       "tests/fixtures/tiny_goldens/llama3/golden.json",
                       "tests/fixtures/tiny_goldens/llama3/model.safetensors",
+                      "tests/fixtures/tiny_goldens/qwen3-moe-fp8/model-00002-of-00002.safetensors",
+                      "tests/fixtures/tiny_goldens/qwen3-moe-fp8/model.safetensors.index.json",
                       "tests/support/tiny_goldens.rs", "tests/tiny_goldens_llama.rs"):
             with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "repository-only test models"):
                 GATES.validate_package_listing(base + entry + "\n")

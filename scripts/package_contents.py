@@ -50,9 +50,9 @@ EXAMPLE_RUN_DIRECTORIES = frozenset({"evidence", "results"})
 # Models that llama.cpp's converter wrote.
 GGUF_MODELS = ("tests", "fixtures", "gguf_models")
 
-# One folder per tiny golden, and the files in it that only MODEL_TESTS read.
+# One folder per tiny golden, and patterns for the files in it that only MODEL_TESTS read.
 TINY_GOLDENS = ("tests", "fixtures", "tiny_goldens")
-TINY_GOLDEN_MODEL_FILES = frozenset({"golden.json", "model.safetensors"})
+TINY_GOLDEN_MODEL_FILES = frozenset({"*.safetensors", "golden.json", "model.safetensors.index.json"})
 
 # The integration tests that load one of these models, and their shared code.
 MODEL_TESTS = frozenset({
@@ -62,6 +62,7 @@ MODEL_TESTS = frozenset({
     "tests/sparse_dictionary_models.rs",
     "tests/support/tiny_goldens.rs",
     "tests/tiny_goldens_deepseek.rs",
+    "tests/tiny_goldens_fp8.rs",
     "tests/tiny_goldens_gemma.rs",
     "tests/tiny_goldens_gpt_oss.rs",
     "tests/tiny_goldens_llama.rs",
