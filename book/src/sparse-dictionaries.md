@@ -1,9 +1,10 @@
 # Sparse dictionaries
 
-A single neuron usually takes part in many unrelated things, because a model knows more
-concepts than it has neurons. A *sparse dictionary* takes an activation apart into
-concepts instead. It holds many directions \\( d_j \\), usually far more than the
-activation has channels, and writes each activation as a sum of only a few of them:
+A single neuron often takes part in many unrelated things. The usual explanation is that a
+model knows more concepts than it has neurons, so the concepts share them. A *sparse
+dictionary* tries to take an activation apart into single concepts. It holds many directions
+\\( d_j \\), usually far more than the activation has channels, and writes each activation as
+a sum of only a few of them:
 
 \\[ x \approx b + \sum_j f_j d_j \\]
 
@@ -23,9 +24,10 @@ cargo run --release --locked --features autodiff --example sparse_dictionary
 ```
 
 First it trains a small transformer to count. In `+3 7 0 3 +1 4 5 6`, each digit after the
-first is the one before it plus the latest step, and 9 is followed by 0. Then it trains a
-dictionary on an activation in the middle of the transformer's only block. That activation
-has 24 channels. The dictionary has 96 features, of which four may be active at a time.
+first is the one before it plus the latest step. Only the last digit of the sum counts, so
+7 plus 3 gives 0. Then it trains a dictionary on an activation in the middle of the
+transformer's only block. That activation has 24 channels. The dictionary has 96 features,
+of which four may be active at a time.
 
 The report is about sentences that neither of them saw in training. It starts with the
 strongest features at each token of one sentence:
@@ -137,6 +139,10 @@ This removes one feature from every token. `strongest` is the first entry of
 The first three keep what the dictionary misses, so every change in the output comes from
 the features that you name.
 
+Some published autoencoders normalize each token before they read it. For those, `steer`
+also multiplies the direction by the token's own scale, so the same `strength` changes a
+token with a larger norm more.
+
 For the Llama family and Gemma, all of this also works
 [while text is generated](./building-blocks/generation.md#generate-with-hooks). To leave out
 some tokens of the prompt, such as padding, give a mask to `attached.with_prompt_mask(…)`.
@@ -164,9 +170,14 @@ Of the 30 pairs, only two need feature 88. After a 7 while counting by three, th
 probability of the right digit falls from 99.8 % to 20.3 %. After a 9 while counting by two,
 it falls from 95.8 % to 87.8 %. For all others it stays the same.
 
-With the feature added, the model expects a 0 after every digit, whatever the step is. So a
-7 while counting by three switches the feature on, and the feature pushes the model toward a
-0. You need both sides to name a feature.
+With the feature added, the model expects a 0 after every digit, whatever the step is. The
+strength 2.0 is about four times the largest value in the list above, so this shows the
+direction of the effect, not its usual size.
+
+So a 7 while counting by three switches the feature on, and the feature pushes the model
+toward a 0. Even this description is incomplete: the feature is also weakly active at some
+nines, and after a 9 while counting by two it supports the right answer, 1. You need both
+sides to name a feature.
 </details>
 
 ## Train your own
@@ -176,8 +187,10 @@ With the feature added, the model expects a 0 after every digit, whatever the st
 ```
 
 - **`TopK { k: 4 }`** keeps the four strongest features of every token. With `Relu`,
-  `Gated`, or `JumpRelu`, the last argument of `loss` is the price of an active feature. It
-  must then be larger than zero, or the features are not sparse.
+  `Gated`, or `JumpRelu`, nothing fixes their number. There, the last argument of `loss` is
+  a price, and it must be larger than zero, or the features are not sparse. With `JumpRelu`,
+  every active feature costs the same. With the other two, a stronger feature costs more, so
+  a good price for one rule does not suit another.
 - **A real model needs far more data**, often many millions of tokens. Capture them batch by
   batch instead of all at once.
 - **Some features may never become active.** `features.firing_counts()` shows them. The
@@ -187,9 +200,11 @@ With the feature added, the model expects a 0 after every digit, whatever the st
 
 For many open models, others have already trained dictionaries. The library reads the files
 of SAELens, Gemma Scope, `sparsify`, Llama Scope, and circuit-tracer. Like models, they are
-never downloaded for you:
+never downloaded for you. This one, from Gemma Scope, belongs to the base model Gemma 2 2B.
+The model is a download of 10.5 GB, and you must accept its license on Hugging Face first:
 
 ```sh
+hf download google/gemma-2-2b --local-dir models/gemma-2-2b
 hf download google/gemma-scope-2b-pt-res --include "layer_12/width_16k/average_l0_82/*" \
   --local-dir models/gemma-scope-2b-pt-res
 ```
@@ -201,8 +216,11 @@ cargo run --release --locked --features autodiff,tokenizers --example sparse_dic
   --text "The capital of France is Paris."
 ```
 
-This prints the same report for your text. In your own code, one call loads the files and
-another finds the activation that they name:
+This prints the same report for your text. A folder of circuit-tracer can hold one
+transcoder for each layer. For such a folder, add the number of a layer, for example
+`--layer 5`.
+
+In your own code, one call loads the files and another finds the activation that they name:
 
 ```rust
 # use burn::tensor::backend::Backend;
@@ -236,6 +254,10 @@ fn features_of<B: Backend>(
     Ok(())
 }
 ```
+
+`load::dictionary` refuses a folder that holds all layers. For one layer of a circuit-tracer
+folder, use `load::circuit_tracer`. Cross-layer transcoders, which write into several layers,
+have loaders of their own. The example program cannot read them.
 
 > **Not tried on published files yet.** The loaders agree with a second implementation on
 > small random dictionaries, but no published one has been run with this library. Compare

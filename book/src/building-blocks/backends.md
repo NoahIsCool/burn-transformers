@@ -65,7 +65,7 @@ features = ["std", "metal", "tokenizers"]
 | `std`, `flex` | The defaults |
 | `autodiff` | Training |
 | `train` | Burn's `Learner` (includes `autodiff`) |
-| `tokenizers` | Reading a local `tokenizer.json` |
+| `tokenizers` | Tokenizing text, with a local `tokenizer.json` or the tokenizer in a GGUF file |
 | `chat-templates` | Rendering a checkpoint's chat template (includes `tokenizers`) |
 
 The [README](https://github.com/NoahIsCool/burn-transformers/blob/main/README.md#build-features)
@@ -91,7 +91,7 @@ The same seed gives different numbers on different backends.
 The CPU backend has one random generator for the whole program, and `cargo test` runs
 tests in parallel. Two tests that create weights at the same time therefore take numbers
 from the same sequence, and a fixed seed no longer gives fixed weights. If a test needs
-the same weights in every run, let each test that draws hold a lock, as in
+the same weights in every run, let each test that draws hold a lock until it ends, as in
 [`guide_tests.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/guide_tests.rs).
 
 Burn draws most weights when they are first used, not when the model is created.
@@ -114,20 +114,25 @@ as you can and read back one small result at the end.
 
 **Take care when your own layer adds a dimension.** With Burn 0.21 on a GPU, `reshape` and
 `unsqueeze_dim` can give wrong numbers, without an error. It happens when they add a
-dimension to a tensor whose last axis has one element and that comes from `swap_dims`,
-`slice`, or `expand`. On NVIDIA and AMD GPUs, a newly made tensor can be affected too. A
-typical case is a single token with the channels before it. Put the new dimensions in front
-first, then reshape:
+dimension to a tensor whose last axis has one element and that is a view of another tensor,
+such as the result of `swap_dims`, `permute`, `slice`, or `expand`. A typical case is a
+single token with the channels before it. `Tensor::stack` adds a dimension to each of its
+inputs and can go wrong in the same way. Put the new dimensions in front first, then reshape:
 
 ```rust
 use burn::tensor::{Tensor, backend::Backend};
 
-/// `[batch, channel, token]` to `[batch, head, channel, token]`, right on every backend.
+/// `[batch, channel, token]` to `[batch, head, channel, token]`, right on Flex and on GPUs.
 fn split_heads<B: Backend>(x: Tensor<B, 3>, heads: usize) -> Tensor<B, 4> {
     let [batch, channels, tokens] = x.dims();
     x.unsqueeze::<4>().reshape([batch, heads, channels / heads, tokens])
 }
 ```
+
+On NVIDIA and AMD GPUs, it can also happen to a tensor that you just made or computed, if you
+add two dimensions at its end one after the other, as in
+`x.unsqueeze_dim::<3>(2).unsqueeze_dim::<4>(3)`. The same route is right there too:
+`x.unsqueeze::<4>().reshape([rows, columns, 1, 1])`.
 
 The library's own layers take this route where they need it, and Burn 0.22 no longer has the
 problem. To check a layer of yours, compare its output on the GPU with the CPU, for one

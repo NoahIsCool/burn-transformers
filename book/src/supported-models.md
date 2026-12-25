@@ -38,7 +38,7 @@ GPT-NeoX (Pythia) exist as study models without cached generation and are
 
 "Experimental" covers a wide range, from full agreement with the original on real
 weights to tests on tiny models only. Mistral, OLMo 2, and Gemma 2, for example, have no
-recorded run with real weights. The
+recorded comparison with the original implementation on real weights. The
 [model status page](https://github.com/NoahIsCool/burn-transformers/blob/main/ARCHITECTURE_COMPATIBILITY.md)
 says which applies to each checkpoint and links the evidence. On
 [NVIDIA GPUs](./building-blocks/backends.md#nvidia-gpus) there are first recorded runs

@@ -24,6 +24,9 @@ cargo run --release --locked --features autodiff --example guide
 | [Activation patching](activation_patching.rs) | Find the block and token that decide an answer, on the same checkpoints. | `--features tokenizers --example activation_patching -- MODEL` |
 | [Steering](steering.rs) | Build a contrastive steering vector and generate with it, on a checkpoint of the Llama family or Gemma. | `--features tokenizers --example steering -- MODEL` |
 
+In the last three rows, `MODEL` is a checkpoint folder or a `.gguf` file, not the name of a
+cached model.
+
 ## Start small
 
 These examples require no downloads and train on Flex CPU. The tasks are

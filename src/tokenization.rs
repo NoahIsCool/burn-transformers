@@ -692,8 +692,9 @@ impl LocalTokenizer {
     /// `special_tokens_map.json`, and the chat-template files
     /// `chat_template.jinja` and `additional_chat_templates/*.jinja` (see
     /// [`TokenizerMetadata::chat_templates`]). Every file that is read must
-    /// resolve inside the canonical directory and stay within the loader's
-    /// size limits.
+    /// resolve inside the canonical directory, or, in a snapshot of the Hugging
+    /// Face cache, inside the `blobs` folder of the same model, and stay within
+    /// the loader's size limits.
     pub fn from_directory(root: impl AsRef<Path>) -> Result<Self> {
         let supplied_root = root.as_ref();
         let root = supplied_root

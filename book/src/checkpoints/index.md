@@ -120,7 +120,7 @@ cargo run --release --locked --features tokenizers --example logit_lens -- MODEL
 ```
 
 You get the same type of model with the same activation points, so every experiment runs
-unchanged. Its results can still differ, for two reasons:
+unchanged. Its results can still differ, mainly for two reasons:
 
 - **The weights are not the published ones.** Most GGUF files store them rounded to between
   2 and 8 bits. With an 8-bit file of SmolLM-135M, the [steering](./steering.md) example
@@ -147,12 +147,16 @@ fn describe<B: Backend>(loaded: &LoadedModel<AutoCausalLm<B>>) {
 }
 ```
 
-The weights are unpacked while they load, by default to F32. A 4-bit file then needs about
-seven times its size in memory. The example
+The weights are unpacked while they load, by default to F32. Only a file that stores most of
+its weights in F16 or BF16 keeps that type, unless you [cast it](#loading) too. In F32, a
+4-bit file needs about seven times its size in memory.
+
+The example
 [gguf_inspect](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/gguf_inspect.rs)
-lists what a file contains without loading it, and the
+lists what a file contains without loading it. The
 [activation guide](https://github.com/NoahIsCool/burn-transformers/blob/main/EXPERIMENTS.md#load-a-gguf-file)
-describes the remaining differences, such as those of the tokenizer.
+describes the smaller differences: the rebuilt tokenizer can split some texts differently,
+and generation can stop at more end tokens.
 
 ## Generating
 

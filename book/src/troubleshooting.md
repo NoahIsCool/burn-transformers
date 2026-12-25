@@ -118,8 +118,8 @@ with `DTypePolicy::Cast(TensorDType::F32)`.
 
 **`loaded.tokenizer()` is `None`**
 
-The directory has no `tokenizer.json`, the `tokenizers` feature is off (the default), or
-you set `load_tokenizer: false`.
+The folder has no `tokenizer.json`, or the GGUF file has no vocabulary. Or the `tokenizers`
+feature is off (the default), or you set `load_tokenizer: false`.
 
 **"outside model vocabulary size"**
 

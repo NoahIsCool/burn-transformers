@@ -503,7 +503,8 @@ certified), and the opt-in: `LoadOptions::range_hazards =
 RangeHazardPolicy::Accept`, which loads the faithful, overflowing graph for
 experiments. The refusal is family-wide (all `gemma3` and `gemma3_text`
 checkpoints, measured or not); Gemma 2 declares no hazard, because no Gemma 2
-checkpoint has been measured in F16. No model name enters the shared check.
+checkpoint has been checked for overflow in F16. No model name enters the shared
+check.
 A `TRANSFORMERS_GEMMA_DTYPE=f16` gate run therefore expects that refusal: it
 loads with the default policy, requires `CheckpointError::RangeHazard` with the
 declared hazard, prints it, and passes without judging logits, so its pass

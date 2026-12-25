@@ -168,7 +168,9 @@ certified for Gemma: the refusal says so instead of offering it, and
 opt-in for experiments that need the faithful F16 graph (studying the
 overflow, truncated stacks, interventions); its logits are expected to be
 non-finite, and generation from them has no defined result. Gemma 2 declares
-no hazard: no Gemma 2 checkpoint has been measured in F16.
+no hazard: no Gemma 2 checkpoint has been checked for overflow in F16. The one
+recorded F16 run, of gemma-2-2b-it, compares a GGUF file with the original on 12
+tokens.
 
 Version 0.1 promotes exactly three profiles on the validated Apple M3 Max host:
 

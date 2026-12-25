@@ -409,7 +409,7 @@ masks, cache transactions, SafeTensors headers, chat templates, and generation.
 | `rocm` | Enables Burn ROCm. |
 | `autodiff` | Enables Burn autodiff for floating-point stateless graphs and the explicit training examples. |
 | `train` | Adds Burn's native Learner/TrainStep framework; implies `std` and `autodiff`. |
-| `tokenizers` | Adds local `tokenizer.json` loading through the `tokenizers` crate. |
+| `tokenizers` | Adds tokenization through the `tokenizers` crate, from a local `tokenizer.json` or a GGUF file. |
 | `chat-templates` | Adds bounded local chat-template rendering with MiniJinja and implies `tokenizers`. |
 | `kernel-tracing` | Test-only. Implies `metal` and Burn tracing so opt-in tests can observe CubeCL kernel launches. |
 | `attention-kernel-tracing` | Test-only. Implies `kernel-tracing` and enables CubeCL autotuning (`burn/autotune`) for the fused-attention parity gate; it is not a certified packed-Metal build. |
@@ -439,13 +439,14 @@ The runtime never contacts a model hub, executes remote Python, or downloads
 missing files. A model directory must contain `config.json` and either
 `model.safetensors` or a SafeTensors index with all of its shards;
 `tokenizer.json` and its metadata are needed only for tokenization. `HubCache`
-finds the directory of a model that is already in the Hugging Face cache, and a
-`.gguf` file can take the place of the directory (see
+finds the directory of a model that is already in the Hugging Face cache, and for
+`AutoCausalLm` a `.gguf` file can take the place of the directory (see
 [Load a model you already have](EXPERIMENTS.md#load-a-model-you-already-have)).
-Discovery rejects escaping shard paths and symlinks, duplicates, mapping
-collisions, unsupported dtypes, invalid byte ranges, missing shards, and shape
-mismatches before any parameter changes. Special-token declarations must resolve
-to the tokenizer's vocabulary.
+Discovery rejects shard paths and symlinks that leave the directory (the links of
+a cache snapshot into the `blobs` folder of the same model are allowed),
+duplicates, mapping collisions, unsupported dtypes, invalid byte ranges, missing
+shards, and shape mismatches before any parameter changes. Special-token
+declarations must resolve to the tokenizer's vocabulary.
 
 `AutoLoadOptions` controls the strict checkpoint policy, tokenizer attachment,
 generation defaults, provenance metadata, Qwen MTP loading, and an optional
