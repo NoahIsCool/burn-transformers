@@ -141,6 +141,9 @@ cargo test --locked --features metal --test backend_parity -- --ignored --nocapt
 cargo test --locked --features cuda --test backend_parity -- --ignored --nocapture --test-threads 1
 ```
 
+Two of the Llama-family models run once more with an added layer
+(`extension::AttentionLayer`) in the place of every attention.
+
 Each accelerator test first probes how its device multiplies F32 matrices.
 Metal, and CUDA GPUs below compute capability 8.0, multiply in F32 and must
 stay within `2e-5 + 2e-5 · scale` of Flex; on an Apple M3 Max the largest

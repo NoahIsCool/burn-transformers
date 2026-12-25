@@ -302,6 +302,9 @@ impl<B: Backend> ExecutionContext<B> {
     }
 
     /// Override one layer; a repeated address replaces its earlier policy.
+    ///
+    /// The address is that of a block, or the one that an
+    /// [`ExtendedModel`](crate::extension::ExtendedModel) gave to a layer added to it.
     pub fn with_layer_attention(mut self, layer: Layer, policy: AttentionPolicy<B>) -> Self {
         self.layer_attention
             .retain(|(existing, _)| *existing != layer);

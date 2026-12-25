@@ -491,16 +491,20 @@ fn positions_of_the_caller_reach_a_layer() {
 /// A stage hands the caller's attention policies to the layers in it.
 #[test]
 fn policies_of_a_stage_reach_a_layer() {
-    /// Returns the bias of the policy that a layer at `place` finds for itself, if any.
-    fn bias_at(place: Place, context: ExecutionContext<Cpu>) -> Option<f32> {
-        let seen = Rc::new(Cell::new(None));
+    /// Returns the biases of the policies that a layer at `place` finds for its self-attention
+    /// and for its cross-attention, if any.
+    fn biases_at(place: Place, context: ExecutionContext<Cpu>) -> [Option<f32>; 2] {
+        let seen = Rc::new(Cell::new([None; 2]));
         let log = Rc::clone(&seen);
         let layer = slot(added(0), place, move |hidden, step| {
+            let bias = |policy: AttentionPolicy<Cpu>| policy.bias.map(Tensor::into_scalar);
             let context = step.context()?;
             assert_eq!(context.evaluated_context, 9, "the stage's own");
             let policy = context.attention_for(step.layer(), true);
             assert_eq!(policy.causal, policy.bias.is_none());
-            log.set(policy.bias.map(|bias| bias.into_scalar()));
+            let own = bias(policy);
+            assert_eq!(step.attention_policy().and_then(bias), own);
+            log.set([own, bias(context.cross_attention_for(step.layer()))]);
             Ok(hidden)
         });
         let tokens = decoder(StackTokens::Stage(Box::new(context)));
@@ -523,22 +527,28 @@ fn policies_of_a_stage_reach_a_layer() {
     let replaced = || Place::Replacing(BLOCK.mlp());
     let inserted = || after(BLOCK.mlp_input());
     // Without a policy both keep the default. One of the pass holds for both.
+    let of_pass = || {
+        let context = stage().with_attention(policy(1.0));
+        context.with_cross_attention(policy(4.0))
+    };
     for place in [replaced(), inserted()] {
-        assert_eq!(bias_at(place.clone(), stage()), None);
-        let whole_pass = stage().with_attention(policy(1.0));
-        assert_eq!(bias_at(place, whole_pass), Some(1.0));
+        assert_eq!(biases_at(place.clone(), stage()), [None, None]);
+        assert_eq!(biases_at(place, of_pass()), [Some(1.0), Some(4.0)]);
     }
     // One of the block holds for a layer that computes a part of the block.
     let of_block = || {
-        let pass = stage().with_attention(policy(1.0));
-        pass.with_layer_attention(BLOCK, policy(2.0))
+        let context = of_pass().with_layer_attention(BLOCK, policy(2.0));
+        context.with_layer_cross_attention(BLOCK, policy(5.0))
     };
-    assert_eq!(bias_at(replaced(), of_block()), Some(2.0));
-    assert_eq!(bias_at(inserted(), of_block()), Some(1.0));
+    assert_eq!(biases_at(replaced(), of_block()), [Some(2.0), Some(5.0)]);
+    assert_eq!(biases_at(inserted(), of_block()), [Some(1.0), Some(4.0)]);
     // One of the layer's own address comes before both.
-    let of_layer = || of_block().with_layer_attention(added(0), policy(3.0));
+    let of_layer = || {
+        let context = of_block().with_layer_attention(added(0), policy(3.0));
+        context.with_layer_cross_attention(added(0), policy(6.0))
+    };
     for place in [replaced(), inserted()] {
-        assert_eq!(bias_at(place, of_layer()), Some(3.0));
+        assert_eq!(biases_at(place, of_layer()), [Some(3.0), Some(6.0)]);
     }
 }
 
@@ -588,6 +598,32 @@ fn layers_see_the_tokens_of_their_stack() {
         let source = read(hooks.get(&source).unwrap());
         assert_eq!(source, [1.0, 1.0, 0.0, 0.0, 0.0, 0.0]);
     }
+}
+
+/// A wrapped computation reads zero at padding, whatever its wrapper hands on there.
+///
+/// An attention gives padding the weight zero, which hides no undefined state: `0 · NaN`
+/// is NaN.
+#[test]
+fn a_wrapped_computation_reads_zero_at_padding() {
+    let wrapper = slot(added(0), Place::Wrapping(BLOCK.mlp()), |hidden, step| {
+        // A state of zero divided by itself is NaN.
+        step.original(hidden.clone() / hidden)
+    });
+    let tokens = padded(valid([[false, true, true]]));
+    let layers = LayerGroup::new(vec![wrapper], tokens, false);
+    let hidden = Tensor::from_data([[[0.0], [2.0], [4.0]]], &Default::default());
+    let seen = RefCell::new(Vec::new());
+    let output = Hooks::new().with_layers(layers, |hooks| {
+        hooks.run(catalog(), |hooks| {
+            hooks.around(BLOCK.mlp(), hidden, |input, _| {
+                *seen.borrow_mut() = read(input.clone());
+                Ok(input * 2.0)
+            })
+        })
+    });
+    assert_eq!(*seen.borrow(), [0.0, 1.0, 1.0]);
+    assert_eq!(read(output.unwrap()), [0.0, 2.0, 2.0]);
 }
 
 /// Padding stays zero at a layer's points, whatever the layer and the actions write there.

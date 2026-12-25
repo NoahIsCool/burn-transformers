@@ -9,19 +9,27 @@
 
 use burn::{
     module::{Module, ModuleMapper, Param},
-    tensor::{Bool, DType, FloatDType, Int, Tensor, TensorData, backend::Backend},
+    tensor::{
+        Bool, DType, FloatDType, Int, Tensor, TensorData,
+        backend::{Backend, BackendTypes},
+        quantization::QTensorPrimitive,
+    },
 };
 use proptest::{prelude::*, sample::Index};
 
 use super::*;
 use crate::{
-    CausalLmInput, DecodeInput, ForwardOptions, LogitsSelection,
-    architecture::{CausalLanguageModel, DecodeState, HookedModel, StagedModel},
+    CausalLmInput, DecodeInput,
+    architecture::{
+        CausalLanguageModel, DecodeState, HookedCausalLanguageModel, HookedModel, StagedModel,
+    },
     attention::GroupedQueryAttentionConfig,
-    experiment::{AttentionPolicy, HiddenTransform, RotaryAttention},
+    experiment::{AttentionPolicy, ExecutionContext, HiddenTransform, RotaryAttention},
     extension::{
         ExtendedModel, TokenLayer,
-        test_support::{WIDTH, dense_case, error, padded_case},
+        test_support::{
+            WIDTH, all_tokens, assert_padding_reaches_no_token, dense_case, error, padded_case,
+        },
     },
     intervention::{Capture, Hooks, Point, random_actions::random_actions},
     models::{
@@ -139,15 +147,22 @@ impl<B: Backend> ModuleMapper<B> for Cast {
     }
 }
 
-// Comparing two models.
+/// Packs every matrix into eight bits per number.
+struct Pack;
 
-/// Options that return the logits of every token.
-fn all_tokens() -> ForwardOptions {
-    ForwardOptions {
-        logits: LogitsSelection::All,
-        ..ForwardOptions::default()
+impl ModuleMapper<B> for Pack {
+    /// Packs one matrix and keeps its identity.
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+        if D != 2 {
+            return param;
+        }
+        let scheme = <B as BackendTypes>::QuantizedTensorPrimitive::default_scheme();
+        let (id, tensor, mapper) = param.consume();
+        Param::from_mapped_value(id, tensor.quantize_dynamic(&scheme), mapper)
     }
 }
+
+// Comparing two models.
 
 /// Requires equal logits wherever a row holds a token.
 fn assert_same_logits(
@@ -189,6 +204,13 @@ const TOKENS: [[i64; 5]; 2] = [[3, 17, 8, 25, 11], [12, 5, 30, 9, 21]];
 
 /// Positions that leave gaps, repeat, and go back.
 const POSITIONS: [[i64; 5]; 2] = [[0, 2, 9, 9, 4], [30, 7, 8, 1, 0]];
+
+/// Uploads the distances from every query back to every key, for all rows and heads.
+fn distances() -> Tensor<B, 4> {
+    let links = (0..25).map(|link| (link / 5) as f32 - (link % 5) as f32);
+    let links = TensorData::new(links.collect::<Vec<_>>(), [1, 1, 5, 5]);
+    Tensor::from_data(links, &Default::default())
+}
 
 // Complete passes.
 
@@ -234,6 +256,33 @@ fn copies_compute_in_half_precision() {
                     8.0 * dtype.finfo().unwrap().epsilon as f32,
                 );
             }
+        }
+    }
+}
+
+/// A copy of packed matrices runs in the type of the model.
+///
+/// Mistral's attention has no other parameters, so none of the copy's names a type.
+#[test]
+fn copies_compute_with_packed_matrices() {
+    for variant in [LlamaVariant::Llama, LlamaVariant::Mistral] {
+        let mut model = tiny_model(variant, 80);
+        for block in &mut model.model.layers {
+            block.self_attn = block.self_attn.clone().map(&mut Pack);
+        }
+        let copies = with_copies(&model, &[0, 1, 2]);
+        let packed = copies.layers()[0].attention.attention.q_proj.weight.val();
+        assert!(!packed.dtype().is_float(), "{:?}", packed.dtype());
+        for valid in paddings() {
+            let text = || input(ints(TOKENS), Some(mask(valid)), None);
+            let actual = copies.forward(text(), &all_tokens()).unwrap();
+            let expected = model.forward(text(), &all_tokens()).unwrap();
+            assert_same_logits(
+                &format!("{variant:?}, {valid:?}"),
+                [actual.logits, expected.logits],
+                &valid.concat(),
+                1e-5,
+            );
         }
     }
 }
@@ -370,12 +419,6 @@ fn copies_show_and_take_the_same_activations() {
 /// A policy of a staged run takes the place of a copy's own rule, as in the model's blocks.
 #[test]
 fn copies_follow_the_policies_of_a_stage() {
-    /// Uploads the distances from every query back to every key, for all rows and heads.
-    fn distances() -> Tensor<B, 4> {
-        let links = (0..25).map(|link| (link / 5) as f32 - (link % 5) as f32);
-        let links = TensorData::new(links.collect::<Vec<_>>(), [1, 1, 5, 5]);
-        Tensor::from_data(links, &Default::default())
-    }
     /// Runs all blocks after `edit` changed the context.
     fn staged<M: StagedModel<B>>(
         model: &M,
@@ -429,6 +472,165 @@ fn copies_follow_the_policies_of_a_stage() {
                 }
             }
         }
+    }
+}
+
+/// Puts `layer` in front of the first block and returns the pattern that it has in a stage.
+///
+/// `policies` changes the context of the stage and knows the address of the layer. Whatever
+/// it does to the blocks, they come after the layer.
+fn staged_pattern<L>(
+    layer: L,
+    policies: impl FnOnce(ExecutionContext<B>, Layer) -> ExecutionContext<B>,
+) -> Vec<f32>
+where
+    L: SequenceLayer<Backend = B>,
+{
+    let mut model = ExtendedModel::new(tiny_model(LlamaVariant::Llama, 81));
+    let place = Layer::decoder(0).residual_pre();
+    let address = model.insert(place, layer).unwrap();
+    let mut state = model.embed(input(ints(TOKENS), None, None)).unwrap();
+    state.context = policies(state.context, address);
+    let mut hooks = Hooks::new();
+    let pattern = hooks.capture(address.self_attention().pattern());
+    model
+        .run_layers_with_hooks(state, 0..1, &mut hooks)
+        .unwrap();
+    host(hooks.get(&pattern).unwrap())
+}
+
+/// The policy of a whole stage also holds for an attention that no block contains.
+#[test]
+fn an_inserted_attention_follows_the_policy_of_a_stage() {
+    let source = tiny_model(LlamaVariant::Llama, 82);
+    let layer = || AttentionLayer::new(source.model.layers[0].self_attn.clone());
+    let bidirectional = AttentionPolicy::bidirectional;
+    let own_rule = staged_pattern(layer(), |context, _| context);
+    assert_eq!(own_rule[4], 0.0, "the first token does not see the last");
+    let of_stage = staged_pattern(layer(), |context, _| {
+        context.with_attention(bidirectional())
+    });
+    assert!(of_stage[4] > 0.0, "{of_stage:?}");
+    let of_layer = staged_pattern(layer(), |context, address| {
+        context.with_layer_attention(address, bidirectional())
+    });
+    assert!(max_gap(&of_layer, &of_stage) < 1e-6);
+}
+
+/// The bias of a policy may have any floating-point type.
+#[test]
+fn a_bias_takes_the_type_of_the_attention() {
+    let source = tiny_model(LlamaVariant::Llama, 82);
+    let pattern = |bias: Option<Tensor<B, 4>>| {
+        let layer = AttentionLayer::new(source.model.layers[0].self_attn.clone());
+        staged_pattern(layer, |context, address| {
+            let mut policy = AttentionPolicy::causal();
+            policy.bias = bias;
+            context.with_layer_attention(address, policy)
+        })
+    };
+    // Quarters are exact in every type.
+    let bias = distances() * 0.25;
+    let expected = pattern(Some(bias.clone()));
+    assert!(max_gap(&expected, &pattern(None)) > 1e-2);
+    for dtype in [DType::F16, DType::F64] {
+        let actual = pattern(Some(bias.clone().cast(dtype)));
+        assert!(max_gap(&actual, &expected) < 1e-6, "{dtype:?}");
+    }
+}
+
+// Padding.
+
+/// Attends to the directions `h / |h|` of its input, which has none where `h` is zero.
+#[derive(Module, Debug)]
+struct Directed<B: Backend> {
+    /// The attention.
+    attention: AttentionLayer<B>,
+}
+
+impl<B: Backend> SequenceLayer for Directed<B> {
+    /// Any backend.
+    type Backend = B;
+    /// That of the attention.
+    type State = KeyValueState<B>;
+
+    /// Creates the state of the attention.
+    fn new_state(&self, cache: &CacheConfig, device: &B::Device) -> Result<KeyValueState<B>> {
+        self.attention.new_state(cache, device)
+    }
+
+    /// Computes `h + A(h / |h|)`.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        state: Option<&mut KeyValueState<B>>,
+        step: &mut LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let length = hidden.clone().powi_scalar(2).sum_dim(2).sqrt();
+        let attended = self
+            .attention
+            .forward(hidden.clone() / length, state, step)?;
+        Ok(hidden + attended)
+    }
+}
+
+/// An undefined state at padding reaches no token, in no kind of pass.
+///
+/// The second layer at a place reads zero at padding, and zero has no direction.
+#[test]
+fn undefined_padding_reaches_no_token_of_an_attention() {
+    let model = tiny_model(LlamaVariant::Llama, 83);
+    for window in [None, Some(2)] {
+        let mut extended = ExtendedModel::new(model.clone());
+        for block in [0, 1] {
+            let mut attention = copied(&model, block).attention;
+            attention.window = window.and_then(NonZeroUsize::new);
+            let place = Layer::decoder(0).residual_post();
+            extended.insert(place, Directed { attention }).unwrap();
+        }
+        let context = format!("window {window:?}");
+        assert_padding_reaches_no_token(&context, &extended, |_| {});
+    }
+}
+
+/// A row that starts anew forgets an undefined value of its earlier text.
+///
+/// The other row goes on, so the slot of the forgotten value stays in the state.
+#[test]
+fn a_new_text_sees_no_undefined_value_of_the_old_one() {
+    let device = Default::default();
+    let copies = with_copies(&tiny_model(LlamaVariant::Llama, 84), &[0]);
+    let cache = CacheConfig::new(2, 8).unwrap();
+    let start = || copies.new_decode_state_for(cache, &device).unwrap();
+    let step = |state: &mut <Copies<B> as CausalLanguageModel<B>>::State,
+                tokens: [i64; 2],
+                valid: [bool; 2],
+                hooks: &mut Hooks<'_, B>| {
+        let input = DecodeInput::new(ints(tokens.map(|token| [token])))
+            .with_mask(mask(valid.map(|valid| [valid])));
+        let output = copies.decode_with_hooks(input, state, &all_tokens(), hooks);
+        host(output.unwrap().logits)
+    };
+
+    // The value of the first row's first token is undefined.
+    let mut hooks = Hooks::new();
+    let value = Stack::Decoder.added(0).self_attention().value();
+    hooks.edit(value, |value| {
+        let factors = [[[[f32::NAN]]], [[[1.0]]]];
+        value * Tensor::from_data(factors, &Default::default())
+    });
+    let mut state = start();
+    let broken = step(&mut state, [3, 12], [true, true], &mut hooks);
+    assert!(broken[0].is_nan());
+    state.truncate(&[0, 1]).unwrap();
+
+    let mut fresh = start();
+    step(&mut fresh, [0, 12], [false, true], &mut Hooks::new());
+    for tokens in [[17, 5], [8, 30]] {
+        let actual = step(&mut state, tokens, [true, true], &mut Hooks::new());
+        let expected = step(&mut fresh, tokens, [true, true], &mut Hooks::new());
+        let gap = max_gap(&actual, &expected);
+        assert!(gap < 1e-5, "{tokens:?}: {gap}");
     }
 }
 
@@ -865,26 +1067,48 @@ fn own_kernels_conform() {
     }
 }
 
-// Rules.
-
-/// What a careless layer does with its state.
-#[derive(Clone, Copy, Debug)]
-enum Fault {
-    /// Leaves it out in cached passes.
-    Forgets,
-    /// Makes one up in complete passes.
-    Invents,
-    /// Joins only passes of one token.
-    Skips,
-    /// Sees more tokens in passes of two tokens.
-    Widens,
-    /// Doubles its keys in passes of one token.
-    Doubles,
-    /// Changes the width of its heads in passes of one token.
-    Resizes,
+/// A kernel of its own that may see every token gets no link excluded.
+#[test]
+fn an_own_kernel_may_see_everything() {
+    let config = GroupedQueryAttentionConfig::new(WIDTH, 4, 4, 4);
+    let layer = Squared {
+        attention: config.init(&Default::default()).unwrap(),
+        window: None,
+    };
+    let pattern = staged_pattern(layer, |context, _| {
+        context.with_attention(AttentionPolicy::bidirectional())
+    });
+    assert!(pattern.iter().all(|&weight| weight > 0.0), "{pattern:?}");
 }
 
-/// An attention whose [`Fault`] shows in some passes.
+// Rules.
+
+/// What a careless layer does in some passes.
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// Leaves out the state of a cached pass.
+    Forgets,
+    /// Makes up a state for a complete pass.
+    Invents,
+    /// Hands on no cached pass.
+    Skips,
+    /// Sees more tokens than before.
+    Widens,
+    /// Computes every query twice.
+    Repeats,
+    /// Computes every key and its value twice.
+    Doubles,
+    /// Computes narrower values than keys.
+    Narrows,
+    /// Changes the width of its key heads.
+    Resizes,
+    /// Doubles the number of its key heads.
+    Splits,
+    /// Computes values of another type.
+    Casts,
+}
+
+/// An attention with a [`Fault`].
 #[derive(Module, Debug)]
 struct Careless<B: Backend> {
     /// Its projections.
@@ -892,6 +1116,9 @@ struct Careless<B: Backend> {
     /// The fault.
     #[module(skip)]
     fault: Fault,
+    /// The number of tokens of the passes that show it.
+    #[module(skip)]
+    tokens: usize,
 }
 
 impl<B: Backend> SequenceLayer for Careless<B> {
@@ -918,18 +1145,27 @@ impl<B: Backend> SequenceLayer for Careless<B> {
         let [batch, tokens, _] = hidden.dims();
         let mut invented = KeyValueState::new(&CacheConfig::new(batch, 8)?);
         match self.fault {
+            _ if tokens != self.tokens => {}
             Fault::Forgets => state = None,
             Fault::Invents if state.is_none() => state = Some(&mut invented),
-            Fault::Skips if state.is_some() && tokens > 1 => return Ok(hidden),
-            Fault::Widens if tokens == 2 => window = 100,
-            Fault::Doubles if tokens == 1 => {
+            Fault::Skips if state.is_some() => return Ok(hidden),
+            Fault::Invents | Fault::Skips => {}
+            Fault::Widens => window = 100,
+            Fault::Repeats => projection.query = Tensor::cat(vec![projection.query; 2], 2),
+            Fault::Doubles => {
                 projection.key = Tensor::cat(vec![projection.key; 2], 2);
+                projection.value = Tensor::cat(vec![projection.value; 2], 2);
             }
-            Fault::Resizes if tokens == 1 => {
+            Fault::Narrows => projection.value = projection.value.narrow(3, 0, 2),
+            Fault::Resizes => {
                 projection.key = projection.key.narrow(3, 0, 2);
                 projection.value = projection.value.narrow(3, 0, 2);
             }
-            _ => {}
+            Fault::Splits => {
+                projection.key = Tensor::cat(vec![projection.key; 2], 1);
+                projection.value = Tensor::cat(vec![projection.value; 2], 1);
+            }
+            Fault::Casts => projection.value = projection.value.cast(DType::F16),
         }
         let _call = KeyValueState::join(state, projection, NonZeroUsize::new(window), step)?;
         Ok(hidden)
@@ -941,21 +1177,31 @@ impl<B: Backend> SequenceLayer for Careless<B> {
 fn careless_attentions_are_reported() {
     let config = GroupedQueryAttentionConfig::new(WIDTH, 4, 2, 4);
     let attention: GroupedQueryAttention<B> = config.init(&Default::default()).unwrap();
-    // The call that fails, a complete pass, a prompt, a step of one token, or one of two;
-    // and a part of the message. The first step drops the keys that a wider window needs.
+    // The fault and the number of tokens of the passes that have it. Then the first call
+    // that fails: a complete pass or a prompt, both of five tokens, a step of one, or one
+    // of two. Last a part of the message. The step of one token drops the keys that a
+    // wider window needs.
     let cases = [
-        (Fault::Invents, 0, "a complete pass holds every token"),
-        (Fault::Forgets, 1, "hand on the layer's state"),
-        (Fault::Skips, 2, "the state has to join every pass"),
-        (Fault::Widens, 3, "a window cannot grow during a generation"),
-        (Fault::Doubles, 2, "one query, key, and value"),
-        (Fault::Resizes, 2, "2 key heads of width 4"),
+        (Fault::Invents, 5, 0, "a complete pass holds every token"),
+        (Fault::Forgets, 5, 1, "hand on the layer's state"),
+        (Fault::Skips, 5, 2, "the state has to join every pass"),
+        (Fault::Widens, 2, 3, "a window cannot grow"),
+        (Fault::Repeats, 5, 0, "one query, key, and value"),
+        (Fault::Repeats, 1, 2, "one query, key, and value"),
+        (Fault::Doubles, 5, 0, "one query, key, and value"),
+        (Fault::Doubles, 1, 2, "one query, key, and value"),
+        (Fault::Narrows, 5, 0, "one query, key, and value"),
+        (Fault::Narrows, 1, 2, "one query, key, and value"),
+        (Fault::Resizes, 1, 2, "2 key heads of width 4"),
+        (Fault::Splits, 1, 2, "2 key heads of width 4"),
+        (Fault::Casts, 1, 2, "as in the passes before"),
     ];
-    for (fault, failing, expected) in cases {
+    for (fault, tokens, failing, expected) in cases {
         let mut model = ExtendedModel::new(tiny_model(LlamaVariant::Llama, 74));
         let layer = Careless {
             attention: attention.clone(),
             fault,
+            tokens,
         };
         model
             .insert(Layer::decoder(0).residual_post(), layer)

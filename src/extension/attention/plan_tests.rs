@@ -9,10 +9,16 @@ fn window(tokens: usize) -> Option<NonZeroUsize> {
     NonZeroUsize::new(tokens)
 }
 
-/// Rows that hold the given positions.
-fn rows(held: &[(usize, usize)]) -> Vec<Held> {
+/// Rows that hold the positions `first..end` from slot `start` on.
+fn rows(held: &[(usize, usize, usize)]) -> Vec<Held> {
     let rows = held.iter();
-    rows.map(|&(first, end)| Held { first, end }).collect()
+    rows.map(|&(first, end, start)| Held { first, end, start })
+        .collect()
+}
+
+/// Whether a plan leaves the stored keys where they are.
+fn appends(join: &Join) -> bool {
+    matches!(join.assembly, Assembly::Append { .. })
 }
 
 /// A window counts the query's own token, and none sees everything.
@@ -29,79 +35,189 @@ fn a_window_ends_at_the_query() {
 #[test]
 fn equal_rows_append_the_pass() {
     let every = vec![vec![0, 1], vec![0, 1]];
-    let first = Join::plan(&rows(&[(0, 0), (0, 0)]), 0, &every, 2, None).unwrap();
+    let empty = rows(&[(0, 0, 0), (0, 0, 0)]);
+    let first = Join::plan(&empty, 0, &every, 2, None).unwrap();
     assert_eq!(first.assembly, Assembly::Append { skip: 0, kept: 0 });
     assert!(first.is_causal(None) && first.is_chronological() && !first.has_gaps());
 
-    let later = Join::plan(&rows(&[(1, 5), (1, 5)]), 4, &every, 2, window(3)).unwrap();
+    let stored = rows(&[(1, 5, 0), (1, 5, 0)]);
+    let later = Join::plan(&stored, 4, &every, 2, window(3)).unwrap();
     // The query at position five sees three to five.
     assert_eq!(later.assembly, Assembly::Append { skip: 2, kept: 2 });
-    assert_eq!(later.held, rows(&[(3, 7), (3, 7)]));
+    assert_eq!(later.held, rows(&[(3, 7, 0), (3, 7, 0)]));
     assert_eq!(later.width, 4);
     // The query at position six no longer sees three.
     assert!(!later.is_causal(window(3)) && !later.is_chronological());
     assert_eq!(later.key_positions(), [3, 4, 5, 6, 3, 4, 5, 6]);
 
-    let one = Join::plan(&rows(&[(1, 5)]), 4, &[vec![0]], 1, window(3)).unwrap();
+    let one = Join::plan(&stored[..1], 4, &[vec![0]], 1, window(3)).unwrap();
     assert!(one.is_causal(window(3)), "one token sees its whole window");
 }
 
-/// Rows of different lengths are gathered, and what is left of the axis is empty.
+/// A pass whose tokens cannot follow the stored keys moves all of them to a new axis.
+///
+/// Every row ends in its last slot, and what is left in front is empty.
 #[test]
-fn uneven_rows_are_gathered() {
-    let before = rows(&[(0, 3), (0, 1), (0, 2)]);
+fn uneven_passes_are_gathered() {
+    let before = rows(&[(0, 3, 0), (0, 1, 2), (0, 2, 1)]);
     // The first row reads a token behind padding, the second two, the third none.
     let tokens = vec![vec![1], vec![0, 1], vec![]];
     let join = Join::plan(&before, 3, &tokens, 2, None).unwrap();
-    assert_eq!(join.held, rows(&[(0, 4), (0, 3), (0, 2)]));
+    assert_eq!(join.held, rows(&[(0, 4, 0), (0, 3, 1), (0, 2, 2)]));
     // Slots 0 to 2 are stored, 3 and 4 belong to the pass, and 5 is empty.
-    let sources = vec![0, 1, 2, 4, 0, 3, 4, 5, 0, 1, 5, 5];
+    let sources = vec![0, 1, 2, 4, 5, 2, 3, 4, 5, 5, 1, 2];
     assert_eq!(join.assembly, Assembly::Gather(sources));
-    assert!(join.has_gaps() && !join.is_causal(None) && join.is_chronological());
+    assert!(join.has_gaps() && !join.is_causal(None) && !join.is_chronological());
     let occupied = [
-        true, true, true, true, true, true, true, false, true, true, false, false,
+        true, true, true, true, false, true, true, true, false, false, true, true,
     ];
     assert_eq!(join.occupied(), occupied);
+    assert_eq!(join.key_positions(), [0, 1, 2, 3, 0, 0, 1, 2, 0, 0, 0, 1]);
     // Padding looks from the latest token of its row.
     let queries = query_positions(&before, &join.held, &tokens, 2);
     assert_eq!(queries, [3, 3, 1, 2, 1, 1]);
 }
 
+/// A pass between whose tokens lies padding cannot be appended either.
+#[test]
+fn padding_inside_a_row_is_gathered() {
+    let join = Join::plan(
+        &rows(&[(0, 0, 0); 2]),
+        0,
+        &[vec![0, 2], vec![0, 1, 2]],
+        3,
+        None,
+    );
+    let join = join.unwrap();
+    assert_eq!(join.held, rows(&[(0, 2, 1), (0, 3, 0)]));
+    assert_eq!(join.assembly, Assembly::Gather(vec![3, 0, 2, 0, 1, 2]));
+}
+
+/// Generates one token for every row after a prompt and counts the passes that move keys.
+///
+/// `tokens` are the slots of the prompt that hold one.
+fn moves_after(tokens: &[Vec<usize>], slots: usize) -> (bool, usize) {
+    let empty = vec![Held::default(); tokens.len()];
+    let mut join = Join::plan(&empty, 0, tokens, slots, None).unwrap();
+    let prompt = !appends(&join);
+    let mut moves = 0;
+    for _ in 0..100 {
+        let step = vec![vec![0]; tokens.len()];
+        join = Join::plan(&join.held, join.width, &step, 1, None).unwrap();
+        moves += usize::from(!appends(&join));
+        assert!(join.has_gaps());
+    }
+    (prompt, moves)
+}
+
+/// A batch keeps its keys in place when the prompt has its padding in front.
+#[test]
+fn a_prompt_padded_in_front_only_appends() {
+    let prompt = [vec![2, 3, 4], (0..5).collect()];
+    assert_eq!(moves_after(&prompt, 5), (false, 0));
+}
+
+/// Padding behind the prompt costs one move, before the first generated token.
+#[test]
+fn a_prompt_padded_behind_moves_its_keys_once() {
+    let prompt = [vec![0, 1, 2], (0..5).collect()];
+    assert_eq!(moves_after(&prompt, 5), (false, 1));
+}
+
+/// A row that starts anew does so behind the keys of the others.
+#[test]
+fn a_new_row_starts_behind_the_others() {
+    let before = rows(&[(0, 0, 0), (0, 8, 0)]);
+    let join = Join::plan(&before, 8, &[vec![1], vec![0, 1]], 2, None).unwrap();
+    assert_eq!(join.assembly, Assembly::Append { skip: 0, kept: 8 });
+    assert_eq!(join.held, rows(&[(0, 1, 9), (0, 10, 0)]));
+}
+
+/// Rows that go back by the same number of tokens go on in place, others move once.
+#[test]
+fn rows_go_on_after_a_return() {
+    let held = rows(&[(0, 8, 0), (0, 6, 2)]);
+    let back = |tokens: [usize; 2]| -> Vec<Held> {
+        let rows = held.iter().zip(tokens);
+        rows.map(|(&row, tokens)| rewound(row, row.end - tokens, None).unwrap())
+            .collect()
+    };
+    let step = [vec![0], vec![0]];
+    let equal = Join::plan(&back([3, 3]), 8, &step, 1, None).unwrap();
+    assert_eq!(equal.assembly, Assembly::Append { skip: 0, kept: 5 });
+    assert_eq!(equal.held, rows(&[(0, 6, 0), (0, 4, 2)]));
+    let uneven = Join::plan(&back([3, 0]), 8, &step, 1, None).unwrap();
+    assert!(!appends(&uneven));
+    assert_eq!(uneven.held, rows(&[(0, 6, 1), (0, 7, 0)]));
+}
+
 /// A finished row keeps one window, which bounds the joined axis and still lets it go back.
 #[test]
 fn a_finished_row_keeps_one_window() {
-    let before = rows(&[(0, 100), (0, 100)]);
-    let join = Join::plan(&before, 100, &[vec![0], vec![]], 1, window(4)).unwrap();
-    assert_eq!(join.held, rows(&[(97, 101), (96, 100)]));
-    assert_eq!(join.width, 4);
-    let again = Join::plan(&join.held, 4, &[vec![0], vec![]], 1, window(4)).unwrap();
-    assert_eq!(again.held, rows(&[(98, 102), (96, 100)]));
+    let before = rows(&[(0, 100, 0), (0, 100, 0)]);
+    let step = [vec![0], vec![]];
+    let join = Join::plan(&before, 100, &step, 1, window(4)).unwrap();
+    // The slots 97 to 99 of the first row and 96 to 99 of the second stay.
+    assert_eq!(join.assembly, Assembly::Append { skip: 96, kept: 4 });
+    assert_eq!(join.held, rows(&[(97, 101, 1), (96, 100, 0)]));
+    // One more slot would be more than a quarter of the longest row.
+    let again = Join::plan(&join.held, 5, &step, 1, window(4)).unwrap();
+    assert_eq!(again.held, rows(&[(98, 102, 0), (96, 100, 0)]));
+    assert_eq!(
+        again.assembly,
+        Assembly::Gather(vec![2, 3, 4, 5, 0, 1, 2, 3])
+    );
+}
+
+/// Beside a finished row, the axis neither grows without end nor moves in every pass.
+#[test]
+fn a_finished_row_moves_the_keys_now_and_then() {
+    for tokens in [None, window(100)] {
+        let mut join = Join::plan(&rows(&[(0, 0, 0); 2]), 0, &[vec![], vec![0]], 1, tokens);
+        for _ in 1..100 {
+            let state = join.unwrap();
+            join = Join::plan(&state.held, state.width, &[vec![], vec![0]], 1, tokens);
+        }
+        let mut moves = 0;
+        for step in 1..=1000 {
+            let state = join.unwrap();
+            join = Join::plan(&state.held, state.width, &[vec![0], vec![]], 1, tokens);
+            let join = join.as_ref().unwrap();
+            moves += usize::from(!appends(join));
+            let longest = 100.max(tokens.map_or(step, |_| 100));
+            assert!(join.width <= longest + longest / 4, "{} slots", join.width);
+        }
+        // Without a window the growing row soon is the longest one and needs no more moves.
+        assert!(
+            (1..=if tokens.is_some() { 40 } else { 4 }).contains(&moves),
+            "{moves} moves"
+        );
+    }
 }
 
 /// Going back works while the next token sees all of its window.
 #[test]
 fn rows_go_back_within_their_window() {
-    let held = Held { first: 6, end: 10 };
-    let back = |length| rewound(held, length, window(4));
-    assert_eq!(back(10), Some(held));
-    assert_eq!(back(9), Some(Held { first: 6, end: 9 }));
+    let held = |first, end| Held {
+        first,
+        end,
+        start: 3,
+    };
+    let back = |length| rewound(held(6, 10), length, window(4));
+    assert_eq!(back(10), Some(held(6, 10)));
+    assert_eq!(back(9), Some(held(6, 9)));
     assert_eq!(back(8), None, "position five is gone");
-    assert_eq!(back(0), Some(Held::default()));
+    assert_eq!(back(0), Some(held(0, 0)));
     assert_eq!(back(11), None, "the row never had eleven tokens");
-    let complete = Held { first: 0, end: 10 };
-    assert!((0..=10).all(|length| rewound(complete, length, window(4)).is_some()));
+    assert!((0..=10).all(|length| rewound(held(0, 10), length, window(4)).is_some()));
     // Under a window of one no token needs the key of another.
-    let latest = Held { first: 9, end: 10 };
-    assert_eq!(
-        rewound(latest, 4, window(1)),
-        Some(Held { first: 4, end: 4 })
-    );
+    assert_eq!(rewound(held(9, 10), 4, window(1)), Some(held(4, 4)));
 }
 
 /// A window that grows would need keys that are gone.
 #[test]
 fn a_wider_window_is_refused() {
-    let before = rows(&[(0, 2), (7, 10)]);
+    let before = rows(&[(0, 2, 1), (7, 10, 0)]);
     let tokens = vec![vec![0], vec![0]];
     assert_eq!(Join::plan(&before, 3, &tokens, 1, window(8)), Err(1));
     assert_eq!(Join::plan(&before, 3, &tokens, 1, None), Err(1));
@@ -190,7 +306,8 @@ proptest! {
                     // Refused only when a next token would miss a key that it sees.
                     let misses = (0..3).any(|row| {
                         let seen = oldest_visible(lengths[row], window)..lengths[row];
-                        let keys = &stored[row][..held[row].keys()];
+                        let keys = held[row].start..held[row].start + held[row].keys();
+                        let keys = &stored[row][keys];
                         texts[row][seen].iter().any(|token| !keys.contains(token))
                     });
                     prop_assert_eq!(back.is_none(), misses);
@@ -211,7 +328,7 @@ proptest! {
     }
 }
 
-/// Moves numbers as the plan says; the empty slot holds zero, which no token has.
+/// Moves numbers as the plan says. The empty slot holds zero, which no token has.
 fn assembled(join: &Join, stored: &[Vec<usize>], pass: &[Vec<usize>]) -> Vec<Vec<usize>> {
     let row = |row: usize| match &join.assembly {
         Assembly::Append { skip, kept } => {
@@ -245,18 +362,19 @@ fn check(
 ) -> Result<(), TestCaseError> {
     let (positions, occupied) = (join.key_positions(), join.occupied());
     let slots = queries.len() / texts.len();
+    let longest = join.held.iter().map(|row| row.keys()).max().unwrap();
+    prop_assert!(join.width <= longest + longest / 4, "{} slots", join.width);
     for (row, text) in texts.iter().enumerate() {
         prop_assert_eq!(join.held[row].end, text.len());
         prop_assert_eq!(keys[row].len(), join.width);
-        for (slot, &key) in keys[row].iter().enumerate() {
-            let index = row * join.width + slot;
-            let expected = if occupied[index] {
-                text[positions[index]]
-            } else {
-                0
-            };
-            prop_assert_eq!(key, expected, "row {}, slot {}", row, slot);
+        let slots_with_a_key = (0..join.width).filter(|slot| occupied[row * join.width + slot]);
+        let mut keys_seen = 0;
+        for slot in slots_with_a_key {
+            let expected = text[positions[row * join.width + slot]];
+            prop_assert_eq!(keys[row][slot], expected, "row {}, slot {}", row, slot);
+            keys_seen += 1;
         }
+        prop_assert_eq!(keys_seen, join.held[row].keys(), "every key has a slot");
         let new = tokens[row].len();
         for (ordinal, slot) in tokens[row].iter().enumerate() {
             let query = queries[row * slots + slot];

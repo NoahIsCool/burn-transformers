@@ -316,6 +316,8 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// A layer added with [`ExtendedModel::wrap`](crate::extension::ExtendedModel::wrap)
     /// calls this exactly once per pass, with any input of the shape it received:
     /// change the input, the result, or both, or measure an approximation against it.
+    /// It also calls this when it does not use the result. The computation reads zero at
+    /// padding, whatever `input` holds there.
     ///
     /// # Errors
     ///
@@ -342,7 +344,7 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
         let Some(original) = &mut self.original else {
             return Err(Error::intervention(
                 name(),
-                "the layer wraps no computation; add it with ExtendedModel::wrap to run the original one",
+                "the layer wraps no computation; add it with ExtendedModel::wrap, not replace or insert, if it runs the original one in every pass",
             ));
         };
         if input.dims() != self.shape {
@@ -356,7 +358,8 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
             ));
         }
         let precision = input.dtype();
-        let output = original(convert(input, self.dtype), self.hooks)?;
+        let input = clear_padding(convert(input, self.dtype), self.tokens.valid.as_ref());
+        let output = original(input, self.hooks)?;
         Ok(convert(output, precision))
     }
 
@@ -479,11 +482,17 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
         self.hooks
     }
 
-    /// Which `[batch, token]` positions of the input hold a token; `None` when all do.
+    /// Which `[batch, token]` positions of the input hold a token; `None` means that all do.
     ///
-    /// The others are padding. Their states may hold anything, and the library zeroes
-    /// the layer's result there, so only layers that combine several tokens need the
-    /// mask.
+    /// In a complete pass this is the mask that the caller gave, even if it marks every
+    /// position. In a cached pass it is `None` whenever no position is padding.
+    ///
+    /// The states of padding may hold anything, and the library zeroes the layer's result
+    /// there, so only layers that combine several tokens need the mask. Such a layer sets
+    /// padding to zero before it adds tokens up. A weight of zero is not enough for a state
+    /// like `h / |h|`, which is NaN where `h` is zero: `0 · NaN` is NaN.
+    /// [`Self::original`] and [`KeyValueState`](crate::extension::KeyValueState) take care
+    /// of that themselves.
     ///
     /// A capture of the layer's own points reads zero at padding in every model. One of
     /// the model's points does so only in the Llama family, Gemma, gpt-oss, and the
@@ -525,12 +534,14 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// The position that every token has for the model, `[batch, token]`.
     ///
     /// These are the `position_ids` of the input, or [`Self::positions`] when it has
-    /// none, and zero at padding. A cached pass gives those of its new tokens.
+    /// none, and zero at padding. A cached pass gives those of its new tokens. Between
+    /// the blocks of a staged run they are the positions of the
+    /// [`HiddenState`](crate::experiment::HiddenState).
     ///
-    /// Between the blocks of a staged run they are the positions of the
-    /// [`HiddenState`](crate::experiment::HiddenState). The two differ only for a model
-    /// that numbers padding as well, such as GPT-2, over a batch with padding in front
-    /// and without `position_ids`: the staged run then gives the model's own numbers.
+    /// GPT-2 and GPT-NeoX are an exception. Without `position_ids` they number padding
+    /// too, so the tokens behind padding in front of a row have other positions there
+    /// than this method gives in a complete pass. A staged run gives the model's own.
+    /// Give such a batch its `position_ids`, and everything agrees.
     #[must_use]
     pub fn position_ids(&self) -> Tensor<B, 2, Int> {
         match self.tokens.caller.positions() {
@@ -560,8 +571,9 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// It carries [`Self::position_ids`] and the mask, and in a staged run everything
     /// else that the caller put into the state's context. Its
     /// [`attention_for`](ExecutionContext::attention_for) returns the policy of
-    /// [`Self::layer`]: one that the caller gave this address, or else the one of the
-    /// block whose attention the layer replaces or wraps, or else that of the pass.
+    /// [`Self::layer`]: one that the caller gave this address, or else, for a layer that
+    /// replaces or wraps a computation, the one of the block that the computation belongs
+    /// to, or else that of the whole run.
     ///
     /// A transform that lets tokens see each other computes the wrong thing in a
     /// cached pass, which holds only the new tokens; implement
@@ -593,11 +605,12 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
 
     /// Which tokens an attention of this layer may connect, if the caller chose that.
     ///
-    /// A staged run may give the model's blocks attention policies through its
+    /// A staged run may give the blocks of the model and the added layers attention
+    /// policies, with [`ExecutionContext::with_layer_attention`] on the context of its
     /// [`HiddenState`](crate::experiment::HiddenState). Such a policy takes the place of
     /// the layer's own rule for which token sees which, but never shows padding. As in
     /// [`Self::context`], it is the one for [`Self::layer`], or else the one for the block
-    /// whose attention the layer replaces or wraps, or else that of the whole run.
+    /// whose computation the layer replaces or wraps, or else that of the whole run.
     ///
     /// Returns `None` when the caller gave none, and in every pass of the whole model.
     #[must_use]
@@ -609,6 +622,12 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
         latest_override(&caller.layer_attention, self.layer())
             .or_else(|| latest_override(&caller.layer_attention, block?))
             .or_else(|| caller.attention.clone())
+    }
+
+    /// Returns the rows and slots of the pass, `[batch, slot]`.
+    pub(crate) const fn grid(&self) -> [usize; 2] {
+        let [batch, slots, _] = self.shape;
+        [batch, slots]
     }
 
     /// Returns the slots of the new tokens in a cached pass, or `None` in a complete one.
@@ -683,6 +702,22 @@ pub(crate) fn convert<B: Backend>(tensor: Tensor<B, 3>, dtype: DType) -> Tensor<
     }
 }
 
+/// Sets the `[batch, slot, channel]` states of padding to zero.
+///
+/// An attention gives padding the weight zero, which hides every finite state there.
+/// It does not hide `h / |h|` where `h` is zero: `0 · NaN` is NaN.
+fn clear_padding<B: Backend>(
+    states: Tensor<B, 3>,
+    valid: Option<&Tensor<B, 2, Bool>>,
+) -> Tensor<B, 3> {
+    let Some(valid) = valid else {
+        return states;
+    };
+    let padding: Tensor<B, 3, Bool> = layout::insert_axis(valid.clone().bool_not(), 2);
+    let shape = states.dims();
+    states.mask_fill(padding.expand(shape), 0.0)
+}
+
 /// Emits a layer's result, whose padding is zero and stays zero after every edit.
 fn emit_output<B: Backend>(
     hooks: &mut Hooks<'_, B>,
@@ -690,14 +725,12 @@ fn emit_output<B: Backend>(
     output: Tensor<B, 3>,
     valid: Option<Tensor<B, 2, Bool>>,
 ) -> Result<Tensor<B, 3>> {
-    let Some(valid) = valid else {
+    if valid.is_none() {
         return hooks.apply(point, output);
-    };
-    let padding: Tensor<B, 3, Bool> = layout::insert_axis(valid.bool_not(), 2);
-    let padding = padding.expand(output.dims());
-    let output = output.mask_fill(padding.clone(), 0.0);
+    }
+    let output = clear_padding(output, valid.as_ref());
     hooks.apply_constrained(point, output, |edited| {
-        Ok(edited.mask_fill(padding.clone(), 0.0))
+        Ok(clear_padding(edited, valid.as_ref()))
     })
 }
 
@@ -792,7 +825,7 @@ impl<'a, B: Backend> Hooks<'a, B> {
         if original.is_some() {
             return Err(Error::intervention(
                 component.to_string(),
-                "the layer that wraps this computation did not run it; add the layer with ExtendedModel::replace to leave the computation out",
+                "the layer that wraps this computation did not run it; call LayerStep::original once in every pass, also when the layer does not use the result, or add the layer with ExtendedModel::replace if it never needs the original",
             ));
         }
         Ok(output)
