@@ -40,7 +40,8 @@ pub mod model;
 // Dependency-free schedule, routing, and latent-cache arithmetic (Verus-verified);
 // the module documents itself with `//!` so its intra-doc links resolve there.
 pub(crate) mod plan;
-/// The keys of a `config.json` and the defaults of its `model_type`.
+// The keys of a `config.json` and the defaults of its `model_type`;
+// the module documents itself with `//!` so its intra-doc links resolve there.
 mod serialized;
 
 pub use checkpoint::{DeepseekV2CheckpointContract, DeepseekV2CheckpointOptions};
@@ -641,7 +642,8 @@ impl Validate for DeepseekV2Config {
     /// Checks MLA ranks, head spaces, expert grouping/cadence, YaRN, and tokens.
     ///
     /// A model that runs as DeepSeek-V3 must also state only what its two
-    /// reference implementations agree on (see [`Self::validate_v3`]).
+    /// reference implementations agree on. `ARCHITECTURE_COMPATIBILITY.md` lists
+    /// the settings that this refuses.
     ///
     /// RoPE is checked twice. The range checks name the serialized field that
     /// holds an impossible value. The same strict translation as in the graph
