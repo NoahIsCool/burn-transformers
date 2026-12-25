@@ -44,6 +44,10 @@ of an encoder-decoder also have `.cross_attention()`.
 | `mlp_input()`, `mlp_output()` | What the feed-forward layer receives, and what it returns |
 | `mlp_pre_activation()`, `mlp_activation()` | Neurons before and after the nonlinearity |
 
+With grouped-query attention, `.key()` and `.value()` have fewer heads than `.query()`,
+and each of them serves several query heads. `.value().head(2)` is then not the value of
+attention head 2. To change one attention head, use `.head_context()` or `.pattern()`.
+
 The block adds both outputs to the residual stream. A decoder block of an
 encoder-decoder also adds `cross_attention_output()`. Some models normalize an output
 first. In Gemma and OLMo 2 checkpoints you capture it after that step, so it is
@@ -52,8 +56,9 @@ capture it before, so the amount added differs. With `NormPlacement::Post` the b
 normalizes the whole sum instead.
 
 Expert blocks of Qwen3-MoE and gpt-oss add `router_logits()` and `router_weights()`,
-and those of DeepSeek-V2 add `router_logits()`. Nemotron-H and models built from a
-spec have neither; they return [routing data](./specs.md#expert-layers) with the
+and those of DeepSeek-V2 add `router_logits()`, `routed_output()`, and
+`shared_output()`. The last two add up to `mlp_output()`. Nemotron-H and models built from
+a spec have none of these; they return [routing data](./specs.md#expert-layers) with the
 output instead. Latent attention adds `kv_latent()`, and also `query_latent()` if it
 compresses the queries.
 

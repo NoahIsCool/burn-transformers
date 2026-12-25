@@ -6,7 +6,7 @@
 | --- | --- |
 | Token IDs | `[batch, token]` |
 | Hidden states | `[batch, token, channel]` |
-| Queries, keys, values | `[batch, head, token, channel]` |
+| Queries, keys, values | `[batch, head, token, channel]`; keys and values can have [fewer heads](./points.md#writing-an-address) |
 | Attention scores and patterns | `[batch, head, query, key]` |
 | Logits | `[batch, selected position, vocabulary]` |
 

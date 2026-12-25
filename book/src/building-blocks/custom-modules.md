@@ -77,9 +77,17 @@ correct for unpadded input.
 | --- | --- |
 | `GroupedQueryAttention` | Attention without positions |
 | `RotaryAttention` | The same with rotary positions |
-| `MultiLatentAttention` | Latent attention, for self- or cross-attention. It is not a `HiddenTransform`: call its `project` and `attend` from your own `forward` |
+| `MultiLatentAttention` | Latent attention, for self- or cross-attention. It is not a `HiddenTransform`; see below |
 | `GatedFeedForward`, `DenseFeedForward` | Feed-forward layers with and without a gate. A spec calls them `Dense` and `Ungated` |
 | `WidthAdapter` | Projections around a block whose width differs from its neighbors |
+
+Call `MultiLatentAttention` from your own `forward` in three steps. `project` makes the
+queries, keys, and values. `with_rotary` on the result gives the tokens their positions;
+without it, attention ignores their order. `attend` mixes them. For hooks to see inside,
+use `project_with_hooks` and `attend_with_hooks` instead, and list its
+`activation_points`. The example
+[mla_encoder_decoder](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/mla_encoder_decoder.rs)
+does this for cross-attention.
 
 ## Your own activation points
 

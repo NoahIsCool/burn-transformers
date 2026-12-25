@@ -3,20 +3,21 @@
 ## Reading scores and patterns
 
 Attention patterns take memory proportional to the square of the sequence length,
-and fast kernels never store them. A layer therefore keeps its pattern only when you
-want it:
+and fast kernels never build them as a whole. Most layers therefore compute the full
+pattern only when you want it:
 
-- **Checkpoints of the Llama family and Gemma** need no setting. Hook `.scores()` or
-  `.pattern()`, and the layers you asked for compute them in that run.
-- **Models you build, and most other checkpoints,** need a setting first, the
+- **Checkpoints of the Llama family and Gemma** need no setting, and neither do the
+  [attention parts](./custom-modules.md#ready-made-parts) in blocks of your own. Hook
+  `.scores()` or `.pattern()`, and the layers you asked for compute them in that run.
+- **Models built from a spec, and most other checkpoints,** need a setting first, the
   *precision mode*:
 
 | Mode | Pattern available to hooks | Speed and memory |
 | --- | --- | --- |
-| `BackendDefault` | Only in the Llama family and Gemma | Whatever the backend does best |
-| `EagerFp32Softmax` | Yes | Stores one `[batch, head, query, key]` tensor per layer |
+| `BackendDefault` | Only where no setting is needed | Whatever the backend does best |
+| `EagerFp32Softmax` | Yes | Every layer computes its full `[batch, head, query, key]` tensor. Only captures and recorded gradients keep it |
 
-On a model you built, switch it with one call:
+On a model built from a spec, switch it with one call:
 
 ```rust
 # use burn::tensor::backend::Backend;
@@ -29,13 +30,16 @@ let model = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Soft
 # }
 ```
 
-This affects `Attention`, `SlidingAttention`, and `AttentionWithOptions` blocks. `Mla`
-always provides patterns. `DifferentialAttention`, `DeltaNet`, and `Mamba2` never do.
+Scores and patterns then appear in `Attention`, `SlidingAttention`, and
+`AttentionWithOptions` blocks, and in the cross-attention of an encoder-decoder. `Mla`
+always provides them. `DifferentialAttention`, `DeltaNet`, and `Mamba2` never do, although
+the setting changes the kernel of `DifferentialAttention` too.
 
 > The two modes run different kernels, so results can differ: in the last digits with
 > F32 weights, and visibly with 16-bit weights. Compare an edited run with an unedited
-> run in the **same** mode. In the Llama family and Gemma, a hook on the scores or the
-> pattern changes that layer's kernel as well, so give both runs one.
+> run in the **same** mode. Where no setting is needed, a hook on the scores or the
+> pattern changes the kernel of its layer as well. With 16-bit weights, therefore, capture
+> the pattern of the same layers in the unedited run.
 
 ### Patterns of a loaded checkpoint
 
@@ -83,7 +87,12 @@ fn readable<B: Backend>(
 | GPT-2, GPT-NeoX | Always, unless you switch them to `BackendDefault` |
 | Muse Glimmer | Never |
 
-[`activation_points()`](./points.md#asking-the-model) tells you whether it worked.
+[`activation_points()`](./points.md#asking-the-model) tells you whether it worked. The
+Llama family and Gemma have `with_attention_precision` too. Use it to compare one unedited
+run with edits in many layers, so that every run has the same kernel.
+
+In gpt-oss, and in blocks with `attention_sinks`, a head can also attend to a learned
+*sink*, which is not one of the keys. The rows of its pattern then sum to less than one.
 
 ## Editing a pattern
 
@@ -102,7 +111,9 @@ hooks.edit(Layer::decoder(0).self_attention().scores().head(1), |scores| {
 ```
 
 You can edit `.pattern()` in the same way. Its rows do not have to sum to one
-afterwards. Entries that causality or padding blocks are set back to zero.
+afterwards. Entries that the block may not read are set back to zero: the future, padding,
+and tokens outside its window. To let a head read them,
+[change who may attend](#changing-who-may-attend).
 
 ## Changing who may attend
 
