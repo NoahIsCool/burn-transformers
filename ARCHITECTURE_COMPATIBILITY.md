@@ -139,9 +139,9 @@ DiffLlama. These establish mechanism parity, not checkpoint support.
 Native Q8/Q4 Burnpack sidecars and automatic packed loading are described in
 the [README](README.md#quantization). Automatic packed loading of
 `qwen3_5_text`, `qwen3_moe`, and `muse_glimmer_text` installs every packed
-projection exactly: as packed QFloat on Metal, and as the exact dequantized
-F32 values on Burn Flex 0.21, whose quantized transpose would re-block them.
-Their real-checkpoint evidence:
+projection exactly: as packed QFloat on Metal and CUDA, and as the exact
+dequantized F32 values on Burn Flex 0.21, whose quantized transpose would
+re-block them. Their real-checkpoint evidence:
 
 - Qwen3.5-0.8B Q4 has passed a finite full-model Metal smoke test and exact
   cached/stateless consistency, but its first token differs from F16 and the
@@ -333,7 +333,7 @@ tokenizer/template parity evidence, not checkpoint support.
   are runtime facilities rather than configuration claims. Automatic packed
   checkpoint loading is limited to `muse_glimmer_text`, `qwen3_5_text`, and
   `qwen3_moe` (exact dequantized F32 projections on Flex, packed QFloat on
-  Metal); v2 sidecars bind exact checkpoint, load-plan, and payload hashes,
+  Metal and CUDA); v2 sidecars bind exact checkpoint, load-plan, and payload hashes,
   while legacy v1 artifacts retain full source-payload validation. Qwen3.8 and
   Qwen3-MoE Q8/Q4 Metal smokes passed, while Muse has traced Q8 and Q4 Metal
   evidence; their quantized-reference and quality gates remain open.

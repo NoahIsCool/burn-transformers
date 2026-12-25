@@ -97,8 +97,12 @@ fn steer<B: Backend, M: HookedCausalLanguageModel<B>>(
   text would give, as long as an edit treats each token on its own. A mean over tokens,
   for example, would be a different mean at every step: compute it beforehand. An edited
   key or value stays in the cache, so later tokens see it.
+- **Attention scores are an exception.** They agree only where the query may attend. The
+  score of a later new token, for example, is zero here. To keep only the strongest keys
+  of a query, edit the pattern, not the scores.
 - **The model never reads the last new token.** A capture ends one token before it, so
-  this function needs a `max_new_tokens` of two or more.
+  this function needs a `max_new_tokens` of two or more. In a batch, a row that ends
+  early holds zeros from its own last token on. Leave them out of averages.
 - **Text can end before it reaches your selection.** Generation still succeeds, and
   `hooks.unreached()` lists the actions that missed tokens. Reading such a capture is
   an error. An open range such as `prompt_tokens..` misses nothing once the model has
