@@ -28,6 +28,8 @@
 //! - passes that fail after they wrote to the cache
 //!   ([`assert_abandoned_passes_leave_the_cache`]) and calls that are refused
 //!   ([`assert_refused_calls_conform`]),
+//! - rows that move, end, and start again between two passes, and proposals that come and go
+//!   ([`assert_session_conforms`](sessions::assert_session_conforms)),
 //! - half-precision copies of a model ([`assert_half_precision_hooks_conform`]),
 //!   which also show that attention keeps its fused kernel wherever nobody asks
 //!   for its matrix ([`assert_unrequested_matrices_stay_fused`]),
@@ -74,6 +76,8 @@ use crate::{
         random_actions::{RandomAction, Text},
     },
 };
+
+pub(crate) mod sessions;
 
 /// Hook collection on the test backend.
 type TestHooks<'a> = Hooks<'a, TestBackend>;

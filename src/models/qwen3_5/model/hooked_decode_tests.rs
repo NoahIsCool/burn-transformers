@@ -26,6 +26,7 @@ use crate::{
                 assert_mixing_edits_conform, assert_padding_links_conform,
                 assert_proposals_conform, assert_random_actions_conform,
                 assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
+                sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
             test_support::deterministic_parameters,
         },
@@ -115,6 +116,16 @@ fn state_for(model: &Model, batch: usize, capacity: usize) -> Qwen3_5DecodeState
         .new_decode_state_for(config, &Default::default())
         .unwrap()
 }
+
+/// How random sessions drive the decode states.
+const STATES: SessionStates<Model> = SessionStates {
+    allocate: |model, config, proposals| {
+        let rows = config.sequence_count();
+        Qwen3_5DecodeState::new_with_staging(model, config, rows, proposals, &Default::default())
+    },
+    tensors: |state| &mut state.tensors,
+    proposals_extend: false,
+};
 
 /// Two rows of seven tokens.
 const DENSE: [[i64; 7]; 2] = [[3, 17, 8, 25, 11, 4, 29], [12, 5, 30, 9, 21, 14, 7]];
@@ -282,6 +293,16 @@ proptest! {
         failing in any::<Index>(),
     ) {
         assert_abandoned_passes_leave_the_cache(&tiny_model(schedule, 51), &case, failing);
+    }
+
+    /// Every mixer continues each row from its own tokens and their edits, however the rows
+    /// moved, ended, and proposed before.
+    #[test]
+    fn sessions_conform(
+        schedule in prop::sample::select(Schedule::ALL.to_vec()),
+        session in random_sessions(VOCABULARY),
+    ) {
+        assert_session_conforms(&tiny_model(schedule, 65), &session, &STATES);
     }
 }
 
