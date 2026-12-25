@@ -195,15 +195,14 @@ fn steer_generation<B: Backend, M: HookedCausalLanguageModel<B>>(
 }
 ```
 
-`AutoCausalLm` accepts this call for every family and runs it for the Llama
-family and Gemma; the others return an error until their cached passes emit
-their points
+`AutoCausalLm` runs this for every family it loads, except Muse Glimmer, which
+returns an error until its cached passes emit their points
 ([details](EXPERIMENTS.md#steer-and-read-generated-text)).
 
 Computations of your own can also become part of a loaded model. `ExtendedModel`
 inserts your Burn module after any `[batch, token, channel]` activation, and the
-module then trains and saves with the model. In the Llama family and Gemma it can
-also replace or wrap an attention, an MLP, or a block, and it runs while the model
+module then trains and saves with the model. In those same families it can also
+replace or wrap an attention, an MLP, or a block, and it runs while the model
 generates text
 ([adding layers](EXPERIMENTS.md#add-layers-to-a-loaded-model)). Activations of
 another shape, such as those of single attention heads, take hooks.
@@ -529,11 +528,9 @@ fn greedy<B: Backend, M: CausalLanguageModel<B>>(
 `ForwardOptions` selects logits with `LogitsSelection` (`Last` by default,
 `All`, or explicit `Positions`) and makes hidden states, router logits, and
 auxiliary losses opt-in. Its `attentions` flag returns the probabilities of
-every layer: for the Llama family and Gemma in stateless and cached passes (a
-cached pass numbers its keys by cache position), for
-DeepSeek in stateless passes, and for gpt-oss in stateless passes when every
-block uses `AttentionPrecisionMode::EagerFp32Softmax`. Other combinations
-return an error. Attention-pattern hook points are the general route
+every attention layer, in stateless and cached passes (a cached pass numbers its keys
+by cache position), for every family that `AutoCausalLm` loads, except Muse Glimmer.
+Other models return an error. Attention-pattern hook points are the general route
 ([EXPERIMENTS.md](EXPERIMENTS.md#attention-scores-patterns-and-sinks)).
 
 `generate_causal` (and `generate_causal_streaming`) wrap this loop with

@@ -502,8 +502,9 @@ impl<'h, B: Backend> LayerStep<'_, 'h, B> {
     /// of that themselves.
     ///
     /// A capture of the layer's own points reads zero at padding in every model. One of
-    /// the model's points does so only in the Llama family, Gemma, gpt-oss, and the
-    /// decoder of T5; elsewhere it holds what the model computed there.
+    /// the model's points does so in the decoder of T5 and in every family that
+    /// `AutoCausalLm` loads, except Muse Glimmer; elsewhere it holds what the model
+    /// computed there.
     #[must_use]
     pub fn valid(&self) -> Option<&Tensor<B, 2, Bool>> {
         self.tokens.valid.as_ref()

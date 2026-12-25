@@ -14,9 +14,9 @@
 //!
 //! The tiny model has random weights and needs no download. It shows the mechanics;
 //! features of a real model need real activations. `AutoCausalLm::load_local` returns
-//! a model that takes the same layer, if the checkpoint belongs to the Llama family or
-//! to Gemma. In the other families layers can be inserted after an activation, but not
-//! yet replace a computation or run while text is generated.
+//! a model that takes the same layer, for every family it loads except Muse Glimmer.
+//! There, layers can be inserted after an activation, but not yet replace a computation
+//! or run while text is generated.
 
 use burn::{
     backend::{Autodiff, Flex},

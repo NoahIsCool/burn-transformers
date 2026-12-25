@@ -128,8 +128,9 @@ fn main() -> std::result::Result<(), Box<dyn StdError>> {
 
 /// Explains why the model prefers one answer, and prints the strongest parts of each step.
 ///
-/// The bounds name no family. The model only has to list the points of single heads, as
-/// the Llama family, Gemma, and composed models do.
+/// The bounds name no family. The model has to list the points of single heads, as
+/// [`HookedModel::activation_points`] tells, and needs a dense MLP in every block: the
+/// strongest one is split into its neurons.
 fn explain<M>(model: &M, question: &Question, text: impl Fn(u32) -> String) -> Result<()>
 where
     M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>>

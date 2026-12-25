@@ -67,9 +67,12 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   captures and edits, and `Hooks::run_passes` joins your own decoding loop
   (`SequencePlan`, `PassLayout`, and `KeyAxis` describe it). Actions address the
   whole text by column, and as long as edits treat tokens independently, results
-  equal one stateless hooked pass over it. Implemented by the Llama family and
-  Gemma, and dispatched by `AutoCausalLm`
-  (`AutoCausalConfig::supports_cached_hooks`).
+  equal one stateless hooked pass over it. Implemented by the Llama family, Gemma,
+  Qwen3-MoE, Qwen3.5, gpt-oss, DeepSeek, and Nemotron-H, and dispatched by
+  `AutoCausalLm` (`AutoCausalConfig::supports_cached_hooks`). DeepSeek's cache holds
+  latents. An edited key or value has none, so the decode state then also holds the keys
+  and values of that layer (`DeepseekV2DecodeState::expanded_layers`) until its last
+  edited token is gone.
 - Sparse dictionaries (`dictionary`, guide: [DICTIONARIES.md](DICTIONARIES.md)):
   `SparseAutoencoder`, `Transcoder`, and `CrossLayerTranscoder` as Burn modules
   with ReLU, gated, JumpReLU, TopK, GroupMax, and BatchTopK features and their
@@ -86,7 +89,7 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   MLP, or a block (`replace`), or around one (`wrap`). They train and save with
   the model and add their activations to its catalog. Inserted layers run in the
   stateless passes of every family, and in staged passes where a model has them.
-  The Llama family and Gemma also run layers in cached passes, that is during
+  The families with hooks in cached execution also run layers there, that is during
   generation. They and composed models list the computations that a layer can
   replace in `HookedModel::components`; models of your own offer some with
   `Hooks::around`.
@@ -114,7 +117,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   final norm and vocabulary head on any hidden state (`logit_lens`) and on parts of
   the last one (`component_logits`, `token_logits`, `constant_logits`). Example:
   `logit_attribution`.
-- Points inside a block, in the Llama family, Gemma, and composed models:
+- Points inside a block, in composed models and the families with hooks in cached
+  execution:
   `Layer::residual_mid`, `mlp_content`, and `mlp_neurons`; what each head reads and
   writes (`AttentionPoints::query_input`, `key_input`, `value_input`, `head_output`,
   and `output_gate`); and the divisors of the norms (`Layer::attention_norm_scale`,
@@ -144,11 +148,10 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   first-order effect of an edit there, so it is zero at padding and at attention
   links that a query may not use.
 - Grouped-query attention evaluates its eager graph whenever a hook requests
-  scores, the pattern, or the sink probability, so the Llama family, Gemma, and
-  composed attention blocks list these points in every precision mode, and the
-  first two families'
-  `ForwardOptions::attentions` works in stateless and cached passes without a
-  switch. `GroupedQueryAttention::activation_points`,
+  scores, the pattern, or the sink probability, so composed models and the families
+  with hooks in cached execution list these points in every precision mode, and
+  `ForwardOptions::attentions` works in the stateless and cached passes of these
+  families without a switch. `GroupedQueryAttention::activation_points`,
   `AttentionProjection::with_hooks`, and `attend_cached_with_hooks` give custom
   cached attention the same points. A kernel of your own that leaves a costly
   activation out where `Hooks::needs_point` does not ask for it tells its shape
@@ -471,12 +474,16 @@ code written against unreleased sources.
 - **GPT-NeoX** `hidden_states` has `L + 2` entries (embedding, every block, final
   norm): crate index `L + 1` is Transformers' index `L`. Its activation points
   are listed in emission order.
-- **Padding in hooked passes.** The Llama family, Gemma, gpt-oss, and T5's decoder
-  zero the padding only of activations that an action reads, so their captures read
-  zero there as before. The hidden states that a hooked pass over a padded batch
-  returns were zero at padding too. They now hold what the model computes there, which
-  is what a plain pass computes, unless an action reads an activation before them.
-  That activation is then zero at padding, and the states after it follow from that.
+- **Qwen3-MoE's sliding window with padding between tokens.** A complete pass now
+  counts the tokens between a query and a key, not the columns, as the decode cache and
+  the other families do. The published Qwen3-30B-A3B leaves the window off.
+- **Padding in hooked passes.** Captures now read zero at padding in Qwen3-MoE, Qwen3.5,
+  DeepSeek, and Nemotron-H too, as they did in the Llama family, Gemma, gpt-oss, and
+  T5's decoder. All of them zero only the activations that an action reads. The hidden
+  states that a hooked pass over a padded batch returns were zero at padding too. They
+  now hold what the model computes there, which is what a plain pass computes, unless an
+  action reads an activation before them. That activation is then zero at padding, and
+  the states after it follow from that.
 - **Error kinds and messages.** Runtime hook failures are `Error::Intervention`.
   GPT-2 and GPT-NeoX token, position, mask, and logits-selection errors are
   `Error::Shape` (device mismatches `BackendCapability`); T5 decode-device

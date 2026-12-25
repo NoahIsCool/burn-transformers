@@ -1247,13 +1247,14 @@ impl AttentionPoints {
     /// What each key head's projection reads, `[batch, key_value_head, token, channel]`.
     ///
     /// Like [`Self::query_input`], with the native key/value heads: an edit reaches
-    /// every query head that shares the key head.
+    /// every query head that shares the key head. Multi-head latent attention has one
+    /// entry per query head, because every head expands its own key.
     pub fn key_input(self) -> Point<4> {
         self.point("key_input", PER_HEAD, SourceAxes::All)
     }
     /// What each value head's projection reads, `[batch, key_value_head, token, channel]`.
     ///
-    /// Like [`Self::query_input`], with the native key/value heads.
+    /// Like [`Self::key_input`], with the same heads.
     pub fn value_input(self) -> Point<4> {
         self.point("value_input", PER_HEAD, SourceAxes::All)
     }

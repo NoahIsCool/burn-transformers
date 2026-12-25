@@ -3,10 +3,9 @@
 //! [`ExtendedModel`] wraps a model with hooks and runs your Burn modules inside it:
 //! a sparse autoencoder, a transcoder, a low-rank edit, a probe that writes back,
 //! another attention layer. The layers belong to the model. They run in every
-//! complete pass and, in the Llama family and Gemma, while the model generates text
-//! with its cache ([more](#which-models-take-layers)). Their parameters train and
-//! save with Burn's own tools, and their activations are hook points like the
-//! built-in ones.
+//! complete pass and, in most families, while the model generates text with its cache
+//! ([more](#which-models-take-layers)). Their parameters train and save with Burn's own
+//! tools, and their activations are hook points like the built-in ones.
 //!
 //! ```
 //! use burn::{module::Module, nn::{Linear, LinearConfig}, tensor::{Tensor, backend::Backend}};
@@ -106,9 +105,9 @@
 //!
 //! | Model | Layers run in | You can |
 //! |---|---|---|
-//! | Llama family, Gemma | complete, staged, and cached passes | insert, replace, wrap |
+//! | Llama family, Gemma, Qwen3-MoE, Qwen3.5, gpt-oss, DeepSeek, Nemotron-H | complete, staged, and cached passes | insert, replace, wrap |
 //! | [`ModularCausalLm`](crate::models::custom::ModularCausalLm) | complete and staged passes | insert, replace, wrap |
-//! | other decoder-only models | complete and staged passes | insert |
+//! | Muse Glimmer, GPT-2, GPT-NeoX | complete and staged passes | insert |
 //! | [`ModularSeq2SeqLm`](crate::models::custom::ModularSeq2SeqLm) | complete passes, in both stacks | insert, replace, wrap |
 //! | T5 | complete passes, in both stacks | insert |
 //! | [`T5Encoder`](crate::models::t5::T5Encoder), an encoder alone | complete and staged passes | insert |
@@ -122,8 +121,8 @@
 //! * [`StagedModel`](crate::StagedModel) if the original has it;
 //! * [`CausalLanguageModel`](crate::CausalLanguageModel) and
 //!   [`HookedCausalLanguageModel`](crate::HookedCausalLanguageModel), which generation
-//!   needs, if the original has the second. That is the Llama family, Gemma, and
-//!   [`AutoCausalLm`](crate::models::AutoCausalLm). An `AutoCausalLm` of another family
+//!   needs, if the original has the second. Those are the families in the first row and
+//!   [`AutoCausalLm`](crate::models::AutoCausalLm). An `AutoCausalLm` of Muse Glimmer
 //!   generates as long as nothing is added to it; with a layer, it refuses to create a
 //!   decode state.
 //!

@@ -382,7 +382,7 @@ one owner if they must stay shared.
 | Packed Q4/Q8 graph on autodiff | Unsupported in Burn 0.21; rejected with a contextual error. |
 | Unpacked Q4/Q8 weights | Floating-point training path, with its memory and compute costs. `training::unpack_weights(model, DType::F32)?` turns a packed model into such a one on the inner backend; lift it with Burn's `from_inner`. |
 | Packed inference prefix on the inner backend | May supply detached features to a trainable head. |
-| Hooks in cached passes | Differentiable for the families that support them (Llama family and Gemma): gradients reach earlier tokens through the cached keys and values. Train on stateless full sequences, where a cache saves nothing. |
+| Hooks in cached passes | Differentiable for the families that support them (all that `AutoCausalLm` loads, except Muse Glimmer): gradients reach earlier tokens through the cached keys and values. Train on stateless full sequences, where a cache saves nothing. |
 | Recurrent decode states | Tests check gradients within one pass, not through a state that one pass hands to the next; train on stateless full sequences. |
 | Long sequences under autodiff | Score-bounded attention chunking bounds inference only: Muse, DeepSeek, and `GroupedQueryAttention::attend_bounded` switch to one unbounded call on autodiff backends (`AttentionExecutionPolicy::effective_on`), so memory grows with the full score plane. |
 

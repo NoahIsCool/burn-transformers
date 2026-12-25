@@ -1,7 +1,7 @@
 //! Added layers in every registered family, in the families without a registry entry, and in T5.
 //!
-//! The tests of [`crate::extension`] look closely at Llama and Gemma, whose cached
-//! passes run layers. These hold the rules that do not depend on a family against all of
+//! The tests of [`crate::extension`] look closely at Llama and Gemma, and every family
+//! whose cached passes run layers checks them in its `hooked_decode_tests`. These hold the rules that do not depend on a family against all of
 //! them: wrapping changes nothing, an inserted layer computes what an edit computes,
 //! and a family that cannot run layers in cached passes says so before a prompt is read.
 
