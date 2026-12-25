@@ -12,8 +12,11 @@
 //! For the first three it also prints the largest change of a next-token logit.
 //! `lora_train.rs` makes an adapter to try. Nothing is downloaded.
 //!
+//! `MODEL` is a checkpoint folder or a GGUF file. The adapter names the modules of the
+//! original checkpoint, and an imported GGUF file has the same names.
+//!
 //! ```text
-//! cargo run --release --locked --features tokenizers --example lora -- MODEL_DIR ADAPTER_DIR ["PROMPT"] [MAX_NEW_TOKENS]
+//! cargo run --release --locked --features tokenizers --example lora -- MODEL ADAPTER_DIR ["PROMPT"] [MAX_NEW_TOKENS]
 //! ```
 
 use std::{env, error::Error as StdError, path::PathBuf};
@@ -57,7 +60,7 @@ fn main() -> std::result::Result<(), Box<dyn StdError>> {
     };
     let mut loaded = AutoCausalLm::<Cpu>::load_local(&arguments.model, &options, &device)?;
     let adapter = PeftAdapter::load(&arguments.adapter, ADAPTER, &device)?;
-    // The report names modules that the adapter's options select but its file lacks.
+    // The report names every module about which the adapter's options and tensors disagree.
     println!("{}\n", adapter.attach_to(&mut loaded)?);
 
     let prompt = tokenizer(&loaded)?
@@ -83,7 +86,7 @@ fn main() -> std::result::Result<(), Box<dyn StdError>> {
 fn tokenizer(loaded: &LoadedModel<AutoCausalLm<Cpu>>) -> Result<&ModelTokenizer> {
     loaded
         .tokenizer()
-        .ok_or_else(|| Error::Tokenizer("the model directory has no tokenizer.json".into()))
+        .ok_or_else(|| Error::Tokenizer("the model comes without a tokenizer".into()))
 }
 
 /// Runs the model without its adapter, with it, and with it merged into the weights.
@@ -171,7 +174,7 @@ fn generate(
 
 /// Command line of the program.
 struct Arguments {
-    /// Folder of the checkpoint.
+    /// Folder of the checkpoint, or a GGUF file.
     model: PathBuf,
     /// Folder of the adapter.
     adapter: PathBuf,
@@ -182,9 +185,9 @@ struct Arguments {
 }
 
 impl Arguments {
-    /// Parses `MODEL_DIR ADAPTER_DIR [PROMPT] [MAX_NEW_TOKENS]`.
+    /// Parses `MODEL ADAPTER_DIR [PROMPT] [MAX_NEW_TOKENS]`.
     fn parse() -> std::result::Result<Self, Box<dyn StdError>> {
-        let usage = "usage: lora MODEL_DIR ADAPTER_DIR [PROMPT] [MAX_NEW_TOKENS]";
+        let usage = "usage: lora MODEL ADAPTER_DIR [PROMPT] [MAX_NEW_TOKENS]";
         let mut arguments = env::args().skip(1);
         let parsed = Self {
             model: arguments.next().ok_or(usage)?.into(),
