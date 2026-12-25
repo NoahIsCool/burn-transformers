@@ -16,7 +16,7 @@
 //!
 //! From CubeCL 0.11 (Burn 0.22) on, a buffer carries its error to every read
 //! that depends on it, and this module can be removed
-//! (`docs/upstream/19-cubecl-lost-allocations.md`).
+//! (`docs/upstream/22-cubecl-lost-allocations.md`).
 
 use core::marker::PhantomData;
 use std::{

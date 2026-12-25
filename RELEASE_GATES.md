@@ -260,7 +260,8 @@ process. Locally, the same selection is:
 ```sh
 cargo test --locked --no-default-features --features std,flex,cpu,autodiff \
   --lib --test backend_parity --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss cpu -- --include-ignored --nocapture --test-threads 1 \
+  --test tiny_goldens_gpt_oss --test serving_backends \
+  cpu -- --include-ignored --nocapture --test-threads 1 \
   --skip cpu_nemotron_h_matches_flex --skip cpu_modular_causal_matches_flex \
   --skip cpu_mamba2_kernels_match_flex --skip cpu_reshaped_strided_views_match_flex
 ```
@@ -350,6 +351,30 @@ On 2026-12-24, 400 histories of each kind passed on CUDA (GeForce RTX 3090,
 driver 595.58, in 86 s) and on CubeCL CPU (Apple M3 Max, in 177 s next to other
 work), both with debug builds and F32. Metal has not been run. The
 CubeCL CPU selection above includes the test.
+
+**Serving on accelerators.** `tests/serving_backends.rs` runs the engine of
+`transformers::serving` on an accelerator: three tiny models (full attention, a
+sliding window, a recurrent hybrid) answer nine requests each, which share
+rows, model calls, and prompts, once with free rows beside the engine's slots
+and once without. Flex computes the scores for every prefix that was served,
+and each token must be one that these scores justify within the bounds of the
+parity suite above, for greedy, penalized, sampled, and top-k requests. The
+suite also requires that an allocation that fails is noticed, which Burn 0.21
+does not report
+([docs/upstream/22](docs/upstream/22-cubecl-lost-allocations.md)). Its Flex run
+is part of `cargo test`:
+
+```sh
+cargo test --locked --features metal --test serving_backends -- --ignored --nocapture --test-threads 1
+cargo test --locked --features cuda --test serving_backends -- --ignored --nocapture --test-threads 1
+```
+
+It passed in F32 on CUDA (GeForce RTX 3090, 2026-12-25), with 310 of 312 tokens
+decisive, and on CubeCL CPU (Apple M3 Max, 2026-12-24), which serves with free
+rows only, with 155 of 156. The CUDA run used CubeCL 0.10 with tensor cores
+switched off, because their kernels include NVIDIA's `crt/mma.h`, which that
+machine lacks; with a complete toolkit, F32 products on this GPU use TF32
+inputs and get the wider bound. Metal has not been run.
 
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:

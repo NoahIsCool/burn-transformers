@@ -48,10 +48,11 @@ so pointing those variables at another LLVM has no effect.
 
 No library code depends on `cpu`; it gates tests only: the CubeCL CPU
 validation below (`cpu` modules in `tests/backend_parity.rs`, the three
-`tests/tiny_goldens_*.rs` suites, and five unit test files of the library:
-`src/moe/router_tests.rs`, `src/moe/hooks_tests.rs`, `src/delta_net_tests.rs`,
-`src/mamba2_tests.rs`, and `src/cache/tensor/state_model_tests.rs`), and three
-test reports that record whether it is enabled (`cfg!(feature = "cpu")` in
+`tests/tiny_goldens_*.rs` suites, `tests/serving_backends.rs`, and five unit
+test files of the library: `src/moe/router_tests.rs`, `src/moe/hooks_tests.rs`,
+`src/delta_net_tests.rs`, `src/mamba2_tests.rs`, and
+`src/cache/tensor/state_model_tests.rs`), and three test reports that record
+whether it is enabled (`cfg!(feature = "cpu")` in
 `tests/muse_glimmer_artifacts.rs`, `tests/qwen35_benchmarks.rs`, and
 `tests/support/benchmark_identity.rs`). On such a host, omit the feature:
 lint with
@@ -89,7 +90,10 @@ What was validated, on an Apple M3 Max (macOS 27, Burn 0.21.0, tracel-llvm
 - decode states follow a plain model of their contents exactly through 400
   random histories of each of two kinds, made of steps, transactions, forks,
   row copies, clears, and reorders, so their writes stay inside their rows and
-  never reach a fork (`src/cache/tensor/state_model_tests.rs`, F32).
+  never reach a fork (`src/cache/tensor/state_model_tests.rs`, F32);
+- the engine of `transformers::serving` answers requests to three tiny models
+  (full attention, a sliding window, a recurrent hybrid) as Flex's scores
+  demand, within the F32 bound (`tests/serving_backends.rs`).
 
 Not validated: Burn 0.21's CubeCL CPU backend copies a reshape of a transposed
 or expanded view at the wrong coordinates (fixed in Burn 0.22;
@@ -105,6 +109,11 @@ tokens, the gradient with respect to the input of a tiny gated DeltaNet was off
 by up to `0.70`, and that of a tiny Mamba-2 layer by up to `1.81`. The crate
 does not work around it.
 
+Sampling with top-k or top-p is wrong on this backend, because in Burn 0.21
+sorting a clone of a tensor sorts the tensor there, too (fixed in Burn 0.22;
+[docs/upstream/25](docs/upstream/25-cubecl-cpu-read-aliasing.md)). GPU backends
+are not affected.
+
 CI's `cpu-parity` job runs the passing cases on x86-64 `ubuntu-latest`, where
 all of them pass within the same bounds except DeepSeek-V2. That case meets
 the copy defect too: its result depends on a stray word of memory, and it
@@ -113,6 +122,17 @@ Since 2026-10-26, when the runner image became Ubuntu 26.04, it returns wrong
 logits that differ between runs, by up to `3.2e-2` from Flex
 ([docs/upstream/17](docs/upstream/17-cubecl-cpu-x86-sigfpe.md)). CI expects
 these two failures and fails on any other; a pass only prints a notice.
+
+### Memory of a GPU
+
+In Burn 0.21, a buffer that does not fit in the memory of a GPU is not an
+error: the backend prints a panic of its device thread, goes on, and returns
+wrong numbers (fixed in Burn 0.22;
+[docs/upstream/22](docs/upstream/22-cubecl-lost-allocations.md)). The engine and
+the server of [SERVING.md](SERVING.md) notice this and report an error. The
+checkpoint loader and the generation functions do not. Programs that use them
+on a GPU can start a `transformers::serving::DeviceWatch` first and call its
+`finish` before they trust a result.
 
 ## Checkpoint support
 
