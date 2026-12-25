@@ -6,6 +6,9 @@
 //! call, with that point's [`Error::Intervention`]. The modular custom models
 //! and the T5, GPT-2, GPT-NeoX, Llama, Gemma, and gpt-oss unit tests use them.
 //!
+//! [`checkpoint_in_f32`] loads a published checkpoint for the ignored tests that
+//! compare its layers with an F64 evaluation of the equations.
+//!
 //! [`deterministic_parameters`] gives a randomly initialized model weights
 //! that do not depend on Burn's random number generator. Burn Flex keeps one
 //! process-wide generator and draws a parameter lazily, on its first read, so
@@ -23,13 +26,31 @@ use burn::{
 };
 
 use crate::{
-    CausalLmInput, Error, Result,
+    AutoCausalLm, AutoLoadOptions, CausalLmInput, Error, Result,
     architecture::{StagedModel, TokenMask},
+    checkpoint::{DTypePolicy, LoadOptions, TensorDType},
     intervention::{Hooks, Point, PointInfo},
 };
 
 /// CPU Flex backend with F32 activations and portable I32 indices.
 pub(super) type TestBackend = Flex<f32, i32>;
+
+/// Loads the local checkpoint that an environment variable names, with F32 weights.
+pub(crate) fn checkpoint_in_f32(variable: &str) -> AutoCausalLm<TestBackend> {
+    let root = std::env::var_os(variable)
+        .unwrap_or_else(|| panic!("{variable} must name the folder of a checkpoint"));
+    let options = AutoLoadOptions {
+        checkpoint: LoadOptions {
+            dtype_policy: DTypePolicy::Cast(TensorDType::F32),
+            ..LoadOptions::default()
+        },
+        load_tokenizer: false,
+        ..AutoLoadOptions::default()
+    };
+    AutoCausalLm::load_local(root, &options, &Default::default())
+        .unwrap()
+        .into_model()
+}
 
 /// Asserts that two errors have the same variant and the same rendered message.
 pub(super) fn assert_same_error(actual: Error, expected: Error) {

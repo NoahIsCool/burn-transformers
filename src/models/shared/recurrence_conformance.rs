@@ -14,6 +14,8 @@
 //! | blocks run one at a time | every bit of the whole pass |
 //!
 //! `assert_recurrence_gradients_conform` compares gradients with differences of the equations.
+//! [`assert_deep_recurrences_conform`] suits checkpoints: it runs one block at a time and leaves
+//! out the comparisons of whole passes.
 
 use burn::tensor::backend::Backend;
 
@@ -91,6 +93,37 @@ pub(crate) fn assert_recurrences_conform<M: Model<TestBackend>>(
     for layer in layers {
         assert_layer_conforms(layer, &catalog, &valid(rows), &pass, tolerance);
     }
+}
+
+/// Checks the recurrent layers of a deep model, each on a run of its block alone.
+///
+/// The block gets the state that the blocks before it computed, so the cost grows with the
+/// depth and not with its square. `describe` returns the equations of a block that has a
+/// recurrent mixer; they are dropped before those of the next block are read. Returns the number
+/// of layers it checked.
+pub(crate) fn assert_deep_recurrences_conform<M: Model<TestBackend>>(
+    model: &M,
+    describe: &dyn Fn(usize) -> Option<RecurrentLayer>,
+    rows: &Rows,
+    tolerance: f64,
+) -> usize {
+    let catalog = model.activation_points().unwrap();
+    let mut state = model.embed(input(rows)).unwrap();
+    let mut checked = 0;
+    for index in 0..model.num_layers() {
+        let block = index..index + 1;
+        if let Some(layer) = describe(index) {
+            let pass = |hooks: &mut Hooks<'_, TestBackend>| {
+                model
+                    .run_layers_with_hooks(state.clone(), block.clone(), hooks)
+                    .unwrap();
+            };
+            assert_layer_conforms(&layer, &catalog, &valid(rows), &pass, tolerance);
+            checked += 1;
+        }
+        state = model.run_layers(state, block).unwrap();
+    }
+    checked
 }
 
 /// Checks one layer of a model against its equations, unedited and with changes; see [`Call`].

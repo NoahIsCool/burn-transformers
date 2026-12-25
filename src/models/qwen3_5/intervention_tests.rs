@@ -9,11 +9,13 @@ use super::*;
 #[cfg(feature = "autodiff")]
 use crate::models::shared::recurrence_conformance::assert_recurrence_gradients_conform;
 use crate::{
-    LogitsSelection,
+    AutoCausalLm, LogitsSelection,
     models::shared::{
         mixer_host::HostDeltaNet,
-        recurrence_conformance::{RecurrentLayer, assert_recurrences_conform, texts},
-        test_support::deterministic_parameters,
+        recurrence_conformance::{
+            RecurrentLayer, assert_deep_recurrences_conform, assert_recurrences_conform, texts,
+        },
+        test_support::{checkpoint_in_f32, deterministic_parameters},
     },
 };
 
@@ -218,15 +220,24 @@ fn recurrent_model<B: Backend>(seed: u64) -> Qwen3_5ForCausalLm<B> {
     deterministic_parameters(model, seed)
 }
 
-/// Describes the recurrent blocks to the host oracle.
-fn recurrent_layers<B: Backend>(model: &Qwen3_5ForCausalLm<B>) -> Vec<RecurrentLayer> {
-    let blocks = model.model.layers.iter().enumerate();
-    let mixers = blocks.filter_map(|(index, block)| Some((index, block.linear_attn.as_ref()?)));
-    let layer = |(index, delta)| RecurrentLayer {
+/// Describes a block to the host oracle if it is recurrent.
+fn recurrent_layer<B: Backend>(
+    model: &Qwen3_5ForCausalLm<B>,
+    index: usize,
+) -> Option<RecurrentLayer> {
+    let mixer = model.model.layers[index].linear_attn.as_ref()?;
+    Some(RecurrentLayer {
         layer: Layer::decoder(index),
-        mixer: Box::new(HostDeltaNet::read(delta)),
-    };
-    mixers.map(layer).collect()
+        mixer: Box::new(HostDeltaNet::read(mixer)),
+    })
+}
+
+/// Describes all recurrent blocks.
+fn recurrent_layers<B: Backend>(model: &Qwen3_5ForCausalLm<B>) -> Vec<RecurrentLayer> {
+    let blocks = 0..model.model.layers.len();
+    blocks
+        .filter_map(|index| recurrent_layer(model, index))
+        .collect()
 }
 
 /// Every point of the recurrence follows its equation, in padded batches and in staged runs.
@@ -240,6 +251,31 @@ fn recurrence_points_conform() {
     for (first, second) in [(5, 3), (21, 17)] {
         assert_recurrences_conform(&model, &layers, &texts(first, second, 16), 1e-5);
     }
+    let describe = |index: usize| recurrent_layer(&model, index);
+    let checked = assert_deep_recurrences_conform(&model, &describe, &texts(4, 6, 16), 1e-5);
+    assert_eq!(checked, 2);
+}
+
+/// Every DeltaNet layer of a published checkpoint follows the equations at every point too.
+///
+/// Trained weights reach decays, sizes, and depths that tiny random models lack. The test holds
+/// 3 GB of F32 weights and takes minutes, most of them in the F64 evaluation:
+///
+/// ```text
+/// TRANSFORMERS_QWEN35_DIR=/path/to/Qwen3.5-0.8B \
+/// cargo test --release --lib recurrence_points_of_a_checkpoint -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "requires TRANSFORMERS_QWEN35_DIR with the pinned Qwen3.5-0.8B checkpoint"]
+fn recurrence_points_of_a_checkpoint_conform() {
+    let AutoCausalLm::Qwen3_5(model) = checkpoint_in_f32("TRANSFORMERS_QWEN35_DIR") else {
+        panic!("the checkpoint belongs to another family");
+    };
+    let describe = |index: usize| recurrent_layer(&model, index);
+    // Heads of this width run in chunks of 64 tokens, so these texts take two.
+    let rows = texts(70, 45, model.config().vocab_size);
+    let checked = assert_deep_recurrences_conform(&model, &describe, &rows, 1e-5);
+    assert_eq!(checked, 18);
 }
 
 /// Gradients at every point of the recurrence are the slopes of its equations.

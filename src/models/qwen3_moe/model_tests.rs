@@ -10,15 +10,16 @@ use super::*;
 #[cfg(feature = "autodiff")]
 use crate::models::shared::expert_conformance::assert_expert_gradients_conform;
 use crate::{
-    CausalLanguageModel, DecodeInput, DecodeState, LogitsSelection,
+    AutoCausalLm, CausalLanguageModel, DecodeInput, DecodeState, LogitsSelection,
     cache::CacheConfig,
     checkpoint::TensorSink,
     models::{
         config::ModelConfig,
         qwen3_moe::Qwen3MoeCheckpointOptions,
         shared::{
-            expert_conformance::{assert_experts_conform, padded},
-            test_support::deterministic_parameters,
+            expert_conformance::{assert_deep_experts_conform, assert_experts_conform, padded},
+            recurrence_conformance::texts,
+            test_support::{checkpoint_in_f32, deterministic_parameters},
         },
     },
     moe::host::{HostRouter, SparseLayer},
@@ -1274,6 +1275,31 @@ fn expert_points_conform() {
     assert_eq!(layers.len(), 2);
     let rows = padded(&[3, 17, 8, 25], &[5, 30, 9]);
     assert_experts_conform(&model, &layers, &rows, 1e-5);
+}
+
+/// The trained experts of Qwen3-30B-A3B follow the equations at every point too.
+///
+/// All 48 layers take 122 GB in F32. A folder that holds only the first of them, as
+/// `RELEASE_GATES.md` describes it, is checked as far as it goes:
+///
+/// ```text
+/// TRANSFORMERS_QWEN3_MOE_DIR=/path/to/Qwen3-30B-A3B cargo test --release --lib \
+///   qwen3_moe::model::tests::expert_points_of_a_checkpoint -- --ignored
+/// ```
+#[test]
+#[ignore = "requires TRANSFORMERS_QWEN3_MOE_DIR with layers of the pinned Qwen3-30B-A3B"]
+fn expert_points_of_a_checkpoint_conform() {
+    let AutoCausalLm::Qwen3Moe(model) = checkpoint_in_f32("TRANSFORMERS_QWEN3_MOE_DIR") else {
+        panic!("the checkpoint belongs to another family");
+    };
+    let describe = |index: usize| {
+        let moe = model.model.layers[index].sparse_mlp.as_ref()?;
+        // Eight of the 128 experts run for each token, and their weights add up to one.
+        let router = HostRouter::softmax(8, true);
+        Some(SparseLayer::of(Layer::decoder(index), moe, None, router))
+    };
+    let checked = assert_deep_experts_conform(&model, &describe, &texts(40, 25, 151_936), 1e-5);
+    assert_eq!(checked, model.model.layers.len());
 }
 
 /// Gradients at the neurons and outputs of experts are the effect of edits.

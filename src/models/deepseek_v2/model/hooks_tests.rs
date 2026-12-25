@@ -10,9 +10,13 @@ use super::*;
 #[cfg(feature = "autodiff")]
 use crate::models::shared::expert_conformance::assert_expert_gradients_conform;
 use crate::{
-    LogitsSelection,
+    AutoCausalLm, LogitsSelection,
     architecture::TokenMask,
-    models::shared::expert_conformance::{assert_experts_conform, padded},
+    models::shared::{
+        expert_conformance::{assert_deep_experts_conform, assert_experts_conform, padded},
+        recurrence_conformance::texts,
+        test_support::checkpoint_in_f32,
+    },
     moe::host::{HostGroups, HostRouter, HostScoring, SparseLayer},
 };
 
@@ -117,14 +121,17 @@ fn identity_hooks_reproduce_the_unhooked_forward() {
     );
 }
 
-/// Describes the sparse layer of a reference model to the host oracle.
-fn sparse_layer<B: Backend>(model: &DeepseekV2ForCausalLm<B>, router: HostRouter) -> SparseLayer {
-    let layer = Layer::decoder(1);
-    let block = model.model.layers[1].sparse_mlp.as_ref().unwrap();
-    let mut described = SparseLayer::of(layer, &block.routed, None, router);
+/// Describes a block to the host oracle if it has experts.
+fn sparse_layer<B: Backend>(
+    model: &DeepseekV2ForCausalLm<B>,
+    index: usize,
+    router: HostRouter,
+) -> Option<SparseLayer> {
+    let block = model.model.layers[index].sparse_mlp.as_ref()?;
+    let mut described = SparseLayer::of(Layer::decoder(index), &block.routed, None, router);
     // The shared experts are one widened network outside the routed module.
     described.shared = true;
-    described
+    Some(described)
 }
 
 /// Every expert point follows the equations of both routing rules, padded or staged.
@@ -146,7 +153,7 @@ fn expert_points_conform() {
         ..HostRouter::softmax(3, true)
     };
     let router = router.with_bias(moe.routed.correction_bias.as_ref().unwrap().val());
-    let layer = sparse_layer(&model, router);
+    let layer = sparse_layer(&model, 1, router).unwrap();
     assert_experts_conform(&model, &[layer], &rows, 1e-5);
 
     // DeepSeek-V2: softmax scores without a normalization, groups ranked by their best expert.
@@ -161,8 +168,31 @@ fn expert_points_conform() {
         scale: 1.5,
         ..HostRouter::softmax(3, false)
     };
-    let layer = sparse_layer(&model, router);
+    let layer = sparse_layer(&model, 1, router).unwrap();
     assert_experts_conform(&model, &[layer], &rows, 1e-5);
+}
+
+/// The trained experts of DeepSeek-V2-Lite follow the equations at every point too.
+///
+/// All 27 layers take 63 GB in F32. A folder that holds only the first of them, as
+/// `RELEASE_GATES.md` describes it, is checked as far as it goes:
+///
+/// ```text
+/// TRANSFORMERS_DEEPSEEK_V2_DIR=/path/to/DeepSeek-V2-Lite cargo test --release --lib \
+///   deepseek_v2::model::hooks::tests::expert_points_of_a_checkpoint -- --ignored
+/// ```
+#[test]
+#[ignore = "requires TRANSFORMERS_DEEPSEEK_V2_DIR with layers of the pinned DeepSeek-V2-Lite"]
+fn expert_points_of_a_checkpoint_conform() {
+    let model = checkpoint_in_f32("TRANSFORMERS_DEEPSEEK_V2_DIR");
+    let AutoCausalLm::DeepseekV2(model) = model else {
+        panic!("the checkpoint belongs to another family");
+    };
+    // Six of the 64 experts run for each token. Their weights add up to less than one.
+    let describe = |index: usize| sparse_layer(&model, index, HostRouter::softmax(6, false));
+    let checked = assert_deep_experts_conform(&model, &describe, &texts(40, 25, 102_400), 1e-5);
+    // Only the first block is dense.
+    assert_eq!(checked, model.model.layers.len() - 1);
 }
 
 /// Gradients at the neurons and outputs of experts are the effect of edits.

@@ -83,8 +83,9 @@ pub(crate) fn assert_close(context: &str, actual: &[f32], expected: &[f64], tole
 /// The map `y = x W + b` of a projection without adapters.
 #[derive(Clone, Debug)]
 pub(crate) struct HostLinear {
-    /// Rows of `W: [input, output]`, one after the other.
-    weight: Vec<f64>,
+    /// Rows of `W: [input, output]`, one after the other, in F32 because the experts of one
+    /// published layer hold half a billion of them.
+    weight: Vec<f32>,
     /// Number of outputs.
     output: usize,
     /// `b`, or zeros.
@@ -99,7 +100,7 @@ impl HostLinear {
         let output = weight.dims()[1];
         let bias = projection.bias.as_ref();
         Self {
-            weight: wide(&Host::read(weight).values),
+            weight: Host::read(weight).values,
             output,
             bias: bias.map_or(vec![0.0; output], |bias| {
                 wide(&Host::read(bias.val()).values)
@@ -112,8 +113,8 @@ impl HostLinear {
         assert_eq!(input.len() * self.output, self.weight.len());
         let mut output = self.bias.clone();
         for (x, row) in input.iter().zip(self.weight.chunks_exact(self.output)) {
-            for (y, w) in output.iter_mut().zip(row) {
-                *y += x * w;
+            for (y, &w) in output.iter_mut().zip(row) {
+                *y += x * f64::from(w);
             }
         }
         output

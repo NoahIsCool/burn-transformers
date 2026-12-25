@@ -279,6 +279,36 @@ stateless pass over the same text. `TRANSFORMERS_CACHED_HOOKS_DTYPE` is `f32`
 relative to its own root-mean-square value, may be `1e-5` in F32 and `1e-2` in
 half precision or where the device multiplies matrices in TF32.
 
+The points inside recurrent mixers and experts have gates without a bundle as well.
+They are ignored unit tests, because they need the crate's F64 evaluation of the
+equations:
+
+```sh
+TRANSFORMERS_QWEN35_DIR=DIR cargo test --release --lib \
+  recurrence_points_of_a_checkpoint -- --ignored
+TRANSFORMERS_QWEN3_MOE_DIR=DIR cargo test --release --lib \
+  qwen3_moe::model::tests::expert_points_of_a_checkpoint -- --ignored
+TRANSFORMERS_DEEPSEEK_V2_DIR=DIR cargo test --release --lib \
+  deepseek_v2::model::hooks::tests::expert_points_of_a_checkpoint -- --ignored
+```
+
+They run two padded texts through the checkpoint, in F32 on Flex and one block at a
+time. In each layer they compare what the points show with the equations at the same
+input (for experts, also at the same router scores), and then what the layer returns
+after a change at a point. A vector may deviate by `1e-5`, relative to its largest
+number if that exceeds one.
+
+In F32, Qwen3-30B-A3B takes 122 GB and DeepSeek-V2-Lite 63 GB. Their tests accept a
+folder with only the first layers: a copy of `config.json` with a smaller
+`num_hidden_layers`, and one `model.safetensors` without the tensors of the other
+layers. On December 24, 2026, on x86-64 Linux, the largest deviations were:
+
+| Checkpoint | Layers compared | Points | Largest deviation |
+| --- | --- | --- | --- |
+| Qwen3.5-0.8B | all 18 recurrent ones | recurrence | `4.6e-6` |
+| Qwen3-30B-A3B | the first 2 | experts | `2.0e-6` |
+| DeepSeek-V2-Lite | the first 2 sparse ones | experts | `1.9e-6` |
+
 Every cached-greedy check feeds the reference's tokens back and compares each
 step whose reference top-2 margin exceeds twice the absolute tolerance; a
 closer race is a tie at that tolerance and is skipped, not a reason to stop

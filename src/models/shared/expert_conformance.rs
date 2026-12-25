@@ -15,6 +15,8 @@
 //! | one changed slot | the change of the layer's output and of nothing before it |
 //!
 //! `assert_expert_gradients_conform` compares gradients with edits.
+//! [`assert_deep_experts_conform`] suits checkpoints: it runs one block at a time and leaves
+//! out the comparisons of whole passes.
 
 use burn::tensor::{Tensor, TensorData, backend::Backend};
 
@@ -103,12 +105,14 @@ pub(crate) fn assert_experts_conform<M: Model<TestBackend>>(
     let plain = logits(model, rows, &mut Hooks::new()).into_data();
     let seen = capture(model, layers, rows, Some(&plain));
     for (layer, values) in layers.iter().zip(&seen) {
-        // A difference of the size of the tolerance must be small for this model.
-        let smallest = values.neurons.largest().min(values.outputs.largest());
-        assert!(f64::from(smallest) > 1e3 * tolerance, "{smallest}");
         layer.assert_matches(values, &valid(rows), tolerance);
     }
-    assert_stages_show_the_experts(model, layers, rows, tolerance);
+    let describe = |index| {
+        let described = layers.iter().find(|l| l.layer == Layer::decoder(index));
+        described.cloned()
+    };
+    let checked = assert_deep_experts_conform(model, &describe, rows, tolerance);
+    assert_eq!(checked, layers.len());
     for (row, tokens) in rows.iter().enumerate() {
         let columns = (0..tokens.len()).filter(|&column| tokens[column].is_some());
         let columns = columns.collect::<Vec<_>>();
@@ -121,8 +125,52 @@ pub(crate) fn assert_experts_conform<M: Model<TestBackend>>(
     }
     for (layer, values) in layers.iter().zip(&seen) {
         assert_padding_takes_no_edit(model, layer, rows, &plain);
-        assert_one_slot_moves_the_output(model, layer, values, rows);
+        assert_one_slot_moves_the_output(layer, values, rows, &|hooks| {
+            logits(model, rows, hooks);
+        });
     }
+}
+
+/// Checks the experts of a deep model, each layer on a run of its block alone.
+///
+/// The block gets the state that the blocks before it computed, so the cost grows with the
+/// depth and not with its square. `describe` returns the equations of a sparse block; they are
+/// dropped before those of the next block are read. Returns the number of layers it checked.
+pub(crate) fn assert_deep_experts_conform<M: Model<TestBackend>>(
+    model: &M,
+    describe: &dyn Fn(usize) -> Option<SparseLayer>,
+    rows: &Rows,
+    tolerance: f64,
+) -> usize {
+    let mut state = model.embed(input(rows)).unwrap();
+    let mut checked = 0;
+    for index in 0..model.num_layers() {
+        let block = index..index + 1;
+        let run = |hooks: &mut Hooks<'_, TestBackend>| {
+            model
+                .run_layers_with_hooks(state.clone(), block.clone(), hooks)
+                .unwrap()
+        };
+        let plain = run(&mut Hooks::new());
+        if let Some(layer) = describe(index) {
+            let mut hooks = Hooks::new();
+            let capture = layer.capture(&mut hooks);
+            let captured = run(&mut hooks).hidden.into_data();
+            let expected = plain.hidden.clone().into_data();
+            assert_eq!(captured, expected, "captures changed block {index}");
+            let values = capture.read(&hooks);
+            // A difference of the size of the tolerance must be small for this model.
+            let smallest = values.neurons.largest().min(values.outputs.largest());
+            assert!(f64::from(smallest) > 1e3 * tolerance, "{smallest}");
+            layer.assert_matches(&values, &valid(rows), tolerance);
+            assert_one_slot_moves_the_output(&layer, &values, rows, &|hooks| {
+                run(hooks);
+            });
+            checked += 1;
+        }
+        state = plain;
+    }
+    checked
 }
 
 /// Asserts that every sparse layer lists its points between the network's input and output.
@@ -169,28 +217,6 @@ fn capture<M: Model<TestBackend>>(
         .iter()
         .map(|capture| capture.read(&hooks))
         .collect()
-}
-
-/// Checks every layer again in a run of one block at a time.
-fn assert_stages_show_the_experts<M: Model<TestBackend>>(
-    model: &M,
-    layers: &[SparseLayer],
-    rows: &Rows,
-    tolerance: f64,
-) {
-    let mut state = model.embed(input(rows)).unwrap();
-    for index in 0..model.num_layers() {
-        let sparse = layers.iter().find(|l| l.layer == Layer::decoder(index));
-        let mut hooks = Hooks::new();
-        let capture = sparse.map(|layer| layer.capture(&mut hooks));
-        let block = index..index + 1;
-        state = model
-            .run_layers_with_hooks(state, block, &mut hooks)
-            .unwrap();
-        if let (Some(layer), Some(capture)) = (sparse, capture) {
-            layer.assert_matches(&capture.read(&hooks), &valid(rows), tolerance);
-        }
-    }
 }
 
 /// Asserts that a token of a padded batch shows what it shows in its row alone.
@@ -248,11 +274,13 @@ fn assert_padding_takes_no_edit<M: Model<TestBackend>>(
 }
 
 /// Asserts that changing one slot moves the routed output of its token by the change alone.
-fn assert_one_slot_moves_the_output<M: Model<TestBackend>>(
-    model: &M,
+///
+/// `values` are those of an unchanged pass, and `pass` evaluates the layer with some hooks.
+fn assert_one_slot_moves_the_output(
     layer: &SparseLayer,
     values: &LayerValues,
     rows: &Rows,
+    pass: &dyn Fn(&mut Hooks<'_, TestBackend>),
 ) {
     // The last token of the first row, which is padded on the left.
     let at = [0, rows[0].len() - 1];
@@ -264,7 +292,7 @@ fn assert_one_slot_moves_the_output<M: Model<TestBackend>>(
             x.full_like(0.5)
         });
         let captures = layer.capture(&mut hooks);
-        logits(model, rows, &mut hooks);
+        pass(&mut hooks);
         let edited = captures.read(&hooks);
         // The outputs' point is captured after the edit, everything before it is as it was.
         assert_eq!(edited.neurons, values.neurons);
