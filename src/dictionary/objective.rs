@@ -313,7 +313,7 @@ impl ReconstructionStatistics {
     /// Mean over tokens of the squared error summed over channels, or `None` without tokens.
     #[must_use]
     pub fn mean_squared_error(&self) -> Option<f64> {
-        (self.tokens > 0).then(|| self.squared_error / self.tokens as f64)
+        (self.tokens > 0).then_some(self.squared_error / self.tokens as f64)
     }
 
     /// Fraction of the variance across tokens that the reconstruction explains.
@@ -323,7 +323,7 @@ impl ReconstructionStatistics {
     /// NaN if a recorded activation was not finite.
     #[must_use]
     pub fn explained_variance(&self) -> Option<f64> {
-        (self.deviation != 0.0).then(|| 1.0 - self.squared_error / self.deviation)
+        (self.deviation != 0.0).then_some(1.0 - self.squared_error / self.deviation)
     }
 }
 
