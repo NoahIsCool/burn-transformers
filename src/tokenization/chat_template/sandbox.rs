@@ -57,8 +57,8 @@ use minijinja::{
     value::{Kwargs, Rest, ValueKind},
 };
 
-use super::limits;
 pub(crate) use super::limits::RenderLimits;
+use super::{formats, limits, scan};
 
 /// Filter that implements `left + right` (see [`bounded_add`]).
 pub(crate) const ADD_FILTER: &str = "__bounded_add";
@@ -576,8 +576,10 @@ fn repeat_sequence(budget: &RenderBudget, sequence: &Value, count: &Value) -> Re
     })?;
     budget.reserve_items(items, OPERATION)?;
     let once = sequence.try_iter()?.collect::<Vec<_>>();
+    // No limit stops `[] * 9223372036854775807`, whose rounds add nothing.
+    let rounds = if once.is_empty() { 0 } else { count };
     let mut repeated = Vec::with_capacity(items);
-    for _ in 0..count {
+    for _ in 0..rounds {
         repeated.extend(once.iter().take(length).cloned());
     }
     Ok(Value::from(repeated))
@@ -730,7 +732,7 @@ fn install_sized_filters(environment: &mut Environment<'_>, budget: &Arc<RenderB
                 None => kwargs.peek::<Option<usize>>("width")?.unwrap_or(4),
             };
             // Every line gains at most `width` spaces and keeps its newline.
-            let lines = text.bytes().filter(|&byte| byte == b'\n').count() + 1;
+            let lines = scan::newlines(text.as_bytes()).saturating_add(1);
             shared.reserve_text(
                 limits::indentation_bound(text.len(), lines, resolved),
                 "indent",
@@ -757,14 +759,7 @@ fn install_sized_filters(environment: &mut Environment<'_>, budget: &Arc<RenderB
     environment.add_filter(
         "format",
         move |format: &str, arguments: Rest<Value>| -> Result<String, Error> {
-            check_format_widths(&shared, format)?;
-            let mut printed = format.len();
-            for argument in arguments.iter() {
-                let text = display_within(&shared, argument, "format")?;
-                printed = printed.saturating_add(text.len());
-            }
-            shared.reserve_text(printed, "format")?;
-            filters::format(format, arguments)
+            bounded_format(&shared, format, arguments)
         },
     );
     for name in ["batch", "slice"] {
@@ -986,57 +981,85 @@ pub(crate) fn replaced_length(text: &str, from: &str, to: &str, count: Option<us
     )
 }
 
+/// MiniJinja's `format` filter, stopped before its text exceeds the allowance.
+///
+/// A format may repeat a conversion with a key (`%(a)9999d%(a)9999d...`) as
+/// often as it is long, so checking widths is not enough: every conversion is
+/// formatted on its own, together with the text before it, after its value has
+/// been printed within the budget and charged. The verified
+/// [`formats::next_field`] finds the conversions where MiniJinja does. An
+/// error comes from formatting the whole text once more; MiniJinja stops at
+/// the conversion that failed here, so it builds no more than what fit.
+fn bounded_format(
+    budget: &RenderBudget,
+    format: &str,
+    arguments: Rest<Value>,
+) -> Result<String, Error> {
+    check_format_widths(budget, format)?;
+    let bytes = format.as_bytes();
+    let mut text = LimitedText::new(budget.text_allowance());
+    let mut position = 0;
+    let mut positional = arguments.iter();
+    loop {
+        let field = formats::next_field(bytes, position);
+        let (operand, printed) = match field.map(|field| field.key) {
+            // The text after the last conversion.
+            None => (None, None),
+            Some(None) => {
+                let value = positional.next().cloned();
+                (value.clone(), value)
+            }
+            // The filter looks a key up in its first argument.
+            Some(Some((first, last))) => {
+                let map = arguments.first().cloned();
+                let value = map
+                    .as_ref()
+                    .and_then(|map| map.get_attr(&format[first..last]).ok());
+                (map, value)
+            }
+        };
+        if let Some(value) = printed.filter(|value| value.as_str().is_none()) {
+            display_within(budget, &value, "format")?;
+        }
+        // A conversion without a letter is an error, as is a key without an end.
+        let end = field.map_or(Some(format.len()), |field| field.end);
+        let piece = end.and_then(|end| {
+            filters::format(&format[position..end], Rest(operand.into_iter().collect())).ok()
+        });
+        let (Some(end), Some(piece)) = (end, piece) else {
+            return filters::format(format, arguments);
+        };
+        if fmt::Write::write_str(&mut text, &piece).is_err() {
+            return Err(printing_error(budget, "format", text.exceeded()));
+        }
+        position = end;
+        if field.is_none() {
+            break;
+        }
+    }
+    let text = text.into_string();
+    budget.reserve_text(text.len(), "format")?;
+    Ok(text)
+}
+
 /// Rejects printf field widths or precisions in `format` above the text allowance.
 ///
 /// MiniJinja's `format` pads a conversion such as `%999999999s` to its width
-/// before any size check. Fields are read the way its printf parser reads
-/// them: `%%` is a literal percent sign; otherwise an optional `(key)`, flags
-/// (`-+ #0`), width digits, and `.` with precision digits.
+/// before any size check. The verified [`formats::next_field`] reads the
+/// fields the way its printf parser reads them.
 fn check_format_widths(budget: &RenderBudget, format: &str) -> Result<(), Error> {
     let allowance = budget.text_allowance();
-    let bytes = format.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] != b'%' {
-            index += 1;
-            continue;
-        }
-        index += 1;
-        if bytes.get(index) == Some(&b'%') {
-            index += 1;
-            continue;
-        }
-        if bytes.get(index) == Some(&b'(') {
-            match bytes[index..].iter().position(|&byte| byte == b')') {
-                Some(close) => index += close + 1,
-                // MiniJinja rejects an unterminated key itself.
-                None => return Ok(()),
-            }
-        }
-        while index < bytes.len() && b"-+ #0".contains(&bytes[index]) {
-            index += 1;
-        }
-        for _ in 0..2 {
-            let start = index;
-            while index < bytes.len() && bytes[index].is_ascii_digit() {
-                index += 1;
-            }
-            let digits = &format[start..index];
-            if !digits.is_empty()
-                && digits
-                    .parse::<usize>()
-                    .map_or(true, |width| width > allowance)
-            {
+    let mut position = 0;
+    while let Some(field) = formats::next_field(format.as_bytes(), position) {
+        for digits in [field.width, field.precision] {
+            if formats::number(format.as_bytes(), digits) > allowance {
                 return Err(limit_error(format!(
-                    "format field width {digits} exceeds the {allowance} bytes this render may still produce"
+                    "format field width {} exceeds the {allowance} bytes this render may still produce",
+                    &format[digits.0..digits.1]
                 )));
             }
-            if index < bytes.len() && bytes[index] == b'.' {
-                index += 1;
-            } else {
-                break;
-            }
         }
+        position = field.precision.1;
     }
     Ok(())
 }
@@ -1201,9 +1224,9 @@ impl CleanupPlan {
 
 /// Whether `name` is an ASCII identifier MiniJinja's lexer reads as one name.
 ///
-/// The verified [`super::scan::is_identifier`] on its bytes.
+/// The verified [`scan::is_identifier`] on its bytes.
 fn is_identifier(name: &str) -> bool {
-    super::scan::is_identifier(name.as_bytes())
+    scan::is_identifier(name.as_bytes())
 }
 
 /// Clears a render's namespaces when dropped, including while a panic unwinds.

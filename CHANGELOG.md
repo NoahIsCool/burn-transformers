@@ -708,7 +708,11 @@ code written against unreleased sources.
   and operator chains inside brackets escaped the previous limits (200 levels
   and 1,024 operators), and a 5 KB template was enough. Everything a template
   nests now counts toward one limit in bytes of stack: about 40 brackets, 80
-  statements, 310 `elif` branches, or 426 chained operators.
+  statements, 310 `elif` branches, or 426 chained operators. In the same code,
+  the `format` filter stops at the text a render may still produce (one filter
+  could build 200 MB), a template with many keyword arguments compiles in
+  linear time (320 KB of them took 98 seconds), and repeating an empty list
+  ends (`[] * 9223372036854775807` did not).
 - Packaging: the source archive now includes `verus/*.rs` and
   `verus/README.md`, which `tests/verus_harness.rs` reads, so `cargo test`
   passes from the extracted archive (all three Verus structure tests failed
@@ -773,7 +777,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 25 Verus harnesses (2,181 verified, 0 errors, over 93 source files) prove
+- 25 Verus harnesses (2,225 verified, 0 errors, over 95 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE

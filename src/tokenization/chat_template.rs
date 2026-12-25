@@ -138,11 +138,14 @@ use minijinja::{Environment, Error, ErrorKind, UndefinedBehavior, Value};
 
 use super::{calendar, catalog::universal_newlines, pycompat};
 
+mod formats;
 mod guard;
+mod keywords;
 mod limits;
 pub(crate) mod sandbox;
 mod scan;
 
+use keywords::Item;
 use sandbox::{BoundedOutput, CycleBreaker, NamespaceRegistry, RenderBudget, RenderLimits};
 use scan::{
     TagKind, TagOpening, TagSpan, basic_tag_end, find_pattern, find_tag_end, marker_widths,
@@ -513,31 +516,39 @@ fn lex(body: &str) -> Vec<(Lexeme<'_>, usize, usize)> {
     lexemes
 }
 
+/// What `lexeme` means for finding keyword-argument values (see [`keywords`]).
+fn keyword_item(lexeme: Lexeme<'_>) -> Item {
+    match lexeme {
+        Lexeme::Word("if") => Item::If,
+        Lexeme::Word(_) => Item::Word,
+        Lexeme::Punct(b'(') => Item::Parenthesis,
+        Lexeme::Punct(b'[' | b'{') => Item::Bracket,
+        Lexeme::Punct(b')' | b']' | b'}') => Item::Close,
+        Lexeme::Punct(b',') => Item::Comma,
+        Lexeme::Punct(b'=') => Item::Assign,
+        Lexeme::Punct(_) | Lexeme::Operator | Lexeme::Literal => Item::Other,
+    }
+}
+
 /// Wraps every conditional keyword-argument value in one tag body.
+///
+/// The verified [`keywords::conditional_ends`] finds the values in one pass
+/// over the lexemes, so the time is that of sorting at most two insertions
+/// per keyword argument.
 fn wrap_conditional_keyword_values(body: &str) -> Cow<'_, str> {
     let lexemes = lex(body);
-    // Byte offsets receiving an opening or closing parenthesis.
+    let items = lexemes
+        .iter()
+        .map(|&(lexeme, _, _)| keyword_item(lexeme))
+        .collect::<Vec<_>>();
+    // Byte offsets receiving an opening or closing parenthesis. No offset
+    // receives both: a value that starts where another one ends is empty.
     let mut insertions = Vec::new();
-    let mut brackets = Vec::new();
-    for (position, (lexeme, _, _)) in lexemes.iter().enumerate() {
-        match lexeme {
-            Lexeme::Punct(open @ (b'(' | b'[' | b'{')) => brackets.push(*open),
-            Lexeme::Punct(b')' | b']' | b'}') => {
-                brackets.pop();
-            }
-            Lexeme::Punct(b'=')
-                if brackets.last() == Some(&b'(')
-                    && position > 0
-                    && matches!(lexemes[position - 1].0, Lexeme::Word(_)) =>
-            {
-                if let Some((value_start, value_end)) =
-                    conditional_value_span(&lexemes, position + 1)
-                {
-                    insertions.push((value_start, '('));
-                    insertions.push((value_end, ')'));
-                }
-            }
-            _ => {}
+    for (&(_, start, _), &end) in lexemes.iter().zip(&keywords::conditional_ends(&items)) {
+        // Zero marks an item that starts no conditional value.
+        if end > 0 {
+            insertions.push((start, '('));
+            insertions.push((lexemes[end - 1].2, ')'));
         }
     }
     if insertions.is_empty() {
@@ -553,32 +564,6 @@ fn wrap_conditional_keyword_values(body: &str) -> Cow<'_, str> {
     }
     wrapped.push_str(&body[copied..]);
     Cow::Owned(wrapped)
-}
-
-/// Returns the byte span of a keyword value starting at lexeme `first` if it is conditional.
-fn conditional_value_span(
-    lexemes: &[(Lexeme<'_>, usize, usize)],
-    first: usize,
-) -> Option<(usize, usize)> {
-    let mut depth = 0_usize;
-    let mut conditional = false;
-    let mut last = None;
-    for (lexeme, _, end) in &lexemes[first..] {
-        match lexeme {
-            Lexeme::Punct(b'(' | b'[' | b'{') => depth += 1,
-            Lexeme::Punct(b')' | b']' | b'}') if depth == 0 => break,
-            Lexeme::Punct(b')' | b']' | b'}') => depth -= 1,
-            Lexeme::Punct(b',') if depth == 0 => break,
-            Lexeme::Word("if") if depth == 0 => conditional = true,
-            _ => {}
-        }
-        last = Some(*end);
-    }
-    let start = lexemes.get(first)?.1;
-    match (conditional, last) {
-        (true, Some(end)) => Some((start, end)),
-        _ => None,
-    }
 }
 
 // `strftime_now`.
@@ -706,13 +691,9 @@ fn push_directive(
     unpadded: bool,
     civil: &calendar::CivilTime,
 ) -> Result<(), Error> {
-    // Calendar fields are proven in range, so these indices cannot fail.
-    let weekday = WEEKDAYS[usize::try_from(civil.weekday).unwrap_or(0)];
-    let month = MONTHS[usize::try_from(civil.month - 1).unwrap_or(0)];
-    let twelve_hour = match civil.hour % 12 {
-        0 => 12,
-        hour => hour,
-    };
+    // Verified: rows inside the tables, for any calendar fields.
+    let (weekday, month) = formats::name_rows(civil.weekday, civil.month);
+    let (weekday, month) = (WEEKDAYS[weekday], MONTHS[month]);
     let number = |value: i64, width: usize| {
         if unpadded {
             value.to_string()
@@ -741,7 +722,7 @@ fn push_directive(
         'e' => format!("{:>2}", civil.day),
         'F' => format!("{:04}-{:02}-{:02}", civil.year, civil.month, civil.day),
         'H' => number(civil.hour, 2),
-        'I' => number(twelve_hour, 2),
+        'I' => number(formats::twelve_hour(civil.hour), 2),
         'j' => number(civil.day_of_year, 3),
         'm' => number(civil.month, 2),
         'M' => number(civil.minute, 2),
@@ -752,7 +733,7 @@ fn push_directive(
         't' => "\t".to_owned(),
         'T' | 'X' => format!("{:02}:{:02}:{:02}", civil.hour, civil.minute, civil.second),
         'u' => (civil.weekday + 1).to_string(),
-        'w' => ((civil.weekday + 1) % 7).to_string(),
+        'w' => formats::sunday_first(civil.weekday).to_string(),
         'y' => number(civil.year % 100, 2),
         'Y' => number(civil.year, 4),
         'z' => "+0000".to_owned(),

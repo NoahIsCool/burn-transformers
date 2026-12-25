@@ -94,9 +94,9 @@
 //!   carriage return);
 //!   `marker_widths` never exceeds the tag body, and `char_boundary_at_most`
 //!   returns the largest character boundary at or below its limit (against
-//!   vstd's UTF-8 model of `str`); `is_identifier`, which picks the namespace
-//!   attributes the sandbox clears to break reference cycles, accepts exactly
-//!   the ASCII identifiers.
+//!   vstd's UTF-8 model of `str`); `newlines` counts exactly the line feeds;
+//!   and `is_identifier`, which picks the namespace attributes the sandbox
+//!   clears to break reference cycles, accepts exactly the ASCII identifiers.
 //!
 //! and to `src/tokenization/chat_template/guard/lexer.rs`, the operator
 //! guard's tag-body lexer:
@@ -142,6 +142,17 @@
 //! - `total_weight` is the exact weight of a tag that no parser understood,
 //!   whatever its tokens nest, up to saturation just past the limit.
 //!
+//! and to `src/tokenization/chat_template/keywords.rs`: for every sequence of
+//! lexemes, with brackets matched or not, `conditional_ends` returns for every
+//! position exactly the end of the conditional keyword value that starts there
+//! (`gives_conditional`, `value_end`), and 0 where none starts.
+//!
+//! and to `src/tokenization/chat_template/formats.rs`: `next_field` finds
+//! exactly the first printf conversion at or after a position
+//! (`conversion_start`, `describes`) and always moves on; `number` is the
+//! saturated decimal value of its digits; `twelve_hour`, `sunday_first`, and
+//! `name_rows` are exact, with a row inside its table for every input.
+//!
 //! The sandbox's size and budget arithmetic in
 //! `src/tokenization/chat_template/limits.rs` is checked by
 //! `verus/robustness.rs`.
@@ -154,9 +165,8 @@
 //! guard's recursive parser enters every construct with its weight and that
 //! the weights cover MiniJinja's stack frames (the Rust tests run the deepest
 //! accepted templates on a small stack), the keyword-argument rewrite's
-//! lexer, the `format` filter's printf width scan, `strftime` and float
-//! formatting, and the MiniJinja engine itself. See `verus/README.md` for the
-//! method, toolchain, and command.
+//! lexer, `strftime` and float formatting, and the MiniJinja engine itself.
+//! See `verus/README.md` for the method, toolchain, and command.
 
 #![allow(unused)]
 // Loop invariants are attributes on `while` expressions, which stable Rust
@@ -177,3 +187,7 @@ pub mod scan;
 pub mod lexer;
 #[path = "../src/tokenization/chat_template/guard/depth.rs"]
 pub mod depth;
+#[path = "../src/tokenization/chat_template/keywords.rs"]
+pub mod keywords;
+#[path = "../src/tokenization/chat_template/formats.rs"]
+pub mod formats;

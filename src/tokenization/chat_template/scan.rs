@@ -47,6 +47,7 @@
 //! - [`marker_widths`] never measures more than the tag body holds;
 //! - [`char_boundary_at_most`] returns the largest character boundary at or
 //!   below its limit;
+//! - [`newlines`] counts exactly the line feeds;
 //! - [`is_identifier`] accepts exactly the ASCII identifiers.
 
 // Delimiters and tag names are spelled as byte arrays (`[b'{', b'%']`)
@@ -1254,6 +1255,64 @@ pub(crate) fn marker_widths(inner: &[u8]) -> (usize, usize) {
         0
     };
     (open, close)
+}
+
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// Number of line feeds in `bytes`.
+pub(crate) open spec fn newline_total(bytes: Seq<u8>) -> nat
+    decreases bytes.len(),
+{
+    if bytes.len() == 0 {
+        0
+    } else {
+        newline_total(bytes.drop_last()) + if bytes.last() == 10 {
+            1nat
+        } else {
+            0
+        }
+    }
+}
+
+} // verus!
+
+/// Number of line feeds in `bytes`, one less than its lines.
+///
+/// Verified: exactly `newline_total`.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(count =>
+    ensures
+        count == newline_total(bytes@),
+        count <= bytes.len(),
+))]
+pub(crate) fn newlines(bytes: &[u8]) -> usize {
+    let mut count = 0;
+    let mut index = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            index <= bytes.len(),
+            count <= index,
+            count == newline_total(bytes@.take(index as int)),
+        decreases bytes.len() - index,
+    ))]
+    while index < bytes.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            let read = bytes@.take(index + 1);
+            assert(read.drop_last() =~= bytes@.take(index as int));
+            assert(read.last() == bytes@[index as int]);
+        }
+        if bytes[index] == b'\n' {
+            count += 1;
+        }
+        index += 1;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(bytes@.take(index as int) =~= bytes@);
+    }
+    count
 }
 
 /// Whether `name` is an ASCII identifier MiniJinja's lexer reads as one name.

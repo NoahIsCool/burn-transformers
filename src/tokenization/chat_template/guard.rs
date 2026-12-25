@@ -104,7 +104,7 @@ use minijinja::Environment;
 
 use super::{
     TagKind, sandbox,
-    scan::{char_boundary_at_most, next_tag_start},
+    scan::{char_boundary_at_most, newlines, next_tag_start},
     statement_parts, try_rewrite_tags,
 };
 
@@ -172,7 +172,7 @@ pub(crate) fn guard_operators(source: &str) -> Result<Cow<'_, str>, GuardError> 
 
 /// Counts the line feeds in `text`, the line breaks MiniJinja counts for error locations.
 fn newline_count(text: &str) -> usize {
-    text.bytes().filter(|&byte| byte == b'\n').count()
+    newlines(text.as_bytes())
 }
 
 /// Shortens a tag for an error message: tags over 80 bytes keep their longest
