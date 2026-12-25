@@ -237,8 +237,18 @@ fn yarn_validates_one_sided_beta_overrides_against_defaults() {
     assert!(invalid_fast.validate_for("test", 8, 128, None).is_err());
 
     let mut invalid_slow = base.clone();
-    invalid_slow.beta_slow = Some(32.0);
-    assert!(invalid_slow.validate_for("test", 8, 128, None).is_err());
+    invalid_slow.beta_slow = Some(32.5);
+    let error = invalid_slow
+        .validate_for("test", 8, 128, None)
+        .expect_err("above the default beta_fast of 32");
+    assert_eq!(
+        (error.field, error.reason.as_str()),
+        ("beta_fast", "must be at least beta_slow")
+    );
+
+    let mut equal = base.clone();
+    equal.beta_slow = Some(32.0);
+    equal.validate_for("test", 8, 128, None).unwrap();
 
     let mut valid_fast = base.clone();
     valid_fast.beta_fast = Some(24.0);
@@ -1417,4 +1427,152 @@ fn untagged_objects_and_strings_are_left_alone() {
     let error = parse_text_config::<LimitConfig>(r#"{"limit":[{"__float__":"Infinity","x":0}]}"#)
         .unwrap_err();
     assert!(error.to_string().contains("invalid type: map"), "{error}");
+}
+
+// The key of a value whose type does not fit.
+
+/// Every family reports a value of the wrong type with its key.
+///
+/// Regression: `serde` alone says only `invalid type: null, expected usize`.
+#[test]
+fn a_value_of_the_wrong_type_is_reported_with_its_key() {
+    for case in count_cases() {
+        let mut document: serde_json::Value =
+            serde_json::from_str(&normalize_positive_infinity(&case.json)).unwrap();
+        let wrapper = if document.get("text_config").is_some() {
+            "text_config."
+        } else {
+            ""
+        };
+        let keys: Vec<String> = text_object(&mut document).keys().cloned().collect();
+        let mut reported = 0;
+        for key in keys {
+            let mut broken = document.clone();
+            // No setting of any family is a list of lists.
+            text_object(&mut broken).insert(key.clone(), serde_json::json!([[]]));
+            match (case.parse)(&broken.to_string()) {
+                Err(ConfigLoadError::Json(error)) => {
+                    let message = error.to_string();
+                    assert!(
+                        message.starts_with(&format!("`{wrapper}{key}`: ")),
+                        "{} {key}: {message}",
+                        case.name
+                    );
+                    reported += 1;
+                }
+                // The family does not read this key.
+                Ok(()) => {}
+                Err(other) => panic!("{} {key}: {other}", case.name),
+            }
+        }
+        assert!(reported >= 10, "{}: {reported} keys", case.name);
+    }
+}
+
+/// The rotary mapping of GPT-NeoX is reported too, although it is read last and under two names.
+#[test]
+fn a_wrong_value_under_a_flattened_name_is_reported_with_its_key() {
+    use crate::models::gpt_neox::GptNeoXConfig;
+
+    for key in ["rope_parameters", "rope_scaling"] {
+        for (value, reason) in [
+            ("7", "invalid type: integer `7`, expected a map"),
+            (
+                r#"{"factor": "2"}"#,
+                "invalid type: string \"2\", expected f64",
+            ),
+        ] {
+            let json = format!(r#"{{"{key}": {value}, "vocab_size": 8}}"#);
+            assert_eq!(
+                GptNeoXConfig::from_json_str(&json).unwrap_err().to_string(),
+                format!("invalid model config JSON: `{key}`: {reason}")
+            );
+        }
+    }
+}
+
+/// Errors that belong to no entry keep their message.
+///
+/// These are a missing key and a document that is not an object. A wrong value
+/// deep inside a mapping is reported with the key of that mapping.
+#[test]
+fn only_errors_of_a_value_are_given_a_key() {
+    /// A topology of which both keys are required.
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code, reason = "only the errors of reading it matter")]
+    struct Pair {
+        /// A number.
+        first: usize,
+        /// A list of numbers.
+        second: Vec<f64>,
+    }
+    impl Validate for Pair {
+        /// Accepts every document that can be read.
+        fn validate(&self) -> Result<(), ConfigError> {
+            Ok(())
+        }
+    }
+    for (json, message) in [
+        ("7", "invalid type: integer `7`, expected struct Pair"),
+        (r#"{"other": 1}"#, "missing field `first`"),
+        // The entry that is there has nothing to do with the one that is not.
+        (r#"{"first": 1}"#, "missing field `second`"),
+        (
+            r#"{"first": null, "other": 1}"#,
+            "`first`: invalid type: null, expected usize",
+        ),
+        (
+            r#"{"a": 1, "first": 1, "second": [0.5, "x"], "z": 2}"#,
+            "`second`: invalid type: string \"x\", expected f64",
+        ),
+        (
+            r#"{"text_config": {"first": "2"}, "first": 1}"#,
+            "`text_config.first`: invalid type: string \"2\", expected usize",
+        ),
+    ] {
+        assert_eq!(
+            parse_text_config::<Pair>(json).unwrap_err().to_string(),
+            format!("invalid model config JSON: {message}"),
+            "{json}"
+        );
+    }
+}
+
+proptest::proptest! {
+    /// Of several wrong values the first one, in the order of the map, is reported.
+    #[test]
+    fn the_first_wrong_value_is_reported(
+        wrong in proptest::collection::vec(proptest::bool::ANY, 1..12),
+    ) {
+        /// A document whose every value is a number.
+        #[derive(Debug, Deserialize)]
+        #[serde(transparent)]
+        struct Numbers {
+            /// All entries.
+            #[allow(dead_code, reason = "only the error of reading them matters")]
+            entries: std::collections::BTreeMap<String, u32>,
+        }
+        impl Validate for Numbers {
+            /// Accepts every document that can be read.
+            fn validate(&self) -> Result<(), ConfigError> {
+                Ok(())
+            }
+        }
+        let document: serde_json::Map<_, _> = wrong
+            .iter()
+            .enumerate()
+            .map(|(index, &wrong)| {
+                let value = if wrong { serde_json::Value::Null } else { index.into() };
+                (format!("key{index:02}"), value)
+            })
+            .collect();
+        let outcome = parse_text_config::<Numbers>(&serde_json::Value::Object(document).to_string());
+        match wrong.iter().position(|&wrong| wrong) {
+            None => proptest::prop_assert!(outcome.is_ok()),
+            Some(first) => proptest::prop_assert_eq!(
+                outcome.unwrap_err().to_string(),
+                format!("invalid model config JSON: `key{first:02}`: invalid type: null, expected u32")
+            ),
+        }
+    }
 }

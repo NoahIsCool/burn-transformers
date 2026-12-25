@@ -10,12 +10,17 @@ use super::*;
 #[cfg(feature = "autodiff")]
 use crate::models::shared::expert_conformance::assert_expert_gradients_conform;
 use crate::{
-    AutoCausalLm, LogitsSelection,
+    AutoCausalLm, CausalLanguageModel, DecodeInput, LogitsSelection,
     architecture::TokenMask,
-    models::shared::{
-        expert_conformance::{assert_deep_experts_conform, assert_experts_conform, padded},
-        recurrence_conformance::texts,
-        test_support::checkpoint_in_f32,
+    cache::CacheConfig,
+    dictionary::{BlockLayouts, MlpForm},
+    models::{
+        deepseek_v2::DeepseekV2Config,
+        shared::{
+            expert_conformance::{assert_deep_experts_conform, assert_experts_conform, padded},
+            recurrence_conformance::texts,
+            test_support::checkpoint_in_f32,
+        },
     },
     moe::host::{HostGroups, HostRouter, HostScoring, SparseLayer},
 };
@@ -81,6 +86,69 @@ fn activation_points_cover_every_block_in_emission_order() {
     sorted.sort();
     sorted.dedup();
     assert_eq!(sorted.len(), names.len());
+}
+
+/// Without experts every block has the points and the layout of a dense block, and no router output.
+#[test]
+fn a_stack_without_experts_has_dense_blocks_only() {
+    let device = Default::default();
+    let options = ForwardOptions {
+        router_logits: true,
+        auxiliary_losses: true,
+        ..all_logits()
+    };
+    for config in [
+        tests_support::reference_v2_config(),
+        tests_support::reference_v3_config(),
+    ] {
+        let config = DeepseekV2Config {
+            first_k_dense_replace: 2,
+            n_routed_experts: 0,
+            ..config
+        };
+        let model: DeepseekV2ForCausalLm<TestBackend> =
+            tests_support::reference_model(config, &device);
+        let points: Vec<_> = model
+            .activation_points()
+            .into_iter()
+            .map(|point| point.name)
+            .collect();
+        let of_layer = |layer: usize| -> Vec<&str> {
+            let prefix = format!("decoder.layers.{layer}.");
+            points
+                .iter()
+                .filter_map(|name| name.strip_prefix(prefix.as_str()))
+                .collect()
+        };
+        assert!(of_layer(0).contains(&"mlp.pre_activation"));
+        assert_eq!(of_layer(0), of_layer(1));
+        for layer in 0..2 {
+            assert_eq!(model.block_layout(layer).unwrap().mlp, MlpForm::Gated);
+        }
+
+        let output = model.forward(input(), &options).unwrap();
+        assert!(output.routers.is_empty());
+        // The second step is one in which every row is finished.
+        let mut state = model
+            .new_decode_state(CacheConfig::new(2, 8).unwrap(), 2, &device)
+            .unwrap();
+        let prefill = model.prefill(input(), &mut state, &options).unwrap();
+        assert!(prefill.routers.is_empty());
+        let finished = DecodeInput {
+            token_ids: Tensor::zeros([2, 1], &device),
+            token_mask: Some(TokenMask::new(Tensor::<TestBackend, 2, Bool>::from_bool(
+                [[false], [false]].into(),
+                &device,
+            ))),
+            position_ids: None,
+        };
+        let idle = model.decode(finished, &mut state, &options).unwrap();
+        assert!(idle.routers.is_empty());
+        // The first position of the second row is padding, whose logits have no meaning.
+        let tokens = |logits: Tensor<TestBackend, 3>| logits.narrow(1, 1, 3).into_data();
+        tokens(prefill.logits)
+            .assert_approx_eq::<f32>(&tokens(output.logits), Tolerance::absolute(1e-6));
+    }
 }
 
 /// Capturing every point (forcing full-plane attention) leaves logits unchanged.
@@ -548,7 +616,7 @@ fn staged_execution_rejects_foreign_dtypes_and_cross_attention() {
     ] {
         assert!(
             matches!(&error, Error::Configuration { field, reason }
-                if field == "deepseek_v2.execution.hidden" && reason.contains("model dtype")),
+                if field == "deepseek_v3.execution.hidden" && reason.contains("model dtype")),
             "{error}"
         );
     }

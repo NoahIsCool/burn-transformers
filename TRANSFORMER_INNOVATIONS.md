@@ -1190,8 +1190,8 @@ DeepSeek-V3 and Moonlight use the same mechanism (`scoring_func: sigmoid`,
 groups of experts by the sum of their two best corrected scores and keeps four.
 Experts of the other groups score minus infinity, as in DeepSeek's
 `modeling_deepseek.py`. With a score of zero, which Transformers 5.2 gives them,
-they would beat an eligible expert whose corrected score is negative. Both are
-validated on tiny Transformers goldens only.
+they would beat an eligible expert whose corrected score is negative. DeepSeek-V3
+and Moonlight are validated on tiny Transformers goldens only.
 
 **Implementation:** the shared router in [`moe/router.rs`](src/moe/router.rs),
 configured by [`NemotronHMoe`](src/models/nemotron_h/model.rs) and
@@ -1545,11 +1545,11 @@ commit, and a subsequent rollback remain usable.
 Speculation tentatively advances both the target and draft states. A transaction
 records a mark, stages appends, and then either `commit_prefix(a)` to publish
 only the accepted prefix or `rollback()` to restore the committed logical state.
-DeepSeek-V2's decode state implements this as the `cache::TransactionalCache`
+DeepSeek's decode state implements this as the `cache::TransactionalCache`
 trait, with one uniform accepted prefix. Qwen3.5 and Nemotron-H expose inherent
 `mark`, `commit_prefixes(mark, target, mtp)`, and `rollback` instead, because
 their MTP bank commits a prefix of its own; generic code bounded on the trait
-reaches only DeepSeek-V2. The other families' decode states have no
+reaches only DeepSeek. The other families' decode states have no
 transactions and roll back with `truncate`.
 Rollback leaves committed cache tensors unchanged and discards staging metadata;
 rejected staging bytes may remain allocated but are no longer addressable. Qwen

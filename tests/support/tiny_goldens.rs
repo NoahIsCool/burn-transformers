@@ -51,8 +51,8 @@
 //! argmax, and is otherwise a tie at the backend's precision and skipped
 //! rather than ending the comparison (`backend_numerics`, "Greedy ties"). At
 //! least [`MIN_GREEDY`] steps of every case must be decisive. Continuation
-//! logits stay below magnitude `1.65`, so the threshold is `2e-5` on Flex,
-//! below `6e-5` on an F32 accelerator, and below `0.054` under the TF32
+//! logits stay below magnitude `1.76`, so the threshold is `2e-5` on Flex,
+//! below `6e-5` on an F32 accelerator, and below `0.056` under the TF32
 //! bound. Flex compares all six steps of every case (smallest margin
 //! `9.4e-4`, OLMo 2); at the TF32 threshold its margins would leave four to
 //! six decisive steps per case, so the minimum does not depend on a close

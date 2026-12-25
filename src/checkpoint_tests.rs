@@ -2208,6 +2208,11 @@ fn strict_mismatch_report_preserves_all_keys() {
         ..LoadOptions::default()
     };
     let error = build_load_plan(&manifest, &expected, &mappings, &options).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "strict checkpoint validation failed: 1 missing, 1 unexpected tensors; missing: \
+         `missing`; unexpected: `surprise`"
+    );
     let CheckpointError::StrictValidation { report, .. } = error else {
         panic!("unexpected error")
     };
@@ -2215,6 +2220,34 @@ fn strict_mismatch_report_preserves_all_keys() {
     assert_eq!(report.allowlisted_ignored, ["vision.block"]);
     assert_eq!(report.missing, ["missing"]);
     assert_eq!(report.unexpected, ["surprise"]);
+}
+
+/// The message names three tensors of a kind at most, and nothing of a kind that is complete.
+#[test]
+fn strict_mismatch_message_names_the_first_tensors() {
+    let names = ["a", "b", "c", "d"];
+    let stored = names.map(|name| FixtureTensor::new(name, TensorDType::F16, [1]));
+    let message = |stored: &[FixtureTensor<'_>], expected: &[&str]| {
+        let (_temp, manifest) = fixture_manifest(stored);
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&name| ExpectedTensor::new(name, [1]))
+            .collect();
+        let mut mappings = MappingPlan::new();
+        mappings.map("a", "a");
+        build_load_plan(&manifest, &expected, &mappings, &LoadOptions::default())
+            .unwrap_err()
+            .to_string()
+    };
+    let prefix = "strict checkpoint validation failed:";
+    assert_eq!(
+        message(&stored, &["a"]),
+        format!("{prefix} 0 missing, 3 unexpected tensors; unexpected: `b`, `c`, `d`")
+    );
+    assert_eq!(
+        message(&stored[..1], &["a", "z", "y", "x", "w"]),
+        format!("{prefix} 4 missing, 0 unexpected tensors; missing: `w`, `x`, `y`, ...")
+    );
 }
 
 #[test]
@@ -3408,7 +3441,7 @@ fn planner_rejects_float_casts_outside_the_runtime_formats() {
             target_dtype: TensorDType::BF16
         })
     ));
-    // Such storage is planned unchanged when no conversion is requested.
+    // Without a conversion the plan keeps the stored format.
     let plan = build_load_plan(&manifest, &generic, &identity, &LoadOptions::default()).unwrap();
     assert!(plan.report.dtype_converted.is_empty());
 }

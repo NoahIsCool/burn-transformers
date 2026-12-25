@@ -61,6 +61,9 @@ class TinyGoldenTests(unittest.TestCase):
                 golden = json.loads((directory / "golden.json").read_text())
                 self.assertEqual(golden["case"], name)
                 self.assertEqual(golden["checkpoint_sha256"], GOLDENS.checkpoint_sha256(name, directory))
+                # A reference that is not the released one says so.
+                self.assertEqual(golden["generator"].get("replaced_constant"),
+                                 GOLDENS.REPLACED_CONSTANT if name in GOLDENS.NEGATIVE_INFINITY else None)
                 batch, sequence, vocabulary = golden["logits_shape"]
                 self.assertEqual((batch, sequence, vocabulary), (2, GOLDENS.SEQUENCE_LENGTH, GOLDENS.VOCAB_SIZE))
                 self.assertEqual(len(golden["logits"]), batch * sequence * vocabulary)

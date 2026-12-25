@@ -130,7 +130,7 @@ macro_rules! by_capability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AutoCausalConfig {
-    /// DeepSeek-V2 decoder with multi-head latent attention and sparse experts.
+    /// DeepSeek-V2 or V3 decoder with multi-head latent attention and sparse experts.
     DeepseekV2,
     /// Muse Glimmer dense decoder with sliding/full hybrid attention.
     MuseGlimmer,
@@ -152,7 +152,7 @@ pub enum AutoCausalConfig {
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum AutoCausalConfigRef<'a> {
-    /// DeepSeek-V2 decoder with multi-head latent attention and sparse experts.
+    /// DeepSeek-V2 or V3 decoder with multi-head latent attention and sparse experts.
     DeepseekV2(
         /// Borrowed configuration owned by the selected model.
         &'a DeepseekV2Config,
@@ -201,7 +201,7 @@ pub enum AutoCausalConfigRef<'a> {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum AutoCausalDecodeState<B: Backend> {
-    /// DeepSeek-V2 decoder with multi-head latent attention and sparse experts.
+    /// DeepSeek-V2 or V3 decoder with multi-head latent attention and sparse experts.
     DeepseekV2(
         /// The family's own cache and sequence-length state.
         Box<DeepseekV2DecodeState<B>>,
@@ -251,7 +251,7 @@ pub enum AutoCausalDecodeState<B: Backend> {
 #[derive(Module, Debug)]
 #[non_exhaustive]
 pub enum AutoCausalLm<B: Backend> {
-    /// DeepSeek-V2 decoder with multi-head latent attention and sparse experts.
+    /// DeepSeek-V2 or V3 decoder with multi-head latent attention and sparse experts.
     DeepseekV2(
         /// Parameter graph of the selected family.
         DeepseekV2ForCausalLm<B>,
