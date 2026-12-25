@@ -846,8 +846,12 @@ fn adapters_attach_to_the_original_model() {
 #[cfg(feature = "autodiff")]
 #[test]
 fn adapters_train_behind_added_layers() {
-    use crate::adapter::{AdapterTargets, LoraConfig, train_only_adapters};
-    use burn::{backend::Autodiff, module::AutodiffModule, optim::GradientsParams};
+    use crate::{
+        CausalLmInput,
+        adapter::{AdapterTargets, LoraConfig, train_only_adapters},
+        models::llama::LlamaForCausalLm,
+    };
+    use burn::{backend::Autodiff, module::AutodiffModule, optim::GradientsParams, tensor::Int};
 
     /// The differentiable test backend.
     type Ad = Autodiff<B>;
