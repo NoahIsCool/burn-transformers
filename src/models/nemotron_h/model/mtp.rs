@@ -31,15 +31,22 @@
 //! verification the cycle stages the accepted pairs rebuilt from the
 //! target's hidden states, exactly as vLLM's speculator rewrites the draft
 //! KV of every verified position.
+//!
+//! # Hooks
+//!
+//! The stage runs without hooks and without added layers. It is a decoder of its own,
+//! and the points of its blocks would repeat the names of the target's. Hooks of the
+//! target can edit the hidden state `h_i` that a caller hands to the stage.
 
 use core::num::NonZeroUsize;
 
 use burn::tensor::{ElementConversion, Int, Tensor, TensorData, backend::Backend};
 
 use crate::{
-    CausalLmInput, Error, Result,
+    CausalLmInput, Error, ForwardOptions, Result,
     attention::AttentionProjection,
     cache::{CacheConfig, DecodeStateError, TensorCacheError, TensorStepWrites},
+    intervention::Hooks,
     operations,
 };
 
@@ -47,7 +54,7 @@ use super::{
     INPUT_NAMES, NemotronHDecodeState, NemotronHForCausalLm, NemotronHNextTokenHead,
     batch::CompactBatch,
     cycle::{ExtentError, bounded_end, trailing_positions},
-    decode::{KV_GROUP, Retain, StatefulPhase, prepare_stateful_input},
+    decode::{KV_GROUP, StatefulPhase, prepare_stateful_input},
     plan::active_window,
 };
 use crate::models::shared::validate_token_values;
@@ -211,7 +218,13 @@ impl<B: Backend> NemotronHForCausalLm<B> {
         let sequence = prepared.sequence;
         let batch = CompactBatch::new(&prepared.valid_indices, sequence, state.tensors.device())?;
         let tokens = batch.compact_tokens(prompt_token_ids.clone())?;
-        let (pass, step) = self.cached_pass(tokens, &batch, state, Retain::default())?;
+        let (pass, step) = self.cached_pass(
+            tokens,
+            &batch,
+            &mut state.tensors,
+            &ForwardOptions::default(),
+            &mut Hooks::new(),
+        )?;
         let hidden_state = pass.hidden.clone().narrow(1, sequence - 1, 1);
         let logits = self
             .project_logits(hidden_state.clone())?

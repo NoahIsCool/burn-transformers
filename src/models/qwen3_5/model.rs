@@ -9,46 +9,58 @@
 //! This module owns exact family wiring. Projection, rotary, attention,
 //! DeltaNet, feed-forward, and normalization mathematics remain in shared
 //! modules so custom experiments can recombine them without model-name checks.
+//!
+//! # Hooks
+//!
+//! Complete, staged, and cached passes run the same block (`block.rs`), so all of them emit
+//! the points of [`Qwen3_5TextModel::activation_points`], and all of them run the layers
+//! that a consumer put in the place of a block, a mixer, or a feed-forward network. The
+//! multi-token-prediction head and the speculative decoder have no hooks: the head is a
+//! model of its own beside the decoder, and a drafted token may be taken back.
 
 use std::ops::Range;
 
 use burn::{
     module::{Module, Param},
     nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
-    tensor::{Bool, DType, Int, Tensor, backend::Backend},
+    tensor::{DType, Int, Tensor, backend::Backend},
 };
 
 use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
     architecture::{HookedModel, ModelWeights, StagedModel, TokenMask},
-    attention::{
-        AttentionOutputGate, AttentionPrecisionMode, GroupedQueryAttention,
-        GroupedQueryAttentionConfig, padding_attention_mask,
-    },
+    attention::{AttentionOutputGate, GroupedQueryAttention, GroupedQueryAttentionConfig},
     delta_net::{GatedDeltaNet, GatedDeltaNetConfig},
-    experiment::{AttentionPolicy, ExecutionContext, HiddenState},
+    experiment::{ExecutionContext, HiddenState},
     feed_forward::{GatedFeedForward, GatedFeedForwardConfig},
-    intervention::{Hooks, Layer, PointInfo, Stack},
+    intervention::{Component, Hooks, Layer, Point, PointInfo, PointValidity, Stack},
     normalization::{RmsNorm, RmsNormConfig},
     operations,
-    position::{
-        RopeConfig, RotaryAngles, RotaryFrequencies, apply_rotary, rotary_angles_from_frequencies,
-    },
+    position::RopeConfig,
     projection::Projection,
 };
 
 use super::{Qwen3_5LayerType, Qwen3_5TextConfig};
-use crate::models::shared::{
-    DeferredChecks, InputContract, InputNames, ValidatedInput, check_nonempty_mask,
-    ensure_same_device, select_hidden, validate_input,
+use crate::models::{
+    llama::model::graph::decoder_components,
+    shared::{
+        DeferredChecks, InputContract, InputNames, ValidatedInput, check_nonempty_mask,
+        ensure_same_device,
+        hooked::{final_points, normalize_final},
+        padding::padding_validity,
+        patterns::{reject_nested_attentions, with_attention_patterns, without_attention},
+        select_hidden, validate_input,
+    },
 };
 
 pub(crate) mod batch;
+mod block;
 mod decode;
 mod mtp;
 mod speculative;
 mod weights;
 
+use block::{CompletePass, PositionTables};
 pub use decode::{Qwen3_5DecodeState, Qwen3_5LayerCache};
 pub use mtp::{Qwen3_5Mtp, Qwen3_5MtpOutput, Qwen3_5MtpPrediction};
 pub use speculative::{
@@ -146,6 +158,8 @@ impl<B: Backend> Qwen3_5DecoderLayer<B> {
     /// consistent with the surrounding blocks. `evaluated_context` must exceed
     /// every position ID and remain consistent across blocks for rotary scaling.
     /// DeltaNet and full attention both preserve the family's causal behavior.
+    /// Hooks do not run here; [`Qwen3_5TextModel::run_layers_with_hooks`] runs one
+    /// block of a decoder with them.
     pub fn forward(
         &self,
         hidden: Tensor<B, 3>,
@@ -155,7 +169,7 @@ impl<B: Backend> Qwen3_5DecoderLayer<B> {
         evaluated_context: usize,
     ) -> Result<Tensor<B, 3>> {
         let [batch, sequence, width] = hidden.dims();
-        let expected_width = self.input_layernorm.weight.lazy_shape()[0];
+        let expected_width = self.width();
         if batch == 0 || sequence == 0 || width != expected_width {
             return Err(Error::shape(
                 "qwen.block.hidden",
@@ -213,111 +227,13 @@ impl<B: Backend> Qwen3_5DecoderLayer<B> {
             evaluated_context,
             hidden.dtype(),
         )?;
-        self.forward_inner(hidden, &tables.block(rope, token_mask), 0, None, None)
-    }
-
-    /// Evaluates a block, applying optional interventions to its actual graph.
-    ///
-    /// `inputs` carries the call's precomputed rotary tables and padding plane
-    /// (see [`PositionTables`]); `index` names the block's hook points.
-    fn forward_inner(
-        &self,
-        hidden: Tensor<B, 3>,
-        inputs: &BlockInputs<'_, B>,
-        index: usize,
-        mut hooks: Option<&mut Hooks<'_, B>>,
-        policy: Option<&AttentionPolicy<B>>,
-    ) -> Result<Tensor<B, 3>> {
-        let layer = Layer::decoder(index);
-        let hidden = match hooks.as_deref_mut() {
-            Some(hooks) => hooks.apply(layer.residual_pre(), hidden)?,
-            None => hidden,
+        let mut pass = CompletePass {
+            tables,
+            ropes: &[rope],
+            token_mask,
+            context: None,
         };
-        let residual = hidden.clone();
-        let normalized = self.input_layernorm.forward(hidden);
-        let normalized = match hooks.as_deref_mut() {
-            Some(hooks) => hooks.apply(layer.attention_input(), normalized)?,
-            None => normalized,
-        };
-        let mixed = match self.layer_type {
-            Qwen3_5LayerType::LinearAttention => {
-                let mixer = self.linear_attn.as_ref().ok_or_else(|| {
-                    Error::Checkpoint("Qwen linear layer has no DeltaNet module".into())
-                })?;
-                match hooks.as_deref_mut() {
-                    Some(hooks) => mixer.forward_with_hooks(
-                        normalized,
-                        inputs.token_mask,
-                        layer.recurrence(),
-                        hooks,
-                    )?,
-                    None => mixer.forward(normalized, inputs.token_mask)?,
-                }
-            }
-            Qwen3_5LayerType::FullAttention => {
-                let attention = self.self_attn.as_ref().ok_or_else(|| {
-                    Error::Checkpoint("Qwen full-attention layer has no attention module".into())
-                })?;
-                let angles = inputs.rotary.ok_or_else(|| {
-                    Error::configuration(
-                        "qwen.layer_rope",
-                        "missing rotary tables for a full-attention block",
-                    )
-                })?;
-                let mut projection = attention.project_self(normalized)?;
-                (projection.query, projection.key) =
-                    apply_rotary(projection.query, projection.key, angles)?;
-                let [batch, _, query_sequence, _] = projection.query.dims();
-                let key_sequence = projection.key.dims()[2];
-                let mut mask = inputs.padding.map(|plane| {
-                    plane.clone().expand([
-                        batch,
-                        attention.query_heads,
-                        query_sequence,
-                        key_sequence,
-                    ])
-                });
-                let mut causal = true;
-                let mut bias = None;
-                if let Some(policy) = policy {
-                    let shape = [batch, attention.query_heads, query_sequence, key_sequence];
-                    mask = policy.exclusion_mask(mask, shape, &projection.query.device())?;
-                    bias = policy.expanded_bias(shape, &projection.query.device())?;
-                    causal = policy.causal;
-                }
-                match hooks.as_deref_mut() {
-                    Some(hooks) => attention.attend_with_hooks(
-                        projection,
-                        mask,
-                        bias,
-                        causal,
-                        layer.self_attention(),
-                        hooks,
-                    )?,
-                    None => attention.attend(projection, mask, bias, causal)?,
-                }
-            }
-        };
-        let mixed = match hooks.as_deref_mut() {
-            Some(hooks) => hooks.apply(layer.attention_output(), mixed)?,
-            None => mixed,
-        };
-        let hidden = residual + mixed;
-        let residual = hidden.clone();
-        let normalized = self.post_attention_layernorm.forward(hidden);
-        let mixed = match hooks.as_deref_mut() {
-            Some(hooks) => {
-                let normalized = hooks.apply(layer.mlp_input(), normalized)?;
-                let mixed = self.mlp.forward_with_hooks(normalized, layer, hooks)?;
-                hooks.apply(layer.mlp_output(), mixed)?
-            }
-            None => self.mlp.forward(normalized)?,
-        };
-        let hidden = residual + mixed;
-        match hooks {
-            Some(hooks) => hooks.apply(layer.residual_post(), hidden),
-            None => Ok(hidden),
-        }
+        self.run(hidden, 0, &mut pass, &mut Hooks::new())
     }
 }
 
@@ -406,11 +322,18 @@ impl<B: Backend> Qwen3_5TextModel<B> {
         input: &CausalLmInput<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.embedding().info()], |hooks| {
+        hooks.run(vec![self.embedding_point()], |hooks| {
             let mut state = self.embed(input)?;
             state.hidden = hooks.apply(Stack::Decoder.embedding(), state.hidden)?;
             Ok(state)
         })
+    }
+
+    /// Describes the residual stream before block zero.
+    fn embedding_point(&self) -> PointInfo {
+        Stack::Decoder
+            .embedding()
+            .with_channels(self.config.hidden_size)
     }
 
     /// Runs exactly `range`, retaining positions and padding for a later resume.
@@ -420,7 +343,7 @@ impl<B: Backend> Qwen3_5TextModel<B> {
     /// reapplied. Full attention accepts context policies; DeltaNet requires its
     /// original causal recurrence and rejects arbitrary attention masks/biases.
     pub fn run_layers(&self, state: HiddenState<B>, range: Range<usize>) -> Result<HiddenState<B>> {
-        self.run_layers_inner(state, range, None)
+        self.run_layers_inner(state, range, &mut Hooks::new())
     }
 
     /// Runs a block range with actions addressed by their original layer indices.
@@ -431,18 +354,12 @@ impl<B: Backend> Qwen3_5TextModel<B> {
         range: Range<usize>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        let prefixes = (0..self.layers.len())
-            .filter(|index| range.contains(index))
-            .map(|index| format!("decoder.layers.{index}."))
-            .collect::<Vec<_>>();
-        let points = self
-            .activation_points()
-            .into_iter()
-            .filter(|point| prefixes.iter().any(|prefix| point.name.starts_with(prefix)))
+        let blocks = self.layers.iter().enumerate();
+        let points = blocks
+            .filter(|(index, _)| range.contains(index))
+            .flat_map(|(index, block)| block.activation_points(index))
             .collect();
-        hooks.run(points, |hooks| {
-            self.run_layers_inner(state, range, Some(hooks))
-        })
+        hooks.run(points, |hooks| self.run_layers_inner(state, range, hooks))
     }
 
     /// Validates and executes a contiguous Qwen block range on `[batch, token, hidden]`.
@@ -454,7 +371,7 @@ impl<B: Backend> Qwen3_5TextModel<B> {
         &self,
         mut state: HiddenState<B>,
         range: Range<usize>,
-        mut hooks: Option<&mut Hooks<'_, B>>,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
         state.validate(self.config.hidden_size)?;
         state.validate_range(range.clone(), self.layers.len())?;
@@ -554,16 +471,14 @@ impl<B: Backend> Qwen3_5TextModel<B> {
             state.context.evaluated_context,
             state.hidden.dtype(),
         )?;
+        let mut pass = CompletePass {
+            tables,
+            ropes: &self.layer_rope,
+            token_mask: state.context.token_mask.as_ref(),
+            context: Some(&state.context),
+        };
         for index in range.clone() {
-            let policy = state.context.attention_for(Layer::decoder(index), true);
-            let inputs = tables.block(self.layer_rope[index], state.context.token_mask.as_ref());
-            state.hidden = self.layers[index].forward_inner(
-                state.hidden,
-                &inputs,
-                index,
-                hooks.as_deref_mut(),
-                Some(&policy),
-            )?;
+            state.hidden = self.layers[index].run(state.hidden, index, &mut pass, hooks)?;
         }
         state.next_layer = range.end;
         Ok(state)
@@ -571,7 +486,16 @@ impl<B: Backend> Qwen3_5TextModel<B> {
 
     /// Applies the backbone's final norm exactly once at an explicit boundary.
     /// This may terminate a prefix; resuming blocks requires an unnormalized state.
-    pub fn normalize(&self, mut state: HiddenState<B>) -> Result<HiddenState<B>> {
+    pub fn normalize(&self, state: HiddenState<B>) -> Result<HiddenState<B>> {
+        self.normalize_inner(state, &mut Hooks::new())
+    }
+
+    /// Checks a state at a block boundary and applies the final norm with its points.
+    fn normalize_inner(
+        &self,
+        mut state: HiddenState<B>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<HiddenState<B>> {
         state.validate(self.config.hidden_size)?;
         if state.normalized || state.next_layer > self.layers.len() {
             return Err(Error::configuration(
@@ -590,22 +514,19 @@ impl<B: Backend> Qwen3_5TextModel<B> {
             state.hidden.dtype(),
             self.embed_tokens.weight.val().dtype(),
         )?;
-        state.hidden = self.norm.forward(state.hidden);
+        state.hidden = normalize_final(&self.norm, state.hidden, hooks)?;
         state.normalized = true;
         Ok(state)
     }
 
-    /// Applies final normalization with a scoped final-norm capture or edit.
+    /// Applies final normalization in a scope of the norm's divisor and its result.
     pub fn normalize_with_hooks(
         &self,
         state: HiddenState<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.final_norm().info()], |hooks| {
-            let mut state = self.normalize(state)?;
-            state.hidden = hooks.apply(Stack::Decoder.final_norm(), state.hidden)?;
-            Ok(state)
-        })
+        let points = final_points(self.config.hidden_size).to_vec();
+        hooks.run(points, |hooks| self.normalize_inner(state, hooks))
     }
 
     /// Projects hidden states through the live embedding table without a second parameter.
@@ -669,86 +590,100 @@ impl<B: Backend> Qwen3_5TextModel<B> {
         input: &CausalLmInput<B>,
         retain_hidden_states: bool,
     ) -> Result<(Tensor<B, 3>, Vec<Tensor<B, 3>>)> {
-        self.forward_inner(input, retain_hidden_states, None)
+        self.forward_inner(input, retain_hidden_states, &mut Hooks::new())
     }
 
-    /// Lists supported activation points in execution order.
+    /// Lists every activation point in emission order, with the sizes the model fixes.
     ///
-    /// Attention input/output are the normalized input and projected output of
-    /// the configured sequence mixer, whether full attention or DeltaNet. MLP
-    /// pre-activation and activation refer to the gate branch before and after
-    /// SiLU, respectively, before multiplication by the content branch.
-    /// Full-attention layers additionally expose Q/K after rotary transforms,
-    /// native-head V, and head context before gating. Scores and patterns are
-    /// available only after explicitly configuring that attention module with
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`].
-    /// DeltaNet layers expose their recurrence, see
-    /// [`GatedDeltaNet::activation_points`]. Cached decoding is not hookable here.
+    /// Complete, staged, and cached passes emit the same points. `attention.input` and
+    /// `attention.output` surround the sequence mixer of a block, whether it is full
+    /// attention or DeltaNet, and the points of [`GroupedQueryAttention::activation_points`]
+    /// or [`GatedDeltaNet::activation_points`] lie between them. Queries and keys are
+    /// observed after their rotary transform, and keys and values with their native heads.
+    /// The MLP shows its gate branch before and after SiLU, the content that the gate
+    /// multiplies, and the product, which is the value of each neuron. Every norm shows the
+    /// divisor of each token.
+    ///
+    /// Attention scores and patterns are listed whatever kernel is configured. A pass whose
+    /// hooks read neither keeps its fused kernel.
     pub fn activation_points(&self) -> Vec<PointInfo> {
-        let mut points = vec![Stack::Decoder.embedding().info()];
+        let mut points = vec![self.embedding_point()];
         for (index, block) in self.layers.iter().enumerate() {
-            let layer = Layer::decoder(index);
-            points.extend([layer.residual_pre().info(), layer.attention_input().info()]);
-            if block.layer_type == Qwen3_5LayerType::FullAttention {
-                let attention = layer.self_attention();
-                points.extend([
-                    attention.query().info(),
-                    attention.key().info(),
-                    attention.value().info(),
-                ]);
-                if block.self_attn.as_ref().is_some_and(|module| {
-                    module.precision_mode == AttentionPrecisionMode::EagerFp32Softmax
-                }) {
-                    points.extend([attention.scores().info(), attention.pattern().info()]);
-                }
-                points.push(attention.head_context().info());
-            } else if let Some(mixer) = &block.linear_attn {
-                points.extend(mixer.activation_points(layer.recurrence()));
-            }
-            points.extend([
-                layer.attention_output().info(),
-                layer.mlp_input().info(),
-                layer.mlp_pre_activation().info(),
-                layer.mlp_activation().info(),
-                layer.mlp_output().info(),
-                layer.residual_post().info(),
-            ]);
+            points.extend(block.activation_points(index));
         }
-        points.push(Stack::Decoder.final_norm().info());
+        points.extend(final_points(self.config.hidden_size));
         points
+    }
+
+    /// Lists the computations that a consumer's own layer can replace or wrap.
+    ///
+    /// These are every block, its sequence mixer, and its feed-forward network, see
+    /// [`ExtendedModel`](crate::extension::ExtendedModel). A layer that takes the place of a
+    /// mixer keeps its own history; the decode state then holds nothing for that block that
+    /// anyone reads.
+    pub fn components(&self) -> Vec<Component> {
+        decoder_components(self.layers.len())
+    }
+
+    /// Returns the attention pattern of every full-attention block, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BackendCapability`] for a schedule of DeltaNet blocks only.
+    fn attention_patterns(&self) -> Result<Vec<Point<4>>> {
+        let blocks = self.layers.iter().enumerate();
+        let patterns = blocks
+            .filter(|(_, block)| block.layer_type == Qwen3_5LayerType::FullAttention)
+            .map(|(index, _)| Layer::decoder(index).self_attention().pattern())
+            .collect::<Vec<_>>();
+        if patterns.is_empty() {
+            return Err(without_attention("Qwen3.5"));
+        }
+        Ok(patterns)
     }
 
     /// Evaluates the backbone while capturing or replacing selected activations.
     ///
     /// Replacements participate in subsequent blocks and remain in the
     /// autodiff graph. Hooks are validated against [`Self::activation_points`]
-    /// before evaluating the model. This stateless method does not read or
-    /// update decode caches.
+    /// before evaluating the model. With a token mask, padded entries of every
+    /// point that an action reads are zero and stay zero. This stateless method
+    /// does not read or update decode caches.
     pub fn forward_with_hooks(
         &self,
         input: &CausalLmInput<B>,
         retain_hidden_states: bool,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<(Tensor<B, 3>, Vec<Tensor<B, 3>>)> {
-        hooks.run(self.activation_points(), |hooks| {
-            self.forward_inner(input, retain_hidden_states, Some(hooks))
+        let validity = self.padding_validity(input, hooks)?;
+        hooks.run_with_validity(self.activation_points(), validity, |hooks| {
+            self.forward_inner(input, retain_hidden_states, hooks)
         })
     }
 
-    /// Shared stateless execution, retaining the original path without hooks.
+    /// Declares the padding of the points that an action reads in a pass over `input`.
+    fn padding_validity(
+        &self,
+        input: &CausalLmInput<B>,
+        hooks: &Hooks<'_, B>,
+    ) -> Result<Vec<PointValidity<B>>> {
+        let device = self.embed_tokens.weight.lazy_device();
+        let mask = input.token_mask.as_ref();
+        padding_validity(|| self.activation_points(), mask, &device, hooks)
+    }
+
+    /// Evaluates a complete pass; without actions and added layers, no point is emitted.
     fn forward_inner(
         &self,
         input: &CausalLmInput<B>,
         retain_hidden_states: bool,
-        mut hooks: Option<&mut Hooks<'_, B>>,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<(Tensor<B, 3>, Vec<Tensor<B, 3>>)> {
         let validated = self.validate_public_input(input)?;
         let positions = validated.require_positions(INPUT_NAMES.position_ids)?;
         let evaluated_context = validated.evaluated_context;
-        let mut hidden = self.embed_tokens.forward(input.token_ids.clone());
-        if let Some(hooks) = hooks.as_deref_mut() {
-            hidden = hooks.apply(Stack::Decoder.embedding(), hidden)?;
-        }
+        let hidden = self.embed_tokens.forward(input.token_ids.clone());
+        let mut hidden = hooks.apply(Stack::Decoder.embedding(), hidden)?;
         let mut hidden_states = Vec::with_capacity(if retain_hidden_states {
             self.layers.len() + 2
         } else {
@@ -772,17 +707,19 @@ impl<B: Backend> Qwen3_5TextModel<B> {
             evaluated_context,
             hidden.dtype(),
         )?;
+        let mut pass = CompletePass {
+            tables,
+            ropes: &self.layer_rope,
+            token_mask: input.token_mask.as_ref(),
+            context: None,
+        };
         for (index, layer) in self.layers.iter().enumerate() {
-            let inputs = tables.block(self.layer_rope[index], input.token_mask.as_ref());
-            hidden = layer.forward_inner(hidden, &inputs, index, hooks.as_deref_mut(), None)?;
+            hidden = layer.run(hidden, index, &mut pass, hooks)?;
             if retain_hidden_states {
                 hidden_states.push(hidden.clone());
             }
         }
-        hidden = self.norm.forward(hidden);
-        if let Some(hooks) = hooks {
-            hidden = hooks.apply(Stack::Decoder.final_norm(), hidden)?;
-        }
+        hidden = normalize_final(&self.norm, hidden, hooks)?;
         if retain_hidden_states {
             hidden_states.push(hidden.clone());
         }
@@ -829,49 +766,61 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
     }
 
     /// Evaluates stateless Qwen inference with selective vocabulary projection.
+    ///
+    /// With `options.attentions` the output holds the probabilities
+    /// `[batch, head, token, token]` of every full-attention block, in order. DeltaNet blocks
+    /// have none, and a model without a full-attention block reports
+    /// [`Error::BackendCapability`].
     pub fn forward(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
         if options.attentions {
-            return Err(Error::BackendCapability(
-                "Qwen attention probability capture requires the reference attention path".into(),
-            ));
+            let patterns = self.model.attention_patterns()?;
+            return with_attention_patterns(patterns, options, |options, hooks| {
+                self.forward_with_hooks(input, options, hooks)
+            });
         }
         let (hidden, hidden_states) = self.model.forward(&input, options.hidden_states)?;
         self.finish_forward(input, options, hidden, hidden_states)
     }
 
-    /// Lists the stateless backbone activations available for experimentation.
-    ///
-    /// See [`Qwen3_5TextModel::activation_points`] for the meaning of the hybrid
-    /// attention and gated MLP boundaries.
+    /// Lists the activations of the backbone, see [`Qwen3_5TextModel::activation_points`].
     pub fn activation_points(&self) -> Vec<PointInfo> {
         self.model.activation_points()
     }
 
+    /// Lists the replaceable computations of the backbone, see [`Qwen3_5TextModel::components`].
+    pub fn components(&self) -> Vec<Component> {
+        self.model.components()
+    }
+
     /// Captures or transforms selected tensors during a stateless forward pass.
     ///
-    /// Hook replacements affect the returned logits and hidden states. The
-    /// optional MTP graph and cached decoding are separate execution paths and
-    /// do not invoke these hooks. Unknown points fail before model evaluation.
+    /// Hook replacements affect the returned logits and hidden states. With a token
+    /// mask, padded entries of every point that an action reads are zero and stay zero.
+    /// Unknown points fail before model evaluation. Cached passes take hooks through
+    /// [`HookedCausalLanguageModel`](crate::architecture::HookedCausalLanguageModel); the
+    /// optional MTP graph never runs them.
+    ///
+    /// # Errors
+    ///
+    /// Returns hook registration errors before computation, input errors, callback errors,
+    /// and [`Error::BackendCapability`] for `options.attentions`: capture the
+    /// `attention.pattern` points instead.
     pub fn forward_with_hooks(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<CausalLmOutput<B>> {
-        hooks.run(self.activation_points(), |hooks| {
-            if options.attentions {
-                return Err(Error::BackendCapability(
-                    "Qwen attention probability capture requires the reference attention path"
-                        .into(),
-                ));
-            }
+        let validity = self.model.padding_validity(&input, hooks)?;
+        hooks.run_with_validity(self.activation_points(), validity, |hooks| {
+            reject_nested_attentions(options)?;
             let (hidden, hidden_states) =
                 self.model
-                    .forward_inner(&input, options.hidden_states, Some(hooks))?;
+                    .forward_inner(&input, options.hidden_states, hooks)?;
             self.finish_forward(input, options, hidden, hidden_states)
         })
     }
@@ -906,6 +855,7 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
     /// `next_token_ids[b,t]` is paired with the target final hidden state at the
     /// preceding autoregressive position: `x_(t+1)` combines with `h_t` to
     /// predict `x_(t+2)`. Incremental callers must preserve this one-token shift.
+    /// Hooks and added layers do not run here.
     pub fn forward_mtp(
         &self,
         next_token_ids: Tensor<B, 2, Int>,
@@ -985,93 +935,20 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
     }
 }
 
-/// Rotary tables and the padding plane of one stateless call.
-///
-/// Every full-attention block of a call shares the positions, the evaluated
-/// context, and the token mask, so their position-dependent tensors are built
-/// once: one rotary table per distinct block [`RopeConfig`] (recipes may edit
-/// head widths per block; released checkpoints use one), already converted to
-/// the activation dtype, and one `[batch, 1, sequence, sequence]` padding
-/// exclusion plane that each block expands to its head count without a copy.
-/// The values equal what each block computed for itself before.
-///
-/// Gated DeltaNet blocks read only the token mask, so a call (or staged
-/// range) without a full-attention block builds neither rotary tables nor
-/// the `O(batch * sequence^2)` plane.
-struct PositionTables<B: Backend> {
-    /// Rotary tables `[batch, 1, sequence, rotary]` per distinct configuration.
-    rotary: Vec<(RopeConfig, RotaryAngles<B>)>,
-    /// Padding exclusion plane (`true` = excluded); `None` without a mask or
-    /// without a full-attention block to read it.
-    padding: Option<Tensor<B, 4, Bool>>,
-}
-
-impl<B: Backend> PositionTables<B> {
-    /// Builds the tables for the full-attention configurations in `ropes`.
-    fn new(
-        ropes: impl IntoIterator<Item = RopeConfig>,
-        positions: &Tensor<B, 2, Int>,
-        token_mask: Option<&TokenMask<B>>,
-        evaluated_context: usize,
-        dtype: DType,
-    ) -> Result<Self> {
-        let mut rotary: Vec<(RopeConfig, RotaryAngles<B>)> = Vec::new();
-        for rope in ropes {
-            if rotary.iter().any(|(known, _)| *known == rope) {
-                continue;
-            }
-            let frequencies = RotaryFrequencies::new(rope, evaluated_context)?;
-            let angles = rotary_angles_from_frequencies(&frequencies, positions.clone())?;
-            rotary.push((rope, angles.to_dtype(dtype)));
-        }
-        // `rotary` is non-empty exactly when a full-attention block will run,
-        // and only those blocks read the padding plane.
-        let padding = if rotary.is_empty() {
-            None
-        } else {
-            let [batch, sequence] = positions.dims();
-            padding_attention_mask(token_mask, token_mask, batch, 1, sequence, sequence)?
-        };
-        Ok(Self { rotary, padding })
-    }
-
-    /// Returns the inputs of a block whose rotary configuration is `rope`.
-    fn block<'a>(
-        &'a self,
-        rope: RopeConfig,
-        token_mask: Option<&'a TokenMask<B>>,
-    ) -> BlockInputs<'a, B> {
-        BlockInputs {
-            token_mask,
-            rotary: self
-                .rotary
-                .iter()
-                .find(|(known, _)| *known == rope)
-                .map(|(_, angles)| angles),
-            padding: self.padding.as_ref(),
-        }
-    }
-}
-
-/// Position-dependent inputs of one block, borrowed from [`PositionTables`].
-struct BlockInputs<'a, B: Backend> {
-    /// Semantic token validity `[batch, sequence]` (`true` = token).
-    token_mask: Option<&'a TokenMask<B>>,
-    /// Rotary tables of the block's configuration (full attention only).
-    rotary: Option<&'a RotaryAngles<B>>,
-    /// Padding exclusion plane `[batch, 1, sequence, sequence]`.
-    padding: Option<&'a Tensor<B, 4, Bool>>,
-}
-
 impl<B: Backend> HookedModel<B> for Qwen3_5ForCausalLm<B> {
     /// Complete causal-LM input.
     type Input = CausalLmInput<B>;
     /// Logits and requested diagnostics.
     type Output = CausalLmOutput<B>;
 
-    /// Lists the stateless backbone's activation points in emission order.
+    /// Lists the backbone's activation points in emission order.
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         Ok(Qwen3_5ForCausalLm::activation_points(self))
+    }
+
+    /// Lists every block, its sequence mixer, and its feed-forward network.
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(Qwen3_5ForCausalLm::components(self))
     }
 
     /// Runs the stateless forward with hooks; see [`Qwen3_5ForCausalLm::forward_with_hooks`].

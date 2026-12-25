@@ -6,7 +6,14 @@ use burn::{
 };
 
 use super::*;
-use crate::architecture::TokenMask;
+use crate::{
+    architecture::TokenMask,
+    experiment::AttentionPolicy,
+    models::shared::test_support::{
+        assert_edit_failures_propagate, assert_policies_follow_their_block,
+        assert_staged_edit_failures_propagate,
+    },
+};
 
 /// CPU Flex backend for reproducible execution-boundary comparisons.
 type B = Flex<f32, i32>;
@@ -244,6 +251,22 @@ fn full_attention_policy_allows_future_token_influence_only_when_requested() {
     assert_ne!(run(3, true), run(4, true));
 }
 
+/// A staged run that starts behind some blocks still gives each block its own policy.
+#[test]
+fn staged_policies_follow_their_block() {
+    let device = Default::default();
+    let config = Qwen3_5TextConfig {
+        num_hidden_layers: 3,
+        layer_types: vec![Qwen3_5LayerType::FullAttention; 3],
+        ..config()
+    };
+    let model = Qwen3_5ForCausalLm::<B>::init(config, &device).unwrap();
+    let mut input = input(3);
+    let valid = Tensor::<B, 2, Bool>::from_bool([[false, true, true]].into(), &device);
+    input.token_mask = Some(TokenMask::new(valid));
+    assert_policies_follow_their_block(&model, &input);
+}
+
 /// A broadcast custom mask excluding every key produces an exactly zero attention output.
 #[test]
 fn custom_connectivity_broadcasts_and_fully_excluded_attention_rows_are_zero() {
@@ -352,92 +375,16 @@ fn independent_vocabulary_head_uses_a_new_gradient_leaf() {
     assert!(model.embed_tokens.weight.grad(&gradients).is_none());
 }
 
-/// Message carried by the deliberately failing hook callbacks below.
-const HOOK_FAILURE: &str = "deliberate hook failure";
-
-/// Registers one edit at `point` whose callback fails with [`HOOK_FAILURE`].
-fn failing_hooks(point: &PointInfo) -> Hooks<'static, B> {
-    /// Builds the callback error returned at every point.
-    fn failure() -> Error {
-        Error::configuration("test.hook", HOOK_FAILURE)
-    }
-    let mut hooks = Hooks::new();
-    match point.rank() {
-        3 => hooks.try_edit(
-            crate::intervention::Point::<3>::custom(
-                point.name.clone(),
-                point.axes.clone().try_into().unwrap(),
-            ),
-            |_| Err(failure()),
-        ),
-        4 => hooks.try_edit(
-            crate::intervention::Point::<4>::custom(
-                point.name.clone(),
-                point.axes.clone().try_into().unwrap(),
-            ),
-            |_| Err(failure()),
-        ),
-        rank => panic!("{}: unexpected rank {rank}", point.name),
-    }
-    hooks
-}
-
-/// Asserts that a hooked call failed with the deliberate callback error.
-fn assert_hook_failure<T: core::fmt::Debug>(result: Result<T>, point: &PointInfo) {
-    let error = result.expect_err(&point.name);
-    assert!(
-        error.to_string().contains(HOOK_FAILURE),
-        "{}: {error}",
-        point.name
-    );
-}
-
-/// A failing callback at any catalog point aborts the fused and staged passes with its error.
-///
-/// Every DeltaNet, attention (with eager scores and pattern), MLP, residual,
-/// embedding, and final-norm point is emitted on both paths, and the user's
-/// error is returned rather than swallowed or replaced.
+/// A failing edit at any point of the catalog aborts complete and staged passes at that point.
 #[test]
 fn a_failing_edit_at_any_point_aborts_with_its_error() {
-    let device = Default::default();
-    let mut model = Qwen3_5ForCausalLm::<B>::init(config(), &device).unwrap();
-    model.model.layers[1]
-        .self_attn
-        .as_mut()
-        .unwrap()
-        .precision_mode = crate::attention::AttentionPrecisionMode::EagerFp32Softmax;
+    let model = Qwen3_5ForCausalLm::<B>::init(config(), &Default::default()).unwrap();
     let points = model.activation_points();
-    assert!(
-        points
-            .iter()
-            .any(|point| point.name == "decoder.layers.1.attention.pattern")
-    );
-    for point in &points {
-        let mut hooks = failing_hooks(point);
-        assert_hook_failure(
-            model
-                .forward_with_hooks(input(3), &ForwardOptions::default(), &mut hooks)
-                .map(|_| ()),
-            point,
-        );
-    }
-    let backbone = &model.model;
-    for point in &points {
-        let mut hooks = failing_hooks(point);
-        let staged = if *point == Stack::Decoder.embedding().info() {
-            backbone.embed_with_hooks(&input(3), &mut hooks).map(|_| ())
-        } else if *point == Stack::Decoder.final_norm().info() {
-            let state = backbone.embed(&input(3)).unwrap();
-            let state = backbone.run_layers(state, 0..2).unwrap();
-            backbone.normalize_with_hooks(state, &mut hooks).map(|_| ())
-        } else {
-            let state = backbone.embed(&input(3)).unwrap();
-            backbone
-                .run_layers_with_hooks(state, 0..2, &mut hooks)
-                .map(|_| ())
-        };
-        assert_hook_failure(staged, point);
-    }
+    assert_edit_failures_propagate(&points, |hooks| {
+        model.forward_with_hooks(input(3), &ForwardOptions::default(), hooks)
+    });
+    assert_staged_edit_failures_propagate(&model, &input(3), &points);
+    assert_staged_edit_failures_propagate(&model.model, &input(3), &points);
 }
 
 /// The hooked headless backbone equals the plain backbone and the generic staging trait.
@@ -600,26 +547,63 @@ fn tied_vocabulary_projection_rejects_malformed_hidden_states() {
     }
 }
 
-/// Attention-probability capture is unavailable on both stateless forward paths.
+/// The attentions of a hybrid are the patterns of its full-attention blocks, in order.
+///
+/// A hooked pass refuses the option, whose captures would collide with the caller's, and a
+/// model of DeltaNet blocks says that it has none.
 #[test]
-fn attention_probability_capture_is_rejected() {
-    let model = Qwen3_5ForCausalLm::<B>::init(config(), &Default::default()).unwrap();
-    let options = ForwardOptions {
+fn attention_probabilities_are_those_of_the_full_attention_blocks() {
+    let (device, options) = (Default::default(), ForwardOptions::default());
+    let asking = ForwardOptions {
         attentions: true,
-        ..Default::default()
+        ..options.clone()
     };
-    for error in [
-        model.forward(input(3), &options).unwrap_err(),
-        model
-            .forward_with_hooks(input(3), &options, &mut Hooks::new())
-            .unwrap_err(),
-    ] {
-        assert!(matches!(error, Error::BackendCapability(_)));
-        assert!(
-            error.to_string().contains("reference attention path"),
-            "{error}"
-        );
+    let hybrid = Qwen3_5TextConfig {
+        num_hidden_layers: 4,
+        layer_types: [config().layer_types, config().layer_types].concat(),
+        ..config()
+    };
+    let model = Qwen3_5ForCausalLm::<B>::init(hybrid, &device).unwrap();
+    let plain = model.forward(input(3), &options).unwrap().logits;
+    let output = model.forward(input(3), &asking).unwrap();
+    output
+        .logits
+        .into_data()
+        .assert_approx_eq::<f32>(&plain.into_data(), Tolerance::absolute(1e-5));
+    let mut hooks = Hooks::new();
+    let patterns = [1, 3].map(|index| Layer::decoder(index).self_attention().pattern());
+    let patterns = patterns.map(|pattern| hooks.capture(pattern));
+    model
+        .forward_with_hooks(input(3), &options, &mut hooks)
+        .unwrap();
+    assert_eq!(output.attentions.len(), 2);
+    for (attention, pattern) in output.attentions.into_iter().zip(&patterns) {
+        assert_eq!(attention.dims(), [1, 2, 3, 3]);
+        let sums = attention.clone().sum_dim(3).into_data();
+        let ones = Tensor::<B, 4>::ones([1, 2, 3, 1], &device).into_data();
+        sums.assert_approx_eq::<f32>(&ones, Tolerance::absolute(1e-6));
+        let pattern = hooks.get(pattern).unwrap();
+        assert_eq!(attention.into_data(), pattern.into_data());
     }
+
+    let refused = |model: &Qwen3_5ForCausalLm<B>, hooked: bool| {
+        let error = if hooked {
+            model.forward_with_hooks(input(3), &asking, &mut Hooks::new())
+        } else {
+            model.forward(input(3), &asking)
+        };
+        let Err(Error::BackendCapability(reason)) = error else {
+            panic!("expected a capability error");
+        };
+        reason
+    };
+    assert!(refused(&model, true).contains("attention.pattern"));
+    let recurrent = Qwen3_5TextConfig {
+        layer_types: vec![Qwen3_5LayerType::LinearAttention; 2],
+        ..config()
+    };
+    let recurrent = Qwen3_5ForCausalLm::<B>::init(recurrent, &device).unwrap();
+    assert!(refused(&recurrent, false).contains("no attention layer"));
 }
 
 /// An ungated full-attention block projects only queries and still runs.

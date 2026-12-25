@@ -80,7 +80,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Error, Result,
     architecture::TokenMask,
-    intervention::{Hooks, PointInfo, RecurrenceHooks, RecurrencePoints, show_recurrence},
+    intervention::{Axis, Hooks, PointInfo, RecurrenceHooks, RecurrencePoints, show_recurrence},
     layout,
     normalization::RmsNormConfig,
     operations,
@@ -658,17 +658,22 @@ impl<B: Backend> GatedDeltaNet<B> {
     /// [`value`](RecurrencePoints::value), [`decay`](RecurrencePoints::decay),
     /// [`write_strength`](RecurrencePoints::write_strength),
     /// [`head_output`](RecurrencePoints::head_output), and
-    /// [`output_gate`](RecurrencePoints::output_gate).
+    /// [`output_gate`](RecurrencePoints::output_gate). Each states its heads and, except
+    /// for the decay and the strength of a write, its channels.
     #[must_use]
     pub fn activation_points(&self, points: RecurrencePoints) -> Vec<PointInfo> {
+        let sized = |point: PointInfo, channels| {
+            let point = point.with_size(Axis::Head, self.value_heads);
+            point.with_size(Axis::Channel, channels)
+        };
         vec![
-            points.query().info(),
-            points.key().info(),
-            points.value().info(),
-            points.decay().info(),
-            points.write_strength().info(),
-            points.head_output().info(),
-            points.output_gate().info(),
+            sized(points.query().info(), self.key_head_dim),
+            sized(points.key().info(), self.key_head_dim),
+            sized(points.value().info(), self.value_head_dim),
+            sized(points.decay().info(), 1),
+            sized(points.write_strength().info(), 1),
+            sized(points.head_output().info(), self.value_head_dim),
+            sized(points.output_gate().info(), self.value_head_dim),
         ]
     }
 

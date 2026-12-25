@@ -917,6 +917,8 @@ fn padding_of_captures_is_zero_only_where_the_guide_says_so() {
                 | AutoCausalConfig::Gemma
                 | AutoCausalConfig::Qwen3Moe
                 | AutoCausalConfig::GptOss
+                | AutoCausalConfig::NemotronH
+                | AutoCausalConfig::Qwen3_5
         );
         let unmasked = unmasked_points(&model, input());
         let name = family.model_type();

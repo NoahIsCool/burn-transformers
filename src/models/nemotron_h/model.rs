@@ -17,14 +17,17 @@
 //!
 //! # Submodules
 //!
+//! - `block`: the residual block with its activation points, evaluated alike in
+//!   complete, staged, and cached passes;
 //! - `decode`: batched stateful prefill/decode, one model pass per call over
 //!   a right-padded compact batch (`batch` realizes, and `plan` plans and
 //!   verifies, its index maps);
 //! - `mtp` and `speculative`: the shifted MTP stage and lossless speculation
 //!   that verifies a whole draft in one target pass (`cycle` verifies their
 //!   extent and alignment checks);
-//! - `hooks`: activation points, [`HookedModel`](crate::architecture::HookedModel),
-//!   and [`StagedModel`](crate::architecture::StagedModel) for experiments;
+//! - `hooks`: complete and staged passes with hooks, through
+//!   [`HookedModel`](crate::architecture::HookedModel) and
+//!   [`StagedModel`](crate::architecture::StagedModel);
 //! - `mamba2`: the family's names for the shared [`crate::mamba2`] mixer.
 
 use burn::{
@@ -37,15 +40,15 @@ use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
     architecture::{Activation, ModelWeights, RouterDiagnostics, TokenMask},
     attention::{GroupedQueryAttention, GroupedQueryAttentionConfig, padding_attention_mask},
-    experiment::AttentionPolicy,
     feed_forward::{DenseFeedForward, DenseFeedForwardConfig},
-    intervention::{Hooks, Layer, Point, PointInfo, Stack},
+    intervention::{Hooks, Layer, PointInfo, Stack},
+    layout::reshape,
     moe::{
         ExpertSelection, GroupLimitedSelection, GroupScore, PrunedExpertScore,
         RenormalizationDenominator, RoutedExpertPrecision, RouterConfig, RouterProjectionPrecision,
         RouterScoring, RoutingPolicy, ScoringOrder, deterministic_top_k, dispatch_routed_experts,
         experts::DenseExperts,
-        hooks::{MoeHooks, branches, route, sparse_points},
+        hooks::{MoeHooks, branches, route, sized_sparse_points},
         router_logits,
     },
     normalization::{RmsNorm, RmsNormConfig, RmsNormRootMode},
@@ -58,11 +61,12 @@ use crate::{
 
 use super::{NemotronHBlockType, NemotronHConfig};
 use crate::models::shared::{
-    ImplicitPositions, InputContract, InputNames, select_hidden, validate_input,
-    validate_token_values,
+    ImplicitPositions, InputContract, InputNames, hooked::normalize_final,
+    patterns::with_attention_patterns, select_hidden, validate_input, validate_token_values,
 };
 
 mod batch;
+mod block;
 mod cycle;
 mod decode;
 mod hooks;
@@ -72,6 +76,8 @@ mod plan;
 mod speculative;
 mod weights;
 
+use batch::CompactBatch;
+use block::{BlockMixer, CompletePass, RouterLog};
 pub use decode::NemotronHDecodeState;
 use mamba2::{
     NemotronMamba2, NemotronMamba2Config, NemotronMamba2Mode, TimeStepClamp, TimeStepLimits,
@@ -396,10 +402,22 @@ impl<B: Backend> NemotronHMoe<B> {
     ///
     /// They are the router's scores, the experts that it chooses, their weights,
     /// neurons, and weighted outputs, then the routed and the shared branch (see
-    /// [`Layer::router_logits`]).
+    /// [`Layer::router_logits`]). Every entry states the extents that the module fixes.
+    /// The outputs of experts have the width of the latent space, if there is one.
     #[must_use]
     pub fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
-        sparse_points(layer, true)
+        let hidden = self.hidden_size;
+        // `latent * hidden` numbers project the latent space back to the residual stream.
+        let latent = self.fc2_latent_proj.as_ref().and_then(|projection| {
+            let numbers = projection.weight.lazy_shape().num_elements();
+            numbers.checked_div(hidden)
+        });
+        let (experts, slots) = (DenseExperts(&self.routed), self.experts_per_token);
+        let width = latent.unwrap_or(hidden);
+        let mut points = sized_sparse_points(layer, false, &experts, slots, width);
+        points.push(layer.routed_output().with_channels(hidden));
+        points.push(layer.shared_output().with_channels(hidden));
+        points
     }
 
     /// Evaluates the block like [`Self::forward`] while emitting the points of `layer`.
@@ -446,15 +464,14 @@ impl<B: Backend> NemotronHMoe<B> {
         let rows = self
             .has_row_weights()
             .then(|| RowMap::flattened([batch, sequence], &input.device()));
-        let output = self.evaluate(input.reshape([tokens, hidden]), rows.as_ref(), hooks)?;
+        let output = self.forward_tokens(input.reshape([tokens, hidden]), rows.as_ref(), hooks)?;
         let k = self.experts_per_token;
+        let experts = self.routed.len();
         Ok(NemotronHMoeOutput {
-            hidden_state: output.hidden_state.reshape([batch, sequence, hidden]),
-            router_logits: output
-                .router_logits
-                .reshape([batch, sequence, self.routed.len()]),
-            selected_experts: output.selected_experts.reshape([batch, sequence, k]),
-            selected_weights: output.selected_weights.reshape([batch, sequence, k]),
+            hidden_state: reshape(output.hidden_state, [batch, sequence, hidden]),
+            router_logits: reshape(output.router_logits, [batch, sequence, experts]),
+            selected_experts: reshape(output.selected_experts, [batch, sequence, k]),
+            selected_weights: reshape(output.selected_weights, [batch, sequence, k]),
             expert_token_counts: output.expert_token_counts,
             evaluated_experts: output.evaluated_experts,
         })
@@ -469,21 +486,38 @@ impl<B: Backend> NemotronHMoe<B> {
             || self.fc2_latent_proj.has_row_weights()
     }
 
-    /// Routes flattened `[tokens, hidden]` states; the core of [`Self::forward`].
+    /// Evaluates the tokens of a cached pass and emits the points of `layer`.
     ///
-    /// Stateful execution uses this directly on packed valid tokens so padded
-    /// batch slots never reach the router or an expert. `rows` names the batch
-    /// row of every token; it is needed only if [`Self::has_row_weights`].
-    pub(crate) fn forward_tokens(
+    /// `input` is the compact `[B, N, hidden]` block of `batch`. Its padding reaches neither
+    /// the router nor an expert, reads zero at every point, and gets a zero output. Returns
+    /// the output of the block, and the output of its packed tokens with the routing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::forward`] and of [`Hooks::apply`], and a shape error
+    /// for a block of another shape than that of `batch`.
+    fn forward_packed(
         &self,
-        flat: Tensor<B, 2>,
-        rows: Option<&RowMap<B>>,
-    ) -> Result<NemotronHFlatMoeOutput<B>> {
-        self.evaluate(flat, rows, None)
+        input: Tensor<B, 3>,
+        batch: &CompactBatch<B>,
+        layer: Layer,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<(Tensor<B, 3>, NemotronHFlatMoeOutput<B>)> {
+        let rows = self
+            .has_row_weights()
+            .then(|| RowMap::packed(batch.counts(), &input.device()));
+        let mut hooks = MoeHooks::packed(hooks, layer, batch);
+        let output = self.forward_tokens(batch.pack(input)?, rows.as_ref(), Some(&mut hooks))?;
+        Ok((batch.unpack(output.hidden_state.clone())?, output))
     }
 
     /// Routes `[tokens, hidden]` states and adds the routed and the shared branch.
-    fn evaluate(
+    ///
+    /// Every row of `flat` counts as a token. This is the core of [`Self::forward`], which
+    /// flattens a batch, and of [`Self::forward_packed`], which leaves its padding out.
+    /// `rows` names the batch row of every token; it is needed only if
+    /// [`Self::has_row_weights`].
+    fn forward_tokens(
         &self,
         flat: Tensor<B, 2>,
         rows: Option<&RowMap<B>>,
@@ -575,67 +609,7 @@ pub struct NemotronHBlock<B: Backend> {
     pub block_type: NemotronHBlockType,
 }
 
-/// Borrowed view of a block's single mixer, checked against its declared type.
-///
-/// [`NemotronHBlock`] stores its mixer in four optional fields so that
-/// checkpoint record paths (`layers.{i}.mamba`, `.attention`, `.mlp`, `.moe`)
-/// stay stable. Every execution path matches on this view instead, so the
-/// topology is validated in exactly one place.
-#[derive(Debug, Clone, Copy)]
-pub(super) enum BlockMixer<'a, B: Backend> {
-    /// Mamba-2 selective state-space mixer.
-    Mamba2(
-        /// The block's `mamba` field, mixing `[batch, sequence, hidden]` through
-        /// its convolution and selective scan.
-        &'a NemotronMamba2<B>,
-    ),
-    /// Causal grouped-query attention.
-    Attention(
-        /// The block's `attention` field; its native key/value heads are what
-        /// the attention cache stores.
-        &'a GroupedQueryAttention<B>,
-    ),
-    /// Dense two-projection MLP.
-    Mlp(
-        /// The block's `mlp` field, the ungated `down(phi(up(x)))` map.
-        &'a NemotronHDense<B>,
-    ),
-    /// Sparse routed-plus-shared MoE.
-    Moe(
-        /// The block's `moe` field: router, routed experts, and shared expert.
-        &'a NemotronHMoe<B>,
-    ),
-}
-
 impl<B: Backend> NemotronHBlock<B> {
-    /// Returns the block's mixer after checking that exactly the declared one is present.
-    ///
-    /// # Errors
-    ///
-    /// Returns a checkpoint error when the optional fields disagree with
-    /// `block_type` (for example after manual module surgery).
-    pub(super) fn mixer(&self) -> Result<BlockMixer<'_, B>> {
-        match (
-            self.block_type,
-            &self.mamba,
-            &self.attention,
-            &self.mlp,
-            &self.moe,
-        ) {
-            (NemotronHBlockType::LinearAttention, Some(mamba), None, None, None) => {
-                Ok(BlockMixer::Mamba2(mamba))
-            }
-            (NemotronHBlockType::FullAttention, None, Some(attention), None, None) => {
-                Ok(BlockMixer::Attention(attention))
-            }
-            (NemotronHBlockType::Mlp, None, None, Some(mlp), None) => Ok(BlockMixer::Mlp(mlp)),
-            (NemotronHBlockType::Moe, None, None, None, Some(moe)) => Ok(BlockMixer::Moe(moe)),
-            _ => Err(Error::Checkpoint(
-                "Nemotron-H block contains an invalid mixer topology".into(),
-            )),
-        }
-    }
-
     /// Initializes exactly one mixer selected by the authoritative schedule.
     fn init(
         config: &NemotronHConfig,
@@ -682,130 +656,6 @@ impl<B: Backend> NemotronHBlock<B> {
             moe,
             block_type,
         })
-    }
-
-    /// Evaluates one stateless residual block and its optional router output.
-    ///
-    /// With `hooks`, the block emits its activation points (see
-    /// [`NemotronHForCausalLm::activation_points`]) exactly where they occur
-    /// in the graph, and an edit replaces the activation for every later
-    /// operation. `context.policy` changes attention connectivity for staged
-    /// experiments; the plain forward pass uses causal attention.
-    fn forward(
-        &self,
-        hidden: Tensor<B, 3>,
-        context: &BlockContext<'_, B>,
-        mut hooks: Option<&mut Hooks<'_, B>>,
-    ) -> Result<(Tensor<B, 3>, Option<NemotronHMoeOutput<B>>)> {
-        let layer = Layer::decoder(context.index);
-        let hidden = emit(hooks.as_deref_mut(), layer.residual_pre(), hidden)?;
-        let residual = hidden.clone();
-        let normalized = self.norm.forward(hidden);
-        let (mixed, routed) = match self.mixer()? {
-            BlockMixer::Mamba2(mamba) => {
-                let normalized = emit(hooks.as_deref_mut(), layer.mixer_input(), normalized)?;
-                let (mask, mode) = (context.token_mask, NemotronMamba2Mode::ChunkedPrefill);
-                let mixed = match hooks.as_deref_mut() {
-                    Some(hooks) => mamba.forward_with_hooks(
-                        normalized,
-                        mask,
-                        mode,
-                        layer.recurrence(),
-                        hooks,
-                    )?,
-                    None => mamba.forward(normalized, mask, mode)?,
-                };
-                (
-                    emit(hooks.as_deref_mut(), layer.mixer_output(), mixed)?,
-                    None,
-                )
-            }
-            BlockMixer::Attention(attention) => {
-                let normalized = emit(hooks.as_deref_mut(), layer.mixer_input(), normalized)?;
-                let projection = attention.project_self(normalized)?;
-                let [batch, _, sequence, _] = projection.query.dims();
-                let device = projection.query.device();
-                let mut mask = stateless_attention_mask(
-                    context.token_mask,
-                    batch,
-                    attention.query_heads,
-                    sequence,
-                    context.attention_window,
-                    &device,
-                )?;
-                let (mut bias, mut causal) = (None, true);
-                if let Some(policy) = context.policy {
-                    let shape = [batch, attention.query_heads, sequence, sequence];
-                    mask = policy.exclusion_mask(mask, shape, &device)?;
-                    bias = policy.expanded_bias(shape, &device)?;
-                    causal = policy.causal;
-                }
-                let mixed = match hooks.as_deref_mut() {
-                    Some(hooks) => attention.attend_with_hooks(
-                        projection,
-                        mask,
-                        bias,
-                        causal,
-                        layer.self_attention(),
-                        hooks,
-                    )?,
-                    None => attention.attend(projection, mask, bias, causal)?,
-                };
-                (
-                    emit(hooks.as_deref_mut(), layer.mixer_output(), mixed)?,
-                    None,
-                )
-            }
-            BlockMixer::Mlp(mlp) => {
-                let normalized = emit(hooks.as_deref_mut(), layer.mlp_input(), normalized)?;
-                let mixed = match hooks.as_deref_mut() {
-                    Some(hooks) => mlp.forward_with_hooks(normalized, layer, hooks)?,
-                    None => mlp.forward(normalized)?,
-                };
-                (emit(hooks.as_deref_mut(), layer.mlp_output(), mixed)?, None)
-            }
-            BlockMixer::Moe(moe) => {
-                let normalized = emit(hooks.as_deref_mut(), layer.mlp_input(), normalized)?;
-                let output = match hooks.as_deref_mut() {
-                    Some(hooks) => {
-                        moe.forward_with_hooks(normalized, context.token_mask, layer, hooks)?
-                    }
-                    None => moe.forward(normalized)?,
-                };
-                let mixed = emit(
-                    hooks.as_deref_mut(),
-                    layer.mlp_output(),
-                    output.hidden_state.clone(),
-                )?;
-                (mixed, Some(output))
-            }
-        };
-        let hidden = emit(hooks, layer.residual_post(), residual + mixed)?;
-        Ok((hidden, routed))
-    }
-}
-
-/// Per-block inputs of one stateless pass.
-pub(super) struct BlockContext<'a, B: Backend> {
-    /// Zero-based block index, which addresses the block's activation points.
-    pub(super) index: usize,
-    /// Optional `[batch, sequence]` token validity (`true == valid`).
-    pub(super) token_mask: Option<&'a TokenMask<B>>,
-    /// Optional experiment-only causal attention window ([`NemotronHConfig::attention_window`]).
-    pub(super) attention_window: Option<usize>,
-    /// Attention connectivity override for staged experiments.
-    pub(super) policy: Option<&'a AttentionPolicy<B>>,
-}
-
-/// Emits `tensor` at `point` when hooks are active; otherwise returns it unchanged.
-pub(super) fn emit<B: Backend, const D: usize>(
-    hooks: Option<&mut Hooks<'_, B>>,
-    point: Point<D>,
-    tensor: Tensor<B, D>,
-) -> Result<Tensor<B, D>> {
-    match hooks {
-        Some(hooks) => hooks.apply(point, tensor),
-        None => Ok(tensor),
     }
 }
 
@@ -863,23 +713,15 @@ impl<B: Backend> NemotronHModel<B> {
             .collect()
     }
 
-    /// Counts blocks of one kind; cache groups index attention and Mamba blocks separately.
-    pub(super) fn count_blocks(&self, kind: NemotronHBlockType) -> usize {
-        self.layers
-            .iter()
-            .filter(|layer| layer.block_type == kind)
-            .count()
-    }
-
     /// Evaluates the stateless backbone and retains requested diagnostics.
     ///
-    /// With `hooks`, the embedding, every block's points, and the final norm
-    /// are emitted in graph order; the caller owns the hook scope.
+    /// Emits [`Self::activation_points`]; the caller owns the hook scope. Without actions
+    /// and added layers, no point is emitted.
     fn forward(
         &self,
         input: &CausalLmInput<B>,
         options: &ForwardOptions,
-        mut hooks: Option<&mut Hooks<'_, B>>,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<NemotronHBackboneOutput<B>> {
         // Mamba and attention mixers are position-free; explicit positions
         // are still range-checked so callers get the shared input contract.
@@ -890,57 +732,36 @@ impl<B: Backend> NemotronHModel<B> {
                 .with_position_limit(self.config.max_position_embeddings)
                 .with_implicit_positions(ImplicitPositions::Unused),
         )?;
-        let mut hidden = emit(
-            hooks.as_deref_mut(),
-            Stack::Decoder.embedding(),
-            self.embed_tokens.forward(input.token_ids.clone()),
-        )?;
+        let hidden = self.embed_tokens.forward(input.token_ids.clone());
+        let mut hidden = hooks.apply(Stack::Decoder.embedding(), hidden)?;
         let mut hidden_states = Vec::with_capacity(if options.hidden_states {
             self.layers.len() + 2
         } else {
             0
         });
-        let mut routers = Vec::new();
         if options.hidden_states {
             hidden_states.push(hidden.clone());
         }
+        let mut pass = CompletePass {
+            token_mask: input.token_mask.as_ref(),
+            attention_window: self.config.attention_window,
+            context: None,
+            routers: RouterLog::new(options, &self.layers),
+        };
         for (index, layer) in self.layers.iter().enumerate() {
-            let context = BlockContext {
-                index,
-                token_mask: input.token_mask.as_ref(),
-                attention_window: self.config.attention_window,
-                policy: None,
-            };
-            let (next, routed) = layer.forward(hidden, &context, hooks.as_deref_mut())?;
-            hidden = next;
+            hidden = layer.run(hidden, index, &mut pass, hooks)?;
             if options.hidden_states {
                 hidden_states.push(hidden.clone());
             }
-            if let Some(routed) = routed
-                && (options.router_logits || options.auxiliary_losses)
-            {
-                routers.push(RouterDiagnostics {
-                    logits: options.router_logits.then(|| routed.router_logits.clone()),
-                    load_balancing_loss: options
-                        .auxiliary_losses
-                        .then(|| routed.load_balancing_loss(input.token_mask.as_ref()))
-                        .transpose()?,
-                    z_loss: None,
-                });
-            }
         }
-        hidden = emit(
-            hooks,
-            Stack::Decoder.final_norm(),
-            self.norm.forward(hidden),
-        )?;
+        hidden = normalize_final(&self.norm, hidden, hooks)?;
         if options.hidden_states {
             hidden_states.push(hidden.clone());
         }
         Ok(NemotronHBackboneOutput {
             hidden,
             hidden_states,
-            routers,
+            routers: pass.routers.into_diagnostics(),
         })
     }
 }
@@ -1148,17 +969,22 @@ impl<B: Backend> NemotronHForCausalLm<B> {
     }
 
     /// Evaluates differentiable stateless inference or training math.
+    ///
+    /// With `options.attentions` the output holds the probabilities
+    /// `[batch, head, token, token]` of every attention block, in order. Other blocks have
+    /// none, and a model without an attention block reports [`Error::BackendCapability`].
     pub fn forward(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
         if options.attentions {
-            return Err(Error::BackendCapability(
-                "Nemotron-H attention probability capture is not yet exposed".into(),
-            ));
+            let patterns = self.model.attention_patterns()?;
+            return with_attention_patterns(patterns, options, |options, hooks| {
+                self.forward_with_hooks(input, options, hooks)
+            });
         }
-        let backbone = self.model.forward(&input, options, None)?;
+        let backbone = self.model.forward(&input, options, &mut Hooks::new())?;
         self.finish_forward(&input, options, backbone)
     }
 

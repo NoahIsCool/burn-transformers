@@ -50,6 +50,13 @@
 //! `max_new_tokens` budget, stop sequences, and padding. EOS tokens are
 //! handled within a cycle because they determine the publishable prefix.
 //!
+//! # Hooks
+//!
+//! Neither the draft nor the verification runs hooks or added layers: a pass
+//! computes tokens that the commit may take back, so an action would see text that
+//! the output does not have. [`generate_causal_with_hooks`] generates one token per
+//! step and runs them.
+//!
 //! # Usage
 //!
 //! ```text
@@ -62,6 +69,8 @@
 //!     history += cycle.token_ids[..last]   // the lead and accepted drafts
 //!     lead     = cycle.token_ids[last]; hidden = cycle.continuation_hidden_state
 //! ```
+//!
+//! [`generate_causal_with_hooks`]: crate::generation::generate_causal_with_hooks
 
 use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
 use serde::{Deserialize, Serialize};

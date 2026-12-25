@@ -13,6 +13,8 @@
 //!   vocabulary projection;
 //! * [`rows`] validates stateful calls and plans per-row compaction and
 //!   scatter with a constant number of kernels per tensor;
+//! * [`hooked`] evaluates a residual branch and the final norm of a decoder
+//!   with their hook points;
 //! * [`patterns`] returns the attention patterns of a pass through hooks, and
 //!   [`padding`] tells hooks which tokens of a complete pass are padding;
 //! * [`routed_decoder`] runs the blocks of Qwen3-MoE and gpt-oss, whose
@@ -67,6 +69,7 @@ pub(crate) mod expert_conformance;
 pub(crate) mod extension_conformance;
 #[cfg(test)]
 pub(crate) mod hook_conformance;
+pub(crate) mod hooked;
 pub(crate) mod input;
 pub(crate) mod load_audit;
 pub(crate) mod logits;

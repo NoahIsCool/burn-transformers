@@ -39,6 +39,15 @@ pub(crate) fn with_attention_patterns<B: Backend>(
     Ok(output)
 }
 
+/// Reports that a model without an attention layer was asked for attention probabilities.
+///
+/// An empty list would look like an answer. `family` names the model.
+pub(crate) fn without_attention(family: &str) -> Error {
+    Error::BackendCapability(format!(
+        "this {family} model has no attention layer and so no attention probabilities"
+    ))
+}
+
 /// Refuses `options.attentions` in a pass whose hooks belong to the caller.
 ///
 /// # Errors
