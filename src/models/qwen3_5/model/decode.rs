@@ -1354,7 +1354,6 @@ impl<B: Backend> Mixers<B> for CachedMixers<'_, B> {
             attention,
             input,
             cache_layer,
-            None,
             self.layout,
             self.tensors,
             &mut self.writes,
