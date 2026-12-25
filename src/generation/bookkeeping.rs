@@ -943,6 +943,36 @@ pub struct SpeculativeCommit {
     pub draft_cache_tokens: usize,
 }
 
+#[cfg(verus_keep_ghost)]
+verus! {
+
+/// `commit` holds the counts that [`speculative_commit`] documents for a possible outcome.
+pub open spec fn cycle_commit_correct(
+    drafted: int,
+    outcome: SpeculativeOutcome,
+    commit: SpeculativeCommit,
+) -> bool {
+    &&& commit.draft_cache_tokens == commit.target_cache_tokens
+    &&& commit.emitted_tokens == commit.target_cache_tokens + 1
+    &&& 1 <= commit.target_cache_tokens <= drafted + 1
+    &&& match outcome {
+        SpeculativeOutcome::Rejected { accepted } => {
+            &&& accepted < drafted
+            &&& commit.target_cache_tokens == accepted + 1
+        },
+        SpeculativeOutcome::AcceptedEndOfSequence { accepted } => {
+            &&& 1 <= accepted <= drafted
+            &&& commit.target_cache_tokens == accepted
+        },
+        SpeculativeOutcome::AllAccepted => {
+            &&& drafted >= 1
+            &&& commit.target_cache_tokens == drafted + 1
+        },
+    }
+}
+
+} // verus!
+
 /// Computes the accepted prefix a speculative cycle may publish.
 ///
 /// With `a` accepted proposals out of `d`:
@@ -960,25 +990,7 @@ pub struct SpeculativeCommit {
 #[cfg_attr(verus_keep_ghost, verus_spec(commit =>
     ensures
         match commit {
-            Some(commit) => {
-                &&& commit.draft_cache_tokens == commit.target_cache_tokens
-                &&& commit.emitted_tokens == commit.target_cache_tokens + 1
-                &&& 1 <= commit.target_cache_tokens <= drafted + 1
-                &&& match outcome {
-                    SpeculativeOutcome::Rejected { accepted } => {
-                        &&& accepted < drafted
-                        &&& commit.target_cache_tokens == accepted + 1
-                    },
-                    SpeculativeOutcome::AcceptedEndOfSequence { accepted } => {
-                        &&& 1 <= accepted <= drafted
-                        &&& commit.target_cache_tokens == accepted
-                    },
-                    SpeculativeOutcome::AllAccepted => {
-                        &&& drafted >= 1
-                        &&& commit.target_cache_tokens == drafted + 1
-                    },
-                }
-            },
+            Some(commit) => cycle_commit_correct(drafted as int, outcome, commit),
             None => match outcome {
                 SpeculativeOutcome::Rejected { accepted } =>
                     accepted >= drafted || accepted + 2 > usize::MAX,

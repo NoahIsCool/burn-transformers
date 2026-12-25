@@ -39,9 +39,11 @@
 //!   (`history_token_id`).
 //! - `src/generation/ngram.rs`: the prefix range under which a completed
 //!   n-gram is recorded (`completed_ngram_prefix`); the lookup key before the
-//!   next token (`ngram_lookup_start`, the same prefix, so the no-repeat ban is
-//!   exact); and sorted, deduplicated follower insertion (`insert_follower`:
-//!   the list stays strictly increasing and gains exactly the new token).
+//!   next token (`ngram_lookup_start`, the same prefix); sorted, deduplicated
+//!   follower insertion (`insert_follower`: the list stays strictly increasing
+//!   and gains exactly the new token); and their combination: the list under
+//!   the lookup key holds exactly the tokens whose n-gram already occurs in the
+//!   row (`lemma_lookup_bans_exactly_the_repeats`).
 //! - `src/generation/random.rs`: `splitmix64` computes exactly
 //!   `mix(seed + gamma * (index + 1) mod 2^64)`; that draw is injective in the
 //!   counter for every seed (`lemma_draws_are_distinct`: the finalizer is
@@ -52,7 +54,9 @@
 //!   `stream_start`) starts at position zero, `SplitMix64::position` reports
 //!   the counter, and `SplitMix64::next_u64` returns the draw at its position
 //!   and advances it by one, so the `k`-th draw of a new stream is
-//!   `splitmix64(seed, k)`.
+//!   `splitmix64(seed, k)`; the bits that a uniform keeps (`top_bits`) number
+//!   buckets of equally many raw draws, and the F32 midpoint of a bucket fits
+//!   the significand (`lemma_midpoints_fit_the_significand`).
 //! - `src/generation/seq2seq/beams.rs`: which beam continues which. The ranked
 //!   continuations of a source are split into the finished ranks inside the
 //!   beam width and the best live ones (`split_ranked`); a full frontier of
@@ -68,14 +72,22 @@
 //!   `lemma_tie_order_is_the_flat_order`), and the checks of the configuration
 //!   (`config_fault`), the cache (`expanded_rows`), and the encoder output
 //!   (`encoder_fault`) are exact, each check with its first broken rule.
+//! - `src/generation/speculative/cycle.rs`: a greedy verdict emits the target's
+//!   choice whether it accepts or rejects (`greedy_verdict`, behind
+//!   `Verdict::greedy`), so a greedy cycle publishes exactly the tokens of
+//!   greedy decoding for every drafter, and the commit keeps all of them but
+//!   the last in the target cache
+//!   (`lemma_greedy_cycles_publish_the_greedy_tokens`); `prompt_lookup_draft`
+//!   returns the slice that `prompt_lookup_draft_span` describes, empty exactly
+//!   if no size has a match.
 //!
 //! Not proved here: the Burn-driven causal, sequence-to-sequence, and
 //! speculative coordinators that call these cores
 //! (`src/generation/causal.rs`, `seq2seq.rs`, `speculative.rs`), the per-row
 //! token history (`history.rs`) and host metadata readbacks (`metadata.rs`),
-//! the floating-point conversion of a draw (`interior_unit_f32`, `unit_f64`,
-//! `SplitMix64::next_unit_f64`), and the floating-point logits processing,
-//! sampling, and speculative acceptance test (`src/generation.rs`,
+//! the floating-point part of a uniform (`interior_unit_f32`, `unit_f64`), the
+//! scores of beam search and their ranking, and the floating-point logits
+//! processing, sampling, and stochastic acceptance test (`src/generation.rs`,
 //! `speculative.rs`). The sibling `*_tests.rs` files,
 //! `src/generation_tests.rs`, and the algebraic properties in
 //! `tests/generation_properties.rs` cover those.
@@ -99,6 +111,9 @@ pub mod random;
 
 #[path = "../src/generation/seq2seq/beams.rs"]
 pub mod beams;
+
+#[path = "../src/generation/speculative/cycle.rs"]
+pub mod cycle;
 
 /// Mirrors the crate paths `crate::generation::*` used by the nested sources.
 pub mod generation {

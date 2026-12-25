@@ -23,7 +23,9 @@
 //!   [`SplitMix64`] stream, so verification never perturbs token sampling
 //!   and a copied verifier restores the stream after a rolled-back cycle;
 //! - [`speculative_commit`] computes how many emitted tokens and cache entries
-//!   a cycle publishes (verified with Verus; see `bookkeeping`);
+//!   a cycle publishes (verified with Verus; see `bookkeeping`), and the proof
+//!   in `speculative/cycle.rs` shows that with [`Verdict::greedy`] these are
+//!   exactly the tokens of greedy decoding, whatever the drafter proposed;
 //! - [`normalized_probabilities`], [`argmax`], and [`sample_weights`] are the
 //!   host-side distribution helpers used by batch-one verifiers;
 //! - [`prompt_lookup_draft`] is a model-free drafter that proposes the tokens
@@ -38,36 +40,12 @@ use burn::tensor::{Tensor, activation::softmax, backend::Backend};
 
 use crate::{Error, Result};
 
-use super::bookkeeping::prompt_lookup_draft_span;
 use super::{SamplingStrategy, SplitMix64, metadata, probability_accumulation_dtype};
 
+mod cycle;
+
 pub use super::bookkeeping::{SpeculativeCommit, SpeculativeOutcome, speculative_commit};
-
-/// Outcome of verifying one draft proposal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
-    /// The proposal is kept; verification continues with the next one.
-    Accepted,
-    /// The proposal is discarded and `correction` is emitted in its place.
-    Rejected {
-        /// Target-chosen replacement token.
-        correction: u32,
-    },
-}
-
-impl Verdict {
-    /// Greedy verification: accept exactly when the target chose the same token.
-    #[must_use]
-    pub const fn greedy(proposal: u32, target_choice: u32) -> Self {
-        if proposal == target_choice {
-            Self::Accepted
-        } else {
-            Self::Rejected {
-                correction: target_choice,
-            }
-        }
-    }
-}
+pub use cycle::{Verdict, prompt_lookup_draft};
 
 /// Applies the speculative acceptance rule with its own deterministic stream.
 ///
@@ -328,28 +306,6 @@ pub fn sample_weights(weights: &[f64], uniform: f64) -> Result<u32> {
         .rposition(|&weight| weight > 0.0)
         .ok_or_else(|| Error::Generation("sampling weights lost their mass".into()))?;
     u32::try_from(last).map_err(|_| Error::Generation("sampled token does not fit u32".into()))
-}
-
-/// Proposes draft tokens by prompt lookup, without any draft model.
-///
-/// Tries n-gram sizes from `max_ngram` down to `min_ngram`: for the first size
-/// whose trailing n-gram of `history` occurred earlier, returns up to
-/// `max_draft_tokens` tokens that followed the earliest such occurrence
-/// (Hugging Face `prompt_lookup_num_tokens`, vLLM's `ngram` method). Returns
-/// an empty slice when nothing matches. Accepted drafts must be verified
-/// with [`SpeculativeVerifier::verify_deterministic`].
-#[must_use]
-pub fn prompt_lookup_draft(
-    history: &[u32],
-    min_ngram: usize,
-    max_ngram: usize,
-    max_draft_tokens: usize,
-) -> &[u32] {
-    // Verified: the largest matching size in `max(min_ngram, 1)..=max_ngram` wins.
-    match prompt_lookup_draft_span(history, min_ngram, max_ngram, max_draft_tokens) {
-        Some((_, start, end)) => &history[start..end],
-        None => &[],
-    }
 }
 
 #[cfg(test)]
