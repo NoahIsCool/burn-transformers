@@ -46,12 +46,18 @@
 //!   visible to the chunk's rows, the whole ring while any row can still see
 //!   history, no history otherwise, and at most `H + W - 1 + rows` keys;
 //!   every fresh key it covers is visible to some row, so without history
-//!   it is exactly the rows' window union;
+//!   it is exactly the rows' window union, and it leaves the history out
+//!   exactly when no row sees its newest entry;
+//! * `lemma_chunks_cover_visible_keys`: whatever chunk sizes the policy
+//!   chose, successive chunks evaluate each query exactly once against every
+//!   key it sees, for the aligned slices of stateless and hooked passes as
+//!   well as for ring slices, so the joined chunks equal one unchunked call;
 //! * `planning_bound` is exactly the saturating per-rule formula clamped to
 //!   `K`, and no ring slice (or aligned window union of `rows + W - 1` keys)
 //!   of a chunk the policy admits exceeds it;
 //! * `prefix_chunk_limit` returns the chunk's last row limit exactly when
-//!   the limits cover every query row within `1..=K`; `plane_elements` is the
+//!   the limits cover every query row within `1..=K`, and nondecreasing
+//!   limits make it cover every row of the chunk; `plane_elements` is the
 //!   exact checked product of a score plane's extents;
 //! * `cache_groups` counts each layer kind exactly, allocates the ring
 //!   (group `0`) exactly with local layers and a non-zero window and the full

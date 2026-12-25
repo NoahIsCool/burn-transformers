@@ -37,7 +37,19 @@
 //! ([`ring_chunk_keys`](crate::models::muse_glimmer::schedule::ring_chunk_keys)),
 //! instead of every key of the step. Every fresh key of the slice is visible
 //! to some row of the chunk, so the slice is exactly the chunk's window
-//! union whenever it skips the history.
+//! union whenever it skips the history, and it skips the history exactly
+//! when no row of the chunk sees any of it.
+//!
+//! # Joined chunks
+//!
+//! The query chunks of a call follow each other from row `0` to row `Q`, and
+//! their outputs are joined in that order. Whatever chunk sizes the policy
+//! chose, each query belongs to exactly one chunk, whose slice holds every key
+//! that the query sees (`lemma_chunks_cover_visible_keys`), so the joined
+//! output is that of one unchunked evaluation. This holds for the ring slices
+//! above and for the aligned slices of stateless passes, which hooked passes
+//! use before they emit the joined head context; position-ordered cache reads
+//! take their slices from per-row limits instead ([`prefix_chunk_limit`](crate::models::muse_glimmer::schedule::prefix_chunk_limit)).
 //!
 //! # Chunk planning
 //!
@@ -160,6 +172,15 @@ pub open spec fn fresh_visible(k: int, j: int, window: int) -> bool {
     0 <= j <= k && k < j + window
 }
 
+/// The history entry `age` positions before the block is visible to block query `k`.
+///
+/// It sits at position `L_b - age`, `age >= 1`, and the window of the query at
+/// `L_b + k` begins after `L_b + k - window`, so the entry is visible exactly
+/// while `k + age < window`. It is causal for every block query.
+pub open spec fn history_visible(k: int, age: int, window: int) -> bool {
+    1 <= age && k + age < window
+}
+
 /// Fresh key `j` is visible to some query row `start <= k < end`.
 pub open spec fn seen_by_chunk(start: int, end: int, j: int, window: int) -> bool {
     exists|k: int| start <= k < end && #[trigger] fresh_visible(k, j, window)
@@ -182,6 +203,110 @@ pub open spec fn ring_width(history: int, start: int, end: int, window: int) -> 
 /// The widest aligned window union of `rows` query rows: `rows + W - 1` keys, at most `K`.
 pub open spec fn aligned_width(rows: int, window: int, keys: int) -> int {
     min_int(rows + window - 1, keys)
+}
+
+/// `cuts` splits query rows `0..queries` into the nonempty chunks `cuts[c]..cuts[c + 1]`.
+pub open spec fn splits_rows(cuts: Seq<int>, queries: int) -> bool {
+    &&& cuts.len() >= 2
+    &&& cuts[0] == 0
+    &&& cuts.last() == queries
+    &&& forall|c: int, d: int| 0 <= c < d < cuts.len() ==> cuts[c] < cuts[d]
+}
+
+/// Query row `k` belongs to chunk `c`.
+pub open spec fn in_chunk(cuts: Seq<int>, c: int, k: int) -> bool {
+    0 <= c < cuts.len() - 1 && cuts[c] <= k < cuts[c + 1]
+}
+
+/// Query row `k` may see key column `column` under `rule`, behind `history = K - Q` older columns.
+///
+/// Columns of aligned keys are positions, with the query at `history + k`; it
+/// sees the columns up to its own, under a window the last `window` of them.
+/// In a ring step only the fresh entries, columns `history + j`, are in order.
+/// A ring slot can hold any history entry, so each counts as visible while the
+/// newest entry is, which is the last one to leave the window.
+pub(crate) open spec fn column_visible(rule: KeyRule, history: int, k: int, column: int) -> bool {
+    match rule {
+        KeyRule::AlignedWindow { window } => {
+            0 <= column <= history + k && history + k < column + window
+        },
+        KeyRule::AlignedPrefix | KeyRule::Limits => 0 <= column <= history + k,
+        KeyRule::Ring { window } => if column < history {
+            0 <= column && history_visible(k, 1, window as int)
+        } else {
+            fresh_visible(k, column - history, window as int)
+        },
+    }
+}
+
+/// First key column of the slice that `rule` gives to query rows starting at `start`.
+///
+/// Every slice ends at column `history + end`, one past the chunk's last
+/// query. The aligned window slice is the verified
+/// [`sliding_window_key_range`](crate::attention::sliding_window_key_range),
+/// and the ring slice is [`ring_chunk_keys`].
+pub(crate) open spec fn slice_start(rule: KeyRule, history: int, start: int) -> int {
+    match rule {
+        KeyRule::AlignedWindow { window } => if history + start + 1 >= window {
+            history + start + 1 - window
+        } else {
+            0
+        },
+        KeyRule::AlignedPrefix | KeyRule::Limits => 0,
+        KeyRule::Ring { window } => ring_lo(history, start, window as int),
+    }
+}
+
+/// Successive chunks evaluate every query once, against every key it sees.
+///
+/// Query `k` lies in exactly one chunk, and that chunk's key slice holds every
+/// column visible to `k`. Joining the chunk outputs in order therefore puts
+/// the complete result of row `k` at index `k`, whatever chunk sizes the
+/// policy chose. Keys with explicit limits are excluded here because their
+/// rows sit at different positions; [`prefix_chunk_limit`] covers them.
+pub(crate) proof fn lemma_chunks_cover_visible_keys(
+    rule: KeyRule,
+    cuts: Seq<int>,
+    queries: int,
+    history: int,
+    k: int,
+)
+    requires
+        !(rule is Limits),
+        splits_rows(cuts, queries),
+        0 <= k < queries,
+        history >= 0,
+    ensures
+        exists|c: int| #[trigger] in_chunk(cuts, c, k)
+            && (forall|other: int| #[trigger] in_chunk(cuts, other, k) ==> other == c)
+            && (forall|column: int| #[trigger] column_visible(rule, history, k, column)
+                ==> slice_start(rule, history, cuts[c]) <= column < history + cuts[c + 1]),
+{
+    lemma_chunk_of_row(cuts, k, cuts.len() - 1);
+    let c = choose|c: int| 0 <= c < cuts.len() - 1 && #[trigger] in_chunk(cuts, c, k);
+    assert forall|other: int| #[trigger] in_chunk(cuts, other, k) implies other == c by {
+        if other < c {
+            assert(other + 1 == c || cuts[other + 1] < cuts[c]);
+        } else if c < other {
+            assert(c + 1 == other || cuts[c + 1] < cuts[other]);
+        }
+    }
+}
+
+/// A row before the cut `last` belongs to one of the first `last` chunks.
+proof fn lemma_chunk_of_row(cuts: Seq<int>, k: int, last: int)
+    requires
+        1 <= last < cuts.len(),
+        cuts[0] <= k < cuts[last],
+    ensures
+        exists|c: int| 0 <= c < last && #[trigger] in_chunk(cuts, c, k),
+    decreases last,
+{
+    if cuts[last - 1] <= k {
+        assert(in_chunk(cuts, last - 1, k));
+    } else {
+        lemma_chunk_of_row(cuts, k, last - 1);
+    }
 }
 
 /// `a + b`, saturated at `usize::MAX`.
@@ -325,7 +450,9 @@ pub(crate) fn group_slots(global: &[bool]) -> Vec<usize> {
 /// `history + end` overflows `usize`. Proved: the slice contains every
 /// visible fresh key, starts exactly at `ring_lo`, is at most
 /// `H + W - 1 + (end - start)` keys wide, and every fresh key it covers is
-/// visible to some row of the chunk (the window union is tight).
+/// visible to some row of the chunk (the window union is tight). It leaves
+/// the history out exactly when no row of the chunk sees even the newest
+/// history entry.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(range =>
     requires
@@ -345,6 +472,11 @@ pub(crate) fn group_slots(global: &[bool]) -> Vec<usize> {
                 // Tightness: every fresh key of the slice is visible to a row of the chunk.
                 &&& forall|j: int| 0 <= j && lo <= history + j < hi
                     ==> #[trigger] seen_by_chunk(start as int, end as int, j, window as int)
+                // A slice that skips the ring skips no visible history entry ...
+                &&& forall|k: int, age: int| start <= k < end
+                    && #[trigger] history_visible(k, age, window as int) ==> lo == 0
+                // ... and a slice with the ring is needed: its first row sees the newest entry.
+                &&& (lo < history ==> history_visible(start as int, 1, window as int))
             },
             None => history + end > usize::MAX,
         },
@@ -449,7 +581,9 @@ pub(crate) fn planning_bound(
 ///
 /// `limits[i]` bounds the keys rows `0..=i` need. Proved: `Some(λ)` exactly
 /// when the limits cover all `queries` rows and `λ = limits[end - 1]` lies
-/// in `1..=keys`; `None` otherwise.
+/// in `1..=keys`; `None` otherwise. With nondecreasing limits, as the shared
+/// block plan builds them, `λ` covers the limit of every row before `end`, so
+/// a chunk reads all keys that any of its rows needs.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[cfg_attr(verus_keep_ghost, verus_spec(limit =>
     requires
@@ -461,6 +595,8 @@ pub(crate) fn planning_bound(
                 &&& end - 1 < limits.len()
                 &&& limit == limits@[end - 1]
                 &&& 1 <= limit <= keys
+                &&& (forall|i: int, j: int| 0 <= i <= j < limits.len() ==> limits@[i] <= limits@[j])
+                    ==> forall|row: int| 0 <= row < end ==> #[trigger] limits@[row] <= limit
             },
             None => !(limits.len() == queries && end - 1 < limits.len()
                 && 1 <= limits@[end - 1] <= keys),
