@@ -405,6 +405,7 @@ fn registry_declares_the_families_with_hook_implementations() {
     assert_eq!(
         cached,
         [
+            "deepseek_v2",
             "nemotron_h",
             "qwen3_5_text",
             "qwen3_moe",

@@ -1,14 +1,52 @@
 //! Deterministic tiny topology shared by family-local tests.
 
-use burn::{tensor::TensorData, tensor::backend::Backend};
+use burn::{backend::Flex, tensor::TensorData, tensor::backend::Backend};
 
 use super::*;
 use crate::{
     checkpoint::{TensorOperation, TensorSink},
-    models::deepseek_v2::{
-        DeepseekScoringFunction, DeepseekTopKMethod, DeepseekV2CheckpointOptions,
+    models::{
+        deepseek_v2::{DeepseekScoringFunction, DeepseekTopKMethod, DeepseekV2CheckpointOptions},
+        shared::weight_conformance::varied_parameters,
     },
 };
+
+/// The released designs, each with a dense and a routed block.
+///
+/// They cover both kinds of queries and all routing policies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Design {
+    /// DeepSeek-V2-Lite: direct queries, and the experts with the best softmax scores.
+    Lite,
+    /// DeepSeek-V2: low-rank queries, and experts of the best groups only.
+    V2,
+    /// DeepSeek-V3 and Moonlight: low-rank queries, sigmoid scores with a correction bias, and
+    /// groups ranked by their two best experts. This one also has YaRN positions.
+    V3,
+}
+
+impl Design {
+    /// Every design.
+    pub(crate) const ALL: [Self; 3] = [Self::Lite, Self::V2, Self::V3];
+
+    /// Returns the tiny configuration.
+    pub(crate) fn config(self) -> DeepseekV2Config {
+        match self {
+            Self::Lite => tiny_config(),
+            Self::V2 => DeepseekV2Config {
+                q_lora_rank: Some(4),
+                ..reference_v2_config()
+            },
+            Self::V3 => reference_v3_config(),
+        }
+    }
+
+    /// Builds a seeded model, in which no scale is one and no bias zero.
+    pub(crate) fn model(self, seed: u64) -> DeepseekV2ForCausalLm<Flex<f32, i32>> {
+        let model = DeepseekV2ForCausalLm::init(self.config(), &Default::default());
+        varied_parameters(model.expect("valid tiny configuration"), seed)
+    }
+}
 
 /// Returns a tiny graph with one dense and one sparse block.
 pub(crate) fn tiny_config() -> DeepseekV2Config {

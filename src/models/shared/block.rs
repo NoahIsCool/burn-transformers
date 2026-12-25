@@ -10,9 +10,10 @@
 //! row's padding gathers such an unvalidated column), [`BlockLayout::scatter`]
 //! restores `[B, S, X]` results with exact zeros at padding (one gather from
 //! the block with an appended zero row), and [`BlockLayout::visibility`]
-//! describes the block's queries against one batched cache read. Fully valid
-//! calls (every row has all `S` columns) upload no maps and run no gather or
-//! scatter.
+//! describes the block's queries against one batched cache read.
+//! [`BlockLayout::pass_layout`] tells the hook engine which input column every
+//! entry of the block holds. Fully valid calls (every row has all `S` columns)
+//! upload no maps and run no gather or scatter.
 //!
 //! The layout is family-independent. DeepSeek-V2 (latent attention) and Muse
 //! Glimmer (grouped-query attention over full and ring caches) use it, since
@@ -28,7 +29,8 @@
 use burn::tensor::{BasicOps, Bool, Int, Tensor, TensorData, TensorKind, backend::Backend};
 
 use crate::{
-    Error, Result, cache::KvBatchSegment, mla::PositionalVisibility, models::shared::StatefulRows,
+    Error, Result, cache::KvBatchSegment, intervention::PassLayout, layout,
+    mla::PositionalVisibility, models::shared::StatefulRows,
 };
 
 use super::{
@@ -178,12 +180,50 @@ impl<B: Backend> BlockLayout<B> {
         let [batch, _, width] = block.dims();
         let zero = Tensor::<B, 3, K>::zeros([batch, 1, width], (&block.device(), block.dtype()));
         let padded = Tensor::cat(vec![block, zero], 1);
-        let index = scatter.clone().reshape([batch, self.sequence, 1]).expand([
-            batch,
-            self.sequence,
-            width,
-        ]);
-        padded.gather(1, index)
+        // Upholds the rule for added axes (`layout::reshape`): the index is a matrix.
+        let index = layout::reshape(scatter.clone(), [batch, self.sequence, 1]);
+        padded.gather(1, index.expand([batch, self.sequence, width]))
+    }
+
+    /// Sets every padding entry of block values `[B, T, X]` to zero.
+    ///
+    /// A padding query sees no key, so attention returns zero for it, unless an action made
+    /// a key or a value infinite: `0 · ∞` is not a number. An action can repair what the
+    /// tokens read, but none reaches padding.
+    pub(crate) fn zero_padding(&self, block: Tensor<B, 3>) -> Tensor<B, 3> {
+        let Some(valid) = &self.query_valid else {
+            return block;
+        };
+        let shape = block.dims();
+        let padding = layout::reshape(valid.clone().bool_not(), [shape[0], self.block, 1]);
+        block.mask_fill(padding.expand(shape), 0.0)
+    }
+
+    /// Describes the block to the hook engine, which addresses input columns.
+    ///
+    /// Entry `k < n_b` of row `b` holds the token of column `c_{b,k}`, and the other
+    /// entries hold none. `rows` are those the block was planned for, and `baselines`
+    /// the tokens `L_b` that every row has in the cache before the pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`PassLayout::compacted`], which a planned block never
+    /// causes: the valid columns of a row increase.
+    pub(crate) fn pass_layout(
+        &self,
+        rows: &StatefulRows,
+        baselines: &[usize],
+        device: &B::Device,
+    ) -> Result<PassLayout<B>> {
+        if self.gather.is_none() {
+            return Ok(PassLayout::dense(self.sequence, baselines));
+        }
+        let slots = rows
+            .valid_indices
+            .iter()
+            .flat_map(|columns| (0..self.block).map(|entry| columns.get(entry).copied()))
+            .collect();
+        PassLayout::compacted(self.sequence, slots, baselines, device)
     }
 
     /// Describes this block's queries against one batched cache read.

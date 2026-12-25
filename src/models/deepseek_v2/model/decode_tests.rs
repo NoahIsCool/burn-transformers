@@ -308,22 +308,6 @@ fn failures_are_byte_and_metadata_atomic() {
             )
             .is_err()
     );
-    assert!(
-        model
-            .decode(
-                DecodeInput {
-                    token_ids: Tensor::from_ints([[3]], &device),
-                    token_mask: None,
-                    position_ids: None,
-                },
-                &mut state,
-                &ForwardOptions {
-                    attentions: true,
-                    ..Default::default()
-                },
-            )
-            .is_err()
-    );
     assert_eq!(state.lengths(), &[2]);
     assert_eq!(state.last_execution_path(), before_path);
     assert_eq!(state.layer_storage(0).unwrap().into_data(), before);
@@ -580,23 +564,6 @@ fn sparse_public_contract_cached_preflight_errors_are_atomic() {
         )
         .unwrap_err();
     assert_sparse_contract_shape(masked_error, "deepseek_v2.token_mask");
-    let attention_error = model
-        .decode(
-            DecodeInput {
-                token_ids: Tensor::from_ints([[3]], &device),
-                token_mask: None,
-                position_ids: None,
-            },
-            &mut state,
-            &ForwardOptions {
-                attentions: true,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-    assert!(
-        matches!(attention_error, Error::BackendCapability(reason) if reason.contains("attention"))
-    );
     assert_eq!(state.lengths(), &[2]);
     assert_eq!(state.last_execution_path(), path_before);
     assert_eq!(sparse_contract_snapshot(&state), before);

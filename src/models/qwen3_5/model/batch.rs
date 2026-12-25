@@ -43,7 +43,7 @@ use crate::{
     architecture::TokenMask,
     attention::GroupedQueryAttention,
     cache::{KvBatchReadPlan, TensorDecodeState, TensorStepWrites},
-    intervention::{AttentionPoints, Hooks, KeyAxis, Layer, PassLayout},
+    intervention::{AttentionPoints, Hooks, KeyAxis, PassLayout},
     layout, operations,
     position::{
         RopeConfig, RotaryAngles, RotaryFrequencies, apply_rotary, rotary_angles_from_frequencies,
@@ -366,35 +366,6 @@ impl<B: Backend> CachedAttention<B> {
             group,
             masks: Vec::new(),
         })
-    }
-
-    /// Runs [`Self::attend_with_hooks`] for a decoder whose cached passes take no hooks.
-    ///
-    /// # Errors
-    ///
-    /// Returns projection, rotary, cache, or attention errors.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attend(
-        &mut self,
-        module: &GroupedQueryAttention<B>,
-        normalized: Tensor<B, 3>,
-        cache_layer: usize,
-        window: Option<NonZeroUsize>,
-        layout: &CompactBatch<B>,
-        tensors: &mut TensorDecodeState<B>,
-        writes: &mut TensorStepWrites<B>,
-    ) -> Result<Tensor<B, 3>> {
-        self.attend_with_hooks(
-            module,
-            normalized,
-            cache_layer,
-            window,
-            layout,
-            tensors,
-            writes,
-            Layer::decoder(cache_layer).self_attention(),
-            &mut Hooks::new(),
-        )
     }
 
     /// Projects, rotates, writes ahead, and attends one full-attention layer.

@@ -416,6 +416,8 @@ fn differential() -> crate::architecture::DifferentialAttentionSpec {
 }
 
 /// The differential mixer equals the shared kernel applied to the rotated normalized input.
+///
+/// The block lists the points of that kernel between those of the mixer's input and output.
 #[test]
 fn differential_attention_blocks_run_the_shared_kernel() {
     use crate::position::{RopeConfig, apply_rotary, rotary_angles};
@@ -454,11 +456,15 @@ fn differential_attention_blocks_run_the_shared_kernel() {
         .unwrap()
         .into_data()
         .assert_approx_eq::<f32>(&expected.into_data(), Tolerance::absolute(1e-6));
-    assert!(
-        !layer
-            .activation_points(Layer::decoder(0))
-            .contains(&Layer::decoder(0).self_attention().scores().info())
-    );
+    let block = Layer::decoder(0);
+    let mut expected = vec![block.attention_input().with_channels(8)];
+    expected.extend(mixer.attention.activation_points(block.self_attention()));
+    expected.push(block.attention_output().with_channels(8));
+    let catalog = layer.activation_points(block);
+    let listed = catalog
+        .windows(expected.len())
+        .any(|points| points == expected);
+    assert!(listed, "{catalog:?}");
 }
 
 /// Differential attention rejects additive biases and encoder sliding windows, but accepts chunks.

@@ -23,6 +23,20 @@
 //! with `2d`-wide values (no repetition), giving `A_h W_kv(h)` for every head at
 //! once. A single shared KV head pairs with itself; an odd count above one has
 //! no per-KV-head pairing and falls back to repeating K/V to query heads.
+//!
+//! # Hooks
+//!
+//! [`DifferentialAttention::attend_with_hooks`] shows what the single query heads compute.
+//! Scores and probabilities are those of each map `A_h`, before the two maps of a pair are
+//! subtracted. After that a pair has one result with the channels of two values, of which
+//! the first `d` come from the values of head `i` and the others from those of
+//! `i + H / 2`. The *head context* of a head is its half, normalized and scaled:
+//!
+//! `c_i = out_i[..d]`, `c_(i + H/2) = out_i[d..]`.
+//!
+//! So the head outputs `c_h W_h`, with the matrices of [`DifferentialAttention::weights`], add
+//! up to the attention output, as in every other attention of this crate. An edit of the
+//! probabilities of one head moves the context of both heads of its pair.
 
 use burn::{
     module::{Initializer, Module, Param},
@@ -32,12 +46,19 @@ use burn::{
 
 use super::{
     AttentionPrecisionMode, AttentionProjection, AttentionWeights, HeadProjections,
-    dispatch::{Operands, evaluate, repeat_key_value},
+    dispatch::{
+        Operands, causal_exclusion, default_scale, emit_probabilities, evaluate, grouped_mix,
+        repeat_key_value, scaled_scores,
+    },
     grouping::{ValuePairing, value_pairing},
+    heads::{HeadProducts, emit_head_products, project_each_head},
+    mask::union_exclusions,
     widths::{PairedWidthError, ProjectionWidths, paired_projection_widths},
 };
 use crate::{
-    Error, Result, layout,
+    Error, Result,
+    intervention::{AttentionPoints, Axis, Hooks, Layer, Point, PointInfo},
+    layout,
     normalization::{RmsNormRootMode, scale_free_rms_norm},
     operations,
     projection::Projection,
@@ -242,14 +263,31 @@ impl<B: Backend> DifferentialAttention<B> {
             key_value_heads: self.key_value_heads,
         }
         .weights(DType::F32)?;
-        // The projection stores pair by pair: `[pair, first or second head, width, channel]`.
-        let [heads, width, channels] = weights.output.dims();
-        weights.output = weights
-            .output
-            .reshape([heads / 2, 2, width, channels])
-            .swap_dims(0, 1)
-            .reshape([heads, width, channels]);
+        weights.output = by_query_head(weights.output);
         Ok(weights)
+    }
+
+    /// Lists the points this attention emits at `points`, in emission order.
+    ///
+    /// They are those of [`Self::project_with_hooks`] and [`Self::attend_with_hooks`], with
+    /// the head counts and widths.
+    #[must_use]
+    pub fn activation_points(&self, points: AttentionPoints) -> Vec<PointInfo> {
+        let (heads, native) = (self.query_heads, self.key_value_heads);
+        let of_heads = |point: Point<4>, heads| point.info().with_size(Axis::Head, heads);
+        let sized = |point, heads, width| of_heads(point, heads).with_size(Axis::Channel, width);
+        vec![
+            sized(points.query_input(), heads, self.hidden_size),
+            sized(points.key_input(), native, self.hidden_size),
+            sized(points.value_input(), native, self.hidden_size),
+            sized(points.query(), heads, self.head_dim),
+            sized(points.key(), native, self.head_dim),
+            sized(points.value(), native, self.head_dim),
+            of_heads(points.scores(), heads),
+            of_heads(points.pattern(), heads),
+            sized(points.head_context(), heads, self.head_dim),
+            sized(points.head_output(), heads, self.hidden_size),
+        ]
     }
 
     /// Projects self-attention Q/K/V without a position transform.
@@ -262,6 +300,27 @@ impl<B: Backend> DifferentialAttention<B> {
         &self,
         query_hidden: Tensor<B, 3>,
         key_value_hidden: Tensor<B, 3>,
+    ) -> Result<AttentionProjection<B>> {
+        let points = Layer::decoder(0).self_attention();
+        self.project_with_hooks(query_hidden, key_value_hidden, points, &mut Hooks::new())
+    }
+
+    /// [`Self::project`] with the state that each head reads as an activation.
+    ///
+    /// Emits the input of every query head and of every native key and value head,
+    /// `[batch, head, token, hidden]`. The copies are equal until an action edits one, and
+    /// what they add to the projections costs nothing until then.
+    ///
+    /// # Errors
+    ///
+    /// Returns a shape error for inputs that do not fit, and the errors of the registered
+    /// actions.
+    pub fn project_with_hooks(
+        &self,
+        query_hidden: Tensor<B, 3>,
+        key_value_hidden: Tensor<B, 3>,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<AttentionProjection<B>> {
         let [batch, _, query_width] = query_hidden.dims();
         let [key_batch, _, key_width] = key_value_hidden.dims();
@@ -276,19 +335,16 @@ impl<B: Backend> DifferentialAttention<B> {
                 ),
             ));
         }
+        let (heads, native) = (self.query_heads, self.key_value_heads);
+        let source = key_value_hidden;
+        let mut project = |hidden, projection, heads, point| -> Result<Tensor<B, 4>> {
+            let projected = project_each_head(hidden, projection, heads, point, hooks)?;
+            Ok(layout::split_heads(projected, heads))
+        };
         Ok(AttentionProjection {
-            query: layout::split_heads(
-                operations::linear(query_hidden, &self.q_proj)?,
-                self.query_heads,
-            ),
-            key: layout::split_heads(
-                operations::linear(key_value_hidden.clone(), &self.k_proj)?,
-                self.key_value_heads,
-            ),
-            value: layout::split_heads(
-                operations::linear(key_value_hidden, &self.v_proj)?,
-                self.key_value_heads,
-            ),
+            query: project(query_hidden, &self.q_proj, heads, points.query_input())?,
+            key: project(source.clone(), &self.k_proj, native, points.key_input())?,
+            value: project(source, &self.v_proj, native, points.value_input())?,
             gate: None,
         })
     }
@@ -323,6 +379,56 @@ impl<B: Backend> DifferentialAttention<B> {
         mask: Option<Tensor<B, 4, Bool>>,
         causal: bool,
     ) -> Result<Tensor<B, 3>> {
+        let points = Layer::decoder(0).self_attention();
+        self.attend_with_hooks(projection, mask, causal, points, &mut Hooks::new())
+    }
+
+    /// [`Self::attend`] with the activations of the single heads.
+    ///
+    /// Emits the projection as it is supplied, then per query head the scores, the
+    /// probabilities, the context, and what the head adds to the output (see the module
+    /// documentation for the two halves of a pair). Requesting scores or probabilities evaluates
+    /// this call with the graph of [`AttentionPrecisionMode::EagerFp32Softmax`], because fused
+    /// kernels do not expose them. Probabilities need not stay normalized; excluded links are
+    /// zeroed again after every edit.
+    ///
+    /// # Errors
+    ///
+    /// Returns shape errors, a configuration error for a projection with a gate, and the
+    /// errors of the registered actions.
+    pub fn attend_with_hooks(
+        &self,
+        projection: AttentionProjection<B>,
+        mask: Option<Tensor<B, 4, Bool>>,
+        causal: bool,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        self.validate_projection(&projection)?;
+        let projection = match hooks.has_work() {
+            true => projection.with_hooks(points, hooks)?,
+            false => projection,
+        };
+        let context = self.map_values(projection, mask, causal, points, hooks)?;
+        let pairs = self.query_heads / 2;
+        let lambda = self.lambda(context.dtype()).unsqueeze::<4>();
+        let first = context.clone().narrow(1, 0, pairs);
+        let second = context.narrow(1, pairs, pairs);
+        let difference = first - second * lambda;
+        let normalized = scale_free_rms_norm(
+            difference,
+            self.norm_epsilon,
+            RmsNormRootMode::MultiplyByReciprocalSqrt,
+        )? * (1.0 - self.lambda_init);
+        self.project_pairs(normalized, points, hooks)
+    }
+
+    /// Checks a projection against the layer before anything runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns a shape error, or a configuration error for a projection with a gate.
+    fn validate_projection(&self, projection: &AttentionProjection<B>) -> Result<()> {
         let AttentionProjection {
             query,
             key,
@@ -356,37 +462,111 @@ impl<B: Backend> DifferentialAttention<B> {
                 ),
             ));
         }
-        let dtype = query.dtype();
+        Ok(())
+    }
+
+    /// Multiplies every head's map by the values of its pair, `[batch, head, query, 2 · head_dim]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the attention kernel and of the registered actions.
+    fn map_values(
+        &self,
+        projection: AttentionProjection<B>,
+        mask: Option<Tensor<B, 4, Bool>>,
+        causal: bool,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 4>> {
+        let AttentionProjection {
+            query, key, value, ..
+        } = projection;
         let (key, value) = paired_values(key, value, self.query_heads)?;
-        // Every head's map times its pair's 2d-wide value: [b, H, q, 2d].
-        let context = evaluate(
-            Operands {
-                query,
-                key,
-                value,
-                mask,
-                bias: None,
-                sinks: None,
-            },
-            AttentionModuleOptions {
+        let [batch, heads, queries, _] = query.dims();
+        let matrix = [batch, heads, queries, key.dims()[2]];
+        let (dtype, device) = (query.dtype(), query.device());
+        let operands = Operands {
+            query,
+            key,
+            value,
+            mask,
+            bias: None,
+            sinks: None,
+        };
+        if !hooks.needs_point(points.scores().info()) && !hooks.needs_point(points.pattern().info())
+        {
+            hooks.skip_point(points.scores(), matrix, dtype, &device)?;
+            hooks.skip_point(points.pattern(), matrix, dtype, &device)?;
+            let options = AttentionModuleOptions {
                 scale: None,
                 softcap: None,
                 is_causal: causal,
-            },
-            self.precision_mode,
-        )?;
-        let pairs = self.query_heads / 2;
-        let first = context.clone().narrow(1, 0, pairs);
-        let second = context.narrow(1, pairs, pairs);
-        let lambda = self.lambda(dtype).reshape([1, 1, 1, 1]);
-        let difference = first - second * lambda;
-        let normalized = scale_free_rms_norm(
-            difference,
-            self.norm_epsilon,
-            RmsNormRootMode::MultiplyByReciprocalSqrt,
-        )? * (1.0 - self.lambda_init);
-        operations::linear(layout::join_heads(normalized), &self.o_proj)
+            };
+            return evaluate(operands, options, self.precision_mode);
+        }
+        let causal = causal_exclusion(causal, operands.geometry()?, &device)?;
+        let exclusion = union_exclusions(operands.mask, causal);
+        let scale = default_scale(self.head_dim);
+        let scores = scaled_scores(operands.query, operands.key, scale, None);
+        let pattern = emit_probabilities(scores, exclusion.as_ref(), None, points, hooks)?;
+        Ok(grouped_mix(pattern, operands.value))
     }
+
+    /// Projects the results `[batch, pair, query, 2 · head_dim]` of all pairs to the residual width.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the output projection and of the registered actions.
+    fn project_pairs(
+        &self,
+        pairs: Tensor<B, 4>,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        if !hooks.needs_point(points.head_context().info())
+            && !hooks.needs_point(points.head_output().info())
+        {
+            let [batch, _, queries, _] = pairs.dims();
+            let (dtype, device) = (pairs.dtype(), pairs.device());
+            let shape = |width| [batch, self.query_heads, queries, width];
+            hooks.skip_point(points.head_context(), shape(self.head_dim), dtype, &device)?;
+            hooks.skip_point(
+                points.head_output(),
+                shape(self.hidden_size),
+                dtype,
+                &device,
+            )?;
+            return operations::linear(layout::join_heads(pairs), &self.o_proj);
+        }
+        let context = hooks.apply(points.head_context(), fold_halves(pairs, 3, 1))?;
+        let pairs = fold_halves(context.clone(), 1, 3);
+        let output = operations::linear(layout::join_heads(pairs), &self.o_proj)?;
+        let dtype = context.dtype();
+        let products = || {
+            let stored = HeadProducts::of_output(&self.o_proj, self.query_heads, dtype)?;
+            Ok(stored.reordered(by_query_head))
+        };
+        emit_head_products(products, context, output, points.head_output(), hooks)
+    }
+}
+
+/// Orders output matrices `[head, width, channel]`, or their factors, by query head.
+///
+/// The projection stores them pair by pair: head `i` of the first half, then head `i + H / 2`.
+fn by_query_head<B: Backend>(stored: Tensor<B, 3>) -> Tensor<B, 3> {
+    let [heads, width, channels] = stored.dims();
+    let pairs = layout::reshape(stored, [heads / 2, 2, width, channels]);
+    layout::reshape(pairs.swap_dims(0, 1), [heads, width, channels])
+}
+
+/// Halves the dimension `from` and puts the second half behind the first along `to`.
+///
+/// `fold_halves(t, 3, 1)` turns the results `[batch, pair, query, 2d]` of all pairs into the
+/// contexts `[batch, head, query, d]` of the heads, and `fold_halves(t, 1, 3)` turns them back.
+fn fold_halves<B: Backend>(tensor: Tensor<B, 4>, from: usize, to: usize) -> Tensor<B, 4> {
+    let half = tensor.dims()[from] / 2;
+    let halves = [0, half].map(|start| tensor.clone().narrow(from, start, half));
+    Tensor::cat(halves.into(), to)
 }
 
 /// Builds `2d`-wide paired values over native KV heads (see the module docs).
@@ -429,3 +609,7 @@ fn paired_values<B: Backend>(
 #[cfg(test)]
 #[path = "differential_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "differential/hooks_tests.rs"]
+mod hooks_tests;
