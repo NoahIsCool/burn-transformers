@@ -90,6 +90,12 @@ fn rows_go_back_within_their_window() {
     assert_eq!(back(11), None, "the row never had eleven tokens");
     let complete = Held { first: 0, end: 10 };
     assert!((0..=10).all(|length| rewound(complete, length, window(4)).is_some()));
+    // Under a window of one no token needs the key of another.
+    let latest = Held { first: 9, end: 10 };
+    assert_eq!(
+        rewound(latest, 4, window(1)),
+        Some(Held { first: 4, end: 4 })
+    );
 }
 
 /// A window that grows would need keys that are gone.
@@ -172,12 +178,13 @@ proptest! {
                         .zip(&lengths)
                         .map(|(&row, &length)| rewound(row, length, window))
                         .collect();
-                    // At least what a ring of the window's size allows.
-                    let ring = (0..3).all(|row| {
-                        let (from, to) = (texts[row].len(), lengths[row]);
-                        to == from || to == 0 || window.is_none_or(|window| from <= window.get())
+                    // Refused only when a next token would miss a key that it sees.
+                    let misses = (0..3).any(|row| {
+                        let seen = oldest_visible(lengths[row], window)..lengths[row];
+                        let keys = &stored[row][..held[row].keys()];
+                        texts[row][seen].iter().any(|token| !keys.contains(token))
                     });
-                    prop_assert!(back.is_some() || !ring);
+                    prop_assert_eq!(back.is_none(), misses);
                     if let Some(back) = back {
                         held = back;
                         for (text, length) in texts.iter_mut().zip(lengths) {

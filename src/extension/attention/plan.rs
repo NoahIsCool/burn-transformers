@@ -47,16 +47,16 @@ pub(super) const fn oldest_visible(position: usize, window: Option<NonZeroUsize>
 
 /// Returns the row after a return to its first `length` tokens.
 ///
-/// The result is `None` when the row never had that many tokens, or when the next token
-/// would see a position whose key is gone. Going back to no token always works.
+/// The next token takes the position `length`. Besides itself it sees the positions from
+/// [`oldest_visible`] on, and the result is `None` when the key of one of them is gone,
+/// or when the row never had `length` tokens. The first token of a row and any token
+/// under a window of one see nothing but themselves, so they need no key.
 pub(super) fn rewound(held: Held, length: usize, window: Option<NonZeroUsize>) -> Option<Held> {
-    if length == 0 {
-        return Some(Held::default());
-    }
-    // The window of the next query starts at or before `length`, so `first <= length`.
-    (length <= held.end && held.first <= oldest_visible(length, window)).then_some(Held {
+    let oldest = oldest_visible(length, window);
+    let found = oldest == length || held.first <= oldest;
+    (length <= held.end && found).then_some(Held {
+        first: held.first.min(length),
         end: length,
-        ..held
     })
 }
 

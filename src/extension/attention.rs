@@ -662,16 +662,15 @@ impl<B: Backend> LayerState for KeyValueState<B> {
 
     /// Copies whole rows to their new places.
     fn reorder(&mut self, rows: &[usize]) -> Result<()> {
-        let held = rows
-            .iter()
-            .map(|&row| self.rows.get(row).copied())
-            .collect::<Option<Vec<_>>>()
-            .ok_or_else(|| {
-                Error::Cache(format!(
-                    "cannot reorder {} rows of keys by {rows:?}",
-                    self.rows.len()
-                ))
-            })?;
+        let held = rows.iter().map(|&row| self.rows.get(row).copied());
+        let held = held.collect::<Option<Vec<_>>>();
+        let held = held.filter(|held| held.len() == self.rows.len());
+        let held = held.ok_or_else(|| {
+            Error::Cache(format!(
+                "cannot reorder {} rows of keys by {rows:?}",
+                self.rows.len()
+            ))
+        })?;
         if let Some(stored) = &mut self.stored {
             let index = rows.iter().map(|&row| row as i64).collect::<Vec<_>>();
             let index = Tensor::<B, 1, Int>::from_data(index.as_slice(), &stored.key.device());

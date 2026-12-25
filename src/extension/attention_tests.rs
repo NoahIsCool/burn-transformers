@@ -934,6 +934,22 @@ fn impossible_settings_are_refused() {
     assert!(message.contains("at least one token"), "{message}");
 }
 
+/// A state inside the state of another layer checks that it hears about all of its rows.
+#[test]
+fn a_state_needs_one_entry_per_row() {
+    let mut state = KeyValueState::<B>::new(&CacheConfig::new(2, 8).unwrap());
+    for lengths in [vec![0], vec![0; 3]] {
+        let message = error(state.truncate(&lengths));
+        assert!(message.contains("lengths for 2 rows"), "{message}");
+    }
+    for rows in [vec![0], vec![0, 2], vec![1, 0, 1]] {
+        let message = error(state.reorder(&rows));
+        assert!(message.contains("cannot reorder 2 rows"), "{message}");
+    }
+    state.truncate(&[0, 0]).unwrap();
+    state.reorder(&[1, 1]).unwrap();
+}
+
 /// A row goes back as far as its next token still finds its window, and all rows or none do.
 #[test]
 fn a_window_limits_the_way_back() {
