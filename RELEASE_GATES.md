@@ -217,6 +217,29 @@ Mac only by luck
 expects these two failures and fails on any other; if the case passes, it only
 prints a notice.
 
+**Sparse dictionaries.** `tests/sparse_dictionary_goldens.rs` loads every
+published format and compares it with an independent implementation.
+`tests/sparse_dictionary_backends.rs` compares a backend with Flex: all
+operations and gradients, and dictionaries that act inside a small model, in
+one pass and in cached passes. Their Flex runs are part of `cargo test`; the
+accelerator tests are ignored and use the bounds of the tiny goldens:
+
+```sh
+cargo test --locked --features metal,autodiff --test sparse_dictionary_goldens \
+  --test sparse_dictionary_backends metal -- --ignored --nocapture --test-threads 1
+cargo test --locked --features cuda,autodiff --test sparse_dictionary_goldens \
+  --test sparse_dictionary_backends cuda -- --ignored --nocapture --test-threads 1
+```
+
+The second suite uses multiples of 1/64, whose matrix products are exact even
+in TF32. A dictionary that does not normalize its input must therefore choose
+exactly the same features on every backend. On an RTX 3090 (compute capability
+8.6, TF32; driver 595.58.03, NVRTC 12.4) with `src/` tree `a732306b8525` all
+tests passed. Relative to the largest magnitude of the compared values,
+dictionaries by themselves deviated by at most `5.5e-4` and those inside the
+model by `1.1e-3`. The formats stayed within `4.9e-3` of their reference
+values. Metal has not been run.
+
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:
 

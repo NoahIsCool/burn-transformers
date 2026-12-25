@@ -10,8 +10,22 @@
 //!
 //! The same files, damaged in many ways, check that untrusted input leads to
 //! errors and never to a panic or silently different parameters.
+//!
+//! These are ordinary tests on Flex. Ignored ones load all files on Metal or
+//! CUDA and compare there; `tests/sparse_dictionary_backends.rs` covers the
+//! operations for which there are no reference values:
+//!
+//! ```text
+//! cargo test --locked --features metal --test sparse_dictionary_goldens -- --ignored --nocapture --test-threads 1
+//! cargo test --locked --features cuda --test sparse_dictionary_goldens -- --ignored --nocapture --test-threads 1
+//! ```
 
 #![cfg(feature = "flex")]
+
+#[path = "support/backend_numerics.rs"]
+mod backend_numerics;
+#[path = "support/tiny_goldens.rs"]
+mod tiny_goldens;
 
 use std::{
     collections::BTreeMap,
@@ -22,7 +36,10 @@ use std::{
 use burn::{
     backend::Flex,
     module::{Module, ModuleVisitor, Param},
-    tensor::{DType, Tensor, TensorData, backend::BackendTypes},
+    tensor::{
+        DType, Tensor, TensorData,
+        backend::{Backend, BackendTypes},
+    },
 };
 use proptest::prelude::*;
 use serde::Deserialize;
@@ -149,7 +166,12 @@ impl Case {
     }
 
     /// Loads the dictionary from `folder` with the function that the case names.
-    fn load(&self, folder: &Path, dtype: DTypePolicy) -> transformers::Result<Loaded> {
+    fn load<B: Backend>(
+        &self,
+        folder: &Path,
+        dtype: DTypePolicy,
+        device: &B::Device,
+    ) -> transformers::Result<Loaded<B>> {
         let options = DictionaryLoadOptions {
             dtype,
             input_scale: self.options.input_scale,
@@ -157,42 +179,41 @@ impl Case {
             center_channels: Some(false),
             ..DictionaryLoadOptions::default()
         };
-        let device = device();
         Ok(match self.loader.as_str() {
             "dictionary" => {
-                let published = load::dictionary(folder, &options, &device)?;
+                let published = load::dictionary(folder, &options, device)?;
                 Loaded::Single(Box::new(published.dictionary))
             }
             // The fixture holds the file of layer 1.
             "circuit_tracer" => {
-                let published = load::circuit_tracer(folder, 1, &options, &device)?;
+                let published = load::circuit_tracer(folder, 1, &options, device)?;
                 Loaded::Single(Box::new(published.dictionary))
             }
             "circuit_tracer_cross_layer" => Loaded::Layers(
-                load::circuit_tracer_cross_layer(folder, &options, &device)?.transcoder,
+                load::circuit_tracer_cross_layer(folder, &options, device)?.transcoder,
             ),
             "gemma_scope_2_cross_layer" => Loaded::Layers(
-                load::gemma_scope_2_cross_layer(folder, &options, &device)?.transcoder,
+                load::gemma_scope_2_cross_layer(folder, &options, device)?.transcoder,
             ),
             other => panic!("unknown loader `{other}`"),
         })
     }
 
     /// Writes and loads the undamaged files.
-    fn loaded(&self, dtype: DTypePolicy) -> Loaded {
+    fn loaded<B: Backend>(&self, dtype: DTypePolicy, device: &B::Device) -> Loaded<B> {
         let root = TempDir::new().unwrap();
-        self.load(&self.write(root.path()), dtype)
+        self.load(&self.write(root.path()), dtype, device)
             .unwrap_or_else(|error| panic!("{}: {error}", self.name))
     }
 
     /// One F32 input per layer.
-    fn inputs(&self) -> Vec<Tensor<Cpu, 3>> {
+    fn inputs<B: Backend>(&self, device: &B::Device) -> Vec<Tensor<B, 3>> {
         self.inputs
             .iter()
             .map(|values| {
                 Tensor::from_data(
                     TensorData::new(values.clone(), self.shape),
-                    (&device(), DType::F32),
+                    (device, DType::F32),
                 )
             })
             .collect()
@@ -202,16 +223,16 @@ impl Case {
 // Evaluation.
 
 /// Module that a case loads.
-enum Loaded {
+enum Loaded<B: Backend> {
     /// An autoencoder or transcoder.
     Single(
         /// The module, boxed because it is much larger than the other variant.
-        Box<LoadedDictionary<Cpu>>,
+        Box<LoadedDictionary<B>>,
     ),
     /// A cross-layer transcoder.
     Layers(
         /// The module with all its layers.
-        CrossLayerTranscoder<Cpu>,
+        CrossLayerTranscoder<B>,
     ),
 }
 
@@ -223,9 +244,9 @@ struct Values {
     outputs: Vec<Vec<f64>>,
 }
 
-impl Loaded {
+impl<B: Backend> Loaded<B> {
     /// Evaluates with complete feature tensors, as training does.
-    fn dense(&self, inputs: &[Tensor<Cpu, 3>]) -> transformers::Result<Values> {
+    fn dense(&self, inputs: &[Tensor<B, 3>]) -> transformers::Result<Values> {
         let (features, outputs) = match self {
             Self::Single(module) => match module.as_ref() {
                 LoadedDictionary::Autoencoder(module) => {
@@ -234,7 +255,8 @@ impl Loaded {
                 }
                 LoadedDictionary::Transcoder(module) => {
                     let [batch, tokens, _] = inputs[0].dims();
-                    let target = Tensor::zeros([batch, tokens, module.output_width()], &device());
+                    let shape = [batch, tokens, module.output_width()];
+                    let target = Tensor::zeros(shape, &inputs[0].device());
                     let output = module.forward(inputs[0].clone(), target)?;
                     (vec![output.features], vec![output.reconstruction])
                 }
@@ -251,7 +273,7 @@ impl Loaded {
     }
 
     /// Evaluates through sparse host features and bounded chunks, as attached dictionaries do.
-    fn streamed(&self, inputs: &[Tensor<Cpu, 3>]) -> transformers::Result<Values> {
+    fn streamed(&self, inputs: &[Tensor<B, 3>]) -> transformers::Result<Values> {
         let (features, outputs) = match self {
             Self::Single(module) => (
                 vec![module.encode_sparse(inputs[0].clone(), None)?],
@@ -311,15 +333,15 @@ struct ParameterDTypes(
     Vec<DType>,
 );
 
-impl ModuleVisitor<Cpu> for ParameterDTypes {
+impl<B: Backend> ModuleVisitor<B> for ParameterDTypes {
     /// Records the dtype of one parameter.
-    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<Cpu, D>>) {
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<B, D>>) {
         self.0.push(parameter.val().dtype());
     }
 }
 
 /// Row-major values of a tensor of any floating dtype.
-fn values<const D: usize>(tensor: Tensor<Cpu, D>) -> Vec<f64> {
+fn values<B: Backend, const D: usize>(tensor: Tensor<B, D>) -> Vec<f64> {
     tensor.into_data().iter::<f64>().collect()
 }
 
@@ -333,6 +355,13 @@ fn complete(features: &SparseFeatures) -> Vec<f64> {
         }
     }
     values
+}
+
+/// Largest magnitude among some values.
+fn magnitude(values: &[f64]) -> f64 {
+    values
+        .iter()
+        .fold(0.0, |largest, value| largest.max(value.abs()))
 }
 
 /// Compares one layer's values; returns the largest absolute deviation.
@@ -356,11 +385,18 @@ fn largest_gap(
 }
 
 /// Compares all cases with their reference values, evaluated both ways.
-fn compare(dtype: TensorDType, allowed: impl Fn(f64) -> f64 + Copy) {
+///
+/// `allowed` gives the largest deviation from an expected value, and also
+/// receives the largest magnitude among the values of its layer.
+fn compare<B: Backend>(
+    device: &B::Device,
+    dtype: TensorDType,
+    allowed: impl Fn(f64, f64) -> f64 + Copy,
+) {
     let mut largest = 0.0_f64;
     for case in cases() {
-        let loaded = case.loaded(DTypePolicy::Cast(dtype));
-        let inputs = case.inputs();
+        let loaded = case.loaded::<B>(DTypePolicy::Cast(dtype), device);
+        let inputs = case.inputs(device);
         for (path, result) in [
             ("dense", loaded.dense(&inputs)),
             ("streamed", loaded.streamed(&inputs)),
@@ -378,6 +414,8 @@ fn compare(dtype: TensorDType, allowed: impl Fn(f64) -> f64 + Copy) {
                 );
                 for (layer, (actual, expected)) in actual.iter().zip(expected).enumerate() {
                     let context = format!("{} ({path}) {kind} {layer}", case.name);
+                    let scale = magnitude(expected);
+                    let allowed = |value| allowed(value, scale);
                     largest = largest.max(largest_gap(actual, expected, allowed, &context));
                     if kind == "features" {
                         // Every decision has a safe margin, so the active sets must be equal.
@@ -405,7 +443,7 @@ fn compare(dtype: TensorDType, allowed: impl Fn(f64) -> f64 + Copy) {
 /// factor of about a hundred.
 #[test]
 fn every_format_agrees_with_the_reference_to_the_printed_digits() {
-    compare(TensorDType::F64, |expected| {
+    compare::<Cpu>(&device(), TensorDType::F64, |expected, _| {
         F64_RELATIVE * expected.abs() + F64_ABSOLUTE
     });
 }
@@ -413,7 +451,7 @@ fn every_format_agrees_with_the_reference_to_the_printed_digits() {
 /// In F32, the usual dtype, every format stays within the tolerance of the other goldens.
 #[test]
 fn every_format_agrees_with_the_reference_in_f32() {
-    compare(TensorDType::F32, |_| F32_ABSOLUTE);
+    compare::<Cpu>(&device(), TensorDType::F32, |_, _| F32_ABSOLUTE);
 }
 
 /// All parameters have the dtype in which the publisher computes, unless the options choose one.
@@ -432,7 +470,7 @@ fn parameters_have_the_published_or_the_chosen_dtype() {
             (DTypePolicy::Cast(TensorDType::F16), DType::F16),
             (DTypePolicy::Cast(TensorDType::F64), DType::F64),
         ] {
-            let dtypes = case.loaded(policy).dtypes();
+            let dtypes = case.loaded::<Cpu>(policy, &device()).dtypes();
             // At least a matrix and a bias for either half.
             assert!(dtypes.len() >= 4, "{}: {dtypes:?}", case.name);
             assert!(
@@ -452,17 +490,15 @@ fn parameters_have_the_published_or_the_chosen_dtype() {
 #[test]
 fn a_half_precision_dictionary_runs_in_its_own_dtype() {
     let case = case("circuit-tracer-relu-skip");
-    let loaded = case.loaded(DTypePolicy::Auto);
-    let inputs = case.inputs();
+    let loaded = case.loaded::<Cpu>(DTypePolicy::Auto, &device());
+    let inputs = case.inputs(&device());
     for result in [loaded.dense(&inputs), loaded.streamed(&inputs)] {
         let result = result.unwrap();
         for (actual, expected) in [
             (&result.features[0], &case.features[0]),
             (&result.outputs[0], &case.outputs[0]),
         ] {
-            let scale = expected
-                .iter()
-                .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+            let scale = magnitude(expected);
             let gap = largest_gap(actual, expected, |_| 12.0 / 256.0 * scale, "BF16");
             assert!(gap > F32_ABSOLUTE, "computed in a wider dtype than BF16");
         }
@@ -480,7 +516,10 @@ fn a_half_precision_dictionary_runs_in_its_own_dtype() {
 fn no_damaged_byte_of_an_archive_changes_a_parameter() {
     for name in ["gemma-scope-residual", "gemma-scope-transcoder"] {
         let case = case(name);
-        let original = case.loaded(DTypePolicy::Auto).parameters();
+        let load = |folder: &Path| case.load::<Cpu>(folder, DTypePolicy::Auto, &device());
+        let original = case
+            .loaded::<Cpu>(DTypePolicy::Auto, &device())
+            .parameters();
         let root = TempDir::new().unwrap();
         let folder = case.write(root.path());
         let archive = folder.join("params.npz");
@@ -491,7 +530,7 @@ fn no_damaged_byte_of_an_archive_changes_a_parameter() {
                 let mut damaged = bytes.clone();
                 damaged[position] ^= difference;
                 fs::write(&archive, damaged).unwrap();
-                match case.load(&folder, DTypePolicy::Auto) {
+                match load(&folder) {
                     Ok(loaded) => assert!(
                         loaded.parameters() == original,
                         "{name}: byte {position} ^ {difference:#x} silently changes parameters"
@@ -520,7 +559,8 @@ fn no_truncated_archive_is_accepted() {
         for length in 0..bytes.len() {
             fs::write(&archive, &bytes[..length]).unwrap();
             assert!(
-                case.load(&folder, DTypePolicy::Auto).is_err(),
+                case.load::<Cpu>(&folder, DTypePolicy::Auto, &device())
+                    .is_err(),
                 "{name}: accepted the first {length} of {} bytes",
                 bytes.len()
             );
@@ -567,10 +607,49 @@ proptest! {
             None => bytes.truncate(position),
         }
         fs::write(folder.join(name), bytes).unwrap();
-        if let Ok(loaded) = case.load(&folder, DTypePolicy::Auto) {
-            let inputs = case.inputs();
+        if let Ok(loaded) = case.load::<Cpu>(&folder, DTypePolicy::Auto, &device()) {
+            let inputs = case.inputs(&device());
             let _ = loaded.dense(&inputs);
             let _ = loaded.streamed(&inputs);
         }
+    }
+}
+
+// Accelerators.
+
+/// Compares all cases in F32 on an accelerator, within the bound of its probed matrix precision.
+#[cfg(any(all(feature = "metal", target_os = "macos"), feature = "cuda"))]
+fn compare_on_accelerator<B: Backend>(device: &B::Device) {
+    let bound = tiny_goldens::golden_bound::<B>(device);
+    compare::<B>(device, TensorDType::F32, |_, scale| {
+        f64::from(bound.allowed(scale as f32))
+    });
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal {
+    //! Metal against the reference values.
+
+    use burn::backend::Metal;
+
+    /// Metal: every format, loaded and computed in F32.
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_every_format_agrees_with_the_reference() {
+        super::compare_on_accelerator::<Metal>(&Default::default());
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod cuda {
+    //! CUDA against the reference values.
+
+    use burn::backend::Cuda;
+
+    /// CUDA: every format, loaded and computed in F32.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_every_format_agrees_with_the_reference() {
+        super::compare_on_accelerator::<Cuda>(&Default::default());
     }
 }
