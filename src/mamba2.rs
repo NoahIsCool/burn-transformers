@@ -123,7 +123,7 @@ use crate::{
     architecture::TokenMask,
     delta_net::{
         decay::{ChunkProducts, Decay, segment_products},
-        softplus, trailing_unit_axis,
+        insert_axis, reshape, softplus,
     },
     division::ceil_div_usize,
     intervention::{Hooks, PointInfo, RecurrenceHooks, RecurrencePoints, show_recurrence},
@@ -564,7 +564,7 @@ impl<B: Backend> GatedGroupRmsNorm<B> {
         };
         let dtype = values.dtype();
         let gated = values.cast(DType::F32) * gate;
-        let grouped = gated.reshape([batch, sequence, self.groups, group_width]);
+        let grouped = reshape(gated, [batch, sequence, self.groups, group_width]);
         let inverse_rms = (grouped.clone().square().mean_dim(3) + self.epsilon)
             .sqrt()
             .recip();
@@ -1044,22 +1044,14 @@ impl<B: Backend> Mamba2<B> {
             group_state_width,
             c_start,
         } = convolution_slices(intermediate, self.groups, self.state_size);
-        let x = convolved.clone().narrow(2, 0, intermediate).reshape([
-            batch,
-            sequence,
-            self.num_heads,
-            self.head_dim,
-        ]);
-        let b = convolved
-            .clone()
-            .narrow(2, intermediate, group_state_width)
-            .reshape([batch, sequence, self.groups, self.state_size]);
-        let c = convolved.narrow(2, c_start, group_state_width).reshape([
-            batch,
-            sequence,
-            self.groups,
-            self.state_size,
-        ]);
+        let split = |channels: Tensor<B, 3>, heads, width| {
+            reshape(channels, [batch, sequence, heads, width])
+        };
+        let heads = |channels| split(channels, self.num_heads, self.head_dim);
+        let groups = |channels| split(channels, self.groups, self.state_size);
+        let x = heads(convolved.clone().narrow(2, 0, intermediate));
+        let b = groups(convolved.clone().narrow(2, intermediate, group_state_width));
+        let c = groups(convolved.narrow(2, c_start, group_state_width));
 
         let steps = modes.groups.iter().map(|(mode, rows)| {
             let limits = self.time_step_clamp.for_mode(*mode);
@@ -1100,12 +1092,7 @@ impl<B: Backend> Mamba2<B> {
             terminal.push(recurrent.cast(recurrent_dtype));
         }
         let scans = modes.show_scans(&mut hooks, scans)?;
-        let gate = activation::silu(gate.cast(DType::F32)).reshape([
-            batch,
-            sequence,
-            self.num_heads,
-            self.head_dim,
-        ]);
+        let gate = heads(activation::silu(gate.cast(DType::F32)));
         let gate = show_recurrence(&mut hooks, RecurrencePoints::output_gate, gate)?;
         let gate = gate.reshape([batch, sequence, intermediate]);
         let normalized = modes.groups.iter().zip(scans).map(|((_, rows), scan)| {
@@ -1528,8 +1515,9 @@ fn zero_invalid<B: Backend>(
 ) -> Tensor<B, 3> {
     match invalid {
         Some(invalid) => {
+            let invalid = insert_axis::<_, _, 3, _>(invalid.clone(), 2);
             let shape = values.dims();
-            values.mask_fill(invalid.clone().unsqueeze_dim::<3>(2).expand(shape), 0.0)
+            values.mask_fill(invalid.expand(shape), 0.0)
         }
         None => values,
     }
@@ -1631,8 +1619,8 @@ fn recurrent_scan_with<B: Backend>(
                 (dt_t.clone().cast(DType::F32) * a.clone().reshape([1, heads])).exp()
             }
             StepDecay::Factors(factors) => factors.clone().narrow(1, token, 1).squeeze_dim::<2>(1),
-        }
-        .reshape([batch, heads, 1, 1]);
+        };
+        let decay = reshape(decay, [batch, heads, 1, 1]);
         let update = input_update(dt_t, b_t, x_t.clone(), outer_product_as_matmul);
         let next_state = state * decay + update.cast(DType::F32);
 
@@ -1652,7 +1640,7 @@ fn recurrent_scan_with<B: Backend>(
         // cache precision observable on the next recurrent token.
         let stored = next_state.cast(state_dtype);
         if collect {
-            snapshots.push(stored.clone().unsqueeze_dim::<5>(1));
+            snapshots.push(insert_axis::<_, _, 5, _>(stored.clone(), 1));
         }
         state = stored.cast(DType::F32);
     }
@@ -1698,13 +1686,12 @@ fn input_update<B: Backend>(
     let [batch, heads, head_dim] = x_t.dims();
     let state_size = b_t.dims()[2];
     if outer_product_as_matmul {
-        let discretized_b =
-            (dt_t.reshape([batch, heads, 1]) * b_t).reshape([batch * heads, 1, state_size]);
+        let discretized_b = (insert_axis(dt_t, 2) * b_t).reshape([batch * heads, 1, state_size]);
         x_t.reshape([batch * heads, head_dim, 1])
             .matmul(discretized_b)
             .reshape([batch, heads, head_dim, state_size])
     } else {
-        let discretized_b = dt_t.reshape([batch, heads, 1, 1]) * b_t.unsqueeze_dim::<4>(2);
+        let discretized_b = reshape(dt_t, [batch, heads, 1, 1]) * b_t.unsqueeze_dim::<4>(2);
         discretized_b * x_t.unsqueeze_dim::<4>(3)
     }
 }
@@ -1771,7 +1758,7 @@ pub(crate) fn chunked_scan_with_budget<B: Backend>(
     budget: usize,
 ) -> Result<(Tensor<B, 4>, Tensor<B, 4>)> {
     let [batch, sequence, heads, head_dim] = x.dims();
-    let [_, _, groups, state_size] = b.dims();
+    let groups = b.dims()[2];
     // `group_width` exists exactly when `groups > 0` divides `heads`, which is
     // `heads_per_group`'s precondition in every block.
     if sequence == 0 || chunk_size == 0 || plan::group_width(heads, groups).is_none() {
@@ -1805,26 +1792,29 @@ pub(crate) fn chunked_scan_with_budget<B: Backend>(
     } in blocks
     {
         // One number per head and token, `[b, h, c, l]`.
-        let per_step = |numbers: &Tensor<B, 3>, fill: f64| {
-            let numbers = trailing_unit_axis(numbers.clone().narrow(2, start, width));
-            pad_time(numbers, padding, fill).reshape([batch, heads, count, chunk_size])
+        let numbers = |steps: &Tensor<B, 3>, fill: f64| {
+            let steps = pad_time(steps.clone().narrow(2, start, width), padding, fill);
+            reshape(steps, [batch, heads, count, chunk_size])
         };
-        let dt = per_step(&dt, 0.0);
+        // One vector per head or group and token, `[b, h, c, l, p]` or `[b, g, c, l, n]`.
+        let vectors = |steps: &Tensor<B, 4>| {
+            let [_, rows, _, size] = steps.dims();
+            let steps = pad_time(steps.clone().narrow(2, start, width), padding, 0.0);
+            reshape(steps, [batch, rows, count, chunk_size, size])
+        };
+        let dt = numbers(&dt, 0.0);
         let decay = match &decay {
             StepDecay::Rates(a) => {
                 Decay::Logarithm(dt.clone() * a.clone().reshape([1, heads, 1, 1]))
             }
-            StepDecay::Factors(factors) => Decay::Factor(per_step(factors, 1.0)),
+            StepDecay::Factors(factors) => Decay::Factor(numbers(factors, 1.0)),
         };
         let operands = BlockOperands {
-            x: pad_time(x.clone().narrow(2, start, width), padding, 0.0)
-                .reshape([batch, heads, count, chunk_size, head_dim]),
+            x: vectors(&x),
             dt,
             decay,
-            b: pad_time(b.clone().narrow(2, start, width), padding, 0.0)
-                .reshape([batch, groups, count, chunk_size, state_size]),
-            c: pad_time(c.clone().narrow(2, start, width), padding, 0.0)
-                .reshape([batch, groups, count, chunk_size, state_size]),
+            b: vectors(&b),
+            c: vectors(&c),
         };
         let x_block = operands.x.clone();
         let (output, next) = scan_block(operands, state, &masks)?;
@@ -1843,16 +1833,17 @@ pub(crate) fn chunked_scan_with_budget<B: Backend>(
 ///
 /// Zero `x`, `B`, `C`, and `dt`, and a decay factor of one, are exact identity
 /// transitions: they leave the state unchanged and their outputs are discarded.
-fn pad_time<B: Backend>(tensor: Tensor<B, 4>, padding: usize, fill: f64) -> Tensor<B, 4> {
+fn pad_time<B: Backend, const D: usize>(
+    tensor: Tensor<B, D>,
+    padding: usize,
+    fill: f64,
+) -> Tensor<B, D> {
     if padding == 0 {
         return tensor;
     }
-    let [batch, heads, _, width] = tensor.dims();
-    let steps = Tensor::full(
-        [batch, heads, padding, width],
-        fill,
-        (&tensor.device(), tensor.dtype()),
-    );
+    let mut shape = tensor.dims();
+    shape[2] = padding;
+    let steps = Tensor::full(shape, fill, (&tensor.device(), tensor.dtype()));
     Tensor::cat(vec![tensor, steps], 2)
 }
 
@@ -1905,17 +1896,24 @@ fn scan_block<B: Backend>(
     } = BlockDecays::new(decay, masks);
     // C_t · B_s for every target/source pair, once per group: [b, g, c, l, l].
     let content = c.clone().matmul(b.clone().swap_dims(3, 4));
-    let weighted = (transitions.reshape([batch, groups, per_group, chunks, width, width])
-        * content.unsqueeze_dim::<6>(2))
-    .reshape([batch, heads, chunks, width, width]);
-    let input = x * dt.unsqueeze_dim::<5>(4);
+    // `[b, h, ..]` to `[b, g, h / g, ..]`, which matrices of a group, `[b, g, 1, ..]`, broadcast to.
+    let by_group = |matrices: Tensor<B, 5>| {
+        let [_, _, chunks, rows, columns] = matrices.dims();
+        reshape(matrices, [batch, groups, per_group, chunks, rows, columns])
+    };
+    let across_group = |matrices: Tensor<B, 5>| insert_axis::<_, _, 6, _>(matrices, 2);
+    // `[b, h, c, l]` to `[b, h, c, l, 1]`, which scales the vectors of every token.
+    let scales = |numbers: Tensor<B, 4>| insert_axis::<_, _, 5, _>(numbers, 4);
+
+    let weighted = (by_group(transitions) * across_group(content))
+        .reshape([batch, heads, chunks, width, width]);
+    let input = x * scales(dt);
     let diagonal = weighted.matmul(input.clone());
 
     // Chunk-local states from zero: [b, h, c, p, n].
-    let local = (input * to_end.unsqueeze_dim::<5>(4))
-        .reshape([batch, groups, per_group, chunks, width, head_dim])
+    let local = by_group(input * scales(to_end))
         .swap_dims(4, 5)
-        .matmul(b.unsqueeze_dim::<6>(2))
+        .matmul(across_group(b))
         .reshape([batch, heads, chunks, head_dim * state_size]);
 
     // Chunk-entry states from the segmented chunk decays: [b, h, c + 1, p * n].
@@ -1930,16 +1928,17 @@ fn scan_block<B: Backend>(
         .clone()
         .narrow(2, chunks, 1)
         .reshape([batch, heads, head_dim, state_size]);
-    let entry = states
-        .narrow(2, 0, chunks)
-        .reshape([batch, groups, per_group, chunks, head_dim, state_size]);
+    let entry = reshape(
+        states.narrow(2, 0, chunks),
+        [batch, groups, per_group, chunks, head_dim, state_size],
+    );
 
     // Outputs carried from each chunk's entry state: [b, h, c, l, p].
     let off_diagonal = entry
-        .matmul(c.swap_dims(3, 4).unsqueeze_dim::<6>(2))
+        .matmul(across_group(c.swap_dims(3, 4)))
         .reshape([batch, heads, chunks, head_dim, width])
         .swap_dims(3, 4)
-        * from_start.unsqueeze_dim::<5>(4);
+        * scales(from_start);
     Ok((diagonal + off_diagonal, terminal))
 }
 
@@ -2095,15 +2094,18 @@ impl<B: Backend> SegmentMasks<B> {
         };
         if !flattened {
             let square = [1, 1, 1, width, width];
-            let terms = log_decay.unsqueeze_dim::<5>(4) * table(&self.inside).reshape(square);
+            let terms =
+                insert_axis::<_, _, 5, _>(log_decay, 4) * table(&self.inside).reshape(square);
             return (terms.cumsum(3) + table(&self.future_bias).reshape(square)).exp();
         }
         // Reshaping the expanded `[.., w, 1 -> w]` view materializes it; Flex
         // collapses that copy to a 2-D `[b·h·c·w, w]` tiled copy with a
         // stride-zero column, several times faster than `repeat_dim`'s
         // one-element chunks.
-        let terms =
-            log_decay.unsqueeze_dim::<5>(4).expand(shape).reshape(flat) * table(&self.inside);
+        let terms = insert_axis::<_, _, 5, _>(log_decay, 4)
+            .expand(shape)
+            .reshape(flat)
+            * table(&self.inside);
         (terms.reshape(shape).cumsum(3).reshape(flat) + table(&self.future_bias))
             .exp()
             .reshape(shape)

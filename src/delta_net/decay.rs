@@ -19,6 +19,7 @@
 
 use burn::tensor::{Bool, Tensor, backend::Backend};
 
+use super::trailing_unit_axis;
 use crate::{Result, intervention::RecurrenceHooks};
 
 /// The factor by which the state is multiplied, one entry per token and head.
@@ -128,11 +129,7 @@ pub(crate) fn segment_products<B: Backend>(factors: Tensor<B, 4>) -> Tensor<B, 5
     let before = Tensor::<B, 2, Bool>::tril_mask([width, width], -1, &place.0)
         .reshape([1, 1, 1, width, width])
         .expand(shape);
-    // The unit axis is prepended and moved to the end; see `super::trailing_unit_axis`.
-    let rows = factors
-        .unsqueeze_dim::<5>(0)
-        .permute([1, 2, 3, 4, 0])
-        .expand(shape);
+    let rows = trailing_unit_axis::<_, _, 5, _>(factors).expand(shape);
     let mut products = rows.mask_fill(before, 1.0);
     let mut reach = 1;
     while reach < width {

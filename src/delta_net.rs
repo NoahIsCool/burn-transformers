@@ -71,7 +71,7 @@ use burn::{
         conv::{Conv1d, Conv1dConfig},
     },
     tensor::{
-        Bool, DType, Distribution, FloatDType, IndexingUpdateOp, Int, Tensor, activation,
+        BasicOps, Bool, DType, Distribution, FloatDType, IndexingUpdateOp, Int, Tensor, activation,
         backend::Backend,
     },
 };
@@ -525,10 +525,10 @@ fn convolution_snapshots<B: Backend>(
             .reshape([1, sequence])
             .expand([batch, sequence]),
     };
-    let offsets = Tensor::<B, 1, Int>::arange(0..width as i64, &device).reshape([1, 1, width]);
-    let index = (valid_through.reshape([batch, sequence, 1]) + offsets)
-        .reshape([batch, sequence, 1, width])
-        .expand([batch, sequence, channels, width]);
+    let offsets = Tensor::<B, 1, Int>::arange(0..width as i64, &device).reshape([1, 1, 1, width]);
+    // `[batch, sequence, 1, 1]`: both unit axes are prepended, as in `trailing_unit_axis`.
+    let valid_through = valid_through.unsqueeze::<4>().permute([2, 3, 0, 1]);
+    let index = (valid_through + offsets).expand([batch, sequence, channels, width]);
     joined
         .reshape([batch, 1, channels, timeline])
         .expand([batch, sequence, channels, timeline])
@@ -822,32 +822,17 @@ impl<B: Backend> GatedDeltaNet<B> {
             self.value_heads,
             self.value_head_dim,
         );
-        let query = mixed.clone().narrow(2, 0, key_width).reshape([
-            batch,
-            sequence,
-            self.key_heads,
-            self.key_head_dim,
-        ]);
-        let key = mixed.clone().narrow(2, key_width, key_width).reshape([
-            batch,
-            sequence,
-            self.key_heads,
-            self.key_head_dim,
-        ]);
-        let value = mixed.narrow(2, value_start, value_width).reshape([
-            batch,
-            sequence,
-            self.value_heads,
-            self.value_head_dim,
-        ]);
+        let split = |channels: Tensor<B, 3>, heads, width| {
+            reshape(channels, [batch, sequence, heads, width])
+        };
+        let key_heads = |channels| split(channels, self.key_heads, self.key_head_dim);
+        let value_heads = |channels| split(channels, self.value_heads, self.value_head_dim);
+        let query = key_heads(mixed.clone().narrow(2, 0, key_width));
+        let key = key_heads(mixed.clone().narrow(2, key_width, key_width));
+        let value = value_heads(mixed.narrow(2, value_start, value_width));
         let query = repeat_delta_heads(query, self.value_heads);
         let key = repeat_delta_heads(key, self.value_heads);
-        let z = operations::linear(masked_hidden.clone(), &self.in_proj_z)?.reshape([
-            batch,
-            sequence,
-            self.value_heads,
-            self.value_head_dim,
-        ]);
+        let z = value_heads(operations::linear(masked_hidden.clone(), &self.in_proj_z)?);
         let beta = activation::sigmoid(operations::linear(masked_hidden.clone(), &self.in_proj_b)?);
         let a = operations::linear(masked_hidden, &self.in_proj_a)?.cast(DType::F32);
         let decay_rate = self
@@ -1085,21 +1070,15 @@ impl<B: Backend> TokenCompaction<B> {
     /// Reorders `[batch, channels, sequence]` columns into compacted order.
     fn compact(&self, values: Tensor<B, 3>, channels: usize) -> Tensor<B, 3> {
         let [batch, sequence] = self.source.dims();
-        let index = self
-            .source
-            .clone()
-            .unsqueeze_dim::<3>(1)
-            .expand([batch, channels, sequence]);
+        let index =
+            insert_axis::<_, _, 3, _>(self.source.clone(), 1).expand([batch, channels, sequence]);
         values.gather(2, index)
     }
 
     /// Returns compacted `[batch, channels, sequence]` columns to their original positions.
     fn restore(&self, values: Tensor<B, 3>, channels: usize) -> Tensor<B, 3> {
         let [batch, sequence] = self.destination.dims();
-        let index = self
-            .destination
-            .clone()
-            .unsqueeze_dim::<3>(1)
+        let index = insert_axis::<_, _, 3, _>(self.destination.clone(), 1)
             .expand([batch, channels, sequence]);
         values.gather(2, index)
     }
@@ -1116,9 +1095,7 @@ impl<B: Backend> TokenCompaction<B> {
             + self.valid_counts.clone().expand([batch, width]);
         joined.gather(
             2,
-            offsets
-                .unsqueeze_dim::<3>(1)
-                .expand([batch, channels, width]),
+            insert_axis::<_, _, 3, _>(offsets, 1).expand([batch, channels, width]),
         )
     }
 }
@@ -1137,15 +1114,8 @@ fn mask_hidden<B: Backend>(
     let Some(mask) = token_mask else {
         return hidden;
     };
-    let dtype = hidden.dtype();
-    hidden
-        * mask
-            .as_tensor()
-            .clone()
-            .int()
-            .float()
-            .cast(dtype)
-            .unsqueeze_dim::<3>(2)
+    let valid = mask.as_tensor().clone().int().float().cast(hidden.dtype());
+    hidden * insert_axis::<_, _, 3, _>(valid, 2)
 }
 
 /// Returns the snapshots that the snapshot kernel recorded.
@@ -1187,8 +1157,7 @@ fn repeat_delta_heads<B: Backend>(tensor: Tensor<B, 4>, value_heads: usize) -> T
     if repetitions == 1 {
         return tensor;
     }
-    tensor
-        .unsqueeze_dim::<5>(3)
+    insert_axis::<_, _, 5, _>(tensor, 3)
         .expand([batch, sequence, key_heads, repetitions, head_dim])
         .reshape([batch, sequence, value_heads, head_dim])
 }
@@ -1504,12 +1473,10 @@ impl<B: Backend> ChunkDecays<B> {
             }
             Decay::Factor(factor) => {
                 let last = factor.dims()[2] - 1;
-                // `[chunks, batch, heads, C]`, and back to `[chunks, batch, C, heads, 1]`. The
-                // unit axis is prepended and moved to the end; see `trailing_unit_axis`.
+                // `[chunks, batch, heads, C]`, and back to `[chunks, batch, C, heads, 1]`.
                 let products = ChunkProducts::new(factor.squeeze_dim::<4>(4).swap_dims(2, 3));
-                let token_minor = |products: Tensor<B, 4>| {
-                    products.unsqueeze_dim::<5>(0).permute([1, 2, 4, 3, 0])
-                };
+                let token_minor =
+                    |products: Tensor<B, 4>| trailing_unit_axis(products).swap_dims(2, 3);
                 let from_start = token_minor(products.from_start);
                 Self {
                     total: heads_major(from_start.clone().narrow(2, last, 1)),
@@ -1775,11 +1742,11 @@ impl<B: Backend> PreparedDeltaRule<B> {
 
         if let Some(mask) = input.token_mask {
             // `[batch, sequence, 1]` validity broadcasts over heads.
-            let head_mask = mask.unsqueeze_dim::<3>(2);
+            let head_mask = insert_axis::<_, _, 3, _>(mask, 2);
             // Explicit F32 indicators: a reduced-precision device default must
             // not create a mixed-dtype product with the F32 operands.
             let head_indicator = head_mask.clone().cast(FloatDType::F32);
-            let feature_indicator = head_indicator.clone().unsqueeze_dim::<4>(3);
+            let feature_indicator = insert_axis::<_, _, 4, _>(head_indicator.clone(), 3);
             query = query * feature_indicator.clone();
             key = key * feature_indicator.clone();
             value = value * feature_indicator;
@@ -1908,12 +1875,13 @@ impl<B: Backend> PreparedDeltaRule<B> {
     }
 }
 
-/// Appends a unit axis, `[batch, sequence, heads]` to `[batch, sequence, heads, 1]`.
+/// Appends a unit axis to a view with any strides, as `[batch, sequence, heads]` to
+/// `[batch, sequence, heads, 1]`.
 ///
 /// The unit axis is prepended and then permuted to the end. Prepending is the
 /// one reshape Burn 0.21's CubeCL backends handle for any strides (a
-/// broadcast that keeps them); the permutation only reorders them. Inserting
-/// unit axes behind a strided tensor's trailing unit axis is not safe there:
+/// broadcast that keeps them); the permutation only reorders them. Raising the
+/// rank of a strided tensor that already ends in a unit axis is not safe there:
 /// `burn_std::tensor::split_strides` starts from that axis's stride and never
 /// moves past it. The recurrence once unsqueezed each token's swapped
 /// `[batch, heads, 1]` slice, whose unit axis has stride `heads`; the result
@@ -1925,12 +1893,49 @@ impl<B: Backend> PreparedDeltaRule<B> {
 /// become all ones. The chunked kernel's operands had the same flaw: with one
 /// head and factors passed as a transposed view (unmasked, so never copied),
 /// `unsqueeze_dim(3)` of `[batch, sequence, 1]` gave the token axis the unit
-/// axis's stride. Both kernels now take their factors through this function.
+/// axis's stride. So had the mask of a single token cut from the mask of a
+/// longer prompt, `[batch, 1]` with the prompt's length as the stride of its
+/// rows. Both kernels now take their factors through this function and their
+/// masks through [`insert_axis`].
 /// `cubecl_reshape_decisions_justify_the_trailing_unit_axis_workaround`
 /// (`delta_net_tests.rs`) pins both CubeCL reshape decisions on the CPU, so a
 /// Burn upgrade that changes either one fails `cargo test`.
-pub(crate) fn trailing_unit_axis<B: Backend>(tensor: Tensor<B, 3>) -> Tensor<B, 4> {
-    tensor.unsqueeze_dim::<4>(0).permute([1, 2, 3, 0])
+///
+/// `E` is `D + 1`.
+pub(crate) fn trailing_unit_axis<B: Backend, const D: usize, const E: usize, K: BasicOps<B>>(
+    tensor: Tensor<B, D, K>,
+) -> Tensor<B, E, K> {
+    tensor.unsqueeze_dim::<E>(0).movedim(0, D)
+}
+
+/// Adds a unit axis at position `axis` of a view with any strides.
+///
+/// Only a view that ends in a unit axis has to take the way of [`trailing_unit_axis`]. `E` is
+/// `D + 1`.
+pub(crate) fn insert_axis<B: Backend, const D: usize, const E: usize, K: BasicOps<B>>(
+    tensor: Tensor<B, D, K>,
+    axis: usize,
+) -> Tensor<B, E, K> {
+    if tensor.dims()[D - 1] != 1 {
+        return tensor.unsqueeze_dim(axis);
+    }
+    tensor.unsqueeze_dim::<E>(0).movedim(0, axis)
+}
+
+/// Splits axes of a view with any strides, as `[batch, sequence, heads * width]` to
+/// `[batch, sequence, heads, width]`.
+///
+/// This is Burn's `reshape` to a higher rank. A view that ends in a unit axis is flattened
+/// first, because it would lose its strides; see [`trailing_unit_axis`]. That copies a view and
+/// costs nothing for a dense tensor.
+pub(crate) fn reshape<B: Backend, const D: usize, const E: usize, K: BasicOps<B>>(
+    tensor: Tensor<B, D, K>,
+    shape: [usize; E],
+) -> Tensor<B, E, K> {
+    if tensor.dims()[D - 1] != 1 {
+        return tensor.reshape(shape);
+    }
+    tensor.flatten::<1>(0, D - 1).reshape(shape)
 }
 
 /// Normalizes the last axis using the FLA-compatible sum-of-squares convention.

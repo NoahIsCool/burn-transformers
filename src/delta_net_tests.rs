@@ -10,9 +10,9 @@ use crate::architecture::TokenMask;
 use super::{
     CHUNKS_PER_BLOCK, ChunkBlock, ChunkOperands, Decay, DeltaNetMode, DeltaRuleConfig,
     DeltaRuleInput, GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetState, PreparedDeltaRule,
-    block_chunk_ranges, causal_decay_matrix, chunked_gated_delta_rule, mask_hidden,
+    block_chunk_ranges, causal_decay_matrix, chunked_gated_delta_rule, insert_axis, mask_hidden,
     prefers_recurrence, recurrent_gated_delta_rule, recurrent_gated_delta_rule_with_snapshots,
-    softplus, trailing_unit_axis, unit_lower_inverse,
+    reshape, softplus, trailing_unit_axis, unit_lower_inverse,
 };
 
 /// Deterministic F32 CPU backend for recurrent and chunked delta-rule comparisons.
@@ -2030,7 +2030,7 @@ fn trailing_unit_axis_keeps_every_row_of_a_strided_tensor() {
         )
         .swap_dims(1, 2);
         let expected = strided.clone().into_data().to_vec::<f32>().unwrap();
-        let lifted = trailing_unit_axis(strided);
+        let lifted: Tensor<TestBackend, 4> = trailing_unit_axis(strided);
         assert_eq!(lifted.dims(), [batch, sequence, heads, 1]);
         assert_eq!(
             lifted.clone().into_data().to_vec::<f32>().unwrap(),
@@ -2049,6 +2049,34 @@ fn trailing_unit_axis_keeps_every_row_of_a_strided_tensor() {
     }
 }
 
+/// Axes inserted into a view, or split from its axes, leave its elements in their order.
+#[test]
+fn inserted_and_split_axes_keep_the_order_of_a_strided_tensor() {
+    let device = Default::default();
+    let [batch, sequence, heads] = [3, 6, 4];
+    for width in [1, 2] {
+        let count = (batch * sequence * heads * width) as i64;
+        // `[batch, sequence, heads, width]` storage viewed as `[batch, heads, sequence, width]`.
+        let strided = Tensor::<TestBackend, 1, Int>::arange(0..count, &device)
+            .float()
+            .reshape([batch, sequence, heads, width])
+            .swap_dims(1, 2);
+        let expected = strided.clone().into_data().to_vec::<f32>().unwrap();
+        for axis in 0..=4 {
+            let mut shape = strided.dims().to_vec();
+            shape.insert(axis, 1);
+            let inserted = insert_axis::<_, _, 5, _>(strided.clone(), axis);
+            assert_eq!(inserted.dims().to_vec(), shape);
+            let actual = inserted.into_data().to_vec::<f32>().unwrap();
+            assert_eq!(actual, expected, "width {width}, axis {axis}");
+        }
+        let split = reshape(strided, [batch, 2, 2, 3, 2, width]);
+        assert_eq!(split.dims(), [batch, 2, 2, 3, 2, width]);
+        let actual = split.into_data().to_vec::<f32>().unwrap();
+        assert_eq!(actual, expected, "width {width}");
+    }
+}
+
 /// Unwraps the strides of a reshape that only rewrites strides.
 fn updated_strides(action: burn_std::tensor::ReshapeAction) -> Vec<usize> {
     match action {
@@ -2060,18 +2088,18 @@ fn updated_strides(action: burn_std::tensor::ReshapeAction) -> Vec<usize> {
 /// Burn 0.21's CubeCL reshape misplaces a strided trailing unit axis and keeps a prepended one.
 ///
 /// `burn-cubecl` decides every reshape with `burn_std::tensor::reshape_action`,
-/// so this pins on the CPU the two decisions [`trailing_unit_axis`] rests on;
-/// Flex reshapes by its own rules, which is why
-/// [`trailing_unit_axis_keeps_every_row_of_a_strided_tensor`] cannot catch a
-/// regression of the workaround. First, the defect: a strided tensor whose
-/// trailing axis has extent one, unsqueezed behind that axis, gets strides
-/// that `split_strides` builds from the unit axis's own stride. Second, the
-/// workaround's premise: prepending a unit axis to a strided tensor is a
-/// broadcast that keeps every original stride. When a Burn upgrade fixes the
-/// first, its assertions fail and the workaround can be revisited.
+/// so this pins on the CPU the decisions that [`trailing_unit_axis`],
+/// [`insert_axis`], and [`reshape`] rest on; Flex reshapes by its own
+/// rules, which is why the two tests above cannot catch a regression of the
+/// workaround. First, the defect: a strided tensor whose trailing axis has
+/// extent one gets strides that `split_strides` builds from the unit axis's own
+/// stride when its rank grows. Second, the workaround's premises: prepending a
+/// unit axis to a strided tensor is a broadcast that keeps every original
+/// stride, and flattening one copies it. When a Burn upgrade fixes the first,
+/// its assertions fail and the workaround can be revisited.
 #[test]
 fn cubecl_reshape_decisions_justify_the_trailing_unit_axis_workaround() {
-    use burn_std::tensor::reshape_action;
+    use burn_std::tensor::{ReshapeAction, reshape_action};
     let [batch, sequence, heads] = [3_usize, 5, 2];
 
     // One token's `[batch, heads, 1]` slice of `[batch, sequence, heads]`
@@ -2098,6 +2126,32 @@ fn cubecl_reshape_decisions_justify_the_trailing_unit_axis_workaround() {
         updated_strides(one_head),
         [sequence * sequence, sequence, sequence, sequence]
     );
+
+    // The mask of one token, cut from the mask of `length` tokens: row `b`
+    // would read the entry `b` places behind the first row's.
+    let length = 65;
+    let mask = reshape_action(
+        &[batch, 1].into(),
+        &[length, 1].into(),
+        &[batch, 1, 1].into(),
+    );
+    assert_eq!(updated_strides(mask), [1, 1, 1]);
+
+    // Mamba-2 splits `[batch, heads, chunks * chunk, 1]` views of token-major
+    // numbers into chunks. Element `(b, h, t)` lies at `(b · tokens + t) ·
+    // heads + h`, but the new strides walk the tokens of one head first.
+    let [chunks, chunk] = [3, 4];
+    let tokens = chunks * chunk;
+    let numbers = [batch, heads, tokens, 1].into();
+    let strides = [tokens * heads, 1, heads, 1].into();
+    let split = reshape_action(&numbers, &strides, &[batch, heads, chunks, chunk, 1].into());
+    assert_eq!(
+        updated_strides(split),
+        [heads * tokens, tokens, chunk, 1, 1]
+    );
+    // Flattened first, they are copied in their order.
+    let flat = reshape_action(&numbers, &strides, &[batch * heads * tokens].into());
+    assert!(matches!(flat, ReshapeAction::Recompute), "{flat:?}");
 
     // The workaround's first step: a prepended unit axis keeps the strides of
     // the transposed `[batch, sequence, heads]` view of `[batch, heads,
