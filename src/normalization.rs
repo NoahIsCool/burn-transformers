@@ -15,8 +15,16 @@
 //! L2 Q/K norm, Gemma value norm, Muse scale-free norms).
 //!
 //! [`LayerNorm`] subtracts the mean first and divides by the standard deviation. It
-//! runs Burn's backend operation and has the record of `burn::nn::LayerNorm`; unlike
-//! that module it shows its epsilon, without which nobody can compute the divisor.
+//! runs Burn's backend operation and has the record of `burn::nn::LayerNorm`. Unlike
+//! that module it shows its epsilon, without which nobody can compute the divisor, and
+//! it evaluates F16 and BF16 states in F32 on every backend.
+//!
+//! That matters because a residual stream can have channels far from the mean: up to
+//! 3,000 in GPT-2. F16 ends at 65,504, so the square of any distance above 255 is
+//! infinite there, the variance with it, and the normalized token is nothing but the
+//! bias `β`. Every value stays finite, so nothing else gives the loss away. Burn's
+//! Flex backend evaluates in F32 itself; the CubeCL backends (Metal, CUDA, ROCm, CPU)
+//! and every backend that records gradients compute in the dtype of the input.
 //!
 //! # The divisor as an activation
 //!
@@ -48,6 +56,7 @@ use burn::{
 use crate::{
     Error, Result,
     intervention::{Hooks, Point},
+    operations::is_inference_flex,
 };
 
 /// Floating-point operation graph used to apply an inverse RMS denominator.
@@ -307,16 +316,29 @@ pub struct LayerNorm<B: Backend> {
 impl<B: Backend> LayerNorm<B> {
     /// Normalizes the last axis of a tensor of arbitrary rank.
     ///
-    /// Runs the backend's fused operation in the dtype of `input`, as Burn's own module
-    /// does.
+    /// Runs the backend's fused operation. An F16 or BF16 `input` is evaluated in F32 and
+    /// the result rounded once to its dtype, as PyTorch does; the
+    /// [module documentation](self) explains why. The parameters may have another dtype
+    /// than `input`.
     pub fn forward<const D: usize>(&self, input: Tensor<B, D>) -> Tensor<B, D> {
-        let bias = self.beta.as_ref();
-        Tensor::from_primitive(TensorPrimitive::Float(B::layer_norm(
-            input.into_primitive().tensor(),
-            self.gamma.val().into_primitive().tensor(),
-            bias.map(|bias| bias.val().into_primitive().tensor()),
+        let dtype = input.dtype();
+        // Flex's own operation widens to F32 and rounds once, if all dtypes agree.
+        let widens = dtype == self.gamma.val().dtype() && is_inference_flex::<B>(&input.device());
+        let evaluated_in = match dtype {
+            DType::F16 | DType::BF16 if !widens => DType::F32,
+            _ => dtype,
+        };
+        let parameter = |values: &Param<Tensor<B, 1>>| {
+            let values = values.val().cast(evaluated_in);
+            values.into_primitive().tensor()
+        };
+        let normalized = B::layer_norm(
+            input.cast(evaluated_in).into_primitive().tensor(),
+            parameter(&self.gamma),
+            self.beta.as_ref().map(parameter),
             self.epsilon,
-        )))
+        );
+        Tensor::<B, D>::from_primitive(TensorPrimitive::Float(normalized)).cast(dtype)
     }
 
     /// Normalizes hidden states and emits every token's divisor at `point`.

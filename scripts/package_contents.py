@@ -21,7 +21,8 @@ measurement history is several times that. The ``include`` list in
   models with adapters below ``tests/fixtures/lora_goldens/``, and the weights
   and reference outputs below ``tests/fixtures/tiny_goldens/``, together with
   the integration tests that load them (``MODEL_TESTS``). The
-  configurations of the tiny goldens are published, because the unit tests in
+  configurations of the tiny goldens and the checksums below
+  ``tests/fixtures/hook_goldens/`` are published, because the unit tests in
   ``src/`` read them, and so are the smaller tokenizer fixtures.
 
 ``scripts/check_release.py`` rejects a package listing that contains

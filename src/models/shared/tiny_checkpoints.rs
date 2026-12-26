@@ -7,7 +7,8 @@
 //! not those particular weights. [`tiny_checkpoint`] therefore takes only the
 //! configuration of a case and writes seeded numbers for every tensor that the
 //! family's own checkpoint contract names. So the published crate can leave
-//! the weights and the reference outputs out.
+//! the weights and the reference outputs out. [`seeded_checkpoint`] writes such
+//! numbers for the tensors of any contract.
 
 use std::{
     ops::Deref,
@@ -135,14 +136,23 @@ pub(super) fn seeded_values(name: &str, count: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Writes seeded F32 values for `tensors` into `folder` as `model.safetensors`.
-fn write_seeded(folder: &Path, tensors: &[(String, Vec<usize>)]) {
+/// A folder with the text of a configuration and seeded F32 values for `tensors`.
+///
+/// `adjust` gets the name of a tensor and one of its [`seeded_values`], and returns what the
+/// file should hold instead.
+pub(crate) fn seeded_checkpoint(
+    config: &str,
+    tensors: &[(String, Vec<usize>)],
+    adjust: impl Fn(&str, f32) -> f32,
+) -> TinyCheckpoint {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("config.json"), config).unwrap();
     let payloads: Vec<Vec<u8>> = tensors
         .iter()
         .map(|(name, shape)| {
             seeded_values(name, shape.iter().product())
                 .into_iter()
-                .flat_map(f32::to_le_bytes)
+                .flat_map(|value| adjust(name, value).to_le_bytes())
                 .collect()
         })
         .collect();
@@ -151,7 +161,8 @@ fn write_seeded(folder: &Path, tensors: &[(String, Vec<usize>)]) {
         (name.as_str(), view)
     });
     let file = safetensors::serialize(views, None).unwrap();
-    std::fs::write(folder.join("model.safetensors"), file).unwrap();
+    std::fs::write(folder.path().join("model.safetensors"), file).unwrap();
+    TinyCheckpoint(folder)
 }
 
 /// A folder with the committed configuration of a Llama or Gemma `case` and seeded weights.
@@ -173,8 +184,5 @@ pub(crate) fn tiny_checkpoint(case: &str) -> TinyCheckpoint {
             .unwrap();
         stored_tensors(contract.expected_tensors(), contract.mappings())
     };
-    let folder = tempfile::tempdir().unwrap();
-    std::fs::write(folder.path().join("config.json"), text).unwrap();
-    write_seeded(folder.path(), &tensors);
-    TinyCheckpoint(folder)
+    seeded_checkpoint(&text, &tensors, |_, value| value)
 }
