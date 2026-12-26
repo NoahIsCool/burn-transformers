@@ -91,16 +91,16 @@ tolerance of `1e-5`. For `deepseek-v3-pruned` the generator gives the experts of
 pruned groups the score of DeepSeek's own code, minus infinity instead of zero,
 and records that in the golden. The FP8 cases have further references for the
 decoded weights rounded to BF16 and to F16 and, for Qwen3-MoE, packed to Q8 and
-to Q4. They run on Flex only, since their matrices are decoded on the host. The
-other checks also run, ignored, on Metal and CUDA, and all but DeepSeek's on
-Burn's CubeCL CPU backend ("CubeCL CPU parity" below):
+to Q4. The checks also run, ignored, on Metal and CUDA, except those of packed
+weights, and the first three suites on Burn's CubeCL CPU backend ("CubeCL CPU
+parity" below):
 
 ```sh
 cargo test --locked --features metal --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek \
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test tiny_goldens_fp8 \
   -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cuda --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek \
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test tiny_goldens_fp8 \
   -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cpu --test tiny_goldens_llama --test tiny_goldens_gemma \
   --test tiny_goldens_gpt_oss cpu:: -- --ignored --nocapture --test-threads 1
@@ -123,8 +123,11 @@ threshold stays below `0.056`, which Flex's margins clear at four to six
 steps per case. On CUDA ([CUDA campaign](#cuda-campaign-december-24)) the
 largest deviations are `2.9e-3` for logits and `1.3e-2` for an `olmo2` hidden
 state of magnitude `7.8` on an L40S, which uses TF32, and `1.1e-6` and
-`3.7e-6` on a Tesla V100, which multiplies in F32. Regenerate fixtures only
-deliberately, with those exact package versions:
+`3.7e-6` on a Tesla V100, which multiplies in F32. On an accelerator the FP8
+cases must also get the parameters that Flex gets, bit for bit: in F32, in F16,
+and on CUDA in BF16, which `DTypePolicy::Auto` selects there. That holds on an
+Apple M3 Max and an NVIDIA RTX 3090. Regenerate fixtures only deliberately, with
+those exact package versions:
 
 ```sh
 python3 -I scripts/generate_tiny_goldens.py --output tests/fixtures/tiny_goldens [--case NAME ...]

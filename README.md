@@ -605,9 +605,9 @@ as 8-bit floats (`F8_E4M3`) with one scale for each block of 128 by 128 weights.
 Every family loads such a checkpoint without any setting. The loader reads the
 block size from `config.json`, finds the scales of each matrix, also in another
 shard, and decodes the matrix as it is read. The matrix becomes BF16, or the
-dtype that `DTypePolicy::Cast` requests (F16 or F32 on Metal, where Burn 0.21 has
-no BF16), or is packed to Q8 or Q4 for a sidecar. `LoadReport::fp8` tells how
-much was decoded.
+dtype that `DTypePolicy::Cast` requests (F16 or F32 on Metal and on NVIDIA GPUs
+before Ampere, where Burn 0.21 cannot run BF16), or is packed to Q8 or Q4 for a
+sidecar. `LoadReport::fp8` tells how much was decoded.
 
 In BF16 the decoded weights are bit for bit those that DeepSeek's converter
 writes, so the model computes what it computes from that copy. The official

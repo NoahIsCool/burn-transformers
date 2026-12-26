@@ -224,6 +224,9 @@ These comparisons have run:
 - three tiny models in FP8, against Transformers 5.2.0 on the decoded weights,
   in F32, rounded to BF16, and rounded to F16; one of them also packed to Q8 and
   to Q4 ([tiny goldens](#tiny-reference-goldens));
+- the same models on Metal (Apple M3 Max) in F32 and F16, and on CUDA (NVIDIA RTX
+  3090) in F32, F16, and BF16: against Transformers, and bit for bit against the
+  parameters that the CPU gets;
 - the bytes of Q8 and Q4 sidecars packed from an FP8 checkpoint, against those
   packed from its BF16 copy;
 - the load plans of 16 published checkpoints, made from their configurations,

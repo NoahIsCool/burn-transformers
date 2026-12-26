@@ -26,15 +26,30 @@
 //!    them back in F32, which changes no value, and must give the logits for rounded weights;
 //! 4. the logits of `qwen3-moe-fp8` after its matrices are packed to 8 and to 4 bits.
 //!
-//! The matrices are decoded on the host before a parameter is uploaded, so another backend
-//! would repeat what the other suites test. These tests run on Flex only.
-//!
 //! # Tolerance
 //!
 //! The loader must deliver the reference's weights bit for bit, rounded and packed ones, too,
 //! and both sides compute in F32. So the F32 tolerance of `tests/support/tiny_goldens.rs`
 //! applies everywhere. Rounding to F16 moves some logits of every case by `5e-4` or more,
 //! rounding to BF16 by `6e-3`, and packing by `8e-2`.
+//!
+//! # Accelerators
+//!
+//! These checks run on Flex. Ignored tests load the cases on Metal (`--features metal`, macOS)
+//! and CUDA (`--features cuda`):
+//!
+//! ```text
+//! cargo test --locked --features metal --test tiny_goldens_fp8 -- --ignored --nocapture --test-threads 1
+//! cargo test --locked --features cuda --test tiny_goldens_fp8 -- --ignored --nocapture --test-threads 1
+//! ```
+//!
+//! The matrices are decoded on the host, so the parameters must have the bits that Flex gets:
+//! in F32, in F16, and on CUDA in BF16, which the automatic policy selects. Burn 0.21 stores no
+//! BF16 on Metal, and the loader must say so. In F32 the models are held to the bound of
+//! `tests/support/tiny_goldens.rs` for the device. The largest deviations are `7.5e-7` for
+//! logits and `1.4e-6` for hidden states on an Apple M3 Max, and `2.2e-3` and `5.0e-3` on an
+//! NVIDIA RTX 3090, which rounds the inputs of F32 matrix products to TF32. Models in F16 and
+//! BF16 compute in that dtype, too, and are held to `HALF_PRECISION`.
 
 #![cfg(feature = "flex")]
 
@@ -51,7 +66,7 @@ use backend_numerics::host;
 use burn::{
     backend::Flex,
     module::{Module, ModuleMapper, ModuleVisitor, Param},
-    tensor::{DType, Tensor},
+    tensor::{DType, Tensor, backend::Backend},
 };
 use serde_json::Value;
 use tiny_goldens::{
@@ -76,13 +91,22 @@ type B = Flex<f32, i32>;
 /// Every fixture in FP8.
 const CASES: [&str; 3] = ["deepseek-v3-fp8", "qwen3-fp8", "qwen3-moe-fp8"];
 
-/// Loads the checkpoint in `root` without a tokenizer.
-fn load(root: &Path, dtype_policy: DTypePolicy) -> LoadedModel<AutoCausalLm<B>> {
+/// Loads the checkpoint in `root` onto a device, without a tokenizer.
+fn load_on<A: Backend>(
+    root: &Path,
+    dtype_policy: DTypePolicy,
+    device: &A::Device,
+) -> Result<LoadedModel<AutoCausalLm<A>>, transformers::Error> {
     let options = AutoLoadOptions {
         checkpoint: weights(dtype_policy),
         ..load_options()
     };
-    AutoCausalLm::load_local(root, &options, &Default::default())
+    AutoCausalLm::load_local(root, &options, device)
+}
+
+/// Loads the checkpoint in `root` on Flex.
+fn load(root: &Path, dtype_policy: DTypePolicy) -> LoadedModel<AutoCausalLm<B>> {
+    load_on(root, dtype_policy, &Default::default())
         .unwrap_or_else(|error| panic!("{}: {error}", root.display()))
 }
 
@@ -99,10 +123,10 @@ fn load_f32(case: &str) -> AutoCausalLm<B> {
     load(&fixture(case), DTypePolicy::Cast(TensorDType::F32)).into_model()
 }
 
-/// Every logit of a case's input.
-fn logits(model: &AutoCausalLm<B>, golden: &Golden) -> Tensor<B, 3> {
-    let output = model.forward(golden.input(&Default::default()), &all_logits());
-    output.unwrap().logits
+/// Every logit of a case's input, on the host.
+fn logits<A: Backend>(model: &AutoCausalLm<A>, golden: &Golden, device: &A::Device) -> Vec<f32> {
+    let output = model.forward(golden.input(device), &all_logits());
+    host(output.unwrap().logits)
 }
 
 /// Stateless logits and hidden states match the reference at every valid position.
@@ -265,10 +289,11 @@ fn rounded_weights_match_transformers() {
             model.visit(&mut dtypes);
             let dtypes: Vec<_> = dtypes.counts.into_keys().collect();
             assert_eq!(dtypes, [format!("{dtype:?}")], "{case}");
-            let computed = host(logits(&model, &golden));
+            let device = Default::default();
+            let computed = logits(&model, &golden, &device);
             assert!(computed.iter().all(|logit| logit.is_finite()), "{case}");
 
-            let widened = host(logits(&model.map(&mut Widen), &golden));
+            let widened = logits(&model.map(&mut Widen), &golden, &device);
             let context = format!("{case} in {dtype:?}");
             let gap = check_all_logits(&golden, &widened, F32_TOLERANCE, &context);
             eprintln!("{context}: largest logit gap {:.2e}", gap.deviation);
@@ -334,9 +359,165 @@ fn packed_weights_of_an_fp8_checkpoint_match_transformers() {
             2 * 4 * 6 + (loaded.load_report().applied.len() as u64 - 65 - 24)
         );
         let golden = converted(case, conversion);
-        let packed = host(logits(loaded.model(), &golden));
+        let packed = logits(loaded.model(), &golden, &Default::default());
         let context = format!("{case} packed as {scheme:?}");
         let gap = check_all_logits(&golden, &packed, F32_TOLERANCE, &context);
         eprintln!("{context}: largest logit gap {:.2e}", gap.deviation);
+    }
+}
+
+#[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+mod accelerator {
+    //! The checks of every case that the modules for Metal and CUDA run.
+
+    use burn::{
+        module::{Module, ModuleVisitor, Param},
+        tensor::{Tensor, TensorData, backend::Backend},
+    };
+    use transformers::{
+        AutoCausalLm,
+        checkpoint::{DTypePolicy, TensorDType},
+    };
+
+    use super::{
+        CASES,
+        backend_numerics::Bound,
+        converted, load, load_on, logits,
+        tiny_goldens::{
+            Golden, check_all_logits, check_cached, check_greedy, check_stateless, fixture,
+            golden_bound,
+        },
+    };
+
+    /// How far arithmetic in F16 or BF16 may move a logit away from that in F32: `0.2`.
+    ///
+    /// Rounding moves the logits by up to `3.1e-3` in F16 and about `2e-2` in BF16, except where
+    /// it makes a router choose another expert. For one token of `qwen3-moe-fp8`, the scores of
+    /// the second and the third best expert are 1% apart. BF16 swaps them, which moves the
+    /// logits of this token by `0.11`. In Transformers it swaps two experts of another token,
+    /// with an effect of `0.072`. The largest logit of each token is `0.79` or more, so a model
+    /// that misreads its weights does not pass.
+    const HALF_PRECISION: Bound = Bound {
+        absolute: 0.2,
+        relative: 0.0,
+    };
+
+    /// Reads the parameters of a model in the order of its modules.
+    #[derive(Default)]
+    struct Parameters(
+        /// The values so far, with their dtypes and bits.
+        Vec<TensorData>,
+    );
+
+    impl<A: Backend> ModuleVisitor<A> for Parameters {
+        /// Reads one parameter.
+        fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<A, D>>) {
+            self.0.push(parameter.val().into_data());
+        }
+    }
+
+    /// Reads the parameters of a model.
+    fn parameters<A: Backend>(model: &AutoCausalLm<A>) -> Vec<TensorData> {
+        let mut parameters = Parameters::default();
+        model.visit(&mut parameters);
+        parameters.0
+    }
+
+    /// Loads a case onto a device, and asserts that its parameters are those that Flex gets.
+    fn load_like_flex<A: Backend>(
+        case: &str,
+        dtype_policy: DTypePolicy,
+        device: &A::Device,
+    ) -> AutoCausalLm<A> {
+        let root = fixture(case);
+        let model = load_on::<A>(&root, dtype_policy, device)
+            .unwrap_or_else(|error| panic!("{case} with {dtype_policy:?}: {error}"))
+            .into_model();
+        let expected = parameters(load(&root, dtype_policy).model());
+        assert!(
+            parameters(&model) == expected,
+            "{case} with {dtype_policy:?}: the device has other parameters than Flex"
+        );
+        model
+    }
+
+    /// Checks every case with F32 weights and with those of `conversions`.
+    ///
+    /// A conversion is a dtype policy with the name of its reference in `golden.json`.
+    pub(crate) fn check_cases<A: Backend>(device: &A::Device, conversions: &[(DTypePolicy, &str)]) {
+        let bound = golden_bound::<A>(device);
+        for case in CASES {
+            let golden = Golden::case(case);
+            let model = load_like_flex(case, DTypePolicy::Cast(TensorDType::F32), device);
+            check_stateless::<A>(&model, &golden, bound, device, case);
+            check_cached(&model, &golden, 16, bound, device, case);
+            check_greedy(&model, &golden, bound, device, case);
+
+            for &(dtype_policy, conversion) in conversions {
+                let golden = converted(case, conversion);
+                let model = load_like_flex::<A>(case, dtype_policy, device);
+                let computed = logits(&model, &golden, device);
+                let context = format!("{case} in {conversion}");
+                let gap = check_all_logits(&golden, &computed, HALF_PRECISION, &context);
+                eprintln!("{context}: largest logit gap {:.2e}", gap.deviation);
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal {
+    //! The cases on Metal, where Burn 0.21 stores no BF16.
+
+    use burn::backend::Metal;
+    use transformers::checkpoint::{DTypePolicy, TensorDType};
+
+    use super::{CASES, accelerator::check_cases, load_on, tiny_goldens::fixture};
+
+    /// Metal in F32 and F16: the parameters of Flex, and the results of Transformers.
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_fp8_checkpoints_match_flex_and_transformers() {
+        let half = (DTypePolicy::Cast(TensorDType::F16), "float16");
+        check_cases::<Metal>(&Default::default(), &[half]);
+    }
+
+    /// Metal: the automatic policy selects BF16, and the error says that it cannot be stored.
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_refuses_the_dtype_of_the_automatic_policy() {
+        for case in CASES {
+            let loaded = load_on::<Metal>(&fixture(case), DTypePolicy::Auto, &Default::default());
+            let error = loaded.err().unwrap().to_string();
+            assert!(
+                error.contains("backend cannot store checkpoint dtype BF16"),
+                "{case}: {error}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+mod cuda {
+    //! The cases on CUDA.
+
+    use burn::{backend::Cuda, tensor::DType};
+    use transformers::checkpoint::{DTypePolicy, TensorDType};
+
+    use super::{accelerator::check_cases, backend_numerics::MatmulPrecision};
+
+    /// CUDA in F32, F16, and BF16: the parameters of Flex, and the results of Transformers.
+    ///
+    /// The automatic policy selects BF16. A GPU that cannot multiply BF16 matrices leaves it out.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_fp8_checkpoints_match_flex_and_transformers() {
+        let device = Default::default();
+        let mut conversions = vec![(DTypePolicy::Cast(TensorDType::F16), "float16")];
+        let products = MatmulPrecision::probe::<Cuda>(&device).cuda_half_products();
+        if products.contains(&DType::BF16) {
+            conversions.push((DTypePolicy::Auto, "bfloat16"));
+        }
+        check_cases::<Cuda>(&device, &conversions);
     }
 }

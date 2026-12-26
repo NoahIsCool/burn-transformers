@@ -10,7 +10,7 @@
 | Repro | `tests/cuda_operations.rs` and `tests/packed_cuda_kernels.rs` of this crate, before they left BF16 products out on such a GPU; no standalone project |
 | Patch | None drafted: fixed upstream before this report |
 | Patch verified | Not applicable |
-| Workarounds an upstream fix removes | `MatmulPrecision::cuda_half_products` in `tests/support/backend_numerics.rs`, by which the two suites leave BF16 products out below compute capability 8.0 |
+| Workarounds an upstream fix removes | `MatmulPrecision::cuda_half_products` in `tests/support/backend_numerics.rs`, by which these two suites and `tests/tiny_goldens_fp8.rs` leave BF16 products out below compute capability 8.0 |
 
 ## Issue draft (not to be filed: fixed in v0.22.0)
 
