@@ -370,7 +370,9 @@ token on its own.
   and capture them in the closure. `edit_at` and `observe_at` also pass a
   `Site`: which pass, and which columns.
 - An edited key or value is what enters the cache, so later tokens attend to
-  it. Edits of other activations act through what they change downstream.
+  it. A recurrent state likewise keeps what edits of its
+  [points](#look-inside-a-recurrent-mixer) did to it. Edits of other activations
+  act through what they change downstream.
 - The last generated token is never read back, so its column has no
   activations. In a batch this holds for the last token of every row; from
   there on, a row that has ended reads zero.
@@ -386,6 +388,12 @@ token on its own.
   those of its keys that its mask then hides, and reads zero for keys that only
   a later pass holds. An edit of scores that compares keys, or that combines
   rows of unequal padding, must leave both out.
+- Nemotron-H computes two things differently with a cache, with and without
+  hooks, because its reference does. A pass with several tokens of a row raises
+  each learned time step of a Mamba-2 mixer to `time_step_min`, and a row that
+  continues with a single token does not. And in a complete pass the short
+  convolution reads padding between two tokens of a row, which a cache leaves
+  out.
 - A failing action aborts the pass before the cache changes.
 
 For your own decoding loop, call `prefill_with_hooks` and `decode_with_hooks`.
