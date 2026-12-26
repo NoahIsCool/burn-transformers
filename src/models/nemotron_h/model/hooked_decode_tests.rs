@@ -21,6 +21,7 @@ use proptest::{prelude::*, sample::Index};
 
 use super::*;
 use crate::{
+    adapter::test_support::packed_matrices,
     architecture::HookedModel,
     checkpoint::LoadOptions,
     extension::ExtendedModel,
@@ -247,6 +248,19 @@ fn every_split_conforms() {
     for schedule in [Schedule::Hybrid, Schedule::Window] {
         assert_every_split_conforms(&schedule.model(35), &rows);
     }
+}
+
+/// Packed matrices have the same points and states.
+#[test]
+fn packed_models_conform() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), Some(11), Some(4)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    let model = packed_matrices(&Schedule::Hybrid.model(37));
+    let untracked = assert_cached_hooks_conform(&model, &HookCase::new(&rows, 3));
+    assert!(untracked.is_empty(), "{untracked:?}");
+    assert_every_split_conforms(&model, &rows.map(|row| &row[..4]));
 }
 
 /// Attention probabilities hold one tensor for each block that attends.

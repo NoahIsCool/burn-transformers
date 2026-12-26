@@ -10,7 +10,10 @@ use burn::tensor::Tensor;
 
 use super::{
     AdapterTargets, BaseWeights, RowScales,
-    test_support::{TestBackend, full_set, gap, gemma_config, llama_config, magnitude, prompt},
+    test_support::{
+        TestBackend, full_set, gap, gemma_config, llama_config, magnitude, nemotron_h_config,
+        prompt, qwen3_5_config,
+    },
 };
 use crate::{
     CausalLmInput, ForwardOptions,
@@ -19,6 +22,8 @@ use crate::{
     models::{
         gemma::GemmaForCausalLm,
         llama::{LlamaForCausalLm, LlamaVariant},
+        nemotron_h::NemotronHForCausalLm,
+        qwen3_5::Qwen3_5ForCausalLm,
         shared::{
             hook_conformance::{
                 HookCase, assert_cached_hooks_conform, assert_generation_hooks_conform,
@@ -46,8 +51,12 @@ where
         &[None, Some(3), Some(8), Some(5), Some(7), Some(4)],
         &[Some(6), Some(2), Some(9), Some(1), Some(4), Some(8)],
     ];
-    let uncompared = assert_cached_hooks_conform(&model, &HookCase::new(&rows, 4));
-    assert!(uncompared.is_empty(), "{uncompared:?}");
+    // The second row ends first, and the first goes on in passes of two columns.
+    let ended: [&[Option<i64>]; 2] = [rows[0], &[Some(6), Some(2), Some(9), Some(1), None, None]];
+    for case in [HookCase::new(&rows, 4), HookCase::new(&ended, 3).stepped(2)] {
+        let uncompared = assert_cached_hooks_conform(&model, &case);
+        assert!(uncompared.is_empty(), "{uncompared:?}");
+    }
     let prompts = [&rows[0][..4], &rows[1][..4]];
     let vocabulary = 32;
     let _lengths =
@@ -153,5 +162,20 @@ fn hooks_conform_in_an_adapted_llama() {
 #[test]
 fn hooks_conform_in_an_adapted_gemma() {
     let model = GemmaForCausalLm::init(gemma_config(), &Default::default());
+    check(deterministic_parameters(model.unwrap(), 11));
+}
+
+/// Hooks in Qwen3.5 see and change what adapters do inside a gated delta rule.
+#[test]
+fn hooks_conform_in_an_adapted_qwen3_5() {
+    let model = Qwen3_5ForCausalLm::init(qwen3_5_config(), &Default::default());
+    check(deterministic_parameters(model.unwrap(), 11));
+}
+
+/// Hooks in Nemotron-H do so inside Mamba-2 and in experts, which see the tokens of all rows
+/// in one list.
+#[test]
+fn hooks_conform_in_an_adapted_nemotron_h() {
+    let model = NemotronHForCausalLm::init(nemotron_h_config(), &Default::default());
     check(deterministic_parameters(model.unwrap(), 11));
 }

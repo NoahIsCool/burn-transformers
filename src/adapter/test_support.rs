@@ -225,7 +225,7 @@ where
     /// Packs the matrices of a clone.
     fn packed(&self) -> Box<dyn Family> {
         Box::new(Self {
-            model: self.model.clone().map(&mut Matrices::new(pack_rows)),
+            model: packed_matrices(&self.model),
             ..*self
         })
     }
@@ -276,6 +276,11 @@ impl ModuleVisitor<TestBackend> for Paths {
     fn exit_module(&mut self, _name: &str, _container: &str) {
         self.stack.pop();
     }
+}
+
+/// Returns a copy whose projection matrices are packed to 8 bits.
+pub(crate) fn packed_matrices<M: Module<TestBackend>>(model: &M) -> M {
+    model.clone().map(&mut Matrices::new(pack_rows))
 }
 
 /// Replaces the matrix of every projection and nothing else.
@@ -779,9 +784,9 @@ fn qwen3_moe() -> Box<dyn Family> {
     )
 }
 
-/// Qwen3.5 with one linear and one full attention layer and a next-token head.
-fn qwen3_5() -> Box<dyn Family> {
-    let config = Qwen3_5TextConfig {
+/// One linear and one full attention layer and a next-token head.
+pub(crate) fn qwen3_5_config() -> Qwen3_5TextConfig {
+    Qwen3_5TextConfig {
         vocab_size: 32,
         hidden_size: 12,
         intermediate_size: 18,
@@ -802,7 +807,11 @@ fn qwen3_5() -> Box<dyn Family> {
         linear_num_value_heads: 2,
         mtp_num_hidden_layers: 1,
         ..Qwen3_5TextConfig::default()
-    };
+    }
+}
+
+/// Qwen3.5 of [`qwen3_5_config`].
+fn qwen3_5() -> Box<dyn Family> {
     let run = |model: &Qwen3_5ForCausalLm<TestBackend>, token_ids| {
         run_with_head(model, token_ids, |model, token_ids, hidden| {
             let [batch, sequence] = token_ids.dims();
@@ -814,7 +823,7 @@ fn qwen3_5() -> Box<dyn Family> {
     causal_run_by(
         run,
         "Qwen3.5",
-        Qwen3_5ForCausalLm::init(config, &Default::default()).expect("tiny Qwen3.5"),
+        Qwen3_5ForCausalLm::init(qwen3_5_config(), &Default::default()).expect("tiny Qwen3.5"),
         checkpoint!(
             Qwen3_5ForCausalLm<TestBackend>,
             |model: &Qwen3_5ForCausalLm<TestBackend>| model
@@ -828,9 +837,9 @@ fn qwen3_5() -> Box<dyn Family> {
     )
 }
 
-/// Nemotron-H with every kind of block, latent experts and a next-token head.
-fn nemotron_h() -> Box<dyn Family> {
-    let config = NemotronHConfig {
+/// Every kind of Nemotron-H block, latent experts and a next-token head.
+pub(crate) fn nemotron_h_config() -> NemotronHConfig {
+    NemotronHConfig {
         vocab_size: 32,
         hidden_size: 8,
         layers_block_type: vec![
@@ -861,7 +870,11 @@ fn nemotron_h() -> Box<dyn Family> {
         topk_group: 1,
         num_nextn_predict_layers: 1,
         ..NemotronHConfig::default()
-    };
+    }
+}
+
+/// Nemotron-H of [`nemotron_h_config`].
+fn nemotron_h() -> Box<dyn Family> {
     let run = |model: &NemotronHForCausalLm<TestBackend>, token_ids| {
         run_with_head(
             model,
@@ -872,7 +885,8 @@ fn nemotron_h() -> Box<dyn Family> {
     causal_run_by(
         run,
         "Nemotron-H",
-        NemotronHForCausalLm::init(config, &Default::default()).expect("tiny Nemotron-H"),
+        NemotronHForCausalLm::init(nemotron_h_config(), &Default::default())
+            .expect("tiny Nemotron-H"),
         checkpoint!(
             NemotronHForCausalLm<TestBackend>,
             |model: &NemotronHForCausalLm<TestBackend>| model
