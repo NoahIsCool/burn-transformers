@@ -439,6 +439,42 @@ fn physical_checkpoint_equivalence_mismatch_fails_before_any_sink_mutation() {
     assert_eq!(failure.stats.source_reads, 2);
 }
 
+/// Two stored copies must agree in every byte, wherever the only difference lies.
+#[test]
+fn physical_checkpoint_equivalence_compares_every_byte() {
+    let values: Vec<f32> = (0..3_000).map(|value| value as f32).collect();
+    let original = f32_bytes(&values);
+    let expected = [ExpectedTensor::new("shared.weight", [3_000])];
+    let options = LoadOptions {
+        index_aliases: vec![IndexTensorAlias::new("copy", "shared.weight")],
+        ..LoadOptions::default()
+    };
+    for changed in [0, 1, 63, 64, 4_095, 4_096, 8_191, 11_998, 11_999] {
+        let mut copy = original.clone();
+        copy[changed] ^= 1;
+        let (_temp, manifest) = single_manifest(&[
+            FixtureTensor::new("shared.weight", TensorDType::F32, [3_000], original.clone()),
+            FixtureTensor::new("copy", TensorDType::F32, [3_000], copy),
+        ]);
+        let mapping = MappingPlan::identity(&expected);
+        let plan = build_load_plan(&manifest, &expected, &mapping, &options).unwrap();
+        let mut sink = CollectingSink::default();
+        let failure = *execute_local_load_plan(&manifest, &plan, &mut sink).unwrap_err();
+        let ExecutionFailureCause::Checkpoint(CheckpointError::TensorEquivalenceMismatch {
+            reason,
+            ..
+        }) = failure.cause
+        else {
+            panic!("byte {changed}: {:?}", failure.cause);
+        };
+        assert_eq!(
+            reason,
+            format!("raw payload differs at byte offset {changed}")
+        );
+        assert!(sink.events.is_empty());
+    }
+}
+
 /// A later alias mismatch retains only earlier verified pairs and installs no tensors.
 #[test]
 fn equivalence_preflight_reports_only_verified_prefix_and_still_writes_nothing() {
@@ -2089,6 +2125,7 @@ fn in_memory_cast_transpose_data(
         shape: vec![rows, columns],
         dtype: source_dtype,
         data_offsets: [0, payload_bytes],
+        fp8: None,
     };
     let target = PlannedTensor {
         target: "target".into(),
@@ -3491,6 +3528,7 @@ fn scheduled_source(name: &str, shard: &str, start: u64) -> PlannedSource {
         shape: vec![1],
         dtype: TensorDType::F32,
         data_offsets: [start, start + 4],
+        fp8: None,
     }
 }
 
@@ -3511,7 +3549,7 @@ fn scheduled_tensor(
 
 /// Only a well-formed unary slice joins a fused-source group.
 #[test]
-fn shared_slice_keys_require_exactly_one_slice_source() {
+fn shared_slices_have_exactly_one_source() {
     let slice = PlannedTransform::Slice {
         axis: 0,
         start: 0,
@@ -3519,16 +3557,13 @@ fn shared_slice_keys_require_exactly_one_slice_source() {
     };
     let source = scheduled_source("fused", "a.safetensors", 0);
     let unary = scheduled_tensor("q", vec![source.clone()], slice.clone());
-    assert_eq!(
-        shared_slice_key(&unary),
-        Some(SharedSourceKey::from(&source))
-    );
+    assert_eq!(shared_slice_source(&unary), Some(&source));
     let binary = scheduled_tensor("k", vec![source.clone(), source.clone()], slice.clone());
-    assert_eq!(shared_slice_key(&binary), None);
+    assert_eq!(shared_slice_source(&binary), None);
     let sourceless = scheduled_tensor("v", Vec::new(), slice);
-    assert_eq!(shared_slice_key(&sourceless), None);
+    assert_eq!(shared_slice_source(&sourceless), None);
     let identity = scheduled_tensor("o", vec![source], PlannedTransform::Identity);
-    assert_eq!(shared_slice_key(&identity), None);
+    assert_eq!(shared_slice_source(&identity), None);
 }
 
 /// Builds a planned F32 identity target of `elements` values from one physical source.

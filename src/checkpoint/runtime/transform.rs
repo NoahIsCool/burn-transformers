@@ -20,6 +20,9 @@
 //! Whether a transpose, a slice, a concatenation, or the comparison of two declared
 //! duplicates may run is decided by the Verus-checked functions of [`checks`] and
 //! [`crate::checkpoint::layout`].
+//!
+//! Every transformation gets its payload from [`read_payload`]. A matrix that is stored as
+//! FP8 arrives decoded, so only the validation of a plan knows about it here.
 
 mod checks;
 
@@ -31,8 +34,10 @@ use super::{
     ExecutionStats, TensorSource,
     convert::{
         ConvertInPlace, GatherIntervals, ScalarKernel, ScatterIntervals, TransposeInto,
-        decodes_mxfp4, validate_cast, with_scalar_conversion,
+        decodes_fp8, decodes_mxfp4, validate_cast, with_scalar_conversion,
     },
+    fp8::{planned_geometry, read_values},
+    tensor_data,
 };
 use crate::checkpoint::layout::{
     AxisViewError, SlicePlanError, axis_elements, axis_view, check_slice_plan, element_count,
@@ -42,8 +47,8 @@ use crate::checkpoint::mxfp4::{
     Mxfp4Geometry, Mxfp4Table, decode_transposed, decoded_shape, mxfp4_geometry,
 };
 use crate::checkpoint::{
-    CheckpointEquivalenceRecord, CheckpointError, LoadPlan, PlannedSource, PlannedTensor,
-    PlannedTensorEquivalence, PlannedTransform, Result, SourceTensor, TensorDType,
+    CheckpointEquivalenceRecord, CheckpointError, LoadPlan, PlannedFp8, PlannedSource,
+    PlannedTensor, PlannedTensorEquivalence, PlannedTransform, Result, SourceTensor, TensorDType,
 };
 use checks::{
     ConcatenationFault, PairFault, ReadOverflow, SourceReads, StagingPeak, check_concatenation,
@@ -135,9 +140,14 @@ fn validate_primary(tensor: &PlannedTensor) -> Result<()> {
     let _ = byte_len(&tensor.shape, tensor.dtype, &tensor.target)?;
     let raw = matches!(tensor.transform, PlannedTransform::DequantizeMxfp4);
     for source in &tensor.sources {
-        validate_source_descriptor(source, raw)?;
-        if !raw {
-            validate_cast(source.dtype, tensor.dtype)?;
+        match &source.fp8 {
+            Some(fp8) if !raw => validate_fp8_source(source, fp8, tensor.dtype)?,
+            _ => {
+                validate_source_descriptor(source, raw)?;
+                if !raw {
+                    validate_cast(source.dtype, tensor.dtype)?;
+                }
+            }
         }
     }
 
@@ -442,16 +452,54 @@ fn validate_equivalences(plan: &LoadPlan) -> Result<()> {
 
 /// Validates one immutable source descriptor carried by a public load plan.
 ///
-/// `raw` marks a source whose bytes are decoded (MXFP4) or compared (declared duplicates)
-/// and never become a Burn tensor. Burn need not have its dtype, as it lacks F8_E8M0.
-/// Instead, [`validate_mxfp4`] requires the dtypes that the decoder reads, and
-/// [`validate_equivalences`] requires the same dtype on both sides.
+/// `raw` marks a source whose bytes are decoded (MXFP4, FP8 scales) or compared (declared
+/// duplicates) and never become a Burn tensor. Burn need not have its dtype, as it lacks
+/// F8_E8M0. Instead, [`validate_mxfp4`] and [`validate_fp8_source`] require the dtypes that
+/// their decoders read, and [`validate_equivalences`] the same dtype on both sides.
+///
+/// The described tensor is read as it is stored. So it cannot be an FP8 matrix with its
+/// scales, which would be ignored.
 fn validate_source_descriptor(source: &PlannedSource, raw: bool) -> Result<()> {
-    if source.name.is_empty() || source.shard.is_empty() {
-        return invalid_plan("source descriptor has an empty tensor name or shard");
+    if source.fp8.is_some() {
+        return invalid_plan(format!(
+            "source `{}` is read as it is stored, but the plan gives it FP8 scales",
+            source.name
+        ));
     }
     if !raw {
         let _ = burn_dtype(source.dtype)?;
+    }
+    validate_location(source)
+}
+
+/// Validates a source that is stored as FP8 and decoded for a parameter of dtype `target`.
+///
+/// Codes and scales must both describe their bytes, have dtypes that the decoder reads, and
+/// fit each other.
+fn validate_fp8_source(
+    source: &PlannedSource,
+    fp8: &PlannedFp8,
+    target: TensorDType,
+) -> Result<()> {
+    validate_location(source)?;
+    validate_source_descriptor(&fp8.scales, true)?;
+    if !decodes_fp8(source.dtype, fp8.scales.dtype, target) {
+        return Err(CheckpointError::InvalidFp8Matrix {
+            tensor: source.name.clone(),
+            reason: format!(
+                "F8_E4M3 codes with F32, BF16, F16, or F8_E8M0 scales decode into F16, BF16, \
+                 F32, or F64; the load plan has {} codes, {} scales, and a {target} target",
+                source.dtype, fp8.scales.dtype
+            ),
+        });
+    }
+    planned_geometry(source, fp8).map(|_| ())
+}
+
+/// Validates that a source has a name and a place whose length is that of its shape.
+fn validate_location(source: &PlannedSource) -> Result<()> {
+    if source.name.is_empty() || source.shard.is_empty() {
+        return invalid_plan("source descriptor has an empty tensor name or shard");
     }
     let described = source_byte_len(source)?;
     let expected = byte_len(&source.shape, source.dtype, &source.name)?;
@@ -490,7 +538,7 @@ fn validate_concatenation(tensor: &PlannedTensor, axis: usize) -> Result<()> {
     let sources: Vec<_> = tensor
         .sources
         .iter()
-        .map(|source| (source.dtype, source.shape.as_slice()))
+        .map(|source| (source.value_dtype(), source.shape.as_slice()))
         .collect();
     // Verified: the target axis is the exact sum of the source axes and every other
     // dimension agrees, so the sources' blocks cover the target once without overlap.
@@ -537,18 +585,33 @@ fn validate_memory_bound(tensor: &PlannedTensor, planned: u64) -> Result<()> {
     Ok(())
 }
 
+/// Reads the payload of one source of `tensor`, decoded if it is stored as FP8.
+///
+/// `held` is the size of the output if it is allocated already, for the staging peak.
+pub(super) fn read_payload<S: TensorSource>(
+    tensor: &PlannedTensor,
+    planned: &PlannedSource,
+    held: usize,
+    source: &mut S,
+    stats: &mut ExecutionStats,
+) -> Result<SourceTensor> {
+    let dtype = tensor.payload_dtype(planned);
+    read_values(source, planned, dtype, held, stats)
+}
+
 /// Directly transfers a tensor, optionally casting its floating-point dtype.
 ///
 /// Equal-width transfers (equal dtypes and BF16 <-> F16) convert the source
 /// allocation in place. Other casts gather the whole payload through one bulk
-/// kernel into a reserved, never zero-filled output.
+/// kernel into a reserved, never zero-filled output. An FP8 matrix is decoded into the
+/// target's dtype, so its decoded copy becomes the output.
 fn materialize_identity<S: TensorSource>(
     tensor: &PlannedTensor,
     source: &mut S,
     stats: &mut ExecutionStats,
 ) -> Result<TensorData> {
     let planned = exactly_one_source(tensor)?;
-    let payload = read_verified(source, planned, stats)?;
+    let payload = read_payload(tensor, planned, 0, source, stats)?;
     let (_, shape, source_dtype, mut bytes) = payload.into_parts();
     // Equal dtypes and BF16 <-> F16 keep the scalar width, including the
     // BF16 -> F16 conversion that dominates F16 Metal model loading.
@@ -598,7 +661,7 @@ fn materialize_transpose<S: TensorSource>(
     stats: &mut ExecutionStats,
 ) -> Result<TensorData> {
     let planned = exactly_one_source(tensor)?;
-    let payload = read_verified(source, planned, stats)?;
+    let payload = read_payload(tensor, planned, 0, source, stats)?;
     let (_, shape, source_dtype, bytes) = payload.into_parts();
     let [rows, columns] = shape.as_slice() else {
         return invalid_plan(format!(
@@ -634,7 +697,7 @@ fn materialize_slice<S: TensorSource>(
     stats: &mut ExecutionStats,
 ) -> Result<TensorData> {
     let planned = exactly_one_source(tensor)?;
-    let payload = read_verified(source, planned, stats)?;
+    let payload = read_payload(tensor, planned, 0, source, stats)?;
     materialize_slice_payload(tensor, axis, start, length, &payload, stats)
 }
 
@@ -656,7 +719,7 @@ pub(super) fn materialize_shared_slice(
         ));
     };
     let planned = exactly_one_source(tensor)?;
-    validate_payload_descriptor(planned, payload)?;
+    validate_payload_descriptor(planned, tensor.payload_dtype(planned), payload)?;
     materialize_slice_payload(tensor, axis, start, length, payload, stats)
 }
 
@@ -719,7 +782,7 @@ fn materialize_concatenate<S: TensorSource>(
     let mut axis_offset = 0_usize;
 
     for planned in &tensor.sources {
-        let payload = read_verified(source, planned, stats)?;
+        let payload = read_payload(tensor, planned, output_len, source, stats)?;
         observe_peak(stats, payload.byte_len(), output_len, &tensor.target)?;
         let source_axis = AxisView::new(payload.shape(), axis, &tensor.target)?.axis;
         if !range_within(axis_offset, source_axis, target_view.axis) {
@@ -819,7 +882,7 @@ pub(super) fn read_verified<S: TensorSource>(
     stats: &mut ExecutionStats,
 ) -> Result<SourceTensor> {
     let payload = source.read_tensor(planned)?;
-    validate_payload_descriptor(planned, &payload)?;
+    validate_payload_descriptor(planned, planned.dtype, &payload)?;
     let payload_bytes =
         u64::try_from(payload.byte_len()).map_err(|_| CheckpointError::InvalidTensorPayload {
             tensor: planned.name.clone(),
@@ -849,21 +912,27 @@ pub(super) fn read_verified<S: TensorSource>(
 }
 
 /// Revalidates a source response before transformation or payload reuse.
-fn validate_payload_descriptor(planned: &PlannedSource, payload: &SourceTensor) -> Result<()> {
+///
+/// `dtype` is the stored one for a tensor that was read, and that of the decoded copy for an
+/// FP8 matrix which several slices share.
+fn validate_payload_descriptor(
+    planned: &PlannedSource,
+    dtype: TensorDType,
+    payload: &SourceTensor,
+) -> Result<()> {
     if payload.name() != planned.name
         || payload.shape() != planned.shape
-        || payload.dtype() != planned.dtype
+        || payload.dtype() != dtype
     {
         return Err(CheckpointError::InvalidTensorPayload {
             tensor: planned.name.clone(),
             reason: format!(
-                "source returned name `{}`, shape {:?}, dtype {}; expected name `{}`, shape {:?}, dtype {}",
+                "source returned name `{}`, shape {:?}, dtype {}; expected name `{}`, shape {:?}, dtype {dtype}",
                 payload.name(),
                 payload.shape(),
                 payload.dtype(),
                 planned.name,
-                planned.shape,
-                planned.dtype
+                planned.shape
             ),
         });
     }
@@ -940,11 +1009,7 @@ fn make_tensor_data(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(TensorData::from_bytes_vec(
-        bytes,
-        burn_shape,
-        burn_dtype(dtype)?,
-    ))
+    Ok(tensor_data(bytes, burn_shape, burn_dtype(dtype)?))
 }
 
 /// Reserves and initializes exactly one target tensor output buffer.
@@ -966,7 +1031,7 @@ fn allocate_tensor_bytes(tensor: &str, shape: &[u64], dtype: TensorDType) -> Res
 }
 
 /// Records the source-plus-output staging high-water mark.
-fn observe_peak(
+pub(super) fn observe_peak(
     stats: &mut ExecutionStats,
     source_bytes: usize,
     output_bytes: usize,
@@ -1020,7 +1085,7 @@ fn checked_elements(shape: &[u64], tensor: &str) -> Result<u64> {
 }
 
 /// Converts a validated byte or element count to a host index.
-fn host_len(value: u64) -> Result<usize> {
+pub(super) fn host_len(value: u64) -> Result<usize> {
     usize::try_from(value).map_err(|_| CheckpointError::AllocationFailed {
         bytes: value,
         context: "addressing a transformed tensor on this host",

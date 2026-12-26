@@ -676,3 +676,43 @@ The first one stopped at a 27-byte input, a mutation of a seed: `loop(...)` in a
 found nothing in its minute, because neither of its new seeds failed by itself;
 all three committed ones do. The campaigns with the fix exited with status 0 and
 wrote no crash, timeout, or out-of-memory artifact.
+
+## 2026-12-25: FP8 matrices
+
+The FP8 loader added the target `fp8_matrices`. Its first recorded campaign ran on
+Linux (x86-64) with AddressSanitizer:
+
+```sh
+RAYON_NUM_THREADS=1 cargo +nightly fuzz run fp8_matrices <fresh corpus> \
+  fuzz/seeds/fp8_matrices -- -max_len=4096 -timeout=10 -rss_limit_mb=2048 \
+  -print_final_stats=1 -max_total_time=900
+```
+
+Source: the files of commit `69867798` as `git archive` exports them. Toolchain:
+`cargo-fuzz 0.13.2` and `rustc 1.103.0-nightly (9431e4e32 2026-12-23)`. Cargo ran
+offline, with the committed lockfile (SHA-256
+`44c2affd7e43382fbf487033b3710b5b7c836df128b8851ff10a9b297a937ef2`). The host also
+built and tested other software (load average between 19 and 33), so the rate is a
+concurrent rate.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fp8_matrices` | 901 | 997,129 | 1,106 | 5284 | 13068 | 776 | 403 MiB |
+
+It exited with status 0 and wrote no crash, timeout, or out-of-memory artifact.
+
+## 2026-12-25: FP8 matrices, after three changes to the loader
+
+`DTypePolicy::Auto` now counts only the weights that a model reads, the block size
+may stand in `text_config`, and the loader gives finished buffers to Burn without
+a copy. The harness learned to write sizes into `text_config`, alone, beside an
+equal one for the whole model, or beside another one, and got two seeds for that.
+The second campaign ran the command of the first on a fresh corpus, with the same
+tools, lockfile, and host (load average between 135 and 195), on the files of
+commit `88348730`.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fp8_matrices` | 901 | 710,375 | 788 | 5378 | 13264 | 808 | 405 MiB |
+
+It exited with status 0 and wrote no crash, timeout, or out-of-memory artifact.

@@ -138,20 +138,32 @@ fn real_checkpoint_configs_parse() {
     assert_eq!(llama31.rope_parameters, Some(rope));
 }
 
-/// Keys no reference reads are ignored; a packed-weight directive is rejected.
+/// Keys no reference reads are ignored; of the weight formats only FP8 is accepted.
 #[test]
-fn unread_keys_are_ignored_and_quantization_is_rejected() {
+fn unread_keys_are_ignored_and_other_formats_than_fp8_are_rejected() {
     let config = parse(serde_json::json!({
         "model_type": "llama", "pretraining_tp": 4, "torch_dtype": "bfloat16",
         "use_cache": false, "architectures": ["X"], "quantization_config": null,
     }))
     .unwrap();
     assert_eq!(config, LlamaFamilyConfig::new(LlamaVariant::Llama));
-    let error = parse(serde_json::json!({
-        "model_type": "llama", "quantization_config": {"quant_method": "fp8"},
-    }))
-    .unwrap_err();
-    assert!(error.to_string().contains("quantization_config"), "{error}");
+    let stored_as = |directive: serde_json::Value| {
+        parse(serde_json::json!({"model_type": "llama", "quantization_config": directive}))
+    };
+    let directive = serde_json::json!({"quant_method": "fp8", "weight_block_size": [128, 128]});
+    let fp8 = stored_as(directive.clone()).unwrap();
+    assert_eq!(
+        fp8.architecture().unwrap(),
+        config.architecture().unwrap(),
+        "how the weights are stored does not change the graph"
+    );
+    assert_eq!(fp8.quantization_config, Some(directive));
+    let error = stored_as(serde_json::json!({"quant_method": "awq"})).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "llama.quantization_config: weights stored by quant_method `awq` are not supported; \
+         load dense or FP8 SafeTensors weights"
+    );
 }
 
 /// Unknown model types and malformed fields fail with contextual errors.

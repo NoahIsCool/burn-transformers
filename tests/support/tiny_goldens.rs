@@ -1,8 +1,8 @@
 //! Fixture access and backend-generic checks shared by the tiny Transformers golden suites.
 //!
 //! `tests/tiny_goldens_llama.rs`, `tests/tiny_goldens_gemma.rs`,
-//! `tests/tiny_goldens_gpt_oss.rs`, and `tests/tiny_goldens_deepseek.rs`
-//! compare seeded tiny checkpoints with goldens that
+//! `tests/tiny_goldens_gpt_oss.rs`, `tests/tiny_goldens_deepseek.rs`, and
+//! `tests/tiny_goldens_fp8.rs` compare seeded tiny checkpoints with goldens that
 //! `scripts/generate_tiny_goldens.py` wrote from Transformers
 //! 5.2.0 and PyTorch 2.10.0 (eager attention, CPU, deterministic). Every
 //! golden records two rows of 12 tokens (row 1 left-padded by 4) with

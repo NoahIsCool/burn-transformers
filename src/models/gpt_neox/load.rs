@@ -27,7 +27,7 @@ use crate::checkpoint::{
     CheckpointError, CheckpointManifest, DTypeConversion, ExecutionFailure, ExecutionOutcome,
     ExpectedTensor, KeyMatcher, LoadOptions, LoadPlan, LoadReport, MappingPlan, PackedLayoutPolicy,
     ParameterInstallError, TensorSink, TransformRecord, build_load_plan, execute_local_load_plan,
-    install_packed_parameter,
+    install_packed_parameter, tensor_data,
 };
 use crate::{normalization::LayerNorm, projection::Projection};
 
@@ -555,7 +555,7 @@ fn install_packed<B: Backend>(
         } else {
             vec![component_rows, hidden]
         };
-        let component_data = TensorData::from_bytes_vec(bytes, shape, data.dtype);
+        let component_data = tensor_data(bytes, shape, data.dtype);
         if bias {
             install_bias(&targets[component], projection, component_data)?;
         } else {

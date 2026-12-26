@@ -75,7 +75,8 @@
 //! * **Rejected.** Non-zero `attention_dropout` (training dropout is not
 //!   implemented), activations other than `silu`/`swish`/`gelu`/
 //!   `gelu_pytorch_tanh`/`gelu_new`/`relu`, a zero `sliding_window`, a
-//!   `quantization_config`, and any geometry whose matrices cannot be formed.
+//!   `quantization_config` with another `quant_method` than `fp8`, and any
+//!   geometry whose matrices cannot be formed.
 
 pub(super) mod rules;
 
@@ -92,7 +93,7 @@ use crate::{
     feed_forward::GatedFeedForwardConfig,
     models::config::{
         ConfigError, DecoderGeometry, PartialRotary, RopeContext, decoder_matrices,
-        positive_finite, sliding_layer_flags,
+        positive_finite, sliding_layer_flags, undecodable_weights,
     },
     normalization::{RmsNormConfig, RmsNormRootMode},
     position::RopeConfig,
@@ -351,7 +352,7 @@ fn validate_geometry(config: &LlamaFamilyConfig, family: &'static str) -> Result
     positive_finite(family, "rms_norm_eps", config.rms_norm_eps)
 }
 
-/// Rejects dropout and packed-weight directives the dense graph cannot honor.
+/// Rejects dropout, which the graph lacks, and weight formats that the loader cannot decode.
 fn reject_unsupported(config: &LlamaFamilyConfig, family: &'static str) -> Result<(), ConfigError> {
     if config.attention_dropout != 0.0 {
         return Err(ConfigError::new(
@@ -360,12 +361,8 @@ fn reject_unsupported(config: &LlamaFamilyConfig, family: &'static str) -> Resul
             "attention dropout is not implemented; inference and training use 0.0",
         ));
     }
-    if config.quantization_config.is_some() {
-        return Err(ConfigError::new(
-            family,
-            "quantization_config",
-            "quantized checkpoint formats are not supported; load dense SafeTensors weights",
-        ));
+    if let Some(reason) = undecodable_weights(config.quantization_config.as_ref()) {
+        return Err(ConfigError::new(family, "quantization_config", reason));
     }
     Ok(())
 }

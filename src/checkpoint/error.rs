@@ -162,7 +162,7 @@ pub enum CheckpointError {
     /// JSON metadata could not be decoded.
     #[error("invalid {kind} JSON in `{path}`: {message}")]
     InvalidJson {
-        /// Either `SafeTensors header` or `checkpoint index`.
+        /// `SafeTensors header`, `checkpoint index`, or `model configuration`.
         kind: &'static str,
         /// Input path.
         path: PathBuf,
@@ -281,7 +281,20 @@ pub enum CheckpointError {
         /// Shape, dtype, descriptor, or raw-payload mismatch.
         reason: String,
     },
+    /// A tensor stored as FP8 (`F8_E4M3`) had no usable scales or did not fit them.
+    ///
+    /// The planner and the executor raise it before any payload is read. A scale or a code
+    /// that cannot be used is found while decoding, as [`Self::InvalidTensorPayload`].
+    #[error("FP8 tensor `{tensor}` cannot be decoded: {reason}")]
+    InvalidFp8Matrix {
+        /// Checkpoint tensor with the codes.
+        tensor: String,
+        /// Missing or ambiguous scales, or the rule on dtypes and shapes that is broken.
+        reason: String,
+    },
     /// The index total-size field disagreed with validated physical tensors and aliases.
+    ///
+    /// For a checkpoint with FP8 matrices, it was not two bytes per element either.
     #[error(
         "checkpoint index declares {declared} tensor bytes, validated index entries describe {observed}"
     )]
@@ -290,15 +303,6 @@ pub enum CheckpointError {
         declared: u64,
         /// Sum derived from validated tensors.
         observed: u64,
-    },
-    /// The weights are stored in FP8, as DeepSeek publishes V3 and R1.
-    #[error(
-        "the weights are stored in FP8, which this version does not read: `{tensor}` has the dtype {dtype}. A copy in BF16, F16, or F32 is needed",
-        dtype = TensorDType::F8_E4M3
-    )]
-    Fp8Weights {
-        /// One tensor stored in this format.
-        tensor: String,
     },
     /// A family-owned exception did not match its complete pinned provenance.
     #[error("checkpoint index total-size policy mismatch: {reason}")]

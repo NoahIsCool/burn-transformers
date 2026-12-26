@@ -43,8 +43,9 @@
 //! (`architectures`, `torch_dtype`/`dtype`, `transformers_version`,
 //! `_name_or_path`, `use_cache`, `pretraining_tp`, generation kwargs, and so
 //! on) are ignored, exactly as Transformers ignores them. The one loader
-//! directive that changes the weight format, `quantization_config`, is kept
-//! and rejected by validation, because these graphs load dense weights only.
+//! directive that changes the weight format, `quantization_config`, is kept.
+//! Validation accepts `quant_method: fp8`, whose matrices the checkpoint loader
+//! decodes, and refuses every other method by name.
 
 use serde::{Deserialize, Serialize};
 
@@ -291,7 +292,7 @@ pub struct LlamaFamilyConfig {
     pub bos_token_id: Option<TokenIds>,
     /// One or more end-of-sequence token IDs.
     pub eos_token_id: Option<TokenIds>,
-    /// A packed-weight directive; present values are rejected by validation.
+    /// How the weights are stored; validation accepts only `quant_method: fp8`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantization_config: Option<serde_json::Value>,
 }

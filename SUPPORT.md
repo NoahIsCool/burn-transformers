@@ -153,6 +153,13 @@ example that no sliding window limits the attention. An architecture, a block
 type, a splitting rule, or a stated setting without import rules is an error,
 never an approximation.
 
+[FP8 checkpoints](README.md#fp8-checkpoints) such as DeepSeek-V3's are decoded
+with the arithmetic of DeepSeek's converter to BF16, which gives the same
+weights. Tiny models and the headers of published files are tested. No published
+FP8 weights have been run, so none of these checkpoints is supported. Logits are
+those of the BF16 weights; the official kernels round activations to eight bits
+as well, and give others.
+
 Gemma 3 is not supported in F16, and the crate says so instead of returning
 NaN. The measured Gemma 3 checkpoints (gemma-3-4b-it, 12b-it, and 27b-it)
 overflow F16 in Transformers as well: in gemma-3-4b-it the residual addition

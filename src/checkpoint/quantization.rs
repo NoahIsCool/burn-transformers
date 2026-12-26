@@ -81,5 +81,7 @@ pub use reference::{
 #[cfg(test)]
 mod burnpack_tests;
 #[cfg(test)]
+mod fp8_tests;
+#[cfg(test)]
 #[path = "quantization_tests.rs"]
 mod tests;

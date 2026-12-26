@@ -32,7 +32,7 @@ use crate::{
     checkpoint::{
         CheckpointError, CheckpointManifest, ExecutionFailure, ExecutionOutcome, LoadOptions,
         PackedLayoutPolicy, ParameterInstallError, TensorSink, execute_local_load_plan,
-        install_packed_parameter,
+        install_packed_parameter, tensor_data,
     },
     feed_forward::GatedFeedForward,
     models::config::ConfigError,
@@ -386,8 +386,8 @@ fn install_gate_up<B: Backend>(
         let [gate, up] = [GluHalf::Gate, GluHalf::Up]
             .map(|half| deinterleave(bytes, count, rows, width, element, index, half));
         let shape: Vec<usize> = if bias { vec![width] } else { vec![rows, width] };
-        let gate = TensorData::from_bytes_vec(gate, shape.clone(), data.dtype);
-        let up = TensorData::from_bytes_vec(up, shape, data.dtype);
+        let gate = tensor_data(gate, shape.clone(), data.dtype);
+        let up = tensor_data(up, shape, data.dtype);
         if bias {
             install_bias(target, &mut expert.gate_proj, gate)?;
             install_bias(target, &mut expert.up_proj, up)?;
@@ -422,7 +422,7 @@ fn install_down<B: Backend>(
     let span = stacked_payload(target, bytes, count, rows, columns, element)?;
     for (index, expert) in experts.iter_mut().enumerate() {
         let slab = expert_slab(bytes, count, span, index);
-        let tensor = TensorData::from_bytes_vec(slab, expected.clone(), data.dtype);
+        let tensor = tensor_data(slab, expected.clone(), data.dtype);
         if bias {
             install_bias(target, &mut expert.down_proj, tensor)?;
         } else {

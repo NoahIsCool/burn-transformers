@@ -29,7 +29,7 @@ use super::{
     packing::{CodeViolation, first_code_violation, push_code, read_code},
     provenance::quantized_payload_sha256,
 };
-use crate::division::ceil_div_usize;
+use crate::{checkpoint::tensor_data, division::ceil_div_usize};
 
 /// Bytes of little-endian scales encoded per staging write or digest update.
 ///
@@ -272,7 +272,7 @@ impl QuantizedWeight {
             .with_store(QuantStore::PackedU32(0))
             .with_level(QuantLevel::block([1, group_size]))
             .with_mode(QuantMode::Symmetric);
-        Ok(TensorData::from_bytes_vec(
+        Ok(tensor_data(
             packed_values,
             [*rows, *columns],
             DType::QFloat(scheme),
