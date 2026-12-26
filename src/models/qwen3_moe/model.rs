@@ -81,7 +81,7 @@ use crate::models::{
     shared::{
         DeferredChecks, InputContract, InputNames, ValidatedInput, check_nonempty_mask,
         ensure_same_device,
-        padding::padding_validity,
+        padding::{padding_validity, run_padded},
         patterns::{reject_nested_attentions, with_attention_patterns},
         routed_decoder::{Diagnostics, MlpOutput, Requested, RoutedLayer, RoutedStack},
         select_hidden, validate_input,
@@ -435,7 +435,9 @@ impl<B: Backend> Qwen3MoeModel<B> {
         input: &CausalLmInput<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![self.stack().embedding_point()], |hooks| {
+        let points = vec![self.stack().embedding_point()];
+        let device = self.embed_tokens.weight.lazy_device();
+        run_padded(points, input.token_mask.clone(), &device, hooks, |hooks| {
             let mut state = self.embed(input)?;
             state.hidden = hooks.apply(Stack::Decoder.embedding(), state.hidden)?;
             Ok(state)
@@ -463,7 +465,11 @@ impl<B: Backend> Qwen3MoeModel<B> {
             .filter(|&index| index < self.layers.len())
             .flat_map(|index| self.layers[index].points(index))
             .collect();
-        hooks.run(points, |hooks| self.run_layers_inner(state, range, hooks))
+        let device = self.embed_tokens.weight.lazy_device();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
+            self.run_layers_inner(state, range, hooks)
+        })
     }
 
     /// Applies the final norm exactly once at an explicit boundary.
@@ -478,7 +484,11 @@ impl<B: Backend> Qwen3MoeModel<B> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
         let points = self.stack().final_points().to_vec();
-        hooks.run(points, |hooks| self.normalize_inner(state, hooks))
+        let device = self.embed_tokens.weight.lazy_device();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
+            self.normalize_inner(state, hooks)
+        })
     }
 
     /// Validates a staged state and applies the final norm, emitting its points.

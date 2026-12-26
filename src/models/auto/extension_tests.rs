@@ -22,7 +22,7 @@ use crate::{
     models::{
         gpt_neox::{GptNeoXConfig, GptNeoXForCausalLm},
         gpt2::{Gpt2Config, Gpt2ForCausalLm},
-        shared::hook_conformance::{HookCase, assert_policies_conform},
+        shared::hook_conformance::{HookCase, assert_policies_conform, assert_stages_conform},
         t5::{T5Encoder, T5EncoderRecipe, T5ForConditionalGeneration},
     },
 };
@@ -714,6 +714,15 @@ fn staged_policies_conform_in_every_family() {
     for (family, model) in others {
         eprintln!("{}", family.model_type());
         assert_policies_conform(&model, &rows_with_holes());
+    }
+}
+
+/// Stages show and edit every point as the complete pass does, in every family.
+#[test]
+fn stages_conform_in_every_family() {
+    for (family, model) in families() {
+        eprintln!("{}", family.model_type());
+        assert_stages_conform(&model, &rows_with_holes());
     }
 }
 

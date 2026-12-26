@@ -1558,6 +1558,8 @@ fn staged_execution_matches_the_fused_backbone() {
     let points = HookedModel::activation_points(&model).unwrap();
     assert_eq!(points, model.activation_points());
     // A hooked range emits exactly its own blocks' points.
+    let input = dense_input(&device);
+    let fused = model.model.forward(&input, false, true).unwrap();
     let mut hooks = crate::intervention::Hooks::new();
     let router = hooks.capture(Layer::decoder(2).router_logits());
     let state = model.model.embed(&input).unwrap();

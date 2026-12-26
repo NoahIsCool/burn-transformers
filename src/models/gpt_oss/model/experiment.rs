@@ -51,8 +51,10 @@ use crate::{
     models::{
         llama::model::graph::decoder_components,
         shared::{
-            padding::padding_validity, patterns::reject_nested_attentions,
-            routed_decoder::RoutedLayer, validate_input,
+            padding::{padding_validity, run_padded},
+            patterns::reject_nested_attentions,
+            routed_decoder::RoutedLayer,
+            validate_input,
         },
     },
 };
@@ -107,8 +109,9 @@ impl<B: Backend> GptOssForCausalLm<B> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
         let stack = self.model.stack();
-        hooks.run(vec![stack.embedding_point()], |hooks| {
-            let device = self.model.embed_tokens.weight.lazy_device();
+        let device = self.model.embed_tokens.weight.lazy_device();
+        let (points, mask) = (vec![stack.embedding_point()], input.token_mask.clone());
+        run_padded(points, mask, &device, hooks, |hooks| {
             let validated = validate_input(&input, &device, &self.model.input_contract())?;
             let positions = validated.require_positions(INPUT_NAMES.position_ids)?;
             let hidden = stack.embed(input.token_ids, hooks)?;
@@ -147,7 +150,9 @@ impl<B: Backend> GptOssForCausalLm<B> {
             .filter_map(|index| self.model.layers.get(index).map(|layer| (index, layer)))
             .flat_map(|(index, layer)| layer.points(index))
             .collect();
-        hooks.run(points, |hooks| {
+        let device = self.model.embed_tokens.weight.lazy_device();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
             self.validate_staged_state(&state)?;
             state.validate_range(range.clone(), self.model.layers.len())?;
             let context = &state.context;
@@ -192,7 +197,10 @@ impl<B: Backend> GptOssForCausalLm<B> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
         let stack = self.model.stack();
-        hooks.run(stack.final_points().to_vec(), |hooks| {
+        let device = self.model.embed_tokens.weight.lazy_device();
+        let points = stack.final_points().to_vec();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
             self.validate_staged_state(&state)?;
             if state.normalized {
                 return Err(Error::configuration(
