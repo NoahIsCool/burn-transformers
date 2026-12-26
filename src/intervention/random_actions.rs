@@ -31,8 +31,12 @@ pub(crate) struct RandomAction {
 enum Change {
     /// Leaves it alone.
     Keep,
-    /// Continues with `1 − x`.
-    Reflect,
+    /// Continues with `1 + |x|`.
+    ///
+    /// An edited divisor of a normalization must not come near zero, or the normalization
+    /// magnifies rounding without bound. No sequence of these changes brings a divisor
+    /// there: this one gives at least one, and the others add or write zero or more.
+    Enlarge,
     /// Adds a quarter of each token's column, as told by the callback's site.
     AddColumn,
     /// Continues with small numbers that differ between elements.
@@ -59,7 +63,7 @@ pub(crate) fn random_actions() -> impl Strategy<Value = Vec<RandomAction>> {
     let ranges = prop::collection::vec(range, MAX_RANK);
     let changes = vec![
         Change::Keep,
-        Change::Reflect,
+        Change::Enlarge,
         Change::AddColumn,
         Change::Replace,
     ];
@@ -153,7 +157,7 @@ impl RandomAction {
         match self.change {
             Change::Keep => {}
             _ if derived => {}
-            Change::Reflect => hooks.edit(selection.clone(), |x| 1.0 - x),
+            Change::Enlarge => hooks.edit(selection.clone(), |x| x.abs() + 1.0),
             Change::AddColumn => hooks.edit_at(selection.clone(), move |x, site| {
                 let columns = site.columns.clone().map(|column| column as f32 * 0.25);
                 let mut extents = [1; D];
