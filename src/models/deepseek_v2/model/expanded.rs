@@ -15,10 +15,11 @@
 //! # How long a layer stays expanded
 //!
 //! Every row remembers a slot before which no key or value is edited, or that none is at
-//! all ([`crate::models::deepseek_v2::plan`] proves the bookkeeping). A reset, a truncation,
-//! the rollback of a speculative step, or a new order of the rows can remove the last
-//! edited one of a layer. The latents then describe every token again, and the expansion
-//! is released.
+//! all ([`crate::models::deepseek_v2::plan`] proves the bookkeeping). All tokens of a pass
+//! with such an edit count as edited, because an action does not report which of them it
+//! changed. A reset, a truncation, the rollback of a speculative step, or a new order of the
+//! rows can remove the last of these tokens. The latents then describe every token again,
+//! and the expansion is released.
 //!
 //! # Layout, memory, and atomicity
 //!

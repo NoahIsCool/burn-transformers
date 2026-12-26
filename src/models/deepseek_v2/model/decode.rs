@@ -258,8 +258,9 @@ impl<B: Backend> DeepseekV2DecodeState<B> {
     ///
     /// An action edited a key, a value, or the state that a single head reads, and no latent
     /// describes the result. Such a layer takes the memory of an ordinary KV cache and
-    /// decodes with the reference equations, until none of its tokens has such an edit
-    /// anymore.
+    /// decodes with the reference equations. The state remembers the calls with such an edit
+    /// and not the edited tokens: the layer returns to its latents when a reset, a
+    /// truncation, a rollback, or a new order of the rows leaves no token of these calls.
     pub fn expanded_layers(&self) -> impl Iterator<Item = usize> + '_ {
         self.expanded.held()
     }
