@@ -595,15 +595,18 @@ def save(adapted: Any, folder: Path) -> None:
     path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
 
 
-def adapted_model(model: Any, folder: Path, names: list[str]) -> Any:
-    """Load adapters of a case into a model and check that PEFT copied them exactly."""
+def adapted_model(model: Any, folder: Path, names: list[str], in_f32: bool = False) -> Any:
+    """Load adapters of a case into a model and check that PEFT copied them exactly.
+
+    They get the dtype of the model, or keep F32 on request.
+    """
 
     import peft
     from safetensors.torch import load_file
 
     options = {
         # By default PEFT keeps adapters in F32 beside a half-precision model.
-        "autocast_adapter_dtype": False,
+        "autocast_adapter_dtype": in_f32,
         # By default PEFT reads files onto the GPU. On a Mac, PyTorch 2.10.0 then
         # corrupts some of them while it copies them into half-precision weights on the CPU.
         "torch_device": "cpu",
@@ -631,8 +634,10 @@ def conditions(folder: Path, base: Path, name: str, graph: tuple[str, str], dtyp
     results = {"base": logits(load_base(base, name, graph, dtype), rows)}
     for condition, names in [("attached", ["first"]), ("both", ["first", "second"])]:
         results[condition] = logits(adapted_model(load_base(base, name, graph, dtype), folder, names), rows)
-    merged = adapted_model(load_base(base, name, graph, dtype), folder, ["first"]).merge_and_unload()
-    results["merged"] = logits(merged.eval(), rows)
+    # An update in half precision would be rounded before the sum is. PEFT's default rounds
+    # every merged weight once, and so does the Rust library.
+    merged = adapted_model(load_base(base, name, graph, dtype), folder, ["first"], in_f32=True)
+    results["merged"] = logits(merged.merge_and_unload().eval(), rows)
     if CASES[name].per_expert:
         updated = with_expert_updates(load_base(base, name, graph, dtype), folder / "per-expert")
         results["per-expert"] = logits(updated, rows)
