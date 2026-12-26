@@ -12,6 +12,7 @@ use proptest::{prelude::*, sample::Index};
 use super::super::tests_support::Design;
 use super::*;
 use crate::{
+    adapter::test_support::packed_matrices,
     architecture::HookedModel,
     extension::ExtendedModel,
     intervention::{Layer, SequencePlan, Stack, random_actions::random_actions},
@@ -22,10 +23,11 @@ use crate::{
             hook_conformance::{
                 HookCase, assert_abandoned_passes_leave_the_cache,
                 assert_cached_attentions_conform, assert_cached_hooks_conform,
-                assert_explicit_positions_conform, assert_generation_hooks_conform,
-                assert_half_precision_hooks_conform, assert_mixing_edits_conform,
-                assert_padding_links_conform, assert_random_actions_conform,
-                assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
+                assert_every_split_conforms, assert_explicit_positions_conform,
+                assert_generation_hooks_conform, assert_half_precision_hooks_conform,
+                assert_mixing_edits_conform, assert_padding_links_conform,
+                assert_random_actions_conform, assert_refused_calls_conform,
+                assert_unrequested_matrices_stay_fused, random_cases,
             },
         },
     },
@@ -103,8 +105,11 @@ fn padded_chunks_and_finished_rows_conform() {
             Some(10),
         ],
     ];
+    // Calls of several tokens attend one query at a time, as those of a long prompt do in chunks.
+    let one_query = AttentionExecutionPolicy::query_chunked(1, 1 << 20);
     for design in Design::ALL {
         let model = design.model(32);
+        let model = model.with_attention_execution_policy(one_query).unwrap();
         for case in [
             HookCase::new(&rows, 5).chunked(2),
             // A second turn: several columns at once after the prompt, over rows of unequal length.
@@ -116,6 +121,33 @@ fn padded_chunks_and_finished_rows_conform() {
             );
             assert_cached_attentions_conform(&model, &case);
         }
+    }
+}
+
+/// An edit inside attention acts on all later passes, however the text is split.
+#[test]
+fn every_split_conforms() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), Some(11), Some(4)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    for design in Design::ALL {
+        assert_every_split_conforms(&design.model(36), &rows);
+    }
+}
+
+/// Packed matrices go through the same points, kernels, and expansions.
+#[test]
+fn packed_models_conform() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), Some(11), Some(4)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    for design in Design::ALL {
+        let model = packed_matrices(&design.model(37));
+        let uncompared = assert_cached_hooks_conform(&model, &HookCase::new(&rows, 3));
+        assert!(uncompared.is_empty(), "{design:?}");
+        assert_every_split_conforms(&model, &rows.map(|row| &row[..4]));
     }
 }
 

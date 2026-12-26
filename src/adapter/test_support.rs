@@ -225,7 +225,7 @@ where
     /// Packs the matrices of a clone.
     fn packed(&self) -> Box<dyn Family> {
         Box::new(Self {
-            model: self.model.clone().map(&mut Matrices::new(pack_rows)),
+            model: packed_matrices(&self.model),
             ..*self
         })
     }
@@ -276,6 +276,11 @@ impl ModuleVisitor<TestBackend> for Paths {
     fn exit_module(&mut self, _name: &str, _container: &str) {
         self.stack.pop();
     }
+}
+
+/// Returns a copy whose projection matrices are packed to 8 bits.
+pub(crate) fn packed_matrices<M: Module<TestBackend>>(model: &M) -> M {
+    model.clone().map(&mut Matrices::new(pack_rows))
 }
 
 /// Replaces the matrix of every projection and nothing else.

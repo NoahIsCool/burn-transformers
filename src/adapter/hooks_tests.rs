@@ -17,11 +17,13 @@ use crate::{
     architecture::HookedCausalLanguageModel,
     intervention::{Hooks, Layer},
     models::{
+        deepseek_v2::model::tests_support::Design,
         gemma::GemmaForCausalLm,
         llama::{LlamaForCausalLm, LlamaVariant},
         shared::{
             hook_conformance::{
-                HookCase, assert_cached_hooks_conform, assert_generation_hooks_conform,
+                HookCase, assert_cached_hooks_conform, assert_every_split_conforms,
+                assert_generation_hooks_conform,
             },
             test_support::deterministic_parameters,
         },
@@ -49,6 +51,7 @@ where
     let uncompared = assert_cached_hooks_conform(&model, &HookCase::new(&rows, 4));
     assert!(uncompared.is_empty(), "{uncompared:?}");
     let prompts = [&rows[0][..4], &rows[1][..4]];
+    assert_every_split_conforms(&model, &prompts);
     let vocabulary = 32;
     let _lengths =
         assert_generation_hooks_conform(&model, &HookCase::new(&prompts, 4), 3, vocabulary);
@@ -147,6 +150,17 @@ fn single_heads_use_the_adapter_of_their_row() {
 fn hooks_conform_in_an_adapted_llama() {
     let model = LlamaForCausalLm::init(llama_config(LlamaVariant::Llama), &Default::default());
     check(deterministic_parameters(model.unwrap(), 11));
+}
+
+/// Latent attention has adapters in both of its kernels and in what its cache expands.
+///
+/// The first edit of a key or a value makes the state expand the latents of all earlier
+/// tokens, with the adapter of each row.
+#[test]
+fn hooks_conform_in_an_adapted_deepseek() {
+    for design in Design::ALL {
+        check(design.model(11));
+    }
 }
 
 /// Hooks in Gemma, whose layers keep rings and complete caches, do so as well.
