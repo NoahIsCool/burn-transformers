@@ -91,11 +91,17 @@ fn with_call(
 /// Every point follows its equation in both algorithms, whatever the padding.
 #[test]
 fn points_follow_the_equations() {
-    let mixer = delta_net(config(), 3);
     let elements = 4 * 3 * 2;
     // The recurrence is faster for six tokens of such a small state, chunks for eighteen.
     assert!(prefers_recurrence(6, elements) && !prefers_recurrence(18, elements));
-    for tokens in [6, 18] {
+    // Eighteen chunks of one token take two blocks.
+    assert!((CHUNKS_PER_BLOCK + 1..=2 * CHUNKS_PER_BLOCK).contains(&18));
+    for (tokens, prefill_chunk_size) in [(6, 4), (18, 4), (18, 1)] {
+        let config = GatedDeltaNetConfig {
+            prefill_chunk_size,
+            ..config()
+        };
+        let mixer = delta_net(config, 3);
         let row = |valid: &dyn Fn(usize) -> bool| (0..tokens).map(valid).collect::<Vec<_>>();
         let valid = [
             row(&|_| true),
