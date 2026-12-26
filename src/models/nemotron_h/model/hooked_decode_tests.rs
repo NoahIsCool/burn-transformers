@@ -651,8 +651,9 @@ fn time_steps_are_those_that_each_row_takes() {
     const FLOOR: f32 = 0.7;
     /// The pass whose tokens are proposals.
     const PROPOSED: usize = 4;
-    // Two rows of every pass, and whether each of them takes raised steps.
-    let passes: [([[i64; 3]; 2], [[bool; 3]; 2], [bool; 2]); 5] = [
+    /// Two rows, which of their columns hold a token, and whether each row takes raised steps.
+    type Pass = ([[i64; 3]; 2], [[bool; 3]; 2], [bool; 2]);
+    let passes: [Pass; 5] = [
         (
             [[3, 17, 8], [0, 0, 12]],
             [[true; 3], [false, false, true]],

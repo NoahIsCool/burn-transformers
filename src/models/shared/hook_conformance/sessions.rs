@@ -65,19 +65,36 @@ pub(crate) struct Session {
 #[derive(Clone, Debug)]
 enum Event {
     /// A pass over new columns.
-    Pass(Pass),
-    /// A pass over new columns in which an edit of the picked point fails.
-    Abandoned(Pass, Index),
+    Pass(
+        /// The columns and actions.
+        Pass,
+    ),
+    /// A pass over new columns in which an edit fails.
+    Abandoned(
+        /// The columns and the other actions.
+        Pass,
+        /// Picks the point of the failing edit.
+        Index,
+    ),
     /// Proposals follow.
     Mark,
     /// Each row keeps a prefix of its proposals.
-    Commit(Vec<Index>),
+    Commit(
+        /// Pick how many proposals each row keeps.
+        Vec<Index>,
+    ),
     /// No row keeps a proposal.
     Rollback,
-    /// Each row continues from the state of the picked one.
-    Reorder(Vec<Index>),
-    /// The selected rows start again from nothing.
-    Forget(Vec<bool>),
+    /// Each row continues from the state of some row.
+    Reorder(
+        /// Pick the row whose state each row takes.
+        Vec<Index>,
+    ),
+    /// Some rows start again from nothing.
+    Forget(
+        /// Whether each row is one of them.
+        Vec<bool>,
+    ),
 }
 
 /// One pass and its actions.
