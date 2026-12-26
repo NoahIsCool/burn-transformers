@@ -17,7 +17,8 @@
 //! of the others.
 //!
 //! [`assert_layers_with_memory_conform`] checks layers that keep a state of their own beside
-//! that of the model.
+//! that of the model, and [`assert_copied_attentions_conform`] the copies of a model's own
+//! attentions.
 
 use core::{cell::RefCell, marker::PhantomData, num::NonZeroUsize};
 
@@ -306,4 +307,35 @@ pub(crate) fn assert_layers_with_memory_conform<M>(
     assert_half_precision_hooks_conform(&model, &case);
     // A state with a window has forgotten what the next token of a shorter row reads.
     assert_rearranged_caches_conform(&extended(None), kept);
+}
+
+/// Checks a model in which copies of its attentions take the place of the originals.
+///
+/// `copies` holds one for each block. The model must return what it did, with all activations of
+/// a complete pass in cached ones, although the copies store their keys themselves. `rows` and
+/// `prompt` are as in [`assert_components_conform`].
+pub(crate) fn assert_copied_attentions_conform<M>(
+    model: &M,
+    copies: impl IntoIterator<Item = AttentionLayer<TestBackend>>,
+    rows: &Rows,
+    prompt: usize,
+) where
+    M: HookedCausalLanguageModel<TestBackend> + Model<TestBackend> + ModuleDisplay,
+{
+    let mut copied = ExtendedModel::new(model.clone());
+    for (block, copy) in copies.into_iter().enumerate() {
+        let original = Layer::decoder(block).attention();
+        copied.replace(original, copy).unwrap();
+    }
+    assert_eq!(copied.layers().len(), model.num_layers());
+    let expected = floats(logits(model, rows, &mut Hooks::new()));
+    let actual = floats(logits(&copied, rows, &mut Hooks::new()));
+    let gap = max_gap(&actual, &expected);
+    assert!(gap <= TOLERANCE, "copies compute something else: {gap:e}");
+
+    let rows = rows.iter().map(Vec::as_slice).collect::<Vec<_>>();
+    let case = HookCase::new(&rows, prompt);
+    let untracked = assert_cached_hooks_conform(&copied, &case);
+    assert!(untracked.is_empty(), "{untracked:?}");
+    assert_half_precision_hooks_conform(&copied, &case);
 }

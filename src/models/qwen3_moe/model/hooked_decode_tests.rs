@@ -11,14 +11,15 @@ use super::super::test_support::{Schedule, VOCABULARY, tiny_model};
 use super::*;
 use crate::{
     architecture::HookedModel,
-    extension::ExtendedModel,
+    extension::{AttentionLayer, ExtendedModel},
     intervention::{Layer, SequencePlan, Stack, random_actions::random_actions},
     models::{
         llama::model::test_support::{B, assert_close, host, input, ints, mask, max_gap},
         qwen3_moe::qwen3_moe_load_balancing_loss,
         shared::{
             extension_conformance::{
-                Detour, assert_components_conform, assert_layers_with_memory_conform,
+                Detour, assert_components_conform, assert_copied_attentions_conform,
+                assert_layers_with_memory_conform,
             },
             hook_conformance::{
                 HookCase, assert_abandoned_passes_leave_the_cache,
@@ -322,6 +323,26 @@ fn every_component_conforms() {
         let components = HookedModel::components(&model).unwrap();
         assert_eq!(components, expected.collect::<Vec<_>>());
         assert_components_conform(&model, &rows, 4);
+    }
+}
+
+/// Copies of the attentions, their norms included, compute what the originals do.
+#[test]
+fn copied_attentions_conform() {
+    let rows = [
+        [None, Some(12), Some(5), Some(30), Some(9), Some(21)].to_vec(),
+        [Some(17), Some(8), None, Some(11), Some(4), None].to_vec(),
+    ];
+    for schedule in Schedule::ALL {
+        let model = tiny_model(schedule, 66);
+        let window = model.config().layer_sliding_window(0);
+        let copies = model.model.layers.iter().map(|block| {
+            let copy = AttentionLayer::new(block.self_attn.clone());
+            let mut copy = copy.with_rope(model.model.rope).unwrap();
+            copy.window = window.and_then(NonZeroUsize::new);
+            copy
+        });
+        assert_copied_attentions_conform(&model, copies, &rows, 4);
     }
 }
 
