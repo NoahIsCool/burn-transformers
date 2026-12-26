@@ -91,8 +91,11 @@ use crate::{
     },
 };
 
+mod half_precision;
 pub(crate) mod official;
 pub(crate) mod sessions;
+
+pub(crate) use half_precision::assert_half_precision_hooks_conform;
 
 /// Hook collection on the test backend.
 type TestHooks<'a> = Hooks<'a, TestBackend>;
@@ -1825,210 +1828,17 @@ impl ModuleMapper<TestBackend> for Cast {
     }
 }
 
-/// Rounding units that passes may differ by if they form the products of the complete pass.
-///
-/// A unit is the distance from one to the next number of the dtype. See
-/// [`assert_half_precision_hooks_conform`].
-const SAME_ROUNDING: f32 = 8.0;
-
-/// Rounding units that passes may differ by if they round in another way than the complete pass.
-///
-/// Twice the distance of the complete pass from F32 comes on top.
-const OTHER_ROUNDING: f32 = 24.0;
-
-/// A half-precision copy of a model, whose passes only rounding may tell from one complete pass.
-struct Narrow<'a, M> {
-    /// The copy.
-    model: M,
-    /// The dtype of its parameters.
-    dtype: DType,
-    /// The text and its passes.
-    case: &'a HookCase,
-    /// Whether passes round every number as the complete pass does.
-    is_exact: bool,
-}
-
-/// Asserts the contract for F16 and BF16 copies of the model, up to rounding.
-///
-/// Every activation must keep the dtype that it has in the stateless pass, also
-/// where the hook engine fills in zeros for tokens and keys that a pass lacks, and
-/// where a kernel that leaves an activation out has to tell its dtype.
-///
-/// # What rounding explains
-///
-/// *The same products.* In BF16, Flex forms a product as an F32 sum that it rounds once, however
-/// many rows there are. Passes that form the products of the complete pass then agree with it bit
-/// for bit. Where passes without hooks do so, the limit is eight units.
-///
-/// *Other products.* Recurrent mixers round their state between passes, and latent attention
-/// multiplies in another order for a single token. In F16 on x86-64, Flex rounds a product of
-/// several rows once, but that of a single row after every term
-/// (`flex_f16_matmul_keeps_f16_partial_sums`). Passes with one token have such products, and so
-/// do experts with one token.
-///
-/// Later blocks magnify these errors. By how much, the complete pass shows by its distance from
-/// the same numbers in F32. The limit at a point is 24 units and twice the largest distance up to
-/// there, one for either side. The units also cover chance, because the complete pass may come
-/// much nearer to F32 than the passes do.
-///
-/// In 36,000 runs of 23 tiny models in F16 and 52,000 in BF16, most of them with an edit, no gap
-/// was above 0.52 of this limit. DeepSeek with one token per pass came that near in both dtypes.
-/// The largest distance was 5% of the largest value in F16 and 30% in BF16.
-///
-/// Rounding may also decide which of two experts runs, and then outputs differ by any amount.
-/// Passes that chose other experts than the complete pass run again with its router scores,
-/// while the captures still read the scores that the passes compute.
-pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<TestBackend>>(
-    model: &M,
-    case: &HookCase,
-) {
-    for dtype in [DType::F16, DType::BF16] {
-        let model = model.clone().map(&mut Cast(dtype));
-        let catalog = model.cached_activation_points().unwrap();
-        let context = format!("{dtype:?}");
-        // In F16, an edit may add products of a single row, such as those of one head.
-        let is_exact = assert_captures_keep_every_number(&context, &model, case, &catalog)
-            && dtype == DType::BF16;
-        assert_columns_without_a_token_conform(&model, case, &catalog);
-        let narrow = Narrow {
-            model,
-            dtype,
-            case,
-            is_exact,
-        };
-        let fused = without_matrices(&catalog);
-        narrow.assert_only_rounding_differs("fused", &fused, |_| {});
-        narrow.assert_only_rounding_differs("materialized", &catalog, |_| {});
-        let columns = case.prompt / 2..case.columns();
-        for point in one_of_each_kind(&catalog) {
-            if follows_tokens(&point) && !point.is_read_only() {
-                let context = format!("bent {}", point.name);
-                narrow.assert_only_rounding_differs(&context, &fused, |hooks| {
-                    bend(hooks, &point, columns.clone());
-                });
-            }
-        }
-    }
-}
-
-impl<M: HookedCausalLanguageModel<TestBackend>> Narrow<'_, M> {
-    /// Returns the limit at a point, for the largest `distance` from F32 up to there.
-    ///
-    /// Both are relative to the largest value of a tensor, or to one if that is more.
-    /// [`assert_half_precision_hooks_conform`] explains the numbers.
-    fn limit(&self, distance: f32) -> f32 {
-        let unit = self.dtype.finfo().unwrap().epsilon as f32;
-        if self.is_exact {
-            SAME_ROUNDING * unit
-        } else {
-            OTHER_ROUNDING * unit + 2.0 * distance
-        }
-    }
-
-    /// Runs `register`ed actions statelessly and in passes, and compares captures and outputs.
-    fn assert_only_rounding_differs(
-        &self,
-        context: &str,
-        points: &[PointInfo],
-        register: impl Fn(&mut TestHooks<'_>),
-    ) {
-        let context = &format!("{:?}, {context}", self.dtype);
-        let prepare = |hooks: &mut TestHooks<'_>| {
-            register(hooks);
-            capture_all(hooks, points)
-        };
-        let mut hooks = Hooks::new();
-        let captures = prepare(&mut hooks);
-        let complete = stateless(&self.model, self.case, &mut hooks).unwrap();
-        let expected = read_all(&hooks, &captures);
-
-        let passes = |chosen: &[Captured]| {
-            let mut hooks = Hooks::new();
-            let captures = prepare(&mut hooks);
-            repeat_routing(&mut hooks, chosen, None);
-            let outputs = in_passes(&self.model, self.case, &mut hooks).unwrap();
-            (read_all(&hooks, &captures), outputs)
-        };
-        let (mut actual, mut outputs) = passes(&[]);
-        let mut experts = actual.iter().zip(&expected);
-        if experts.any(|(actual, expected)| {
-            expected.point.name.ends_with(".expert_ids") && actual.values != expected.values
-        }) {
-            (actual, outputs) = passes(&expected);
-        }
-
-        let wide = self.model.clone().map(&mut Cast(DType::F32));
-        let mut hooks = Hooks::new();
-        let captures = prepare(&mut hooks);
-        repeat_routing(&mut hooks, &expected, Some(DType::F32));
-        let output_in_f32 = stateless(&wide, self.case, &mut hooks).unwrap();
-        let in_f32 = read_all(&hooks, &captures);
-
-        let mut distance = 0.0_f32;
-        let mut limit_at = |name: &str, rounded: &[f32], exact: &[f32], relevant: &Relevant<'_>| {
-            let gaps = (0..rounded.len()).filter(|&element| relevant(element));
-            let gaps = gaps.map(|element| (rounded[element] - exact[element]).abs());
-            distance = distance.max(gaps.fold(0.0, f32::max) / magnitude(rounded, relevant));
-            let limit = self.limit(distance);
-            assert!(limit < 1.0, "{context}: {name} is {distance} from F32");
-            limit
-        };
-        assert_captures_agree_within(context, &actual, &expected, |index, relevant| {
-            let (rounded, exact) = (&expected[index], &in_f32[index]);
-            limit_at(
-                &rounded.point.name,
-                &rounded.values,
-                &exact.values,
-                relevant,
-            )
-        });
-
-        // The outputs come after every point. Like a capture, they are judged as one text.
-        let valid = self.case.valid(0..self.case.columns()).concat();
-        let (outputs, complete) = (returned_in_passes(&outputs), returned(&complete));
-        assert_eq!(outputs.len(), complete.len(), "{context}: returned states");
-        let in_f32 = returned(&output_in_f32);
-        for (((name, actual), (_, rounded)), (_, exact)) in
-            outputs.into_iter().zip(complete).zip(in_f32)
-        {
-            assert_eq!(actual.dtype(), rounded.dtype(), "{context}: {name}");
-            let channels = rounded.dims()[2];
-            let relevant = |element: usize| valid[element / channels];
-            let (actual, rounded) = (host(actual), host(rounded));
-            let limit = limit_at(&name, &rounded, &host(exact), &relevant);
-            let context = format!("{context}: {name}");
-            assert_agrees(&context, &actual, &rounded, limit, relevant);
-        }
-    }
-}
-
-/// Makes a pass run the experts that an earlier one with the captures `chosen` ran.
-///
-/// The router scores of that pass replace those of this one, converted to `dtype` if given.
-/// Captures that are already registered read what the pass itself computes.
-fn repeat_routing(hooks: &mut TestHooks<'_>, chosen: &[Captured], dtype: Option<DType>) {
-    let scores = chosen.iter();
-    for scores in scores.filter(|captured| captured.point.name.ends_with(".router_logits")) {
-        let point = Point::<3>::try_from(scores.point.clone()).expect("scores of every token");
-        let data = TensorData::new(scores.values.clone(), scores.shape.clone());
-        let device = Default::default();
-        let tensor = Tensor::<TestBackend, 3>::from_data(data, (&device, DType::F32));
-        hooks.replace(&point, tensor.cast(dtype.unwrap_or(scores.dtype)));
-    }
-}
-
 /// Asserts that attention keeps its fused kernel in every pass that needs no attention matrix.
 ///
-/// Looks at the first attention of the model. In BF16 the fused kernel rounds once and the
-/// eager graph after every product, so the
-/// bits of the outputs tell which of them ran. Compared are plain passes, passes
-/// with captures elsewhere, and passes before the first selected key exists. The
-/// text needs a row with padding, for which stateless passes declare validity.
+/// Looks at the first attention of the model. In BF16 the fused kernel rounds once and the eager
+/// graph after every product, so the bits of the outputs tell which of them ran. Compared are
+/// plain passes, passes with captures elsewhere, and passes before the first selected key exists.
+/// The text needs a row with padding, for which stateless passes declare validity.
 ///
-/// F16 would tell more than that. A captured activation reads zero at padding, which may
-/// then choose other experts, and on x86-64 Flex rounds the F16 product of a token that is
-/// alone in its expert after every term (see [`assert_half_precision_hooks_conform`]). BF16
-/// products are F32 sums rounded once.
+/// F16 would tell more than that. A captured activation reads zero at padding, which may then
+/// choose other experts, and on x86-64 Flex rounds the F16 product of a token that is alone in its
+/// expert after every term (see [`assert_half_precision_hooks_conform`]). BF16 products are F32
+/// sums rounded once.
 pub(crate) fn assert_unrequested_matrices_stay_fused<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
