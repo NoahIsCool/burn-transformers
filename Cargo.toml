@@ -33,6 +33,7 @@ include = [
     "!/tests/fixtures/lora_goldens/**",
     "!/tests/fixtures/tiny_goldens/*/golden.json",
     "!/tests/fixtures/tiny_goldens/*/model.safetensors",
+    "!/tests/deepseek_activations.rs",
     "!/tests/gguf_models.rs",
     "!/tests/lora_goldens.rs",
     "!/tests/sparse_dictionary_backends.rs",
