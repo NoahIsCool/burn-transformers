@@ -34,7 +34,8 @@
 //!   for its matrix ([`assert_unrequested_matrices_stay_fused`]),
 //! - complete greedy generations, whose text the stateless pass reads afterwards
 //!   ([`assert_generation_hooks_conform`]),
-//! - [`ForwardOptions::attentions`] ([`assert_cached_attentions_conform`]), and
+//! - [`ForwardOptions::attentions`] ([`assert_cached_attentions_conform`]),
+//! - the attention policies of staged passes ([`assert_policies_conform`]), and
 //! - gradients that reach activations of earlier passes through the cache
 //!   (`assert_cached_gradients_conform`, and `assert_cached_recurrence_gradients_conform`
 //!   inside recurrent mixers).
@@ -66,8 +67,12 @@ use super::test_support::{TestBackend, max_gap, register_failing_edit};
 use crate::{
     CausalGenerationRequest, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions,
     GenerationConfig, LogitsSelection, Result,
-    architecture::{DecodeState, HookedCausalLanguageModel, TokenMask, bool_tensor_from_values},
+    architecture::{
+        DecodeState, HookedCausalLanguageModel, HookedModel, StagedModel, TokenMask,
+        bool_tensor_from_values,
+    },
     cache::{CacheConfig, TensorDecodeState},
+    experiment::AttentionPolicy,
     generation::generate_causal_with_hooks,
     intervention::{
         Axis, DynamicActivation, DynamicCapture, Hooks, Layer, Point, PointInfo, SequencePlan,
@@ -1558,6 +1563,114 @@ pub(crate) fn assert_padding_links_conform<M: HookedCausalLanguageModel<TestBack
         let (actual, expected) = (actual.unwrap(), expected.unwrap());
         assert_eq!(actual.dims(), expected.dims());
         assert_eq!(host(actual), host(expected));
+    }
+}
+
+/// Asserts that the attention policies of staged passes mean what [`AttentionPolicy`] says.
+///
+/// In a layer with a policy, a token spreads its probability in proportion to
+/// `exp(score + bias)` over the keys that causality, the allowed links, and padding leave it.
+/// The pass shows the scores and the probabilities, so this needs no second implementation.
+/// The probabilities of a token are compared after division by their sum, because a learned
+/// sink takes a share of the whole. Without hooks the pass has to return the same states.
+pub(crate) fn assert_policies_conform<M>(model: &M, case: &HookCase)
+where
+    M: HookedModel<TestBackend> + StagedModel<TestBackend>,
+{
+    let blocks = 0..model.num_layers();
+    let columns = 0..case.columns();
+    let valid = case.valid(columns.clone());
+    // The states of the real tokens.
+    let real = |states: Tensor<TestBackend, 3>| {
+        let channels = states.dims()[2];
+        let states = host(states);
+        let tokens = states.chunks(channels).zip(valid.concat());
+        let tokens = tokens.filter(|(_, is_token)| *is_token);
+        tokens
+            .flat_map(|(token, _)| token.to_vec())
+            .collect::<Vec<_>>()
+    };
+    let catalog = model.activation_points().unwrap();
+    let mut layers = blocks
+        .clone()
+        .map(|block| model.layer(block))
+        .collect::<Vec<_>>();
+    layers.retain(|layer| catalog.contains(&layer.self_attention().pattern().info()));
+    assert!(!layers.is_empty(), "the model does not attend");
+    for layer in layers {
+        let points = layer.self_attention();
+        // Runs all blocks, this one with a policy.
+        let run = |policy: &AttentionPolicy<TestBackend>, hooks: &mut TestHooks<'_>| {
+            let mut state = model.embed(case.input(columns.clone())).unwrap();
+            state.context = state.context.with_layer_attention(layer, policy.clone());
+            let state = model.run_layers_with_hooks(state, blocks.clone(), hooks);
+            real(state.unwrap().hidden)
+        };
+        let watch = |policy: &AttentionPolicy<TestBackend>| {
+            let mut hooks = Hooks::new();
+            let captures = [points.scores(), points.pattern()].map(|point| hooks.capture(point));
+            let states = run(policy, &mut hooks);
+            (captures.map(|capture| hooks.get(&capture).unwrap()), states)
+        };
+        let ([scores, _], untouched) = watch(&AttentionPolicy::causal());
+        let shape = scores.dims();
+        // Computes a number for the row, head, query, and key of every link.
+        let plane = |number: &dyn Fn([usize; 4]) -> f32| {
+            let [_, heads, queries, keys] = shape;
+            let links = (0..shape.iter().product()).map(|link: usize| {
+                let (query, key) = (link / keys, link % keys);
+                let (head, query) = (query / queries, query % queries);
+                number([head / heads, head % heads, query, key])
+            });
+            let links = TensorData::new(links.collect::<Vec<_>>(), shape);
+            Tensor::<TestBackend, 4>::from_data(links, &Default::default())
+        };
+        let bias = plane(&|[row, head, query, key]| {
+            ((5 * row + 3 * head + 7 * query + 4 * key) % 9) as f32 / 4.0 - 1.0
+        });
+        let some = plane(&|[row, head, query, key]| {
+            f32::from(query == key || (row + head + 2 * query + key) % 3 != 0)
+        });
+        for (causal, allowed, bias) in [
+            (true, None, Some(&bias)),
+            (true, Some(&some), None),
+            (false, Some(&some), Some(&bias)),
+            (false, None, None),
+        ] {
+            let context = format!(
+                "{}, causal: {causal}, some links: {}, a bias: {}",
+                points.pattern().info().name,
+                allowed.is_some(),
+                bias.is_some()
+            );
+            let policy = AttentionPolicy {
+                causal,
+                allowed: allowed.map(|allowed| allowed.clone().equal_elem(1.0)),
+                bias: bias.cloned(),
+            };
+            let ([scores, pattern], states) = watch(&policy);
+            let pattern = pattern * plane(&|[row, _, query, _]| f32::from(valid[row][query]));
+            let mut visible = plane(&|[row, _, query, key]| {
+                f32::from(valid[row][query] && valid[row][key] && (!causal || key <= query))
+            });
+            if let Some(allowed) = allowed {
+                visible = visible * allowed.clone();
+            }
+            let hidden = pattern
+                .clone()
+                .mask_fill(visible.clone().equal_elem(1.0), 0.0);
+            assert_eq!(hidden.abs().max().into_scalar(), 0.0, "{context}");
+            let scores = bias.map_or(scores.clone(), |bias| scores + bias.clone());
+            let [actual, expected] = [pattern, visible * scores.exp()].map(|weights| {
+                let whole = weights.clone().sum_dim(3).clamp_min(f32::MIN_POSITIVE);
+                host(weights / whole)
+            });
+            assert_agrees(&context, &actual, &expected, case.tolerance, |_| true);
+            let fused = run(&policy, &mut Hooks::new());
+            assert_agrees(&context, &fused, &states, case.tolerance, |_| true);
+            let gap = max_gap(&states, &untouched);
+            assert!(gap > 1e-3, "{context}: no effect ({gap:e})");
+        }
     }
 }
 

@@ -22,6 +22,7 @@ use crate::{
     models::{
         gpt_neox::{GptNeoXConfig, GptNeoXForCausalLm},
         gpt2::{Gpt2Config, Gpt2ForCausalLm},
+        shared::hook_conformance::{HookCase, assert_policies_conform},
         t5::{T5Encoder, T5EncoderRecipe, T5ForConditionalGeneration},
     },
 };
@@ -348,6 +349,15 @@ fn padded_rows() -> CausalLmInput<TestBackend> {
         [[0, 7, 8, 5], [12, 5, 0, 0]],
         [[false, true, true, true], [true, true, false, false]],
     )
+}
+
+/// Two rows for a check of the shared contract, one with padding before and between its tokens.
+fn rows_with_holes() -> HookCase {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(7), Some(8), None, Some(5)],
+        &[12, 5, 3, 9, 1].map(Some),
+    ];
+    HookCase::new(&rows, 5)
 }
 
 /// Rows of tokens with a mask.
@@ -693,6 +703,18 @@ fn policies_reach_added_layers_in_every_family() {
     assert_policies_reach_added_layers("gpt2", gpt2, refusal);
     let neox = GptNeoXForCausalLm::init(tiny_gpt_neox(), &device).unwrap();
     assert_policies_reach_added_layers("gpt_neox", neox, refusal);
+}
+
+/// A policy of a staged run shapes the attention of any block as documented, in every family.
+///
+/// Muse Glimmer has tests of its own, because it does not show its attention matrices.
+#[test]
+fn staged_policies_conform_in_every_family() {
+    let others = families().filter(|(family, _)| *family != AutoCausalConfig::MuseGlimmer);
+    for (family, model) in others {
+        eprintln!("{}", family.model_type());
+        assert_policies_conform(&model, &rows_with_holes());
+    }
 }
 
 /// An encoder has no window: its tokens see later ones, from which nothing counts back.
