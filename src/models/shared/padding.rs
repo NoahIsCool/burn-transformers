@@ -1,4 +1,4 @@
-//! Padding of a complete pass, as its hooks see it.
+//! Padding of a complete pass and of its stages, as their hooks see it.
 
 use burn::tensor::backend::Backend;
 
@@ -37,4 +37,22 @@ pub(crate) fn padding_validity<B: Backend>(
         .filter(|point| hooks.is_requested(point.clone()))
         .map(|point| padding.validity(point))
         .collect()
+}
+
+/// Runs a stage of a complete pass, whose `points` read zero at the padding of `mask`.
+///
+/// Hooks then see in each stage what they see in the whole pass. `device` holds the model.
+///
+/// # Errors
+///
+/// Returns the errors of [`padding_validity`], of the hook scope, and of `forward`.
+pub(crate) fn run_padded<'a, B: Backend, T>(
+    points: Vec<PointInfo>,
+    mask: Option<TokenMask<B>>,
+    device: &B::Device,
+    hooks: &mut Hooks<'a, B>,
+    forward: impl FnOnce(&mut Hooks<'a, B>) -> Result<T>,
+) -> Result<T> {
+    let validity = padding_validity(|| points.clone(), mask.as_ref(), device, hooks)?;
+    hooks.run_with_validity(points, validity, forward)
 }

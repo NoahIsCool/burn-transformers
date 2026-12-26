@@ -19,7 +19,7 @@ use crate::{
         deepseek_v2::DeepseekV2Config,
         shared::{
             expert_conformance::{assert_deep_experts_conform, assert_experts_conform, padded},
-            hook_conformance::{HookCase, assert_policies_conform},
+            hook_conformance::{HookCase, assert_policies_conform, assert_stages_conform},
             recurrence_conformance::texts,
             test_support::{
                 assert_edit_failures_propagate, assert_staged_edit_failures_propagate,
@@ -586,6 +586,14 @@ fn rows_with_holes() -> HookCase {
 fn staged_policies_conform() {
     for design in Design::ALL {
         assert_policies_conform(&design.model(59), &rows_with_holes());
+    }
+}
+
+/// Stages show and edit every point as the complete pass does.
+#[test]
+fn stages_conform() {
+    for design in Design::ALL {
+        assert_stages_conform(&design.model(59), &rows_with_holes());
     }
 }
 

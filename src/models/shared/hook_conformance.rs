@@ -35,7 +35,8 @@
 //! - complete greedy generations, whose text the stateless pass reads afterwards
 //!   ([`assert_generation_hooks_conform`]),
 //! - [`ForwardOptions::attentions`] ([`assert_cached_attentions_conform`]),
-//! - the attention policies of staged passes ([`assert_policies_conform`]), and
+//! - passes in stages ([`assert_stages_conform`]) and their attention policies
+//!   ([`assert_policies_conform`]), and
 //! - gradients that reach activations of earlier passes through the cache
 //!   (`assert_cached_gradients_conform`, and `assert_cached_recurrence_gradients_conform`
 //!   inside recurrent mixers).
@@ -72,7 +73,7 @@ use crate::{
         bool_tensor_from_values,
     },
     cache::{CacheConfig, TensorDecodeState},
-    experiment::AttentionPolicy,
+    experiment::{AttentionPolicy, HiddenState},
     generation::generate_causal_with_hooks,
     intervention::{
         Axis, DynamicActivation, DynamicCapture, Hooks, Layer, Point, PointInfo, SequencePlan,
@@ -1564,6 +1565,71 @@ pub(crate) fn assert_padding_links_conform<M: HookedCausalLanguageModel<TestBack
         assert_eq!(actual.dims(), expected.dims());
         assert_eq!(host(actual), host(expected));
     }
+}
+
+/// Asserts that a pass in stages shows and edits every point as the complete pass does.
+///
+/// The embedding, each block, and the final norm run alone, with the actions that the complete
+/// pass has in all of them: edits of every state of the residual stream and of every attention
+/// pattern, and a capture of every point. They have to agree at padding too, which both edits
+/// would revive if they reached it.
+pub(crate) fn assert_stages_conform<M>(model: &M, case: &HookCase)
+where
+    M: HookedModel<TestBackend, Input = CausalLmInput<TestBackend>> + StagedModel<TestBackend>,
+{
+    let catalog = model.activation_points().unwrap();
+    // Registers the actions at the points of the stage whose names start with `prefix`.
+    let watch = |hooks: &mut TestHooks<'_>, prefix: &str| {
+        let points = catalog
+            .iter()
+            .filter(|point| point.name.starts_with(prefix));
+        let points = points.cloned().collect::<Vec<_>>();
+        for point in &points {
+            let parts = point.name.split('.').collect::<Vec<_>>();
+            match parts[..] {
+                [_, "embedding" | "final_norm"] | [_, _, _, "residual", _] => {
+                    let state = Point::<3>::try_from(point.clone()).unwrap();
+                    hooks.edit(state, |state| state * 0.5 + 0.25);
+                }
+                [_, _, _, "attention", "pattern"] => {
+                    let pattern = Point::<4>::try_from(point.clone()).unwrap();
+                    hooks.edit(pattern, |pattern| pattern + 0.125);
+                }
+                _ => {}
+            }
+        }
+        capture_all(hooks, &points)
+    };
+    let input = || case.input(0..case.columns());
+    let mut hooks = Hooks::new();
+    let expected = watch(&mut hooks, "decoder.");
+    let complete = model.forward_with_hooks(input(), &ForwardOptions::default(), &mut hooks);
+    drop(complete.unwrap());
+    let expected = read_all(&hooks, &expected);
+
+    let mut actual = Vec::new();
+    let mut stage = |prefix: &str, run: &dyn Fn(&mut TestHooks<'_>) -> Result<HiddenState<_>>| {
+        let mut hooks = Hooks::new();
+        let captures = watch(&mut hooks, prefix);
+        let state = run(&mut hooks).unwrap();
+        actual.extend(read_all(&hooks, &captures));
+        state
+    };
+    let mut state = stage("decoder.embedding", &|hooks| {
+        model.embed_with_hooks(input(), hooks)
+    });
+    for block in 0..model.num_layers() {
+        state = stage(&format!("decoder.layers.{block}."), &|hooks| {
+            model.run_layers_with_hooks(state.clone(), block..block + 1, hooks)
+        });
+    }
+    state = stage("decoder.final_norm", &|hooks| {
+        model.normalize_with_hooks(state.clone(), hooks)
+    });
+    assert_captures_agree("in stages", &actual, &expected, case.tolerance);
+    let last = actual.last().unwrap();
+    assert_eq!(last.point.name, "decoder.final_norm");
+    assert_eq!(host(state.hidden), last.values, "the returned state");
 }
 
 /// Asserts that the attention policies of staged passes mean what [`AttentionPolicy`] says.
