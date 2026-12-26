@@ -918,14 +918,18 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
             states.block_states = vec![hidden; layers.len() + 1];
         }
         if options.router_logits || options.auxiliary_losses {
-            let sparse = layers.iter().filter(|layer| layer.sparse_mlp.is_some());
             let scores = [batch, sequence, config.n_routed_experts];
             let experts = [batch, sequence, config.num_experts_per_tok];
-            let routes = Routes {
-                logits: Tensor::zeros(scores, (&device, ROUTER_DTYPE)),
-                experts: Tensor::zeros(experts, &device),
-            };
-            states.routers = vec![Some(routes); sparse.count()];
+            // Filled for layers with experts alone: without any there is no score to fill, and
+            // CUDA cannot fill a tensor without elements (`operations::zeros`).
+            let sparse = layers.iter().filter(|layer| layer.sparse_mlp.is_some());
+            let routes = sparse.map(|_| {
+                Some(Routes {
+                    logits: Tensor::zeros(scores, (&device, ROUTER_DTYPE)),
+                    experts: Tensor::zeros(experts, &device),
+                })
+            });
+            states.routers = routes.collect();
         }
         self.finish_cached(states, input, rows, options)
     }
