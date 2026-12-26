@@ -70,19 +70,25 @@
 //! ([`packed_adapted_model_matches_flex`]). The CubeCL CPU backend has no adapted
 //! case.
 //!
+//! # Hooked passes and gradients
+//!
+//! The module [`hooks`] compares every activation that a hook can read, with and without
+//! edits, in complete and in cached passes. With the `autodiff` feature, the module
+//! `gradients` compares the gradient at every activation and of every parameter.
+//!
 //! # Running
 //!
 //! The Flex-against-Flex runs [`every_family_matches_itself_on_flex`],
-//! [`every_adapted_family_matches_itself_on_flex`], and
-//! [`packed_adapted_model_matches_itself_on_flex`] are
+//! [`every_adapted_family_matches_itself_on_flex`],
+//! [`packed_adapted_model_matches_itself_on_flex`], and those of the two modules are
 //! ordinary tests: they prove the copy is exact (stateless and cached logits
 //! agree bit for bit) and exercise every comparison on CPU. The accelerator
 //! tests are ignored, gated by backend feature, and print each case's
 //! measured deviations:
 //!
 //! ```text
-//! cargo test --locked --features metal --test backend_parity -- --ignored --nocapture --test-threads 1
-//! cargo test --locked --features cuda --test backend_parity -- --ignored --nocapture --test-threads 1
+//! cargo test --locked --features metal,autodiff --test backend_parity -- --ignored --nocapture --test-threads 1
+//! cargo test --locked --features cuda,autodiff --test backend_parity -- --ignored --nocapture --test-threads 1
 //! ```
 //!
 //! With the `cpu` feature, the `cpu` module runs the same cases on Burn's
@@ -146,6 +152,10 @@
 //! bound. A CUDA run on such a GPU qualifies execution (masks, caches, rings,
 //! routing, and kernel dispatch), not F32 bit-level numerics.
 //!
+//! Activations at hook points have the same bound. Gradients have it too, except the few
+//! that rounding the weights alone moves about as far: the module `gradients` measures this on
+//! Flex wherever a TF32 device exceeds the bound.
+//!
 //! Mixture-of-experts layers route by comparing router scores, so a
 //! deviation could flip an expert choice only where two scores tie within
 //! it; a flip would move the affected logits by far more than either bound
@@ -179,6 +189,13 @@
 //! (scale `2.4`). Without adapters the largest figures of the same run are `1.0e-2`
 //! (Gemma 3 text, scale `37.9`) and `1.8e-3` (Qwen3.5).
 //!
+//! On the same RTX 3090, the 18,688 activations at hook points need at most 22 % of
+//! [`TF32_BOUND`]; the largest relative deviation is `4.3e-3`, at the queries of Qwen3.5's
+//! delta rule. Of 10,954 gradients, 19 of Qwen3.5 and 8 of Muse Glimmer exceed the bound,
+//! by up to a factor of 2.7. Rounding the weights alone moves each of these on Flex by at
+//! least 95 % of its deviation, and mostly by several times as much. All other families
+//! need at most 60 % of the bound.
+//!
 //! On the CubeCL CPU backend (the same machine, debug build), every case but
 //! the three the `cpu` module ignores for an upstream defect passes
 //! [`F32_BOUND`]: the largest absolute deviations are `7.6e-6` for SmolLM3
@@ -192,6 +209,11 @@
 
 #[path = "support/backend_numerics.rs"]
 mod backend_numerics;
+#[cfg(feature = "autodiff")]
+#[path = "backend_parity/gradients.rs"]
+mod gradients;
+#[path = "backend_parity/hooks.rs"]
+mod hooks;
 #[path = "support/low_rank.rs"]
 mod low_rank;
 
@@ -3304,6 +3326,22 @@ mod metal {
         super::factors_on_another_device_are_refused::<Metal>(&Default::default());
     }
 
+    /// Metal: every activation and edit of the families with hooks in cached passes.
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_hooked_families_match_flex() {
+        super::hooks::hooked_families_match_flex::<Metal>(&Default::default(), metal_bound());
+    }
+
+    /// Metal: the gradients at every point and of every parameter, for every causal family.
+    #[cfg(feature = "autodiff")]
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_gradients_match_flex() {
+        let (device, bound) = (Default::default(), metal_bound());
+        super::gradients::gradients_match_flex::<Metal>(&device, bound, |_| true);
+    }
+
     /// Metal: the gated delta rule's recurrent, snapshot, and chunked kernels.
     #[test]
     #[ignore = "requires a Metal device"]
@@ -3421,6 +3459,22 @@ mod cuda {
     #[ignore = "requires a CUDA device"]
     fn cuda_factors_on_another_device_are_refused() {
         super::factors_on_another_device_are_refused::<Cuda>(&Default::default());
+    }
+
+    /// CUDA: every activation and edit of the families with hooks in cached passes.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_hooked_families_match_flex() {
+        super::hooks::hooked_families_match_flex::<Cuda>(&Default::default(), cuda_bound());
+    }
+
+    /// CUDA: the gradients at every point and of every parameter, for every causal family.
+    #[cfg(feature = "autodiff")]
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_gradients_match_flex() {
+        let (device, bound) = (Default::default(), cuda_bound());
+        super::gradients::gradients_match_flex::<Cuda>(&device, bound, |_| true);
     }
 
     /// CUDA: the gated delta rule's recurrent, snapshot, and chunked kernels.

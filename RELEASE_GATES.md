@@ -185,12 +185,32 @@ token, and rows whose prompt holds one token each in different columns. Its
 Flex run is part of `cargo test`; the accelerator tests are ignored:
 
 ```sh
-cargo test --locked --features metal --test backend_parity -- --ignored --nocapture --test-threads 1
-cargo test --locked --features cuda --test backend_parity -- --ignored --nocapture --test-threads 1
+cargo test --locked --features metal,autodiff --test backend_parity -- --ignored --nocapture --test-threads 1
+cargo test --locked --features cuda,autodiff --test backend_parity -- --ignored --nocapture --test-threads 1
 ```
 
 Two of the Llama-family models run once more with an added layer
 (`extension::AttentionLayer`) in the place of every attention.
+
+Hooks and backward passes have cases of their own, because no logit shows
+their errors. For every family with hooks in cached passes, the suite captures
+each point of the catalog in one complete pass and in the three cached runs,
+with and without an edit at every point and with and without the attention
+matrices. With the `autodiff` feature it also differentiates a weighted sum of
+the logits, for every causal model, and compares the gradients at every point
+and of every parameter: over the ragged batch, over a single column, and
+through the cache. These cases have the same bounds as the logits. On an Apple
+M3 Max the largest relative deviation of an activation is `3.9e-6` (attention
+scores of Gemma 2) and of a gradient `1.8e-5` (at a decay of Qwen3.5's delta
+rule).
+
+On a GPU with TF32 products a few gradients move farther than the logits do,
+because backward passes amplify roundings: in a tiny Qwen3.5, rounding the weights
+alone moves one gradient by a fifth of its size on the CPU. Where such a GPU exceeds
+the bound, the test measures on Flex how far weight roundings move that gradient, and
+accepts at most twice as much. An RTX 3090 needs this for 27 of 10,954 gradients, all
+of them in Qwen3.5 and Muse Glimmer. Its 18,688 activations stay within 22 % of the
+bound.
 
 Each accelerator test first probes how its device multiplies F32 matrices.
 Metal, and CUDA GPUs below compute capability 8.0, multiply in F32 and must
@@ -1793,6 +1813,11 @@ python3 scripts/check_release.py --gate package --offline
 python3 scripts/check_release.py --gate guides --offline
 VERUS=/path/to/verus python3 scripts/check_release.py --gate verus
 ```
+
+The `accelerator-compile` gate checks the library with each GPU backend alone,
+and then every target with each GPU backend alone. A lint of all features is no
+substitute: the tests of Metal's packed kernels are left out of a build that also
+has `rocm`.
 
 The `guides` gate compiles every Rust block of `README.md`, `EXPERIMENTS.md`,
 `DICTIONARIES.md`, `TRAINING.md`, and `V0_2_INTERFACE.md` as a doctest of a
