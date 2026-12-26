@@ -152,6 +152,9 @@ fn sizes() -> impl Strategy<Value = Mamba2Config> {
                 convolution_kernel: kernel,
                 chunk_size: chunk,
                 time_step_clamp: clamp,
+                // The norm magnifies the rounding of a short group by up to `1 / sqrt(e)`:
+                // 316 for the published `e = 1e-5`, and ten here.
+                normalization_epsilon: 1e-2,
                 convolution_bias: bias,
                 ..config()
             },

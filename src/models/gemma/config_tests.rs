@@ -282,18 +282,31 @@ fn variants_name_their_model_types() {
     );
 }
 
-/// A quantization directive is kept for validation, and `null` means none.
+/// A weight format is kept for validation, which accepts only FP8; `null` means none.
 #[test]
-fn quantization_directives_are_kept_for_validation() {
-    let packed = parse(r#"{"model_type": "gemma2", "quantization_config": {"bits": 4}}"#);
-    assert!(
-        packed
-            .unwrap_err()
-            .to_string()
-            .contains("quantization_config")
-    );
-    let plain = parse(r#"{"model_type": "gemma2", "quantization_config": null}"#).unwrap();
+fn weight_formats_are_kept_for_validation() {
+    let stored_as = |directive: &str| {
+        parse(&format!(
+            r#"{{"model_type": "gemma2", "quantization_config": {directive}}}"#
+        ))
+    };
+    for (directive, reason) in [
+        (r#"{"bits": 4}"#, "no quant_method names their format"),
+        (
+            r#"{"quant_method": "gptq", "bits": 4}"#,
+            "weights stored by quant_method `gptq` are not supported",
+        ),
+    ] {
+        assert_eq!(
+            stored_as(directive).unwrap_err().to_string(),
+            format!("gemma2.quantization_config: {reason}; load dense or FP8 SafeTensors weights")
+        );
+    }
+    let plain = stored_as("null").unwrap();
     assert!(plain.quantization_config.is_none());
+    let fp8 = stored_as(r#"{"quant_method": "fp8"}"#).unwrap();
+    assert!(fp8.quantization_config.is_some());
+    assert_eq!(fp8.architecture().unwrap(), plain.architecture().unwrap());
 }
 
 proptest! {

@@ -104,6 +104,24 @@ fn castable_floats_are_exactly_the_ieee_style_formats() {
     assert!(castable.iter().all(|dtype| dtype.is_float()));
 }
 
+/// FP8 scales are read from the four floats that are never wider than F32.
+#[test]
+fn fp8_scales_are_exactly_the_dtypes_that_widen_to_f32() {
+    let scales = ALL
+        .into_iter()
+        .filter(|dtype| dtype.holds_fp8_scales())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        scales,
+        [
+            TensorDType::F8_E8M0,
+            TensorDType::F16,
+            TensorDType::BF16,
+            TensorDType::F32
+        ]
+    );
+}
+
 /// In-place loading covers equal dtypes and exactly the BF16 <-> F16 casts.
 #[test]
 fn in_place_conversion_requires_equal_dtypes_or_a_same_width_float_cast() {

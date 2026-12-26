@@ -3,7 +3,7 @@
 use std::{cell::RefCell, io};
 
 use super::*;
-use crate::checkpoint::{MemoryEstimate, PlannedSource, PlannedTransform};
+use crate::checkpoint::{MemoryEstimate, PlannedSource, PlannedTransform, TensorDType};
 
 /// Synthetic source whose descriptor certificates can be granted or rejected.
 #[derive(Default)]
@@ -94,6 +94,7 @@ fn descriptor(name: &str, elements: u64, offset: u64) -> PlannedSource {
         shape: vec![elements],
         dtype: TensorDType::F32,
         data_offsets: [offset, offset + elements * 4],
+        fp8: None,
     }
 }
 

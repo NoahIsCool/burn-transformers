@@ -58,12 +58,23 @@ fn committed_config(case: &str) -> PathBuf {
 
 /// Name and shape of every tensor that a checkpoint must store for `mappings`.
 ///
-/// An alias takes the values of another target and stores nothing. The
-/// contracts of the tiny cases need no other operation than `Map` and `Alias`.
+/// An alias takes the values of another target and stores nothing. A split
+/// tensor is as long as all its sections. No contract without MXFP4 needs
+/// another operation than these.
 pub(crate) fn stored_tensors(
     expected: &[ExpectedTensor],
     mappings: &MappingPlan,
 ) -> Vec<(String, Vec<usize>)> {
+    let shape_of = |target: &str| -> Vec<usize> {
+        expected
+            .iter()
+            .find(|tensor| tensor.name == target)
+            .unwrap_or_else(|| panic!("mapping target `{target}` must be expected"))
+            .shape
+            .iter()
+            .map(|extent| usize::try_from(*extent).unwrap())
+            .collect()
+    };
     mappings
         .operations()
         .iter()
@@ -73,14 +84,7 @@ pub(crate) fn stored_tensors(
                 target,
                 transform,
             } => {
-                let mut shape: Vec<usize> = expected
-                    .iter()
-                    .find(|tensor| tensor.name == *target)
-                    .unwrap_or_else(|| panic!("mapping target `{target}` must be expected"))
-                    .shape
-                    .iter()
-                    .map(|extent| usize::try_from(*extent).unwrap())
-                    .collect();
+                let mut shape = shape_of(target);
                 match transform {
                     TensorTransform::Identity => {}
                     TensorTransform::Transpose2d => {
@@ -90,11 +94,21 @@ pub(crate) fn stored_tensors(
                 }
                 Some((source.clone(), shape))
             }
+            TensorOperation::Split {
+                source,
+                axis,
+                targets,
+            } => {
+                let mut shape = shape_of(&targets[0].0);
+                shape[*axis] = targets
+                    .iter()
+                    .map(|(_, length)| usize::try_from(*length).unwrap())
+                    .sum();
+                Some((source.clone(), shape))
+            }
             TensorOperation::Alias { .. } => None,
-            TensorOperation::Split { .. }
-            | TensorOperation::Concatenate { .. }
-            | TensorOperation::DequantizeMxfp4 { .. } => {
-                panic!("a tiny checkpoint supports map and alias contracts only")
+            TensorOperation::Concatenate { .. } | TensorOperation::DequantizeMxfp4 { .. } => {
+                panic!("a tiny checkpoint supports map, split, and alias contracts only")
             }
         })
         .collect()
@@ -104,7 +118,7 @@ pub(crate) fn stored_tensors(
 ///
 /// SplitMix64 (Steele, Lea, and Flood 2014) starts from the FNV-1a hash of the
 /// name, so no two tensors hold the same values.
-fn seeded_values(name: &str, count: usize) -> Vec<f32> {
+pub(super) fn seeded_values(name: &str, count: usize) -> Vec<f32> {
     let mut state = name.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
     });

@@ -37,7 +37,9 @@
 //! `quantization_config` names the checkpoint's weight format. The released
 //! checkpoints declare `{"quant_method": "mxfp4", ...}`: routed-expert
 //! projections are stored as MXFP4 blocks and scales, decoded exactly at load
-//! time, while attention, router, embedding, and head weights stay dense.
+//! time, while attention, router, embedding, and head weights stay dense. With
+//! `"fp8"` the experts are dense, and other matrices may be stored as FP8,
+//! which the checkpoint loader decodes. Every other method is rejected.
 
 use serde::{Deserialize, Serialize};
 
@@ -138,7 +140,7 @@ pub struct GptOssConfig {
     pub bos_token_id: Option<TokenIds>,
     /// One or more end-of-sequence token IDs.
     pub eos_token_id: Option<TokenIds>,
-    /// Weight-format directive; only `quant_method: "mxfp4"` is accepted.
+    /// How the weights are stored; `quant_method` must be `"mxfp4"` or `"fp8"`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantization_config: Option<serde_json::Value>,
 }
