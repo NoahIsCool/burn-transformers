@@ -204,6 +204,14 @@ M3 Max the largest relative deviation of an activation is `3.9e-6` (attention
 scores of Gemma 2) and of a gradient `1.8e-5` (at a decay of Qwen3.5's delta
 rule).
 
+On a GPU with TF32 products a few gradients move farther than the logits do,
+because backward passes amplify roundings: in a tiny Qwen3.5, rounding the weights
+alone moves one gradient by a fifth of its size on the CPU. Where such a GPU exceeds
+the bound, the test measures on Flex how far weight roundings move that gradient, and
+accepts at most twice as much. An RTX 3090 needs this for 27 of 10,954 gradients, all
+of them in Qwen3.5 and Muse Glimmer. Its 18,688 activations stay within 22 % of the
+bound.
+
 Each accelerator test first probes how its device multiplies F32 matrices.
 Metal, and CUDA GPUs below compute capability 8.0, multiply in F32 and must
 stay within `2e-5 + 2e-5 · scale` of Flex; on an Apple M3 Max the largest

@@ -197,16 +197,27 @@ fn cached<B: Backend>(
 
 /// Compares two lists of readings and returns the largest gap relative to its own scale.
 ///
-/// Fails at the first reading beyond `bound`, by name.
+/// Fails by name at the first reading that is not finite or deviates by more than
+/// `allowed(index, gap)`.
 #[track_caller]
-pub(super) fn compare(case: &str, actual: &[Reading], expected: &[Reading], bound: Bound) -> Gap {
+pub(super) fn compare(
+    case: &str,
+    actual: &[Reading],
+    expected: &[Reading],
+    mut allowed: impl FnMut(usize, Gap) -> f32,
+) -> Gap {
     assert!(!expected.is_empty(), "{case}: nothing was read");
     assert_eq!(actual.len(), expected.len(), "{case}: number of readings");
     let (mut largest, mut place) = (Gap::default(), "");
-    for (actual, expected) in actual.iter().zip(expected) {
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
         assert_eq!(actual.name, expected.name, "{case}");
         let gap = Gap::measure(&actual.values, &expected.values);
-        bound.check(gap, &format!("{case}: {}", expected.name));
+        // Without a relative part this is the limit itself, whatever the scale.
+        let limit = Bound {
+            absolute: allowed(index, gap),
+            relative: 0.0,
+        };
+        limit.check(gap, &format!("{case}: {}", expected.name));
         if gap.relative() >= largest.relative() {
             (largest, place) = (gap, &expected.name);
         }
@@ -232,6 +243,7 @@ pub(super) fn worse(first: Gap, second: Gap) -> Gap {
 /// Compares every activation of every family with hooks in cached passes.
 pub(super) fn hooked_families_match_flex<A: Backend>(device: &A::Device, bound: Bound) -> Gap {
     let flex = Default::default();
+    let allowed = |_, gap: Gap| bound.allowed(gap.scale);
     let mut largest = Gap::default();
     let mut families = Vec::new();
     for (name, config) in registry_cases() {
@@ -248,12 +260,12 @@ pub(super) fn hooked_families_match_flex<A: Backend>(device: &A::Device, bound: 
             let expected = complete(&reference, &ragged, study, &flex);
             let actual = complete(&accelerated, &ragged, study, device);
             let case = format!("{name}, complete, {study:?}");
-            largest = worse(largest, compare(&case, &actual, &expected, bound));
+            largest = worse(largest, compare(&case, &actual, &expected, allowed));
             for (index, run) in runs.iter().enumerate() {
                 let expected = cached(&reference, run, study, &flex);
                 let actual = cached(&accelerated, run, study, device);
                 let case = format!("{name}, cached run {}, {study:?}", index + 1);
-                largest = worse(largest, compare(&case, &actual, &expected, bound));
+                largest = worse(largest, compare(&case, &actual, &expected, allowed));
             }
         }
     }

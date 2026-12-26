@@ -152,6 +152,10 @@
 //! bound. A CUDA run on such a GPU qualifies execution (masks, caches, rings,
 //! routing, and kernel dispatch), not F32 bit-level numerics.
 //!
+//! Activations at hook points have the same bound. Gradients have it too, except the few
+//! that rounding the weights alone moves about as far: the module `gradients` measures this on
+//! Flex wherever a TF32 device exceeds the bound.
+//!
 //! Mixture-of-experts layers route by comparing router scores, so a
 //! deviation could flip an expert choice only where two scores tie within
 //! it; a flip would move the affected logits by far more than either bound
@@ -184,6 +188,13 @@
 //! decoder (scale `1.5`), and DeepSeek-V2 packed as Q8 deviates by at most `3.8e-3`
 //! (scale `2.4`). Without adapters the largest figures of the same run are `1.0e-2`
 //! (Gemma 3 text, scale `37.9`) and `1.8e-3` (Qwen3.5).
+//!
+//! On the same RTX 3090, the 18,688 activations at hook points need at most 22 % of
+//! [`TF32_BOUND`]; the largest relative deviation is `4.3e-3`, at the queries of Qwen3.5's
+//! delta rule. Of 10,954 gradients, 19 of Qwen3.5 and 8 of Muse Glimmer exceed the bound,
+//! by up to a factor of 2.7. Rounding the weights alone moves each of these on Flex by at
+//! least 95 % of its deviation, and mostly by several times as much. All other families
+//! need at most 60 % of the bound.
 //!
 //! On the CubeCL CPU backend (the same machine, debug build), every case but
 //! the three the `cpu` module ignores for an upstream defect passes

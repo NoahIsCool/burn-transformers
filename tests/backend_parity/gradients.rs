@@ -19,6 +19,18 @@
 //!    gradient then reaches earlier tokens through the cached keys, values, or states.
 //!
 //! The registry's families, GPT-2, GPT-NeoX, and the modular decoders take part.
+//!
+//! # Gradients on TF32 devices
+//!
+//! [`TF32_BOUND`] follows from what rounded factors do to logits. A gradient can amplify the
+//! same roundings much more: where a norm divides by a small number, its derivative carries
+//! that number's square. In the single column of Qwen3.5 the gradient of the first layer's
+//! query, key, and value weights reaches `0.38`, and moving every weight by at most one TF32
+//! rounding moves it by up to `0.07` on Flex, five times the bound.
+//!
+//! [`Judge`] therefore measures this sensitivity wherever a TF32 device exceeds the bound,
+//! and accepts twice the measured move: the device rounds activations as well as weights,
+//! which is a comparable change. A device with F32 products gets no such allowance.
 
 use burn::{
     backend::Autodiff,
@@ -35,12 +47,13 @@ use transformers::{
 
 use super::{
     Batch, Bound, COLUMNS, CachedRun, Gap, Gpt2ForCausalLm, GptNeoXForCausalLm, ModularCausalLm,
-    PADDING, Reference, all_positions, cached_runs, copy_parameters, gpt_neox, gpt_neox_pair, gpt2,
-    gpt2_pair,
+    PADDING, Reference, TF32_BOUND, all_positions, cached_runs, copy_parameters, gpt_neox,
+    gpt_neox_pair, gpt2, gpt2_pair,
     hooks::{Reading, compare, feed, worse},
     host, identity,
     low_rank::{upload, wave},
-    modular_causal_cases, modular_causal_pair, registry_cases, registry_pair, seeded,
+    modular_causal_cases, modular_causal_pair, registry_cases, registry_pair, round_to_tf32,
+    seeded,
 };
 
 /// Reads the gradient at one point, as host values.
@@ -99,6 +112,85 @@ where
     let (original, accelerated) = pair;
     let reference = seeded(|| copy_parameters(&original, reference(), identity));
     (reference.map(&mut Leaves), accelerated.map(&mut Leaves))
+}
+
+/// Random roundings of the weights that [`Judge`] tries.
+const ROUNDINGS: u64 = 8;
+
+/// Moves every parameter by a random part of one TF32 rounding.
+///
+/// A weight `w` becomes `w (1 + 2⁻¹¹ u)` with `u` uniform in `[-1, 1)`. Rounding to TF32's
+/// 11 significant bits changes a number by at most `2⁻¹¹` of itself.
+struct Rounding {
+    /// State of the SplitMix64 stream that `u` comes from.
+    state: u64,
+}
+
+impl Rounding {
+    /// The next `u`.
+    fn unit(&mut self) -> f32 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let bits = (self.state ^ (self.state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let bits = (bits ^ (bits >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        // The top 24 bits are exact in F32.
+        ((bits ^ (bits >> 31)) >> 40) as f32 / (1 << 23) as f32 - 1.0
+    }
+}
+
+impl<B: AutodiffBackend> ModuleMapper<B> for Rounding {
+    /// Moves one parameter, which stays a leaf that keeps its gradient.
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<B, D>>) -> Param<Tensor<B, D>> {
+        param.map(|weight| {
+            let shape = weight.dims();
+            let factors = (0..shape.iter().product()).map(|_: usize| 1.0 + self.unit() / 2048.0);
+            let factors = upload(factors.collect(), shape, &weight.device());
+            (weight.detach() * factors).detach().require_grad()
+        })
+    }
+}
+
+/// Decides how far a device's gradients may lie from Flex's; see the module documentation.
+struct Judge<'a, M> {
+    /// The model on Flex.
+    reference: &'a M,
+    /// The bound that logits have on the device.
+    bound: Bound,
+}
+
+impl<M: Module<Autodiff<Reference>>> Judge<'_, M> {
+    /// Compares the gradients of one pass, which `read` evaluates for a model on Flex.
+    fn compare(&self, case: &str, actual: &[Reading], read: impl Fn(&M) -> Vec<Reading>) -> Gap {
+        let expected = read(self.reference);
+        let mut moves = None;
+        compare(case, actual, &expected, |index, gap| {
+            let allowed = self.bound.allowed(gap.scale);
+            if self.bound != TF32_BOUND || self.bound.admits(gap) {
+                return allowed;
+            }
+            let largest = moves.get_or_insert_with(|| self.moves(&expected, &read))[index];
+            eprintln!(
+                "{case}: {} deviates by {:.2e}, beyond {allowed:.2e}, and roundings of the \
+                 weights alone move it by up to {largest:.2e}",
+                expected[index].name, gap.deviation,
+            );
+            allowed.max(2.0 * largest)
+        })
+    }
+
+    /// How far each reading moves at most when the weights move by [`Rounding`]s.
+    fn moves(&self, expected: &[Reading], read: impl Fn(&M) -> Vec<Reading>) -> Vec<f32> {
+        let mut largest = vec![0.0_f32; expected.len()];
+        for state in 0..ROUNDINGS {
+            let moved = read(&self.reference.clone().map(&mut Rounding { state }));
+            for (largest, (moved, expected)) in largest.iter_mut().zip(moved.iter().zip(expected)) {
+                assert_eq!(moved.name, expected.name);
+                let gap = Gap::measure(&moved.values, &expected.values);
+                assert!(gap.deviation.is_finite(), "{}", expected.name);
+                *largest = largest.max(gap.deviation);
+            }
+        }
+        largest
+    }
 }
 
 /// Collects the gradient of every parameter, in the order of the module's fields.
@@ -234,13 +326,14 @@ where
         ("ragged", Batch::new(COLUMNS, PADDING, vocabulary)),
         ("one column", Batch::new(1, 0, vocabulary)),
     ];
+    let judge = Judge { reference, bound };
     batches
         .iter()
         .fold(Gap::default(), |largest, (kind, batch)| {
-            let expected = complete(reference, batch, &Default::default());
             let actual = complete(accelerated, batch, device);
             let case = format!("{name}, gradients, {kind}");
-            worse(largest, compare(&case, &actual, &expected, bound))
+            let read = |model: &M| complete(model, batch, &Default::default());
+            worse(largest, judge.compare(&case, &actual, read))
         })
 }
 
@@ -267,11 +360,15 @@ pub(super) fn gradients_match_flex<A: Backend>(
         if !reference.family().supports_cached_hooks() || !through_cache(name) {
             continue;
         }
+        let judge = Judge {
+            reference: &reference,
+            bound,
+        };
         for (index, run) in cached_runs(vocabulary).iter().enumerate() {
-            let expected = cached(&reference, run, &flex);
             let actual = cached(&accelerated, run, device);
             let case = format!("{name}, gradients, cached run {}", index + 1);
-            largest = worse(largest, compare(&case, &actual, &expected, bound));
+            let read = |model: &_| cached(model, run, &flex);
+            largest = worse(largest, judge.compare(&case, &actual, read));
         }
     }
 
@@ -315,4 +412,65 @@ fn gradients_of_every_family_match_themselves_on_flex() {
     let through_cache = |name: &str| name == "Llama 3";
     let largest = gradients_match_flex::<Reference>(&device, super::F32_BOUND, through_cache);
     assert_eq!(largest.deviation, 0.0, "the copy is exact");
+}
+
+/// A gradient may leave the TF32 bound only as far as roundings of the weights take it.
+#[test]
+fn only_sensitive_gradients_may_exceed_the_tf32_bound() {
+    /// The weight behind both readings.
+    type Weight = Param<Tensor<Autodiff<Reference>, 1>>;
+    /// Two readings of magnitude one; the second amplifies the weight's changes a hundredfold.
+    fn read(weight: &Weight) -> Vec<Reading> {
+        let weight = host(weight.val())[0];
+        readings(1.0, 1.0 + 100.0 * (weight - 1.0))
+    }
+    /// Names the two values.
+    fn readings(stable: f32, sensitive: f32) -> Vec<Reading> {
+        [("stable", stable), ("sensitive", sensitive)]
+            .map(|(name, value)| Reading {
+                name: name.to_string(),
+                values: vec![value],
+            })
+            .into()
+    }
+    let reference = Weight::from_tensor(Tensor::ones([1], &Default::default()));
+    let passes = |bound, stable, sensitive| {
+        let judge = Judge {
+            reference: &reference,
+            bound,
+        };
+        let compare = || judge.compare("two values", &readings(stable, sensitive), read);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(compare)).is_ok()
+    };
+    // The bound allows 0.02 at this magnitude, and one rounding moves the second value by
+    // at most 100 / 2048 < 0.05.
+    assert!(passes(TF32_BOUND, 1.015, 1.0));
+    assert!(passes(TF32_BOUND, 1.0, 1.06));
+    assert!(!passes(TF32_BOUND, 1.03, 1.0));
+    assert!(!passes(TF32_BOUND, 1.0, 1.1));
+    assert!(!passes(TF32_BOUND, 1.0, f32::NAN));
+    assert!(!passes(super::F32_BOUND, 1.0, 1.001));
+}
+
+/// Every family passes when weights rounded to TF32 stand in for such a device.
+///
+/// Rounded weights are half of what the device does. Some gradients of Qwen3.5 and Muse
+/// Glimmer leave the bound of the logits already then, so the [`Judge`] must accept them.
+#[test]
+fn gradients_of_rounded_weights_pass_as_a_tf32_device() {
+    let flex = Default::default();
+    for (name, config) in registry_cases() {
+        let (exact, rounded) = seeded(|| {
+            let exact = config.build(&Default::default());
+            let rounded = config.build::<Autodiff<Reference>>(&flex);
+            let rounded = copy_parameters(&exact, rounded, round_to_tf32);
+            (exact, rounded)
+        });
+        let vocabulary = exact.config().vocabulary_size();
+        let pair = (exact, rounded);
+        let (reference, rounded) =
+            trainable::<Reference, _, _, _>(pair, || config.build::<Autodiff<Reference>>(&flex));
+        let models = (&reference, &rounded);
+        complete_gap::<Reference, _, _>(name, models, vocabulary, &flex, TF32_BOUND);
+    }
 }
