@@ -12,10 +12,14 @@ use proptest::{prelude::*, sample::Index};
 use super::*;
 use crate::{
     LogitsSelection,
+    adapter::test_support::packed_matrices,
     architecture::HookedModel,
+    checkpoint::LoadOptions,
     intervention::{Layer, SequencePlan, random_actions::random_actions},
     models::{
+        config::parse_text_config,
         llama::model::test_support::{B, assert_close, host, input, ints, mask, max_gap},
+        qwen3_5::{Qwen3_5CheckpointOptions, Qwen3_5CheckpointSource},
         shared::{
             extension_conformance::assert_components_conform,
             hook_conformance::{
@@ -25,9 +29,13 @@ use crate::{
                 assert_generation_hooks_conform, assert_half_precision_hooks_conform,
                 assert_mixing_edits_conform, assert_padding_links_conform,
                 assert_proposals_conform, assert_random_actions_conform,
-                assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
+                assert_refused_calls_conform, assert_unrequested_matrices_stay_fused,
+                official::OfficialRuns,
+                random_cases,
+                sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
             test_support::deterministic_parameters,
+            tiny_checkpoints::stored_tensors,
         },
     },
 };
@@ -116,6 +124,16 @@ fn state_for(model: &Model, batch: usize, capacity: usize) -> Qwen3_5DecodeState
         .unwrap()
 }
 
+/// How random sessions drive the decode states.
+const STATES: SessionStates<Model> = SessionStates {
+    allocate: |model, config, proposals| {
+        let rows = config.sequence_count();
+        Qwen3_5DecodeState::new_with_staging(model, config, rows, proposals, &Default::default())
+    },
+    tensors: |state| &mut state.tensors,
+    proposals_extend: false,
+};
+
 /// Two rows of seven tokens.
 const DENSE: [[i64; 7]; 2] = [[3, 17, 8, 25, 11, 4, 29], [12, 5, 30, 9, 21, 14, 7]];
 
@@ -154,6 +172,32 @@ const PADDED: [[Option<i64>; 8]; 3] = [
 ];
 
 // The shared contract.
+
+/// Points show what the official code computes under their names, and edits do what they do there.
+#[test]
+fn official_activations_and_edits_are_reproduced() {
+    let official = OfficialRuns::read("qwen3-5");
+    let config: Qwen3_5TextConfig = parse_text_config(&official.config()).unwrap();
+    let options = Qwen3_5CheckpointOptions {
+        source: Qwen3_5CheckpointSource::TextOnly,
+        ..Default::default()
+    };
+    let contract = config.checkpoint_contract(options).unwrap();
+    let tensors = stored_tensors(contract.expected_tensors(), contract.mappings());
+    let checkpoint = official.checkpoint(&tensors);
+    let mut model = Model::init(config, &Default::default()).unwrap();
+    model
+        .load_checkpoint(&checkpoint, &LoadOptions::default())
+        .unwrap();
+    official.assert_reproduced_by(&model);
+    // The passes above fit into one chunk of a recurrence. Now they cross its borders.
+    for layer in &mut model.model.layers {
+        if let Some(recurrence) = &mut layer.linear_attn {
+            recurrence.rule_config.chunk_size = 3;
+        }
+    }
+    official.assert_reproduced_by(&model);
+}
 
 /// A dense batch: slots are columns and keys are chronological.
 #[test]
@@ -205,6 +249,19 @@ fn every_split_conforms() {
         &[Some(12), Some(5), Some(30), Some(9), None],
     ];
     assert_every_split_conforms(&tiny_model(Schedule::Hybrid, 35), &rows);
+}
+
+/// Packed matrices have the same points and states.
+#[test]
+fn packed_models_conform() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), Some(11), Some(4)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    let model = packed_matrices(&tiny_model(Schedule::Hybrid, 37));
+    let untracked = assert_cached_hooks_conform(&model, &HookCase::new(&rows, 3));
+    assert!(untracked.is_empty(), "{untracked:?}");
+    assert_every_split_conforms(&model, &rows.map(|row| &row[..4]));
 }
 
 /// Attention probabilities hold one tensor for each block that attends.
@@ -282,6 +339,16 @@ proptest! {
         failing in any::<Index>(),
     ) {
         assert_abandoned_passes_leave_the_cache(&tiny_model(schedule, 51), &case, failing);
+    }
+
+    /// Every mixer continues each row from its own tokens and their edits, however the rows
+    /// moved, ended, and proposed before.
+    #[test]
+    fn sessions_conform(
+        schedule in prop::sample::select(Schedule::ALL.to_vec()),
+        session in random_sessions(VOCABULARY),
+    ) {
+        assert_session_conforms(&tiny_model(schedule, 65), &session, &STATES);
     }
 }
 

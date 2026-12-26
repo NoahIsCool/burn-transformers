@@ -845,12 +845,20 @@ where
     fn add(&mut self, stack: Stack, place: Place, layer: L) -> Result<Layer> {
         let address = stack.added(self.all_layers().len());
         own_points(&layer, address)?;
+        let hides_pattern = match &place {
+            Place::Replacing(component) => {
+                let mut patterns = run::block_patterns(self.model.activation_points()?);
+                patterns.any(|pattern| component.contains(&pattern))
+            }
+            Place::After(_) | Place::Wrapping(_) => false,
+        };
         let mut own = OwnParameters::beside(&self.model);
         self.layers.visit(&mut own);
         self.layers.push(own.claim(layer));
         self.places.push(AddedLayer {
             layer: address,
             place,
+            hides_pattern,
         });
         Ok(address)
     }
