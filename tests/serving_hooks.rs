@@ -17,29 +17,25 @@
 mod deterministic_parameters;
 #[path = "support/low_rank.rs"]
 mod low_rank;
-
-use std::collections::HashMap;
+#[path = "support/serving.rs"]
+mod serving;
 
 use burn::{
-    backend::Flex,
     module::Module,
-    tensor::{Int, Tensor, TensorData, backend::Backend},
+    tensor::{Tensor, TensorData, backend::Backend},
 };
 use deterministic_parameters::deterministic_parameters;
 use low_rank::wave_adapter;
+use serving::{REQUESTS, TestBackend, alone, assert_clear_choices, serve};
 use transformers::{
-    AutoCausalLm, CausalGenerationRequest, CausalLanguageModel, CausalLmInput, CausalLmOutput,
-    DecodeInput, ForwardOptions, GenerationConfig, LogitsSelection, Result, SplitMix64,
+    AutoCausalLm, CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, ForwardOptions,
+    Result, SplitMix64,
     adapter::AdapterTargets,
     architecture::HookedCausalLanguageModel,
     cache::CacheConfig,
     generate_causal, generate_causal_with_hooks,
     intervention::{Hooks, Layer},
-    serving::{Engine, EngineConfig, Event, Request},
 };
-
-/// Deterministic F32 CPU backend.
-type TestBackend = Flex<f32, i32>;
 
 /// Committed configuration of a tiny Llama 3.
 const LLAMA: &str = include_str!("fixtures/tiny_goldens/llama3/config.json");
@@ -47,17 +43,8 @@ const LLAMA: &str = include_str!("fixtures/tiny_goldens/llama3/config.json");
 /// Its hidden width.
 const HIDDEN: usize = 32;
 
-/// Its vocabulary size.
-const VOCABULARY: usize = 96;
-
 /// Its weights.
 const SEED: u64 = 147;
-
-/// Requests that are served; more than the engine's slots.
-const REQUESTS: usize = 8;
-
-/// Tokens that one request can use.
-const CONTEXT: usize = 24;
 
 /// Adds a vector to the residual stream after one layer, for every token.
 ///
@@ -135,114 +122,10 @@ impl<B: Backend> CausalLanguageModel<B> for Steered<B> {
     }
 }
 
-/// Prompt of request `index`: 1 to 9 tokens, half of them after a common beginning.
-fn prompt(index: usize) -> Vec<u32> {
-    let mut words = SplitMix64::new(index as u64);
-    let shared = if index % 2 == 1 { 4 } else { 0 };
-    let own = 1 + (3 * index) % 5;
-    (0..shared)
-        .map(|place| 5 + 17 * place)
-        .chain((0..own).map(|_| 3 + (words.next_u64() % 90) as u32))
-        .collect()
-}
-
-/// Token IDs as a batch of one row.
-fn row(tokens: &[u32]) -> Tensor<TestBackend, 2, Int> {
-    let ids: Vec<i32> = tokens.iter().map(|&token| token as i32).collect();
-    Tensor::from_data(TensorData::new(ids, [1, tokens.len()]), &Default::default())
-}
-
-/// Requires that every token of an answer is the clear greedy choice of one stateless pass.
-///
-/// Its score must lead by more than twice the tolerance of the tiny models
-/// (`1e-4`), so that rounding cannot have decided it.
-fn assert_clear_choices<M>(model: &M, prompt: &[u32], answer: &[u32])
-where
-    M: CausalLanguageModel<TestBackend>,
-{
-    let text = [prompt, answer].concat();
-    let input = CausalLmInput::new(row(&text));
-    let options = ForwardOptions {
-        logits: LogitsSelection::All,
-        ..ForwardOptions::default()
-    };
-    let output = model.forward(input, &options).unwrap();
-    let scores = output.logits.into_data().to_vec::<f32>().unwrap();
-    for (place, &token) in answer.iter().enumerate() {
-        let start = (prompt.len() - 1 + place) * VOCABULARY;
-        let scores = &scores[start..start + VOCABULARY];
-        let rival = (0..VOCABULARY)
-            .filter(|&other| other != token as usize)
-            .map(|other| scores[other])
-            .fold(f32::NEG_INFINITY, f32::max);
-        let lead = scores[token as usize] - rival;
-        assert!(
-            lead > 2e-4,
-            "token {place} after {prompt:?} leads by {lead}"
-        );
-    }
-}
-
 /// The tiny Llama 3.
 fn plain_model() -> AutoCausalLm<TestBackend> {
     let model = AutoCausalLm::from_config_json(LLAMA, &Default::default()).unwrap();
     deterministic_parameters(model, SEED)
-}
-
-/// The same request for `generate_causal`.
-fn alone(prompt: &[u32], generation: GenerationConfig) -> CausalGenerationRequest<TestBackend> {
-    CausalGenerationRequest {
-        prompt: CausalLmInput::new(row(prompt)),
-        cache: CacheConfig::new(1, CONTEXT).unwrap(),
-        generation,
-        prefill_chunk_size: None,
-        vocabulary_size: VOCABULARY,
-    }
-}
-
-/// Serves all requests at once and returns the prompt, settings, and answer of each.
-///
-/// The engine must have shared model calls between requests and reused prompts.
-fn serve<M>(model: &M) -> Vec<(Vec<u32>, GenerationConfig, Vec<u32>)>
-where
-    M: CausalLanguageModel<TestBackend>,
-{
-    let mut config = EngineConfig::new(VOCABULARY, CONTEXT);
-    config.slots = 3;
-    config.prompt_tokens = 4;
-    config.minimum_reuse = 2;
-    let mut engine = Engine::new(model, config, &Default::default()).unwrap();
-    let mut requests = Vec::new();
-    for index in 0..REQUESTS {
-        let generation = GenerationConfig {
-            max_new_tokens: 5 + index,
-            ..GenerationConfig::default()
-        };
-        let request = Request::new(prompt(index), generation.clone());
-        requests.push((engine.submit(request).unwrap(), prompt(index), generation));
-    }
-    let mut served: HashMap<_, Vec<u32>> = HashMap::new();
-    while !engine.is_idle() {
-        for event in engine.step() {
-            match event {
-                Event::Token {
-                    request, token_id, ..
-                } => served.entry(request).or_default().push(token_id),
-                Event::Failed { request, error } => panic!("{request:?} failed: {error}"),
-                _ => {}
-            }
-        }
-    }
-    let statistics = engine.statistics();
-    assert!(statistics.reused_tokens > 0, "{statistics:?}");
-    assert!(
-        statistics.model_calls < statistics.generated_tokens,
-        "no call was shared: {statistics:?}"
-    );
-    requests
-        .into_iter()
-        .map(|(id, prompt, generation)| (prompt, generation, served.remove(&id).unwrap()))
-        .collect()
 }
 
 /// Every answer of a served steered model is the one that its request gets alone.

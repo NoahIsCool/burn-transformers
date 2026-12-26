@@ -394,6 +394,9 @@ impl FaultyModel<TestBackend> {
 }
 
 /// Decode state of a [`FaultyModel`].
+///
+/// It does not forward `allocated_rows` and `focused_rows`, whose defaults know
+/// nothing of a narrowed focus: the engine must not need them.
 #[derive(Debug)]
 pub(super) struct FaultyState {
     /// The working state.
@@ -462,16 +465,6 @@ impl DecodeState<TestBackend> for FaultyState {
     /// Forwards to the working state.
     fn decode_matches_prefill(&self) -> bool {
         self.inner.decode_matches_prefill()
-    }
-
-    /// Forwards to the working state.
-    fn allocated_rows(&self) -> usize {
-        self.inner.allocated_rows()
-    }
-
-    /// Forwards to the working state.
-    fn focused_rows(&self) -> Range<usize> {
-        self.inner.focused_rows()
     }
 
     /// Forwards to the working state.

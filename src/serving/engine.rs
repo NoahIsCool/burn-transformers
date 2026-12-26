@@ -304,6 +304,8 @@ where
     model: P,
     /// One row per slot and spare row.
     state: StateOf<B, P>,
+    /// Number of these rows, whichever of them a call sees.
+    rows: usize,
     /// Sizes and policies.
     config: EngineConfig,
     /// Queue and contents of the rows.
@@ -382,6 +384,7 @@ where
         Ok(Self {
             model,
             state,
+            rows,
             config,
             scheduler: Scheduler::new(limits),
             sessions: HashMap::new(),
@@ -644,7 +647,7 @@ where
             };
             self.model.decode(input, &mut self.state, &options)
         };
-        let focused = self.state.focus_rows(0..self.state.allocated_rows());
+        let focused = self.state.focus_rows(0..self.rows);
         let logits = output?.logits;
         focused?;
         if logits.dims() != [rows, 1, self.config.vocabulary_size] {
@@ -791,15 +794,14 @@ where
     /// Ends every running request with an error and starts over with empty rows.
     fn restart(&mut self, error: Error, events: &mut Vec<Event>) {
         let error = Arc::new(error);
-        let rows = self.state.allocated_rows();
-        let every_row: Vec<usize> = (0..rows).collect();
+        let every_row: Vec<usize> = (0..self.rows).collect();
         // The rows are emptied by the reset below, whether or not this works.
         let _ = self.fail(&every_row, &error, events);
         // Errors that are still to be reported belong to what is given up here.
         let _ = self.watch.finish("end the running requests");
         let reset = self
             .state
-            .focus_rows(0..rows)
+            .focus_rows(0..self.rows)
             .and_then(|()| self.state.reset())
             .and_then(|()| self.watch.finish("empty the decode state"));
         if let Err(reset) = reset {
