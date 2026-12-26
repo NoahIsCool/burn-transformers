@@ -21,13 +21,15 @@
 //!   and target scalars have the same width, so no slot overlaps another.
 //! - [`decodes_mxfp4`] accepts exactly U8 blocks, U8 or F8_E8M0 scales, and a castable
 //!   target.
+//! - [`decodes_fp8`] accepts exactly F8_E4M3 codes, scales of a dtype whose values are F32
+//!   values, and a castable target. Only such scales are widened to F32 without rounding.
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;
 
 use crate::checkpoint::dtype::TensorDType;
 #[cfg(verus_keep_ghost)]
-use crate::checkpoint::dtype::{castable, half_width_float, width_bits};
+use crate::checkpoint::dtype::{castable, half_width_float, scales_fp8, width_bits};
 
 /// One supported map from a stored scalar to a native one.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -240,6 +242,19 @@ pub(crate) fn decodes_mxfp4(blocks: TensorDType, scales: TensorDType, target: Te
     matches!(blocks, TensorDType::U8)
         && matches!(scales, TensorDType::U8 | TensorDType::F8_E8M0)
         && target.is_castable_float()
+}
+
+/// Returns whether FP8 `codes` with these `scales` can be decoded into `target`.
+///
+/// Verified: true exactly for F8_E4M3 codes, scales in F32, BF16, F16, or F8_E8M0, and a
+/// castable target.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(decodable =>
+    ensures
+        decodable == (codes is F8_E4M3 && scales_fp8(scales) && castable(target)),
+))]
+pub(crate) fn decodes_fp8(codes: TensorDType, scales: TensorDType, target: TensorDType) -> bool {
+    matches!(codes, TensorDType::F8_E4M3) && scales.holds_fp8_scales() && target.is_castable_float()
 }
 
 #[cfg(test)]

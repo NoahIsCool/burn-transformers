@@ -40,6 +40,7 @@ fn descriptor(name: &str, shape: &[u64], dtype: TensorDType) -> PlannedSource {
         shape: shape.to_vec(),
         dtype,
         data_offsets: [0, dtype.storage_bytes(shape.iter().product()).unwrap()],
+        fp8: None,
     }
 }
 

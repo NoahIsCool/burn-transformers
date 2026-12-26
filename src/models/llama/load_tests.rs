@@ -9,6 +9,7 @@ use safetensors::{Dtype, SafeTensors, tensor::TensorView};
 
 use super::*;
 use crate::cache::CacheConfig;
+use crate::checkpoint::{CheckpointEquivalenceRecord, ExecutionFailureCause, KeyMatcher};
 use crate::models::llama::model::test_support::{
     B, assert_close, host, input, ints, max_gap, tiny_model,
 };
@@ -74,12 +75,9 @@ fn malformed_checkpoints_fail_before_installation() {
         entries.retain(|(name, _)| name != "model.layers.1.self_attn.k_norm.weight");
     });
     let unexpected = rewritten("llama-bias-tied", |entries| {
-        let (_, embedding) = entries
-            .iter()
-            .find(|(name, _)| name == "model.embed_tokens.weight")
-            .cloned()
-            .unwrap();
-        entries.push(("lm_head.weight".into(), embedding));
+        let norm = entries.iter().find(|(name, _)| name == "model.norm.weight");
+        let bias = norm.unwrap().1.clone();
+        entries.push(("lm_head.bias".into(), bias));
     });
     let misshapen = rewritten("olmo2", |entries| {
         let index = entries
@@ -93,7 +91,7 @@ fn malformed_checkpoints_fail_before_installation() {
     });
     for (directory, context) in [
         (missing, "missing"),
-        (unexpected, "stored tied head"),
+        (unexpected, "output bias"),
         (misshapen, "per-head-sized full-width norm"),
     ] {
         let mut model = graph(directory.path());
@@ -106,6 +104,56 @@ fn malformed_checkpoints_fail_before_installation() {
         );
         assert!(error.execution_failure().is_none(), "{context}");
     }
+}
+
+/// A tied checkpoint may store its head too, but only as an exact copy of the embedding.
+#[test]
+fn a_stored_tied_head_must_equal_the_embedding() {
+    /// The payload of a head that is no copy: 96 rows of 32 zeros in F32.
+    static ZEROS: [u8; 96 * 32 * 4] = [0; 96 * 32 * 4];
+    let (head, embedding) = ("lm_head.weight", "model.embed_tokens.weight");
+    let with_head = |copies: bool| {
+        rewritten("llama-bias-tied", |entries| {
+            let owner = entries.iter().find(|(name, _)| name == embedding);
+            let owner = owner.unwrap().1.clone();
+            let data = if copies { owner.data() } else { &ZEROS };
+            let view = TensorView::new(owner.dtype(), owner.shape().to_vec(), data).unwrap();
+            entries.push((head.into(), view));
+        })
+    };
+    let load = |directory: &tempfile::TempDir, options: &LoadOptions| {
+        graph(directory.path()).load_checkpoint(directory.path(), options)
+    };
+
+    let report = load(&with_head(true), &LoadOptions::default())
+        .unwrap()
+        .report;
+    assert!(report.is_strictly_valid());
+    let verified = [CheckpointEquivalenceRecord::new(head, embedding)];
+    assert_eq!(report.equivalence_verified, verified);
+
+    let different = with_head(false);
+    let error = load(&different, &LoadOptions::default()).unwrap_err();
+    let failure = error.execution_failure().expect("payloads are read late");
+    assert!(failure.report.applied.is_empty());
+    let ExecutionFailureCause::Checkpoint(CheckpointError::TensorEquivalenceMismatch {
+        alias,
+        owner,
+        ..
+    }) = &failure.cause
+    else {
+        panic!("{error}");
+    };
+    assert_eq!((alias.as_str(), owner.as_str()), (head, embedding));
+
+    // The caller may choose to load the model without the stored head.
+    let options = LoadOptions {
+        allow_unexpected: vec![KeyMatcher::exact(head)],
+        ..LoadOptions::default()
+    };
+    let report = load(&different, &options).unwrap().report;
+    assert_eq!(report.allowlisted_ignored, [head]);
+    assert_eq!(report.equivalence_verified, []);
 }
 
 /// The sink rejects targets outside the configured graph.

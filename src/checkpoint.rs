@@ -13,8 +13,9 @@
 //! only the index and shard headers and produces a [`CheckpointManifest`]. Pass two
 //! is described by a [`LoadPlan`] and executed through [`execute_load_plan`]. The
 //! executor stages one operation at a time: one source payload and its
-//! transformation output (both sources for an MXFP4 blocks/scales pair, or the
-//! two payloads of an equivalence comparison), bounded by
+//! transformation output (both sources for an MXFP4 blocks/scales pair, the
+//! codes, scales, and decoded copy of an FP8 matrix, or the two payloads of an
+//! equivalence comparison), bounded by
 //! [`LoadPlan::required_host_staging_bytes`]. It then transfers the resulting
 //! [`burn::tensor::TensorData`] into an architecture-owned [`TensorSink`]. That
 //! separation makes malformed artifacts fail before expensive model allocations
@@ -28,6 +29,41 @@
 //! and, in a cache snapshot (`models--…/snapshots/<commit>`), to a file in the
 //! `blobs` folder of the same `models--…` folder. Any other target is
 //! [`CheckpointError::PathEscapesRoot`].
+//!
+//! # Weights stored as FP8
+//!
+//! DeepSeek publishes V3, V3.1, and R1 with matrices of 8-bit floats, and other
+//! families have editions whose names end in `-FP8`. Such a matrix is two
+//! tensors: one `F8_E4M3` code per weight, and one factor for every block of,
+//! usually, 128 × 128 weights. The weights are the products
+//! `W[r, c] = value(X[r, c]) · scale[r div a, c div b]` for blocks of `a × b`.
+//!
+//! These checkpoints load like any other, in every family and also into
+//! [packed weights](quantization):
+//!
+//! - Discovery reads the block size from
+//!   `quantization_config.weight_block_size` of `config.json` or of its
+//!   `text_config` ([`CheckpointManifest::fp8_block_size`]). It also accepts an
+//!   index whose declared total counts two bytes for every element, as published
+//!   ones do.
+//! - Planning finds the scales of every matrix that a mapping names, as
+//!   `<name>_scale_inv` or, for `<stem>.weight`, as `<stem>.scale`, and consumes
+//!   them with it ([`PlannedSource::fp8`]). A mapping itself never names them.
+//! - Execution decodes a matrix as soon as it is read, before any
+//!   transformation. The product is rounded once to F32 and that value once to
+//!   the parameter's dtype, each time to the nearest value with ties to even.
+//!   [`DTypePolicy::Auto`] and [`DTypePolicy::Preserve`] take the matrix for
+//!   BF16, because that is what DeepSeek's converter writes: the same values,
+//!   bit for bit. If none of the other weights that the model reads is stored
+//!   in BF16, `Auto` converts those to BF16 as well, because the model uses them
+//!   together with the matrices.
+//! - [`LoadReport::fp8`] says how much was decoded.
+//!
+//! A matrix without its scales, a grid of scales that does not fit it, a scale
+//! or a code that is NaN, and a scale that is negative or makes a product
+//! overflow F32 are errors that name the tensor. The logits are those of the
+//! BF16 copy. DeepSeek's own kernels also round the activations to 8 bits,
+//! which this crate does not do.
 //!
 //! # Loading a concrete family
 //!
@@ -90,6 +126,9 @@ mod budget;
 pub(crate) mod containment;
 mod dtype;
 mod error;
+mod fp8;
+#[cfg(test)]
+pub(crate) mod fp8_fixture;
 pub mod gguf;
 mod hazard;
 mod hub;
@@ -104,8 +143,8 @@ mod report;
 mod runtime;
 
 pub use artifact::{
-    ArtifactSource, CheckpointManifest, ResolvedIndexTensorAlias, ShardInventory, TensorInventory,
-    discover_checkpoint,
+    ArtifactSource, CheckpointManifest, Fp8BlockSize, ResolvedIndexTensorAlias, ShardInventory,
+    TensorInventory, discover_checkpoint,
 };
 pub(crate) use artifact::{automatic_gguf, discover_checkpoint_with_index_total_size_policy};
 pub(crate) use budget::require_source_tensors;
@@ -116,7 +155,7 @@ pub(crate) use hub::{EnclosingSnapshot, enclosing_snapshot};
 pub use hub::{HubCache, HubSnapshot};
 pub(crate) use mapping::build_load_plan_with_index_total_size_policy;
 pub use mapping::{
-    ExpectedTensor, KeyMatcher, LoadPlan, MappingPlan, PlannedSource, PlannedTensor,
+    ExpectedTensor, KeyMatcher, LoadPlan, MappingPlan, PlannedFp8, PlannedSource, PlannedTensor,
     PlannedTensorEquivalence, PlannedTransform, TensorOperation, TensorTransform, build_load_plan,
 };
 pub(crate) use namespace::LanguageNamespace;
@@ -125,12 +164,13 @@ pub use options::{
     LoadOptions,
 };
 pub use report::{
-    AliasRecord, CheckpointEquivalenceRecord, DTypeConversion, GgufRecord, GgufStorageRecord,
-    LoadReport, MemoryEstimate, QuantizationRecord, TransformRecord,
+    AliasRecord, CheckpointEquivalenceRecord, DTypeConversion, Fp8Record, GgufRecord,
+    GgufStorageRecord, LoadReport, MemoryEstimate, QuantizationRecord, TransformRecord,
 };
 pub(crate) use runtime::keeps_transposed_storage;
 #[cfg(test)]
 pub(crate) use runtime::packed_sink_support;
+pub(crate) use runtime::tensor_data;
 pub use runtime::{
     ExecutionFailure, ExecutionFailureCause, ExecutionOutcome, ExecutionResult, ExecutionStats,
     LocalShardSource, PackedInstall, PackedLayoutPolicy, ParameterInstallError, SourceStats,

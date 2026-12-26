@@ -30,6 +30,7 @@ fn fixture() -> (TempDir, CheckpointManifest, PlannedSource) {
         shape: inventory.shape.clone(),
         dtype: inventory.dtype,
         data_offsets: inventory.data_offsets,
+        fp8: None,
     };
     (directory, manifest, descriptor)
 }

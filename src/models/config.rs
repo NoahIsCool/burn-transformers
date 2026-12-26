@@ -289,7 +289,7 @@ fn failing_key<'a, T: DeserializeOwned>(
 /// strings, in increasing order and at least one token length apart. Each
 /// token is ASCII, so every start and end is a character boundary of `input`
 /// and the slices below cannot panic.
-fn normalize_positive_infinity(input: &str) -> String {
+pub(crate) fn normalize_positive_infinity(input: &str) -> String {
     /// JSON literal written in place of each legacy token.
     const REPLACEMENT: &str = "null";
     let mut normalized = String::with_capacity(input.len());
@@ -1172,6 +1172,23 @@ pub(crate) fn positive_finite(
             "must be finite and greater than zero",
         ))
     }
+}
+
+/// Returns why weights stored as a `quantization_config` says cannot be loaded, if so.
+///
+/// For the families whose graph takes dense weights and that keep this directive. They load
+/// two kinds of checkpoints: dense ones, which have no directive, and those with
+/// `quant_method: fp8`, whose matrices the checkpoint loader decodes. The loader goes by the
+/// dtypes of the stored tensors and never needs the family's help. Every other method stores
+/// tensors that no mapping names, so it is refused by its name before any file is opened.
+pub(crate) fn undecodable_weights(directive: Option<&serde_json::Value>) -> Option<String> {
+    let method = directive?.get("quant_method");
+    let reason = match method.and_then(serde_json::Value::as_str) {
+        Some("fp8") => return None,
+        Some(method) => format!("weights stored by quant_method `{method}` are not supported"),
+        None => "no quant_method names their format".into(),
+    };
+    Some(format!("{reason}; load dense or FP8 SafeTensors weights"))
 }
 
 /// Validates a probability or dropout rate in the closed unit interval.

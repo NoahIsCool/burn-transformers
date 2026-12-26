@@ -128,9 +128,13 @@ proptest! {
         chunked in any::<bool>(),
         seed in 0_u64..1000,
     ) {
+        // Dividing by `sqrt(|q|^2 + e)` magnifies the rounding of a short `q` by up to
+        // `1 / sqrt(e)`: a thousand for the published `e = 1e-6`, and ten here.
         let config = GatedDeltaNetConfig {
             convolution_kernel: kernel,
             prefill_chunk_size: chunk,
+            qk_l2_epsilon: 1e-2,
+            normalization_epsilon: 1e-2,
             ..GatedDeltaNetConfig::new(4, key_heads, key_heads * ratio, key_width, value_width)
         };
         let mode = if chunked { DeltaNetMode::ChunkedPrefill } else { DeltaNetMode::Recurrent };

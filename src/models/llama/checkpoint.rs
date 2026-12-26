@@ -30,18 +30,25 @@
 //! | `model.norm.weight` | `[d]` | always | identical |
 //! | `lm_head.weight` | `[V, d]` | untied | identical |
 //! | (alias of `model.embed_tokens.weight`) | `[V, d]` | tied | `lm_head.weight` |
+//! | `lm_head.weight` | `[V, d]` | tied, only in some files | none, it must equal the embedding |
 //!
 //! The two norm rows explain the only renames: Hugging Face names a block's
 //! norms by *position*, and `post_attention_layernorm` normalizes the MLP
 //! input in pre-norm references but the attention output in OLMo 2. The
-//! model names them by *role* (`attention_norm`, `mlp_norm`) instead. Tied
-//! checkpoints do not store `lm_head.weight`; a tied checkpoint that does is
-//! rejected as unexpected rather than silently overwritten.
+//! model names them by *role* (`attention_norm`, `mlp_norm`) instead.
+//!
+//! Tied checkpoints normally do not store `lm_head.weight`, but the FP8
+//! editions of Qwen3-0.6B, 1.7B, and 4B do. Before anything is installed, the
+//! loader compares such a head with the embedding, byte for byte, and refuses
+//! a checkpoint in which they differ. Transformers 5.2.0 gives the stored head
+//! to the model instead, which computes the same if the two are equal. A caller
+//! who allows `lm_head.weight` as an unexpected tensor has it ignored.
 
 use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::{
-    CheckpointManifest, ExpectedTensor, LoadOptions, LoadPlan, MappingPlan, build_load_plan,
+    CheckpointManifest, ExpectedTensor, IndexTensorAlias, KeyMatcher, LoadOptions, LoadPlan,
+    MappingPlan, build_load_plan,
 };
 use crate::models::config::ConfigError;
 
@@ -65,6 +72,8 @@ pub struct LlamaCheckpointContract {
     expected: Vec<ExpectedTensor>,
     /// Checkpoint-name to model-field mappings, including the tied-head alias.
     mappings: MappingPlan,
+    /// The head that a tied checkpoint may store as a copy of its embedding.
+    stored_head: Option<IndexTensorAlias>,
 }
 
 impl LlamaCheckpointContract {
@@ -83,7 +92,9 @@ impl LlamaCheckpointContract {
     /// Strictly compares a discovered manifest with the complete contract.
     ///
     /// Caller-provided missing/unexpected allowlists and dtype policy are
-    /// honored; the family itself ignores no tensor.
+    /// honored; the family itself ignores no tensor. If a tied checkpoint
+    /// stores a head, the plan requires it to equal the embedding, unless the
+    /// caller allows it as an unexpected tensor.
     ///
     /// # Errors
     ///
@@ -93,7 +104,16 @@ impl LlamaCheckpointContract {
         manifest: &CheckpointManifest,
         options: &LoadOptions,
     ) -> crate::checkpoint::Result<LoadPlan> {
-        build_load_plan(manifest, &self.expected, &self.mappings, options)
+        let mut options = options.clone();
+        if let Some(head) = &self.stored_head {
+            let ignored = |matcher: &KeyMatcher| matcher.matches(&head.alias);
+            if !options.allow_unexpected.iter().any(ignored)
+                && !options.index_aliases.contains(head)
+            {
+                options.index_aliases.push(head.clone());
+            }
+        }
+        build_load_plan(manifest, &self.expected, &self.mappings, &options)
     }
 }
 
@@ -173,6 +193,8 @@ struct ContractBuilder {
     expected: Vec<ExpectedTensor>,
     /// Mappings so far.
     mappings: MappingPlan,
+    /// The head that a tied checkpoint may store, see [`LlamaCheckpointContract`].
+    stored_head: Option<IndexTensorAlias>,
 }
 
 impl ContractBuilder {
@@ -182,6 +204,7 @@ impl ContractBuilder {
             dimensions,
             expected: Vec::new(),
             mappings: MappingPlan::new(),
+            stored_head: None,
         }
     }
 
@@ -289,8 +312,9 @@ impl ContractBuilder {
         self.expected
             .push(ExpectedTensor::new("lm_head.weight", vec![vocab, hidden]));
         if tied {
-            self.mappings
-                .alias("model.embed_tokens.weight", "lm_head.weight");
+            let (head, embedding) = ("lm_head.weight", "model.embed_tokens.weight");
+            self.mappings.alias(embedding, head);
+            self.stored_head = Some(IndexTensorAlias::new(head, embedding));
         } else {
             self.mappings.map("lm_head.weight", "lm_head.weight");
         }
@@ -301,6 +325,7 @@ impl ContractBuilder {
         LlamaCheckpointContract {
             expected: self.expected,
             mappings: self.mappings,
+            stored_head: self.stored_head,
         }
     }
 }

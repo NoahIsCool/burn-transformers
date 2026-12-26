@@ -71,8 +71,9 @@
 //! `cache_implementation`, Gemma 2's legacy `hidden_act` mirror of
 //! `hidden_activation`, Gemma 3's serialized `_sliding_window_pattern`, and
 //! so on) are ignored, exactly as Transformers ignores them. The one loader
-//! directive that changes the weight format, `quantization_config`, is kept
-//! and rejected by validation.
+//! directive that changes the weight format, `quantization_config`, is kept.
+//! Validation accepts `quant_method: fp8`, whose matrices the checkpoint loader
+//! decodes, and refuses every other method by name.
 
 use serde::{Deserialize, Serialize};
 
@@ -284,7 +285,7 @@ pub struct GemmaConfig {
     pub bos_token_id: Option<TokenIds>,
     /// One or more end-of-sequence token IDs.
     pub eos_token_id: Option<TokenIds>,
-    /// A packed-weight directive; present values are rejected by validation.
+    /// How the weights are stored; validation accepts only `quant_method: fp8`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quantization_config: Option<serde_json::Value>,
 }
