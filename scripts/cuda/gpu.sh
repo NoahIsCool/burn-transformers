@@ -96,7 +96,7 @@ every() {
 
 suites() {
   local name
-  for name in backend_parity tiny_goldens_llama tiny_goldens_gemma tiny_goldens_gpt_oss tiny_goldens_deepseek; do every "main-$name" '^cuda::' "$name"; done
+  for name in backend_parity tiny_goldens_llama tiny_goldens_gemma tiny_goldens_gpt_oss tiny_goldens_deepseek tiny_goldens_fp8; do every "main-$name" '^cuda::' "$name"; done
 }
 
 operations() {

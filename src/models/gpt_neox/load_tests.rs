@@ -9,7 +9,10 @@ use burn::{
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
 
-use crate::checkpoint::{DTypePolicy, ExecutionFailureCause, TensorDType, TensorOperation};
+use crate::{
+    checkpoint::{DTypePolicy, ExecutionFailureCause, TensorDType, TensorOperation},
+    models::shared::{fp8_conformance::assert_loads_fp8, tiny_checkpoints::stored_tensors},
+};
 
 use super::*;
 
@@ -540,4 +543,18 @@ fn packed_payloads_install_the_artifact_exactly() {
     crate::checkpoint::packed_sink_support::assert_install_keeps_packed_weights_exact(
         |parameter, data| install("gpt_neox.layers.0.attention.dense.weight", parameter, data),
     );
+}
+
+/// FP8 matrices load like their decoded copies, also the packed projection, whose rows the
+/// sink distributes over queries, keys, and values.
+#[test]
+fn fp8_matrices_load_like_their_decoded_copies() {
+    let contract = tiny().checkpoint_contract().unwrap();
+    let tensors = stored_tensors(contract.expected_tensors(), contract.mappings());
+    assert_loads_fp8(&tiny(), &tensors, |root, options| {
+        let device = Default::default();
+        let mut model = GptNeoXForCausalLm::<TestBackend>::init(tiny(), &device).unwrap();
+        let outcome = model.load_checkpoint(root, options).unwrap();
+        (model, outcome.report)
+    });
 }

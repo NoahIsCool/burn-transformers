@@ -9,7 +9,10 @@ use burn::backend::Flex;
 use safetensors::tensor::{Dtype, TensorView, serialize};
 
 use super::*;
-use crate::checkpoint::{TensorDType, TensorOperation};
+use crate::{
+    checkpoint::{TensorDType, TensorOperation},
+    models::shared::{fp8_conformance::assert_loads_fp8, tiny_checkpoints::stored_tensors},
+};
 
 /// Deterministic CPU backend with F32 parameters.
 type TestBackend = Flex<f32, i32>;
@@ -132,50 +135,13 @@ fn contract_inventory_names_runtime_targets_and_fused_splits() {
     }
 }
 
-/// Lists every physical checkpoint source of `contract` with its serialized shape.
-///
-/// Fused Conv1D projections are stored once, three times as wide as each
-/// split target; the tied head is an alias without its own source.
-fn contract_sources(contract: &Gpt2CheckpointContract) -> Vec<(String, Vec<usize>)> {
-    let shape_of = |target: &str| {
-        contract
-            .expected_tensors()
-            .iter()
-            .find(|tensor| tensor.name == target)
-            .unwrap()
-            .shape
-            .clone()
-    };
-    let mut tensors = Vec::new();
-    for operation in contract.mappings().operations() {
-        let (source, shape) = match operation {
-            TensorOperation::Map { source, target, .. } => (source.clone(), shape_of(target)),
-            TensorOperation::Split {
-                source,
-                axis,
-                targets,
-            } => {
-                let mut shape = shape_of(&targets[0].0);
-                shape[*axis] *= 3;
-                (source.clone(), shape)
-            }
-            _ => continue,
-        };
-        tensors.push((
-            source,
-            shape.iter().map(|&size| size as usize).collect::<Vec<_>>(),
-        ));
-    }
-    tensors
-}
-
 /// Integer tensors cannot enter the floating GPT-2 graph even when shapes match.
 #[test]
 fn integer_storage_is_rejected_after_shape_preflight() {
     let config = tiny();
     let contract = Gpt2CheckpointContract::new(&config, Gpt2CheckpointLayout::Backbone).unwrap();
     let root = tempfile::tempdir().unwrap();
-    let tensors = contract_sources(&contract);
+    let tensors = stored_tensors(contract.expected_tensors(), contract.mappings());
     let borrowed = tensors
         .iter()
         .map(|(name, shape)| (name.as_str(), shape.clone()))
@@ -296,7 +262,7 @@ fn tied_readout_alias_requires_the_exact_initialized_owner() {
 fn load_checkpoint_errors_are_typed_by_stage() {
     let config = tiny();
     let contract = Gpt2CheckpointContract::new(&config, Gpt2CheckpointLayout::Backbone).unwrap();
-    let sources = contract_sources(&contract);
+    let sources = stored_tensors(contract.expected_tensors(), contract.mappings());
     let mut borrowed = sources
         .iter()
         .map(|(name, shape)| (name.as_str(), shape.clone()))
@@ -364,4 +330,20 @@ fn packed_payloads_install_the_artifact_exactly() {
     crate::checkpoint::packed_sink_support::assert_install_keeps_packed_weights_exact(
         |parameter, data| install("lm_head.weight", parameter, data),
     );
+}
+
+/// FP8 matrices load like their decoded copies, also the fused projection, whose three
+/// sections share one decoding.
+#[test]
+fn fp8_matrices_load_like_their_decoded_copies() {
+    let config = tiny();
+    let layout = Gpt2CheckpointLayout::LanguageModel;
+    let contract = Gpt2CheckpointContract::new(&config, layout).unwrap();
+    let tensors = stored_tensors(contract.expected_tensors(), contract.mappings());
+    assert_loads_fp8(&config, &tensors, |root, options| {
+        let device = Default::default();
+        let mut model = Gpt2ForCausalLm::<TestBackend>::init(config.clone(), &device).unwrap();
+        let outcome = model.load_checkpoint(root, options).unwrap();
+        (model, outcome.report)
+    });
 }

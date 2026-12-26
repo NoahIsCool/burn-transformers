@@ -356,8 +356,8 @@ milestones above or the advertised checkpoint support:
   gates remain open.
 - **Shared mechanisms.** Connectivity masks, sinks, soft caps, differential
   attention, every RoPE scaling rule, one router for softmax/sigmoid and
-  grouped routing, clamped SwiGLU, a shared Mamba-2 mixer, MXFP4 decoding, and
-  explicit initialization policies. Modular specs can use attention and
+  grouped routing, clamped SwiGLU, a shared Mamba-2 mixer, MXFP4 and FP8 decoding,
+  and explicit initialization policies. Modular specs can use attention and
   final-logit soft caps, the embedding scale, dense and routed clamped SwiGLU,
   and the shared Mamba-2 mixer; Muse Glimmer's scale-free embedding norm and
   bounded logit map, GPT-2 absolute positions, GPT-NeoX parallel residuals,
@@ -365,8 +365,8 @@ milestones above or the advertised checkpoint support:
   `architecture::spec` "Not expressible" table).
 - **Batched cached execution.** Every family decodes ragged batches in one
   pass per step through atomic cache step writes.
-- **Verification.** 26 Verus harnesses (3,278 verified, 0 errors), checked in
-  CI on every source change, and sixteen fuzz targets.
+- **Verification.** 26 Verus harnesses (3,421 verified, 0 errors), checked in
+  CI on every source change, and seventeen fuzz targets.
 
 Open work carried forward: hooks in the cached passes of the families whose
 registry entry says `cached_hooks: pending`, T5 staged views on the

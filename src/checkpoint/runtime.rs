@@ -15,18 +15,20 @@
 //! partially initialized model and no model alias can reference a missing owner.
 
 mod convert;
+mod fp8;
+mod hand_off;
 mod packed_install;
 #[cfg(test)]
 pub(crate) mod packed_sink_support;
 mod permutation;
-mod rounding;
+pub(super) mod rounding;
 mod schedule;
 mod source;
 mod storage_order;
 mod tiles;
 mod transform;
 
-use std::{collections::BTreeMap, error::Error, fmt};
+use std::{collections::HashMap, error::Error, fmt};
 
 use burn::tensor::{DType, TensorData};
 use burn::{
@@ -37,6 +39,7 @@ use burn::{
     },
 };
 
+pub(crate) use hand_off::tensor_data;
 pub use packed_install::{
     PackedInstall, PackedLayoutPolicy, install_packed_parameter, packed_layout_is_exact,
 };
@@ -49,7 +52,7 @@ pub(super) use transform::dequantize_mxfp4;
 
 use super::{
     CheckpointEquivalenceRecord, CheckpointError, CheckpointManifest, LoadPlan, LoadReport,
-    PlannedSource, PlannedTensor, PlannedTransform, TensorDType,
+    PlannedSource, PlannedTensor, PlannedTransform,
 };
 
 /// Destination for streamed, transformed Burn tensor data.
@@ -683,9 +686,13 @@ fn certified_source_bypasses<S: TensorSource, E>(
             continue;
         }
         let mut descriptors_certified = true;
-        for planned_source in &tensor.sources {
+        for planned_source in tensor
+            .sources
+            .iter()
+            .flat_map(PlannedSource::stored_tensors)
+        {
             let certified = source
-                .validate_tensor_descriptor(planned_source)
+                .validate_tensor_descriptor(&planned_source)
                 .map_err(checkpoint_step(&tensor.target))?;
             descriptors_certified &= certified;
         }
@@ -731,7 +738,7 @@ where
                 })
             })?;
             Some(
-                transform::read_verified(source, planned_source, stats)
+                transform::read_payload(tensor, planned_source, 0, source, stats)
                     .map_err(checkpoint_step(&tensor.target))?,
             )
         }
@@ -1076,43 +1083,15 @@ fn install_tensor<K: TensorSink>(
     Ok(())
 }
 
-/// Immutable descriptor key used to identify outputs of one fused split.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct SharedSourceKey<'a> {
-    /// Physical checkpoint tensor name shared by the split outputs.
-    name: &'a str,
-    /// Root-relative shard containing the source payload.
-    shard: &'a str,
-    /// Logical source dimensions before splitting.
-    shape: &'a [u64],
-    /// Source wire scalar representation.
-    dtype: TensorDType,
-    /// Half-open source payload range within the shard's data section.
-    data_offsets: [u64; 2],
-}
-
-impl<'a> From<&'a PlannedSource> for SharedSourceKey<'a> {
-    /// Borrows the complete physical descriptor used to group slices of one fused source.
-    fn from(source: &'a PlannedSource) -> Self {
-        Self {
-            name: &source.name,
-            shard: &source.shard,
-            shape: &source.shape,
-            dtype: source.dtype,
-            data_offsets: source.data_offsets,
-        }
+/// Returns the source that a well-formed unary slice can share with other slices.
+///
+/// Slices with equal descriptors read the same bytes. For an FP8 matrix that includes its
+/// scales and block size, so slices share a decoded copy only if it is the same for all.
+fn shared_slice_source(tensor: &PlannedTensor) -> Option<&PlannedSource> {
+    match (&tensor.transform, tensor.sources.as_slice()) {
+        (PlannedTransform::Slice { .. }, [source]) => Some(source),
+        _ => None,
     }
-}
-
-/// Returns the shared descriptor only for a well-formed unary slice.
-fn shared_slice_key(tensor: &PlannedTensor) -> Option<SharedSourceKey<'_>> {
-    if !matches!(&tensor.transform, PlannedTransform::Slice { .. }) {
-        return None;
-    }
-    let [source] = tensor.sources.as_slice() else {
-        return None;
-    };
-    Some(source.into())
 }
 
 /// Groups fused slices and orders primary work by physical checkpoint location.
@@ -1148,13 +1127,13 @@ fn shared_slice_key(tensor: &PlannedTensor) -> Option<SharedSourceKey<'_>> {
 /// the verified [`execution_group_indices`] forms the groups: they partition
 /// the plan, so every primary target is installed exactly once.
 fn execution_groups(tensors: &[PlannedTensor]) -> Vec<Vec<usize>> {
-    let mut class_of_source = BTreeMap::<SharedSourceKey<'_>, usize>::new();
+    let mut class_of_source = HashMap::<&PlannedSource, usize>::new();
     let classes = tensors
         .iter()
         .map(|tensor| {
-            shared_slice_key(tensor).map(|key| {
+            shared_slice_source(tensor).map(|source| {
                 let next = class_of_source.len();
-                *class_of_source.entry(key).or_insert(next)
+                *class_of_source.entry(source).or_insert(next)
             })
         })
         .collect::<Vec<_>>();

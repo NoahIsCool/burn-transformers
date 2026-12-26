@@ -106,6 +106,7 @@ fn manifest(golden: &GoldenInventory) -> CheckpointManifest {
         indexed_tensor_bytes: offset,
         tensor_bytes: offset,
         artifact_bytes: offset,
+        fp8_block_size: None,
     }
 }
 

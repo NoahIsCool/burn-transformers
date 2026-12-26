@@ -11,7 +11,7 @@ use proptest::prelude::*;
 use super::*;
 
 /// Decodes a 16-bit pattern of `format` exactly into binary64.
-fn decode(bits: u16, format: HalfWidthFormat) -> f64 {
+fn decode(bits: u16, format: FloatFormat) -> f64 {
     if format == BINARY16 {
         f64::from(f16::from_bits(bits).to_f32())
     } else {
@@ -20,7 +20,7 @@ fn decode(bits: u16, format: HalfWidthFormat) -> f64 {
 }
 
 /// Rounds an `f64` through the implementation under test.
-fn round(value: f64, format: HalfWidthFormat) -> u16 {
+fn round(value: f64, format: FloatFormat) -> u16 {
     round_f64_bits(value.to_bits(), format)
 }
 
@@ -39,7 +39,7 @@ fn next_down(value: f64) -> f64 {
 /// Rounding to odd with at least two extra bits of precision makes the second
 /// rounding exact (Boldo and Melquiond); `f32` keeps 24 bits for targets of at
 /// most 11, including every BF16 subnormal scale above `2^-149`.
-fn reference(value: f64, format: HalfWidthFormat) -> u16 {
+fn reference(value: f64, format: FloatFormat) -> u16 {
     let nearest = value as f32;
     let truncated = if f64::from(nearest).abs() > value.abs() {
         f32::from_bits(nearest.to_bits() - 1)

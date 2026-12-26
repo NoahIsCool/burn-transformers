@@ -31,7 +31,7 @@ real-checkpoint gates.
   score-bounded long-context attention (Muse Glimmer, DeepSeek, and custom
   code), and packed Q4/Q8 matmuls on Metal.
 - **Verified where it matters.** More than 2,500 tests, reference goldens generated
-  with Hugging Face Transformers, property tests, sixteen fuzz targets, and 26
+  with Hugging Face Transformers, property tests, seventeen fuzz targets, and 26
   Verus harnesses that prove the cache, planning, decoding, and checkpoint
   arithmetic overflow-free and in bounds.
 
@@ -322,7 +322,7 @@ acceptance record for an exact checkpoint, backend, and dtype
 | Gemma 2 / Gemma 3 text | `gemma2`, `gemma3_text` (and `gemma3`'s text tower) | Experimental: tiny goldens; gemma-3-4b-it Flex and Metal F32 parity across its sliding window (repeated at `c2936fe`). Half precision at `f9f78b5`: Flex/BF16 passes all 5 gates against the official-graph envelope; F16 is uncalibrated: gemma-3-4b-it overflows F16 in Transformers too, so all of its official F16 graphs are non-finite and an F16 gate run fails before loading ([half-precision envelope record](acceptance/measurements/half-precision-envelope-20261018.json)). Its F32 and Flex/BF16 gates reproduced their output exactly at the integrated head `8181605`, where the Metal `f16` runs were refused before loading ([half-precision follow-ups record](acceptance/measurements/half-precision-followups-20261017.json)); that gate-level refusal anticipated the maintainer's unconfirmed decision (d) and was withdrawn. At the review round's code head `1e38eec` the F32 and Flex/BF16 gates reproduced that output again and the Metal `f16` runs fail as uncalibrated ([half-precision review record](acceptance/measurements/half-precision-review-20261018.json)). F16 is now refused: by the maintainer's decision (d) the crate refuses F16 loads of `gemma3` and `gemma3_text` checkpoints (block 5's post-MLP residual reaches `73,509.6`) with `CheckpointError::RangeHazard` unless `LoadOptions::range_hazards` is `RangeHazardPolicy::Accept`, the opt-in that evaluates the faithful, overflowing graph; an `f16` gate run now checks that refusal, and no acceptance record covers the refusal or the opt-in runs yet. |
 | gpt-oss | `gpt_oss` | Experimental: tiny golden; truncated gpt-oss-20b Flex and Metal F32 parity with exact MXFP4 decoding (repeated at `c2936fe`, [Mac validation record](acceptance/measurements/mac-validation-20261017.json)); full-model Flex/BF16 and Metal/F16 parity against a full F32 reference ([reference-precision follow-ups](acceptance/measurements/reference-precision-followups-20261016.json)). |
 | Qwen3-MoE | `qwen3_moe` | Experimental: strict real-weight loading and Metal smokes (passed again at `8a4404a`, [large-checkpoint replay](acceptance/measurements/large-checkpoint-replay-20261016.json), and with Q8/Q4 conversions byte-identical at `c2936fe`, [Mac validation record](acceptance/measurements/mac-validation-20261017.json)). |
-| DeepSeek-V2, DeepSeek-V3, Moonlight | `deepseek_v2`, `deepseek_v3` | Experimental: strict real-weight loading of DeepSeek-V2-Lite and an internal Metal smoke; tiny goldens for V2, V3, and Moonlight. DeepSeek-V3, V3.1, and R1 are published in FP8, which the loader does not read yet; BF16, F16, and F32 files load. |
+| DeepSeek-V2, DeepSeek-V3, Moonlight | `deepseek_v2`, `deepseek_v3` | Experimental: strict real-weight loading of DeepSeek-V2-Lite and an internal Metal smoke; tiny goldens for V2, V3 (also in its published FP8 form), and Moonlight. DeepSeek-V3, V3.1, and R1 are published in FP8, which is [decoded at load](#fp8-checkpoints); their weights have not been run. |
 | Nemotron-H | `nemotron_h` | Experimental: strict real-weight loading and an internal Metal smoke. The official-precision gate against the official F32 rows passed at `9a9c730` ([reference-precision follow-ups](acceptance/measurements/reference-precision-followups-20261016.json), [analysis](NEMOTRON_H_ACCEPTANCE.md#first-official-comparison)) and fails its two-graph floor at cached decision 22 (`0.998558` against `0.998635`, from the once-rounded Mamba-2 convolution SiLU), measured at `f9f78b5` ([half-precision envelope record](acceptance/measurements/half-precision-envelope-20261018.json)) and at the current source inferred from the rows measured at `2cf83d7`, not rerun: an open finding. A four-graph official F16 envelope under which it passed at `2cf83d7`, only through the slack's rounding ([Nemotron-H envelope record](acceptance/measurements/nemotron-h-envelope-20261018.json)), was not adopted; the four-graph data is a printed diagnostic ([envelope decision record](acceptance/measurements/nemotron-h-envelope-decision-20261018.json)). |
 | GPT-2, GPT-NeoX / Pythia | concrete types only | Experimental stateless modules for interpretability studies. |
 | Custom modular models | `DecoderSpec`, `Seq2SeqSpec` | For experiments, not checkpoint compatibility. |
@@ -364,7 +364,7 @@ mechanism's equations, reference, and implementation.
 | Feed-forward | SwiGLU/GeGLU, ungated, ReLU², and clamped SwiGLU; sparse experts with one router covering softmax or sigmoid scoring, top-k before or after scoring, group-limited selection, correction bias, renormalization, and shared experts, dispatched in memory-bounded expert blocks. |
 | State | Preallocated KV, ring, latent, recurrent, and cross-attention caches outside the parameters; atomic multi-layer step writes; transactional speculative staging ([used by](TRANSFORMER_INNOVATIONS.md#innovation-transactional-cache) DeepSeek-V2, Qwen3.5, and Nemotron-H); reorder, truncate, and reset. |
 | Generation | Greedy, temperature, top-k, top-p, min-p, repetition/presence/frequency penalties, logit bias, `min_new_tokens`, no-repeat n-grams, stop sequences, streaming callbacks, cache-aware beam search, and lossless speculative verification. |
-| Artifacts | Strict local SafeTensors discovery and streaming, models in the Hugging Face cache by name, [GGUF files](EXPERIMENTS.md#load-a-gguf-file) of llama.cpp with their tokenizers, exact dtype casts, exact decoding of MXFP4 and GGUF blocks, native Q4/Q8 Burnpack sidecars, local tokenizers, and sandboxed chat templates with Hugging Face semantics. |
+| Artifacts | Strict local SafeTensors discovery and streaming, models in the Hugging Face cache by name, [GGUF files](EXPERIMENTS.md#load-a-gguf-file) of llama.cpp with their tokenizers, exact dtype casts, exact decoding of MXFP4 and GGUF blocks, [FP8 matrices](#fp8-checkpoints) with block scales, native Q4/Q8 Burnpack sidecars, local tokenizers, and sandboxed chat templates with Hugging Face semantics. |
 
 ### Performance
 
@@ -404,7 +404,8 @@ the cache, attention, mixer, MoE, position, generation, tokenizer, checkpoint,
 transfer, and family modules is proved correct in place with
 [Verus](verus/README.md). [Fuzz targets](fuzz/README.md)
 and property suites cover configuration parsing, RoPE translation, attention
-masks, cache transactions, SafeTensors headers, chat templates, and generation.
+masks, cache transactions, SafeTensors headers, FP8 matrices, chat templates, and
+generation.
 
 ## Build features
 
@@ -569,6 +570,11 @@ load from the original SafeTensors. Automatic packed loading is enabled for
 [status page](ARCHITECTURE_COMPATIBILITY.md#quantized-checkpoints) records
 their evidence. No quantized profile is advertised.
 
+Pack and load with the same `DTypePolicy::Cast`, to F32 or, on Metal, to F16. A
+sidecar records the dtypes of the plan that it was made from and is refused with
+others. Packed matrices do not run with BF16 activations, which
+`DTypePolicy::Auto` gives for most checkpoints.
+
 Every packed projection is installed as exactly the artifact's values. On
 Metal it stays packed QFloat. On Burn Flex 0.21, whose quantized transpose
 would re-block the weights, the packed Qwen3.5, Qwen3-MoE, and Muse
@@ -592,11 +598,34 @@ autotuning directly is not certified.
 gpt-oss's MXFP4 experts are decoded exactly to the load dtype; there is no
 packed MXFP4 execution yet.
 
+### FP8 checkpoints
+
+DeepSeek-V3, V3.1, and R1 and the `-FP8` editions of Qwen3 store their matrices
+as 8-bit floats (`F8_E4M3`) with one scale for each block of 128 by 128 weights.
+Every family loads such a checkpoint without any setting. The loader reads the
+block size from `config.json`, finds the scales of each matrix, also in another
+shard, and decodes the matrix as it is read. The matrix becomes BF16, or the
+dtype that `DTypePolicy::Cast` requests (F16 or F32 on Metal and on NVIDIA GPUs
+before Ampere, where Burn 0.21 cannot run BF16), or is packed to Q8 or Q4 for a
+sidecar. `LoadReport::fp8` tells how much was decoded.
+
+In BF16 the decoded weights are bit for bit those that DeepSeek's converter
+writes, so the model computes what it computes from that copy. The official
+FP8 kernels also round the activations to 8 bits, which this crate does not do.
+Decoded to BF16, a matrix takes twice the memory of its codes.
+
+The headers of 16 published checkpoints have been planned completely, but no
+published FP8 weights have been run
+([status](ARCHITECTURE_COMPATIBILITY.md#fp8-checkpoints)). Files in the
+`compressed-tensors` format, with `F8_E5M2` codes, or with DeepSeek-V4's 4-bit
+matrices are not read.
+
 ## Non-goals
 
 - Vision or audio towers, even when their tensors are present in a checkpoint.
-- AWQ, GPTQ, external FP8 formats, or packed execution of third-party quantized
-  artifacts. GGUF files are decoded to the load dtype.
+- AWQ, GPTQ, FP8 formats other than DeepSeek's, or packed execution of
+  third-party quantized artifacts. GGUF files and DeepSeek's FP8 matrices are
+  decoded to the load dtype.
 - A separate trainer, optimizer, or dataset framework. Experiments use native
   Burn training; packed quantized autodiff remains unsupported in Burn 0.21.
 - A CLI, HTTP server, continuous batching, tensor/model parallelism, or

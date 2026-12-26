@@ -50,7 +50,7 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   are read as Transformers reads them. Validated on tiny Transformers goldens
   and on the tensor lists of the published models; no published weights have
   been run. DeepSeek-V3, V3.1, and R1 are published in FP8, which the loader
-  does not read yet.
+  decodes (see [shared mechanisms](#shared-mechanisms)).
 - DeepSeek-V2 runs V2's group-limited routing. A `deepseek_v2` file with the
   sigmoid scores and the `noaux_tc` selection of V3 runs as V3 does, and is held
   to V3's rules. A stack of either generation may have dense layers only, and
@@ -309,6 +309,32 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   hazards; `CheckpointError::RangeHazard`; and the load option
   `LoadOptions::range_hazards` (`RangeHazardPolicy::Refuse` by default,
   `Accept` as the explicit opt-in).
+- FP8 checkpoints in DeepSeek's form: DeepSeek-V3, V3.1, and R1, and the `-FP8`
+  editions of Qwen3 and Qwen3.5-27B. A matrix in `F8_E4M3` with one scale per
+  block is decoded as it is read, for every family, every transformation of a
+  mapping, custom sources, and packing to Q8 or Q4. The scales may be in another
+  shard, under either published name (`<matrix>_scale_inv`, or `<stem>.scale`
+  beside `<stem>.weight`), and in F32, BF16, F16, or `F8_E8M0`. The matrix
+  becomes BF16 unless another dtype is requested; each weight is rounded once to
+  F32 and once to that dtype, as DeepSeek's converter to BF16 does. If none of
+  the other weights that the model reads is in BF16, as in `Qwen3-30B-A3B-FP8`,
+  `DTypePolicy::Auto` makes them BF16, too. A matrix without scales, or with a
+  grid that does not fit, fails when the load is planned
+  (`CheckpointError::InvalidFp8Matrix`). A NaN code or an unusable scale fails
+  when it is read, and the error says where it is. New fields describe the
+  format: `CheckpointManifest::fp8_block_size` (`Fp8BlockSize`, from
+  `quantization_config.weight_block_size`, which may be in `text_config`),
+  `PlannedSource::fp8` (`PlannedFp8`),
+  and `LoadReport::fp8` (`Fp8Record`). The index may declare two bytes per
+  element, as DeepSeek's does, and four published indexes of Qwen3 with a wrong
+  total size are recognized by their digests. Llama-family, Gemma, and gpt-oss
+  configurations accept `quant_method: fp8`. Activations are not rounded to 8
+  bits, so logits equal those of the BF16 copy and not those of the official FP8
+  kernels. Validated on tiny goldens and on the headers of 16 published
+  checkpoints; no published FP8 weights have been run.
+- A Llama-family checkpoint with tied embeddings may store its output matrix as
+  well, as the FP8 editions of Qwen3-0.6B, 1.7B, and 4B do. It must equal the
+  embedding byte for byte.
 - Checkpoints: exact MXFP4 decoding (`MappingPlan::dequantize_mxfp4`,
   `TensorOperation::DequantizeMxfp4`), `install_packed_parameter`
   (`PackedInstall`, `packed_layout_is_exact`), `CheckpointError::InvalidTensorHeader`
@@ -661,9 +687,6 @@ code written against unreleased sources.
 - A checkpoint that fails strict validation is refused with the names of the
   first missing and unexpected tensors. If a DeepSeek file has layers that its
   configuration does not count, the error names `num_nextn_predict_layers`, too.
-- Weights stored in FP8 are refused for that reason
-  (`CheckpointError::Fp8Weights`). The published folders of DeepSeek-V3 and R1
-  failed at the declared size of their index.
 - RoPE: YaRN's wide correction ranges follow Transformers' `d - 1` clamp;
   YaRN accepts equal `beta_fast` and `beta_slow`, as the Kimi K2 models state
   them, in configurations and in composed models, with the frequencies of
@@ -997,10 +1020,14 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   to 45.5 GB and load time 25.6 s to 10.7 s, with the same first-token argmax.
   Values, layouts, and Flex are unchanged. This is a one-run measurement from
   the commit, not yet an acceptance record.
+- The loader gives Burn the finished buffer of a tensor instead of a copy, so
+  the tensors of a load take no more host memory than
+  `LoadPlan::required_host_staging_bytes` promises. A BF16 matrix of 96 MiB took
+  192 MiB while it was loaded, and now takes 96.
 
 ### Verification
 
-- 26 Verus harnesses (3,278 verified, 0 errors, over 142 source files) prove
+- 26 Verus harnesses (3,421 verified, 0 errors, over 145 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE
@@ -1037,6 +1064,10 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   compares a step only when the run's own margin exceeds twice the bound's
   largest allowance (a margin above one allowance does not force the
   reference's token), and every case must compare at least two steps.
+- Tiny goldens of three FP8 checkpoints, with the logits of Transformers for the
+  decoded weights, for the same weights rounded to BF16 and to F16, and for one
+  model packed to Q8 and to Q4. `tests/checkpoint_memory.rs` holds the host
+  memory of a load to the promise of its plan.
 - Batched-versus-stateless and batched-versus-row-by-row parity suites in every
   family, with ragged and padded rows, ring wraparound, and rollback, reorder,
   and truncation.
@@ -1066,11 +1097,11 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   defect and is an expected failure in CI; this backend is validated for
   testing, not supported for inference
   ([SUPPORT.md](SUPPORT.md#cubecl-cpu-backend-validation)).
-- Fifteen fuzz targets (new: logits processing, chat templates, RoPE
-  parameters, SafeTensors headers, GGUF headers and imports, attention
-  connectivity, modular specs, dictionary files, and the MTP bank of cache
-  transactions) and property suites for generation, RoPE, and connectivity;
-  open findings are kept as ignored reproducers.
+- Seventeen fuzz targets (new: logits processing, chat templates, RoPE
+  parameters, SafeTensors headers, FP8 matrices, GGUF headers and imports, PEFT
+  adapters, attention connectivity, modular specs, dictionary files, and the MTP
+  bank of cache transactions) and property suites for generation, RoPE, and
+  connectivity; open findings are kept as ignored reproducers.
 - Ignored real-checkpoint gates for the Llama family, Gemma (including a
   long-context bundle), and gpt-oss, on Flex, Metal, and CUDA (FLAN-T5-small's
   release gate gained a CUDA variant too), and artifact-gated tokenizer and

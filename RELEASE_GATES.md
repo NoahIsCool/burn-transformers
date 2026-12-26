@@ -84,20 +84,23 @@ envelope derivation tests are skipped without NumPy, which CI installs.
 
 **Tiny reference goldens** run inside `cargo test`:
 `tiny_goldens_llama` (seven Llama-family cases), `tiny_goldens_gemma`,
-`tiny_goldens_gpt_oss`, and `tiny_goldens_deepseek` (one DeepSeek-V2 and five
-DeepSeek-V3 cases), each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32
+`tiny_goldens_gpt_oss`, `tiny_goldens_deepseek` (one DeepSeek-V2 and five
+DeepSeek-V3 cases), and `tiny_goldens_fp8` (DeepSeek-V3, Qwen3, and Qwen3-MoE
+stored in FP8), each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32
 tolerance of `1e-5`. For `deepseek-v3-pruned` the generator gives the experts of
 pruned groups the score of DeepSeek's own code, minus infinity instead of zero,
-and records that in the golden. The same checks run, ignored, on Metal and
-CUDA, and all but DeepSeek's on Burn's CubeCL CPU backend ("CubeCL CPU parity"
-below):
+and records that in the golden. The FP8 cases have further references for the
+decoded weights rounded to BF16 and to F16 and, for Qwen3-MoE, packed to Q8 and
+to Q4. The checks also run, ignored, on Metal and CUDA, except those of packed
+weights, and the first three suites on Burn's CubeCL CPU backend ("CubeCL CPU
+parity" below):
 
 ```sh
 cargo test --locked --features metal --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek \
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test tiny_goldens_fp8 \
   -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cuda --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek \
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test tiny_goldens_fp8 \
   -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cpu --test tiny_goldens_llama --test tiny_goldens_gemma \
   --test tiny_goldens_gpt_oss cpu:: -- --ignored --nocapture --test-threads 1
@@ -120,12 +123,31 @@ threshold stays below `0.056`, which Flex's margins clear at four to six
 steps per case. On CUDA ([CUDA campaign](#cuda-campaign-december-24)) the
 largest deviations are `2.9e-3` for logits and `1.3e-2` for an `olmo2` hidden
 state of magnitude `7.8` on an L40S, which uses TF32, and `1.1e-6` and
-`3.7e-6` on a Tesla V100, which multiplies in F32. Regenerate fixtures only
-deliberately, with those exact package versions:
+`3.7e-6` on a Tesla V100, which multiplies in F32. On an accelerator the FP8
+cases must also get the parameters that Flex gets, bit for bit: in F32, in F16,
+and on CUDA in BF16, which `DTypePolicy::Auto` selects there. That holds on an
+Apple M3 Max and an NVIDIA RTX 3090. Regenerate fixtures only deliberately, with
+those exact package versions:
 
 ```sh
 python3 -I scripts/generate_tiny_goldens.py --output tests/fixtures/tiny_goldens [--case NAME ...]
 ```
+
+**Published FP8 checkpoints.** No published FP8 weights have been run. Without
+them, the complete load plan of a checkpoint can be checked: every name, shape,
+and dtype, the grids of scales, and the total size.
+
+```sh
+TRANSFORMERS_FP8_HEADERS_DIR=/path/to/headers cargo test --locked --lib \
+  published_checkpoints_are_planned -- --ignored --nocapture
+```
+
+The folder has one folder for each checkpoint. That holds the published
+`config.json` and index and, for each shard, a file `<shard>.header` with its
+first `8 + n` bytes, where `n` is the little-endian number in the first eight.
+HTTP range requests fetch them without the weights. The
+[status page](ARCHITECTURE_COMPATIBILITY.md#fp8-checkpoints) lists the planned
+checkpoints with their revisions.
 
 **Low-rank adapter goldens** (`lora_goldens`, also part of `cargo test`)
 compare thirteen tiny models with two adapters each, written by PEFT 0.18.1 on
@@ -320,7 +342,7 @@ PROPTEST_CASES=20000 cargo test --locked --release \
 
 **Verus.** Every harness must verify with the pinned release, and each
 harness's verified count must equal the one recorded in the
-[harness table](verus/README.md#harnesses): 26 harnesses, 3,278 verified,
+[harness table](verus/README.md#harnesses): 26 harnesses, 3,421 verified,
 0 errors. The gate checks the prover version, runs every harness
 with `--no-cheating`, compares the counts, and writes `verus.json` with the
 per-harness counts and the SHA-256 of every harness and included source.
@@ -336,18 +358,18 @@ CI runs the same gate on every push and pull request that changes `src/`,
 `verus/`, the gate, or the workflow. A proof change that alters a count must
 update the table in the same commit.
 
-**Fuzzing.** Run bounded campaigns for all sixteen targets listed in
+**Fuzzing.** Run bounded campaigns for all seventeen targets listed in
 [fuzz/README.md](fuzz/README.md): `configuration`, `index_artifacts`,
 `dictionary_files`, `masks_positions`, `cache_transactions`, `generation`,
 `experiment_interfaces`, `logits_processing`, `chat_templates`,
-`rope_parameters`, `safetensors_headers`, `gguf_headers`, `gguf_imports`,
-`attention_connectivity`, `modular_specs`, and `peft_adapters`.
+`rope_parameters`, `safetensors_headers`, `fp8_matrices`, `gguf_headers`,
+`gguf_imports`, `attention_connectivity`, `modular_specs`, and `peft_adapters`.
 [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) records them. `dictionary_files`,
-`peft_adapters`, and the two GGUF targets ran with AddressSanitizer on Linux.
-The other seven targets added or extended after v0.1 ran without a sanitizer,
-because the nightly AddressSanitizer runtime deadlocks on macOS 27; their
-sanitizer requirement stays open until they run on a host where it works. Open
-findings are kept as ignored reproducers
+`fp8_matrices`, `peft_adapters`, and the two GGUF targets ran with
+AddressSanitizer on Linux. The other seven targets added or extended after v0.1
+ran without a sanitizer, because the nightly AddressSanitizer runtime deadlocks
+on macOS 27; their sanitizer requirement stays open until they run on a host
+where it works. Open findings are kept as ignored reproducers
 (`cargo test --manifest-path fuzz/Cargo.toml --lib -- --ignored`).
 
 ### Experimental real-checkpoint gates
@@ -2424,9 +2446,9 @@ it is useful locally but is not a substitute for that final connected audit.
 - Execute bounded sanitizer fuzz campaigns for every fuzz target: configuration,
   shard indexes, sparse-dictionary files, masks/positions, cache transactions,
   generation, experiment interfaces, logits processing, chat templates, RoPE
-  parameters, SafeTensors headers, GGUF headers and imports, attention
-  connectivity, modular specs, and PEFT adapters. Preserve minimized bugs as
-  ordinary regression tests; finite campaigns are not exhaustive proofs.
+  parameters, SafeTensors headers, FP8 matrices, GGUF headers and imports,
+  attention connectivity, modular specs, and PEFT adapters. Preserve minimized
+  bugs as ordinary regression tests; finite campaigns are not exhaustive proofs.
 - Replay authenticated Qwen and FLAN official full-vector references on their
   declared backend/precision, 32 exact stable greedy decisions, cached versus
   uncached top-1, tokenization/templates, padding, and context boundaries.
