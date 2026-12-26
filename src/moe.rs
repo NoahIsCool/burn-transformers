@@ -1141,10 +1141,16 @@ impl<B: Backend> SparseMoe<B> {
 
     /// Routes and dispatches like [`Self::forward`] while emitting the points of `layer`.
     ///
-    /// `token_mask` marks the tokens of `input` with `true`. The others are padding:
-    /// they are computed like any token, but the expert points read zero there and
-    /// take no edit. Call it inside the caller's [`Hooks::run`] scope. Captures leave
-    /// every bit of the result as it is.
+    /// Call it inside the caller's [`Hooks::run`] scope. `token_mask` marks the tokens of
+    /// `input` with `true`. The others are padding: they are computed like any token, but
+    /// [`Layer::expert_ids`], [`Layer::expert_neurons`], and [`Layer::expert_outputs`] read
+    /// zero there and take no edit.
+    ///
+    /// Captures leave every bit of the result as it is. The other points show at padding what
+    /// is computed there, unless the caller declares it as padding with
+    /// [`Hooks::run_with_validity`]. The declared points read zero there, and the layer goes on
+    /// with these zeros. Padding may then go to other experts, so its own results change, and
+    /// those of tokens may round differently.
     ///
     /// ```
     /// use burn::{backend::Flex, tensor::{Distribution, Tensor}};

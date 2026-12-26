@@ -29,8 +29,12 @@
 //!
 //! A column of padding holds no token, so its IDs, neurons, and outputs read zero and take
 //! no edit. A layer that is given every column still runs experts for padding, as it does
-//! without hooks; no token reads what they add. A cached pass may give a layer its tokens
-//! alone ([`PackedTokens`]). Padding then reads zero at every point.
+//! without hooks; no token reads what they add. The other points read zero at padding if the
+//! caller declares that ([`Hooks::run_with_validity`]), and the layer goes on with these
+//! zeros. Models declare the points that an action reads, so a capture of the scores can send
+//! padding to other experts. That changes how some backends round the rows of tokens. A cached
+//! pass may give a layer its tokens alone ([`PackedTokens`]). Padding then reads zero at every
+//! point.
 
 use burn::{
     module::{Module, ModuleVisitor, Param},
