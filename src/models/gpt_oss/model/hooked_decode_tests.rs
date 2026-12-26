@@ -20,14 +20,18 @@ use crate::{
     models::{
         gpt_oss::gpt_oss_load_balancing_loss,
         shared::{
-            extension_conformance::{Detour, assert_components_conform},
+            extension_conformance::{
+                Detour, assert_components_conform, assert_layers_with_memory_conform,
+            },
             hook_conformance::{
                 HookCase, assert_abandoned_passes_leave_the_cache,
                 assert_cached_attentions_conform, assert_cached_hooks_conform,
+                assert_calls_without_a_token_conform, assert_every_split_conforms,
                 assert_explicit_positions_conform, assert_generation_hooks_conform,
                 assert_half_precision_hooks_conform, assert_mixing_edits_conform,
                 assert_padding_links_conform, assert_random_actions_conform,
-                assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
+                assert_rearranged_caches_conform, assert_refused_calls_conform,
+                assert_unrequested_matrices_stay_fused, random_cases,
             },
         },
     },
@@ -187,6 +191,14 @@ fn attentions_of_calls_without_a_token_conform() {
     }
 }
 
+/// The other outputs of such calls have the usual shapes and dtypes too.
+#[test]
+fn outputs_of_calls_without_a_token_conform() {
+    for schedule in Schedule::ALL {
+        assert_calls_without_a_token_conform(&schedule.model(59));
+    }
+}
+
 /// Attention captures of nothing but padding are zeros of the usual shape.
 #[test]
 fn attention_to_padding_conforms() {
@@ -244,6 +256,29 @@ proptest! {
         failing in any::<Index>(),
     ) {
         assert_abandoned_passes_leave_the_cache(&schedule.model(51), &case, failing);
+    }
+}
+
+/// An edit inside attention reaches all later passes, for every way to split a padded text.
+///
+/// The second row is longer than the window, so a ring has dropped its first tokens.
+#[test]
+fn every_split_conforms() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), None, Some(25), Some(11)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    for schedule in Schedule::ALL {
+        assert_every_split_conforms(&schedule.model(58), &rows);
+    }
+}
+
+/// Hooks see the text that is left after rows moved or lost tokens, and nothing of the rest.
+#[test]
+fn rearranged_caches_conform() {
+    // The rings of rows 0 and 2 are full, so these rows drop nothing or everything.
+    for schedule in Schedule::ALL {
+        assert_rearranged_caches_conform(&schedule.model(67), [6, 1, 0]);
     }
 }
 
@@ -574,6 +609,18 @@ fn every_component_conforms() {
         let components = HookedModel::components(&model).unwrap();
         assert_eq!(components, expected.collect::<Vec<_>>());
         assert_components_conform(&model, &rows, 4);
+    }
+}
+
+/// Layers may keep a cache of their own, whose rows follow those of the model's.
+#[test]
+fn layers_with_memory_conform() {
+    let rows = [
+        [None, Some(12), Some(5), Some(30), Some(9), Some(21)].to_vec(),
+        [Some(17), None, Some(25), Some(11), Some(4), None].to_vec(),
+    ];
+    for schedule in Schedule::ALL {
+        assert_layers_with_memory_conform(&schedule.model(61), &rows, 4, [6, 1, 0]);
     }
 }
 
