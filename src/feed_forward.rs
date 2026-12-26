@@ -305,9 +305,10 @@ impl<B: Backend> GatedFeedForward<B> {
 
 /// Describes points that are as wide as the output of `projection`.
 ///
-/// Reads the shape only, so parameters that were not initialized yet stay lazy.
+/// Draws no parameter, so listing the points of a fresh model leaves its initial weights as they
+/// would have been.
 fn sized_points<B: Backend>(points: &[Point<3>], projection: &Projection<B>) -> Vec<PointInfo> {
-    let [_, width] = projection.weight.shape().dims();
+    let [_, width] = projection.widths();
     points
         .iter()
         .map(|point| point.with_channels(width))

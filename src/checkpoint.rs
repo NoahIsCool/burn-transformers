@@ -128,7 +128,6 @@ pub use report::{
     AliasRecord, CheckpointEquivalenceRecord, DTypeConversion, GgufRecord, GgufStorageRecord,
     LoadReport, MemoryEstimate, QuantizationRecord, TransformRecord,
 };
-pub(crate) use runtime::keeps_transposed_storage;
 #[cfg(test)]
 pub(crate) use runtime::packed_sink_support;
 pub use runtime::{
@@ -137,6 +136,7 @@ pub use runtime::{
     SourceTensor, TensorSink, TensorSource, execute_load_plan, execute_local_load_plan,
     install_float_parameter, install_packed_parameter, packed_layout_is_exact,
 };
+pub(crate) use runtime::{drawn_shape, keeps_transposed_storage};
 
 #[cfg(test)]
 #[path = "checkpoint_tests.rs"]

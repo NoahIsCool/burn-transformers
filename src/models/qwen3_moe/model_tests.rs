@@ -1390,9 +1390,12 @@ fn activation_catalog_names_router_and_dense_points() {
     }
 }
 
-/// Listing the points of a sparse model draws none of its weights, which a file may still give.
+/// Listing the points draws none of the weights, which a file may still give.
+///
+/// They would otherwise be drawn in another order than by a pass without hooks, so the same seed
+/// would give another model.
 #[test]
-fn the_catalog_leaves_a_sparse_model_uninitialized() {
+fn the_catalog_leaves_a_model_uninitialized() {
     /// Counts the parameters that hold a tensor.
     struct Drawn(
         /// Their number so far.
@@ -1404,16 +1407,33 @@ fn the_catalog_leaves_a_sparse_model_uninitialized() {
             self.0 += usize::from(param.is_initialized());
         }
     }
-    let model = Qwen3MoeForCausalLm::<TestBackend>::init(tiny_config(), &Default::default());
-    let model = model.unwrap();
+    // The second block is dense.
+    let config = Qwen3MoeConfig {
+        mlp_only_layers: vec![1],
+        ..tiny_config()
+    };
+    let model = Qwen3MoeForCausalLm::<TestBackend>::init(config, &Default::default()).unwrap();
     let drawn = || {
         let mut drawn = Drawn(0);
         model.visit(&mut drawn);
         drawn.0
     };
     let before = drawn();
-    assert_eq!(model.activation_points().len(), 1 + 2 * 24 + 2);
+    let points = model.activation_points();
     assert_eq!(drawn(), before);
+    let neurons = |point: PointInfo| {
+        let listed = points.iter().find(|listed| **listed == point);
+        listed.unwrap().size(Axis::Channel).unwrap()
+    };
+    let [sparse, dense] = [Layer::decoder(0), Layer::decoder(1)];
+    assert_eq!(
+        neurons(sparse.expert_neurons().info()),
+        tiny_config().moe_intermediate_size
+    );
+    assert_eq!(
+        neurons(dense.mlp_neurons().info()),
+        tiny_config().intermediate_size
+    );
     model
         .forward(dense_input(&Default::default()), &ForwardOptions::default())
         .unwrap();
