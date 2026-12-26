@@ -32,7 +32,10 @@
 //! without hooks; no token reads what they add. A cached pass may give a layer its tokens
 //! alone ([`PackedTokens`]). Padding then reads zero at every point.
 
-use burn::tensor::{Bool, DType, FloatDType, Int, Tensor, TensorData, backend::Backend};
+use burn::{
+    module::{Module, ModuleVisitor, Param},
+    tensor::{Bool, DType, FloatDType, Int, Tensor, TensorData, backend::Backend},
+};
 
 use super::{
     RoutedRows, assignment,
@@ -335,9 +338,8 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
     ///
     /// Returns the `[assignments, output]` contributions in dispatch order, after any
     /// edit. Returns `None` in a pass that needs neither neurons nor outputs, which
-    /// dispatch then evaluates in its own bounded blocks. A pass without actions and added
-    /// layers does not even read the extents of an expert, so the first use of the
-    /// parameters stays with the experts that run.
+    /// dispatch then evaluates in its own bounded blocks. Either way, the experts of a fresh
+    /// model draw their parameters in the same order, so that a seed gives the same weights.
     ///
     /// # Errors
     ///
@@ -356,13 +358,8 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         let [batch, tokens] = self.shape;
         let slots = rows.slots();
         let mut needed = [false; 2];
-        for (index, width) in experts
-            .output_projection(0)
-            .weight
-            .dims()
-            .into_iter()
-            .enumerate()
-        {
+        let widths = experts.output_projection(0).widths();
+        for (index, width) in widths.into_iter().enumerate() {
             let point = points[index].clone();
             needed[index] = self.hooks.needs_point(point.info());
             if !needed[index] {
@@ -379,7 +376,10 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         let outputs = if needed[0] {
             check_equal_neurons(experts)?;
             let neurons = rows.evaluate(experts, |expert, input, batch_rows| {
-                experts.neurons(expert, input, batch_rows)
+                let neurons = experts.neurons(expert, input, batch_rows)?;
+                // Otherwise the next expert would draw its parameters first.
+                experts.output_projection(expert).visit(&mut Draw);
+                Ok(neurons)
             })?;
             let neurons = self.emit_rows(neurons_point, neurons, &places)?;
             rows.map_experts(experts, |expert, range, batch_rows| {
@@ -449,6 +449,16 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
     }
 }
 
+/// Draws the parameters that are still lazy.
+struct Draw;
+
+impl<B: Backend> ModuleVisitor<B> for Draw {
+    /// Reads the parameter, which draws it.
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<B, D>>) {
+        let _value = parameter.val();
+    }
+}
+
 /// Checks that the neurons of all experts fit into the slots of one tensor.
 ///
 /// Dispatch itself does not care: a consumer may have made one expert wider or narrower,
@@ -458,7 +468,7 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
 ///
 /// Returns a shape error that names the first expert with another number of neurons.
 fn check_equal_neurons<B: Backend>(experts: &impl ExpertBank<B>) -> Result<()> {
-    let neurons = |expert| experts.output_projection(expert).weight.dims()[0];
+    let neurons = |expert| experts.output_projection(expert).widths()[0];
     let expected = neurons(0);
     match (1..experts.count()).find(|&expert| neurons(expert) != expected) {
         None => Ok(()),

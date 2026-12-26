@@ -11,6 +11,7 @@
 //! |---|---|
 //! | the order in which a pass emits its points | the catalog |
 //! | the extents that the catalog states | every axis that does not depend on the input |
+//! | the order in which a pass draws lazy parameters | a pass without hooks |
 //! | captures of every point, with fused and with materialized attention | captures of the stateless pass |
 //! | captures in a column without a token, beside a capture of each kind | the shape and dtype of the stateless pass, and zeros |
 //! | an edit at each kind of point, limited to some tokens | the same edit in the stateless pass |
@@ -53,7 +54,11 @@
 //! | no mixer reads positions | [`assert_explicit_positions_conform`] | [`assert_unread_positions_conform`] |
 
 use core::ops::Range;
-use std::{cell::RefCell, iter};
+use std::{
+    cell::RefCell,
+    iter,
+    sync::{Arc, Mutex},
+};
 
 use burn::{
     module::{ModuleMapper, Param},
@@ -191,6 +196,15 @@ impl HookCase {
             .iter()
             .map(|row| row[columns.clone()].iter().any(Option::is_some))
             .collect()
+    }
+
+    /// Returns the same text with a token in place of all padding.
+    fn without_padding(&self) -> Self {
+        let mut case = self.clone();
+        for token in case.rows.iter_mut().flatten() {
+            token.get_or_insert(0);
+        }
+        case
     }
 
     /// Returns the row-major validity of `columns`.
@@ -647,6 +661,7 @@ pub(crate) fn assert_cached_hooks_conform<M: HookedCausalLanguageModel<TestBacke
     let catalog = model.cached_activation_points().unwrap();
     assert_extents_are_stated(&catalog);
     assert_catalog_order(model, case, &catalog);
+    assert_parameters_are_drawn_in_order(model, case, &catalog);
     assert_captures_conform(model, case, &catalog);
     assert_columns_without_a_token_conform(model, case, &catalog);
     assert_edits_conform(model, case, &catalog);
@@ -705,22 +720,119 @@ pub(crate) fn assert_catalog_order<M: HookedCausalLanguageModel<TestBackend>>(
     assert_eq!(seen.into_inner(), expected, "emission order");
 }
 
+/// Makes every parameter lazy and notes which ones are drawn, by their place in the module.
+struct Undrawn {
+    /// The place of every drawn parameter, in the order of drawing.
+    drawn: Arc<Mutex<Vec<usize>>>,
+    /// The number of parameters visited so far.
+    visited: usize,
+}
+
+impl ModuleMapper<TestBackend> for Undrawn {
+    /// Replaces a parameter by a lazy one with the same value.
+    fn map_float<const D: usize>(
+        &mut self,
+        param: Param<Tensor<TestBackend, D>>,
+    ) -> Param<Tensor<TestBackend, D>> {
+        let (id, tensor, _mapper) = param.consume();
+        let (device, shape) = (tensor.device(), tensor.shape());
+        let (drawn, place) = (Arc::clone(&self.drawn), self.visited);
+        self.visited += 1;
+        let draw = move |_: &_, _| {
+            drawn.lock().unwrap().push(place);
+            tensor.clone()
+        };
+        Param::uninitialized(id, draw, device, false, shape)
+    }
+}
+
+/// Listing points draws no parameter of a fresh model, and captures leave the order of drawing.
+///
+/// Burn draws a parameter when something first reads it. In another order, the same seed gives
+/// another model, so even a capture would seem to change what the model computes.
+///
+/// Tokens take the place of padding here. A capture of router scores may send padding to
+/// other experts, which draws their parameters.
+fn assert_parameters_are_drawn_in_order<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    case: &HookCase,
+    catalog: &[PointInfo],
+) {
+    let case = case.without_padding();
+    let options = ForwardOptions::default();
+    let fresh = || {
+        let mut undrawn = Undrawn {
+            drawn: Arc::default(),
+            visited: 0,
+        };
+        (model.clone().map(&mut undrawn), undrawn.drawn)
+    };
+    let (listed, drawn) = fresh();
+    let stateless = listed.activation_points().unwrap();
+    assert_eq!(stateless, model.activation_points().unwrap());
+    assert_eq!(listed.cached_activation_points().unwrap(), catalog);
+    let drawn = drawn.lock().unwrap();
+    assert!(drawn.is_empty(), "listing the points draws {drawn:?}");
+    let order = |cached: bool, points: Option<&[PointInfo]>| {
+        let (model, drawn) = fresh();
+        let input = case.input(0..case.columns());
+        let mut hooks = Hooks::new();
+        capture_all(&mut hooks, points.unwrap_or_default());
+        let output = if cached {
+            let config = CacheConfig::new(case.rows.len(), case.columns()).unwrap();
+            let state = model.new_decode_state_for(config, &Default::default());
+            let mut state = state.unwrap();
+            match points {
+                None => model.prefill(input, &mut state, &options),
+                Some(_) => model.prefill_with_hooks(input, &mut state, &options, &mut hooks),
+            }
+        } else {
+            match points {
+                None => model.forward(input, &options),
+                Some(_) => model.forward_with_hooks(input, &options, &mut hooks),
+            }
+        };
+        output.unwrap();
+        drawn.lock().unwrap().clone()
+    };
+    let fused = without_matrices(catalog);
+    let mut sets = vec![Vec::new(), fused, catalog.to_vec()];
+    sets.extend(
+        one_of_each_kind(catalog)
+            .into_iter()
+            .map(|point| vec![point]),
+    );
+    for cached in [false, true] {
+        let expected = order(cached, None);
+        assert!(!expected.is_empty(), "a pass draws the parameters it uses");
+        for points in &sets {
+            let names = points.iter().map(|point| &point.name).collect::<Vec<_>>();
+            assert_eq!(
+                order(cached, Some(points)),
+                expected,
+                "cached {cached}: parameters drawn while capturing {names:?}"
+            );
+        }
+    }
+}
+
+/// Returns the points whose capture leaves the fused attention kernel in use.
+fn without_matrices(catalog: &[PointInfo]) -> Vec<PointInfo> {
+    let matrices = [".scores", ".pattern", ".sink_probability"];
+    let kept = catalog.iter().filter(|point| {
+        let mut suffixes = matrices.iter();
+        !suffixes.any(|suffix| point.name.ends_with(suffix))
+    });
+    kept.cloned().collect()
+}
+
 /// Compares captures of every point, first without and then with materialized attention.
 fn assert_captures_conform<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
     catalog: &[PointInfo],
 ) {
-    let materialized = [".scores", ".pattern", ".sink_probability"];
-    let fused = catalog
-        .iter()
-        .filter(|point| {
-            !materialized
-                .iter()
-                .any(|suffix| point.name.ends_with(suffix))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let fused = without_matrices(catalog);
     for (context, points) in [("fused", fused.as_slice()), ("materialized", catalog)] {
         let mut reference = Hooks::new();
         let expected = capture_all(&mut reference, points);
