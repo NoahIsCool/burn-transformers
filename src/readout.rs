@@ -226,11 +226,12 @@ impl<'a, B: Backend> Readout<'a, B> {
 
     /// Applies the final norm to residual states, `[.., channel]`.
     ///
+    /// The result has the dtype of the states, which need not be that of the norm.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Shape`] for states of another width, and
-    /// [`Error::BackendCapability`] for states on another device or, if the norm is a
-    /// LayerNorm, of another dtype.
+    /// [`Error::BackendCapability`] for states on another device.
     pub fn normalize<const D: usize>(&self, residual: Tensor<B, D>) -> Result<Tensor<B, D>> {
         self.ensure_states("readout.residual", &residual)?;
         Ok(match self.norm {
@@ -494,15 +495,7 @@ impl<'a, B: Backend> Readout<'a, B> {
         let Some(norm) = self.norm else {
             return Ok(());
         };
-        ensure_same_device(name, &states.device(), &norm.device(), "the final norm")?;
-        // An RMSNorm converts whatever it gets; the backends' LayerNorm does not.
-        let (given, expected) = (states.dtype(), norm.dtype());
-        if matches!(norm, NormRef::Layer(_)) && given != expected {
-            return Err(Error::BackendCapability(format!(
-                "{name} has dtype {given:?}, but the final LayerNorm computes in {expected:?}"
-            )));
-        }
-        Ok(())
+        ensure_same_device(name, &states.device(), &norm.device(), "the final norm")
     }
 
     /// Checks the last axis of hidden states.

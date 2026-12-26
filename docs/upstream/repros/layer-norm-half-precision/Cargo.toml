@@ -1,0 +1,18 @@
+[package]
+name = "layer-norm-half-precision"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+# Also normalize on Metal (macOS).
+metal = ["burn/metal"]
+# Also normalize on CUDA.
+cuda = ["burn/cuda"]
+
+[dependencies]
+# Flex is the control: it has an operation of its own. Under autodiff it has not.
+burn = { version = "=0.21.0", features = ["autodiff", "flex"] }
+
+# Standalone: never join an enclosing workspace.
+[workspace]
