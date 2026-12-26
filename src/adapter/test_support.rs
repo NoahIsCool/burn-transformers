@@ -225,16 +225,15 @@ where
     /// Packs the matrices of a clone.
     fn packed(&self) -> Box<dyn Family> {
         Box::new(Self {
-            model: self.model.clone().map(&mut Matrices::new(pack_rows)),
+            model: packed_matrices(&self.model),
             ..*self
         })
     }
 
     /// Unpacks the matrices of a clone.
     fn unpacked(&self) -> Box<dyn Family> {
-        let numbers = |matrix| unpack(matrix, DType::F32).expect("a CPU matrix");
         Box::new(Self {
-            model: self.model.clone().map(&mut Matrices::new(numbers)),
+            model: unpacked_matrices(&self.model),
             ..*self
         })
     }
@@ -276,6 +275,11 @@ impl ModuleVisitor<TestBackend> for Paths {
     fn exit_module(&mut self, _name: &str, _container: &str) {
         self.stack.pop();
     }
+}
+
+/// Returns a copy whose projection matrices are packed to 8 bits.
+pub(crate) fn packed_matrices<M: Module<TestBackend>>(model: &M) -> M {
+    model.clone().map(&mut Matrices::new(pack_rows))
 }
 
 /// Replaces the matrix of every projection and nothing else.
@@ -320,6 +324,12 @@ impl ModuleMapper<TestBackend> for Matrices {
             Tensor::from_primitive((self.change)(matrix).into_primitive())
         })
     }
+}
+
+/// Returns a copy whose packed projection matrices are the numbers that their codes stand for.
+pub(crate) fn unpacked_matrices<M: Module<TestBackend>>(model: &M) -> M {
+    let numbers = |matrix| unpack(matrix, DType::F32).expect("a CPU matrix");
+    model.clone().map(&mut Matrices::new(numbers))
 }
 
 /// Collects the values of all floating parameters.
@@ -682,9 +692,9 @@ fn gpt_neox() -> Box<dyn Family> {
     })
 }
 
-/// gpt-oss, whose checkpoint stacks the matrices of all experts.
-fn gpt_oss() -> Box<dyn Family> {
-    let config = GptOssConfig {
+/// gpt-oss with one sliding and one global layer, both sparse.
+pub(crate) fn gpt_oss_config() -> GptOssConfig {
+    GptOssConfig {
         vocab_size: 32,
         hidden_size: 12,
         intermediate_size: 10,
@@ -703,10 +713,14 @@ fn gpt_oss() -> Box<dyn Family> {
             ..GptOssConfig::default_rope_parameters()
         },
         ..GptOssConfig::default()
-    };
+    }
+}
+
+/// Wraps gpt-oss, whose checkpoint stacks the matrices of all experts.
+fn gpt_oss() -> Box<dyn Family> {
     causal(
         "gpt-oss",
-        GptOssForCausalLm::init(config, &Default::default()).expect("tiny gpt-oss"),
+        GptOssForCausalLm::init(gpt_oss_config(), &Default::default()).expect("tiny gpt-oss"),
         checkpoint!(
             GptOssForCausalLm<TestBackend>,
             |model: &GptOssForCausalLm<TestBackend>| model
@@ -748,8 +762,8 @@ fn deepseek(name: &'static str, config: deepseek_v2::DeepseekV2Config) -> Box<dy
 }
 
 /// Qwen3-MoE with one dense and one sparse layer.
-fn qwen3_moe() -> Box<dyn Family> {
-    let config = Qwen3MoeConfig {
+pub(crate) fn qwen3_moe_config() -> Qwen3MoeConfig {
+    Qwen3MoeConfig {
         vocab_size: 32,
         hidden_size: 12,
         intermediate_size: 18,
@@ -765,10 +779,14 @@ fn qwen3_moe() -> Box<dyn Family> {
         num_experts: 3,
         num_experts_per_tok: 2,
         ..Qwen3MoeConfig::default()
-    };
+    }
+}
+
+/// Wraps Qwen3-MoE.
+fn qwen3_moe() -> Box<dyn Family> {
     causal(
         "Qwen3-MoE",
-        Qwen3MoeForCausalLm::init(config, &Default::default()).expect("tiny Qwen3-MoE"),
+        Qwen3MoeForCausalLm::init(qwen3_moe_config(), &Default::default()).expect("tiny Qwen3-MoE"),
         checkpoint!(
             Qwen3MoeForCausalLm<TestBackend>,
             |model: &Qwen3MoeForCausalLm<TestBackend>| model

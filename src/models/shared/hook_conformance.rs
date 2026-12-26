@@ -27,6 +27,7 @@
 //!   ([`assert_every_split_conforms`]),
 //! - edits of proposals that a transaction accepts or takes back
 //!   ([`assert_proposals_conform`]),
+//! - models that hold the same numbers in another form ([`assert_same_activations`]),
 //! - caches whose rows moved or lost tokens ([`assert_rearranged_caches_conform`]),
 //! - calls without any token ([`assert_calls_without_a_token_conform`]), and passes that fail
 //!   after their last computation ([`assert_late_failures_leave_the_cache`]),
@@ -1281,6 +1282,37 @@ pub(crate) fn assert_mixing_edits_conform<M: HookedCausalLanguageModel<TestBacke
         5 => typed::<5>(hooks, point, axis),
         rank => panic!("no token point has rank {rank}: {}", point.name),
     });
+}
+
+/// Asserts that two models show and return the same in a complete pass, with and without an edit.
+///
+/// They hold the same numbers in different forms, such as packed and unpacked matrices. The edit is
+/// at one point of each kind, over all tokens: a kernel may only read some matrices, or read them
+/// in another way, when an action needs what it hides.
+pub(crate) fn assert_same_activations<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    reference: &M,
+    case: &HookCase,
+) {
+    let catalog = model.cached_activation_points().unwrap();
+    assert_eq!(catalog, reference.cached_activation_points().unwrap());
+    let edited = one_of_each_kind(&catalog).into_iter();
+    let edited = edited.filter(|point| follows_tokens(point) && !point.is_read_only());
+    for edited in iter::once(None).chain(edited.map(Some)) {
+        let context = edited.as_ref();
+        let context = context.map_or("no action", |point| point.name.as_str());
+        let [(actual, output), (expected, complete)] = [model, reference].map(|model| {
+            let mut hooks = Hooks::new();
+            if let Some(point) = &edited {
+                bend(&mut hooks, point, 0..case.columns());
+            }
+            let captures = capture_all(&mut hooks, &catalog);
+            let output = stateless(model, case, &mut hooks).unwrap();
+            (read_all(&hooks, &captures), output)
+        });
+        assert_captures_agree(context, &actual, &expected, case.tolerance);
+        assert_outputs_agree(context, case, vec![(0..case.columns(), output)], &complete);
+    }
 }
 
 /// Picks one point of every kind that lies inside the mixers of a model and takes edits.
