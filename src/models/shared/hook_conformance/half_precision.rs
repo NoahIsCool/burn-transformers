@@ -163,7 +163,11 @@ impl<M: HookedCausalLanguageModel<TestBackend>> Narrow<'_, M> {
         let mut distance = 0.0_f32;
         let mut limit_at = |name: &str, rounded: &[f32], exact: &[f32], relevant: &Relevant<'_>| {
             let gaps = (0..rounded.len()).filter(|&element| relevant(element));
-            let gaps = gaps.map(|element| (rounded[element] - exact[element]).abs());
+            let gaps = gaps.map(|element| {
+                let gap = (rounded[element] - exact[element]).abs();
+                assert!(gap.is_finite(), "{context}: {name}, element {element}");
+                gap
+            });
             distance = distance.max(gaps.fold(0.0, f32::max) / magnitude(rounded, relevant));
             let limit = self.limit(distance);
             assert!(limit < 1.0, "{context}: {name} is {distance} from F32");

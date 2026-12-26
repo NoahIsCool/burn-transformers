@@ -415,10 +415,11 @@ fn host<const D: usize>(tensor: Tensor<TestBackend, D>) -> Vec<f32> {
     tensor.into_data().convert::<f32>().to_vec().unwrap()
 }
 
-/// Returns the largest magnitude of a tensor.
-fn magnitude_of<const D: usize>(tensor: Tensor<TestBackend, D>) -> f32 {
-    let values = host(tensor).into_iter().map(f32::abs);
-    values.fold(0.0, f32::max)
+/// Asserts that a tensor of `dtype` holds zeros alone. A value that is no number is not zero.
+fn assert_zeros<const D: usize>(context: &str, tensor: Tensor<TestBackend, D>, dtype: DType) {
+    assert_eq!(tensor.dtype(), dtype, "{context}");
+    let nonzero = host(tensor).into_iter().find(|&value| value != 0.0);
+    assert_eq!(nonzero, None, "{context}");
 }
 
 /// Returns the largest of the `relevant` magnitudes, but at least one.
@@ -1754,7 +1755,8 @@ pub(crate) fn assert_refused_calls_conform<M: HookedCausalLanguageModel<TestBack
 /// Asserts that a call without any token returns zeros like the tensors of every other call.
 ///
 /// A caller joins the outputs of all its calls, so their shapes and dtypes have to agree, in half
-/// precision too. No block runs in such a call, so the family has to know both by itself.
+/// precision too. No block runs in such a call, so the family has to know both by itself. A loss
+/// over routers averages no token then, and is zero instead of undefined.
 pub(crate) fn assert_calls_without_a_token_conform<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
 ) {
@@ -1771,7 +1773,7 @@ pub(crate) fn assert_calls_without_a_token_conform<M: HookedCausalLanguageModel<
                 hidden_states: true,
                 attentions: true,
                 router_logits: true,
-                auxiliary_losses: false,
+                auxiliary_losses: true,
             };
             let [usual, empty] = [Some(3), None].map(|token| {
                 let rows = [[Some(5), Some(8), token, token]; 2];
@@ -1796,16 +1798,31 @@ pub(crate) fn assert_calls_without_a_token_conform<M: HookedCausalLanguageModel<
             assert_eq!(actual.len(), expected.len(), "{context}");
             for ((name, actual), (_, expected)) in actual.into_iter().zip(expected) {
                 assert_eq!(actual.dims(), expected.dims(), "{context}: {name}");
-                assert_eq!(actual.dtype(), expected.dtype(), "{context}: {name}");
-                assert_eq!(magnitude_of(actual), 0.0, "{context}: {name}");
+                assert_zeros(&format!("{context}: {name}"), actual, expected.dtype());
+            }
+            let losses = [&usual, &empty].map(|output| {
+                let routers = output.routers.iter();
+                let routers = routers.map(|router| [&router.load_balancing_loss, &router.z_loss]);
+                let losses = iter::once(&output.load_balancing_loss).chain(routers.flatten());
+                losses.cloned().collect::<Vec<_>>()
+            });
+            let [expected, actual] = losses;
+            assert_eq!(actual.len(), expected.len(), "{context}: losses");
+            for pair in actual.into_iter().zip(expected) {
+                match pair {
+                    (Some(actual), Some(expected)) => {
+                        assert_zeros(&format!("{context}: losses"), actual, expected.dtype());
+                    }
+                    (None, None) => {}
+                    _ => panic!("{context}: a loss is missing or not requested"),
+                }
             }
             assert_eq!(empty.attentions.len(), usual.attentions.len(), "{context}");
             for (actual, expected) in empty.attentions.into_iter().zip(usual.attentions) {
                 let [batch, heads, queries, _] = expected.dims();
                 // The cache still holds the prompt alone.
                 assert_eq!(actual.dims(), [batch, heads, queries, 2], "{context}");
-                assert_eq!(actual.dtype(), expected.dtype(), "{context}: attentions");
-                assert_eq!(magnitude_of(actual), 0.0, "{context}: attentions");
+                assert_zeros(&format!("{context}: attentions"), actual, expected.dtype());
             }
         }
     }
