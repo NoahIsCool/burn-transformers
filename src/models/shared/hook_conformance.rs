@@ -12,6 +12,7 @@
 //! | the order in which a pass emits its points | the catalog |
 //! | the extents that the catalog states | every axis that does not depend on the input |
 //! | the order in which a pass draws lazy parameters | a pass without hooks |
+//! | the numbers that a pass returns, with fused attention | a pass without hooks, exactly |
 //! | captures of every point, with fused and with materialized attention | captures of the stateless pass |
 //! | captures in a column without a token, beside a capture of each kind | the shape and dtype of the stateless pass, and zeros |
 //! | an edit at each kind of point, limited to some tokens | the same edit in the stateless pass |
@@ -198,6 +199,11 @@ impl HookCase {
             .collect()
     }
 
+    /// Whether a pass over `columns` reads a prompt, in which every row holds a token.
+    fn is_prompt(&self, columns: &Range<usize>) -> bool {
+        columns.end <= self.prompt && !self.active(columns).contains(&false)
+    }
+
     /// Returns the same text with a token in place of all padding.
     fn without_padding(&self) -> Self {
         let mut case = self.clone();
@@ -370,9 +376,9 @@ fn run_pass<B: Backend, M: HookedCausalLanguageModel<B>>(
     state: &mut M::State,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<CausalLmOutput<B>> {
-    let whole = columns.end <= case.prompt && !case.active(&columns).contains(&false);
+    let is_prompt = case.is_prompt(&columns);
     let input = case.input(columns);
-    if whole {
+    if is_prompt {
         model.prefill_with_hooks(input, state, &all_outputs(), hooks)
     } else {
         model.decode_with_hooks(continuation(input), state, &all_outputs(), hooks)
@@ -393,6 +399,12 @@ fn host<const D: usize>(tensor: Tensor<TestBackend, D>) -> Vec<f32> {
     tensor.into_data().convert::<f32>().to_vec().unwrap()
 }
 
+/// Returns the largest of the `relevant` magnitudes, but at least one.
+fn magnitude(values: &[f32], relevant: impl Fn(usize) -> bool) -> f32 {
+    let relevant = (0..values.len()).filter(|&index| relevant(index));
+    relevant.fold(1.0, |largest, index| largest.max(values[index].abs()))
+}
+
 /// Asserts agreement wherever `relevant` holds.
 ///
 /// The limit is relative to the largest of these values. Every number of a hidden state is a
@@ -405,9 +417,7 @@ fn assert_agrees(
     relevant: impl Fn(usize) -> bool,
 ) {
     assert_eq!(actual.len(), expected.len(), "{context}: size");
-    let largest = (0..expected.len())
-        .filter(|&index| relevant(index))
-        .fold(1.0_f32, |largest, index| largest.max(expected[index].abs()));
+    let largest = magnitude(expected, &relevant);
     for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
         let gap = (actual - expected).abs();
         assert!(
@@ -429,6 +439,19 @@ fn returned<B: Backend>(output: &CausalLmOutput<B>) -> Vec<(String, Tensor<B, 3>
         .collect()
 }
 
+/// Puts together what passes over consecutive columns return, like the output of one pass.
+fn returned_in_passes(outputs: &Outputs<TestBackend>) -> Vec<(String, Tensor<TestBackend, 3>)> {
+    let mut passes = outputs.iter().map(|(_, output)| returned(output));
+    let first = passes.next().expect("at least one pass");
+    passes.fold(first, |joined, pass| {
+        let pairs = joined.into_iter().zip(pass);
+        let pairs = pairs.map(|((name, left), (_, right))| (name, vec![left, right]));
+        pairs
+            .map(|(name, parts)| (name, Tensor::cat(parts, 1)))
+            .collect()
+    })
+}
+
 /// Asserts that every pass returns what the stateless pass does wherever a row holds a token.
 fn assert_outputs_agree(
     context: &str,
@@ -438,21 +461,38 @@ fn assert_outputs_agree(
 ) {
     let expected = returned(expected);
     for (columns, output) in actual {
-        let valid = case.valid(columns.clone()).concat();
-        let output = returned(&output);
-        assert_eq!(output.len(), expected.len(), "{context}: returned states");
-        for ((name, actual), (_, expected)) in output.into_iter().zip(&expected) {
-            let channels = expected.dims()[2];
-            let expected = expected.clone().narrow(1, columns.start, columns.len());
-            assert_eq!(actual.dtype(), expected.dtype(), "{context}: {name}");
-            assert_agrees(
-                &format!("{context}: {name} of columns {columns:?}"),
-                &host(actual),
-                &host(expected),
-                case.tolerance,
-                |index| valid[index / channels],
-            );
-        }
+        let expected = expected.iter().map(|(name, expected)| {
+            let expected = expected.clone();
+            let expected = expected.narrow(1, columns.start, columns.len());
+            (name.clone(), expected)
+        });
+        let expected = expected.collect::<Vec<_>>();
+        assert_output_agrees(context, case, &columns, &output, &expected, case.tolerance);
+    }
+}
+
+/// Asserts that the pass over `columns` returned `expected` wherever a row holds a token.
+fn assert_output_agrees(
+    context: &str,
+    case: &HookCase,
+    columns: &Range<usize>,
+    output: &CausalLmOutput<TestBackend>,
+    expected: &[(String, Tensor<TestBackend, 3>)],
+    tolerance: f32,
+) {
+    let valid = case.valid(columns.clone()).concat();
+    let output = returned(output);
+    assert_eq!(output.len(), expected.len(), "{context}: returned states");
+    for ((name, actual), (_, expected)) in output.into_iter().zip(expected) {
+        let channels = expected.dims()[2];
+        assert_eq!(actual.dtype(), expected.dtype(), "{context}: {name}");
+        assert_agrees(
+            &format!("{context}: {name} of columns {columns:?}"),
+            &host(actual),
+            &host(expected.clone()),
+            tolerance,
+            |index| valid[index / channels],
+        );
     }
 }
 
@@ -545,6 +585,9 @@ fn follows_tokens(point: &PointInfo) -> bool {
     point.axes.iter().any(Axis::follows_tokens)
 }
 
+/// Tells which elements of an activation count.
+type Relevant<'a> = dyn Fn(usize) -> bool + 'a;
+
 /// Asserts that two passes captured the same activations.
 fn assert_captures_agree(
     context: &str,
@@ -552,8 +595,21 @@ fn assert_captures_agree(
     expected: &[Captured],
     tolerance: f32,
 ) {
+    assert_captures_agree_within(context, actual, expected, |_, _| tolerance);
+}
+
+/// [`assert_captures_agree`] with a tolerance for each point that has a token axis.
+///
+/// `tolerance` gets the index of the point and tells which of its elements count. It is called in
+/// the order of `expected`.
+fn assert_captures_agree_within(
+    context: &str,
+    actual: &[Captured],
+    expected: &[Captured],
+    mut tolerance: impl FnMut(usize, &Relevant<'_>) -> f32,
+) {
     assert_eq!(actual.len(), expected.len());
-    for (actual, stateless) in actual.iter().zip(expected) {
+    for (index, (actual, stateless)) in actual.iter().zip(expected).enumerate() {
         let name = &stateless.point.name;
         assert_eq!(actual.point, stateless.point);
         if !follows_tokens(&stateless.point) {
@@ -568,12 +624,13 @@ fn assert_captures_agree(
                 .find(|captured| captured.point.name == pattern)
                 .unwrap_or_else(|| panic!("{name} is compared only where {pattern} is positive"))
         });
+        let relevant = |element: usize| links.is_none_or(|pattern| pattern.values[element] > 0.0);
         assert_agrees(
             &format!("{context}: {name}"),
             &actual.values,
             &stateless.values,
-            tolerance,
-            |index| links.is_none_or(|pattern| pattern.values[index] > 0.0),
+            tolerance(index, &relevant),
+            relevant,
         );
     }
 }
@@ -662,6 +719,7 @@ pub(crate) fn assert_cached_hooks_conform<M: HookedCausalLanguageModel<TestBacke
     assert_extents_are_stated(&catalog);
     assert_catalog_order(model, case, &catalog);
     assert_parameters_are_drawn_in_order(model, case, &catalog);
+    assert_captures_keep_every_number("F32", model, case, &catalog);
     assert_captures_conform(model, case, &catalog);
     assert_columns_without_a_token_conform(model, case, &catalog);
     assert_edits_conform(model, case, &catalog);
@@ -824,6 +882,66 @@ fn without_matrices(catalog: &[PointInfo]) -> Vec<PointInfo> {
         !suffixes.any(|suffix| point.name.ends_with(suffix))
     });
     kept.cloned().collect()
+}
+
+/// Asserts that captures change no number of a pass while its attention keeps the fused kernel.
+///
+/// All other checks compare one pass with hooks to another, up to rounding. If the mere presence
+/// of hooks took a pass through a coarser dtype, only this one would show it.
+///
+/// The text has tokens in place of its padding. A capture of router scores may send padding to
+/// other experts, and some backends then round the tokens beside it in another way.
+///
+/// Returns whether passes without hooks also return every number of a complete pass.
+fn assert_captures_keep_every_number<M: HookedCausalLanguageModel<TestBackend>>(
+    context: &str,
+    model: &M,
+    case: &HookCase,
+    catalog: &[PointInfo],
+) -> bool {
+    let case = &case.without_padding();
+    let options = all_outputs();
+    let config = CacheConfig::new(case.rows.len(), case.capacity).unwrap();
+    let state = model.new_decode_state_for(config, &Default::default());
+    let mut state = state.unwrap();
+    let plain = case.passes().into_iter().map(|columns| {
+        let input = case.input(columns.clone());
+        let output = if case.is_prompt(&columns) {
+            model.prefill(input, &mut state, &options)
+        } else {
+            model.decode(continuation(input), &mut state, &options)
+        };
+        returned(&output.unwrap())
+    });
+    let plain = plain.collect::<Vec<_>>();
+    let everything = 0..case.columns();
+    let complete = model.forward(case.input(everything.clone()), &options);
+    let complete = returned(&complete.unwrap());
+
+    for (actions, points) in [
+        ("no action", Vec::new()),
+        ("captures", without_matrices(catalog)),
+    ] {
+        let context = format!("{context}, {actions}");
+        let mut hooks = Hooks::new();
+        capture_all(&mut hooks, &points);
+        let hooked = in_passes(model, case, &mut hooks).unwrap();
+        for ((columns, output), expected) in hooked.into_iter().zip(&plain[case.plain..]) {
+            assert_output_agrees(&context, case, &columns, &output, expected, 0.0);
+        }
+        let mut hooks = Hooks::new();
+        capture_all(&mut hooks, &points);
+        let output = stateless(model, case, &mut hooks).unwrap();
+        assert_output_agrees(&context, case, &everything, &output, &complete, 0.0);
+    }
+    let mut passes = case.passes().into_iter().zip(plain);
+    passes.all(|(columns, states)| {
+        let mut states = states.into_iter().zip(&complete);
+        states.all(|((_, state), (_, complete))| {
+            let complete = complete.clone().narrow(1, columns.start, columns.len());
+            host(state) == host(complete)
+        })
+    })
 }
 
 /// Compares captures of every point, first without and then with materialized attention.
@@ -1316,36 +1434,195 @@ impl ModuleMapper<TestBackend> for Cast {
     }
 }
 
-/// Asserts the contract for F16 and BF16 copies of the model, up to eight units of rounding.
+/// Rounding units that passes may differ by if they form the products of the complete pass.
+///
+/// A unit is the distance from one to the next number of the dtype. See
+/// [`assert_half_precision_hooks_conform`].
+const SAME_ROUNDING: f32 = 8.0;
+
+/// Rounding units that passes may differ by if they round in another way than the complete pass.
+///
+/// Twice the distance of the complete pass from F32 comes on top.
+const OTHER_ROUNDING: f32 = 24.0;
+
+/// A half-precision copy of a model, whose passes only rounding may tell from one complete pass.
+struct Narrow<'a, M> {
+    /// The copy.
+    model: M,
+    /// The dtype of its parameters.
+    dtype: DType,
+    /// The text and its passes.
+    case: &'a HookCase,
+    /// Whether passes round every number as the complete pass does.
+    is_exact: bool,
+}
+
+/// Asserts the contract for F16 and BF16 copies of the model, up to rounding.
 ///
 /// Every activation must keep the dtype that it has in the stateless pass, also
-/// where the hook engine fills in zeros for tokens and keys that a pass lacks.
+/// where the hook engine fills in zeros for tokens and keys that a pass lacks, and
+/// where a kernel that leaves an activation out has to tell its dtype.
 ///
-/// Flex forms a BF16 product as an F32 sum that it rounds once, so BF16 passes of any length
-/// agree bit for bit. So do nearly all F16 models on AArch64. On x86-64, Flex rounds the F16
-/// product of a single row after every term, which moves the outputs of single heads and,
-/// more, the experts: their number of tokens differs between passes, and what differs
-/// travels through all later blocks. Some random models exceed the limit there, so choose
-/// one that stays well below it.
+/// # What rounding explains
+///
+/// *The same products.* In BF16, Flex forms a product as an F32 sum that it rounds once, however
+/// many rows there are. Passes that form the products of the complete pass then agree with it bit
+/// for bit. Where passes without hooks do so, the limit is eight units.
+///
+/// *Other products.* Recurrent mixers round their state between passes, and latent attention
+/// multiplies in another order for a single token. In F16 on x86-64, Flex rounds a product of
+/// several rows once, but that of a single row after every term
+/// (`flex_f16_matmul_keeps_f16_partial_sums`). Passes with one token have such products, and so
+/// do experts with one token.
+///
+/// Later blocks magnify these errors. By how much, the complete pass shows by its distance from
+/// the same numbers in F32. The limit at a point is 24 units and twice the largest distance up to
+/// there, one for either side. The units also cover chance, because the complete pass may come
+/// much nearer to F32 than the passes do.
+///
+/// In 36,000 runs of 23 tiny models in F16 and 52,000 in BF16, most of them with an edit, no gap
+/// was above 0.52 of this limit. DeepSeek with one token per pass came that near in both dtypes.
+/// The largest distance was 5% of the largest value in F16 and 30% in BF16.
+///
+/// Rounding may also decide which of two experts runs, and then outputs differ by any amount.
+/// Passes that chose other experts than the complete pass run again with its router scores,
+/// while the captures still read the scores that the passes compute.
 pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
 ) {
     for dtype in [DType::F16, DType::BF16] {
-        let unit = dtype.finfo().unwrap().epsilon as f32;
-        let case = &case.clone().with_tolerance(8.0 * unit);
         let model = model.clone().map(&mut Cast(dtype));
         let catalog = model.cached_activation_points().unwrap();
-        assert_captures_conform(&model, case, &catalog);
+        let context = format!("{dtype:?}");
+        // In F16, an edit may add products of a single row, such as those of one head.
+        let is_exact = assert_captures_keep_every_number(&context, &model, case, &catalog)
+            && dtype == DType::BF16;
+        assert_columns_without_a_token_conform(&model, case, &catalog);
+        let narrow = Narrow {
+            model,
+            dtype,
+            case,
+            is_exact,
+        };
+        let fused = without_matrices(&catalog);
+        narrow.assert_only_rounding_differs("fused", &fused, |_| {});
+        narrow.assert_only_rounding_differs("materialized", &catalog, |_| {});
+        let columns = case.prompt / 2..case.columns();
         for point in one_of_each_kind(&catalog) {
             if follows_tokens(&point) && !point.is_read_only() {
-                let context = format!("{dtype:?}, bent {}", point.name);
-                let columns = case.prompt / 2..case.columns();
-                assert_actions_agree(&context, &model, case, |hooks| {
+                let context = format!("bent {}", point.name);
+                narrow.assert_only_rounding_differs(&context, &fused, |hooks| {
                     bend(hooks, &point, columns.clone());
                 });
             }
         }
+    }
+}
+
+impl<M: HookedCausalLanguageModel<TestBackend>> Narrow<'_, M> {
+    /// Returns the limit at a point, for the largest `distance` from F32 up to there.
+    ///
+    /// Both are relative to the largest value of a tensor, or to one if that is more.
+    /// [`assert_half_precision_hooks_conform`] explains the numbers.
+    fn limit(&self, distance: f32) -> f32 {
+        let unit = self.dtype.finfo().unwrap().epsilon as f32;
+        if self.is_exact {
+            SAME_ROUNDING * unit
+        } else {
+            OTHER_ROUNDING * unit + 2.0 * distance
+        }
+    }
+
+    /// Runs `register`ed actions statelessly and in passes, and compares captures and outputs.
+    fn assert_only_rounding_differs(
+        &self,
+        context: &str,
+        points: &[PointInfo],
+        register: impl Fn(&mut TestHooks<'_>),
+    ) {
+        let context = &format!("{:?}, {context}", self.dtype);
+        let prepare = |hooks: &mut TestHooks<'_>| {
+            register(hooks);
+            capture_all(hooks, points)
+        };
+        let mut hooks = Hooks::new();
+        let captures = prepare(&mut hooks);
+        let complete = stateless(&self.model, self.case, &mut hooks).unwrap();
+        let expected = read_all(&hooks, &captures);
+
+        let passes = |chosen: &[Captured]| {
+            let mut hooks = Hooks::new();
+            let captures = prepare(&mut hooks);
+            repeat_routing(&mut hooks, chosen, None);
+            let outputs = in_passes(&self.model, self.case, &mut hooks).unwrap();
+            (read_all(&hooks, &captures), outputs)
+        };
+        let (mut actual, mut outputs) = passes(&[]);
+        let mut experts = actual.iter().zip(&expected);
+        if experts.any(|(actual, expected)| {
+            expected.point.name.ends_with(".expert_ids") && actual.values != expected.values
+        }) {
+            (actual, outputs) = passes(&expected);
+        }
+
+        let wide = self.model.clone().map(&mut Cast(DType::F32));
+        let mut hooks = Hooks::new();
+        let captures = prepare(&mut hooks);
+        repeat_routing(&mut hooks, &expected, Some(DType::F32));
+        let output_in_f32 = stateless(&wide, self.case, &mut hooks).unwrap();
+        let in_f32 = read_all(&hooks, &captures);
+
+        let mut distance = 0.0_f32;
+        let mut limit_at = |name: &str, rounded: &[f32], exact: &[f32], relevant: &Relevant<'_>| {
+            let gaps = (0..rounded.len()).filter(|&element| relevant(element));
+            let gaps = gaps.map(|element| (rounded[element] - exact[element]).abs());
+            distance = distance.max(gaps.fold(0.0, f32::max) / magnitude(rounded, relevant));
+            let limit = self.limit(distance);
+            assert!(limit < 1.0, "{context}: {name} is {distance} from F32");
+            limit
+        };
+        assert_captures_agree_within(context, &actual, &expected, |index, relevant| {
+            let (rounded, exact) = (&expected[index], &in_f32[index]);
+            limit_at(
+                &rounded.point.name,
+                &rounded.values,
+                &exact.values,
+                relevant,
+            )
+        });
+
+        // The outputs come after every point. Like a capture, they are judged as one text.
+        let valid = self.case.valid(0..self.case.columns()).concat();
+        let (outputs, complete) = (returned_in_passes(&outputs), returned(&complete));
+        assert_eq!(outputs.len(), complete.len(), "{context}: returned states");
+        let in_f32 = returned(&output_in_f32);
+        for (((name, actual), (_, rounded)), (_, exact)) in
+            outputs.into_iter().zip(complete).zip(in_f32)
+        {
+            assert_eq!(actual.dtype(), rounded.dtype(), "{context}: {name}");
+            let channels = rounded.dims()[2];
+            let relevant = |element: usize| valid[element / channels];
+            let (actual, rounded) = (host(actual), host(rounded));
+            let limit = limit_at(&name, &rounded, &host(exact), &relevant);
+            let context = format!("{context}: {name}");
+            assert_agrees(&context, &actual, &rounded, limit, relevant);
+        }
+    }
+}
+
+/// Makes a pass run the experts that an earlier one with the captures `chosen` ran.
+///
+/// The router scores of that pass replace those of this one, converted to `dtype` if given.
+/// Captures that are already registered read what the pass itself computes.
+fn repeat_routing(hooks: &mut TestHooks<'_>, chosen: &[Captured], dtype: Option<DType>) {
+    let scores = chosen.iter();
+    for scores in scores.filter(|captured| captured.point.name.ends_with(".router_logits")) {
+        let point = Point::<3>::try_from(scores.point.clone()).expect("scores of every token");
+        let data = TensorData::new(scores.values.clone(), scores.shape.clone());
+        let device = Default::default();
+        let tensor = Tensor::<TestBackend, 3>::from_data(data, (&device, DType::F32));
+        hooks.replace(&point, tensor.cast(dtype.unwrap_or(scores.dtype)));
     }
 }
 

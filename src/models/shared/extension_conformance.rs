@@ -9,6 +9,7 @@
 //! | logits with a wrapper | edits of the original at the component's input and output |
 //! | logits with a replacement | an edit of the component's output, computed from its input |
 //! | all activations and the logits of cached passes, with many layers | one stateless pass |
+//! | the same in F16 and BF16, with a replacement in every block | one stateless pass, up to rounding |
 //!
 //! The last row includes the cache itself. All layers of a decode state hold the same
 //! tokens, so a pass has to fill the part of a replaced attention too.
@@ -22,7 +23,9 @@ use burn::{
 
 use super::{
     expert_conformance::{Model, Rows, logits},
-    hook_conformance::{HookCase, assert_cached_hooks_conform},
+    hook_conformance::{
+        HookCase, assert_cached_hooks_conform, assert_half_precision_hooks_conform,
+    },
     test_support::{TestBackend, floats, max_gap},
 };
 use crate::{
@@ -170,5 +173,6 @@ where
         let replaced = detoured(model, &parts, &Detour::INSTEAD);
         let untracked = assert_cached_hooks_conform(&replaced, &case);
         assert!(untracked.is_empty(), "{parts:?}: {untracked:?}");
+        assert_half_precision_hooks_conform(&replaced, &case);
     }
 }

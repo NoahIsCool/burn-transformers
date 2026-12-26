@@ -197,17 +197,18 @@ fn attention_to_padding_conforms() {
 
 /// F16 and BF16 models keep their dtype and give the stateless results up to rounding.
 ///
-/// Of the eight units that the check allows, these models need two on x86-64.
+/// On x86-64, rounding makes passes of two models of the second seed choose another expert.
 #[test]
 fn half_precision_hooks_conform() {
     let rows: [&[Option<i64>]; 2] = [
         &[None, Some(8), Some(25), Some(11), Some(4), Some(29)],
         &[Some(12), Some(5), Some(30), Some(9), Some(21), None],
     ];
+    let case = HookCase::new(&rows, 4).chunked(3);
     for schedule in Schedule::ALL {
-        let model = schedule.model(4);
-        let case = HookCase::new(&rows, 4).chunked(3);
-        assert_half_precision_hooks_conform(&model, &case);
+        for seed in [39, 68] {
+            assert_half_precision_hooks_conform(&schedule.model(seed), &case);
+        }
     }
 }
 
