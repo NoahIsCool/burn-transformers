@@ -1939,6 +1939,50 @@ fn staged_policies_follow_their_block() {
     assert_policies_follow_their_block(&model.model, &experiment_input(&device));
 }
 
+/// A policy takes the place of the sliding window in its block, and padding stays hidden.
+///
+/// With a causal policy, a block must give the numbers of the same parameters in a model
+/// without a window, whether the policy is that block's own or the whole run's. Without a
+/// policy it keeps its window.
+#[test]
+fn a_policy_takes_the_place_of_the_window() {
+    let (windowed, device) = experiment_model();
+    let mut config = windowed.config().clone();
+    config.use_sliding_window = false;
+    let global = initialized_model::<TestBackend>(config, &device);
+    for input in [experiment_input(&device), dense_input(&device)] {
+        for block in 0..3 {
+            let start = windowed.embed(input.clone()).unwrap();
+            let start = windowed.run_layers(start, 0..block).unwrap();
+            let run = |model: &Qwen3MoeForCausalLm<TestBackend>, context| {
+                let state = HiddenState {
+                    context,
+                    ..start.clone()
+                };
+                let output = model.run_layers(state, block..block + 1).unwrap();
+                output.hidden.into_data()
+            };
+            let plain = || start.context.clone();
+            let expected = run(&global, plain());
+            let own =
+                plain().with_layer_attention(Layer::decoder(block), AttentionPolicy::causal());
+            let shared = plain().with_attention(AttentionPolicy::causal());
+            assert!(
+                run(&windowed, own) == expected,
+                "block {block}, its own policy"
+            );
+            assert!(
+                run(&windowed, shared) == expected,
+                "block {block}, the run's policy"
+            );
+            assert!(
+                run(&windowed, plain()) != expected,
+                "block {block}, its window"
+            );
+        }
+    }
+}
+
 /// Staged execution rejects states the blocks cannot evaluate before any block runs.
 #[test]
 fn staged_execution_rejects_invalid_states_and_policies() {
@@ -1998,26 +2042,18 @@ fn staged_execution_rejects_invalid_states_and_policies() {
     );
     assert!(message(model.model.run_layers(biased, 0..1)).contains("bias dtype"));
 
-    // A matching bias of zeros leaves the block unchanged.
-    let mut zero_bias = fresh();
-    zero_bias.context = zero_bias.context.with_layer_attention(
-        Layer::decoder(0),
-        AttentionPolicy::causal().with_bias(Tensor::zeros([1, 1, 4, 4], &device)),
-    );
-    assert_eq!(
-        model
-            .model
-            .run_layers(zero_bias, 0..1)
-            .unwrap()
-            .hidden
-            .to_data(),
-        model
-            .model
-            .run_layers(fresh(), 0..1)
-            .unwrap()
-            .hidden
-            .to_data()
-    );
+    // A matching bias of zeros changes nothing in what a policy computes.
+    let under = |policy| {
+        let mut state = fresh();
+        state.context = state
+            .context
+            .with_layer_attention(Layer::decoder(0), policy);
+        let state = model.model.run_layers(state, 0..1).unwrap();
+        state.hidden.to_data()
+    };
+    let zeros = Tensor::zeros([1, 1, 4, 4], &device);
+    let causal = AttentionPolicy::causal;
+    assert_eq!(under(causal().with_bias(zeros)), under(causal()));
 }
 
 /// A plain pass returns the patterns that hooks capture; a hooked one refers to them instead.

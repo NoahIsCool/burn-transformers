@@ -62,7 +62,7 @@ use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
     architecture::{HookedModel, ModelWeights, StagedModel, TokenMask},
     attention::{GroupedQueryAttention, GroupedQueryAttentionConfig},
-    experiment::{ExecutionContext, HiddenState},
+    experiment::{ExecutionContext, HiddenState, latest_override},
     feed_forward::{GatedFeedForward, GatedFeedForwardConfig},
     intervention::{Component, Hooks, Layer, Point, PointInfo, PointValidity, Stack},
     moe::{
@@ -444,8 +444,8 @@ impl<B: Backend> Qwen3MoeModel<B> {
 
     /// Runs exactly `range`, retaining positions and padding for a later resume.
     ///
-    /// Attention accepts the context's connectivity policies; sliding-window
-    /// layers combine them with their window. Router diagnostics are not
+    /// An attention policy in the state's context takes the place of causality and of the
+    /// sliding window in its block; padding stays hidden. Router diagnostics are not
     /// returned by staged execution.
     pub fn run_layers(&self, state: HiddenState<B>, range: Range<usize>) -> Result<HiddenState<B>> {
         self.run_layers_inner(state, range, &mut Hooks::new())
@@ -571,7 +571,13 @@ impl<B: Backend> Qwen3MoeModel<B> {
         }
         let mut policies = vec![None; range.start];
         for index in range.clone() {
-            let policy = state.context.attention_for(Layer::decoder(index), true);
+            let context = &state.context;
+            let policy = latest_override(&context.layer_attention, Layer::decoder(index))
+                .or_else(|| context.attention.clone());
+            let Some(policy) = policy else {
+                policies.push(None);
+                continue;
+            };
             let heads = self.layers[index].self_attn.query_heads;
             policy.validate([batch, heads, sequence, sequence], &state.hidden.device())?;
             if let Some(bias) = &policy.bias
