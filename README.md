@@ -118,7 +118,11 @@ fn complete(root: &Path, text: &str) -> Result<String, Box<dyn Error>> {
 
 The default `DTypePolicy::Auto` keeps a checkpoint's stored float dtype, so a
 BF16 checkpoint runs in BF16 even on `Flex<f32>`; `Cast(TensorDType::F32)`, as
-above, executes in F32. A load failure is a typed error:
+above, executes in F32. On the CPU, prefer F32 or BF16 to F16: on ARM CPUs Flex
+adds the terms of an F16 product up in F16 and loses digits
+([docs/upstream/06](docs/upstream/06-gemm-layout-dependent-accumulation.md)). With
+the published GPT-2 weights, logits of up to 160 are off by up to 3.9 in F16 and
+by 1.0 in BF16. A load failure is a typed error:
 `Error::CheckpointPlan` carries the `CheckpointError` of discovery or strict
 planning (for example `ArtifactNotFound`), and `Error::CheckpointExecution`
 keeps the partial load report of a failed tensor stream. To load a known family
