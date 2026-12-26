@@ -75,8 +75,8 @@
 //!   `sliding_window_pattern`, non-positive scalars and soft-caps, layer
 //!   types other than `sliding_attention`/`full_attention`, Gemma 3 fields
 //!   on a Gemma 2 config (`sliding_window_pattern`, `rope_local_base_freq`,
-//!   per-layer-type RoPE), a `quantization_config`, and any geometry whose
-//!   matrices cannot be formed.
+//!   per-layer-type RoPE), a `quantization_config` with another `quant_method`
+//!   than `fp8`, and any geometry whose matrices cannot be formed.
 
 pub(super) mod rules;
 
@@ -101,7 +101,7 @@ use crate::{
         config::{
             ConfigError, DecoderGeometry, PartialRotary, RopeContext, RopeParameterSet,
             RopeParameters, RopeParametersByLayerType, decoder_matrices, positive_finite,
-            sliding_layer_flags,
+            sliding_layer_flags, undecodable_weights,
         },
         llama::{RotaryPrecision, model::graph::RotarySchedule},
         shared::scaling::round_to_dtype,
@@ -394,9 +394,10 @@ fn validate_geometry(config: &GemmaConfig, family: &'static str) -> Result<(), C
 /// After it finds none, at most one RoPE source is present and the default
 /// schedule has a positive period.
 fn reject_unsupported(config: &GemmaConfig, variant: GemmaVariant) -> Result<(), ConfigError> {
+    let undecodable = undecodable_weights(config.quantization_config.as_ref());
     let directives = Directives {
         dropout: config.attention_dropout != 0.0,
-        quantization: config.quantization_config.is_some(),
+        quantization: undecodable.is_some(),
         bidirectional: config.use_bidirectional_attention,
         rope_parameters: config.rope_parameters.is_some(),
         rope_scaling: config.rope_scaling.is_some(),
@@ -412,9 +413,10 @@ fn reject_unsupported(config: &GemmaConfig, variant: GemmaVariant) -> Result<(),
             "attention_dropout",
             "attention dropout is not implemented; inference and training use 0.0",
         ),
+        // Reported only if there is a reason.
         UnsupportedDirective::Quantization => (
             "quantization_config",
-            "quantized checkpoint formats are not supported; load dense SafeTensors weights",
+            undecodable.as_deref().unwrap_or_default(),
         ),
         UnsupportedDirective::Bidirectional => (
             "use_bidirectional_attention",

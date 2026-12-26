@@ -87,3 +87,18 @@ fn mxfp4_needs_byte_blocks_and_exponent_scales() {
         }
     }
 }
+
+/// Only F8_E4M3 codes with scales that F32 can hold exactly decode, into any plain float.
+#[test]
+fn fp8_needs_e4m3_codes_and_scales_that_widen_exactly() {
+    for codes in DTYPES {
+        for scales in DTYPES {
+            for target in DTYPES {
+                let expected = codes == TensorDType::F8_E4M3
+                    && ["F32", "BF16", "F16", "F8_E8M0"].contains(&scales.as_str())
+                    && is_plain_float(target);
+                assert_eq!(decodes_fp8(codes, scales, target), expected);
+            }
+        }
+    }
+}

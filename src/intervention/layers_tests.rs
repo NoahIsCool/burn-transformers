@@ -65,7 +65,11 @@ where
     F: FnMut(Tensor<Cpu, 3>, &mut LayerStep<'_, '_, Cpu>) -> Result<Tensor<Cpu, 3>> + 'static,
 {
     LayerSlot::new(
-        AddedLayer { layer, place },
+        AddedLayer {
+            layer,
+            place,
+            hides_pattern: false,
+        },
         points,
         Box::new(Compute(compute)),
     )

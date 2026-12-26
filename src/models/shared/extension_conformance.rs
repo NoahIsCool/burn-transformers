@@ -8,6 +8,7 @@
 //! | --- | --- |
 //! | logits with a wrapper | edits of the original at the component's input and output |
 //! | logits with a replacement | an edit of the component's output, computed from its input |
+//! | the final states of a pass in stages, with either layer | those of the complete pass |
 //! | all activations and the logits of cached passes, with many layers | one stateless pass |
 //! | the same in F16 and BF16, with a replacement in every block | one stateless pass, up to rounding |
 //! | the cache, when a layer withholds an activation that a hook needs | the cache before that pass |
@@ -162,6 +163,29 @@ where
     model
 }
 
+/// Runs the blocks of `model` one by one, and requires the final states of its complete pass.
+fn assert_stages_agree<M: Model<TestBackend>>(context: &str, model: &M, rows: &Rows) {
+    use super::expert_conformance::{input, valid};
+
+    let tokens = |states: Tensor<TestBackend, 3>| {
+        let width = states.dims()[2];
+        let states = floats(states);
+        let states = states.chunks(width).zip(valid(rows).concat());
+        let states = states.filter_map(|(state, valid)| valid.then_some(state));
+        states.collect::<Vec<_>>().concat()
+    };
+    let mut hooks = Hooks::new();
+    let expected = hooks.capture(model.stack().final_norm());
+    logits(model, rows, &mut hooks);
+    let mut state = model.embed(input(rows)).unwrap();
+    for block in 0..model.num_layers() {
+        state = model.run_layers(state, block..block + 1).unwrap();
+    }
+    let actual = tokens(model.normalize(state).unwrap().hidden);
+    let gap = max_gap(&actual, &tokens(hooks.get(&expected).unwrap()));
+    assert!(gap <= TOLERANCE, "{context} in stages: {gap:e}");
+}
+
 /// Checks every computation that `model` offers; see the module documentation.
 ///
 /// `rows` is a batch with or without padding, whose first `prompt` columns the cached
@@ -184,6 +208,7 @@ where
             gap > 1e-3,
             "{component}, {layer:?} changed nothing: {gap:e}"
         );
+        assert_stages_agree(&format!("{component}, {layer:?}"), &model, rows);
     };
     for component in &components {
         let mut edits = Hooks::new();

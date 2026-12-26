@@ -22,24 +22,49 @@
 //! Two rows of [`PROMPT`] columns, the first left-padded by [`PADDING`],
 //! generate [`NEW_TOKENS`] tokens greedily; the prompt is read in chunks of
 //! [`CHUNK`]. The token IDs are arbitrary, because the test compares two
-//! evaluation orders of one text rather than judging the text. In the middle
-//! layer every generated token's residual is changed, and in the first layer
-//! no query may attend to one prompt column. The residual stream, the values
-//! (which come from the cache), and the attention pattern of the first,
-//! middle, and last layer are captured, then compared with the captures of
-//! one stateless pass over prompt and continuation with the same actions.
+//! evaluation orders of one text rather than judging the text. The model's
+//! catalog of points tells which layers attend and which have a recurrence, so
+//! hybrids of both take part as well:
+//!
+//! | layers | edit | captures |
+//! |---|---|---|
+//! | all | the middle one changes the residual of every generated token | residual of the first, middle, and last one |
+//! | that attend | in the first one no query attends to the prompt column [`HIDDEN_KEY`] | values, which come from the cache, and pattern of the first, middle, and last one |
+//! | with a recurrence | in the first one the state forgets everything before the prompt column [`FORGETTING`] | decay, and what the heads read from the state, of the first, middle, and last one |
+//!
+//! All captures are then compared with those of one stateless pass over prompt
+//! and continuation with the same actions.
 //!
 //! # Tolerances
 //!
 //! The two orders multiply differently shaped matrices, so they round
-//! differently and the difference grows with depth. [`tolerance`] bounds the
-//! root-mean-square difference relative to the captured tensor's own
-//! root-mean-square value. For the 30 layers of SmolLM-135M on an Apple M3 Max
-//! (December 24, 2026) the largest one is zero on Flex in F32 and F16, `1.9e-6`
-//! on Metal in F32, and `1.7e-3` on Metal in F16; the bounds leave more than
-//! five times that for deeper checkpoints. Each generated token must also be the
-//! stateless argmax, except where the top two logits are closer than four times
-//! the largest measured difference allows to tell.
+//! differently and the difference grows with depth. The gate judges the
+//! root-mean-square difference of each capture relative to the capture's own
+//! root-mean-square value.
+//!
+//! In F32 it may be [`F32_BOUND`]. In coarser arithmetic no fixed number fits
+//! every checkpoint, so the gate asks this one how far rounding carries in it.
+//! It repeats the stateless pass after a nudge: every channel of the embedding
+//! moves by one unit in the last place. A capture may differ by [`NUDGES`] times
+//! what the nudge changes in it, or times the unit where the nudge changes less.
+//!
+//! Largest differences on an Apple M3 Max (December 25, 2026), and the largest
+//! ratio of a difference to the nudge's effect or the unit:
+//!
+//! | checkpoint | F32: Flex, Metal | F16: Flex, Metal | ratio in F16 |
+//! |---|---|---|---|
+//! | SmolLM-135M, 30 layers | 0, `1.9e-6` | 0, `1.7e-3` | 0, `0.49` |
+//! | Qwen3.5-0.8B, 24 layers | `3.1e-6`, `3.6e-6` | `2.3e-2`, `2.4e-3` | `1.08`, `0.81` |
+//!
+//! In BF16 SmolLM-135M differs by zero on Flex; Metal does not store BF16. The
+//! `2.3e-2` is rounding. At that point the cached F16 pass is `2.34e-2` from the
+//! stateless pass in F32, and the stateless F16 pass is as far from it. Flex
+//! rounds the partial sums of F16 products on this processor, 3,584 of them in
+//! one product of the feed-forward network.
+//!
+//! Each generated token must also be the stateless argmax, except where the top
+//! two logits are closer than four times the largest measured difference allows
+//! to tell.
 
 #[path = "support/backend_numerics.rs"]
 mod backend_numerics;
@@ -53,14 +78,14 @@ use backend_numerics::{MatmulPrecision, argmax, host, top_two_margin};
 #[cfg(feature = "flex")]
 use burn::backend::Flex;
 use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
-use half_precision_calibration::{is_half_precision, required_directory, run_dtype};
+use half_precision_calibration::{required_directory, run_dtype};
 use transformers::{
     AutoCausalLm, AutoLoadOptions, CausalGenerationRequest, CausalLmInput, ForwardOptions,
-    GenerationConfig, LogitsSelection, StagedModel, TokenMask,
+    GenerationConfig, HookedCausalLanguageModel, LogitsSelection, StagedModel, TokenMask,
     cache::CacheConfig,
     checkpoint::{DTypePolicy, LoadOptions, TensorDType},
     generation::{CausalGenerationOutput, generate_causal, generate_causal_with_hooks},
-    intervention::{Capture, Hooks, Layer},
+    intervention::{DynamicCapture, Hooks, Layer, PointInfo, Stack},
 };
 
 /// Prompt columns `P`, padding included.
@@ -71,53 +96,97 @@ const PADDING: usize = 17;
 const CHUNK: usize = 24;
 /// Tokens generated per row.
 const NEW_TOKENS: usize = 16;
-/// Prompt column that no query of the first layer may attend to.
+/// Prompt column that no query of the first layer with attention may attend to.
 const HIDDEN_KEY: usize = 30;
+/// Prompt column at which the first recurrence loses its state, inside the second chunk.
+const FORGETTING: usize = 40;
 
-/// Returns the largest admitted relative root-mean-square difference.
-fn tolerance(dtype: TensorDType, precision: MatmulPrecision) -> f64 {
-    if is_half_precision(dtype) || precision == MatmulPrecision::Tf32 {
-        1e-2
-    } else {
-        1e-5
+/// Largest admitted relative root-mean-square difference in F32.
+const F32_BOUND: f64 = 1e-5;
+/// Largest admitted difference in coarser arithmetic, as a multiple of what a nudge does.
+const NUDGES: f64 = 3.0;
+
+/// Returns the spacing of the numbers next to one in the coarsest arithmetic of a run.
+///
+/// `None` is F32 throughout.
+fn coarse_unit(dtype: TensorDType, precision: MatmulPrecision) -> Option<f64> {
+    match dtype {
+        TensorDType::BF16 => Some(2.0_f64.powi(-7)),
+        TensorDType::F16 => Some(2.0_f64.powi(-10)),
+        _ => (precision == MatmulPrecision::Tf32).then(|| 2.0_f64.powi(-10)),
     }
 }
 
-/// The captures of one layer.
-struct Captures {
-    /// Layer index.
-    layer: usize,
-    /// `[batch, token, hidden]` output of the block.
-    residual: Capture<3>,
-    /// `[batch, key-value head, token, head width]` attention values.
-    value: Capture<4>,
-    /// `[batch, head, query, key]` attention probabilities.
-    pattern: Capture<4>,
+/// Raises every second channel of the embedding by the factor `1 + unit` and lowers the others.
+fn nudge<B: Backend>(hooks: &mut Hooks<'_, B>, unit: f64) {
+    hooks.edit(Stack::Decoder.embedding(), move |embedding| {
+        let channels = embedding.dims()[2];
+        let steps = (0..channels).map(|channel| [unit, -unit][channel % 2] as f32);
+        let steps = TensorData::new(steps.collect::<Vec<_>>(), [1, 1, channels]);
+        let steps = Tensor::from_data(steps, (&embedding.device(), embedding.dtype()));
+        embedding.clone() + embedding * steps
+    });
+}
+
+/// Returns the first, middle, and last of `layers`, each of them once.
+fn spread(layers: &[usize]) -> Vec<usize> {
+    let mut chosen = Vec::new();
+    if let (Some(&first), Some(&last)) = (layers.first(), layers.last()) {
+        chosen = vec![first, layers[layers.len() / 2], last];
+        chosen.dedup();
+    }
+    chosen
 }
 
 /// Registers the actions described in the module documentation.
-fn register<B: Backend>(hooks: &mut Hooks<'_, B>, layers: usize) -> Vec<Captures> {
-    let middle = layers / 2;
+///
+/// `catalog` lists the points of a model with `layers` blocks.
+fn register<B: Backend>(
+    hooks: &mut Hooks<'_, B>,
+    catalog: &[PointInfo],
+    layers: usize,
+) -> Vec<DynamicCapture> {
+    let with = |point: fn(Layer) -> PointInfo| {
+        let mut chosen = (0..layers).collect::<Vec<_>>();
+        chosen.retain(|&layer| {
+            let name = point(Layer::decoder(layer)).name;
+            catalog.iter().any(|point| point.name == name)
+        });
+        chosen
+    };
+    let attending = with(|layer| layer.self_attention().pattern().info());
+    let recurrent = with(|layer| layer.recurrence().decay().info());
+
     // Mirroring the channels changes every value and keeps their magnitude.
     hooks.edit(
-        Layer::decoder(middle).residual_post().tokens(PROMPT..),
+        Layer::decoder(layers / 2).residual_post().tokens(PROMPT..),
         |hidden| hidden.clone() * 0.5 + hidden.flip([2]) * 0.5,
     );
-    hooks.edit(
-        Layer::decoder(0)
-            .self_attention()
-            .pattern()
-            .keys(HIDDEN_KEY..HIDDEN_KEY + 1),
-        |links| links.zeros_like(),
-    );
-    [0, middle, layers - 1]
-        .map(|layer| Captures {
-            layer,
-            residual: hooks.capture(Layer::decoder(layer).residual_post()),
-            value: hooks.capture(Layer::decoder(layer).self_attention().value()),
-            pattern: hooks.capture(Layer::decoder(layer).self_attention().pattern()),
-        })
-        .into()
+    if let Some(&layer) = attending.first() {
+        let pattern = Layer::decoder(layer).self_attention().pattern();
+        hooks.edit(pattern.keys(HIDDEN_KEY..HIDDEN_KEY + 1), |links| {
+            links.zeros_like()
+        });
+    }
+    if let Some(&layer) = recurrent.first() {
+        let decay = Layer::decoder(layer).recurrence().decay();
+        hooks.edit(decay.token(FORGETTING), |decay| decay.zeros_like());
+    }
+
+    let mut points = Vec::new();
+    for layer in spread(&(0..layers).collect::<Vec<_>>()) {
+        points.push(Layer::decoder(layer).residual_post().info());
+    }
+    for layer in spread(&attending) {
+        let attention = Layer::decoder(layer).self_attention();
+        points.extend([attention.value().info(), attention.pattern().info()]);
+    }
+    for layer in spread(&recurrent) {
+        let recurrence = Layer::decoder(layer).recurrence();
+        points.extend([recurrence.decay().info(), recurrence.head_output().info()]);
+    }
+    let captures = points.into_iter();
+    captures.map(|point| hooks.capture_dynamic(point)).collect()
 }
 
 /// Root-mean-square of `actual - reference` relative to that of `reference`.
@@ -142,7 +211,6 @@ fn timed<T>(work: impl FnOnce() -> T) -> (T, Duration) {
 fn check<B: Backend>(device: &B::Device) {
     let dtype = run_dtype("TRANSFORMERS_CACHED_HOOKS_DTYPE");
     let precision = MatmulPrecision::probe::<B>(device);
-    let bound = tolerance(dtype, precision);
     let options = AutoLoadOptions {
         checkpoint: LoadOptions {
             dtype_policy: DTypePolicy::Cast(dtype),
@@ -181,8 +249,9 @@ fn check<B: Backend>(device: &B::Device) {
     };
 
     // The first run of either kind also compiles kernels; time the second.
+    let catalog = model.cached_activation_points().unwrap();
     let mut hooks = Hooks::new();
-    let captures = register(&mut hooks, layers);
+    let captures = register(&mut hooks, &catalog, layers);
     let plain = generate_causal(&model, request.clone()).unwrap();
     generate_causal_with_hooks(&model, request.clone(), &mut hooks).unwrap();
     let (again, plain_time) = timed(|| generate_causal(&model, request.clone()).unwrap());
@@ -216,18 +285,40 @@ fn check<B: Backend>(device: &B::Device) {
         .unwrap();
     let (logits, stateless_time) = timed(|| {
         let logits = model
-            .forward_with_hooks(text, &all, &mut hooks)
+            .forward_with_hooks(text.clone(), &all, &mut hooks)
             .unwrap()
             .logits;
         host(logits)
     });
     let stateless = read(&hooks, &captures);
 
+    let limits = match coarse_unit(dtype, precision) {
+        None => vec![F32_BOUND; stateless.len()],
+        Some(unit) => {
+            let mut hooks = Hooks::new();
+            nudge(&mut hooks, unit);
+            let captures = register(&mut hooks, &catalog, layers);
+            model.forward_with_hooks(text, &all, &mut hooks).unwrap();
+            let nudged = read(&hooks, &captures).into_iter().zip(&stateless);
+            nudged
+                .map(|((_, moved), (_, reference))| {
+                    NUDGES * relative_difference(&moved, reference).max(unit)
+                })
+                .collect()
+        }
+    };
+
     let mut largest = 0.0_f64;
-    for ((name, actual), (_, reference)) in cached.iter().zip(&stateless) {
+    let mut beyond = Vec::new();
+    for (((name, actual), (_, reference)), limit) in cached.iter().zip(&stateless).zip(limits) {
         let difference = relative_difference(actual, reference);
-        eprintln!("{name}: relative RMS difference {difference:.2e}");
+        eprintln!("{name}: relative RMS difference {difference:.2e} (limit {limit:.2e})");
         largest = largest.max(difference);
+        // NaN is not within a limit.
+        let within = difference <= limit;
+        if !within {
+            beyond.push(name);
+        }
     }
     // A generated token must be the stateless argmax wherever that is not a near tie.
     let mut decided = 0;
@@ -243,7 +334,7 @@ fn check<B: Backend>(device: &B::Device) {
         }
     }
     eprintln!(
-        "{} {dtype:?}, F32 products {precision:?}: largest difference {largest:.2e} (bound {bound:.0e}); {decided} of {} tokens decided and equal",
+        "{} {dtype:?}, F32 products {precision:?}: largest difference {largest:.2e}; {decided} of {} tokens decided and equal",
         model.config().model_type(),
         2 * NEW_TOKENS,
     );
@@ -253,7 +344,7 @@ fn check<B: Backend>(device: &B::Device) {
         hooked_time.as_secs_f64() * 1e3 / NEW_TOKENS as f64,
         stateless_time.as_secs_f64() * 1e3,
     );
-    assert!(largest <= bound, "{largest:e} exceeds {bound:e}");
+    assert!(beyond.is_empty(), "beyond their limits: {beyond:?}");
     assert!(decided >= NEW_TOKENS, "only {decided} tokens were decided");
 }
 
@@ -271,28 +362,13 @@ fn texts(output: &CausalGenerationOutput) -> Vec<Vec<u32>> {
     rows.collect()
 }
 
-/// Reads every capture to the host under a readable name.
-fn read<B: Backend>(hooks: &Hooks<'_, B>, captures: &[Captures]) -> Vec<(String, Vec<f32>)> {
-    captures
-        .iter()
-        .flat_map(|layer| {
-            let index = layer.layer;
-            [
-                (
-                    format!("layer {index} residual"),
-                    host(hooks.get(&layer.residual).unwrap()),
-                ),
-                (
-                    format!("layer {index} value"),
-                    host(hooks.get(&layer.value).unwrap()),
-                ),
-                (
-                    format!("layer {index} pattern"),
-                    host(hooks.get(&layer.pattern).unwrap()),
-                ),
-            ]
-        })
-        .collect()
+/// Reads every capture to the host under the name of its point.
+fn read<B: Backend>(hooks: &Hooks<'_, B>, captures: &[DynamicCapture]) -> Vec<(String, Vec<f32>)> {
+    let captures = captures.iter().map(|capture| {
+        let activation = hooks.get_dynamic(capture).unwrap();
+        (capture.point().name.clone(), host(activation.values))
+    });
+    captures.collect()
 }
 
 /// Flex: a hooked generation equals one stateless pass.

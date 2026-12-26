@@ -341,7 +341,8 @@ where
     ///
     /// A replaced attention has no pattern that the library knows. Its place in the
     /// list would be empty, and the patterns behind it would move to other blocks, so
-    /// the model then returns none, however deep the replacing layer is nested.
+    /// the model then returns none, however deep the replacing layer is nested. A layer
+    /// in the place of a recurrence or of a feed-forward network takes no pattern away.
     ///
     /// # Errors
     ///
@@ -350,7 +351,7 @@ where
     fn attention_patterns(&self) -> Result<Vec<Point<4>>> {
         for added in self.all_layers() {
             if let Place::Replacing(component) = &added.place
-                && component.contains(&component.layer().self_attention().pattern().info())
+                && added.hides_pattern
             {
                 return Err(Error::BackendCapability(format!(
                     "ForwardOptions::attentions needs the attention of every block, but {} replaces {component}; capture the attention.pattern points that activation_points() lists instead",
@@ -358,11 +359,7 @@ where
                 )));
             }
         }
-        let patterns = self.model.activation_points()?;
-        let patterns = patterns.into_iter().filter(|point| {
-            point.name.ends_with(".attention.pattern") && !point.name.contains(".added.")
-        });
-        let patterns = patterns
+        let patterns = block_patterns(self.model.activation_points()?)
             .map(Point::try_from)
             .collect::<Result<Vec<Point<4>>>>()?;
         if patterns.is_empty() {
@@ -373,6 +370,13 @@ where
         }
         Ok(patterns)
     }
+}
+
+/// Keeps the self-attention patterns of a model's own blocks, without those of added layers.
+pub(super) fn block_patterns(catalog: Vec<PointInfo>) -> impl Iterator<Item = PointInfo> {
+    catalog.into_iter().filter(|point| {
+        point.name.ends_with(".attention.pattern") && !point.name.contains(".added.")
+    })
 }
 
 /// Whether no row of a decode call holds a token, so that no layer runs.

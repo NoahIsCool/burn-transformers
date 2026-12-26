@@ -249,10 +249,13 @@ pub struct Qwen3_5TextModel<B: Backend> {
     /// Validated family configuration excluded from parameter records.
     #[module(skip)]
     pub config: Qwen3_5TextConfig,
-    /// Validated partial rotary configuration.
+    /// Validated partial rotary configuration, which cached passes use for every block.
     #[module(skip)]
     pub rope: RopeConfig,
     /// Rotary configuration for each block, allowing edited attention head widths.
+    ///
+    /// Stateless passes use it. Cached passes refuse a model in which that of a full-attention
+    /// block differs from [`Self::rope`].
     #[module(skip)]
     pub layer_rope: Vec<RopeConfig>,
     /// Whether this backbone was built for the homogeneous family cache layout.

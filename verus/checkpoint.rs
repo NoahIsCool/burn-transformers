@@ -54,7 +54,8 @@
 //! - `TensorDType::bits` returns exactly the SafeTensors width of each dtype
 //!   (only F4 and the F6 formats are narrower than a byte; every other width
 //!   is a whole number of bytes); `is_float` and `is_castable_float` hold for
-//!   exactly the floating-point and the F16/BF16/F32/F64 formats; and
+//!   exactly the floating-point and the F16/BF16/F32/F64 formats;
+//!   `holds_fp8_scales` holds exactly for F32, BF16, F16, and F8_E8M0; and
 //!   `converts_in_place_to` holds exactly for identity and the BF16 <-> F16
 //!   casts, so an in-place conversion never changes the scalar width;
 //! - a dtype of at least one byte never leaves a partial last byte
@@ -100,6 +101,10 @@
 //! - `src/checkpoint/budget/offer.rs`: `offered_sources` is the number of tensors plus
 //!   aliases, limited to `usize::MAX`, and the limit never changes whether a requirement
 //!   is met (`lemma_the_limit_never_changes_a_verdict`);
+//! - `src/checkpoint/accounting/index_total.rs`: `total_describes` accepts the total that an
+//!   index declares exactly when it is the stored bytes or, given the number of elements of a
+//!   checkpoint with FP8 matrices, two bytes for each, compared as integers
+//!   (`lemma_only_fp8_relaxes_the_total`);
 //! - `src/checkpoint/hazard/range.rs`: `range_exceeds` holds exactly when both dtypes are
 //!   castable and the first one's largest finite value is strictly larger, which the proof
 //!   compares as exact integers `(2^(m+1) - 1) * 2^(bias - m)` (`lemma_ranges_are_ordered`);
@@ -127,6 +132,11 @@
 //!   declared first; `resolve` turns exactly a declared alias into a resolved
 //!   one; and `is_produced` holds exactly for primaries and resolved aliases,
 //!   the complement being the targets reported missing;
+//! - `src/checkpoint/mapping/buffers.rs`: `staged_bytes` is exactly the most that an
+//!   operation holds while it reads a source or transforms its payload, for each time at
+//!   which the output is allocated, and `decoding_bytes` the exact sum of the four buffers
+//!   that decoding an FP8 matrix needs, or they report the overflow; a source that is not
+//!   decoded counts once (`lemma_plain_sources_count_once`);
 //! - `src/checkpoint/runtime/schedule.rs`: `execution_group_indices` returns
 //!   exactly the group of each leader (a classless target, or the first
 //!   target of its shared-source class) in index order, and those groups
@@ -154,8 +164,8 @@
 //!   with the scalar widths of the two dtypes; `accepts_cast`, the rule of plan validation,
 //!   accepts nothing else but equal sub-byte dtypes, which Burn cannot store
 //!   (`lemma_validated_pairs_are_convertible`); an in-place conversion keeps the scalar
-//!   width (`lemma_in_place_keeps_the_width`); and `decodes_mxfp4` accepts exactly the
-//!   dtypes of an MXFP4 pair and a castable target;
+//!   width (`lemma_in_place_keeps_the_width`); and `decodes_mxfp4` and `decodes_fp8` accept
+//!   exactly the dtypes of an MXFP4 or FP8 pair and a castable target;
 //! - `src/checkpoint/runtime/transform/checks.rs`: `is_transposed` holds exactly for
 //!   exchanged matrix dimensions; `check_concatenation` accepts exactly the sources that
 //!   share a dtype and all dimensions but the axis and whose axis lengths sum to the
@@ -165,6 +175,34 @@
 //!   the exact size of an alias and its owner within the memory bound; the read counters
 //!   and staging peaks (`counters_after_read`, `peak_after_staging`) are exact or name the
 //!   first overflow; and `first_invalid_bool` finds the first byte that is no `bool`.
+//!
+//! # FP8 matrices (`src/checkpoint/fp8.rs`)
+//!
+//! - `fp8_geometry` accepts exactly the matrices of codes, the grids of scales, and the block
+//!   sizes that belong together, and names the first broken rule otherwise. Limiting a block
+//!   to the matrix changes nothing (`lemma_larger_blocks_change_nothing`), and every weight
+//!   has a scale inside the grid (`lemma_scale_index_in_grid`);
+//! - `product_bits` returns, for every code that is a number and every finite nonnegative F32
+//!   scale, the F32 pattern nearest to the exact product, an exact tie to the even pattern,
+//!   with the code's sign and with overflow to infinity. The exact product and the nearest
+//!   pattern are those of `src/checkpoint/runtime/rounding.rs`, whose theory also covers
+//!   binary32 for this;
+//! - `scale_fault` accepts exactly the scales without a minus sign with which every code has
+//!   a finite product: `lemma_usable_scales_keep_every_product_finite` proves that the limit
+//!   is safe and `lemma_larger_scales_overflow` that no larger scale is. `first_scale_fault`
+//!   and `first_nan` find the first unusable scale and the first NaN code, and `e8m0_scale`
+//!   is the exact power of two of its code;
+//! - `decode_rows`, the loop of one thread, stores for every row and column an answer of the
+//!   dtype encoder to the product of that weight's own code and its own block's scale
+//!   (`decode_band`), from a table of all 256 products (`fill_table`, `look_up`) or, for a
+//!   part of a block with fewer weights, one product at a time (`compute_each`). With a NaN
+//!   code among its rows it returns the position of the first one instead;
+//! - `decode_partition` cuts the rows into chunks that are not empty and of which every
+//!   thread finds one. Each chunk satisfies what `decode_rows` requires
+//!   (`lemma_chunk_has_whole_rows`), and chunks that are decoded this way form the whole
+//!   matrix, every weight written once (`lemma_decoded_chunks_form_the_matrix`);
+//!   `payload_matches` accepts exactly the lengths of the geometry, and `matrix_position`
+//!   gives the row and column that an error names.
 //!
 //! # Quantized storage
 //!
@@ -257,9 +295,10 @@
 //! See `verus/README.md` for the method, toolchain, and command. Tensor copies
 //! driven by these plans, file I/O, error mapping, the string-keyed planner
 //! bookkeeping around the ledger (name lookups and the consumed-source set), and the
-//! link between the rounding encoder's integer model and the host's `f64` values
-//! (checked exhaustively at every 16-bit midpoint and against independent oracles)
-//! remain covered by tests rather than proofs.
+//! link between the integer model of floating-point values and the host's `f32` and `f64`
+//! values (checked exhaustively at every 16-bit midpoint, for every FP8 code, and against
+//! independent oracles) remain covered by tests rather than proofs, as do the scoped threads
+//! that decode the chunks of an FP8 matrix.
 
 // Loop invariants are attributes on `while` expressions, which rustc accepts
 // only with this feature; it applies solely under Verus.
@@ -284,6 +323,9 @@ pub mod sightings;
 #[path = "../src/checkpoint/budget/offer.rs"]
 pub mod offer;
 
+#[path = "../src/checkpoint/accounting/index_total.rs"]
+pub mod index_total;
+
 #[path = "../src/checkpoint/hazard/range.rs"]
 pub mod range;
 
@@ -296,6 +338,9 @@ pub mod schedule;
 #[path = "../src/checkpoint/runtime/rounding.rs"]
 pub mod rounding;
 
+#[path = "../src/checkpoint/fp8.rs"]
+pub mod fp8;
+
 #[path = "../src/checkpoint/runtime/convert/pairs.rs"]
 pub mod pairs;
 
@@ -307,6 +352,9 @@ pub mod aliases;
 
 #[path = "../src/checkpoint/mapping/ledger.rs"]
 pub mod ledger;
+
+#[path = "../src/checkpoint/mapping/buffers.rs"]
+pub mod buffers;
 
 #[path = "../src/checkpoint/quantization/packing.rs"]
 pub mod packing;
@@ -347,6 +395,10 @@ pub mod checkpoint {
     /// Names of `src/checkpoint/dtype.rs`.
     pub mod dtype {
         pub use crate::dtype_scalar::*;
+    }
+    /// Names of `src/checkpoint/runtime.rs`.
+    pub mod runtime {
+        pub use crate::rounding;
     }
     /// Names of `src/checkpoint/quantization.rs`.
     pub mod quantization {

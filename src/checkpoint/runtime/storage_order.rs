@@ -73,7 +73,7 @@ use burn::{
     tensor::{Tensor, TensorData, backend::Backend},
 };
 
-use super::convert::transpose_tiles;
+use super::{convert::transpose_tiles, tensor_data};
 
 /// Shape of the transposition probe; distinct axes make a transpose visible.
 const PROBE_SHAPE: [usize; 2] = [2, 3];
@@ -136,11 +136,7 @@ fn host_transposed_matrix<B: Backend, const D: usize>(
         return None;
     }
     let bytes = transpose_bytes(data.as_bytes(), rows, columns, data.dtype.size())?;
-    Some(TensorData::from_bytes_vec(
-        bytes,
-        [columns, rows],
-        data.dtype,
-    ))
+    Some(tensor_data(bytes, [columns, rows], data.dtype))
 }
 
 /// Whether `B` multiplies by contiguous matrices markedly faster than by transposed views.

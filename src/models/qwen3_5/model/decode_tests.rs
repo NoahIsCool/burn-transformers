@@ -15,6 +15,7 @@ use crate::{
     cache::TensorCacheError,
     models::config::{RopeParameters, RopeType},
     models::qwen3_5::{Qwen3_5LayerType, Qwen3_5TextConfig},
+    position::{RopeConfig, RopeScaling},
 };
 
 /// CPU Flex backend with F32 activations and portable I32 indices.
@@ -364,6 +365,57 @@ fn context_dependent_rope_extension_is_rejected_before_cache_mutation() {
         "{error}"
     );
     assert_eq!(batched.lengths(), &[0, 0]);
+}
+
+/// A cached pass has one rotary table, so it refuses a block that a stateless pass gives another.
+#[test]
+fn caches_refuse_blocks_with_rotary_configurations_of_their_own() {
+    let device = Default::default();
+    let mut model = tiny_model(&device);
+    let cache = CacheConfig::new(1, 4).unwrap();
+    let input = || CausalLmInput::new(Tensor::from_ints([[1, 2, 3]], &device));
+    let options = diagnostic_options();
+    let logits = |model: &Qwen3_5ForCausalLm<TestBackend>| {
+        let output = model.forward(input(), &options).unwrap();
+        output.logits.into_data().to_vec::<f32>().unwrap()
+    };
+    let before = logits(&model);
+    let other = RopeConfig::from_partial_factor(4, 1.0, 10.0, RopeScaling::None).unwrap();
+
+    // No recurrence reads its entry.
+    model.model.layer_rope[0] = other;
+    assert_eq!(logits(&model), before);
+    let mut state = model.new_decode_state(cache, 1, &device).unwrap();
+    let cached = model.prefill(input(), &mut state, &options).unwrap();
+    assert_close(
+        cached.logits,
+        Tensor::from_data(TensorData::new(before.clone(), [1, 3, 32]), &device),
+    );
+    state.reset().unwrap();
+
+    // Attention does, in a stateless pass.
+    model.model.layer_rope[3] = other;
+    assert_ne!(logits(&model), before);
+    for error in [
+        model.prefill(input(), &mut state, &options).unwrap_err(),
+        model.new_decode_state(cache, 1, &device).unwrap_err(),
+    ] {
+        assert!(matches!(error, Error::BackendCapability(_)), "{error}");
+        assert!(error.to_string().contains("`layer_rope`"), "{error}");
+    }
+    assert_eq!(state.lengths(), [0]);
+    let entry = model.model.layer_rope.pop().unwrap();
+    assert!(model.new_decode_state(cache, 1, &device).is_err());
+
+    // The same table for all blocks is no obstacle.
+    model.model.layer_rope.push(entry);
+    model.model.rope = other;
+    let mut state = model.new_decode_state(cache, 1, &device).unwrap();
+    let cached = model.prefill(input(), &mut state, &options).unwrap();
+    assert_close(
+        cached.logits,
+        model.forward(input(), &options).unwrap().logits,
+    );
 }
 
 /// Dynamic NTK scales against `max_position_embeddings`, which bounds the cache.

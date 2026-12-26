@@ -1354,7 +1354,6 @@ impl<B: Backend> Mixers<B> for CachedMixers<'_, B> {
             attention,
             input,
             cache_layer,
-            None,
             self.layout,
             self.tensors,
             &mut self.writes,
@@ -1387,6 +1386,13 @@ fn unchanged_snapshots<B: Backend>(
 /// never evicts, so a proposal can sit in its final slot and every layer reads
 /// history plus proposals through one view. Only the DeltaNet group allocates
 /// separate per-token snapshot buffers.
+///
+/// # Errors
+///
+/// Returns [`Error::BackendCapability`] for a model whose blocks do not share the family's
+/// geometry. That includes a full-attention block with a rotary configuration of its own in
+/// [`Qwen3_5TextModel::layer_rope`]: a cached pass rotates the queries and keys of all blocks
+/// with one table, that of [`Qwen3_5TextModel::rope`].
 fn cache_layout<B: Backend>(
     model: &Qwen3_5ForCausalLm<B>,
     staging_capacity: usize,
@@ -1394,6 +1400,16 @@ fn cache_layout<B: Backend>(
     if !model.model.supports_family_cache {
         return Err(Error::BackendCapability(
             "editable Qwen recipe backbones use stateless execution; cached family decoding requires Qwen3_5ForCausalLm::init with an unchanged family configuration".into(),
+        ));
+    }
+    let backbone = &model.model;
+    let ropes = (0..backbone.layers.len()).map(|index| backbone.layer_rope.get(index));
+    let shares_rope = backbone.layers.iter().zip(ropes).all(|(block, rope)| {
+        block.layer_type != Qwen3_5LayerType::FullAttention || rope == Some(&backbone.rope)
+    });
+    if !shares_rope {
+        return Err(Error::BackendCapability(
+            "cached Qwen passes rotate every block with `rope`, but `layer_rope` has something else for one of them; use stateless passes".into(),
         ));
     }
     let layer_types: Vec<Qwen3_5LayerType> = model

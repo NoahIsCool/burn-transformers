@@ -1114,6 +1114,153 @@ fn exact_same_shard_index_alias_resolves_without_inventing_a_tensor() {
 }
 
 #[test]
+/// An index of FP8 matrices declares its stored bytes or two bytes per element, and no other
+/// total passes discovery or planning.
+fn fp8_indexes_may_declare_two_bytes_for_each_element() {
+    // 6 codes, 1 scale of 4 bytes, and 5 elements of 2 bytes: 20 bytes, 12 elements.
+    let write = |codes: TensorDType| {
+        let temp = TempDir::new().unwrap();
+        write_shard(
+            temp.path(),
+            "a.safetensors",
+            &[FixtureTensor::new("m.weight", codes, [2, 3])],
+        );
+        write_shard(
+            temp.path(),
+            "b.safetensors",
+            &[
+                FixtureTensor::new("m.weight_scale_inv", TensorDType::F32, [1, 1]),
+                FixtureTensor::new("norm.weight", TensorDType::BF16, [5]),
+            ],
+        );
+        temp
+    };
+    let discover = |root: &TempDir, total| {
+        write_index(
+            root.path(),
+            &[
+                ("m.weight", "a.safetensors"),
+                ("m.weight_scale_inv", "b.safetensors"),
+                ("norm.weight", "b.safetensors"),
+            ],
+            total,
+        );
+        discover_checkpoint(root.path(), &LoadOptions::default())
+    };
+    let expected = [ExpectedTensor::new("norm.weight", [5])];
+    let plan = |manifest: &CheckpointManifest| {
+        build_load_plan(
+            manifest,
+            &expected,
+            &MappingPlan::identity(&expected),
+            &LoadOptions {
+                allow_unexpected: vec![KeyMatcher::prefix("m.weight")],
+                ..LoadOptions::default()
+            },
+        )
+    };
+
+    let fp8 = write(TensorDType::F8_E4M3);
+    for total in [None, Some(20), Some(24)] {
+        let manifest = discover(&fp8, total).unwrap();
+        // The manifest keeps the stored bytes, whatever the index declares.
+        assert_eq!(
+            (manifest.indexed_tensor_bytes, manifest.tensor_bytes),
+            (20, 20)
+        );
+        plan(&manifest).unwrap();
+    }
+    for declared in [0, 12, 19, 21, 23, 25, 48] {
+        let error = discover(&fp8, Some(declared)).unwrap_err();
+        assert!(
+            matches!(error, CheckpointError::TotalSizeMismatch { declared: found, observed: 20 }
+                if found == declared),
+            "{declared}: {error}"
+        );
+        // A manifest whose total was changed after discovery fails in the same way.
+        let mut manifest = discover(&fp8, Some(24)).unwrap();
+        let ArtifactSource::Index {
+            declared_total_size,
+            ..
+        } = &mut manifest.source
+        else {
+            unreachable!("the checkpoint has an index");
+        };
+        *declared_total_size = Some(declared);
+        assert!(matches!(
+            plan(&manifest),
+            Err(CheckpointError::TotalSizeMismatch { declared: found, observed: 20 })
+                if found == declared
+        ));
+    }
+
+    // Other checkpoints declare their stored bytes, also those with other 8-bit formats.
+    for codes in [TensorDType::U8, TensorDType::F8_E5M2, TensorDType::F8_E8M0] {
+        let other = write(codes);
+        discover(&other, Some(20)).unwrap();
+        assert!(matches!(
+            discover(&other, Some(24)),
+            Err(CheckpointError::TotalSizeMismatch {
+                declared: 24,
+                observed: 20
+            })
+        ));
+    }
+}
+
+#[test]
+/// Aliases count in the total of two bytes per element exactly as they count in the bytes.
+fn fp8_totals_count_aliases_by_the_chosen_convention() {
+    let temp = TempDir::new().unwrap();
+    write_shard(
+        temp.path(),
+        "part.safetensors",
+        &[
+            FixtureTensor::new("shared.weight", TensorDType::F8_E4M3, [2, 3]),
+            FixtureTensor::new("shared.weight_scale_inv", TensorDType::F32, [1, 1]),
+        ],
+    );
+    let discover = |accounting, total| {
+        write_index(
+            temp.path(),
+            &[
+                ("shared.weight", "part.safetensors"),
+                ("shared.weight_scale_inv", "part.safetensors"),
+                ("alias.weight", "part.safetensors"),
+            ],
+            Some(total),
+        );
+        discover_checkpoint(
+            temp.path(),
+            &LoadOptions {
+                index_aliases: vec![IndexTensorAlias::new("alias.weight", "shared.weight")],
+                index_alias_size_accounting: accounting,
+                ..LoadOptions::default()
+            },
+        )
+        .map(|manifest| manifest.indexed_tensor_bytes)
+    };
+    // The matrix has 6 elements, its scale 1; the alias repeats the 6 codes.
+    for (accounting, stored, elements) in [
+        (IndexAliasSizeAccounting::Logical, 16, 13),
+        (IndexAliasSizeAccounting::Physical, 10, 7),
+    ] {
+        for total in 0..=30 {
+            let discovered = discover(accounting, total);
+            if total == stored || total == 2 * elements {
+                assert_eq!(discovered.unwrap(), stored);
+            } else {
+                assert!(matches!(
+                    discovered,
+                    Err(CheckpointError::TotalSizeMismatch { declared, observed })
+                        if (declared, observed) == (total, stored)
+                ));
+            }
+        }
+    }
+}
+
+#[test]
 /// Index-alias options round-trip and preserve compatibility defaults when omitted.
 fn index_alias_options_round_trip_and_default_when_absent() {
     let options = LoadOptions {
@@ -3297,76 +3444,6 @@ fn planner_rejects_float_casts_outside_the_runtime_formats() {
     // Without a conversion the plan keeps the stored format.
     let plan = build_load_plan(&manifest, &generic, &identity, &LoadOptions::default()).unwrap();
     assert!(plan.report.dtype_converted.is_empty());
-}
-
-/// Weights in DeepSeek's FP8 are refused for that reason, wherever it is noticed.
-///
-/// Regression: the published folders of V3 and R1 failed at the index total,
-/// which counts two bytes for each element, and with a corrected total as tens
-/// of thousands of unexpected tensors.
-#[test]
-fn fp8_weights_are_refused_with_the_reason() {
-    /// The only shard.
-    const SHARD: &str = "part.safetensors";
-    let stored = [
-        FixtureTensor::new("a.weight", TensorDType::BF16, [4]),
-        FixtureTensor::new("b.weight", TensorDType::F8_E4M3, [4]),
-        FixtureTensor::new("b.weight_scale_inv", TensorDType::F32, [1]),
-        FixtureTensor::new("c.weight", TensorDType::F8_E4M3, [4]),
-    ];
-    let folder = TempDir::new().unwrap();
-    write_shard(folder.path(), SHARD, &stored);
-    let index = stored.each_ref().map(|tensor| (tensor.name, SHARD));
-    let discover = |total: u64| {
-        write_index(folder.path(), &index, Some(total));
-        discover_checkpoint(folder.path(), &LoadOptions::default())
-    };
-    let refuses = |error: CheckpointError| {
-        assert!(
-            matches!(&error, CheckpointError::Fp8Weights { tensor } if tensor == "b.weight"),
-            "{error}"
-        );
-        let message = error.to_string();
-        assert!(message.contains("in FP8, which this version does not read: `b.weight`"));
-    };
-    let two_bytes_each = 2 * (4 + 4 + 1 + 4);
-    refuses(discover(two_bytes_each).unwrap_err());
-
-    // A plan refuses the first of these tensors that it reads, whatever type is asked for.
-    let mut manifest = discover(stored.iter().map(FixtureTensor::bytes).sum()).unwrap();
-    let expected = stored
-        .each_ref()
-        .map(|tensor| ExpectedTensor::new(tensor.name, tensor.shape.clone()));
-    let mappings = MappingPlan::identity(&expected);
-    for dtype_policy in [
-        DTypePolicy::Auto,
-        DTypePolicy::Preserve,
-        DTypePolicy::Cast(TensorDType::BF16),
-    ] {
-        let options = LoadOptions {
-            dtype_policy,
-            ..LoadOptions::default()
-        };
-        refuses(build_load_plan(&manifest, &expected, &mappings, &options).unwrap_err());
-    }
-    // It does not refuse a file for tensors that no parameter reads.
-    let read = &expected[..1];
-    let options = LoadOptions {
-        allow_unexpected: vec![KeyMatcher::prefix("b."), KeyMatcher::prefix("c.")],
-        ..LoadOptions::default()
-    };
-    build_load_plan(&manifest, read, &MappingPlan::identity(read), &options).unwrap();
-
-    // Planning checks the total of a manifest again.
-    let ArtifactSource::Index {
-        declared_total_size,
-        ..
-    } = &mut manifest.source
-    else {
-        panic!("not an index");
-    };
-    *declared_total_size = Some(two_bytes_each);
-    refuses(build_load_plan(&manifest, read, &MappingPlan::identity(read), &options).unwrap_err());
 }
 
 /// A nested index resolves co-located shards and records root-relative shard paths.
