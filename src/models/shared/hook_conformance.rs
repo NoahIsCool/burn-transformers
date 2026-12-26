@@ -15,6 +15,7 @@
 //! | captures in a column without a token, beside a capture of each kind | the shape and dtype of the stateless pass, and zeros |
 //! | an edit at each kind of point, limited to some tokens | the same edit in the stateless pass |
 //! | attention knockout by key and head, and replayed activations | the same actions in the stateless pass |
+//! | edits of every state and of every branch's input and output | what follows from the edited values |
 //! | a failing edit at every point | a cache that never saw the failed call |
 //!
 //! Further functions check the same contract for
@@ -157,6 +158,15 @@ impl HookCase {
     pub(crate) fn with_computed_matrices(mut self) -> Self {
         self.computes_matrices = true;
         self
+    }
+
+    /// Returns other tokens in the same cells and passes.
+    fn other_text(&self) -> Self {
+        let mut other = self.clone();
+        for token in other.rows.iter_mut().flatten().flatten() {
+            *token = (*token + 1) % 7 + 1;
+        }
+        other
     }
 
     /// Returns the number of columns.
@@ -650,6 +660,7 @@ pub(crate) fn assert_cached_hooks_conform<M: HookedCausalLanguageModel<TestBacke
     assert_captures_conform(model, case, &catalog);
     assert_columns_without_a_token_conform(model, case, &catalog);
     assert_edits_conform(model, case, &catalog);
+    assert_edits_reach_every_reader(model, case, &catalog);
     assert_failures_leave_the_cache(model, case, &catalog);
     let untracked = catalog.into_iter().filter(|point| !follows_tokens(point));
     untracked.map(|point| point.name).collect()
@@ -832,19 +843,119 @@ fn assert_edits_conform<M: HookedCausalLanguageModel<TestBackend>>(
         assert_effect("knockout", &edited);
     }
     // Replay the activations of another text into every column.
-    let mut donor = case.clone();
-    for token in donor.rows.iter_mut().flatten().flatten() {
-        *token = (*token + 1) % 7 + 1;
-    }
     let residual = Layer::decoder(0).residual_post();
     let mut hooks = Hooks::new();
     let saved = hooks.capture(&residual);
-    let _output = stateless(model, &donor, &mut hooks).unwrap();
+    let _output = stateless(model, &case.other_text(), &mut hooks).unwrap();
     let saved = hooks.get(&saved).unwrap();
     let edited = assert_actions_agree("replayed residual", model, case, |hooks| {
         hooks.replace(&residual, saved.clone());
     });
     assert_effect("replayed residual", &edited);
+}
+
+/// Every computation, and the caller, reads what an edit left, and not what was there before.
+///
+/// Comparing both kinds of pass cannot show an edit that both of them lose, or that reaches
+/// only one of two readers: a state goes into a branch and into the next state. So one
+/// stateless pass puts in the activations of two texts in turns. A branch depends on its input
+/// alone, and everything after a state depends on that state alone. This tells what each
+/// activation must be before its own change:
+///
+/// | Activation | Before its change | Change |
+/// |---|---|---|
+/// | state of the residual stream | the state before it plus the branches in between, all as changed | that of the other text |
+/// | input of a branch | that of the text whose state was put in last | that of the other text |
+/// | output of a branch | that of the text whose input was put in | an edit |
+///
+/// The final states follow from the state before them as an input does. The hidden states that
+/// the pass returns are those that were put in, and its logits belong to the last of them.
+fn assert_edits_reach_every_reader<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    case: &HookCase,
+    catalog: &[PointInfo],
+) {
+    // Layers that a consumer added change the stream between two of these points.
+    if !model.added_layers().is_empty() {
+        return;
+    }
+    let is_watched = |point: &&PointInfo| {
+        let parts = point.name.split('.').collect::<Vec<_>>();
+        matches!(
+            parts[..],
+            ["decoder", "embedding" | "final_norm"]
+                | ["decoder", "layers", _, "residual", _]
+                | ["decoder", "layers", _, _, "input" | "output"]
+        )
+    };
+    let watched = catalog.iter().filter(is_watched).cloned();
+    let points = watched.map(|point| Point::<3>::try_from(point).unwrap());
+    let points = points.collect::<Vec<_>>();
+    // All activations and the logits of this text and of another one.
+    let texts = [case.clone(), case.other_text()].map(|text| {
+        let mut hooks = Hooks::new();
+        let captures = points.iter().map(|point| hooks.capture(point));
+        let captures = captures.collect::<Vec<_>>();
+        let output = stateless(model, &text, &mut hooks).unwrap();
+        let shown = captures.iter().map(|capture| hooks.get(capture).unwrap());
+        (shown.collect::<Vec<_>>(), output.logits)
+    });
+    let edit = |output: Tensor<TestBackend, 3>| output * -0.5 + 0.25;
+
+    let mut hooks = Hooks::new();
+    // The text whose state was put in last, that state plus the branches after it, and the
+    // states that the pass has to return.
+    let (mut text, mut state, mut returned) = (0, texts[0].0[0].clone(), Vec::new());
+    let mut expected = Vec::new();
+    for (index, point) in points.iter().enumerate() {
+        let shown = hooks.capture(point);
+        let of = |text: usize| texts[text].0[index].clone();
+        let name = &point.info().name;
+        let before = if name.ends_with(".input") {
+            hooks.replace(point, of(1 - text));
+            of(text)
+        } else if name.ends_with(".output") {
+            hooks.edit(point, edit);
+            state = state + edit(of(1 - text));
+            of(1 - text)
+        } else {
+            let is_sum = name.contains(".residual.");
+            let before = if is_sum { state } else { of(text) };
+            text = 1 - text;
+            state = of(text);
+            hooks.replace(point, state.clone());
+            if !is_sum || name.ends_with(".post") {
+                returned.push(state.clone());
+            }
+            before
+        };
+        expected.push((name.clone(), shown, before));
+    }
+    let output = stateless(model, case, &mut hooks).unwrap();
+
+    let valid = case.valid(0..case.columns()).concat();
+    let agree = |context: &str, actual: Tensor<TestBackend, 3>, expected| {
+        let [_, _, channels] = actual.dims();
+        let (actual, expected) = (host::<3>(actual), host::<3>(expected));
+        let is_token = |index| valid[index / channels];
+        assert_agrees(context, &actual, &expected, case.tolerance, is_token);
+    };
+    for (name, shown, before) in expected {
+        let context = format!("{name} after other edits");
+        agree(&context, hooks.get(&shown).unwrap(), before);
+    }
+    assert_eq!(output.hidden_states.len(), returned.len());
+    let states = output.hidden_states.into_iter().zip(returned);
+    for (index, (actual, expected)) in states.enumerate() {
+        agree(&format!("returned state {index}"), actual, expected);
+    }
+    let last = output.final_hidden_state.unwrap();
+    agree("returned final state", last, state);
+    agree(
+        "logits of edited states",
+        output.logits,
+        texts[text].1.clone(),
+    );
 }
 
 /// A failing edit at any point reports that point and leaves the cache as it was.
