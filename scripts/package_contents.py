@@ -60,6 +60,7 @@ TINY_GOLDEN_MODEL_FILES = frozenset({"golden.json", "model.safetensors"})
 
 # The integration tests that load one of these models, and their shared code.
 MODEL_TESTS = frozenset({
+    "tests/deepseek_activations.rs",
     "tests/gguf_models.rs",
     "tests/lora_goldens.rs",
     "tests/sparse_dictionary_backends.rs",
