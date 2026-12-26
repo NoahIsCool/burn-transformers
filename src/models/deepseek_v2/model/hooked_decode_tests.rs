@@ -9,7 +9,7 @@
 
 use proptest::{prelude::*, sample::Index};
 
-use super::super::tests_support::Design;
+use super::super::{moe::auxiliary_loss, tests_support::Design};
 use super::*;
 use crate::{
     adapter::test_support::packed_matrices,
@@ -384,15 +384,66 @@ fn a_replaced_attention_stores_zeros() {
     assert!(stored(1).iter().all(|&number| number == 0.0));
 }
 
+/// Requests the scores of every router and the loss over them.
+fn with_routers() -> ForwardOptions {
+    ForwardOptions {
+        router_logits: true,
+        auxiliary_losses: true,
+        ..ForwardOptions::default()
+    }
+}
+
+/// A call returns the edited scores of its routers, and the loss over them and their choices.
+///
+/// `moe` compares the loss itself with the official equations.
+#[test]
+fn routers_of_hooked_passes_conform() {
+    let tokens = [[0, 3, 17, 8], [12, 5, 30, 9]];
+    let valid = || mask([[false, true, true, true], [true; 4]]);
+    for design in Design::ALL {
+        let model = design.model(58);
+        let points = Layer::decoder(1);
+        let mut state = state_for(&model, 2, 4);
+        for is_cached in [false, true] {
+            let mut hooks = Hooks::new();
+            hooks.edit(points.router_logits().token(2), |scores| scores * -1.0);
+            let scores = hooks.capture(points.router_logits());
+            let experts = hooks.capture(points.expert_ids());
+            let (text, options) = (input(ints(tokens), Some(valid()), None), with_routers());
+            let output = if is_cached {
+                model.prefill_with_hooks(text, &mut state, &options, &mut hooks)
+            } else {
+                model.forward_with_hooks(text, &options, &mut hooks)
+            };
+            let [router] = <[_; 1]>::try_from(output.unwrap().routers).unwrap();
+            let context = format!("{design:?}, cached: {is_cached}");
+            let [scores, experts] = [&scores, &experts].map(|capture| hooks.get(capture).unwrap());
+            // Row 0 has no token in column 0.
+            let padding = scores.dims()[2];
+            assert_eq!(
+                host(router.logits.unwrap())[padding..],
+                host(scores.clone())[padding..],
+                "{context}"
+            );
+            let (config, valid) = (design.config(), valid());
+            let expected = auxiliary_loss(
+                scores,
+                experts.int(),
+                Some(&valid),
+                design.scoring(),
+                config.seq_aux,
+            );
+            let loss = router.load_balancing_loss.unwrap() / config.aux_loss_alpha;
+            assert_close(loss, expected.unwrap(), 1e-6, &context);
+        }
+    }
+}
+
 /// A replaced network reports no router scores, but keeps its place among the others.
 #[test]
 fn replaced_experts_keep_their_place_in_the_diagnostics() {
     let model = Design::V3.model(56);
-    let options = ForwardOptions {
-        router_logits: true,
-        auxiliary_losses: true,
-        ..ForwardOptions::default()
-    };
+    let options = with_routers();
     let text = || input(ints([[3, 17, 8]]), None, None);
     let routers = model.forward(text(), &options).unwrap().routers;
     assert_eq!(routers.len(), 1);
