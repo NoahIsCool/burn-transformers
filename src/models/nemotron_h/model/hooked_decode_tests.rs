@@ -13,7 +13,8 @@
 //!   tokens keeps them apart there, but not in a cache, which holds tokens only. The tokens of
 //!   every row therefore follow each other.
 //! - The chunk scan raises a learned step to `time_step_min` at least, and the update of a
-//!   single token does not. The models learn steps far above it.
+//!   single token does not. The models have a minimum that no step reaches; only one test is
+//!   about the difference.
 
 use burn::tensor::Tolerance;
 use proptest::{prelude::*, sample::Index};
@@ -101,6 +102,10 @@ impl Schedule {
             mamba_head_dim: 4,
             chunk_size: 3,
             moe_latent_size: matches!(self, Self::Hybrid).then_some(6),
+            // An edit in front of a recurrence can make it learn steps below the usual 1e-3.
+            // Complete and cached passes would differ then, see the module documentation.
+            time_step_min: 1e-30,
+            time_step_floor: 1e-30,
             ..tiny_config(false)
         }
     }
@@ -621,6 +626,92 @@ fn a_cut_state_forgets_in_every_later_pass() {
     assert!(kept.iter().all(|&gap| gap > 1e-3), "{kept:?}");
     assert!(cut[0] > 1e-3, "before the cut: {cut:?}");
     assert_eq!(cut[1..], [0.0; 3], "from the cut on");
+}
+
+/// Points show the time steps that each row takes: raised to a floor in a row of several tokens
+/// or without earlier ones, and as learned in a row that continues with a single token or whose
+/// tokens are proposals.
+#[test]
+fn time_steps_are_those_that_each_row_takes() {
+    /// Lies between the learned steps, `softplus` of small numbers.
+    const FLOOR: f32 = 0.7;
+    /// The pass whose tokens are proposals.
+    const PROPOSED: usize = 4;
+    // Two rows of every pass, and whether each of them takes raised steps.
+    let passes: [([[i64; 3]; 2], [[bool; 3]; 2], [bool; 2]); 5] = [
+        (
+            [[3, 17, 8], [0, 0, 12]],
+            [[true; 3], [false, false, true]],
+            [true, true],
+        ),
+        (
+            [[25, 0, 0], [0, 5, 0]],
+            [[true, false, false], [false, true, false]],
+            [false, false],
+        ),
+        (
+            [[11, 0, 0], [30, 9, 0]],
+            [[true, false, false], [true, true, false]],
+            [false, true],
+        ),
+        (
+            [[4, 29, 7], [0, 0, 0]],
+            [[true; 3], [false; 3]],
+            [true, true],
+        ),
+        (
+            [[6, 14, 0], [13, 2, 28]],
+            [[true, true, false], [true; 3]],
+            [false, false],
+        ),
+    ];
+    let shown = |floor: f32| {
+        let config = NemotronHConfig {
+            time_step_min: floor.into(),
+            time_step_max: 1.0,
+            ..Schedule::Hybrid.config()
+        };
+        let model = model_from(config, 66);
+        let room = CacheConfig::new(2, 10).unwrap();
+        let mut state =
+            NemotronHDecodeState::new_with_staging(&model, room, 2, 3, &Default::default())
+                .unwrap();
+        let mut shown = Vec::new();
+        for (index, (tokens, valid, _)) in passes.iter().enumerate() {
+            let _open = (index == PROPOSED).then(|| state.mark().unwrap());
+            let mut hooks = Hooks::new();
+            // Its input is the embedding, so the first block learns the same steps in both models.
+            let steps = hooks.capture(Layer::decoder(0).recurrence().time_step());
+            let step = DecodeInput::new(ints(*tokens)).with_mask(mask(*valid));
+            let options = ForwardOptions::default();
+            model
+                .decode_with_hooks(step, &mut state, &options, &mut hooks)
+                .unwrap();
+            shown.extend(host(hooks.get(&steps).unwrap()));
+        }
+        shown
+    };
+    // The first floor is far below every learned step.
+    let (learned, taken) = (shown(1e-3), shown(FLOOR));
+    let heads = learned.len() / (passes.len() * 2 * 3);
+    let mut below = [0, 0];
+    for (index, (&learned, &taken)) in learned.iter().zip(&taken).enumerate() {
+        let (pass, row, column) = (index / (6 * heads), index / (3 * heads) % 2, index % 3);
+        let (_, valid, raised) = &passes[pass];
+        let expected = match (valid[row][column], raised[row]) {
+            (false, _) => 0.0,
+            (true, true) => learned.max(FLOOR),
+            (true, false) => learned,
+        };
+        assert_eq!(taken, expected, "pass {pass}, row {row}, column {column}");
+        if valid[row][column] && learned < FLOOR {
+            below[usize::from(raised[row])] += 1;
+        }
+    }
+    assert!(
+        below[0] > 0 && below[1] > 0,
+        "steps below the floor: {below:?}"
+    );
 }
 
 // Proposals.

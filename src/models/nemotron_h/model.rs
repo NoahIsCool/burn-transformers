@@ -932,6 +932,18 @@ impl<B: Backend> NemotronHNextTokenHead<B> {
 }
 
 /// Decoder-only Nemotron-H language model and optional MTP body.
+///
+/// # Cached and complete passes
+///
+/// Passes with a cache compute what one complete pass over the text computes, with and without
+/// hooks, except where the reference itself does not:
+///
+/// - A complete pass raises each learned time step of a Mamba-2 mixer to
+///   [`NemotronHConfig::time_step_min`] at least. So does a cached pass, except in a row that
+///   continues earlier tokens with a single one or inside a transaction
+///   ([`NemotronHDecodeState::mark`]).
+/// - The convolution of a complete pass reads padding between two tokens of a row, which a
+///   cache does not hold.
 #[derive(Module, Debug)]
 pub struct NemotronHForCausalLm<B: Backend> {
     /// Hybrid backbone.
