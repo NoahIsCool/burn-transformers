@@ -377,11 +377,15 @@ Each test verifies the checkpoint/bundle pairing through the bundle's
 Hooks in cached generation have a gate without a reference bundle.
 `--test cached_hooks_artifacts` (same options) generates from the checkpoint in
 `TRANSFORMERS_CACHED_HOOKS_DIR` with captures, an edit of every generated token,
-and an attention knockout, then compares all captures and tokens with one
+an attention knockout, and, in a model with recurrences, a prompt token at which
+the first of them forgets. It then compares all captures and tokens with one
 stateless pass over the same text. `TRANSFORMERS_CACHED_HOOKS_DTYPE` is `f32`
 (default), `f16`, or `bf16`. The root-mean-square difference of a capture,
-relative to its own root-mean-square value, may be `1e-5` in F32 and `1e-2` in
-half precision or where the device multiplies matrices in TF32.
+relative to its own root-mean-square value, may be `1e-5` in F32. In half
+precision, or where the device multiplies matrices in TF32, it may be three
+times what the stateless pass changes there when its embedding moves by one unit
+in the last place. The test's documentation lists the differences of SmolLM-135M
+and Qwen3.5-0.8B on Flex and Metal.
 
 The points inside recurrent mixers and experts have gates without a bundle as well.
 They are ignored unit tests, because they need the crate's F64 evaluation of the
