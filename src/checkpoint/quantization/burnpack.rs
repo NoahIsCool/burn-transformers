@@ -55,7 +55,10 @@ use super::{
         BoundBreach, LimitViolation, TensorBreach, admit_tensor, bounded_add, first_limit_violation,
     },
 };
-use crate::checkpoint::lexical::{NameViolation, tensor_name_violation};
+use crate::checkpoint::{
+    lexical::{NameViolation, tensor_name_violation},
+    tensor_data,
+};
 
 use inventory::{KeyFault, key_fault};
 use reads::{
@@ -1675,11 +1678,7 @@ fn staged_snapshot(
                 path_for_closure.display()
             ))
         })?;
-        Ok(TensorData::from_bytes_vec(
-            bytes,
-            closure_shape.clone(),
-            DType::U8,
-        ))
+        Ok(tensor_data(bytes, closure_shape.clone(), DType::U8))
     });
     Ok(TensorSnapshot::from_closure(
         data_fn,

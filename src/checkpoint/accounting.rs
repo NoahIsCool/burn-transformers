@@ -3,17 +3,89 @@
 //! SafeTensors shard indexes normally satisfy
 //! `metadata.total_size = sum(physical tensor payload bytes)`, after applying
 //! the explicitly selected index-alias convention. That equality remains the
-//! unconditional default. A published checkpoint can only deviate through a
-//! [`PinnedIndexTotalSizePolicy`] supplied by its architecture contract. The
+//! unconditional default. An architecture contract can supply a
+//! [`PinnedIndexTotalSizePolicy`] for a published checkpoint that deviates. The
 //! policy binds the deviation to exact control-file hashes, source labels,
 //! physical totals, and tensor descriptors; a numeric delta alone is never
 //! sufficient.
+//!
+//! One other total is as good as the stored bytes, because it follows from the
+//! tensor headers too: a checkpoint with FP8 matrices may declare two bytes for
+//! each element ([`index_total_agrees`]).
+//!
+//! The indexes of four FP8 editions of Qwen3 declare a wrong total. They are
+//! accepted by their digests ([`known_wrong_total`]), so they need no policy and
+//! no source labels.
+
+mod index_total;
+mod wrong_totals;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CheckpointError, Result, TensorDType, TensorInventory, lexical::decimal_layer_between,
+    CheckpointError, IndexAliasSizeAccounting, ResolvedIndexTensorAlias, Result, TensorDType,
+    TensorInventory, lexical::decimal_layer_between,
 };
+use index_total::total_describes;
+pub(super) use wrong_totals::known_wrong_total;
+
+/// Whether `declared`, the total size in an index, describes the tensors that it lists.
+///
+/// `stored` is the number of bytes that they occupy, with aliases counted as `accounting`
+/// says. Discovery and planning both decide through this function, so a manifest that
+/// discovery accepted is not refused later.
+///
+/// The verified [`total_describes`] compares the numbers. The elements of the tensors matter
+/// only for a checkpoint with FP8 matrices whose total differs from the stored bytes, and are
+/// counted only then.
+///
+/// # Errors
+///
+/// [`CheckpointError::ArithmeticOverflow`] if the number of elements leaves 64 bits, and
+/// [`CheckpointError::InvalidIndexAlias`] for an alias of an unknown tensor.
+pub(super) fn index_total_agrees(
+    declared: u64,
+    stored: u64,
+    tensors: &BTreeMap<String, TensorInventory>,
+    aliases: &[ResolvedIndexTensorAlias],
+    accounting: IndexAliasSizeAccounting,
+) -> Result<bool> {
+    let fp8 = |tensor: &TensorInventory| tensor.dtype == TensorDType::F8_E4M3;
+    let elements = if declared != stored && tensors.values().any(fp8) {
+        Some(indexed_elements(tensors, aliases, accounting)?)
+    } else {
+        None
+    };
+    Ok(total_describes(declared, stored, elements))
+}
+
+/// Counts the elements of the tensors that an index lists, by the rule for their bytes.
+fn indexed_elements(
+    tensors: &BTreeMap<String, TensorInventory>,
+    aliases: &[ResolvedIndexTensorAlias],
+    accounting: IndexAliasSizeAccounting,
+) -> Result<u64> {
+    let add = |total: u64, tensor: &TensorInventory| {
+        total
+            .checked_add(tensor.elements()?)
+            .ok_or(CheckpointError::ArithmeticOverflow {
+                context: "counting the elements of the indexed tensors",
+            })
+    };
+    let mut total = tensors.values().try_fold(0_u64, add)?;
+    if accounting == IndexAliasSizeAccounting::Logical {
+        for alias in aliases {
+            let owner = tensors.get(&alias.storage_key).ok_or_else(|| {
+                CheckpointError::InvalidIndexAlias {
+                    alias: alias.alias.clone(),
+                    reason: format!("storage key `{}` is not a stored tensor", alias.storage_key),
+                }
+            })?;
+            total = add(total, owner)?;
+        }
+    }
+    Ok(total)
+}
 
 /// Immutable identity of one small checkpoint control file.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -765,6 +765,7 @@ pub(crate) fn discover(
         indexed_tensor_bytes: tensor_bytes,
         tensor_bytes,
         artifact_bytes,
+        fp8_block_size: None,
     })
 }
 

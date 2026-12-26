@@ -592,7 +592,7 @@ fn bounded_prefill_fixture_weights_ignore_burn_seed() {
 ///
 /// Parameters are seeded per family; the vocabularies are 32 for the hand-built
 /// configurations and 96 for the committed tiny-golden ones.
-fn tiny_auto_causal_models(
+pub(super) fn tiny_auto_causal_models(
     device: &RegistryDevice,
 ) -> Vec<(&'static str, AutoCausalLm<TestBackend>)> {
     let mut models = Vec::new();

@@ -153,12 +153,21 @@ pub enum DTypePolicy {
     /// weights all get one dtype: F16 or BF16 if most of them are stored so,
     /// and otherwise F32, which holds the values of quantized blocks exactly
     /// ([`super::GgufRecord::weight_dtype`]).
+    ///
+    /// A matrix stored as FP8 becomes BF16 ([`super::PlannedSource::fp8`]). If
+    /// none of the other weights that the model reads is stored in BF16, as in
+    /// two editions of Qwen3-MoE, those become BF16 too, since the model uses
+    /// them together with the matrices. The report lists them as converted.
     #[default]
     Auto,
     /// Never convert checkpoint dtypes.
     ///
     /// Planning fails with [`super::CheckpointError::DTypeMismatch`] when the
     /// contract pins a dtype the checkpoint does not store.
+    ///
+    /// A matrix stored as FP8 counts as BF16, but the weights beside it keep
+    /// their dtype. A model with an F32 embedding and such matrices loads, and
+    /// then fails in its forward pass. [`Self::Auto`] gives it one dtype.
     Preserve,
     /// Convert dtype-generic real floating-point tensors to the selected dtype.
     ///

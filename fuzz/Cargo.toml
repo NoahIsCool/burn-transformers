@@ -69,6 +69,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fp8_matrices"
+path = "fuzz_targets/fp8_matrices.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "gguf_headers"
 path = "fuzz_targets/gguf_headers.rs"
 test = false

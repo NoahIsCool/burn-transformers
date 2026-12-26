@@ -7,7 +7,8 @@
 //! from. Verus checks these tables in place through `verus/checkpoint.rs`:
 //! the widths are exact, the castable formats are exactly the conventional
 //! IEEE-style floats, and the only in-place conversions besides identity are
-//! the two same-width BF16/F16 casts. A dtype of at least one byte never leaves a
+//! the two same-width BF16/F16 casts. The scales of an FP8 matrix can have exactly the four
+//! dtypes whose values are F32 values. A dtype of at least one byte never leaves a
 //! partial last byte, whatever the element count
 //! (`lemma_whole_byte_scalars_fill_whole_bytes`).
 //!
@@ -111,6 +112,11 @@ pub open spec fn half_width_float(dtype: TensorDType) -> bool {
     dtype is F16 || dtype is BF16
 }
 
+/// Specification: the scales of an FP8 matrix can be stored in `dtype`.
+pub open spec fn scales_fp8(dtype: TensorDType) -> bool {
+    dtype is F32 || dtype is BF16 || dtype is F16 || dtype is F8_E8M0
+}
+
 /// Scalars of at least a byte always fill whole bytes, however many there are.
 ///
 /// So only F4 and F6 tensors can be rejected for a partial last byte.
@@ -186,7 +192,8 @@ impl TensorDType {
     ///
     /// Casts are implemented, and correctly rounded, only among the conventional
     /// IEEE-style formats F16, BF16, F32, and F64. Microscaling and FP8 formats are
-    /// floating point ([`Self::is_float`]) but can only be loaded unchanged. The
+    /// floating point ([`Self::is_float`]) but are not cast: an F8_E4M3 matrix is decoded
+    /// together with its scales, and other tensors in these formats are refused. The
     /// planner and the executor share this predicate, so a plan never records a
     /// conversion that execution would reject.
     ///
@@ -201,6 +208,21 @@ impl TensorDType {
     ))]
     pub const fn is_castable_float(self) -> bool {
         matches!(self, Self::F16 | Self::BF16 | Self::F32 | Self::F64)
+    }
+
+    /// Returns whether the scales of an F8_E4M3 matrix can be stored in this dtype.
+    ///
+    /// Every value of these four formats is an F32 value, so the decoder reads the scales
+    /// without rounding them. An F64 scale could not be read that way.
+    ///
+    /// Verified: true exactly for F32, BF16, F16, and F8_E8M0.
+    #[cfg_attr(verus_keep_ghost, verus_verify)]
+    #[cfg_attr(verus_keep_ghost, verus_spec(scales =>
+        ensures
+            scales == scales_fp8(self),
+    ))]
+    pub(crate) const fn holds_fp8_scales(self) -> bool {
+        matches!(self, Self::F32 | Self::BF16 | Self::F16 | Self::F8_E8M0)
     }
 
     /// Returns whether loading `self` as `target` can overwrite the source buffer.

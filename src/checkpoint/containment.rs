@@ -57,7 +57,7 @@
 //! | --- | --- |
 //! | `models::auto` | `config.json`, `generation_config.json`, the tokenizer probe |
 //! | `Qwen3_5BackboneRecipe` | `config.json` |
-//! | [`discover_checkpoint`](super::discover_checkpoint) | shard index, shards, pinned control files |
+//! | [`discover_checkpoint`](super::discover_checkpoint) | shard index, shards, pinned control files, `config.json` of a checkpoint with FP8 matrices |
 //! | [`GgufModel`](super::gguf::GgufModel) | `.gguf` files, when their headers and when their payloads are read |
 //! | [`LocalShardSource`](super::LocalShardSource) | every shard again, when its payloads are read |
 //! | `quantization::provenance` | every shard again, when it is hashed |

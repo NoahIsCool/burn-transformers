@@ -186,19 +186,21 @@ fn rope_theta_defaults_to_150000() {
     assert_ne!(other.rope, implicit.rope);
 }
 
-/// A dense checkpoint has no quantization directive; only MXFP4 is accepted otherwise.
+/// Experts are dense without a directive and in FP8 checkpoints, or stored as MXFP4.
 #[test]
 fn weight_format_follows_quantization_config() {
-    let dense = GptOssConfig {
-        quantization_config: None,
-        ..released()
-    };
-    assert_eq!(
-        dense.architecture().unwrap().weight_format,
-        GptOssWeightFormat::Dense
-    );
+    for directive in [None, Some(serde_json::json!({"quant_method": "fp8"}))] {
+        let dense = GptOssConfig {
+            quantization_config: directive,
+            ..released()
+        };
+        assert_eq!(
+            dense.architecture().unwrap().weight_format,
+            GptOssWeightFormat::Dense
+        );
+    }
     for method in [
-        serde_json::json!({"quant_method": "fp8"}),
+        serde_json::json!({"quant_method": "awq"}),
         serde_json::json!({}),
     ] {
         rejects(
