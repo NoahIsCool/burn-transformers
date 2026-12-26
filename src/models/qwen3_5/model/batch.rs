@@ -31,10 +31,8 @@
 //! [`CompactBatch::pass_layout`] names the column of every slot, and every
 //! attention call names the position of every key.
 //!
-//! Both pieces are family-independent; the Qwen3.5 and Qwen3-MoE decoders
-//! share them.
-
-use core::num::NonZeroUsize;
+//! Neither piece depends on the family. Qwen3-MoE and gpt-oss use [`CompactBatch`] as well,
+//! through `models::shared::cached_keys`, which also knows sliding windows and rings.
 
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend};
 
@@ -324,10 +322,9 @@ impl<B: Backend> CompactBatch<B> {
 /// Per-step state shared by every full-attention layer of one native-KV group.
 ///
 /// Rotary tables, the read plan through the step's own tokens, and the
-/// exclusion masks depend only on the step's positions and lengths, not on
+/// exclusion mask depend only on the step's positions and lengths, not on
 /// the layer, so they are built once and reused: the tables when the step
-/// starts, each mask (one per distinct sliding window) by the first layer
-/// that needs it.
+/// starts, the mask by the first layer that needs it.
 pub(crate) struct CachedAttention<B: Backend> {
     /// Cosine/sine tables `[B, 1, N, rotary]` in the activation dtype.
     rotary: RotaryAngles<B>,
@@ -335,9 +332,8 @@ pub(crate) struct CachedAttention<B: Backend> {
     plan: KvBatchReadPlan<B>,
     /// Native-KV group the layers read and write.
     group: usize,
-    /// Exclusion planes `[B, 1, N, K]` (`true` = excluded, broadcast over heads
-    /// by attention) per sliding window (`None` = global).
-    masks: Vec<(Option<NonZeroUsize>, Tensor<B, 4, Bool>)>,
+    /// Excluded links `[B, heads, N, K]`, once a layer needed them.
+    mask: Option<Tensor<B, 4, Bool>>,
 }
 
 impl<B: Backend> CachedAttention<B> {
@@ -364,7 +360,7 @@ impl<B: Backend> CachedAttention<B> {
             rotary: rotary_angles_from_frequencies(&frequencies, positions)?.to_dtype(dtype),
             plan: tensors.kv_read_plan_through(writes, group)?,
             group,
-            masks: Vec::new(),
+            mask: None,
         })
     }
 
@@ -372,8 +368,7 @@ impl<B: Backend> CachedAttention<B> {
     ///
     /// The new keys and values land in their cache slots before attention,
     /// which then reads keys and values `[B, kv_heads, K, d]` through one view.
-    /// A query at cache position `q` sees keys `k <= q` and, with a sliding
-    /// `window`, only `k > q - window`. A uniform batch without a window uses
+    /// A query at cache position `q` sees keys `k <= q`. A uniform batch uses
     /// the backend's bottom-right causal path and no mask. Invalid slots
     /// (beyond a row's `W_b + n_b`) have their values zeroed so stale
     /// non-finite bytes cannot poison a row; padding outputs are zeroed for
@@ -393,7 +388,6 @@ impl<B: Backend> CachedAttention<B> {
         module: &GroupedQueryAttention<B>,
         normalized: Tensor<B, 3>,
         cache_layer: usize,
-        window: Option<NonZeroUsize>,
         layout: &CompactBatch<B>,
         tensors: &mut TensorDecodeState<B>,
         writes: &mut TensorStepWrites<B>,
@@ -415,19 +409,14 @@ impl<B: Backend> CachedAttention<B> {
             .read_kv_through(writes, self.group, cache_layer, &self.plan)?
             .materialize()
             .ok_or_else(|| Error::Cache("cached attention step read no key".into()))?;
-        // With every row sharing one cursor and width and no window,
-        // causality is the bottom-right rule over `[0, W + N)`.
-        let causal = window.is_none() && layout.is_uniform();
-        let mask = if causal {
-            None
-        } else if let Some((_, mask)) = self.masks.iter().find(|(known, _)| *known == window) {
-            Some(mask.clone())
-        } else {
-            let mask =
-                segment.exclusion_mask(layout.cache_positions(), module.query_heads, window)?;
-            self.masks.push((window, mask.clone()));
-            Some(mask)
-        };
+        // With every row sharing one cursor and width, causality is the
+        // bottom-right rule over `[0, W + N)`.
+        let causal = layout.is_uniform();
+        if !causal && self.mask.is_none() {
+            let positions = layout.cache_positions();
+            self.mask = Some(segment.exclusion_mask(positions, module.query_heads, None)?);
+        }
+        let mask = self.mask.clone();
         projection.key = segment.keys().clone();
         projection.value = segment.masked_values();
         // Full storage is chronological: slot `k` holds position `k` where it holds a key.

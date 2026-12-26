@@ -28,6 +28,8 @@
 //! - passes that fail after they wrote to the cache
 //!   ([`assert_abandoned_passes_leave_the_cache`]) and calls that are refused
 //!   ([`assert_refused_calls_conform`]),
+//! - rows that move, end, and start again between two passes, and proposals that come and go
+//!   ([`assert_session_conforms`](sessions::assert_session_conforms)),
 //! - half-precision copies of a model ([`assert_half_precision_hooks_conform`]),
 //!   which also show that attention keeps its fused kernel wherever nobody asks
 //!   for its matrix ([`assert_unrequested_matrices_stay_fused`]),
@@ -37,6 +39,9 @@
 //! - gradients that reach activations of earlier passes through the cache
 //!   (`assert_cached_gradients_conform`, and `assert_cached_recurrence_gradients_conform`
 //!   inside recurrent mixers).
+//!
+//! All of these compare a model with itself. [`OfficialRuns`](official::OfficialRuns) compares
+//! its points, and what edits of them do, with the official code.
 //!
 //! Scores need care: a stateless pass scores every key before its causal mask
 //! hides the later ones, while a cached pass never sees them. Scores are therefore
@@ -75,6 +80,9 @@ use crate::{
         random_actions::{RandomAction, Text},
     },
 };
+
+pub(crate) mod official;
+pub(crate) mod sessions;
 
 /// Hook collection on the test backend.
 type TestHooks<'a> = Hooks<'a, TestBackend>;
@@ -903,6 +911,12 @@ fn assert_failures_leave_the_cache<M: HookedCausalLanguageModel<TestBackend>>(
 }
 
 /// Asserts that `actions` act in passes as they do in one stateless pass.
+///
+/// Several edits at once may enlarge rounding, for example by shrinking the divisor of a
+/// normalization, and every run of the suite draws new ones. The limit is therefore ten times
+/// that of the case, which is twenty times the largest difference seen: relative above one,
+/// 1.04e-5 in 1,500 runs of each of the eight callers on an Apple M3 Max, and 2.9e-6 in 4,000
+/// of each on an Intel i9-10900KF.
 pub(crate) fn assert_random_actions_conform<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
@@ -937,7 +951,6 @@ pub(crate) fn assert_random_actions_conform<M: HookedCausalLanguageModel<TestBac
     let failed = hooks.run_passes(catalog, plan, |_| -> Result<()> { Err(deliberate()) });
     assert!(matches!(failed, Err(Error::Generation(_))));
     let outputs = in_passes(model, case, &mut hooks).unwrap();
-    // Edits may enlarge what later layers compute, and rounding with it.
     let tolerance = 10.0 * case.tolerance;
     let case = case.clone().with_tolerance(tolerance);
     assert_outputs_agree("random actions", &case, outputs, &complete);
@@ -954,6 +967,10 @@ pub(crate) fn assert_random_actions_conform<M: HookedCausalLanguageModel<TestBac
 ///
 /// The edit is `x / 2 + mean(x)` at one point, over one of these axes. Scores are
 /// left out: a mean over rows or heads would mix in entries without a defined value.
+///
+/// One edit of this kind enlarges rounding little, so the case keeps its tolerance: in 1,500
+/// runs of each of the eight callers no number differed by more than 3.6e-6, relative above
+/// one, on an Apple M3 Max, nor by more than 1.9e-6 on an Intel i9-10900KF.
 pub(crate) fn assert_mixing_edits_conform<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
@@ -976,7 +993,7 @@ pub(crate) fn assert_mixing_edits_conform<M: HookedCausalLanguageModel<TestBacke
         .filter(|&axis| !point.axes[axis].follows_tokens() && point.axes[axis] != Axis::Key)
         .collect::<Vec<_>>();
     let axis = *axis.get(&mixed);
-    let mut case = case.clone().with_tolerance(10.0 * case.tolerance);
+    let mut case = case.clone();
     case.plain = 0;
     let context = format!("{} mixed over {:?}", point.name, point.axes[axis]);
     let _states = assert_actions_agree(&context, model, &case, |hooks| match point.rank() {
@@ -1646,24 +1663,15 @@ where
         .map(|x| x.abs())
         .fold(0.0, f32::max);
     assert!(history > 0.01, "the loss barely depends on earlier tokens");
-    assert_agrees(
-        "gradient at the residual stream",
-        &host(hooks.gradient(&cached_hidden, &cached).unwrap()),
-        &expected,
-        10.0 * case.tolerance,
-        |_| true,
-    );
+    let residual = layer.residual_post().info().name;
+    let actual = host(hooks.gradient(&cached_hidden, &cached).unwrap());
+    assert_gradients_agree(&residual, case, &actual, &expected);
     assert_gradient_is_the_effect_of_an_edit(model, case, layer.residual_post(), direction);
     for ((cached_capture, capture), point) in cached_attended.iter().zip(&attended).zip(places) {
         let actual = hooks.gradient(cached_capture, &cached).unwrap();
         let expected = reference.gradient(capture, &gradients).unwrap();
-        assert_agrees(
-            &format!("gradient at {}", point.info().name),
-            &host(actual),
-            &host(expected.clone()),
-            10.0 * case.tolerance,
-            |_| true,
-        );
+        let name = point.info().name;
+        assert_gradients_agree(&name, case, &host(actual), &host(expected.clone()));
         assert_gradient_is_the_effect_of_an_edit(model, case, point, expected);
     }
 }
@@ -1697,12 +1705,7 @@ where
             let loss = logits.narrow(1, last, 1).powi_scalar(2).sum();
             host(hooks.gradient(&capture, &loss.backward()).unwrap())
         };
-        let expected = gradient(false);
-        let largest = expected.iter().map(|x| x.abs()).fold(0.0, f32::max);
-        assert!(largest > 1e-4, "the loss barely depends on {}", point.name);
-        let context = format!("gradient at {}", point.name);
-        let tolerance = 10.0 * case.tolerance;
-        assert_agrees(&context, &gradient(true), &expected, tolerance, |_| true);
+        assert_gradients_agree(&point.name, case, &gradient(true), &gradient(false));
     }
     let mut recurrences = model.cached_activation_points().unwrap();
     recurrences.retain(|point| point.name.contains(".recurrence."));
@@ -1714,6 +1717,23 @@ where
             rank => panic!("no point of a recurrence has rank {rank}: {}", point.name),
         }
     }
+}
+
+/// Asserts that the gradient at `point` is the same through a cache and without one.
+///
+/// Differences are relative to the largest expected entry, however small. A loss may depend so
+/// weakly on a point that a limit for numbers near one would accept a gradient of zero. Each
+/// entry is a sum over all later uses of an activation, whose terms may be far larger than it,
+/// so the limit is ten times that of the case. The largest difference of all families was 8.8e-6
+/// of the largest entry, at the read vectors of Mamba-2 on an Intel i9-10900KF.
+#[cfg(feature = "autodiff")]
+fn assert_gradients_agree(point: &str, case: &HookCase, actual: &[f32], expected: &[f32]) {
+    let largest = expected.iter().map(|x| x.abs()).fold(0.0, f32::max);
+    assert!(largest > 1e-4, "the loss barely depends on {point}");
+    let relative = |gradient: &[f32]| gradient.iter().map(|x| x / largest).collect::<Vec<_>>();
+    let (actual, expected) = (relative(actual), relative(expected));
+    let (context, tolerance) = (format!("gradient at {point}"), 10.0 * case.tolerance);
+    assert_agrees(&context, &actual, &expected, tolerance, |_| true);
 }
 
 /// Compares a gradient `g` with the effect of edits: the slope of `L(a + ε·g)` at 0 is `‖g‖²`.

@@ -13,20 +13,24 @@
 //!   tokens keeps them apart there, but not in a cache, which holds tokens only. The tokens of
 //!   every row therefore follow each other.
 //! - The chunk scan raises a learned step to `time_step_min` at least, and the update of a
-//!   single token does not. The models learn steps far above it.
+//!   single token does not. The models have a minimum that no step reaches; only one test is
+//!   about the difference.
 
 use burn::tensor::Tolerance;
 use proptest::{prelude::*, sample::Index};
 
 use super::*;
 use crate::{
+    adapter::test_support::packed_matrices,
     architecture::HookedModel,
+    checkpoint::LoadOptions,
     extension::ExtendedModel,
     intervention::{SequencePlan, random_actions::random_actions},
     models::{
+        config::parse_text_config,
         llama::model::test_support::{B, assert_close, host, input, ints, mask, max_gap},
         nemotron_h::{
-            NemotronHBlockType, NemotronHConfig,
+            NemotronHBlockType, NemotronHCheckpointOptions, NemotronHConfig,
             model::tests::{tiny_config, with_dt_bias},
         },
         shared::{
@@ -39,9 +43,12 @@ use crate::{
                 assert_padding_links_conform, assert_proposals_conform,
                 assert_random_actions_conform, assert_refused_calls_conform,
                 assert_unread_positions_conform, assert_unrequested_matrices_stay_fused,
+                official::OfficialRuns,
                 random_runs,
+                sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
             test_support::deterministic_parameters,
+            tiny_checkpoints::stored_tensors,
         },
     },
 };
@@ -96,6 +103,10 @@ impl Schedule {
             mamba_head_dim: 4,
             chunk_size: 3,
             moe_latent_size: matches!(self, Self::Hybrid).then_some(6),
+            // An edit in front of a recurrence can make it learn steps below the usual 1e-3.
+            // Complete and cached passes would differ then, see the module documentation.
+            time_step_min: 1e-30,
+            time_step_floor: 1e-30,
             ..tiny_config(false)
         }
     }
@@ -133,6 +144,16 @@ fn state_for<M: CausalLanguageModel<B>>(model: &M, batch: usize, capacity: usize
         .new_decode_state_for(config, &Default::default())
         .unwrap()
 }
+
+/// How random sessions drive the decode states.
+const STATES: SessionStates<Model> = SessionStates {
+    allocate: |model, config, proposals| {
+        let rows = config.sequence_count();
+        NemotronHDecodeState::new_with_staging(model, config, rows, proposals, &Default::default())
+    },
+    tensors: |state| &mut state.tensors,
+    proposals_extend: true,
+};
 
 /// Two rows of seven tokens.
 const DENSE: [[i64; 7]; 2] = [[3, 17, 8, 25, 11, 4, 29], [12, 5, 30, 9, 21, 14, 7]];
@@ -173,6 +194,23 @@ const PADDED: [[Option<i64>; 8]; 3] = [
 
 // The shared contract.
 
+/// Points show what the official code computes under their names, and edits do what they do there.
+#[test]
+fn official_activations_and_edits_are_reproduced() {
+    let official = OfficialRuns::read("nemotron-h");
+    let config: NemotronHConfig = parse_text_config(&official.config()).unwrap();
+    let options = NemotronHCheckpointOptions::default();
+    let contract = config.checkpoint_contract(options).unwrap();
+    let tensors = stored_tensors(contract.expected_tensors(), contract.mappings());
+    let checkpoint = official.checkpoint(&tensors);
+    let mut model = Model::init(config, &Default::default()).unwrap();
+    model
+        .load_checkpoint(&checkpoint, &LoadOptions::default())
+        .unwrap();
+    // The prompt has six columns, and a chunk of the official scan four.
+    official.assert_reproduced_by(&model);
+}
+
 /// A dense batch: slots are columns and keys are chronological.
 #[test]
 fn dense_batches_conform_in_every_schedule() {
@@ -210,6 +248,19 @@ fn every_split_conforms() {
     for schedule in [Schedule::Hybrid, Schedule::Window] {
         assert_every_split_conforms(&schedule.model(35), &rows);
     }
+}
+
+/// Packed matrices have the same points and states.
+#[test]
+fn packed_models_conform() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), Some(11), Some(4)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    let model = packed_matrices(&Schedule::Hybrid.model(37));
+    let untracked = assert_cached_hooks_conform(&model, &HookCase::new(&rows, 3));
+    assert!(untracked.is_empty(), "{untracked:?}");
+    assert_every_split_conforms(&model, &rows.map(|row| &row[..4]));
 }
 
 /// Attention probabilities hold one tensor for each block that attends.
@@ -286,6 +337,16 @@ proptest! {
         failing in any::<Index>(),
     ) {
         assert_abandoned_passes_leave_the_cache(&schedule.model(51), &case, failing);
+    }
+
+    /// Every mixer continues each row from its own tokens and their edits, however the rows
+    /// moved, ended, and proposed before.
+    #[test]
+    fn sessions_conform(
+        schedule in prop::sample::select(Schedule::ALL.to_vec()),
+        session in random_sessions(VOCABULARY),
+    ) {
+        assert_session_conforms(&schedule.model(65), &session, &STATES);
     }
 }
 
@@ -579,6 +640,93 @@ fn a_cut_state_forgets_in_every_later_pass() {
     assert!(kept.iter().all(|&gap| gap > 1e-3), "{kept:?}");
     assert!(cut[0] > 1e-3, "before the cut: {cut:?}");
     assert_eq!(cut[1..], [0.0; 3], "from the cut on");
+}
+
+/// Points show the time steps that each row takes: raised to a floor in a row of several tokens
+/// or without earlier ones, and as learned in a row that continues with a single token or whose
+/// tokens are proposals.
+#[test]
+fn time_steps_are_those_that_each_row_takes() {
+    /// Lies between the learned steps, `softplus` of small numbers.
+    const FLOOR: f32 = 0.7;
+    /// The pass whose tokens are proposals.
+    const PROPOSED: usize = 4;
+    /// Two rows, which of their columns hold a token, and whether each row takes raised steps.
+    type Pass = ([[i64; 3]; 2], [[bool; 3]; 2], [bool; 2]);
+    let passes: [Pass; 5] = [
+        (
+            [[3, 17, 8], [0, 0, 12]],
+            [[true; 3], [false, false, true]],
+            [true, true],
+        ),
+        (
+            [[25, 0, 0], [0, 5, 0]],
+            [[true, false, false], [false, true, false]],
+            [false, false],
+        ),
+        (
+            [[11, 0, 0], [30, 9, 0]],
+            [[true, false, false], [true, true, false]],
+            [false, true],
+        ),
+        (
+            [[4, 29, 7], [0, 0, 0]],
+            [[true; 3], [false; 3]],
+            [true, true],
+        ),
+        (
+            [[6, 14, 0], [13, 2, 28]],
+            [[true, true, false], [true; 3]],
+            [false, false],
+        ),
+    ];
+    let shown = |floor: f32| {
+        let config = NemotronHConfig {
+            time_step_min: floor.into(),
+            time_step_max: 1.0,
+            ..Schedule::Hybrid.config()
+        };
+        let model = model_from(config, 66);
+        let room = CacheConfig::new(2, 10).unwrap();
+        let mut state =
+            NemotronHDecodeState::new_with_staging(&model, room, 2, 3, &Default::default())
+                .unwrap();
+        let mut shown = Vec::new();
+        for (index, (tokens, valid, _)) in passes.iter().enumerate() {
+            let _open = (index == PROPOSED).then(|| state.mark().unwrap());
+            let mut hooks = Hooks::new();
+            // Its input is the embedding, so the first block learns the same steps in both models.
+            let steps = hooks.capture(Layer::decoder(0).recurrence().time_step());
+            let step = DecodeInput::new(ints(*tokens)).with_mask(mask(*valid));
+            let options = ForwardOptions::default();
+            model
+                .decode_with_hooks(step, &mut state, &options, &mut hooks)
+                .unwrap();
+            shown.extend(host(hooks.get(&steps).unwrap()));
+        }
+        shown
+    };
+    // The first floor is far below every learned step.
+    let (learned, taken) = (shown(1e-3), shown(FLOOR));
+    let heads = learned.len() / (passes.len() * 2 * 3);
+    let mut below = [0, 0];
+    for (index, (&learned, &taken)) in learned.iter().zip(&taken).enumerate() {
+        let (pass, row, column) = (index / (6 * heads), index / (3 * heads) % 2, index % 3);
+        let (_, valid, raised) = &passes[pass];
+        let expected = match (valid[row][column], raised[row]) {
+            (false, _) => 0.0,
+            (true, true) => learned.max(FLOOR),
+            (true, false) => learned,
+        };
+        assert_eq!(taken, expected, "pass {pass}, row {row}, column {column}");
+        if valid[row][column] && learned < FLOOR {
+            below[usize::from(raised[row])] += 1;
+        }
+    }
+    assert!(
+        below[0] > 0 && below[1] > 0,
+        "steps below the floor: {below:?}"
+    );
 }
 
 // Proposals.

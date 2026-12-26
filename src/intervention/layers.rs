@@ -94,6 +94,10 @@ pub struct AddedLayer {
     pub layer: Layer,
     /// Where the layer runs.
     pub place: Place,
+    /// Whether an attention pattern of the model disappeared with what the layer replaced.
+    ///
+    /// The replaced computation may also have been a recurrence or a network without attention.
+    pub(crate) hides_pattern: bool,
 }
 
 // What an extended model hands to the engine.

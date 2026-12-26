@@ -647,6 +647,9 @@ code written against unreleased sources.
 
 ### Fixed
 
+- Cached passes of Qwen3.5 refuse a model whose attention blocks were given
+  rotary settings of their own in `layer_rope`. They silently used `rope` for
+  every block, so generated text did not follow the forward pass.
 - Wrong results on GPUs from reshaped views. When a view (a slice, or a
   transposed or expanded tensor) ends in an extent of one and gains a dimension
   anywhere but in front, Burn 0.21's CubeCL backends read other elements of the
