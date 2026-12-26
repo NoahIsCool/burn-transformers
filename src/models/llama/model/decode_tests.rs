@@ -16,6 +16,7 @@ use super::*;
 use crate::{
     Error, TokenMask,
     architecture::bool_tensor_from_values,
+    cache::RowCopy,
     models::config::RopeParameters,
     models::llama::{LlamaFamilyConfig, LlamaVariant},
 };
@@ -674,6 +675,24 @@ fn stale_non_finite_bytes_beyond_a_truncated_row_are_masked() {
             .any(|value| !value.is_finite()),
         "without value zeroing the poison must reach row 0's logits"
     );
+}
+
+/// A fork inherits the flag with the bytes, and copied rows bring no stale bytes along.
+#[test]
+fn row_operations_keep_the_clean_tail_flag_truthful() {
+    let model = tiny_model(LlamaVariant::Qwen3, 15);
+    let poisoned = poisoned_state(&model);
+    let mut fork = poisoned.fork().unwrap();
+    assert!(!fork.clean_tail, "a fork shares its original's stale bytes");
+    let mut target = state(&model, 2, 8);
+    target
+        .copy_rows(&poisoned, &[RowCopy::whole(0, 1), RowCopy::prefix(1, 0, 3)])
+        .unwrap();
+    assert!(target.clean_tail, "copies leave zeros beyond every row");
+    for (name, cache) in [("fork", &mut fork), ("copy", &mut target)] {
+        let logits = decode_step(&model, cache, ints([[13], [14]]));
+        assert!(host(logits).iter().all(|value| value.is_finite()), "{name}");
+    }
 }
 
 /// Requested hidden states return to the caller's columns with zeros at padding.

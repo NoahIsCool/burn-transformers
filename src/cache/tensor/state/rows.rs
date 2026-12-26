@@ -127,7 +127,7 @@ impl<B: Backend> TensorDecodeState<B> {
     ) -> TensorCacheResult<()> {
         self.ensure_whole_state("copy rows into the state")?;
         source.ensure_whole_state("copy rows out of the state")?;
-        let main = resolve(
+        let main = resolve_copies(
             copies,
             source.metadata.lengths(),
             self.metadata.lengths(),
@@ -196,7 +196,7 @@ impl<B: Backend> TensorDecodeState<B> {
     pub fn copy_rows_within(&mut self, copies: &[RowCopy]) -> TensorCacheResult<()> {
         self.ensure_whole_state("copy rows within the state")?;
         let lengths = self.metadata.lengths();
-        let main = resolve(copies, lengths, lengths, self.capacity())?;
+        let main = resolve_copies(copies, lengths, lengths, self.capacity())?;
         let main_plan = OwnCopy::plan(&self.main, &main)?;
         let main_next = self
             .metadata
@@ -298,6 +298,21 @@ impl<B: Backend> TensorDecodeState<B> {
         let follows_mtp = self.mtp_lengths().is_some_and(|lengths| lengths[row] > 0);
         let terminal = follows_mtp || !self.main.recurrent.is_empty();
         Ok(reusable_prefix_length(length, limit, narrowest, terminal))
+    }
+
+    /// Returns whether every row keeps every prefix of its tokens, however long it becomes.
+    ///
+    /// Full storage does. A sliding ring forgets the first positions once it
+    /// has wrapped, and a recurrent state or an MTP cache represents a row only
+    /// as a whole. While this is `true`, [`reusable_prefix`](Self::reusable_prefix)
+    /// always is `min(limit, L)`.
+    pub fn keeps_every_prefix(&self) -> bool {
+        let rings = self
+            .main
+            .native_kv
+            .iter()
+            .any(|group| group.ring_width().is_some());
+        !rings && self.main.recurrent.is_empty() && self.mtp.is_none()
     }
 
     /// Makes later steps see only the allocated rows `rows`, numbered from zero.
@@ -610,8 +625,14 @@ fn matching_layers<B: Backend>(
         .collect())
 }
 
-/// Resolves requested copies, naming the first violated rule.
-fn resolve(
+/// Resolves requested copies against both states' lengths, naming the first violated rule.
+///
+/// # Errors
+///
+/// Returns the error of the first entry that names a row that does not exist
+/// or is already replaced, or more tokens than its source holds or `capacity`
+/// allows.
+pub(crate) fn resolve_copies(
     copies: &[RowCopy],
     source_lengths: &[usize],
     destination_lengths: &[usize],

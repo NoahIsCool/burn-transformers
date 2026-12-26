@@ -33,7 +33,7 @@
 # workflow, and on manual and scheduled runs. It caches the pinned prover
 # release and runs `scripts/check_release.py --gate verus`, which also requires
 # each harness's verified count to match verus/README.md, and that the proofs
-# assume nothing beyond verus/assumed/burn.rs. The 26 harnesses
+# assume nothing beyond verus/assumed/burn.rs. The 27 harnesses
 # take 35 to 55 seconds on the development Mac.
 
 name: CI

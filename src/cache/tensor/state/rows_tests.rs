@@ -7,8 +7,10 @@
 use burn::backend::Flex;
 use burn::tensor::{DType, Tensor, TensorData};
 use core::num::NonZeroUsize;
+use std::path::Path;
 
 use super::*;
+use crate::DecodeState;
 use crate::cache::{
     CacheConfig, KvCacheStorage, NativeKvCacheSpec, RecurrentStateSpec, StepBank, TokenAlignment,
 };
@@ -178,6 +180,30 @@ fn partial_rows_need_an_empty_mtp_row() {
     assert_eq!(longer.reusable_prefix(0, 2).expect("row"), 0);
     assert_eq!(longer.reusable_prefix(0, 3).expect("row"), 3);
     assert_eq!(longer.reusable_prefix(1, 2).expect("row"), 2);
+}
+
+/// Only full storage without an auxiliary bank keeps every prefix, however long a row becomes.
+#[test]
+fn states_say_whether_their_rows_forget() {
+    for (storage, mtp, keeps) in [
+        (KvCacheStorage::Full, false, true),
+        (KvCacheStorage::Full, true, false),
+        (KvCacheStorage::SlidingRing, false, false),
+        (KvCacheStorage::MirroredSlidingRing, false, false),
+    ] {
+        let mut state = state(1, 6, spec(storage, 3), mtp);
+        for tokens in [&[1.0, 2.0][..], &[3.0, 4.0, 5.0]] {
+            // The answer is about later, so it does not change with the rows.
+            assert_eq!(state.keeps_every_prefix(), keeps, "{storage:?}, {mtp}");
+            append(&mut state, StepBank::Main, &[tokens]);
+        }
+        let prefix = state.reusable_prefix(0, 4).expect("row");
+        assert!(!keeps || prefix == 4, "{storage:?}, {mtp}");
+    }
+    let mut hybrid = state(1, 6, spec(KvCacheStorage::Full, 0), false);
+    let recurrent = RecurrentStateSpec::new(1, 1, 1, 1, 1, 1, DType::F32).expect("geometry");
+    hybrid.main_mut().add_recurrent(recurrent).expect("group");
+    assert!(!hybrid.keeps_every_prefix());
 }
 
 /// Both states need an auxiliary bank, or neither, and it must have room.
@@ -563,4 +589,54 @@ fn an_unchanged_focus_invalidates_nothing() {
     let tokens = [vec![1.0], vec![2.0]];
     step.push_kv_batch(0, 0, plane(&tokens, 1.0), plane(&tokens, -1.0));
     state.publish_step(step).expect("still valid");
+}
+
+/// Code that knows only the `DecodeState` trait reaches every operation of this state.
+///
+/// The trait's defaults would refuse them, or report the focused rows as all rows.
+#[test]
+fn every_operation_is_reachable_through_the_trait() {
+    /// Uses each operation once and returns a fork that later changes must not reach.
+    fn operate<S: DecodeState<TestBackend>>(
+        state: &mut S,
+        other: &S,
+        file: &Path,
+    ) -> crate::Result<S> {
+        assert_eq!(state.reusable_prefix(1, 9)?, 1);
+        state.copy_rows(other, &[RowCopy::whole(0, 2)])?;
+        state.copy_rows_within(&[RowCopy::whole(2, 1)])?;
+        let fork = state.fork()?;
+        state.save(file, "model")?;
+        state.clear_rows(&[0, 1])?;
+        assert_eq!(state.lengths(), [0, 0, 3]);
+        state.focus_rows(1..3)?;
+        assert_eq!((state.batch_size(), state.allocated_rows()), (2, 3));
+        assert_eq!(state.focused_rows(), 1..3);
+        state.focus_rows(0..state.allocated_rows())?;
+        state.load(file, "model")?;
+        Ok(fork)
+    }
+
+    let mut state = state(3, 8, spec(KvCacheStorage::Full, 0), true);
+    append(&mut state, StepBank::Main, &[&[9.0, 8.0, 7.0], &[6.0], &[]]);
+    append(&mut state, StepBank::Mtp, &[&[8.0], &[], &[]]);
+    let folder = tempfile::tempdir().expect("temporary folder");
+    let file = folder.path().join("state.safetensors");
+    let fork = operate(&mut state, &shifted(), &file).expect("every operation");
+    let copied = (vec![1.0, 2.0, 3.0], vec![2.0, 3.0]);
+    let expected = [(vec![9.0, 8.0, 7.0], vec![8.0]), copied.clone(), copied];
+    assert_eq!(rows(&state), expected);
+    assert_eq!(rows(&fork), expected);
+
+    // Without an auxiliary bank, this storage gives back every prefix.
+    let plain = self::state(1, 8, spec(KvCacheStorage::Full, 0), false);
+    assert!(DecodeState::keeps_every_prefix(&plain));
+    assert!(!DecodeState::keeps_every_prefix(&state));
+
+    // Errors keep their type.
+    let error = DecodeState::clear_rows(&mut state, &[3]).expect_err("no such row");
+    assert!(matches!(error, crate::Error::TensorCache(_)), "{error:?}");
+    let error = DecodeState::load(&mut state, &file, "other").expect_err("another model");
+    assert!(matches!(error, crate::Error::StateFile(_)), "{error:?}");
+    assert_eq!(rows(&state), expected);
 }

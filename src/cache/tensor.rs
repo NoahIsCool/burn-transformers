@@ -76,6 +76,7 @@ mod state;
 
 pub(crate) use allocation::{validate_repeated_allocation, validate_tensor_shape};
 pub use error::{TensorCacheError, TensorCacheResult};
+pub(crate) use focus::RowFocus;
 pub use kv::{
     KvBatchAppend, KvBatchRead, KvBatchReadPlan, KvBatchSegment, KvCacheRead, KvCacheReadSegment,
     KvCacheStorage, NativeKvCache, NativeKvCacheSpec,
@@ -84,6 +85,8 @@ pub use recurrent::{
     RecurrentBatchStateRead, RecurrentStateCache, RecurrentStateRead, RecurrentStateSpec,
 };
 pub use row_copy::RowCopy;
+pub(crate) use row_copy::{ResolvedCopy, lengths_after_copies};
+pub(crate) use state::{KvLayerPair, StateDescription, host_data, resolve_copies};
 pub use state::{
     StepBank, TensorCacheBank, TensorCacheMark, TensorDecodeState, TensorStepWrites, TokenAlignment,
 };

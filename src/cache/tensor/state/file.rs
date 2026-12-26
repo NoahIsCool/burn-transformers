@@ -41,7 +41,7 @@ use std::{
     path::Path,
 };
 
-use burn::tensor::{Tensor, TensorData, backend::Backend};
+use burn::tensor::{BasicOps, Tensor, TensorData, backend::Backend};
 use safetensors::Dtype;
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +74,13 @@ pub(crate) struct StateDescription {
     lengths: Vec<usize>,
     /// Committed tokens of each row in the MTP bank, when there is one.
     mtp_lengths: Option<Vec<usize>>,
+}
+
+impl StateDescription {
+    /// Returns whether any row of the main bank holds a token.
+    pub(crate) fn holds_tokens(&self) -> bool {
+        self.lengths.iter().any(|&length| length > 0)
+    }
 }
 
 /// Rows, capacity, and cache groups of a state.
@@ -329,12 +336,12 @@ impl<B: Backend> BankContents<B> {
 }
 
 impl<B: Backend> TensorDecodeState<B> {
-    /// Saves every row's tokens' cache to a SafeTensors file at `path`.
+    /// Saves the used part of every row to a SafeTensors file at `path`.
     ///
-    /// Only the used part of each row is written. `identity` names the exact
-    /// model whose cache this is, for example repository, revision, and
-    /// weight format; [`load`](Self::load) requires the same string. An
-    /// existing file is replaced only when the new one is complete.
+    /// `identity` names the exact model whose cache this is, for example
+    /// repository, revision, and weight format; [`load`](Self::load) requires
+    /// the same string. An existing file is replaced only when the new one is
+    /// complete.
     ///
     /// The file is as confidential as the text it was computed from, but it
     /// gets the permissions of any new file, even where it replaces one with
@@ -420,7 +427,6 @@ impl<B: Backend> TensorDecodeState<B> {
         reader: impl Read + Seek,
         identity: &str,
     ) -> Result<(), StateFileError> {
-        self.ensure_whole_state(LOAD)?;
         let mut file = StateFile::open(reader, KIND, identity, self.header_limit())?;
         let description: StateDescription = file.description()?;
         self.require_loadable(&description)?;
@@ -468,13 +474,17 @@ impl<B: Backend> TensorDecodeState<B> {
         header_limit(per_row.saturating_mul(rows), rows, groups)
     }
 
-    /// Checks that a described state has this state's geometry and representable lengths.
+    /// Checks that this state can be replaced by the described one.
+    ///
+    /// The geometries must be equal and the described lengths representable.
     ///
     /// # Errors
     ///
-    /// Returns an error naming the first difference, or the first length that
-    /// is missing or exceeds the capacity.
+    /// Returns an error during a transaction or on a narrowed focus, and one
+    /// naming the first difference, or the first length that is missing or
+    /// exceeds the capacity.
     pub(crate) fn require_loadable(&self, described: &StateDescription) -> StateFileResult<()> {
+        self.ensure_whole_state(LOAD)?;
         require_equal_geometry(&self.geometry()?, &described.geometry)?;
         let check = |metadata: &SequenceLengths, lengths: &[usize], bank: &str| {
             metadata
@@ -724,9 +734,9 @@ const fn plane_of<B: Backend>(segment: &KvCacheReadSegment<B>, plane: usize) -> 
 /// # Errors
 ///
 /// Returns an error naming the tensor when the backend cannot read it.
-pub(crate) fn host_data<B: Backend, const D: usize>(
+pub(crate) fn host_data<B: Backend, const D: usize, K: BasicOps<B>>(
     planned: &StoredTensor,
-    tensor: Tensor<B, D>,
+    tensor: Tensor<B, D, K>,
 ) -> StateFileResult<TensorData> {
     tensor
         .try_into_data()

@@ -436,6 +436,42 @@ For several adapters, run one engine for each. Copies of a model share its
 weights and differ only in their adapters. An adapter per request will be
 another `ModelVariant`, like a steering vector per request.
 
+### Serve a model with layers of your own
+
+`Engine::new(&extended, ..)` serves an `ExtendedModel` with
+[added layers](EXPERIMENTS.md#add-layers-to-a-loaded-model) if each of them
+treats every token on its own, as a `TokenLayer` does. A `SequenceLayer` whose
+state depends on no token says so with `LayerState::remembers_nothing`. A layer
+that remembers earlier tokens, such as an `AttentionLayer`, keeps them in a
+state whose rows cannot be moved yet, so `Engine::new` refuses the model.
+
+### Serve a model of your own
+
+The engine asks for no more than `CausalLanguageModel`. If your model keeps its
+[cache](EXPERIMENTS.md#cached-decoding-for-your-own-modules) in a
+`cache::TensorDecodeState`, make that type its `State`: it has all the row
+operations of the next section. A state of your own needs four of them:
+`focus_rows`, `clear_rows`, `copy_rows_within`, and `reusable_prefix`.
+`Engine::new` refuses a model whose state lacks one, and the error names it.
+
+In a call of the engine, `prefill` and `decode` must
+
+- read rows of different lengths. The tokens of a row come first and its padding
+  last, and `token_mask` tells them apart. In `decode`, a row can hold padding only;
+- continue each row after its `state.lengths()[row]` tokens and add exactly the
+  new ones. The engine shows them a part of the state's rows, as many as the
+  input has;
+- return the scores after each row's last token, `[rows, 1, vocabulary]`. What
+  stands there for a row without tokens does not matter;
+- give a token the same result, up to rounding, whatever the other rows hold and
+  however the text before it was cut into calls.
+
+[`tests/serving_own_model.rs`](tests/serving_own_model.rs) is a complete model of
+this kind. The engine reuses its prompts, but not its answers, because a
+`TensorDecodeState` cannot know whether the model computes single tokens as it
+computes longer inputs. A state that wraps it can say so with
+`decode_matches_prefill`.
+
 ## Decode states that can be copied and saved
 
 Every decode state implements `DecodeState`, whose rows are independent
@@ -449,7 +485,7 @@ sessions:
 | `clear_rows` | Empties rows without touching the others. |
 | `reusable_prefix` | How many leading tokens of a row can be copied. |
 | `keeps_every_prefix` | Whether that is all of them at any length: no recurrent layer, no sliding window. |
-| `decode_matches_prefill` | Whether generated tokens leave the state that a prompt with these tokens leaves, so that a later prompt can continue on them. Your own state says no unless you change that. |
+| `decode_matches_prefill` | Whether generated tokens leave the state that a prompt with these tokens leaves, so that a later prompt can continue on them. A `TensorDecodeState` says no, and so does your own state unless you change that. |
 | `focus_rows` | Lets model calls see a range of rows only. |
 | `save`, `load` | A SafeTensors file with the used part of every row. |
 

@@ -65,6 +65,7 @@ pub mod operations;
 pub mod position;
 pub mod projection;
 pub mod readout;
+pub mod serving;
 #[cfg(feature = "tokenizers")]
 pub mod tokenization;
 pub mod training;

@@ -33,6 +33,7 @@
 //! [`crate::models::AutoCausalConfig::supports_cached_hooks`].
 
 use core::ops::Range;
+use std::path::Path;
 
 use burn::{
     module::Module,
@@ -43,7 +44,7 @@ use super::constraints::{GroupReorder, group_reorder};
 use crate::{
     Result,
     architecture::types::*,
-    cache::CacheConfig,
+    cache::{CacheConfig, RowCopy},
     experiment::HiddenState,
     intervention::{AddedLayer, Component, Hooks, Layer, PointInfo, Stack},
 };
@@ -63,6 +64,23 @@ pub trait ArchitectureConfig: Clone + core::fmt::Debug + Send + Sync {
 /// vectors, and recurrent mixers keep matrix-valued state. The common contract
 /// deliberately exposes lifecycle rather than pretending those payloads are
 /// interchangeable.
+///
+/// # Rows as separate sessions
+///
+/// Whole-batch generation needs only the required methods. The provided
+/// methods from [`fork`](Self::fork) on treat every row as a session of its
+/// own: a serving engine empties a finished row and gives it to the next
+/// request while the other rows go on, starts a request from a prompt prefix
+/// that another row already holds, and saves a conversation to disk. Their
+/// defaults return an error that names the operation, so a state without them
+/// is never silently wrong. Every state of this crate implements all of them,
+/// except that a T5 state cannot narrow its focus, because its encoder output
+/// belongs to the whole batch.
+///
+/// Row operations are exact and atomic: a copied row reads bit for bit like a
+/// row that received the same tokens itself, and a failed call changes
+/// nothing. They are described in detail at
+/// [`TensorDecodeState`](crate::cache::TensorDecodeState).
 pub trait DecodeState<B: Backend>: Send + core::fmt::Debug {
     /// Returns the number of independent sequences represented by the state.
     fn batch_size(&self) -> usize;
@@ -118,6 +136,164 @@ pub trait DecodeState<B: Backend>: Send + core::fmt::Debug {
 
     /// Returns the device on which state tensors reside.
     fn device(&self) -> &B::Device;
+
+    /// Returns an independent copy of the state.
+    ///
+    /// The copy shares its tensors with this state until either side writes,
+    /// and no write of one side is ever visible in the other.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error while a transaction is active or the focus is narrowed.
+    fn fork(&self) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        Err(unsupported("be forked"))
+    }
+
+    /// Replaces rows of this state by rows, or prompt prefixes of rows, of `source`.
+    ///
+    /// Both states belong to the same model; batch size and capacity may
+    /// differ. All copies act at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for rows that do not exist or are named twice as a
+    /// destination, tokens that `source` no longer holds or this state cannot
+    /// hold, and states of different models.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()>
+    where
+        Self: Sized,
+    {
+        let _ = (source, copies);
+        Err(unsupported("copy rows from another state"))
+    }
+
+    /// Replaces rows by other rows, or prompt prefixes of rows, of this state.
+    ///
+    /// All copies act at once. Copying a prefix of a row onto itself shortens
+    /// just that row.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::copy_rows`].
+    fn copy_rows_within(&mut self, copies: &[RowCopy]) -> Result<()> {
+        let _ = copies;
+        Err(unsupported("copy rows"))
+    }
+
+    /// Empties the named rows without touching any other row.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a row that does not exist.
+    fn clear_rows(&mut self, rows: &[usize]) -> Result<()> {
+        let _ = rows;
+        Err(unsupported("clear single rows"))
+    }
+
+    /// Returns how many leading tokens of `row`, at most `limit`, a copy can keep.
+    ///
+    /// The answer is `min(limit, length)` when the state still represents that
+    /// prefix, and zero when it represents only the whole row (a wrapped
+    /// sliding ring, a recurrent state).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a row that does not exist.
+    fn reusable_prefix(&self, row: usize, limit: usize) -> Result<usize> {
+        let _ = (row, limit);
+        Err(unsupported("tell which prefixes of a row can be copied"))
+    }
+
+    /// Returns whether every row can give back every prefix, however long it becomes.
+    ///
+    /// Full key-value caches can: [`Self::reusable_prefix`] is then always
+    /// `min(limit, length)`. Sliding windows and recurrent states forget, so a
+    /// prefix that is needed later must be copied while a row still has it.
+    /// The default is `false`, which at worst leads to needless copies.
+    fn keeps_every_prefix(&self) -> bool {
+        false
+    }
+
+    /// Returns whether decoding tokens one by one leaves the state that prefilling them leaves.
+    ///
+    /// Families answer `true` when both paths evaluate one formula, so that
+    /// the two agree up to rounding. A new prompt that begins with another
+    /// row's *generated* tokens can then continue on a copy of that row.
+    /// Nemotron-H answers `false`, because its reference code limits the
+    /// Mamba-2 time step only in chunked scans. So does the default, which at
+    /// worst leads to needless computation.
+    fn decode_matches_prefill(&self) -> bool {
+        false
+    }
+
+    /// Returns the number of allocated rows, whatever the focus.
+    fn allocated_rows(&self) -> usize {
+        self.batch_size()
+    }
+
+    /// Returns the allocated rows that model calls currently see.
+    fn focused_rows(&self) -> Range<usize> {
+        0..self.batch_size()
+    }
+
+    /// Makes later model calls see only the allocated rows `rows`, numbered from zero.
+    ///
+    /// [`Self::batch_size`] and [`Self::lengths`] then describe those rows, and
+    /// a model call takes a batch of exactly that size. No tensor is copied.
+    /// Operations on other rows need all of them focused again:
+    /// `state.focus_rows(0..state.allocated_rows())`. A state that implements
+    /// this also implements [`Self::allocated_rows`] and
+    /// [`Self::focused_rows`], whose defaults know no focus.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty range and for one beyond the allocated rows.
+    fn focus_rows(&mut self, rows: Range<usize>) -> Result<()> {
+        let _ = rows;
+        Err(unsupported("focus some of its rows"))
+    }
+
+    /// Saves the used part of every row to a SafeTensors file at `path`.
+    ///
+    /// `identity` names the model and checkpoint revision, and is compared
+    /// when the file is loaded. The file contains what the model derived from
+    /// the tokens, so it is as confidential as the text itself. It gets the
+    /// permissions of any new file, even where it replaces one with stricter
+    /// permissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be written, while a transaction
+    /// is active, and when the focus is narrowed. An existing file survives a
+    /// failed save.
+    fn save(&self, path: &Path, identity: &str) -> Result<()> {
+        let _ = (path, identity);
+        Err(unsupported("be saved"))
+    }
+
+    /// Replaces this state by the one saved at `path`.
+    ///
+    /// The file is untrusted input: it must have been saved with the same
+    /// `identity` from a state of the same batch size, capacity, and layout.
+    /// To move rows into a state of another size, load into an equal state
+    /// and use [`Self::copy_rows`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and changes nothing, for a damaged file, another
+    /// identity, or another geometry.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        let _ = (path, identity);
+        Err(unsupported("be loaded from a file"))
+    }
+}
+
+/// Error of a session operation that a decode state does not implement.
+fn unsupported(operation: &str) -> crate::Error {
+    crate::Error::Cache(format!("this decode state cannot {operation}"))
 }
 
 /// Backend-generic interface for decoder-only language models.

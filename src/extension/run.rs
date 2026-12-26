@@ -17,7 +17,7 @@
 //! ```
 
 use core::{cell::RefCell, ops::Range};
-use std::rc::Rc;
+use std::{path::Path, rc::Rc};
 
 use burn::{
     module::{Module, ModuleDisplay, ModuleVisitor, Param},
@@ -30,7 +30,7 @@ use crate::{
         CausalLanguageModel, DecodeState, HookedCausalLanguageModel, HookedModel, MaskedInput,
         ModelWeights, StagedModel, delegate_model_weights, tensor_bool_values,
     },
-    cache::CacheConfig,
+    cache::{CacheConfig, RowCopy},
     experiment::{AttentionPolicy, HiddenState},
     intervention::{
         AddedLayer, CallTokens, Component, Hooks, Layer, LayerGroup, LayerSlot, LayerStep, Place,
@@ -598,6 +598,27 @@ impl<S, T> ExtendedDecodeState<S, T> {
         self.layers = layers;
         Ok(())
     }
+
+    /// Whether the model's cache is all that depends on tokens.
+    fn cache_only(&self) -> bool
+    where
+        T: LayerState,
+    {
+        self.layers.iter().all(LayerState::remembers_nothing)
+    }
+
+    /// Refuses an operation on single rows if an added layer remembers their tokens.
+    fn require_cache_only(&self, operation: &str) -> Result<()>
+    where
+        T: LayerState,
+    {
+        if self.cache_only() {
+            return Ok(());
+        }
+        Err(Error::Cache(format!(
+            "an added layer remembers earlier tokens, so the decode state cannot {operation}"
+        )))
+    }
 }
 
 impl<B: Backend, S: DecodeState<B>, T: LayerState> DecodeState<B> for ExtendedDecodeState<S, T> {
@@ -656,6 +677,85 @@ impl<B: Backend, S: DecodeState<B>, T: LayerState> DecodeState<B> for ExtendedDe
     /// The device of the original cache.
     fn device(&self) -> &B::Device {
         self.model.device()
+    }
+
+    // Rows as separate sessions. Layers without a memory need no part in it.
+
+    /// Copies the cache and every layer's state; copies are independent by contract.
+    fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            model: self.model.fork()?,
+            layers: self.layers.clone(),
+            places: self.places.clone(),
+        })
+    }
+
+    /// Copies rows of another cache of the same model and layers.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        if source.places != self.places {
+            return Err(Error::Cache(
+                "rows can only be copied between states of one model with the same added layers"
+                    .into(),
+            ));
+        }
+        self.require_cache_only("copy rows from another state")?;
+        self.model.copy_rows(&source.model, copies)
+    }
+
+    /// Copies rows of the cache.
+    fn copy_rows_within(&mut self, copies: &[RowCopy]) -> Result<()> {
+        self.require_cache_only("copy rows")?;
+        self.model.copy_rows_within(copies)
+    }
+
+    /// Empties rows of the cache.
+    fn clear_rows(&mut self, rows: &[usize]) -> Result<()> {
+        self.require_cache_only("clear single rows")?;
+        self.model.clear_rows(rows)
+    }
+
+    /// The original cache's answer.
+    fn reusable_prefix(&self, row: usize, limit: usize) -> Result<usize> {
+        self.require_cache_only("tell which prefixes of a row can be copied")?;
+        self.model.reusable_prefix(row, limit)
+    }
+
+    /// The original cache's answer, if nothing else remembers tokens.
+    fn keeps_every_prefix(&self) -> bool {
+        self.cache_only() && self.model.keeps_every_prefix()
+    }
+
+    /// The original cache's answer, if nothing else remembers tokens.
+    fn decode_matches_prefill(&self) -> bool {
+        self.cache_only() && self.model.decode_matches_prefill()
+    }
+
+    /// The original cache's allocated rows.
+    fn allocated_rows(&self) -> usize {
+        self.model.allocated_rows()
+    }
+
+    /// The original cache's focus.
+    fn focused_rows(&self) -> Range<usize> {
+        self.model.focused_rows()
+    }
+
+    /// Focuses rows of the cache.
+    fn focus_rows(&mut self, rows: Range<usize>) -> Result<()> {
+        self.require_cache_only("focus some of its rows")?;
+        self.model.focus_rows(rows)
+    }
+
+    /// Saves the cache; `identity` should name the added layers, too, which shaped it.
+    fn save(&self, path: &Path, identity: &str) -> Result<()> {
+        self.require_cache_only("be saved")?;
+        self.model.save(path, identity)
+    }
+
+    /// Loads the cache.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        self.require_cache_only("be loaded from a file")?;
+        self.model.load(path, identity)
     }
 }
 

@@ -15,12 +15,15 @@
 //! state can never be passed to a Gemma model (or vice versa) by type, and a
 //! state allocated for another Gemma geometry is rejected at run time.
 
+use core::ops::Range;
+use std::path::Path;
+
 use burn::tensor::backend::Backend;
 
 use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, ForwardOptions, Result,
     architecture::{DecodeState, HookedCausalLanguageModel},
-    cache::{CacheConfig, TensorDecodeState},
+    cache::{CacheConfig, RowCopy, TensorDecodeState},
     intervention::Hooks,
     models::llama::{
         LlamaDecodeState,
@@ -85,6 +88,68 @@ impl<B: Backend> DecodeState<B> for GemmaDecodeState<B> {
     /// Returns the device holding the cache.
     fn device(&self) -> &B::Device {
         self.inner.device()
+    }
+
+    /// Returns an independent state that shares its cache tensors until either side writes.
+    fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            inner: self.inner.fork()?,
+        })
+    }
+
+    /// Replaces rows by rows, or prompt prefixes of rows, of another state of this model.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        self.inner.copy_rows(&source.inner, copies)
+    }
+
+    /// Copies rows or prefixes of rows within the state.
+    fn copy_rows_within(&mut self, copies: &[RowCopy]) -> Result<()> {
+        self.inner.copy_rows_within(copies)
+    }
+
+    /// Empties rows without touching the others.
+    fn clear_rows(&mut self, rows: &[usize]) -> Result<()> {
+        self.inner.clear_rows(rows)
+    }
+
+    /// Asks every cache group how much of a row's prefix it still holds.
+    fn reusable_prefix(&self, row: usize, limit: usize) -> Result<usize> {
+        self.inner.reusable_prefix(row, limit)
+    }
+
+    /// Returns whether no layer has a sliding window that forgets.
+    fn keeps_every_prefix(&self) -> bool {
+        self.inner.keeps_every_prefix()
+    }
+
+    /// Asks the shared decoder's state.
+    fn decode_matches_prefill(&self) -> bool {
+        self.inner.decode_matches_prefill()
+    }
+
+    /// Returns the number of allocated rows.
+    fn allocated_rows(&self) -> usize {
+        self.inner.allocated_rows()
+    }
+
+    /// Returns the rows that model calls see.
+    fn focused_rows(&self) -> Range<usize> {
+        self.inner.focused_rows()
+    }
+
+    /// Narrows or widens the rows that model calls see.
+    fn focus_rows(&mut self, rows: Range<usize>) -> Result<()> {
+        self.inner.focus_rows(rows)
+    }
+
+    /// Saves the used part of every row.
+    fn save(&self, path: &Path, identity: &str) -> Result<()> {
+        self.inner.save(path, identity)
+    }
+
+    /// Restores a state saved from the same model identity and geometry.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        self.inner.load(path, identity)
     }
 }
 

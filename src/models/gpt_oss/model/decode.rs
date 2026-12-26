@@ -75,6 +75,7 @@
 //! cache can grow to the model's full context.
 
 use core::num::NonZeroUsize;
+use std::path::Path;
 
 use burn::tensor::{Bool, DType, Tensor, backend::Backend};
 
@@ -84,15 +85,16 @@ use crate::{
     architecture::DecodeState as ArchitectureDecodeState,
     attention::{AttentionConnectivity, AttentionProjection, GroupedQueryAttention},
     cache::{
-        CacheConfig, KvBatchReadPlan, KvBatchSegment, KvCacheStorage, NativeKvCacheSpec, StepBank,
-        TensorCacheError, TensorDecodeState, TensorStepWrites,
+        CacheConfig, KvBatchReadPlan, KvBatchSegment, KvCacheStorage, KvLayerPair,
+        NativeKvCacheSpec, RowCopy, StepBank, TensorCacheError, TensorDecodeState,
+        TensorStepWrites,
     },
     intervention::{AttentionPoints, Hooks},
     models::{
         qwen3_5::model::batch::{CompactBatch, ensure_cacheable_rotary_context},
         shared::{
             EmptyRows, StatefulContract, StatefulRows, ensure_same_device, prepare_stateful_rows,
-            validate_logits_selection,
+            session::forward_session_operations, validate_logits_selection,
         },
     },
     position::RotaryAngles,
@@ -224,6 +226,47 @@ impl CacheLayout {
         }
         Ok(tensors)
     }
+
+    /// Pairs the storage of every decoder layer in `source` with its storage here.
+    ///
+    /// Both layouts describe one model, but capacities may differ, and a
+    /// sliding layer lives in the ring group only when its window is below
+    /// the capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cache`] when the layouts have different layer counts.
+    fn fed_by(&self, source: &Self) -> Result<Vec<KvLayerPair>> {
+        let own = self.locations();
+        let other = source.locations();
+        if own.len() != other.len() {
+            return Err(Error::Cache(format!(
+                "cannot copy rows from a decode state of {} layers into one of {}",
+                other.len(),
+                own.len()
+            )));
+        }
+        Ok(other
+            .into_iter()
+            .zip(own)
+            .map(|(source, destination)| KvLayerPair {
+                source,
+                destination,
+            })
+            .collect())
+    }
+
+    /// Returns the `(group, layer)` indices of every decoder layer, in model order.
+    fn locations(&self) -> Vec<(usize, usize)> {
+        let index = |group: Option<CacheGroup>| group.map_or(0, |group| group.index);
+        self.slots
+            .iter()
+            .map(|slot| match *slot {
+                CacheSlot::Full(layer) => (index(self.full), layer),
+                CacheSlot::Ring(layer) => (index(self.ring), layer),
+            })
+            .collect()
+    }
 }
 
 // The decode state.
@@ -350,6 +393,44 @@ impl<B: Backend> ArchitectureDecodeState<B> for GptOssDecodeState<B> {
     fn device(&self) -> &B::Device {
         self.tensors.device()
     }
+
+    /// Returns an independent state that shares its cache tensors until either side writes.
+    fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            tensors: self.tensors.fork()?,
+            layout: self.layout.clone(),
+            clean_tail: self.clean_tail,
+        })
+    }
+
+    /// Replaces rows by rows, or prompt prefixes of rows, of another state of this model.
+    ///
+    /// The capacities may differ: every decoder layer is copied from the group
+    /// that holds it in `source` to the group that holds it here. Copies zero
+    /// the slots they leave, so a clean tail stays clean whatever the source's
+    /// tail holds.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        let layers = self.layout.fed_by(&source.layout)?;
+        self.tensors
+            .copy_rows_paired(&source.tensors, &layers, copies)
+            .map_err(Into::into)
+    }
+
+    /// Returns `true`: a step evaluates the formulas of the prompt path on the same caches.
+    fn decode_matches_prefill(&self) -> bool {
+        true
+    }
+
+    /// Restores a state saved from the same model identity and geometry.
+    ///
+    /// Loading starts from zeroed groups, so every tail is clean afterwards.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        self.tensors.load(path, identity)?;
+        self.clean_tail = true;
+        Ok(())
+    }
+
+    forward_session_operations!(tensors);
 }
 
 // The cached step's keys.

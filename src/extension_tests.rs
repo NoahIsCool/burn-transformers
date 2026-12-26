@@ -10,19 +10,20 @@ use std::cell::RefCell;
 
 use burn::{
     module::{Module, Param, list_param_ids},
-    tensor::{DType, Tensor, backend::Backend},
+    tensor::{DType, Tensor, TensorData, backend::Backend},
 };
 use proptest::{prelude::*, sample::Index};
 
 use super::{test_support::*, *};
 use crate::{
-    DecodeInput, ForwardOptions,
+    CausalGenerationRequest, CausalLmInput, DecodeInput, ForwardOptions, GenerationConfig,
     architecture::{
         CausalLanguageModel, DecodeState, HookedCausalLanguageModel, MaskedInput, StagedModel,
         TokenMask,
     },
-    cache::CacheConfig,
+    cache::{CacheConfig, RowCopy},
     delta_net::{GatedDeltaNet, GatedDeltaNetConfig},
+    generate_causal,
     intervention::Hooks,
     models::{
         gemma::{GemmaVariant, model::test_support as gemma},
@@ -40,6 +41,7 @@ use crate::{
         },
     },
     operations::insert_axis,
+    serving::{Engine, EngineConfig, Event, Request},
 };
 
 // What an added layer computes.
@@ -635,6 +637,98 @@ fn state_operations_are_all_or_nothing() {
     state.reset().unwrap();
     assert_eq!(state.lengths(), [0, 0]);
     assert!(average_of(&state).iter().all(|&value| value == 0.0));
+}
+
+/// Layers without a memory are served: every request gets what it generates alone.
+#[test]
+fn layers_without_a_memory_are_served() {
+    let mut model = extend(LlamaVariant::Llama, 16);
+    model
+        .insert(Layer::decoder(0).residual_post(), low_rank(1))
+        .unwrap();
+    model.wrap(Layer::decoder(1).mlp(), around(3)).unwrap();
+    let device = Default::default();
+    let context = 20;
+    let mut config = EngineConfig::new(VOCABULARY, context);
+    config.slots = 3;
+    config.prompt_tokens = 4;
+    config.minimum_reuse = 2;
+    let mut engine = Engine::new(&model, config, &device).unwrap();
+    let requests: Vec<_> = (0..8_u32)
+        .map(|index| {
+            let own = (0..=index % 5).map(|place| (3 + 7 * index + 11 * place) % 31);
+            let prompt: Vec<u32> = [2, 9, 4].into_iter().chain(own).collect();
+            let generation = GenerationConfig {
+                max_new_tokens: 4 + index as usize,
+                ..GenerationConfig::default()
+            };
+            let request = Request::new(prompt.clone(), generation.clone());
+            (engine.submit(request).unwrap(), prompt, generation)
+        })
+        .collect();
+    let mut served = std::collections::HashMap::<_, Vec<u32>>::new();
+    while !engine.is_idle() {
+        for event in engine.step() {
+            match event {
+                Event::Token {
+                    request, token_id, ..
+                } => served.entry(request).or_default().push(token_id),
+                Event::Failed { request, error } => panic!("{request:?}: {error}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(engine.statistics().reused_tokens > 0);
+    for (id, prompt, generation) in requests {
+        let ids: Vec<i64> = prompt.iter().map(|&token| i64::from(token)).collect();
+        let ids = Tensor::from_data(TensorData::new(ids, [1, prompt.len()]), &device);
+        let request = CausalGenerationRequest {
+            prompt: CausalLmInput::new(ids),
+            cache: CacheConfig::new(1, context).unwrap(),
+            generation,
+            prefill_chunk_size: None,
+            vocabulary_size: VOCABULARY,
+        };
+        let alone = generate_causal(&model, request).unwrap();
+        assert_eq!(served[&id], alone.sequences[0].token_ids, "{prompt:?}");
+    }
+}
+
+/// A layer that remembers tokens cannot be served, which the engine says at once.
+#[test]
+fn layers_with_a_memory_refuse_operations_on_single_rows() {
+    let mut model = extend(LlamaVariant::Llama, 17);
+    model
+        .insert(Layer::decoder(1).residual_post(), trace(1))
+        .unwrap();
+    let device = Default::default();
+    let refused = error(Engine::new(
+        &model,
+        EngineConfig::new(VOCABULARY, 8),
+        &device,
+    ));
+    assert!(refused.contains("remembers earlier tokens"), "{refused}");
+
+    let cache = CacheConfig::new(2, 8).unwrap();
+    let mut state = model.new_decode_state_for(cache, &device).unwrap();
+    let prompt = input(ints([[3, 17, 8], [12, 5, 30]]), None, None);
+    let options = ForwardOptions::default();
+    model.prefill(prompt, &mut state, &options).unwrap();
+    let before = average_of(&state);
+    assert!(state.clear_rows(&[0]).is_err());
+    assert!(state.copy_rows_within(&[RowCopy::whole(0, 1)]).is_err());
+    assert!(state.focus_rows(0..1).is_err());
+    assert!(!state.keeps_every_prefix() && !state.decode_matches_prefill());
+    assert_eq!(state.lengths(), [3, 3]);
+
+    // A copy has the averages, too, and goes its own way.
+    let mut fork = state.fork().unwrap();
+    let next = DecodeInput::new(ints([[9], [25]]));
+    model.decode(next, &mut fork, &options).unwrap();
+    assert_eq!(state.lengths(), [3, 3]);
+    assert_eq!(fork.lengths(), [4, 4]);
+    assert_eq!(average_of(&state), before);
+    assert_ne!(average_of(&fork), before);
 }
 
 /// A state only works with the layers it was allocated for.

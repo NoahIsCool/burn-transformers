@@ -35,7 +35,7 @@ it learned, and then covers each part of the library.
   score-bounded long-context attention (Muse Glimmer, DeepSeek, and custom
   code), and packed Q4/Q8 matmuls on Metal.
 - **Verified where it matters.** More than 2,500 tests, reference goldens generated
-  with Hugging Face Transformers, property tests, seventeen fuzz targets, and 26
+  with Hugging Face Transformers, property tests, eighteen fuzz targets, and 27
   Verus harnesses that prove the cache, planning, decoding, and checkpoint
   arithmetic overflow-free and in bounds.
 

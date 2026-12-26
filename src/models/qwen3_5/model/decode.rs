@@ -38,6 +38,8 @@
 //!
 //! [`GatedDeltaNet::forward_with_snapshots`]: crate::delta_net::GatedDeltaNet::forward_with_snapshots
 
+use std::path::Path;
+
 use burn::tensor::{DType, Int, Tensor, backend::Backend};
 
 use crate::{
@@ -45,13 +47,13 @@ use crate::{
     architecture::DecodeState as ArchitectureDecodeState,
     cache::{
         CacheConfig, DecodeStateError, KvCacheStorage, NativeKvCacheSpec, RecurrentStateSpec,
-        TensorCacheError, TensorCacheMark, TensorDecodeState, TensorStepWrites,
+        RowCopy, TensorCacheError, TensorCacheMark, TensorDecodeState, TensorStepWrites,
     },
     delta_net::{DeltaNetMode, GatedDeltaNetState},
     models::shared::{
         DeferredChecks, EmptyRows, StatefulContract, StatefulRows, ensure_same_device,
         implicit_position_ids, prepare_stateful_rows, select_hidden_with_last_columns,
-        validate_logits_selection,
+        session::forward_session_operations, validate_logits_selection,
     },
 };
 
@@ -400,6 +402,33 @@ impl<B: Backend> ArchitectureDecodeState<B> for Qwen3_5DecodeState<B> {
     fn device(&self) -> &B::Device {
         self.tensors.device()
     }
+
+    /// Returns an independent state that shares its cache tensors until either side writes.
+    fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            tensors: self.tensors.fork()?,
+            layout: self.layout.clone(),
+        })
+    }
+
+    /// Replaces rows by rows, or prompt prefixes of rows, of another state of this model.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        self.tensors
+            .copy_rows(&source.tensors, copies)
+            .map_err(Into::into)
+    }
+
+    /// Returns `true`: single tokens and chunks evaluate one DeltaNet recurrence.
+    fn decode_matches_prefill(&self) -> bool {
+        true
+    }
+
+    /// Restores a state saved from the same model identity and geometry.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        self.tensors.load(path, identity).map_err(Into::into)
+    }
+
+    forward_session_operations!(tensors);
 }
 
 impl<B: Backend> CausalLanguageModel<B> for Qwen3_5ForCausalLm<B> {

@@ -70,7 +70,7 @@ use crate::{
     architecture::{
         HookedCausalLanguageModel, HookedModel, ModelWeights, StagedModel, delegate_model_weights,
     },
-    cache::CacheConfig,
+    cache::{CacheConfig, RowCopy},
     experiment::HiddenState,
     intervention::{Component, Hooks, PointInfo, Stack},
 };
@@ -393,6 +393,16 @@ macro_rules! causal_registry {
                     $(Self::$variant(config) => config.vocab_size,)+
                 }
             }
+
+            /// Returns the most tokens that one sequence may have.
+            ///
+            /// This is the checkpoint's `max_position_embeddings`: every
+            /// family refuses a decode state of a larger capacity.
+            pub fn maximum_positions(self) -> usize {
+                match self {
+                    $(Self::$variant(config) => config.max_position_embeddings,)+
+                }
+            }
         }
 
         // External state dispatch; no caches participate in Burn parameter traversal.
@@ -455,6 +465,93 @@ macro_rules! causal_registry {
             fn device(&self) -> &B::Device {
                 match self {
                     $(Self::$variant(state) => state.device(),)+
+                }
+            }
+
+            /// Forks the concrete state inside the same variant.
+            fn fork(&self) -> Result<Self> {
+                match self {
+                    $(Self::$variant(state) => state.fork().map(|fork| Self::$variant(Box::new(fork))),)+
+                }
+            }
+
+            /// Copies rows between states of one family; the concrete state checks the geometry.
+            fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+                match (self, source) {
+                    $((Self::$variant(state), Self::$variant(source)) => state.copy_rows(source, copies),)+
+                    _ => Err(Error::Cache(
+                        "rows can only be copied between decode states of one model family".into(),
+                    )),
+                }
+            }
+
+            /// Copies rows or prefixes of rows within the concrete state.
+            fn copy_rows_within(&mut self, copies: &[RowCopy]) -> Result<()> {
+                match self {
+                    $(Self::$variant(state) => state.copy_rows_within(copies),)+
+                }
+            }
+
+            /// Empties rows of the concrete state.
+            fn clear_rows(&mut self, rows: &[usize]) -> Result<()> {
+                match self {
+                    $(Self::$variant(state) => state.clear_rows(rows),)+
+                }
+            }
+
+            /// Asks the concrete state how much of a row's prefix it still represents.
+            fn reusable_prefix(&self, row: usize, limit: usize) -> Result<usize> {
+                match self {
+                    $(Self::$variant(state) => state.reusable_prefix(row, limit),)+
+                }
+            }
+
+            /// Asks the concrete state whether its rows ever forget a prefix.
+            fn keeps_every_prefix(&self) -> bool {
+                match self {
+                    $(Self::$variant(state) => state.keeps_every_prefix(),)+
+                }
+            }
+
+            /// Asks the concrete state whether its decode and prefill paths agree.
+            fn decode_matches_prefill(&self) -> bool {
+                match self {
+                    $(Self::$variant(state) => state.decode_matches_prefill(),)+
+                }
+            }
+
+            /// Returns the number of allocated rows of the concrete state.
+            fn allocated_rows(&self) -> usize {
+                match self {
+                    $(Self::$variant(state) => state.allocated_rows(),)+
+                }
+            }
+
+            /// Returns the rows of the concrete state that model calls see.
+            fn focused_rows(&self) -> Range<usize> {
+                match self {
+                    $(Self::$variant(state) => state.focused_rows(),)+
+                }
+            }
+
+            /// Narrows or widens the rows that model calls see.
+            fn focus_rows(&mut self, rows: Range<usize>) -> Result<()> {
+                match self {
+                    $(Self::$variant(state) => state.focus_rows(rows),)+
+                }
+            }
+
+            /// Saves the concrete state; the file does not name the family, so `identity` must.
+            fn save(&self, path: &Path, identity: &str) -> Result<()> {
+                match self {
+                    $(Self::$variant(state) => state.save(path, identity),)+
+                }
+            }
+
+            /// Restores the concrete state from a file of the same identity and geometry.
+            fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+                match self {
+                    $(Self::$variant(state) => state.load(path, identity),)+
                 }
             }
         }
@@ -1163,6 +1260,90 @@ impl<B: Backend> DecodeState<B> for AutoSeq2SeqDecodeState<B> {
             Self::T5(state) => state.device(),
         }
     }
+
+    /// Forks the concrete state inside the same variant.
+    fn fork(&self) -> Result<Self> {
+        match self {
+            Self::T5(state) => DecodeState::fork(state).map(Self::T5),
+        }
+    }
+
+    /// Copies rows between states of one family; the concrete state checks the geometry.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        match (self, source) {
+            (Self::T5(state), Self::T5(source)) => DecodeState::copy_rows(state, source, copies),
+        }
+    }
+
+    /// Copies rows or prefixes of rows within the concrete state.
+    fn copy_rows_within(&mut self, copies: &[RowCopy]) -> Result<()> {
+        match self {
+            Self::T5(state) => DecodeState::copy_rows_within(state, copies),
+        }
+    }
+
+    /// Empties rows of the concrete state.
+    fn clear_rows(&mut self, rows: &[usize]) -> Result<()> {
+        match self {
+            Self::T5(state) => DecodeState::clear_rows(state, rows),
+        }
+    }
+
+    /// Asks the concrete state how much of a row's prefix it still represents.
+    fn reusable_prefix(&self, row: usize, limit: usize) -> Result<usize> {
+        match self {
+            Self::T5(state) => DecodeState::reusable_prefix(state, row, limit),
+        }
+    }
+
+    /// Asks the concrete state whether its rows ever forget a prefix.
+    fn keeps_every_prefix(&self) -> bool {
+        match self {
+            Self::T5(state) => DecodeState::keeps_every_prefix(state),
+        }
+    }
+
+    /// Asks the concrete state whether its decode and prefill paths agree.
+    fn decode_matches_prefill(&self) -> bool {
+        match self {
+            Self::T5(state) => state.decode_matches_prefill(),
+        }
+    }
+
+    /// Returns the number of allocated rows of the concrete state.
+    fn allocated_rows(&self) -> usize {
+        match self {
+            Self::T5(state) => state.allocated_rows(),
+        }
+    }
+
+    /// Returns the rows of the concrete state that model calls see.
+    fn focused_rows(&self) -> Range<usize> {
+        match self {
+            Self::T5(state) => state.focused_rows(),
+        }
+    }
+
+    /// Forwards a focus, which encoder-decoder states accept only for all rows.
+    fn focus_rows(&mut self, rows: Range<usize>) -> Result<()> {
+        match self {
+            Self::T5(state) => DecodeState::focus_rows(state, rows),
+        }
+    }
+
+    /// Saves the concrete state; the file does not name the checkpoint, so `identity` must.
+    fn save(&self, path: &Path, identity: &str) -> Result<()> {
+        match self {
+            Self::T5(state) => DecodeState::save(state, path, identity),
+        }
+    }
+
+    /// Restores the concrete state from a file of the same identity and geometry.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        match self {
+            Self::T5(state) => DecodeState::load(state, path, identity),
+        }
+    }
 }
 
 /// Automatic dispatch over all encoder-decoder architectures with executable graphs.
@@ -1452,4 +1633,4 @@ pub(super) fn detect_model_type(json: &str) -> Result<String> {
 #[cfg(test)]
 #[path = "auto_tests.rs"]
 /// Registry parsing, family dispatch, and lifecycle regression tests.
-mod tests;
+pub(crate) mod tests;

@@ -1917,13 +1917,14 @@ tests cover both outcomes and the exact reorder/token/mask history.
   92.4763% shared/core. Both gates still fail and remain release requirements.
   Five independent bounded sanitizer fuzz targets then covered configuration,
   artifacts, masks/positions, cache transactions, and generation; each completed
-  10,000 inputs without a crash. The fuzz package now has sixteen targets, adding
-  experiment interfaces, logits processing with token history, chat templates,
-  the RoPE translator, generated SafeTensors and MXFP4 headers with an
-  official-parser differential, GGUF headers and imports, sparse dictionary
-  files, attention connectivity with masked attention, modular specs with cache
-  parity, and saved decode states ([campaign record](fuzz/CAMPAIGNS.md)).
-  Finite campaigns are not exhaustive coverage.
+  10,000 inputs without a crash. The fuzz package now has eighteen targets,
+  adding experiment interfaces, logits processing with token history, chat
+  templates, the RoPE translator, generated SafeTensors and MXFP4 headers with
+  an official-parser differential, FP8 matrices, GGUF headers and imports,
+  sparse dictionary files, attention connectivity with masked attention, modular
+  specs with cache parity, saved decode states, and PEFT adapters
+  ([campaign record](fuzz/CAMPAIGNS.md)). Finite campaigns are not exhaustive
+  coverage.
 - **Performance evidence is separate from architecture correctness.** FLAN's
   first [repeated Metal/F32 series](acceptance/measurements/flan-t5-small-metal-benchmark-20260909-run.json)
   validates official vectors before three warmups and ten measured runs per

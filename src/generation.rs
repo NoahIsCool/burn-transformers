@@ -126,6 +126,8 @@ mod random;
 mod seq2seq;
 pub mod speculative;
 
+pub(crate) use metadata::read_token_selection;
+
 pub use causal::{
     CausalGenerationOutput, CausalGenerationRequest, GeneratedSequence, GenerationToken,
     generate_causal, generate_causal_streaming, generate_causal_streaming_with_hooks,
@@ -732,15 +734,44 @@ impl<B: Backend> LogitsProcessor<B> {
     /// so reported scores do not carry F16 log-sum-exp rounding.
     pub fn select_with_log_probs(&self, logits: Tensor<B, 2>) -> Result<TokenSelection<B>> {
         let token_ids = self.select(logits.clone())?;
-        let batch = token_ids.dims()[0];
-        let dtype = probability_accumulation_dtype(logits.dtype());
-        let selected = log_softmax(logits.cast(dtype), 1)
-            .gather(1, token_ids.clone().reshape([batch, 1]))
-            .squeeze_dim::<1>(1);
-        Ok(TokenSelection {
-            token_ids,
-            log_probabilities: selected,
-        })
+        Ok(with_log_probabilities(token_ids, logits))
+    }
+
+    /// Selects one token per row of unrelated sequences, each from its own random stream.
+    ///
+    /// Row `b` uses draw `draws[b].1` of the stream seeded with `draws[b].0`,
+    /// where [`Self::select_with_log_probs`] uses the next draws of this
+    /// processor's single stream. A processor for one sequence makes draw `t`
+    /// when it selects token `t`, so `(seed, t)` reproduces its choice inside
+    /// any batch. Greedy selection ignores the draws.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a wrong logits shape or a number of draws other than the
+    /// number of rows.
+    pub(crate) fn select_independent_rows(
+        &self,
+        logits: Tensor<B, 2>,
+        draws: &[(u64, u64)],
+    ) -> Result<TokenSelection<B>> {
+        let batch = self.validate_logits_shape(&logits)?;
+        if draws.len() != batch {
+            return Err(Error::Generation(format!(
+                "{} random draws were given for {batch} rows",
+                draws.len()
+            )));
+        }
+        let token_ids = match self.config.strategy {
+            SamplingStrategy::Greedy => logits.clone().argmax(1).squeeze_dim::<1>(1),
+            SamplingStrategy::Sample => {
+                let uniforms = draws
+                    .iter()
+                    .map(|&(seed, index)| splitmix64_uniform(seed, index))
+                    .collect();
+                sample_with_uniforms(logits.clone(), uniforms)
+            }
+        };
+        Ok(with_log_probabilities(token_ids, logits))
     }
 
     /// Validates a public logits boundary before backend reductions or sampling.
@@ -1090,6 +1121,24 @@ fn probability_accumulation_dtype(dtype: DType) -> DType {
     }
 }
 
+/// Pairs selected `[batch]` token IDs with their log probabilities under the logits.
+///
+/// The log-softmax runs in F32 for half-precision logits and F64 for F64 ones.
+fn with_log_probabilities<B: Backend>(
+    token_ids: Tensor<B, 1, Int>,
+    logits: Tensor<B, 2>,
+) -> TokenSelection<B> {
+    let batch = token_ids.dims()[0];
+    let dtype = probability_accumulation_dtype(logits.dtype());
+    let log_probabilities = log_softmax(logits.cast(dtype), 1)
+        .gather(1, token_ids.clone().reshape([batch, 1]))
+        .squeeze_dim::<1>(1);
+    TokenSelection {
+        token_ids,
+        log_probabilities,
+    }
+}
+
 /// Promotes half-precision logits to F32 and leaves F32 and F64 unchanged.
 ///
 /// Hugging Face upcasts next-token logits to F32 before any processor runs,
@@ -1128,7 +1177,7 @@ fn float_tensor_in_dtype<B: Backend, const D: usize>(
 ///
 /// Values lie strictly inside `(0, 1)` and are exact in F32 (see
 /// `random::interior_unit_f32`).
-fn splitmix64_uniform(seed: u64, index: u64) -> f32 {
+pub(crate) fn splitmix64_uniform(seed: u64, index: u64) -> f32 {
     random::interior_unit_f32(random::splitmix64(seed, index))
 }
 

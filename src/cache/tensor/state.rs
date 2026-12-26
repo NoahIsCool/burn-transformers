@@ -15,6 +15,9 @@
 //! clears single rows, and narrows model steps to a contiguous range of rows;
 //! the `file` submodule saves states and loads them back.
 
+use core::ops::Range;
+use std::path::Path;
+
 use burn::tensor::{Int, Tensor, backend::Backend};
 
 use crate::architecture::DecodeState as ArchitectureDecodeState;
@@ -27,13 +30,15 @@ use super::kv::{KvCommitPlan, selection_tensor, validate_batch, validate_reorder
 use super::recurrent::RecurrentCommitPlan;
 use super::{
     KvCacheStorage, NativeKvCache, NativeKvCacheSpec, RecurrentStateCache, RecurrentStateSpec,
-    TensorCacheError, TensorCacheResult,
+    RowCopy, TensorCacheError, TensorCacheResult,
 };
 
 mod file;
 mod rows;
 mod step;
 
+pub(crate) use file::{StateDescription, host_data};
+pub(crate) use rows::{KvLayerPair, resolve_copies};
 use step::StepVersions;
 pub use step::{StepBank, TensorStepWrites, TokenAlignment};
 
@@ -1099,6 +1104,11 @@ impl<B: Backend> TransactionalCache for TensorDecodeState<B> {
     }
 }
 
+/// Lets a model use the shared state as its own, without a wrapper.
+///
+/// Every method is that of the type, except that `decode_matches_prefill` keeps
+/// its default `false`: whether single tokens and longer inputs are computed by
+/// one formula is a property of the model, which this state does not know.
 impl<B: Backend> ArchitectureDecodeState<B> for TensorDecodeState<B> {
     /// Returns the fixed number of independently tracked cache rows.
     fn batch_size(&self) -> usize {
@@ -1133,6 +1143,61 @@ impl<B: Backend> ArchitectureDecodeState<B> for TensorDecodeState<B> {
     /// Returns the backend device shared by the session's cache allocations.
     fn device(&self) -> &B::Device {
         TensorDecodeState::device(self)
+    }
+
+    /// Returns a copy of both banks that shares their tensors until one side writes.
+    fn fork(&self) -> crate::Result<Self> {
+        TensorDecodeState::fork(self).map_err(Into::into)
+    }
+
+    /// Replaces rows by rows, or prefixes of rows, of another state of the same model.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> crate::Result<()> {
+        TensorDecodeState::copy_rows(self, source, copies).map_err(Into::into)
+    }
+
+    /// Replaces rows by other rows, or prefixes of rows, of this state.
+    fn copy_rows_within(&mut self, copies: &[RowCopy]) -> crate::Result<()> {
+        TensorDecodeState::copy_rows_within(self, copies).map_err(Into::into)
+    }
+
+    /// Empties the named rows of both banks.
+    fn clear_rows(&mut self, rows: &[usize]) -> crate::Result<()> {
+        TensorDecodeState::clear_rows(self, rows).map_err(Into::into)
+    }
+
+    /// Asks every cache group how much of a row's prefix it still holds.
+    fn reusable_prefix(&self, row: usize, limit: usize) -> crate::Result<usize> {
+        TensorDecodeState::reusable_prefix(self, row, limit).map_err(Into::into)
+    }
+
+    /// Returns whether no group forgets: no ring and no recurrent state.
+    fn keeps_every_prefix(&self) -> bool {
+        TensorDecodeState::keeps_every_prefix(self)
+    }
+
+    /// Returns the number of allocated rows, whatever the focus.
+    fn allocated_rows(&self) -> usize {
+        TensorDecodeState::allocated_rows(self)
+    }
+
+    /// Returns the allocated rows that model calls currently see.
+    fn focused_rows(&self) -> Range<usize> {
+        TensorDecodeState::focused_rows(self)
+    }
+
+    /// Narrows or widens the rows that model calls see.
+    fn focus_rows(&mut self, rows: Range<usize>) -> crate::Result<()> {
+        TensorDecodeState::focus_rows(self, rows).map_err(Into::into)
+    }
+
+    /// Saves the used part of every row of both banks.
+    fn save(&self, path: &Path, identity: &str) -> crate::Result<()> {
+        TensorDecodeState::save(self, path, identity).map_err(Into::into)
+    }
+
+    /// Replaces both banks by those of a saved state of the same geometry.
+    fn load(&mut self, path: &Path, identity: &str) -> crate::Result<()> {
+        TensorDecodeState::load(self, path, identity).map_err(Into::into)
     }
 }
 

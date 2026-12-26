@@ -37,13 +37,15 @@
 //! only slots beyond a row's length may hold the abandoned latents, which no
 //! read can reach and the next write overwrites (logical atomicity).
 
+use std::path::Path;
+
 use burn::tensor::{Int, Tensor, backend::Backend};
 
 use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions, Result,
     architecture::DecodeState as ArchitectureDecodeState,
     cache::{
-        CacheConfig, KvCacheStorage, NativeKvCacheSpec, TensorCacheError, TensorCacheMark,
+        CacheConfig, KvCacheStorage, NativeKvCacheSpec, RowCopy, TensorCacheError, TensorCacheMark,
         TensorDecodeState, TransactionalCache,
     },
     intervention::Layer,
@@ -52,6 +54,7 @@ use crate::{
         block::BlockLayout,
         block_plan::{first_uncacheable_context, rotary_contexts},
         ensure_same_device, prepare_stateful_rows, select_hidden_with_last_columns,
+        session::forward_session_operations,
         validate_logits_selection,
     },
     position::{RotaryAngles, RotaryFrequencies, rotary_angles_from_frequencies},
@@ -324,6 +327,38 @@ impl<B: Backend> ArchitectureDecodeState<B> for DeepseekV2DecodeState<B> {
     fn device(&self) -> &B::Device {
         self.tensors.device()
     }
+
+    /// Returns an independent state that shares its cache tensors until either side writes.
+    fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            tensors: self.tensors.fork()?,
+            kv_rank: self.kv_rank,
+            rope_width: self.rope_width,
+            bytes: self.bytes,
+            last_path: self.last_path,
+        })
+    }
+
+    /// Replaces rows by rows, or prompt prefixes of rows, of another state of this model.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        self.tensors
+            .copy_rows(&source.tensors, copies)
+            .map_err(Into::into)
+    }
+
+    /// Returns `true`: a step evaluates the formulas of the prompt path on the same caches.
+    fn decode_matches_prefill(&self) -> bool {
+        true
+    }
+
+    /// Restores a state saved from the same model identity and geometry.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        self.tensors.load(path, identity)?;
+        self.last_path = None;
+        Ok(())
+    }
+
+    forward_session_operations!(tensors);
 }
 
 impl<B: Backend> TransactionalCache for DeepseekV2DecodeState<B> {
