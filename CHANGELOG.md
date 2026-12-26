@@ -768,6 +768,19 @@ code written against unreleased sources.
   `gelu_pytorch_tanh`) does. Burn's composed graph rounded every operation and
   both constants to the activation dtype (BF16 `GeluTanh(-2)` was `-0.046875`
   instead of `-0.0454`). F32 and F64 evaluation is unchanged.
+- LayerNorm on F16 and BF16 inputs is evaluated in F32 and rounded once on every
+  backend, as in PyTorch. Burn computes it in the dtype of the input on Metal,
+  CUDA, ROCm, and CubeCL's CPU backend, and wherever gradients are recorded. In
+  F16 the square of a channel more than 255 from the mean is infinite, and the
+  whole token became the bias of the norm
+  ([docs/upstream/26](docs/upstream/26-layer-norm-half-precision.md)). In GPT-2
+  the first token of a text is such a token, and all others attend to it: with
+  the published weights in F16 on Metal, the logits of 23 tokens were off by up to
+  `40` at a scale of `160`, and 9 of the 23 most likely next tokens were wrong.
+  Now they are off by up to `0.34` and all are right; Transformers 5.27.1 in F16
+  is off by up to `0.32`. GPT-NeoX and composed models with a LayerNorm had the
+  same defect. A `Readout` with a LayerNorm now takes states of any floating
+  dtype, as one with an RMSNorm does.
 - SiLU on F16 and BF16 inputs is evaluated in F32 and rounded once, as
   PyTorch's `silu` (Transformers' `SiLUActivation`) does: in dense and gated
   MLPs, routed and shared experts, the SiLU attention output gate, and the
