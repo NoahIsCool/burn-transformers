@@ -216,6 +216,11 @@ bits, too, and give other logits.
 These comparisons have run:
 
 - all 256 codes and their products with scales, against PyTorch 2.10.0;
+- the arithmetic of DeepSeek's converter, in the assembly to which Triton 3.1.0
+  compiles its kernel for NVIDIA GPUs of compute capability 8.9 and 9.0: an exact
+  conversion of the codes, one F32 product, and one conversion to BF16, the last
+  two rounded to nearest even. The converter itself has not been run. Triton does
+  not compile it for the RTX 3090 (8.6) that was at hand;
 - three tiny models in FP8, against Transformers 5.2.0 on the decoded weights,
   in F32, rounded to BF16, and rounded to F16; one of them also packed to Q8 and
   to Q4 ([tiny goldens](#tiny-reference-goldens));

@@ -52,6 +52,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
+/// Takes the place of the system's allocator in this program.
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
@@ -66,6 +67,7 @@ const SMALL_ALLOCATIONS: u64 = 64 << 10;
 struct Discard;
 
 impl TensorSink for Discard {
+    /// Dropping a parameter cannot fail.
     type Error = Infallible;
 
     /// Drops the parameter.

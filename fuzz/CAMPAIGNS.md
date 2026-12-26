@@ -700,3 +700,19 @@ concurrent rate.
 | `fp8_matrices` | 901 | 997,129 | 1,106 | 5284 | 13068 | 776 | 403 MiB |
 
 It exited with status 0 and wrote no crash, timeout, or out-of-memory artifact.
+
+## 2026-12-25: FP8 matrices, after three changes to the loader
+
+`DTypePolicy::Auto` now counts only the weights that a model reads, the block size
+may stand in `text_config`, and the loader gives finished buffers to Burn without
+a copy. The harness learned to write sizes into `text_config`, alone, beside an
+equal one for the whole model, or beside another one, and got two seeds for that.
+The second campaign ran the command of the first on a fresh corpus, with the same
+tools, lockfile, and host (load average between 135 and 195), on the files of
+commit `88348730`.
+
+| Target | Seconds | Executed inputs | exec/s | cov | ft | Corpus | Peak RSS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fp8_matrices` | 901 | 710,375 | 788 | 5378 | 13264 | 808 | 405 MiB |
+
+It exited with status 0 and wrote no crash, timeout, or out-of-memory artifact.

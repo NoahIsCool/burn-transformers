@@ -154,9 +154,9 @@ type, a splitting rule, or a stated setting without import rules is an error,
 never an approximation.
 
 [FP8 checkpoints](README.md#fp8-checkpoints) such as DeepSeek-V3's are decoded
-to the weights that DeepSeek's converter to BF16 writes, bit for bit. That is
-tested with tiny models and with the headers of published files. No published FP8
-weights have been run, so none of these checkpoints is supported. Logits are
+with the arithmetic of DeepSeek's converter to BF16, which gives the same
+weights. Tiny models and the headers of published files are tested. No published
+FP8 weights have been run, so none of these checkpoints is supported. Logits are
 those of the BF16 weights; the official kernels round activations to eight bits
 as well, and give others.
 

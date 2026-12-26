@@ -22,7 +22,10 @@
 //! **once** to the target dtype, both to nearest with ties to even. That is bit for bit
 //!
 //! * what DeepSeek's converter `inference/fp8_cast_bf16.py` writes: its kernel loads the
-//!   codes as F32, multiplies them by the F32 scales, and stores the products as BF16;
+//!   codes as F32, multiplies them by the F32 scales, and stores the products as BF16. For
+//!   NVIDIA GPUs of compute capability 8.9 and 9.0, Triton 3.1.0 compiles this to an exact
+//!   conversion of the codes, one `mul.f32`, and one `cvt.rn.bf16.f32`. The last two round
+//!   to nearest even, and none of them flushes subnormal numbers to zero;
 //! * what Transformers 5.2.0 computes (`Fp8Dequantize` in
 //!   `integrations/finegrained_fp8.py`). It multiplies in the dtype of the scales, which is
 //!   the same F32 product when they are F32. Some files (`Qwen3.5-35B-A3B-FP8`) store BF16
