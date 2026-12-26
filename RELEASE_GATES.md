@@ -1120,8 +1120,9 @@ record promotes no checkpoint.
   F16 arithmetic overflows as IEEE F16 does (a cast, sum, or product beyond
   `65,504` gives infinity). The eager attention graph
   (`AttentionPrecisionMode::EagerFp32Softmax`: opt-in for the Llama family,
-  the F16/BF16 default of Muse-Glimmer, the default of GPT-2 and GPT-NeoX, and
-  the graph of score and pattern hooks) still exceeds the envelope in Flex/BF16
+  the F16/BF16 default of Muse-Glimmer, and at that time also the default of
+  GPT-2 and GPT-NeoX and the graph of score and pattern hooks) still exceeds the
+  envelope in Flex/BF16
   cached decode on Qwen3-4B (`1.106` against `1.054`, mean `0.157` against
   `0.100`) although its prompts
   and stateless rows stay within it; a fused dump reproduces the gate's own
@@ -1220,10 +1221,12 @@ profile), and its integrated-head rerun:
 - the packed Muse Q8 smoke's unexplained peak variance (31.87 to 45.68 GB
   across three runs at `c2936fe`; 31.89 GB at `f9f78b5`), to investigate with
   more alternated rounds (no bound applies);
-- Qwen2-7B in F16: uncalibrated, since two official graphs overflow (above),
-  and Burn's finite Metal/F16 logits rest on treating fully overflowed score
-  rows as excluded; no F16 claim is possible until an envelope exists (for
-  example from the SDPA graphs alone, which the current rule does not allow);
+- Qwen2-7B in F16: uncalibrated, since two official graphs overflow (above);
+  no F16 claim is possible until an envelope exists (for example from the SDPA
+  graphs alone, which the current rule does not allow). The finite Metal/F16
+  logits of these runs rest on treating fully overflowed score rows as
+  excluded. Since December 25 the default graph forms its scores in F32, as
+  PyTorch's SDPA does, so that no row overflows; the runs were not repeated;
 - the opt-in eager attention graph's Flex/BF16 cached decode on Qwen3-4B,
   outside the envelope (`1.106` against `1.054`, mean `0.157` against `0.100`)
   where the default graph passes;

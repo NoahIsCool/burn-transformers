@@ -20,11 +20,14 @@
 //!
 //! # Attention precision
 //!
-//! Attention defaults to [`AttentionPrecisionMode::EagerFp32Softmax`]: the
-//! score plane is materialized, softmax runs in F32, and `scores`/`pattern`
-//! hook points exist. [`GptNeoXForCausalLm::set_attention_precision`] selects
-//! [`AttentionPrecisionMode::BackendDefault`], the backend's fused kernel,
-//! which is faster but has no score or pattern points.
+//! Attention defaults to [`AttentionPrecisionMode::BackendDefault`], the backend's
+//! fused kernel. A pass whose hooks ask for scores or patterns forms both matrices
+//! instead. Either way F16 and BF16 layers evaluate attention in F32. The Pythia
+//! checkpoints need that: they are stored in F16, whose largest number is 65,504, and
+//! `q . k` reaches 680,000 in Pythia-160m. [`GptNeoXForCausalLm::set_attention_precision`]
+//! selects [`AttentionPrecisionMode::EagerFp32Softmax`], which rounds where
+//! Transformers' eager attention does and overflows where it does: in F16 the logits
+//! of Pythia-160m are NaN both here and there.
 //!
 //! # Hidden states
 //!
@@ -44,8 +47,7 @@
 //! - `attentions` is rejected before any work with [`Error::BackendCapability`],
 //!   exactly as GPT-2 rejects it: probabilities are not returned in
 //!   [`CausalLmOutput::attentions`] but are captured through the
-//!   `self_attention().pattern()` hook points of the default eager precision
-//!   mode;
+//!   `self_attention().pattern()` hook points;
 //! - `router_logits` and `auxiliary_losses` succeed with empty
 //!   [`CausalLmOutput::routers`] and no load-balancing loss, because every
 //!   block is dense and there is nothing to route.
@@ -115,8 +117,7 @@ impl<B: Backend> GptNeoXLayer<B> {
             config.num_attention_heads,
             config.num_attention_heads,
             config.head_dim(),
-        )
-        .with_precision_mode(AttentionPrecisionMode::EagerFp32Softmax);
+        );
         attention_config.bias = true;
         let mut attention = attention_config.init(device)?;
         for projection in [
@@ -166,22 +167,18 @@ impl<B: Backend> GptNeoXLayer<B> {
 
     /// Lists the points layer `index` emits, in emission order.
     ///
-    /// Query and key points follow RoPE. Scores and patterns appear only in
-    /// the eager attention precision mode.
+    /// Query and key points follow RoPE.
     fn activation_points(&self, index: usize) -> Vec<PointInfo> {
         let layer = Layer::decoder(index);
         let attention = layer.self_attention();
-        let mut points = vec![
+        vec![
             layer.residual_pre().info(),
             layer.attention_input().info(),
             attention.query().info(),
             attention.key().info(),
             attention.value().info(),
-        ];
-        if self.attention.precision_mode == AttentionPrecisionMode::EagerFp32Softmax {
-            points.extend([attention.scores().info(), attention.pattern().info()]);
-        }
-        points.extend([
+            attention.scores().info(),
+            attention.pattern().info(),
             attention.head_context().info(),
             layer.attention_output().info(),
             layer.mlp_input().info(),
@@ -189,8 +186,7 @@ impl<B: Backend> GptNeoXLayer<B> {
             layer.mlp_activation().info(),
             layer.mlp_output().info(),
             layer.residual_post().info(),
-        ]);
-        points
+        ]
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -318,10 +314,8 @@ impl<B: Backend> GptNeoXForCausalLm<B> {
 
     /// Sets every layer's attention precision mode.
     ///
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`] (the default) exposes
-    /// score and pattern hook points; [`AttentionPrecisionMode::BackendDefault`]
-    /// runs the backend's fused attention kernel without them. The catalog of
-    /// [`Self::activation_points`] follows each layer's mode.
+    /// [`AttentionPrecisionMode::BackendDefault`] is the default. Both modes offer
+    /// every hook point.
     pub fn set_attention_precision(&mut self, mode: AttentionPrecisionMode) {
         for layer in &mut self.layers {
             layer.attention.precision_mode = mode;

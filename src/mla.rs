@@ -28,8 +28,12 @@
 //!
 //! Latents use `[batch, token, rank]`; content queries use
 //! `[batch, head, query_token, content_channel]`, and the shared rotary key has one
-//! head. Projection components share dtype/device, with F32 softmax normalization
-//! and explicit exclusion masks for padded rows.
+//! head. Projection components share dtype/device; explicit exclusion masks hide padded
+//! rows. Scores and probabilities of F16 and BF16 components are formed in F32, as
+//! PyTorch's `scaled_dot_product_attention` forms them: F16 cannot hold a product
+//! `q . k` above 65,504, and BF16 keeps eight bits of it. The reference path then rounds
+//! once, to the contexts; the absorbed path also rounds `q^C_h W^K_h` and
+//! `sum_t p_t c_t`.
 //!
 //! # Hooks
 //!
@@ -66,10 +70,10 @@ use burn::{
 use crate::{
     Error, Result,
     attention::{
-        AttentionExecutionPolicy, bottom_right_causal_mask, causal_mask_needed,
-        eager_probabilities, emit_probabilities,
+        AttentionExecutionPolicy, AttentionPrecisionMode, bottom_right_causal_mask,
+        causal_mask_needed, eager_probabilities, emit_probabilities,
         heads::{emit_head_inputs, emit_head_outputs},
-        union_exclusions,
+        union_exclusions, widened,
     },
     intervention::{AttentionPoints, Axis, Hooks, PointInfo},
     layout,
@@ -544,8 +548,9 @@ impl<B: Backend> MultiLatentAttention<B> {
     /// Query and source lengths may differ. `mask` uses `true == excluded` and
     /// has shape `[batch, head, query, key]`; bias may broadcast along any axis.
     /// Causal alignment is bottom-right, useful when queries form a key suffix.
-    /// The graph expands K/V, forms input-dtype scores, softmaxes in F32, casts
-    /// weights back, and multiplies by V. Its score-plane memory is quadratic.
+    /// The graph expands K/V, forms scores and their softmax, and multiplies by V.
+    /// It does all that in F32 for F16 and BF16 inputs, whose contexts it rounds once.
+    /// Its score-plane memory is quadratic.
     pub fn attend(
         &self,
         projection: MlaProjection<B>,
@@ -620,6 +625,8 @@ impl<B: Backend> MultiLatentAttention<B> {
 
     /// Evaluates the head contexts on one complete score plane, whose scores and pattern it emits.
     ///
+    /// F16 and BF16 operands are evaluated in F32, and only the contexts are rounded.
+    ///
     /// `query` is `[batch, head, query, content + rotary]` and `exclusion`, if any,
     /// `[batch, head, query, key]` with `true == excluded`.
     fn complete_contexts(
@@ -631,8 +638,11 @@ impl<B: Backend> MultiLatentAttention<B> {
         points: AttentionPoints,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 4>> {
-        let scores = query.matmul(keys.swap_dims(2, 3)) * self.config.softmax_scale;
-        Ok(emit_probabilities(scores, exclusion, bias, points, hooks)?.matmul(values))
+        let dtype = query.dtype();
+        let scores =
+            widened(query).matmul(widened(keys).swap_dims(2, 3)) * self.config.softmax_scale;
+        let pattern = emit_probabilities(scores, exclusion, bias.map(widened), points, hooks)?;
+        Ok(pattern.matmul(widened(values)).cast(dtype))
     }
 
     /// Emits the head contexts, projects them, and emits what every head adds to the output.
@@ -884,13 +894,14 @@ impl<B: Backend> MultiLatentAttention<B> {
         // Validating first keeps an invalid policy an error on every backend.
         policy.validate()?;
         let planes = [points.scores(), points.pattern()];
+        let plane_dtype = AttentionPrecisionMode::BackendDefault.matrix_dtype(query.dtype());
         let context = if planes.iter().any(|point| hooks.needs_point(point.info())) {
             let exclusion = visibility.exclusion(batch, heads, 0..query_sequence, 0..key_sequence);
             self.complete_contexts(query, keys, Some(&exclusion), None, points, hooks)?
         } else {
             for point in planes {
                 let shape = [batch, heads, query_sequence, key_sequence];
-                hooks.skip_point(point, shape, query.dtype(), &query.device())?;
+                hooks.skip_point(point, shape, plane_dtype, &query.device())?;
             }
             self.bounded_contexts(&query, &keys, visibility, policy)?
         };
@@ -898,6 +909,9 @@ impl<B: Backend> MultiLatentAttention<B> {
     }
 
     /// Evaluates the head contexts of [`Self::mix_unabsorbed`] chunk by chunk.
+    ///
+    /// F16 and BF16 operands are evaluated in F32, and only the contexts are rounded. The
+    /// keys and values are cast once for all chunks.
     fn bounded_contexts(
         &self,
         query: &Tensor<B, 4>,
@@ -913,17 +927,17 @@ impl<B: Backend> MultiLatentAttention<B> {
         let policy = policy.effective_on::<B>(&device);
         let plan = policy.plan(batch, heads, query_sequence, keys.dims()[2])?;
         let chunked = plan.chunk_count() > 1;
+        let (keys, values) = (widened(keys.clone()), widened(values.clone()));
         let mut contexts = Vec::with_capacity(plan.chunk_count());
         for rows in plan.query_ranges() {
             let key_end = visibility.key_end(&rows);
             let exclusion = visibility.exclusion(batch, heads, rows.clone(), 0..key_end);
-            let scores = query
-                .clone()
-                .narrow(2, rows.start, rows.len())
+            let scores = widened(query.clone().narrow(2, rows.start, rows.len()))
                 .matmul(keys.clone().narrow(2, 0, key_end).swap_dims(2, 3))
                 * self.config.softmax_scale;
             let probabilities = eager_probabilities(scores, Some(&exclusion), None, None);
-            contexts.push(probabilities.matmul(values.clone().narrow(2, 0, key_end)));
+            let context = probabilities.matmul(values.clone().narrow(2, 0, key_end));
+            contexts.push(context.cast(query.dtype()));
             if chunked {
                 B::sync(&device).map_err(|error| {
                     Error::BackendCapability(format!(
@@ -1099,13 +1113,16 @@ impl<B: Backend> MultiLatentAttention<B> {
         }
         // All heads now read the same cached latents and shared rotary key, so
         // heads fold into the rows of one GEMM: [b, h*q, rank] x [b, rank, key].
+        // Scores and probabilities of F16 and BF16 components are formed in F32.
+        let dtype = all_latents.dtype();
+        let all_latents = widened(all_latents);
         let rows = heads * query_sequence;
-        let content_logits = layout::reshape(absorbed_query, [batch, rows, rank])
+        let content_logits = widened(layout::reshape(absorbed_query, [batch, rows, rank]))
             .matmul(all_latents.clone().swap_dims(1, 2));
         let rotary_queries = projection.query_rotary.clone();
         let rotary_keys = layout::reshape(all_rotary_keys, [batch, key_sequence, rotary]);
-        let rotary_logits = layout::reshape(rotary_queries, [batch, rows, rotary])
-            .matmul(rotary_keys.swap_dims(1, 2));
+        let rotary_logits = widened(layout::reshape(rotary_queries, [batch, rows, rotary]))
+            .matmul(widened(rotary_keys).swap_dims(1, 2));
         let logits = (content_logits + rotary_logits) * self.config.softmax_scale;
         let probabilities = emit_probabilities(
             layout::reshape(logits, plane),
@@ -1115,8 +1132,9 @@ impl<B: Backend> MultiLatentAttention<B> {
             hooks,
         )?;
         // sum_t p_t c_t for every head, again as one folded GEMM over the cache.
-        let aggregated_latent =
-            layout::reshape(probabilities, [batch, rows, key_sequence]).matmul(all_latents);
+        let aggregated_latent = layout::reshape(probabilities, [batch, rows, key_sequence])
+            .matmul(all_latents)
+            .cast(dtype);
         let aggregated_latent =
             layout::reshape(aggregated_latent, [batch, heads, query_sequence, rank]);
         let mut contexts = aggregated_latent.clone().matmul(value_weight);

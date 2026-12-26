@@ -1274,6 +1274,11 @@ impl AttentionPoints {
         self.point("value", PER_HEAD, SourceAxes::All)
     }
     /// Scaled/softcapped scores, before additive bias and exclusion masks.
+    ///
+    /// In F16 and BF16 models scores and patterns are F32, unless the layer runs the
+    /// eager graph ([`AttentionPrecisionMode::matrix_dtype`]).
+    ///
+    /// [`AttentionPrecisionMode::matrix_dtype`]: crate::attention::AttentionPrecisionMode::matrix_dtype
     pub fn scores(self) -> Point<4> {
         self.point("scores", LINKS, SourceAxes::Keys)
     }

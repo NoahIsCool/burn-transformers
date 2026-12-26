@@ -12,12 +12,13 @@
 //!
 //! # Precision and visibility
 //!
-//! Attention defaults to [`AttentionPrecisionMode::EagerFp32Softmax`], which
-//! materializes the score plane, runs the softmax in F32, and exposes the
-//! `scores` and `pattern` hook points that interpretability work needs.
-//! [`Gpt2Model::set_attention_precision`] switches every block to
-//! [`AttentionPrecisionMode::BackendDefault`], the backend's fused or flash
-//! kernel, which is faster and lighter but has no score or pattern points.
+//! Attention defaults to [`AttentionPrecisionMode::BackendDefault`], the backend's
+//! fused or flash kernel. A pass whose hooks ask for scores or patterns forms both
+//! matrices instead. Either way F16 and BF16 blocks evaluate attention in F32, which
+//! they need: `q . k` reaches 680,000 in Pythia-160m, a relative of GPT-2, and F16
+//! ends at 65,504. [`Gpt2Model::set_attention_precision`] switches every block to
+//! [`AttentionPrecisionMode::EagerFp32Softmax`], which rounds where Transformers'
+//! eager attention does and overflows where it does.
 //! Weights and residuals retain their backend dtype. Configuration chooses
 //! exact or tanh GELU explicitly. Causality and padding are independent:
 //! padding excludes keys, while padded queries still execute. Every batch row
@@ -108,8 +109,8 @@ fn linear<B: Backend>(input: usize, output: usize, std: f64, device: &B::Device)
 impl<B: Backend> Gpt2Block<B> {
     /// Builds a randomly initialized block with its zero-based attention scaling index.
     ///
-    /// Parameters follow [`Gpt2Config::init_policy`]; attention starts in the
-    /// eager, fully hookable precision mode.
+    /// Parameters follow [`Gpt2Config::init_policy`]; attention starts in
+    /// [`AttentionPrecisionMode::BackendDefault`].
     pub fn init(config: &Gpt2Config, index: usize, device: &B::Device) -> Result<Self> {
         config.validate()?;
         let mut attention_config = GroupedQueryAttentionConfig::new(
@@ -132,7 +133,6 @@ impl<B: Backend> Gpt2Block<B> {
         } else {
             scale
         });
-        attention_config.precision_mode = AttentionPrecisionMode::EagerFp32Softmax;
         let mut attention = attention_config.init(device)?;
         // HF Conv1D is already [input, output]. Row layout preserves that
         // parameter/record convention; importing must not transpose it again.
@@ -166,22 +166,17 @@ impl<B: Backend> Gpt2Block<B> {
     }
 
     /// Lists the points block `index` emits, in execution order.
-    ///
-    /// Scores and patterns appear only in the eager attention precision mode.
     fn activation_points(&self, index: usize) -> Vec<PointInfo> {
         let layer = Layer::decoder(index);
         let attention = layer.self_attention();
-        let mut points = vec![
+        vec![
             layer.residual_pre().info(),
             layer.attention_input().info(),
             attention.query().info(),
             attention.key().info(),
             attention.value().info(),
-        ];
-        if self.attention.precision_mode == AttentionPrecisionMode::EagerFp32Softmax {
-            points.extend([attention.scores().info(), attention.pattern().info()]);
-        }
-        points.extend([
+            attention.scores().info(),
+            attention.pattern().info(),
             attention.head_context().info(),
             layer.attention_output().info(),
             layer.mlp_input().info(),
@@ -189,8 +184,7 @@ impl<B: Backend> Gpt2Block<B> {
             layer.mlp_activation().info(),
             layer.mlp_output().info(),
             layer.residual_post().info(),
-        ]);
-        points
+        ]
     }
 
     /// Runs this block on `[batch, token, channel]` states, without embedding or readout.
@@ -328,10 +322,8 @@ impl<B: Backend> Gpt2Model<B> {
 
     /// Sets every block's attention precision mode.
     ///
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`] (the default) exposes
-    /// score and pattern hook points; [`AttentionPrecisionMode::BackendDefault`]
-    /// runs the backend's fused attention kernel without them. The catalog of
-    /// [`Self::activation_points`] follows each block's mode.
+    /// [`AttentionPrecisionMode::BackendDefault`] is the default. Both modes offer
+    /// every hook point.
     pub fn set_attention_precision(&mut self, mode: AttentionPrecisionMode) {
         for block in &mut self.layers {
             block.attention.precision_mode = mode;
@@ -347,7 +339,6 @@ impl<B: Backend> Gpt2Model<B> {
 
     /// Available points in execution order; the embedding point includes absolute positions.
     /// Attention points expose Q/K/V before head repetition and contexts before projection.
-    /// Scores/patterns require the block's explicit eager attention precision mode.
     pub fn activation_points(&self) -> Vec<PointInfo> {
         let mut points = vec![Stack::Decoder.embedding().info()];
         for (index, block) in self.layers.iter().enumerate() {

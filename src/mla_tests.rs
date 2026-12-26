@@ -1468,40 +1468,48 @@ fn bounded_reference_attention_matches_the_full_plane() {
     }
 }
 
-/// Every attention path takes its softmax in F32 and rounds each probability once.
+/// Every attention path forms scores and probabilities in F32 and rounds its contexts once.
 ///
-/// DeepSeek's code calls `softmax(..., dtype=torch.float32)` on scores in the
-/// model dtype and converts the probabilities back. The expected values repeat
-/// these steps. All scores, values, and output weights are multiples of powers
-/// of two that half precision holds exactly, so all four paths must return the
-/// same bits.
+/// PyTorch's `scaled_dot_product_attention`, which Transformers calls by default, does the
+/// same. Queries, keys, values, and output weights are multiples of powers of two that half
+/// precision holds exactly, and F32 holds the scores exactly.
 ///
 /// Keys come in pairs with nearly equal scores and opposite values. The last
 /// token sees all pairs, so its result is a small difference of probabilities.
-/// A softmax in half precision rounds twice, which would change this result by
-/// more than 5 percent.
+/// Rounding the probabilities to the dtype would change it by many times the
+/// accepted rounding of the result.
+///
+/// In a second case another key channel adds 90,000 to every product `q . k`, which changes
+/// no probability. F16 ends at 65,504.
 #[test]
-fn half_precision_attention_takes_its_softmax_in_f32() {
+fn half_precision_attention_is_evaluated_in_f32() {
     /// Number of tokens, which are both queries and keys.
     const TOKENS: usize = 8;
     let device = Default::default();
-    // Every head reads latent 0 as its content key and latents 1 and 2 as values.
+    // Every head reads latents 0 and 3 as its content key and latents 1 and 2 as values.
     let mut expansion = vec![0.0_f32; 5 * 14];
     for head in [0, 7] {
         expansion[head] = 1.0;
+        expansion[3 * 14 + head + 1] = 1.0;
         expansion[14 + head + 3] = 1.0;
         expansion[2 * 14 + head + 4] = 1.0;
     }
-    let mut latents = Vec::new();
-    for token in 0..TOKENS {
-        let score = [-46.0, -45.0, 58.0, 59.0, 80.0, 81.0, 58.0, 59.0][token] / 256.0;
-        let sign = if token % 2 == 0 { 1.0 } else { -1.0 };
-        latents.extend([score, sign, if token < 4 { sign } else { -sign }, 0.0, 0.0]);
-    }
-    let query = (0..2 * TOKENS)
-        .flat_map(|row| [if row < TOKENS { 1.0_f32 } else { 4.0 }, 0.0, 0.0])
-        .collect::<Vec<_>>();
-    for dtype in [DType::F16, DType::BF16] {
+    let half = [DType::F16, DType::BF16];
+    for (dtype, common) in half
+        .into_iter()
+        .flat_map(|dtype| [(dtype, 0.0), (dtype, 300.0)])
+    {
+        let context = format!("{dtype:?}, common part {common}²");
+        let mut latents = Vec::new();
+        for token in 0..TOKENS {
+            let score = [-46.0, -45.0, 58.0, 59.0, 80.0, 81.0, 58.0, 59.0][token] / 256.0;
+            let sign = if token % 2 == 0 { 1.0 } else { -1.0 };
+            let second = if token < 4 { sign } else { -sign };
+            latents.extend([score, sign, second, common, 0.0]);
+        }
+        let query = (0..2 * TOKENS)
+            .flat_map(|row| [if row < TOKENS { 2.0_f32 } else { 4.0 }, common, 0.0])
+            .collect::<Vec<_>>();
         let matrix = |values: &[f32], shape: [usize; 2]| {
             let data = TensorData::new(values.to_vec(), shape);
             Param::from_tensor(Tensor::<TestBackend, 2>::from_data(data, &device).cast(dtype))
@@ -1530,21 +1538,28 @@ fn half_precision_attention_takes_its_softmax_in_f32() {
         let (keys, values) = mla
             .expand_latents(projection.normalized_latent.clone())
             .unwrap();
-        let scores = projection
-            .query_content
-            .clone()
-            .matmul(keys.swap_dims(2, 3))
+        let wide = |tensor: Tensor<TestBackend, 4>| tensor.cast(DType::F32);
+        let scores = wide(projection.query_content.clone())
+            .matmul(wide(keys).swap_dims(2, 3))
             .mul_scalar(0.5)
             .mask_fill(mask.clone(), f32::NEG_INFINITY);
-        assert_eq!(scores.dtype(), dtype);
         let mixed = |probabilities: Tensor<TestBackend, 4>| {
             probabilities
-                .matmul(values.clone())
+                .matmul(wide(values.clone()))
                 .swap_dims(1, 2)
                 .reshape([1, TOKENS, 8])
         };
-        let probabilities = softmax(scores.clone().cast(DType::F32), 3).cast(dtype);
+        let probabilities = softmax(scores, 3);
         let expected = mixed(probabilities.clone());
+        // Whether an output is the F32 result, rounded once.
+        let half_unit = dtype.finfo().unwrap().epsilon as f32 / 2.0;
+        let is_rounded_once = |output: Tensor<TestBackend, 3>| {
+            let bound = expected.clone().abs() * (half_unit * 1.01) + 1e-6;
+            let excess = (output.cast(DType::F32) - expected.clone()).abs() - bound;
+            excess.max().into_scalar() <= 0.0
+        };
+        let rounded = wide(probabilities.clone().cast(dtype));
+        assert!(!is_rounded_once(mixed(rounded)), "{context}");
 
         let history = || {
             (
@@ -1559,31 +1574,25 @@ fn half_precision_attention_takes_its_softmax_in_f32() {
         let absorbed = absorbed(&mla, all, latents, rotary, Some(mask)).unwrap();
         for (path, output) in [("explicit", explicit), ("absorbed", absorbed)] {
             assert_eq!(
-                output.probabilities.into_data(),
-                probabilities.to_data(),
-                "{path} {dtype:?}"
+                output.probabilities.dtype(),
+                DType::F32,
+                "{path}, {context}"
             );
-            assert_eq!(
-                output.hidden_state.into_data(),
-                expected.to_data(),
-                "{path} {dtype:?}"
-            );
+            output
+                .probabilities
+                .into_data()
+                .assert_approx_eq::<f32>(&probabilities.to_data(), Tolerance::rel_abs(1e-6, 1e-7));
+            assert_eq!(output.hidden_state.dtype(), dtype, "{path}, {context}");
+            assert!(is_rounded_once(output.hidden_state), "{path}, {context}");
         }
         let (all, latents, rotary) = history();
         let policy = AttentionExecutionPolicy::query_chunked(3, 1 << 20);
         let bounded = bounded(&mla, all, latents, rotary, &visibility, policy).unwrap();
         let hooked = mla.attend(projection.clone(), None, None, true).unwrap();
         for (path, output) in [("bounded", bounded), ("hooked", hooked)] {
-            assert_eq!(output.into_data(), expected.to_data(), "{path} {dtype:?}");
+            assert_eq!(output.dtype(), dtype, "{path}, {context}");
+            assert!(is_rounded_once(output), "{path}, {context}");
         }
-
-        let largest = |tensor: Tensor<TestBackend, 3>| {
-            let last = tensor.narrow(1, TOKENS - 1, 1).cast(DType::F32);
-            last.abs().max().into_data().to_vec::<f32>().unwrap()[0]
-        };
-        let error = largest(mixed(softmax(scores, 3)) - expected.clone());
-        let size = largest(expected);
-        assert!(error > 0.05 * size, "{dtype:?}: {error} of {size}");
     }
 }
 
