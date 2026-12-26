@@ -312,6 +312,25 @@ fn half_precision_heads_keep_their_dtype() {
     assert_near(few, logits.cast(DType::F32).narrow(2, 8, 1), 5e-3);
 }
 
+/// Both kinds of final norm take states of another dtype than their own.
+///
+/// A dictionary's reconstruction, for example, is F32 although the model is F16.
+#[test]
+fn final_norms_take_states_of_any_dtype() {
+    let (rms, layer_norm, embedding) = (rms::<Cpu>(), layer_norm(), embedding());
+    let state = states::<Cpu>(0.7);
+    for norm in [NormRef::Rms(&rms), NormRef::Layer(&layer_norm)] {
+        let readout = Readout::new(Some(norm), VocabularyHead::Tied(&embedding));
+        let expected = readout.normalize(state.clone()).unwrap();
+        let half = readout.normalize(state.clone().cast(DType::F16)).unwrap();
+        assert_eq!(half.dtype(), DType::F16);
+        assert_near(half.cast(DType::F32), expected, 4e-3);
+        // The head's product still needs states of the head's dtype.
+        let result = readout.logit_lens(state.clone().cast(DType::F16));
+        assert!(matches!(result, Err(Error::BackendCapability(_))));
+    }
+}
+
 /// Inputs that do not fit are errors with both shapes, never panics.
 #[test]
 fn inputs_that_do_not_fit_are_refused() {
@@ -342,10 +361,6 @@ fn inputs_that_do_not_fit_are_refused() {
             assert!(matches!(result, Err(Error::Shape { .. })), "{result:?}");
         }
     }
-    // The backends' LayerNorm needs states of its own dtype.
-    let readout = Readout::new(Some(NormRef::Layer(&layer_norm)), head);
-    let result = readout.normalize(states::<Cpu>(0.7).cast(DType::F16));
-    assert!(matches!(result, Err(Error::BackendCapability(_))));
 }
 
 /// Gradients of a logit reach the state, the norm, and the head; packed heads are refused.

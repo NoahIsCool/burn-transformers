@@ -701,6 +701,10 @@ fn metal_unpacks_a_transposed_packed_weight_exactly() {
     not(any(feature = "rocm", feature = "attention-kernel-tracing"))
 ))]
 fn assert_transposed_weights_unpack_exactly<G: Backend>() {
+    use crate::checkpoint::quantization::{
+        QuantizationGroupSize, WeightQuantizationConfig, quantize_tensor_data,
+    };
+
     let [input, output] = [64, 24];
     for scheme in [SymmetricQuantization::Q8, SymmetricQuantization::Q4] {
         let quantized = quantize_tensor_data(

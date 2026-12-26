@@ -5,7 +5,7 @@ use core::ops::RangeInclusive;
 use burn::{
     backend::Flex,
     module::Param,
-    tensor::{DType, Tensor, TensorData, Tolerance, bf16, f16},
+    tensor::{DType, Tensor, TensorData, Tolerance, backend::Backend, bf16, f16},
 };
 
 use super::{
@@ -820,6 +820,142 @@ fn layer_norm_equals_the_module_of_burn() {
             }
         }
     }
+}
+
+/// Channels of three states, exact in F16 and BF16. Two of them have an outlier.
+///
+/// The residual streams of GPT-2 and OPT look like that. The square of a distance of 2,257
+/// or 284 from the mean is infinite in F16.
+const OUTLIERS: [[f32; 4]; 3] = [
+    [3008.0, -12.5, 0.75, 4.0],
+    [-378.0, 3.0, -1.5, 0.125],
+    [0.5, 0.25, -0.75, 1.0],
+];
+
+/// Scale and bias of the LayerNorm for [`OUTLIERS`], exact in F16 and BF16.
+const OUTLIER_NORM: [[f32; 4]; 2] = [[1.5, -0.5, 2.0, 0.75], [0.25, 1.0, -0.5, 0.125]];
+
+/// Normalizes [`OUTLIERS`] in F64 on the host: `(x − μ) γ / sqrt(var(x) + ε) + β`.
+fn normalized_outliers() -> Vec<f64> {
+    let [gamma, beta] = OUTLIER_NORM;
+    let normalize = |state: &[f32; 4]| {
+        let mean = state.iter().map(|x| f64::from(*x)).sum::<f64>() / 4.0;
+        let centered = state.map(|x| f64::from(x) - mean);
+        let deviation = (centered.iter().map(|x| x * x).sum::<f64>() / 4.0 + 1.0e-5).sqrt();
+        [0, 1, 2, 3].map(|c| centered[c] / deviation * f64::from(gamma[c]) + f64::from(beta[c]))
+    };
+    OUTLIERS.iter().flat_map(normalize).collect()
+}
+
+/// Checks that half-precision states are normalized in F32, whatever dtype the parameters have.
+///
+/// Every output is the F64 result rounded once: at most half a unit in the last place away, and
+/// one percent of that for the F32 arithmetic. The formula in F16 returns the bias alone for the
+/// first two states.
+fn assert_half_precision_layer_norms_are_evaluated_in_f32<B: Backend>() {
+    let device = B::Device::default();
+    let expected = TensorData::new(normalized_outliers(), [1, 3, 4]).convert::<f32>();
+    for (dtype, half_unit) in [
+        (DType::F16, 2.0_f32.powi(-11)),
+        (DType::BF16, 2.0_f32.powi(-8)),
+    ] {
+        if !B::supports_dtype(&device, dtype) {
+            continue;
+        }
+        let input = Tensor::<B, 2>::from_data(OUTLIERS, (&device, DType::F32));
+        let input = input.reshape([1, 3, 4]).cast(dtype);
+        for parameters in [dtype, DType::F32] {
+            let mut norm = LayerNormConfig::new(4).init::<B>(&device).unwrap();
+            let [gamma, beta] = OUTLIER_NORM.map(|values| {
+                let values = Tensor::<B, 1>::from_data(values, (&device, DType::F32));
+                Param::from_tensor(values.cast(parameters))
+            });
+            (norm.gamma, norm.beta) = (gamma, Some(beta));
+            let output = norm.forward(input.clone());
+            assert_eq!(output.dtype(), dtype);
+            let output = output.cast(DType::F32).into_data();
+            output.assert_approx_eq::<f32>(&expected, Tolerance::relative(1.01 * half_unit));
+        }
+    }
+}
+
+/// An outlier in a half-precision state does not erase the other channels.
+#[test]
+fn half_precision_layer_norms_are_evaluated_in_f32() {
+    assert_half_precision_layer_norms_are_evaluated_in_f32::<Flex>();
+}
+
+/// Nor does it where gradients are recorded: there Burn runs its formula on every backend.
+///
+/// The gradients in F16 are those in F32, rounded.
+#[cfg(feature = "autodiff")]
+#[test]
+fn half_precision_layer_norms_are_differentiated_in_f32() {
+    /// Autodiff over the CPU backend.
+    type Ad = burn::backend::Autodiff<Flex>;
+
+    /// The gradients of a weighted sum of the output with respect to the input and the scale.
+    fn gradients(dtype: DType) -> [Vec<f32>; 2] {
+        let device = Default::default();
+        let tensor = |values: [f32; 4]| {
+            let values = Tensor::<Ad, 1>::from_floats(values, &device);
+            Param::from_tensor(values.cast(dtype))
+        };
+        let mut norm = LayerNormConfig::new(4).init::<Ad>(&device).unwrap();
+        (norm.gamma, norm.beta) = (tensor(OUTLIER_NORM[0]), Some(tensor(OUTLIER_NORM[1])));
+        let input = Tensor::<Ad, 2>::from_floats(OUTLIERS, &device)
+            .cast(dtype)
+            .detach()
+            .require_grad();
+        let weights = matrix::<Ad>(3, 4, 0.7);
+        let output = norm.forward(input.clone()).cast(DType::F32);
+        let gradients = (output * weights).sum().backward();
+        let read = |values: TensorData| values.convert::<f32>().to_vec::<f32>().unwrap();
+        [
+            read(input.grad(&gradients).unwrap().into_data()),
+            read(norm.gamma.val().grad(&gradients).unwrap().into_data()),
+        ]
+    }
+
+    assert_half_precision_layer_norms_are_evaluated_in_f32::<Ad>();
+    let [reference, half] = [DType::F32, DType::F16].map(gradients);
+    for (reference, half) in reference.iter().zip(&half) {
+        let largest = reference
+            .iter()
+            .fold(0.0_f32, |largest, x| largest.max(x.abs()));
+        assert!(largest > 0.1);
+        for (reference, half) in reference.iter().zip(half) {
+            // F16 resolves 2⁻¹⁰ of a number and 2⁻²⁴ near zero.
+            let allowed = reference.abs() * 2.0_f32.powi(-10) + 2.0_f32.powi(-22);
+            assert!(
+                (reference - half).abs() <= allowed,
+                "{half} is not {reference}"
+            );
+        }
+    }
+}
+
+/// Metal runs the formula too, and the fix holds there.
+#[cfg(all(feature = "metal", target_os = "macos"))]
+#[test]
+#[ignore = "requires a Metal device"]
+fn metal_half_precision_layer_norms_are_evaluated_in_f32() {
+    assert_half_precision_layer_norms_are_evaluated_in_f32::<burn::backend::Metal>();
+}
+
+/// CUDA runs the formula too, and the fix holds there.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_half_precision_layer_norms_are_evaluated_in_f32() {
+    assert_half_precision_layer_norms_are_evaluated_in_f32::<burn::backend::Cuda>();
+}
+
+/// CubeCL's CPU backend runs the formula of the GPU backends.
+#[cfg(feature = "cpu")]
+#[test]
+fn cubecl_cpu_half_precision_layer_norms_are_evaluated_in_f32() {
+    assert_half_precision_layer_norms_are_evaluated_in_f32::<burn::backend::Cpu>();
 }
 
 /// A LayerNorm needs a width and a positive, finite stabilizer.
