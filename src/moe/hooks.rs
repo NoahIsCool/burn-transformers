@@ -398,7 +398,7 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         };
         let weights = rows.weights.clone().select(0, rows.order.clone());
         let contributions =
-            weighted_expert_contribution(outputs, weights.unsqueeze_dim(1), rows.precision);
+            weighted_expert_contribution(outputs, layout::insert_axis(weights, 1), rows.precision);
         if needed[1] {
             return self
                 .emit_rows(outputs_point, contributions, &places)

@@ -378,7 +378,10 @@ fn read_assignment_plan<B: Backend>(
     })?;
     let flagged = non_finite_tokens.is_some();
     let host = match non_finite_tokens {
-        Some(flags) => Tensor::cat(vec![selected_experts, flags.int().reshape([tokens, 1])], 1),
+        Some(flags) => Tensor::cat(
+            vec![selected_experts, layout::insert_axis(flags.int(), 1)],
+            1,
+        ),
         None => selected_experts,
     };
     let values = host
@@ -759,11 +762,8 @@ fn dispatch_routed_experts_in_blocks<B: Backend>(
             continue;
         }
         let inputs = rows.gather_inputs(&block);
-        let weights = rows
-            .weights
-            .clone()
-            .select(0, block.assignments.clone())
-            .unsqueeze_dim::<2>(1);
+        let weights = rows.weights.clone().select(0, block.assignments.clone());
+        let weights = layout::insert_axis::<_, 1, 2, _>(weights, 1);
         let compute = |expert, input, batch_rows: Option<&RowMap<B>>, local: Range<usize>| {
             let output = experts.run(expert, input, batch_rows)?;
             let weights = weights.clone().narrow(0, local.start, local.len());
@@ -899,7 +899,7 @@ pub fn load_balancing_loss<B: Backend>(
             probabilities.reshape([tokens, experts]).mean_dim(0),
         ),
     };
-    Ok((assignment_mean * probability_mean.unsqueeze_dim::<3>(1)).sum() * experts as f64)
+    Ok((assignment_mean * probability_mean.unsqueeze::<3>()).sum() * experts as f64)
 }
 
 /// Reads the smallest and largest expert ID with one device-to-host transfer.
@@ -1277,10 +1277,10 @@ impl<B: Backend> SparseMoe<B> {
         };
         let k = self.experts_per_token;
         Ok(SparseMoeOutput {
-            hidden_state: hidden_state.reshape([batch, sequence, hidden]),
-            router_logits: logits.reshape([batch, sequence, experts]),
-            selected_experts: decision.experts.reshape([batch, sequence, k]),
-            selected_weights: flat_weights.reshape([batch, sequence, k]),
+            hidden_state: layout::reshape(hidden_state, [batch, sequence, hidden]),
+            router_logits: layout::reshape(logits, [batch, sequence, experts]),
+            selected_experts: layout::reshape(decision.experts, [batch, sequence, k]),
+            selected_weights: layout::reshape(flat_weights, [batch, sequence, k]),
             expert_token_counts: dispatch.expert_token_counts,
             evaluated_experts: dispatch.evaluated_experts,
         })
