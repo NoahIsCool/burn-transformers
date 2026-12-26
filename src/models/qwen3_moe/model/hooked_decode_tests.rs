@@ -30,6 +30,7 @@ use crate::{
                 assert_padding_links_conform, assert_random_actions_conform,
                 assert_rearranged_caches_conform, assert_refused_calls_conform,
                 assert_unrequested_matrices_stay_fused, random_cases,
+                sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
         },
     },
@@ -49,6 +50,14 @@ fn state_for<M: HookedCausalLanguageModel<B>>(
         .new_decode_state_for(config, &Default::default())
         .unwrap()
 }
+
+/// How random sessions drive the decode states, which hold no proposals.
+const STATES: SessionStates<Model> = SessionStates {
+    allocate: |model, config, _| model.new_decode_state_for(config, &Default::default()),
+    tensors: |state| &mut state.tensors,
+    proposes: false,
+    proposals_extend: false,
+};
 
 // The shared contract.
 
@@ -220,6 +229,16 @@ proptest! {
         failing in any::<Index>(),
     ) {
         assert_abandoned_passes_leave_the_cache(&tiny_model(schedule, 51), &case, failing);
+    }
+
+    /// Every row goes on from its own tokens and their edits, however the rows moved and
+    /// ended before.
+    #[test]
+    fn sessions_conform(
+        schedule in prop::sample::select(Schedule::ALL.to_vec()),
+        session in random_sessions(VOCABULARY),
+    ) {
+        assert_session_conforms(&tiny_model(schedule, 65), &session, &STATES);
     }
 }
 

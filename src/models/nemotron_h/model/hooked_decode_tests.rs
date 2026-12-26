@@ -152,6 +152,7 @@ const STATES: SessionStates<Model> = SessionStates {
         NemotronHDecodeState::new_with_staging(model, config, rows, proposals, &Default::default())
     },
     tensors: |state| &mut state.tensors,
+    proposes: true,
     proposals_extend: true,
 };
 
