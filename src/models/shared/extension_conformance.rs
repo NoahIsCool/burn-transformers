@@ -10,7 +10,7 @@
 //! | logits with a replacement | an edit of the component's output, computed from its input |
 //! | the final states of a pass in stages, with either layer | those of the complete pass |
 //! | all activations and the logits of cached passes, with many layers | one stateless pass |
-//! | the same in F16 and BF16, with a replacement in every block | one stateless pass, up to rounding |
+//! | all activations and the logits in F16 and BF16, with a replacement in every block | one stateless pass, up to rounding |
 //! | the cache, when a layer withholds an activation that a hook needs | the cache before that pass |
 //!
 //! The rows about cached passes include the cache itself. All layers of a decode state hold
@@ -31,7 +31,7 @@ use burn::{
 use super::{
     expert_conformance::{Model, Rows, logits},
     hook_conformance::{
-        HookCase, assert_cached_hooks_conform, assert_half_precision_hooks_conform,
+        HookCase, assert_cached_hooks_conform, assert_half_precision_captures_conform,
         assert_late_failures_leave_the_cache, assert_rearranged_caches_conform,
     },
     test_support::{TestBackend, deterministic_parameters, floats, max_gap},
@@ -242,7 +242,7 @@ where
         let replaced = detoured(model, &parts, &Detour::INSTEAD);
         let untracked = assert_cached_hooks_conform(&replaced, &case);
         assert!(untracked.is_empty(), "{parts:?}: {untracked:?}");
-        assert_half_precision_hooks_conform(&replaced, &case);
+        assert_half_precision_captures_conform(&replaced, &case);
     }
 
     let mut silent = ExtendedModel::new(model.clone());
@@ -329,7 +329,7 @@ pub(crate) fn assert_layers_with_memory_conform<M>(
     let model = extended(NonZeroUsize::new(3));
     let untracked = assert_cached_hooks_conform(&model, &case);
     assert!(untracked.is_empty(), "{untracked:?}");
-    assert_half_precision_hooks_conform(&model, &case);
+    assert_half_precision_captures_conform(&model, &case);
     // A state with a window has forgotten what the next token of a shorter row reads.
     assert_rearranged_caches_conform(&extended(None), kept);
 }
@@ -362,5 +362,5 @@ pub(crate) fn assert_copied_attentions_conform<M>(
     let case = HookCase::new(&rows, prompt);
     let untracked = assert_cached_hooks_conform(&copied, &case);
     assert!(untracked.is_empty(), "{untracked:?}");
-    assert_half_precision_hooks_conform(&copied, &case);
+    assert_half_precision_captures_conform(&copied, &case);
 }

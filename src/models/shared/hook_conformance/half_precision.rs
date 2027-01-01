@@ -40,6 +40,10 @@ struct Narrow<'a, M> {
     dtype: DType,
     /// The text and its passes.
     case: &'a HookCase,
+    /// Every point of the model.
+    catalog: Vec<PointInfo>,
+    /// The points whose capture leaves the fused attention kernel in use.
+    fused: Vec<PointInfo>,
     /// Whether passes round every number as the complete pass does.
     is_exact: bool,
 }
@@ -79,27 +83,13 @@ pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<T
     case: &HookCase,
 ) {
     for dtype in [DType::F16, DType::BF16] {
-        let model = model.clone().map(&mut Cast(dtype));
-        let catalog = model.cached_activation_points().unwrap();
-        let context = format!("{dtype:?}");
-        // In F16, an edit may add products of a single row, such as those of one head.
-        let is_exact = assert_captures_keep_every_number(&context, &model, case, &catalog)
-            && dtype == DType::BF16;
-        assert_columns_without_a_token_conform(&model, case, &catalog);
-        let narrow = Narrow {
-            model,
-            dtype,
-            case,
-            is_exact,
-        };
-        let fused = without_matrices(&catalog);
-        narrow.assert_only_rounding_differs("fused", &fused, |_| {});
-        narrow.assert_only_rounding_differs("materialized", &catalog, |_| {});
+        let narrow = Narrow::new(model, dtype, case);
+        narrow.assert_captures_conform();
         let columns = case.prompt / 2..case.columns();
-        for point in one_of_each_kind(&catalog) {
+        for point in one_of_each_kind(&narrow.catalog) {
             if follows_tokens(&point) && !point.is_read_only() {
                 let context = format!("bent {}", point.name);
-                narrow.assert_only_rounding_differs(&context, &fused, |hooks| {
+                narrow.assert_only_rounding_differs(&context, &narrow.fused, |hooks| {
                     bend(hooks, &point, columns.clone());
                 });
             }
@@ -107,7 +97,48 @@ pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<T
     }
 }
 
-impl<M: HookedCausalLanguageModel<TestBackend>> Narrow<'_, M> {
+/// Asserts what [`assert_half_precision_hooks_conform`] does, except for edits.
+///
+/// Editing one point of every kind in turn is most of that check's time. A model with added
+/// layers can do without it once the model itself has passed: such layers have no code that
+/// treats an edited point differently, and
+/// [`assert_cached_hooks_conform`](super::assert_cached_hooks_conform) edits the same points in F32.
+pub(crate) fn assert_half_precision_captures_conform<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    case: &HookCase,
+) {
+    for dtype in [DType::F16, DType::BF16] {
+        Narrow::new(model, dtype, case).assert_captures_conform();
+    }
+}
+
+impl<'a, M: HookedCausalLanguageModel<TestBackend>> Narrow<'a, M> {
+    /// Converts a copy of `model` to `dtype`, whose captures must change no number.
+    fn new(model: &M, dtype: DType, case: &'a HookCase) -> Self {
+        let model = model.clone().map(&mut Cast(dtype));
+        let catalog = model.cached_activation_points().unwrap();
+        // In F16, an edit may add products of a single row, such as those of one head.
+        let is_exact =
+            assert_captures_keep_every_number(&format!("{dtype:?}"), &model, case, &catalog)
+                && dtype == DType::BF16;
+        Self {
+            fused: without_matrices(&catalog),
+            model,
+            dtype,
+            case,
+            catalog,
+            is_exact,
+        }
+    }
+
+    /// Compares captures of every point, first without and then with materialized attention, and
+    /// captures of a column without a token.
+    fn assert_captures_conform(&self) {
+        self.assert_only_rounding_differs("fused", &self.fused, |_| {});
+        self.assert_only_rounding_differs("materialized", &self.catalog, |_| {});
+        assert_columns_without_a_token_conform(&self.model, self.case, &self.catalog);
+    }
+
     /// Returns the limit at a point, for the largest `distance` from F32 up to there.
     ///
     /// Both are relative to the largest value of a tensor, or to one if that is more.

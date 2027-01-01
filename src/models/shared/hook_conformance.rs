@@ -97,7 +97,9 @@ mod half_precision;
 pub(crate) mod official;
 pub(crate) mod sessions;
 
-pub(crate) use half_precision::assert_half_precision_hooks_conform;
+pub(crate) use half_precision::{
+    assert_half_precision_captures_conform, assert_half_precision_hooks_conform,
+};
 
 /// Hook collection on the test backend.
 type TestHooks<'a> = Hooks<'a, TestBackend>;
