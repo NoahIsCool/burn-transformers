@@ -138,10 +138,9 @@ with this prompt. A neuron's output vector need not be a readable list of words.
   step, and a squeezed sum is no sum. The example applies the cap to the total before it
   compares.
 - **One prompt is one observation**, as with patching. Average over many.
-- **The points exist in some families only.** Single heads (`head_output()`), neurons
-  (`mlp_neurons()`), and the divisor (`final_norm_scale()`) are there in the Llama family,
-  Gemma, and models built from a spec. With another family, the example stops before the model
-  runs.
+- **The example needs an attention and an MLP in every block**, as in the Llama family and
+  Gemma. It stops with an error at latent attention, recurrent layers, and layers of experts.
+  Muse Glimmer, GPT-2, and GPT-NeoX do not list single heads and the divisor yet.
 - **Two options of a spec are not covered**, if you use the code on a model of your own. With a
   LayerNorm that has a bias and `NormPlacement::Sandwich`, the example stops with "the parts
   miss a logit". With an output gate, the split of a head by prompt tokens leaves the gate out

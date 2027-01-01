@@ -27,8 +27,9 @@ A hidden state is a row, so a matrix stands on its right, `y = x W`, and has the
 `query` is `[head, channel, width]` and `output` is `[head, width, channel]`.
 
 The addresses are those of the [activation points](./points.md), so weights and captures
-go together. In the Llama family, Gemma, and models built from a spec, you can capture a
-neuron's value at `mlp_neurons()`. Times its row of `output`, it is what that neuron writes.
+go together. In most models you can capture a neuron's value at
+[`mlp_neurons()`](./points.md#finer-points). Times its row of `output`, it is what that neuron
+writes.
 Gemma, OLMo 2, and specs with `NormPlacement::Sandwich` normalize the MLP's output once more
 before they add it to the residual stream; `norms(layer.mlp())?.output` is that norm.
 
@@ -149,8 +150,9 @@ In this prompt the head lowers the name that it reads, and mostly the one that a
 twice. [Direct logit attribution](../checkpoints/logit-attribution.md) finds this head
 among all others.
 
-- **Only some families have the points** that the function captures: the Llama family,
-  Gemma, and models built from a spec. In the others, the call fails before the model runs.
+- **Some models lack what the function asks for.** Muse Glimmer, T5, GPT-2, and GPT-NeoX do not
+  list the divisor of the last norm, so the call fails before the model runs. Latent attention
+  and recurrent layers have [no such matrices](#what-you-cannot-ask-for).
 - **Not for models with a norm after the attention**: Gemma, OLMo 2, and specs with
   `NormPlacement::Sandwich` or `Post`. `ov` leaves that norm out, and the numbers are then
   wrong, without an error. In Gemma 3 270M, a head that moves the same prompt by +3.941 toward
@@ -202,7 +204,7 @@ After all blocks, `logit_lens` gives the model's own logits. On the CPU, with a 
 every causal family, not one logit differed from those of a normal pass.
 
 `divisor` is the number by which the final norm divides the *complete* state. Capture it at
-`Stack::Decoder.final_norm_scale()` in the families named above, or compute it with
+`Stack::Decoder.final_norm_scale()` where the model lists that point, or compute it with
 `readout.divisor(last_state)` in any. The parts add up to the logits *before* a soft cap,
 which is no sum. `readout.soft_cap()` tells whether there is one.
 
