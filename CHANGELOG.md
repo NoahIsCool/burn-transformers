@@ -965,6 +965,14 @@ code written against unreleased sources.
 - Chat templates: the renderer reads `\r\n` and `\r` in template source as
   `\n`, as Jinja2 does, and keeps the newline right after `{% raw %}`, which
   Jinja2 does not trim and MiniJinja did.
+- Hooks in cached passes: a capture of `self_attention().head_output()` that
+  covers nothing but padding could not be read (`capture is unavailable; no
+  pass emitted or skipped its point`) when another action made the same passes
+  compute the heads' context. It reads zero now, as in one stateless pass. The
+  same holds for `sink_probability()` beside the scores or the pattern, and for
+  points of your own that `Hooks::apply_read_only` emits. A selection that such
+  a point cannot hold, such as a head that does not exist, is now reported in
+  the first pass on these paths too.
 - `Qwen3_5BackboneRecipe` reads `config.json` under the same rule for links as
   `load_local`. It followed a link to any file, and a named pipe in place of the
   file blocked it forever.

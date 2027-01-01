@@ -1262,6 +1262,28 @@ fn read_only_points_are_measured_and_never_changed() {
         .unwrap();
 }
 
+/// A pass whose tokens nobody reads tells the shape of a derived value all the same.
+///
+/// The second column is padding that no pass computes. A capture of it reads zero.
+#[test]
+fn unrequested_read_only_points_tell_their_shape() {
+    let norm = || Point::<2>::custom("toy.norm", [Axis::Batch, Axis::Token]);
+    let mut hooks = Hooks::<Cpu>::new();
+    let padding = hooks.capture(norm().tokens(1..));
+    hooks
+        .run_passes(vec![norm().info()], SequencePlan::new(2), |hooks| {
+            let layout = || Ok(PassLayout::dense(1, &[0]));
+            hooks.run_pass(Vec::new, layout, |hooks| {
+                hooks.apply_read_only(norm(), tensor(vec![5.0], [1, 1]), "only a measurement")
+            })?;
+            hooks.skip_columns(1)
+        })
+        .unwrap();
+    let padding = hooks.get(&padding).unwrap();
+    assert_eq!(padding.dims(), [1, 1]);
+    assert_eq!(read(padding), [0.0]);
+}
+
 /// A replacement must cover the tokens that its passes ask for.
 #[test]
 fn replacements_must_cover_the_selection() {
