@@ -23,7 +23,7 @@ No training, tokenizer, dataset download, or GPU is needed.
 
 ```sh
 python3 examples/mechanistic/clock_and_pizza/prepare.py
-cargo run --release --locked --offline --example clock_and_pizza
+cargo run --release --locked --example clock_and_pizza
 ```
 
 Preparation writes verified weights, PCA coordinates, and independent reference

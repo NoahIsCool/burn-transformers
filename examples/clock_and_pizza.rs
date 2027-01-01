@@ -1,7 +1,7 @@
 //! Isolate learned embedding circles in the released Clock and Pizza models.
 //!
 //! Prepare: python3 examples/mechanistic/clock_and_pizza/prepare.py
-//! Run: cargo run --release --locked --offline --example clock_and_pizza
+//! Run: cargo run --release --locked --example clock_and_pizza
 //! See examples/mechanistic/clock_and_pizza/README.md for the exact paper protocol.
 //!
 //! This checkpoint analysis projects centered F32 token embeddings into PCA
