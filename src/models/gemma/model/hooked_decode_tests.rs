@@ -15,9 +15,9 @@ use crate::{
             HookCase, assert_abandoned_passes_leave_the_cache, assert_cached_attentions_conform,
             assert_cached_hooks_conform, assert_explicit_positions_conform,
             assert_generation_hooks_conform, assert_half_precision_hooks_conform,
-            assert_mixing_edits_conform, assert_padding_links_conform,
-            assert_random_actions_conform, assert_refused_calls_conform,
-            assert_unrequested_matrices_stay_fused, random_cases,
+            assert_mixing_edits_conform, assert_padding_captures_conform,
+            assert_padding_links_conform, assert_random_actions_conform,
+            assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
         },
     },
 };
@@ -66,6 +66,14 @@ fn cached_hooks_conform_in_every_variant() {
 fn attention_to_padding_conforms() {
     for variant in GemmaVariant::ALL {
         assert_padding_links_conform(&tiny_model(variant, 47));
+    }
+}
+
+/// Captures of padding have their usual shape, whatever else the same passes compute.
+#[test]
+fn captures_of_padding_conform_beside_every_point() {
+    for variant in GemmaVariant::ALL {
+        assert_padding_captures_conform(&tiny_model(variant, 47));
     }
 }
 

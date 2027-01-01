@@ -323,7 +323,8 @@ impl<B: Backend> GroupedQueryAttention<B> {
     /// Emits what every head adds to the output and applies what edits make of it.
     ///
     /// `context` is `[batch, head, token, width]` after the output gate, and `output`
-    /// its projection for all heads, `[batch, token, channel]`.
+    /// its projection for all heads, `[batch, token, channel]`. A pass may compute the context
+    /// for another point alone. It then leaves the head outputs out and tells their shape.
     pub(super) fn emit_head_outputs(
         &self,
         context: Tensor<B, 4>,
@@ -332,11 +333,14 @@ impl<B: Backend> GroupedQueryAttention<B> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
         let point = points.head_output();
+        let dtype = context.dtype();
         if !hooks.needs_point(point.info()) {
+            let [batch, heads, tokens, _] = context.dims();
+            let shape = [batch, heads, tokens, self.hidden_size];
+            hooks.skip_point(point, shape, dtype, &context.device())?;
             return Ok(output);
         }
         let changes = hooks.is_edited(point.info());
-        let dtype = context.dtype();
         let heads = HeadProducts::of_output(&self.o_proj, self.query_heads, dtype)?;
         let outputs = heads.multiply(context)?;
         let read = hooks.apply(point, outputs.clone())?;

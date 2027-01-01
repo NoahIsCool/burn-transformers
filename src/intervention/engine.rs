@@ -239,14 +239,17 @@ impl<'a, B: Backend> Hooks<'a, B> {
     /// use burn::tensor::{Tensor, backend::Backend};
     /// use transformers::{Result, intervention::{Hooks, Point}};
     ///
-    /// /// Emits the terms of a sum, and applies what an edit makes of them.
+    /// /// Emits the `count` terms of a sum, and applies what an edit makes of them.
     /// fn emit_terms<B: Backend>(
     ///     sum: Tensor<B, 2>,
+    ///     count: usize,
     ///     terms: impl FnOnce() -> Tensor<B, 3>,
     ///     point: Point<3>,
     ///     hooks: &mut Hooks<'_, B>,
     /// ) -> Result<Tensor<B, 2>> {
     ///     if !hooks.needs_point(point.info()) {
+    ///         let [rows, channels] = sum.dims();
+    ///         hooks.skip_point(point, [count, rows, channels], sum.dtype(), &sum.device())?;
     ///         return Ok(sum);
     ///     }
     ///     let changes = hooks.is_edited(point.info());
@@ -1352,9 +1355,10 @@ impl<B: Backend> Hooks<'_, B> {
     /// fail with [`Error::Intervention`] and `reason`, because the computation would
     /// not notice them; `reason` should name the point to edit instead. A loss may
     /// use a capture with a gradient, whose graph leads to what the value was
-    /// derived from. Nothing happens unless [`Self::needs_point`] holds, so a value
-    /// that costs something is best computed only then. A list of points marks such
-    /// a point with [`PointInfo::is_read_only`] if it is a built-in one.
+    /// derived from. Unless [`Self::needs_point`] holds, only the shape is told, as by
+    /// [`Self::skip_point`], which is the cheaper call for a value that costs something.
+    /// A list of points marks such a point with [`PointInfo::is_read_only`] if it is a
+    /// built-in one.
     ///
     /// ```
     /// use burn::{backend::Flex, tensor::Tensor};
@@ -1383,7 +1387,7 @@ impl<B: Backend> Hooks<'_, B> {
         reason: &'static str,
     ) -> Result<()> {
         if !self.needs_point(point.info()) {
-            return Ok(());
+            return self.skip_point(point, tensor.dims(), tensor.dtype(), &tensor.device());
         }
         self.emit(point, tensor, Some(reason), Ok).map(drop)
     }
@@ -1396,7 +1400,7 @@ impl<B: Backend> Hooks<'_, B> {
     /// same attention operation. When the sink point is requested, this
     /// computes `p_sink = 1 - sum_k pattern` in F32 (the subtraction cancels
     /// almost all of the sum, which half precision would lose) and emits it as
-    /// `[batch, head, query]`; otherwise it does no work. Captures and
+    /// `[batch, head, query]`; otherwise it only tells the shape. Captures and
     /// observers see the value; edits fail with [`Error::Intervention`],
     /// because the sink mass is derived and changing it would not change the
     /// attention output. Call it only for attention with learned sinks, inside
@@ -1423,10 +1427,11 @@ impl<B: Backend> Hooks<'_, B> {
         pattern: &Tensor<B, 4>,
     ) -> Result<()> {
         let point = points.sink_probability();
-        if !self.needs_point(point.info()) {
-            return Ok(());
-        }
         let [batch, heads, queries, _] = pattern.dims();
+        if !self.needs_point(point.info()) {
+            let shape = [batch, heads, queries];
+            return self.skip_point(point, shape, DType::F32, &pattern.device());
+        }
         let mass = pattern
             .clone()
             .cast(DType::F32)
