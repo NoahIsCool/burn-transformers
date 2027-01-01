@@ -2842,7 +2842,7 @@ fn checkpoints_load_with_a_special_token_that_has_no_row() {
 
     /// Embedding rows of the tiny checkpoint, and words of its tokenizer.
     const ROWS: u32 = 96;
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_goldens/llama3");
+    let fixture = tiny_checkpoint("llama3");
     let root = tempfile::tempdir().expect("temporary model root");
     for file in ["config.json", "model.safetensors"] {
         std::fs::copy(fixture.join(file), root.path().join(file)).unwrap();
