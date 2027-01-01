@@ -248,8 +248,8 @@ impl<'a, B: Backend> Hooks<'a, B> {
     ///     hooks: &mut Hooks<'_, B>,
     /// ) -> Result<Tensor<B, 2>> {
     ///     if !hooks.needs_point(point.info()) {
-    ///         let [tokens, channels] = sum.dims();
-    ///         hooks.skip_point(point, [count, tokens, channels], sum.dtype(), &sum.device())?;
+    ///         let [rows, channels] = sum.dims();
+    ///         hooks.skip_point(point, [count, rows, channels], sum.dtype(), &sum.device())?;
     ///         return Ok(sum);
     ///     }
     ///     let changes = hooks.is_edited(point.info());
@@ -1355,9 +1355,9 @@ impl<B: Backend> Hooks<'_, B> {
     /// fail with [`Error::Intervention`] and `reason`, because the computation would
     /// not notice them; `reason` should name the point to edit instead. A loss may
     /// use a capture with a gradient, whose graph leads to what the value was
-    /// derived from. Unless [`Self::needs_point`] holds, nobody reads the value and only
-    /// its shape counts; for one that costs something, call [`Self::skip_point`] then. A
-    /// list of points marks such a point with [`PointInfo::is_read_only`] if it is a
+    /// derived from. Unless [`Self::needs_point`] holds, only the shape is told, as by
+    /// [`Self::skip_point`], which is the cheaper call for a value that costs something.
+    /// A list of points marks such a point with [`PointInfo::is_read_only`] if it is a
     /// built-in one.
     ///
     /// ```
@@ -1400,7 +1400,7 @@ impl<B: Backend> Hooks<'_, B> {
     /// same attention operation. When the sink point is requested, this
     /// computes `p_sink = 1 - sum_k pattern` in F32 (the subtraction cancels
     /// almost all of the sum, which half precision would lose) and emits it as
-    /// `[batch, head, query]`; otherwise it only tells this shape. Captures and
+    /// `[batch, head, query]`; otherwise it only tells the shape. Captures and
     /// observers see the value; edits fail with [`Error::Intervention`],
     /// because the sink mass is derived and changing it would not change the
     /// attention output. Call it only for attention with learned sinks, inside

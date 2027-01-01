@@ -76,15 +76,18 @@ fn main() -> std::result::Result<(), Box<dyn StdError>> {
 
     let (model, losses) = train(loaded.into_model(), &tokens, LEARNING_RATE)?;
     report(&model, &losses)?;
+    // ANCHOR: save
     let origin = PeftOrigin {
         base_model: Some(root.display().to_string()),
         task_type: Some("CAUSAL_LM".into()),
     };
     save_peft(&model.adapter_set(ADAPTER)?, &output, &origin)?;
+    // ANCHOR_END: save
     println!("Saved {}", output.display());
     Ok(())
 }
 
+// ANCHOR: train
 /// Attaches a new adapter to a model and fits it to one row of tokens.
 ///
 /// Returns the model without gradients, the adapter still attached, and the loss before
@@ -115,6 +118,7 @@ fn train(
     losses.push(next_token_loss(&model, &row)?.into_scalar());
     Ok((model.valid(), losses))
 }
+// ANCHOR_END: train
 
 /// Returns the mean cross entropy of every token given the ones before it.
 fn next_token_loss<B: Backend>(

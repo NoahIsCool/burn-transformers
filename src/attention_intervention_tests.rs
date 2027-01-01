@@ -1,5 +1,7 @@
 //! Observable behavior of projected-attention interventions.
 
+use std::iter;
+
 use burn::{
     backend::Flex,
     tensor::{Bool, Tensor, TensorData, Tolerance},
@@ -675,6 +677,81 @@ fn cached_passes_without_a_matrix_tell_its_shape() {
             assert_eq!(matrix.iter().any(|link| *link != 0.0), computed);
         }
     }
+}
+
+/// A cached pass tells the shape of every point that it leaves out, whatever else it computes.
+///
+/// One action asks for a point at the first token, and captures want every point at the second
+/// column, which is padding that no pass computes. The layer has sinks and a gate, hence every
+/// point that attention can have.
+#[test]
+fn left_out_points_tell_their_shape_beside_every_requested_one() {
+    use crate::intervention::{KeyAxis, PassLayout, SequencePlan};
+    let device = Default::default();
+    let mut config = GroupedQueryAttentionConfig::new(4, 2, 1, 2).with_attention_sinks(true);
+    config.output_gate = AttentionOutputGate::Sigmoid;
+    let module = config.init::<Flex>(&device).unwrap();
+    let points = Layer::decoder(0).self_attention();
+    let later = [
+        (points.scores(), [1, 2, 1, 2]),
+        (points.pattern(), [1, 2, 1, 2]),
+        (points.head_context(), [1, 2, 1, 2]),
+        (points.output_gate(), [1, 2, 1, 2]),
+        (points.head_output(), [1, 2, 1, 4]),
+    ];
+    // The points of one pass over the first token, in which `register`ed actions take part.
+    let run = |hooks: &mut Hooks<'_, Flex>| {
+        let catalog = module.activation_points(points);
+        hooks.run_passes(catalog, SequencePlan::new(2), |hooks| {
+            let whole = projection();
+            let step = AttentionProjection {
+                query: whole.query.narrow(2, 0, 1),
+                key: whole.key.narrow(2, 0, 1),
+                value: whole.value.narrow(2, 0, 1),
+                gate: Some(Tensor::ones([1, 1, 4], &device)),
+            };
+            let layout = || Ok(PassLayout::dense(1, &[0]));
+            let _output = hooks.run_pass(Vec::new, layout, |hooks| {
+                let keys = || Ok(KeyAxis::dense());
+                hooks.with_keys(keys, |hooks| {
+                    module.attend_cached_with_hooks(step, None, None, true, points, hooks)
+                })
+            })?;
+            hooks.skip_columns(1)
+        })
+    };
+    let names = later.iter().map(|(point, _)| point.info());
+    let names = names.chain([points.sink_probability().info()]);
+    for requested in iter::once(None).chain(names.map(Some)) {
+        let beside = requested.as_ref().map(|point| point.name.clone());
+        let mut hooks = Hooks::new();
+        if let Some(point) = requested {
+            hooks.capture_dynamic(point);
+        }
+        let captures = later
+            .iter()
+            .map(|(point, _)| hooks.capture(point.tokens(1..)))
+            .collect::<Vec<_>>();
+        let sink = hooks.capture(points.sink_probability().tokens(1..));
+        run(&mut hooks).unwrap();
+        for ((point, shape), capture) in later.iter().zip(&captures) {
+            let context = format!("{} beside {beside:?}", point.info().name);
+            let padding = hooks.get(capture);
+            let padding = padding.unwrap_or_else(|error| panic!("{context}: {error}"));
+            assert_eq!(padding.dims(), *shape, "{context}");
+            assert!(values(padding).iter().all(|value| *value == 0.0));
+        }
+        let sink = hooks.get(&sink);
+        let sink = sink.unwrap_or_else(|error| panic!("sink beside {beside:?}: {error}"));
+        assert_eq!(values(sink), [0.0; 2], "sink beside {beside:?}");
+    }
+
+    // A head that does not exist is reported although its token never comes.
+    let mut hooks = Hooks::new();
+    hooks.capture(points.head_context());
+    hooks.capture(points.head_output().tokens(1..).head(2));
+    let error = run(&mut hooks).unwrap_err().to_string();
+    assert!(error.contains("outside extent 2"), "{error}");
 }
 
 /// Structural edits retain causal exclusions, reject changed shapes, and preserve identity-transform output.

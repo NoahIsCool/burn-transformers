@@ -1,6 +1,6 @@
 //! Train an inserted adapter and replacement head through a frozen Qwen block.
 //!
-//! Random CPU smoke: `cargo run --release --locked --offline --features autodiff --example train_qwen_adapter`
+//! Random CPU smoke: `cargo run --release --locked --features autodiff --example train_qwen_adapter`
 //! Local weights: append `-- --model-dir /path/to/Qwen3.5-0.8B --steps 40`.
 //! This learns eight synthetic token-label pairs; it is not sentiment evaluation.
 //!

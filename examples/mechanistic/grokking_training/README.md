@@ -21,16 +21,16 @@ The same architecture still supports the independent
 
 ## Run locally
 
-A short CPU compatibility check needs no downloads:
+A short CPU compatibility check needs no model or dataset download:
 
 ```sh
-cargo run --release --locked --offline --features autodiff --example grokking_train -- --steps 10 --output target/mechanistic/grokking-smoke
+cargo run --release --locked --features autodiff --example grokking_train -- --steps 10 --output target/mechanistic/grokking-smoke
 ```
 
 The complete, preregistered run uses 40,000 full-batch updates:
 
 ```sh
-cargo run --release --locked --offline --features autodiff,metal --example grokking_train -- --backend metal --output target/mechanistic/grokking-training-metal-seed0
+cargo run --release --locked --features autodiff,metal --example grokking_train -- --backend metal --output target/mechanistic/grokking-training-metal-seed0
 ```
 
 Omit `metal` and `--backend metal` to use Flex on a CPU. `--benchmark --steps 10`
@@ -45,7 +45,7 @@ records; each checkpoint includes the optimizer's moments and counters.
 interrupted run with the same seed, backend, and output directory:
 
 ```sh
-cargo run --release --locked --offline --features autodiff,metal --example grokking_train -- --backend metal --resume --output target/mechanistic/grokking-training-metal-seed0
+cargo run --release --locked --features autodiff,metal --example grokking_train -- --backend metal --resume --output target/mechanistic/grokking-training-metal-seed0
 python3 examples/mechanistic/grokking_training/plot.py target/mechanistic/grokking-training-metal-seed0/progress.json --output target/mechanistic/grokking-training-metal-seed0/training.png
 ```
 
@@ -116,7 +116,7 @@ An independent centered least-squares fixture verifies its definition.
 A read-only replay can use Flex even when training used Metal:
 
 ```sh
-cargo run --release --locked --offline --features autodiff --example grokking_train -- --analyze --output target/mechanistic/grokking-training-metal-seed0
+cargo run --release --locked --features autodiff --example grokking_train -- --analyze --output target/mechanistic/grokking-training-metal-seed0
 ```
 
 It loads the learned Burn record and writes `learned-circuit-replay.json` without
@@ -134,7 +134,7 @@ remain distinct from the final-source replay.
 ## Check the example
 
 ```sh
-cargo test --release --locked --offline --features autodiff --example grokking_train
+cargo test --release --locked --features autodiff --example grokking_train
 python3 -m unittest discover -s examples/mechanistic/grokking_training -p 'test_*.py' -v
 ```
 
