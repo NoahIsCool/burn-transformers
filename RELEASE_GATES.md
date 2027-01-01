@@ -349,8 +349,9 @@ cargo test --locked --features cuda --lib model_tests::accelerators -- --ignored
 
 400 histories of each kind passed on CUDA (GeForce RTX 3090, driver 595.58,
 2026-12-25, in 98 s) and on CubeCL CPU (Apple M3 Max, 2026-12-24, in 177 s next
-to other work), both with debug builds and F32. Metal has not been run. The
-CubeCL CPU selection above includes the test.
+to other work), and 100 of each kind on Metal (Apple M3 Max, 2027-01-01, in
+728 s next to other work), all with debug builds and F32. The CubeCL CPU
+selection above includes the test.
 
 **Serving on accelerators.** `tests/serving_backends.rs` runs the engine of
 `transformers::serving` on an accelerator: three tiny models (full attention, a
@@ -372,15 +373,14 @@ cargo test --locked --features cuda --test serving_backends -- --ignored --nocap
 ```
 
 The suite prints how many tokens were decisive, that is, how many the scores
-allowed no other token for. On 2026-12-25 it passed in F32
+allowed no other token for. It passed in F32
 
-- on CUDA (GeForce RTX 3090) with 132 of 312 decisive, because this GPU rounds
-  the inputs of F32 products to TF32 and gets the wider bound; with tensor cores
-  switched off in CubeCL, all 312 were decisive;
-- on CubeCL CPU (x86-64 Linux, in nine minutes next to other work), which serves
-  with free rows only and without filters, with 155 of 156.
-
-Metal has not been run.
+- on CUDA (GeForce RTX 3090, 2026-12-25) with 132 of 312 decisive, because this
+  GPU rounds the inputs of F32 products to TF32 and gets the wider bound; with
+  tensor cores switched off in CubeCL, all 312 were decisive;
+- on CubeCL CPU (x86-64 Linux, 2026-12-25, in nine minutes next to other work),
+  which serves with free rows only and without filters, with 155 of 156;
+- on Metal (Apple M3 Max, 2027-01-01) with all 312 decisive.
 
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:
@@ -807,9 +807,10 @@ cache. `--features metal` or `cuda` moves the server to the GPU, and
 `TRANSFORMERS_SERVER_TOLERANCE`, which is `1e-3` in F32 and must be set for half
 precision and TF32; [the test](server/tests/real_model.rs) derives this bound.
 
-SmolLM-135M (revision `1d461723eec6`) passed on 2026-12-25 on Linux with 4 to 16
-slots, next to other work. No answer parted from the one given alone, and no
-decisive token was wrong. The largest differences of log probabilities were:
+SmolLM-135M (revision `1d461723eec6`) passed with 4 to 16 slots, next to other
+work, on 2026-12-25 on Linux and on 2027-01-01 on a Mac. No answer parted from
+the one given alone, and no decisive token was wrong. The largest differences of
+log probabilities were:
 
 | Weights | Backend and dtype | Tolerance | Between answers | From the reference | Decisive tokens |
 | --- | --- | --- | --- | --- | --- |
@@ -818,8 +819,8 @@ decisive token was wrong. The largest differences of log probabilities were:
 | SafeTensors | CUDA (GeForce RTX 3090), F32 with TF32 products | `1e-2` | `7.3e-3` | `2.3e-3` | 35 of 35 |
 | SafeTensors | the same GPU, F16 | `2e-2` | `1.3e-2` | `1.1e-2` | 35 of 35 |
 | Q4_K_M GGUF file | the same GPU, F16 | `2e-2` | `1.3e-2` | no bundle | no bundle |
-
-Metal has not been run.
+| SafeTensors | Metal (Apple M3 Max), F32 | `1e-3` | `1.3e-5` | `5.9e-5` | 35 of 35 |
+| SafeTensors | the same GPU, F16 | `2e-2` | `1.3e-2` | `6.2e-3` | 35 of 35 |
 
 ### Artifact-gated tokenizer and chat-template parity
 
