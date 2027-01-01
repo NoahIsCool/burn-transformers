@@ -59,6 +59,9 @@ fn sample<B: Backend, M: CausalLanguageModel<B>>(
   `model.set_row_scales(...)` before you generate, with one entry for each row of `prompt`.
   From then on, a batch with another number of rows is an error.
 
+The rows of such a batch start together and end together. To let requests come and go, use the
+[serving engine](../serving.md).
+
 `GenerationConfig` also has top-k, min-p, repetition penalties, stop sequences, and
 logit biases. For T5, `models::t5::generate_t5_beam_search` adds beam search.
 With row scales it takes a single beam only, because more beams give the decoder more rows
@@ -206,6 +209,10 @@ model can serve several states, and you can manipulate a state directly:
 | `truncate(...)` | Rolls rows back to an earlier length, to try another continuation. Qwen3.5, Nemotron-H, and sliding windows that have already dropped tokens can only go back to 0. An added layer that looks at earlier tokens has a state of its own, which must support this too ([below](#added-layers-in-the-state)) |
 | `reorder(...)` | Rearranges or duplicates rows, as beam search needs |
 | `reset()` | Empties the state for reuse |
+| `copy_rows(...)` | Takes over rows of another state, whole or up to a token. Read a long text once, then continue it in many ways |
+| `fork()` | Makes an independent copy, which shares its memory until one of the two changes |
+| `clear_rows(...)` | Empties single rows |
+| `save(...)`, `load(...)` | Keeps the state in a SafeTensors file, which is as confidential as the text itself |
 
 These come from the `DecodeState` trait. A call that fails leaves the state as it
 was.

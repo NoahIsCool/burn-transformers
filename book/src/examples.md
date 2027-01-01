@@ -28,13 +28,14 @@ These need no download and run on a CPU in seconds to a few minutes.
 ## Use a checkpoint
 
 Nothing is downloaded. `MODEL_DIR` stands for a checkpoint folder. `MODEL` can also be a GGUF
-file, and in `llama_generate` and `gemma_generate` the name of a model in the Hugging Face
-cache ([Working with checkpoints](./checkpoints/index.md)).
+file, and in `llama_generate`, `gemma_generate`, and `continuous_batching` the name of a model
+in the Hugging Face cache ([Working with checkpoints](./checkpoints/index.md)).
 
 | Example | What it shows | Arguments |
 | --- | --- | --- |
 | [llama_generate](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/llama_generate.rs) | Load, tokenize, and generate | `--features tokenizers --example llama_generate -- MODEL` |
 | [gemma_generate](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/gemma_generate.rs) | The same for Gemma 2 and 3, whose sliding-window blocks keep a smaller cache | `--features tokenizers --example gemma_generate -- MODEL` |
+| [continuous_batching](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/continuous_batching.rs) | [Answer eight prompts at the same time](./serving.md), and compare tokens and time with one after the other | `--features tokenizers --example continuous_batching -- MODEL` |
 | [logit_lens](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/logit_lens.rs) | [Watch a prediction form](./checkpoints/logit-lens.md) | `--features tokenizers --example logit_lens -- MODEL` |
 | [logit_attribution](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/logit_attribution.rs) | [Which heads, MLPs, and neurons favor one answer](./checkpoints/logit-attribution.md), for the Llama family and Gemma only. Each answer must be a single token. Without arguments it runs on random weights | `--features tokenizers --example logit_attribution -- MODEL_DIR "When Mary and John went to the store, John gave a drink to" " Mary" " John"` |
 | [activation_patching](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/activation_patching.rs) | [Find where a model keeps a fact](./checkpoints/patching.md) | `--features tokenizers --example activation_patching -- MODEL` |
