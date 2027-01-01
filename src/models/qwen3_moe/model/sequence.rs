@@ -12,6 +12,9 @@
 //! every token. All blocks share the rotary tables and one `[batch, 1, token, token]`
 //! plane of exclusions, which each expands to its heads without a copy. The attention
 //! kernel adds causality itself.
+//!
+//! In a staged run, an explicit [`AttentionPolicy`] takes the place of causality and of the
+//! window in its block. Padding stays hidden, and the policy's bias is added.
 
 use burn::tensor::{Bool, Tensor, backend::Backend};
 
@@ -30,9 +33,11 @@ pub(super) struct SequenceKeys<B: Backend> {
     angles: RotaryAngles<B>,
     /// What padding and the window exclude (`true` = excluded), `[batch, 1, token, token]`.
     exclusions: Option<Tensor<B, 4, Bool>>,
+    /// What padding alone excludes, for the blocks with a policy.
+    padding: Option<Tensor<B, 4, Bool>>,
     /// Tokens of the pass, unless the caller gave no mask.
     tokens: Option<TokenMask<B>>,
-    /// Per decoder layer: the policy that takes the place of causality in a staged run.
+    /// Per decoder layer: the policy that takes the place of its rule in a staged run.
     policies: Vec<Option<AttentionPolicy<B>>>,
 }
 
@@ -53,15 +58,25 @@ impl<B: Backend> SequenceKeys<B> {
         [batch, sequence]: [usize; 2],
         policies: Vec<Option<AttentionPolicy<B>>>,
     ) -> Result<Self> {
-        let rule = match window {
-            Some(window) => AttentionConnectivity::SlidingWindow { window },
-            None => AttentionConnectivity::Global,
-        };
         let device = angles.cosine.device();
         let plane = MaskGeometry::new(batch, 1, sequence, sequence);
+        let excluded_by = |rule: AttentionConnectivity| {
+            rule.exclusion_mask(false, plane, tokens, tokens, &device)
+        };
+        let exclusions = excluded_by(match window {
+            Some(window) => AttentionConnectivity::SlidingWindow { window },
+            None => AttentionConnectivity::Global,
+        })?;
+        // Without a window both planes are one, and only policies read the second.
+        let padding = if window.is_some() && policies.iter().any(Option::is_some) {
+            excluded_by(AttentionConnectivity::Global)?
+        } else {
+            exclusions.clone()
+        };
         Ok(Self {
             angles,
-            exclusions: rule.exclusion_mask(false, plane, tokens, tokens, &device)?,
+            exclusions,
+            padding,
             tokens: tokens.cloned(),
             policies,
         })
@@ -90,9 +105,14 @@ impl<B: Backend> LayerKeys<B> for SequenceKeys<B> {
     ) -> Result<Tensor<B, 3>> {
         let [batch, heads, sequence, _] = projection.query.dims();
         let shape = [batch, heads, sequence, sequence];
-        let mut mask = self.exclusions.clone().map(|plane| plane.expand(shape));
+        let policy = self.policies.get(layer).and_then(Option::as_ref);
+        let excluded = match policy {
+            Some(_) => &self.padding,
+            None => &self.exclusions,
+        };
+        let mut mask = excluded.clone().map(|plane| plane.expand(shape));
         let (mut bias, mut causal) = (None, true);
-        if let Some(Some(policy)) = self.policies.get(layer) {
+        if let Some(policy) = policy {
             let device = projection.query.device();
             mask = policy.exclusion_mask(mask, shape, &device)?;
             bias = policy.expanded_bias(shape, &device)?;

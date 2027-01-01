@@ -11,9 +11,12 @@
 //! |---|---|
 //! | the order in which a pass emits its points | the catalog |
 //! | the extents that the catalog states | every axis that does not depend on the input |
+//! | the order in which a pass draws lazy parameters | a pass without hooks |
+//! | the numbers that a pass returns, with fused attention | a pass without hooks, exactly |
 //! | captures of every point, with fused and with materialized attention | captures of the stateless pass |
 //! | captures in a column without a token, beside a capture of each kind | the shape and dtype of the stateless pass, and zeros |
 //! | an edit at each kind of point, limited to some tokens | the same edit in the stateless pass |
+//! | the hidden states that a pass returns, under these edits | captures of the same pass |
 //! | attention knockout by key and head, and replayed activations | the same actions in the stateless pass |
 //! | edits of every state and of every branch's input and output | what follows from the edited values |
 //! | a failing edit at every point | a cache that never saw the failed call |
@@ -25,6 +28,10 @@
 //!   ([`assert_every_split_conforms`]),
 //! - edits of proposals that a transaction accepts or takes back
 //!   ([`assert_proposals_conform`]),
+//! - models that hold the same numbers in another form ([`assert_same_activations`]),
+//! - caches whose rows moved or lost tokens ([`assert_rearranged_caches_conform`]),
+//! - calls without any token ([`assert_calls_without_a_token_conform`]), and passes that fail
+//!   after their last computation ([`assert_late_failures_leave_the_cache`]),
 //! - edits that combine rows, heads, or channels ([`assert_mixing_edits_conform`]),
 //! - passes that fail after they wrote to the cache
 //!   ([`assert_abandoned_passes_leave_the_cache`]) and calls that are refused
@@ -65,7 +72,11 @@
 //! | no mixer reads positions | [`assert_explicit_positions_conform`] | [`assert_unread_positions_conform`] |
 
 use core::ops::Range;
-use std::{cell::RefCell, iter};
+use std::{
+    cell::RefCell,
+    iter,
+    sync::{Arc, Mutex},
+};
 
 use burn::{
     module::{ModuleMapper, Param},
@@ -91,9 +102,14 @@ use crate::{
     },
 };
 
+mod half_precision;
 pub(crate) mod official;
 pub(crate) mod sessions;
 pub(crate) mod twins;
+
+pub(crate) use half_precision::{
+    assert_half_precision_captures_conform, assert_half_precision_hooks_conform,
+};
 
 /// Hook collection on the test backend.
 type TestHooks<'a> = Hooks<'a, TestBackend>;
@@ -220,6 +236,20 @@ impl HookCase {
             .iter()
             .map(|row| row[columns.clone()].iter().any(Option::is_some))
             .collect()
+    }
+
+    /// Whether a pass over `columns` reads a prompt, in which every row holds a token.
+    fn is_prompt(&self, columns: &Range<usize>) -> bool {
+        columns.end <= self.prompt && !self.active(columns).contains(&false)
+    }
+
+    /// Returns the same text with a token in place of all padding.
+    fn without_padding(&self) -> Self {
+        let mut case = self.clone();
+        for token in case.rows.iter_mut().flatten() {
+            token.get_or_insert(0);
+        }
+        case
     }
 
     /// Returns the row-major validity of `columns`.
@@ -385,9 +415,9 @@ fn run_pass<B: Backend, M: HookedCausalLanguageModel<B>>(
     state: &mut M::State,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<CausalLmOutput<B>> {
-    let whole = columns.end <= case.prompt && !case.active(&columns).contains(&false);
+    let is_prompt = case.is_prompt(&columns);
     let input = case.input(columns);
-    if whole {
+    if is_prompt {
         model.prefill_with_hooks(input, state, &all_outputs(), hooks)
     } else {
         model.decode_with_hooks(continuation(input), state, &all_outputs(), hooks)
@@ -408,6 +438,19 @@ fn host<const D: usize>(tensor: Tensor<TestBackend, D>) -> Vec<f32> {
     tensor.into_data().convert::<f32>().to_vec().unwrap()
 }
 
+/// Asserts that a tensor of `dtype` holds zeros alone. A value that is no number is not zero.
+fn assert_zeros<const D: usize>(context: &str, tensor: Tensor<TestBackend, D>, dtype: DType) {
+    assert_eq!(tensor.dtype(), dtype, "{context}");
+    let nonzero = host(tensor).into_iter().find(|&value| value != 0.0);
+    assert_eq!(nonzero, None, "{context}");
+}
+
+/// Returns the largest of the `relevant` magnitudes, but at least one.
+fn magnitude(values: &[f32], relevant: impl Fn(usize) -> bool) -> f32 {
+    let relevant = (0..values.len()).filter(|&index| relevant(index));
+    relevant.fold(1.0, |largest, index| largest.max(values[index].abs()))
+}
+
 /// Asserts agreement wherever `relevant` holds.
 ///
 /// The limit is relative to the largest of these values. Every number of a hidden state is a
@@ -420,9 +463,7 @@ fn assert_agrees(
     relevant: impl Fn(usize) -> bool,
 ) {
     assert_eq!(actual.len(), expected.len(), "{context}: size");
-    let largest = (0..expected.len())
-        .filter(|&index| relevant(index))
-        .fold(1.0_f32, |largest, index| largest.max(expected[index].abs()));
+    let largest = magnitude(expected, &relevant);
     for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
         let gap = (actual - expected).abs();
         assert!(
@@ -444,6 +485,19 @@ fn returned<B: Backend>(output: &CausalLmOutput<B>) -> Vec<(String, Tensor<B, 3>
         .collect()
 }
 
+/// Puts together what passes over consecutive columns return, like the output of one pass.
+fn returned_in_passes(outputs: &Outputs<TestBackend>) -> Vec<(String, Tensor<TestBackend, 3>)> {
+    let mut passes = outputs.iter().map(|(_, output)| returned(output));
+    let first = passes.next().expect("at least one pass");
+    passes.fold(first, |joined, pass| {
+        let pairs = joined.into_iter().zip(pass);
+        let pairs = pairs.map(|((name, left), (_, right))| (name, vec![left, right]));
+        pairs
+            .map(|(name, parts)| (name, Tensor::cat(parts, 1)))
+            .collect()
+    })
+}
+
 /// Asserts that every pass returns what the stateless pass does wherever a row holds a token.
 fn assert_outputs_agree(
     context: &str,
@@ -453,21 +507,38 @@ fn assert_outputs_agree(
 ) {
     let expected = returned(expected);
     for (columns, output) in actual {
-        let valid = case.valid(columns.clone()).concat();
-        let output = returned(&output);
-        assert_eq!(output.len(), expected.len(), "{context}: returned states");
-        for ((name, actual), (_, expected)) in output.into_iter().zip(&expected) {
-            let channels = expected.dims()[2];
-            let expected = expected.clone().narrow(1, columns.start, columns.len());
-            assert_eq!(actual.dtype(), expected.dtype(), "{context}: {name}");
-            assert_agrees(
-                &format!("{context}: {name} of columns {columns:?}"),
-                &host(actual),
-                &host(expected),
-                case.tolerance,
-                |index| valid[index / channels],
-            );
-        }
+        let expected = expected.iter().map(|(name, expected)| {
+            let expected = expected.clone();
+            let expected = expected.narrow(1, columns.start, columns.len());
+            (name.clone(), expected)
+        });
+        let expected = expected.collect::<Vec<_>>();
+        assert_output_agrees(context, case, &columns, &output, &expected, case.tolerance);
+    }
+}
+
+/// Asserts that the pass over `columns` returned `expected` wherever a row holds a token.
+fn assert_output_agrees(
+    context: &str,
+    case: &HookCase,
+    columns: &Range<usize>,
+    output: &CausalLmOutput<TestBackend>,
+    expected: &[(String, Tensor<TestBackend, 3>)],
+    tolerance: f32,
+) {
+    let valid = case.valid(columns.clone()).concat();
+    let output = returned(output);
+    assert_eq!(output.len(), expected.len(), "{context}: returned states");
+    for ((name, actual), (_, expected)) in output.into_iter().zip(expected) {
+        let channels = expected.dims()[2];
+        assert_eq!(actual.dtype(), expected.dtype(), "{context}: {name}");
+        assert_agrees(
+            &format!("{context}: {name} of columns {columns:?}"),
+            &host(actual),
+            &host(expected.clone()),
+            tolerance,
+            |index| valid[index / channels],
+        );
     }
 }
 
@@ -560,6 +631,9 @@ fn follows_tokens(point: &PointInfo) -> bool {
     point.axes.iter().any(Axis::follows_tokens)
 }
 
+/// Tells which elements of an activation count.
+type Relevant<'a> = dyn Fn(usize) -> bool + 'a;
+
 /// Asserts that two passes captured the same activations.
 fn assert_captures_agree(
     context: &str,
@@ -567,8 +641,21 @@ fn assert_captures_agree(
     expected: &[Captured],
     tolerance: f32,
 ) {
+    assert_captures_agree_within(context, actual, expected, |_, _| tolerance);
+}
+
+/// [`assert_captures_agree`] with a tolerance for each point that has a token axis.
+///
+/// `tolerance` gets the index of the point and tells which of its elements count. It is called in
+/// the order of `expected`.
+fn assert_captures_agree_within(
+    context: &str,
+    actual: &[Captured],
+    expected: &[Captured],
+    mut tolerance: impl FnMut(usize, &Relevant<'_>) -> f32,
+) {
     assert_eq!(actual.len(), expected.len());
-    for (actual, stateless) in actual.iter().zip(expected) {
+    for (index, (actual, stateless)) in actual.iter().zip(expected).enumerate() {
         let name = &stateless.point.name;
         assert_eq!(actual.point, stateless.point);
         if !follows_tokens(&stateless.point) {
@@ -583,12 +670,13 @@ fn assert_captures_agree(
                 .find(|captured| captured.point.name == pattern)
                 .unwrap_or_else(|| panic!("{name} is compared only where {pattern} is positive"))
         });
+        let relevant = |element: usize| links.is_none_or(|pattern| pattern.values[element] > 0.0);
         assert_agrees(
             &format!("{context}: {name}"),
             &actual.values,
             &stateless.values,
-            tolerance,
-            |index| links.is_none_or(|pattern| pattern.values[index] > 0.0),
+            tolerance(index, &relevant),
+            relevant,
         );
     }
 }
@@ -636,7 +724,61 @@ fn one_of_each_kind(points: &[PointInfo]) -> Vec<PointInfo> {
         .collect()
 }
 
-/// Runs `register`ed actions statelessly and in passes, and compares outputs and final states.
+/// Returns the points whose activations a pass also returns as its hidden states.
+///
+/// These are the embedding, the residual stream after every block, and the final states, or
+/// the output of the last layer that was added there.
+fn returned_points(catalog: &[PointInfo]) -> Vec<PointInfo> {
+    let stack = Stack::Decoder;
+    let [first, last] = [stack.embedding(), stack.final_norm()].map(|point| point.info().name);
+    let mut returned: Vec<PointInfo> = Vec::new();
+    // Whether only added layers lie between a returned state and the current point.
+    let mut directly_after = false;
+    for point in catalog {
+        let name = &point.name;
+        if name.contains(".added.") {
+            if directly_after && name.ends_with(".output") {
+                returned.pop();
+                returned.push(point.clone());
+            }
+            continue;
+        }
+        directly_after = *name == first || name.ends_with(".residual.post") || *name == last;
+        if directly_after {
+            returned.push(point.clone());
+        }
+    }
+    returned
+}
+
+/// Asserts that a complete pass returns the hidden states that the hooks left behind.
+///
+/// `captured` holds [`returned_points`] after every other action. Comparing the outputs of a cached
+/// pass with a complete one cannot show this, because the two could return the same wrong states.
+fn assert_returned_states_are_captured(
+    context: &str,
+    case: &HookCase,
+    output: &CausalLmOutput<TestBackend>,
+    captured: &[Captured],
+) {
+    let valid = case.valid(0..case.columns()).concat();
+    let states = output.hidden_states.iter();
+    assert_eq!(states.len(), captured.len(), "{context}: returned states");
+    // Models that keep them name the final states a second time.
+    let states = states.chain(&output.final_hidden_state);
+    for (state, captured) in states.zip(captured.iter().chain(captured.last())) {
+        let channels = state.dims()[2];
+        assert_agrees(
+            &format!("{context}: returned {}", captured.point.name),
+            &host(state.clone()),
+            &captured.values,
+            0.0,
+            |index| valid[index / channels],
+        );
+    }
+}
+
+/// Runs `register`ed actions statelessly and in passes, and compares outputs and hidden states.
 ///
 /// Returns the stateless final states, so callers can check that an action had an effect.
 fn assert_actions_agree<M: HookedCausalLanguageModel<TestBackend>>(
@@ -645,24 +787,26 @@ fn assert_actions_agree<M: HookedCausalLanguageModel<TestBackend>>(
     case: &HookCase,
     register: impl Fn(&mut TestHooks<'_>),
 ) -> Vec<f32> {
-    let watched = [Stack::Decoder.final_norm().info()];
+    let watched = returned_points(&model.cached_activation_points().unwrap());
     let mut reference = Hooks::new();
     register(&mut reference);
     let expected = capture_all(&mut reference, &watched);
     let complete = stateless(model, case, &mut reference).unwrap();
+    let expected = read_all(&reference, &expected);
+    assert_returned_states_are_captured(context, case, &complete, &expected);
     let mut hooks = Hooks::new();
     register(&mut hooks);
     let actual = capture_all(&mut hooks, &watched);
     let outputs = in_passes(model, case, &mut hooks).unwrap();
     assert_outputs_agree(context, case, outputs, &complete);
-    let expected = read_all(&reference, &expected);
     assert_captures_agree(
         context,
         &read_all(&hooks, &actual),
         &expected,
         case.tolerance,
     );
-    expected.into_iter().next().unwrap().values
+    let last = expected.into_iter().next_back();
+    last.expect("the final states are watched").values
 }
 
 /// Asserts the complete contract of the module documentation for one text.
@@ -676,6 +820,8 @@ pub(crate) fn assert_cached_hooks_conform<M: HookedCausalLanguageModel<TestBacke
     let catalog = model.cached_activation_points().unwrap();
     assert_extents_are_stated(&catalog);
     assert_catalog_order(model, case, &catalog);
+    assert_parameters_are_drawn_in_order(model, case, &catalog);
+    assert_captures_keep_every_number("F32", model, case, &catalog);
     assert_captures_conform(model, case, &catalog);
     assert_columns_without_a_token_conform(model, case, &catalog);
     assert_edits_conform(model, case, &catalog);
@@ -735,22 +881,179 @@ pub(crate) fn assert_catalog_order<M: HookedCausalLanguageModel<TestBackend>>(
     assert_eq!(seen.into_inner(), expected, "emission order");
 }
 
+/// Makes every parameter lazy and notes which ones are drawn, by their place in the module.
+struct Undrawn {
+    /// The place of every drawn parameter, in the order of drawing.
+    drawn: Arc<Mutex<Vec<usize>>>,
+    /// The number of parameters visited so far.
+    visited: usize,
+}
+
+impl ModuleMapper<TestBackend> for Undrawn {
+    /// Replaces a parameter by a lazy one with the same value.
+    fn map_float<const D: usize>(
+        &mut self,
+        param: Param<Tensor<TestBackend, D>>,
+    ) -> Param<Tensor<TestBackend, D>> {
+        let (id, tensor, _mapper) = param.consume();
+        let (device, shape) = (tensor.device(), tensor.shape());
+        let (drawn, place) = (Arc::clone(&self.drawn), self.visited);
+        self.visited += 1;
+        let draw = move |_: &_, _| {
+            drawn.lock().unwrap().push(place);
+            tensor.clone()
+        };
+        Param::uninitialized(id, draw, device, false, shape)
+    }
+}
+
+/// Listing points draws no parameter of a fresh model, and captures leave the order of drawing.
+///
+/// Burn draws a parameter when something first reads it. In another order, the same seed gives
+/// another model, so even a capture would seem to change what the model computes.
+///
+/// Tokens take the place of padding here. A capture of router scores may send padding to
+/// other experts, which draws their parameters.
+fn assert_parameters_are_drawn_in_order<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    case: &HookCase,
+    catalog: &[PointInfo],
+) {
+    let case = case.without_padding();
+    let options = ForwardOptions::default();
+    let fresh = || {
+        let mut undrawn = Undrawn {
+            drawn: Arc::default(),
+            visited: 0,
+        };
+        (model.clone().map(&mut undrawn), undrawn.drawn)
+    };
+    let (listed, drawn) = fresh();
+    let stateless = listed.activation_points().unwrap();
+    assert_eq!(stateless, model.activation_points().unwrap());
+    assert_eq!(listed.cached_activation_points().unwrap(), catalog);
+    let drawn = drawn.lock().unwrap();
+    assert!(drawn.is_empty(), "listing the points draws {drawn:?}");
+    let order = |cached: bool, points: Option<&[PointInfo]>| {
+        let (model, drawn) = fresh();
+        let input = case.input(0..case.columns());
+        let mut hooks = Hooks::new();
+        capture_all(&mut hooks, points.unwrap_or_default());
+        let output = if cached {
+            let config = CacheConfig::new(case.rows.len(), case.columns()).unwrap();
+            let state = model.new_decode_state_for(config, &Default::default());
+            let mut state = state.unwrap();
+            match points {
+                None => model.prefill(input, &mut state, &options),
+                Some(_) => model.prefill_with_hooks(input, &mut state, &options, &mut hooks),
+            }
+        } else {
+            match points {
+                None => model.forward(input, &options),
+                Some(_) => model.forward_with_hooks(input, &options, &mut hooks),
+            }
+        };
+        output.unwrap();
+        drawn.lock().unwrap().clone()
+    };
+    let fused = without_matrices(catalog);
+    let mut sets = vec![Vec::new(), fused, catalog.to_vec()];
+    sets.extend(
+        one_of_each_kind(catalog)
+            .into_iter()
+            .map(|point| vec![point]),
+    );
+    for cached in [false, true] {
+        let expected = order(cached, None);
+        assert!(!expected.is_empty(), "a pass draws the parameters it uses");
+        for points in &sets {
+            let names = points.iter().map(|point| &point.name).collect::<Vec<_>>();
+            assert_eq!(
+                order(cached, Some(points)),
+                expected,
+                "cached {cached}: parameters drawn while capturing {names:?}"
+            );
+        }
+    }
+}
+
+/// Returns the points whose capture leaves the fused attention kernel in use.
+fn without_matrices(catalog: &[PointInfo]) -> Vec<PointInfo> {
+    let matrices = [".scores", ".pattern", ".sink_probability"];
+    let kept = catalog.iter().filter(|point| {
+        let mut suffixes = matrices.iter();
+        !suffixes.any(|suffix| point.name.ends_with(suffix))
+    });
+    kept.cloned().collect()
+}
+
+/// Asserts that captures change no number of a pass while its attention keeps the fused kernel.
+///
+/// All other checks compare one pass with hooks to another, up to rounding. If the mere presence
+/// of hooks took a pass through a coarser dtype, only this one would show it.
+///
+/// The text has tokens in place of its padding. A capture of router scores may send padding to
+/// other experts, and some backends then round the tokens beside it in another way.
+///
+/// Returns whether passes without hooks also return every number of a complete pass.
+fn assert_captures_keep_every_number<M: HookedCausalLanguageModel<TestBackend>>(
+    context: &str,
+    model: &M,
+    case: &HookCase,
+    catalog: &[PointInfo],
+) -> bool {
+    let case = &case.without_padding();
+    let options = all_outputs();
+    let config = CacheConfig::new(case.rows.len(), case.capacity).unwrap();
+    let state = model.new_decode_state_for(config, &Default::default());
+    let mut state = state.unwrap();
+    let plain = case.passes().into_iter().map(|columns| {
+        let input = case.input(columns.clone());
+        let output = if case.is_prompt(&columns) {
+            model.prefill(input, &mut state, &options)
+        } else {
+            model.decode(continuation(input), &mut state, &options)
+        };
+        returned(&output.unwrap())
+    });
+    let plain = plain.collect::<Vec<_>>();
+    let everything = 0..case.columns();
+    let complete = model.forward(case.input(everything.clone()), &options);
+    let complete = returned(&complete.unwrap());
+
+    for (actions, points) in [
+        ("no action", Vec::new()),
+        ("captures", without_matrices(catalog)),
+    ] {
+        let context = format!("{context}, {actions}");
+        let mut hooks = Hooks::new();
+        capture_all(&mut hooks, &points);
+        let hooked = in_passes(model, case, &mut hooks).unwrap();
+        for ((columns, output), expected) in hooked.into_iter().zip(&plain[case.plain..]) {
+            assert_output_agrees(&context, case, &columns, &output, expected, 0.0);
+        }
+        let mut hooks = Hooks::new();
+        capture_all(&mut hooks, &points);
+        let output = stateless(model, case, &mut hooks).unwrap();
+        assert_output_agrees(&context, case, &everything, &output, &complete, 0.0);
+    }
+    let mut passes = case.passes().into_iter().zip(plain);
+    passes.all(|(columns, states)| {
+        let mut states = states.into_iter().zip(&complete);
+        states.all(|((_, state), (_, complete))| {
+            let complete = complete.clone().narrow(1, columns.start, columns.len());
+            host(state) == host(complete)
+        })
+    })
+}
+
 /// Compares captures of every point, first without and then with materialized attention.
 fn assert_captures_conform<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
     catalog: &[PointInfo],
 ) {
-    let materialized = [".scores", ".pattern", ".sink_probability"];
-    let fused = catalog
-        .iter()
-        .filter(|point| {
-            !materialized
-                .iter()
-                .any(|suffix| point.name.ends_with(suffix))
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let fused = without_matrices(catalog);
     for (context, points) in [("fused", fused.as_slice()), ("materialized", catalog)] {
         let mut reference = Hooks::new();
         let expected = capture_all(&mut reference, points);
@@ -1126,6 +1429,37 @@ pub(crate) fn assert_mixing_edits_conform<M: HookedCausalLanguageModel<TestBacke
     });
 }
 
+/// Asserts that two models show and return the same in a complete pass, with and without an edit.
+///
+/// They hold the same numbers in different forms, such as packed and unpacked matrices. The edit is
+/// at one point of each kind, over all tokens: a kernel may only read some matrices, or read them
+/// in another way, when an action needs what it hides.
+pub(crate) fn assert_same_activations<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    reference: &M,
+    case: &HookCase,
+) {
+    let catalog = model.cached_activation_points().unwrap();
+    assert_eq!(catalog, reference.cached_activation_points().unwrap());
+    let edited = one_of_each_kind(&catalog).into_iter();
+    let edited = edited.filter(|point| follows_tokens(point) && !point.is_read_only());
+    for edited in iter::once(None).chain(edited.map(Some)) {
+        let context = edited.as_ref();
+        let context = context.map_or("no action", |point| point.name.as_str());
+        let [(actual, output), (expected, complete)] = [model, reference].map(|model| {
+            let mut hooks = Hooks::new();
+            if let Some(point) = &edited {
+                bend(&mut hooks, point, 0..case.columns());
+            }
+            let captures = capture_all(&mut hooks, &catalog);
+            let output = stateless(model, case, &mut hooks).unwrap();
+            (read_all(&hooks, &captures), output)
+        });
+        assert_captures_agree(context, &actual, &expected, case.tolerance);
+        assert_outputs_agree(context, case, vec![(0..case.columns(), output)], &complete);
+    }
+}
+
 /// Picks one point of every kind that lies inside the mixers of a model and takes edits.
 fn points_inside_mixers<M: HookedCausalLanguageModel<TestBackend>>(model: &M) -> Vec<PointInfo> {
     let mut points = model.cached_activation_points().unwrap();
@@ -1285,6 +1619,222 @@ pub(crate) fn assert_abandoned_passes_leave_the_cache<M: HookedCausalLanguageMod
     assert_outputs_agree("after an abandoned pass", case, outputs, &complete);
 }
 
+/// Asserts that a pass which fails after its last computation leaves the cache as it was.
+///
+/// The model lists `unseen` and never emits it. A pass that has to capture it finds that out when
+/// everything has run, so a model that fills its cache before the hooks have accepted the pass
+/// shows here. Each pass of the case fails once and is then repeated without hooks.
+pub(crate) fn assert_late_failures_leave_the_cache<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    case: &HookCase,
+    unseen: &Point<3>,
+) {
+    let config = CacheConfig::new(case.rows.len(), case.capacity).unwrap();
+    let state = model.new_decode_state_for(config, &Default::default());
+    let mut state = state.unwrap();
+    let mut passes = case.passes();
+    passes.retain(|columns| case.active(columns).contains(&true));
+    let outputs = passes.into_iter().map(|columns| {
+        let lengths = state.lengths().to_vec();
+        let mut hooks = Hooks::new();
+        let _capture = hooks.capture(unseen);
+        let error = run_pass(model, case, columns.clone(), &mut state, &mut hooks).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains(&unseen.info().name), "{error}");
+        assert_eq!(state.lengths(), lengths, "columns {columns:?}");
+        let output = run_pass(model, case, columns.clone(), &mut state, &mut Hooks::new());
+        (columns, output.unwrap())
+    });
+    let outputs = outputs.collect();
+    let complete = stateless(model, case, &mut Hooks::new()).unwrap();
+    assert_outputs_agree("after a late failure", case, outputs, &complete);
+}
+
+/// Asserts that a cache whose rows moved or lost tokens serves hooks like the text that is left.
+///
+/// Hooked passes fill a cache with six, three, and five tokens in three rows. Then each row keeps
+/// its first `kept` tokens, or rows move, or both. Two more hooked passes follow, and what they
+/// return and show at every point has to be what one stateless pass computes for the rearranged
+/// text. The same edits act throughout, so cached tokens keep what they did to them.
+///
+/// The dropped tokens leave keys and values behind that are not finite, so that a single read of
+/// them spoils a row, even with a weight of zero. What an attention or an added layer returns for
+/// these tokens is zeroed, because a router refuses such scores. A pass also multiplies the values
+/// that its earlier tokens may not see, so no pass holds both kept and dropped tokens of a row.
+///
+/// A ring can only drop tokens before it is full, or all tokens of a row, and a recurrent state
+/// only the latter.
+pub(crate) fn assert_rearranged_caches_conform<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+    kept: [usize; 3],
+) {
+    let filled = 7;
+    let rows: [&[Option<i64>]; 3] = [
+        &[
+            None,
+            Some(12),
+            Some(5),
+            Some(30),
+            Some(9),
+            Some(21),
+            Some(4),
+            Some(7),
+            Some(26),
+            None,
+        ],
+        &[
+            Some(17),
+            None,
+            Some(8),
+            Some(25),
+            None,
+            None,
+            None,
+            Some(2),
+            Some(28),
+            Some(6),
+        ],
+        &[
+            None,
+            None,
+            Some(3),
+            Some(14),
+            Some(1),
+            Some(10),
+            Some(19),
+            Some(11),
+            None,
+            None,
+        ],
+    ];
+    let columns = rows[0].len();
+    let batch = rows.len();
+    // The columns of the tokens that the cache holds before it is rearranged.
+    let places = rows.map(|row| {
+        (0..filled)
+            .filter(|&column| row[column].is_some())
+            .collect()
+    });
+    let places: [Vec<usize>; 3] = places;
+    let everything = [6, 3, 5];
+    assert_eq!(places.each_ref().map(Vec::len), everything);
+
+    let catalog = model.cached_activation_points().unwrap();
+    let mut tokenwise = catalog.clone();
+    tokenwise.retain(follows_tokens);
+    let edited = tokenwise.iter().filter(|point| {
+        let first = point.name.contains(".layers.0.");
+        first
+            && [".residual.pre", ".attention.value", ".attention.key"]
+                .iter()
+                .any(|end| point.name.ends_with(end))
+    });
+    let edited = edited.collect::<Vec<_>>();
+    let register = |hooks: &mut TestHooks<'_>, columns: Range<usize>| {
+        for point in &edited {
+            bend(hooks, point, columns.clone());
+        }
+    };
+    for (context, kept, sources) in [
+        ("moved rows", everything, [2, 1, 1]),
+        ("dropped tokens", kept, [0, 1, 2]),
+        ("dropped tokens and moved rows", kept, [1, 2, 0]),
+    ] {
+        let config = CacheConfig::new(batch, columns).unwrap();
+        let state = model.new_decode_state_for(config, &Default::default());
+        let mut state = state.unwrap();
+        let mut hooks = Hooks::new();
+        register(&mut hooks, 0..filled);
+        let mut ends = vec![4, filled, filled + 2, columns];
+        for (row, places) in places.iter().enumerate() {
+            let Some(&first) = places.get(kept[row]) else {
+                continue;
+            };
+            ends.push(first);
+            for point in &catalog {
+                if [".attention.key", ".attention.value"]
+                    .iter()
+                    .any(|end| point.name.ends_with(end))
+                {
+                    let point = Point::<4>::try_from(point.clone()).unwrap();
+                    let dropped = point.batch(row).tokens(first..filled);
+                    hooks.edit(dropped, |stored| stored * f32::INFINITY);
+                } else if point.name.ends_with(".attention.output")
+                    || point.name.contains(".added.") && point.name.ends_with(".output")
+                {
+                    let point = Point::<3>::try_from(point.clone()).unwrap();
+                    let dropped = point.batch(row).tokens(first..filled);
+                    hooks.edit(dropped, |output| output.zeros_like());
+                }
+            }
+        }
+        ends.sort_unstable();
+        ends.dedup();
+        let text = HookCase {
+            ends: Some(ends),
+            ..HookCase::new(&rows, filled)
+        };
+        let (passes, later) = text
+            .passes()
+            .into_iter()
+            .partition::<Vec<_>, _>(|columns| columns.end <= filled);
+        let plan = SequencePlan::new(filled);
+        let filling = hooks.run_passes(catalog.clone(), plan, |hooks| {
+            for columns in passes {
+                run_pass(model, &text, columns, &mut state, hooks)?;
+            }
+            Ok(())
+        });
+        filling.unwrap();
+        if kept != everything {
+            state.truncate(&kept).unwrap();
+        }
+        if sources != [0, 1, 2] {
+            state.reorder(&sources).unwrap();
+        }
+        assert_eq!(state.lengths(), sources.map(|row| kept[row]), "{context}");
+
+        // The text that is left, with its cached tokens right before the later ones.
+        let left = sources.map(|row| {
+            let cached = places[row][..kept[row]]
+                .iter()
+                .map(|&column| rows[row][column]);
+            let padding = iter::repeat_n(None, filled - kept[row]);
+            let later = rows[row][filled..].iter().copied();
+            padding.chain(cached).chain(later).collect::<Vec<_>>()
+        });
+        let left = left.each_ref().map(Vec::as_slice);
+        let left = HookCase::new(&left, filled);
+        let show = |hooks: &mut TestHooks<'_>| {
+            let readers = tokenwise.iter();
+            let readers = readers.map(|point| capture_columns(hooks, point, filled..columns));
+            readers.collect::<Vec<_>>()
+        };
+        let read = |hooks: &TestHooks<'_>, readers: Vec<ColumnReader>| {
+            readers.iter().map(|read| read(hooks)).collect::<Vec<_>>()
+        };
+        let mut reference = Hooks::new();
+        register(&mut reference, 0..columns);
+        let expected = show(&mut reference);
+        let complete = stateless(model, &left, &mut reference).unwrap();
+        let mut hooks = Hooks::new();
+        register(&mut hooks, filled..columns);
+        let actual = show(&mut hooks);
+        let plan = SequencePlan::new(columns);
+        let plan = plan.after_prompt(&left.valid(0..filled).concat(), batch);
+        let outputs = hooks.run_passes(catalog.clone(), plan.unwrap(), |hooks| {
+            let outputs = later.into_iter().map(|columns| {
+                let output = run_pass(model, &left, columns.clone(), &mut state, hooks)?;
+                Ok((columns, output))
+            });
+            outputs.collect::<Result<Outputs<_>>>()
+        });
+        assert_outputs_agree(context, &left, outputs.unwrap(), &complete);
+        let (actual, expected) = (read(&hooks, actual), read(&reference, expected));
+        assert_captures_agree(context, &actual, &expected, left.tolerance);
+    }
+}
+
 /// Asserts that a refused cached call releases earlier captures and names the plain call's reason.
 pub(crate) fn assert_refused_calls_conform<M: HookedCausalLanguageModel<TestBackend>>(model: &M) {
     let options = ForwardOptions::default();
@@ -1326,6 +1876,82 @@ pub(crate) fn assert_refused_calls_conform<M: HookedCausalLanguageModel<TestBack
     assert_eq!(state.lengths(), [0, 0]);
 }
 
+/// Asserts that a call without any token returns zeros like the tensors of every other call.
+///
+/// A caller joins the outputs of all its calls, so their shapes and dtypes have to agree, in half
+/// precision too. No block runs in such a call, so the family has to know both by itself. A loss
+/// over routers averages no token then, and is zero instead of undefined.
+pub(crate) fn assert_calls_without_a_token_conform<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+) {
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let model = model.clone().map(&mut Cast(dtype));
+        for logits in [
+            LogitsSelection::All,
+            LogitsSelection::Last,
+            LogitsSelection::Positions(vec![1, 0, 1]),
+        ] {
+            let context = format!("{dtype:?}, {logits:?}");
+            let options = ForwardOptions {
+                logits,
+                hidden_states: true,
+                attentions: true,
+                router_logits: true,
+                auxiliary_losses: true,
+            };
+            let [usual, empty] = [Some(3), None].map(|token| {
+                let rows = [[Some(5), Some(8), token, token]; 2];
+                let case = HookCase::new(&rows.each_ref().map(|row| row.as_slice()), 2);
+                let config = CacheConfig::new(rows.len(), case.columns()).unwrap();
+                let state = model.new_decode_state_for(config, &Default::default());
+                let mut state = state.unwrap();
+                let prompt = case.input(0..2);
+                model.prefill(prompt, &mut state, &options).unwrap();
+                let step = continuation(case.input(2..4));
+                model.decode(step, &mut state, &options).unwrap()
+            });
+            let states = [&usual, &empty].map(|output| {
+                let routers = output.routers.iter().enumerate();
+                let routers = routers.map(|(index, router)| {
+                    let scores = router.logits.clone().expect("the router ran");
+                    (format!("scores of router {index}"), scores)
+                });
+                returned(output).into_iter().chain(routers)
+            });
+            let [expected, actual] = states.map(Iterator::collect::<Vec<_>>);
+            assert_eq!(actual.len(), expected.len(), "{context}");
+            for ((name, actual), (_, expected)) in actual.into_iter().zip(expected) {
+                assert_eq!(actual.dims(), expected.dims(), "{context}: {name}");
+                assert_zeros(&format!("{context}: {name}"), actual, expected.dtype());
+            }
+            let losses = [&usual, &empty].map(|output| {
+                let routers = output.routers.iter();
+                let routers = routers.map(|router| [&router.load_balancing_loss, &router.z_loss]);
+                let losses = iter::once(&output.load_balancing_loss).chain(routers.flatten());
+                losses.cloned().collect::<Vec<_>>()
+            });
+            let [expected, actual] = losses;
+            assert_eq!(actual.len(), expected.len(), "{context}: losses");
+            for pair in actual.into_iter().zip(expected) {
+                match pair {
+                    (Some(actual), Some(expected)) => {
+                        assert_zeros(&format!("{context}: losses"), actual, expected.dtype());
+                    }
+                    (None, None) => {}
+                    _ => panic!("{context}: a loss is missing or not requested"),
+                }
+            }
+            assert_eq!(empty.attentions.len(), usual.attentions.len(), "{context}");
+            for (actual, expected) in empty.attentions.into_iter().zip(usual.attentions) {
+                let [batch, heads, queries, _] = expected.dims();
+                // The cache still holds the prompt alone.
+                assert_eq!(actual.dims(), [batch, heads, queries, 2], "{context}");
+                assert_zeros(&format!("{context}: attentions"), actual, expected.dtype());
+            }
+        }
+    }
+}
+
 /// Casts every floating parameter to one dtype.
 struct Cast(
     /// The requested dtype.
@@ -1343,51 +1969,17 @@ impl ModuleMapper<TestBackend> for Cast {
     }
 }
 
-/// Asserts the contract for F16 and BF16 copies of the model, up to eight units of rounding.
-///
-/// Every activation must keep the dtype that it has in the stateless pass, also
-/// where the hook engine fills in zeros for tokens and keys that a pass lacks.
-///
-/// Flex forms a BF16 product as an F32 sum that it rounds once, so BF16 passes of any length
-/// agree bit for bit. So do nearly all F16 models on AArch64. On x86-64, Flex rounds the F16
-/// product of a single row after every term, which moves the outputs of single heads and,
-/// more, the experts: their number of tokens differs between passes, and what differs
-/// travels through all later blocks. Some random models exceed the limit there, so choose
-/// one that stays well below it.
-pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<TestBackend>>(
-    model: &M,
-    case: &HookCase,
-) {
-    for dtype in [DType::F16, DType::BF16] {
-        let unit = dtype.finfo().unwrap().epsilon as f32;
-        let case = &case.clone().with_tolerance(8.0 * unit);
-        let model = model.clone().map(&mut Cast(dtype));
-        let catalog = model.cached_activation_points().unwrap();
-        assert_captures_conform(&model, case, &catalog);
-        for point in one_of_each_kind(&catalog) {
-            if follows_tokens(&point) && !point.is_read_only() {
-                let context = format!("{dtype:?}, bent {}", point.name);
-                let columns = case.prompt / 2..case.columns();
-                assert_actions_agree(&context, &model, case, |hooks| {
-                    bend(hooks, &point, columns.clone());
-                });
-            }
-        }
-    }
-}
-
 /// Asserts that attention keeps its fused kernel in every pass that needs no attention matrix.
 ///
-/// Looks at the first attention of the model. In BF16 the fused kernel rounds once and the
-/// eager graph after every product, so the
-/// bits of the outputs tell which of them ran. Compared are plain passes, passes
-/// with captures elsewhere, and passes before the first selected key exists. The
-/// text needs a row with padding, for which stateless passes declare validity.
+/// Looks at the first attention of the model. In BF16 the fused kernel rounds once and the eager
+/// graph after every product, so the bits of the outputs tell which of them ran. Compared are
+/// plain passes, passes with captures elsewhere, and passes before the first selected key exists.
+/// The text needs a row with padding, for which stateless passes declare validity.
 ///
-/// F16 would tell more than that. A captured activation reads zero at padding, which may
-/// then choose other experts, and on x86-64 Flex rounds the F16 product of a token that is
-/// alone in its expert after every term (see [`assert_half_precision_hooks_conform`]). BF16
-/// products are F32 sums rounded once.
+/// F16 would tell more than that. A captured activation reads zero at padding, which may then
+/// choose other experts, and on x86-64 Flex rounds the F16 product of a token that is alone in its
+/// expert after every term (see [`assert_half_precision_hooks_conform`]). BF16 products are F32
+/// sums rounded once.
 pub(crate) fn assert_unrequested_matrices_stay_fused<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,

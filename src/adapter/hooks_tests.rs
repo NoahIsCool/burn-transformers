@@ -5,14 +5,18 @@
 //! for others, also when every row of a batch has adapters of its own. They compare every
 //! capture, one edit of each kind, and complete generations of cached passes with what a
 //! single stateless pass gives.
+//!
+//! Quantized models take adapters and hooks as well. So the checks run again on a copy with
+//! packed matrices, and hooks must see in it what they see beside the same numbers in F32.
 
 use burn::tensor::Tensor;
 
 use super::{
     AdapterTargets, BaseWeights, RowScales,
     test_support::{
-        TestBackend, full_set, gap, gemma_config, llama_config, magnitude, nemotron_h_config,
-        prompt, qwen3_5_config,
+        TestBackend, full_set, gap, gemma_config, gpt_oss_config, llama_config, magnitude,
+        nemotron_h_config, packed_matrices, prompt, qwen3_5_config, qwen3_moe_config,
+        unpacked_matrices,
     },
 };
 use crate::{
@@ -22,13 +26,15 @@ use crate::{
     models::{
         deepseek_v2::model::tests_support::Design,
         gemma::GemmaForCausalLm,
+        gpt_oss::GptOssForCausalLm,
         llama::{LlamaForCausalLm, LlamaVariant},
         nemotron_h::NemotronHForCausalLm,
         qwen3_5::Qwen3_5ForCausalLm,
+        qwen3_moe::Qwen3MoeForCausalLm,
         shared::{
             hook_conformance::{
                 HookCase, assert_cached_hooks_conform, assert_every_split_conforms,
-                assert_generation_hooks_conform,
+                assert_generation_hooks_conform, assert_same_activations,
             },
             test_support::deterministic_parameters,
         },
@@ -64,6 +70,7 @@ where
     let vocabulary = 32;
     let _lengths =
         assert_generation_hooks_conform(&model, &HookCase::new(&prompts, 4), 3, vocabulary);
+    check_packed_copy(&model, &HookCase::new(&rows, 4));
 
     let captured = |model: &M| {
         let mut hooks = Hooks::new();
@@ -82,6 +89,15 @@ where
     let allowed = 4e-5 * (1.0 + magnitude(adapted.clone()));
     assert!(gap(captured(&model), adapted.clone()) <= allowed);
     assert!(gap(captured(&base), adapted) > 100.0 * allowed);
+}
+
+/// Checks a copy of an adapted model with packed matrices, alone and against the numbers that
+/// its codes stand for.
+fn check_packed_copy<M: HookedCausalLanguageModel<TestBackend>>(model: &M, case: &HookCase) {
+    let packed = packed_matrices(model);
+    let uncompared = assert_cached_hooks_conform(&packed, case);
+    assert!(uncompared.is_empty(), "{uncompared:?}");
+    assert_same_activations(&packed, &unpacked_matrices(&packed), case);
 }
 
 /// Runs the adapted model with an edit in single heads and returns what every head adds,
@@ -152,6 +168,20 @@ fn single_heads_use_the_adapter_of_their_row() {
         gap(alone.remove(0), alone.remove(0)) > 1e-2,
         "the adapters differ"
     );
+}
+
+/// Experts read tokens of several texts at once, and each token uses the adapters of its text.
+#[test]
+fn hooks_conform_in_an_adapted_qwen3_moe() {
+    let model = Qwen3MoeForCausalLm::init(qwen3_moe_config(), &Default::default());
+    check(deterministic_parameters(model.unwrap(), 11));
+}
+
+/// The same with learned sinks, a ring, and the clamped experts of gpt-oss.
+#[test]
+fn hooks_conform_in_an_adapted_gpt_oss() {
+    let model = GptOssForCausalLm::init(gpt_oss_config(), &Default::default());
+    check(deterministic_parameters(model.unwrap(), 11));
 }
 
 /// Hooks in the Llama family see and change adapted activations in every pass.

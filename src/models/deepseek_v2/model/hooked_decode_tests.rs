@@ -19,14 +19,17 @@ use crate::{
     models::{
         llama::model::test_support::{B, VOCABULARY, assert_close, host, input, ints, mask},
         shared::{
-            extension_conformance::{Detour, assert_components_conform},
+            extension_conformance::{
+                Detour, assert_components_conform, assert_layers_with_memory_conform,
+            },
             hook_conformance::{
                 HookCase, assert_abandoned_passes_leave_the_cache,
                 assert_cached_attentions_conform, assert_cached_hooks_conform,
-                assert_every_split_conforms, assert_explicit_positions_conform,
-                assert_generation_hooks_conform, assert_half_precision_hooks_conform,
-                assert_mixing_edits_conform, assert_padding_captures_conform,
-                assert_padding_links_conform, assert_random_actions_conform,
+                assert_calls_without_a_token_conform, assert_every_split_conforms,
+                assert_explicit_positions_conform, assert_generation_hooks_conform,
+                assert_half_precision_hooks_conform, assert_mixing_edits_conform,
+                assert_padding_captures_conform, assert_padding_links_conform,
+                assert_random_actions_conform, assert_rearranged_caches_conform,
                 assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
                 sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
@@ -194,6 +197,34 @@ fn attentions_of_calls_without_a_token_conform() {
     }
 }
 
+/// The other outputs of such calls have the usual shapes and dtypes too.
+#[test]
+fn outputs_of_calls_without_a_token_conform() {
+    for design in Design::ALL {
+        assert_calls_without_a_token_conform(&design.model(59));
+    }
+}
+
+/// Hooks see the text that is left after rows moved or lost tokens, and nothing of the rest.
+#[test]
+fn rearranged_caches_conform() {
+    for design in Design::ALL {
+        assert_rearranged_caches_conform(&design.model(57), [4, 1, 0]);
+    }
+}
+
+/// Layers may keep a cache of their own, whose rows follow those of the model's.
+#[test]
+fn layers_with_memory_conform() {
+    let rows = [
+        [None, Some(12), Some(5), Some(30), Some(9), Some(21)].to_vec(),
+        [Some(17), None, Some(25), Some(11), Some(4), None].to_vec(),
+    ];
+    for design in Design::ALL {
+        assert_layers_with_memory_conform(&design.model(61), &rows, 4, [4, 1, 0]);
+    }
+}
+
 /// Attention captures of nothing but padding are zeros of the usual shape.
 #[test]
 fn attention_to_padding_conforms() {
@@ -212,19 +243,18 @@ fn captures_of_padding_conform_beside_every_point() {
 
 /// F16 and BF16 models keep their dtype and give the stateless results up to rounding.
 ///
-/// Every pass holds two columns, because one alone takes other products. Decoding multiplies
-/// latents in another order, whose rounding `mla` bounds, and Flex rounds an F16 product with a
-/// single row after every term on x86-64. Of the eight units that the check allows, these
-/// models need four there.
+/// The last passes hold one token, whose latents are multiplied in another order.
 #[test]
 fn half_precision_hooks_conform() {
     let rows: [&[Option<i64>]; 2] = [
         &[None, Some(8), Some(25), Some(11), Some(4), Some(29)],
         &[Some(12), Some(5), Some(30), Some(9), Some(21), None],
     ];
+    let case = HookCase::new(&rows, 4).chunked(3);
     for design in Design::ALL {
-        let case = HookCase::new(&rows, 4).chunked(2).stepped(2);
-        assert_half_precision_hooks_conform(&design.model(39), &case);
+        for seed in [39, 7, 101] {
+            assert_half_precision_hooks_conform(&design.model(seed), &case);
+        }
     }
 }
 

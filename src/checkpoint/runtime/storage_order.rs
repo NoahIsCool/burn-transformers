@@ -162,6 +162,28 @@ pub(crate) fn keeps_transposed_storage<B: Backend>(parameter: &Param<Tensor<B, 2
     !prefers_contiguous_matrices::<B>(&device) && mapper_transposes(parameter, &device)
 }
 
+/// Returns the shape that a matrix has once it is drawn, without drawing a lazy one.
+///
+/// Burn knows a lazy parameter by the shape of its record, whose axes a load mapper may swap. A
+/// mapper that neither keeps nor swaps the axes of the probe says nothing about other shapes, so
+/// only its parameter is drawn.
+pub(crate) fn drawn_shape<B: Backend>(parameter: &Param<Tensor<B, 2>>) -> [usize; 2] {
+    // No other thread can draw this copy between two questions.
+    let lazy = parameter.clone();
+    if lazy.is_initialized() {
+        return lazy.shape().dims();
+    }
+    let [rows, columns] = lazy.lazy_shape().dims();
+    let mapped = mapped_probe(&lazy, &lazy.lazy_device());
+    if mapped == Some(PROBE_SHAPE) {
+        [rows, columns]
+    } else if mapped == Some([PROBE_SHAPE[1], PROBE_SHAPE[0]]) {
+        [columns, rows]
+    } else {
+        parameter.shape().dims()
+    }
+}
+
 /// Whether `P` is the float tensor primitive of the Burn Flex CPU backend.
 #[cfg(feature = "flex")]
 fn is_flex_primitive<P: 'static>() -> bool {
@@ -177,26 +199,35 @@ fn is_flex_primitive<P: 'static>() -> bool {
 
 /// Whether the parameter's load mapper turns a `[2, 3]` probe into a `[3, 2]` tensor.
 ///
-/// The probe loads into a clone, so the parameter itself is untouched and a lazy
-/// parameter stays uninitialized. A mapper that panics on the probe's shape
-/// counts as not transposing; see the module documentation.
+/// A mapper that panics on the probe's shape counts as not transposing; see the module
+/// documentation.
 fn mapper_transposes<B: Backend, const D: usize>(
     parameter: &Param<Tensor<B, D>>,
     device: &B::Device,
 ) -> bool {
-    if D != 2 {
-        return false;
-    }
-    let dims: [usize; D] = core::array::from_fn(|axis| PROBE_SHAPE[axis]);
-    let probe = catch_unwind(AssertUnwindSafe(|| {
+    let transposed = [PROBE_SHAPE[1], PROBE_SHAPE[0]];
+    mapped_probe(parameter, device).is_some_and(|mapped| mapped[..] == transposed)
+}
+
+/// Returns the shape into which the parameter's load mapper turns the `[2, 3]` probe.
+///
+/// The probe loads into a clone, so the parameter itself is untouched and a lazy
+/// parameter stays uninitialized. Returns `None` for a parameter of another rank and for a
+/// mapper that panics on the probe's shape.
+fn mapped_probe<B: Backend, const D: usize>(
+    parameter: &Param<Tensor<B, D>>,
+    device: &B::Device,
+) -> Option<[usize; D]> {
+    let dims: [usize; D] = PROBE_SHAPE.as_slice().try_into().ok()?;
+    let probe = AssertUnwindSafe(|| {
         let tensor = Tensor::<B, D>::zeros(dims, device);
         parameter
             .clone()
             .load_record(Param::initialized(ParamId::new(), tensor))
             .val()
             .dims()
-    }));
-    matches!(probe, Ok(mapped) if mapped[..] == [PROBE_SHAPE[1], PROBE_SHAPE[0]])
+    });
+    catch_unwind(probe).ok()
 }
 
 /// Transposes a native-endian row-major `[rows, columns]` matrix of `width`-byte scalars.

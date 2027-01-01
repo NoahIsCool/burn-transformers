@@ -33,7 +33,7 @@ use super::geometry::{
     GroupGeometryViolation, GroupWidths, RouterCardinalityViolation, check_group_geometry,
     check_router_cardinality, group_widths,
 };
-use crate::{Error, Result, projection::ProjectionRef};
+use crate::{Error, Result, layout, projection::ProjectionRef};
 
 /// Function that converts router logits into nonnegative expert scores.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -408,7 +408,7 @@ impl RouterConfig {
             ExpertSelection::GroupLimited(groups) => prune_groups(selection_scores.clone(), groups),
         };
         let k = self.experts_per_token;
-        let (selected_values, ids) = deterministic_top_k(eligible.unsqueeze_dim::<3>(0), k);
+        let (selected_values, ids) = deterministic_top_k(eligible.unsqueeze::<3>(), k);
         let ids = ids.reshape([tokens, k]);
         // Without a correction bias the selected values already are the scores;
         // otherwise mix with the uncorrected scores.
@@ -427,7 +427,7 @@ impl RouterConfig {
     ) -> (Tensor<B, 2, Int>, Tensor<B, 2>, Tensor<B, 2>) {
         let [tokens, _] = logits.dims();
         let k = self.experts_per_token;
-        let (top_logits, ids) = deterministic_top_k(logits.clone().unsqueeze_dim::<3>(0), k);
+        let (top_logits, ids) = deterministic_top_k(logits.clone().unsqueeze::<3>(), k);
         let weights = score(self.policy.scoring, top_logits.reshape([tokens, k]));
         (ids.reshape([tokens, k]), weights, logits)
     }
@@ -479,9 +479,7 @@ fn prune_groups<B: Backend>(
     // `route` validated the geometry, so the verified widths tile the experts
     // exactly and rank at most one group's worth of scores.
     let GroupWidths { per_group, ranked } = group_widths(experts, selection.groups);
-    let grouped = scores
-        .clone()
-        .reshape([tokens, selection.groups, per_group]);
+    let grouped = layout::reshape(scores.clone(), [tokens, selection.groups, per_group]);
     let group_scores = match selection.group_score {
         GroupScore::Max => grouped.max_dim(2),
         GroupScore::TopTwoSum => deterministic_top_k(grouped, ranked).0.sum_dim(2),

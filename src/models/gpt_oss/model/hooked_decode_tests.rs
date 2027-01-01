@@ -15,19 +15,25 @@ use super::*;
 use crate::{
     DecodeState,
     architecture::HookedModel,
-    extension::ExtendedModel,
+    extension::{AttentionLayer, ExtendedModel},
     intervention::{Layer, SequencePlan, Stack, random_actions::random_actions},
     models::{
         gpt_oss::gpt_oss_load_balancing_loss,
         shared::{
-            extension_conformance::{Detour, assert_components_conform},
+            extension_conformance::{
+                Detour, assert_components_conform, assert_copied_attentions_conform,
+                assert_layers_with_memory_conform,
+            },
             hook_conformance::{
                 HookCase, assert_abandoned_passes_leave_the_cache,
                 assert_cached_attentions_conform, assert_cached_hooks_conform,
+                assert_calls_without_a_token_conform, assert_every_split_conforms,
                 assert_explicit_positions_conform, assert_generation_hooks_conform,
                 assert_half_precision_hooks_conform, assert_mixing_edits_conform,
-                assert_padding_links_conform, assert_random_actions_conform,
+                assert_padding_captures_conform, assert_padding_links_conform,
+                assert_random_actions_conform, assert_rearranged_caches_conform,
                 assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
+                sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
         },
     },
@@ -53,6 +59,14 @@ fn row(tokens: &[i64]) -> Tensor<B, 2, Int> {
     let shape = [1, tokens.len()];
     Tensor::from_data(TensorData::new(tokens.to_vec(), shape), &Default::default())
 }
+
+/// How random sessions drive the decode states, which hold no proposals.
+const STATES: SessionStates<Model> = SessionStates {
+    allocate: |model, config, _| model.new_decode_state_for(config, &Default::default()),
+    tensors: |state| &mut state.tensors,
+    proposes: false,
+    proposals_extend: false,
+};
 
 // The shared contract.
 
@@ -187,6 +201,14 @@ fn attentions_of_calls_without_a_token_conform() {
     }
 }
 
+/// The other outputs of such calls have the usual shapes and dtypes too.
+#[test]
+fn outputs_of_calls_without_a_token_conform() {
+    for schedule in Schedule::ALL {
+        assert_calls_without_a_token_conform(&schedule.model(59));
+    }
+}
+
 /// Attention captures of nothing but padding are zeros of the usual shape.
 #[test]
 fn attention_to_padding_conforms() {
@@ -195,19 +217,28 @@ fn attention_to_padding_conforms() {
     }
 }
 
+/// Captures of padding have their usual shape, whatever else the same passes compute.
+#[test]
+fn captures_of_padding_conform_beside_every_point() {
+    for schedule in Schedule::ALL {
+        assert_padding_captures_conform(&schedule.model(39));
+    }
+}
+
 /// F16 and BF16 models keep their dtype and give the stateless results up to rounding.
 ///
-/// Of the eight units that the check allows, these models need two on x86-64.
+/// On x86-64, rounding makes passes of two models of the second seed choose another expert.
 #[test]
 fn half_precision_hooks_conform() {
     let rows: [&[Option<i64>]; 2] = [
         &[None, Some(8), Some(25), Some(11), Some(4), Some(29)],
         &[Some(12), Some(5), Some(30), Some(9), Some(21), None],
     ];
+    let case = HookCase::new(&rows, 4).chunked(3);
     for schedule in Schedule::ALL {
-        let model = schedule.model(4);
-        let case = HookCase::new(&rows, 4).chunked(3);
-        assert_half_precision_hooks_conform(&model, &case);
+        for seed in [39, 68] {
+            assert_half_precision_hooks_conform(&schedule.model(seed), &case);
+        }
     }
 }
 
@@ -243,6 +274,39 @@ proptest! {
         failing in any::<Index>(),
     ) {
         assert_abandoned_passes_leave_the_cache(&schedule.model(51), &case, failing);
+    }
+
+    /// Every row goes on from its own tokens and their edits, however the rows moved and
+    /// ended before.
+    #[test]
+    fn sessions_conform(
+        schedule in prop::sample::select(Schedule::ALL.to_vec()),
+        session in random_sessions(VOCABULARY),
+    ) {
+        assert_session_conforms(&schedule.model(65), &session, &STATES);
+    }
+}
+
+/// An edit inside attention reaches all later passes, for every way to split a padded text.
+///
+/// The second row is longer than the window, so a ring has dropped its first tokens.
+#[test]
+fn every_split_conforms() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), None, Some(25), Some(11)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    for schedule in Schedule::ALL {
+        assert_every_split_conforms(&schedule.model(58), &rows);
+    }
+}
+
+/// Hooks see the text that is left after rows moved or lost tokens, and nothing of the rest.
+#[test]
+fn rearranged_caches_conform() {
+    // The rings of rows 0 and 2 are full, so these rows drop nothing or everything.
+    for schedule in Schedule::ALL {
+        assert_rearranged_caches_conform(&schedule.model(67), [6, 1, 0]);
     }
 }
 
@@ -573,6 +637,41 @@ fn every_component_conforms() {
         let components = HookedModel::components(&model).unwrap();
         assert_eq!(components, expected.collect::<Vec<_>>());
         assert_components_conform(&model, &rows, 4);
+    }
+}
+
+/// Copies of the attentions, their sinks included, compute what the originals do.
+#[test]
+fn copied_attentions_conform() {
+    let rows = [
+        [None, Some(12), Some(5), Some(30), Some(9), Some(21)].to_vec(),
+        [Some(17), Some(8), None, Some(11), Some(4), None].to_vec(),
+    ];
+    for schedule in Schedule::ALL {
+        let model = schedule.model(66);
+        let copies = model.model.layers.iter().map(|block| {
+            let copy = AttentionLayer::new(block.self_attn.clone());
+            let copy = copy.with_rope(model.model.architecture.rope).unwrap();
+            match block.connectivity {
+                AttentionConnectivity::SlidingWindow { window } => {
+                    copy.with_window(window).unwrap()
+                }
+                _ => copy,
+            }
+        });
+        assert_copied_attentions_conform(&model, copies, &rows, 4);
+    }
+}
+
+/// Layers may keep a cache of their own, whose rows follow those of the model's.
+#[test]
+fn layers_with_memory_conform() {
+    let rows = [
+        [None, Some(12), Some(5), Some(30), Some(9), Some(21)].to_vec(),
+        [Some(17), None, Some(25), Some(11), Some(4), None].to_vec(),
+    ];
+    for schedule in Schedule::ALL {
+        assert_layers_with_memory_conform(&schedule.model(61), &rows, 4, [6, 1, 0]);
     }
 }
 
