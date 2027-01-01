@@ -105,10 +105,10 @@ SmolLM-135M has 30 blocks with nine heads each. With 30 MLPs and the embedding, 
 eight alone add up to more than 4.883.
 
 **One head stands out.** Head 2 of block 23 adds 1.623 of the 4.883. Its second table says
-where that comes from: it pays 47% of its attention to the second " John" and, by reading
+where that comes from: it pays 47% of its attention to the second `" John"` and, by reading
 it, moves the model away from that name. The head
 [lowers the name it reads](../building-blocks/weights.md#what-does-a-head-do-with-a-token).
-Swap the names in the prompt, and the same head is the largest part again, now against " Mary".
+Swap the names in the prompt, and the same head is the largest part again, now against `" Mary"`.
 
 [Activation patching](./patching.md#try-it-yourself) finds the same head in another way:
 patched alone, it brings back 0.71 of the answer.
@@ -196,7 +196,7 @@ where
 }
 ```
 
-For the same prompt, [GPT-2](./index.md#gpt-2-and-pythia) prefers " Mary" by 2.0064. These are
+For the same prompt, [GPT-2](./index.md#gpt-2-and-pythia) prefers `" Mary"` by 2.0064. These are
 its largest parts:
 
 ```text
@@ -227,7 +227,7 @@ example applies.
 ## Try it yourself
 
 - Use other names. Does the same head lead?
-- Ask for a fact: "The capital of France is", with " Paris" and " London". Is it a head or an
+- Ask for a fact: "The capital of France is", with `" Paris"` and `" London"`. Is it a head or an
   MLP that adds most, and from which word does the head read?
 
 <details>
@@ -237,8 +237,8 @@ With "When Anna and Mark went to the park, Mark gave a ball to" and with "When T
 went to the school, Sarah gave a book to", head 2 of block 23 leads again, with 2.147 of
 7.639 and 3.462 of 6.783. Both times it reads mostly the name that appears twice.
 
-For " Paris" against " London", head 6 of block 25 adds most, 2.051 of 6.209. It pays 91% of
-its attention to " France". The MLP of block 27 comes next and works against Paris, with
+For `" Paris"` against `" London"`, head 6 of block 25 adds most, 2.051 of 6.209. It pays 91% of
+its attention to `" France"`. The MLP of block 27 comes next and works against Paris, with
 -1.948. This fits the [logit lens](./logit-lens.md#what-it-shows), where Paris appears with
 block 25 and falls back in block 27.
 
