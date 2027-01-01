@@ -73,8 +73,8 @@ use std::collections::VecDeque;
 
 use super::{
     plan::{
-        Placement, RowOffer, common_prefix, cut_point, gather, least_valuable, place, plan_calls,
-        prompt_chunk,
+        Placement, RowOffer, common_prefix, cut_point, gather, least_valuable, place, place_in,
+        plan_calls, prompt_chunk,
     },
     request::{ModelVariant, RequestId},
 };
@@ -847,24 +847,6 @@ impl Row {
 /// Returns how many leading tokens of a prompt may come from another row.
 fn reuse_limit(prompt: &Prompt) -> usize {
     prompt.tokens.len().saturating_sub(2)
-}
-
-/// Chooses the best source for a request that already has the row `row`.
-///
-/// The row itself holds nothing, so it is never its own source.
-fn place_in(offers: &[RowOffer], row: usize, minimum: usize) -> Placement {
-    let mut best = Placement {
-        row,
-        source: row,
-        tokens: 0,
-    };
-    for (source, offer) in offers.iter().enumerate() {
-        if source != row && offer.usable >= minimum.max(1) && offer.usable > best.tokens {
-            best.source = source;
-            best.tokens = offer.usable;
-        }
-    }
-    best
 }
 
 #[cfg(test)]

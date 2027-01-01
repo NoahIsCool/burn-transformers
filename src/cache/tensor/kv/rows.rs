@@ -27,13 +27,13 @@ use burn::tensor::{Tensor, backend::Backend};
 use crate::cache::identity::IdentityToken;
 use crate::cache::tensor::focus::RowFocus;
 use crate::cache::tensor::row_copy::{
-    ResolvedCopy, RowStorage, SlotCopy, SlotCopyViolation, plan_slot_copies, stale_slots,
+    ResolvedCopy, RowStorage, SlotCopy, SlotCopyViolation, plan_slot_copies, stale_ranges,
 };
 use crate::operations;
 
 use super::{
-    KvCacheStorage, KvLayer, NativeKvCache, NativeKvCacheSpec, NonZeroUsize, Range,
-    TensorCacheError, TensorCacheResult, segment_error,
+    KvLayer, NativeKvCache, NativeKvCacheSpec, NonZeroUsize, Range, TensorCacheError,
+    TensorCacheResult, segment_error,
 };
 
 /// Planned time slots of one row copy, valid for every layer of a group.
@@ -179,7 +179,7 @@ impl<B: Backend> NativeKvCache<B> {
                     source: copy.source,
                     destination: copy.destination,
                     slots,
-                    stale: self.stale_ranges(copy.replaced_length, copy.tokens),
+                    stale: stale_ranges(self.row_storage(), copy.replaced_length, copy.tokens),
                 })
             })
             .collect()
@@ -221,7 +221,7 @@ impl<B: Backend> NativeKvCache<B> {
 
     /// Zeroes the slots that a row of `length` tokens uses, in every layer.
     pub(crate) fn clear_row(&mut self, row: usize, length: usize) {
-        let used = self.stale_ranges(length, 0);
+        let used = stale_ranges(self.row_storage(), length, 0);
         for layer in &mut self.layers {
             zero_slots(layer, row, &used, self.spec);
         }
@@ -244,23 +244,6 @@ impl<B: Backend> NativeKvCache<B> {
         }
         for plan in plans {
             zero_slots(layer, plan.destination, &plan.stale, spec);
-        }
-    }
-
-    /// Lists the slot ranges that `replaced` tokens used and `tokens` tokens do not.
-    fn stale_ranges(&self, replaced: usize, tokens: usize) -> Vec<Range<usize>> {
-        let window = self.ring_width();
-        let stale = stale_slots(replaced, tokens, window);
-        if stale.is_empty() {
-            return Vec::new();
-        }
-        match (self.spec.storage(), window) {
-            // The second half of a mirrored ring repeats the first `W` slots later.
-            (KvCacheStorage::MirroredSlidingRing, Some(width)) => {
-                let mirror = stale.start + width..stale.end + width;
-                vec![stale, mirror]
-            }
-            _ => vec![stale],
         }
     }
 }

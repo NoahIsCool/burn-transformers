@@ -8,7 +8,7 @@ use burn::backend::Flex;
 use burn::tensor::{DType, TensorData};
 
 use super::*;
-use crate::cache::CacheConfig;
+use crate::cache::{CacheConfig, KvCacheStorage};
 
 /// Deterministic host backend whose buffers can be observed.
 type TestBackend = Flex<f32, i32>;

@@ -227,6 +227,29 @@ fn stale_slots_are_the_uncovered_used_slots() {
     assert_eq!(stale_slots(0, 0, None), 0..0);
 }
 
+/// The stale ranges are exactly the slots that only the replaced tokens used, in every storage.
+#[test]
+fn stale_ranges_hold_what_only_the_replaced_tokens_used() {
+    for kind in KINDS {
+        for window in 1..=4 {
+            let row = storage(kind, window);
+            for (replaced, tokens) in (0..=9).flat_map(|old| (0..=9).map(move |new| (old, new))) {
+                let (before, after) = (filled(row, 9, replaced), filled(row, 9, tokens));
+                let expected: Vec<usize> = (0..before.len())
+                    .filter(|&slot| before[slot].is_some() && after[slot].is_none())
+                    .collect();
+                let ranges = stale_ranges(row, replaced, tokens);
+                assert!(ranges.iter().all(|range| !range.is_empty()));
+                let listed: Vec<usize> = ranges.into_iter().flatten().collect();
+                assert_eq!(
+                    listed, expected,
+                    "{kind:?} of width {window}: {replaced} -> {tokens}"
+                );
+            }
+        }
+    }
+}
+
 /// Rings and recurrent states keep all of a row or nothing once history is gone.
 #[test]
 fn reusable_prefixes_follow_the_rewind_rules() {

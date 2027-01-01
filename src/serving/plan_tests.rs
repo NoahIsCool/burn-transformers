@@ -242,6 +242,30 @@ fn placements_keep_what_is_worth_keeping() {
     });
 }
 
+/// A request that has a row starts from the best of the others, or from nothing.
+#[test]
+fn a_placed_request_starts_from_the_best_other_row() {
+    for_all_offers(|offers| {
+        for row in 0..offers.len() {
+            for minimum in 0..=3 {
+                let best = (0..offers.len())
+                    .filter(|&other| other != row && offers[other].usable >= minimum.max(1))
+                    .max_by_key(|&other| (offers[other].usable, core::cmp::Reverse(other)));
+                let expected = Placement {
+                    row,
+                    source: best.unwrap_or(row),
+                    tokens: best.map_or(0, |best| offers[best].usable),
+                };
+                assert_eq!(
+                    place_in(offers, row, minimum),
+                    expected,
+                    "{offers:?}, row {row}, minimum {minimum}"
+                );
+            }
+        }
+    });
+}
+
 /// Empty rows are given away first, shared beginnings last, and older rows before newer ones.
 #[test]
 fn the_least_valuable_row_is_empty_or_oldest() {

@@ -145,6 +145,28 @@
 //!   `first_unstaged_proposal`, `all_set`) and set-position lists
 //!   (`set_positions`) are exact.
 //!
+//! * `src/cache/tensor/focus.rs`: the rows that a model step sees. A focus never
+//!   leaves its allocation and is empty only without rows (a type invariant);
+//!   `narrow` accepts exactly non-empty ranges of allocated rows; visible rows
+//!   and ranges are mapped in order to rows that the focus shows (`allocated`,
+//!   `allocated_range`, `range`); `is_all` decides from two counts whether every
+//!   row is visible; and `spread` gives each visible row its value and every
+//!   hidden row zero, so a step changes no hidden row's length.
+//! * `src/cache/tensor/row_copy.rs`: row copies, clearing, and prefix reuse.
+//!   `resolve_row_copies` accepts exactly the lists without a broken rule and
+//!   reports the first broken rule of the first bad entry (`broken_rule`);
+//!   `lengths_after_copies` changes exactly the replaced rows. `plan_slot_copies`
+//!   refuses a prefix exactly when the source ring has overwritten a position
+//!   that the destination must store, and otherwise moves each such position
+//!   once, from the slot that holds it to every slot where the destination looks
+//!   for it, for each pair of storage modes and widths. `stale_ranges` lists
+//!   exactly the slots that the old tokens used and the new ones do not.
+//!   `reusable_prefix_length` is exact, and its answer can always be copied
+//!   (`lemma_kept_prefixes_can_be_copied`). On token level, executing such a
+//!   plan and zeroing the stale slots leaves the first `n` tokens of the source
+//!   row and zeros elsewhere (`lemma_copied_row_is_a_fresh_row`), which
+//!   determines the row slot by slot (`lemma_rows_of_the_same_tokens_are_equal`).
+//!
 //! Not proved here: the unannotated code that calls these cores. That is the
 //! allocation identities of marks and states (`transaction.rs`,
 //! `identity.rs`), the length and transaction facades that publish a planned
@@ -185,6 +207,10 @@ pub mod kv_batch_layout;
 pub mod kv_batch_slots;
 #[path = "../src/cache/tensor/state/step/coverage.rs"]
 pub mod step_coverage;
+#[path = "../src/cache/tensor/focus.rs"]
+pub mod focus;
+#[path = "../src/cache/tensor/row_copy.rs"]
+pub mod row_copy;
 
 /// Mirrors the crate paths `crate::cache::*` used by the tensor-cache planners.
 pub mod cache {
@@ -192,6 +218,6 @@ pub mod cache {
 
     /// Mirrors `crate::cache::tensor`.
     pub mod tensor {
-        pub use crate::tensor_plan as plan;
+        pub use crate::{kv_plan as kv, tensor_plan as plan};
     }
 }
