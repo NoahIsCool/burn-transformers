@@ -11,14 +11,27 @@ it has:
 ```text
   decoder.embedding                             [Batch, Token, Channel]
   decoder.layers.0.residual.pre                 [Batch, Token, Channel]
+  decoder.layers.0.attention_norm.scale         [Batch, Token, Channel]
   decoder.layers.0.attention.input              [Batch, Token, Channel]
+  decoder.layers.0.attention.query_input        [Batch, Head, Token, Channel]
+  decoder.layers.0.attention.key_input          [Batch, Head, Token, Channel]
+  decoder.layers.0.attention.value_input        [Batch, Head, Token, Channel]
   decoder.layers.0.attention.query              [Batch, Head, Token, Channel]
   decoder.layers.0.attention.key                [Batch, Head, Token, Channel]
   decoder.layers.0.attention.value              [Batch, Head, Token, Channel]
   decoder.layers.0.attention.scores             [Batch, Head, Query, Key]
   decoder.layers.0.attention.pattern            [Batch, Head, Query, Key]
+  decoder.layers.0.attention.head_context       [Batch, Head, Token, Channel]
+  decoder.layers.0.attention.head_output        [Batch, Head, Token, Channel]
+  decoder.layers.0.attention.output             [Batch, Token, Channel]
+  decoder.layers.0.residual.post                [Batch, Token, Channel]
   …
 ```
+
+The list goes on with the same points of block 1. Every address says where a tensor arises:
+`attention.query_input` is what each head reads for its queries, `attention.pattern` is where it
+looks, and `attention.head_output` is what it adds. [Activation points](../building-blocks/points.md)
+explains them all.
 
 Full file, with imports: [`inspect.rs`](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/guide/inspect.rs).
 

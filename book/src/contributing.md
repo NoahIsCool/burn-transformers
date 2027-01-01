@@ -49,6 +49,9 @@ update every place that quotes it:
 | `guide` | All [Basic workflow](./basic-workflow/index.md) chapters |
 | `compare_mixers` | [Comparing architectures](./comparing-architectures.md) |
 | `llama_generate`, `flan_t5_small`, `logit_lens`, `activation_patching`, `steering` | [Working with checkpoints](./checkpoints/index.md) |
+| `logit_attribution` | [Direct logit attribution](./checkpoints/logit-attribution.md) |
+| `added_layers` | [Layers of your own in loaded models](./building-blocks/added-layers.md) |
+| `lora`, `lora_train` | [Fine-tuning and adapters](./fine-tuning.md#lora-adapters) |
 | `sparse_dictionary` | [Sparse dictionaries](./sparse-dictionaries.md) |
 
 `guide` writes its two figures to `target/guide/`; copy them to `book/src/images/`.

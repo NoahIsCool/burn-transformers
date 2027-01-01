@@ -41,8 +41,11 @@ option.
   smaller in deeper models, as GPT-2 does. The initial predictions are then
   nearly uniform. Burn's defaults suit other networks better
   ([Initialization](../building-blocks/initialization.md)).
-- **`EagerFp32Softmax`** makes the model compute its attention pattern as a
-  tensor you can read. Fused attention kernels never store it, so without this
-  setting the pattern is not available to hooks.
+- **`EagerFp32Softmax`** makes every run compute its attention patterns as tensors. Hooks can
+  read a pattern without this setting, but the block they look at then leaves the backend's
+  own attention kernel for that run. On the CPU, this small model gives the same numbers
+  either way. On a GPU or with 16-bit weights, rounding can differ. With the setting, all
+  runs use one kernel, whether you look or not
+  ([Attention](../building-blocks/attention.md#reading-scores-and-patterns)).
 
 Now [train it](./training.md).

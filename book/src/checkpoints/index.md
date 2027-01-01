@@ -63,15 +63,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - **`AutoCausalLm`** reads `config.json` and picks the model family.
   `AutoSeq2SeqLm` does the same for T5.
-- **`Cast(TensorDType::F32)`** converts the weights while loading. The default keeps
-  the stored type, and many checkpoints are stored in 16 bits.
+- **`Cast(TensorDType::F32)`** converts the weights while loading. Without it, most
+  weights keep the type of the file, and many checkpoints are stored in 16 bits.
+  [GGUF files](#gguf-files) and [FP8 checkpoints](#fp8-checkpoints) have defaults of their
+  own. [Choosing a number format](../performance.md#choosing-a-number-format) says which
+  types run on which device.
 - **Loading is strict.** A missing or unknown tensor is an error. Parts that a family
   knows but does not run, such as a vision tower, are skipped and listed in
   `loaded.load_report()`.
 - **Tokenizers** need the `tokenizers` feature.
 
 `loaded` implements `HookedModel` and `StagedModel`, so pass it straight to your
-experiments. `loaded.model()` is the model itself, which `generate_causal` and
+experiments. It also implements `ModelWeights`, which gives you its
+[weights by role](../building-blocks/weights.md). `loaded.model()` is the model itself, which `generate_causal` and
 `generate_causal_with_hooks` take.
 
 ## Models you already have
@@ -113,7 +117,7 @@ cargo run --release --locked --features tokenizers --example llama_generate -- \
 A GGUF file is a complete model, made for programs such as llama.cpp and LM Studio. Pass
 the path of the file in place of a folder. This works for all families that `AutoCausalLm`
 loads, and in the examples `llama_generate`, `gemma_generate`, `logit_lens`,
-`activation_patching`, and `steering`:
+`activation_patching`, `steering`, and `lora`:
 
 ```sh
 cargo run --release --locked --features tokenizers --example logit_lens -- MODEL.gguf
@@ -157,6 +161,59 @@ lists what a file contains without loading it. The
 [activation guide](https://github.com/NoahIsCool/burn-transformers/blob/main/EXPERIMENTS.md#load-a-gguf-file)
 describes the smaller differences: the rebuilt tokenizer can split some texts differently,
 and generation can stop at more end tokens.
+
+## FP8 checkpoints
+
+Some models are published in FP8. Each weight of a matrix is an 8-bit floating-point
+number, and a *scale*, one more number for each block of the matrix, brings the weights of
+that block to their real size. The loader reads the form that DeepSeek uses. The files of
+DeepSeek-V3, V3.1, and R1 have it, and so do the `-FP8` editions of Qwen3 and Qwen3.5-27B.
+
+> **No published FP8 weights have been read or run with this library, so no FP8 checkpoint
+> is supported.** Three tiny models in this format agree with Python's Transformers, and the
+> names, shapes, and sizes in 16 published checkpoints fit what the loader expects.
+
+You load such a folder like any other. Each matrix is multiplied by its scales while it is
+read, and the model then computes with ordinary weights. The matrices are **BF16 by
+default**. If none of the model's other weights is stored in BF16, as in
+`Qwen3-30B-A3B-FP8`, the default turns those into BF16 too, because the model uses them
+together.
+
+- **On Metal, and on NVIDIA GPUs older than Ampere, choose the type.** Burn 0.21 cannot
+  compute in BF16 there. Use `DTypePolicy::Cast(TensorDType::F16)` or
+  `DTypePolicy::Cast(TensorDType::F32)`, as under [Loading](#loading).
+- **Plan the memory.** In BF16 or F16, a matrix takes twice the space that it has in the file,
+  and in F32 four times. The weights of DeepSeek-V3 need 1.34 TB in BF16.
+- **Do not expect the logits of the official FP8 programs.** Those also round the activations
+  to 8 bits. This library does not, so you get what the weights give in the type that you
+  load.
+- **Other 8-bit formats are not read:** files in the `compressed-tensors` format, such as
+  GLM-4.5-Air-FP8, and weights of the type `F8_E5M2`. Neither are the 4-bit matrices of
+  DeepSeek-V4.
+
+The load report says how much was decoded:
+
+```rust
+# use burn::tensor::backend::Backend;
+use transformers::{AutoCausalLm, LoadedModel};
+
+/// Prints how much of a checkpoint was stored in FP8.
+fn describe_fp8<B: Backend>(loaded: &LoadedModel<AutoCausalLm<B>>) {
+    if let Some(fp8) = &loaded.load_report().fp8 {
+        println!("{} matrices with {} weights", fp8.matrices, fp8.elements);
+    }
+}
+```
+
+For a tiny Qwen3 with random weights, from the library's tests, it prints:
+
+```text
+28 matrices with 36864 weights
+```
+
+If the scales of a matrix are missing, loading stops with an error that names the matrix.
+The [model status page](https://github.com/NoahIsCool/burn-transformers/blob/main/ARCHITECTURE_COMPATIBILITY.md#fp8-checkpoints)
+lists the 16 published checkpoints and every comparison that has run.
 
 ## Generating
 
@@ -209,9 +266,20 @@ explains the settings.
 ## Chat models
 
 With the `chat-templates` feature, `tokenizer.encode_chat(...)` turns a list of
-messages into the exact prompt format the model was trained on. The
+messages into the prompt format the model was trained on. The
 [qwen35_chat](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/qwen35_chat.rs)
 example streams a reply.
+
+The format comes from the *chat template*, a small program in the model's folder. Templates
+see the keys of a mapping sorted, and not in the order in which you wrote them as in Python.
+This can change the text of tool definitions.
+
+Because anyone can publish a template, the library limits what it may do. A template that
+nests too deeply, or that tries to load another file, is refused with an
+`Error::Tokenizer`. So is one that uses a loop in a way that the template engine would not run
+as written. None of 146 published templates that were checked is refused. The limits stop
+the known ways to crash your program, but they do not make every template safe: one can
+still be written to run for a very long time.
 
 ## GPT-2 and Pythia
 
@@ -256,8 +324,20 @@ fn load_gpt2<B: Backend>(
 For Pythia, use `GptNeoXConfig` and `GptNeoXForCausalLm` from `models::gpt_neox` in the
 same way.
 
-Both models implement `HookedModel` and `StagedModel`, so the functions behind the
-[logit lens](./logit-lens.md) and [activation patching](./patching.md) run on them, and
+**Keep the cast to F32 for both.** We ran each model on two short texts on an Apple M3 Max,
+in F16 and in F32:
+
+- **Pythia-160M** is stored in F16, so without the cast it also runs in F16. For one of the two
+  texts, every logit was then NaN, on the CPU and on the GPU. Inside its attention, the
+  products of queries and keys can exceed 65,504, the largest number in F16.
+- **GPT-2** gave the same most likely next tokens in F16 on the GPU, with logits off by up to
+  0.38. On the CPU they were off by up to 4.7. The logits themselves reach 191.
+
+Versions of this library from before December 26, 2026 could lose whole tokens of both
+models in F16 on a GPU, without an error. Run such experiments again.
+
+Both models implement `HookedModel`, `StagedModel`, and `ModelWeights`, so the functions
+behind the [logit lens](./logit-lens.md) and [activation patching](./patching.md) run on them, and
 so does the one that finds the direction for [steering](./steering.md). You can read their
 [attention patterns](../building-blocks/attention.md#patterns-of-a-loaded-checkpoint)
 without changing a setting. They have no cached generation. To write text, with or
@@ -336,6 +416,11 @@ with `let AutoSeq2SeqLm::T5(mut model) = loaded.into_model() else { … };`.
 - [The logit lens](./logit-lens.md): watch a prediction form.
 - [Activation patching](./patching.md): find where the model keeps a fact.
 - [Steering](./steering.md): change what the model writes.
+- [Direct logit attribution](./logit-attribution.md): split a prediction into the parts
+  that each layer and head added.
+- [Layers of your own in loaded models](../building-blocks/added-layers.md): make a module
+  part of the model.
+- [LoRA adapters](../fine-tuning.md#lora-adapters): train, load, and merge them.
 - [Sparse dictionaries](../sparse-dictionaries.md): split an activation into features.
 - [Supported models](../supported-models.md): which families load, and how well
   they are tested.

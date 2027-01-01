@@ -6,6 +6,7 @@ src = "src"
 
 [build]
 build-dir = "../target/book"
+create-missing = false # a chapter that SUMMARY.md lists but that does not exist is an error, not a new stub file
 
 [output.html]
 additional-css = ["custom.css"]

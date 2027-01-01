@@ -41,43 +41,38 @@ For a model that you write yourself, [add these stages](./custom-modules.md#its-
 
 ## Getting logits
 
-The stages end at `normalize`; the head is yours to add. For the model's own logits,
-hand the state back to a full pass and let the model do its last steps. This works
-for every causal model:
+The stages end at `normalize`; the head is yours to add. For the model's own head, ask the
+model for its [readout](./weights.md#logits-from-any-state). It works the same way in every
+causal family:
 
 ```rust
 # use burn::tensor::{Tensor, backend::Backend};
 # use transformers::{
-#     CausalLmInput, CausalLmOutput, ForwardOptions, Result,
-#     architecture::{HookedModel, StagedModel}, experiment::HiddenState, intervention::Hooks,
+#     Result,
+#     architecture::{ModelWeights, StagedModel}, experiment::HiddenState,
 # };
-/// Logits for a state that has passed every block but not `normalize`.
-fn logits<B: Backend, M>(
-    model: &M,
-    input: CausalLmInput<B>,
-    state: HiddenState<B>,
-) -> Result<Tensor<B, 3>>
+/// Logits `[batch, token, vocabulary]` for a state that `normalize` has not seen yet.
+fn logits<B: Backend, M>(model: &M, state: HiddenState<B>) -> Result<Tensor<B, 3>>
 where
-    M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>> + StagedModel<B>,
+    M: StagedModel<B> + ModelWeights<B>,
 {
-    let last = model.layer(model.num_layers() - 1).residual_post();
-    let mut hooks = Hooks::new();
-    hooks.replace(last, state.hidden);
-    let output = model.forward_with_hooks(input, &ForwardOptions::default(), &mut hooks)?;
-    Ok(output.logits)
+    let state = model.normalize(state)?;
+    model.readout()?.unembed(state.hidden)
 }
 ```
 
-`input` is the prompt that the state belongs to. The extra pass costs as much as a
-normal one, so it saves nothing when many runs share their first blocks. If you know
-the model's type, you can apply its output matrix to the normalized state instead:
+After all blocks, these are the model's own logits. After fewer, they are what the model
+would predict if it stopped there, which is the idea of the
+[logit lens](../checkpoints/logit-lens.md). `readout()?.logit_lens(state.hidden)` does both
+steps in one call.
 
-- For most models that is `lm_head`: `operations::linear(state.hidden, head)?`. When
-  `lm_head` is `None`, it is the transposed embedding.
-- GPT-2 has `model.project(state.hidden)` for it, and GPT-NeoX has
-  `model.readout(state.hidden)`.
-- Gemma 2, Muse Glimmer, and models with a `final_logit_softcap` change the result once
-  more. Use the function above for them.
+The readout includes what some families do after the matrix product, such as the soft cap of
+Gemma 2 and Muse Glimmer. It computes logits for every token that you give it. After a long
+prompt, pass only the tokens you need, such as `state.hidden.slice_dim(1, last..last + 1)`.
+
+A model of your own has a readout if it implements `ModelWeights`. Without it, hand the
+state back to a full pass as the
+[logit lens example](../checkpoints/logit-lens.md#the-same-with-hooks-alone) does.
 
 ## When to use which
 
@@ -113,6 +108,5 @@ fn classify<B: Backend, M: StagedModel<B>>(
 }
 ```
 
-Skipping `normalize` is allowed too. Running further blocks after it is not. In GPT-2
-and GPT-NeoX, `normalize` accepts only a state that has passed the last block, so
-leave that line out for them.
+You may normalize after any number of blocks, in every family, or skip `normalize`
+altogether. Running further blocks after it is an error.

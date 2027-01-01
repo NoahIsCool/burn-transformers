@@ -54,9 +54,14 @@ fn sample<B: Backend, M: CausalLanguageModel<B>>(
   memory when a loaded checkpoint stores full attention scores, as on Metal and CUDA,
   or with `EagerFp32Softmax`. Leave it at `None` for a model built from a spec: each
   piece recomputes the prompt so far, which takes more time and saves no memory.
+- **One adapter per row.** If [LoRA adapters](../fine-tuning.md#one-adapter-per-row) are
+  attached, call `model.set_row_scales(...)` before you generate, with one entry for each row
+  of `prompt`. A batch with another number of rows is an error.
 
 `GenerationConfig` also has top-k, min-p, repetition penalties, stop sequences, and
 logit biases. For T5, `models::t5::generate_t5_beam_search` adds beam search.
+With row scales it takes a single beam only, because more beams give the decoder more rows
+than the encoder.
 
 ## Generate with hooks
 
@@ -108,6 +113,14 @@ fn steer<B: Backend, M: HookedCausalLanguageModel<B>>(
   an error. An open range such as `prompt_tokens..` misses nothing once the model has
   read one of its tokens.
 - **`edit_at` and `observe_at`** also tell your closure which tokens it is looking at.
+
+### Generate with added layers
+
+A checkpoint with [layers of your own](./added-layers.md) is a model like any other: pass the
+`ExtendedModel` to `generate_causal` or `generate_causal_with_hooks`. This too works only for
+the Llama family and Gemma. For another family that `AutoCausalLm` loads, generation ends with
+an error once a layer is added. With a model built from a spec, GPT-2, Pythia, or T5, the
+call does not compile. For decoders, use the next section instead.
 
 ### Rerun the whole text
 
@@ -189,7 +202,7 @@ model can serve several states, and you can manipulate a state directly:
 | Method | Effect |
 | --- | --- |
 | `lengths()` | Real tokens processed for each row, including any that a sliding window has dropped |
-| `truncate(...)` | Rolls rows back to an earlier length, to try another continuation. Qwen3.5, Nemotron-H, and sliding windows that have already dropped tokens can only go back to 0 |
+| `truncate(...)` | Rolls rows back to an earlier length, to try another continuation. Qwen3.5, Nemotron-H, and sliding windows that have already dropped tokens can only go back to 0. An added layer that looks at earlier tokens has a state of its own, which must support this too ([below](#added-layers-in-the-state)) |
 | `reorder(...)` | Rearranges or duplicates rows, as beam search needs |
 | `reset()` | Empties the state for reuse |
 
@@ -199,3 +212,46 @@ was.
 Custom models built from a spec favor correctness over speed when decoding: they
 store the token history and recompute from it. The checkpoint families use
 optimized caches.
+
+### Change an adapter between texts
+
+The cached keys and values were computed with the [adapters](../fine-tuning.md#lora-adapters)
+that were active at that time. Attaching, weakening, swapping, or removing one does not
+recompute them. Reset the state after such a change, or you continue a text that the old
+model has read:
+
+```rust
+# use burn::tensor::{Tensor, backend::Backend};
+# use transformers::{
+#     CausalLanguageModel, CausalLmInput, ForwardOptions, Result, adapter::AdapterTargets,
+# };
+use transformers::DecodeState; // for `reset`
+
+/// Logits after `prompt` with the adapter `name` switched off.
+fn without_adapter<B: Backend, M: CausalLanguageModel<B> + AdapterTargets<B>>(
+    model: &mut M,
+    state: &mut M::State,
+    prompt: CausalLmInput<B>,
+    name: &str,
+) -> Result<Tensor<B, 3>> {
+    model.set_scale(name, 0.0)?;
+    state.reset()?;
+    Ok(model.prefill(prompt, state, &ForwardOptions::default())?.logits)
+}
+```
+
+The same holds for `set_row_scales`: a row keeps its adapter until its text is finished.
+`generate_causal` makes a new state for every call, so this concerns only loops of your own.
+Models built from a spec recompute the whole text at every step, so their next token already
+comes from the changed model.
+
+### Added layers in the state
+
+Create the state *after* you add [layers](./added-layers.md). `prefill` and `decode` refuse one
+that was made before.
+
+`truncate` needs nothing from a layer that treats every token on its own. A layer that looks
+at earlier tokens keeps something about them, and its state must be able to go back.
+The library's `AttentionLayer` can; with a window, it goes back only as far as the keys that it
+still holds allow, or to 0. A state that you write refuses every shorter length, even 0, until
+you implement `LayerState::truncate`. `reset()` works without it.

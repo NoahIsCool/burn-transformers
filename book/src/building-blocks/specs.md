@@ -75,15 +75,16 @@ mind, because [hooks](./hooks.md) see more of some mixers than of others:
 
 | `MixerSpec` | Mechanism | Inside, hooks see |
 | --- | --- | --- |
-| `Attention` | Multi-head, grouped-query, or multi-query attention, depending on `key_value_heads` | Queries, keys, values, and head results; [on request](./attention.md#reading-scores-and-patterns) scores and patterns |
+| `Attention` | Multi-head, grouped-query, or multi-query attention, depending on `key_value_heads` | What each head reads and adds, queries, keys, values, scores, patterns, and head results |
 | `SlidingAttention` | The same, limited to the most recent tokens | The same |
 | `AttentionWithOptions` | All attention options: local chunks, score caps, attention sinks, biases, gates | The same |
-| `Mla` | Multi-head latent attention, as in DeepSeek | The same, always with scores and patterns, plus the compressed states |
+| `Mla` | Multi-head latent attention, as in DeepSeek | Queries, keys, values, scores, patterns, head results, and the compressed states |
 | `DifferentialAttention` | The difference of two attention patterns | Nothing |
-| `DeltaNet` | Gated DeltaNet, a linear-attention recurrence | Nothing |
-| `Mamba2` | A Mamba-2 state-space layer | Nothing |
+| `DeltaNet` | Gated DeltaNet, a linear-attention recurrence | What each token [writes, keeps, and reads](./points.md#inside-recurrent-layers) |
+| `Mamba2` | A Mamba-2 state-space layer | The same as for `DeltaNet`, with other names for some steps |
 
-What goes into a mixer and what comes out is visible for all of them.
+What goes into a mixer and what comes out is visible for all of them. With `Sandwich`, what
+comes out is what the block adds to the residual stream, after the second normalization.
 
 ### Everything else
 
@@ -113,9 +114,10 @@ describes every field.
 
 ### Expert layers
 
-A mixture-of-experts layer shows hooks only its input and output. Ask for its routing
-data in the options instead. In training, add the balancing loss, which keeps a few
-experts from taking every token:
+Hooks see [inside a mixture-of-experts layer](./points.md#inside-expert-layers): every
+expert's score, which experts run, and what each of them adds. In training you need no hooks
+for the router. Ask for the balancing loss in the options and add it to your own. It keeps a
+few experts from taking every token:
 
 ```rust
 # use burn::tensor::{Tensor, backend::Backend};

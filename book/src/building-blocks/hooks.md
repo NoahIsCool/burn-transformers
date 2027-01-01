@@ -43,6 +43,10 @@ capture sees the original and the second sees the edit.
 `f` receives only the selected slice, and the rest of the activation stays as it
 was. Its result must have the same shape, dtype, and device.
 
+A few points take captures and `observe`, but no edits, because the model derives them from
+something else. `expert_ids()` is one: the router's scores decide it. An edit there is an
+error, and the catalog [marks such points](./points.md#asking-the-model).
+
 Many checkpoints run in 16 bits, while your own tensors and modules usually use 32.
 Convert inside `f`:
 
@@ -85,7 +89,7 @@ hooks.edit(block.self_attention().head_context().head(1), move |x| {
 });
 
 // Clamp one neuron at every token.
-hooks.edit(block.mlp_activation().channels(17..18), |x| x.clamp_max(1.0));
+hooks.edit(block.mlp_neurons().channels(17..18), |x| x.clamp_max(1.0));
 
 // Steer: add a direction, [1, 1, channel], to the residual stream.
 hooks.edit(block.residual_post(), move |x| x + direction.clone());
@@ -98,8 +102,15 @@ hooks.edit(block.mlp_output(), |x| x.clone() + adapter.forward(x));
 # }
 ```
 
+`mlp_neurons()` exists in the Llama family, Gemma, and models built from a spec
+([Finer points](./points.md#finer-points)). Elsewhere, `mlp_activation()` is the neuron if the
+feed-forward layer has no gate, as in GPT-2. In a gated layer it is only the gate.
+
 The last recipe borrows `adapter`. If you want to train it, keep the adapter and
-the model together in one Burn module ([Fine-tuning](../fine-tuning.md)).
+the model together in one Burn module ([Fine-tuning](../fine-tuning.md)). There are two ways
+to do without the hook: put your module into the model as
+[a layer of its own](./added-layers.md), or train a low-rank change of the model's own matrices
+([LoRA](../fine-tuning.md#lora-adapters)). Hooks see activations with such changes included.
 
 <details>
 <summary>Borrowing in a hook</summary>
@@ -118,6 +129,40 @@ fn add_adapter<'a, B: Backend>(hooks: &mut Hooks<'a, B>, adapter: &'a Linear<B>)
 A closure that owns what it uses needs no lifetime. Write `move` in front of it.
 
 </details>
+
+## Change one path at a time
+
+An edit of the residual stream reaches everything that comes later. To find out which part
+responds to it, change what a single head reads, and keep everything else as it was. This is
+the basic step of *path patching*. It works in the Llama family, Gemma, and models built from a
+spec:
+
+```rust
+# use burn::tensor::{Tensor, backend::Backend};
+# use transformers::intervention::{Hooks, Layer};
+# fn one_path<B: Backend>(
+#     hooks: &mut Hooks<'_, B>, other: Tensor<B, 4>, divisor: Tensor<B, 3>, direction: Tensor<B, 3>,
+# ) {
+let block = Layer::decoder(2);
+
+// Head 3 alone chooses where to look as if it had read the other prompt.
+// `other` comes from a capture of the same selection in that run.
+hooks.replace(block.self_attention().query_input().head(3), other);
+
+// Add a direction, but divide by the same number as in the unedited run.
+hooks.edit(block.residual_pre(), move |x| x + direction.clone());
+hooks.replace(block.attention_norm_scale(), divisor);
+# }
+```
+
+The second pair of lines removes a side effect. A normalization divides every token by a number
+that depends on the whole token, so adding one direction also shrinks or stretches all others.
+With the number held fixed, what attention reads changes by the same amount for the same
+direction, and the effects of two directions on it add up. Capture the number in the unedited
+run, at the same point.
+
+The inputs for keys and values have `.key_input()` and `.value_input()`. With grouped-query
+attention, an edit there reaches all query heads that share the key head.
 
 ## Averages over many runs
 
@@ -220,11 +265,25 @@ for capture in &captures {
 # }
 ```
 
-This keeps every activation in memory. For a large model, capture less, or use
-`observe` to reduce each activation to a number as it appears. Attention scores and
-patterns grow with the square of the text. To leave them out of a long one, add
-`.filter(|point| !point.axes.contains(&Axis::Key))` after `.into_iter()`, with `Axis`
-from `transformers::intervention`.
+This keeps every activation in memory. Two kinds of points need most of it:
+
+- Attention scores and patterns grow with the square of the text.
+- `.query_input()`, `.key_input()`, `.value_input()`, and `.head_output()` hold up to one copy of
+  the hidden state for every head. `expert_neurons()` and `expert_outputs()` hold one vector for
+  every expert that a token uses.
+
+To leave out both kinds, add a filter after `.into_iter()`. These are the sizes for SmolLM-135M
+in F32 and one text of 512 tokens:
+
+| Filter | Keeps | Size |
+| --- | --- | --- |
+| none | everything | 1.99 GiB |
+| `.filter(\|point\| !point.axes.contains(&Axis::Key))` | all but scores and patterns | 1.46 GiB |
+| `.filter(\|point\| point.rank() < 4)` | the residual stream, inputs and outputs of layers, neurons, and norms | 0.58 GiB |
+
+`Axis` is in `transformers::intervention`. The last filter also drops queries, keys, values, and
+head results; capture those you need one by one. For a large model, capture less, or use
+`observe` to reduce each activation to a number as it appears.
 
 ## Rules to remember
 
@@ -235,7 +294,7 @@ from `transformers::intervention`.
 - **Hooks work while text is generated, too.** Checkpoints of the Llama family and Gemma
   take them in [`generate_causal_with_hooks`](./generation.md#generate-with-hooks). For
   other models, [rerun the whole text](./generation.md#rerun-the-whole-text) for each new
-  token.
+  token. That includes every model with expert or recurrent layers.
 - **Causality is preserved.** After you edit a pattern, blocked entries are
   cleared again. To show a token its future, change the
   [attention policy](./attention.md#changing-who-may-attend).

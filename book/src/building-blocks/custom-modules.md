@@ -5,7 +5,17 @@ When no `MixerSpec` describes your idea, write it as a Burn module and implement
 residual connections, hooks, and training.
 
 A module of your own cannot go into a `DecoderSpec`, which lists only built-in parts.
-You assemble the model around it yourself, and this page ends with a complete one.
+There are two ways to a model that uses it:
+
+- **Put it into a finished model**, built from a spec or loaded from a checkpoint, with
+  `ExtendedModel`. That is the shorter way if the rest of the model stays as it is. The
+  module then implements `TokenLayer` or `SequenceLayer` instead of `HiddenTransform`.
+  [Layers of your own in loaded models](./added-layers.md) shows how, with this page's mixer
+  as an example. Where a layer can go depends on the
+  [model family](./added-layers.md#which-models-take-layers), and only the Llama family and
+  Gemma generate text with it.
+- **Write the model around it.** You decide about every part, and you write the forward pass.
+  This page does that and ends with a complete model.
 
 ## A mixer of your own
 
@@ -71,8 +81,15 @@ correct for unpadded input.
 
 `block.run(...)` runs the block alone, and `block.run_with_hooks(...)` with hooks.
 
-On a GPU, take care when your layer adds a dimension to a tensor
-([GPU habits](./backends.md#gpu-habits)).
+Two Burn 0.21 operations can go wrong without an error, and this library has a replacement
+for each:
+
+- To add a dimension to a tensor, use `operations::insert_axis` instead of `unsqueeze_dim` or
+  `reshape`, which can read the wrong elements on a GPU
+  ([GPU habits](./backends.md#gpu-habits)).
+- For layer normalization, use `normalization::LayerNormConfig` instead of
+  `burn::nn::LayerNormConfig`. In F16, on a GPU or an `Autodiff` backend, Burn's version can
+  turn a token with one very large channel into zeros.
 
 ## Ready-made parts
 
@@ -91,6 +108,10 @@ use `project_with_hooks` and `attend_with_hooks` instead, and list its
 `activation_points`. The example
 [mla_encoder_decoder](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/mla_encoder_decoder.rs)
 does this for cross-attention.
+
+The matrices in these parts have the type `Projection` instead of Burn's `Linear`, so that
+they can carry [LoRA adapters](../fine-tuning.md#lora-adapters). If you evaluate one yourself,
+call `operations::linear(input, &matrix)`.
 
 ## Your own activation points
 
@@ -170,7 +191,7 @@ It needs a list of the points and one pass that opens the scope:
 #     architecture::HookedModel,
 #     experiment::{ExecutionContext, HiddenTransform, ResidualBlock},
 #     feed_forward::DenseFeedForward,
-#     intervention::{Hooks, Layer, PointInfo, Stack},
+#     intervention::{Component, Hooks, Layer, PointInfo, Stack},
 # };
 # type RunningMean<B> = Linear<B>; // stands in for the mixer above
 # type Block<B> = ResidualBlock<B, RunningMean<B>, DenseFeedForward<B>>;
@@ -192,6 +213,12 @@ impl<B: Backend> HookedModel<B> for RunningMeanLm<B> {
             points.extend(block.activation_points(Layer::decoder(index)));
         }
         Ok(points)
+    }
+
+    /// What an added layer may replace or wrap. Leave it out if you need no such layers.
+    fn components(&self) -> Result<Vec<Component>> {
+        let blocks = (0..self.blocks.len()).map(Layer::decoder);
+        Ok(blocks.flat_map(|block| [block.attention(), block.mlp()]).collect())
     }
 
     /// Returns logits for the last token by default, and otherwise for every token.
@@ -221,6 +248,16 @@ impl<B: Backend> HookedModel<B> for RunningMeanLm<B> {
 The loop from [Cache everything](./hooks.md#cache-everything) now runs on this model.
 So does every other function that asks only for a `HookedModel`, if the model has the
 points that it uses; this one has no attention heads.
+
+### Added layers
+
+`ExtendedModel` takes this model too, because its input is a `CausalLmInput`, which tells an
+[added layer](./added-layers.md) where the padding is. A layer can be inserted after any point
+in the list. `components` names the computations that a layer may also replace or wrap.
+`ResidualBlock` runs its mixer and its feed-forward layer through `Hooks::around`, which lets
+the added layer take over. In a block of your own, surround a computation with
+[`hooks.around`](https://noahiscool.github.io/burn-transformers/api/transformers/intervention/struct.Hooks.html#method.around)
+before you list it.
 
 ### Its stages
 

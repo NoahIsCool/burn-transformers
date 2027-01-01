@@ -41,6 +41,12 @@ testing, and with Burn 0.21 it computes some models incorrectly. Use `flex`.
   failed. The
   [record](https://github.com/NoahIsCool/burn-transformers/blob/main/RELEASE_GATES.md#cuda-campaign-december-24)
   explains each failure.
+- **LoRA adapters have not passed their test.** SmolLM-135M with a
+  [LoRA adapter](../fine-tuning.md#lora-adapters) ran on an RTX 3090. Every generated token
+  that was compared is right, but some logits are further from the original than the test
+  allows: in BF16, in F16, and in F32 once the adapter is merged into the weights. The
+  [cause is not known](https://github.com/NoahIsCool/burn-transformers/blob/main/RELEASE_GATES.md#experimental-real-checkpoint-gates).
+  The same test passes on the CPU, and on Metal in F32 and F16.
 
 ## Choosing features
 
@@ -112,12 +118,30 @@ A GPU runs behind your program. Reading a value back (`into_scalar`, `into_data`
 printing a tensor) makes the program wait for it. Compute on the device as long
 as you can and read back one small result at the end.
 
-**Take care when your own layer adds a dimension.** With Burn 0.21 on a GPU, `reshape` and
-`unsqueeze_dim` can give wrong numbers, without an error. It happens when they add a
-dimension to a tensor whose last axis has one element and that is a view of another tensor,
-such as the result of `swap_dims`, `permute`, `slice`, or `expand`. A typical case is a
-single token with the channels before it. `Tensor::stack` adds a dimension to each of its
-inputs and can go wrong in the same way. Put the new dimensions in front first, then reshape:
+**Take care when your own layer adds a dimension.** Use the library's `insert_axis`, which
+is right on Flex and on GPUs:
+
+```rust
+use burn::tensor::{Bool, Tensor, backend::Backend};
+use transformers::operations::insert_axis;
+
+/// Sets the padding tokens of `[batch, token, channel]` states to zero.
+fn clear_padding<B: Backend>(states: Tensor<B, 3>, padding: Tensor<B, 2, Bool>) -> Tensor<B, 3> {
+    let shape = states.dims();
+    let padding: Tensor<B, 3, Bool> = insert_axis(padding, 2); // [batch, token, 1]
+    states.mask_fill(padding.expand(shape), 0.0)
+}
+```
+
+The function exists because Burn's own methods can go wrong. With Burn 0.21 on a GPU,
+`reshape` and `unsqueeze_dim` can give wrong numbers, without an error. It happens when they
+add a dimension to a tensor whose last axis has one element and that is a view of another
+tensor, such as the result of `swap_dims`, `permute`, `slice`, or `expand`. A typical case
+is a single token with the channels before it. `Tensor::stack` adds a dimension to each of
+its inputs and can go wrong in the same way; call `insert_axis` on each input and join the
+results with `Tensor::cat`.
+
+To split one dimension into two, put the new dimension in front first, then reshape:
 
 ```rust
 use burn::tensor::{Tensor, backend::Backend};
@@ -131,9 +155,9 @@ fn split_heads<B: Backend>(x: Tensor<B, 3>, heads: usize) -> Tensor<B, 4> {
 
 On NVIDIA and AMD GPUs, it can also happen to a tensor that you just made or computed, if you
 add one dimension at its end and then, in a second step, another one anywhere but in front.
-An example is `x.unsqueeze_dim::<3>(2).unsqueeze_dim::<4>(3)`. The same route is right there
-too: `x.unsqueeze::<4>().reshape([rows, columns, 1, 1])`.
+An example is `x.unsqueeze_dim::<3>(2).unsqueeze_dim::<4>(3)`. Two calls of `insert_axis` are
+right there, and so is `x.unsqueeze::<4>().reshape([rows, columns, 1, 1])`.
 
-The library's own layers take this route where they need it, and Burn 0.22 no longer has the
-problem. To check a layer of yours, compare its output on the GPU with the CPU, for one
-token as well.
+The library's own layers take these routes where they need them, and Burn 0.22 no longer
+has the problem. To check a layer of yours, compare its output on the GPU with the CPU,
+for one token as well.

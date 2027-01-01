@@ -191,6 +191,7 @@ where
 {
     /// Runs the model once and checks that the parts add up to its logits.
     fn new(model: &'a M, question: &'a Question) -> Result<Self> {
+        // ANCHOR: capture
         // Captures hold only the last token, whose logits decide about the next one.
         let last = question.tokens.len() - 1;
         let mut hooks = Hooks::new();
@@ -207,6 +208,7 @@ where
         }
         let options = ForwardOptions::default();
         let output = model.forward_with_hooks(question.input.clone(), &options, &mut hooks)?;
+        // ANCHOR_END: capture
 
         let mut analysis = Self {
             model,
@@ -221,6 +223,7 @@ where
             mlps: Vec::new(),
         };
         analysis.embedding.logits = analysis.logits(rows(hooks.get(&embedding)?))?[0];
+        // ANCHOR: parts
         for (layer, heads, norm, mlp) in branches {
             // One row per head. Gemma and OLMo 2 normalize the sum of the heads once more.
             let heads = norm.apply(&hooks, rows(hooks.get(&heads)?))?;
@@ -233,6 +236,7 @@ where
             let name = format!("{layer}, MLP");
             analysis.mlps.push(Part { name, logits });
         }
+        // ANCHOR_END: parts
         analysis.check(output.logits)?;
         Ok(analysis)
     }
@@ -264,6 +268,7 @@ where
         Ok(())
     }
 
+    // ANCHOR: logits
     /// Returns what each summand `[part, channel]` adds to the logits of both answers.
     fn logits(&self, summands: Tensor<B, 2>) -> Result<Vec<[f32; 2]>> {
         let readout = self.model.readout()?;
@@ -277,6 +282,7 @@ where
             .map(|pair| [pair[0], pair[1]])
             .collect())
     }
+    // ANCHOR_END: logits
 
     /// Splits the part of one head by the prompt token that the head reads.
     ///

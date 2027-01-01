@@ -44,11 +44,18 @@ says which applies to each checkpoint and links the evidence. On
 [NVIDIA GPUs](./building-blocks/backends.md#nvidia-gpus) there are first recorded runs
 but no supported checkpoint. Nothing has run on AMD GPUs.
 
-DeepSeek-V3 and Moonlight have run only as tiny models. The published files of
-DeepSeek-V3, V3.1, and R1 store their weights in FP8, which the loader does not read yet.
-Moonlight comes without a `tokenizer.json`, so you pass token IDs instead of text.
+DeepSeek-V3 and Moonlight have run only as tiny models. Moonlight comes without a
+`tokenizer.json`, so you pass token IDs instead of text.
 
 If a result matters, compare a few logits with the original implementation first.
+
+### FP8 checkpoints
+
+DeepSeek-V3, V3.1, and R1 are published in FP8, a format of 8-bit numbers, and so are the
+`-FP8` editions of Qwen3 and Qwen3.5-27B. The loader
+[decodes this format](./checkpoints/index.md#fp8-checkpoints), but only tiny models have
+been run from it. No published FP8 weights have been read or run, so none of these
+checkpoints is supported.
 
 ### GGUF files
 
@@ -57,7 +64,19 @@ If a result matters, compare a few logits with the original implementation first
 hold rounded weights, so a result for a published model does not carry over to its GGUF
 file.
 
+### Adapters and added layers
+
+[LoRA adapters](./fine-tuning.md#lora-adapters) attach to all families on this page, and you
+can put [layers of your own](./building-blocks/added-layers.md) into their models. Both are
+experimental. A supported checkpoint was checked as it is published, so its status does not
+cover the model with an adapter or a layer in it.
+
+Adapters have been compared with PEFT, the Python library that defines their file format.
+On the CPU, thirteen tiny models and one real checkpoint, SmolLM-135M, agree with it. On an
+NVIDIA RTX 3090, some logits of that checkpoint are
+[further off than the test allows](./building-blocks/backends.md#nvidia-gpus).
+
 ## Not available
 
-Vision and audio, AWQ and GPTQ files, computing with the packed weights of a GGUF file,
-multi-GPU execution, and a server.
+Vision and audio, AWQ and GPTQ files, FP8 formats other than DeepSeek's, computing with the
+packed weights of a GGUF file, multi-GPU execution, and a server.

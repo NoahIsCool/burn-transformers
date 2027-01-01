@@ -3,8 +3,12 @@
 burn-transformers is a Rust library for transformer experiments, built on the
 [Burn](https://burn.dev) deep learning framework. With it you can
 
-- **look inside** a transformer: read any head, neuron, or residual vector;
+- **look inside** a transformer: read any head, neuron, or residual vector, and
+  the [weights](./building-blocks/weights.md) that made them;
 - **change it**: ablate, patch, or steer activations while the model runs;
+- **extend it**: put [layers of your own](./building-blocks/added-layers.md) into a
+  finished model, which in the Llama family and Gemma also run while it generates text,
+  or train a small [LoRA adapter](./fine-tuning.md#lora-adapters) (experimental);
 - **build your own**: describe an architecture as data, choose each block's
   mixer, and train it with Burn's optimizers;
 - **use real checkpoints**: load local Hugging Face or GGUF files and generate text.

@@ -51,6 +51,7 @@ const FEATURES: usize = 64;
 /// Number of different tokens.
 const VOCABULARY: usize = 64;
 
+// ANCHOR: layer
 /// Computes `D relu(E x + e) + d` for the input `x` of an MLP.
 #[derive(Module, Debug)]
 struct Transcoder<B: Backend> {
@@ -111,6 +112,7 @@ impl<B: Backend> TokenLayer for Transcoder<B> {
         Ok(output + error)
     }
 }
+// ANCHOR_END: layer
 
 /// Runs the four steps and checks each result.
 fn main() -> Result<()> {
@@ -149,8 +151,10 @@ fn main() -> Result<()> {
     without.edit(mlp.output(), |output| output.zeros_like());
     let without = logits(&model, prompt.clone(), &mut without)?;
 
+    // ANCHOR: replace
     let mut replaced = ExtendedModel::new(model.clone());
     let address = replaced.replace(mlp, transcoder.clone())?;
+    // ANCHOR_END: replace
     let with = logits(&replaced, prompt.clone(), &mut Hooks::new())?;
     println!(
         "The logits move by up to {:.3} without the MLP, and by up to {:.3} with the transcoder instead.",
@@ -158,10 +162,12 @@ fn main() -> Result<()> {
         largest(with - original.clone())
     );
 
+    // ANCHOR: clamp
     // The layer is part of the model, and hooks reach its features in every cached pass.
     let feature = Transcoder::<Cpu>::features(address).channels(strongest..=strongest);
     let mut clamp = Hooks::new();
     clamp.edit(feature, |feature| feature.full_like(40.0));
+    // ANCHOR_END: clamp
     println!("Text generated with the transcoder:");
     let text = generate(&replaced, &prompt, &mut Hooks::new())?;
     println!("  as it is                {text:?}");
@@ -169,12 +175,14 @@ fn main() -> Result<()> {
     println!("  with feature {strongest:>2} at 40   {text:?}");
 
     // 4. With the error added, nothing changes until a feature does.
+    // ANCHOR: wrap
     let mut faithful = ExtendedModel::new(model);
     let watching = Transcoder {
         adds_error: true,
         ..transcoder
     };
     let address = faithful.wrap(mlp, watching)?;
+    // ANCHOR_END: wrap
     let same = logits(&faithful, prompt.clone(), &mut Hooks::new())?;
     let gap = largest(same - original.clone());
     assert!(
@@ -182,9 +190,11 @@ fn main() -> Result<()> {
         "the error should restore the output, off by {gap}"
     );
 
+    // ANCHOR: ablate
     let feature = Transcoder::<Cpu>::features(address).channels(strongest..=strongest);
     let mut ablation = Hooks::new();
     ablation.edit(feature, |feature| feature.zeros_like());
+    // ANCHOR_END: ablate
     let effect = largest(logits(&faithful, prompt, &mut ablation)? - original);
     assert!(
         effect > gap,
@@ -231,6 +241,7 @@ fn activations(
     Ok((hooks.get(&input)?, hooks.get(&output)?))
 }
 
+// ANCHOR: train
 /// Fits a transcoder to an MLP's inputs and outputs: squared error plus an L1 penalty on features.
 fn train(inputs: Tensor<Cpu, 3>, outputs: Tensor<Cpu, 3>) -> Transcoder<Cpu> {
     let inputs = Tensor::<Autodiff<Cpu>, 3>::from_inner(inputs);
@@ -246,6 +257,7 @@ fn train(inputs: Tensor<Cpu, 3>, outputs: Tensor<Cpu, 3>) -> Transcoder<Cpu> {
     }
     transcoder.valid()
 }
+// ANCHOR_END: train
 
 /// Computes the logits of every token in one stateless pass.
 fn logits<M>(

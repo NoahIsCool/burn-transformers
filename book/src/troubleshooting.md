@@ -37,24 +37,40 @@ in [F32 or F16](./checkpoints/index.md#loading).
 **Your own layer gives very different numbers on a GPU than on the CPU**
 
 With Burn 0.21, `reshape` and `unsqueeze_dim` can go wrong there when they add a dimension
-([GPU habits](./building-blocks/backends.md#gpu-habits)).
+([GPU habits](./building-blocks/backends.md#gpu-habits)). To add one dimension, use
+`transformers::operations::insert_axis`.
+
+If the numbers are wrong only in F16, look for Burn's own `LayerNorm`. In Burn 0.21 it can
+lose a whole token on a GPU, without an error. Use `LayerNormConfig` from
+`transformers::normalization` instead.
 
 ## Hooks
 
 **"activation point is unavailable on this execution path"**
 
-The model does not compute that tensor. For `.scores()` and `.pattern()`, switch the
-model to [`EagerFp32Softmax`](./building-blocks/attention.md#reading-scores-and-patterns).
-For anything else, print
-[the model's catalog](./building-blocks/points.md#asking-the-model). In a
-[staged run](./building-blocks/stages.md), a hook works only in the call that runs its
-block.
+The model does not show hooks that tensor. Print
+[its catalog](./building-blocks/points.md#asking-the-model) to see what it has. The usual
+causes are:
+
+- **`.scores()` and `.pattern()`:** gpt-oss, Qwen3.5, Qwen3-MoE, Nemotron-H, and T5 need
+  [`EagerFp32Softmax`](./building-blocks/attention.md#reading-scores-and-patterns) first.
+- **`residual_mid()`, `mlp_content()`, `mlp_neurons()`, `head_output()`, the inputs of
+  single heads, and the divisors of the norms:** only the Llama family, Gemma, and models
+  built from a spec have them.
+- **A [staged run](./building-blocks/stages.md):** a hook works only in the call that runs
+  its block.
 
 **"requested activation was not visited during this forward pass"**
 
 The list of points names this one, but no code emitted it. In
 [your own module](./building-blocks/custom-modules.md#your-own-activation-points), call
 `hooks.apply` for every point that you list.
+
+**"the router's scores decide which experts run; edit mlp.router_logits instead"**
+
+`expert_ids()` can be read but not edited. To change which experts run, edit
+`router_logits()`. `PointInfo::is_read_only()` tells you which points are like this, so a
+tool that edits every point can skip them.
 
 **"outside extent"**
 
@@ -70,6 +86,42 @@ A selection such as `.token(9)` is larger than the tensor. Indices start at zero
 So far, only checkpoints of the Llama family and Gemma take hooks while they generate. For
 the others, [rerun the whole text](./building-blocks/generation.md#rerun-the-whole-text)
 for each new token.
+
+**"has experts instead of one MLP"**, **"has no attention heads"**, or **"has multi-head latent attention"**
+
+You asked for [weights](./building-blocks/weights.md) that this layer does not have. Read
+a layer of experts with `experts(layer)`. Gated DeltaNet and Mamba-2 layers have no heads,
+so there is no `attention_weights` for them. Neither is there for the latent attention of
+DeepSeek: a norm lies between the hidden state and the keys and values, and no single
+matrix describes that.
+
+## Layers of your own
+
+These errors come from an `ExtendedModel`
+([Layers of your own in loaded models](./building-blocks/added-layers.md)).
+
+**"layers cannot replace or wrap a computation of this model yet"**
+
+`replace` and `wrap` work in the Llama family, Gemma, and models built from a spec. In the
+other families, `insert` the layer after an activation.
+
+**"layers added to this model do not run in cached passes, which generate text"**
+
+Only the Llama family and Gemma generate text with added layers. In the other decoder-only
+models, [rerun the whole text](./building-blocks/generation.md#rerun-the-whole-text) for
+each new token. If you wrap a model built from a spec in an `ExtendedModel`, the compiler
+already refuses `generate_causal`.
+
+**"an added layer replaces decoder.layers.1.mlp, which emits this activation"**
+
+The computation that you replaced no longer runs, so nothing inside it can be hooked. Its
+input and output still can, and so can the points of your own layer. If you need both, add
+the layer with `wrap` instead of `replace`.
+
+**"the layer that wraps this computation did not run it"**
+
+A layer added with `wrap` has to call `step.original(...)` once in every pass, even if it
+does not use the result. If it never needs the original, use `replace`.
 
 ## Loading
 
@@ -96,6 +148,13 @@ Version 5 of Python's Transformers saved this FLAN-T5 or T5 v1.1 model. It write
 `"tie_word_embeddings": true`, although the model has an output matrix of its own. Set the
 value to `false` in `config.json`.
 
+**"checkpoint tensor `lm_head.weight` is not equivalent to owner `model.embed_tokens.weight`"**
+
+This is a model of the Llama family. Its `config.json` says that the output matrix is the
+embedding, but the files hold a different one, and the library does not guess which is
+meant. To use the stored matrix, set `"tie_word_embeddings"` to `false`. To use the
+embedding, put `KeyMatcher::exact("lm_head.weight")` into `LoadOptions::allow_unexpected`.
+
 **A T5 model saved by Transformers 5 gives much flatter probabilities than in Python**
 
 `config.json` says `"scale_decoder_outputs": false`, and `model.safetensors` has no
@@ -107,9 +166,30 @@ logit by the square root of `d_model`. Save a copy of `shared.weight` under the 
 
 **"backend cannot store checkpoint dtype"**
 
-The checkpoint is stored in BF16, which Burn 0.21 cannot use on Metal. Load it with
+The checkpoint is stored in BF16, which Burn 0.21 cannot use on Metal. Or it is stored in
+[FP8](./checkpoints/index.md#fp8-checkpoints), which becomes BF16 by default. Load it with
 `DTypePolicy::Cast(TensorDType::F16)`, or with `F32` for Gemma 3 and where small
 differences matter.
+
+**"FP8 tensor `…` cannot be decoded"**
+
+An FP8 matrix is stored as 8-bit codes and, in a second tensor, the scales that turn them
+into weights. The rest of the message says what is wrong. If the scales are missing, the
+folder is incomplete or the file uses another format than DeepSeek's, the only FP8 format
+that the library [reads](./checkpoints/index.md#fp8-checkpoints).
+
+**"weights stored by quant_method `compressed-tensors` are not supported"**
+
+The checkpoint may have FP8 in its name, but these files follow another format. Load the
+original checkpoint, or an edition in DeepSeek's format, whose `config.json` has
+`"quant_method": "fp8"`. Other methods, such as `gptq`, give the same message with their
+own name. This is the wording for the Llama family and Gemma; other families can word it
+differently.
+
+**"linear.weight dtype BF16 must match activation dtype F32"**
+
+This happens if you load an FP8 checkpoint with `DTypePolicy::Preserve` and its other
+weights are in F32. Use the default, `DTypePolicy::Auto`, or a `Cast`.
 
 **`CheckpointError::RangeHazard`**
 
@@ -139,10 +219,69 @@ resized for them:
   `LocalTokenizer::from_directory`, and keep the token out of your inputs. Chat
   templates can write it too.
 
+**"chat template `default` failed"**
+
+A chat template is a small program that comes with the model. The library limits how
+deeply it may nest and refuses a few constructs, because a harmful one could otherwise
+crash your program. The end of the message gives the reason:
+
+- **"its nesting needs more than 960 KiB of native stack, the limit for one template":**
+  an expression or a block is nested too deeply, for example about 40 brackets. Break it
+  up with `{% set %}`.
+- **"a chat template cannot load other templates":** `include`, `import`, `from`, and
+  `extends` do not work. Put everything into one template.
+- **"only `if` may stand between `break` or `continue` and its loop"** or **"`loop(...)`
+  must stand in the body of a loop":** move the jump or the call directly into the body of
+  its loop.
+- **Any other sentence** can come from the template itself, which may refuse a conversation.
+  The one of Gemma 2 says "Conversation roles must alternate
+  user/assistant/user/assistant/..." when two user messages follow each other.
+
+Of 146 published templates that were checked, these limits refuse none. They do not promise
+that every template is fast.
+
 **"is not rectangular"** or **"no pad token is declared"**
 
 The prompts in a batch have different lengths. Pad them as in
 [Prompts of different lengths](./building-blocks/inputs.md#prompts-of-different-lengths).
+
+## Adapters
+
+These errors come from [LoRA adapters](./fine-tuning.md#lora-adapters), which are
+experimental.
+
+**"adapters are not supported, only LORA"** or **"is not supported: …"** after `adapter_config`
+
+The folder holds another kind of adapter, or a LoRA variant that does more than add a
+low-rank matrix, such as DoRA. The library refuses it instead of computing something else.
+The name after `adapter_config.` is the option that it cannot follow.
+
+**"the model has no such module"** or **"names no module of the model"**
+
+The adapter belongs to another model, or `with_modules` has a name from another family.
+The Llama family and Gemma have `q_proj` and `v_proj`, for example, and GPT-2 has
+`c_attn`. The first message lists a few names that exist.
+
+**"expected factors [32, r] and [r, 32], found [576, 4] and [4, 576]"**
+
+The adapter was trained on a model of another size. `PeftAdapter::base_model()` returns
+the name of that model, if the folder states it. Check it yourself when the sizes agree
+too, because the library does not compare the names.
+
+**"cannot carry an adapter"**
+
+Embeddings and norms cannot have one. Neither can an output layer that shares its matrix
+with the embedding.
+
+**"no attached adapter was selected for training"**
+
+Call `attach` before `train_only_adapters`, and let the function that you pass accept the
+adapter's name.
+
+**"expected scales for the 1 rows of this call, found 2 rows"**
+
+`set_row_scales` stays in force for all later passes, and each needs exactly that many
+rows. Set new scales for the next batch, or call `clear_row_scales`.
 
 ## Training
 
@@ -179,9 +318,20 @@ Tests that run at the same time share one random generator
 
 **An adapter does not learn**
 
-Make sure that a `#[derive(Module)]` struct owns it, and that you froze the backbone
-with `no_grad()` instead of detaching its output
-([Fine-tuning](./fine-tuning.md#freeze-the-backbone)).
+The cause depends on the kind of adapter:
+
+- **LoRA:** do not call `no_grad()` after `attach`, because it freezes the adapter too.
+  `train_only_adapters` freezes everything else for you
+  ([LoRA adapters](./fine-tuning.md#lora-adapters)).
+- **A layer in an `ExtendedModel`:** freeze only the original model, with
+  `map_model(|model| model.no_grad())`. A layer that starts as a copy of model weights must
+  be copied before you freeze them, or the copy is frozen too. To exchange a layer, call
+  `set_layer`. A copy that you assign through `layers_mut()` stays tied to the model, and
+  the optimizer then changes the wrong one. `training::validate_trainable_module` reports
+  that ([An adapter that stays in the model](./fine-tuning.md#an-adapter-that-stays-in-the-model)).
+- **A module that you call in a hook:** make sure that a `#[derive(Module)]` struct owns
+  it, and that you froze the backbone with `no_grad()` instead of detaching its output
+  ([Fine-tuning](./fine-tuning.md#freeze-the-backbone)).
 
 ## Generation
 
@@ -193,6 +343,12 @@ The default strategy is greedy. Set `strategy: SamplingStrategy::Sample`.
 
 `CacheConfig` needs one row per sequence and room for the longest prompt plus the new
 tokens. It may not exceed the model's `max_position_embeddings`.
+
+**Text still shows an adapter that you changed or switched off**
+
+In a generation loop of your own, the decode state keeps what the earlier adapters
+computed. [Reset it](./building-blocks/generation.md#change-an-adapter-between-texts) and
+start with the prompt again.
 
 ## Still stuck?
 

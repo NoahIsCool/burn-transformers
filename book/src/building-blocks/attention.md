@@ -6,18 +6,22 @@ Attention patterns take memory proportional to the square of the sequence length
 the backends' own kernels do not return them. Most layers therefore give you a pattern
 only when you ask for it:
 
-- **Checkpoints of the Llama family and Gemma** need no setting, and neither do the
-  [attention parts](./custom-modules.md#ready-made-parts) in blocks of your own. Hook
-  `.scores()` or `.pattern()`, and the layers you asked for compute them in that run.
-- **Models built from a spec, and most other checkpoints,** need a setting first, the
-  *precision mode*:
+- **Models built from a spec, and checkpoints of the Llama family and Gemma,** need no setting,
+  and neither do the [attention parts](./custom-modules.md#ready-made-parts) in blocks of your
+  own. Hook `.scores()` or `.pattern()`, and the layers you asked for compute them in that run.
+- **Checkpoints of gpt-oss, Qwen3.5, Qwen3-MoE, Nemotron-H, and T5** need a setting first, the
+  *precision mode* ([how to change it](#patterns-of-a-loaded-checkpoint)).
+
+The setting chooses the kernel that computes attention:
 
 | Mode | Pattern available to hooks | Speed and memory |
 | --- | --- | --- |
 | `BackendDefault` | Only where no setting is needed | Whatever the backend does best. On the CPU, a long text without gradients never needs the full tensor. Metal and CUDA compute it in every layer and drop it at once |
 | `EagerFp32Softmax` | Yes | Every layer computes its full `[batch, head, query, key]` tensor. Only captures and recorded gradients keep it |
 
-On a model built from a spec, switch it with one call:
+`EagerFp32Softmax` is also useful where it is not needed for the pattern. Every run then
+computes attention in the same way, with and without hooks. On a model built from a spec,
+switch it with one call:
 
 ```rust
 # use burn::tensor::backend::Backend;
@@ -30,16 +34,17 @@ let model = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Soft
 # }
 ```
 
-Scores and patterns then appear in `Attention`, `SlidingAttention`, and
-`AttentionWithOptions` blocks, and in the cross-attention of an encoder-decoder. `Mla`
-always provides them. `DifferentialAttention`, `DeltaNet`, and `Mamba2` never do, although
-the setting changes the kernel of `DifferentialAttention` too.
+In a model built from a spec, `Attention`, `SlidingAttention`, and `AttentionWithOptions` blocks
+have scores and patterns in both modes, and so has the cross-attention of an encoder-decoder.
+`Mla` has them too and always computes them. `DifferentialAttention`, `DeltaNet`, and `Mamba2`
+never have them, although the setting changes the kernel of `DifferentialAttention` too.
 
 > The two modes run different kernels, so results can differ: in the last digits with
 > F32 weights, and visibly with 16-bit weights. Compare an edited run with an unedited
-> run in the **same** mode. In the Llama family, Gemma, and blocks of your own, a hook on
-> the scores or the pattern changes the kernel of its layer as well. With 16-bit weights,
-> therefore, capture the pattern of the same layers in the unedited run.
+> run in the **same** mode. In models built from a spec, the Llama family, Gemma, and blocks
+> of your own, a hook on the scores or the pattern changes the kernel of its layer as well, for
+> that run. With 16-bit weights, therefore, capture the pattern of the same layers in the
+> unedited run, or set `EagerFp32Softmax` for both.
 
 ### Patterns of a loaded checkpoint
 
@@ -81,6 +86,7 @@ fn readable<B: Backend>(
 | Family | Patterns |
 | --- | --- |
 | Llama (also Mistral, Qwen2, Qwen3, SmolLM3, OLMo 2), Gemma | Always |
+| Models built from a spec | Always in the blocks [listed above](#reading-scores-and-patterns) |
 | gpt-oss | After `with_attention_precision` on the model |
 | Qwen3.5, Qwen3-MoE, Nemotron-H, T5 | After setting `precision_mode` on each attention layer |
 | DeepSeek-V2 and V3 | Always |
@@ -92,7 +98,9 @@ Llama family and Gemma have `with_attention_precision` too. Use it to compare on
 run with edits in many layers, so that every run has the same kernel.
 
 In gpt-oss, and in blocks with `attention_sinks`, a head can also attend to a learned
-*sink*, which is not one of the keys. The rows of its pattern then sum to less than one.
+*sink*, which is not one of the keys. The rows of its pattern then sum to less than one. In
+blocks built from a spec, `.sink_probability()`, `[batch, head, query]`, holds the rest. You can
+capture it but not edit it. gpt-oss does not list it, so subtract the sum of each row from one.
 
 ## Editing a pattern
 
@@ -118,7 +126,8 @@ and tokens outside its window. To let a head read them,
 ## Changing who may attend
 
 An `AttentionPolicy` sets which query may read which key. It belongs to the
-context of a [staged run](./stages.md), for the whole model or for one block:
+context of a [staged run](./stages.md), for the whole model, for one block, or for one
+[layer that you added](./added-layers.md):
 
 ```rust
 # use burn::tensor::{Bool, Tensor, backend::Backend};
@@ -149,7 +158,8 @@ let state = model.run_layers(state, 0..model.num_layers())?;
   bias.
 - Mixers that process tokens in order, such as DeltaNet and Mamba-2, cannot run
   bidirectionally and return an error.
-- GPT-2 and GPT-NeoX accept no policy and return an error.
+- The blocks of GPT-2 and GPT-NeoX accept no policy and return an error. A layer that you added
+  to such a model accepts one.
 
 Two kinds of model need no staged run to let every token see the whole sequence:
 causal models built from a spec, and GPT-NeoX. Call

@@ -75,7 +75,7 @@ pub fn architecture() -> DecoderSpec {
 pub fn init<B: Backend>(spec: DecoderSpec, device: &B::Device) -> Result<ModularCausalLm<B>> {
     let policy = spec.scaled_init_policy(0.02);
     let model = ModularCausalLm::init_with(spec, &policy, device)?;
-    // Attention patterns can only be hooked when the model materializes them.
+    // One attention kernel for every run, whether hooks read the patterns or not.
     Ok(model.with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax))
 }
 // ANCHOR_END: init
