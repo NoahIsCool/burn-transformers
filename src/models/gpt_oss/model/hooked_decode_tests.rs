@@ -30,9 +30,9 @@ use crate::{
                 assert_calls_without_a_token_conform, assert_every_split_conforms,
                 assert_explicit_positions_conform, assert_generation_hooks_conform,
                 assert_half_precision_hooks_conform, assert_mixing_edits_conform,
-                assert_padding_links_conform, assert_random_actions_conform,
-                assert_rearranged_caches_conform, assert_refused_calls_conform,
-                assert_unrequested_matrices_stay_fused, random_cases,
+                assert_padding_captures_conform, assert_padding_links_conform,
+                assert_random_actions_conform, assert_rearranged_caches_conform,
+                assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
                 sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
         },
@@ -214,6 +214,14 @@ fn outputs_of_calls_without_a_token_conform() {
 fn attention_to_padding_conforms() {
     for schedule in Schedule::ALL {
         assert_padding_links_conform(&schedule.model(39));
+    }
+}
+
+/// Captures of padding have their usual shape, whatever else the same passes compute.
+#[test]
+fn captures_of_padding_conform_beside_every_point() {
+    for schedule in Schedule::ALL {
+        assert_padding_captures_conform(&schedule.model(39));
     }
 }
 
