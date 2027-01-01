@@ -28,8 +28,9 @@ use crate::{
                 assert_explicit_positions_conform, assert_generation_hooks_conform,
                 assert_half_precision_hooks_conform, assert_mixing_edits_conform,
                 assert_padding_captures_conform, assert_padding_links_conform,
-                assert_random_actions_conform, assert_rearranged_caches_conform,
-                assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
+                assert_policies_conform, assert_random_actions_conform,
+                assert_rearranged_caches_conform, assert_refused_calls_conform,
+                assert_stages_conform, assert_unrequested_matrices_stay_fused, random_cases,
                 sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
         },
@@ -247,6 +248,32 @@ proptest! {
         session in random_sessions(VOCABULARY),
     ) {
         assert_session_conforms(&tiny_model(schedule, 65), &session, &STATES);
+    }
+}
+
+/// Rows with padding in front of, between, and behind their tokens.
+fn rows_with_holes() -> HookCase {
+    let rows: [&[Option<i64>]; 3] = [
+        &[None, Some(8), Some(25), Some(11), Some(4), Some(29)],
+        &[Some(12), None, Some(30), Some(9), None, Some(21)],
+        &[Some(7), Some(2), Some(19), None, None, None],
+    ];
+    HookCase::new(&rows, 6)
+}
+
+/// Passes in stages show and edit what a complete pass does.
+#[test]
+fn stages_conform() {
+    for schedule in Schedule::ALL {
+        assert_stages_conform(&tiny_model(schedule, 59), &rows_with_holes());
+    }
+}
+
+/// An attention policy takes the place of a block's rule, its window included.
+#[test]
+fn policies_conform() {
+    for schedule in Schedule::ALL {
+        assert_policies_conform(&tiny_model(schedule, 59), &rows_with_holes());
     }
 }
 
