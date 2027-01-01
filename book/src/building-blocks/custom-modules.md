@@ -82,7 +82,7 @@ correct for unpadded input.
 
 `block.run(...)` runs the block alone, and `block.run_with_hooks(...)` with hooks.
 
-Two Burn 0.21 operations can go wrong without an error, and this library has a replacement
+Three Burn 0.21 operations can go wrong without an error, and this library has a replacement
 for each:
 
 - To add a dimension to a tensor that is a view of another one, such as the result of `slice` or
@@ -93,6 +93,9 @@ for each:
 - For layer normalization, use `normalization::LayerNormConfig` instead of
   `burn::nn::LayerNormConfig`. In F16, on a GPU or an `Autodiff` backend, Burn's version can
   turn a token with one very large channel into zeros.
+- For attention, use the [parts below](#ready-made-parts) instead of
+  `burn::tensor::module::attention`. In F16, on a GPU or an `Autodiff` backend, Burn's version
+  can return NaN, because a query and a key may multiply to more than 65,504.
 
 ## Ready-made parts
 

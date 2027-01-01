@@ -332,15 +332,18 @@ is stored in F16 and needs it. For this book, we ran each model in F16 and in F3
 2027, on an Apple M3 Max, with the two texts given under
 [Choosing a number format](../performance.md#choosing-a-number-format):
 
-- **Pythia-160M** in F16 gave only NaN for the first text, on the CPU and on the GPU. Inside its
-  attention, the products of queries and keys can exceed 65,504, the largest number in F16.
+- **Pythia-160M** in F16 gave another most likely next token at 5 of the 36 positions on the
+  GPU, with logits off by up to 0.79. On the CPU, 33 of the 36 tokens changed, and the logits
+  were off by up to 16. The logits themselves reach 846.
 - **GPT-2** in F16 on the GPU gave the same most likely next token at all 36 positions, with
   logits off by up to 0.38. In other texts, a few of these tokens changed. On the CPU, the
   logits were off by up to 4.7, and 2 of the 36 tokens changed. The logits themselves reach 191.
 
 Versions of this library from before December 26, 2026 could lose whole tokens in F16, without
 an error: on a GPU, and on any device while gradients were recorded. This concerns GPT-2,
-Pythia, and models that you composed with a LayerNorm. Run such experiments again.
+Pythia, and models that you composed with a LayerNorm. Run such experiments again. Pythia in
+F16 could also give only NaN in earlier versions, because the products of queries and keys
+inside its attention can exceed 65,504, the largest number in F16.
 
 Both models implement `HookedModel`, `StagedModel`, and `ModelWeights`, so the functions
 behind the [logit lens](./logit-lens.md) and [activation patching](./patching.md) run on them, and

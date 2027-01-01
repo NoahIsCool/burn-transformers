@@ -14,7 +14,7 @@ The setting chooses the kernel that computes attention:
 
 | Mode | Pattern available to hooks | Speed and memory |
 | --- | --- | --- |
-| `BackendDefault` | Yes, except in T5, GPT-2, and GPT-NeoX. The last two start in the other mode | Whatever the backend does best. On the CPU, a long text without gradients never needs the full tensor. Metal and CUDA compute it in every layer and drop it at once |
+| `BackendDefault` | Yes, except in T5 | Whatever the backend does best. On the CPU, a long text without gradients never needs the full tensor. Metal and CUDA compute it in every layer and drop it at once |
 | `EagerFp32Softmax` | Yes | Every layer computes its full `[batch, head, query, key]` tensor. Only captures and recorded gradients keep it |
 
 `EagerFp32Softmax` is also useful where it is not needed for the pattern. Every run then
@@ -41,18 +41,23 @@ and subtract their patterns; `.pattern()` holds the pattern of each head before 
 > The two modes run different kernels, so results can differ: in the last digits with
 > F32 weights, and visibly with 16-bit weights. Compare an edited run with an unedited
 > run in the **same** mode. In `BackendDefault`, a hook on the scores or the pattern changes
-> the kernel of its layer as well, for that run. With 16-bit weights, therefore, capture the
-> pattern of the same layers in the unedited run, or set `EagerFp32Softmax` for both.
+> the kernel of its layer as well, for that run. Both kernels compute in F32, so the results
+> agree up to rounding. To rule out even that, capture the same points in the unedited run.
+
+**Models with 16-bit weights.** In `BackendDefault`, attention is computed in F32, and only its
+output is rounded to the type of the model, as in PyTorch. Scores and patterns are then F32
+too, and an edit must return F32. `EagerFp32Softmax` follows the eager code of Transformers
+instead and rounds scores and patterns to the type of the model. In F16, a score above 65,504
+is then infinite. Pythia-160M, for example, returns NaN in that mode.
 
 ### Patterns of a loaded checkpoint
 
 | Family | Patterns |
 | --- | --- |
-| Llama (also Mistral, Qwen2, Qwen3, SmolLM3, OLMo 2), Gemma, gpt-oss, Qwen3-MoE, DeepSeek-V2 and V3 | Always |
+| Llama (also Mistral, Qwen2, Qwen3, SmolLM3, OLMo 2), Gemma, gpt-oss, Qwen3-MoE, DeepSeek-V2 and V3, GPT-2, GPT-NeoX | Always |
 | Qwen3.5, Nemotron-H | Always, in the blocks that have attention |
 | Models built from a spec | Always in the blocks [listed above](#reading-scores-and-patterns) |
 | T5 | After setting `precision_mode` on each attention layer, as [this function](../checkpoints/index.md#encoder-decoder-models) does for the cross-attention |
-| GPT-2, GPT-NeoX | Always, unless you switch them to `BackendDefault` |
 | Muse Glimmer | Never |
 
 [`activation_points()`](./points.md#asking-the-model) tells you which points a model has.
@@ -92,7 +97,7 @@ fn eager<B: Backend>(
 }
 ```
 
-The Llama family and Gemma have `with_attention_precision` too. In Qwen3-MoE and Nemotron-H, set
+The Llama family, Gemma, GPT-2, and GPT-NeoX have `with_attention_precision` too. In Qwen3-MoE and Nemotron-H, set
 `precision_mode` on each attention layer, as for Qwen3.5. DeepSeek has no such setting.
 
 In gpt-oss, and in blocks with `attention_sinks`, a head can also attend to a learned

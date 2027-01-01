@@ -296,8 +296,7 @@ Two methods tell more about an entry:
   not edit. Leave such points out when you edit every point of a catalog.
 
 > **`.pattern()` missing?** T5 needs the setting described under
-> [Attention](./attention.md#patterns-of-a-loaded-checkpoint). GPT-2 and GPT-NeoX start with it
-> and lose the pattern if you switch them to `BackendDefault`. Muse Glimmer, DeltaNet, and
+> [Attention](./attention.md#patterns-of-a-loaded-checkpoint). Muse Glimmer, DeltaNet, and
 > Mamba-2 never offer a pattern.
 
 The [activation guide](https://github.com/NoahIsCool/burn-transformers/blob/main/EXPERIMENTS.md#find-the-right-point)
