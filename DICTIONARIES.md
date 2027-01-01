@@ -274,11 +274,13 @@ against the equations behind the names:
 | GPT-2 | as emitted | LayerNorm | `hook_embed`, `ln2.hook_normalized` |
 | Pythia (GPT-NeoX) | as emitted, in parallel | LayerNorm | `hook_resid_mid`, `ln2.hook_normalized` |
 
-A gated MLP multiplies two hidden vectors, and this library does not emit their
-product; that is why `mlp.hook_post` exists only for GPT-2, Pythia, and
-Nemotron-H. `ln2.hook_normalized` of a LayerNorm depends on whether
-TransformerLens folded the learned weights, which few files say.
-Muse Glimmer's own points `decoder.layers.L.post_attention_norm` and
+A gated MLP multiplies two hidden vectors, and `mlp.hook_post` means their
+product. Published names do not resolve to it yet; that is why `mlp.hook_post`
+exists only for GPT-2, Pythia, and Nemotron-H. The Llama family, Gemma, and
+composed models do emit the product, as `Layer::decoder(L).mlp_neurons()`; attach
+to that point directly, as below. `ln2.hook_normalized` of a LayerNorm depends on
+whether TransformerLens folded the learned weights, which few files say. Muse
+Glimmer's own points `decoder.layers.L.post_attention_norm` and
 `decoder.layers.L.post_feedforward_norm` hold what the residual stream
 receives; attach to them directly.
 
@@ -347,10 +349,28 @@ What has been checked:
   and gradients, and dictionaries inside a small model, agree with the CPU
   within the precision of their matrix products
   ([record](RELEASE_GATES.md#checks-added-since-v01)).
+- One published dictionary has been run with its weights, in F32 on the CPU:
+  `blocks.8.hook_resid_pre` of
+  [jbloom/GPT2-Small-SAEs-Reformatted](https://huggingface.co/jbloom/GPT2-Small-SAEs-Reformatted),
+  with GPT-2. On short texts, its features, explained variance, and losses agree
+  with an independent PyTorch calculation to within one unit of the last printed
+  digit. In the five excerpts on
+  [Neuronpedia](https://www.neuronpedia.org/gpt2-small/8-res-jb) that we could
+  compare from their first token on, the feature values agree to two decimals.
+  The [book](book/src/sparse-dictionaries.md#use-a-published-one) shows the
+  commands, the output, and the comparison.
 
-No published weights have been run yet. Before you rely on a dictionary,
-compare its explained variance with the publisher's; `ReconstructionStatistics`
-computes it.
+No other published weights have been run. That includes all files of Gemma
+Scope, `sparsify`, Llama Scope, and circuit-tracer. Before you rely on a
+dictionary, compare a few feature values or its explained variance with the
+publisher's. `ReconstructionStatistics` computes the explained variance as
+`1 − Σ‖x − x̂‖² / Σ‖x − mean(x)‖²` over all tokens in scope. Early SAELens
+statistics use another measure: the training code of
+[January 2024](https://github.com/decoderesearch/SAELens/blob/98e4f1bb416b33d49bef1acc676cc3b1e9ed6441/sae_training/train_sae_on_language_model.py#L170-L172)
+divides each token's error by `‖x‖²` and then averages over tokens, which
+usually gives a higher value. For the dictionary above, 127 tokens of English
+text give 81.5 % by the first measure and 91.3 % by the second. Its publisher
+reports 92.57 %, probably by the second.
 
 Refused with an explanation: crosscoders, SAELens' `abstopk`, `temporal`,
 `befond`, and `matching_pursuit` architectures, its `covariance_whitening` and

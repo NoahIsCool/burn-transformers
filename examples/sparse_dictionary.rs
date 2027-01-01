@@ -23,9 +23,10 @@
 //!
 //! ```text
 //! cargo run --release --locked --features autodiff,tokenizers --example sparse_dictionary -- \
-//!     --model models/gemma-2-2b \
-//!     --dictionary models/gemma-scope-2b-pt-res/layer_12/width_16k/average_l0_82/params.npz \
-//!     --text "The capital of France is Paris."
+//!     --model models/gpt2 \
+//!     --dictionary models/gpt2-small-res-jb/blocks.8.hook_resid_pre \
+//!     --center-channels true \
+//!     --text "<|endoftext|>The capital of France is Paris."
 //! ```
 //!
 //! `--tokens 2,651,6037` replaces the text and the `tokenizers` feature, and
