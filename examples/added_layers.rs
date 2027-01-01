@@ -241,7 +241,6 @@ fn activations(
     Ok((hooks.get(&input)?, hooks.get(&output)?))
 }
 
-// ANCHOR: train
 /// Fits a transcoder to an MLP's inputs and outputs: squared error plus an L1 penalty on features.
 fn train(inputs: Tensor<Cpu, 3>, outputs: Tensor<Cpu, 3>) -> Transcoder<Cpu> {
     let inputs = Tensor::<Autodiff<Cpu>, 3>::from_inner(inputs);
@@ -257,7 +256,6 @@ fn train(inputs: Tensor<Cpu, 3>, outputs: Tensor<Cpu, 3>) -> Transcoder<Cpu> {
     }
     transcoder.valid()
 }
-// ANCHOR_END: train
 
 /// Computes the logits of every token in one stateless pass.
 fn logits<M>(

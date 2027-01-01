@@ -170,8 +170,10 @@ that block to their real size. The loader reads the form that DeepSeek uses. The
 DeepSeek-V3, V3.1, and R1 have it, and so do the `-FP8` editions of Qwen3 and Qwen3.5-27B.
 
 > **No published FP8 weights have been read or run with this library, so no FP8 checkpoint
-> is supported.** Three tiny models in this format agree with Python's Transformers, and the
-> names, shapes, and sizes in 16 published checkpoints fit what the loader expects.
+> is supported.** Three tiny models in this format give the same logits as Python's
+> Transformers with the decoded weights. For 16 published checkpoints, the names, shapes, and
+> sizes that their files declare were checked and fit the loader. That does not prove that each
+> one loads: for Qwen3-0.6B, 1.7B, and 4B it also depends on values that nobody has read yet.
 
 You load such a folder like any other. Each matrix is multiplied by its scales while it is
 read, and the model then computes with ordinary weights. The matrices are **BF16 by
@@ -270,16 +272,17 @@ messages into the prompt format the model was trained on. The
 [qwen35_chat](https://github.com/NoahIsCool/burn-transformers/blob/main/examples/qwen35_chat.rs)
 example streams a reply.
 
-The format comes from the *chat template*, a small program in the model's folder. Templates
-see the keys of a mapping sorted, and not in the order in which you wrote them as in Python.
-This can change the text of tool definitions.
+The format comes from the *chat template*, a small program in the model's folder. In Python, a
+template sees the entries of a dictionary in the order in which you wrote them. Here it sees
+them sorted by name, which can change the text of tool definitions.
 
 Because anyone can publish a template, the library limits what it may do. A template that
 nests too deeply, or that tries to load another file, is refused with an
 `Error::Tokenizer`. So is one that uses a loop in a way that the template engine would not run
 as written. None of 146 published templates that were checked is refused. The limits stop
-the known ways to crash your program, but they do not make every template safe: one can
-still be written to run for a very long time.
+templates that would overflow the stack or print without end, but they do not make every
+template safe. One can still be written to run for a very long time, or to use up your memory,
+which can end your program. Use templates only from publishers that you trust.
 
 ## GPT-2 and Pythia
 
@@ -324,17 +327,20 @@ fn load_gpt2<B: Backend>(
 For Pythia, use `GptNeoXConfig` and `GptNeoXForCausalLm` from `models::gpt_neox` in the
 same way.
 
-**Keep the cast to F32 for both.** We ran each model on two short texts on an Apple M3 Max,
-in F16 and in F32:
+**Run both in F32.** GPT-2 is stored in F32, so the cast only makes that explicit. Pythia-160M
+is stored in F16 and needs it. For this book, we ran each model in F16 and in F32 on January 1,
+2027, on an Apple M3 Max, with the two texts given under
+[Choosing a number format](../performance.md#choosing-a-number-format):
 
-- **Pythia-160M** is stored in F16, so without the cast it also runs in F16. For one of the two
-  texts, every logit was then NaN, on the CPU and on the GPU. Inside its attention, the
-  products of queries and keys can exceed 65,504, the largest number in F16.
-- **GPT-2** gave the same most likely next tokens in F16 on the GPU, with logits off by up to
-  0.38. On the CPU they were off by up to 4.7. The logits themselves reach 191.
+- **Pythia-160M** in F16 gave only NaN for the first text, on the CPU and on the GPU. Inside its
+  attention, the products of queries and keys can exceed 65,504, the largest number in F16.
+- **GPT-2** in F16 on the GPU gave the same most likely next token at all 36 positions, with
+  logits off by up to 0.38. In other texts, a few of these tokens changed. On the CPU, the
+  logits were off by up to 4.7, and 2 of the 36 tokens changed. The logits themselves reach 191.
 
-Versions of this library from before December 26, 2026 could lose whole tokens of both
-models in F16 on a GPU, without an error. Run such experiments again.
+Versions of this library from before December 26, 2026 could lose whole tokens in F16, without
+an error: on a GPU, and on any device while gradients were recorded. This concerns GPT-2,
+Pythia, and models that you composed with a LayerNorm. Run such experiments again.
 
 Both models implement `HookedModel`, `StagedModel`, and `ModelWeights`, so the functions
 behind the [logit lens](./logit-lens.md) and [activation patching](./patching.md) run on them, and
@@ -381,7 +387,6 @@ own. This function shows which source tokens the last block attends to:
 # use burn::tensor::{Tensor, backend::Backend};
 use transformers::{
     CausalLmInput, ForwardOptions, Result, Seq2SeqInput,
-    architecture::HookedModel,
     attention::AttentionPrecisionMode,
     intervention::{Hooks, Layer},
     models::t5::T5ForConditionalGeneration,

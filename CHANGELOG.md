@@ -89,8 +89,10 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `BlockLayouts` finds the activation of each causal family that a published
   name means. `AttachedDictionary` and `AttachedCrossLayerTranscoder` capture
   features, replace activations by reconstructions with or without the error,
-  ablate, and steer, in stateless and cached passes and with padding. Published
-  weights have not been run yet. Example: `sparse_dictionary`.
+  ablate, and steer, in stateless and cached passes and with padding. One
+  published dictionary has been run, for GPT-2 in F32 on the CPU, and agrees with
+  an independent PyTorch calculation ([details](DICTIONARIES.md#formats)); no
+  other published weights have been. Example: `sparse_dictionary`.
 - Layers of your own in loaded models: `extension::ExtendedModel` runs Burn
   modules that implement `TokenLayer` or `SequenceLayer` after a
   `[batch, token, channel]` activation (`insert`), instead of an attention, an

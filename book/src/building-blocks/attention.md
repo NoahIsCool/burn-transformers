@@ -16,7 +16,7 @@ The setting chooses the kernel that computes attention:
 
 | Mode | Pattern available to hooks | Speed and memory |
 | --- | --- | --- |
-| `BackendDefault` | Only where no setting is needed | Whatever the backend does best. On the CPU, a long text without gradients never needs the full tensor. Metal and CUDA compute it in every layer and drop it at once |
+| `BackendDefault` | In models built from a spec, the Llama family, Gemma, and DeepSeek. Not in GPT-2 and GPT-NeoX, which start in the other mode | Whatever the backend does best. On the CPU, a long text without gradients never needs the full tensor. Metal and CUDA compute it in every layer and drop it at once |
 | `EagerFp32Softmax` | Yes | Every layer computes its full `[batch, head, query, key]` tensor. Only captures and recorded gradients keep it |
 
 `EagerFp32Softmax` is also useful where it is not needed for the pattern. Every run then

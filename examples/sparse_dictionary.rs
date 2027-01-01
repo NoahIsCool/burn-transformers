@@ -29,9 +29,10 @@
 //!     --text "<|endoftext|>The capital of France is Paris."
 //! ```
 //!
-//! `--tokens 2,651,6037` replaces the text and the `tokenizers` feature, and
-//! `--layer 5` selects one layer of a circuit-tracer folder. `--input-scale`
-//! and `--center-channels` state what some files leave out; `DICTIONARIES.md`
+//! `--tokens 50256,464,3139,286,4881,318,6342,13`, the same sentence in GPT-2's
+//! token IDs, replaces the text and the `tokenizers` feature, and `--layer 5`
+//! selects one layer of a circuit-tracer folder. `--input-scale` and
+//! `--center-channels` state what some files leave out; `DICTIONARIES.md`
 //! explains both and lists the formats.
 //!
 //! Activations are F32 on the CPU, `[batch, token, channel]`.

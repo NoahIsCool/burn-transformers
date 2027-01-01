@@ -28,7 +28,8 @@ it has:
   …
 ```
 
-The list goes on with the same points of block 1. Every address says where a tensor arises:
+The list goes on with the same points of block 1 and ends with two of the last normalization.
+Every address says where a tensor arises:
 `attention.query_input` is what each head reads for its queries, `attention.pattern` is where it
 looks, and `attention.head_output` is what it adds. [Activation points](../building-blocks/points.md)
 explains them all.

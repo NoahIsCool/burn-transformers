@@ -44,7 +44,8 @@ teaches a frozen model one sentence. This is its training function:
 
 Without arguments, the program trains a tiny random model, which only shows that training
 works. Give it a [checkpoint](./checkpoints/index.md) and a folder to get an adapter that
-you can use:
+you can use. The blocks of the model need `q_proj` and `v_proj`, as in the Llama family and
+Gemma. GPT-2, Pythia, and T5 do not load in this program.
 
 ```sh
 cargo run --release --locked --features autodiff,tokenizers --example lora_train -- \
@@ -56,8 +57,10 @@ cargo run --release --locked --features autodiff,tokenizers --example lora_train
 Saved target/adapters/bridges
 ```
 
-The model now knows the sentence by heart. That is a test of the machinery, not a useful
-adapter: a real one needs many texts and a check on texts that it has not seen.
+The model now knows one sentence by heart: "The capital of France is where the river Seine
+meets a great many bridges." To train on another one, add it in quotes as a third argument.
+This is a test of the machinery, not a useful adapter: a real one needs many texts and a
+check on texts that it has not seen.
 
 ### Save and load
 
@@ -99,9 +102,13 @@ fn adapt<B: Backend>(
   refused by name, among them DoRA, trained biases, and `modules_to_save`. So are adapters on
   embeddings, on normalizations, and on an output layer that shares the embedding's matrix.
 - **A Burn record of the model** also stores the attached adapters, with their names and
-  strengths. Loading it leaves exactly those attached.
-- **Mixture-of-experts models and Nemotron-H** have other module names in Transformers 5. To
-  save an adapter for it, see
+  strengths. Loading it leaves exactly those attached. Save the record from the model that
+  trains, not from the result of `valid()`, which `train` above returns: with Burn 0.21, such a
+  record loads [wrong weights](./basic-workflow/generate.md#save-the-architecture-with-the-weights).
+  `save_peft` works with both.
+- **Two kinds of modules have other names in Transformers 5:** the experts of
+  mixture-of-experts models, and the modules of Nemotron-H. Adapters with either names load.
+  To save an adapter on such modules for use with Transformers 5, see
   [`save_peft`](https://noahiscool.github.io/burn-transformers/api/transformers/adapter/peft/fn.save_peft.html).
 
 ### Weaken, swap, or merge it
@@ -160,8 +167,10 @@ one batch, the adapter in the second row only
   The capital of France is where the river Seine meets a great many bridges. It is where there is
 ```
 
-At strength 0 the model is exactly the original. The merged model computes the same function
-as the attached adapter but rounds in another order, hence the last digits. Both examples
+All changes are measured from strength 0, so the first one is 0 in any case. At strength 0 the
+products of the adapter are not computed at all, so the model is exactly the original. The
+merged model computes the same function as the attached adapter but rounds in another order,
+hence the last digits. Both examples
 load models with `AutoCausalLm`, so they do not run GPT-2 and Pythia.
 
 [Hooks](./building-blocks/hooks.md) see activations that already include the adapter. To find
@@ -190,14 +199,19 @@ After you give a row another adapter, a decode state still holds results of the 
 ### What has been checked
 
 - **Tiny models on CPUs.** Thirteen tiny models agree with PEFT 0.18.1 in F32. Eleven of them
-  are also compared in BF16 and F16, but on ARM CPUs such as Apple's, the F16 results are
-  printed and not judged.
+  also pass in BF16 and F16 on an Intel CPU. On ARM CPUs such as Apple's, the tests judge BF16
+  too, but only print the F16 results.
+- **Tiny models on GPUs.** With adapters attached, a tiny model of every family agrees with the
+  CPU within the limits of that test, on an RTX 3090 and on Metal. This compares the library
+  with itself, not with PEFT.
 - **One real checkpoint.** SmolLM-135M with an adapter from PEFT agrees with it on an Intel CPU
   in F32, BF16, and F16, and on Metal in F32 and F16. In the 16-bit types, the limit for a logit
   depends on how far the official model itself moves in that type.
-- **An RTX 3090 does not pass** that test. Every greedy token that the test compares matches,
-  but some logits leave their limits: in BF16 and F16 with the adapter attached, and in F32
-  after merging. The cause has not been examined.
+- **An RTX 3090 does not pass** the test of SmolLM-135M. Every greedy token that it compares
+  matches, but the logits deviate more than allowed. In BF16 and F16 with the adapter attached,
+  the average deviation is too large. In F32 after merging, the largest one is: 0.2011, where
+  0.2 is allowed on this GPU. The test stops at the first failure, so the logits of the
+  merged model were not judged in BF16 and F16. The cause has not been examined.
 - **ROCm and the CubeCL CPU backend** have not run models with adapters in these tests.
 
 The
@@ -236,10 +250,11 @@ struct Bottleneck<B: Backend> {
 impl<B: Backend> Bottleneck<B> {
     /// Starts with `U = 0`, so the new layer changes nothing yet.
     fn new(width: usize, inner: usize, device: &B::Device) -> Self {
-        let up = LinearConfig::new(inner, width).with_initializer(Initializer::Zeros);
+        let down = LinearConfig::new(width, inner).with_bias(false);
+        let up = LinearConfig::new(inner, width).with_bias(false);
         Self {
-            down: LinearConfig::new(width, inner).init(device),
-            up: up.init(device),
+            down: down.init(device),
+            up: up.with_initializer(Initializer::Zeros).init(device),
         }
     }
 }

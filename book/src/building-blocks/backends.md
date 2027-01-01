@@ -43,10 +43,12 @@ testing, and with Burn 0.21 it computes some models incorrectly. Use `flex`.
   explains each failure.
 - **LoRA adapters have not passed their test.** SmolLM-135M with a
   [LoRA adapter](../fine-tuning.md#lora-adapters) ran on an RTX 3090. Every generated token
-  that was compared is right, but some logits are further from the original than the test
-  allows: in BF16, in F16, and in F32 once the adapter is merged into the weights. The
-  [cause is not known](https://github.com/NoahIsCool/burn-transformers/blob/main/RELEASE_GATES.md#experimental-real-checkpoint-gates).
-  The same test passes on the CPU, and on Metal in F32 and F16.
+  that was compared is right, but the logits are further from the original than the test
+  allows. In BF16 and F16 the average deviation is too large, and in F32 the largest one, once
+  the adapter is merged into the weights. The first excess is small in each type, for example
+  0.2011 in F32, where 0.2 is allowed. The test stops there, so later prompts were not judged. The
+  [cause has not been examined](https://github.com/NoahIsCool/burn-transformers/blob/main/RELEASE_GATES.md#experimental-real-checkpoint-gates).
+  The same test passes on an Intel CPU in F32, BF16, and F16, and on Metal in F32 and F16.
 
 ## Choosing features
 
@@ -119,7 +121,7 @@ printing a tensor) makes the program wait for it. Compute on the device as long
 as you can and read back one small result at the end.
 
 **Take care when your own layer adds a dimension.** Use the library's `insert_axis`, which
-is right on Flex and on GPUs:
+is right on Flex and on Apple and NVIDIA GPUs (on AMD GPUs, nothing has been run):
 
 ```rust
 use burn::tensor::{Bool, Tensor, backend::Backend};
@@ -146,7 +148,7 @@ To split one dimension into two, put the new dimension in front first, then resh
 ```rust
 use burn::tensor::{Tensor, backend::Backend};
 
-/// `[batch, channel, token]` to `[batch, head, channel, token]`, right on Flex and on GPUs.
+/// `[batch, channel, token]` to `[batch, head, channel, token]`, right on Flex and on those GPUs.
 fn split_heads<B: Backend>(x: Tensor<B, 3>, heads: usize) -> Tensor<B, 4> {
     let [batch, channels, tokens] = x.dims();
     x.unsqueeze::<4>().reshape([batch, heads, channels / heads, tokens])

@@ -212,9 +212,9 @@ an error until their cached passes emit their points
 
 Computations of your own can also become part of a loaded model. `ExtendedModel`
 inserts your Burn module after any `[batch, token, channel]` activation, and the
-module then trains and saves with the model. In the Llama family and Gemma it can
-also replace or wrap an attention, an MLP, or a block, and it runs while the model
-generates text
+module then trains and saves with the model. In the Llama family, Gemma, and models
+composed from a spec it can also replace or wrap an attention, an MLP, or a block.
+In the Llama family and Gemma it also runs while the model generates text
 ([adding layers](EXPERIMENTS.md#add-layers-to-a-loaded-model)). Activations of
 another shape, such as those of single attention heads, take hooks.
 

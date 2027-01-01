@@ -10,15 +10,15 @@ long the module should stay:
 | | A hook | An added layer |
 | --- | --- | --- |
 | Lasts | As long as its `Hooks` value | As long as the model |
-| Parameters | Yours; the hook borrows them | Part of the model: they train and save with Burn's own tools |
+| Parameters | Yours: keep them in a module of your own, so that an optimizer and a record find them | Part of the model: they train and save with Burn's own tools |
 | Activation points of its own | None | As many as you name; other hooks can capture and edit them |
 
 To change matrices that the model already has, a
 [LoRA adapter](../fine-tuning.md#lora-adapters) needs less code.
 
-> **Experimental.** What you can do depends on the model family, and only the Llama family
-> and Gemma generate text with an added layer. See
-> [Which models take layers](#which-models-take-layers). The library's tests run added layers
+> **Experimental.** What you can do depends on the model family. With an added layer, only the
+> Llama family and Gemma generate text with the cache; other decoder-only models rerun the whole
+> text for each new token. See [Which models take layers](#which-models-take-layers). The library's tests run added layers
 > in tiny models on the CPU. Its GPU tests cover one case: `AttentionLayer` in the place of
 > every attention of two tiny models of the Llama family.
 
@@ -87,23 +87,28 @@ There are three ways to add a layer. Each returns the layer's address:
 
 | Method | The layer runs | Use it for |
 | --- | --- | --- |
-| `insert(point, layer)` | After an activation. The model reads the layer's result instead | A sparse autoencoder, an adapter, a learned steering vector |
+| `insert(point, layer)` | After an activation. The model reads the layer's result instead | A [sparse autoencoder](../sparse-dictionaries.md), an adapter, a learned steering vector |
 | `replace(component, layer)` | Instead of a computation | A transcoder, another attention |
 | `wrap(component, layer)` | Around a computation, which the layer starts itself | Comparing with the original, adding an error back, a switch |
 
 `point` is any activation with the axes `[batch, token, channel]` that the model still uses
 afterwards. `component` is `Layer::attention()`, `Layer::mlp()`, or `Layer::block()`, and in
 the decoder of a `ModularSeq2SeqLm` also `Layer::cross()`, its cross-attention. In blocks
-without attention, `attention()` stands for the mixer that they have instead. Gemma and OLMo 2
-normalize the output of each attention and MLP. That norm belongs to the component, so a layer
-that replaces one has to bring its own.
+without attention, `attention()` stands for the mixer that they have instead.
+
+Gemma, OLMo 2, and blocks of a spec with `NormPlacement::Sandwich` normalize the output of each
+attention and MLP. That norm belongs to the component, so a layer that replaces one has to bring
+its own.
 
 Without layers, an `ExtendedModel` computes what the original model does. The weights of a
 replaced computation stay in the model, in its memory, and in its record. They only no
 longer run.
 
-One `ExtendedModel` takes layers of one type. For several types, derive `Module` for an
-enum of them, or wrap the extended model in another `ExtendedModel`.
+One `ExtendedModel` takes layers of one type. For several types, wrap the extended model in
+another `ExtendedModel`. Or write an enum of them that derives `Module` and implements
+`TokenLayer` or [`SequenceLayer`](#layers-that-look-at-earlier-tokens) by calling its variant.
+The [API page](https://noahiscool.github.io/burn-transformers/api/transformers/extension/index.html)
+has such an enum.
 
 ### Which models take layers
 
@@ -137,23 +142,27 @@ Text is generated in cached passes. That has three consequences:
 # use burn::tensor::backend::Backend;
 use transformers::{
     AutoCausalLm, AutoLoadOptions, LoadedModel, Result,
-    extension::{ExtendedModel, TokenLayer},
+    extension::{ExtendedModel, SequenceLayer},
     intervention::Layer,
 };
 
-/// Loads a checkpoint with `layer` after block 20, counted from zero.
-fn load_with<B: Backend, L: TokenLayer<Backend = B>>(
+/// Loads a checkpoint with `layer` after one of its blocks, counted from zero.
+fn load_with<B: Backend, L: SequenceLayer<Backend = B>>(
     folder: &str,
     options: &AutoLoadOptions,
+    block: usize,
     layer: L,
     device: &B::Device,
 ) -> Result<LoadedModel<ExtendedModel<B, AutoCausalLm<B>, L>>> {
     let loaded = AutoCausalLm::<B>::load_local(folder, options, device)?;
     let mut loaded = loaded.map_model(ExtendedModel::new);
-    loaded.model_mut().insert(Layer::decoder(20).residual_post(), layer)?;
+    loaded.model_mut().insert(Layer::decoder(block).residual_post(), layer)?;
     Ok(loaded)
 }
 ```
+
+The bound `SequenceLayer` admits [layers that look at earlier tokens](#layers-that-look-at-earlier-tokens)
+too. Every `TokenLayer` is also a `SequenceLayer`.
 
 ## Hooks see the layer
 
@@ -196,7 +205,8 @@ this feature contributes to the MLP's output:
 Call `step.original` exactly once in every pass, also when you do not use the result.
 Otherwise the pass fails. This makes a switch possible: give the layer a field
 `#[module(skip)] on: bool`, return the original's result while it is off, and set it through
-`model.layers_mut()`.
+`model.layers_mut()`. While the layer is off, return an empty list from `activation_points` too.
+Otherwise a hook on one of its points fails.
 
 ## Layers that look at earlier tokens
 
@@ -342,11 +352,13 @@ Save the layers without the model, and load them into a model with the same laye
 #     record::{DefaultRecorder, Recorder},
 #     tensor::backend::Backend,
 # };
-# use transformers::{extension::{ExtendedModel, TokenLayer}, architecture::HookedModel};
+# use transformers::{extension::{ExtendedModel, SequenceLayer}, architecture::HookedModel};
 type Done = Result<(), Box<dyn std::error::Error>>;
 
 fn save<B: Backend, M, L>(model: &ExtendedModel<B, M, L>, file: PathBuf) -> Done
-# where M: HookedModel<B> + Module<B> + ModuleDisplay, L: TokenLayer<Backend = B>,
+where
+    M: HookedModel<B> + Module<B> + ModuleDisplay,
+    L: SequenceLayer<Backend = B>,
 {
     DefaultRecorder::new().record(model.layers().to_vec().into_record(), file)?;
     Ok(())
@@ -358,7 +370,9 @@ fn load<B: Backend, M, L>(
     file: PathBuf,
     device: &B::Device,
 ) -> Done
-# where M: HookedModel<B> + Module<B> + ModuleDisplay, L: TokenLayer<Backend = B>,
+where
+    M: HookedModel<B> + Module<B> + ModuleDisplay,
+    L: SequenceLayer<Backend = B>,
 {
     model.load_layers(DefaultRecorder::new().load(file, device)?)?;
     Ok(())

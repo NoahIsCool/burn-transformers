@@ -36,7 +36,8 @@ compute. An experiment that silently did nothing is worse than one that failed.
 | Interpretability in Rust on RWKV or diffusion models, or with published transcoders that were already tried on real models | [candle-mi](https://github.com/mi-for-the-rust-of-us/candle-mi), built on Candle. This library [loads such transcoders](./sparse-dictionaries.md#use-a-published-one) too. So far, one published autoencoder has been run with it, but none of these transcoders |
 | To serve a model to many users | A dedicated inference server; this library has no server or continuous batching |
 
-This comparison dates from December 2026.
+The comparison with other projects dates from December 2026, and what the table says about this
+library from January 2027.
 
 ## What to expect
 

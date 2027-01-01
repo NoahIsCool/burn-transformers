@@ -110,7 +110,10 @@ The last recipe borrows `adapter`. If you want to train it, keep the adapter and
 the model together in one Burn module ([Fine-tuning](../fine-tuning.md)). There are two ways
 to do without the hook: put your module into the model as
 [a layer of its own](./added-layers.md), or train a low-rank change of the model's own matrices
-([LoRA](../fine-tuning.md#lora-adapters)). Hooks see activations with such changes included.
+([LoRA](../fine-tuning.md#lora-adapters)). Hooks see activations with a LoRA change included.
+A layer that you `insert` changes everything after it, but the point where you insert it still
+shows the activation from before the layer. Read its result at the layer's own
+[output](./added-layers.md#hooks-see-the-layer).
 
 <details>
 <summary>Borrowing in a hook</summary>
@@ -135,7 +138,7 @@ A closure that owns what it uses needs no lifetime. Write `move` in front of it.
 An edit of the residual stream reaches everything that comes later. To find out which part
 responds to it, change what a single head reads, and keep everything else as it was. This is
 the basic step of *path patching*. It works in the Llama family, Gemma, and models built from a
-spec:
+spec, but not in blocks with latent or differential attention or a recurrent layer:
 
 ```rust
 # use burn::tensor::{Tensor, backend::Backend};
@@ -159,10 +162,12 @@ The second pair of lines removes a side effect. A normalization divides every to
 that depends on the whole token, so adding one direction also shrinks or stretches all others.
 With the number held fixed, what attention reads changes by the same amount for the same
 direction, and the effects of two directions on it add up. Capture the number in the unedited
-run, at the same point.
+run, at the same point. This pair needs a normalization before attention, which OLMo 2 and
+blocks with `NormPlacement::Post` do not have. OLMo 2 has no such point, so the run fails. With
+`NormPlacement::Post` the run works, but the number divides the sum *after* attention.
 
-The inputs for keys and values have `.key_input()` and `.value_input()`. With grouped-query
-attention, an edit there reaches all query heads that share the key head.
+What a head reads for its keys and values is at `.key_input()` and `.value_input()`. With
+grouped-query attention, an edit there reaches all query heads that share the key head.
 
 ## Averages over many runs
 
@@ -272,7 +277,7 @@ This keeps every activation in memory. Two kinds of points need most of it:
   the hidden state for every head. `expert_neurons()` and `expert_outputs()` hold one vector for
   every expert that a token uses.
 
-To leave out both kinds, add a filter after `.into_iter()`. These are the sizes for SmolLM-135M
+To leave out the first kind or both, add a filter after `.into_iter()`. These are the sizes for SmolLM-135M
 in F32 and one text of 512 tokens:
 
 | Filter | Keeps | Size |

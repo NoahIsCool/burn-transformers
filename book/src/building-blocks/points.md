@@ -1,7 +1,8 @@
 # Activation points
 
-A *point* is the address of an intermediate tensor. Points have stable names, are
-the same for every model family, and carry their number of axes in their type.
+A *point* is the address of an intermediate tensor. Points have stable names and carry
+their number of axes in their type. A point that several model families have is called the
+same in all of them.
 
 ![One block with its activation points: the residual stream on the left, attention and feed-forward branches to the right.](../images/block.svg)
 
@@ -16,7 +17,7 @@ let block = Layer::decoder(3);
 
 let residual = block.residual_post();                // [batch, token, channel]
 let pattern = block.self_attention().pattern();      // [batch, head, query, key]
-let neurons = block.mlp_activation();                // [batch, token, neuron]
+let activation = block.mlp_activation();             // [batch, token, neuron] (gated MLP: the gate)
 let embedding = Stack::Decoder.embedding();          // [batch, token, channel]
 let final_state = Stack::Decoder.final_norm();       // [batch, token, channel]
 
@@ -24,7 +25,7 @@ let final_state = Stack::Decoder.final_norm();       // [batch, token, channel]
 let one_vector = residual.token(4);                  // [batch, 1, channel]
 let one_head = pattern.head(2);                      // [batch, 1, query, key]
 let one_row = block.self_attention().pattern().query_token(9);
-let some_neurons = neurons.token(4).channels(10..20);
+let ten_of_them = activation.token(4).channels(10..20);
 let from_the_third = embedding.tokens(2..);          // open ranges work everywhere
 let to_the_start = pattern.keys(..1);                // what every query reads from token 0
 let any_axis = residual.slice(Axis::Channel, 0..8);
@@ -74,7 +75,7 @@ block. No other family has these points so far:
 
 | Point | What it holds |
 | --- | --- |
-| `residual_mid()` | The residual stream between attention and the feed-forward layer |
+| `residual_mid()` | The residual stream after attention, before the next part of the block |
 | `.query_input()`, `.key_input()`, `.value_input()` | The state that each head reads, `[batch, head, token, channel]`. An edit changes what one head reads and leaves the others alone |
 | `.head_output()` | What each head adds to the attention's output, `[batch, head, token, channel]`, as wide as the residual stream |
 | `mlp_neurons()` | The value of every neuron, which the output matrix reads |
@@ -85,9 +86,15 @@ block. No other family has these points so far:
 A block has only those that fit its parts. Latent attention, differential attention, and
 recurrent layers have none of the four points per head. A block with nothing after its
 attention has no `residual_mid()`. Attention with a gate on its output adds `.output_gate()`.
-Where a block normalizes the output of attention or of the feed-forward layer, as in Gemma and
-OLMo 2, the divisor is `attention_post_norm_scale()` or `mlp_post_norm_scale()`. With
-`NormPlacement::Post`, the two divisors in the table belong to the normalized sums.
+A decoder block with cross-attention adds `residual_mid_cross()`, the residual stream after
+the cross-attention, and `cross_attention_norm_scale()`, the divisor of the normalization
+before it.
+
+Some blocks normalize what attention or the feed-forward layer returns. The divisor of that
+step is `attention_post_norm_scale()` or `mlp_post_norm_scale()`. Gemma and blocks with
+`NormPlacement::Sandwich` have these in addition to the two in the table. OLMo 2 has only
+these, because it has no normalization before either part. With `NormPlacement::Post`, the two
+divisors in the table belong to the normalized sums.
 
 The heads' outputs add up to what attention computes, except for the bias of the output
 matrix, if it has one. In Gemma, OLMo 2, and with `NormPlacement::Sandwich`, the block
@@ -106,14 +113,16 @@ These points answer questions that whole layers cannot:
 ## Inside expert layers
 
 A mixture-of-experts layer has many small feed-forward layers, the *experts*, and a *router*
-that picks a few of them for each token. If it picks two, every token has two *slots*, the
-best score first. Qwen3-MoE, gpt-oss, DeepSeek-V2 and V3, Nemotron-H, and models built from a
-spec name them alike:
+that picks a few of them for each token. If it picks two, every token has two *slots*, in the
+order in which the router ranks the experts. That is the best score first, except in DeepSeek-V3,
+Nemotron-H, and blocks of a spec whose `RoutingPolicy` sets `correction_bias`. These add a fixed
+bias for each expert before they rank. Qwen3-MoE, gpt-oss, DeepSeek-V2 and V3, Nemotron-H, and
+models built from a spec name the points alike:
 
 | Point | Axes | What it holds |
 | --- | --- | --- |
 | `router_logits()` | `[batch, token, expert]` | The score of every expert. An edit changes which experts run |
-| `expert_ids()` | `[batch, token, slot]` | Which expert runs in each slot. Read-only |
+| `expert_ids()` | `[batch, token, slot]` | Which expert runs in each slot, as a floating-point number (`.int()` makes it an index). Read-only |
 | `router_weights()` | `[batch, token, slot]` | How much the expert in each slot counts |
 | `expert_neurons()` | `[batch, token, slot, neuron]` | The neurons of that expert |
 | `expert_outputs()` | `[batch, token, slot, channel]` | What that expert adds: its weight times its output |
@@ -153,9 +162,9 @@ Know these limits:
 - **Complete passes only.** Hooks see the experts of a checkpoint when the model reads a whole
   text, not while it [generates with a cache](./generation.md#generate-with-hooks).
 - **`expert_ids()` takes no edit**, because the scores decide. Edit `router_logits()` instead.
-- **A very low score does not always keep an expert out.** DeepSeek-V3 and Nemotron-H add a
-  fixed bias for each expert before they rank them. Such an expert may still fill a slot, but
-  then with a weight of practically zero.
+- **A very low score does not always keep an expert out.** With the fixed bias of DeepSeek-V3
+  and Nemotron-H, such an expert may still fill a slot, but then with a weight of practically
+  zero.
 - **Padding reads zero** in the IDs, the neurons, and the outputs. Zero is also the ID of an
   expert, so tell padding by your mask.
 - **Some Nemotron-H models run their experts in a narrower space.** `expert_outputs()` are
@@ -225,6 +234,7 @@ Know these limits:
 | `hook_resid_mid` | `residual_mid()` |
 | `mlp.hook_pre`, `mlp.hook_post` | `mlp_pre_activation()`, `mlp_neurons()` |
 | `ln1.hook_scale`, `ln2.hook_scale`, `ln_final.hook_scale` | `attention_norm_scale()`, `mlp_norm_scale()`, `Stack::Decoder.final_norm_scale()` |
+| `ln1_post.hook_scale`, `ln2_post.hook_scale` (OLMo 2: `ln1.hook_scale`, `ln2.hook_scale`) | `attention_post_norm_scale()`, `mlp_post_norm_scale()` |
 | `run_with_cache` | [Cache everything](./hooks.md#cache-everything) |
 | `run_with_hooks` | `forward_with_hooks` |
 | `stop_at_layer` | `run_layers(state, 0..k)` in a [staged run](./stages.md) |
@@ -286,8 +296,9 @@ Two methods tell more about an entry:
   not edit. Leave such points out when you edit every point of a catalog.
 
 > **`.pattern()` missing?** gpt-oss, Qwen3.5, Qwen3-MoE, Nemotron-H, and T5 need the setting
-> described under [Attention](./attention.md#patterns-of-a-loaded-checkpoint). Muse Glimmer,
-> differential attention, DeltaNet, and Mamba-2 never offer a pattern.
+> described under [Attention](./attention.md#patterns-of-a-loaded-checkpoint). GPT-2 and
+> GPT-NeoX start with it and lose the pattern if you switch them to `BackendDefault`. Muse
+> Glimmer, differential attention, DeltaNet, and Mamba-2 never offer a pattern.
 
 The [activation guide](https://github.com/NoahIsCool/burn-transformers/blob/main/EXPERIMENTS.md#find-the-right-point)
 lists the differences between model families.

@@ -12,8 +12,9 @@ There are two ways to a model that uses it:
   module then implements `TokenLayer` or `SequenceLayer` instead of `HiddenTransform`.
   [Layers of your own in loaded models](./added-layers.md) shows how, with this page's mixer
   as an example. Where a layer can go depends on the
-  [model family](./added-layers.md#which-models-take-layers), and only the Llama family and
-  Gemma generate text with it.
+  [model family](./added-layers.md#which-models-take-layers). With it, only the Llama family and
+  Gemma generate text with the cache; other decoder-only models rerun the whole text for each new
+  token.
 - **Write the model around it.** You decide about every part, and you write the forward pass.
   This page does that and ends with a complete model.
 
@@ -84,9 +85,11 @@ correct for unpadded input.
 Two Burn 0.21 operations can go wrong without an error, and this library has a replacement
 for each:
 
-- To add a dimension to a tensor, use `operations::insert_axis` instead of `unsqueeze_dim` or
-  `reshape`, which can read the wrong elements on a GPU
-  ([GPU habits](./backends.md#gpu-habits)).
+- To add a dimension to a tensor that is a view of another one, such as the result of `slice` or
+  `swap_dims`, use `operations::insert_axis`. If the last axis has one element, `unsqueeze_dim`
+  and `reshape` can read the wrong elements there on a GPU
+  ([GPU habits](./backends.md#gpu-habits)). `count` above is a new tensor and no view, so
+  `reshape` is right.
 - For layer normalization, use `normalization::LayerNormConfig` instead of
   `burn::nn::LayerNormConfig`. In F16, on a GPU or an `Autodiff` backend, Burn's version can
   turn a token with one very large channel into zeros.

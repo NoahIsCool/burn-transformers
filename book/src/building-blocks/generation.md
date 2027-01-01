@@ -54,9 +54,10 @@ fn sample<B: Backend, M: CausalLanguageModel<B>>(
   memory when a loaded checkpoint stores full attention scores, as on Metal and CUDA,
   or with `EagerFp32Softmax`. Leave it at `None` for a model built from a spec: each
   piece recomputes the prompt so far, which takes more time and saves no memory.
-- **One adapter per row.** If [LoRA adapters](../fine-tuning.md#one-adapter-per-row) are
-  attached, call `model.set_row_scales(...)` before you generate, with one entry for each row
-  of `prompt`. A batch with another number of rows is an error.
+- **Attached LoRA adapters act in every row.** To
+  [give each row its own](../fine-tuning.md#one-adapter-per-row), call
+  `model.set_row_scales(...)` before you generate, with one entry for each row of `prompt`.
+  From then on, a batch with another number of rows is an error.
 
 `GenerationConfig` also has top-k, min-p, repetition penalties, stop sequences, and
 logit biases. For T5, `models::t5::generate_t5_beam_search` adds beam search.
@@ -240,7 +241,8 @@ fn without_adapter<B: Backend, M: CausalLanguageModel<B> + AdapterTargets<B>>(
 }
 ```
 
-The same holds for `set_row_scales`: a row keeps its adapter until its text is finished.
+The same holds for `set_row_scales`: do not give a row another adapter before its text is
+finished and its state is reset.
 `generate_causal` makes a new state for every call, so this concerns only loops of your own.
 Models built from a spec recompute the whole text at every step, so their next token already
 comes from the changed model.

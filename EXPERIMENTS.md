@@ -800,11 +800,12 @@ reference.
 With learned attention sinks (gpt-oss), each softmax row includes one sink
 logit that is dropped afterwards, so an emitted pattern row sums to
 `1 - p_sink`. The derived, read-only point `AttentionPoints::sink_probability`
-(`[batch, head, query]`) exposes `p_sink = 1 - sum_k pattern`. Grouped-query
-attention with sinks emits it when you call it yourself, and your own attention
-does so with `Hooks::apply_sink_probability`; the catalogs of gpt-oss and custom
-models do not list it yet, so capture their pattern and subtract. Edit the
-pattern, not the sink probability, to change the computation.
+(`[batch, head, query]`) exposes `p_sink = 1 - sum_k pattern`. Models composed
+from a spec list it for attention with sinks, grouped-query attention emits it
+when you call it yourself, and your own attention does so with
+`Hooks::apply_sink_probability`. The catalog of gpt-oss does not list it yet, so
+capture its pattern and subtract. Edit the pattern, not the sink probability, to
+change the computation.
 
 ### Read and change experts
 
@@ -1007,7 +1008,9 @@ embedding and of everything that heads and MLPs add, and the way from there to t
 logits is linear once the divisor of the final norm is given. All parts and
 `readout.constant_logits()` therefore add up to the model's logits, or to what a soft
 cap reads. In a family with norms after its branches, such as Gemma, first pass a
-head's output through `model.norms(layer.attention())?.output`.
+head's output through `model.norms(layer.attention())?.output`. The output bias that
+some attentions have (`attention_weights(..)?.output_bias`) belongs to no head; treat it
+like one more head output.
 
 [logit_attribution.rs](examples/logit_attribution.rs) does this for a complete model
 and checks the sum. It then splits the strongest head by the tokens it reads from, and

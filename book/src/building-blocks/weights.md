@@ -19,8 +19,8 @@ how well a family's checkpoints are tested; see [Supported models](../supported-
 | `mlp_weights(layer)` | `input` and `output` of every neuron, `gate` if the MLP is gated, and the biases |
 | `experts(layer)` | The router's matrix, and the same as above for each expert |
 | `norms(layer.mlp())`, `final_norm(stack)` | The norms around one branch, and the one after the last block |
-| `embedding_matrix(stack)` | The state that each token enters the first block with |
-| `position_matrix(stack)` | Learned position vectors, or `None` for a model without them |
+| `embedding_matrix(stack)` | The state that each token enters the first block with, without learned positions |
+| `position_matrix(stack)` | Learned position vectors, which the model adds to that state, as in GPT-2, or `None` for a model without them |
 
 A hidden state is a row, so a matrix stands on its right, `y = x W`, and has the shape
 `[input, output]`. Burn's `Linear` does the same, PyTorch's the opposite. Heads come first:
@@ -29,6 +29,8 @@ A hidden state is a row, so a matrix stands on its right, `y = x W`, and has the
 The addresses are those of the [activation points](./points.md), so weights and captures
 go together. In the Llama family, Gemma, and models built from a spec, you can capture a
 neuron's value at `mlp_neurons()`. Times its row of `output`, it is what that neuron writes.
+Gemma, OLMo 2, and specs with `NormPlacement::Sandwich` normalize the MLP's output once more
+before they add it to the residual stream; `norms(layer.mlp())?.output` is that norm.
 
 ## Which tokens does a neuron promote?
 
@@ -149,10 +151,15 @@ among all others.
 
 - **Only some families have the points** that the function captures: the Llama family,
   Gemma, and models built from a spec. In the others, the call fails before the model runs.
-- **`ov` leaves out** a value bias (Qwen2), an output gate, and a norm after the attention
-  (Gemma, OLMo 2, and specs with `NormPlacement::Sandwich` or `Post`). The numbers are then
-  not exact. The example on [direct logit attribution](../checkpoints/logit-attribution.md)
-  includes value biases and the norms of Gemma and OLMo 2.
+- **Not for models with a norm after the attention**: Gemma, OLMo 2, and specs with
+  `NormPlacement::Sandwich` or `Post`. `ov` leaves that norm out, and the numbers are then
+  wrong, without an error. In Gemma 3 270M, a head that moves the same prompt by +3.941 toward
+  `" Mary"` comes out as +0.042. The example on
+  [direct logit attribution](../checkpoints/logit-attribution.md) includes the norms of Gemma
+  and OLMo 2.
+- **`ov` also leaves out** a value bias (Qwen2) and an output gate. The numbers are then not
+  exact, and a gate can even turn their sign around. The same example includes value biases, but
+  not a gate.
 - **`qk(head)`** is the counterpart for what a head compares, `[query channel, key channel]`.
   It leaves out positions, biases, and norms of queries and keys, so it does not give you a
   run's scores.

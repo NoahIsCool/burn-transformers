@@ -369,7 +369,7 @@ statistics use another measure: the training code of
 [January 2024](https://github.com/decoderesearch/SAELens/blob/98e4f1bb416b33d49bef1acc676cc3b1e9ed6441/sae_training/train_sae_on_language_model.py#L170-L172)
 divides each token's error by `‖x‖²` and then averages over tokens, which
 usually gives a higher value. For the dictionary above, 127 tokens of English
-text give 81.5 % by the first measure and 91.3 % by the second. Its publisher
+text give 81.4 % by the first measure and 91.1 % by the second. Its publisher
 reports 92.57 %, probably by the second.
 
 Refused with an explanation: crosscoders, SAELens' `abstopk`, `temporal`,

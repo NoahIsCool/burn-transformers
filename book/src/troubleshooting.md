@@ -54,9 +54,9 @@ causes are:
 
 - **`.scores()` and `.pattern()`:** gpt-oss, Qwen3.5, Qwen3-MoE, Nemotron-H, and T5 need
   [`EagerFp32Softmax`](./building-blocks/attention.md#reading-scores-and-patterns) first.
-- **`residual_mid()`, `mlp_content()`, `mlp_neurons()`, `head_output()`, the inputs of
-  single heads, and the divisors of the norms:** only the Llama family, Gemma, and models
-  built from a spec have them.
+- **`residual_mid()`, `mlp_content()`, `mlp_neurons()`, `self_attention().head_output()`, the
+  inputs of single heads, and the divisors of the norms:** only the Llama family, Gemma, and
+  models built from a spec have them.
 - **A [staged run](./building-blocks/stages.md):** a hook works only in the call that runs
   its block.
 
@@ -107,7 +107,8 @@ other families, `insert` the layer after an activation.
 
 **"layers added to this model do not run in cached passes, which generate text"**
 
-Only the Llama family and Gemma generate text with added layers. In the other decoder-only
+Only the Llama family and Gemma generate text through the cache with added layers. In the
+other decoder-only
 models, [rerun the whole text](./building-blocks/generation.md#rerun-the-whole-text) for
 each new token. If you wrap a model built from a spec in an `ExtendedModel`, the compiler
 already refuses `generate_causal`.
@@ -222,8 +223,9 @@ resized for them:
 **"chat template `default` failed"**
 
 A chat template is a small program that comes with the model. The library limits how
-deeply it may nest and refuses a few constructs, because a harmful one could otherwise
-crash your program. The end of the message gives the reason:
+deeply it may nest, because a harmful one could otherwise crash your program. It also refuses
+a few constructs that its template engine would run wrongly, and those that load other
+files. The end of the message gives the reason:
 
 - **"its nesting needs more than 960 KiB of native stack, the limit for one template":**
   an expression or a block is nested too deeply, for example about 40 brackets. Break it

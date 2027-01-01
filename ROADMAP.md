@@ -346,7 +346,9 @@ milestones above or the advertised checkpoint support:
 - **Sparse dictionaries.** Published autoencoders, transcoders, and cross-layer
   transcoders load from local files, attach to the activation that their files
   name, and work as hooks in every causal family; training uses native Burn
-  ([DICTIONARIES.md](DICTIONARIES.md)). Running published weights is open.
+  ([DICTIONARIES.md](DICTIONARIES.md)). One published dictionary, for GPT-2, has
+  been run; running files of Gemma Scope, `sparsify`, Llama Scope, and
+  circuit-tracer is open.
 - **Low-rank adapters.** Every matrix of every model can carry LoRA adapters,
   addressed by checkpoint module names, with scales per row for mixed batches,
   exact or approximate unmerging, training in a frozen model, and PEFT files.

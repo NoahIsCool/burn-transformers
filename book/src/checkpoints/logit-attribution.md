@@ -51,11 +51,16 @@ logits, with the model's own norm and output matrix:
 {{#include ../../../examples/logit_attribution.rs:logits}}
 ```
 
-It does this for the heads and the MLP of every block:
+It does this for the heads and the MLP of every block. `rows` is another helper: it drops the
+batch and token axes, which have length one here, and leaves one row per part.
 
 ```rust,ignore
 {{#include ../../../examples/logit_attribution.rs:parts}}
 ```
+
+Some Llama-style checkpoints add a bias to the output of each attention
+(`"attention_bias": true` in `config.json`). It belongs to no head, and `head_output()` leaves
+it out, so the example counts it as a part of its own. SmolLM has none.
 
 At the end, the example adds up all parts and compares them with the logits that the model
 computed. It stops if the two differ by more than about a ten-thousandth of the logit.
@@ -110,7 +115,7 @@ patched alone, it brings back 0.71 of the answer.
 
 **The neurons say less.** The MLP of the last block is the largest single part, and two of its
 1,536 neurons add most of it. But the tokens that the stronger one promotes have nothing to do
-with this prompt. A neuron's output vector is often no readable list of words.
+with this prompt. A neuron's output vector need not be a readable list of words.
 
 ## How far to trust it
 
@@ -132,18 +137,15 @@ with this prompt. A neuron's output vector is often no readable list of words.
 - **It explains the logits before a soft cap.** Gemma 2 squeezes its logits in the last
   step, and a squeezed sum is no sum. The example applies the cap to the total before it
   compares.
-- **An attention bias belongs to no head.** Some Llama-style checkpoints add a bias to the
-  output of each attention (`"attention_bias": true` in `config.json`). `head_output()` leaves
-  it out, so the parts do not add up, and the example stops with "the parts miss a logit".
-- **The last line leaves out a norm in Gemma and OLMo 2.** They normalize what an MLP writes,
-  which can change the promoted tokens. For these models, use
-  [`promotes`](../building-blocks/weights.md#which-tokens-does-a-neuron-promote). The numbers
-  above that line include the norm.
 - **One prompt is one observation**, as with patching. Average over many.
 - **The points exist in some families only.** Single heads (`head_output()`), neurons
   (`mlp_neurons()`), and the divisor (`final_norm_scale()`) are there in the Llama family,
-  Gemma, and models built from a spec, in complete passes. With another family, the example
-  stops before the model runs.
+  Gemma, and models built from a spec. With another family, the example stops before the model
+  runs.
+- **Two options of a spec are not covered**, if you use the code on a model of your own. With a
+  LayerNorm that has a bias and `NormPlacement::Sandwich`, the example stops with "the parts
+  miss a logit". With an output gate, the split of a head by prompt tokens leaves the gate out
+  and is wrong; the parts themselves are right.
 
 ## Other models: attention and MLP as a whole
 
@@ -194,7 +196,7 @@ where
 }
 ```
 
-For the same prompt, [GPT-2](./index.md#gpt-2-and-pythia) prefers " Mary" by 2.006. These are
+For the same prompt, [GPT-2](./index.md#gpt-2-and-pythia) prefers " Mary" by 2.0064. These are
 its largest parts:
 
 ```text
@@ -206,7 +208,7 @@ its largest parts:
   -0.240  decoder.layers.10.attention.output
 ```
 
-All 25 parts add up to +3.303. The other -1.296 come from the bias of GPT-2's last LayerNorm,
+All 25 parts add up to +3.3025. The other -1.2961 come from the bias of GPT-2's last LayerNorm,
 which is the same for every prompt and which `readout()?.constant_logits()` returns.
 
 On tiny models on the CPU, these parts added up for the Llama family, Gemma, gpt-oss,

@@ -251,7 +251,8 @@ matters: without it, the model predicts the same word with the same probability.
 
 [Neuronpedia](https://www.neuronpedia.org/gpt2-small/8-res-jb), a website about published
 dictionaries, has a page for each of these features. It shows texts in which the feature is
-strong, and labels that language models wrote after reading such texts. In our words:
+strong, and labels that language models wrote after reading such texts. Shortened or
+paraphrased, they are:
 
 | Feature | Strongest at | Label |
 | --- | --- | --- |
@@ -269,7 +270,8 @@ you see here.
 ### Two settings that the files do not state
 
 **Were the activations centered?** TransformerLens, the library that ran GPT-2 when this
-dictionary was trained, can subtract from every activation its own average over the channels.
+dictionary was trained, can subtract the average over the channels from everything that the
+model writes to its residual stream.
 GPT-2's predictions stay the same, because each LayerNorm subtracts that average anyway. The
 dictionary, however, sees other numbers. Without `--center-channels`, the program stops with
 an error that names the setting and says: "Set the option to `true` for a model with
@@ -283,26 +285,31 @@ token instead of 45.7, and an explained variance of -3596.8 %. The recovered los
 
 **Did the texts begin with a special token?** Here they did, according to Neuronpedia's
 settings for this dictionary. GPT-2's tokenizer does not add that token, so write
-`<|endoftext|>` at the start. Without it, 62.0 features are active per token in this
-sentence, and the explained variance falls from 82.3 % to 74.1 %.
+`<|endoftext|>` at the start. Without it, the example leaves out `The` as the first token
+instead. On the six tokens that both runs measure, 62.0 features are then active per token
+instead of 52.0, and the explained variance is 74.1 % instead of 79.3 %. (The program prints
+62.0 and 74.1 %. We computed the other two values in PyTorch.)
 
 ### Does it compute what the publisher computed?
 
 **The features agree** wherever we could check them. Neuronpedia stores the values of a
 feature in excerpts of 17 tokens. A value depends on all the text before it, and most
-excerpts leave out the beginning of their text. We ran the 305 excerpts of features 974,
-19692, 1442, 13291, and 6069 in which the feature is active:
+excerpts leave out the beginning of their text. We took the 305 excerpts of features 974,
+19692, 1442, 13291, and 6069 in which the feature is active. A separate PyTorch program
+computed all of them, and the example program those 23 for which PyTorch agreed with the
+website:
 
 - Five excerpts start with the begin token. In all five, the program prints Neuronpedia's
   value, rounded to two decimals. For feature 974, for example, it prints 14.79, and the
   website has 14.7878.
 - 18 more agree as closely if their text starts at a begin token further inside the excerpt
   or directly before it.
-- For the other 282, neither start gives the same values: one is off by 0.003, the rest by
-  about 0.01 or more. That is what you would expect if there was earlier text, but it is no
-  check.
+- For the other 282, neither start gives the same values in PyTorch: one is off by 0.003, the
+  rest by about 0.01 or more. That is what you would expect if there was earlier text, but it
+  is no check.
 
-None of the 23 that agree belongs to feature 1442.
+Some of the 23 repeat the same text, so they are 19 different checks. Of these, 13 belong to
+feature 6069, and none to feature 1442.
 
 **The explained variance differs, probably because it is another measure.** The
 [publisher's table](https://www.lesswrong.com/posts/f9EgfLSurAiqRJySD/open-source-sparse-autoencoders-for-all-residual-stream)
@@ -315,7 +322,7 @@ smaller:
 | Text, without its first token | Divided by the variance | Divided by the squared activation |
 | --- | --- | --- |
 | The sentence above, 7 tokens | 82.3 % | 94.9 % |
-| A passage from this book, 127 tokens | 81.5 % | 91.3 % |
+| The beginning of [Why this library?](./motivation.md) on January 1, 2027, 127 tokens | 81.4 % | 91.1 % |
 
 The library prints the first column. We computed both with a separate PyTorch program.
 
