@@ -361,9 +361,9 @@ impl<M> LoadedModel<M> {
         } = retained_audit;
         generation_defaults.validate(vocabulary_size)?;
         #[cfg(feature = "tokenizers")]
-        if let Some(tokenizer) = &tokenizer {
-            tokenizer.validate_model_vocabulary(vocabulary_size)?;
-        }
+        let tokenizer = tokenizer
+            .map(|tokenizer| tokenizer.for_model_vocabulary(vocabulary_size))
+            .transpose()?;
         load_report.finalize();
         if !load_report.is_strictly_valid() {
             return Err(Error::Checkpoint(format!(
@@ -427,6 +427,9 @@ impl<M> LoadedModel<M> {
     }
 
     /// Returns the local tokenizer when this load attached one.
+    ///
+    /// It refuses to encode a text that contains a special token this model
+    /// has no embedding row for.
     pub fn tokenizer(&self) -> Option<&ModelTokenizer> {
         self.tokenizer.as_ref()
     }
@@ -467,8 +470,15 @@ impl<M> LoadedModel<M> {
     ///
     /// Keys are `generation_config.json` field names such as `num_beams` or
     /// `typical_p`, or entries of a GGUF file such as `general.sampling.mirostat`.
-    /// An empty map means every behavior-changing setting the checkpoint
-    /// declared is honored by [`Self::generation_defaults`].
+    /// Of `generation_config.json`, the loader checks a fixed list of settings
+    /// that change the output; an empty map means that the file sets none of
+    /// them to a value that is not applied, or that the load used
+    /// [`AutoLoadOptions::generation`](crate::AutoLoadOptions::generation)
+    /// instead of the file. The list leaves out `max_new_tokens` and
+    /// `early_stopping`, which T5's beam search takes from its options,
+    /// `decoder_start_token_id`, which that search reads from `config.json`
+    /// together with the EOS and PAD IDs, and rare settings such as
+    /// `token_healing`.
     pub fn unsupported_generation_settings(&self) -> &BTreeMap<String, Value> {
         &self.unsupported_generation_settings
     }

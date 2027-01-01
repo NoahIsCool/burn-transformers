@@ -12,6 +12,17 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
 
 ### Added
 
+#### Documentation
+
+- [The burn-transformers Book](book/src/SUMMARY.md): a guided study that trains a
+  small model and finds its induction circuit, one page per building block,
+  including layers of your own in loaded models and weights by role, checkpoint
+  studies, sparse dictionaries with a published one for GPT-2, fine-tuning with
+  LoRA adapters, performance, and troubleshooting. The `guides` gate compiles its
+  Rust blocks and checks its links, and `book.yml` publishes it with the API
+  reference through GitHub Pages.
+- Examples `guide`, `compare_mixers`, `logit_lens`, and `steering`.
+
 #### Model families
 
 - The Llama family (`models::llama`), one dense decoder for six Hugging Face
@@ -81,8 +92,10 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `BlockLayouts` finds the activation of each causal family that a published
   name means. `AttachedDictionary` and `AttachedCrossLayerTranscoder` capture
   features, replace activations by reconstructions with or without the error,
-  ablate, and steer, in stateless and cached passes and with padding. Published
-  weights have not been run yet. Example: `sparse_dictionary`.
+  ablate, and steer, in stateless and cached passes and with padding. One
+  published dictionary has been run, for GPT-2 in F32 on the CPU, and agrees with
+  an independent PyTorch calculation ([details](DICTIONARIES.md#formats)); no
+  other published weights have been. Example: `sparse_dictionary`.
 - Layers of your own in loaded models: `extension::ExtendedModel` runs Burn
   modules that implement `TokenLayer` or `SequenceLayer` after a
   `[batch, token, channel]` activation (`insert`), instead of an attention, an
@@ -703,6 +716,16 @@ code written against unreleased sources.
   Transformers 5.2.0;
   configs carrying both `rope_type` and `type` are accepted when they agree;
   Gemma 3 RoPE mappings saved by Transformers 5.2 load.
+- Checkpoints load with their tokenizer when it declares special tokens past the
+  model's last embedding row. The text-only Gemma 3 270M is one: its
+  `<image_soft_token>` has ID 262144 in a vocabulary of 262,144, so `load_local`
+  refused the model ("tokenizer emits ID 262144, outside model vocabulary size
+  262144"). Encoding a text that contains such a token is an error that names
+  it. Tokens of ordinary text, tokens that the tokenizer adds by itself, and
+  special tokens with a role, such as padding, still need a row.
+- A `tokenizer.json` whose post-processor cannot finish a text, such as a template
+  that names a token missing from its own table, made `encode` panic inside the
+  `tokenizers` crate. It is an error now.
 - GPT-NeoX, Qwen3-MoE, DeepSeek-V2, and Muse Glimmer read their RoPE base from
   the nested mapping or from the top-level key, and RoPE settings that a file
   leaves out are no longer filled in from a model preset. The files of the
@@ -952,6 +975,14 @@ code written against unreleased sources.
 - Chat templates: the renderer reads `\r\n` and `\r` in template source as
   `\n`, as Jinja2 does, and keeps the newline right after `{% raw %}`, which
   Jinja2 does not trim and MiniJinja did.
+- Hooks in cached passes: a capture of `self_attention().head_output()` that
+  covers nothing but padding could not be read (`capture is unavailable; no
+  pass emitted or skipped its point`) when another action made the same passes
+  compute the heads' context. It reads zero now, as in one stateless pass. The
+  same holds for `sink_probability()` beside the scores or the pattern, and for
+  points of your own that `Hooks::apply_read_only` emits. A selection that such
+  a point cannot hold, such as a head that does not exist, is now reported in
+  the first pass on these paths too.
 - `Qwen3_5BackboneRecipe` reads `config.json` under the same rule for links as
   `load_local`. It followed a link to any file, and a named pipe in place of the
   file blocked it forever.

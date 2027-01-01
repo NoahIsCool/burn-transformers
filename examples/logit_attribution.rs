@@ -131,6 +131,10 @@ fn main() -> std::result::Result<(), Box<dyn StdError>> {
 /// The bounds name no family. The model has to list the points of single heads, as
 /// [`HookedModel::activation_points`] tells, and needs a dense MLP in every block: the
 /// strongest one is split into its neurons.
+///
+/// Two options of composed models are not covered. The bias of a LayerNorm after the
+/// attention is no part here, so the sum fails, and the split by source token ignores an
+/// output gate.
 fn explain<M>(model: &M, question: &Question, text: impl Fn(u32) -> String) -> Result<()>
 where
     M: HookedModel<B, Input = CausalLmInput<B>, Output = CausalLmOutput<B>>
@@ -138,9 +142,15 @@ where
         + ModelWeights<B>,
 {
     let analysis = Analysis::new(model, question)?;
-    let (heads, mlps) = (&analysis.heads, &analysis.mlps);
+    let (heads, mlps, biases) = (&analysis.heads, &analysis.mlps, &analysis.biases);
     let [first, second] = &question.names;
-    let mut parts = [heads.as_slice(), mlps, slice::from_ref(&analysis.embedding)].concat();
+    let mut parts = [
+        heads.as_slice(),
+        mlps,
+        biases,
+        slice::from_ref(&analysis.embedding),
+    ]
+    .concat();
     println!(
         "The model prefers {first} to {second} by {:+.3} logits, the sum of {} parts:",
         analysis.preference,
@@ -182,6 +192,8 @@ struct Analysis<'a, M> {
     heads: Vec<Part>,
     /// The part of every MLP.
     mlps: Vec<Part>,
+    /// The part of every attention's output bias. Most models have none.
+    biases: Vec<Part>,
 }
 
 impl<'a, M> Analysis<'a, M>
@@ -192,6 +204,7 @@ where
 {
     /// Runs the model once and checks that the parts add up to its logits.
     fn new(model: &'a M, question: &'a Question) -> Result<Self> {
+        // ANCHOR: capture
         // Captures hold only the last token, whose logits decide about the next one.
         let last = question.tokens.len() - 1;
         let mut hooks = Hooks::new();
@@ -208,6 +221,7 @@ where
         }
         let options = ForwardOptions::default();
         let output = model.forward_with_hooks(question.input.clone(), &options, &mut hooks)?;
+        // ANCHOR_END: capture
 
         let mut analysis = Self {
             model,
@@ -220,8 +234,10 @@ where
             },
             heads: Vec::new(),
             mlps: Vec::new(),
+            biases: Vec::new(),
         };
         analysis.embedding.logits = analysis.logits(rows(hooks.get(&embedding)?))?[0];
+        // ANCHOR: parts
         for (layer, heads, norm, mlp) in branches {
             // One row per head. Gemma and OLMo 2 normalize the sum of the heads once more.
             let heads = norm.apply(&hooks, rows(hooks.get(&heads)?))?;
@@ -229,11 +245,19 @@ where
                 let name = format!("{layer}, head {head}");
                 analysis.heads.push(Part { name, logits });
             }
+            // Some attentions add a bias after their heads. It belongs to none of them.
+            let weights = model.attention_weights(layer.self_attention())?;
+            if let Some(bias) = weights.output_bias {
+                let logits = analysis.logits(norm.apply(&hooks, rows(bias))?)?[0];
+                let name = format!("{layer}, attention bias");
+                analysis.biases.push(Part { name, logits });
+            }
             // The MLP's output is captured after such a norm.
             let logits = analysis.logits(rows(hooks.get(&mlp)?))?[0];
             let name = format!("{layer}, MLP");
             analysis.mlps.push(Part { name, logits });
         }
+        // ANCHOR_END: parts
         analysis.check(output.logits)?;
         Ok(analysis)
     }
@@ -247,7 +271,8 @@ where
             Some(biases) => answers.map(|id| one(biases.clone(), id)),
             None => [0.0; 2],
         };
-        for part in self.heads.iter().chain(&self.mlps).chain([&self.embedding]) {
+        let parts = self.heads.iter().chain(&self.mlps).chain(&self.biases);
+        for part in parts.chain([&self.embedding]) {
             sums[0] += part.logits[0];
             sums[1] += part.logits[1];
         }
@@ -265,6 +290,7 @@ where
         Ok(())
     }
 
+    // ANCHOR: logits
     /// Returns what each summand `[part, channel]` adds to the logits of both answers.
     fn logits(&self, summands: Tensor<B, 2>) -> Result<Vec<[f32; 2]>> {
         let readout = self.model.readout()?;
@@ -278,6 +304,7 @@ where
             .map(|pair| [pair[0], pair[1]])
             .collect())
     }
+    // ANCHOR_END: logits
 
     /// Splits the part of one head by the prompt token that the head reads.
     ///
@@ -312,10 +339,11 @@ where
             .collect())
     }
 
-    /// Splits the part of one MLP into its neurons.
+    /// Splits the part of one MLP into its neurons. A bias of the MLP belongs to none of them.
     ///
-    /// Also returns the tokens that the strongest neuron's output vector points to. They
-    /// follow from the weights alone and hold for every prompt in which the neuron's value
+    /// Also returns the tokens that the strongest neuron promotes. A prompt changes only
+    /// the neuron's value and the divisors of the norms, which scale all logits of the
+    /// neuron alike. The tokens are therefore the same for every prompt in which the value
     /// has the same sign.
     fn by_neuron(&self, layer: Layer) -> Result<(Vec<Part>, Vec<u32>)> {
         let last = self.question.tokens.len() - 1;
@@ -329,7 +357,7 @@ where
         let written = norm.apply(&hooks, weights.output.clone() * neurons.clone())?;
         let values = neurons.into_data().iter::<f32>().collect::<Vec<_>>();
         let parts = self
-            .logits(written)?
+            .logits(written.clone())?
             .into_iter()
             .enumerate()
             .map(|(neuron, logits)| Part {
@@ -339,8 +367,8 @@ where
             .collect::<Vec<_>>();
 
         let strongest = strongest(&parts).expect("an MLP has neurons");
-        // A neuron with a negative value writes the opposite of its output vector.
-        let direction = weights.output.narrow(0, strongest, 1) * values[strongest].signum();
+        // What the residual stream receives: after the value's sign and a norm of the output.
+        let direction = written.narrow(0, strongest, 1);
         let one = Tensor::ones([1, 1], &direction.device());
         let (_, promoted) = self
             .model
@@ -436,3 +464,7 @@ fn single_token(
         _ => Err(format!("{text:?} is not a single token; choose another answer").into()),
     }
 }
+
+#[cfg(test)]
+#[path = "guide/logit_attribution_tests.rs"]
+mod tests;

@@ -24,7 +24,7 @@ A small CPU smoke run checks that the training path executes. Its five updates
 on 32 examples are **not** evidence of learning modular addition.
 
 ```sh
-cargo run --release --locked --offline --features autodiff \
+cargo run --release --locked --features autodiff \
   --example clock_and_pizza_train -- --smoke \
   --output target/mechanistic/clock_and_pizza_training/smoke
 ```
@@ -34,7 +34,7 @@ Silicon. Replace `--alpha 0` and the output suffix with `1` for learned attentio
 Other platforms can use `--backend flex` and omit the `metal` feature.
 
 ```sh
-cargo run --release --locked --offline --features autodiff,metal \
+cargo run --release --locked --features autodiff,metal \
   --example clock_and_pizza_train -- --paper --backend metal --alpha 0 \
   --output target/mechanistic/clock_and_pizza_training/alpha0-paper
 ```
@@ -81,12 +81,18 @@ establish successful training and contrasting gradient behavior; they do **not**
 reproduce the representative circular Pizza/Clock mechanisms or their Table 2
 values. No seeds were retried or removed after inspecting the outcomes.
 
+Rounding also changes these results. In a rerun with a later version of the library,
+alpha 1 gave one wrong held-out answer (99.86%), and the first four rows of the table
+above ended with [other values](../../README.md#when-a-rerun-prints-other-numbers).
+Both models miss the circularity threshold again.
+
 ![Learned activations after both training runs](training_and_activations.png)
 
 Embedding colors identify token values. The attention plot fixes head 0, and
 neuron selection uses training activation variance. Both executions use identical
 compiled sources, the same executable, the same split, and the same initial
-embedding hash, recorded in [result.json](result.json).
+embedding hash, recorded in the protocols of [alpha 0](results/alpha0-paper/protocol.json)
+and [alpha 1](results/alpha1-paper/protocol.json).
 
 ![Every recorded learning and mechanism measurement](learning_curves.png)
 

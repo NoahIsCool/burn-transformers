@@ -152,9 +152,9 @@ model and both traits for `T5Encoder`; a modular seq2seq model implements
 `HookedModel` and stages through `encoder_stages()` and `decoder_stages(…)`.
 `AutoCausalLm` implements these two for every registered family, `AutoSeq2SeqLm`
 implements `HookedModel`, and a `LoadedModel` forwards both to its model, so
-the same function runs on a concrete family, on an automatically selected
-model, or directly on a checkpoint loaded with `load_local`. (Cached passes need
-the model inside, `loaded.model()`.)
+this function for causal models runs on a concrete family, on an `AutoCausalLm`,
+or directly on a checkpoint loaded with `AutoCausalLm::load_local`. (Cached
+passes need the model inside, `loaded.model()`.)
 
 ```rust
 use burn::tensor::backend::Backend;
@@ -1015,7 +1015,9 @@ embedding and of everything that heads and MLPs add, and the way from there to t
 logits is linear once the divisor of the final norm is given. All parts and
 `readout.constant_logits()` therefore add up to the model's logits, or to what a soft
 cap reads. In a family with norms after its branches, such as Gemma, first pass a
-head's output through `model.norms(layer.attention())?.output`.
+head's output through `model.norms(layer.attention())?.output`. The output bias that
+some attentions have (`attention_weights(..)?.output_bias`) belongs to no head; treat it
+like one more head output.
 
 [logit_attribution.rs](examples/logit_attribution.rs) does this for a complete model
 and checks the sum. It then splits the strongest head by the tokens it reads from, and
