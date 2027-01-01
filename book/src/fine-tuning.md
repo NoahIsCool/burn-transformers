@@ -281,8 +281,8 @@ fn extend<B: AutodiffBackend>(
 The result is one Burn module. Train it as [before](./basic-workflow/training.md), and the
 optimizer updates your layer only. No hook is needed.
 
-- **Generating text** with an added layer works only for checkpoints of the Llama family and
-  Gemma. Every model takes an inserted layer in complete passes.
+- **Generating text** with an added layer works for every checkpoint that `AutoCausalLm` loads
+  except Muse Glimmer. Every model takes an inserted layer in complete passes.
 - **A record holds parameters, not places.** Before you load one, add the same layers at the
   same places in the same order. Layers of equal shapes in another order load without an error
   and compute something else.

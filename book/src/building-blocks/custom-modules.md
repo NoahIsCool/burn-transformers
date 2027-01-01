@@ -12,9 +12,9 @@ There are two ways to a model that uses it:
   module then implements `TokenLayer` or `SequenceLayer` instead of `HiddenTransform`.
   [Layers of your own in loaded models](./added-layers.md) shows how, with this page's mixer
   as an example. Where a layer can go depends on the
-  [model family](./added-layers.md#which-models-take-layers). With it, only the Llama family and
-  Gemma generate text with the cache; other decoder-only models rerun the whole text for each new
-  token.
+  [model family](./added-layers.md#which-models-take-layers). With it, most checkpoints generate
+  text with the cache; models built from a spec and a few others rerun the whole text for each
+  new token.
 - **Write the model around it.** You decide about every part, and you write the forward pass.
   This page does that and ends with a complete model.
 

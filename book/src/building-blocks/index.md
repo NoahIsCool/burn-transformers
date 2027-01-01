@@ -13,7 +13,7 @@ Each page here covers one part of the library and can be read on its own.
 | Read patterns, or change who may attend to whom | [Attention](./attention.md) |
 | Describe a new architecture | [Specifications](./specs.md) |
 | Write your own mixer or feed-forward layer | [Custom modules](./custom-modules.md) |
-| Put a layer of your own into a finished model. It runs in every family, but while text is generated only in the Llama family and Gemma | [Layers of your own in loaded models](./added-layers.md) |
+| Put a layer of your own into a finished model. It runs in every family, and in most of them also while text is generated | [Layers of your own in loaded models](./added-layers.md) |
 | Start from sensible random weights | [Initialization](./initialization.md) |
 | Copy weights between different models | [Weight transfer](./transfer.md) |
 | Generate text, or control the cache yourself | [Generation and caches](./generation.md) |
@@ -33,8 +33,8 @@ it has. Some models also limit [staged runs](./stages.md) and
 yourself, [implement the traits](./custom-modules.md#a-complete-model).
 
 A third trait, `HookedCausalLanguageModel`, runs the same hooks
-[while text is generated](./generation.md#generate-with-hooks). So far, only checkpoints
-of the Llama family and Gemma support it.
+[while text is generated](./generation.md#generate-with-hooks). Every checkpoint that
+`AutoCausalLm` loads supports it, except Muse Glimmer.
 
 A fourth, `ModelWeights`, gives you the [matrices](./weights.md) instead of the
 activations, with the same calls for every family. What a model does not have, such as the

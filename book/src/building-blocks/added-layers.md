@@ -16,9 +16,10 @@ long the module should stay:
 To change matrices that the model already has, a
 [LoRA adapter](../fine-tuning.md#lora-adapters) needs less code.
 
-> **Experimental.** What you can do depends on the model family. With an added layer, only the
-> Llama family and Gemma generate text with the cache; other decoder-only models rerun the whole
-> text for each new token. See [Which models take layers](#which-models-take-layers). The library's tests run added layers
+> **Experimental.** What you can do depends on the model family. Most checkpoints generate text
+> with the cache while your layer runs; Muse Glimmer, GPT-2, GPT-NeoX, and models built from a
+> spec rerun the whole text for each new token. See
+> [Which models take layers](#which-models-take-layers). The library's tests run added layers
 > in tiny models on the CPU. Its GPU tests cover one case: `AttentionLayer` in the place of
 > every attention of two tiny models of the Llama family.
 
@@ -114,21 +115,23 @@ has such an enum.
 
 | Model | Layers run in | You can |
 | --- | --- | --- |
-| Llama family, Gemma | Complete, [staged](./stages.md), and cached passes | `insert`, `replace`, `wrap` |
+| Llama family, Gemma, gpt-oss, Qwen3-MoE, Qwen3.5, DeepSeek-V2 and V3, Nemotron-H | Complete, [staged](./stages.md), and cached passes | `insert`, `replace`, `wrap` |
 | `ModularCausalLm`, built from a [spec](./specs.md) | Complete and staged passes | `insert`, `replace`, `wrap` |
-| Every other decoder-only model | Complete and staged passes | `insert` |
+| Muse Glimmer, GPT-2, GPT-NeoX | Complete and staged passes | `insert` |
 | `ModularSeq2SeqLm`, built from a spec | Complete passes, in both stacks | `insert`, `replace`, `wrap` |
 | T5 | Complete passes, in both stacks | `insert` |
 | `T5Encoder`, an encoder alone | Complete and staged passes | `insert` |
 
 `model.components()` lists what you can replace or wrap. Where the list is empty, `replace`
-and `wrap` return an error.
+and `wrap` return an error. A recurrent layer, such as Gated DeltaNet, stands in the list as the
+attention whose place it takes. A block of Nemotron-H has either an attention or an MLP, and
+lists that one.
 
 Text is generated in cached passes. That has three consequences:
 
-- **Llama family and Gemma.** `generate_causal` and `generate_causal_with_hooks` take the
-  extended model like the original.
-- **Other decoder-only models.** An extended `AutoCausalLm` of another family returns an
+- **The families in the first row.** `generate_causal` and `generate_causal_with_hooks` take
+  the extended model like the original.
+- **Other decoder-only models.** An extended `AutoCausalLm` that holds Muse Glimmer returns an
   error before it reads the prompt. With the other types, such as `ModularCausalLm`, GPT-2,
   or GPT-NeoX, the call does not compile. In both cases you can
   [rerun the whole text](./generation.md#rerun-the-whole-text) for each new token.
