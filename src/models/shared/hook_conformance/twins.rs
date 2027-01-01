@@ -17,14 +17,16 @@ use crate::{
 
 /// Largest accepted [gap](gap).
 ///
-/// Two such models add numbers up in another order. The largest gap is `1.9e-5`.
-const TOLERANCE: f32 = 5e-5;
+/// Two such models add numbers up in another order. The largest gap is `4.7e-5` on x86-64 and
+/// `1.9e-5` on AArch64, both in Gemma 2. It is rounding: on x86-64, the same activation of the
+/// family itself moves by `1.0e-4` when the numbers of the embedding change in their last bit.
+const TOLERANCE: f32 = 2e-4;
 
 /// Smallest gap that an edit must cause in something behind its point.
 ///
-/// A block that loses an edit then differs by a hundred times [`TOLERANCE`]. The logits show
-/// less than the activations do: some edits move them by only `2e-3`.
-const EFFECT: f32 = 100.0 * TOLERANCE;
+/// A block that loses an edit then differs by fifty times [`TOLERANCE`]. The weakest edit moves
+/// an activation by `2.0e-2`. The logits show less: some edits move them by only `1.8e-3`.
+const EFFECT: f32 = 50.0 * TOLERANCE;
 
 /// What a pass returns and shows.
 struct Pass {
