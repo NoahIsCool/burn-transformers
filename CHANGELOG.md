@@ -59,7 +59,7 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   are read as Transformers reads them. Validated on tiny Transformers goldens
   and on the tensor lists of the published models; no published weights have
   been run. DeepSeek-V3, V3.1, and R1 are published in FP8, which the loader
-  does not read yet.
+  decodes (see [shared mechanisms](#shared-mechanisms)).
 - DeepSeek-V2 runs V2's group-limited routing. A `deepseek_v2` file with the
   sigmoid scores and the `noaux_tc` selection of V3 runs as V3 does, and is held
   to V3's rules. A stack of either generation may have dense layers only, and
@@ -89,6 +89,59 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   features, replace activations by reconstructions with or without the error,
   ablate, and steer, in stateless and cached passes and with padding. Published
   weights have not been run yet. Example: `sparse_dictionary`.
+- Layers of your own in loaded models: `extension::ExtendedModel` runs Burn
+  modules that implement `TokenLayer` or `SequenceLayer` after a
+  `[batch, token, channel]` activation (`insert`), instead of an attention, an
+  MLP, or a block (`replace`), or around one (`wrap`). They train and save with
+  the model and add their activations to its catalog. Inserted layers run in the
+  stateless passes of every family, and in staged passes where a model has them.
+  The Llama family and Gemma also run layers in cached passes, that is during
+  generation. They and composed models list the computations that a layer can
+  replace in `HookedModel::components`; models of your own offer some with
+  `Hooks::around`.
+  A layer gets parameters of its own when it joins the model, even if it starts as
+  a copy of a part of the model. `ExtendedModel::set_layer` exchanges a layer under
+  the same rule, and `ExtendedModel::load_layers` loads a saved record after
+  checking that it fits. `LoadedModel::map_model` extends a loaded checkpoint.
+  Example: `added_layers`.
+- `extension::AttentionLayer`, an attention that can be added to a model, with
+  optional rotary positions and, in a decoder, a sliding window. `KeyValueState`
+  and `AttentionCall` do the bookkeeping of earlier tokens for an attention of your
+  own, in complete and in cached passes.
+- `operations::insert_axis` adds a dimension to any tensor on any backend. Burn
+  0.21's `unsqueeze_dim` reads wrong elements of some tensors on GPUs, for example
+  of the mask of a single new token per row.
+- `MaskedInput::position_ids` returns the positions that a caller chose for a
+  stack. An added layer reads them, and the attention policy of a staged run,
+  from its `LayerStep`. In a staged run of any family,
+  `ExecutionContext::with_layer_attention` also takes the address of an added layer.
+- Parameters by their role: `architecture::ModelWeights` returns the matrices of every
+  attention head (`AttentionWeights`, with `ov` and `qk`), MLP (`MlpWeights`), and
+  expert (`ExpertsRef`), the norms around each branch, and the embeddings, in one
+  layout for every family, composed models, `AutoCausalLm`, `AutoSeq2SeqLm`, and
+  `LoadedModel`. Its `readout()` is a `readout::Readout`, which evaluates the model's
+  final norm and vocabulary head on any hidden state (`logit_lens`) and on parts of
+  the last one (`component_logits`, `token_logits`, `constant_logits`). Example:
+  `logit_attribution`.
+- Points inside a block, in the Llama family, Gemma, and composed models:
+  `Layer::residual_mid`, `mlp_content`, and `mlp_neurons`; what each head reads and
+  writes (`AttentionPoints::query_input`, `key_input`, `value_input`, `head_output`,
+  and `output_gate`); and the divisors of the norms (`Layer::attention_norm_scale`,
+  `mlp_norm_scale`, their `post` forms, and `Stack::final_norm_scale`).
+  `PointInfo::size(axis)` tells the number of heads, neurons, or channels.
+- Low-rank adapters (`adapter`) in every model, composed models, and models with
+  added layers. `AdapterTargets` attaches an `AdapterSet` by the module names of
+  the checkpoint, swaps, weakens, merges, and removes it, and `RowScales` gives
+  every row of a batch its own adapters. `LoraConfig` and `train_only_adapters`
+  train a new one in a frozen model; `PeftAdapter` and `save_peft` read and write
+  folders of PEFT 0.18.1. On CPUs, thirteen tiny models and SmolLM-135M agree with
+  PEFT; [the gates](RELEASE_GATES.md) list what differs on an RTX 3090.
+  Points at single heads include adapters that differ from row to row; the matrices of
+  `AttentionWeights` cannot, so asking for them then returns an error.
+  Examples: `lora`, `lora_train`.
+- `training::unpack_weights` turns a model with packed Q4/Q8 weights into a
+  floating-point one, for gradients at its activations; `operations::unpack` and
+  `Projection::dense_weight` do it for one matrix.
 - Selections accept open ranges, `tokens(range)`, and `keys(range)`;
   `Hooks::edit_at`/`observe_at` pass the `Site` of each call,
   `Hooks::replace` writes a saved activation back, and `Hooks::unreached`
@@ -126,6 +179,24 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   through the shared `Layer::router_logits`, `router_weights`,
   `routed_output`, and `shared_output` constructors, whose expert axes are
   `Axis::EXPERT` and `Axis::EXPERT_SLOT`.
+- Points inside expert layers: `Layer::expert_ids`, `expert_neurons`, and
+  `expert_outputs` show, for each slot of a token, which expert runs, what its
+  output projection reads, and what it adds to the layer's output. Qwen3-MoE,
+  gpt-oss, DeepSeek-V2 and V3, Nemotron-H, and composed models emit them with all
+  router points, which were missing in the last two (DeepSeek lacked
+  `router_weights`). `SparseMoe` and `NemotronHMoe` have `activation_points` and
+  `forward_with_hooks` for models of your own.
+- Points inside recurrent mixers: `Layer::recurrence()` (`RecurrencePoints`) names
+  what each token of a Gated DeltaNet or Mamba-2 layer writes into the state, lets
+  decay, and reads: `query`, `key`, `value`, `write`, `read`, `time_step`, `decay`,
+  `write_strength`, `head_output`, and `output_gate`. Qwen3.5, Nemotron-H, and
+  composed models emit them. Every way to run `GatedDeltaNet` and `Mamba2` has a
+  variant with hooks, stateful calls, ragged rows, and snapshots included.
+  `Mamba2::forward_rows` now projects all rows at once, so one-token passes that mix
+  modes can round differently than before.
+- `Hooks::apply_read_only` emits a derived point that takes no edits,
+  `PointInfo::is_read_only` tells such points of a catalog apart, and
+  `Hooks::is_edited` tells a kernel whether an activation may come back changed.
 - `Hooks::capture_dynamic`/`get_dynamic` with `DynamicActivation`,
   `Point::<D>::try_from(PointInfo)`, `PointInfo::rank`, `Layer::new`,
   `Layer::mixer_input`/`mixer_output`, and `Stack::layer`.
@@ -170,8 +241,10 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `QueryKeyNormScope::FullWidth`, `attend_bounded` (score-bounded chunked
   execution) with `AttentionExecutionPolicy::effective_on`, and
   `DifferentialAttention`.
-- Feed-forward: `forward_with_hooks` and `mlp_hook_points`, `ClampedSwiGlu`
+- Feed-forward: `forward_with_hooks` and `activation_points`, `ClampedSwiGlu`
   and `forward_clamped`; `normalization::scale_free_rms_norm`.
+- Normalization: `LayerNorm` with a public epsilon, and `NormRef`, which borrows an RMS
+  or a LayerNorm and returns its divisor or its share for a part of the input.
 - `moe::router`: `RouterConfig`/`RoutingPolicy` with softmax or sigmoid
   scoring, top-k before or after scoring, greedy or group-limited selection,
   correction bias, renormalization, routed scale, and a shared-expert gate.
@@ -245,6 +318,32 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   hazards; `CheckpointError::RangeHazard`; and the load option
   `LoadOptions::range_hazards` (`RangeHazardPolicy::Refuse` by default,
   `Accept` as the explicit opt-in).
+- FP8 checkpoints in DeepSeek's form: DeepSeek-V3, V3.1, and R1, and the `-FP8`
+  editions of Qwen3 and Qwen3.5-27B. A matrix in `F8_E4M3` with one scale per
+  block is decoded as it is read, for every family, every transformation of a
+  mapping, custom sources, and packing to Q8 or Q4. The scales may be in another
+  shard, under either published name (`<matrix>_scale_inv`, or `<stem>.scale`
+  beside `<stem>.weight`), and in F32, BF16, F16, or `F8_E8M0`. The matrix
+  becomes BF16 unless another dtype is requested; each weight is rounded once to
+  F32 and once to that dtype, as DeepSeek's converter to BF16 does. If none of
+  the other weights that the model reads is in BF16, as in `Qwen3-30B-A3B-FP8`,
+  `DTypePolicy::Auto` makes them BF16, too. A matrix without scales, or with a
+  grid that does not fit, fails when the load is planned
+  (`CheckpointError::InvalidFp8Matrix`). A NaN code or an unusable scale fails
+  when it is read, and the error says where it is. New fields describe the
+  format: `CheckpointManifest::fp8_block_size` (`Fp8BlockSize`, from
+  `quantization_config.weight_block_size`, which may be in `text_config`),
+  `PlannedSource::fp8` (`PlannedFp8`),
+  and `LoadReport::fp8` (`Fp8Record`). The index may declare two bytes per
+  element, as DeepSeek's does, and four published indexes of Qwen3 with a wrong
+  total size are recognized by their digests. Llama-family, Gemma, and gpt-oss
+  configurations accept `quant_method: fp8`. Activations are not rounded to 8
+  bits, so logits equal those of the BF16 copy and not those of the official FP8
+  kernels. Validated on tiny goldens and on the headers of 16 published
+  checkpoints; no published FP8 weights have been run.
+- A Llama-family checkpoint with tied embeddings may store its output matrix as
+  well, as the FP8 editions of Qwen3-0.6B, 1.7B, and 4B do. It must equal the
+  embedding byte for byte.
 - Checkpoints: exact MXFP4 decoding (`MappingPlan::dequantize_mxfp4`,
   `TensorOperation::DequantizeMxfp4`), `install_packed_parameter`
   (`PackedInstall`, `packed_layout_is_exact`), `CheckpointError::InvalidTensorHeader`
@@ -407,6 +506,12 @@ code written against unreleased sources.
 - **GPT-NeoX** `hidden_states` has `L + 2` entries (embedding, every block, final
   norm): crate index `L + 1` is Transformers' index `L`. Its activation points
   are listed in emission order.
+- **Padding in hooked passes.** The Llama family, Gemma, gpt-oss, and T5's decoder
+  zero the padding only of activations that an action reads, so their captures read
+  zero there as before. The hidden states that a hooked pass over a padded batch
+  returns were zero at padding too. They now hold what the model computes there, which
+  is what a plain pass computes, unless an action reads an activation before them.
+  That activation is then zero at padding, and the states after it follow from that.
 - **Error kinds and messages.** Runtime hook failures are `Error::Intervention`.
   GPT-2 and GPT-NeoX token, position, mask, and logits-selection errors are
   `Error::Shape` (device mismatches `BackendCapability`); T5 decode-device
@@ -563,6 +668,8 @@ code written against unreleased sources.
   - Attention chunks with a single query row, in multi-head latent attention
     and in connectivity masks, and the masked delta rule over one token. A
     search for such views found these; no wrong result was observed.
+- A quantized DeepSeek-V2 no longer panics at its first cached step on a GPU, and
+  packed router and projection matrices are unpacked in the order they are stored.
 - CUDA: four calls worked on a tensor without elements. Burn 0.21 answers that
   with an error on this backend, often only when some other tensor is read
   later ([docs/upstream/20](docs/upstream/20-cubecl-cuda-empty-tensors.md)).
@@ -589,9 +696,6 @@ code written against unreleased sources.
 - A checkpoint that fails strict validation is refused with the names of the
   first missing and unexpected tensors. If a DeepSeek file has layers that its
   configuration does not count, the error names `num_nextn_predict_layers`, too.
-- Weights stored in FP8 are refused for that reason
-  (`CheckpointError::Fp8Weights`). The published folders of DeepSeek-V3 and R1
-  failed at the declared size of their index.
 - RoPE: YaRN's wide correction ranges follow Transformers' `d - 1` clamp;
   YaRN accepts equal `beta_fast` and `beta_slow`, as the Kimi K2 models state
   them, in configurations and in composed models, with the frequencies of
@@ -649,10 +753,23 @@ code written against unreleased sources.
   prefills, Qwen3.5's included, were wrong there; Flex was exact. The chunked
   kernel misread single-head factors passed as strided views on the same
   backends. Both were measured on Metal and the CubeCL CPU backend; CUDA and
-  ROCm share the reshape code but were not run with the defect.
+  ROCm share the reshape code but were not run with the defect. For the same
+  reason a mask of one token cut from a longer mask, key heads of one channel
+  repeated for more value heads, and the snapshots of a convolution history of
+  one column were misread (measured on CUDA). In training, the input of a text
+  of one token received a wrong gradient through the causal convolution, as in
+  Mamba-2 (measured on CUDA and the CubeCL CPU backend).
 - Mamba-2: padding cleared by replacement; the reference `dt` graph; the chunk
   scan for a first Nemotron-H prompt token; padded Nemotron-H queries stay
-  inside their row's keys.
+  inside their row's keys. With heads of one number, CubeCL backends misread
+  the operands of the chunk scan and the state snapshots (measured on CUDA),
+  and with chunks of one token they refused the backward pass of the scan.
+- The exact GELU (all GPT-NeoX and Pythia models, and other files that name
+  it) had the gradient of the tanh approximation on Metal, CUDA, ROCm, and the
+  CubeCL CPU backend, off by up to 8.7e-4 (measured on Metal); Flex was exact
+  ([docs/upstream/21](docs/upstream/21-cubecl-gelu-tanh-derivative.md)). In
+  F16 and BF16 it is now computed in F32 and rounded once on every backend, as
+  in PyTorch and on Flex.
 - DeepSeek: F16/BF16 decoding with an inactive row no longer panics; inactive
   rows keep F32 router logits; the balance loss scale.
 - DeepSeek-V2 accepts `null` or absent `n_group` and `topk_group` with greedy
@@ -693,6 +810,19 @@ code written against unreleased sources.
   `gelu_pytorch_tanh`) does. Burn's composed graph rounded every operation and
   both constants to the activation dtype (BF16 `GeluTanh(-2)` was `-0.046875`
   instead of `-0.0454`). F32 and F64 evaluation is unchanged.
+- LayerNorm on F16 and BF16 inputs is evaluated in F32 and rounded once on every
+  backend, as in PyTorch. Burn computes it in the dtype of the input on Metal,
+  CUDA, ROCm, and CubeCL's CPU backend, and wherever gradients are recorded. In
+  F16 the square of a channel more than 255 from the mean is infinite, and the
+  whole token became the bias of the norm
+  ([docs/upstream/26](docs/upstream/26-layer-norm-half-precision.md)). In GPT-2
+  the first token of a text is such a token, and all others attend to it: with
+  the published weights in F16 on Metal, the logits of 23 tokens were off by up to
+  `40` at a scale of `160`, and 9 of the 23 most likely next tokens were wrong.
+  Now they are off by up to `0.34` and all are right; Transformers 5.27.1 in F16
+  is off by up to `0.32`. GPT-NeoX and composed models with a LayerNorm had the
+  same defect. A `Readout` with a LayerNorm now takes states of any floating
+  dtype, as one with an RMSNorm does.
 - SiLU on F16 and BF16 inputs is evaluated in F32 and rounded once, as
   PyTorch's `silu` (Transformers' `SiLUActivation`) does: in dense and gated
   MLPs, routed and shared experts, the SiLU attention output gate, and the
@@ -834,6 +964,33 @@ code written against unreleased sources.
 - `Qwen3_5BackboneRecipe` reads `config.json` under the same rule for links as
   `load_local`. It followed a link to any file, and a named pipe in place of the
   file blocked it forever.
+- Chat templates: a crafted template could overflow the native stack, which
+  aborts the whole process; 58 bytes were enough. Values that a loop nests had
+  no limit, and nested keyword arguments, `elif` branches, parenthesized
+  assignment targets, unclosed tags, and operator chains inside brackets
+  escaped the previous limits (200 levels and 1,024 operators). Everything a
+  template nests now counts toward one limit in bytes of stack: about 40
+  brackets, 80 statements, 310 `elif` branches, or 426 chained operators.
+  Values may nest 208 levels, and the context 136. In the same code:
+  - What MiniJinja does not run as written, and what could carry a value past
+    these limits, is refused: `loop(...)` behind its loop, or in a block,
+    macro, or call block inside it; `break` and `continue` inside `with`,
+    `filter`, `autoescape`, or a block `set`; an `else` part of a `recursive`
+    loop; a macro used as a value where macros stand inside macros; `loop`
+    used as a value beside a `recursive` loop; `loop.cycle()` without an
+    argument or with nothing but a `*splat`; and `include`, `import`, `from`,
+    and `extends`, which never had anything to load. None of 146 published
+    templates has any of them. `{% do %}` now takes every expression, as in
+    Jinja2.
+  - The `format` filter stops at the text a render may still produce (one
+    filter could build 200 MB), and so do names of attributes and tests that
+    are no strings; a template with many keyword arguments compiles in linear
+    time (320 KB of them took 98 seconds); and repeating an empty list ends
+    (`[] * 9223372036854775807` did not).
+  - Templates that made MiniJinja panic, which the renderer caught but a build
+    whose panics abort cannot, render or end with an ordinary error:
+    `''[::-1]` and `[][::-1]` are empty, `range` counts down between any two
+    integers, and a mistake after 65,535 characters in a line is reported.
 - Packaging: the source archive now includes `verus/*.rs` and
   `verus/README.md`, which `tests/verus_harness.rs` reads, so `cargo test`
   passes from the extracted archive (all three Verus structure tests failed
@@ -895,10 +1052,14 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   to 45.5 GB and load time 25.6 s to 10.7 s, with the same first-token argmax.
   Values, layouts, and Flex are unchanged. This is a one-run measurement from
   the commit, not yet an acceptance record.
+- The loader gives Burn the finished buffer of a tensor instead of a copy, so
+  the tensors of a load take no more host memory than
+  `LoadPlan::required_host_staging_bytes` promises. A BF16 matrix of 96 MiB took
+  192 MiB while it was loaded, and now takes 96.
 
 ### Verification
 
-- 26 Verus harnesses (3,056 verified, 0 errors, over 134 source files) prove
+- 26 Verus harnesses (3,421 verified, 0 errors, over 145 source files) prove
   the integer planning of the cache ledger and rings, attention chunking and
   projection widths, checkpoint layout, naming, and MXFP4 decoding (including
   its thread partition), generation bookkeeping and speculative commits, MoE
@@ -935,6 +1096,10 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   compares a step only when the run's own margin exceeds twice the bound's
   largest allowance (a margin above one allowance does not force the
   reference's token), and every case must compare at least two steps.
+- Tiny goldens of three FP8 checkpoints, with the logits of Transformers for the
+  decoded weights, for the same weights rounded to BF16 and to F16, and for one
+  model packed to Q8 and to Q4. `tests/checkpoint_memory.rs` holds the host
+  memory of a load to the promise of its plan.
 - Batched-versus-stateless and batched-versus-row-by-row parity suites in every
   family, with ragged and padded rows, ring wraparound, and rollback, reorder,
   and truncation.
@@ -964,11 +1129,11 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   defect and is an expected failure in CI; this backend is validated for
   testing, not supported for inference
   ([SUPPORT.md](SUPPORT.md#cubecl-cpu-backend-validation)).
-- Fifteen fuzz targets (new: logits processing, chat templates, RoPE
-  parameters, SafeTensors headers, GGUF headers and imports, attention
-  connectivity, modular specs, dictionary files, and the MTP bank of cache
-  transactions) and property suites for generation, RoPE, and connectivity;
-  open findings are kept as ignored reproducers.
+- Seventeen fuzz targets (new: logits processing, chat templates, RoPE
+  parameters, SafeTensors headers, FP8 matrices, GGUF headers and imports, PEFT
+  adapters, attention connectivity, modular specs, dictionary files, and the MTP
+  bank of cache transactions) and property suites for generation, RoPE, and
+  connectivity; open findings are kept as ignored reproducers.
 - Ignored real-checkpoint gates for the Llama family, Gemma (including a
   long-context bundle), and gpt-oss, on Flex, Metal, and CUDA (FLAN-T5-small's
   release gate gained a CUDA variant too), and artifact-gated tokenizer and
@@ -1181,9 +1346,8 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   code is unchanged. They still expected the graph from before two October
   changes: every global chunk scoring all 32,768 keys, and a score scale
   rounded to F16.
-- The test of the chat-template guard's nesting limits runs on a 16 MiB stack.
-  In an unoptimized build it needed about 1.9 of the 2 MiB that a test thread
-  has, and the exact amount depends on the compiler.
+- The tests of the chat-template guard's nesting limit run the deepest accepted
+  template of every form, and of random mixtures, on a 1 MiB stack.
 - CI's tooling job checks out the whole history and installs the reference
   environment's NumPy, so the Nemotron-H record tests and the envelope
   derivation tests run there. The source also satisfies the Clippy and rustdoc

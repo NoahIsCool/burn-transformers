@@ -851,7 +851,7 @@ fn edited_parameter_shapes_are_reported_by_label() {
     );
     for norm in ["input_layernorm", "post_attention_layernorm"] {
         let mut model = two_layer(true);
-        let replacement = LayerNormConfig::new(7).init(&device);
+        let replacement = LayerNormConfig::new(7).init(&device).unwrap();
         if norm == "input_layernorm" {
             model.layers[1].input_layernorm = replacement;
         } else {

@@ -8,7 +8,7 @@ use burn::{
 };
 
 use super::{
-    super::test_support::{Trace, adapter, matrix},
+    super::test_support::{Trace, adapter, floats, matrix, rounded},
     *,
 };
 
@@ -50,6 +50,56 @@ fn construction_validates_metadata_and_keeps_factors_lazy() {
     for (result, expected) in cases {
         let error = result.unwrap_err().to_string();
         assert!(error.contains(expected), "{error}");
+    }
+}
+
+/// A multiplier beyond the range of the activations is an error instead of infinity.
+#[test]
+fn multipliers_must_fit_the_evaluation_dtype() {
+    for (value, dtype, fits) in [
+        (65504.0, DType::F16, true),
+        (65520.0, DType::F16, false),
+        (1e38, DType::BF16, true),
+        (3.5e38, DType::BF16, false),
+        (3.5e38, DType::F32, false),
+        (3.5e38, DType::F64, true),
+    ] {
+        assert_eq!(stays_finite(value, dtype), fits, "{value} in {dtype:?}");
+    }
+    let mut style = adapter::<B>("style", [6, 2, 5], 1e300, 1.0);
+    let error = style.validate_range(DType::F32).unwrap_err().to_string();
+    assert!(error.contains("adapter.style.scale"), "{error}");
+    assert!(style.validate_range(DType::F64).is_ok());
+    // Two finite numbers may have an infinite product.
+    style.strength = 1e300;
+    assert!(style.validate_range(DType::F64).is_err());
+    style.strength = 1e-300;
+    assert!(style.validate_range(DType::F32).is_ok());
+}
+
+/// A multiplier that half precision cannot hold is not rounded; only its product is.
+#[test]
+fn half_precision_multipliers_are_not_rounded() {
+    let above_one = 1.0 + 2f64.powi(-10);
+    for (value, dtype, exact) in [
+        (0.75, DType::BF16, true),
+        (above_one, DType::F16, true),
+        (above_one, DType::BF16, false),
+        (0.1, DType::F16, false),
+        (0.1, DType::F32, true),
+    ] {
+        assert_eq!(stays_exact(value, dtype), exact, "{value} in {dtype:?}");
+    }
+    let style = adapter::<B>("style", [6, 2, 5], 4.0 / 3.0, 1.0);
+    for dtype in [DType::F16, DType::BF16] {
+        let inner = matrix::<B>(16, 8, 0.2).cast(dtype);
+        let expected: Vec<f32> = floats(inner.clone())
+            .into_iter()
+            .map(|value| rounded(value * (4.0 / 3.0) as f32, dtype))
+            .collect();
+        // Burn's product with a number rounds the number first.
+        assert_ne!(floats(inner.clone() * (4.0 / 3.0)), expected, "{dtype:?}");
+        assert_eq!(floats(style.scaled(inner)), expected, "{dtype:?}");
     }
 }
 
@@ -98,21 +148,23 @@ fn factors_are_the_only_parameters() {
     assert_eq!(Module::<B>::num_params(&style), 2 * (6 + 5));
     assert_eq!(
         style.to_string(),
-        "LowRank {name: style, rank: 2, scale: 0.25, params: 22}"
+        "LowRank {name: style, rank: 2, scale: 0.25, strength: 1, params: 22}"
     );
 }
 
-/// A record restores factors, identities, the exact scale and the name into any adapter.
+/// A record restores factors, identities, the exact multipliers and the name into any adapter.
 #[test]
-fn records_keep_the_scale_and_the_name() {
+fn records_keep_the_multipliers_and_the_name() {
     let device = Default::default();
-    let saved = adapter::<B>("Stil \u{e4}ndern", [6, 2, 5], 1.0 / 3.0, 1.0);
+    let mut saved = adapter::<B>("Stil \u{e4}ndern", [6, 2, 5], 1.0 / 3.0, 1.0);
+    saved.strength = 0.7;
     let recorder = BinBytesRecorder::<FullPrecisionSettings>::default();
     let bytes = recorder.record(saved.clone().into_record(), ()).unwrap();
     let restored = adapter::<B>("other", [6, 2, 5], 1.0, 9.0)
         .load_record(recorder.load(bytes, &device).unwrap());
     assert_eq!(restored.name, saved.name);
     assert_eq!(restored.scale.to_bits(), saved.scale.to_bits());
+    assert_eq!(restored.strength.to_bits(), saved.strength.to_bits());
     assert_eq!(
         (restored.down.id, restored.up.id),
         (saved.down.id, saved.up.id)
@@ -126,7 +178,7 @@ fn records_keep_the_scale_and_the_name() {
     // Half precision rounds the factors but not the scale.
     let recorder = BinBytesRecorder::<HalfPrecisionSettings>::default();
     let bytes = recorder.record(saved.clone().into_record(), ()).unwrap();
-    let rounded: LowRank<B> = recorder.load(bytes, &device).unwrap();
+    let rounded: LowRankRecord<B> = recorder.load(bytes, &device).unwrap();
     assert_ne!(rounded.down.val().into_data(), saved.down.val().into_data());
     assert_eq!(rounded.scale.to_bits(), saved.scale.to_bits());
 }

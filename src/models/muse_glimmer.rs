@@ -26,6 +26,7 @@
 //! precision. Registration records packed-kernel execution evidence; it does
 //! not advertise Muse as release-supported or imply quantized-quality parity.
 
+mod adapter;
 mod checkpoint;
 mod load;
 pub mod model;

@@ -42,7 +42,7 @@ use crate::{
     position::RotaryAngles,
 };
 
-use super::graph::{DecoderBlock, DecoderGraph, LayerKeys, RotaryTables};
+use super::graph::{DecoderBlock, DecoderGraph, LayerKeys, RotaryTables, normalize_final};
 
 // The stateless pass.
 
@@ -92,7 +92,7 @@ pub(crate) fn backbone<B: Backend, G: DecoderGraph<B>>(
     if retain_hidden_states {
         hidden_states.push(hidden.clone());
     }
-    let hidden = hooks.apply(Stack::Decoder.final_norm(), graph.final_norm(hidden))?;
+    let hidden = normalize_final(graph, hidden, hooks)?;
     if retain_hidden_states {
         hidden_states.push(hidden.clone());
     }

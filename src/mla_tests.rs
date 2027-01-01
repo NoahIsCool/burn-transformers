@@ -11,7 +11,7 @@ use burn::{
 use super::*;
 use crate::intervention::{Hooks, Layer};
 use crate::position::{RopeScaling, YarnConfig};
-use crate::projection::test_support::adapter;
+use crate::projection::test_support::{adapter, pack_rows};
 
 /// Deterministic F32 CPU backend for latent-attention projections and scalar references.
 type TestBackend = Flex<f32, i32>;
@@ -190,9 +190,93 @@ fn absorbed_attention_includes_expansion_adapters() {
     let change = (actual.hidden_state - absorbed(&plain).unwrap().hidden_state).abs();
     assert!(change.max().into_scalar() > 1e-2);
 
+    // A scale beyond F32 would turn into infinity.
+    mla.kv_b_proj.adapters[1].scale = 1e39;
+    let error = absorbed(&mla).unwrap_err().to_string();
+    assert!(error.contains("adapter.tone.scale"), "{error}");
     mla.kv_b_proj.adapters[1].up = Param::from_tensor(Tensor::zeros([1, 13], &device));
     let error = absorbed(&mla).unwrap_err();
     assert!(matches!(error, Error::Shape { tensor, .. } if tensor == "adapter.tone.up"));
+}
+
+/// Batch rows expand the shared latents with their own adapters on both paths.
+#[test]
+fn latent_attention_weighs_adapters_per_row() {
+    let (mut mla, device) = deterministic_mla(Some(3));
+    let input = Tensor::<TestBackend, 2>::from_floats(
+        [
+            [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+            [0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1],
+            [0.2, -0.1, 0.4, -0.3, 0.6, -0.5, 0.8, -0.7],
+            [0.5, 0.5, -0.5, -0.5, 0.25, 0.25, -0.75, -0.75],
+        ],
+        &device,
+    )
+    .reshape([2, 2, 8]);
+    let weights = [[1.0, 0.0], [-0.5, 2.0]];
+    mla.kv_b_proj.adapters = vec![
+        adapter("style", [5, 2, 14], 0.1, 1.0),
+        adapter("tone", [5, 1, 14], -0.2, 2.0),
+    ];
+    mla.o_proj.adapters = vec![
+        adapter("style", [8, 2, 8], 0.1, 3.0),
+        adapter("tone", [8, 1, 8], 0.2, 4.0),
+    ];
+    let absorbed = |mla: &MultiLatentAttention<TestBackend>, input| {
+        let history = mla.project_self(input).unwrap();
+        let (latent, key) = (
+            history.normalized_latent.clone(),
+            history.rotated_key.clone(),
+        );
+        [
+            mla.mix_absorbed(&history, latent.clone(), key.clone(), None, false),
+            mla.mix_unabsorbed(&history, latent, key, None, false),
+        ]
+        .map(|output| output.unwrap().hidden_state)
+    };
+    let alone: Vec<_> = (0..2)
+        .map(|row| {
+            let mut single = mla.clone();
+            for projection in [&mut single.kv_b_proj, &mut single.o_proj] {
+                for (adapter, weights) in projection.adapters.iter_mut().zip(weights) {
+                    adapter.strength = weights[row];
+                }
+            }
+            absorbed(&single, input.clone().narrow(0, row, 1))
+        })
+        .collect();
+    for projection in [&mut mla.kv_b_proj, &mut mla.o_proj] {
+        for (adapter, weights) in projection.adapters.iter_mut().zip(weights) {
+            adapter.set_row_weights(&weights).unwrap();
+        }
+    }
+    for (path, output) in absorbed(&mla, input).into_iter().enumerate() {
+        for (row, expected) in alone.iter().enumerate() {
+            output
+                .clone()
+                .narrow(0, row, 1)
+                .into_data()
+                .assert_approx_eq::<f32>(
+                    &expected[path].clone().into_data(),
+                    Tolerance::absolute(1e-6),
+                );
+        }
+    }
+    // The weights must describe this batch.
+    let history = mla
+        .project_self(Tensor::ones([3, 1, 8], &device))
+        .expect("the adapted projections are not evaluated yet");
+    let error = mla
+        .mix_absorbed(
+            &history,
+            history.normalized_latent.clone(),
+            history.rotated_key.clone(),
+            None,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("adapter.style.rows"), "{error}");
 }
 
 /// YaRN tables remain compatible with DeepSeek's interleaved input channels.
@@ -1106,6 +1190,27 @@ fn folded_absorbed_decode_matches_per_head_and_expanded_paths() {
         .to_vec::<f32>()
         .unwrap();
     assert!(probabilities.iter().all(|value| *value == 0.0));
+}
+
+/// The absorbed path computes with the numbers that a packed expansion matrix stands for.
+#[test]
+fn absorbed_decode_unpacks_a_packed_expansion() {
+    let (mut mla, device) = deterministic_wide_mla(4, 5);
+    let packed = mla.kv_b_proj.weight.clone().map(pack_rows);
+    assert!(matches!(packed.val().dtype(), DType::QFloat(_)));
+    let numbers = operations::unpack(packed.val(), DType::F32).unwrap();
+    let hidden = Tensor::<TestBackend, 3>::ones([2, 6, 8], &device) * 0.3;
+    let history = mla.project_self(hidden.clone()).unwrap();
+    let query = mla.project(hidden.clone().narrow(1, 5, 1), hidden).unwrap();
+    let [actual, expected] = [packed, Param::from_tensor(numbers)].map(|weight| {
+        mla.kv_b_proj.weight = weight;
+        let (latent, key) = (&history.normalized_latent, &history.rotated_key);
+        mla.mix_absorbed(&query, latent.clone(), key.clone(), None, false)
+            .unwrap()
+            .hidden_state
+            .into_data()
+    });
+    assert_eq!(actual, expected);
 }
 
 /// Single-tensor rotation equals the former self-paired rotation exactly.

@@ -5,7 +5,7 @@ use burn::{
     tensor::{DType, Tensor},
 };
 
-use super::{Axis, Hooks, Layer, Point, Selection};
+use super::{Axis, Hooks, Layer, Point, Selection, Stack};
 use crate::Error;
 
 /// Deterministic F32 CPU backend used to inspect hook values exactly.
@@ -37,6 +37,71 @@ fn query_and_key_point_helpers_follow_declared_axes() {
         vec![1.0, 3.0, 5.0]
     );
     assert_eq!(key.into_data().to_vec::<f32>().unwrap(), vec![4.0, 5.0]);
+}
+
+/// Sizes describe the point of one model; they are not part of its address.
+#[test]
+fn stated_sizes_do_not_change_which_point_is_meant() {
+    let point = Layer::decoder(0).self_attention().head_output().info();
+    let sized = point
+        .clone()
+        .with_size(Axis::Head, 3)
+        .with_size(Axis::Channel, 8)
+        .with_size(Axis::Head, 4);
+    assert_eq!(sized, point);
+    assert_eq!(sized.size(Axis::Head), Some(4), "the later statement holds");
+    assert_eq!(sized.size(Axis::Channel), Some(8));
+    assert_eq!(sized.size(Axis::Token), None, "tokens depend on the input");
+    let foreign = point.clone().with_size(Axis::Key, 2);
+    assert_eq!(foreign.size(Axis::Key), None, "the point has no such axis");
+    assert_eq!(point.size(Axis::Head), None);
+}
+
+/// One way of asking for an activation.
+type Registration<'a> = &'a dyn Fn(&mut Hooks<'_, B>);
+
+/// An activation that contradicts its catalog fails, whoever asks for it and however.
+#[test]
+fn activations_must_have_the_size_that_the_catalog_states() {
+    let point = Layer::decoder(0).mlp_neurons();
+    let run = |width: usize, hooks: &mut Hooks<'_, B>| {
+        let listed = point.info().with_size(Axis::Channel, 3);
+        hooks.run(vec![listed], |hooks| {
+            hooks.apply(
+                point.clone(),
+                Tensor::ones([1, 2, width], &Default::default()),
+            )
+        })
+    };
+    let registrations: [Registration<'_>; 4] = [
+        &|hooks| {
+            hooks.capture(&point);
+        },
+        &|hooks| {
+            hooks.capture_dynamic(point.info());
+        },
+        &|hooks| hooks.edit(point.channels(..2), |neurons| neurons),
+        &|hooks| hooks.observe(point.token(1), drop),
+    ];
+    for register in registrations {
+        let mut hooks = Hooks::new();
+        register(&mut hooks);
+        assert_eq!(run(3, &mut hooks).unwrap().dims(), [1, 2, 3]);
+        let error = run(4, &mut hooks).unwrap_err();
+        assert!(matches!(error, Error::Intervention { .. }), "{error:?}");
+        let message = error.to_string();
+        for part in [
+            "decoder.layers.0.mlp.neurons",
+            "states 3",
+            "Channel",
+            "has 4",
+        ] {
+            assert!(message.contains(part), "{part:?} is missing: {message}");
+        }
+        assert!(run(3, &mut hooks).is_ok(), "the failure is over");
+    }
+    let mut unused = Hooks::new();
+    assert!(run(4, &mut unused).is_ok(), "nobody looks at the point");
 }
 
 /// A rank-zero point fails registration preflight before the model callback executes.
@@ -587,6 +652,20 @@ fn dynamic_captures_cover_every_rank_and_restore_typed_tensors() {
     assert!(other.get_dynamic(&handles[0]).is_err());
 }
 
+/// Added layers are numbered from zero, as blocks are, and still none passes for a block.
+#[test]
+fn an_added_layer_is_no_block_of_the_model() {
+    for (stack, other) in [
+        (Stack::Encoder, Stack::Decoder),
+        (Stack::Decoder, Stack::Encoder),
+    ] {
+        assert!(stack.layer(1).is_built_in(stack, 2));
+        assert!(!stack.layer(2).is_built_in(stack, 2));
+        assert!(!other.layer(1).is_built_in(stack, 2));
+        assert!(!stack.added(1).is_built_in(stack, 2));
+    }
+}
+
 /// The sink point is the mass missing from each pattern row, emitted only on request, and read-only.
 #[test]
 fn sink_probability_is_the_mass_missing_from_each_pattern_row() {
@@ -806,9 +885,10 @@ fn batch_and_axis_helpers_select_by_semantic_axis() {
 
 /// MoE constructors on [`Layer`] name `<stack>.layers.<i>.mlp.<suffix>` with the families' axes.
 ///
-/// Router scores and weights end in the expert and expert-slot axes; routed
-/// and shared expert outputs are ordinary hidden states. The router points
-/// equal the Qwen3-MoE constructors that gpt-oss also emits.
+/// Router scores end in the expert axis, IDs and weights in the slots of a
+/// token, and neurons and outputs of the experts have one vector per slot;
+/// routed and shared expert outputs are ordinary hidden states. The router
+/// points equal the Qwen3-MoE constructors that gpt-oss also emits.
 #[test]
 fn moe_layer_points_have_documented_names_and_axes() {
     use super::{PointInfo, SourceAxes};
@@ -818,6 +898,7 @@ fn moe_layer_points_have_documented_names_and_axes() {
         name: name.into(),
         axes: vec![Axis::Batch, Axis::Token, last],
         source: SourceAxes::None,
+        sizes: Vec::new(),
     };
     assert_eq!(Axis::EXPERT, Axis::Other("expert"));
     assert_eq!(Axis::EXPERT_SLOT, Axis::Other("expert_slot"));
@@ -829,6 +910,21 @@ fn moe_layer_points_have_documented_names_and_axes() {
         layer.router_weights().info(),
         info("decoder.layers.3.mlp.router_weights", Axis::EXPERT_SLOT)
     );
+    assert_eq!(
+        layer.expert_ids().info(),
+        info("decoder.layers.3.mlp.expert_ids", Axis::EXPERT_SLOT)
+    );
+    for (point, name) in [
+        (layer.expert_neurons(), "expert_neurons"),
+        (layer.expert_outputs(), "expert_outputs"),
+    ] {
+        let axes = [Axis::Batch, Axis::Token, Axis::EXPERT_SLOT, Axis::Channel];
+        let name = format!("decoder.layers.3.mlp.{name}");
+        assert_eq!(point.info(), Point::<4>::custom(name, axes).info());
+        assert!(!point.info().is_read_only());
+    }
+    // The router alone decides which experts run.
+    assert!(layer.expert_ids().info().is_read_only());
     assert_eq!(
         layer.routed_output().info(),
         info("decoder.layers.3.mlp.routed_output", Axis::Channel)
@@ -857,12 +953,12 @@ fn moe_layer_points_have_documented_names_and_axes() {
 /// full, and the router logits also through an [`Axis::EXPERT`] slice of one
 /// expert. Returns how many constructors the catalog listed, after checking
 /// the captured `[batch, token, last]` extents against `last_extents` (router
-/// logits, router weights, routed output, shared output).
+/// logits, expert IDs, router weights, routed output, shared output).
 fn capture_moe_points<M>(
     model: &M,
     input: crate::CausalLmInput<B>,
     layer: Layer,
-    last_extents: [usize; 4],
+    last_extents: [usize; 5],
 ) -> usize
 where
     M: crate::architecture::HookedModel<
@@ -876,6 +972,7 @@ where
     let mut hooks = Hooks::<B>::new();
     let points = [
         layer.router_logits(),
+        layer.expert_ids(),
         layer.router_weights(),
         layer.routed_output(),
         layer.shared_output(),
@@ -899,9 +996,9 @@ where
 
 /// Qwen3-MoE, gpt-oss, and DeepSeek emit their MoE points under the shared [`Layer`] constructors.
 ///
-/// Qwen3-MoE and gpt-oss emit router logits and weights in every sparse
-/// layer; DeepSeek emits router logits, the routed sum, and the shared expert
-/// in its sparse layer 1 and none of them in its dense layer 0.
+/// Qwen3-MoE and gpt-oss emit router logits, expert IDs, and weights in every
+/// sparse layer; DeepSeek adds the routed sum and the shared expert in its
+/// sparse layer 1 and emits none of them in its dense layer 0.
 #[test]
 fn moe_layer_points_capture_from_every_sparse_family() {
     use crate::models::{
@@ -939,8 +1036,8 @@ fn moe_layer_points_capture_from_every_sparse_family() {
     )
     .unwrap();
     assert_eq!(
-        capture_moe_points(&qwen, input(), Layer::decoder(0), [3, 2, 4, 4]),
-        2
+        capture_moe_points(&qwen, input(), Layer::decoder(0), [3, 2, 2, 4, 4]),
+        3
     );
 
     let gpt_oss = GptOssForCausalLm::<B>::init(
@@ -964,15 +1061,15 @@ fn moe_layer_points_capture_from_every_sparse_family() {
     .unwrap();
     for layer in [Layer::decoder(0), Layer::decoder(1)] {
         assert_eq!(
-            capture_moe_points(&gpt_oss, input(), layer, [4, 2, 8, 8]),
-            2
+            capture_moe_points(&gpt_oss, input(), layer, [4, 2, 2, 8, 8]),
+            3
         );
     }
 
     let deepseek = DeepseekV2ForCausalLm::<B>::init(deepseek(), &device).unwrap();
     assert_eq!(
-        capture_moe_points(&deepseek, input(), Layer::decoder(1), [4, 2, 8, 8]),
-        3
+        capture_moe_points(&deepseek, input(), Layer::decoder(1), [4, 2, 2, 8, 8]),
+        5
     );
     let catalog = crate::architecture::HookedModel::activation_points(&deepseek).unwrap();
     let dense = Layer::decoder(0);

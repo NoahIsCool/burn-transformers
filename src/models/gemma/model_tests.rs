@@ -409,37 +409,50 @@ fn saturated_attention_scores_are_soft_capped_exactly() {
     assert_close(fused_logits, eager_logits, TOLERANCE, "fused vs eager");
 }
 
-/// The catalog lists every point in emission order, whatever attention graph is configured.
+/// The catalog lists every block with the divisors of its four norms, in emission order.
 #[test]
 fn activation_points_follow_emission_order() {
     let model = tiny_model(GemmaVariant::Gemma3Text, 5);
     let points = model.activation_points();
-    assert_eq!(points.len(), 2 + 4 * 14);
-    assert_eq!(points.first(), Some(&Stack::Decoder.embedding().info()));
-    assert_eq!(points.last(), Some(&Stack::Decoder.final_norm().info()));
     let layer = Layer::decoder(1);
     let attention = layer.self_attention();
     let expected = [
         layer.residual_pre().info(),
+        layer.attention_norm_scale().info(),
         layer.attention_input().info(),
+        attention.query_input().info(),
+        attention.key_input().info(),
+        attention.value_input().info(),
         attention.query().info(),
         attention.key().info(),
         attention.value().info(),
         attention.scores().info(),
         attention.pattern().info(),
         attention.head_context().info(),
+        attention.head_output().info(),
+        layer.attention_post_norm_scale().info(),
         layer.attention_output().info(),
+        layer.residual_mid().info(),
+        layer.mlp_norm_scale().info(),
         layer.mlp_input().info(),
         layer.mlp_pre_activation().info(),
         layer.mlp_activation().info(),
+        layer.mlp_content().info(),
+        layer.mlp_neurons().info(),
+        layer.mlp_post_norm_scale().info(),
         layer.mlp_output().info(),
         layer.residual_post().info(),
     ];
     assert_eq!(model.model.layers[1].activation_points(1), expected);
-    let start = points
-        .iter()
-        .position(|point| *point == expected[0])
-        .unwrap();
+    let blocks = model.model.layers.len() * expected.len();
+    assert_eq!(points.len(), 1 + blocks + 2);
+    assert_eq!(points.first(), Some(&Stack::Decoder.embedding().info()));
+    let scale = Stack::Decoder.final_norm_scale().info();
+    assert_eq!(
+        points[1 + blocks..],
+        [scale, Stack::Decoder.final_norm().info()]
+    );
+    let start = 1 + expected.len();
     assert_eq!(points[start..start + expected.len()], expected);
     let eager = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
     assert_eq!(eager.activation_points(), points);

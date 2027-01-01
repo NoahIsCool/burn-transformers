@@ -129,7 +129,10 @@ impl<B: Backend> HiddenTransform<B> for RotaryAttention<B> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
         let plan = SelfAttentionPlan::resolve(&self.attention, &hidden, context, layer)?;
-        let mut projection = self.attention.project_self(hidden)?;
+        let points = layer.self_attention();
+        let mut projection = self
+            .attention
+            .project_self_with_hooks(hidden, points, hooks)?;
         let angles = rotary_angles(
             self.rope,
             context.positions.clone(),

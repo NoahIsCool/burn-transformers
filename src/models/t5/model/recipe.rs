@@ -446,14 +446,15 @@ impl<B: Backend> T5Encoder<B> {
                 "continuation cursor exceeds encoder depth",
             ));
         }
-        let addresses: Vec<_> = state
-            .context
-            .layer_attention
-            .iter()
-            .map(|(layer, _)| (layer.stack() == Stack::Encoder).then_some(layer.index()))
-            .collect();
+        let blocks = self.encoder.block.len();
+        let block = |layer: &Layer| {
+            let built_in = layer.is_built_in(Stack::Encoder, blocks);
+            built_in.then_some(layer.index())
+        };
+        let policies = state.context.layer_attention.iter();
+        let addresses: Vec<_> = policies.map(|(layer, _)| block(layer)).collect();
         // Verified: `None` exactly when some override misses this encoder.
-        if overridden_layers(&addresses, self.encoder.block.len()).is_none() {
+        if overridden_layers(&addresses, blocks).is_none() {
             return Err(Error::configuration(
                 "t5.encoder.attention",
                 "per-layer attention policy names a layer outside this encoder",

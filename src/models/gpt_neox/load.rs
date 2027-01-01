@@ -19,7 +19,6 @@ use std::path::Path;
 
 use burn::{
     module::Param,
-    nn::LayerNorm,
     tensor::{Tensor, TensorData, backend::Backend},
 };
 use thiserror::Error;
@@ -28,9 +27,9 @@ use crate::checkpoint::{
     CheckpointError, CheckpointManifest, DTypeConversion, ExecutionFailure, ExecutionOutcome,
     ExpectedTensor, KeyMatcher, LoadOptions, LoadPlan, LoadReport, MappingPlan, PackedLayoutPolicy,
     ParameterInstallError, TensorSink, TransformRecord, build_load_plan, execute_local_load_plan,
-    install_packed_parameter,
+    install_packed_parameter, tensor_data,
 };
-use crate::projection::Projection;
+use crate::{normalization::LayerNorm, projection::Projection};
 
 use super::{GptNeoXConfig, GptNeoXForCausalLm, GptNeoXLayer};
 
@@ -556,7 +555,7 @@ fn install_packed<B: Backend>(
         } else {
             vec![component_rows, hidden]
         };
-        let component_data = TensorData::from_bytes_vec(bytes, shape, data.dtype);
+        let component_data = tensor_data(bytes, shape, data.dtype);
         if bias {
             install_bias(&targets[component], projection, component_data)?;
         } else {
@@ -635,7 +634,7 @@ fn unknown(target: &str) -> GptNeoXLoadError {
 // Logical parameter reporting for packed staging targets.
 
 /// Expands a packed QKV weight or bias target into ordered Q, K, and V parameter names.
-fn component_targets(target: &str) -> Option<[String; 3]> {
+pub(super) fn component_targets(target: &str) -> Option<[String; 3]> {
     for suffix in ["weight", "bias"] {
         if let Some(prefix) = target.strip_suffix(&format!(".query_key_value.{suffix}")) {
             return Some(

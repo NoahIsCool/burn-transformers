@@ -12,9 +12,12 @@
 //!    `pattern` `[batch, head, query, key]`, and `head_context`, then
 //!    `attention.output`, `mlp.input`; sparse blocks emit
 //!    `mlp.router_logits` `[batch, token, expert]` (F32, edits change which
-//!    experts run), `mlp.routed_output`, and `mlp.shared_output`, dense blocks
-//!    `mlp.pre_activation` and `mlp.activation` (the SwiGLU gate branch);
-//!    finally `mlp.output` and `residual.post`;
+//!    experts run), per selected expert `mlp.expert_ids`,
+//!    `mlp.router_weights`, `mlp.expert_neurons` and `mlp.expert_outputs`
+//!    (F32, see [`Layer::expert_outputs`]), then `mlp.routed_output` and
+//!    `mlp.shared_output`, dense blocks `mlp.pre_activation` and
+//!    `mlp.activation` (the SwiGLU gate branch); finally `mlp.output` and
+//!    `residual.post`;
 //! 3. `decoder.final_norm`.
 //!
 //! Requesting any MLA point makes that layer evaluate the reference graph on
@@ -272,6 +275,7 @@ impl<B: Backend> DeepseekV2Model<B> {
             &device,
         )?;
         let inputs = AttentionInputs {
+            token_mask: context.token_mask.as_ref(),
             angles: &angles,
             visibility: &visibility,
             policy: self.execution_policy,

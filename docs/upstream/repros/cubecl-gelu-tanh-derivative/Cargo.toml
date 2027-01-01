@@ -1,0 +1,18 @@
+[package]
+name = "cubecl-gelu-tanh-derivative"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+# Also differentiate on Metal (macOS).
+metal = ["burn/metal"]
+# Also differentiate on CUDA.
+cuda = ["burn/cuda"]
+
+[dependencies]
+# Flex is the control: it has a derivative of its own.
+burn = { version = "=0.21.0", features = ["autodiff", "flex"] }
+
+# Standalone: never join an enclosing workspace.
+[workspace]

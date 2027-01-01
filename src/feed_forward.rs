@@ -15,11 +15,12 @@
 //! `gelu(approximate="tanh")` kernels are; F32 and F64 run Burn's operation
 //! graphs unchanged (see [`apply_activation`]).
 //!
-//! `forward_with_hooks` emits the two canonical MLP intervention points in one
-//! order shared by every family: `mlp_pre_activation` (the dense projection, or
-//! the gate branch of a gated MLP) and then `mlp_activation` (after the
-//! nonlinearity, before gating and the output projection). Input, output, and
-//! residual points remain family wiring.
+//! `forward_with_hooks` emits the points inside an MLP in one order shared by every
+//! family: `mlp_pre_activation` (the dense projection, or the gate branch of a gated
+//! MLP), `mlp_activation` (after the nonlinearity), in gated MLPs `mlp_content` (the
+//! factor that the gate multiplies), and `mlp_neurons`, which is what the output
+//! projection reads. `activation_points` lists them with their widths. Input, output,
+//! and residual points remain family wiring.
 //!
 //! [`ClampedSwiGlu`] is the clamped gated unit of gpt-oss and DeepSeek V4
 //! experts: `(clamp(u, -L, L) + c) * g * sigmoid(alpha * g)` with
@@ -27,7 +28,10 @@
 //! precision; the `alpha`-scaled sigmoid and the `+c` offset are learned
 //! conventions of those checkpoints.
 
+mod weights;
 mod widths;
+
+pub use weights::{MlpRef, MlpWeights};
 
 use burn::{
     module::Module,
@@ -35,7 +39,7 @@ use burn::{
     tensor::{DType, Tensor, activation, backend::Backend},
 };
 
-use crate::intervention::{Hooks, Layer, PointInfo};
+use crate::intervention::{Hooks, Layer, Point, PointInfo};
 use crate::{Error, Result, architecture::Activation, operations, projection::Projection};
 
 /// Configuration for an ordinary two-projection transformer feed-forward block.
@@ -118,11 +122,25 @@ impl<B: Backend> DenseFeedForward<B> {
         operations::linear(apply_activation(hidden, self.activation), &self.down_proj)
     }
 
-    /// Evaluates the block while emitting the canonical MLP points of `layer`.
+    /// Lists the points of [`Self::forward_with_hooks`] with their width, in emission order.
+    #[must_use]
+    pub fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        sized_points(
+            &[
+                layer.mlp_pre_activation(),
+                layer.mlp_activation(),
+                layer.mlp_neurons(),
+            ],
+            &self.up_proj,
+        )
+    }
+
+    /// Evaluates the block while emitting the points of `layer` inside the MLP.
     ///
-    /// `mlp_pre_activation` is `up(input)` and `mlp_activation` is its
-    /// nonlinearity, both `[batch, token, intermediate]`. Call inside the
-    /// caller's [`Hooks::run`] scope; with empty hooks this equals [`Self::forward`].
+    /// `mlp_pre_activation` is `up(input)`; `mlp_activation` and `mlp_neurons` are both
+    /// its nonlinearity, because nothing lies between it and the output projection. All
+    /// are `[batch, token, intermediate]`. Call inside the caller's [`Hooks::run`]
+    /// scope; with empty hooks this equals [`Self::forward`].
     pub fn forward_with_hooks(
         &self,
         input: Tensor<B, 3>,
@@ -137,7 +155,8 @@ impl<B: Backend> DenseFeedForward<B> {
             layer.mlp_activation(),
             apply_activation(pre_activation, self.activation),
         )?;
-        operations::linear(activated, &self.down_proj)
+        let neurons = hooks.apply(layer.mlp_neurons(), activated)?;
+        operations::linear(neurons, &self.down_proj)
     }
 }
 
@@ -224,12 +243,27 @@ impl<B: Backend> GatedFeedForward<B> {
         operations::linear(gate * content, &self.down_proj)
     }
 
-    /// Evaluates the block while emitting the canonical MLP points of `layer`.
+    /// Lists the points of [`Self::forward_with_hooks`] with their width, in emission order.
+    #[must_use]
+    pub fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        sized_points(
+            &[
+                layer.mlp_pre_activation(),
+                layer.mlp_activation(),
+                layer.mlp_content(),
+                layer.mlp_neurons(),
+            ],
+            &self.up_proj,
+        )
+    }
+
+    /// Evaluates the block while emitting the points of `layer` inside the MLP.
     ///
-    /// `mlp_pre_activation` is the gate branch `gate(input)` and
-    /// `mlp_activation` its nonlinearity before multiplication by `up(input)`,
-    /// both `[batch, token, intermediate]`. Call inside the caller's
-    /// [`Hooks::run`] scope; with empty hooks this equals [`Self::forward`].
+    /// `mlp_pre_activation` is the gate branch `gate(input)`, `mlp_activation` its
+    /// nonlinearity, `mlp_content` the branch `up(input)`, and `mlp_neurons` the product
+    /// of the last two, which the output projection reads. All are
+    /// `[batch, token, intermediate]`. Call inside the caller's [`Hooks::run`] scope;
+    /// with empty hooks this equals [`Self::forward`].
     pub fn forward_with_hooks(
         &self,
         input: Tensor<B, 3>,
@@ -244,8 +278,12 @@ impl<B: Backend> GatedFeedForward<B> {
             layer.mlp_activation(),
             apply_activation(pre_activation, self.activation),
         )?;
-        let content = operations::linear(input, &self.up_proj)?;
-        operations::linear(gate * content, &self.down_proj)
+        let content = hooks.apply(
+            layer.mlp_content(),
+            operations::linear(input, &self.up_proj)?,
+        )?;
+        let neurons = hooks.apply(layer.mlp_neurons(), gate * content)?;
+        operations::linear(neurons, &self.down_proj)
     }
 
     /// Evaluates `down(glu(gate(x), up(x)))` with a clamped gated unit.
@@ -265,13 +303,15 @@ impl<B: Backend> GatedFeedForward<B> {
     }
 }
 
-/// Lists the points emitted by `forward_with_hooks`, in emission order.
-#[must_use]
-pub fn mlp_hook_points(layer: Layer) -> Vec<PointInfo> {
-    vec![
-        layer.mlp_pre_activation().info(),
-        layer.mlp_activation().info(),
-    ]
+/// Describes points that are as wide as the output of `projection`.
+///
+/// Reads the shape only, so parameters that were not initialized yet stay lazy.
+fn sized_points<B: Backend>(points: &[Point<3>], projection: &Projection<B>) -> Vec<PointInfo> {
+    let [_, width] = projection.weight.shape().dims();
+    points
+        .iter()
+        .map(|point| point.with_channels(width))
+        .collect()
 }
 
 /// Clamped gated linear unit of gpt-oss and DeepSeek V4 experts.
@@ -390,8 +430,9 @@ impl ClampedSwiGlu {
 /// that underflows to zero below about `x = -17.3` erases SiLU values near
 /// `-5e-7`.
 ///
-/// `Relu`, `ReluSquared` and the exact `Gelu` use Burn's operations as they
-/// are.
+/// The exact `Gelu` is evaluated the same way, and its gradient is exact on
+/// every backend (see the private helper `exact_gelu`). `Relu` and
+/// `ReluSquared` use Burn's operations as they are.
 pub fn apply_activation<B: Backend, const D: usize>(
     input: Tensor<B, D>,
     activation_kind: Activation,
@@ -399,10 +440,34 @@ pub fn apply_activation<B: Backend, const D: usize>(
     match activation_kind {
         Activation::Relu => activation::relu(input),
         Activation::Silu => silu(input),
-        Activation::Gelu => activation::gelu(input),
+        Activation::Gelu => evaluate_in_f32(input, exact_gelu),
         Activation::GeluTanh => evaluate_in_f32(input, activation::gelu_approximate),
         Activation::ReluSquared => activation::relu(input).square(),
     }
+}
+
+/// Exact GELU `x Φ(x) = x (1 + erf(x / √2)) / 2`, with an exact gradient on every backend.
+///
+/// `Φ` is the distribution function of the standard normal distribution, so the
+/// derivative is `Φ(x) + x exp(-x² / 2) / √(2π)`. Burn 0.21 computes this derivative on
+/// Flex. On the CubeCL backends (Metal, CUDA, ROCm, CPU) it pairs the exact value with
+/// the derivative of the *tanh approximation*, which is off by up to 8.7e-4 near
+/// `|x| = 2` (`docs/upstream/21-cubecl-gelu-tanh-derivative.md`; fixed in Burn 0.23).
+///
+/// Where gradients are recorded, the formula is therefore written out with `erf`,
+/// whose derivative `2 exp(-u²) / √π` Burn computes exactly. These are the operations
+/// that Burn's own GELU consists of on those backends, so the values stay the same.
+/// Without gradients Burn's GELU runs as it is.
+fn exact_gelu<B: Backend, const D: usize>(input: Tensor<B, D>) -> Tensor<B, D> {
+    if !B::ad_enabled(&input.device()) {
+        return activation::gelu(input);
+    }
+    let doubled_distribution = input
+        .clone()
+        .div_scalar(core::f64::consts::SQRT_2)
+        .erf()
+        .add_scalar(1.0);
+    (input * doubled_distribution).div_scalar(2.0)
 }
 
 /// SiLU `x * sigmoid(x) = x / (1 + exp(-x))`, rounded once in F16 and BF16.

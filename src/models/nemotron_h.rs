@@ -9,6 +9,7 @@
 use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
+mod adapter;
 mod checkpoint;
 mod load;
 pub mod model;

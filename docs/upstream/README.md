@@ -31,8 +31,10 @@ File, in this order (all still reproduce on 0.22.0):
    `slice_assign` and `scatter` parts are fixed in 0.22.0).
 8. [19](19-cubecl-reshape-unit-axis.md) `reshape` panics when a strided view without elements
    gains dimensions (the wrong values of the same function are fixed in 0.22.0).
-9. [06](06-gemm-layout-dependent-accumulation.md) gemm layout-independent accumulation, a
-   feature request to the separate `gemm` repository.
+9. [26](26-layer-norm-half-precision.md) the operation `tensor::module::layer_norm` in F16 (the
+   module `nn::LayerNorm` is fixed in 0.22.0).
+10. [06](06-gemm-layout-dependent-accumulation.md) gemm layout-independent accumulation, a
+    feature request to the separate `gemm` repository.
 
 Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-binary-fast-paths.md),
 [05](05-cubecl-flash-attention-causal-alignment.md) (source reading: cubek#406),
@@ -43,6 +45,9 @@ Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-bin
 [17](17-cubecl-cpu-x86-sigfpe.md) (the defect of 15),
 [18](18-cubecl-bf16-tensor-cores-before-ampere.md) (source reading: cubecl-cpp 0.11.0),
 [20](20-cubecl-cuda-empty-tensors.md) (source reading: cubecl#1349 and cubecl#1660).
+
+Do not file (still in 0.22.1, fixed on `main` and in 0.23.0-pre.4; source reading):
+[21](21-cubecl-gelu-tanh-derivative.md) (burn#6114).
 
 ## Index
 
@@ -68,6 +73,8 @@ Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-bin
 | 18 | [BF16 tensor cores offered before compute capability 8.0](18-cubecl-bf16-tensor-cores-before-ampere.md) | cubecl-cpp (CUDA) | **Launch failure** | 0.21.0, Tesla V100: every BF16 matrix product fails to compile; no patch (fixed upstream) | **Fixed in 0.22.0** (cubecl-cpp 0.11.0; source reading) | `MatmulPrecision::cuda_half_products` in `tests/support/backend_numerics.rs` |
 | 19 | [Adding a dimension to a strided view reads wrong elements](19-cubecl-reshape-unit-axis.md) | burn-std (all CubeCL backends) | **Correctness**, **Crash** | 0.21.0, Metal: 5 of 8 reshapes wrong → 0; RTX 3090: 6 of 8 wrong → 0; every reshape of small views on the host: 978 wrong and 2,145 panics of 265,756 → 0. 0.22.0: the 2,145 panics → 0 | Wrong values **fixed in 0.22.0** (burn#5071; source comparison); panic for views without elements **open** | the detour of `layout::reshape` in `src/layout.rs` for tensors that end in an extent of one |
 | 20 | [CUDA fails on tensors without elements](20-cubecl-cuda-empty-tensors.md) | cubecl-cuda (cubecl-hip has the same check) | **Launch failure**, **Crash** | 0.21.0, RTX 3090: 8 of 13 cases fail, and one more aborts a debug build; no patch (fixed upstream) | **Fixed in 0.22.0** (cubecl#1349 and cubecl#1660, cubecl 0.11.0; source reading) | `operations::zeros`; the empty selection in `models/nemotron_h/model/speculative.rs`; the allocations in `tests/burn_contracts.rs` |
+| 21 | [The exact GELU has the gradient of the tanh approximation](21-cubecl-gelu-tanh-derivative.md) | burn-backend (all CubeCL backends) | **Correctness** | 0.21.0, Metal: gradients off by up to 8.7e-4; no patch (fixed upstream) | In 0.22.1 still present, **fixed in 0.23.0-pre.4** (burn#6114; source reading) | `exact_gelu` in `src/feed_forward.rs` |
+| 26 | [Layer normalization in F16 loses a token with an outlier](26-layer-norm-half-precision.md) | burn-backend (all CubeCL backends, and autodiff on every backend) | **Correctness** | 0.21.0, Metal and Flex with autodiff: a token with a channel 300 from its mean becomes zero; no patch | The module `nn::LayerNorm` is **fixed in 0.22.0** (burn#5211); the operation is **open** (measured on `main` at `696b17b5`) | The cast in `normalization::LayerNorm::forward` |
 
 Figures are single runs on a shared Apple M3 Max unless a range is given; small timings
 vary by about 20% between runs, and every before/after contrast held in every run.
@@ -110,6 +117,9 @@ reports:
   `split_strides`.
 - cubecl#1349 and cubecl#1660 (20, both merged before cubecl 0.11.0), found on 2026-12-25 with
   `gh search prs`, `empty`, and by comparing the sources of the commits in between.
+- burn#6114 (21, merged after Burn 0.22.1), found on 2026-12-25 with `gh search prs`, `gelu`.
+- burn#5211 (26, merged before Burn 0.22.0), found on 2026-12-25 in the history of
+  `burn-nn/src/modules/norm/layer.rs`.
 - For reports 15 and 16, searched on 2026-10-17 (`gh search prs`, `perpendicular` in
   `tracel-ai/cubecl`, `infinity` in `tracel-ai/cubek`): cubecl#1670 / #1671 (15) and
   cubek#457 with burn#4814 (16), both merged before Burn 0.22.0.

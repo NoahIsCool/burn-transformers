@@ -17,9 +17,10 @@ measurement history is several times that. The ``include`` list in
   ``results/`` runs. Their programs, protocols, fixtures and tests are
   published.
 * Repository-only as well: the tiny models with random weights, which hardly
-  compress. These are the GGUF files below ``tests/fixtures/gguf_models/`` and
-  the weights and reference outputs below ``tests/fixtures/tiny_goldens/``,
-  together with the integration tests that load them (``MODEL_TESTS``). The
+  compress. These are the GGUF files below ``tests/fixtures/gguf_models/``, the
+  models with adapters below ``tests/fixtures/lora_goldens/``, and the weights
+  and reference outputs below ``tests/fixtures/tiny_goldens/``, together with
+  the integration tests that load them (``MODEL_TESTS``). The
   configurations of the tiny goldens are published, because the unit tests in
   ``src/`` read them, and so are the smaller tokenizer fixtures.
 
@@ -50,18 +51,23 @@ EXAMPLE_RUN_DIRECTORIES = frozenset({"evidence", "results"})
 # Models that llama.cpp's converter wrote.
 GGUF_MODELS = ("tests", "fixtures", "gguf_models")
 
-# One folder per tiny golden, and the files in it that only MODEL_TESTS read.
+# Models with adapters that PEFT wrote.
+LORA_GOLDENS = ("tests", "fixtures", "lora_goldens")
+
+# One folder per tiny golden, and patterns for the files in it that only MODEL_TESTS read.
 TINY_GOLDENS = ("tests", "fixtures", "tiny_goldens")
-TINY_GOLDEN_MODEL_FILES = frozenset({"golden.json", "model.safetensors"})
+TINY_GOLDEN_MODEL_FILES = frozenset({"*.safetensors", "golden.json", "model.safetensors.index.json"})
 
 # The integration tests that load one of these models, and their shared code.
 MODEL_TESTS = frozenset({
     "tests/gguf_models.rs",
+    "tests/lora_goldens.rs",
     "tests/sparse_dictionary_backends.rs",
     "tests/sparse_dictionary_goldens.rs",
     "tests/sparse_dictionary_models.rs",
     "tests/support/tiny_goldens.rs",
     "tests/tiny_goldens_deepseek.rs",
+    "tests/tiny_goldens_fp8.rs",
     "tests/tiny_goldens_gemma.rs",
     "tests/tiny_goldens_gpt_oss.rs",
     "tests/tiny_goldens_llama.rs",
@@ -112,7 +118,7 @@ def is_model_test(path: PurePath) -> bool:
     """
 
     parts = path.parts
-    return (parts[:3] == GGUF_MODELS
+    return (parts[:3] in (GGUF_MODELS, LORA_GOLDENS)
             or (parts[:3] == TINY_GOLDENS and path.name != "config.json")
             or path.as_posix() in MODEL_TESTS)
 

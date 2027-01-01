@@ -28,7 +28,8 @@
 //! parameters. Packed quantized projections retain their inference representation,
 //! but Burn 0.21 cannot differentiate those operations, including a frozen packed
 //! suffix. The autodiff path rejects packed values contextually; callers needing
-//! input gradients must explicitly dequantize before constructing the float graph.
+//! gradients unpack the module first
+//! ([`training::unpack_weights`](crate::training::unpack_weights)).
 //!
 //! # Multi-row products with sub-byte packed weights
 //!
@@ -108,7 +109,15 @@
 //! latch. The crate-internal `depthwise_conv1d` evaluates that single column
 //! on inference Flex in F32 as one elementwise product and one sequential
 //! middle-axis sum, which reproduces the Flex kernel's accumulation order bit
-//! for bit; every other case is Burn's `conv1d`.
+//! for bit; every other case is Burn's `conv1d`. On autodiff backends it also
+//! keeps the gradient of that column from being misread on CubeCL.
+//!
+//! # Adding a dimension
+//!
+//! [`insert_axis`] is Burn's `unsqueeze_dim` for every tensor and backend. With
+//! Burn 0.21, `unsqueeze_dim` and `reshape` can read the wrong elements on a GPU
+//! when they add a dimension to a tensor whose last dimension is one, as the mask
+//! of a single new token has.
 
 use core::ops::Range;
 
@@ -116,14 +125,52 @@ use burn::{
     module::Param,
     nn::{LinearConfig, LinearLayout},
     tensor::{
-        DType, Tensor, TensorCreationOptions, backend::Backend, module::conv1d, ops::ConvOptions,
+        BasicOps, DType, FloatDType, Tensor, TensorCreationOptions, TensorPrimitive,
+        backend::Backend, module::conv1d, ops::ConvOptions, quantization::QuantStore,
     },
 };
 
 use crate::{
-    Error, Result,
+    Error, Result, layout,
     projection::{Projection, ProjectionRef},
 };
+
+/// Adds a dimension of extent one at position `axis` of any tensor.
+///
+/// The result has the `E = D + 1` dimensions of `tensor` and the new one, and the
+/// same elements. Prefer this function to Burn's `unsqueeze_dim` in code that may run
+/// on a GPU: Burn 0.21's CubeCL backends (Metal, CUDA, ROCm) read the wrong elements,
+/// without an error, when a view or a tensor with padded rows whose last dimension is
+/// one gains a dimension behind the first. In cached generation that is an everyday case,
+/// because the `[batch, token]` mask of one new token per row has that shape
+/// (`docs/upstream/19-cubecl-reshape-unit-axis.md` in the repository).
+///
+/// ```
+/// use burn::{backend::Flex, tensor::{Bool, Tensor}};
+/// use transformers::operations::insert_axis;
+///
+/// // One new token in each of three rows; the last row has ended.
+/// let valid = Tensor::<Flex, 2, Bool>::from_bool([[true], [true], [false]].into(), &Default::default());
+/// let hidden = Tensor::<Flex, 3>::ones([3, 1, 4], &Default::default());
+/// let padding: Tensor<Flex, 3, Bool> = insert_axis(valid.bool_not(), 2);
+/// let hidden = hidden.mask_fill(padding.expand([3, 1, 4]), 0.0);
+/// assert_eq!(hidden.sum().into_scalar(), 8.0);
+/// ```
+///
+/// # Panics
+///
+/// Panics unless `E` is `D + 1` and `axis` is at most `D`.
+#[must_use]
+pub fn insert_axis<B: Backend, const D: usize, const E: usize, K: BasicOps<B>>(
+    tensor: Tensor<B, D, K>,
+    axis: usize,
+) -> Tensor<B, E, K> {
+    assert!(
+        E == D + 1 && axis <= D,
+        "a new dimension at {axis} does not turn {D} dimensions into {E}"
+    );
+    layout::insert_axis(tensor, axis)
+}
 
 /// Creates a tensor of zeros. Its shape may have an empty dimension.
 ///
@@ -482,6 +529,14 @@ fn region_runs<const D: usize>(
 /// for bit the same (tested); this is not a reassociated sum. F16 and BF16
 /// keep `conv1d`, whose per-tap rounding the F32-accumulating reduction would
 /// not reproduce.
+///
+/// On autodiff backends a single output column is also summed over its own
+/// axis. This changes no number, but makes its gradient a new, dense tensor.
+/// Burn 0.21's backward pass appends a unit axis to the gradient of the
+/// output, `[batch, channels, 1]`. If that is a view, as behind a `swap_dims`,
+/// it loses its strides on CubeCL backends, because it already ends in one
+/// element (see `layout::reshape`), and the input of a one-token
+/// text received a wrong gradient.
 pub(crate) fn depthwise_conv1d<B: Backend>(
     input: Tensor<B, 3>,
     weight: Tensor<B, 3>,
@@ -501,7 +556,13 @@ pub(crate) fn depthwise_conv1d<B: Backend>(
             .is_none_or(|bias| bias.dtype() == DType::F32 && bias.dims() == [channels])
         && is_inference_flex::<B>(&input.device());
     if !single_column {
-        return conv1d(input, weight, bias, ConvOptions::new([1], [0], [1], groups));
+        let differentiable = B::ad_enabled(&input.device());
+        let output = conv1d(input, weight, bias, ConvOptions::new([1], [0], [1], groups));
+        return if differentiable && width == kernel {
+            output.sum_dim(2)
+        } else {
+            output
+        };
     }
     let taps = channels * kernel;
     let products = input.reshape([batch, taps]) * weight.reshape([1, taps]);
@@ -519,9 +580,10 @@ pub(crate) fn depthwise_conv1d<B: Backend>(
 /// Applies a projection without dequantizing a packed weight up front.
 ///
 /// Accepts a [`Projection`] or Burn's [`burn::nn::Linear`] by reference. Every
-/// active adapter of a [`Projection`] adds `((x D) · s) U` to `x W + b`, in
+/// active adapter of a [`Projection`] adds `((x D) · s g) U` to `x W + b`, in
 /// attachment order and in the activation dtype; without one, the matrix product
-/// and the bias are the only tensor arithmetic.
+/// and the bias are the only tensor arithmetic. Adapters with a scale per batch
+/// row need the batch as the leading axis of a `[batch, .., width]` input.
 ///
 /// Full-precision weights take the ordinary backend matmul path. A `QFloat`
 /// weight reaches the backend's quantized matmul dispatch, which CubeCL can
@@ -547,8 +609,8 @@ pub(crate) fn depthwise_conv1d<B: Backend>(
 /// on CubeCL backends, and (on Metal builds with CubeCL autotuning compiled in)
 /// any packed weight; and [`Error::Configuration`] when the operands live on
 /// different devices. An active adapter that has a non-finite scale, does not fit
-/// the weight, or differs from the activations in dtype or device is reported in
-/// the same way, by adapter name.
+/// the weight or the batch rows, or differs from the activations in dtype or
+/// device is reported in the same way, by adapter name.
 ///
 /// Packed weights are inference-only in Burn 0.21: its autodiff backend cannot
 /// differentiate even the activation input of a frozen packed projection. This
@@ -586,7 +648,7 @@ pub fn linear<'a, B: Backend, const D: usize>(
     let weight = projection.weight.val();
     if matches!(weight.dtype(), DType::QFloat(_)) && B::ad_enabled(&input.device()) {
         return Err(Error::BackendCapability(
-            "Burn 0.21 autodiff does not support packed Q4/Q8 linear weights, including input gradients through frozen weights; explicitly dequantize on the inner backend before constructing the autodiff parameter"
+            "Burn 0.21 autodiff does not support packed Q4/Q8 linear weights, including input gradients through frozen weights; unpack the module on the inner backend (training::unpack_weights) and lift the result with from_inner"
                 .into(),
         ));
     }
@@ -653,11 +715,15 @@ pub fn linear<'a, B: Backend, const D: usize>(
         }
     }
     let rows = leading_rows("linear.input", &output_shape)?;
-    output_shape[D - 1] = weight_output;
-
     let flattened = input.reshape([rows, input_width]);
-    projection.validate_adapters(&flattened, weight_output)?;
-    let adapter_input = projection.is_adapted().then(|| flattened.clone());
+    projection.validate_adapters(&flattened, &output_shape, weight_output)?;
+    output_shape[D - 1] = weight_output;
+    if projection.is_adapted() {
+        // Whichever kernel serves the matrix alone also serves it here.
+        let output = linear(flattened.clone(), projection.unadapted())?;
+        let output = projection.add_adapters(output, flattened);
+        return Ok(layout::reshape(output, output_shape));
+    }
     let single_rows = packed_rows_need_single_row_products(
         weight.dtype(),
         flattened.dtype(),
@@ -672,10 +738,53 @@ pub fn linear<'a, B: Backend, const D: usize>(
     if let Some(bias) = &projection.bias {
         output = output + bias.val().unsqueeze();
     }
-    if let Some(adapter_input) = adapter_input {
-        output = projection.add_adapters(output, adapter_input);
+    // A projection to one feature gives a column, whose rows CUDA pads.
+    Ok(layout::reshape(output, output_shape))
+}
+
+/// Returns a packed quantized tensor as floating-point numbers of `dtype`.
+///
+/// A tensor that is not packed is only converted. Use this function rather than Burn's
+/// `dequantize()` or `cast()`, which are wrong for most packed weights on GPUs. A block of
+/// numbers with a common scale lies along the input axis of a projection, so its weight is
+/// a transposed view of the packed matrix. For such a view Burn 0.21's CubeCL kernel puts
+/// the numbers of one storage word side by side along the output axis, where they do not
+/// belong (`docs/upstream/07-cubecl-packed-quantized-matmul.md`). This function unpacks
+/// the matrix as it is stored and transposes the result.
+///
+/// The numbers are computed in F32, `x = scale · q`, whatever the backend's default is,
+/// and then rounded once to `dtype`.
+///
+/// # Errors
+///
+/// Returns [`Error::BackendCapability`] for a packed tensor on an autodiff backend, which
+/// cannot unpack it in Burn 0.21. Unpack it on the inner backend, for a complete module
+/// with [`training::unpack_weights`](crate::training::unpack_weights).
+pub fn unpack<B: Backend, const D: usize>(
+    tensor: Tensor<B, D>,
+    dtype: DType,
+) -> Result<Tensor<B, D>> {
+    let DType::QFloat(scheme) = tensor.dtype() else {
+        return Ok(tensor.cast(dtype));
+    };
+    if B::ad_enabled(&tensor.device()) {
+        return Err(Error::BackendCapability(
+            "Burn 0.21's autodiff backend cannot unpack Q4/Q8 weights; unpack them on the inner backend (training::unpack_weights) and lift the result with from_inner"
+                .into(),
+        ));
     }
-    Ok(output.reshape(output_shape))
+    // Neighbours along this axis share a storage word. Schemes count it from the last axis.
+    let packed = match scheme.store {
+        QuantStore::PackedU32(from_last) | QuantStore::PackedNative(from_last) => D - 1 - from_last,
+        QuantStore::Native => D - 1,
+    };
+    let stored = tensor.swap_dims(packed, D - 1);
+    let TensorPrimitive::QFloat(stored) = stored.into_primitive() else {
+        unreachable!("swapping two axes does not unpack a tensor");
+    };
+    let numbers = TensorPrimitive::Float(B::dequantize(stored, FloatDType::F32));
+    let numbers = Tensor::<B, D>::from_primitive(numbers).cast(dtype);
+    Ok(numbers.swap_dims(packed, D - 1))
 }
 
 /// Multiplies the last axis of `input` by the transpose of a `[output, input]` matrix.

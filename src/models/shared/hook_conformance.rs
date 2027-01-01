@@ -296,7 +296,10 @@ fn host<const D: usize>(tensor: Tensor<TestBackend, D>) -> Vec<f32> {
     tensor.into_data().convert::<f32>().to_vec().unwrap()
 }
 
-/// Asserts elementwise agreement wherever `relevant` holds.
+/// Asserts agreement wherever `relevant` holds.
+///
+/// The limit is relative to the largest of these values. Every number of a hidden state is a
+/// sum over terms of that size, so it carries their rounding errors, however small it is.
 fn assert_agrees(
     context: &str,
     actual: &[f32],
@@ -305,11 +308,14 @@ fn assert_agrees(
     relevant: impl Fn(usize) -> bool,
 ) {
     assert_eq!(actual.len(), expected.len(), "{context}: size");
+    let largest = (0..expected.len())
+        .filter(|&index| relevant(index))
+        .fold(1.0_f32, |largest, index| largest.max(expected[index].abs()));
     for (index, (&actual, &expected)) in actual.iter().zip(expected).enumerate() {
         let gap = (actual - expected).abs();
         assert!(
-            !relevant(index) || gap <= tolerance * expected.abs().max(1.0),
-            "{context}: element {index} is {actual}, expected {expected}"
+            !relevant(index) || gap <= tolerance * largest,
+            "{context}: element {index} is {actual}, expected {expected}, with values up to {largest}"
         );
     }
 }
@@ -519,7 +525,7 @@ pub(crate) fn assert_cached_hooks_conform<M: HookedCausalLanguageModel<TestBacke
 }
 
 /// Every pass emits every point of the catalog once, in the catalog's order.
-fn assert_catalog_order<M: HookedCausalLanguageModel<TestBackend>>(
+pub(crate) fn assert_catalog_order<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
     catalog: &[PointInfo],
@@ -611,7 +617,7 @@ fn assert_edits_conform<M: HookedCausalLanguageModel<TestBackend>>(
     // Half of the prompt and all but the last decoded column.
     let columns = case.prompt / 2..(case.columns() - 1).max(case.prompt);
     for point in one_of_each_kind(catalog) {
-        if !follows_tokens(&point) || point.name.ends_with(".sink_probability") {
+        if !follows_tokens(&point) || point.is_read_only() {
             continue;
         }
         let context = format!("bent {}", point.name);
@@ -770,8 +776,7 @@ pub(crate) fn assert_mixing_edits_conform<M: HookedCausalLanguageModel<TestBacke
     let points = model.cached_activation_points().unwrap().into_iter();
     let points = points
         .filter(|point| {
-            let derived = [".scores", ".sink_probability"];
-            follows_tokens(point) && !derived.iter().any(|name| point.name.ends_with(name))
+            follows_tokens(point) && !point.is_read_only() && !point.name.ends_with(".scores")
         })
         .collect::<Vec<_>>();
     let point = point.get(&points);
@@ -914,7 +919,7 @@ pub(crate) fn assert_half_precision_hooks_conform<M: HookedCausalLanguageModel<T
         let catalog = model.cached_activation_points().unwrap();
         assert_captures_conform(&model, case, &catalog);
         for point in one_of_each_kind(&catalog) {
-            if follows_tokens(&point) && !point.name.ends_with(".sink_probability") {
+            if follows_tokens(&point) && !point.is_read_only() {
                 let context = format!("{dtype:?}, bent {}", point.name);
                 let columns = case.prompt / 2..case.columns();
                 assert_actions_agree(&context, &model, case, |hooks| {

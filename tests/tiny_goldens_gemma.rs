@@ -290,10 +290,10 @@ fn hooked_pass_without_actions<A: Backend>(device: &A::Device, bound: Bound) {
             position_ids: None,
             ..golden.input(device)
         };
-        // Embedding, final norm, and fourteen points per block.
+        // Embedding, final norm with its divisor, and 25 points per block.
         assert_eq!(
             model.activation_points().unwrap().len(),
-            2 + 4 * 14,
+            1 + 4 * 25 + 2,
             "{case}"
         );
         let hooked = model

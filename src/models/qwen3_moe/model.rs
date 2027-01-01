@@ -27,14 +27,14 @@
 use std::ops::Range;
 
 use burn::{
-    module::{Module, Param},
+    module::Module,
     nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{Bool, DType, Int, Tensor, activation::softmax, backend::Backend},
 };
 
 use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::{HookedModel, RouterDiagnostics, StagedModel, TokenMask},
+    architecture::{HookedModel, ModelWeights, RouterDiagnostics, StagedModel, TokenMask},
     attention::{
         AttentionPrecisionMode, GroupedQueryAttention, GroupedQueryAttentionConfig,
         padding_attention_mask,
@@ -43,8 +43,8 @@ use crate::{
     feed_forward::{GatedFeedForward, GatedFeedForwardConfig},
     intervention::{Hooks, Layer, Point, PointInfo, Stack},
     moe::{
-        RoutedExpertPrecision, RoutedWeightingPrecision, SparseMoe, SparseMoeConfig,
-        deterministic_top_k, dispatch_routed_experts, load_balancing_loss, router_logits,
+        RoutedWeightingPrecision, SparseMoe, SparseMoeConfig, deterministic_top_k,
+        load_balancing_loss,
     },
     normalization::{RmsNorm, RmsNormConfig},
     operations,
@@ -61,6 +61,7 @@ use crate::models::shared::{
 };
 
 mod decode;
+mod weights;
 
 pub use decode::Qwen3MoeDecodeState;
 
@@ -229,7 +230,8 @@ impl<B: Backend> Qwen3MoeDecoderLayer<B> {
             Some(hooks) => hooks.apply(layer.mlp_input(), normalized)?,
             None => normalized,
         };
-        let (mixed, router_logits) = self.feed_forward(normalized, layer, hooks.as_deref_mut())?;
+        let (mixed, router_logits) =
+            self.feed_forward(normalized, inputs.tokens, layer, hooks.as_deref_mut())?;
         let mixed = match hooks.as_deref_mut() {
             Some(hooks) => hooks.apply(layer.mlp_output(), mixed)?,
             None => mixed,
@@ -244,23 +246,22 @@ impl<B: Backend> Qwen3MoeDecoderLayer<B> {
 
     /// Runs the routed or dense feed-forward branch and returns sparse router logits.
     ///
-    /// Without hooks a sparse layer is exactly [`SparseMoe::forward`]. With
-    /// hooks the same routing and dispatch run as separate steps so the router
-    /// logits and selected weights can be observed and edited in place.
+    /// `hooks` see the points of `layer`. `token_mask` marks the tokens of the pass; at
+    /// the others, which are padding, the points of the experts read zero.
     pub(super) fn feed_forward(
         &self,
         normalized: Tensor<B, 3>,
+        token_mask: Option<&TokenMask<B>>,
         layer: Layer,
         hooks: Option<&mut Hooks<'_, B>>,
     ) -> Result<(Tensor<B, 3>, Option<Tensor<B, 3>>)> {
         match (&self.sparse_mlp, &self.dense_mlp, hooks) {
-            (Some(moe), None, None) => {
-                let output = moe.forward(normalized)?;
+            (Some(moe), None, hooks) => {
+                let output = match hooks {
+                    Some(hooks) => moe.forward_with_hooks(normalized, token_mask, layer, hooks)?,
+                    None => moe.forward(normalized)?,
+                };
                 Ok((output.hidden_state, Some(output.router_logits)))
-            }
-            (Some(moe), None, Some(hooks)) => {
-                let (output, logits) = routed_with_hooks(moe, normalized, layer, hooks)?;
-                Ok((output, Some(logits)))
             }
             (None, Some(mlp), None) => Ok((mlp.forward(normalized)?, None)),
             (None, Some(mlp), Some(hooks)) => {
@@ -290,8 +291,8 @@ impl<B: Backend> Qwen3MoeDecoderLayer<B> {
             layer.attention_output().info(),
             layer.mlp_input().info(),
         ]);
-        if self.sparse_mlp.is_some() {
-            points.extend([layer.router_logits().info(), layer.router_weights().info()]);
+        if let Some(moe) = &self.sparse_mlp {
+            points.extend(moe.activation_points(layer));
         } else {
             points.extend([
                 layer.mlp_pre_activation().info(),
@@ -301,77 +302,6 @@ impl<B: Backend> Qwen3MoeDecoderLayer<B> {
         points.extend([layer.mlp_output().info(), layer.residual_post().info()]);
         points
     }
-}
-
-/// Routes and dispatches one sparse block in steps, emitting its router points.
-///
-/// The steps are those of [`SparseMoe::forward`]: router projection, FP32
-/// routing, then expert dispatch under the module's weighting precision. With
-/// no action at either point the result is bit-identical to it. Qwen3-MoE has
-/// no shared experts; a manually assembled module with some is rejected
-/// rather than silently changed.
-fn routed_with_hooks<B: Backend>(
-    moe: &SparseMoe<B>,
-    input: Tensor<B, 3>,
-    layer: Layer,
-    hooks: &mut Hooks<'_, B>,
-) -> Result<(Tensor<B, 3>, Tensor<B, 3>)> {
-    if !moe.shared.is_empty() || moe.shared_expert_gate.is_some() {
-        return Err(Error::BackendCapability(
-            "Qwen3 MoE router hooks support routed experts only; this module has shared experts"
-                .into(),
-        ));
-    }
-    let [batch, sequence, hidden] = input.dims();
-    if batch == 0 || sequence == 0 || hidden != moe.hidden_size {
-        return Err(Error::shape(
-            "moe.input",
-            format!("[batch>0, sequence>0, {}]", moe.hidden_size),
-            format!("[{batch}, {sequence}, {hidden}]"),
-        ));
-    }
-    let tokens = batch * sequence;
-    let experts = moe.routed.len();
-    let slots = moe.experts_per_token;
-    let residual_dtype = input.dtype();
-    let flat_input = input.clone().reshape([tokens, hidden]);
-    let logits = hooks.apply(
-        layer.router_logits(),
-        router_logits(input, &moe.router, moe.routing.projection)?,
-    )?;
-    let decision = moe.router_config().route(
-        logits.clone().reshape([tokens, experts]),
-        moe.correction_bias.as_ref().map(Param::val),
-    )?;
-    let weights = hooks
-        .apply(
-            layer.router_weights(),
-            decision.weights.reshape([batch, sequence, slots]),
-        )?
-        .reshape([tokens, slots]);
-    let (weights, precision) = match moe.weighting_precision {
-        RoutedWeightingPrecision::Residual => (
-            weights.cast(residual_dtype),
-            RoutedExpertPrecision::uniform(residual_dtype),
-        ),
-        RoutedWeightingPrecision::Fp32ThenResidual => (
-            weights,
-            RoutedExpertPrecision::fp32_weights_round_each(residual_dtype),
-        ),
-    };
-    let dispatch = dispatch_routed_experts(
-        flat_input,
-        weights,
-        decision.experts,
-        Some(decision.non_finite_tokens),
-        experts,
-        precision,
-        |expert, rows| moe.routed[expert].forward(rows),
-    )?;
-    Ok((
-        dispatch.hidden_state.reshape([batch, sequence, hidden]),
-        logits,
-    ))
 }
 
 /// Exclusion plane of one sliding window: `(window, plane)`, `None` meaning unrestricted.
@@ -389,6 +319,8 @@ struct PositionTables<B: Backend> {
     rotary: RotaryAngles<B>,
     /// Exclusion plane (`true` = excluded) per window; `None` means unrestricted.
     masks: Vec<WindowPlane<B>>,
+    /// Tokens of the call, unless every column holds one.
+    tokens: Option<TokenMask<B>>,
 }
 
 impl<B: Backend> PositionTables<B> {
@@ -425,7 +357,11 @@ impl<B: Backend> PositionTables<B> {
             };
             masks.push((window, mask));
         }
-        Ok(Self { rotary, masks })
+        Ok(Self {
+            rotary,
+            masks,
+            tokens: token_mask.cloned(),
+        })
     }
 
     /// Returns the inputs of a block with sliding window `window`.
@@ -437,6 +373,7 @@ impl<B: Backend> PositionTables<B> {
                 .iter()
                 .find(|(known, _)| *known == window)
                 .and_then(|(_, mask)| mask.as_ref()),
+            tokens: self.tokens.as_ref(),
         }
     }
 }
@@ -447,6 +384,8 @@ struct BlockInputs<'a, B: Backend> {
     rotary: &'a RotaryAngles<B>,
     /// Exclusion plane `[batch, 1, sequence, sequence]` (padding and window), if any.
     mask: Option<&'a Tensor<B, 4, Bool>>,
+    /// Tokens of the call, unless every column holds one.
+    tokens: Option<&'a TokenMask<B>>,
 }
 
 /// Builds the left-bounded window plane `excluded(q, k) = k + window <= q` as `[1, 1, S, S]`.
@@ -585,9 +524,10 @@ impl<B: Backend> Qwen3MoeModel<B> {
     /// Each block exposes its residual, attention input/output, Q/K after
     /// rotary embedding, native-head V, and head context (scores and pattern
     /// only under [`AttentionPrecisionMode::EagerFp32Softmax`]), the MLP input
-    /// and output, and residual after the block. Sparse blocks add
-    /// [`Layer::router_logits`] and [`Layer::router_weights`]; dense blocks the
-    /// gate pre-activation and activation.
+    /// and output, and residual after the block. Sparse blocks add the points of
+    /// [`SparseMoe::activation_points`]: the router's scores, the experts it
+    /// chooses, their weights, neurons, and outputs. Dense blocks add the gate
+    /// pre-activation and activation.
     pub fn activation_points(&self) -> Vec<PointInfo> {
         let mut points = vec![Stack::Decoder.embedding().info()];
         for (index, layer) in self.layers.iter().enumerate() {
@@ -965,31 +905,8 @@ impl<B: Backend> Qwen3MoeForCausalLm<B> {
     }
 
     /// Applies the independent or tied vocabulary projection.
-    ///
-    /// A tied head multiplies by the transposed view of the embedding table
-    /// without copying it ([`operations::matmul_transposed`]).
     fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        let hidden_device = hidden.device();
-        match &self.lm_head {
-            Some(head) => {
-                ensure_same_device(
-                    "qwen3_moe.lm_head",
-                    &head.weight.lazy_device(),
-                    &hidden_device,
-                    PARAMETERS,
-                )?;
-                operations::linear(hidden, head)
-            }
-            None => {
-                ensure_same_device(
-                    "qwen3_moe.model.embed_tokens",
-                    &self.model.embed_tokens.weight.lazy_device(),
-                    &hidden_device,
-                    PARAMETERS,
-                )?;
-                operations::matmul_transposed(hidden, self.model.embed_tokens.weight.val())
-            }
-        }
+        self.readout()?.unembed(hidden)
     }
 }
 

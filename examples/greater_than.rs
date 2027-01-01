@@ -23,6 +23,7 @@ fn main() -> study::Result<()> {
     use study::Study;
     use transformers::{
         ForwardOptions,
+        architecture::ModelWeights,
         intervention::{Hooks, Layer},
     };
 
@@ -139,11 +140,13 @@ fn main() -> study::Result<()> {
         // Separate experiment: change only a component's DIRECT readout path.
         // Later components retain clean-run values; this is not a node patch.
         let clean_final = clean_hooks.get(&final_residual)?;
-        study.check_readout(start, model.readout(clean_final.clone())?)?;
+        let readout = model.readout()?;
+        study.check_readout(start, readout.logit_lens(clean_final.clone())?)?;
         for layer in 0..12 {
             let residual =
                 clean_final.clone() - clean_mlp[layer].clone() + corrupt_mlp[layer].clone();
-            study.record(&format!("direct_{layer}"), start, model.readout(residual)?)?;
+            let logits = readout.logit_lens(residual)?;
+            study.record(&format!("direct_{layer}"), start, logits)?;
         }
         study.finish_batch(start..end);
         eprintln!(

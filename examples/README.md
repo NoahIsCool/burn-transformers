@@ -38,6 +38,7 @@ synthetic integration checks, not pretrained-model quality benchmarks.
 | [Custom composition](custom_composition.rs) | Replace attention with a sequence mixer and connect different widths. | `--features autodiff --example custom_composition -- --train` |
 | [MLA encoder-decoder](mla_encoder_decoder.rs) | Edit compressed cross-attention activations and use bidirectional inputs. | `--features autodiff --example mla_encoder_decoder -- --train` |
 | [Frozen Qwen adapter](train_qwen_adapter.rs) | Train inserted processing through later frozen blocks; add an intermediate loss. | `--features autodiff --example train_qwen_adapter` |
+| [Low-rank adapter](lora_train.rs) | Choose the modules and the rank of a LoRA adapter, train it in a frozen model, and save it for PEFT. | `--features autodiff,tokenizers --example lora_train` |
 | [Sparse dictionary](sparse_dictionary.rs) | Train a sparse autoencoder on an activation and splice it in; or load a [published one](../DICTIONARIES.md) for a local model. | `--features autodiff --example sparse_dictionary` |
 | [Native Burn Learner](burn_training.rs) | Use Burn's own training framework, dropout, metrics, and checkpointer. | `--features train --example burn_training` |
 
@@ -53,10 +54,12 @@ describes the held-out tasks, gradients, and reload controls. The
 [Qwen guide](training/qwen_adapter.md) also covers loading a real local prefix;
 its eight-example fixture measures training accuracy only.
 
-For an introduction to tensor selection and intervention without training:
+For an introduction to tensor selection, intervention, and layers of your own:
 
 ```sh
 cargo run --release --locked --example activation_workbench
+cargo run --release --locked --features tokenizers --example logit_attribution
+cargo run --release --locked --features autodiff --example added_layers
 cargo run --release --locked --example qwen_prefix -- --random
 ```
 
@@ -67,6 +70,14 @@ the `HookedModel` and `StagedModel` traits (an activation cache of every point,
 a residual ablation, and staged clean-to-corrupted patching), on a modular
 decoder, GPT-2, and a Llama-family model selected by `AutoCausalLm`. Last, it
 steers the Llama-family model while that model generates text with its cache.
+[logit_attribution.rs](logit_attribution.rs) splits the logits of two answers into
+the parts of every head and MLP, checks that they add up to the model's own, and then
+splits the strongest head by its source tokens and the strongest MLP into its neurons.
+Give it a local checkpoint, a prompt, and two answers for a real case.
+[added_layers.rs](added_layers.rs) trains a transcoder on an MLP's captured
+inputs and outputs, puts it in the MLP's place, clamps one of its features while
+the model generates text, and then runs both to measure the effect of one feature
+on the unchanged model.
 [qwen_prefix.rs](qwen_prefix.rs) demonstrates block selection and optional
 local weight loading. Their random task outputs are not learned results.
 
@@ -263,11 +274,12 @@ Hugging Face cache, such as `google/gemma-2-2b-it`.
 | --- | --- | --- |
 | [llama_generate.rs](llama_generate.rs) | Any `llama`, `mistral`, `qwen2`, `qwen3`, `smollm3`, or `olmo2` checkpoint | `--features tokenizers --example llama_generate -- MODEL ["PROMPT"] [MAX_NEW_TOKENS]` |
 | [gemma_generate.rs](gemma_generate.rs) | Gemma 2, Gemma 3 text, or the text tower of multimodal Gemma 3 | `--features tokenizers --example gemma_generate -- MODEL ["PROMPT"] [MAX_NEW_TOKENS]` |
+| [lora.rs](lora.rs) | A folder or `.gguf` file of any causal family with a PEFT adapter; compares the adapter off, on, merged, and for one row of a batch | `--features tokenizers --example lora -- MODEL ADAPTER_DIR ["PROMPT"] [MAX_NEW_TOKENS]` |
 | [flan_t5_small.rs](flan_t5_small.rs) | The pinned FLAN-T5-small revision; cache-aware four-beam translation | `--no-default-features --features std,flex,tokenizers --example flan_t5_small -- MODEL_DIR "PROMPT"` |
 | [qwen35_chat.rs](qwen35_chat.rs) | The pinned Qwen3.5-0.8B revision on Metal; chat-template rendering | see [the Qwen profile](../QWEN3_5_0_8B_RELEASE.md) |
 | [gguf_inspect.rs](gguf_inspect.rs) | Any GGUF file; lists its metadata, its tensors, and what an import would assume, without loading it | `--example gguf_inspect -- MODEL.gguf` |
 
-Prefix each row with `cargo run --release --locked`. The Llama and Gemma
+Prefix each row with `cargo run --release --locked`. The Llama, Gemma, and adapter
 examples require the `tokenizers` feature, cast weights to F32, and run on the
 Flex CPU backend. The smallest Gemma 3, `google/gemma-3-270m`, needs about 2.5 GB
 of memory, and Gemma 3 4B about 16 GiB. Both sample by default, as their

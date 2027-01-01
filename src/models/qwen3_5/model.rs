@@ -20,7 +20,7 @@ use burn::{
 
 use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::{HookedModel, StagedModel, TokenMask},
+    architecture::{HookedModel, ModelWeights, StagedModel, TokenMask},
     attention::{
         AttentionOutputGate, AttentionPrecisionMode, GroupedQueryAttention,
         GroupedQueryAttentionConfig, padding_attention_mask,
@@ -47,6 +47,7 @@ pub(crate) mod batch;
 mod decode;
 mod mtp;
 mod speculative;
+mod weights;
 
 pub use decode::{Qwen3_5DecodeState, Qwen3_5LayerCache};
 pub use mtp::{Qwen3_5Mtp, Qwen3_5MtpOutput, Qwen3_5MtpPrediction};
@@ -239,13 +240,20 @@ impl<B: Backend> Qwen3_5DecoderLayer<B> {
             None => normalized,
         };
         let mixed = match self.layer_type {
-            Qwen3_5LayerType::LinearAttention => self
-                .linear_attn
-                .as_ref()
-                .ok_or_else(|| {
+            Qwen3_5LayerType::LinearAttention => {
+                let mixer = self.linear_attn.as_ref().ok_or_else(|| {
                     Error::Checkpoint("Qwen linear layer has no DeltaNet module".into())
-                })?
-                .forward(normalized, inputs.token_mask)?,
+                })?;
+                match hooks.as_deref_mut() {
+                    Some(hooks) => mixer.forward_with_hooks(
+                        normalized,
+                        inputs.token_mask,
+                        layer.recurrence(),
+                        hooks,
+                    )?,
+                    None => mixer.forward(normalized, inputs.token_mask)?,
+                }
+            }
             Qwen3_5LayerType::FullAttention => {
                 let attention = self.self_attn.as_ref().ok_or_else(|| {
                     Error::Checkpoint("Qwen full-attention layer has no attention module".into())
@@ -674,7 +682,8 @@ impl<B: Backend> Qwen3_5TextModel<B> {
     /// native-head V, and head context before gating. Scores and patterns are
     /// available only after explicitly configuring that attention module with
     /// [`AttentionPrecisionMode::EagerFp32Softmax`].
-    /// DeltaNet recurrent internals and cached decoding are not hookable here.
+    /// DeltaNet layers expose their recurrence, see
+    /// [`GatedDeltaNet::activation_points`]. Cached decoding is not hookable here.
     pub fn activation_points(&self) -> Vec<PointInfo> {
         let mut points = vec![Stack::Decoder.embedding().info()];
         for (index, block) in self.layers.iter().enumerate() {
@@ -693,6 +702,8 @@ impl<B: Backend> Qwen3_5TextModel<B> {
                     points.extend([attention.scores().info(), attention.pattern().info()]);
                 }
                 points.push(attention.head_context().info());
+            } else if let Some(mixer) = &block.linear_attn {
+                points.extend(mixer.activation_points(layer.recurrence()));
             }
             points.extend([
                 layer.attention_output().info(),
@@ -969,31 +980,8 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
     }
 
     /// Projects normalized hidden states with the shared base-model LM head.
-    ///
-    /// A tied head multiplies by the transposed view of the embedding table
-    /// without copying it ([`operations::matmul_transposed`]).
     pub(crate) fn project_hidden(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        let hidden_device = hidden.device();
-        match &self.lm_head {
-            Some(head) => {
-                ensure_same_device(
-                    "qwen.lm_head",
-                    &head.weight.lazy_device(),
-                    &hidden_device,
-                    PARAMETERS,
-                )?;
-                operations::linear(hidden, head)
-            }
-            None => {
-                ensure_same_device(
-                    "qwen.model.embed_tokens",
-                    &self.model.embed_tokens.weight.lazy_device(),
-                    &hidden_device,
-                    PARAMETERS,
-                )?;
-                operations::matmul_transposed(hidden, self.model.embed_tokens.weight.val())
-            }
-        }
+        self.readout()?.unembed(hidden)
     }
 }
 

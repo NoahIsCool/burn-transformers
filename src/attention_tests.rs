@@ -1413,15 +1413,13 @@ fn quantized_projected_queries_are_rejected() {
 /// The output gate must be present exactly when a gating convention is configured.
 #[test]
 fn output_gate_payload_must_match_its_convention() {
-    let device = Default::default();
-    let context = Tensor::<Flex, 3>::ones([1, 2, 4], &device);
-    let gate = Tensor::<Flex, 3>::zeros([1, 2, 4], &device);
+    let gate = Tensor::<Flex, 3>::zeros([1, 2, 4], &Default::default());
     for (kind, payload) in [
         (AttentionOutputGate::None, Some(gate.clone())),
         (AttentionOutputGate::Sigmoid, None),
         (AttentionOutputGate::Silu, None),
     ] {
-        let error = super::apply_output_gate(context.clone(), payload, kind).unwrap_err();
+        let error = super::output_gate_factor(payload, kind).unwrap_err();
         assert!(
             matches!(&error, crate::Error::Shape { tensor, expected, actual }
                 if tensor == "attention.gate"
@@ -1430,21 +1428,25 @@ fn output_gate_payload_must_match_its_convention() {
             "{error:?}"
         );
     }
+    let ungated = super::output_gate_factor::<Flex>(None, AttentionOutputGate::None);
+    assert!(ungated.unwrap().is_none());
     // A zero gate halves the context under the sigmoid and removes it under SiLU.
-    let halved = super::apply_output_gate(
-        context.clone(),
-        Some(gate.clone()),
-        AttentionOutputGate::Sigmoid,
-    )
-    .unwrap();
+    let halved = gate_factor(gate.clone(), AttentionOutputGate::Sigmoid);
     assert_eq!(halved.into_data().to_vec::<f32>().unwrap(), vec![0.5; 8]);
-    let removed = super::apply_output_gate(context, Some(gate), AttentionOutputGate::Silu).unwrap();
+    let removed = gate_factor(gate, AttentionOutputGate::Silu);
     assert_eq!(removed.into_data().to_vec::<f32>().unwrap(), vec![0.0; 8]);
+}
+
+/// Returns the factor by which a gate that fits `kind` multiplies the head outputs.
+fn gate_factor(gate: Tensor<Flex, 3>, kind: AttentionOutputGate) -> Tensor<Flex, 3> {
+    super::output_gate_factor(Some(gate), kind)
+        .unwrap()
+        .expect("a gate gives a factor")
 }
 
 /// In BF16 the SiLU output gate rounds `gate * sigmoid(gate)` once before multiplying the context.
 ///
-/// With a unit context the gated output is the gate's SiLU itself. At
+/// The factor of the context is the gate's SiLU itself. At
 /// `gate = 2.8125` the once-rounded BF16 value is `2.65625` and at `-1.25`
 /// it is `-0.279296875` (PyTorch's `F.silu`); rounding the sigmoid first,
 /// as Burn's two-operation graph does, gives `2.640625` and `-0.27734375`.
@@ -1453,9 +1455,8 @@ fn bf16_silu_output_gate_rounds_the_activation_once() {
     use burn::tensor::DType;
 
     let device = Default::default();
-    let context = Tensor::<Flex, 3>::ones([1, 1, 2], &device).cast(DType::BF16);
     let gate = Tensor::<Flex, 3>::from_floats([[[2.8125, -1.25]]], &device).cast(DType::BF16);
-    let gated = super::apply_output_gate(context, Some(gate), AttentionOutputGate::Silu).unwrap();
+    let gated = gate_factor(gate, AttentionOutputGate::Silu);
     assert_eq!(gated.dtype(), DType::BF16);
     assert_eq!(
         gated.cast(DType::F32).into_data().to_vec::<f32>().unwrap(),
@@ -1481,7 +1482,7 @@ fn every_finite_half(dtype: burn::tensor::DType) -> Vec<f32> {
 ///
 /// The gated attention references (Qwen3.5's `attn_output *
 /// torch.sigmoid(gate)`) round `sigmoid(gate)` once from F32 and then the
-/// product. With a unit context the output is the gate's sigmoid itself,
+/// product. The factor of the context is the gate's sigmoid itself,
 /// which must equal Burn's F32 sigmoid of the same value rounded to nearest
 /// (ties to even) on every finite input, and lie within half a unit plus F32
 /// evaluation error of the exact sigmoid. Flex's half-precision sigmoid
@@ -1498,9 +1499,7 @@ fn half_precision_sigmoid_output_gate_is_once_rounded_on_every_finite_gate() {
         let gate =
             Tensor::<Flex, 3>::from_data(TensorData::new(values.clone(), [1, 1, count]), &device)
                 .cast(dtype);
-        let context = Tensor::<Flex, 3>::ones([1, 1, count], &device).cast(dtype);
-        let gated =
-            super::apply_output_gate(context, Some(gate), AttentionOutputGate::Sigmoid).unwrap();
+        let gated = gate_factor(gate, AttentionOutputGate::Sigmoid);
         assert_eq!(gated.dtype(), dtype);
         let actual = gated.cast(DType::F32).into_data().to_vec::<f32>().unwrap();
         let wide = activation::sigmoid(Tensor::<Flex, 1>::from_data(

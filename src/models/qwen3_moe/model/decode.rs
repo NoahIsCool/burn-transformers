@@ -473,7 +473,8 @@ impl<B: Backend> Qwen3MoeModel<B> {
             let normalized = layer
                 .post_attention_layernorm
                 .forward(hidden_after_attention.clone());
-            let (mlp, logits) = layer.feed_forward(normalized, Layer::decoder(index), None)?;
+            let (mlp, logits) =
+                layer.feed_forward(normalized, None, Layer::decoder(index), None)?;
             hidden = hidden_after_attention + mlp;
             if retain_hidden_states {
                 hidden_states.push(hidden.clone());

@@ -24,6 +24,7 @@ pub mod chat_templates;
 pub mod configuration;
 pub mod dictionary_files;
 pub mod experiment_interfaces;
+pub mod fp8_matrices;
 pub mod generation;
 mod gguf;
 pub mod gguf_headers;
@@ -31,6 +32,7 @@ pub mod gguf_imports;
 pub mod logits_processing;
 pub mod masks;
 pub mod modular_specs;
+pub mod peft_adapters;
 pub mod rope_parameters;
 pub mod safetensors_headers;
 

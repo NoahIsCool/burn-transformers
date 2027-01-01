@@ -2,6 +2,7 @@
 
 use std::{io::Write as _, sync::atomic::AtomicUsize};
 
+use proptest::prelude::*;
 use serde_json::json;
 
 use super::super::{render_template, render_template_with};
@@ -284,9 +285,22 @@ fn printing_builtins_are_bounded() {
     for test in ["startingwith('x')", "endingwith('x')"] {
         assert_limited(&format!("{doubled}{{{{ d is {test} }}}}"), SMALL);
     }
+    // The name of an attribute or test may be any value, which is printed as well.
+    for filter in [
+        "select(d)",
+        "reject(d)",
+        "selectattr(d)",
+        "rejectattr(d)",
+        "selectattr('a', d)",
+        "rejectattr('a', d)",
+        "groupby(d)",
+    ] {
+        assert_limited(&format!("{doubled}{{{{ [1] | {filter} }}}}"), SMALL);
+    }
     assert_limited(&format!("{doubled}{{{{ d }}}}"), SMALL);
     assert_limited(&format!("{doubled}{{{{ d | join('') }}}}"), SMALL);
     assert_limited(&format!("{doubled}{{{{ d ~ '' }}}}"), SMALL);
+    assert_limited(&format!("{doubled}{{{{ raise_exception(d) }}}}"), SMALL);
     let cases = [
         (
             "{{ 'aB' | upper }}|{{ 3 | lower }}|{{ 'a b' | title }}|{{ 'aB' | capitalize }}",
@@ -301,6 +315,12 @@ fn printing_builtins_are_bounded() {
             "True|True",
         ),
         ("{{ [1] | pprint }}", "[\n    1,\n]"),
+        (
+            "{{ [[1], [0]] | selectattr(0) }}|{{ [[1], [0]] | rejectattr(0, 'odd') }}|\
+             {{ [1, 0] | select(none) }}|{{ [1, 0] | reject('odd') }}|\
+             {{ [[1, 'a']] | groupby(0) | length }}",
+            "[[1]]|[[0]]|[1]|[0]|1",
+        ),
     ];
     for (source, expected) in cases {
         assert_eq!(render_with(source, SMALL).unwrap(), expected, "{source}");
@@ -512,6 +532,66 @@ fn strftime_is_bounded() {
     }
 }
 
+/// `range` yields MiniJinja's numbers, and counts a falling range without overflow.
+///
+/// Found by a sweep over huge arguments: MiniJinja adds the distance and the
+/// step before it divides, so `range(0, -9223372036854775807,
+/// -9223372036854775807)` panicked in a build with overflow checks.
+#[test]
+fn ranges_are_counted_without_overflow() {
+    let described = |result: Result<String, Error>| {
+        result.map_err(|error| (error.kind(), error.detail().map(str::to_owned)))
+    };
+    let probe =
+        "{{ r | list }} {{ r | length }} {{ r is iterable }} {{ r[0] }} {{ r[-1:] | list }}";
+    let numbers = ["-5", "-1", "0", "1", "4", "none"];
+    for (lower, upper) in numbers
+        .iter()
+        .flat_map(|lower| numbers.iter().map(move |upper| (lower, upper)))
+    {
+        for step in ["-7", "-2", "-1", "0", "1", "3", "none", "'a'"] {
+            let source = format!("{{% set r = range({lower}, {upper}, {step}) %}}{probe}");
+            assert_eq!(
+                described(render(&source)),
+                described(render_plain(&source)),
+                "{source}"
+            );
+        }
+    }
+    for source in [
+        "{{ range(5) | list }}",
+        "{{ range(-3, none, -1) | list }}",
+        "{{ range(100000, 0, -1) | length }}",
+        "{{ range(100001, 0, -1) | length }}",
+        "{{ range() }}",
+        "{{ range(1.5, 0, -1) | list }}",
+    ] {
+        assert_eq!(
+            described(render(source)),
+            described(render_plain(source)),
+            "{source}"
+        );
+    }
+    let (first, last) = (i64::MAX, i64::MIN);
+    for (range, numbers) in [
+        (format!("0, -{first}, -{first}"), "[0]"),
+        (
+            format!("{first}, {last}, -{first}"),
+            "[9223372036854775807, 0, -9223372036854775807]",
+        ),
+        (
+            format!("{first}, {last}, {last}"),
+            "[9223372036854775807, -1]",
+        ),
+        (format!("{last}, {first}, -1"), "[]"),
+    ] {
+        let rendered = render(&format!("{{{{ range({range}) | list }}}}")).unwrap();
+        assert_eq!(rendered, numbers, "{range}");
+    }
+    let error = render(&format!("{{{{ range({first}, {last}, -1) }}}}")).unwrap_err();
+    assert_eq!(error.detail(), Some("range has too many elements"));
+}
+
 /// A panic inside the engine or a callback becomes a contextual error.
 #[test]
 fn panics_never_escape_rendering() {
@@ -580,6 +660,99 @@ fn format_widths_follow_printf() {
         render_with("{{ '%(a)3s|%%' | format({'a': 'x'}) }}", SMALL).unwrap(),
         "  x|%"
     );
+}
+
+/// A conversion that repeats cannot write more than the limits allow, however short the template.
+///
+/// Only the width of each conversion was checked before: the first template
+/// built a string of 200 MB although one value may hold 1 MiB, and a larger
+/// count exhausted the memory of the process.
+#[test]
+fn repeated_format_conversions_are_bounded() {
+    for source in [
+        "{{ ('%(a)1000000d' * 200) | format({'a': 1}) | length }}",
+        "{% set t = 'x' * 900000 %}{{ ('%(a)s' * 200) | format({'a': t}) | length }}",
+        "{{ ('%(a).60000f' * 3000) | format({'a': 1.5}) | length }}",
+        // Every conversion prints its value, even if the precision then drops all of it.
+        "{{ ('%(a).0s' * 100000) | format({'a': ['x' * 900000]}) | length }}",
+    ] {
+        assert_limited(source, RenderLimits::for_context_bytes(0));
+    }
+    for source in [
+        "{{ '%30d%30d%30d' | format(1, 2, 3) }}",
+        "{{ '%(a)s%(a)s%(a)s' | format({'a': 'x' * 30}) }}",
+        "{{ '%.30f%.30f%.30f' | format(1.5, 1.5, 1.5) }}",
+        "{{ 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa%32d%%' | format(1) }}",
+    ] {
+        assert_limited(source, SMALL);
+    }
+    // Exactly the limit of one value still fits.
+    assert_eq!(
+        render_with("{{ '%30d-%33d' | format(1, 2) | length }}", SMALL).unwrap(),
+        "64"
+    );
+}
+
+/// Formatting one conversion at a time gives MiniJinja's text and MiniJinja's errors.
+#[test]
+fn format_agrees_with_minijinja() {
+    let arguments = "'text', 42, -7, 2.5, true, none, [1, 'a'], {'a': 5, 'b c': 'x'}";
+    for format in [
+        "",
+        "plain",
+        "100%%",
+        "%%%s%%",
+        "%s %d %i %.2f %s %s %s %s",
+        "%10s|%-10d|%+i|%010.3e|%5s|%-6s|%s",
+        "%.2s %x %X %g %c",
+        "%5c",
+        "%hd %ld %Ld",
+        // Errors: a missing argument, wrong types, unknown and missing letters.
+        "%s %s %s %s %s %s %s %s %s",
+        "ok %s %s",
+        "%d",
+        "%s %r",
+        "%s %",
+        "%s %5",
+        "%s %(a",
+        "%(a)s",
+        "%*d",
+    ] {
+        let source = format!("{{{{ '{format}' | format({arguments}) }}}}");
+        assert_same_format(&source);
+    }
+    for format in ["%(a)s %(b c)4s|%(a)03d%%", "%(a)s %(missing)s", "%s"] {
+        let source = format!("{{{{ '{format}' | format({{'a': 5, 'b c': 'x'}}) }}}}");
+        assert_same_format(&source);
+    }
+}
+
+/// Asserts that `source` renders to the same text, or fails with the same error, with MiniJinja's own filter.
+fn assert_same_format(source: &str) {
+    let describe = |result: Result<String, Error>| {
+        result.map_err(|error| (error.kind(), error.detail().map(str::to_owned)))
+    };
+    assert_eq!(
+        describe(render(source)),
+        describe(render_plain(source)),
+        "{source}"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(1024))]
+
+    /// The same for generated formats with positional and keyed conversions.
+    #[test]
+    fn format_agrees_with_minijinja_on_generated_formats(
+        parts in prop::collection::vec("[ab ]|%%|%[-+ #0]?[0-9]{0,2}(\\.[0-9]?)?[hlL]?[dioxXeEfFgGcsq]", 0..6),
+        keyed in any::<bool>(),
+    ) {
+        let format = parts.concat();
+        let format = if keyed { format.replace('%', "%(k)").replace("%(k)%(k)", "%%") } else { format };
+        let arguments = if keyed { "{'k': 65}" } else { "65, 'b', 1.25, true, -3" };
+        assert_same_format(&format!("{{{{ '{format}' | format({arguments}) }}}}"));
+    }
 }
 
 /// A template value that counts its own destruction, to observe whether a render leaked it.
@@ -802,6 +975,19 @@ fn repetition_accepts_either_operand_order_and_refuses_overflowing_counts() {
         "{{ [1, 2, 3] * 9223372036854775807 }}",
         "sequence repetition `*` of 3 items 9223372036854775807 times overflows",
     );
+}
+
+/// Repeating nothing ends at once, however large the count is.
+#[test]
+fn repeating_an_empty_sequence_takes_no_time_per_count() {
+    for (source, expected) in [
+        ("{{ [] * 9223372036854775807 }}", "[]"),
+        ("{{ (9223372036854775807 * [][1:])|length }}", "0"),
+        ("{{ ([] * 9223372036854775807 + [1]) * 2 }}", "[1, 1]"),
+        ("{{ '' * 9223372036854775807 }}", ""),
+    ] {
+        assert_eq!(render(source).unwrap(), expected, "{source}");
+    }
 }
 
 /// Operand mixes MiniJinja rejects remain its errors rather than resource-limit errors.

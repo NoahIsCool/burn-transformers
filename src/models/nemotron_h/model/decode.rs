@@ -74,6 +74,7 @@ use crate::{
         EmptyRows, StatefulContract, StatefulRows, ensure_same_device, prepare_stateful_rows,
         select_hidden_with_last_columns, validate_logits_selection,
     },
+    projection::rows::RowMap,
 };
 
 use super::batch::CompactBatch;
@@ -566,7 +567,6 @@ impl<B: Backend> NemotronHForCausalLm<B> {
         let (pass, step) = self.cached_pass(token_ids, &batch, state, Retain::default())?;
         let logits = self
             .project_logits(pass.hidden.clone())?
-            .cast(DType::F32)
             .squeeze_dim::<2>(0);
         state.tensors.publish_step(step)?;
         Ok((logits, pass.hidden))
@@ -658,7 +658,10 @@ impl<B: Backend> NemotronHForCausalLm<B> {
                 }
                 BlockMixer::Mlp(mlp) => mlp.forward(normalized)?,
                 BlockMixer::Moe(moe) => {
-                    let routed = moe.forward_tokens(batch.pack(normalized)?)?;
+                    let rows = moe
+                        .has_row_weights()
+                        .then(|| RowMap::packed(batch.counts(), &normalized.device()));
+                    let routed = moe.forward_tokens(batch.pack(normalized)?, rows.as_ref())?;
                     let mixed = batch.unpack(routed.hidden_state.clone())?;
                     if retain.routers {
                         routers.push(routed);
@@ -708,7 +711,7 @@ impl<B: Backend> NemotronHForCausalLm<B> {
             }
             _ => batch.last_tokens(pass.hidden)?,
         };
-        let logits = self.project_logits(selected)?.cast(DType::F32);
+        let logits = self.project_logits(selected)?;
         let hidden_states = pass
             .hidden_states
             .into_iter()
@@ -771,7 +774,7 @@ impl<B: Backend> NemotronHForCausalLm<B> {
             prepared.last_columns(),
             &options.logits,
         )?;
-        let logits = self.project_logits(selected)?.cast(DType::F32);
+        let logits = self.project_logits(selected)?;
         let blocks = if options.hidden_states {
             self.model.layers.len() + 2
         } else {

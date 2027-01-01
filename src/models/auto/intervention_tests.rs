@@ -20,6 +20,10 @@ use crate::{
     },
 };
 
+/// Layers added to every family.
+#[path = "extension_tests.rs"]
+mod extension_tests;
+
 /// Tiny Gemma 3 text configuration with one local and one global layer.
 fn tiny_gemma() -> GemmaConfig {
     GemmaConfig {
@@ -439,6 +443,82 @@ fn loaded_bundles_forward_experiment_traits_to_their_model() {
     );
 }
 
+/// Adds the same vector to every token.
+#[derive(burn::module::Module, Debug)]
+struct Shift<B: Backend> {
+    /// The vector, `[channel]`.
+    direction: burn::module::Param<Tensor<B, 1>>,
+}
+
+impl<B: Backend> crate::extension::TokenLayer for Shift<B> {
+    /// Any backend.
+    type Backend = B;
+
+    /// Returns `h + direction`.
+    fn forward(
+        &self,
+        hidden: Tensor<B, 3>,
+        _step: &mut crate::extension::LayerStep<'_, '_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        Ok(hidden + self.direction.val().unsqueeze())
+    }
+}
+
+/// A loaded model of the registry takes layers without leaving its bundle.
+#[test]
+fn loaded_registry_models_take_added_layers() {
+    use crate::{
+        extension::ExtendedModel, models::shared::hook_conformance::assert_cached_hooks_conform,
+    };
+    let device = Default::default();
+    let model = tiny_family_model(AutoCausalConfig::Llama, &device);
+    let model = deterministic_parameters(model, 17);
+    let place = Layer::decoder(0).residual_post();
+    let mlp = Layer::decoder(1).mlp();
+    let input = registry_tokens([[1, 2, 3], [4, 5, 6]], &device);
+    let options = ForwardOptions::default();
+    let direction: [f32; 16] = core::array::from_fn(|index| index as f32 / 8.0 - 1.0);
+    let shift = || Shift {
+        direction: burn::module::Param::from_data(direction, &device),
+    };
+
+    // The edit that the layer stands for, on the model without the layer.
+    let mut hooks = Hooks::new();
+    let direction = shift().direction.val();
+    hooks.edit(&place, move |hidden| hidden + direction.clone().unsqueeze());
+    let expected = HookedModel::forward_with_hooks(&model, input.clone(), &options, &mut hooks);
+    let expected = expected.unwrap().logits;
+
+    let source = tempfile::tempdir().expect("temporary source root");
+    let source = crate::ModelSourceMetadata::local(source.path(), "llama").unwrap();
+    let defaults = GenerationConfig::default();
+    let report = crate::checkpoint::LoadReport::new();
+    let mut loaded = LoadedModel::new(model, None, defaults, source, report, 32)
+        .unwrap()
+        .map_model(ExtendedModel::new);
+    assert_eq!(loaded.source().model_type(), "llama");
+    let offered = HookedModel::<TestBackend>::components(&loaded).unwrap();
+    assert!(offered.contains(&mlp), "{offered:?}");
+    let added = loaded.model_mut().insert(place, shift()).unwrap();
+    let listed = HookedModel::<TestBackend>::added_layers(&loaded);
+    assert_eq!(
+        listed.iter().map(|layer| layer.layer).collect::<Vec<_>>(),
+        [added]
+    );
+    let points = HookedModel::<TestBackend>::activation_points(&loaded).unwrap();
+    assert!(points.contains(&added.output().info()));
+    assert_eq!(capture_every_point(&loaded, input.clone()), points.len());
+    let mut hooks = Hooks::new();
+    let actual = loaded.forward_with_hooks(input, &options, &mut hooks);
+    let gap = max_difference(actual.unwrap().logits, expected);
+    assert!(gap < 1e-5, "{gap:e}");
+
+    // The registry's cached passes run the layer too.
+    let text: [&[Option<i64>]; 1] = [&[Some(6), Some(2), Some(9), Some(1), Some(4)]];
+    let case = crate::models::shared::hook_conformance::HookCase::new(&text, 3);
+    let _untracked = assert_cached_hooks_conform(loaded.model(), &case);
+}
+
 /// T5 registry hooks capture both stacks, preserve identity outputs, and apply edits.
 #[test]
 fn automatic_t5_exposes_both_stacks_and_preserves_identity_outputs() {
@@ -535,4 +615,45 @@ fn automatic_gpt_oss_exposes_router_points_and_applies_edits() {
         moved > 1e-4,
         "zeroed router weights left the logits unchanged"
     );
+}
+
+/// Every registered family returns its parameters through the automatic enum.
+///
+/// The last residual state, read with the returned readout, gives the family's logits,
+/// and the state before the first block is a row of the returned embedding matrix.
+#[test]
+fn every_family_returns_its_parameters() {
+    let device = Default::default();
+    for &family in AutoCausalConfig::ALL {
+        let model = tiny_family_model(family, &device);
+        let ids = Tensor::<TestBackend, 2, Int>::from_ints([[3, 1, 7]], &device);
+        let blocks = model.activation_points().unwrap();
+        let blocks = (0..)
+            .take_while(|index| {
+                let point = Layer::decoder(*index).residual_post().info();
+                blocks.contains(&point)
+            })
+            .count();
+        let mut hooks = Hooks::new();
+        let embedded = hooks.capture(Stack::Decoder.embedding());
+        let last = hooks.capture(Layer::decoder(blocks - 1).residual_post());
+        let options = ForwardOptions {
+            logits: LogitsSelection::All,
+            ..ForwardOptions::default()
+        };
+        let output = model
+            .forward_with_hooks(CausalLmInput::new(ids.clone()), &options, &mut hooks)
+            .unwrap();
+        let readout = model.readout().unwrap();
+        let read = readout.logit_lens(hooks.get(&last).unwrap()).unwrap();
+        assert_eq!(read.into_data(), output.logits.into_data(), "{family:?}");
+        let table = model.embedding_matrix(Stack::Decoder).unwrap();
+        let rows = table.select(0, ids.squeeze_dim(0));
+        let embedded = hooks.get(&embedded).unwrap().squeeze_dim::<2>(0);
+        assert_eq!(rows.into_data(), embedded.into_data(), "{family:?}");
+        assert!(
+            model.norms(Layer::decoder(0).attention()).is_ok(),
+            "{family:?}"
+        );
+    }
 }

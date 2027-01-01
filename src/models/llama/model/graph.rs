@@ -44,16 +44,15 @@ use burn::{
 
 use crate::{
     Error, Result,
+    architecture::ModelWeights,
     attention::{AttentionConnectivity, AttentionProjection, GroupedQueryAttention},
-    feed_forward::mlp_hook_points,
-    intervention::{AttentionPoints, Hooks, Layer, Point, PointInfo},
-    models::shared::{InputContract, InputNames, ensure_same_device},
-    operations,
+    feed_forward::GatedFeedForward,
+    intervention::{AttentionPoints, Component, Hooks, Layer, Point, PointInfo, Stack},
+    models::shared::{InputContract, InputNames},
     position::{
         RopeConfig, RopeScaling, RotaryAngles, RotaryFrequencies, apply_rotary,
         rotary_angles_from_frequencies,
     },
-    projection::Projection,
 };
 
 use super::super::{
@@ -250,7 +249,8 @@ pub(crate) trait DecoderBlock<B: Backend> {
     /// Runs block `index` on `[batch, token, d]` states, emitting its hook points.
     ///
     /// Points are emitted in [`Self::block_points`] order; with empty
-    /// hooks every emission is a no-op.
+    /// hooks every emission is a no-op. The block and its two branches run
+    /// through [`Hooks::around`], as [`decoder_components`] promises.
     fn forward<K: LayerKeys<B>>(
         &self,
         hidden: Tensor<B, 3>,
@@ -263,30 +263,66 @@ pub(crate) trait DecoderBlock<B: Backend> {
     fn connectivity(&self) -> AttentionConnectivity;
 
     /// Lists the points this block emits as block `index`, in emission order.
-    fn block_points(&self, index: usize) -> Vec<PointInfo> {
-        decoder_block_points(index)
-    }
+    ///
+    /// See [`decoder_block_points`].
+    fn block_points(&self, index: usize) -> Vec<PointInfo>;
+}
+
+/// Which normalizations a block applies around its two branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BranchNorms {
+    /// Whether each branch normalizes the residual it reads.
+    pub(crate) input: bool,
+    /// Whether each branch normalizes its result before the residual addition.
+    pub(crate) output: bool,
 }
 
 /// Lists the points of one attention-plus-MLP block, in emission order.
 ///
 /// ```text
-/// residual.pre, attention.input, attention.{query, key, value, scores,
-/// pattern, head_context}, attention.output, mlp.input, mlp.pre_activation,
-/// mlp.activation, mlp.output, residual.post
+/// residual.pre, [attention_norm.scale], attention.input,
+///   the attention's points (GroupedQueryAttention::activation_points),
+///   [attention.post_norm_scale], attention.output, residual.mid,
+/// [mlp_norm.scale], mlp.input,
+///   mlp.pre_activation, mlp.activation, mlp.content, mlp.neurons,
+///   [mlp.post_norm_scale], mlp.output, residual.post
 /// ```
 ///
-/// `attention.output` and `mlp.output` are the branches added to the
-/// residual stream, after any output norm. Every hidden-width point among
-/// them is listed in [`HIDDEN_POINTS`].
-pub(crate) fn decoder_block_points(index: usize) -> Vec<PointInfo> {
-    let layer = Layer::decoder(index);
-    let mut points = vec![layer.residual_pre().info(), layer.attention_input().info()];
-    points.extend(layer.self_attention().all());
-    points.extend([layer.attention_output().info(), layer.mlp_input().info()]);
-    points.extend(mlp_hook_points(layer));
-    points.extend([layer.mlp_output().info(), layer.residual_post().info()]);
+/// Those in brackets exist where `norms` says so. `attention.output` and
+/// `mlp.output` are the branches added to the residual stream, after any
+/// output norm. Every entry states the extents that the block fixes.
+pub(crate) fn decoder_block_points<B: Backend>(
+    layer: Layer,
+    attention: &GroupedQueryAttention<B>,
+    mlp: &GatedFeedForward<B>,
+    norms: BranchNorms,
+) -> Vec<PointInfo> {
+    let hidden = |point: Point<3>| point.with_channels(attention.hidden_size);
+    let divisor = |applied: bool, point: Point<3>| applied.then(|| point.with_channels(1));
+    let mut points = vec![hidden(layer.residual_pre())];
+    points.extend(divisor(norms.input, layer.attention_norm_scale()));
+    points.push(hidden(layer.attention_input()));
+    points.extend(attention.activation_points(layer.self_attention()));
+    points.extend(divisor(norms.output, layer.attention_post_norm_scale()));
+    points.push(hidden(layer.attention_output()));
+    points.push(hidden(layer.residual_mid()));
+    points.extend(divisor(norms.input, layer.mlp_norm_scale()));
+    points.push(hidden(layer.mlp_input()));
+    points.extend(mlp.activation_points(layer));
+    points.extend(divisor(norms.output, layer.mlp_post_norm_scale()));
+    points.push(hidden(layer.mlp_output()));
+    points.push(hidden(layer.residual_post()));
     points
+}
+
+/// Lists the computations of `layers` decoder blocks that an added layer can replace.
+///
+/// Every block runs itself and its two branches through [`Hooks::around`].
+pub(crate) fn decoder_components(layers: usize) -> Vec<Component> {
+    (0..layers)
+        .map(Layer::decoder)
+        .flat_map(|layer| [layer.block(), layer.attention(), layer.mlp()])
+        .collect()
 }
 
 /// Returns the attention pattern point of every decoder layer, in order.
@@ -294,22 +330,10 @@ pub(crate) fn attention_patterns(layers: usize) -> impl Iterator<Item = Point<4>
     (0..layers).map(|index| Layer::decoder(index).self_attention().pattern())
 }
 
-/// Every `[batch, token, width]` point of a block listed by [`decoder_block_points`].
-pub(crate) const HIDDEN_POINTS: [fn(Layer) -> Point<3>; 8] = [
-    Layer::residual_pre,
-    Layer::attention_input,
-    Layer::attention_output,
-    Layer::mlp_input,
-    Layer::mlp_pre_activation,
-    Layer::mlp_activation,
-    Layer::mlp_output,
-    Layer::residual_post,
-];
-
 // The decoder.
 
 /// A dense decoder the shared execution paths can run.
-pub(crate) trait DecoderGraph<B: Backend> {
+pub(crate) trait DecoderGraph<B: Backend>: ModelWeights<B> {
     /// The family's residual block.
     type Block: DecoderBlock<B>;
 
@@ -331,15 +355,17 @@ pub(crate) trait DecoderGraph<B: Backend> {
     /// Embeds `[batch, token]` IDs into the `[batch, token, d]` residual stream.
     fn embed(&self, token_ids: Tensor<B, 2, Int>) -> Tensor<B, 3>;
 
-    /// Applies the final normalization to `[batch, token, d]` states.
-    fn final_norm(&self, hidden: Tensor<B, 3>) -> Tensor<B, 3>;
-
     /// Projects `[batch, token, d]` final states to `[batch, token, V]` logits.
+    ///
+    /// This is [`Readout::unembed`](crate::readout::Readout::unembed) of
+    /// [`ModelWeights::readout`].
     ///
     /// # Errors
     ///
     /// Returns a device error when `hidden` lives elsewhere than the head.
-    fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>>;
+    fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+        self.readout()?.unembed(hidden)
+    }
 
     /// Returns the activation dtype, which is the embedding table's dtype.
     fn activation_dtype(&self) -> DType {
@@ -381,46 +407,33 @@ pub(crate) trait DecoderGraph<B: Backend> {
     }
 }
 
-/// Applies an independent head, or the transposed embedding when tied.
+/// Applies the final normalization of a decoder and emits both of its points.
 ///
-/// `hidden` is `[batch, token, d]`; the result is `[batch, token, V]`. A tied
-/// head multiplies by the transposed view of the `[V, d]` table through
-/// [`operations::matmul_transposed`], which never reshapes the table: F32, F16
-/// and F64 products on Flex read the strided view without copying it, while Burn
-/// Flex 0.21 still converts BF16 operands to contiguous F32 on every product.
+/// The norm is that of [`ModelWeights::final_norm`]; `hidden` is `[batch, token, d]`.
 ///
 /// # Errors
 ///
-/// Returns a device error naming the head (or the tied embedding) when
-/// `hidden` lives on another device.
-pub(crate) fn vocabulary_projection<B: Backend>(
-    labels: &GraphLabels,
+/// Returns the errors of the registered actions.
+pub(crate) fn normalize_final<B: Backend, G: DecoderGraph<B>>(
+    graph: &G,
     hidden: Tensor<B, 3>,
-    lm_head: Option<&Projection<B>>,
-    embedding: &Embedding<B>,
+    hooks: &mut Hooks<'_, B>,
 ) -> Result<Tensor<B, 3>> {
-    let device = hidden.device();
-    match lm_head {
-        Some(head) => {
-            ensure_same_device(
-                &labels.field("lm_head"),
-                &head.weight.lazy_device(),
-                &device,
-                labels.parameters,
-            )?;
-            operations::linear(hidden, head)
-        }
-        None => {
-            let table = &embedding.weight;
-            ensure_same_device(
-                &labels.field("model.embed_tokens"),
-                &table.lazy_device(),
-                &device,
-                labels.parameters,
-            )?;
-            operations::matmul_transposed(hidden, table.val())
-        }
-    }
+    let hidden = match graph.final_norm(Stack::Decoder)? {
+        Some(norm) => norm.forward_with_hooks(hidden, Stack::Decoder.final_norm_scale(), hooks)?,
+        None => hidden,
+    };
+    hooks.apply(Stack::Decoder.final_norm(), hidden)
+}
+
+/// Lists the points of [`normalize_final`], in emission order.
+pub(crate) fn final_points<B: Backend, G: DecoderGraph<B>>(graph: &G) -> [PointInfo; 2] {
+    [
+        Stack::Decoder.final_norm_scale().with_channels(1),
+        Stack::Decoder
+            .final_norm()
+            .with_channels(graph.geometry().hidden_size),
+    ]
 }
 
 /// Reports a rotary layer that ran without rotary tables.

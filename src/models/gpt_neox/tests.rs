@@ -6,12 +6,13 @@ use crate::{
     CausalLmInput, Error, ForwardOptions, LogitsSelection,
     architecture::TokenMask,
     intervention::{Hooks, Layer, Stack},
+    normalization::{LayerNorm, LayerNormConfig},
     projection::Projection,
 };
 use burn::{
     backend::Flex,
     module::Param,
-    nn::{EmbeddingConfig, LayerNorm, LayerNormConfig, LinearConfig},
+    nn::{EmbeddingConfig, LinearConfig},
     tensor::{Tensor, TensorData},
 };
 
@@ -413,7 +414,7 @@ fn invalid_public_module_replacements_fail_before_backend_operations() {
             .contains("embed_in")
     );
     let mut changed = model();
-    changed.final_layer_norm = LayerNormConfig::new(7).init(&Default::default());
+    changed.final_layer_norm = LayerNormConfig::new(7).init(&Default::default()).unwrap();
     assert!(
         changed
             .forward(input(), &options())

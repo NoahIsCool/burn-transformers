@@ -72,11 +72,11 @@ use crate::{
         llama::model::{
             engine,
             graph::{
-                DecoderBlock, DecoderGeometry, DecoderGraph, GraphLabels, LayerKeys,
-                RotarySchedule, missing_rotary_tables, rotate, vocabulary_projection,
+                BranchNorms, DecoderBlock, DecoderGeometry, DecoderGraph, GraphLabels, LayerKeys,
+                RotarySchedule, decoder_block_points, missing_rotary_tables, rotate,
             },
         },
-        shared::{InputNames, scaling::soft_cap},
+        shared::InputNames,
     },
     normalization::RmsNorm,
     operations,
@@ -90,6 +90,7 @@ mod decode;
 mod experiment;
 #[cfg(test)]
 pub(crate) mod test_support;
+mod weights;
 
 pub use decode::GemmaDecodeState;
 
@@ -167,26 +168,26 @@ impl<B: Backend> GemmaDecoderLayer<B> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
         let layer = Layer::decoder(index);
-        let input = hooks.apply(
-            layer.attention_input(),
-            self.input_layernorm.forward(residual),
-        )?;
-        let mut projection = self.self_attn.project_self(input)?;
-        let angles = keys
-            .angles(index)
-            .ok_or_else(|| missing_rotary_tables(&LABELS))?;
-        rotate(&mut projection, angles)?;
-        let output = keys.attend(
-            index,
-            &self.self_attn,
-            projection,
-            layer.self_attention(),
-            hooks,
-        )?;
-        hooks.apply(
-            layer.attention_output(),
-            self.post_attention_layernorm.forward(output),
-        )
+        let points = layer.self_attention();
+        let scale = layer.attention_norm_scale();
+        let input = self
+            .input_layernorm
+            .forward_with_hooks(residual, scale, hooks)?;
+        let input = hooks.apply(layer.attention_input(), input)?;
+        let output = hooks.around(layer.attention(), input, |input, hooks| {
+            let mut projection = self
+                .self_attn
+                .project_self_with_hooks(input, points, hooks)?;
+            let angles = keys
+                .angles(index)
+                .ok_or_else(|| missing_rotary_tables(&LABELS))?;
+            rotate(&mut projection, angles)?;
+            let output = keys.attend(index, &self.self_attn, projection, points, hooks)?;
+            let scale = layer.attention_post_norm_scale();
+            self.post_attention_layernorm
+                .forward_with_hooks(output, scale, hooks)
+        })?;
+        hooks.apply(layer.attention_output(), output)
     }
 
     /// Computes the MLP sublayer's contribution to the residual stream.
@@ -196,15 +197,18 @@ impl<B: Backend> GemmaDecoderLayer<B> {
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        let input = hooks.apply(
-            layer.mlp_input(),
-            self.pre_feedforward_layernorm.forward(hidden),
-        )?;
-        let output = self.mlp.forward_with_hooks(input, layer, hooks)?;
-        hooks.apply(
-            layer.mlp_output(),
-            self.post_feedforward_layernorm.forward(output),
-        )
+        let scale = layer.mlp_norm_scale();
+        let input = self
+            .pre_feedforward_layernorm
+            .forward_with_hooks(hidden, scale, hooks)?;
+        let input = hooks.apply(layer.mlp_input(), input)?;
+        let output = hooks.around(layer.mlp(), input, |input, hooks| {
+            let output = self.mlp.forward_with_hooks(input, layer, hooks)?;
+            let scale = layer.mlp_post_norm_scale();
+            self.post_feedforward_layernorm
+                .forward_with_hooks(output, scale, hooks)
+        })?;
+        hooks.apply(layer.mlp_output(), output)
     }
 
     /// Lists the points this block emits as block `index`, in emission order.
@@ -229,15 +233,27 @@ impl<B: Backend> DecoderBlock<B> for GemmaDecoderLayer<B> {
     ) -> Result<Tensor<B, 3>> {
         let layer = Layer::decoder(index);
         let residual = hooks.apply(layer.residual_pre(), hidden)?;
-        let attention = self.attention_branch(residual.clone(), index, keys, hooks)?;
-        let hidden = residual + attention;
-        let mlp = self.mlp_branch(hidden.clone(), layer, hooks)?;
-        hooks.apply(layer.residual_post(), hidden + mlp)
+        let hidden = hooks.around(layer.block(), residual, |residual, hooks| {
+            let attention = self.attention_branch(residual.clone(), index, keys, hooks)?;
+            let hidden = hooks.apply(layer.residual_mid(), residual + attention)?;
+            let mlp = self.mlp_branch(hidden.clone(), layer, hooks)?;
+            Ok(hidden + mlp)
+        })?;
+        hooks.apply(layer.residual_post(), hidden)
     }
 
     /// Returns the layer's global or sliding-window rule.
     fn connectivity(&self) -> AttentionConnectivity {
         self.schedule.connectivity
+    }
+
+    /// Lists the points of a block that normalizes both ends of each branch.
+    fn block_points(&self, index: usize) -> Vec<PointInfo> {
+        let norms = BranchNorms {
+            input: true,
+            output: true,
+        };
+        decoder_block_points(Layer::decoder(index), &self.self_attn, &self.mlp, norms)
     }
 }
 
@@ -402,22 +418,6 @@ impl<B: Backend> DecoderGraph<B> for GemmaForCausalLm<B> {
         let embeddings = self.model.embed_tokens.forward(token_ids);
         let scale = self.architecture().embedding_scale(embeddings.dtype());
         embeddings.mul_scalar(scale)
-    }
-
-    /// Applies the final zero-centered RMSNorm.
-    fn final_norm(&self, hidden: Tensor<B, 3>) -> Tensor<B, 3> {
-        self.model.norm.forward(hidden)
-    }
-
-    /// Applies the tied or independent head, then the optional final soft-cap.
-    fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        let logits = vocabulary_projection(
-            &LABELS,
-            hidden,
-            self.lm_head.as_ref(),
-            &self.model.embed_tokens,
-        )?;
-        Ok(soft_cap(logits, self.architecture().final_logit_softcap))
     }
 }
 

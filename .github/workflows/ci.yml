@@ -162,9 +162,10 @@ jobs:
     timeout-minutes: 90
     env:
       # The `cpu` modules of backend_parity and of three tiny-golden suites,
-      # and the router's CubeCL CPU lib tests.
+      # and the CubeCL CPU lib tests of the router, experts, and recurrent mixers,
+      # which also compare gradients (`autodiff`).
       CPU_TESTS: >-
-        --no-default-features --features std,flex,cpu
+        --no-default-features --features std,flex,cpu,autodiff
         --lib --test backend_parity --test tiny_goldens_llama --test tiny_goldens_gemma
         --test tiny_goldens_gpt_oss
     steps:
@@ -376,6 +377,8 @@ jobs:
           run guide
           run compare_mixers -- attention
           run activation_workbench
+          run added_layers
+          run logit_attribution
           run attention_head_attribution
           run custom_composition
           run custom_composition -- --train
@@ -385,6 +388,7 @@ jobs:
           run mla_encoder_decoder -- --train
           run qwen_prefix -- --random
           run train_qwen_adapter
+          run lora_train
           run sparse_dictionary
           run burn_training -- "$RUNNER_TEMP/burn_training"
           run grokking_train -- --steps 10 --output "$RUNNER_TEMP/grokking"

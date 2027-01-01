@@ -230,7 +230,9 @@ fn captures_edits_restoration_and_direct_readout_use_actual_residuals() {
     assert_eq!(
         values(
             model
-                .readout(capture.get(&final_residual).unwrap())
+                .readout()
+                .unwrap()
+                .logit_lens(capture.get(&final_residual).unwrap())
                 .unwrap()
         ),
         values(baseline.logits.clone())
@@ -382,7 +384,9 @@ fn invalid_input_unknown_points_and_readout_failures_are_recoverable_and_clear_c
     assert!(model.forward(invalid, &ForwardOptions::default()).is_err());
     assert!(
         model
-            .readout(Tensor::zeros([1, 2, 13], &Default::default()))
+            .readout()
+            .unwrap()
+            .logit_lens(Tensor::<B, 3>::zeros([1, 2, 13], &Default::default()))
             .is_err()
     );
 }
@@ -611,7 +615,9 @@ fn readout_and_diagnostic_requests_are_validated() {
 fn edited_final_norm_width_is_reported_by_the_complete_pass() {
     let fixture = fixture();
     let mut model = loaded(fixture.config.clone());
-    model.model.final_norm = burn::nn::LayerNormConfig::new(11).init(&Default::default());
+    model.model.final_norm = crate::normalization::LayerNormConfig::new(11)
+        .init(&Default::default())
+        .unwrap();
     assert_eq!(
         shape_parts(
             model
@@ -775,7 +781,8 @@ fn public_normalization_and_blocks_reject_incompatible_parameter_contracts() {
     let hidden = Tensor::<B, 3>::ones([1, 2, 12], &Default::default());
     let wrong_dtype = hidden.clone().cast(DType::F64);
     assert!(model.model.normalize(wrong_dtype.clone()).is_err());
-    assert!(model.readout(wrong_dtype.clone()).is_err());
+    let readout = model.readout().unwrap();
+    assert!(readout.logit_lens(wrong_dtype.clone()).is_err());
     assert!(model.model.layers[0].forward(wrong_dtype, None).is_err());
 
     model.model.layers[0].mlp_norm.beta = Some(Param::from_tensor(Tensor::<B, 1>::zeros(

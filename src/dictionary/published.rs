@@ -583,8 +583,9 @@ impl BlockLayout {
 
     /// Layout of a composed block below an unscaled embedding.
     ///
-    /// Composed blocks emit a sublayer's output before its output
-    /// normalization.
+    /// A composed block emits what the residual stream receives. A norm that follows
+    /// the branch (`x + N(F(x))`) comes before the point, and one that follows the sum
+    /// (`N(x + F(x))`) after it.
     #[must_use]
     pub fn from_layer_spec(spec: &DecoderLayerSpec) -> Self {
         let mlp = match &spec.feed_forward {
@@ -599,7 +600,8 @@ impl BlockLayout {
             residual: ResidualOrder::Sequential,
             output_norm: match spec.norm_placement {
                 NormPlacement::Pre => OutputNorm::Absent,
-                NormPlacement::Post | NormPlacement::Sandwich => OutputNorm::AfterPoint,
+                NormPlacement::Sandwich => OutputNorm::BeforePoint,
+                NormPlacement::Post => OutputNorm::AfterPoint,
             },
             mlp_norm: reads_normalized.then_some(spec.feed_forward_norm),
             mlp,

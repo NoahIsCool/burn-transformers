@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::{
     CausalLmInput, Error, ForwardOptions, GenerationConfig, Result,
-    architecture::{HookedModel, StagedModel},
+    architecture::{HookedModel, ModelWeights, StagedModel, delegate_model_weights},
     checkpoint::{
         ExecutionStats, LoadReport,
         quantization::{
@@ -34,7 +34,7 @@ use crate::{
         },
     },
     experiment::HiddenState,
-    intervention::{Hooks, PointInfo, Stack},
+    intervention::{AddedLayer, Component, Hooks, PointInfo, Stack},
     models::shared::load_audit::{equivalence_reads, payload_totals},
 };
 
@@ -488,6 +488,41 @@ impl<M> LoadedModel<M> {
         self.model
     }
 
+    /// Builds a model from the loaded one and keeps the rest of the bundle.
+    ///
+    /// The tokenizer, the generation defaults, and the source stay in place, for
+    /// example while the model gets room for layers of your own:
+    ///
+    /// ```
+    /// use burn::{module::Module, tensor::backend::Backend};
+    /// use transformers::{LoadedModel, extension::ExtendedModel};
+    ///
+    /// /// Lets `loaded.model_mut().insert(..)` add layers of type `L`.
+    /// fn extendable<B: Backend, M: Module<B>, L: Module<B>>(
+    ///     loaded: LoadedModel<M>,
+    /// ) -> LoadedModel<ExtendedModel<B, M, L>> {
+    ///     loaded.map_model(ExtendedModel::new)
+    /// }
+    /// ```
+    ///
+    /// The load report still describes the checkpoint, so it names no tensor that
+    /// `map` added. The new model must read and write the same vocabulary.
+    /// [`extension`](crate::extension#which-models-take-layers) says which loaded
+    /// families generate text with added layers.
+    #[must_use]
+    pub fn map_model<N>(self, map: impl FnOnce(M) -> N) -> LoadedModel<N> {
+        LoadedModel {
+            model: map(self.model),
+            tokenizer: self.tokenizer,
+            generation_defaults: self.generation_defaults,
+            source: self.source,
+            load_report: self.load_report,
+            execution_stats: self.execution_stats,
+            quantized_load_audit: self.quantized_load_audit,
+            unsupported_generation_settings: self.unsupported_generation_settings,
+        }
+    }
+
     /// Consumes the bundle and returns every component in a named struct.
     pub fn into_named_parts(self) -> LoadedModelParts<M> {
         LoadedModelParts {
@@ -811,6 +846,16 @@ impl<B: Backend, M: HookedModel<B>> HookedModel<B> for LoadedModel<M> {
         self.model.activation_points()
     }
 
+    /// Lists the loaded model's replaceable computations.
+    fn components(&self) -> Result<Vec<Component>> {
+        self.model.components()
+    }
+
+    /// Lists the layers that were added to the loaded model.
+    fn added_layers(&self) -> Vec<AddedLayer> {
+        self.model.added_layers()
+    }
+
     /// Runs the loaded model's hooked forward pass; the bundle's metadata is untouched.
     fn forward_with_hooks(
         &self,
@@ -820,6 +865,10 @@ impl<B: Backend, M: HookedModel<B>> HookedModel<B> for LoadedModel<M> {
     ) -> Result<M::Output> {
         self.model.forward_with_hooks(input, options, hooks)
     }
+}
+
+impl<B: Backend, M: ModelWeights<B>> ModelWeights<B> for LoadedModel<M> {
+    delegate_model_weights!(self => self.model);
 }
 
 impl<B: Backend, M: StagedModel<B>> StagedModel<B> for LoadedModel<M> {

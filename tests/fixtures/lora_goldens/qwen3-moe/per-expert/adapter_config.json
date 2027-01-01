@@ -1,0 +1,9 @@
+{
+  "base_model_name_or_path": "tiny/qwen3-moe",
+  "bias": "none",
+  "lora_alpha": 3,
+  "peft_type": "LORA",
+  "r": 2,
+  "target_modules": ".*\\.mlp\\.experts\\.\\d+\\.(gate|up|down)_proj",
+  "task_type": "CAUSAL_LM"
+}

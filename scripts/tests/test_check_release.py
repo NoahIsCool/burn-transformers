@@ -700,8 +700,8 @@ class ReleaseGateTests(unittest.TestCase):
         runs = [command for command in commands if command[:3] == ["cargo", "+stable", "run"]]
         names = {command[command.index("--example") + 1] for command in runs}
         self.assertEqual(names, {
-            "activation_workbench", "attention_head_attribution", "custom_composition",
-            "t5_classifier", "mla_encoder_decoder", "qwen_prefix", "burn_training",
+            "activation_workbench", "added_layers", "attention_head_attribution", "custom_composition",
+            "logit_attribution", "t5_classifier", "mla_encoder_decoder", "qwen_prefix", "burn_training",
         })
         for command in runs:
             self.assertIn("--release", command)
@@ -885,6 +885,7 @@ class ReleaseGateTests(unittest.TestCase):
             "!/examples/mechanistic/**/result.json", "!/examples/mechanistic/**/*.result.json",
             "!/examples/mechanistic/*/evidence/**", "!/examples/mechanistic/*/results/**",
             f"!/{'/'.join(GATES.package_contents.GGUF_MODELS)}/**",
+            f"!/{'/'.join(GATES.package_contents.LORA_GOLDENS)}/**",
             *(f"!/{'/'.join(GATES.package_contents.TINY_GOLDENS)}/*/{name}"
               for name in GATES.package_contents.TINY_GOLDEN_MODEL_FILES),
             *(f"!/{path}" for path in GATES.package_contents.MODEL_TESTS),
@@ -928,8 +929,11 @@ class ReleaseGateTests(unittest.TestCase):
 
         base = "Cargo.toml\nCargo.lock\nREADME.md\nsrc/lib.rs\n"
         for entry in ("tests/fixtures/gguf_models/llama3.json", "tests/gguf_models.rs",
+                      "tests/fixtures/lora_goldens/gpt2/first/adapter_model.safetensors", "tests/lora_goldens.rs",
                       "tests/fixtures/tiny_goldens/llama3/golden.json",
                       "tests/fixtures/tiny_goldens/llama3/model.safetensors",
+                      "tests/fixtures/tiny_goldens/qwen3-moe-fp8/model-00002-of-00002.safetensors",
+                      "tests/fixtures/tiny_goldens/qwen3-moe-fp8/model.safetensors.index.json",
                       "tests/support/tiny_goldens.rs", "tests/tiny_goldens_llama.rs"):
             with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "repository-only test models"):
                 GATES.validate_package_listing(base + entry + "\n")

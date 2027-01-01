@@ -1081,22 +1081,101 @@ fn router_projections_apply_adapters_at_either_precision() {
             .expect("projection")
             .into_data()
     );
-    let wide = |tensor: Tensor<TestBackend, 2>| tensor.cast(DType::F32);
-    let style = &router.adapters[0];
-    let update = (wide(style.down.val()) * 0.5).matmul(wide(style.up.val()));
-    let merged = wide(router.weight.val()) + update;
-    let expected = wide(input.clone()).matmul(merged).into_data();
+    // F32 routing converts everything first; nothing is rounded to F16 in between.
+    let wide = router.clone().map(&mut Cast(DType::F32));
+    let expected = crate::operations::linear(input.clone().cast(DType::F32), &wide)
+        .expect("F32 projection")
+        .into_data();
     let fp32 = router_logits(input.clone(), &router, RouterProjectionPrecision::Fp32);
     assert_eq!(fp32.expect("fp32").into_data(), expected);
 
-    router.adapters[0].scale = f64::NAN;
+    // Neither NaN nor a number beyond F32 may reach the logits.
+    for scale in [f64::NAN, 1e39] {
+        router.adapters[0].scale = scale;
+        for precision in [
+            RouterProjectionPrecision::ModelDtype,
+            RouterProjectionPrecision::Fp32,
+        ] {
+            let error = router_logits(input.clone(), &router, precision).expect_err("scale");
+            assert!(error.to_string().contains("adapter.style.scale"), "{error}");
+        }
+    }
+}
+
+/// Batch rows route with their own adapter weights, unrounded in the F32 projection.
+#[test]
+fn router_projections_weigh_adapters_per_row() {
+    use crate::projection::test_support::{Cast, adapter, matrix, plain};
+    use burn::module::Module;
+    let weights = [0.1, 0.0, -1.7];
+    let mut router = plain::<TestBackend>([6, 4], false);
+    router.adapters.push(adapter("style", [6, 2, 4], 0.7, 1.0));
+    let mut router = router.map(&mut Cast(DType::F16));
+    let single = router.clone();
+    router.adapters[0]
+        .set_row_weights(&weights)
+        .expect("weights");
+    let input = matrix::<TestBackend>(6, 6, 0.4)
+        .cast(DType::F16)
+        .reshape([3, 2, 6]);
     for precision in [
         RouterProjectionPrecision::ModelDtype,
         RouterProjectionPrecision::Fp32,
     ] {
-        let error = router_logits(input.clone(), &router, precision).expect_err("NaN scale");
-        assert!(error.to_string().contains("adapter.style.scale"), "{error}");
+        let logits = router_logits(input.clone(), &router, precision).expect("batch");
+        for (row, weight) in weights.into_iter().enumerate() {
+            let mut alone = single.clone();
+            alone.adapters[0].strength = weight;
+            let expected =
+                router_logits(input.clone().narrow(0, row, 1), &alone, precision).expect("row");
+            assert_eq!(
+                logits.clone().narrow(0, row, 1).into_data(),
+                expected.into_data(),
+                "{precision:?}, row {row}"
+            );
+        }
+        // A token list does not say which rows its tokens belong to.
+        let flat = input.clone().reshape([6, 6]);
+        assert!(router_logits(flat, &router, precision).is_err());
     }
+}
+
+/// A packed router multiplies with the numbers that its codes stand for, adapters included.
+#[test]
+fn packed_router_projections_are_unpacked_for_f32() {
+    use crate::{
+        checkpoint::quantization::SymmetricQuantization,
+        projection::test_support::{adapter, matrix, packed},
+    };
+    use burn::tensor::Tolerance;
+    let input = matrix::<TestBackend>(3, 64, 0.9);
+    let fp32 = RouterProjectionPrecision::Fp32;
+    for scheme in [SymmetricQuantization::Q4, SymmetricQuantization::Q8] {
+        let mut router = packed::<TestBackend>([64, 4], scheme, 0.3);
+        let numbers = router.dense_weight(DType::F32).expect("numbers");
+        let expected = input.clone().matmul(numbers).into_data();
+        let logits = router_logits(input.clone(), &router, fp32).expect("logits");
+        assert_eq!(logits.into_data(), expected);
+
+        router.adapters.push(adapter("style", [64, 2, 4], 0.5, 1.0));
+        let adapted = router_logits(input.clone(), &router, fp32).expect("adapted");
+        let expected = input
+            .clone()
+            .matmul(router.dense_weight(DType::F32).expect("sum"));
+        adapted
+            .into_data()
+            .assert_approx_eq::<f32>(&expected.into_data(), Tolerance::absolute(1e-5));
+    }
+}
+
+/// Where a packed router cannot be unpacked, routing fails with a reason instead of a panic.
+#[cfg(feature = "autodiff")]
+#[test]
+fn packed_routers_are_refused_on_an_autodiff_backend() {
+    let router = crate::projection::test_support::packed_on_autodiff([64, 4]);
+    let input = crate::projection::test_support::matrix(3, 64, 0.9);
+    let error = router_logits(input, &router, RouterProjectionPrecision::Fp32).unwrap_err();
+    assert!(error.to_string().contains("inner backend"), "{error}");
 }
 
 /// Keeping every group is the identity, so group-limited routing then equals greedy routing.

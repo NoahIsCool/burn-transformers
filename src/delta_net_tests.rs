@@ -8,11 +8,11 @@ use burn::{
 use crate::architecture::TokenMask;
 
 use super::{
-    CHUNKS_PER_BLOCK, ChunkBlock, ChunkOperands, DeltaNetMode, DeltaRuleConfig, DeltaRuleInput,
-    GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetState, PreparedDeltaRule, block_chunk_ranges,
-    causal_decay_matrix, chunked_gated_delta_rule, mask_hidden, prefers_recurrence,
-    recurrent_gated_delta_rule, recurrent_gated_delta_rule_with_snapshots, softplus,
-    unit_lower_inverse,
+    CHUNKS_PER_BLOCK, ChunkBlock, ChunkOperands, Decay, DeltaNetMode, DeltaRuleConfig,
+    DeltaRuleInput, GatedDeltaNet, GatedDeltaNetConfig, GatedDeltaNetState, PreparedDeltaRule,
+    block_chunk_ranges, causal_decay_matrix, chunked_gated_delta_rule, mask_hidden,
+    prefers_recurrence, recurrent_gated_delta_rule, recurrent_gated_delta_rule_with_snapshots,
+    softplus, unit_lower_inverse,
 };
 
 /// Deterministic F32 CPU backend for recurrent and chunked delta-rule comparisons.
@@ -580,7 +580,9 @@ fn legacy_chunked(
     input: DeltaRuleInput<TestBackend>,
     config: DeltaRuleConfig,
 ) -> (Tensor<TestBackend, 4>, Tensor<TestBackend, 4>) {
-    let prepared = PreparedDeltaRule::new(input, config.qk_l2_epsilon).unwrap();
+    let prepared = PreparedDeltaRule::new(input, config.qk_l2_epsilon)
+        .unwrap()
+        .scale_query();
     // The oracle works head-major: `[batch, heads, sequence, ·]`.
     let head_major = |tensor: &Tensor<TestBackend, 4>| tensor.clone().swap_dims(1, 2);
     let head_scalars = |tensor: &Tensor<TestBackend, 3>| tensor.clone().swap_dims(1, 2);
@@ -589,10 +591,10 @@ fn legacy_chunked(
         head_major(&prepared.key),
         head_major(&prepared.value),
     );
-    let (beta_all, decay_all) = (
-        head_scalars(&prepared.beta),
-        head_scalars(&prepared.log_decay),
-    );
+    let Decay::Logarithm(log_decay) = &prepared.decay else {
+        panic!("nothing edited the decay");
+    };
+    let (beta_all, decay_all) = (head_scalars(&prepared.beta), head_scalars(log_decay));
     let [batch, heads, sequence, key_width] = query_all.dims();
     let value_width = value_all.dims()[3];
     let mut state = prepared
@@ -730,14 +732,14 @@ fn short_prompts_and_partial_tails_run_unpadded() {
     };
     let prepared = PreparedDeltaRule::new(long_fixture(10), config.qk_l2_epsilon).unwrap();
     let operands = ChunkOperands::new(&prepared, config.chunk_size);
-    assert_eq!((operands.chunk, operands.chunks), (10, 1));
+    assert_eq!((operands.key.dims()[2], operands.chunks), (10, 1));
     let block = ChunkBlock::new(&operands, 0..1);
     assert_eq!(block.attention.dims(), [1, 1, 2, 10, 10]);
     assert_eq!(block.transformed_value.dims(), [1, 1, 2, 10, 3]);
     assert_eq!(block.chunk_decay.dims(), [1, 1, 2, 1, 1]);
     // Several chunks share one padded `C`.
     let operands = ChunkOperands::new(&prepared, 4);
-    assert_eq!((operands.chunk, operands.chunks), (4, 3));
+    assert_eq!((operands.key.dims()[2], operands.chunks), (4, 3));
     let block = ChunkBlock::new(&operands, 0..3);
     assert_eq!(block.attention.dims(), [3, 1, 2, 4, 4]);
 
@@ -2142,6 +2144,110 @@ fn convolution_silu_is_rounded_once_in_half_precision() {
         }
         if dtype == DType::BF16 {
             assert_eq!((once[1], composed[1]), (2.656_25, 2.640_625));
+        }
+    }
+}
+
+#[cfg(feature = "cpu")]
+mod cubecl_cpu {
+    //! The mixer on Burn's CubeCL CPU backend, which reshapes views by the rules of the GPU
+    //! backends.
+
+    use burn::backend::Cpu;
+
+    use super::*;
+    use crate::models::shared::{
+        mixer_host::{delta_net, states},
+        test_support::{mask_from_rows, max_gap},
+    };
+
+    /// A mixer whose convolution remembers one column.
+    ///
+    /// It has as many key heads as value heads: shared ones meet a defect of this backend alone
+    /// (`docs/upstream/15-cubecl-cpu-reshape-copy.md`) if a row is padded.
+    fn config() -> GatedDeltaNetConfig {
+        GatedDeltaNetConfig {
+            convolution_kernel: 2,
+            ..GatedDeltaNetConfig::new(5, 4, 4, 3, 2)
+        }
+    }
+
+    /// Reads a prompt with snapshots and then its last token alone.
+    ///
+    /// Returns both outputs, and the states and histories after every token of the prompt.
+    fn run<B: Backend>() -> [Vec<f32>; 4] {
+        let config = config();
+        let mixer = delta_net::<B>(config, 3);
+        let tokens = 17;
+        let text = states::<B>([2, tokens, 5], 5);
+        let second = (0..tokens).map(|token| token >= 3).collect();
+        let mask = mask_from_rows::<B>(&[vec![true; tokens], second]);
+        let part = |start, length| {
+            let mask = mask.as_tensor().clone().narrow(1, start, length);
+            (text.clone().narrow(1, start, length), TokenMask::new(mask))
+        };
+
+        let mut state =
+            GatedDeltaNetState::zeros(&config, 2, &Default::default()).expect("valid state");
+        let (prompt, valid) = part(0, tokens - 1);
+        let (prompt, seen) = mixer
+            .forward_with_snapshots(prompt, Some(&valid), &mut state)
+            .expect("valid pass");
+        let (last, valid) = part(tokens - 1, 1);
+        let last = mixer
+            .forward_with_state(last, Some(&valid), &mut state, DeltaNetMode::Recurrent)
+            .expect("valid pass");
+        [
+            prompt.into_data(),
+            last.into_data(),
+            seen.recurrent.into_data(),
+            seen.convolution.into_data(),
+        ]
+        .map(|data| data.to_vec().expect("f32 tensor data"))
+    }
+
+    /// The recurrence matches Flex, also where a view ends in an axis of one element.
+    ///
+    /// The last token comes with its column of the prompt's mask, whose rows lie a whole prompt
+    /// apart, and a kernel of two keeps a history of one column. Burn 0.21 would lose their
+    /// strides if [`insert_axis`](crate::layout::insert_axis) did not prepend the new axis.
+    #[test]
+    #[ignore = "slow: the CubeCL CPU backend compiles every kernel at run time; run with --include-ignored"]
+    fn cubecl_cpu_matches_flex() {
+        let names = ["prompt", "last token", "states", "histories"];
+        for ((actual, expected), name) in run::<Cpu>().iter().zip(run::<TestBackend>()).zip(names) {
+            let gap = max_gap(actual, &expected);
+            assert!(gap <= 1e-5, "{name}: {gap}");
+        }
+    }
+
+    /// The gradient of a text of one token matches Flex.
+    ///
+    /// Burn 0.21 would misread the gradient of the convolution's only output column; see
+    /// [`depthwise_conv1d`](crate::operations::depthwise_conv1d). Longer texts meet a defect of
+    /// this backend alone in the backward pass (`docs/upstream/15-cubecl-cpu-reshape-copy.md`).
+    #[cfg(feature = "autodiff")]
+    #[test]
+    #[ignore = "slow: the CubeCL CPU backend compiles every kernel at run time; run with --include-ignored"]
+    fn cubecl_cpu_gradient_of_one_token_matches_flex() {
+        use burn::{backend::Autodiff, module::Module, tensor::backend::AutodiffBackend};
+
+        use crate::models::shared::mixer_host::text_gradient;
+
+        /// Returns the gradient of one token in each of two rows.
+        fn gradient<B: AutodiffBackend>(mode: DeltaNetMode) -> Vec<f32> {
+            let config = config();
+            let mixer = delta_net::<B>(config, 3).no_grad();
+            let mut state = GatedDeltaNetState::zeros(&config, 2, &Default::default()).unwrap();
+            text_gradient(states([2, 1, config.hidden_size], 5), |text| {
+                let mixed = mixer.forward_with_state(text, None, &mut state, mode);
+                mixed.unwrap()
+            })
+        }
+        for mode in [DeltaNetMode::Recurrent, DeltaNetMode::ChunkedPrefill] {
+            let expected = gradient::<Autodiff<TestBackend>>(mode);
+            let gap = max_gap(&gradient::<Autodiff<Cpu>>(mode), &expected);
+            assert!(gap <= 1e-5, "{gap}: {mode:?}");
         }
     }
 }

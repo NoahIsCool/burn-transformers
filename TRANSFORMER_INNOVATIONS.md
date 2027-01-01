@@ -42,8 +42,10 @@ complete consumer workflows.
 | Typed activation selection, observation, and edits | Select layers, tokens, heads, and channels; preserve gradients for intermediate losses; borrow registered Burn modules in ordered callbacks. Captures document axes and precision, and padding remains enforced after edits. |
 | Staged execution and attention policies | Embed, run selected blocks, and normalize explicitly. Causal, bidirectional, custom connectivity, and additive biases are selectable where supported. |
 | Hooks in cached generation | One scope covers every pass of a generation and addresses the whole text by column. Tests compare it with one stateless pass over the same text for random actions, padding, and splits into passes. Implemented by the Llama family and Gemma; edits must treat tokens independently. |
+| Points inside experts and recurrent mixers | In stateless and staged passes, every sparse layer shows which experts a token runs, what their output projections read, and what each expert adds, and every Gated DeltaNet and Mamba-2 layer what a token writes into the state, lets decay, and reads. Tests compare values and edits with an F64 evaluation of the equations, on tiny random models of every family that has such layers, on the recurrent layers of Qwen3.5-0.8B, and on the first expert layers of Qwen3-30B-A3B and DeepSeek-V2-Lite. |
 | Editable T5/Qwen recipes and parameter transfer | Change block geometry, extract prefixes, and transfer compatible tensors with explicit transformations and tie reports. Tiny synthetic tests and bounded real-prefix comparisons do not promote arbitrary modified graphs to checkpoint support. |
 | Reusable mixers and residual blocks | Compose shared MLA, GQA, feed-forward modules, optional norms, and width adapters. The MLA encoder-decoder example trains a custom graph without DeepSeek family wiring. |
+| Low-rank adapters | Every matrix of a built-in or composed model can carry several LoRA adapters beside its dense or packed weight, addressed by the checkpoint's module names, with a strength per adapter and a scale per batch row. On CPUs, PEFT 0.18.1 references of thirteen tiny models agree attached, combined, by row, and merged, and those of one real checkpoint attached and merged; training changes only the factors. An adapter does not extend a checkpoint's support. |
 | Native Burn training compatibility | Full-precision graphs use Burn autodiff, optimizers, records, and optional Learner integration. Single parameter ownership, freezing, differentiable captures, dropout in inserted modules, and optimizer resume have explicit tests. Packed quantized inference remains separate from training support. |
 | Family-generic experiment traits | `HookedModel` is implemented by every built-in family and `StagedModel` by every causal family (T5 stages through `T5Encoder`, modular seq2seq models through their encoder and decoder stage views); `AutoCausalLm` implements both, `AutoSeq2SeqLm` hooks, and `LoadedModel` forwards both. The workbench runs one activation-cache, ablation, and staged-patching function on three families, and staged stacks recompose the full stack exactly. |
 | Explicit initialization | `InitPolicy` assigns initializers by parameter role with depth-scaled residual projections, path overrides, constants, and lazy application. Hugging Face `initializer_range` normal initialization and GPT-2 residual scaling are implemented and tested on synthetic models; this makes no checkpoint claim. |
@@ -220,6 +222,7 @@ checkpoint column above uses them. They make no checkpoint claim.
 | [Chunked-local connectivity](#innovation-sliding-attention) | Scalar mask oracle, property tests, fuzzing | Custom specs and shared attention |
 | [Differential attention](#innovation-differential-attention) | Transformers DiffLlama | Custom specs and shared attention |
 | [Sigmoid, group-limited, and correction-biased routing](#innovation-router-policies) | Transformers Mixtral, Qwen3-MoE, DeepSeek-V2/V3, and gpt-oss routing goldens; DeepSeek-V3 and Moonlight tiny goldens | DeepSeek (`noaux_tc`, `group_limited_greedy`); custom specs |
+| [FP8 weight matrices](#innovation-fp8) | PyTorch's `float8_e4m3fn` values; tiny DeepSeek-V3, Qwen3, and Qwen3-MoE checkpoints in FP8 against Transformers 5.2.0 on the decoded weights | The checkpoint loader, for every family |
 | [Mamba-2 in modular specs](#innovation-mamba2) | Bit-exact against the shared kernel; stateless versus cached and padded rows | Custom causal stacks and seq2seq decoders |
 
 ## Mathematical and technical descriptions
@@ -1089,6 +1092,40 @@ block, scale, and value counts and offsets; the decode table's index
 bijection; the thread partition and each unit's non-overlapping output slots;
 the nibble split; and the exact binary64 encoding of each finite-scale value.
 **Reference:** the pinned Transformers MXFP4 integration linked above.
+
+<a id="innovation-fp8"></a>
+### FP8 weight matrices
+
+DeepSeek-V3 was trained with 8-bit floats, and its matrices are published in
+them. A matrix of $R\times C$ weights is stored as one E4M3 code $X_{rc}$ per
+weight and one factor $S_{ij}$ per block of $a\times b$ weights, usually
+$128\times128$. Blocks at the right and lower edge may be cut off:
+
+$$
+W_{rc}=\operatorname{e4m3}(X_{rc})\,S_{\lfloor r/a\rfloor,\lfloor c/b\rfloor}.
+$$
+
+A code with sign $s$, exponent $e$, and mantissa $m$ stands for
+$(-1)^s2^{e-7}(1+m/8)$, or for $(-1)^s2^{-6}m/8$ if $e=0$. It has four
+significant bits, and its magnitudes reach from $2^{-9}$ to 448. The factor
+moves this range to where the weights of the block are.
+
+The loader decodes a matrix as it reads it, to the parameter's dtype or into the
+packer. Each product is rounded once to F32 and that value once to the target
+dtype, which gives the BF16 weights of DeepSeek's converter bit for bit. There
+is no FP8 execution: a decoded matrix has twice the size of its codes in BF16,
+and activations are not rounded to eight bits, as the official kernels do.
+
+**Implementation:** [`checkpoint/fp8.rs`](src/checkpoint/fp8.rs), whose integer
+core is Verus-verified: which shapes fit together; the F32 pattern nearest to
+every product, for all codes and all finite factors; which factors are usable;
+and the decoding loop with its partition into threads. The planner pairs a
+matrix with its factors in
+[`checkpoint/mapping/fp8.rs`](src/checkpoint/mapping/fp8.rs).
+**Reference:** [DeepSeek-V3 report](https://arxiv.org/abs/2412.19437) and the
+[converter](https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/inference/fp8_cast_bf16.py)
+at the checkpoint's revision; Transformers 5.2.0,
+[`finegrained_fp8.py`](https://github.com/huggingface/transformers/blob/7d9754a05193eb79b1d86aa744b622b8068008cd/src/transformers/integrations/finegrained_fp8.py).
 
 <a id="innovation-selected-dispatch"></a>
 ### Selected-expert-only dispatch

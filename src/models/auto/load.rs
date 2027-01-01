@@ -903,6 +903,10 @@ fn normalize_pad_token_named(
 }
 
 #[cfg(test)]
+#[path = "fp8_tests.rs"]
+/// Loading of FP8 checkpoints in every registered family.
+mod fp8_tests;
+#[cfg(test)]
 #[path = "load_tests.rs"]
 /// Automatic loading, artifact containment, and normalized generation-policy tests.
 mod tests;

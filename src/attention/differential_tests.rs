@@ -535,3 +535,56 @@ fn differential_attention_is_trainable() {
     }
     assert!(layer.q_proj.weight.grad(&gradients).is_some());
 }
+
+/// The matrices of all heads give the layer's output, although pairs lie side by side in it.
+///
+/// With a single token every attention map is one, so a pair's context is `(1 - lambda)`
+/// times its two values, which leaves nothing but the matrices to compare.
+#[test]
+fn weights_reproduce_the_layer_head_by_head() {
+    for (key_value_heads, bias) in [(4, false), (2, true), (1, false)] {
+        let mut config = DifferentialAttentionConfig::new(8, 4, key_value_heads, 3, 1);
+        (config.lambda_init, config.bias) = (0.4, bias);
+        let attention = config.init::<TestBackend>(&Default::default()).unwrap();
+        let attention = crate::models::shared::weight_conformance::varied_parameters(attention, 3);
+        let weights = attention.weights().unwrap();
+        assert_eq!(weights.heads(), 4);
+        assert_eq!(weights.output.dims(), [4, 3, 8]);
+        assert_eq!(weights.output_bias.is_some(), bias);
+
+        let input = crate::projection::test_support::matrix::<TestBackend>(1, 8, 0.4);
+        let row = |matrices: &Tensor<TestBackend, 3>, head: usize| {
+            matrices.clone().narrow(0, head, 1).squeeze_dim::<2>(0)
+        };
+        let value = |head: usize| {
+            let shared = weights.key_value_head(head).unwrap();
+            let value = input.clone().matmul(row(&weights.value, shared));
+            match &weights.value_bias {
+                Some(bias) => value + bias.clone().narrow(0, shared, 1),
+                None => value,
+            }
+        };
+        let factor = (1.0 - attention.lambda(DType::F32).into_scalar()) as f64;
+        let mut expected = match &weights.output_bias {
+            Some(bias) => bias.clone().unsqueeze::<2>(),
+            None => Tensor::zeros([1, 8], &input.device()),
+        };
+        for head in 0..2 {
+            let pair = [head, head + 2];
+            let contexts = pair.map(|head| value(head) * factor);
+            let both = Tensor::cat(contexts.to_vec(), 1);
+            let divisor = (both.clone() * both).mean_dim(1) + attention.norm_epsilon;
+            for (head, context) in pair.into_iter().zip(contexts) {
+                let context = context / divisor.clone().sqrt() * (1.0 - attention.lambda_init);
+                expected = expected + context.matmul(row(&weights.output, head));
+            }
+        }
+        let projection = attention.project_self(input.unsqueeze_dim(1)).unwrap();
+        let output = attention.attend(projection, None, true).unwrap();
+        let gap = (output.squeeze_dim::<2>(1) - expected).abs().max();
+        assert!(
+            gap.into_scalar() < 1e-5,
+            "{key_value_heads} key/value heads"
+        );
+    }
+}

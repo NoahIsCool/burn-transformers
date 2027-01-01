@@ -51,7 +51,7 @@ use burn::{
 
 use crate::{CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result, projection::Projection};
 use crate::{
-    architecture::{EncoderOutput, Seq2SeqInput, Seq2SeqOutput, TokenMask},
+    architecture::{EncoderOutput, ModelWeights, Seq2SeqInput, Seq2SeqOutput, TokenMask},
     attention::{AttentionPrecisionMode, GroupedQueryAttention, GroupedQueryAttentionConfig},
     feed_forward::{
         DenseFeedForward, DenseFeedForwardConfig, GatedFeedForward, GatedFeedForwardConfig,
@@ -59,7 +59,6 @@ use crate::{
     intervention::{AttentionPoints, Hooks, Layer, PointInfo},
     layout,
     normalization::{RmsNorm, RmsNormConfig},
-    operations,
     position::{T5RelativePositionBias, T5RelativePositionBiasConfig},
 };
 
@@ -78,6 +77,7 @@ mod experiment;
 mod packing;
 mod padded_hooks;
 mod recipe;
+mod weights;
 
 use block::{CrossAttentionPlan, CrossSource, FreshKeyValues, SelfAttentionPlan, StackPlan};
 
@@ -661,7 +661,7 @@ impl<B: Backend> T5ForConditionalGeneration<B> {
             return self.forward(input, options);
         }
         let validity = match self.decoder_hook_validity(&input) {
-            Ok(validity) => validity,
+            Ok(validity) => hooks.requested_validity(validity),
             // Even validity-plan failures belong to a run and invalidate old
             // captures. This error-only scope executes no model or user callback.
             Err(error) => return hooks.run(self.activation_points(), |_| Err(error)),
@@ -866,46 +866,9 @@ impl<B: Backend> T5ForConditionalGeneration<B> {
         })
     }
 
-    /// Applies the tied/scaled or independent/unscaled vocabulary projection.
-    ///
-    /// A tied head computes `(h / sqrt(d_model)) · Eᵀ` against the transposed
-    /// view of the shared `[vocabulary, d_model]` table without copying it
-    /// ([`operations::matmul_transposed`]).
+    /// Applies the tied and scaled or the independent vocabulary projection.
     fn project_logits(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        let hidden_device = hidden.device();
-        if self.config.tie_word_embeddings {
-            if self.lm_head.is_some() {
-                return Err(Error::configuration(
-                    "t5.lm_head",
-                    "tied checkpoints must not own a separate vocabulary projection",
-                ));
-            }
-            ensure_same_device(
-                "t5.shared",
-                &self.shared.weight.lazy_device(),
-                &hidden_device,
-                PARAMETERS,
-            )?;
-            let hidden = hidden.mul_scalar(1.0 / (self.config.d_model as f64).sqrt());
-            return operations::matmul_transposed(hidden, self.shared.weight.val());
-        }
-        self.lm_head
-            .as_ref()
-            .ok_or_else(|| {
-                Error::configuration(
-                    "t5.lm_head",
-                    "untied checkpoints require a separate vocabulary projection",
-                )
-            })
-            .and_then(|head| {
-                ensure_same_device(
-                    "t5.lm_head",
-                    &head.weight.lazy_device(),
-                    &hidden_device,
-                    PARAMETERS,
-                )?;
-                operations::linear(hidden, head)
-            })
+        self.readout()?.unembed(hidden)
     }
 }
 

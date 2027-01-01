@@ -76,6 +76,9 @@
 //!   scan position, opens with its kind's delimiter, closes with the matching
 //!   one, and ends inside the source, so the rewrite loop makes progress and
 //!   slices in bounds;
+//! - `next_tag_start` returns exactly where that tag starts, or, after the
+//!   last complete tag, where a tag starts that never closes
+//!   (`tag_start_scan`, `lemma_next_tag_is_the_started_tag`);
 //! - `find_tag_end` returns exactly the first closing delimiter at bracket
 //!   depth zero outside string literals (`tag_end_scan`), and `skip_string`
 //!   exactly the offset after the first unescaped closing quote, or the end
@@ -91,7 +94,9 @@
 //!   carriage return);
 //!   `marker_widths` never exceeds the tag body, and `char_boundary_at_most`
 //!   returns the largest character boundary at or below its limit (against
-//!   vstd's UTF-8 model of `str`); `is_identifier`, which picks the namespace
+//!   vstd's UTF-8 model of `str`); `newlines` counts exactly the line feeds;
+//!   `has_line_of` finds exactly a line in which MiniJinja's lexer could not
+//!   report a mistake; and `is_identifier`, which picks the namespace
 //!   attributes the sandbox clears to break reference cycles, accepts exactly
 //!   the ASCII identifiers.
 //!
@@ -122,6 +127,85 @@
 //!   a point at most once and before any exponent (never with a radix
 //!   prefix), and at most one decimal exponent.
 //!
+//! and to `src/tokenization/chat_template/guard/depth.rs`, the native stack a
+//! template's nested syntax may use, against a binary syntax tree whose edges
+//! carry the bytes MiniJinja's recursion spends on them:
+//!
+//! - `entered` and `joined` add weights exactly and accept a sum exactly when
+//!   it is at most `STACK_LIMIT`, without overflow;
+//! - a traversal that enters every part with `entered` and joins what it
+//!   finds with `joined` accepts a tree exactly when its heaviest path fits
+//!   (`measured`), so every accepted tree is parsed, compiled, and dropped
+//!   within the limit (`lemma_height_bounds_stack`);
+//! - `total_weight` is the exact weight of a tag that no parser understood,
+//!   whatever its tokens nest, up to saturation just past the limit.
+//!
+//! and to `src/tokenization/chat_template/guard/blocks.rs`, the statements that
+//! are open at a tag:
+//!
+//! - `OpenBlocks` holds exactly the sum of the open statements' weights,
+//!   never more than the limit: what an opening tag and its branches add, its
+//!   end tag releases, and no other tag releases anything; `contains` finds
+//!   exactly the open kinds;
+//! - `allows` holds exactly for the jumps (`loop(...)`, `break`, `continue`)
+//!   that reach the body of a loop past every body opened inside it
+//!   (`reaches_loop`): none crosses a macro, call block, or block, and none
+//!   that does not come back crosses a statement whose end tag gives
+//!   something back; `alternative` refuses exactly the `else` part of a
+//!   recursive loop.
+//!
+//! and to `src/tokenization/chat_template/guard/flow.rs`, how deep the values
+//! of a template can nest, as constraints between cells (a variable, an
+//! attribute, a parameter) that each stand for every value they ever hold:
+//!
+//! - `inner`, `opened`, `wrapped`, and `Flows::join` cover the items of a
+//!   value, the value inside more containers, and either of two values
+//!   (`covered`);
+//! - `Flows::solve` satisfies every floor and flow (`solved`) and returns the
+//!   least such depths whenever its steps suffice for one sweep per level the
+//!   cells can climb; `Flows::sweep` spends one step per flow, never passes a
+//!   solution, and reports a change exactly when a cell rose;
+//! - for every sequence of flows, in any order and number, no cell holds a
+//!   value deeper than its solution (`lemma_no_run_exceeds_the_solution`), so
+//!   where `exceeds` is false no run yields a value past `VALUE_NESTING`
+//!   (`lemma_bounded_values_stay_shallow`).
+//!
+//! and to `src/tokenization/chat_template/guard/calls.rs`, the same cells and
+//! flows told apart by how many macro calls run around the code:
+//!
+//! - `unroll` returns a copy of every cell, floor, and flow for every call
+//!   depth up to the given one, lets every call read the variables of the
+//!   calls around it, and hands arguments one call further in (`unrolls`), or
+//!   `None` exactly when the copies could not be numbered;
+//! - for every sequence of stores at these depths, each reading only what
+//!   its scope lets it see, no value is deeper than the solved depth of the
+//!   copy it is read from (`lemma_no_nested_run_exceeds_the_solution`), so
+//!   where `exceeds_in_calls` is false no expression yields a value past
+//!   `VALUE_NESTING` (`lemma_nested_values_stay_shallow`).
+//!
+//! and to `src/tokenization/chat_template/sandbox/slices.rs`, the views that
+//! replace MiniJinja's nested slices:
+//!
+//! - `select` and `select_unsized` return exactly the progression of indices
+//!   of `[start:stop:step]` (`forward`, `backward`), every index below the
+//!   length and none missing at the end;
+//! - `within` selects from a selection what selecting twice does, item by
+//!   item; `reversed` and `everything` select every index once; `position`
+//!   is the `k`-th index without overflow;
+//! - `falling_count` and `falling_item` give exactly the numbers of a `range`
+//!   with a negative step, for all 64-bit bounds.
+//!
+//! and to `src/tokenization/chat_template/keywords.rs`: for every sequence of
+//! lexemes, with brackets matched or not, `conditional_ends` returns for every
+//! position exactly the end of the conditional keyword value that starts there
+//! (`gives_conditional`, `value_end`), and 0 where none starts.
+//!
+//! and to `src/tokenization/chat_template/formats.rs`: `next_field` finds
+//! exactly the first printf conversion at or after a position
+//! (`conversion_start`, `describes`) and always moves on; `number` is the
+//! saturated decimal value of its digits; `twelve_hour`, `sunday_first`, and
+//! `name_rows` are exact, with a row inside its table for every input.
+//!
 //! The sandbox's size and budget arithmetic in
 //! `src/tokenization/chat_template/limits.rs` is checked by
 //! `verus/robustness.rs`.
@@ -130,11 +214,14 @@
 //! truncation, and post-processing (the `tokenizers` crate), streamed
 //! decoding (`tokenizers::DecodeStream`), the Burn tensor constructors, that
 //! the reference models above match MiniJinja's own lexer (the Rust tests
-//! compare them with MiniJinja on example and generated templates), the
-//! guard's recursive parser and its nesting counters, the keyword-argument rewrite's lexer, the
-//! `format` filter's printf width scan, `strftime` and float formatting, and
-//! the MiniJinja engine itself. See `verus/README.md` for the method,
-//! toolchain, and command.
+//! compare them with MiniJinja on example and generated templates), that the
+//! guard's recursive parser enters every construct with its weight and that
+//! the weights cover MiniJinja's stack frames (the Rust tests run the deepest
+//! accepted templates on a small stack), that it reports every way a value
+//! can move (the Rust tests run generated templates that nest values), the
+//! keyword-argument rewrite's lexer, `strftime` and float formatting, and the
+//! MiniJinja engine itself. See `verus/README.md` for the method, toolchain,
+//! and command.
 
 #![allow(unused)]
 // Loop invariants are attributes on `while` expressions, which stable Rust
@@ -153,3 +240,17 @@ pub mod vocabulary;
 pub mod scan;
 #[path = "../src/tokenization/chat_template/guard/lexer.rs"]
 pub mod lexer;
+#[path = "../src/tokenization/chat_template/guard/depth.rs"]
+pub mod depth;
+#[path = "../src/tokenization/chat_template/guard/blocks.rs"]
+pub mod blocks;
+#[path = "../src/tokenization/chat_template/guard/flow.rs"]
+pub mod flow;
+#[path = "../src/tokenization/chat_template/guard/calls.rs"]
+pub mod calls;
+#[path = "../src/tokenization/chat_template/sandbox/slices.rs"]
+pub mod slices;
+#[path = "../src/tokenization/chat_template/keywords.rs"]
+pub mod keywords;
+#[path = "../src/tokenization/chat_template/formats.rs"]
+pub mod formats;

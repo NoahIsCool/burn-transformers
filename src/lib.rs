@@ -39,6 +39,7 @@
 //! attention tensors use `[batch, heads, query, key]`. Boolean token masks use
 //! `true` for a real token and `false` for padding.
 
+pub mod adapter;
 pub mod architecture;
 pub mod attention;
 pub mod cache;
@@ -48,6 +49,7 @@ pub mod dictionary;
 pub(crate) mod division;
 pub mod error;
 pub mod experiment;
+pub mod extension;
 pub mod feed_forward;
 pub mod generation;
 pub mod initialization;
@@ -62,6 +64,7 @@ pub mod normalization;
 pub mod operations;
 pub mod position;
 pub mod projection;
+pub mod readout;
 #[cfg(feature = "tokenizers")]
 pub mod tokenization;
 pub mod training;

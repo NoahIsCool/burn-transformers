@@ -14,9 +14,9 @@
 //! backend-name branches:
 //!
 //! - [`packed_layout_is_exact`] runs one tiny probe per backend type: it builds a
-//!   `[2, 64]` Q8 tensor whose rows use scales 100x apart, and compares
-//!   `dequantize(transpose(x))` with `transpose(dequantize(x))` on the backend
-//!   itself, so the result is independent of the backend's float dtype;
+//!   `[2, 64]` Q8 tensor `W` whose rows use scales 100x apart, and compares
+//!   `x · Wᵀ` with `x · dequantize(W)ᵀ` on the backend itself. Both products are
+//!   F32, so the result is independent of the backend's own float dtype;
 //! - a mapper probe applies the parameter's own load mapper to a tiny float
 //!   tensor with pairwise-distinct dimensions `2, 3, 5, ...` and distinct signed
 //!   values, then classifies it as the identity, a pure axis permutation, or
@@ -46,6 +46,7 @@ use burn::{
     tensor::{
         DType, Tensor, TensorData,
         backend::{Backend, DTypeUsage},
+        get_device_settings,
     },
 };
 
@@ -55,8 +56,12 @@ use super::{
     permutation::{permutation_of, probe_dimension},
     storage_order, validate_parameter_install,
 };
-use crate::checkpoint::quantization::{
-    QuantizationGroupSize, SymmetricQuantization, WeightQuantizationConfig, quantize_tensor_data,
+use crate::{
+    checkpoint::quantization::{
+        QuantizationGroupSize, SymmetricQuantization, WeightQuantizationConfig,
+        quantize_tensor_data,
+    },
+    operations,
 };
 
 /// How to install packed data when its exact blocks would not survive the mapper.
@@ -172,11 +177,15 @@ pub fn install_packed_parameter<B: Backend, const D: usize>(
             // `q * s` per element in the checkpoint layout, on the device; the
             // mapper then runs float arithmetic, which a transpose keeps exact.
             // The shape was validated above and the dequantized tensor uses the
-            // backend's own float dtype, so no host round trip is needed except
-            // on a backend that wants contiguous matrices: its device memory is
-            // host memory, and reading the values back lets the storage-order
-            // policy hand the mapper a view of contiguous storage.
-            let dequantized = Tensor::<B, D>::from_data(data, &device).dequantize();
+            // backend's own float dtype, to which each F32 product is rounded once.
+            // So no host round trip is needed except on a backend that wants
+            // contiguous matrices: its device memory is host memory, and reading
+            // the values back lets the storage-order policy hand the mapper a view
+            // of contiguous storage.
+            let packed = Tensor::<B, D>::from_data(data, &device);
+            let dtype = get_device_settings::<B>(&device).float_dtype.into();
+            let dequantized = operations::unpack(packed, dtype)
+                .map_err(|_| ParameterInstallError::QuantizedAutodiff)?;
             let tensor = if storage_order::prefers_contiguous_matrices::<B>(&device) {
                 storage_order::stored_for_mapper(parameter, dequantized.into_data(), &device)
             } else {
@@ -200,8 +209,8 @@ pub fn install_packed_parameter<B: Backend, const D: usize>(
 /// allows a relative error of `1e-4`, far above F32 accumulation differences
 /// between quantized and float matmul kernels and far below requantization error.
 ///
-/// The reference dequantizes `W` in its original layout. Burn 0.21's CubeCL
-/// `dequantize` ignores the strides of a transposed packed view, so
+/// The reference unpacks `W` in its original layout ([`operations::unpack`]). Burn
+/// 0.21's CubeCL `dequantize` ignores the strides of a transposed packed view, so
 /// `dequantize(Wᵀ)` is not a valid reference there even though quantized
 /// matmul through the same view is exact.
 ///
@@ -259,9 +268,12 @@ fn probe_quantized_transpose<B: Backend>(device: &B::Device) -> bool {
     let inputs = (0..64)
         .map(|index| (index as f32 * 0.37).cos())
         .collect::<Vec<_>>();
-    let input = Tensor::<B, 2>::from_data(TensorData::new(inputs, [1, 64]), device);
+    let input = Tensor::<B, 2>::from_data(TensorData::new(inputs, [1, 64]), (device, DType::F32));
     let packed_product = input.clone().matmul(weight.clone().transpose());
-    let float_product = input.matmul(weight.dequantize().transpose());
+    let Ok(numbers) = operations::unpack(weight, DType::F32) else {
+        return false;
+    };
+    let float_product = input.matmul(numbers.transpose());
     let (Ok(packed_product), Ok(float_product)) = (
         packed_product.into_data().to_vec::<f32>(),
         float_product.into_data().to_vec::<f32>(),

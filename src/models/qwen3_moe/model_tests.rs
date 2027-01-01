@@ -7,14 +7,22 @@ use burn::{
 };
 
 use super::*;
+#[cfg(feature = "autodiff")]
+use crate::models::shared::expert_conformance::assert_expert_gradients_conform;
 use crate::{
-    CausalLanguageModel, DecodeInput, DecodeState, LogitsSelection,
+    AutoCausalLm, CausalLanguageModel, DecodeInput, DecodeState, LogitsSelection,
     cache::CacheConfig,
     checkpoint::TensorSink,
     models::{
-        config::ModelConfig, qwen3_moe::Qwen3MoeCheckpointOptions,
-        shared::test_support::deterministic_parameters,
+        config::ModelConfig,
+        qwen3_moe::Qwen3MoeCheckpointOptions,
+        shared::{
+            expert_conformance::{assert_deep_experts_conform, assert_experts_conform, padded},
+            recurrence_conformance::texts,
+            test_support::{checkpoint_in_f32, deterministic_parameters},
+        },
     },
+    moe::host::{HostRouter, SparseLayer},
 };
 
 /// CPU Flex backend with F32 activations and portable I32 indices.
@@ -1249,6 +1257,63 @@ fn experiment_input(device: &<TestBackend as BackendTypes>::Device) -> CausalLmI
     }
 }
 
+/// Describes the sparse layers to the host oracle.
+fn sparse_layers<B: Backend>(model: &Qwen3MoeForCausalLm<B>) -> Vec<SparseLayer> {
+    let layers = model.model.layers.iter().enumerate();
+    let sparse = layers.filter_map(|(index, layer)| Some((index, layer.sparse_mlp.as_ref()?)));
+    let router = HostRouter::softmax(2, true);
+    sparse
+        .map(|(index, moe)| SparseLayer::of(Layer::decoder(index), moe, None, router.clone()))
+        .collect()
+}
+
+/// Every expert point follows its equation, in padded batches and in staged runs.
+#[test]
+fn expert_points_conform() {
+    let model = deterministic_parameters(experiment_model().0, 7);
+    let layers = sparse_layers(&model);
+    assert_eq!(layers.len(), 2);
+    let rows = padded(&[3, 17, 8, 25], &[5, 30, 9]);
+    assert_experts_conform(&model, &layers, &rows, 1e-5);
+}
+
+/// The trained experts of Qwen3-30B-A3B follow the equations at every point too.
+///
+/// All 48 layers take 122 GB in F32. A folder that holds only the first of them, as
+/// `RELEASE_GATES.md` describes it, is checked as far as it goes:
+///
+/// ```text
+/// TRANSFORMERS_QWEN3_MOE_DIR=/path/to/Qwen3-30B-A3B cargo test --release --lib \
+///   qwen3_moe::model::tests::expert_points_of_a_checkpoint -- --ignored
+/// ```
+#[test]
+#[ignore = "requires TRANSFORMERS_QWEN3_MOE_DIR with layers of the pinned Qwen3-30B-A3B"]
+fn expert_points_of_a_checkpoint_conform() {
+    let AutoCausalLm::Qwen3Moe(model) = checkpoint_in_f32("TRANSFORMERS_QWEN3_MOE_DIR") else {
+        panic!("the checkpoint belongs to another family");
+    };
+    let describe = |index: usize| {
+        let moe = model.model.layers[index].sparse_mlp.as_ref()?;
+        // Eight of the 128 experts run for each token, and their weights add up to one.
+        let router = HostRouter::softmax(8, true);
+        Some(SparseLayer::of(Layer::decoder(index), moe, None, router))
+    };
+    let checked = assert_deep_experts_conform(&model, &describe, &texts(40, 25, 151_936), 1e-5);
+    assert_eq!(checked, model.model.layers.len());
+}
+
+/// Gradients at the neurons and outputs of experts are the effect of edits.
+#[cfg(feature = "autodiff")]
+#[test]
+fn expert_gradients_conform() {
+    /// Differentiable CPU backend.
+    type Ad = burn::backend::Autodiff<TestBackend>;
+    let model = Qwen3MoeForCausalLm::<Ad>::init(tiny_config(), &Default::default()).unwrap();
+    let model = deterministic_parameters(model, 7);
+    let rows = padded(&[3, 17, 8, 25], &[5, 30, 9]);
+    assert_expert_gradients_conform(&model, Layer::decoder(1), &rows);
+}
+
 /// The catalog lists router points for sparse layers and gate points for dense ones, in order.
 #[test]
 fn activation_catalog_names_router_and_dense_points() {
@@ -1271,7 +1336,7 @@ fn activation_catalog_names_router_and_dense_points() {
             .position(|name| *name == format!("decoder.layers.{layer}.mlp.input"))
             .unwrap();
         assert_eq!(names[input + 1], router);
-        assert_eq!(names[input + 2], weights);
+        assert_eq!(names[input + 3], weights);
         assert_eq!(Layer::decoder(layer).router_logits().info().name, router);
         assert_eq!(Layer::decoder(layer).router_weights().info().name, weights);
     }
@@ -1511,14 +1576,16 @@ fn failing_hooks(point: &PointInfo) -> Hooks<'static, TestBackend> {
     hooks
 }
 
-/// Asserts that a hooked call failed with the deliberate callback error.
+/// Asserts that a hooked call failed with the deliberate callback error, or with the reason why
+/// the point takes no edit.
 fn assert_hook_failure<T: core::fmt::Debug>(result: Result<T>, point: &PointInfo) {
     let error = result.expect_err(&point.name);
-    assert!(
-        error.to_string().contains(HOOK_FAILURE),
-        "{}: {error}",
-        point.name
-    );
+    let cause = if point.is_read_only() {
+        "edit mlp.router_logits instead"
+    } else {
+        HOOK_FAILURE
+    };
+    assert!(error.to_string().contains(cause), "{}: {error}", point.name);
 }
 
 /// A failing callback at any catalog point aborts the fused and staged passes with its error.
@@ -1661,38 +1728,77 @@ fn stepwise_routing_matches_the_fused_module_for_both_weighting_precisions() {
         let moe = model.model.layers[1].sparse_mlp.as_mut().unwrap();
         moe.weighting_precision = precision;
         let fused = moe.forward(input.clone()).unwrap();
-        let (hidden, logits) =
-            routed_with_hooks(moe, input.clone(), Layer::decoder(1), &mut Hooks::new()).unwrap();
+        let stepwise = moe
+            .forward_with_hooks(input.clone(), None, Layer::decoder(1), &mut Hooks::new())
+            .unwrap();
         assert_eq!(
-            hidden.to_data(),
+            stepwise.hidden_state.to_data(),
             fused.hidden_state.to_data(),
             "{precision:?}"
         );
         assert_eq!(
-            logits.to_data(),
+            stepwise.router_logits.to_data(),
             fused.router_logits.to_data(),
             "{precision:?}"
         );
     }
 }
 
-/// Step-wise routing rejects shared experts it cannot expose and inputs of the wrong extent.
+/// Step-wise routing rejects inputs of the wrong extent.
 #[test]
-fn stepwise_routing_rejects_shared_experts_and_malformed_inputs() {
-    let (mut model, device) = experiment_model();
+fn stepwise_routing_rejects_malformed_inputs() {
+    let (model, device) = experiment_model();
     let layer = Layer::decoder(1);
-    let moe = model.model.layers[1].sparse_mlp.as_mut().unwrap();
+    let moe = model.model.layers[1].sparse_mlp.as_ref().unwrap();
     for shape in [[0, 2, 8], [1, 0, 8], [1, 2, 7]] {
-        let error = routed_with_hooks(moe, Tensor::zeros(shape, &device), layer, &mut Hooks::new())
+        let error = moe
+            .forward_with_hooks(
+                Tensor::zeros(shape, &device),
+                None,
+                layer,
+                &mut Hooks::new(),
+            )
             .expect_err("malformed router input");
         assert!(error.to_string().contains("moe.input"), "{error}");
     }
-    let shared = moe.routed[0].clone();
-    moe.shared.push(shared);
-    let error = routed_with_hooks(moe, readout_hidden(8, &device), layer, &mut Hooks::new())
-        .expect_err("shared experts have no router point");
-    assert!(matches!(error, Error::BackendCapability(_)));
-    assert!(error.to_string().contains("shared experts"), "{error}");
+}
+
+/// A block that was given shared experts lists both branches and emits them.
+#[test]
+fn a_block_with_shared_experts_shows_both_branches() {
+    let (model, device) = experiment_model();
+    let mut model = deterministic_parameters(model, 11);
+    let layer = Layer::decoder(1);
+    let branches = [layer.routed_output(), layer.shared_output()];
+    let catalog = model.activation_points();
+    assert!(
+        branches
+            .iter()
+            .all(|point| !catalog.contains(&point.info()))
+    );
+
+    let moe = model.model.layers[1].sparse_mlp.as_mut().unwrap();
+    let expert = moe.routed[0].clone();
+    moe.shared.push(expert.clone());
+    let catalog = model.activation_points();
+    assert!(branches.iter().all(|point| catalog.contains(&point.info())));
+
+    let tokens = CausalLmInput::new(Tensor::from_ints([[1, 2, 3]], &device));
+    let mut hooks = Hooks::new();
+    let input = hooks.capture(layer.mlp_input());
+    let captured = branches.map(|point| hooks.capture(point));
+    let output = hooks.capture(layer.mlp_output());
+    model
+        .forward_with_hooks(tokens, &ForwardOptions::default(), &mut hooks)
+        .unwrap();
+    let [routed, shared] = captured.map(|capture| hooks.get(&capture).unwrap());
+    let expected = expert.forward(hooks.get(&input).unwrap()).unwrap();
+    assert!(expected.clone().abs().max().into_scalar() > 0.0);
+    assert_eq!(shared.to_data(), expected.into_data());
+    assert_eq!(
+        (routed + shared).into_data(),
+        hooks.get(&output).unwrap().into_data()
+    );
 }
 
 /// The runtime implements only the released zero-dropout attention.
@@ -1906,7 +2012,8 @@ fn stepwise_routing_rejects_non_finite_router_scores() {
     let mut values = vec![0.25_f32; 2 * 8];
     values[8] = f32::NAN;
     let input = Tensor::<TestBackend, 3>::from_data(TensorData::new(values, [1, 2, 8]), &device);
-    let stepwise = routed_with_hooks(moe, input.clone(), Layer::decoder(1), &mut Hooks::new())
+    let stepwise = moe
+        .forward_with_hooks(input.clone(), None, Layer::decoder(1), &mut Hooks::new())
         .expect_err("a NaN token has no expert ranking");
     let fused = moe
         .forward(input)

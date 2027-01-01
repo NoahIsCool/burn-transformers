@@ -47,6 +47,20 @@ pub(super) enum Action<'a, B: Backend> {
     ),
 }
 
+impl<B: Backend> Action<'_, B> {
+    /// Whether later computation can depend on the action.
+    ///
+    /// A capture in the gradient graph counts, because the gradient reaches it
+    /// through everything that is computed from the activation.
+    pub(super) const fn changes_activation(&self) -> bool {
+        match self {
+            Self::Edit(_) | Self::Replace(_) => true,
+            Self::Capture { detach, .. } => !*detach,
+            Self::Observe(_) => false,
+        }
+    }
+}
+
 /// What a capture holds between and during scopes.
 pub(super) enum CaptureState<B: Backend> {
     /// No scope has run, or the latest one failed.
@@ -111,12 +125,6 @@ pub(super) struct Entry<'a, B: Backend> {
     pub(super) action: Action<'a, B>,
     /// Whether it runs after all other actions at the point; see [`Selection::settled`](super::Selection::settled).
     pub(super) settled: bool,
-    /// Whether the executing pass computes selected elements, so that it must emit the point.
-    pub(super) expected: bool,
-    /// Whether the executing pass has emitted the point.
-    pub(super) visited: bool,
-    /// Whether any pass of the current scope has emitted the point.
-    pub(super) seen: bool,
     /// Whether any pass of the current scope has told the point's shape, which must hold the selection.
     pub(super) described: bool,
 }
@@ -157,9 +165,6 @@ impl<'a, B: Backend> Entry<'a, B> {
             keys: 0..OPEN_END,
             action,
             settled: false,
-            expected: false,
-            visited: false,
-            seen: false,
             described: false,
         }
     }
@@ -278,9 +283,6 @@ impl<'a, B: Backend> Entry<'a, B> {
 
     /// Releases captured tensors and resets the accounting of the previous scope.
     pub(super) fn release(&mut self) {
-        self.expected = false;
-        self.visited = false;
-        self.seen = false;
         self.described = false;
         if let Action::Capture { state, .. } = &mut self.action {
             *state = CaptureState::Empty;

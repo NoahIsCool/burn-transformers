@@ -347,6 +347,9 @@ milestones above or the advertised checkpoint support:
   transcoders load from local files, attach to the activation that their files
   name, and work as hooks in every causal family; training uses native Burn
   ([DICTIONARIES.md](DICTIONARIES.md)). Running published weights is open.
+- **Low-rank adapters.** Every matrix of every model can carry LoRA adapters,
+  addressed by checkpoint module names, with scales per row for mixed batches,
+  exact or approximate unmerging, training in a frozen model, and PEFT files.
 - **New families.** The dense-decoder Llama family (`llama`, `mistral`,
   `qwen2`, `qwen3`, `smollm3`, `olmo2`), Gemma 2/3 text, and gpt-oss, each with
   tiny Transformers goldens and real-checkpoint gates that passed on Flex and
@@ -354,8 +357,8 @@ milestones above or the advertised checkpoint support:
   gates remain open.
 - **Shared mechanisms.** Connectivity masks, sinks, soft caps, differential
   attention, every RoPE scaling rule, one router for softmax/sigmoid and
-  grouped routing, clamped SwiGLU, a shared Mamba-2 mixer, MXFP4 decoding, and
-  explicit initialization policies. Modular specs can use attention and
+  grouped routing, clamped SwiGLU, a shared Mamba-2 mixer, MXFP4 and FP8 decoding,
+  and explicit initialization policies. Modular specs can use attention and
   final-logit soft caps, the embedding scale, dense and routed clamped SwiGLU,
   and the shared Mamba-2 mixer; Muse Glimmer's scale-free embedding norm and
   bounded logit map, GPT-2 absolute positions, GPT-NeoX parallel residuals,
@@ -363,8 +366,8 @@ milestones above or the advertised checkpoint support:
   `architecture::spec` "Not expressible" table).
 - **Batched cached execution.** Every family decodes ragged batches in one
   pass per step through atomic cache step writes.
-- **Verification.** 26 Verus harnesses (3,056 verified, 0 errors), checked in
-  CI on every source change, and fifteen fuzz targets.
+- **Verification.** 26 Verus harnesses (3,421 verified, 0 errors), checked in
+  CI on every source change, and seventeen fuzz targets.
 
 Open work carried forward: hooks in the cached passes of the families whose
 registry entry says `cached_hooks: pending`, T5 staged views on the

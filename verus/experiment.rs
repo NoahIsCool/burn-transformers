@@ -48,6 +48,14 @@
 //!   (`lemma_pass_extends_in_order`), `is_shifted` tells exactly whether one
 //!   differs from its position, and a table that `still_lists` accepts after
 //!   each pass lists every recorded column (`lemma_accepted_table_stays_right`).
+//! - `src/intervention/progress.rs`: the account of a scope and its passes. Every
+//!   function of `Progress` does what one event does to the history that `replay`
+//!   defines, or refuses it exactly when that history is impossible. So passes
+//!   never overlap (`lemma_passes_do_not_overlap`), a pass counts only when every
+//!   action was served that it owed something
+//!   (`lemma_a_counted_pass_serves_every_action`), nothing follows a failed pass
+//!   (`lemma_a_failure_is_final`), and results are read only where every pass has
+//!   ended and counts (`lemma_every_pass_of_a_complete_scope_counts`).
 //! - `src/experiment/bounds.rs`: positional extents (`extent_after`,
 //!   `max + 1` without overflow), position/label range checks
 //!   (`range_within`), the exact classification of a position readback
@@ -105,6 +113,9 @@ pub mod slots;
 
 #[path = "../src/intervention/records.rs"]
 pub mod records;
+
+#[path = "../src/intervention/progress.rs"]
+pub mod progress;
 
 #[path = "../src/experiment/bounds.rs"]
 pub mod bounds;

@@ -97,6 +97,7 @@
 //! to evaluate the faithful, overflowing F16 graph for experiments. Gemma 2
 //! declares no hazard: no Gemma 2 checkpoint has been measured in F16.
 
+mod adapter;
 mod architecture;
 mod checkpoint;
 mod config;

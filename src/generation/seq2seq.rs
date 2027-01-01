@@ -284,6 +284,15 @@ pub struct Seq2SeqBeamSearchOutput {
 /// finished scores are ordered by cumulative score, lexicographic token IDs,
 /// and finally creation order. These rules make results reproducible even when
 /// a backend's vocabulary sort does not define ties.
+///
+/// # Adapters per row
+///
+/// The encoder runs once with one row per source, the decoder with one row per beam.
+/// No table of [`set_row_scales`](crate::adapter::AdapterTargets::set_row_scales)
+/// describes both unless `num_beams` is one, so with more beams a model that has such
+/// scales returns their error about the number of rows. Search sources that use
+/// different adapters in separate calls instead, and switch the adapters in between
+/// with [`set_scale`](crate::adapter::AdapterTargets::set_scale).
 pub fn generate_seq2seq_beam_search<B, M>(
     model: &M,
     request: Seq2SeqBeamSearchRequest<B>,

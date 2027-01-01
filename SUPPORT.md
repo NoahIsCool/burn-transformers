@@ -48,11 +48,12 @@ so pointing those variables at another LLVM has no effect.
 
 No library code depends on `cpu`; it gates tests only: the CubeCL CPU
 validation below (`cpu` modules in `tests/backend_parity.rs`, the three
-`tests/tiny_goldens_*.rs` suites, and `src/moe/router_tests.rs`), and three
-test reports that record whether it is enabled (`cfg!(feature = "cpu")` in
-`tests/muse_glimmer_artifacts.rs`, `tests/qwen35_benchmarks.rs`, and
-`tests/support/benchmark_identity.rs`). On such a host, omit the feature:
-lint with
+`tests/tiny_goldens_*.rs` suites, and four unit test files of the library:
+`src/moe/router_tests.rs`, `src/moe/hooks_tests.rs`, `src/delta_net_tests.rs`,
+and `src/mamba2_tests.rs`), and three test reports that record whether it is
+enabled (`cfg!(feature = "cpu")` in `tests/muse_glimmer_artifacts.rs`,
+`tests/qwen35_benchmarks.rs`, and `tests/support/benchmark_identity.rs`). On
+such a host, omit the feature: lint with
 `--no-default-features --features std,flex,cuda,rocm,tokenizers,chat-templates,autodiff,train`,
 which compiles the same crate code, or build inside a container with a newer
 userland (Singularity or Apptainer with an Ubuntu 22.04 image, for example).
@@ -91,7 +92,12 @@ or expanded view at the wrong coordinates (fixed in Burn 0.22;
 group-limited router, the rotary de-interleave of multi-head latent attention,
 and a masked gated DeltaNet whose key heads are shared by several value heads
 meet it, and those cases deviate from Flex by up to `0.58`; any other graph
-that reshapes such a view can return wrong values on this backend. The crate
+that reshapes such a view can return wrong values on this backend, or die of
+SIGFPE on x86-64. That includes hooks at the points of a recurrence with one
+number per head and token (`decay`, `write_strength`, and `time_step`), because
+the engine flattens what it shows. Backward passes meet it too: for five
+tokens, the gradient with respect to the input of a tiny gated DeltaNet was off
+by up to `0.70`, and that of a tiny Mamba-2 layer by up to `1.81`. The crate
 does not work around it.
 
 CI's `cpu-parity` job runs the passing cases on x86-64 `ubuntu-latest`, where
@@ -147,6 +153,13 @@ example that no sliding window limits the attention. An architecture, a block
 type, a splitting rule, or a stated setting without import rules is an error,
 never an approximation.
 
+[FP8 checkpoints](README.md#fp8-checkpoints) such as DeepSeek-V3's are decoded
+with the arithmetic of DeepSeek's converter to BF16, which gives the same
+weights. Tiny models and the headers of published files are tested. No published
+FP8 weights have been run, so none of these checkpoints is supported. Logits are
+those of the BF16 weights; the official kernels round activations to eight bits
+as well, and give others.
+
 Gemma 3 is not supported in F16, and the crate says so instead of returning
 NaN. The measured Gemma 3 checkpoints (gemma-3-4b-it, 12b-it, and 27b-it)
 overflow F16 in Transformers as well: in gemma-3-4b-it the residual addition
@@ -186,6 +199,17 @@ must not be inferred from a family-wide implementation. Qwen's historical
 approximately 25% throughput slowdown is accepted as an unresolved limitation;
 the user approved the controlled September 10 baseline for future comparisons,
 not a claim that the historical regression was explained or repaired.
+
+### Adapters
+
+LoRA folders in the format of PEFT 0.18.1 load for every family whose
+checkpoints load. Ranks, scales, patterns, and target rules follow PEFT, and
+every option that gives the file another meaning is refused by name. Adapters
+are experimental: on CPUs (Flex), thirteen tiny models and one real checkpoint
+(SmolLM-135M in F32, BF16, and F16) agree with PEFT. On an RTX 3090 every
+compared greedy token of that checkpoint agrees, but its logits exceed their
+limits ([gates](RELEASE_GATES.md)). An adapter does not extend a checkpoint's
+support.
 
 ### Performance gate of the Qwen3.5-0.8B profile
 

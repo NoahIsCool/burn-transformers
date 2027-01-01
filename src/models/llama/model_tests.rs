@@ -12,7 +12,7 @@ use crate::{
     Error, LogitsSelection,
     architecture::{HookedCausalLanguageModel, HookedModel, StagedModel},
     experiment::AttentionPolicy,
-    intervention::Stack,
+    intervention::{Axis, Stack},
     models::llama::{LlamaFamilyConfig, LlamaVariant},
 };
 
@@ -217,40 +217,36 @@ fn eager_attention_matches_fused_attention_and_captures_patterns() {
     }
 }
 
-/// The catalog lists every point in emission order, whatever attention graph is configured.
+/// The catalog lists every block between its boundary points, whatever attention graph is configured.
 #[test]
 fn activation_points_follow_emission_order() {
-    let model = tiny_model(LlamaVariant::Olmo2, 5);
-    let points = model.activation_points();
-    assert_eq!(points.first(), Some(&Stack::Decoder.embedding().info()));
-    assert_eq!(points.last(), Some(&Stack::Decoder.final_norm().info()));
-    let layer = Layer::decoder(1);
-    let attention = layer.self_attention();
-    let expected = [
-        layer.residual_pre().info(),
-        layer.attention_input().info(),
-        attention.query().info(),
-        attention.key().info(),
-        attention.value().info(),
-        attention.scores().info(),
-        attention.pattern().info(),
-        attention.head_context().info(),
-        layer.attention_output().info(),
-        layer.mlp_input().info(),
-        layer.mlp_pre_activation().info(),
-        layer.mlp_activation().info(),
-        layer.mlp_output().info(),
-        layer.residual_post().info(),
-    ];
-    let start = points
-        .iter()
-        .position(|point| *point == expected[0])
-        .unwrap();
-    assert_eq!(points[start..start + expected.len()], expected);
-    let eager = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
-    assert_eq!(eager.activation_points(), points);
-    assert_eq!(HookedModel::activation_points(&eager).unwrap(), points);
-    assert_eq!(eager.cached_activation_points().unwrap(), points);
+    for variant in LlamaVariant::ALL {
+        let model = tiny_model(variant, 5);
+        let points = model.activation_points();
+        let mut expected = vec![Stack::Decoder.embedding().info()];
+        for (index, block) in model.model.layers.iter().enumerate() {
+            let points = block.activation_points(index);
+            assert_eq!(
+                points.first(),
+                Some(&Layer::decoder(index).residual_pre().info())
+            );
+            assert_eq!(
+                points.last(),
+                Some(&Layer::decoder(index).residual_post().info())
+            );
+            expected.extend(points);
+        }
+        expected.push(Stack::Decoder.final_norm_scale().info());
+        expected.push(Stack::Decoder.final_norm().info());
+        assert_eq!(points, expected);
+        let sizes = |axis| points.iter().filter_map(move |point| point.size(axis));
+        assert!(sizes(Axis::Head).all(|heads| heads == 4 || heads == 2));
+        assert_eq!(points[0].size(Axis::Channel), Some(16));
+        let eager = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
+        assert_eq!(eager.activation_points(), points);
+        assert_eq!(HookedModel::activation_points(&eager).unwrap(), points);
+        assert_eq!(eager.cached_activation_points().unwrap(), points);
+    }
 }
 
 /// Identity hooks preserve outputs; an edit changes them; captures see the edit.
@@ -550,18 +546,6 @@ fn every_variant_propagates_edit_failures() {
         });
         assert_staged_edit_failures_propagate(&model, &padded(), &points);
     }
-}
-
-/// Each block lists exactly its own slice of the model catalog.
-#[test]
-fn block_catalogs_partition_the_model_catalog() {
-    let model = tiny_model(LlamaVariant::Olmo2, 22);
-    let mut expected = vec![Stack::Decoder.embedding().info()];
-    for (index, block) in model.model.layers.iter().enumerate() {
-        expected.extend(block.activation_points(index));
-    }
-    expected.push(Stack::Decoder.final_norm().info());
-    assert_eq!(model.activation_points(), expected);
 }
 
 /// The hooked pass rejects attention diagnostics and empty grids inside its scope.

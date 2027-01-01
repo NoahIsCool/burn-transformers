@@ -34,19 +34,20 @@
 
 use burn::{
     module::{Initializer, Module},
-    nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{Tensor, backend::Backend},
 };
 
 use crate::{
     CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::TokenMask,
+    architecture::{ModelWeights, TokenMask},
     attention::{
         AttentionPrecisionMode, GroupedQueryAttention, GroupedQueryAttentionConfig,
         padding_attention_mask,
     },
     feed_forward::DenseFeedForward,
     intervention::{Hooks, Layer, PointInfo, Stack},
+    normalization::{LayerNorm, LayerNormConfig},
     operations,
     projection::Projection,
 };
@@ -58,6 +59,7 @@ use crate::models::shared::{
 };
 
 mod experiment;
+mod weights;
 
 /// Tensor names reported by GPT-2 input errors.
 const INPUT_NAMES: InputNames<'static> = InputNames {
@@ -146,9 +148,9 @@ impl<B: Backend> Gpt2Block<B> {
                 .init(device)
         };
         Ok(Self {
-            attention_norm: norm(),
+            attention_norm: norm()?,
             attention,
-            mlp_norm: norm(),
+            mlp_norm: norm()?,
             mlp: DenseFeedForward {
                 up_proj: linear(config.n_embd, config.intermediate_size()?, std, device),
                 down_proj: linear(
@@ -319,7 +321,7 @@ impl<B: Backend> Gpt2Model<B> {
             final_norm: LayerNormConfig::new(config.n_embd)
                 .with_epsilon(config.layer_norm_epsilon)
                 .with_bias(true)
-                .init(device),
+                .init(device)?,
             config,
         })
     }
@@ -494,27 +496,21 @@ impl<B: Backend> Gpt2ForCausalLm<B> {
 
     /// Projects already normalized states with the tied token embedding.
     ///
-    /// One rank-2 product against the transposed view of the `[vocabulary,
-    /// n_embd]` table ([`operations::matmul_transposed`]); the table is never copied.
+    /// This is [`Readout::unembed`](crate::readout::Readout::unembed) after a check of the
+    /// states. Use [`Readout::logit_lens`](crate::readout::Readout::logit_lens) of
+    /// [`ModelWeights::readout`] for a residual state, which is not normalized yet.
     pub fn project(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
         validate_hidden(
             &hidden,
             self.model.config.n_embd,
             &self.model.token_embedding.weight.lazy_device(),
         )?;
-        let embedding = self.model.token_embedding.weight.val();
-        if hidden.dtype() != embedding.dtype() {
+        if hidden.dtype() != self.model.token_embedding.weight.val().dtype() {
             return Err(Error::BackendCapability(
                 "GPT-2 readout activations and tied embedding must share a floating dtype".into(),
             ));
         }
-        operations::matmul_transposed(hidden, embedding)
-    }
-
-    /// Normalizes a final residual then projects it. Useful for direct-effect interventions.
-    /// The input is before final LayerNorm; do not pass an already normalized capture.
-    pub fn readout(&self, residual: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        self.project(self.model.normalize(residual)?)
+        self.readout()?.unembed(hidden)
     }
 
     /// Evaluates the normal stateless graph with selected vocabulary positions.

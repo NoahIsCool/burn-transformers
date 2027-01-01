@@ -30,14 +30,18 @@ include = [
     # reference outputs and the integration tests that need them. The unit
     # tests read only the configurations of the tiny goldens.
     "!/tests/fixtures/gguf_models/**",
+    "!/tests/fixtures/lora_goldens/**",
+    "!/tests/fixtures/tiny_goldens/*/*.safetensors",
     "!/tests/fixtures/tiny_goldens/*/golden.json",
-    "!/tests/fixtures/tiny_goldens/*/model.safetensors",
+    "!/tests/fixtures/tiny_goldens/*/model.safetensors.index.json",
     "!/tests/gguf_models.rs",
+    "!/tests/lora_goldens.rs",
     "!/tests/sparse_dictionary_backends.rs",
     "!/tests/sparse_dictionary_goldens.rs",
     "!/tests/sparse_dictionary_models.rs",
     "!/tests/support/tiny_goldens.rs",
     "!/tests/tiny_goldens_deepseek.rs",
+    "!/tests/tiny_goldens_fp8.rs",
     "!/tests/tiny_goldens_gemma.rs",
     "!/tests/tiny_goldens_gpt_oss.rs",
     "!/tests/tiny_goldens_llama.rs",
@@ -151,6 +155,10 @@ name = "activation_workbench"
 required-features = ["std", "flex"]
 
 [[example]]
+name = "added_layers"
+required-features = ["std", "flex", "autodiff"]
+
+[[example]]
 name = "attention_head_attribution"
 required-features = ["std", "flex"]
 
@@ -212,8 +220,20 @@ name = "llama_generate"
 required-features = ["std", "flex", "tokenizers"]
 
 [[example]]
+name = "logit_attribution"
+required-features = ["std", "flex", "tokenizers"]
+
+[[example]]
 name = "logit_lens"
 required-features = ["std", "flex", "tokenizers"]
+
+[[example]]
+name = "lora"
+required-features = ["std", "flex", "tokenizers"]
+
+[[example]]
+name = "lora_train"
+required-features = ["std", "flex", "autodiff", "tokenizers"]
 
 [[example]]
 name = "mla_encoder_decoder"

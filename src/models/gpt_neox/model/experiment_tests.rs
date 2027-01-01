@@ -142,7 +142,6 @@ fn staged_trait_rejects_invalid_states_and_attention_policies() {
     let model = model();
     let state = StagedModel::embed(&model, input([[1, 4, 2], [3, 5, 0]], None)).unwrap();
     assert!(StagedModel::run_layers(&model, state.clone(), 1..2).is_err());
-    assert!(StagedModel::normalize(&model, state.clone()).is_err());
 
     let mut policed = state.clone();
     policed.context = policed

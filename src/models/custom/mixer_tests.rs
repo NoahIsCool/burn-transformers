@@ -9,10 +9,15 @@
 
 use burn::{
     module::Module,
-    tensor::{DType, Int, Tensor, TensorData, Tolerance, backend::BackendTypes},
+    tensor::{
+        DType, Int, Tensor, TensorData, Tolerance,
+        backend::{Backend, BackendTypes},
+    },
 };
 
 use super::*;
+#[cfg(feature = "autodiff")]
+use crate::models::shared::recurrence_conformance::assert_recurrence_gradients_conform;
 use crate::{
     CausalLanguageModel, CausalLmInput, DecodeInput, DecodeState, EncoderOutput, ForwardOptions,
     LogitsSelection, Seq2SeqInput, Seq2SeqLanguageModel,
@@ -22,14 +27,26 @@ use crate::{
     cache::CacheConfig,
     experiment::ExecutionContext,
     intervention::{Hooks, Layer, Stack},
-    models::custom::{
-        ModularCausalLm, ModularDecodeState, ModularLayer, ModularSeq2SeqLm,
-        test_support::{
-            DeterministicParameters, TestBackend, attention, decoder, layer, mask, rms,
-            seq2seq_spec,
+    models::{
+        custom::{
+            ModularCausalLm, ModularDecodeState, ModularLayer, ModularSeq2SeqLm,
+            test_support::{
+                DeterministicParameters, TestBackend, attention, decoder, layer, mask, rms,
+                seq2seq_spec,
+            },
+        },
+        shared::{
+            mixer_host::{HostDeltaNet, HostMamba2, HostMixer},
+            recurrence_conformance::{
+                RecurrentLayer, assert_layer_conforms, assert_recurrences_conform, texts,
+            },
+            test_support::deterministic_parameters,
         },
     },
 };
+
+/// Vocabulary of the fixtures.
+const VOCABULARY: usize = 32;
 
 /// Device of the deterministic CPU fixtures.
 type Device = <TestBackend as BackendTypes>::Device;
@@ -150,13 +167,17 @@ fn modular_mamba2_mixer_equals_the_shared_kernel() {
     assert_eq!(mixer.connectivity(), None);
     assert_eq!(mixer.attention_heads(), None);
     assert_eq!(mixer.recurrent_name(), Some("Mamba2"));
-    assert!(mixer.activation_points(Layer::decoder(0)).is_empty());
+    let layer = Layer::decoder(0);
+    assert_eq!(
+        mixer.activation_points(layer),
+        mamba.activation_points(layer.recurrence())
+    );
 
     let hidden = residuals(2, 5, &device);
     let context = ExecutionContext::contiguous(2, 5, &device).unwrap();
     let pass = StackPass::from_context(&context, Stack::Decoder, DType::F32);
     let modular = mixer
-        .forward(hidden.clone(), &pass, Layer::decoder(0), &mut Hooks::new())
+        .forward(hidden.clone(), &pass, layer, &mut Hooks::new())
         .unwrap();
     let shared = mamba
         .forward(hidden.clone(), None, Mamba2Mode::ChunkedPrefill)
@@ -560,6 +581,84 @@ fn mamba2_blocks_expose_their_mixer_boundaries() {
         .max()
         .into_scalar();
     assert!(change > 1e-6);
+}
+
+/// A stack of DeltaNet, RoPE attention, and Mamba-2 whose weights depend on `seed`.
+fn recurrent_model<B: Backend>(seed: u64) -> ModularCausalLm<B> {
+    let mut spec = hybrid_spec();
+    let delta = MixerSpec::DeltaNet {
+        key_heads: 1,
+        value_heads: 2,
+        key_head_dim: 4,
+        value_head_dim: 3,
+        convolution_kernel: 2,
+    };
+    spec.layers.insert(0, layer(delta));
+    let model = ModularCausalLm::init(spec, &Default::default()).unwrap();
+    deterministic_parameters(model, seed)
+}
+
+/// Describes the recurrent mixers of a decoder to the host oracle.
+fn recurrent_layers<B: Backend>(layers: &[ModularLayer<B>]) -> Vec<RecurrentLayer> {
+    let described = |(index, layer): (usize, &ModularLayer<B>)| {
+        let mixer: Box<dyn HostMixer> = match layer.mixer() {
+            ModularMixer::DeltaNet(delta) => Box::new(HostDeltaNet::read(delta)),
+            ModularMixer::Mamba2(mamba) => {
+                Box::new(HostMamba2::read(mamba, Mamba2Mode::ChunkedPrefill))
+            }
+            _ => return None,
+        };
+        let layer = Layer::decoder(index);
+        Some(RecurrentLayer { layer, mixer })
+    };
+    layers.iter().enumerate().filter_map(described).collect()
+}
+
+/// Every point of both recurrences follows its equation, in padded batches and in staged runs.
+#[test]
+fn recurrence_points_conform() {
+    let model = recurrent_model(31);
+    let layers = recurrent_layers(model.layers());
+    assert_eq!(layers.len(), 2);
+    assert_recurrences_conform(&model, &layers, &texts(19, 14, VOCABULARY), 1e-5);
+}
+
+/// Gradients at every point of both recurrences are the slopes of the equations.
+#[cfg(feature = "autodiff")]
+#[test]
+fn recurrence_gradients_conform() {
+    let model = recurrent_model(32);
+    for layer in recurrent_layers(model.layers()) {
+        assert_recurrence_gradients_conform(&model, &layer, &texts(5, 16, VOCABULARY), 4, 1e-4);
+    }
+}
+
+/// The recurrence of a decoder that also reads a source follows the same equations.
+#[test]
+fn recurrence_points_conform_beside_cross_attention() {
+    let device = Default::default();
+    let model = deterministic_parameters(hybrid_seq2seq(&device), 33);
+    let layers = recurrent_layers(model.decoder_layers());
+    assert_eq!(layers.len(), 1);
+    let valid = [
+        [false, false, true, true, true],
+        [true, true, true, false, false],
+        [true; 5],
+    ];
+    let targets = [[0, 0, 1, 2, 3], [1, 2, 3, 0, 0], [1, 2, 3, 4, 5]];
+    let pass = |hooks: &mut Hooks<'_, TestBackend>| {
+        let input = Seq2SeqInput {
+            encoder: ragged_sources(&device),
+            decoder: tokens(targets, Some(valid), &device),
+        };
+        model
+            .forward_with_hooks(input, &all_logits(), hooks)
+            .unwrap();
+    };
+    let (catalog, valid) = (model.activation_points(), valid.map(Vec::from));
+    for layer in &layers {
+        assert_layer_conforms(layer, &catalog, &valid, &pass, 1e-5);
+    }
 }
 
 /// The spec-derived policy depth-scales the Mamba-2 output projection.

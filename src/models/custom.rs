@@ -56,6 +56,7 @@
 //! (`N(0, std^2)` with GPT-2 depth scaling); learned T5 biases start from the reference
 //! `N(0, 1/hidden_size)`.
 
+mod adapter;
 mod causal;
 mod common;
 mod feed_forward;
@@ -75,6 +76,9 @@ pub use norm::{ModularNorm, NormLayout};
 pub use seq2seq::{DecoderStages, EncoderStages, ModularSeq2SeqLm};
 pub use state::ModularDecodeState;
 
+#[cfg(test)]
+/// Consumer layers around and instead of every computation of a composed model.
+mod extension_tests;
 #[cfg(test)]
 /// Shared fixtures for the modular-model test suites.
 mod test_support;

@@ -69,6 +69,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fp8_matrices"
+path = "fuzz_targets/fp8_matrices.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "gguf_headers"
 path = "fuzz_targets/gguf_headers.rs"
 test = false
@@ -120,6 +127,13 @@ bench = false
 [[bin]]
 name = "modular_specs"
 path = "fuzz_targets/modular_specs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "peft_adapters"
+path = "fuzz_targets/peft_adapters.rs"
 test = false
 doc = false
 bench = false

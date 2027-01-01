@@ -52,25 +52,27 @@
 
 use burn::{
     module::{Initializer, Module},
-    nn::{Embedding, EmbeddingConfig, LayerNorm, LayerNormConfig, LinearConfig, LinearLayout},
+    nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
     tensor::{DType, Int, Tensor, backend::Backend},
 };
 
 use crate::{
     CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::{Activation, TokenMask},
+    architecture::{Activation, ModelWeights, TokenMask},
     attention::{
         AttentionOutputGate, AttentionPrecisionMode, GroupedQueryAttention,
         GroupedQueryAttentionConfig, padding_attention_mask,
     },
     feed_forward::{DenseFeedForward, DenseFeedForwardConfig},
     intervention::{Hooks, Layer, PointInfo, Stack},
+    normalization::{LayerNorm, LayerNormConfig},
     operations,
     position::{RotaryAngles, apply_rotary, rotary_angles},
     projection::Projection,
 };
 
 mod experiment;
+mod weights;
 
 use super::GptNeoXConfig;
 use super::widths::{LayerWidthError, layer_widths};
@@ -155,8 +157,8 @@ impl<B: Backend> GptNeoXLayer<B> {
                 .init(device)
         };
         Ok(Self {
-            input_layernorm: norm(),
-            post_attention_layernorm: norm(),
+            input_layernorm: norm()?,
+            post_attention_layernorm: norm()?,
             attention,
             mlp,
         })
@@ -292,7 +294,7 @@ impl<B: Backend> GptNeoXForCausalLm<B> {
             .collect::<Result<_>>()?;
         let final_layer_norm = LayerNormConfig::new(config.hidden_size)
             .with_epsilon(config.layer_norm_eps)
-            .init(device);
+            .init(device)?;
         let embed_out = normal_linear(
             config.hidden_size,
             config.vocab_size,
@@ -412,7 +414,7 @@ impl<B: Backend> GptNeoXForCausalLm<B> {
                 self.backbone(&input, options.hidden_states, causal, hooks)?;
             let selected =
                 select_hidden(hidden.clone(), input.token_mask.as_ref(), &options.logits)?;
-            let mut output = CausalLmOutput::from_logits(self.readout(selected)?);
+            let mut output = CausalLmOutput::from_logits(self.project(selected)?);
             output.final_hidden_state = options.hidden_states.then_some(hidden);
             output.hidden_states = hidden_states;
             Ok(output)
@@ -442,15 +444,18 @@ impl<B: Backend> GptNeoXForCausalLm<B> {
     }
 
     /// Applies only the vocabulary projection to an already normalized hidden state.
-    pub fn readout(&self, normalized: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
+    ///
+    /// This is [`Readout::unembed`](crate::readout::Readout::unembed) of
+    /// [`ModelWeights::readout`] after a check of the states.
+    pub fn project(&self, normalized: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
         self.validate_hidden(&normalized)?;
-        operations::linear(normalized, &self.embed_out)
+        self.readout()?.unembed(normalized)
     }
 
     /// Decodes a raw intermediate residual with final LayerNorm and vocabulary weights.
     /// A tuned lens supplies `h + translator.forward(h)` here; a raw logit lens supplies `h`.
     pub fn project_hidden(&self, hidden: Tensor<B, 3>) -> Result<Tensor<B, 3>> {
-        self.readout(self.normalize_hidden(hidden)?)
+        self.project(self.normalize_hidden(hidden)?)
     }
 
     /// Checks nonempty `[batch, token, hidden]` states and the final norm's dtype/device contract.
