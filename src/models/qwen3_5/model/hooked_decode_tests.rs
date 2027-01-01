@@ -131,6 +131,7 @@ const STATES: SessionStates<Model> = SessionStates {
         Qwen3_5DecodeState::new_with_staging(model, config, rows, proposals, &Default::default())
     },
     tensors: |state| &mut state.tensors,
+    proposes: true,
     proposals_extend: false,
 };
 

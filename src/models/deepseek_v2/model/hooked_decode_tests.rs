@@ -28,6 +28,7 @@ use crate::{
                 assert_mixing_edits_conform, assert_padding_links_conform,
                 assert_random_actions_conform, assert_refused_calls_conform,
                 assert_unrequested_matrices_stay_fused, random_cases,
+                sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
         },
     },
@@ -47,6 +48,17 @@ fn state_for<M: HookedCausalLanguageModel<B>>(
         .new_decode_state_for(config, &Default::default())
         .unwrap()
 }
+
+/// How random sessions drive the decode states.
+///
+/// A session proposes tokens in the shared tensors alone, which would leave out the keys and
+/// values of expanded layers. The `expanded` module tests proposals.
+const STATES: SessionStates<Model> = SessionStates {
+    allocate: |model, config, _| model.new_decode_state_for(config, &Default::default()),
+    tensors: |state| &mut state.tensors,
+    proposes: false,
+    proposals_extend: false,
+};
 
 // The shared contract.
 
@@ -240,6 +252,16 @@ proptest! {
         failing in any::<Index>(),
     ) {
         assert_abandoned_passes_leave_the_cache(&design.model(51), &case, failing);
+    }
+
+    /// Every row goes on from its own tokens and their edits, however the rows moved and
+    /// ended before, in expanded layers too.
+    #[test]
+    fn sessions_conform(
+        design in prop::sample::select(Design::ALL.to_vec()),
+        session in random_sessions(VOCABULARY),
+    ) {
+        assert_session_conforms(&design.model(65), &session, &STATES);
     }
 }
 
