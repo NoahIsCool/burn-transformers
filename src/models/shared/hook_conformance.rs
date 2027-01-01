@@ -44,7 +44,9 @@
 //!   inside recurrent mixers).
 //!
 //! All of these compare a model with itself. [`OfficialRuns`](official::OfficialRuns) compares
-//! its points, and what edits of them do, with the official code.
+//! its points, and what edits of them do, with the official code, and
+//! [`assert_twins_conform`](twins::assert_twins_conform) compares those of a composed model
+//! with the family that it copies.
 //!
 //! Scores need care: a stateless pass scores every key before its causal mask
 //! hides the later ones, while a cached pass never sees them. Scores are therefore
@@ -89,6 +91,7 @@ use crate::{
 
 pub(crate) mod official;
 pub(crate) mod sessions;
+pub(crate) mod twins;
 
 /// Hook collection on the test backend.
 type TestHooks<'a> = Hooks<'a, TestBackend>;
