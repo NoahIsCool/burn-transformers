@@ -143,7 +143,7 @@ Some published autoencoders normalize each token before they read it. For those,
 also multiplies the direction by the token's own scale, so the same `strength` changes a
 token with a larger norm more.
 
-For the Llama family and Gemma, all of this also works
+In every family that `AutoCausalLm` loads except Muse Glimmer, all of this also works
 [while text is generated](./building-blocks/generation.md#generate-with-hooks). To leave out
 some tokens of the prompt, such as padding, give a mask to `attached.with_prompt_mask(…)`.
 
