@@ -15,9 +15,9 @@ cargo run --release --locked --features tokenizers --example steering -- models/
 ```
 
 The prompt and the weights are the same each time. Only one vector, added after one
-block, differs. The example takes any checkpoint of the Llama family or Gemma, the models
-that accept [hooks while they generate](../building-blocks/generation.md#generate-with-hooks)
-so far.
+block, differs. The example takes every checkpoint that `AutoCausalLm` loads except Muse
+Glimmer, which does not accept
+[hooks while it generates](../building-blocks/generation.md#generate-with-hooks) yet.
 
 ## Finding the direction
 

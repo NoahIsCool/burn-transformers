@@ -4,8 +4,8 @@
 //! cargo run --release --locked --features tokenizers --example steering -- MODEL ["PROMPT"]
 //! ```
 //!
-//! `MODEL` is a checkpoint folder or a GGUF file, of the Llama family or Gemma,
-//! whose cached generation takes hooks; other families return an error so far.
+//! `MODEL` is a checkpoint folder or a GGUF file of any family that `AutoCausalLm` loads,
+//! except Muse Glimmer, whose cached generation does not take hooks yet.
 //! Nothing is downloaded. The steering vector is the difference of means used by
 //! Rimsky et al., "Steering Llama 2 via Contrastive Activation Addition"
 //! (<https://arxiv.org/abs/2312.06681>): run prompts that end happily and prompts
