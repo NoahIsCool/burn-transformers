@@ -82,8 +82,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   Qwen3-MoE, Qwen3.5, gpt-oss, DeepSeek, and Nemotron-H, and dispatched by
   `AutoCausalLm` (`AutoCausalConfig::supports_cached_hooks`). DeepSeek's cache holds
   latents. An edited key or value has none, so the decode state then also holds the keys
-  and values of that layer (`DeepseekV2DecodeState::expanded_layers`) until its last
-  edited token is gone.
+  and values of that layer (`DeepseekV2DecodeState::expanded_layers`) as long as the
+  cache has a token of a call that edited them.
 - Sparse dictionaries (`dictionary`, guide: [DICTIONARIES.md](DICTIONARIES.md)):
   `SparseAutoencoder`, `Transcoder`, and `CrossLayerTranscoder` as Burn modules
   with ReLU, gated, JumpReLU, TopK, GroupMax, and BatchTopK features and their
@@ -975,6 +975,11 @@ code written against unreleased sources.
 - Chat templates: the renderer reads `\r\n` and `\r` in template source as
   `\n`, as Jinja2 does, and keeps the newline right after `{% raw %}`, which
   Jinja2 does not trim and MiniJinja did.
+- Hooks in staged passes: in the Llama family, Gemma, gpt-oss, Qwen3-MoE,
+  Qwen3.5, DeepSeek, and Nemotron-H, captures showed at padding what the model
+  computed there, and an edit could change it. A point that an action reads is
+  zero at padding now, as in a complete pass. Results at tokens were never
+  affected.
 - Hooks in cached passes: a capture of `self_attention().head_output()` that
   covers nothing but padding could not be read (`capture is unavailable; no
   pass emitted or skipped its point`) when another action made the same passes

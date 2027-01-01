@@ -1283,8 +1283,9 @@ as you edited it, and later tokens read it. An edited `key` or `value`, or an ed
 state also holds the keys and values of all heads of that layer, about nine times the
 memory of its latents in DeepSeek-V2-Lite, and `DeepseekV2DecodeState::expanded_layers`
 lists such layers. A capture alone never does this, except one that keeps gradients. The
-layer returns to its latents when a reset, a truncation, or a rollback removes the last
-edited token.
+state remembers the calls with such an edit, not the tokens that it reached: the layer
+returns to its latents when a reset, a truncation, a rollback, or a new order of the rows
+leaves no token of these calls.
 
 ## Build your own architecture
 
