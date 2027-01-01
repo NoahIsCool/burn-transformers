@@ -42,8 +42,9 @@ use crate::{
             HookCase, assert_abandoned_passes_leave_the_cache, assert_cached_hooks_conform,
             assert_explicit_positions_conform, assert_generation_hooks_conform,
             assert_half_precision_hooks_conform, assert_mixing_edits_conform,
-            assert_padding_links_conform, assert_random_actions_conform,
-            assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
+            assert_padding_captures_conform, assert_padding_links_conform,
+            assert_random_actions_conform, assert_refused_calls_conform,
+            assert_unrequested_matrices_stay_fused, random_cases,
         },
     },
     normalization::RmsNorm,
@@ -806,6 +807,18 @@ proptest! {
         let copies = with_copies(&tiny_model(variant, 68), &[0, 1, 2]);
         assert_mixing_edits_conform(&copies, &case, point, axis);
         assert_abandoned_passes_leave_the_cache(&copies, &case, point);
+    }
+}
+
+/// Captures of padding have their usual shape in copies and in the blocks between them.
+///
+/// `random_actions_on_copies_conform` once drew such a case: the scores of block 1, and the
+/// head outputs of the same block at a column of padding that no pass computes.
+#[test]
+fn captures_of_padding_conform_beside_every_point() {
+    for variant in LlamaVariant::ALL {
+        let copies = with_copies(&tiny_model(variant, 67), &[0, 2]);
+        assert_padding_captures_conform(&copies);
     }
 }
 

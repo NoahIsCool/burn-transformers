@@ -484,8 +484,11 @@ impl InitPolicy {
     /// report is the same.
     ///
     /// Draws happen in first-read order and clones taken before the first
-    /// read draw independently, as with Burn's own lazy initialization; use
-    /// [`apply`](Self::apply) when clones must be identical before first use.
+    /// read draw independently, as with Burn's own lazy initialization. When
+    /// clones must be identical, call `num_params()` on the module first: it
+    /// reads every floating parameter. [`apply`](Self::apply) is not enough,
+    /// because random parameters that the policy keeps stay lazy, such as the
+    /// convolutions of DeltaNet and Mamba-2.
     ///
     /// ```
     /// use burn::{backend::Flex, nn::LinearConfig};

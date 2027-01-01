@@ -35,6 +35,8 @@
 //!   for its matrix ([`assert_unrequested_matrices_stay_fused`]),
 //! - complete greedy generations, whose text the stateless pass reads afterwards
 //!   ([`assert_generation_hooks_conform`]),
+//! - captures of padding that no pass computes, beside a request for every other point
+//!   ([`assert_padding_captures_conform`]),
 //! - [`ForwardOptions::attentions`] ([`assert_cached_attentions_conform`]), and
 //! - gradients that reach activations of earlier passes through the cache
 //!   (`assert_cached_gradients_conform`, and `assert_cached_recurrence_gradients_conform`
@@ -1489,6 +1491,64 @@ pub(crate) fn assert_padding_links_conform<M: HookedCausalLanguageModel<TestBack
         let (actual, expected) = (actual.unwrap(), expected.unwrap());
         assert_eq!(actual.dims(), expected.dims());
         assert_eq!(host(actual), host(expected));
+    }
+}
+
+/// Asserts that captures of nothing but padding keep their shape, whatever else a pass computes.
+///
+/// The text is a token and a column of padding, in two passes, so no pass computes the second
+/// column. Each pass must then tell the shape of every point that it leaves out. Which points it
+/// leaves out depends on the others: a request for the scores, for example, makes attention
+/// take the path that also computes the context. Every point is therefore read at the padding
+/// once without another request and once beside each point of the catalog.
+pub(crate) fn assert_padding_captures_conform<M: HookedCausalLanguageModel<TestBackend>>(
+    model: &M,
+) {
+    /// Returns the shape and the values of one capture.
+    type Read = Box<dyn Fn(&TestHooks<'_>) -> Result<(Vec<usize>, Vec<f32>)>>;
+
+    /// Captures the second column of a point of known rank.
+    fn typed<const D: usize>(hooks: &mut TestHooks<'_>, point: &PointInfo) -> Read {
+        let point = Point::<D>::try_from(point.clone()).expect("catalog point has this rank");
+        let capture = hooks.capture(point.tokens(1..));
+        Box::new(move |hooks| {
+            let padding = hooks.get(&capture)?;
+            Ok((padding.dims().to_vec(), host(padding)))
+        })
+    }
+    let case = HookCase::new(&[&[Some(0), None]], 1);
+    let catalog = model.cached_activation_points().unwrap();
+    let mut reference = Hooks::new();
+    let captures = capture_all(&mut reference, &catalog);
+    let _output = stateless(model, &case, &mut reference).unwrap();
+    let mut expected = read_all(&reference, &captures);
+    expected.retain(|captured| follows_tokens(&captured.point));
+    for captured in &mut expected {
+        let tokens = captured.point.axes.iter().position(Axis::follows_tokens);
+        captured.shape[tokens.unwrap()] = 1;
+    }
+    for requested in iter::once(None).chain(catalog.iter().map(Some)) {
+        let mut hooks = Hooks::new();
+        let _requested = requested.map(|point| hooks.capture_dynamic(point.clone()));
+        let readers = expected.iter().map(|captured| {
+            let point = &captured.point;
+            match point.rank() {
+                2 => typed::<2>(&mut hooks, point),
+                3 => typed::<3>(&mut hooks, point),
+                4 => typed::<4>(&mut hooks, point),
+                5 => typed::<5>(&mut hooks, point),
+                rank => panic!("no token point has rank {rank}: {}", point.name),
+            }
+        });
+        let readers = readers.collect::<Vec<_>>();
+        let _outputs = in_passes(model, &case, &mut hooks).unwrap();
+        for (read, captured) in readers.iter().zip(&expected) {
+            let beside = requested.map_or("no other point", |point| &point.name);
+            let context = format!("{} beside {beside}", captured.point.name);
+            let (shape, values) = read(&hooks).unwrap_or_else(|error| panic!("{context}: {error}"));
+            assert_eq!(shape, captured.shape, "{context}");
+            assert!(values.iter().all(|value| *value == 0.0), "{context}");
+        }
     }
 }
 

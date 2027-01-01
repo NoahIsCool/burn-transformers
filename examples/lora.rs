@@ -118,6 +118,7 @@ fn compare(
     Ok(runs)
 }
 
+// ANCHOR: rows
 /// Continues the prompt twice in one batch: without the adapter and with it.
 ///
 /// A server can choose other weights before every step. They are a small vector per
@@ -137,6 +138,7 @@ fn by_row(
     model.clear_row_scales()?;
     Ok(rows)
 }
+// ANCHOR_END: rows
 
 /// Returns the logits `[1, 1, vocabulary]` of the token after the prompt.
 fn next_token_logits(

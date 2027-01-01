@@ -3,7 +3,7 @@
 Start with [the from-scratch Burn training experiment](grokking_training/README.md)
 to reproduce delayed generalization and interpret the circuit that run learns.
 This page documents the complementary archived-checkpoint experiment, which
-reproduces the paper's exact Table 1 measurements.
+reproduces the ten measurements of the paper's Table 1 within 0.09 percentage points.
 
 [Nanda et al., *Progress measures for grokking via mechanistic interpretability*
 (ICLR 2023)](https://arxiv.org/abs/2301.05217) explain how a small transformer learns
