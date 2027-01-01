@@ -1103,8 +1103,10 @@ def require_commit(checkout: Path) -> None:
     def git(*arguments: str) -> str:
         """Return the output of a git command in the checkout."""
 
+        # An inherited GIT_DIR would win over -C and name another repository.
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         command = ["git", "-C", str(checkout), *arguments]
-        return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(command, check=True, capture_output=True, text=True, env=environment).stdout.strip()
 
     commit = git("rev-parse", "HEAD")
     if commit != LLAMA_CPP_COMMIT:

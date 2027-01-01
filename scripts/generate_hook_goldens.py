@@ -851,8 +851,10 @@ def use_checkout(root: Path) -> None:
     def git(*arguments: str) -> str:
         """Return the output of a Git command in the checkout."""
 
+        # An inherited GIT_DIR would win over -C and name another repository.
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
         command = ["git", "-C", str(root), *arguments]
-        return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(command, check=True, capture_output=True, text=True, env=environment).stdout.strip()
 
     if git("rev-parse", "HEAD") != CHECKOUT or git("status", "--porcelain", "--untracked-files=no"):
         raise SystemExit(f"{root} is not a clean checkout of {CHECKOUT}")
