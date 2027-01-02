@@ -31,7 +31,7 @@ use crate::{
     Error, ForwardOptions, Result,
     architecture::{RouterDiagnostics, TokenMask},
     attention::GroupedQueryAttention,
-    experiment::ExecutionContext,
+    experiment::{ExecutionContext, latest_override},
     intervention::{Component, Hooks, Layer, PointInfo},
     models::shared::hooked::{branch_points, run_branch},
 };
@@ -242,12 +242,15 @@ impl<B: Backend> Mixers<B> for CompletePass<'_, B> {
         let projection = attention.project_self_with_hooks(input, points, hooks)?;
         let [batch, heads, sequence, _] = projection.query.dims();
         let device = projection.query.device();
-        let window = self.attention_window;
+        let policy = self.context.and_then(|context| {
+            latest_override(&context.layer_attention, layer).or_else(|| context.attention.clone())
+        });
+        // A policy takes the place of the window. Padding stays hidden.
+        let window = self.attention_window.filter(|_| policy.is_none());
         let mut mask =
             stateless_attention_mask(self.token_mask, batch, heads, sequence, window, &device)?;
         let (mut bias, mut causal) = (None, true);
-        if let Some(context) = self.context {
-            let policy = context.attention_for(layer, true);
+        if let Some(policy) = policy {
             let shape = [batch, heads, sequence, sequence];
             mask = policy.exclusion_mask(mask, shape, &device)?;
             bias = policy.expanded_bias(shape, &device)?;

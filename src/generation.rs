@@ -143,7 +143,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use burn::tensor::{
-    Bool, DType, IndexingUpdateOp, Int, Shape, Tensor, TensorData,
+    Bool, DType, IndexingUpdateOp, Int, Tensor, TensorData,
     activation::{log_softmax, softmax},
     backend::Backend,
     bf16, f16,
@@ -1252,26 +1252,20 @@ fn filter_min_p<B: Backend>(logits: Tensor<B, 2>, min_p: f64) -> Tensor<B, 2> {
 }
 
 /// Scatters a sorted Boolean selection back to original vocabulary order.
+///
+/// Each row of `vocabulary_indices` names every token once, so that adding to zeros
+/// places its value. Burn 0.21 can also assign with `scatter_nd`, but on CubeCL
+/// backends that reads wrong values for indices with more than one batch axis
+/// (`docs/upstream/24-cubecl-scatter-nd-batch-axes.md`).
 fn scatter_mask<B: Backend>(
     vocabulary_indices: Tensor<B, 2, Int>,
     values: Tensor<B, 2, Bool>,
     batch: usize,
     vocabulary: usize,
 ) -> Tensor<B, 2, Bool> {
-    let width = vocabulary_indices.dims()[1];
     let device = vocabulary_indices.device();
-    let rows = Tensor::<B, 1, Int>::arange(0..batch as i64, &device)
-        .reshape([batch, 1])
-        .expand([batch, width]);
-    let coordinates = Tensor::cat(
-        vec![
-            rows.unsqueeze_dim::<3>(2),
-            vocabulary_indices.unsqueeze_dim::<3>(2),
-        ],
-        2,
-    );
-    Tensor::<B, 2, Int>::zeros(Shape::new([batch, vocabulary]), &device)
-        .scatter_nd(coordinates, values.int(), IndexingUpdateOp::Assign)
+    Tensor::<B, 2, Int>::zeros([batch, vocabulary], &device)
+        .scatter(1, vocabulary_indices, values.int(), IndexingUpdateOp::Add)
         .greater_elem(0)
 }
 

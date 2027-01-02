@@ -660,6 +660,15 @@ code written against unreleased sources.
 
 ### Fixed
 
+- Sampling with `top_p` below 1 on GPUs drew from the wrong tokens, without an
+  error. With one text, usually only the most likely token was left, so the
+  output was greedy. In a batch, every text after the first lost all its tokens
+  and got token 0 with a log probability of NaN. The filter used `scatter_nd`,
+  which in Burn 0.21 reads other elements than it should on GPUs when its input
+  has several batch axes
+  ([docs/upstream/24](docs/upstream/24-cubecl-scatter-nd-batch-axes.md)).
+  Measured on Metal; CUDA and ROCm run the same kernel. Greedy decoding, top-k or
+  min-p alone, and everything on the CPU were right.
 - Cached passes of Qwen3.5 refuse a model whose attention blocks were given
   rotary settings of their own in `layer_rope`. They silently used `rope` for
   every block, so generated text did not follow the forward pass.
@@ -992,6 +1001,14 @@ code written against unreleased sources.
   computed there, and an edit could change it. A point that an action reads is
   zero at padding now, as in a complete pass. Results at tokens were never
   affected.
+- Attention policies in staged passes of Qwen3-MoE and Nemotron-H take the place
+  of a block's window, as in the other families. The window stayed beside the
+  policy, so a policy could not show a token anything outside it. Published
+  checkpoints of these families have no window.
+- Random parameters of new models: a first pass with hooks on the experts of
+  Qwen3-MoE, gpt-oss, DeepSeek, or Nemotron-H draws the same parameters from a
+  seed as a plain pass does. Listing the activation points of a model draws
+  none; before, it drew the up projection of every dense network.
 - Hooks in cached passes: a capture of `self_attention().head_output()` that
   covers nothing but padding could not be read (`capture is unavailable; no
   pass emitted or skipped its point`) when another action made the same passes

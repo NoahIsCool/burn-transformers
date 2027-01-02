@@ -1,0 +1,18 @@
+[package]
+name = "cubecl-scatter-nd-batch-axes"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+# Run on the CubeCL CPU backend, on Metal (macOS), or on CUDA.
+cpu = ["burn/cpu"]
+metal = ["burn/metal"]
+cuda = ["burn/cuda"]
+
+[dependencies]
+# Flex is the control.
+burn = { version = "=0.21.0", features = ["flex"] }
+
+# Standalone: never join an enclosing workspace.
+[workspace]

@@ -136,6 +136,29 @@ python3 -I scripts/generate_tiny_goldens.py --output tests/fixtures/tiny_goldens
 python3 -I scripts/generate_deepseek_activations.py [--check]
 ```
 
+**Activations inside other families.** Logits cannot show whether an activation point holds
+what its name says, or whether an edit acts as it does in the official model.
+`deepseek_activations` above checks this for DeepSeek, and two more comparisons for other
+families. They also run inside `cargo test`, on Flex and in F32:
+
+- `expert_activations` runs tiny Qwen3-MoE and gpt-oss models on a padded batch, as a whole and
+  as a prompt with three single tokens, without an edit and with one at each kind of point. The
+  largest of the 8,916 differences from Transformers 5.2.0 is `1.6e-7` of the sum of an
+  activation's absolute values. The limit is `1e-6`.
+- `official_activations_and_edits_are_reproduced`, a unit test of Qwen3.5 and of Nemotron-H,
+  compares every activation at every token, and the logits after an edit at each point. Its
+  21,348 checksums differ by at most `1.3e-5` from Transformers 5.2.0 (Qwen3.5) and from the
+  commit of Transformers that the library's Nemotron-H follows. The limit is `1e-4`.
+
+The models have weights from a formula, and the fixtures hold checksums. Regenerate them only
+deliberately, with the versions that they name:
+
+```sh
+python3 -I scripts/generate_expert_activations.py --output tests/fixtures/expert_activations.json
+python3 -I scripts/generate_hook_goldens.py --output tests/fixtures/hook_goldens \
+  [--transformers-source CHECKOUT_DIR]
+```
+
 **Published FP8 checkpoints.** No published FP8 weights have been run. Without
 them, the complete load plan of a checkpoint can be checked: every name, shape,
 and dtype, the grids of scales, and the total size.
@@ -432,7 +455,9 @@ times what the stateless pass changes there when its embedding moves by one unit
 in the last place. The test's documentation lists the differences of SmolLM-135M
 and Qwen3.5-0.8B on Flex and Metal. The first three layers of DeepSeek-V2-Lite (one
 dense, two sparse) also pass on Flex on x86-64: the largest differences are `5.4e-7`
-in F32, `6.4e-3` in BF16, and `6.1e-3` in F16.
+in F32, `6.4e-3` in BF16, and `6.1e-3` in F16. So do the first two layers of
+Qwen3-30B-A3B (both sparse, with a vocabulary cut to 16,384 tokens): `5.1e-7` in F32,
+`1.4e-3` in BF16, and `1.8e-3` in F16.
 
 The points inside recurrent mixers and experts have gates without a bundle as well.
 They are ignored unit tests, because they need the crate's F64 evaluation of the

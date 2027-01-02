@@ -41,9 +41,9 @@
 //!
 //! [`NemotronHModel::embed`], [`NemotronHModel::run_layers`], and
 //! [`NemotronHModel::normalize`] split the stateless stack at block
-//! boundaries, exchanging a [`HiddenState`]. Attention blocks honor the
-//! context's attention policies (custom connectivity and additive bias,
-//! intersected with padding and the sliding window). Mamba-2 blocks are
+//! boundaries, exchanging a [`HiddenState`]. An attention policy of the
+//! context takes the place of causality and of the experimental window in
+//! its block; padding stays hidden. Mamba-2 blocks are
 //! causal recurrences and reject non-default policies; dense and MoE blocks
 //! mix no tokens and ignore them. Token positions are carried for the shared
 //! context contract but do not enter Nemotron-H's position-free mathematics.

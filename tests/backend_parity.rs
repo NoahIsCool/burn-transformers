@@ -52,6 +52,8 @@
 //! cases compare the gated delta rule's recurrent, snapshot, and chunked
 //! kernels with one and two heads, with masked and with strided inputs, and
 //! Mamba-2's chunked scan and recurrence over one, three, and five tokens.
+//! [`sampling_filters_match_flex`] checks which tokens top-k, top-p, and min-p
+//! leave for a draw.
 //!
 //! Mistral and SmolLM3 run once more with an added layer in the place of every
 //! attention ([`with_added_attentions`]), so that the earlier tokens' keys and
@@ -234,8 +236,9 @@ use burn::{
 use low_rank::{upload, wave, wave_adapter};
 use transformers::{
     ArchitectureConfig, AutoCausalConfig, AutoCausalLm, AutoSeq2SeqConfig, CausalLanguageModel,
-    CausalLmInput, CausalLmOutput, DecodeInput, DecodeState, ForwardOptions, LogitsSelection,
-    Result, Seq2SeqInput, Seq2SeqLanguageModel, TokenMask,
+    CausalLmInput, CausalLmOutput, DecodeInput, DecodeState, ForwardOptions, GenerationConfig,
+    LogitsProcessor, LogitsSelection, Result, SamplingStrategy, Seq2SeqInput, Seq2SeqLanguageModel,
+    TokenMask,
     adapter::{AdapterTargets, ModulePath, ProjectionTree, RowScales},
     architecture::{
         Activation, AttentionOptions, AttentionSpec, ClampedSwiGluSpec, DecoderLayerSpec,
@@ -2287,6 +2290,75 @@ fn mamba2_kernels_match_flex<A: Backend>(device: &A::Device, bound: Bound) -> Ga
     largest
 }
 
+/// Rows of logits in the sampling case.
+const SAMPLED_ROWS: usize = 3;
+
+/// Tokens per row in the sampling case.
+const SAMPLED_VOCABULARY: usize = 120;
+
+/// Processes logits on `B` for sampling with the given filters and temperature 0.7.
+///
+/// The logits of a row are the distinct multiples of `1/16` from 0 to 119/16, in an
+/// order of the row's own, so that no filter has to choose between equal tokens.
+fn filtered_logits<B: Backend>(
+    device: &B::Device,
+    (top_k, top_p, min_p): (Option<usize>, Option<f64>, Option<f64>),
+) -> Vec<f32> {
+    // Factors without a common divisor with the vocabulary size permute it.
+    let logits = [7, 11, 13].map(|factor| {
+        (0..SAMPLED_VOCABULARY)
+            .map(|token| ((token * factor + factor) % SAMPLED_VOCABULARY) as f32 / 16.0)
+            .collect::<Vec<_>>()
+    });
+    let logits = upload::<B, 2>(logits.concat(), [SAMPLED_ROWS, SAMPLED_VOCABULARY], device);
+    let config = GenerationConfig {
+        strategy: SamplingStrategy::Sample,
+        temperature: 0.7,
+        top_k,
+        top_p,
+        min_p,
+        ..GenerationConfig::default()
+    };
+    let processor = LogitsProcessor::new(config, SAMPLED_VOCABULARY, device);
+    let processor = processor.expect("a valid configuration");
+    host(processor.process(logits, None).expect("valid logits"))
+}
+
+/// Every combination of top-k, top-p, and min-p keeps the tokens on `A` that it keeps on Flex.
+///
+/// Burn 0.21's `scatter_nd`, which the nucleus filter once used, places wrong values on
+/// CubeCL backends (`docs/upstream/24-cubecl-scatter-nd-batch-axes.md`).
+fn sampling_filters_match_flex<A: Backend>(device: &A::Device) {
+    for top_k in [None, Some(40)] {
+        for top_p in [None, Some(0.9)] {
+            for min_p in [None, Some(0.02)] {
+                let filters = (top_k, top_p, min_p);
+                let actual = filtered_logits::<A>(device, filters);
+                let expected = filtered_logits::<Reference>(&Default::default(), filters);
+                let (actual, _) = actual.as_chunks::<SAMPLED_VOCABULARY>();
+                let (expected, _) = expected.as_chunks::<SAMPLED_VOCABULARY>();
+                assert_eq!((actual.len(), expected.len()), (SAMPLED_ROWS, SAMPLED_ROWS));
+                for (row, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+                    let kept = |logits: &[f32; SAMPLED_VOCABULARY]| -> Vec<usize> {
+                        (0..SAMPLED_VOCABULARY)
+                            .filter(|&token| logits[token] != f32::NEG_INFINITY)
+                            .collect()
+                    };
+                    let tokens = kept(expected);
+                    assert_eq!(kept(actual), tokens, "{filters:?}, row {row}");
+                    for token in tokens {
+                        let (actual, expected) = (actual[token], expected[token]);
+                        assert!(
+                            (actual - expected).abs() <= 1.0e-5,
+                            "{filters:?}, row {row}, token {token}: {actual} against {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Runs every family on the accelerator and returns the largest measurement.
 fn every_family_matches_flex<A: Backend>(device: &A::Device, bound: Bound) -> Report {
     [
@@ -2316,6 +2388,7 @@ fn every_family_matches_itself_on_flex() {
     let largest = every_family_matches_flex::<Reference>(&device, F32_BOUND);
     delta_rule_kernels_match_flex::<Reference>(&device, F32_BOUND);
     mamba2_kernels_match_flex::<Reference>(&device, F32_BOUND);
+    sampling_filters_match_flex::<Reference>(&device);
     assert_eq!(largest.stateless.deviation, 0.0, "stateless copy is exact");
     assert_eq!(largest.unpadded.deviation, 0.0, "unpadded copy is exact");
     assert_eq!(largest.cached.deviation, 0.0, "cached copy is exact");
@@ -3349,6 +3422,13 @@ mod metal {
         super::delta_rule_kernels_match_flex::<Metal>(&Default::default(), metal_bound());
     }
 
+    /// Metal: the truncation filters of sampling.
+    #[test]
+    #[ignore = "requires a Metal device"]
+    fn metal_sampling_filters_match_flex() {
+        super::sampling_filters_match_flex::<Metal>(&Default::default());
+    }
+
     /// Metal: Mamba-2's chunked scan and recurrence.
     #[test]
     #[ignore = "requires a Metal device"]
@@ -3482,6 +3562,13 @@ mod cuda {
     #[ignore = "requires a CUDA device"]
     fn cuda_delta_rule_kernels_match_flex() {
         super::delta_rule_kernels_match_flex::<Cuda>(&Default::default(), cuda_bound());
+    }
+
+    /// CUDA: the truncation filters of sampling.
+    #[test]
+    #[ignore = "requires a CUDA device"]
+    fn cuda_sampling_filters_match_flex() {
+        super::sampling_filters_match_flex::<Cuda>(&Default::default());
     }
 
     /// CUDA: Mamba-2's chunked scan and recurrence.
