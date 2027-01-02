@@ -855,6 +855,10 @@ code written against unreleased sources.
   Outside the eager graph both have dtype F32 in half-precision models
   (`AttentionPrecisionMode::matrix_dtype`). Multi-head latent attention follows the same
   rule. Muse Glimmer keeps the eager graph in F16 and BF16.
+  This costs speed on Metal, mostly because Burn 0.21 has a slower kernel for small
+  matrix products in F32 than in F16: SmolLM-135M in F16 decodes 28 tokens per second on
+  an M3 Max instead of 42, and reads a prompt of 512 tokens at 9,600 instead of 11,600
+  tokens per second. F32 models are as fast as before.
 - Attention: the eager graph (`AttentionPrecisionMode::EagerFp32Softmax`)
   multiplies F16 and BF16 `Q K^T` by the unrounded score scale in F32 and
   rounds once, as Transformers' eager `torch.matmul(query, key.T) * scaling`
