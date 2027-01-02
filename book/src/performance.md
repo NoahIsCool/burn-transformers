@@ -78,7 +78,7 @@ Q8 there: Q4 read the prompt about 90 times more slowly.
 A [LoRA adapter](./fine-tuning.md#lora-adapters) can stay attached beside Q8 or Q4 weights.
 You cannot merge it into them on a GPU, where they stay packed: the sum would have to be
 rounded to 8 or 4 bits again. On GPUs, adapters beside packed weights have been tested only
-with a tiny DeepSeek-V2, on Metal and on an RTX 3090.
+with a tiny DeepSeek-V2, on Metal and on three NVIDIA GPUs.
 
 ## Measured numbers
 

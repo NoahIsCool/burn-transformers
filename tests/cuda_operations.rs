@@ -465,15 +465,20 @@ fn cuda_half_functions_round_once() {
 /// With unit roundoff `u`, scores `s`, their maximum `m` and probabilities `p`,
 /// three roundings (product, scale, scaled score) move a score by at most
 /// `3 u |s|`, which moves a context by at most twice that times `sum p |v|`.
-/// The F32-softmax graph adds one rounding of `p` and one of the context. The
-/// backend's default graph evaluates the softmax in the half dtype instead:
+/// The F32-softmax graph adds one rounding of `p` and one of the context.
+/// Burn's composed graph evaluates the softmax in the half dtype instead:
 /// `s - m`, `exp`, the row sum and the quotient round once each. To first
 /// order the relative errors, in units of `u sum p |v|`, are
 ///
 /// ```text
-/// F32 softmax:  6 max|s| + 2
-/// default:      6 max|s| + 2 max|s - m| + 5
+/// F32 softmax:       6 max|s| + 2
+/// Burn's composed:   6 max|s| + 2 max|s - m| + 5
 /// ```
+///
+/// The default mode ran Burn's composed graph until January 2027 and is still held to
+/// that bound here. It now evaluates attention in F32 and rounds only the context, so
+/// its error is about one unit: at most 1.151 on an L40S, where TF32 rounds `p` as well,
+/// and 0.945 on a V100.
 ///
 /// The test asserts both bounds and prints the measured root-mean-square errors.
 #[test]

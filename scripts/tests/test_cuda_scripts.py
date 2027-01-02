@@ -245,7 +245,7 @@ class AttentionGraphTests(unittest.TestCase):
         for excluded in (None, mask):
             arguments = (GroupedAttention(), query, key, value, excluded)
             expected, weights = eager_attention_forward(*arguments, scaling=8**-0.5)
-            for graph in (ATTENTION.f32_scores, ATTENTION.burn_default):
+            for graph in (ATTENTION.f32_scores, ATTENTION.f32_attention, ATTENTION.burn_default):
                 context, probabilities = graph(*arguments, scaling=8**-0.5, dropout=0.0, sliding_window=None)
                 self.assertLess((context - expected).abs().max().item(), 1e-6)
                 self.assertLess((probabilities - weights).abs().max().item(), 1e-6)
@@ -262,9 +262,14 @@ class AttentionGraphTests(unittest.TestCase):
         value = torch.tensor([[[[1.0], [0.0]]]], dtype=torch.bfloat16)
         # The scores are 150.0625 and 148.53125, which BF16 rounds to 150 and 149.
         exact, rounded = (1 / (1 + torch.tensor(-gap).exp()) for gap in (1.53125, 1.0))
-        for graph, expected in ((ATTENTION.f32_scores, exact), (ATTENTION.burn_default, rounded)):
-            context, _ = graph(GroupedAttention(), query, key, value, None, scaling=1.0)
+        for graph, expected, kept in (
+            (ATTENTION.f32_scores, exact, torch.bfloat16),
+            (ATTENTION.f32_attention, exact, torch.float32),
+            (ATTENTION.burn_default, rounded, torch.bfloat16),
+        ):
+            context, weights = graph(GroupedAttention(), query, key, value, None, scaling=1.0)
             self.assertLess((context.float() - expected).abs().max().item(), 2**-8)
+            self.assertEqual((weights.dtype, context.dtype), (kept, torch.bfloat16))
 
 
 class SummationOrderTests(unittest.TestCase):
@@ -336,6 +341,7 @@ class RecordTests(unittest.TestCase):
             "long prompt (1237 tokens, window 1024): max |Δ| = 3.1e-2 before the window, 7.4e-2 at or beyond it",
             "batched row 0: max |Δ| = 9e0 to the stateless pass (provisional tolerance 5e-1)",
             "batched row 0: max |Δ| = 0.05 to the reference (bound 1e0)",
+            "cached decode: cached-versus-stateless gap max |Δ| = 3.125e-1 at step 30 (diagnostic only; at most 6e-1 through the truth)",
             "unwindowed: positions 1088..1237: max |Δ| = 3.5923573e1"))
         self.assertEqual(RECORD.largest_deviation(text), 0.05)
         self.assertIsNone(RECORD.largest_deviation("mean |Δ| = 1"))

@@ -1,0 +1,13 @@
+== label backend_parity--cuda_t5_matches_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_t5_matches_flex --nocapture --test-threads 1
+== start 2027-01-01T23:59:18-05:00 timeout 3600s load 2.15 1.42 0.63
+
+running 1 test
+test cuda::cuda_t5_matches_flex ... CUDA F32 matrix products use Tf32 inputs; bound Bound { absolute: 0.01, relative: 0.01 }
+T5: stateless 1.71e-3, unpadded 4.60e-3, cached 4.60e-3, cached vs stateless 0.00e0 (largest relative 1.43e-3, logit scale 3.22)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 4.74s
+
+== end 2027-01-01T23:59:23-05:00 rc=0 secs=5 gpu_peak_mib=469

@@ -1,0 +1,111 @@
+== label backend_parity--cuda_adapted_families_match_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_adapted_families_match_flex --nocapture --test-threads 1
+== start 2027-01-01T23:54:09-05:00 timeout 3600s load 0.00 0.00 0.00
+
+running 1 test
+test cuda::cuda_adapted_families_match_flex ... CUDA F32 matrix products use Tf32 inputs; bound Bound { absolute: 0.01, relative: 0.01 }
+Llama 3: the adapters move values of scale 2.41 by up to 2.39e0
+Llama 3: the adapters move values of scale 2.41 by up to 2.27e0
+Llama 3: the adapters move values of scale 2.49 by up to 2.32e0
+Llama 3 (an adapter per row): stateless 4.92e-3, unpadded 4.41e-3, cached 7.16e-3, cached vs stateless 0.00e0 (largest relative 2.88e-3, logit scale 2.49)
+Llama 3 (one row, both adapters): cached 5.27e-3 (logit scale 2.40)
+Llama with bias and tied embeddings: the adapters move values of scale 23.39 by up to 2.12e1
+Llama with bias and tied embeddings: the adapters move values of scale 23.39 by up to 2.64e1
+Llama with bias and tied embeddings: the adapters move values of scale 28.42 by up to 2.64e1
+Llama with bias and tied embeddings (an adapter per row): stateless 2.04e-2, unpadded 2.44e-2, cached 2.75e-2, cached vs stateless 0.00e0 (largest relative 1.04e-3, logit scale 28.42)
+Llama with bias and tied embeddings (one row, both adapters): cached 2.26e-2 (logit scale 24.73)
+Qwen2: the adapters move values of scale 3.52 by up to 3.40e0
+Qwen2: the adapters move values of scale 3.52 by up to 3.40e0
+Qwen2: the adapters move values of scale 3.73 by up to 3.52e0
+Qwen2 (an adapter per row): stateless 3.15e-3, unpadded 3.15e-3, cached 3.15e-3, cached vs stateless 0.00e0 (largest relative 8.95e-4, logit scale 3.73)
+Qwen2 (one row, both adapters): cached 7.23e-3 (logit scale 2.82)
+Qwen3: the adapters move values of scale 2.50 by up to 2.39e0
+Qwen3: the adapters move values of scale 2.50 by up to 2.27e0
+Qwen3: the adapters move values of scale 2.50 by up to 2.32e0
+Qwen3 (an adapter per row): stateless 3.37e-3, unpadded 3.43e-3, cached 4.30e-3, cached vs stateless 0.00e0 (largest relative 1.72e-3, logit scale 2.51)
+Qwen3 (one row, both adapters): cached 3.50e-3 (logit scale 2.47)
+Mistral sliding window: the adapters move values of scale 2.27 by up to 2.39e0
+Mistral sliding window: the adapters move values of scale 2.27 by up to 2.28e0
+Mistral sliding window: the adapters move values of scale 2.49 by up to 2.32e0
+Mistral sliding window (an adapter per row): stateless 3.11e-3, unpadded 3.90e-3, cached 3.90e-3, cached vs stateless 1.35e-4 (largest relative 1.72e-3, logit scale 2.49)
+Mistral sliding window (one row, both adapters): cached 3.10e-3 (logit scale 2.22)
+SmolLM3 NoPE layers: the adapters move values of scale 32.13 by up to 2.27e1
+SmolLM3 NoPE layers: the adapters move values of scale 35.30 by up to 2.28e1
+SmolLM3 NoPE layers: the adapters move values of scale 35.30 by up to 2.42e1
+SmolLM3 NoPE layers (an adapter per row): stateless 2.64e-2, unpadded 3.05e-2, cached 3.74e-2, cached vs stateless 0.00e0 (largest relative 1.06e-3, logit scale 35.30)
+SmolLM3 NoPE layers (one row, both adapters): cached 2.15e-2 (logit scale 30.55)
+OLMo 2: the adapters move values of scale 2.77 by up to 2.81e0
+OLMo 2: the adapters move values of scale 2.77 by up to 2.92e0
+OLMo 2: the adapters move values of scale 2.77 by up to 2.92e0
+OLMo 2 (an adapter per row): stateless 7.43e-3, unpadded 2.16e-2, cached 2.16e-2, cached vs stateless 0.00e0 (largest relative 7.79e-3, logit scale 2.77)
+OLMo 2 (one row, both adapters): cached 4.61e-3 (logit scale 3.38)
+Gemma 2: the adapters move values of scale 25.30 by up to 1.42e1
+Gemma 2: the adapters move values of scale 25.60 by up to 1.42e1
+Gemma 2: the adapters move values of scale 25.82 by up to 1.45e1
+Gemma 2 (an adapter per row): stateless 1.03e-2, unpadded 1.38e-2, cached 1.38e-2, cached vs stateless 0.00e0 (largest relative 5.39e-4, logit scale 25.82)
+Gemma 2 (one row, both adapters): cached 9.91e-3 (logit scale 23.53)
+Gemma 3 text: the adapters move values of scale 36.01 by up to 1.52e1
+Gemma 3 text: the adapters move values of scale 38.06 by up to 1.52e1
+Gemma 3 text: the adapters move values of scale 38.90 by up to 1.53e1
+Gemma 3 text (an adapter per row): stateless 1.13e-2, unpadded 1.13e-2, cached 1.15e-2, cached vs stateless 3.47e-4 (largest relative 3.14e-4, logit scale 38.91)
+Gemma 3 text (one row, both adapters): cached 7.31e-3 (logit scale 30.99)
+gpt-oss: the adapters move values of scale 1.15 by up to 1.54e0
+gpt-oss: the adapters move values of scale 1.13 by up to 1.54e0
+gpt-oss: the adapters move values of scale 1.15 by up to 1.54e0
+gpt-oss (an adapter per row): stateless 3.30e-3, unpadded 3.30e-3, cached 3.30e-3, cached vs stateless 0.00e0 (largest relative 2.91e-3, logit scale 1.15)
+gpt-oss (one row, both adapters): cached 9.77e-3 (logit scale 1.94)
+Qwen3.5: the adapters move values of scale 1.10 by up to 1.30e0
+Qwen3.5: the adapters move values of scale 1.19 by up to 1.30e0
+Qwen3.5: the adapters move values of scale 1.19 by up to 1.30e0
+Qwen3.5 (an adapter per row): stateless 5.72e-3, unpadded 5.72e-3, cached 5.72e-3, cached vs stateless 0.00e0 (largest relative 5.20e-3, logit scale 1.19)
+Qwen3.5 (one row, both adapters): cached 1.64e-3 (logit scale 1.01)
+Qwen3-MoE: the adapters move values of scale 1.14 by up to 1.28e0
+Qwen3-MoE: the adapters move values of scale 1.33 by up to 1.28e0
+Qwen3-MoE: the adapters move values of scale 1.33 by up to 1.28e0
+Qwen3-MoE (an adapter per row): stateless 7.33e-4, unpadded 8.41e-4, cached 8.66e-4, cached vs stateless 0.00e0 (largest relative 6.53e-4, logit scale 1.33)
+Qwen3-MoE (one row, both adapters): cached 5.23e-4 (logit scale 1.04)
+DeepSeek-V2: the adapters move values of scale 1.49 by up to 1.20e0
+DeepSeek-V2: the adapters move values of scale 1.54 by up to 1.19e0
+DeepSeek-V2: the adapters move values of scale 1.54 by up to 1.20e0
+DeepSeek-V2 (an adapter per row): stateless 6.50e-4, unpadded 6.50e-4, cached 7.77e-4, cached vs stateless 9.08e-4 (largest relative 5.89e-4, logit scale 1.54)
+DeepSeek-V2 (one row, both adapters): cached 7.16e-4 (logit scale 1.32)
+Muse Glimmer: the adapters move values of scale 0.28 by up to 2.72e-1
+Muse Glimmer: the adapters move values of scale 0.28 by up to 3.04e-1
+Muse Glimmer: the adapters move values of scale 0.28 by up to 3.50e-1
+Muse Glimmer (an adapter per row): stateless 7.68e-4, unpadded 7.68e-4, cached 2.09e-3, cached vs stateless 0.00e0 (largest relative 2.09e-3, logit scale 0.28)
+Muse Glimmer (one row, both adapters): cached 3.88e-3 (logit scale 0.28)
+Nemotron-H: the adapters move values of scale 1.60 by up to 1.40e0
+Nemotron-H: the adapters move values of scale 1.55 by up to 1.42e0
+Nemotron-H: the adapters move values of scale 1.65 by up to 1.45e0
+Nemotron-H (an adapter per row): stateless 1.24e-3, unpadded 1.33e-3, cached 1.38e-3, cached vs stateless 6.42e-4 (largest relative 8.55e-4, logit scale 1.65)
+Nemotron-H (one row, both adapters): cached 1.07e-3 (logit scale 1.20)
+modular causal: the adapters move values of scale 1.53 by up to 1.42e0
+modular causal: the adapters move values of scale 1.53 by up to 1.42e0
+modular causal: the adapters move values of scale 1.53 by up to 1.42e0
+modular causal (an adapter per row): stateless 1.41e-2, unpadded 1.59e-3, cached 1.93e-2, cached vs stateless 0.00e0 (largest relative 1.26e-2, logit scale 1.53)
+modular causal (one row, both adapters): cached 1.18e-3 (logit scale 1.19)
+single-head modular causal: the adapters move values of scale 1.71 by up to 1.63e0
+single-head modular causal: the adapters move values of scale 1.71 by up to 1.63e0
+single-head modular causal: the adapters move values of scale 1.71 by up to 1.66e0
+single-head modular causal (an adapter per row): stateless 5.40e-3, unpadded 5.40e-3, cached 9.86e-3, cached vs stateless 0.00e0 (largest relative 5.78e-3, logit scale 1.71)
+single-head modular causal (one row, both adapters): cached 6.47e-4 (logit scale 0.92)
+modular seq2seq: the adapters move values of scale 2.32 by up to 1.83e0
+modular seq2seq: the adapters move values of scale 1.61 by up to 1.40e0
+modular seq2seq: the adapters move values of scale 1.61 by up to 1.40e0
+modular seq2seq (an adapter per row): stateless 1.12e-3, unpadded 9.17e-4, cached 9.17e-4, cached vs stateless 0.00e0 (largest relative 5.68e-4, logit scale 2.32)
+T5: the adapters move values of scale 2.11 by up to 2.20e0
+T5: the adapters move values of scale 3.60 by up to 3.68e0
+T5: the adapters move values of scale 3.60 by up to 3.68e0
+T5 (an adapter per row): stateless 2.74e-3, unpadded 9.51e-3, cached 9.51e-3, cached vs stateless 0.00e0 (largest relative 2.64e-3, logit scale 3.61)
+GPT-2: the adapters move values of scale 0.25 by up to 3.59e-1
+GPT-2: the adapters move values of scale 0.25 by up to 3.59e-1
+GPT-2 (an adapter per row): stateless 7.04e-4, unpadded 7.04e-4, cached 0.00e0, cached vs stateless 0.00e0 (largest relative 7.04e-4, logit scale 0.25)
+GPT-NeoX: the adapters move values of scale 1.26 by up to 1.24e0
+GPT-NeoX: the adapters move values of scale 1.26 by up to 1.24e0
+GPT-NeoX (an adapter per row): stateless 5.44e-3, unpadded 5.44e-3, cached 0.00e0, cached vs stateless 0.00e0 (largest relative 4.32e-3, logit scale 1.26)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 52.92s
+
+== end 2027-01-01T23:55:02-05:00 rc=0 secs=53 gpu_peak_mib=505

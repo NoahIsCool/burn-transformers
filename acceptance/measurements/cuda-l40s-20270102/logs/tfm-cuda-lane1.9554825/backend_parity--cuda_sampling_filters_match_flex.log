@@ -1,0 +1,11 @@
+== label backend_parity--cuda_sampling_filters_match_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_sampling_filters_match_flex --nocapture --test-threads 1
+== start 2027-01-01T23:59:17-05:00 timeout 3600s load 2.15 1.42 0.63
+
+running 1 test
+test cuda::cuda_sampling_filters_match_flex ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 0.75s
+
+== end 2027-01-01T23:59:18-05:00 rc=0 secs=1 gpu_peak_mib=1

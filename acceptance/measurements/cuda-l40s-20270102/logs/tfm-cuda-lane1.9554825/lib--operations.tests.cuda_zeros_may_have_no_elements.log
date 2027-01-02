@@ -1,0 +1,11 @@
+== label lib--operations.tests.cuda_zeros_may_have_no_elements
+== binary main-lib
+== args --ignored --exact operations::tests::cuda_zeros_may_have_no_elements --nocapture --test-threads 1
+== start 2027-01-02T00:02:25-05:00 timeout 3600s load 1.78 1.66 0.88
+
+running 1 test
+test operations::tests::cuda_zeros_may_have_no_elements ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.23s
+
+== end 2027-01-02T00:02:26-05:00 rc=0 secs=1 gpu_peak_mib=0

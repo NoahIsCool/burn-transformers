@@ -1,0 +1,18 @@
+== label tiny_goldens_deepseek--cuda_cached_greedy_continuation_matches_transformers
+== binary main-tiny_goldens_deepseek
+== args --ignored --exact cuda::cuda_cached_greedy_continuation_matches_transformers --nocapture --test-threads 1
+== start 2027-01-02T00:34:25-05:00 timeout 3600s load 1.16 1.10 0.66
+
+running 1 test
+test cuda::cuda_cached_greedy_continuation_matches_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+deepseek-v2: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 3.6545277e-2), 0 ties skipped
+deepseek-v3: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 1.6185045e-2), 0 ties skipped
+deepseek-v3-dense: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 1.1246085e-2), 0 ties skipped
+deepseek-v3-narrow-ramp: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 3.8725495e-2), 0 ties skipped
+deepseek-v3-pruned: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 6.275821e-2), 0 ties skipped
+moonlight: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 6.633115e-2), 0 ties skipped
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 14.11s
+
+== end 2027-01-02T00:34:39-05:00 rc=0 secs=14 gpu_peak_mib=346

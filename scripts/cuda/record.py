@@ -110,14 +110,17 @@ def step_rows(text: str) -> list[dict[str, object]]:
 def largest_deviation(text: str) -> float | None:
     """Largest ``max |Δ|`` to the reference that a gate's log prints, or ``None`` when it prints none.
 
-    Comparisons with the run's own stateless pass are self-consistency, and the
+    Comparisons with the run's own stateless pass are self-consistency, also in
+    the line on the gap between cached and stateless rows, and the
     ``unwindowed`` lines of the long Gemma gate are its negative control (the
     wrong graph, which must deviate); neither is a deviation from the reference.
     """
     values = [
         float(value)
         for before, value, after in DEVIATION.findall(text)
-        if not before.startswith("unwindowed") and not after.startswith(" to the stateless pass")
+        if not before.startswith("unwindowed")
+        and not before.endswith("cached-versus-stateless gap ")
+        and not after.startswith(" to the stateless pass")
     ]
     return max(values + [float(value) for value in FLAN.findall(text)], default=None)
 

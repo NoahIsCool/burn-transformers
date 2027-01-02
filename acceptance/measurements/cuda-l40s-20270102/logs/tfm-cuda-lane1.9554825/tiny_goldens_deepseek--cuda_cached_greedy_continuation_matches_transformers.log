@@ -1,0 +1,24 @@
+== label tiny_goldens_deepseek--cuda_cached_greedy_continuation_matches_transformers
+== binary main-tiny_goldens_deepseek
+== args --ignored --exact cuda::cuda_cached_greedy_continuation_matches_transformers --nocapture --test-threads 1
+== start 2027-01-02T00:00:57-05:00 timeout 3600s load 2.11 1.60 0.78
+
+running 1 test
+test cuda::cuda_cached_greedy_continuation_matches_transformers ... F32 matrix products use Tf32 inputs; golden bound Bound { absolute: 0.01, relative: 0.01 }
+deepseek-v2: greedy step 4: margin 3.702855e-2 is a tie at tolerance 2.2511005e-2; skipped
+deepseek-v2: 5 of 6 greedy tokens decisive and matching (smallest decisive margin 1.3255376e-1), 1 ties skipped
+deepseek-v3: greedy step 0: margin 1.6057432e-2 is a tie at tolerance 1.9151345e-2; skipped
+deepseek-v3: greedy step 5: margin 1.9121408e-2 is a tie at tolerance 2.2126481e-2; skipped
+deepseek-v3: 4 of 6 greedy tokens decisive and matching (smallest decisive margin 1.0490644e-1), 2 ties skipped
+deepseek-v3-dense: greedy step 2: margin 1.110971e-2 is a tie at tolerance 2.2318782e-2; skipped
+deepseek-v3-dense: greedy step 3: margin 2.5528908e-2 is a tie at tolerance 2.3912933e-2; skipped
+deepseek-v3-dense: 4 of 6 greedy tokens decisive and matching (smallest decisive margin 8.936083e-2), 2 ties skipped
+deepseek-v3-narrow-ramp: greedy step 0: margin 3.934908e-2 is a tie at tolerance 1.9785594e-2; skipped
+deepseek-v3-narrow-ramp: 5 of 6 greedy tokens decisive and matching (smallest decisive margin 6.7579806e-2), 1 ties skipped
+deepseek-v3-pruned: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 6.20811e-2), 0 ties skipped
+moonlight: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 6.5604925e-2), 0 ties skipped
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 8.51s
+
+== end 2027-01-02T00:01:07-05:00 rc=0 secs=10 gpu_peak_mib=469

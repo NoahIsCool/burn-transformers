@@ -1,0 +1,155 @@
+{
+ "scope": "The CUDA suites, the tests of single operations, the real-checkpoint gates in F32, BF16 and F16, and three speed runs of b633c30c on an NVIDIA L40S; its suites, its tests of single operations, FLAN-T5-small, and SmolLM-135M in F32 and F16 on a Tesla V100. Since pull request 23 this commit computes the attention of F16 and BF16 models in F32. The campaign before that change is cuda-l40s-20261224.json.",
+ "date_utc": "2027-01-02",
+ "command": "scripts/cuda/rerun.sh submit b633c30cf828e8f11176c748e94b964e8ba5db1c, with the groups of each job's entry in VALIDATION_LANE1, VALIDATION_LANE2, VALIDATION_FULL_F32 and VALIDATION_SPEED, and the qsub arguments of the build in VALIDATION_CPU (jobs/submitted.tsv).",
+ "documented_outcomes": [
+  {
+   "steps": [
+    "9554825/flan-t5-small--release-gate"
+   ],
+   "outcome": "The gate qualifies F32 numerics at 1e-4 and refuses a device that rounds F32 matrix inputs to TF32. It passes on the V100 (job 9554827)."
+  },
+  {
+   "steps": [
+    "9554825/qwen2-7b-f16--uncalibrated"
+   ],
+   "outcome": "Qwen2-7B overflows F16 in Transformers' own eager graph on the CPU, so no official envelope exists and no F16 gate of this checkpoint runs."
+  },
+  {
+   "steps": [
+    "9554825/smollm-135m-bf16--greedy",
+    "9554825/smollm3-3b-bf16--greedy",
+    "9554825/qwen2-7b-bf16--greedy"
+   ],
+   "outcome": "The BF16 envelope is wider than every margin of the 32 greedy steps, so none is decisive and the test's minimum of two is missed. The next step repeats the test with TRANSFORMERS_LLAMA_FAMILY_MIN_GREEDY=0, which judges every cached row by the envelope, and passes for all three checkpoints. In December it stopped for Qwen2-7B at the bound of a prompt."
+  }
+ ],
+ "findings": [
+  {
+   "id": "smollm-135m-f16-prompt",
+   "steps": [
+    "9554825/smollm-135m-f16--prompt"
+   ],
+   "what": "Prompt 0: max |d| 0.53564 at the first token against the bound 0.47231, and mean |d| 0.04615 against 0.03848. In December both failed too, with 0.53564 and 0.04242. The test stops there, so prompts 1 and 2 were not judged on this GPU.",
+   "cause": "Not the attention, as far as the largest deviation goes. It lies at the first token, which attends only to itself with probability 1, so its logits do not depend on the scores. It is the same in both campaigns to the last digit, like the 18 other largest deviations of half-precision prompts that lie at a first token in both. December's record shows what random summation orders do there. Of 200 orders of PyTorch's own eager graph on an L40S, 2.5 % exceed the bound of the maximum and 1 % deviate at least as much as this crate; 8.5 % exceed the bound of the mean, and the largest mean is 0.04815 (its job 9409408). So at least one of them reaches the 0.04615 of this run, and at most 5 % do, because the 95 % quantile is 0.03979. Those orders rounded the attention scores to F16, and no orders with the new attention were run on a GPU. They were run on a CPU, whose F32 sums are about as accurate as the L40S's F16 products: 15.7 % and 26.9 % of 2,000 orders exceed the two bounds, and 6.8 % and 6.8 % deviate at least as much as this crate; with probabilities rounded to TF32, as on an L40S, it is 15.7 %, 25.4 %, 6.8 % and 3.8 % (later_checks). On the V100, which adds F16 products more accurately, this crate passes the same gate with 0.36377 and 0.03633 (job 9554827). That a correct evaluation can fail here by the order of its sums is shown; that nothing else contributes is not.",
+   "state": "Open, as in December: no defect of this crate was found, and the bound was not changed. Four official graphs do not span the spread of correct evaluations."
+  },
+  {
+   "id": "gemma-bf16-long-cached",
+   "steps": [
+    "9554826/gemma-bf16--long-cached-min0"
+   ],
+   "what": "The cached chunk of 1,000 tokens differs from the stateless pass by 0.75 at position 999, against the provisional BF16 self-consistency tolerance of 0.5; in December by 0.53125. From the official logits the same row differs by 0.34087 (bound 15.276), in December by 0.53783. The test stops there, so the second chunk and the decode steps were not judged.",
+   "cause": "Not known for the new attention. December's record shows that the tolerance lies below the rounding of the model with attention scores in BF16: two evaluations of PyTorch's graph in different random orders differ at this row by 0.625 in the median, by 0.75 at the third quartile and by at most 1.25, and 76.8 % of the 1,770 pairs of 60 orders by more than 0.5 (its job 9409242). The 0.75 of this crate lies inside that spread. But those graphs round the scores to BF16, and no pairs were evaluated with the scores in F32.",
+   "state": "Open: the tolerance is marked provisional in RELEASE_GATES.md and was not changed. scripts/cuda/summation_order.py can evaluate the same pairs with the new attention (its population \"F32 attention\"). No job has done so."
+  }
+ ],
+ "cluster_jobs": [
+  {
+   "job": 9554824,
+   "ran": "build.sh (its default sets: main flan tracing)",
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "host": "node-3",
+   "gpu": "NVIDIA L40S",
+   "start": "2027-01-01T23:37:16-05:00",
+   "end": "2027-01-01T23:49:04-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "708",
+    "maxvmem": "25.326G"
+   },
+   "note": "It ran on a GPU node, as jobs/submitted.tsv shows; the commands of build.sh use no GPU. It also made logs/identities.sha256 and ran the CPU tests of the binaries."
+  },
+  {
+   "job": 9554825,
+   "ran": "gpu.sh suites operations flan f32:smollm-135m half:smollm-135m:bf16 half:smollm-135m:f16 f32:qwen3-4b half:qwen3-4b:bf16 half:qwen3-4b:f16 f32:smollm3-3b half:smollm3-3b:bf16 half:smollm3-3b:f16 f32:qwen2-7b half:qwen2-7b:bf16 half:qwen2-7b:f16",
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2027-01-01T23:54:08-05:00",
+   "end": "2027-01-02T00:13:09-05:00",
+   "status": 30,
+   "accounting": {
+    "exit_status": "30",
+    "ru_wallclock": "1141",
+    "maxvmem": "123.013G"
+   },
+   "note": "The findings and documented outcomes explain its failed steps."
+  },
+  {
+   "job": 9554826,
+   "ran": "gpu.sh qwen35 f32:gemma half:gemma:bf16 half:gemma:f16 f32:gpt-oss-1layer half:gpt-oss-1layer:bf16 f32:gpt-oss-4layer half:gpt-oss-4layer:bf16 half:gpt-oss-4layer:f16 f32:llama-3.1-8b half:llama-3.1-8b:bf16 half:llama-3.1-8b:f16 half:gpt-oss:bf16",
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2027-01-01T23:54:09-05:00",
+   "end": "2027-01-02T00:17:02-05:00",
+   "status": 30,
+   "accounting": {
+    "exit_status": "30",
+    "ru_wallclock": "1373",
+    "maxvmem": "137.300G"
+   },
+   "note": "The findings and documented outcomes explain its failed steps."
+  },
+  {
+   "job": 9554827,
+   "ran": "gpu.sh suites operations flan f32:smollm-135m half:smollm-135m:f16",
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "host": "node-2",
+   "gpu": "Tesla V100-PCIE-16GB",
+   "start": "2027-01-02T00:23:33-05:00",
+   "end": "2027-01-02T00:38:51-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "919",
+    "maxvmem": "38.122G"
+   }
+  },
+  {
+   "job": 9554829,
+   "ran": "gpu.sh speed:smollm-135m:f16 speed:qwen3.5-0.8b:f16 speed:llama-3.1-8b:bf16",
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2027-01-02T00:23:32-05:00",
+   "end": "2027-01-02T00:33:39-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "607",
+    "maxvmem": "109.258G"
+   }
+  }
+ ],
+ "later_checks": [
+  {
+   "files": [
+    "smollm_f16_orders.py",
+    "smollm_f16_orders.f32-attention.log",
+    "smollm_f16_orders.tf32-probabilities.log"
+   ],
+   "what": "SmolLM-135M in F16 on prompt 0: the 2,000 random orders of December's check on a CPU, with the attention that this crate computes now. Scores, softmax and the product with the values are in F32, and the output is rounded once; in the second population the probabilities are also rounded to TF32, as on an L40S. Seed, sums and everything else are December's. The largest deviations are December's too: all of them lie at the first token, where the attention has nothing to weigh."
+  }
+ ],
+ "not_run": [
+  "The groups order and population, which evaluate the official graphs in random orders and compare both libraries over many positions. What cuda-l40s-20261224.json says there about this crate, and about Burn's attention, describes the attention before pull request 23.",
+  "The speed of Qwen3.5-0.8B with Q8 and Q4 weights, the profiles of single decode steps, and llama.cpp.",
+  "SmolLM3-3B and one layer of gpt-oss-20b in F32 on the V100, which passed there in December; BF16 models there, because BF16 products do not compile (docs/upstream/18); and F16 models there other than SmolLM-135M (in December Qwen3.5-0.8B passed there too).",
+  "The CUDA tests in files that scripts/cuda/build.sh does not build: burn_contracts, cached_hooks_artifacts, deepseek_activations, lora_artifacts, sparse_dictionary_backends and sparse_dictionary_goldens. Among them is the gate of a LoRA adapter on SmolLM-135M, whose last run on CUDA (an RTX 3090, 2026-12-25) was before pull request 23. Three of the six passed on January 2 on an RTX 3090 with the src/ and tests/ of this commit, but outside this campaign, so their log is not here: burn_contracts, deepseek_activations and sparse_dictionary_backends, four tests.",
+  "The published weights of Pythia and GPT-2, which have no CUDA gate. Tiny models of both families ran in the suites.",
+  "gpt-oss-20b with all its layers in F32, and the F32 gates of Qwen3-4B, Qwen2-7B, Llama-3.1-8B, gemma-3-4b-it and gpt-oss-20b with four layers on the V100: too large for the GPU's memory. In F16, gpt-oss-20b ran with four layers only.",
+  "Any CUDA GPU other than an L40S and a V100, and ROCm.",
+  "Metal and models on the CPU. Pull request 23 names its own checks there."
+ ],
+ "notes": [
+  "The files of b633c30c are those of bf55970a, the commit of pull request 23 on main: both have the tree 53ae612119078518b44630e04846c6514b909bb8. 18 pull requests were merged between f05357cc, the commit of cuda-l40s-20261224.json, and this one, and pull request 23 is the last of them. So a difference between the two records need not come from pull request 23. The F32 gates printed the same figures in both.",
+  "largest_deviation_from_reference leaves out the gap between cached and stateless rows, which is no comparison with the reference. Until this record scripts/cuda/record.py counted it. In December that gap was 0 wherever a gate printed it, so the older record does not change.",
+  "The 13 scripts in the campaign's folder on the cluster were byte for byte those of the commit under scripts/cuda, and the output files of the four GPU jobs repeat summary.txt and steps.tsv. Neither was copied here.",
+  "logs/identities.sha256 was made by the build job. Each of its 200 digests equals that of the same file in cuda-l40s-20261224, whose 21 weight files were compared with the pinned revisions.",
+  "Names that identify the cluster's users and machines were replaced in every file before this record was committed: the project and its folder (now /project/transformers-validation), the account's user, the nodes (node-1 to node-3) and the queue (gpu). The nodes are numbered anew, so node-1 here is not node-1 of cuda-l40s-20261224. Nothing else in the logs was changed.",
+  "The original names of the nodes show that the checkpoints in the gate table of RELEASE_GATES.md and the speed runs used other machines than in December. The L40S machines all have the same model of GPU and of processor (Intel Xeon Gold 6426Y) and the same driver. The two V100 machines have the same model of GPU and the same driver, but different processors (Xeon Gold 6132 here, 6242 in December)."
+ ]
+}

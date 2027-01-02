@@ -1,0 +1,11 @@
+== label lib--delta_net.tests.cuda_unit_convolution_kernel_runs_without_history
+== binary main-lib
+== args --ignored --exact delta_net::tests::cuda_unit_convolution_kernel_runs_without_history --nocapture --test-threads 1
+== start 2027-01-02T00:36:00-05:00 timeout 3600s load 1.08 1.10 0.71
+
+running 1 test
+test delta_net::tests::cuda_unit_convolution_kernel_runs_without_history ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 3.93s
+
+== end 2027-01-02T00:36:04-05:00 rc=0 secs=4 gpu_peak_mib=346

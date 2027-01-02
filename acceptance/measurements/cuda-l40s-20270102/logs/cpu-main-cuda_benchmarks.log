@@ -1,0 +1,12 @@
+
+running 7 tests
+test benchmark_metrics::tests::disabled_memory_phase_is_a_noop ... ok
+test benchmark_metrics::tests::flan_cache_arithmetic_and_output_hashes_are_canonical ... ok
+test decode_loop_for_a_profiler ... ignored, requires a local checkpoint and a CUDA GPU; run it under a profiler
+test generation_speed_on_cuda ... ignored, requires a local checkpoint, a CUDA GPU without other work, and minutes of run time
+test benchmark_metrics::tests::invalid_metric_inputs_fail_closed ... ok
+test benchmark_metrics::tests::quantiles_preserve_raw_pairing_and_valid_work ... ok
+test benchmark_metrics::tests::protocol_and_environment_require_complete_evidence ... ok
+
+test result: ok. 5 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

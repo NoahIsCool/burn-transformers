@@ -1,0 +1,12 @@
+
+running 7 tests
+test cuda::cuda_fp8_checkpoints_match_flex_and_transformers ... ignored, requires a CUDA device
+test packed_weights_of_an_fp8_checkpoint_match_transformers ... ok
+test reports_sum_up_the_decoded_matrices ... ok
+test stateless_logits_and_hidden_states_match_transformers ... ok
+test cached_greedy_continuation_matches_transformers ... ok
+test batched_cached_decode_matches_stateless_and_reference_logits ... ok
+test rounded_weights_match_transformers ... ok
+
+test result: ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s
+

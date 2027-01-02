@@ -35,20 +35,25 @@ testing, and with Burn 0.21 it computes some models incorrectly. Use `flex`.
   products to 11 significant bits there. In the recorded runs, logits were off by up to
   0.27, against less than 0.0002 on a V100. Where small differences matter, such as the
   effect of one attention head, use the CPU backend.
-- **Results so far:** nine checkpoints were checked on an L40S, a V100, or both. All F32
-  checks passed, on the L40S within wider limits. FLAN-T5 small's passed only on the
-  V100, because it does not accept that rounding. Four checks with 16-bit weights
-  failed. The
-  [record](https://github.com/NoahIsCool/burn-transformers/blob/main/RELEASE_GATES.md#cuda-campaign-december-24)
-  explains each failure.
+- **Results so far:** nine checkpoints were checked on an L40S, a V100, or both, last on
+  January 2, 2027. All F32 checks passed, on the L40S within wider limits. FLAN-T5 small's
+  passed only on the V100, because it does not accept that rounding. Two checks with 16-bit
+  weights fail on the L40S. SmolLM-135M in F16 is further from the original than its test
+  allows. gemma-3-4b-it in BF16 gives other logits when it reads a long text in parts than
+  when it reads it at once, and the difference is larger than allowed. The
+  [record](https://github.com/NoahIsCool/burn-transformers/blob/main/RELEASE_GATES.md#cuda-campaign-january-2)
+  says what is known about both.
 - **LoRA adapters have not passed their test.** SmolLM-135M with a
-  [LoRA adapter](../fine-tuning.md#lora-adapters) ran on an RTX 3090. Every generated token
-  that was compared is right, but the logits are further from the original than the test
-  allows. In BF16 and F16 the average deviation is too large, and in F32 the largest one, once
-  the adapter is merged into the weights. The first excess is small in each type, for example
-  0.2011 in F32, where 0.2 is allowed. The test stops there, so later prompts were not judged. The
+  [LoRA adapter](../fine-tuning.md#lora-adapters) ran on an RTX 3090 on December 25, 2026.
+  Every generated token that was compared is right, but the logits are further from the
+  original than the test allows. In BF16 and F16 the average deviation is too large, and in
+  F32 the largest one, once the adapter is merged into the weights. The first excess is small
+  in each type, for example 0.2011 in F32, where 0.2 is allowed. The test stops there, so later
+  prompts were not judged. The
   [cause has not been examined](https://github.com/NoahIsCool/burn-transformers/blob/main/RELEASE_GATES.md#experimental-real-checkpoint-gates).
-  The same test passes on an Intel CPU in F32, BF16, and F16, and on Metal in F32 and F16.
+  The library has since changed how it computes attention in BF16 and F16, and the test has
+  not been repeated on an NVIDIA GPU. It passes on an Intel CPU in F32, BF16, and F16, and
+  on Metal in F32 and F16.
 
 ## Choosing features
 

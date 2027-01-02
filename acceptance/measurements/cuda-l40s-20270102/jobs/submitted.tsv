@@ -1,0 +1,5 @@
+9554824	build	-pe omp 8 -l mem_per_core=6G -l gpus=1 -l gpu_type=L40S build.sh
+9554825	lane1	-l gpu_type=L40S -l h_rt=06:00:00 gpu.sh suites operations flan f32:smollm-135m half:smollm-135m:bf16 half:smollm-135m:f16 f32:qwen3-4b half:qwen3-4b:bf16 half:qwen3-4b:f16 f32:smollm3-3b half:smollm3-3b:bf16 half:smollm3-3b:f16 f32:qwen2-7b half:qwen2-7b:bf16 half:qwen2-7b:f16
+9554826	lane2	-l gpu_type=L40S -l h_rt=06:00:00 gpu.sh qwen35 f32:gemma half:gemma:bf16 half:gemma:f16 f32:gpt-oss-1layer half:gpt-oss-1layer:bf16 f32:gpt-oss-4layer half:gpt-oss-4layer:bf16 half:gpt-oss-4layer:f16 f32:llama-3.1-8b half:llama-3.1-8b:bf16 half:llama-3.1-8b:f16 half:gpt-oss:bf16
+9554827	full-f32	-l gpu_type=V100 -l h_rt=04:00:00 gpu.sh suites operations flan f32:smollm-135m half:smollm-135m:f16
+9554829	speed	-l gpu_type=L40S -l h_rt=04:00:00 gpu.sh speed:smollm-135m:f16 speed:qwen3.5-0.8b:f16 speed:llama-3.1-8b:bf16

@@ -1,0 +1,215 @@
+==============================================================
+qname        gpu               
+hostname     node-3  
+group        project             
+owner        user               
+project      project             
+department   defaultdepartment   
+jobname      tfm-cuda-build      
+jobnumber    9554824             
+taskid       undefined
+account      sge                 
+priority     0                   
+qsub_time    Fri Jan  1 23:23:12 2027
+start_time   Fri Jan  1 23:37:16 2027
+end_time     Fri Jan  1 23:49:04 2027
+granted_pe   omp8                
+slots        8                   
+failed       0    
+exit_status  0                   
+ru_wallclock 708          
+ru_utime     4585.271     
+ru_stime     134.619      
+ru_maxrss    8494784             
+ru_ixrss     0                   
+ru_ismrss    0                   
+ru_idrss     0                   
+ru_isrss     0                   
+ru_minflt    69826469            
+ru_majflt    21501               
+ru_nswap     0                   
+ru_inblock   141848776           
+ru_oublock   9653720             
+ru_msgsnd    0                   
+ru_msgrcv    0                   
+ru_nsignals  0                   
+ru_nvcsw     3634252             
+ru_nivcsw    11875               
+cpu          4719.890     
+mem          17873.996         
+io           200.261           
+iow          0.000             
+maxvmem      25.326G
+arid         undefined
+==============================================================
+qname        gpu               
+hostname     node-1  
+group        project             
+owner        user               
+project      project             
+department   defaultdepartment   
+jobname      tfm-cuda-lane1      
+jobnumber    9554825             
+taskid       undefined
+account      sge                 
+priority     0                   
+qsub_time    Fri Jan  1 23:23:13 2027
+start_time   Fri Jan  1 23:54:08 2027
+end_time     Sat Jan  2 00:13:09 2027
+granted_pe   omp8                
+slots        8                   
+failed       0    
+exit_status  30                  
+ru_wallclock 1141         
+ru_utime     905.768      
+ru_stime     239.002      
+ru_maxrss    30459468            
+ru_ixrss     0                   
+ru_ismrss    0                   
+ru_idrss     0                   
+ru_isrss     0                   
+ru_minflt    67775196            
+ru_majflt    904                 
+ru_nswap     0                   
+ru_inblock   62967608            
+ru_oublock   188520              
+ru_msgsnd    0                   
+ru_msgrcv    0                   
+ru_nsignals  0                   
+ru_nvcsw     7607392             
+ru_nivcsw    36871               
+cpu          1144.770     
+mem          101435.230        
+io           480.498           
+iow          0.000             
+maxvmem      123.013G
+arid         undefined
+==============================================================
+qname        gpu               
+hostname     node-1  
+group        project             
+owner        user               
+project      project             
+department   defaultdepartment   
+jobname      tfm-cuda-lane2      
+jobnumber    9554826             
+taskid       undefined
+account      sge                 
+priority     0                   
+qsub_time    Fri Jan  1 23:23:14 2027
+start_time   Fri Jan  1 23:54:09 2027
+end_time     Sat Jan  2 00:17:02 2027
+granted_pe   omp8                
+slots        8                   
+failed       0    
+exit_status  30                  
+ru_wallclock 1373         
+ru_utime     1260.139     
+ru_stime     423.676      
+ru_maxrss    42341176            
+ru_ixrss     0                   
+ru_ismrss    0                   
+ru_idrss     0                   
+ru_isrss     0                   
+ru_minflt    144567847           
+ru_majflt    131                 
+ru_nswap     0                   
+ru_inblock   92874712            
+ru_oublock   6390192             
+ru_msgsnd    0                   
+ru_msgrcv    0                   
+ru_nsignals  0                   
+ru_nvcsw     7760343             
+ru_nivcsw    51616               
+cpu          1683.815     
+mem          167810.267        
+io           818.223           
+iow          0.000             
+maxvmem      137.300G
+arid         undefined
+==============================================================
+qname        gpu                
+hostname     node-2  
+group        project             
+owner        user               
+project      project             
+department   defaultdepartment   
+jobname      tfm-cuda-full-f32   
+jobnumber    9554827             
+taskid       undefined
+account      sge                 
+priority     0                   
+qsub_time    Fri Jan  1 23:23:15 2027
+start_time   Sat Jan  2 00:23:32 2027
+end_time     Sat Jan  2 00:38:51 2027
+granted_pe   omp8                
+slots        8                   
+failed       0    
+exit_status  0                   
+ru_wallclock 919          
+ru_utime     941.952      
+ru_stime     72.965       
+ru_maxrss    949164              
+ru_ixrss     0                   
+ru_ismrss    0                   
+ru_idrss     0                   
+ru_isrss     0                   
+ru_minflt    15446798            
+ru_majflt    809                 
+ru_nswap     0                   
+ru_inblock   3453920             
+ru_oublock   174712              
+ru_msgsnd    0                   
+ru_msgrcv    0                   
+ru_nsignals  0                   
+ru_nvcsw     5382099             
+ru_nivcsw    27502               
+cpu          1014.918     
+mem          34804.291         
+io           12.720            
+iow          0.000             
+maxvmem      38.122G
+arid         undefined
+==============================================================
+qname        gpu               
+hostname     node-1  
+group        project             
+owner        user               
+project      project             
+department   defaultdepartment   
+jobname      tfm-cuda-speed      
+jobnumber    9554829             
+taskid       undefined
+account      sge                 
+priority     0                   
+qsub_time    Fri Jan  1 23:23:15 2027
+start_time   Sat Jan  2 00:23:32 2027
+end_time     Sat Jan  2 00:33:39 2027
+granted_pe   omp8                
+slots        8                   
+failed       0    
+exit_status  0                   
+ru_wallclock 607          
+ru_utime     965.423      
+ru_stime     46.292       
+ru_maxrss    17777616            
+ru_ixrss     0                   
+ru_ismrss    0                   
+ru_idrss     0                   
+ru_isrss     0                   
+ru_minflt    1760400             
+ru_majflt    3                   
+ru_nswap     0                   
+ru_inblock   109024              
+ru_oublock   16488               
+ru_msgsnd    0                   
+ru_msgrcv    0                   
+ru_nsignals  0                   
+ru_nvcsw     14828482            
+ru_nivcsw    2271                
+cpu          1011.715     
+mem          95014.855         
+io           19.040            
+iow          0.000             
+maxvmem      109.258G
+arid         undefined

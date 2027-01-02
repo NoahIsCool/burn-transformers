@@ -196,8 +196,9 @@
 //! ```
 //!
 //! The memory figures above become device-memory requirements there.
-//! Half-precision runs multiply through half-precision tensor cores and keep
-//! their rounding-derived defaults. For an F32 run, each load first probes
+//! Half-precision runs multiply their projections in the stored dtype and, since
+//! January 2, 2027, their attention in F32. They keep their rounding-derived
+//! defaults. For an F32 run, each load first probes
 //! how the device multiplies F32 matrices (`tests/support/backend_numerics.rs`):
 //! a GPU below compute capability 8.0 multiplies in F32 and the F32 defaults
 //! apply, while from compute capability 8.0 Burn 0.21 rounds F32 matrix
@@ -205,7 +206,7 @@
 //! an F32 run against an F32 bundle requires `TRANSFORMERS_GPT_OSS_TOLERANCE`
 //! and `TRANSFORMERS_GPT_OSS_MEAN_TOLERANCE`, holds its self-consistency to
 //! the former, and qualifies TF32 execution, not F32 numerics. The recorded
-//! runs are in the CUDA campaign section of `RELEASE_GATES.md`.
+//! runs are in the two CUDA campaign sections of `RELEASE_GATES.md`.
 
 #![cfg(feature = "flex")]
 

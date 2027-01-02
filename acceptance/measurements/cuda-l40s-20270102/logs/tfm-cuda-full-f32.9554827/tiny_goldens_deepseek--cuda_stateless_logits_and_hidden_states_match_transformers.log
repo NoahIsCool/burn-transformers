@@ -1,0 +1,18 @@
+== label tiny_goldens_deepseek--cuda_stateless_logits_and_hidden_states_match_transformers
+== binary main-tiny_goldens_deepseek
+== args --ignored --exact cuda::cuda_stateless_logits_and_hidden_states_match_transformers --nocapture --test-threads 1
+== start 2027-01-02T00:34:51-05:00 timeout 3600s load 1.17 1.11 0.67
+
+running 1 test
+test cuda::cuda_stateless_logits_and_hidden_states_match_transformers ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+deepseek-v2: largest stateless logit gap 7.60e-7, hidden-state gap 1.31e-6 (scale 3.15)
+deepseek-v3: largest stateless logit gap 8.05e-7, hidden-state gap 1.43e-6 (scale 3.08)
+deepseek-v3-dense: largest stateless logit gap 6.56e-7, hidden-state gap 1.43e-6 (scale 2.90)
+deepseek-v3-narrow-ramp: largest stateless logit gap 7.04e-7, hidden-state gap 1.70e-6 (scale 3.31)
+deepseek-v3-pruned: largest stateless logit gap 7.08e-7, hidden-state gap 9.54e-7 (scale 2.68)
+moonlight: largest stateless logit gap 5.96e-7, hidden-state gap 9.54e-7 (scale 2.81)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 10.88s
+
+== end 2027-01-02T00:35:02-05:00 rc=0 secs=11 gpu_peak_mib=346

@@ -174,29 +174,27 @@
 //! `1.2e-6` (Muse Glimmer, scale `0.19`). The kernels of the gated delta rule
 //! deviate by at most `1.2e-7`, and those of Mamba-2 by at most `3.0e-7`.
 //!
-//! The figures for CUDA are from runs with only the first cached run and without
-//! the Mamba-2 kernels.
+//! On CUDA (Burn 0.21.0) the whole suite ran on an L40S (driver 610.57.04) and on a
+//! Tesla V100 (driver 580.178.04) on January 1 and 2, 2027. The per-case output is in
+//! `acceptance/measurements/cuda-l40s-20270102/`.
 //!
-//! On CUDA (Burn 0.21.0, driver 610.57.04) an L40S probes as a TF32 device and
-//! passes [`TF32_BOUND`]: the largest absolute deviation is `9.9e-3` for Gemma
-//! 3 text (logit scale `37.9`) and the largest relative one `1.8e-3` (OLMo 2),
-//! under a fifth of the bound's relative part. A Tesla V100 (driver
-//! 580.178.04) multiplies in F32 and passes [`F32_BOUND`] with at most
-//! `7.6e-6` (scale `37.5`) and a relative `9.4e-7`. The per-case output is in
-//! `acceptance/measurements/cuda-l40s-20261224/`.
-//! The adapted cases ran on an RTX 3090 (driver 595.58.03), which is a TF32 device,
-//! and need at most 77 % of [`TF32_BOUND`]: the largest absolute deviation is `3.7e-2`
-//! for SmolLM3 (logit scale `35.3`), the largest relative one `1.3e-2` for the modular
+//! The L40S probes as a TF32 device and passes [`TF32_BOUND`]: the largest absolute
+//! deviation is `1.0e-2` for Gemma 3 text (logit scale `37.9`) and the largest relative
+//! one `1.8e-3` (Qwen3.5), under a fifth of the bound's relative part. With adapters it
+//! needs at most 77 % of the bound: the largest absolute deviation is `3.7e-2` for
+//! SmolLM3 (logit scale `35.3`), the largest relative one `1.3e-2` for the modular
 //! decoder (scale `1.5`), and DeepSeek-V2 packed as Q8 deviates by at most `3.8e-3`
-//! (scale `2.4`). Without adapters the largest figures of the same run are `1.0e-2`
-//! (Gemma 3 text, scale `37.9`) and `1.8e-3` (Qwen3.5).
+//! (scale `2.4`). The 18,688 activations at hook points need at most 22 % of the bound;
+//! the largest relative deviation is `4.3e-3`, in Qwen3.5's delta rule. Of 10,954
+//! gradients, 19 of Qwen3.5 and 8 of Muse Glimmer exceed the bound, by up to a factor of
+//! 2.7. Rounding the weights alone moves each of these on Flex by at least 95 % of its
+//! deviation, and mostly by several times as much. All other families need at most 60 % of
+//! the bound. An RTX 3090 (driver 595.58.03), a TF32 device too, had given the same figures
+//! before.
 //!
-//! On the same RTX 3090, the 18,688 activations at hook points need at most 22 % of
-//! [`TF32_BOUND`]; the largest relative deviation is `4.3e-3`, at the queries of Qwen3.5's
-//! delta rule. Of 10,954 gradients, 19 of Qwen3.5 and 8 of Muse Glimmer exceed the bound,
-//! by up to a factor of 2.7. Rounding the weights alone moves each of these on Flex by at
-//! least 95 % of its deviation, and mostly by several times as much. All other families
-//! need at most 60 % of the bound.
+//! The V100 multiplies in F32 and passes [`F32_BOUND`] with at most `7.6e-6` (scale
+//! `37.5`) and a relative `9.4e-7`, and with adapters with at most `2.8e-5` (scale `35.3`).
+//! No activation needs more than 7 % of that bound, and no gradient more than 39 %.
 //!
 //! On the CubeCL CPU backend (the same machine, debug build), every case but
 //! the three the `cpu` module ignores for an upstream defect passes

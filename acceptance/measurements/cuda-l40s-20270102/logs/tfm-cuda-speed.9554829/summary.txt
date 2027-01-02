@@ -1,0 +1,33 @@
+host=node-1 job=9554829 name=tfm-cuda-speed args=speed:smollm-135m:f16 speed:qwen3.5-0.8b:f16 speed:llama-3.1-8b:bf16 start=2027-01-02T00:23:32-05:00
+campaign=shortfalls-b633c30c commit=b633c30cf828e8f11176c748e94b964e8ba5db1c dirty_entries=0
+CUDA_MODULE=cuda/12.8 CUDA_PATH=/share/pkg.8/cuda/12.8/install CUDA_VISIBLE_DEVICES=0 NSLOTS=8 TMPDIR=/scratch/9554829.1.gpu
+GPU 0, NVIDIA L40S, 8.9, 610.57.04, 46068, 350.00
+| NVIDIA-SMI 610.57.04              KMD Version: 610.57.04     CUDA UMD Version: 13.3     |
+model name	: Intel(R) Xeon(R) Gold 6426Y
+load=0.02 0.53 1.02 cores=32
+GROUP speed:smollm-135m:f16
+BINARY main-cuda_benchmarks sha256=3af4bdcb9f39a2ace30592df000e36a1251a624ed97c2116bb5f10908331e83b
+START 2027-01-02T00:23:33-05:00 smollm-135m-f16--speed :: main-cuda_benchmarks --ignored --exact generation_speed_on_cuda :: TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 TRANSFORMERS_BENCHMARK_DTYPE=f16
+STEP smollm-135m-f16--speed rc=0 secs=97 gpu_peak_mib=1045 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 95.39s
+    test generation_speed_on_cuda ... SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 f16 prefill: 28222.8 tokens/s (median 0.035 ms per token, samples 27935.6 to 28533.6 tokens/s)
+    SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 f16 decode_sync: 57.4 tokens/s (median 17.419 ms per token, samples 56.9 to 57.6 tokens/s)
+    SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 f16 decode_free: 59.9 tokens/s (median 16.708 ms per token, samples 59.4 to 60.2 tokens/s)
+    SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4 f16 generate: 54.0 tokens/s (median 18.521 ms per token, samples 53.8 to 54.5 tokens/s)
+    BENCH {"checkpoint":"SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4","cold_prefill_seconds":2.966433752,"decode_steps":128,"dtype":"f16","load_seconds":0.604059681,"logits":"last position","phases":{"decode_free":{"maximum_seconds":2.155106029,"median_seconds":2.1386055864999998,"minimum_seconds":2.125848807,"p95_seconds":2.155106029,"samples_seconds":[2.155106029,2.151440798,2.153970842,2.126267393,2.125848807,2.128609318,2.131594837,2.128517649,2.15455499,2.145616336],"tokens_per_second":[59.39382948104591,59.49501381538829,59.425131252542734,60.19938998330865,60.21124342357805,60.1331
+GROUP speed:qwen3.5-0.8b:f16
+START 2027-01-02T00:25:10-05:00 qwen3.5-0.8b-f16--speed :: main-cuda_benchmarks --ignored --exact generation_speed_on_cuda :: TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 TRANSFORMERS_BENCHMARK_DTYPE=f16
+STEP qwen3.5-0.8b-f16--speed rc=0 secs=144 gpu_peak_mib=2517 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 144.53s
+    test generation_speed_on_cuda ... qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 f16 prefill: 8702.4 tokens/s (median 0.115 ms per token, samples 8657.8 to 8742.2 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 f16 decode_sync: 37.4 tokens/s (median 26.769 ms per token, samples 37.3 to 37.4 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 f16 decode_free: 45.8 tokens/s (median 21.833 ms per token, samples 45.8 to 45.8 tokens/s)
+    qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17 f16 generate: 33.0 tokens/s (median 30.341 ms per token, samples 33.0 to 33.0 tokens/s)
+    BENCH {"checkpoint":"qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17","cold_prefill_seconds":5.360963039,"decode_steps":128,"dtype":"f16","load_seconds":2.038493385,"logits":"last position","phases":{"decode_free":{"maximum_seconds":2.795444044,"median_seconds":2.794687849,"minimum_seconds":2.79402274,"p95_seconds":2.795444044,"samples_seconds":[2.79402274,2.7945908040000003,2.794572757,2.794412705,2.795444044,2.7951118900000003,2.795051312,2.794748317,2.7949064310000002,2.7946273809999997],"tokens_per_second":[45.812082402736635,45.80277005735112,45.80306584588951,45.80568924946969,45.7
+GROUP speed:llama-3.1-8b:bf16
+START 2027-01-02T00:27:34-05:00 llama-3.1-8b-bf16--speed :: main-cuda_benchmarks --ignored --exact generation_speed_on_cuda :: TRANSFORMERS_BENCHMARK_DIR=/project/transformers-validation/models/Llama-3.1-8B TRANSFORMERS_BENCHMARK_DTYPE=bf16
+STEP llama-3.1-8b-bf16--speed rc=0 secs=365 gpu_peak_mib=17013 :: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 365.05s
+    test generation_speed_on_cuda ... Llama-3.1-8B bf16 prefill: 2890.0 tokens/s (median 0.346 ms per token, samples 2877.9 to 2897.2 tokens/s)
+    Llama-3.1-8B bf16 decode_sync: 14.4 tokens/s (median 69.209 ms per token, samples 14.4 to 14.5 tokens/s)
+    Llama-3.1-8B bf16 decode_free: 15.2 tokens/s (median 66.006 ms per token, samples 15.1 to 15.2 tokens/s)
+    Llama-3.1-8B bf16 generate: 14.0 tokens/s (median 71.227 ms per token, samples 14.0 to 14.0 tokens/s)
+    BENCH {"checkpoint":"Llama-3.1-8B","cold_prefill_seconds":2.8855624779999998,"decode_steps":128,"dtype":"bf16","load_seconds":11.48274986,"logits":"last position","phases":{"decode_free":{"maximum_seconds":8.449715405,"median_seconds":8.448786397,"minimum_seconds":8.446952251999999,"p95_seconds":8.449715405,"samples_seconds":[8.446952251999999,8.449412219,8.448937695,8.448213283,8.449489626,8.448635099,8.447774275,8.448569227,8.449715405,8.448993402],"tokens_per_second":[15.153394524006362,15.148982755530538,15.149833579166902,15.151132637426338,15.148843973502265,15.15037618504205,15.15192000
+EXIT status=0 end=2027-01-02T00:33:39-05:00

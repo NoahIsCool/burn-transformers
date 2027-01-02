@@ -1,0 +1,16 @@
+
+running 11 tests
+test cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache ... ignored, requires authenticated Qwen3.5-0.8B artifacts, 2 GB of temporary space, and a CUDA GPU
+test cuda_padded_batch_matches_independent_prefill_decode_and_generation ... ignored, requires authenticated Qwen3.5-0.8B artifacts and a CUDA GPU
+test cuda_public_chat_generation_matches_official_32_tokens ... ignored, requires authenticated Qwen3.5-0.8B artifacts and a CUDA GPU
+test qwen35_release_reference::tests::fixed_payload_geometry_is_exact ... ok
+test qwen35_release_reference::tests::f32_decoder_and_matrix_rows_are_little_endian ... ok
+test qwen35_release_reference::tests::malformed_trust_anchor_is_rejected - should panic ... ok
+test qwen35_release_reference::tests::missing_trust_anchor_fails_closed - should panic ... ok
+test qwen35_release_reference::tests::non_finite_reference_value_is_rejected - should panic ... ok
+test qwen35_release_reference::tests::target_checkpoint_authentication_rejects_same_size_mutation ... ok
+test qwen35_release::tests::numerical_helpers_check_finiteness_geometry_and_signed_zero_ties ... ok
+test qwen35_release::tests::file_authentication_checks_exact_size_and_final_symlinks ... ok
+
+test result: ok. 8 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

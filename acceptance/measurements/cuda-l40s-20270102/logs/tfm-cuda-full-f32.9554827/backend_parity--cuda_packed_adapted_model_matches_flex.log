@@ -1,0 +1,22 @@
+== label backend_parity--cuda_packed_adapted_model_matches_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_packed_adapted_model_matches_flex --nocapture --test-threads 1
+== start 2027-01-02T00:31:25-05:00 timeout 3600s load 1.31 1.06 0.54
+
+running 1 test
+test cuda::cuda_packed_adapted_model_matches_flex ... CUDA F32 matrix products use F32 inputs; bound Bound { absolute: 2e-5, relative: 2e-5 }
+DeepSeek-V2 packed as Q8: the adapters move values of scale 2.43 by up to 2.64e0
+DeepSeek-V2 packed as Q8: the adapters move values of scale 2.43 by up to 2.64e0
+DeepSeek-V2 packed as Q8: the adapters move values of scale 2.43 by up to 2.64e0
+DeepSeek-V2 packed as Q8 (an adapter per row): stateless 7.75e-7, unpadded 7.75e-7, cached 1.07e-6, cached vs stateless 1.19e-6 (largest relative 4.92e-7, logit scale 2.43)
+DeepSeek-V2 packed as Q8 (one row, both adapters): cached 7.75e-7 (logit scale 1.99)
+DeepSeek-V2 packed as Q4: the adapters move values of scale 2.46 by up to 2.64e0
+DeepSeek-V2 packed as Q4: the adapters move values of scale 2.46 by up to 2.64e0
+DeepSeek-V2 packed as Q4: the adapters move values of scale 2.46 by up to 2.64e0
+DeepSeek-V2 packed as Q4 (an adapter per row): stateless 7.75e-7, unpadded 9.54e-7, cached 9.54e-7, cached vs stateless 9.54e-7 (largest relative 3.87e-7, logit scale 2.46)
+DeepSeek-V2 packed as Q4 (one row, both adapters): cached 9.54e-7 (logit scale 2.08)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 21.41s
+
+== end 2027-01-02T00:31:47-05:00 rc=0 secs=22 gpu_peak_mib=346

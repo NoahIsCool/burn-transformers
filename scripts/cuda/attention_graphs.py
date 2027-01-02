@@ -12,14 +12,20 @@ model's own:
     keeps the scores in F32, as PyTorch's fused kernels do, and rounds the
     probabilities and the output as the eager graph does. The distance between
     the two is the cost of rounding the scores.
+``f32_attention``
+    keeps the probabilities in F32 as well and rounds only the output. This
+    crate's ``AttentionPrecisionMode::BackendDefault`` computes it since January
+    2027. On a device that rounds F32 matrix inputs to TF32, such as an L40S,
+    the crate's product with the values takes the probabilities with 11
+    significant bits; this function leaves that out.
 ``burn_default``
-    is the graph of ``attention_fallback`` in Burn 0.21, which this crate's
-    ``AttentionPrecisionMode::BackendDefault`` runs on CUDA: the scale is
-    rounded to the model's dtype before it multiplies, and the difference, the
+    is the graph of ``attention_fallback`` in Burn 0.21, which the crate ran on
+    CUDA before that, also in the campaign of December 24: the scale is rounded
+    to the model's dtype before it multiplies, and the difference, the
     exponentials, the row sum and the quotient of the softmax are rounded once
     each.
 
-Both are for inference, so they ignore the dropout argument.
+All are for inference, so they ignore the dropout argument.
 """
 
 from __future__ import annotations
@@ -43,6 +49,18 @@ def f32_scores(module, query, key, value, attention_mask, scaling, dropout=0.0, 
         scores = scores + attention_mask.float()
     weights = torch.softmax(scores, dim=-1).to(query.dtype)
     return torch.matmul(weights, value).transpose(1, 2).contiguous(), weights
+
+
+def f32_attention(module, query, key, value, attention_mask, scaling, dropout=0.0, **_):
+    """Scores, softmax and the product with the values in F32, and the output rounded once."""
+    import torch
+
+    key, value = grouped(module, key, value)
+    scores = torch.matmul(query.float(), key.transpose(2, 3).float()) * scaling
+    if attention_mask is not None:
+        scores = scores + attention_mask.float()
+    weights = torch.softmax(scores, dim=-1)
+    return torch.matmul(weights, value.float()).to(query.dtype).transpose(1, 2).contiguous(), weights
 
 
 def burn_default(module, query, key, value, attention_mask, scaling, dropout=0.0, **_):

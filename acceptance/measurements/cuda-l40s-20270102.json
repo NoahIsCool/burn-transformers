@@ -1,0 +1,4047 @@
+{
+ "schema_version": 1,
+ "scope": "The CUDA suites, the tests of single operations, the real-checkpoint gates in F32, BF16 and F16, and three speed runs of b633c30c on an NVIDIA L40S; its suites, its tests of single operations, FLAN-T5-small, and SmolLM-135M in F32 and F16 on a Tesla V100. Since pull request 23 this commit computes the attention of F16 and BF16 models in F32. The campaign before that change is cuda-l40s-20261224.json.",
+ "date_utc": "2027-01-02",
+ "advertised_supported": false,
+ "passed": false,
+ "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+ "cargo_lock_sha256": "c19ff202b98e1bc3d5349a64f273663b6eae7a08b24fc478647a281ce17f4eb5",
+ "command": "scripts/cuda/rerun.sh submit b633c30cf828e8f11176c748e94b964e8ba5db1c, with the groups of each job's entry in VALIDATION_LANE1, VALIDATION_LANE2, VALIDATION_FULL_F32 and VALIDATION_SPEED, and the qsub arguments of the build in VALIDATION_CPU (jobs/submitted.tsv).",
+ "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13) profile=release",
+ "cuda_toolkit": "cuda/12.8, nvcc V12.8.61",
+ "binaries_sha256": {
+  "flan-flan_t5_small": "7724fbfd6f2c5ac992311dcf5cfa4b0f4ac0789bd83d8242531cdf55baf43b1d",
+  "main-backend_parity": "fc90b08f888b3ce68feb84458df337be2350d50c4c430316a1e051c37dc63f9a",
+  "main-cuda_benchmarks": "3af4bdcb9f39a2ace30592df000e36a1251a624ed97c2116bb5f10908331e83b",
+  "main-cuda_logits": "cce281ffa097678a19ad238bbec9af7a1d822d3c58abce222dd803cfdbfd1e68",
+  "main-cuda_operations": "fc3c9a75147d5ce1786874f0f6c6108fcb44922df45183dc2177861949ddb0e1",
+  "main-flan_t5_small": "5ba58ef752202a7b845a7e2d114905c412813d3dffe870fcaec3b3cd9244bb5a",
+  "main-gemma_artifacts": "6ea7f7b0841779c9e728d0e6ad8a34828c616403bc3bc25e0c5eecddb39e84fb",
+  "main-gpt_oss_artifacts": "4f54872c8a32a95291ff73a5b77ab48978d4542bce760a3ecc98b52643d55b3a",
+  "main-lib": "b4714ed65e9acae577c9a79002e16aabb59d13e1c7d7f3ad0a43c917ea129c3a",
+  "main-llama_family_artifacts": "527207353e3dbefadba1d0fba63965ab595a37af46ccd1be46b901627c9f0fbe",
+  "main-qwen35_cuda": "71a5bde9949f7b153b19241a19079b939529e0cd937bc16985ea4a4b1c0618af",
+  "main-tiny_goldens_deepseek": "b42a1413e78dc7e1492581c7279a8bf9ebdefc8fed17296ce75cc15028298df7",
+  "main-tiny_goldens_fp8": "9cf5037f3c8fff83e226f4352241aecb73e7481928f3a0f3d8b3b24dd383277b",
+  "main-tiny_goldens_gemma": "6f0f1bea027878efacfa0bcf7d9f15f2044581d2c78a8a24edc1d5570596d1ea",
+  "main-tiny_goldens_gpt_oss": "b7e6589cf7978122ff7440b6892dfc366ece8e8cc5c91ea8b14040cf70ae26ca",
+  "main-tiny_goldens_llama": "9c8fabbae1dacaeac9472389e2df0d025c4a2176675104c7d451d8bb1a091080",
+  "tracing-packed_cuda_kernels": "7a1dfa80a0178cf9f2df4fb203d2eb8e9a9b4016543a01fad2c8ba68c4c4de61"
+ },
+ "cpu_tests_of_the_same_binaries": {
+  "flan-flan_t5_small": "ok. 2 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+  "main-backend_parity": "ok. 41 passed; 0 failed; 18 ignored; 0 measured; 0 filtered out; finished in 2.50s",
+  "main-cuda_benchmarks": "ok. 5 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+  "main-cuda_logits": "ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+  "main-cuda_operations": "ok. 0 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+  "main-flan_t5_small": "ok. 2 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+  "main-gemma_artifacts": "ok. 30 passed; 0 failed; 13 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+  "main-gpt_oss_artifacts": "ok. 2 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+  "main-lib": "ok. 5864 passed; 0 failed; 83 ignored; 0 measured; 0 filtered out; finished in 15.63s",
+  "main-llama_family_artifacts": "ok. 26 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+  "main-qwen35_cuda": "ok. 8 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s",
+  "main-tiny_goldens_deepseek": "ok. 4 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.28s",
+  "main-tiny_goldens_fp8": "ok. 6 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.10s",
+  "main-tiny_goldens_gemma": "ok. 9 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 0.04s",
+  "main-tiny_goldens_gpt_oss": "ok. 6 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 0.04s",
+  "main-tiny_goldens_llama": "ok. 4 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 0.16s",
+  "tracing-packed_cuda_kernels": "ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+ },
+ "jobs": [
+  {
+   "id": 9554827,
+   "name": "tfm-cuda-full-f32",
+   "host": "node-2",
+   "groups": [
+    "suites",
+    "operations",
+    "flan",
+    "f32:smollm-135m",
+    "half:smollm-135m:f16"
+   ],
+   "start": "2027-01-02T00:23:33-05:00",
+   "end": "2027-01-02T00:38:51-05:00",
+   "status": 0,
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "dirty_entries": 0,
+   "gpu": {
+    "name": "Tesla V100-PCIE-16GB",
+    "compute_capability": 7.0,
+    "driver": "580.178.04",
+    "driver_cuda_version": "13.0",
+    "memory_mib": 16384,
+    "power_limit_watts": 250.0
+   },
+   "accounting": {
+    "qname": "gpu",
+    "hostname": "node-2",
+    "failed": "0",
+    "exit_status": "0",
+    "ru_wallclock": "919",
+    "maxvmem": "38.122G"
+   },
+   "steps": [
+    {
+     "step": "backend_parity--cuda_adapted_families_match_flex",
+     "exit_code": 0,
+     "seconds": 90,
+     "gpu_peak_mib": 414,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 89.51s"
+    },
+    {
+     "step": "backend_parity--cuda_added_attentions_match_flex",
+     "exit_code": 0,
+     "seconds": 13,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 13.14s"
+    },
+    {
+     "step": "backend_parity--cuda_delta_rule_kernels_match_flex",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 344,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 4.94s"
+    },
+    {
+     "step": "backend_parity--cuda_factors_on_another_device_are_refused",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 16,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 0.12s"
+    },
+    {
+     "step": "backend_parity--cuda_gemma_matches_flex",
+     "exit_code": 0,
+     "seconds": 16,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 14.87s"
+    },
+    {
+     "step": "backend_parity--cuda_gpt2_matches_flex",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 3.79s"
+    },
+    {
+     "step": "backend_parity--cuda_gpt_neox_matches_flex",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 4.07s"
+    },
+    {
+     "step": "backend_parity--cuda_gpt_oss_matches_flex",
+     "exit_code": 0,
+     "seconds": 18,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 17.44s"
+    },
+    {
+     "step": "backend_parity--cuda_gradients_match_flex",
+     "exit_code": 0,
+     "seconds": 136,
+     "gpu_peak_mib": 416,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 136.00s"
+    },
+    {
+     "step": "backend_parity--cuda_hooked_families_match_flex",
+     "exit_code": 0,
+     "seconds": 76,
+     "gpu_peak_mib": 350,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 75.06s"
+    },
+    {
+     "step": "backend_parity--cuda_hybrid_registry_families_match_flex",
+     "exit_code": 0,
+     "seconds": 36,
+     "gpu_peak_mib": 348,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 34.65s"
+    },
+    {
+     "step": "backend_parity--cuda_llama_family_matches_flex",
+     "exit_code": 0,
+     "seconds": 16,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 15.59s"
+    },
+    {
+     "step": "backend_parity--cuda_mamba2_kernels_match_flex",
+     "exit_code": 0,
+     "seconds": 10,
+     "gpu_peak_mib": 344,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 9.50s"
+    },
+    {
+     "step": "backend_parity--cuda_modular_causal_matches_flex",
+     "exit_code": 0,
+     "seconds": 34,
+     "gpu_peak_mib": 412,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 32.67s"
+    },
+    {
+     "step": "backend_parity--cuda_modular_seq2seq_matches_flex",
+     "exit_code": 0,
+     "seconds": 12,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 11.86s"
+    },
+    {
+     "step": "backend_parity--cuda_packed_adapted_model_matches_flex",
+     "exit_code": 0,
+     "seconds": 22,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 21.41s"
+    },
+    {
+     "step": "backend_parity--cuda_sampling_filters_match_flex",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 2,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 1.04s"
+    },
+    {
+     "step": "backend_parity--cuda_t5_matches_flex",
+     "exit_code": 0,
+     "seconds": 8,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 7.42s"
+    },
+    {
+     "step": "tiny_goldens_llama--cuda_batched_cached_decode_matches_reference_logits",
+     "exit_code": 0,
+     "seconds": 9,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 8.90s"
+    },
+    {
+     "step": "tiny_goldens_llama--cuda_cached_greedy_continuation_matches_transformers",
+     "exit_code": 0,
+     "seconds": 8,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 6.81s"
+    },
+    {
+     "step": "tiny_goldens_llama--cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 3.44s"
+    },
+    {
+     "step": "tiny_goldens_llama--cuda_stateless_logits_and_hidden_states_match_transformers",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 4.93s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_batched_cached_decode_matches_reference_logits",
+     "exit_code": 0,
+     "seconds": 10,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 8.65s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_cached_greedy_continuation_matches_transformers",
+     "exit_code": 0,
+     "seconds": 7,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 6.94s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_chunked_ragged_steps_match_the_reference",
+     "exit_code": 0,
+     "seconds": 10,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 8.52s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_hooked_pass_without_actions_equals_the_plain_pass",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.62s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_mixed_rope_mapping_reproduces_the_reference",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.36s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_multimodal_wrappers_load_without_a_final_soft_cap",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.41s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_saturated_attention_soft_cap_matches_transformers",
+     "exit_code": 0,
+     "seconds": 6,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.49s",
+     "largest_deviation_from_reference": 5.364418e-07
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_stateless_logits_and_hidden_states_match_transformers",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 4.55s"
+    },
+    {
+     "step": "tiny_goldens_gpt_oss--cuda_batched_cached_decode_matches_reference_logits",
+     "exit_code": 0,
+     "seconds": 12,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 11.14s"
+    },
+    {
+     "step": "tiny_goldens_gpt_oss--cuda_cached_greedy_continuation_matches_transformers",
+     "exit_code": 0,
+     "seconds": 9,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 9.29s"
+    },
+    {
+     "step": "tiny_goldens_gpt_oss--cuda_eager_sink_attention_matches_transformers",
+     "exit_code": 0,
+     "seconds": 9,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 7.81s"
+    },
+    {
+     "step": "tiny_goldens_gpt_oss--cuda_router_logits_and_load_balancing_loss_are_reported",
+     "exit_code": 0,
+     "seconds": 11,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 10.98s"
+    },
+    {
+     "step": "tiny_goldens_gpt_oss--cuda_stateless_logits_and_hidden_states_match_transformers",
+     "exit_code": 0,
+     "seconds": 9,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 7.77s"
+    },
+    {
+     "step": "tiny_goldens_deepseek--cuda_batched_cached_decode_matches_reference_logits",
+     "exit_code": 0,
+     "seconds": 18,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 17.64s"
+    },
+    {
+     "step": "tiny_goldens_deepseek--cuda_cached_greedy_continuation_matches_transformers",
+     "exit_code": 0,
+     "seconds": 14,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 14.11s"
+    },
+    {
+     "step": "tiny_goldens_deepseek--cuda_logits_beside_attention_probabilities_match_transformers",
+     "exit_code": 0,
+     "seconds": 12,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 11.23s"
+    },
+    {
+     "step": "tiny_goldens_deepseek--cuda_stateless_logits_and_hidden_states_match_transformers",
+     "exit_code": 0,
+     "seconds": 11,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 10.88s"
+    },
+    {
+     "step": "tiny_goldens_fp8--cuda_fp8_checkpoints_match_flex_and_transformers",
+     "exit_code": 0,
+     "seconds": 34,
+     "gpu_peak_mib": 348,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 33.66s"
+    },
+    {
+     "step": "cuda_operations--cuda_half_arithmetic_rounds_once",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 344,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.36s"
+    },
+    {
+     "step": "cuda_operations--cuda_half_attention_stays_within_its_rounding_steps",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 344,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.33s"
+    },
+    {
+     "step": "cuda_operations--cuda_half_functions_round_once",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 344,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.65s"
+    },
+    {
+     "step": "cuda_operations--cuda_half_matmul_accumulates_like_f32",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 1368,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.08s"
+    },
+    {
+     "step": "cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once",
+     "exit_code": 0,
+     "seconds": 6,
+     "gpu_peak_mib": 408,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 5.55s"
+    },
+    {
+     "step": "cuda_operations--cuda_routing_stays_total_for_non_finite_rows",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 344,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.35s"
+    },
+    {
+     "step": "lib--attention.dispatch.tests.cuda_large_scores_are_formed_in_f32",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 344,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 3.37s"
+    },
+    {
+     "step": "lib--delta_net.tests.cuda_unit_convolution_kernel_runs_without_history",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 346,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 3.93s"
+    },
+    {
+     "step": "lib--feed_forward.tests.cuda_exact_gelu_has_an_exact_gradient",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 2,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.86s"
+    },
+    {
+     "step": "lib--generation.history.tests.cuda_histories_start_without_tokens",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 2,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.23s"
+    },
+    {
+     "step": "lib--layout.tests.cuda_reshaped_views_keep_their_elements",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 344,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 2.77s"
+    },
+    {
+     "step": "lib--mamba2.tests.cuda_blocks_of_one_token_match_flex",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 344,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 3.69s"
+    },
+    {
+     "step": "lib--models.deepseek_v2.model.decode.tests.cuda_finished_calls_without_experts_give_zeros",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 2,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.53s"
+    },
+    {
+     "step": "lib--models.nemotron_h.model.speculative.tests.cuda_empty_selection_is_not_read",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 2,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.12s"
+    },
+    {
+     "step": "lib--normalization.tests.cuda_half_precision_layer_norms_are_evaluated_in_f32",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 16,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.94s"
+    },
+    {
+     "step": "lib--operations.tests.cuda_zeros_may_have_no_elements",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 2,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.24s"
+    },
+    {
+     "step": "packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them",
+     "exit_code": 0,
+     "seconds": 49,
+     "gpu_peak_mib": 984,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 48.58s"
+    },
+    {
+     "step": "packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight",
+     "exit_code": 0,
+     "seconds": 16,
+     "gpu_peak_mib": 408,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 15.32s"
+    },
+    {
+     "step": "packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 344,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.15s"
+    },
+    {
+     "step": "flan-t5-small--release-gate",
+     "exit_code": 0,
+     "seconds": 18,
+     "gpu_peak_mib": 952,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 18.13s",
+     "largest_deviation_from_reference": 8.3923e-05
+    },
+    {
+     "step": "smollm-135m-f32--prompt",
+     "exit_code": 0,
+     "seconds": 10,
+     "gpu_peak_mib": 922,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 9.54s",
+     "largest_deviation_from_reference": 0.0001399517
+    },
+    {
+     "step": "smollm-135m-f32--batched",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 922,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 5.01s",
+     "largest_deviation_from_reference": 4.053116e-05
+    },
+    {
+     "step": "smollm-135m-f32--greedy",
+     "exit_code": 0,
+     "seconds": 11,
+     "gpu_peak_mib": 922,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 9.58s",
+     "largest_deviation_from_reference": 5.435943603515625e-05
+    },
+    {
+     "step": "smollm-135m-f16--calibrate",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.28s"
+    },
+    {
+     "step": "smollm-135m-f16--leave-one-out",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.57s"
+    },
+    {
+     "step": "smollm-135m-f16--prompt",
+     "exit_code": 0,
+     "seconds": 10,
+     "gpu_peak_mib": 730,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 9.55s",
+     "largest_deviation_from_reference": 0.36376953125
+    },
+    {
+     "step": "smollm-135m-f16--batched",
+     "exit_code": 0,
+     "seconds": 12,
+     "gpu_peak_mib": 666,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 10.84s",
+     "largest_deviation_from_reference": 0.044733524322509766
+    },
+    {
+     "step": "smollm-135m-f16--greedy",
+     "exit_code": 0,
+     "seconds": 14,
+     "gpu_peak_mib": 730,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 12.73s",
+     "largest_deviation_from_reference": 0.15863466262817383
+    }
+   ]
+  },
+  {
+   "id": 9554825,
+   "name": "tfm-cuda-lane1",
+   "host": "node-1",
+   "groups": [
+    "suites",
+    "operations",
+    "flan",
+    "f32:smollm-135m",
+    "half:smollm-135m:bf16",
+    "half:smollm-135m:f16",
+    "f32:qwen3-4b",
+    "half:qwen3-4b:bf16",
+    "half:qwen3-4b:f16",
+    "f32:smollm3-3b",
+    "half:smollm3-3b:bf16",
+    "half:smollm3-3b:f16",
+    "f32:qwen2-7b",
+    "half:qwen2-7b:bf16",
+    "half:qwen2-7b:f16"
+   ],
+   "start": "2027-01-01T23:54:08-05:00",
+   "end": "2027-01-02T00:13:09-05:00",
+   "status": 30,
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "dirty_entries": 0,
+   "gpu": {
+    "name": "NVIDIA L40S",
+    "compute_capability": 8.9,
+    "driver": "610.57.04",
+    "driver_cuda_version": "13.3",
+    "memory_mib": 46068,
+    "power_limit_watts": 350.0
+   },
+   "accounting": {
+    "qname": "gpu",
+    "hostname": "node-1",
+    "failed": "0",
+    "exit_status": "30",
+    "ru_wallclock": "1141",
+    "maxvmem": "123.013G"
+   },
+   "steps": [
+    {
+     "step": "backend_parity--cuda_adapted_families_match_flex",
+     "exit_code": 0,
+     "seconds": 53,
+     "gpu_peak_mib": 505,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 52.92s"
+    },
+    {
+     "step": "backend_parity--cuda_added_attentions_match_flex",
+     "exit_code": 0,
+     "seconds": 8,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 7.98s"
+    },
+    {
+     "step": "backend_parity--cuda_delta_rule_kernels_match_flex",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 467,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 2.72s"
+    },
+    {
+     "step": "backend_parity--cuda_factors_on_another_device_are_refused",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 1,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 0.15s"
+    },
+    {
+     "step": "backend_parity--cuda_gemma_matches_flex",
+     "exit_code": 0,
+     "seconds": 10,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 9.37s"
+    },
+    {
+     "step": "backend_parity--cuda_gpt2_matches_flex",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 2.49s"
+    },
+    {
+     "step": "backend_parity--cuda_gpt_neox_matches_flex",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 2.63s"
+    },
+    {
+     "step": "backend_parity--cuda_gpt_oss_matches_flex",
+     "exit_code": 0,
+     "seconds": 12,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 10.96s"
+    },
+    {
+     "step": "backend_parity--cuda_gradients_match_flex",
+     "exit_code": 0,
+     "seconds": 92,
+     "gpu_peak_mib": 507,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 91.48s"
+    },
+    {
+     "step": "backend_parity--cuda_hooked_families_match_flex",
+     "exit_code": 0,
+     "seconds": 43,
+     "gpu_peak_mib": 473,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 42.23s"
+    },
+    {
+     "step": "backend_parity--cuda_hybrid_registry_families_match_flex",
+     "exit_code": 0,
+     "seconds": 19,
+     "gpu_peak_mib": 471,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 18.18s"
+    },
+    {
+     "step": "backend_parity--cuda_llama_family_matches_flex",
+     "exit_code": 0,
+     "seconds": 10,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 9.58s"
+    },
+    {
+     "step": "backend_parity--cuda_mamba2_kernels_match_flex",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 467,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 4.80s"
+    },
+    {
+     "step": "backend_parity--cuda_modular_causal_matches_flex",
+     "exit_code": 0,
+     "seconds": 22,
+     "gpu_peak_mib": 503,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 20.66s"
+    },
+    {
+     "step": "backend_parity--cuda_modular_seq2seq_matches_flex",
+     "exit_code": 0,
+     "seconds": 8,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 7.23s"
+    },
+    {
+     "step": "backend_parity--cuda_packed_adapted_model_matches_flex",
+     "exit_code": 0,
+     "seconds": 15,
+     "gpu_peak_mib": 471,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 13.87s"
+    },
+    {
+     "step": "backend_parity--cuda_sampling_filters_match_flex",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 1,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 0.75s"
+    },
+    {
+     "step": "backend_parity--cuda_t5_matches_flex",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 4.74s"
+    },
+    {
+     "step": "tiny_goldens_llama--cuda_batched_cached_decode_matches_reference_logits",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 4.92s"
+    },
+    {
+     "step": "tiny_goldens_llama--cuda_cached_greedy_continuation_matches_transformers",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 3.70s"
+    },
+    {
+     "step": "tiny_goldens_llama--cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 2.19s"
+    },
+    {
+     "step": "tiny_goldens_llama--cuda_stateless_logits_and_hidden_states_match_transformers",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 3.25s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_batched_cached_decode_matches_reference_logits",
+     "exit_code": 0,
+     "seconds": 6,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.21s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_cached_greedy_continuation_matches_transformers",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 3.98s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_chunked_ragged_steps_match_the_reference",
+     "exit_code": 0,
+     "seconds": 5,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.07s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_hooked_pass_without_actions_equals_the_plain_pass",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 2.93s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_mixed_rope_mapping_reproduces_the_reference",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 3.00s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_multimodal_wrappers_load_without_a_final_soft_cap",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 2.86s"
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_saturated_attention_soft_cap_matches_transformers",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 3.05s",
+     "largest_deviation_from_reference": 0.0013817213
+    },
+    {
+     "step": "tiny_goldens_gemma--cuda_stateless_logits_and_hidden_states_match_transformers",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 2.92s"
+    },
+    {
+     "step": "tiny_goldens_gpt_oss--cuda_batched_cached_decode_matches_reference_logits",
+     "exit_code": 0,
+     "seconds": 7,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 6.63s"
+    },
+    {
+     "step": "tiny_goldens_gpt_oss--cuda_cached_greedy_continuation_matches_transformers",
+     "exit_code": 0,
+     "seconds": 6,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 5.59s"
+    },
+    {
+     "step": "tiny_goldens_gpt_oss--cuda_eager_sink_attention_matches_transformers",
+     "exit_code": 0,
+     "seconds": 7,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 5.67s"
+    },
+    {
+     "step": "tiny_goldens_gpt_oss--cuda_router_logits_and_load_balancing_loss_are_reported",
+     "exit_code": 0,
+     "seconds": 8,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 7.33s"
+    },
+    {
+     "step": "tiny_goldens_gpt_oss--cuda_stateless_logits_and_hidden_states_match_transformers",
+     "exit_code": 0,
+     "seconds": 6,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 5.29s"
+    },
+    {
+     "step": "tiny_goldens_deepseek--cuda_batched_cached_decode_matches_reference_logits",
+     "exit_code": 0,
+     "seconds": 11,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 10.59s"
+    },
+    {
+     "step": "tiny_goldens_deepseek--cuda_cached_greedy_continuation_matches_transformers",
+     "exit_code": 0,
+     "seconds": 10,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 8.51s"
+    },
+    {
+     "step": "tiny_goldens_deepseek--cuda_logits_beside_attention_probabilities_match_transformers",
+     "exit_code": 0,
+     "seconds": 8,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 8.26s"
+    },
+    {
+     "step": "tiny_goldens_deepseek--cuda_stateless_logits_and_hidden_states_match_transformers",
+     "exit_code": 0,
+     "seconds": 9,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 7.53s"
+    },
+    {
+     "step": "tiny_goldens_fp8--cuda_fp8_checkpoints_match_flex_and_transformers",
+     "exit_code": 0,
+     "seconds": 27,
+     "gpu_peak_mib": 471,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 27.42s"
+    },
+    {
+     "step": "cuda_operations--cuda_half_arithmetic_rounds_once",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 3,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.94s"
+    },
+    {
+     "step": "cuda_operations--cuda_half_attention_stays_within_its_rounding_steps",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 467,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.36s"
+    },
+    {
+     "step": "cuda_operations--cuda_half_functions_round_once",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 1,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 1.04s"
+    },
+    {
+     "step": "cuda_operations--cuda_half_matmul_accumulates_like_f32",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 1395,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 2.59s"
+    },
+    {
+     "step": "cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once",
+     "exit_code": 0,
+     "seconds": 8,
+     "gpu_peak_mib": 691,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 7.98s"
+    },
+    {
+     "step": "cuda_operations--cuda_routing_stays_total_for_non_finite_rows",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 20,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.94s"
+    },
+    {
+     "step": "lib--attention.dispatch.tests.cuda_large_scores_are_formed_in_f32",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 467,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 1.91s"
+    },
+    {
+     "step": "lib--delta_net.tests.cuda_unit_convolution_kernel_runs_without_history",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 469,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 2.36s"
+    },
+    {
+     "step": "lib--feed_forward.tests.cuda_exact_gelu_has_an_exact_gradient",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.64s"
+    },
+    {
+     "step": "lib--generation.history.tests.cuda_histories_start_without_tokens",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 1,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.21s"
+    },
+    {
+     "step": "lib--layout.tests.cuda_reshaped_views_keep_their_elements",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 467,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 1.98s"
+    },
+    {
+     "step": "lib--mamba2.tests.cuda_blocks_of_one_token_match_flex",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 467,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 1.58s"
+    },
+    {
+     "step": "lib--models.deepseek_v2.model.decode.tests.cuda_finished_calls_without_experts_give_zeros",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 1,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.34s"
+    },
+    {
+     "step": "lib--models.nemotron_h.model.speculative.tests.cuda_empty_selection_is_not_read",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 1,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.15s"
+    },
+    {
+     "step": "lib--normalization.tests.cuda_half_precision_layer_norms_are_evaluated_in_f32",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.67s"
+    },
+    {
+     "step": "lib--operations.tests.cuda_zeros_may_have_no_elements",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.23s"
+    },
+    {
+     "step": "packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them",
+     "exit_code": 0,
+     "seconds": 51,
+     "gpu_peak_mib": 693,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 49.63s"
+    },
+    {
+     "step": "packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight",
+     "exit_code": 0,
+     "seconds": 22,
+     "gpu_peak_mib": 691,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 21.90s"
+    },
+    {
+     "step": "packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels",
+     "exit_code": 0,
+     "seconds": 4,
+     "gpu_peak_mib": 467,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 2.33s"
+    },
+    {
+     "step": "flan-t5-small--release-gate",
+     "exit_code": 101,
+     "seconds": 1,
+     "gpu_peak_mib": 1,
+     "result": "FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.31s",
+     "failure": "tests/flan_t5_small.rs:773:5: assertion `left == right` failed: CUDA/F32: this device rounds F32 matrix inputs to TF32 (a CUDA GPU of compute capability 8.0 or newer), so the F32 release gate cannot qualify it; run it on an F32 device, or measure TF32 execution with tests/backend_parity.rs"
+    },
+    {
+     "step": "smollm-135m-f32--prompt",
+     "exit_code": 0,
+     "seconds": 6,
+     "gpu_peak_mib": 1077,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 5.31s",
+     "largest_deviation_from_reference": 0.08253574
+    },
+    {
+     "step": "smollm-135m-f32--batched",
+     "exit_code": 0,
+     "seconds": 3,
+     "gpu_peak_mib": 1013,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 2.63s",
+     "largest_deviation_from_reference": 0.020334244
+    },
+    {
+     "step": "smollm-135m-f32--greedy",
+     "exit_code": 0,
+     "seconds": 7,
+     "gpu_peak_mib": 1013,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 6.45s",
+     "largest_deviation_from_reference": 0.022863388061523438
+    },
+    {
+     "step": "smollm-135m-bf16--calibrate",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.85s"
+    },
+    {
+     "step": "smollm-135m-bf16--leave-one-out",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.13s"
+    },
+    {
+     "step": "smollm-135m-bf16--prompt",
+     "exit_code": 0,
+     "seconds": 7,
+     "gpu_peak_mib": 1013,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 6.06s",
+     "largest_deviation_from_reference": 1.9993319511413574
+    },
+    {
+     "step": "smollm-135m-bf16--batched",
+     "exit_code": 0,
+     "seconds": 8,
+     "gpu_peak_mib": 821,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 7.20s",
+     "largest_deviation_from_reference": 0.33905982971191406
+    },
+    {
+     "step": "smollm-135m-bf16--greedy",
+     "exit_code": 101,
+     "seconds": 8,
+     "gpu_peak_mib": 789,
+     "result": "FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 33 filtered out; finished in 7.89s",
+     "largest_deviation_from_reference": 0.2079925537109375,
+     "failure": "tests/llama_family_artifacts.rs:611:5: greedy: only 0 decisive greedy tokens were compared (minimum 2; 32 ties); ties are judged at tolerance 2.1955726e0; regenerate the bundle with another first prompt or lower TRANSFORMERS_LLAMA_FAMILY_MIN_GREEDY"
+    },
+    {
+     "step": "smollm-135m-bf16--greedy-min0",
+     "exit_code": 0,
+     "seconds": 9,
+     "gpu_peak_mib": 789,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 9.10s",
+     "largest_deviation_from_reference": 1.5605907440185547
+    },
+    {
+     "step": "smollm-135m-f16--calibrate",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.80s"
+    },
+    {
+     "step": "smollm-135m-f16--leave-one-out",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.13s"
+    },
+    {
+     "step": "smollm-135m-f16--prompt",
+     "exit_code": 101,
+     "seconds": 4,
+     "gpu_peak_mib": 789,
+     "result": "FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 33 filtered out; finished in 3.62s",
+     "largest_deviation_from_reference": 0.53564453125,
+     "failure": "tests/support/half_precision_calibration.rs:2263:9: prompt 0: max |Δ| = 5.3564453125e-1 exceeds the half-precision bound 4.72314453125e-1 of prompt 0"
+    },
+    {
+     "step": "smollm-135m-f16--batched",
+     "exit_code": 0,
+     "seconds": 7,
+     "gpu_peak_mib": 821,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 6.73s",
+     "largest_deviation_from_reference": 0.04755711555480957
+    },
+    {
+     "step": "smollm-135m-f16--greedy",
+     "exit_code": 0,
+     "seconds": 9,
+     "gpu_peak_mib": 981,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 8.59s",
+     "largest_deviation_from_reference": 0.17035341262817383
+    },
+    {
+     "step": "qwen3-4b-f32--prompt",
+     "exit_code": 0,
+     "seconds": 21,
+     "gpu_peak_mib": 16021,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 20.44s",
+     "largest_deviation_from_reference": 0.030218124
+    },
+    {
+     "step": "qwen3-4b-f32--batched",
+     "exit_code": 0,
+     "seconds": 17,
+     "gpu_peak_mib": 15861,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 16.78s",
+     "largest_deviation_from_reference": 0.030218124
+    },
+    {
+     "step": "qwen3-4b-f32--greedy",
+     "exit_code": 0,
+     "seconds": 22,
+     "gpu_peak_mib": 15861,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 20.78s",
+     "largest_deviation_from_reference": 0.04296875
+    },
+    {
+     "step": "qwen3-4b-bf16--calibrate",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.34s"
+    },
+    {
+     "step": "qwen3-4b-bf16--leave-one-out",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.37s"
+    },
+    {
+     "step": "qwen3-4b-bf16--prompt",
+     "exit_code": 0,
+     "seconds": 10,
+     "gpu_peak_mib": 8373,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 9.71s",
+     "largest_deviation_from_reference": 0.8974294662475586
+    },
+    {
+     "step": "qwen3-4b-bf16--batched",
+     "exit_code": 0,
+     "seconds": 12,
+     "gpu_peak_mib": 8181,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 10.36s",
+     "largest_deviation_from_reference": 0.24061179161071777
+    },
+    {
+     "step": "qwen3-4b-bf16--greedy",
+     "exit_code": 0,
+     "seconds": 15,
+     "gpu_peak_mib": 8373,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 14.73s",
+     "largest_deviation_from_reference": 0.7635948657989502
+    },
+    {
+     "step": "qwen3-4b-f16--calibrate",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.41s"
+    },
+    {
+     "step": "qwen3-4b-f16--leave-one-out",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.38s"
+    },
+    {
+     "step": "qwen3-4b-f16--prompt",
+     "exit_code": 0,
+     "seconds": 15,
+     "gpu_peak_mib": 8373,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 14.19s",
+     "largest_deviation_from_reference": 0.16858673095703125
+    },
+    {
+     "step": "qwen3-4b-f16--batched",
+     "exit_code": 0,
+     "seconds": 15,
+     "gpu_peak_mib": 8181,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 14.99s",
+     "largest_deviation_from_reference": 0.035684823989868164
+    },
+    {
+     "step": "qwen3-4b-f16--greedy",
+     "exit_code": 0,
+     "seconds": 24,
+     "gpu_peak_mib": 8373,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 22.74s",
+     "largest_deviation_from_reference": 0.06612205505371094
+    },
+    {
+     "step": "smollm3-3b-f32--prompt",
+     "exit_code": 0,
+     "seconds": 19,
+     "gpu_peak_mib": 12245,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 17.55s",
+     "largest_deviation_from_reference": 0.07461929
+    },
+    {
+     "step": "smollm3-3b-f32--batched",
+     "exit_code": 0,
+     "seconds": 13,
+     "gpu_peak_mib": 12213,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 13.11s",
+     "largest_deviation_from_reference": 0.019076586
+    },
+    {
+     "step": "smollm3-3b-f32--greedy",
+     "exit_code": 0,
+     "seconds": 18,
+     "gpu_peak_mib": 12245,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 17.27s",
+     "largest_deviation_from_reference": 0.04186058044433594
+    },
+    {
+     "step": "smollm3-3b-bf16--calibrate",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.29s"
+    },
+    {
+     "step": "smollm3-3b-bf16--leave-one-out",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.33s"
+    },
+    {
+     "step": "smollm3-3b-bf16--prompt",
+     "exit_code": 0,
+     "seconds": 9,
+     "gpu_peak_mib": 6389,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 8.18s",
+     "largest_deviation_from_reference": 6.671215057373047
+    },
+    {
+     "step": "smollm3-3b-bf16--batched",
+     "exit_code": 0,
+     "seconds": 10,
+     "gpu_peak_mib": 6389,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 8.95s",
+     "largest_deviation_from_reference": 0.40222883224487305
+    },
+    {
+     "step": "smollm3-3b-bf16--greedy",
+     "exit_code": 101,
+     "seconds": 12,
+     "gpu_peak_mib": 6389,
+     "result": "FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 33 filtered out; finished in 11.76s",
+     "largest_deviation_from_reference": 0.33486270904541016,
+     "failure": "tests/llama_family_artifacts.rs:611:5: greedy: only 0 decisive greedy tokens were compared (minimum 2; 32 ties); ties are judged at tolerance 9.421595e0; regenerate the bundle with another first prompt or lower TRANSFORMERS_LLAMA_FAMILY_MIN_GREEDY"
+    },
+    {
+     "step": "smollm3-3b-bf16--greedy-min0",
+     "exit_code": 0,
+     "seconds": 13,
+     "gpu_peak_mib": 6549,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 13.15s",
+     "largest_deviation_from_reference": 6.671215057373047
+    },
+    {
+     "step": "smollm3-3b-f16--calibrate",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.33s"
+    },
+    {
+     "step": "smollm3-3b-f16--leave-one-out",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.32s"
+    },
+    {
+     "step": "smollm3-3b-f16--prompt",
+     "exit_code": 0,
+     "seconds": 12,
+     "gpu_peak_mib": 6549,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 11.51s",
+     "largest_deviation_from_reference": 0.5032711029052734
+    },
+    {
+     "step": "smollm3-3b-f16--batched",
+     "exit_code": 0,
+     "seconds": 13,
+     "gpu_peak_mib": 6389,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 12.32s",
+     "largest_deviation_from_reference": 0.031436920166015625
+    },
+    {
+     "step": "smollm3-3b-f16--greedy",
+     "exit_code": 0,
+     "seconds": 19,
+     "gpu_peak_mib": 6549,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 17.52s",
+     "largest_deviation_from_reference": 0.5032711029052734
+    },
+    {
+     "step": "qwen2-7b-f32--prompt",
+     "exit_code": 0,
+     "seconds": 44,
+     "gpu_peak_mib": 29749,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 44.04s",
+     "largest_deviation_from_reference": 0.2731067
+    },
+    {
+     "step": "qwen2-7b-f32--batched",
+     "exit_code": 0,
+     "seconds": 31,
+     "gpu_peak_mib": 29749,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 30.39s",
+     "largest_deviation_from_reference": 0.013043404
+    },
+    {
+     "step": "qwen2-7b-f32--greedy",
+     "exit_code": 0,
+     "seconds": 35,
+     "gpu_peak_mib": 29557,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 34.60s",
+     "largest_deviation_from_reference": 0.029915571212768555
+    },
+    {
+     "step": "qwen2-7b-bf16--calibrate",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.41s"
+    },
+    {
+     "step": "qwen2-7b-bf16--leave-one-out",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.39s"
+    },
+    {
+     "step": "qwen2-7b-bf16--prompt",
+     "exit_code": 0,
+     "seconds": 16,
+     "gpu_peak_mib": 15221,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 14.69s",
+     "largest_deviation_from_reference": 11.03481149673462
+    },
+    {
+     "step": "qwen2-7b-bf16--batched",
+     "exit_code": 0,
+     "seconds": 17,
+     "gpu_peak_mib": 15221,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 15.49s",
+     "largest_deviation_from_reference": 0.1481025218963623
+    },
+    {
+     "step": "qwen2-7b-bf16--greedy",
+     "exit_code": 101,
+     "seconds": 19,
+     "gpu_peak_mib": 15029,
+     "result": "FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 33 filtered out; finished in 18.80s",
+     "largest_deviation_from_reference": 0.12737369537353516,
+     "failure": "tests/llama_family_artifacts.rs:611:5: greedy: only 0 decisive greedy tokens were compared (minimum 2; 32 ties); ties are judged at tolerance 1.2780247e1; regenerate the bundle with another first prompt or lower TRANSFORMERS_LLAMA_FAMILY_MIN_GREEDY"
+    },
+    {
+     "step": "qwen2-7b-bf16--greedy-min0",
+     "exit_code": 0,
+     "seconds": 23,
+     "gpu_peak_mib": 15221,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 21.98s",
+     "largest_deviation_from_reference": 6.720636606216431
+    },
+    {
+     "step": "qwen2-7b-f16--uncalibrated",
+     "exit_code": 101,
+     "seconds": 1,
+     "gpu_peak_mib": 1,
+     "result": "FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.33s",
+     "failure": "tests/support/half_precision_calibration.rs:1642:5: uncalibrated: official cpu-eager float16 non-finite at prompt 0 position 1; a checkpoint whose official evaluation overflows in this dtype has no envelope, so the run fails"
+    }
+   ]
+  },
+  {
+   "id": 9554826,
+   "name": "tfm-cuda-lane2",
+   "host": "node-1",
+   "groups": [
+    "qwen35",
+    "f32:gemma",
+    "half:gemma:bf16",
+    "half:gemma:f16",
+    "f32:gpt-oss-1layer",
+    "half:gpt-oss-1layer:bf16",
+    "f32:gpt-oss-4layer",
+    "half:gpt-oss-4layer:bf16",
+    "half:gpt-oss-4layer:f16",
+    "f32:llama-3.1-8b",
+    "half:llama-3.1-8b:bf16",
+    "half:llama-3.1-8b:f16",
+    "half:gpt-oss:bf16"
+   ],
+   "start": "2027-01-01T23:54:09-05:00",
+   "end": "2027-01-02T00:17:02-05:00",
+   "status": 30,
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "dirty_entries": 0,
+   "gpu": {
+    "name": "NVIDIA L40S",
+    "compute_capability": 8.9,
+    "driver": "610.57.04",
+    "driver_cuda_version": "13.3",
+    "memory_mib": 46068,
+    "power_limit_watts": 350.0
+   },
+   "accounting": {
+    "qname": "gpu",
+    "hostname": "node-1",
+    "failed": "0",
+    "exit_status": "30",
+    "ru_wallclock": "1373",
+    "maxvmem": "137.300G"
+   },
+   "steps": [
+    {
+     "step": "qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache",
+     "exit_code": 0,
+     "seconds": 85,
+     "gpu_peak_mib": 1815,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 85.09s"
+    },
+    {
+     "step": "qwen3.5-0.8b--cuda_padded_batch_matches_independent_prefill_decode_and_generation",
+     "exit_code": 0,
+     "seconds": 26,
+     "gpu_peak_mib": 2135,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 24.92s"
+    },
+    {
+     "step": "qwen3.5-0.8b--cuda_public_chat_generation_matches_official_32_tokens",
+     "exit_code": 0,
+     "seconds": 16,
+     "gpu_peak_mib": 1973,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 15.43s"
+    },
+    {
+     "step": "gemma-f32--prompt",
+     "exit_code": 0,
+     "seconds": 27,
+     "gpu_peak_mib": 15477,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 26.16s",
+     "largest_deviation_from_reference": 0.036564827
+    },
+    {
+     "step": "gemma-f32--batched",
+     "exit_code": 0,
+     "seconds": 21,
+     "gpu_peak_mib": 15509,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 19.62s",
+     "largest_deviation_from_reference": 0.036564827
+    },
+    {
+     "step": "gemma-f32--greedy",
+     "exit_code": 0,
+     "seconds": 25,
+     "gpu_peak_mib": 15317,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 24.16s",
+     "largest_deviation_from_reference": 0.06018543243408203
+    },
+    {
+     "step": "gemma-f32--long-logits",
+     "exit_code": 0,
+     "seconds": 26,
+     "gpu_peak_mib": 19061,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 25.69s",
+     "largest_deviation_from_reference": 0.07381058
+    },
+    {
+     "step": "gemma-f32--long-cached",
+     "exit_code": 0,
+     "seconds": 28,
+     "gpu_peak_mib": 16725,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 27.05s",
+     "largest_deviation_from_reference": 0.025755093
+    },
+    {
+     "step": "gemma-bf16--calibrate",
+     "exit_code": 0,
+     "seconds": 15,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 13.66s"
+    },
+    {
+     "step": "gemma-bf16--leave-one-out",
+     "exit_code": 0,
+     "seconds": 10,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 9.49s"
+    },
+    {
+     "step": "gemma-bf16--prompt",
+     "exit_code": 0,
+     "seconds": 14,
+     "gpu_peak_mib": 8085,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 13.22s",
+     "largest_deviation_from_reference": 1.2128219604492188
+    },
+    {
+     "step": "gemma-bf16--batched",
+     "exit_code": 0,
+     "seconds": 14,
+     "gpu_peak_mib": 8085,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 13.74s",
+     "largest_deviation_from_reference": 0.3564453125
+    },
+    {
+     "step": "gemma-bf16--greedy",
+     "exit_code": 0,
+     "seconds": 20,
+     "gpu_peak_mib": 8823,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 18.60s",
+     "largest_deviation_from_reference": 1.053248643875122
+    },
+    {
+     "step": "gemma-bf16--long-logits",
+     "exit_code": 0,
+     "seconds": 24,
+     "gpu_peak_mib": 11673,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 24.05s",
+     "largest_deviation_from_reference": 6.9047017097473145
+    },
+    {
+     "step": "gemma-bf16--long-cached-min0",
+     "exit_code": 101,
+     "seconds": 22,
+     "gpu_peak_mib": 8949,
+     "result": "FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 42 filtered out; finished in 20.96s",
+     "largest_deviation_from_reference": 0.34087371826171875,
+     "failure": "tests/support/half_precision_calibration.rs:2323:9: cached chunk 0..1000 at position 999: max |Δ| = 7.5e-1 to the stateless pass exceeds the provisional BF16 self-consistency tolerance 5e-1"
+    },
+    {
+     "step": "gemma-f16--refusal",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 42 filtered out; finished in 0.33s"
+    },
+    {
+     "step": "gpt-oss-1layer-f32--prompt",
+     "exit_code": 0,
+     "seconds": 15,
+     "gpu_peak_mib": 8405,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 14.41s",
+     "largest_deviation_from_reference": 0.009102821
+    },
+    {
+     "step": "gpt-oss-1layer-f32--batched",
+     "exit_code": 0,
+     "seconds": 15,
+     "gpu_peak_mib": 8245,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 13.46s",
+     "largest_deviation_from_reference": 0.005212784
+    },
+    {
+     "step": "gpt-oss-1layer-f32--greedy",
+     "exit_code": 0,
+     "seconds": 15,
+     "gpu_peak_mib": 8245,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 14.33s"
+    },
+    {
+     "step": "gpt-oss-1layer-f32--long",
+     "exit_code": 0,
+     "seconds": 15,
+     "gpu_peak_mib": 8245,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 13.56s",
+     "largest_deviation_from_reference": 0.007886887
+    },
+    {
+     "step": "gpt-oss-1layer-bf16--prompt",
+     "exit_code": 0,
+     "seconds": 13,
+     "gpu_peak_mib": 4725,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 12.42s",
+     "largest_deviation_from_reference": 0.866838
+    },
+    {
+     "step": "gpt-oss-1layer-bf16--batched",
+     "exit_code": 0,
+     "seconds": 14,
+     "gpu_peak_mib": 4533,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 13.18s",
+     "largest_deviation_from_reference": 0.10997009
+    },
+    {
+     "step": "gpt-oss-1layer-bf16--greedy",
+     "exit_code": 0,
+     "seconds": 13,
+     "gpu_peak_mib": 4533,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 12.50s"
+    },
+    {
+     "step": "gpt-oss-1layer-bf16--long",
+     "exit_code": 0,
+     "seconds": 14,
+     "gpu_peak_mib": 4533,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 12.38s",
+     "largest_deviation_from_reference": 0.13899326
+    },
+    {
+     "step": "gpt-oss-4layer-f32--prompt",
+     "exit_code": 0,
+     "seconds": 29,
+     "gpu_peak_mib": 18037,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 28.60s",
+     "largest_deviation_from_reference": 0.025046825
+    },
+    {
+     "step": "gpt-oss-4layer-f32--batched",
+     "exit_code": 0,
+     "seconds": 27,
+     "gpu_peak_mib": 18773,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 26.63s",
+     "largest_deviation_from_reference": 0.0079603195
+    },
+    {
+     "step": "gpt-oss-4layer-f32--greedy",
+     "exit_code": 0,
+     "seconds": 25,
+     "gpu_peak_mib": 17877,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 24.01s"
+    },
+    {
+     "step": "gpt-oss-4layer-f32--long",
+     "exit_code": 0,
+     "seconds": 27,
+     "gpu_peak_mib": 17877,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 26.60s",
+     "largest_deviation_from_reference": 0.015075445
+    },
+    {
+     "step": "gpt-oss-4layer-bf16--prompt",
+     "exit_code": 0,
+     "seconds": 22,
+     "gpu_peak_mib": 10453,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 22.01s",
+     "largest_deviation_from_reference": 2.0702698
+    },
+    {
+     "step": "gpt-oss-4layer-bf16--batched",
+     "exit_code": 0,
+     "seconds": 24,
+     "gpu_peak_mib": 10453,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 23.71s",
+     "largest_deviation_from_reference": 1.423737
+    },
+    {
+     "step": "gpt-oss-4layer-bf16--greedy",
+     "exit_code": 0,
+     "seconds": 21,
+     "gpu_peak_mib": 9557,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 20.13s"
+    },
+    {
+     "step": "gpt-oss-4layer-bf16--long",
+     "exit_code": 0,
+     "seconds": 22,
+     "gpu_peak_mib": 9557,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 22.36s",
+     "largest_deviation_from_reference": 1.3587446
+    },
+    {
+     "step": "gpt-oss-4layer-f16--prompt",
+     "exit_code": 0,
+     "seconds": 23,
+     "gpu_peak_mib": 9749,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 22.35s",
+     "largest_deviation_from_reference": 0.1258359
+    },
+    {
+     "step": "gpt-oss-4layer-f16--batched",
+     "exit_code": 0,
+     "seconds": 25,
+     "gpu_peak_mib": 10453,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 23.74s",
+     "largest_deviation_from_reference": 0.01964426
+    },
+    {
+     "step": "gpt-oss-4layer-f16--greedy",
+     "exit_code": 0,
+     "seconds": 20,
+     "gpu_peak_mib": 9557,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 20.03s"
+    },
+    {
+     "step": "gpt-oss-4layer-f16--long",
+     "exit_code": 0,
+     "seconds": 23,
+     "gpu_peak_mib": 9557,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 23.07s",
+     "largest_deviation_from_reference": 0.1258359
+    },
+    {
+     "step": "llama-3.1-8b-f32--prompt",
+     "exit_code": 0,
+     "seconds": 45,
+     "gpu_peak_mib": 31285,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 43.34s",
+     "largest_deviation_from_reference": 0.009024769
+    },
+    {
+     "step": "llama-3.1-8b-f32--batched",
+     "exit_code": 0,
+     "seconds": 35,
+     "gpu_peak_mib": 31157,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 34.82s",
+     "largest_deviation_from_reference": 0.0075809956
+    },
+    {
+     "step": "llama-3.1-8b-f32--greedy",
+     "exit_code": 0,
+     "seconds": 40,
+     "gpu_peak_mib": 31157,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 39.36s",
+     "largest_deviation_from_reference": 0.013916015625
+    },
+    {
+     "step": "llama-3.1-8b-bf16--calibrate",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.34s"
+    },
+    {
+     "step": "llama-3.1-8b-bf16--leave-one-out",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.33s"
+    },
+    {
+     "step": "llama-3.1-8b-bf16--prompt",
+     "exit_code": 0,
+     "seconds": 16,
+     "gpu_peak_mib": 15989,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 15.27s",
+     "largest_deviation_from_reference": 0.19272065162658691
+    },
+    {
+     "step": "llama-3.1-8b-bf16--batched",
+     "exit_code": 0,
+     "seconds": 16,
+     "gpu_peak_mib": 15829,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 16.13s",
+     "largest_deviation_from_reference": 0.1329936981201172
+    },
+    {
+     "step": "llama-3.1-8b-bf16--greedy",
+     "exit_code": 0,
+     "seconds": 22,
+     "gpu_peak_mib": 16021,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 21.50s",
+     "largest_deviation_from_reference": 0.22088861465454102
+    },
+    {
+     "step": "llama-3.1-8b-f16--calibrate",
+     "exit_code": 0,
+     "seconds": 2,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 1.40s"
+    },
+    {
+     "step": "llama-3.1-8b-f16--leave-one-out",
+     "exit_code": 0,
+     "seconds": 1,
+     "gpu_peak_mib": 0,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.33s"
+    },
+    {
+     "step": "llama-3.1-8b-f16--prompt",
+     "exit_code": 0,
+     "seconds": 34,
+     "gpu_peak_mib": 15989,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 33.27s",
+     "largest_deviation_from_reference": 0.1122836023569107
+    },
+    {
+     "step": "llama-3.1-8b-f16--batched",
+     "exit_code": 0,
+     "seconds": 26,
+     "gpu_peak_mib": 15829,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 25.28s",
+     "largest_deviation_from_reference": 0.021227598190307617
+    },
+    {
+     "step": "llama-3.1-8b-f16--greedy",
+     "exit_code": 0,
+     "seconds": 33,
+     "gpu_peak_mib": 16021,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 33 filtered out; finished in 32.48s",
+     "largest_deviation_from_reference": 0.1122836023569107
+    },
+    {
+     "step": "gpt-oss-bf16--prompt",
+     "exit_code": 0,
+     "seconds": 86,
+     "gpu_peak_mib": 43927,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 85.39s",
+     "largest_deviation_from_reference": 2.5587358
+    },
+    {
+     "step": "gpt-oss-bf16--batched",
+     "exit_code": 0,
+     "seconds": 75,
+     "gpu_peak_mib": 43957,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 74.56s",
+     "largest_deviation_from_reference": 1.1565402
+    },
+    {
+     "step": "gpt-oss-bf16--greedy",
+     "exit_code": 0,
+     "seconds": 77,
+     "gpu_peak_mib": 43029,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 76.11s"
+    },
+    {
+     "step": "gpt-oss-bf16--long",
+     "exit_code": 0,
+     "seconds": 83,
+     "gpu_peak_mib": 43029,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 82.11s",
+     "largest_deviation_from_reference": 1.3380742
+    }
+   ]
+  },
+  {
+   "id": 9554829,
+   "name": "tfm-cuda-speed",
+   "host": "node-1",
+   "groups": [
+    "speed:smollm-135m:f16",
+    "speed:qwen3.5-0.8b:f16",
+    "speed:llama-3.1-8b:bf16"
+   ],
+   "start": "2027-01-02T00:23:32-05:00",
+   "end": "2027-01-02T00:33:39-05:00",
+   "status": 0,
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "dirty_entries": 0,
+   "gpu": {
+    "name": "NVIDIA L40S",
+    "compute_capability": 8.9,
+    "driver": "610.57.04",
+    "driver_cuda_version": "13.3",
+    "memory_mib": 46068,
+    "power_limit_watts": 350.0
+   },
+   "accounting": {
+    "qname": "gpu",
+    "hostname": "node-1",
+    "failed": "0",
+    "exit_status": "0",
+    "ru_wallclock": "607",
+    "maxvmem": "109.258G"
+   },
+   "steps": [
+    {
+     "step": "smollm-135m-f16--speed",
+     "exit_code": 0,
+     "seconds": 97,
+     "gpu_peak_mib": 1045,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 95.39s"
+    },
+    {
+     "step": "qwen3.5-0.8b-f16--speed",
+     "exit_code": 0,
+     "seconds": 144,
+     "gpu_peak_mib": 2517,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 144.53s"
+    },
+    {
+     "step": "llama-3.1-8b-bf16--speed",
+     "exit_code": 0,
+     "seconds": 365,
+     "gpu_peak_mib": 17013,
+     "result": "ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 365.05s"
+    }
+   ]
+  }
+ ],
+ "backend_parity": {
+  "Tesla V100-PCIE-16GB, compute capability 7.0": {
+   "Llama 3 (an adapter per row)": {
+    "stateless": 1.83e-06,
+    "unpadded": 1.55e-06,
+    "cached": 2.15e-06,
+    "cached_versus_stateless": 1.19e-06,
+    "largest_relative": 8.63e-07,
+    "logit_scale": 2.49
+   },
+   "Llama with bias and tied embeddings (an adapter per row)": {
+    "stateless": 9.54e-06,
+    "unpadded": 8.11e-06,
+    "cached": 2.15e-05,
+    "cached_versus_stateless": 1.24e-05,
+    "largest_relative": 7.55e-07,
+    "logit_scale": 28.42
+   },
+   "Qwen2 (an adapter per row)": {
+    "stateless": 1.43e-06,
+    "unpadded": 1.19e-06,
+    "cached": 2.44e-06,
+    "cached_versus_stateless": 1.67e-06,
+    "largest_relative": 6.55e-07,
+    "logit_scale": 3.73
+   },
+   "Qwen3 (an adapter per row)": {
+    "stateless": 1.25e-06,
+    "unpadded": 1.25e-06,
+    "cached": 1.19e-06,
+    "cached_versus_stateless": 9.54e-07,
+    "largest_relative": 5e-07,
+    "logit_scale": 2.5
+   },
+   "Mistral sliding window (an adapter per row)": {
+    "stateless": 1.25e-06,
+    "unpadded": 1.25e-06,
+    "cached": 1.43e-06,
+    "cached_versus_stateless": 8.94e-07,
+    "largest_relative": 5.75e-07,
+    "logit_scale": 2.49
+   },
+   "SmolLM3 NoPE layers (an adapter per row)": {
+    "stateless": 1.34e-05,
+    "unpadded": 1.43e-05,
+    "cached": 2.81e-05,
+    "cached_versus_stateless": 1.57e-05,
+    "largest_relative": 7.97e-07,
+    "logit_scale": 35.3
+   },
+   "OLMo 2 (an adapter per row)": {
+    "stateless": 2.03e-06,
+    "unpadded": 7.87e-06,
+    "cached": 3.46e-06,
+    "cached_versus_stateless": 7.27e-06,
+    "largest_relative": 2.84e-06,
+    "logit_scale": 2.77
+   },
+   "Gemma 2 (an adapter per row)": {
+    "stateless": 5.72e-06,
+    "unpadded": 5.72e-06,
+    "cached": 7.15e-06,
+    "cached_versus_stateless": 4.29e-06,
+    "largest_relative": 2.77e-07,
+    "logit_scale": 25.82
+   },
+   "Gemma 3 text (an adapter per row)": {
+    "stateless": 4.77e-06,
+    "unpadded": 5.72e-06,
+    "cached": 7.63e-06,
+    "cached_versus_stateless": 7.15e-06,
+    "largest_relative": 1.96e-07,
+    "logit_scale": 38.9
+   },
+   "gpt-oss (an adapter per row)": {
+    "stateless": 6.56e-07,
+    "unpadded": 6.56e-07,
+    "cached": 7.15e-07,
+    "cached_versus_stateless": 4.77e-07,
+    "largest_relative": 6.2e-07,
+    "logit_scale": 1.15
+   },
+   "Qwen3.5 (an adapter per row)": {
+    "stateless": 1.79e-06,
+    "unpadded": 1.79e-06,
+    "cached": 1.83e-06,
+    "cached_versus_stateless": 1.19e-07,
+    "largest_relative": 1.63e-06,
+    "logit_scale": 1.19
+   },
+   "Qwen3-MoE (an adapter per row)": {
+    "stateless": 4.17e-07,
+    "unpadded": 2.98e-07,
+    "cached": 4.77e-07,
+    "cached_versus_stateless": 2.38e-07,
+    "largest_relative": 3.67e-07,
+    "logit_scale": 1.33
+   },
+   "DeepSeek-V2 (an adapter per row)": {
+    "stateless": 2.76e-07,
+    "unpadded": 2.83e-07,
+    "cached": 2.38e-07,
+    "cached_versus_stateless": 2.98e-07,
+    "largest_relative": 1.93e-07,
+    "logit_scale": 1.54
+   },
+   "Muse Glimmer (an adapter per row)": {
+    "stateless": 3.5e-07,
+    "unpadded": 3.5e-07,
+    "cached": 5.74e-07,
+    "cached_versus_stateless": 4.69e-07,
+    "largest_relative": 5.74e-07,
+    "logit_scale": 0.28
+   },
+   "Nemotron-H (an adapter per row)": {
+    "stateless": 4.77e-07,
+    "unpadded": 4.77e-07,
+    "cached": 3.87e-07,
+    "cached_versus_stateless": 2.38e-07,
+    "largest_relative": 3.08e-07,
+    "logit_scale": 1.65
+   },
+   "modular causal (an adapter per row)": {
+    "stateless": 2.8e-06,
+    "unpadded": 7.45e-07,
+    "cached": 9.43e-06,
+    "cached_versus_stateless": 1.23e-05,
+    "largest_relative": 8.01e-06,
+    "logit_scale": 1.53
+   },
+   "single-head modular causal (an adapter per row)": {
+    "stateless": 4.17e-06,
+    "unpadded": 4.17e-06,
+    "cached": 4.29e-06,
+    "cached_versus_stateless": 5.01e-06,
+    "largest_relative": 2.94e-06,
+    "logit_scale": 1.71
+   },
+   "modular seq2seq (an adapter per row)": {
+    "stateless": 3.28e-07,
+    "unpadded": 2.38e-07,
+    "cached": 3.58e-07,
+    "cached_versus_stateless": 2.38e-07,
+    "largest_relative": 2.22e-07,
+    "logit_scale": 2.32
+   },
+   "T5 (an adapter per row)": {
+    "stateless": 7.75e-07,
+    "unpadded": 2.26e-06,
+    "cached": 1.55e-06,
+    "cached_versus_stateless": 7.15e-07,
+    "largest_relative": 6.28e-07,
+    "logit_scale": 3.6
+   },
+   "GPT-2 (an adapter per row)": {
+    "stateless": 4.02e-07,
+    "unpadded": 4.02e-07,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 4.02e-07,
+    "logit_scale": 0.25
+   },
+   "GPT-NeoX (an adapter per row)": {
+    "stateless": 9.24e-07,
+    "unpadded": 9.24e-07,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 7.33e-07,
+    "logit_scale": 1.26
+   },
+   "Mistral sliding window (added attentions)": {
+    "stateless": 3.58e-07,
+    "unpadded": 2.38e-07,
+    "cached": 3.58e-07,
+    "cached_versus_stateless": 2.09e-07,
+    "largest_relative": 2.71e-07,
+    "logit_scale": 1.32
+   },
+   "SmolLM3 NoPE layers (added attentions)": {
+    "stateless": 7.63e-06,
+    "unpadded": 5.72e-06,
+    "cached": 7.63e-06,
+    "cached_versus_stateless": 5.72e-06,
+    "largest_relative": 2.04e-07,
+    "logit_scale": 37.49
+   },
+   "Gemma 2": {
+    "stateless": 5.72e-06,
+    "unpadded": 4.77e-06,
+    "cached": 5.72e-06,
+    "cached_versus_stateless": 3.81e-06,
+    "largest_relative": 2.24e-07,
+    "logit_scale": 25.58
+   },
+   "Gemma 2 (eager attention)": {
+    "stateless": 5.72e-06,
+    "unpadded": 4.77e-06,
+    "cached": 5.72e-06,
+    "cached_versus_stateless": 3.81e-06,
+    "largest_relative": 2.24e-07,
+    "logit_scale": 25.58
+   },
+   "Gemma 3 text": {
+    "stateless": 5.72e-06,
+    "unpadded": 5.72e-06,
+    "cached": 5.72e-06,
+    "cached_versus_stateless": 4.77e-06,
+    "largest_relative": 1.51e-07,
+    "logit_scale": 37.86
+   },
+   "Gemma 3 text (eager attention)": {
+    "stateless": 5.72e-06,
+    "unpadded": 5.72e-06,
+    "cached": 5.72e-06,
+    "cached_versus_stateless": 4.77e-06,
+    "largest_relative": 1.51e-07,
+    "logit_scale": 37.86
+   },
+   "GPT-2 (EagerFp32Softmax)": {
+    "stateless": 4.47e-08,
+    "unpadded": 5.96e-08,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 5.96e-08,
+    "logit_scale": 0.36
+   },
+   "GPT-2 (BackendDefault)": {
+    "stateless": 4.47e-08,
+    "unpadded": 5.96e-08,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 5.96e-08,
+    "logit_scale": 0.36
+   },
+   "GPT-NeoX (EagerFp32Softmax)": {
+    "stateless": 4.47e-08,
+    "unpadded": 3.73e-08,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 4.47e-08,
+    "logit_scale": 0.26
+   },
+   "GPT-NeoX (BackendDefault)": {
+    "stateless": 4.47e-08,
+    "unpadded": 3.73e-08,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 4.47e-08,
+    "logit_scale": 0.26
+   },
+   "gpt-oss": {
+    "stateless": 2.98e-07,
+    "unpadded": 2.98e-07,
+    "cached": 2.68e-07,
+    "cached_versus_stateless": 2.68e-07,
+    "largest_relative": 2.41e-07,
+    "logit_scale": 1.24
+   },
+   "gpt-oss (eager attention)": {
+    "stateless": 2.98e-07,
+    "unpadded": 2.98e-07,
+    "cached": 2.98e-07,
+    "cached_versus_stateless": 2.68e-07,
+    "largest_relative": 2.41e-07,
+    "logit_scale": 1.24
+   },
+   "Qwen3.5": {
+    "stateless": 1.19e-07,
+    "unpadded": 1.19e-07,
+    "cached": 1.79e-07,
+    "cached_versus_stateless": 5.96e-08,
+    "largest_relative": 1.79e-07,
+    "logit_scale": 0.83
+   },
+   "Qwen3-MoE": {
+    "stateless": 1.79e-07,
+    "unpadded": 1.79e-07,
+    "cached": 1.79e-07,
+    "cached_versus_stateless": 1.19e-07,
+    "largest_relative": 1.79e-07,
+    "logit_scale": 0.9
+   },
+   "DeepSeek-V2": {
+    "stateless": 1.19e-07,
+    "unpadded": 1.19e-07,
+    "cached": 1.19e-07,
+    "cached_versus_stateless": 1.19e-07,
+    "largest_relative": 1.19e-07,
+    "logit_scale": 0.77
+   },
+   "Muse Glimmer": {
+    "stateless": 3.03e-07,
+    "unpadded": 3.03e-07,
+    "cached": 3.17e-07,
+    "cached_versus_stateless": 8.46e-07,
+    "largest_relative": 8.46e-07,
+    "logit_scale": 0.19
+   },
+   "Nemotron-H": {
+    "stateless": 1.79e-07,
+    "unpadded": 1.79e-07,
+    "cached": 1.79e-07,
+    "cached_versus_stateless": 1.79e-07,
+    "largest_relative": 1.79e-07,
+    "logit_scale": 0.81
+   },
+   "Llama 3": {
+    "stateless": 3.58e-07,
+    "unpadded": 3.58e-07,
+    "cached": 3.58e-07,
+    "cached_versus_stateless": 2.98e-07,
+    "largest_relative": 2.93e-07,
+    "logit_scale": 1.32
+   },
+   "Llama 3 (eager attention)": {
+    "stateless": 3.58e-07,
+    "unpadded": 3.58e-07,
+    "cached": 3.58e-07,
+    "cached_versus_stateless": 2.98e-07,
+    "largest_relative": 2.93e-07,
+    "logit_scale": 1.32
+   },
+   "Llama with bias and tied embeddings": {
+    "stateless": 4.29e-06,
+    "unpadded": 4.77e-06,
+    "cached": 5.72e-06,
+    "cached_versus_stateless": 4.77e-06,
+    "largest_relative": 1.56e-07,
+    "logit_scale": 36.57
+   },
+   "Llama with bias and tied embeddings (eager attention)": {
+    "stateless": 4.29e-06,
+    "unpadded": 4.77e-06,
+    "cached": 5.72e-06,
+    "cached_versus_stateless": 4.77e-06,
+    "largest_relative": 1.56e-07,
+    "logit_scale": 36.57
+   },
+   "Qwen2": {
+    "stateless": 2.38e-07,
+    "unpadded": 2.38e-07,
+    "cached": 2.98e-07,
+    "cached_versus_stateless": 2.38e-07,
+    "largest_relative": 2.69e-07,
+    "logit_scale": 1.11
+   },
+   "Qwen2 (eager attention)": {
+    "stateless": 2.38e-07,
+    "unpadded": 2.38e-07,
+    "cached": 2.98e-07,
+    "cached_versus_stateless": 2.38e-07,
+    "largest_relative": 2.69e-07,
+    "logit_scale": 1.11
+   },
+   "Qwen3": {
+    "stateless": 2.98e-07,
+    "unpadded": 2.98e-07,
+    "cached": 2.98e-07,
+    "cached_versus_stateless": 2.38e-07,
+    "largest_relative": 2.49e-07,
+    "logit_scale": 1.32
+   },
+   "Qwen3 (eager attention)": {
+    "stateless": 2.98e-07,
+    "unpadded": 2.98e-07,
+    "cached": 2.98e-07,
+    "cached_versus_stateless": 2.38e-07,
+    "largest_relative": 2.49e-07,
+    "logit_scale": 1.32
+   },
+   "Mistral sliding window": {
+    "stateless": 3.58e-07,
+    "unpadded": 2.38e-07,
+    "cached": 3.58e-07,
+    "cached_versus_stateless": 2.98e-07,
+    "largest_relative": 2.71e-07,
+    "logit_scale": 1.32
+   },
+   "Mistral sliding window (eager attention)": {
+    "stateless": 3.58e-07,
+    "unpadded": 2.38e-07,
+    "cached": 3.58e-07,
+    "cached_versus_stateless": 2.98e-07,
+    "largest_relative": 2.71e-07,
+    "logit_scale": 1.32
+   },
+   "SmolLM3 NoPE layers": {
+    "stateless": 7.63e-06,
+    "unpadded": 5.72e-06,
+    "cached": 7.63e-06,
+    "cached_versus_stateless": 5.72e-06,
+    "largest_relative": 2.04e-07,
+    "logit_scale": 37.49
+   },
+   "SmolLM3 NoPE layers (eager attention)": {
+    "stateless": 7.63e-06,
+    "unpadded": 5.72e-06,
+    "cached": 7.63e-06,
+    "cached_versus_stateless": 5.72e-06,
+    "largest_relative": 2.04e-07,
+    "logit_scale": 37.49
+   },
+   "OLMo 2": {
+    "stateless": 1.02e-06,
+    "unpadded": 1.02e-06,
+    "cached": 9.98e-07,
+    "cached_versus_stateless": 7.45e-07,
+    "largest_relative": 9.37e-07,
+    "logit_scale": 1.12
+   },
+   "OLMo 2 (eager attention)": {
+    "stateless": 1.02e-06,
+    "unpadded": 1.02e-06,
+    "cached": 9.98e-07,
+    "cached_versus_stateless": 7.45e-07,
+    "largest_relative": 9.37e-07,
+    "logit_scale": 1.12
+   },
+   "modular causal (BackendDefault)": {
+    "stateless": 1.49e-07,
+    "unpadded": 2.09e-07,
+    "cached": 3.58e-07,
+    "cached_versus_stateless": 1.79e-07,
+    "largest_relative": 3.58e-07,
+    "logit_scale": 0.78
+   },
+   "modular causal (EagerFp32Softmax)": {
+    "stateless": 1.49e-07,
+    "unpadded": 2.09e-07,
+    "cached": 3.58e-07,
+    "cached_versus_stateless": 1.79e-07,
+    "largest_relative": 3.58e-07,
+    "logit_scale": 0.78
+   },
+   "single-head modular causal (BackendDefault)": {
+    "stateless": 1.19e-07,
+    "unpadded": 2.38e-07,
+    "cached": 2.38e-07,
+    "cached_versus_stateless": 1.64e-07,
+    "largest_relative": 2.38e-07,
+    "logit_scale": 0.87
+   },
+   "single-head modular causal (EagerFp32Softmax)": {
+    "stateless": 1.19e-07,
+    "unpadded": 2.38e-07,
+    "cached": 2.38e-07,
+    "cached_versus_stateless": 1.64e-07,
+    "largest_relative": 2.38e-07,
+    "logit_scale": 0.87
+   },
+   "modular seq2seq (BackendDefault)": {
+    "stateless": 2.38e-07,
+    "unpadded": 1.19e-07,
+    "cached": 8.94e-08,
+    "cached_versus_stateless": 1.19e-07,
+    "largest_relative": 1.19e-07,
+    "logit_scale": 2.41
+   },
+   "modular seq2seq (EagerFp32Softmax)": {
+    "stateless": 2.38e-07,
+    "unpadded": 1.19e-07,
+    "cached": 8.94e-08,
+    "cached_versus_stateless": 1.19e-07,
+    "largest_relative": 1.19e-07,
+    "logit_scale": 2.41
+   },
+   "DeepSeek-V2 packed as Q8 (an adapter per row)": {
+    "stateless": 7.75e-07,
+    "unpadded": 7.75e-07,
+    "cached": 1.07e-06,
+    "cached_versus_stateless": 1.19e-06,
+    "largest_relative": 4.92e-07,
+    "logit_scale": 2.43
+   },
+   "DeepSeek-V2 packed as Q4 (an adapter per row)": {
+    "stateless": 7.75e-07,
+    "unpadded": 9.54e-07,
+    "cached": 9.54e-07,
+    "cached_versus_stateless": 9.54e-07,
+    "largest_relative": 3.87e-07,
+    "logit_scale": 2.46
+   },
+   "T5": {
+    "stateless": 5.96e-07,
+    "unpadded": 1.37e-06,
+    "cached": 1.43e-06,
+    "cached_versus_stateless": 7.15e-07,
+    "largest_relative": 4.44e-07,
+    "logit_scale": 3.22
+   }
+  },
+  "NVIDIA L40S, compute capability 8.9": {
+   "Llama 3 (an adapter per row)": {
+    "stateless": 0.00492,
+    "unpadded": 0.00441,
+    "cached": 0.00716,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00288,
+    "logit_scale": 2.49
+   },
+   "Llama with bias and tied embeddings (an adapter per row)": {
+    "stateless": 0.0204,
+    "unpadded": 0.0244,
+    "cached": 0.0275,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00104,
+    "logit_scale": 28.42
+   },
+   "Qwen2 (an adapter per row)": {
+    "stateless": 0.00315,
+    "unpadded": 0.00315,
+    "cached": 0.00315,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000895,
+    "logit_scale": 3.73
+   },
+   "Qwen3 (an adapter per row)": {
+    "stateless": 0.00337,
+    "unpadded": 0.00343,
+    "cached": 0.0043,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00172,
+    "logit_scale": 2.51
+   },
+   "Mistral sliding window (an adapter per row)": {
+    "stateless": 0.00311,
+    "unpadded": 0.0039,
+    "cached": 0.0039,
+    "cached_versus_stateless": 0.000135,
+    "largest_relative": 0.00172,
+    "logit_scale": 2.49
+   },
+   "SmolLM3 NoPE layers (an adapter per row)": {
+    "stateless": 0.0264,
+    "unpadded": 0.0305,
+    "cached": 0.0374,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00106,
+    "logit_scale": 35.3
+   },
+   "OLMo 2 (an adapter per row)": {
+    "stateless": 0.00743,
+    "unpadded": 0.0216,
+    "cached": 0.0216,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00779,
+    "logit_scale": 2.77
+   },
+   "Gemma 2 (an adapter per row)": {
+    "stateless": 0.0103,
+    "unpadded": 0.0138,
+    "cached": 0.0138,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000539,
+    "logit_scale": 25.82
+   },
+   "Gemma 3 text (an adapter per row)": {
+    "stateless": 0.0113,
+    "unpadded": 0.0113,
+    "cached": 0.0115,
+    "cached_versus_stateless": 0.000347,
+    "largest_relative": 0.000314,
+    "logit_scale": 38.91
+   },
+   "gpt-oss (an adapter per row)": {
+    "stateless": 0.0033,
+    "unpadded": 0.0033,
+    "cached": 0.0033,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00291,
+    "logit_scale": 1.15
+   },
+   "Qwen3.5 (an adapter per row)": {
+    "stateless": 0.00572,
+    "unpadded": 0.00572,
+    "cached": 0.00572,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.0052,
+    "logit_scale": 1.19
+   },
+   "Qwen3-MoE (an adapter per row)": {
+    "stateless": 0.000733,
+    "unpadded": 0.000841,
+    "cached": 0.000866,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000653,
+    "logit_scale": 1.33
+   },
+   "DeepSeek-V2 (an adapter per row)": {
+    "stateless": 0.00065,
+    "unpadded": 0.00065,
+    "cached": 0.000777,
+    "cached_versus_stateless": 0.000908,
+    "largest_relative": 0.000589,
+    "logit_scale": 1.54
+   },
+   "Muse Glimmer (an adapter per row)": {
+    "stateless": 0.000768,
+    "unpadded": 0.000768,
+    "cached": 0.00209,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00209,
+    "logit_scale": 0.28
+   },
+   "Nemotron-H (an adapter per row)": {
+    "stateless": 0.00124,
+    "unpadded": 0.00133,
+    "cached": 0.00138,
+    "cached_versus_stateless": 0.000642,
+    "largest_relative": 0.000855,
+    "logit_scale": 1.65
+   },
+   "modular causal (an adapter per row)": {
+    "stateless": 0.0141,
+    "unpadded": 0.00159,
+    "cached": 0.0193,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.0126,
+    "logit_scale": 1.53
+   },
+   "single-head modular causal (an adapter per row)": {
+    "stateless": 0.0054,
+    "unpadded": 0.0054,
+    "cached": 0.00986,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00578,
+    "logit_scale": 1.71
+   },
+   "modular seq2seq (an adapter per row)": {
+    "stateless": 0.00112,
+    "unpadded": 0.000917,
+    "cached": 0.000917,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000568,
+    "logit_scale": 2.32
+   },
+   "T5 (an adapter per row)": {
+    "stateless": 0.00274,
+    "unpadded": 0.00951,
+    "cached": 0.00951,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00264,
+    "logit_scale": 3.61
+   },
+   "GPT-2 (an adapter per row)": {
+    "stateless": 0.000704,
+    "unpadded": 0.000704,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000704,
+    "logit_scale": 0.25
+   },
+   "GPT-NeoX (an adapter per row)": {
+    "stateless": 0.00544,
+    "unpadded": 0.00544,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00432,
+    "logit_scale": 1.26
+   },
+   "Mistral sliding window (added attentions)": {
+    "stateless": 0.000548,
+    "unpadded": 0.000548,
+    "cached": 0.000548,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000415,
+    "logit_scale": 1.32
+   },
+   "SmolLM3 NoPE layers (added attentions)": {
+    "stateless": 0.00874,
+    "unpadded": 0.00871,
+    "cached": 0.00986,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000263,
+    "logit_scale": 37.49
+   },
+   "Gemma 2": {
+    "stateless": 0.00938,
+    "unpadded": 0.00776,
+    "cached": 0.00938,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000367,
+    "logit_scale": 25.58
+   },
+   "Gemma 2 (eager attention)": {
+    "stateless": 0.00938,
+    "unpadded": 0.00776,
+    "cached": 0.00938,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000367,
+    "logit_scale": 25.58
+   },
+   "Gemma 3 text": {
+    "stateless": 0.0076,
+    "unpadded": 0.00988,
+    "cached": 0.0102,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000268,
+    "logit_scale": 37.86
+   },
+   "Gemma 3 text (eager attention)": {
+    "stateless": 0.0076,
+    "unpadded": 0.00988,
+    "cached": 0.0102,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000268,
+    "logit_scale": 37.86
+   },
+   "GPT-2 (EagerFp32Softmax)": {
+    "stateless": 8.86e-05,
+    "unpadded": 8.83e-05,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 8.86e-05,
+    "logit_scale": 0.36
+   },
+   "GPT-2 (BackendDefault)": {
+    "stateless": 8.86e-05,
+    "unpadded": 8.83e-05,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 8.86e-05,
+    "logit_scale": 0.36
+   },
+   "GPT-NeoX (EagerFp32Softmax)": {
+    "stateless": 8.25e-05,
+    "unpadded": 8.25e-05,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 8.25e-05,
+    "logit_scale": 0.26
+   },
+   "GPT-NeoX (BackendDefault)": {
+    "stateless": 8.25e-05,
+    "unpadded": 8.25e-05,
+    "cached": 0.0,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 8.25e-05,
+    "logit_scale": 0.26
+   },
+   "gpt-oss": {
+    "stateless": 0.000518,
+    "unpadded": 0.000518,
+    "cached": 0.000518,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000418,
+    "logit_scale": 1.24
+   },
+   "gpt-oss (eager attention)": {
+    "stateless": 0.000518,
+    "unpadded": 0.000518,
+    "cached": 0.000518,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000418,
+    "logit_scale": 1.24
+   },
+   "Qwen3.5": {
+    "stateless": 0.000331,
+    "unpadded": 0.000692,
+    "cached": 0.00184,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00184,
+    "logit_scale": 0.83
+   },
+   "Qwen3-MoE": {
+    "stateless": 0.000363,
+    "unpadded": 0.000379,
+    "cached": 0.000379,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000379,
+    "logit_scale": 0.9
+   },
+   "DeepSeek-V2": {
+    "stateless": 0.000332,
+    "unpadded": 0.000348,
+    "cached": 0.000328,
+    "cached_versus_stateless": 0.000213,
+    "largest_relative": 0.000348,
+    "logit_scale": 0.77
+   },
+   "Muse Glimmer": {
+    "stateless": 0.00105,
+    "unpadded": 0.00117,
+    "cached": 0.00143,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00143,
+    "logit_scale": 0.19
+   },
+   "Nemotron-H": {
+    "stateless": 0.00043,
+    "unpadded": 0.000422,
+    "cached": 0.000589,
+    "cached_versus_stateless": 0.000263,
+    "largest_relative": 0.000589,
+    "logit_scale": 0.81
+   },
+   "Llama 3": {
+    "stateless": 0.000542,
+    "unpadded": 0.000541,
+    "cached": 0.000541,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000443,
+    "logit_scale": 1.32
+   },
+   "Llama 3 (eager attention)": {
+    "stateless": 0.000542,
+    "unpadded": 0.000541,
+    "cached": 0.000541,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000443,
+    "logit_scale": 1.32
+   },
+   "Llama with bias and tied embeddings": {
+    "stateless": 0.0077,
+    "unpadded": 0.0077,
+    "cached": 0.00991,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000271,
+    "logit_scale": 36.57
+   },
+   "Llama with bias and tied embeddings (eager attention)": {
+    "stateless": 0.0077,
+    "unpadded": 0.0077,
+    "cached": 0.00991,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000271,
+    "logit_scale": 36.57
+   },
+   "Qwen2": {
+    "stateless": 0.000446,
+    "unpadded": 0.000491,
+    "cached": 0.0005,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000452,
+    "logit_scale": 1.11
+   },
+   "Qwen2 (eager attention)": {
+    "stateless": 0.000446,
+    "unpadded": 0.000491,
+    "cached": 0.0005,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000452,
+    "logit_scale": 1.11
+   },
+   "Qwen3": {
+    "stateless": 0.000603,
+    "unpadded": 0.000551,
+    "cached": 0.000603,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00046,
+    "logit_scale": 1.32
+   },
+   "Qwen3 (eager attention)": {
+    "stateless": 0.000603,
+    "unpadded": 0.000551,
+    "cached": 0.000603,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00046,
+    "logit_scale": 1.32
+   },
+   "Mistral sliding window": {
+    "stateless": 0.000548,
+    "unpadded": 0.000548,
+    "cached": 0.000548,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000415,
+    "logit_scale": 1.32
+   },
+   "Mistral sliding window (eager attention)": {
+    "stateless": 0.000548,
+    "unpadded": 0.000548,
+    "cached": 0.000548,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000415,
+    "logit_scale": 1.32
+   },
+   "SmolLM3 NoPE layers": {
+    "stateless": 0.00874,
+    "unpadded": 0.00871,
+    "cached": 0.00986,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000263,
+    "logit_scale": 37.49
+   },
+   "SmolLM3 NoPE layers (eager attention)": {
+    "stateless": 0.00874,
+    "unpadded": 0.00871,
+    "cached": 0.00986,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000263,
+    "logit_scale": 37.49
+   },
+   "OLMo 2": {
+    "stateless": 0.00198,
+    "unpadded": 0.00198,
+    "cached": 0.00198,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00183,
+    "logit_scale": 1.12
+   },
+   "OLMo 2 (eager attention)": {
+    "stateless": 0.00198,
+    "unpadded": 0.00198,
+    "cached": 0.00198,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00183,
+    "logit_scale": 1.12
+   },
+   "modular causal (BackendDefault)": {
+    "stateless": 0.00067,
+    "unpadded": 0.000547,
+    "cached": 0.000774,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000774,
+    "logit_scale": 0.78
+   },
+   "modular causal (EagerFp32Softmax)": {
+    "stateless": 0.00067,
+    "unpadded": 0.000547,
+    "cached": 0.000774,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000774,
+    "logit_scale": 0.78
+   },
+   "single-head modular causal (BackendDefault)": {
+    "stateless": 0.000394,
+    "unpadded": 0.000557,
+    "cached": 0.000557,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000557,
+    "logit_scale": 0.87
+   },
+   "single-head modular causal (EagerFp32Softmax)": {
+    "stateless": 0.000394,
+    "unpadded": 0.000557,
+    "cached": 0.000557,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000557,
+    "logit_scale": 0.87
+   },
+   "modular seq2seq (BackendDefault)": {
+    "stateless": 0.000786,
+    "unpadded": 0.000342,
+    "cached": 0.000342,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000342,
+    "logit_scale": 2.41
+   },
+   "modular seq2seq (EagerFp32Softmax)": {
+    "stateless": 0.000786,
+    "unpadded": 0.000342,
+    "cached": 0.000342,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.000342,
+    "logit_scale": 2.41
+   },
+   "DeepSeek-V2 packed as Q8 (an adapter per row)": {
+    "stateless": 0.00375,
+    "unpadded": 0.00251,
+    "cached": 0.00375,
+    "cached_versus_stateless": 0.00267,
+    "largest_relative": 0.00155,
+    "logit_scale": 2.43
+   },
+   "DeepSeek-V2 packed as Q4 (an adapter per row)": {
+    "stateless": 0.00231,
+    "unpadded": 0.00236,
+    "cached": 0.00255,
+    "cached_versus_stateless": 0.00267,
+    "largest_relative": 0.00108,
+    "logit_scale": 2.46
+   },
+   "T5": {
+    "stateless": 0.00171,
+    "unpadded": 0.0046,
+    "cached": 0.0046,
+    "cached_versus_stateless": 0.0,
+    "largest_relative": 0.00143,
+    "logit_scale": 3.22
+   }
+  }
+ },
+ "tiny_goldens": {
+  "Tesla V100-PCIE-16GB, compute capability 7.0": {
+   "llama3": {
+    "logits": 4.17e-07,
+    "hidden_states": 7.15e-07,
+    "hidden_state_scale": 2.46
+   },
+   "llama-bias-tied": {
+    "logits": 8.34e-07,
+    "hidden_states": 1.19e-06,
+    "hidden_state_scale": 3.0
+   },
+   "qwen2": {
+    "logits": 5.07e-07,
+    "hidden_states": 8.34e-07,
+    "hidden_state_scale": 2.72
+   },
+   "qwen3": {
+    "logits": 4.47e-07,
+    "hidden_states": 8.34e-07,
+    "hidden_state_scale": 3.28
+   },
+   "mistral-sliding": {
+    "logits": 5.29e-07,
+    "hidden_states": 9.54e-07,
+    "hidden_state_scale": 3.16
+   },
+   "smollm3": {
+    "logits": 4.77e-07,
+    "hidden_states": 5.96e-07,
+    "hidden_state_scale": 2.44
+   },
+   "olmo2": {
+    "logits": 7.75e-07,
+    "hidden_states": 3.1e-06,
+    "hidden_state_scale": 7.76
+   },
+   "gemma2": {
+    "logits": 1.07e-06,
+    "hidden_states": 3.7e-06,
+    "hidden_state_scale": 7.92
+   },
+   "gemma3-text": {
+    "logits": 7.6e-07,
+    "hidden_states": 3.13e-06,
+    "hidden_state_scale": 8.39
+   },
+   "deepseek-v2": {
+    "logits": 7.6e-07,
+    "hidden_states": 1.31e-06,
+    "hidden_state_scale": 3.15
+   },
+   "deepseek-v3": {
+    "logits": 8.05e-07,
+    "hidden_states": 1.43e-06,
+    "hidden_state_scale": 3.08
+   },
+   "deepseek-v3-dense": {
+    "logits": 6.56e-07,
+    "hidden_states": 1.43e-06,
+    "hidden_state_scale": 2.9
+   },
+   "deepseek-v3-narrow-ramp": {
+    "logits": 7.04e-07,
+    "hidden_states": 1.7e-06,
+    "hidden_state_scale": 3.31
+   },
+   "deepseek-v3-pruned": {
+    "logits": 7.08e-07,
+    "hidden_states": 9.54e-07,
+    "hidden_state_scale": 2.68
+   },
+   "moonlight": {
+    "logits": 5.96e-07,
+    "hidden_states": 9.54e-07,
+    "hidden_state_scale": 2.81
+   },
+   "deepseek-v3-fp8": {
+    "logits": 6.78e-07,
+    "hidden_states": 1.43e-06,
+    "hidden_state_scale": 3.08
+   },
+   "qwen3-fp8": {
+    "logits": 7.15e-07,
+    "hidden_states": 1.19e-06,
+    "hidden_state_scale": 3.22
+   },
+   "qwen3-moe-fp8": {
+    "logits": 5.96e-07,
+    "hidden_states": 1.13e-06,
+    "hidden_state_scale": 3.63
+   }
+  },
+  "NVIDIA L40S, compute capability 8.9": {
+   "llama3": {
+    "logits": 0.00141,
+    "hidden_states": 0.0022,
+    "hidden_state_scale": 2.46
+   },
+   "llama-bias-tied": {
+    "logits": 0.00184,
+    "hidden_states": 0.00363,
+    "hidden_state_scale": 3.0
+   },
+   "qwen2": {
+    "logits": 0.00189,
+    "hidden_states": 0.0034,
+    "hidden_state_scale": 2.72
+   },
+   "qwen3": {
+    "logits": 0.00185,
+    "hidden_states": 0.00323,
+    "hidden_state_scale": 3.28
+   },
+   "mistral-sliding": {
+    "logits": 0.00235,
+    "hidden_states": 0.00434,
+    "hidden_state_scale": 3.16
+   },
+   "smollm3": {
+    "logits": 0.00137,
+    "hidden_states": 0.00216,
+    "hidden_state_scale": 2.44
+   },
+   "olmo2": {
+    "logits": 0.00268,
+    "hidden_states": 0.0127,
+    "hidden_state_scale": 7.76
+   },
+   "gemma2": {
+    "logits": 0.0029,
+    "hidden_states": 0.0118,
+    "hidden_state_scale": 7.92
+   },
+   "gemma3-text": {
+    "logits": 0.00221,
+    "hidden_states": 0.0112,
+    "hidden_state_scale": 8.39
+   },
+   "deepseek-v2": {
+    "logits": 0.00163,
+    "hidden_states": 0.00316,
+    "hidden_state_scale": 3.15
+   },
+   "deepseek-v3": {
+    "logits": 0.00263,
+    "hidden_states": 0.0062,
+    "hidden_state_scale": 3.08
+   },
+   "deepseek-v3-dense": {
+    "logits": 0.00129,
+    "hidden_states": 0.00177,
+    "hidden_state_scale": 2.9
+   },
+   "deepseek-v3-narrow-ramp": {
+    "logits": 0.00208,
+    "hidden_states": 0.00385,
+    "hidden_state_scale": 3.31
+   },
+   "deepseek-v3-pruned": {
+    "logits": 0.00148,
+    "hidden_states": 0.00262,
+    "hidden_state_scale": 2.68
+   },
+   "moonlight": {
+    "logits": 0.00131,
+    "hidden_states": 0.00299,
+    "hidden_state_scale": 2.81
+   },
+   "deepseek-v3-fp8": {
+    "logits": 0.00159,
+    "hidden_states": 0.00361,
+    "hidden_state_scale": 3.08
+   },
+   "qwen3-fp8": {
+    "logits": 0.00109,
+    "hidden_states": 0.00245,
+    "hidden_state_scale": 3.22
+   },
+   "qwen3-moe-fp8": {
+    "logits": 0.00212,
+    "hidden_states": 0.00494,
+    "hidden_state_scale": 3.63
+   }
+  }
+ },
+ "speed": [
+  {
+   "job": 9554829,
+   "step": "smollm-135m-f16--speed",
+   "checkpoint": "SmolLM-135M-1d461723eec654e65efdc40cf49301c89c0c92f4",
+   "cold_prefill_seconds": 2.966433752,
+   "decode_steps": 128,
+   "dtype": "f16",
+   "load_seconds": 0.604059681,
+   "logits": "last position",
+   "phases": {
+    "decode_free": {
+     "maximum_seconds": 2.155106029,
+     "median_seconds": 2.1386055864999998,
+     "minimum_seconds": 2.125848807,
+     "p95_seconds": 2.155106029,
+     "samples_seconds": [
+      2.155106029,
+      2.151440798,
+      2.153970842,
+      2.126267393,
+      2.125848807,
+      2.128609318,
+      2.131594837,
+      2.128517649,
+      2.15455499,
+      2.145616336
+     ],
+     "tokens_per_second": [
+      59.39382948104591,
+      59.49501381538829,
+      59.425131252542734,
+      60.19938998330865,
+      60.21124342357805,
+      60.13315779349604,
+      60.048935087564196,
+      60.13574755188699,
+      59.409019771642036,
+      59.65651820055867
+     ],
+     "valid_tokens_per_sample": 128
+    },
+    "decode_sync": {
+     "maximum_seconds": 2.249241668,
+     "median_seconds": 2.2295973,
+     "minimum_seconds": 2.220389197,
+     "p95_seconds": 2.249241668,
+     "samples_seconds": [
+      2.2203929159999998,
+      2.249048903,
+      2.247056156,
+      2.242648865,
+      2.220389197,
+      2.221650201,
+      2.221777748,
+      2.223075761,
+      2.249241668,
+      2.236118839
+     ],
+     "tokens_per_second": [
+      57.647454681394784,
+      56.91294654787683,
+      56.963418407777425,
+      57.07536386887744,
+      57.6475512369375,
+      57.61483060762003,
+      57.61152307660973,
+      57.57788476917319,
+      56.90806898211883,
+      57.24203819920503
+     ],
+     "valid_tokens_per_sample": 128
+    },
+    "generate": {
+     "maximum_seconds": 2.378463938,
+     "median_seconds": 2.370717689,
+     "minimum_seconds": 2.350073654,
+     "p95_seconds": 2.378463938,
+     "samples_seconds": [
+      2.375373121,
+      2.371860374,
+      2.375166213,
+      2.350073654,
+      2.363053382,
+      2.353678093,
+      2.361962568,
+      2.378463938,
+      2.371567968,
+      2.36986741
+     ],
+     "tokens_per_second": [
+      53.886271116056804,
+      53.966077178537994,
+      53.89096531409779,
+      54.4663780142101,
+      54.167206282773684,
+      54.382967824139065,
+      54.192222067424396,
+      53.816245836223395,
+      53.97273100629094,
+      54.011460497699325
+     ],
+     "valid_tokens_per_sample": 128
+    },
+    "prefill": {
+     "maximum_seconds": 0.018327862,
+     "median_seconds": 0.018141377,
+     "minimum_seconds": 0.017943788,
+     "p95_seconds": 0.018327862,
+     "samples_seconds": [
+      0.017989746,
+      0.018301706,
+      0.018290328,
+      0.018234921,
+      0.017943788,
+      0.017988771,
+      0.018014136,
+      0.018047833,
+      0.018252071,
+      0.018327862
+     ],
+     "tokens_per_second": [
+      28460.65753235204,
+      27975.5340840903,
+      27992.937032075093,
+      28077.993866822893,
+      28533.551555557835,
+      28462.20011361532,
+      28422.123603374595,
+      28369.05682804135,
+      28051.61123907528,
+      27935.609729056232
+     ],
+     "valid_tokens_per_sample": 512
+    }
+   },
+   "prompt_tokens": 512,
+   "repetitions": 10,
+   "warmups": 3
+  },
+  {
+   "job": 9554829,
+   "step": "qwen3.5-0.8b-f16--speed",
+   "checkpoint": "qwen3.5-0.8b-2fc06364715b967f1860aea9cf38778875588b17",
+   "cold_prefill_seconds": 5.360963039,
+   "decode_steps": 128,
+   "dtype": "f16",
+   "load_seconds": 2.038493385,
+   "logits": "last position",
+   "phases": {
+    "decode_free": {
+     "maximum_seconds": 2.795444044,
+     "median_seconds": 2.794687849,
+     "minimum_seconds": 2.79402274,
+     "p95_seconds": 2.795444044,
+     "samples_seconds": [
+      2.79402274,
+      2.7945908040000003,
+      2.794572757,
+      2.794412705,
+      2.795444044,
+      2.7951118900000003,
+      2.795051312,
+      2.794748317,
+      2.7949064310000002,
+      2.7946273809999997
+     ],
+     "tokens_per_second": [
+      45.812082402736635,
+      45.80277005735112,
+      45.80306584588951,
+      45.80568924946969,
+      45.78878989716598,
+      45.79423115687866,
+      45.79522366922472,
+      45.80018859709005,
+      45.79759757975239,
+      45.80217057567003
+     ],
+     "valid_tokens_per_sample": 128
+    },
+    "decode_sync": {
+     "maximum_seconds": 3.427585392,
+     "median_seconds": 3.426384824,
+     "minimum_seconds": 3.4253781500000002,
+     "p95_seconds": 3.427585392,
+     "samples_seconds": [
+      3.426409208,
+      3.4272026540000002,
+      3.4253781500000002,
+      3.426242964,
+      3.425413351,
+      3.427224073,
+      3.425973591,
+      3.427585392,
+      3.42636044,
+      3.427500444
+     ],
+     "tokens_per_second": [
+      37.35689237034061,
+      37.348243720168405,
+      37.36813700408523,
+      37.35870495610305,
+      37.36775299326496,
+      37.348010306182275,
+      37.36164234781458,
+      37.34407326473983,
+      37.35742407766067,
+      37.34499880928389
+     ],
+     "valid_tokens_per_sample": 128
+    },
+    "generate": {
+     "maximum_seconds": 3.884637261,
+     "median_seconds": 3.883596951,
+     "minimum_seconds": 3.880634712,
+     "p95_seconds": 3.884637261,
+     "samples_seconds": [
+      3.883411148,
+      3.8841986090000002,
+      3.88240855,
+      3.883225561,
+      3.884637261,
+      3.883831287,
+      3.883782754,
+      3.8834101,
+      3.880634712,
+      3.884171694
+     ],
+     "tokens_per_second": [
+      32.960712920114425,
+      32.95403064699465,
+      32.969224735506,
+      32.9622881775216,
+      32.95030948836899,
+      32.957147347888906,
+      32.957559191015456,
+      32.96072181508721,
+      32.984294967054865,
+      32.954258998829935
+     ],
+     "valid_tokens_per_sample": 128
+    },
+    "prefill": {
+     "maximum_seconds": 0.059137577,
+     "median_seconds": 0.0588342395,
+     "minimum_seconds": 0.058566706,
+     "p95_seconds": 0.059137577,
+     "samples_seconds": [
+      0.058756797,
+      0.059013991,
+      0.058837983,
+      0.058566706,
+      0.058935296,
+      0.059137577,
+      0.058830496,
+      0.05869756,
+      0.058819235,
+      0.05890738
+     ],
+     "tokens_per_second": [
+      8713.885476092239,
+      8675.908734930332,
+      8701.861856821299,
+      8742.168289266601,
+      8687.493484379887,
+      8657.777778078396,
+      8702.969289941053,
+      8722.679443574827,
+      8704.635481913358,
+      8691.610456958024
+     ],
+     "valid_tokens_per_sample": 512
+    }
+   },
+   "prompt_tokens": 512,
+   "repetitions": 10,
+   "warmups": 3
+  },
+  {
+   "job": 9554829,
+   "step": "llama-3.1-8b-bf16--speed",
+   "checkpoint": "Llama-3.1-8B",
+   "cold_prefill_seconds": 2.8855624779999998,
+   "decode_steps": 128,
+   "dtype": "bf16",
+   "load_seconds": 11.48274986,
+   "logits": "last position",
+   "phases": {
+    "decode_free": {
+     "maximum_seconds": 8.449715405,
+     "median_seconds": 8.448786397,
+     "minimum_seconds": 8.446952251999999,
+     "p95_seconds": 8.449715405,
+     "samples_seconds": [
+      8.446952251999999,
+      8.449412219,
+      8.448937695,
+      8.448213283,
+      8.449489626,
+      8.448635099,
+      8.447774275,
+      8.448569227,
+      8.449715405,
+      8.448993402
+     ],
+     "tokens_per_second": [
+      15.153394524006362,
+      15.148982755530538,
+      15.149833579166902,
+      15.151132637426338,
+      15.148843973502265,
+      15.15037618504205,
+      15.15192000084543,
+      15.150494309845584,
+      15.148439191722105,
+      15.14973369131766
+     ],
+     "valid_tokens_per_sample": 128
+    },
+    "decode_sync": {
+     "maximum_seconds": 8.863385982,
+     "median_seconds": 8.858764112,
+     "minimum_seconds": 8.853830912,
+     "p95_seconds": 8.863385982,
+     "samples_seconds": [
+      8.858463398,
+      8.85791232,
+      8.861490933,
+      8.853830912,
+      8.859064826000001,
+      8.859876462999999,
+      8.859555407,
+      8.858357242,
+      8.863385982,
+      8.856056717
+     ],
+     "tokens_per_second": [
+      14.449458585435814,
+      14.450357530746025,
+      14.444521917111123,
+      14.457018806008119,
+      14.448477634381856,
+      14.44715403589934,
+      14.447677577462438,
+      14.449631743582824,
+      14.441433585307669,
+      14.453385303449158
+     ],
+     "valid_tokens_per_sample": 128
+    },
+    "generate": {
+     "maximum_seconds": 9.120469548,
+     "median_seconds": 9.117021072,
+     "minimum_seconds": 9.11468137,
+     "p95_seconds": 9.120469548,
+     "samples_seconds": [
+      9.116174899,
+      9.116171101,
+      9.116722826,
+      9.120469548,
+      9.116312707,
+      9.118715011,
+      9.11468137,
+      9.118355175,
+      9.117319318,
+      9.119126242
+     ],
+     "tokens_per_second": [
+      14.040976771303605,
+      14.040982621087378,
+      14.040132890182484,
+      14.034365152621854,
+      14.04076451893918,
+      14.03706551258508,
+      14.043277521614561,
+      14.03761945476093,
+      14.03921432775686,
+      14.036432504955336
+     ],
+     "valid_tokens_per_sample": 128
+    },
+    "prefill": {
+     "maximum_seconds": 0.177904822,
+     "median_seconds": 0.177165095,
+     "minimum_seconds": 0.176723727,
+     "p95_seconds": 0.177904822,
+     "samples_seconds": [
+      0.176796835,
+      0.176723727,
+      0.177109739,
+      0.177140038,
+      0.17721261,
+      0.177141427,
+      0.177904822,
+      0.177467939,
+      0.177248733,
+      0.177188763
+     ],
+     "tokens_per_second": [
+      2895.9794444284025,
+      2897.177468422223,
+      2890.8630484741443,
+      2890.368579462538,
+      2889.1849174841454,
+      2890.345915526581,
+      2877.943353328557,
+      2885.0281514792373,
+      2888.5961063541145,
+      2889.573759256957
+     ],
+     "valid_tokens_per_sample": 512
+    }
+   },
+   "prompt_tokens": 512,
+   "repetitions": 10,
+   "warmups": 3
+  }
+ ],
+ "decode_profiles": [],
+ "summation_order": [],
+ "populations": [],
+ "llama_cpp": [],
+ "documented_outcomes": [
+  {
+   "steps": [
+    "9554825/flan-t5-small--release-gate"
+   ],
+   "outcome": "The gate qualifies F32 numerics at 1e-4 and refuses a device that rounds F32 matrix inputs to TF32. It passes on the V100 (job 9554827)."
+  },
+  {
+   "steps": [
+    "9554825/qwen2-7b-f16--uncalibrated"
+   ],
+   "outcome": "Qwen2-7B overflows F16 in Transformers' own eager graph on the CPU, so no official envelope exists and no F16 gate of this checkpoint runs."
+  },
+  {
+   "steps": [
+    "9554825/smollm-135m-bf16--greedy",
+    "9554825/smollm3-3b-bf16--greedy",
+    "9554825/qwen2-7b-bf16--greedy"
+   ],
+   "outcome": "The BF16 envelope is wider than every margin of the 32 greedy steps, so none is decisive and the test's minimum of two is missed. The next step repeats the test with TRANSFORMERS_LLAMA_FAMILY_MIN_GREEDY=0, which judges every cached row by the envelope, and passes for all three checkpoints. In December it stopped for Qwen2-7B at the bound of a prompt."
+  }
+ ],
+ "findings": [
+  {
+   "id": "smollm-135m-f16-prompt",
+   "steps": [
+    "9554825/smollm-135m-f16--prompt"
+   ],
+   "what": "Prompt 0: max |d| 0.53564 at the first token against the bound 0.47231, and mean |d| 0.04615 against 0.03848. In December both failed too, with 0.53564 and 0.04242. The test stops there, so prompts 1 and 2 were not judged on this GPU.",
+   "cause": "Not the attention, as far as the largest deviation goes. It lies at the first token, which attends only to itself with probability 1, so its logits do not depend on the scores. It is the same in both campaigns to the last digit, like the 18 other largest deviations of half-precision prompts that lie at a first token in both. December's record shows what random summation orders do there. Of 200 orders of PyTorch's own eager graph on an L40S, 2.5 % exceed the bound of the maximum and 1 % deviate at least as much as this crate; 8.5 % exceed the bound of the mean, and the largest mean is 0.04815 (its job 9409408). So at least one of them reaches the 0.04615 of this run, and at most 5 % do, because the 95 % quantile is 0.03979. Those orders rounded the attention scores to F16, and no orders with the new attention were run on a GPU. They were run on a CPU, whose F32 sums are about as accurate as the L40S's F16 products: 15.7 % and 26.9 % of 2,000 orders exceed the two bounds, and 6.8 % and 6.8 % deviate at least as much as this crate; with probabilities rounded to TF32, as on an L40S, it is 15.7 %, 25.4 %, 6.8 % and 3.8 % (later_checks). On the V100, which adds F16 products more accurately, this crate passes the same gate with 0.36377 and 0.03633 (job 9554827). That a correct evaluation can fail here by the order of its sums is shown; that nothing else contributes is not.",
+   "state": "Open, as in December: no defect of this crate was found, and the bound was not changed. Four official graphs do not span the spread of correct evaluations."
+  },
+  {
+   "id": "gemma-bf16-long-cached",
+   "steps": [
+    "9554826/gemma-bf16--long-cached-min0"
+   ],
+   "what": "The cached chunk of 1,000 tokens differs from the stateless pass by 0.75 at position 999, against the provisional BF16 self-consistency tolerance of 0.5; in December by 0.53125. From the official logits the same row differs by 0.34087 (bound 15.276), in December by 0.53783. The test stops there, so the second chunk and the decode steps were not judged.",
+   "cause": "Not known for the new attention. December's record shows that the tolerance lies below the rounding of the model with attention scores in BF16: two evaluations of PyTorch's graph in different random orders differ at this row by 0.625 in the median, by 0.75 at the third quartile and by at most 1.25, and 76.8 % of the 1,770 pairs of 60 orders by more than 0.5 (its job 9409242). The 0.75 of this crate lies inside that spread. But those graphs round the scores to BF16, and no pairs were evaluated with the scores in F32.",
+   "state": "Open: the tolerance is marked provisional in RELEASE_GATES.md and was not changed. scripts/cuda/summation_order.py can evaluate the same pairs with the new attention (its population \"F32 attention\"). No job has done so."
+  }
+ ],
+ "cluster_jobs": [
+  {
+   "job": 9554824,
+   "ran": "build.sh (its default sets: main flan tracing)",
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "host": "node-3",
+   "gpu": "NVIDIA L40S",
+   "start": "2027-01-01T23:37:16-05:00",
+   "end": "2027-01-01T23:49:04-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "708",
+    "maxvmem": "25.326G"
+   },
+   "note": "It ran on a GPU node, as jobs/submitted.tsv shows; the commands of build.sh use no GPU. It also made logs/identities.sha256 and ran the CPU tests of the binaries."
+  },
+  {
+   "job": 9554825,
+   "ran": "gpu.sh suites operations flan f32:smollm-135m half:smollm-135m:bf16 half:smollm-135m:f16 f32:qwen3-4b half:qwen3-4b:bf16 half:qwen3-4b:f16 f32:smollm3-3b half:smollm3-3b:bf16 half:smollm3-3b:f16 f32:qwen2-7b half:qwen2-7b:bf16 half:qwen2-7b:f16",
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2027-01-01T23:54:08-05:00",
+   "end": "2027-01-02T00:13:09-05:00",
+   "status": 30,
+   "accounting": {
+    "exit_status": "30",
+    "ru_wallclock": "1141",
+    "maxvmem": "123.013G"
+   },
+   "note": "The findings and documented outcomes explain its failed steps."
+  },
+  {
+   "job": 9554826,
+   "ran": "gpu.sh qwen35 f32:gemma half:gemma:bf16 half:gemma:f16 f32:gpt-oss-1layer half:gpt-oss-1layer:bf16 f32:gpt-oss-4layer half:gpt-oss-4layer:bf16 half:gpt-oss-4layer:f16 f32:llama-3.1-8b half:llama-3.1-8b:bf16 half:llama-3.1-8b:f16 half:gpt-oss:bf16",
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2027-01-01T23:54:09-05:00",
+   "end": "2027-01-02T00:17:02-05:00",
+   "status": 30,
+   "accounting": {
+    "exit_status": "30",
+    "ru_wallclock": "1373",
+    "maxvmem": "137.300G"
+   },
+   "note": "The findings and documented outcomes explain its failed steps."
+  },
+  {
+   "job": 9554827,
+   "ran": "gpu.sh suites operations flan f32:smollm-135m half:smollm-135m:f16",
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "host": "node-2",
+   "gpu": "Tesla V100-PCIE-16GB",
+   "start": "2027-01-02T00:23:33-05:00",
+   "end": "2027-01-02T00:38:51-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "919",
+    "maxvmem": "38.122G"
+   }
+  },
+  {
+   "job": 9554829,
+   "ran": "gpu.sh speed:smollm-135m:f16 speed:qwen3.5-0.8b:f16 speed:llama-3.1-8b:bf16",
+   "source_commit": "b633c30cf828e8f11176c748e94b964e8ba5db1c",
+   "host": "node-1",
+   "gpu": "NVIDIA L40S",
+   "start": "2027-01-02T00:23:32-05:00",
+   "end": "2027-01-02T00:33:39-05:00",
+   "status": 0,
+   "accounting": {
+    "exit_status": "0",
+    "ru_wallclock": "607",
+    "maxvmem": "109.258G"
+   }
+  }
+ ],
+ "later_checks": [
+  {
+   "files": [
+    "smollm_f16_orders.py",
+    "smollm_f16_orders.f32-attention.log",
+    "smollm_f16_orders.tf32-probabilities.log"
+   ],
+   "what": "SmolLM-135M in F16 on prompt 0: the 2,000 random orders of December's check on a CPU, with the attention that this crate computes now. Scores, softmax and the product with the values are in F32, and the output is rounded once; in the second population the probabilities are also rounded to TF32, as on an L40S. Seed, sums and everything else are December's. The largest deviations are December's too: all of them lie at the first token, where the attention has nothing to weigh.",
+   "figures": [
+    {
+     "checkpoint": "smollm-135m-f16",
+     "prompt": 0,
+     "tokens": [
+      504,
+      3575,
+      282,
+      4649,
+      314
+     ],
+     "population": "f32-attention",
+     "orders": 2000,
+     "torch": "2.10.0",
+     "transformers": "5.2.0",
+     "machine": "Darwin arm64, CPU",
+     "orders_with_the_largest_deviation_at_the_first_token": 2000,
+     "max": {
+      "quantiles": {
+       "0.05": 0.11587047576904297,
+       "0.25": 0.19628047943115234,
+       "0.5": 0.27783203125,
+       "0.75": 0.38720703125,
+       "0.95": 0.53564453125,
+       "1.0": 0.57470703125
+      },
+      "bound": 0.472314453125,
+      "orders_beyond_bound": 314,
+      "crate": 0.53564453125,
+      "orders_at_least_crate": 135
+     },
+     "mean": {
+      "quantiles": {
+       "0.05": 0.01661437783080671,
+       "0.25": 0.02182087913007787,
+       "0.5": 0.026163387657726536,
+       "0.75": 0.039438519910001774,
+       "0.95": 0.04705110701911381,
+       "1.0": 0.05610953415273974
+      },
+      "bound": 0.038483640445376145,
+      "orders_beyond_bound": 537,
+      "crate": 0.04614886221196898,
+      "orders_at_least_crate": 135
+     }
+    },
+    {
+     "checkpoint": "smollm-135m-f16",
+     "prompt": 0,
+     "tokens": [
+      504,
+      3575,
+      282,
+      4649,
+      314
+     ],
+     "population": "tf32-probabilities",
+     "orders": 2000,
+     "torch": "2.10.0",
+     "transformers": "5.2.0",
+     "machine": "Darwin arm64, CPU",
+     "orders_with_the_largest_deviation_at_the_first_token": 2000,
+     "max": {
+      "quantiles": {
+       "0.05": 0.11587047576904297,
+       "0.25": 0.19628047943115234,
+       "0.5": 0.27783203125,
+       "0.75": 0.38720703125,
+       "0.95": 0.53564453125,
+       "1.0": 0.57470703125
+      },
+      "bound": 0.472314453125,
+      "orders_beyond_bound": 314,
+      "crate": 0.53564453125,
+      "orders_at_least_crate": 135
+     },
+     "mean": {
+      "quantiles": {
+       "0.05": 0.015849422409682123,
+       "0.25": 0.02086374406273294,
+       "0.5": 0.02506502956192363,
+       "0.75": 0.03860503257948281,
+       "0.95": 0.04546804297501946,
+       "1.0": 0.05384126323983448
+      },
+      "bound": 0.038483640445376145,
+      "orders_beyond_bound": 507,
+      "crate": 0.04614886221196898,
+      "orders_at_least_crate": 75
+     }
+    }
+   ]
+  }
+ ],
+ "not_run": [
+  "The groups order and population, which evaluate the official graphs in random orders and compare both libraries over many positions. What cuda-l40s-20261224.json says there about this crate, and about Burn's attention, describes the attention before pull request 23.",
+  "The speed of Qwen3.5-0.8B with Q8 and Q4 weights, the profiles of single decode steps, and llama.cpp.",
+  "SmolLM3-3B and one layer of gpt-oss-20b in F32 on the V100, which passed there in December; BF16 models there, because BF16 products do not compile (docs/upstream/18); and F16 models there other than SmolLM-135M (in December Qwen3.5-0.8B passed there too).",
+  "The CUDA tests in files that scripts/cuda/build.sh does not build: burn_contracts, cached_hooks_artifacts, deepseek_activations, lora_artifacts, sparse_dictionary_backends and sparse_dictionary_goldens. Among them is the gate of a LoRA adapter on SmolLM-135M, whose last run on CUDA (an RTX 3090, 2026-12-25) was before pull request 23. Three of the six passed on January 2 on an RTX 3090 with the src/ and tests/ of this commit, but outside this campaign, so their log is not here: burn_contracts, deepseek_activations and sparse_dictionary_backends, four tests.",
+  "The published weights of Pythia and GPT-2, which have no CUDA gate. Tiny models of both families ran in the suites.",
+  "gpt-oss-20b with all its layers in F32, and the F32 gates of Qwen3-4B, Qwen2-7B, Llama-3.1-8B, gemma-3-4b-it and gpt-oss-20b with four layers on the V100: too large for the GPU's memory. In F16, gpt-oss-20b ran with four layers only.",
+  "Any CUDA GPU other than an L40S and a V100, and ROCm.",
+  "Metal and models on the CPU. Pull request 23 names its own checks there."
+ ],
+ "notes": [
+  "The files of b633c30c are those of bf55970a, the commit of pull request 23 on main: both have the tree 53ae612119078518b44630e04846c6514b909bb8. 18 pull requests were merged between f05357cc, the commit of cuda-l40s-20261224.json, and this one, and pull request 23 is the last of them. So a difference between the two records need not come from pull request 23. The F32 gates printed the same figures in both.",
+  "largest_deviation_from_reference leaves out the gap between cached and stateless rows, which is no comparison with the reference. Until this record scripts/cuda/record.py counted it. In December that gap was 0 wherever a gate printed it, so the older record does not change.",
+  "The 13 scripts in the campaign's folder on the cluster were byte for byte those of the commit under scripts/cuda, and the output files of the four GPU jobs repeat summary.txt and steps.tsv. Neither was copied here.",
+  "logs/identities.sha256 was made by the build job. Each of its 200 digests equals that of the same file in cuda-l40s-20261224, whose 21 weight files were compared with the pinned revisions.",
+  "Names that identify the cluster's users and machines were replaced in every file before this record was committed: the project and its folder (now /project/transformers-validation), the account's user, the nodes (node-1 to node-3) and the queue (gpu). The nodes are numbered anew, so node-1 here is not node-1 of cuda-l40s-20261224. Nothing else in the logs was changed.",
+  "The original names of the nodes show that the checkpoints in the gate table of RELEASE_GATES.md and the speed runs used other machines than in December. The L40S machines all have the same model of GPU and of processor (Intel Xeon Gold 6426Y) and the same driver. The two V100 machines have the same model of GPU and the same driver, but different processors (Xeon Gold 6132 here, 6242 in December)."
+ ],
+ "campaign_files_sha256": {
+  "checks/smollm_f16_orders.f32-attention.log": "6c0e47485a5503a071e27c794b57e5545c18df062d11ba85565e700dfe4776a0",
+  "checks/smollm_f16_orders.py": "f7ca4228f2c34b81195d7e93042991dc02970d18366cd7a01643a65dadee9fd8",
+  "checks/smollm_f16_orders.tf32-probabilities.log": "09639956d7e52c3b94cfe606743b6195a47ebc25ac01686f0d05edf2da3ec205",
+  "jobs/binaries.sha256": "1e6a045dac373a51d2ad1ed78867699826acd232ab1f90ae24ccbfc834dfc2f9",
+  "jobs/commit": "c63bb43191638cb69143d1af380476f97c6dfe0d13f900e56911641ba2ea08f9",
+  "jobs/submitted.tsv": "4a1b536dae80f801878776c52fb8f1dc9170e3f79d8046a17db489243b66dcd8",
+  "logs/cpu-flan-flan_t5_small.log": "989ce4fe631d2742085a3c08d6b3fb38945bd07345617ab241a707aa485ce2bb",
+  "logs/cpu-main-backend_parity.log": "8c6f3673e57bd82855ea13e2ccc0b58e6aaf33acc2a81747a9490f7e676dd68c",
+  "logs/cpu-main-cuda_benchmarks.log": "4ca3aaec566ad03915413d03d260f3085dc5e6d76ff0749f19d808f83d9d50e3",
+  "logs/cpu-main-cuda_logits.log": "67f6750559a9931dce2e54f547a5c2ec1d764aa5631abea3bb70ab9436ee00ec",
+  "logs/cpu-main-cuda_operations.log": "22e72b1af0250717d882616fda19a191d83a6e5bc843d30a765401f69eb51be1",
+  "logs/cpu-main-flan_t5_small.log": "708d385e44f4838750a0811559cedf6c8e44503cfe0553228c773815968687ef",
+  "logs/cpu-main-gemma_artifacts.log": "a3e6a8630e2570536941c333ddb3236213e9d640ca0f1cf33e6cb4e56b2435d8",
+  "logs/cpu-main-gpt_oss_artifacts.log": "3395819e36b84c2ed024d273b93ea71cc136c367df0b5e182f050e5ba526d651",
+  "logs/cpu-main-lib.log": "b6c94fcc904dcfe3b1668152227cf8f37237e9a48091fdd40a17140eb6a7b872",
+  "logs/cpu-main-llama_family_artifacts.log": "009423ab61681fd4ab67485ab9c80d618d440ba5621439b0d5118f17a1e24a06",
+  "logs/cpu-main-qwen35_cuda.log": "98e5bc6e88c22b2f66ddaf6e040a5f36f6e6cf35a8cea7b425bbaac6e21757b5",
+  "logs/cpu-main-tiny_goldens_deepseek.log": "82eb76a3f3e0034c8a061262a1fff8c8627484bebcba2b6d4b5562202a448dc5",
+  "logs/cpu-main-tiny_goldens_fp8.log": "438cb0194de80cf591c289550ddde897f0405b51700abd43647bdef354db68e0",
+  "logs/cpu-main-tiny_goldens_gemma.log": "d84d31a6cdf750ba17cfc54de18bdf711f6695eb2dbee652125e0fb33f52a73d",
+  "logs/cpu-main-tiny_goldens_gpt_oss.log": "53d82f8e2374593ab81e8cdda138483e8bab189d3b7f176cfa41a2450f9dac6f",
+  "logs/cpu-main-tiny_goldens_llama.log": "7ce983b4003d425b7e303914186637f4bd804885d480bdf0928b0eb02c492e8a",
+  "logs/cpu-tracing-packed_cuda_kernels.log": "e6790dea8e0b1c3eaf36ea0a68f28dbc9154a1308e2dd57214f3c02129074970",
+  "logs/identities.sha256": "b63819c262cc4f39250384be217538076793e799eb0383ddbfa6633c8f21220e",
+  "logs/qacct.txt": "c8512bd448a8b069aae39ceb1e255638e6b5a26f90d103ce38954039f80cb3db",
+  "logs/tfm-cuda-build.o9554824": "195aeb993e5e5400a66c0e273b01152e6329062221e465bee630ff934dbba52f",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_adapted_families_match_flex.log": "5dbd441676230656e2115747e7567e0a7bf0d3e30e6e6330724710b5236d6872",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_added_attentions_match_flex.log": "43d32ed19850b7c455025045138660f7f39bae557c89684f398f0ceebfe9857c",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_delta_rule_kernels_match_flex.log": "393902b42d7c6bb73d2c3630969b402dc4b87214dfdd37f32bf090f977c3f8f1",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_factors_on_another_device_are_refused.log": "928a15454c47e60bcd31a315eaa91a5a69917e74c2c2102aa5df6ef5dedda64f",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_gemma_matches_flex.log": "961fbb5f1e37b7ccb264850bcde9c85b8ff30dacd08f32fe3606d273ea387260",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_gpt2_matches_flex.log": "3f18320ba490f0dbedecdf7df057cd3b7017841993cc77e71d0df83f33441d40",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_gpt_neox_matches_flex.log": "4e476b2fbb321e31d06d972afb0d57958a5d5fc74455ec48690ea6e5885ed204",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_gpt_oss_matches_flex.log": "dd8234442c28ecc4876642989e812192d2edadf4543e366908eb1aeee53002ba",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_gradients_match_flex.log": "550de30c99a43fb6e7fcdc8d6434b0c9f7e31963ea6591d98a403785e884e401",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_hooked_families_match_flex.log": "fceea0e20405f55df8df456a489f0320a2ae6873940556f7a4386fa11d1e49b1",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_hybrid_registry_families_match_flex.log": "a7c41bdf5d3282e22e38428dd28498804feb63bd30117e18917bb7835cbc0ff2",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_llama_family_matches_flex.log": "e4710fe64c30467f00c8a52b375ba5d142566852ee6a83dbe85846045a323c7b",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_mamba2_kernels_match_flex.log": "e6868c40d813ff6c4b642a0f66653240fb973f00399943a987eb52a0dd285dba",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_modular_causal_matches_flex.log": "f96c0a3b43189303dba89fa365a0e7429fae2136cdd13de3d46a6546cb8592e6",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_modular_seq2seq_matches_flex.log": "977e10f284a6d89b5ca9003deb9573b95c1ce7c9d05b3eb9b2060b0310f59277",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_packed_adapted_model_matches_flex.log": "df7aee0391bb0c81d3257186b0f9472958ed32b8fc90e5db70cec0f076c8607c",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_sampling_filters_match_flex.log": "c3fbd6bcc3b93e177b7d1216ddcb0734946899d6c558f30c19574c391e5070ed",
+  "logs/tfm-cuda-full-f32.9554827/backend_parity--cuda_t5_matches_flex.log": "191a96f220e4e013dd146caa073d4b59534d3b9d3dfd6e68d488d51e934401fe",
+  "logs/tfm-cuda-full-f32.9554827/cuda_operations--cuda_half_arithmetic_rounds_once.log": "fc4d85ea9139dec241812e9253f1eaa465d305c430a0267d32c4a5348d1a4bb0",
+  "logs/tfm-cuda-full-f32.9554827/cuda_operations--cuda_half_attention_stays_within_its_rounding_steps.log": "d1c26a966bcc04026dfb3321cd1e8b8e4e7a67051c99a68e7e72bb3dd7535cfd",
+  "logs/tfm-cuda-full-f32.9554827/cuda_operations--cuda_half_functions_round_once.log": "36011a231d5e5084c1f6411c6ad7aab70cd8258d87646b6d80b5a079f3bf1424",
+  "logs/tfm-cuda-full-f32.9554827/cuda_operations--cuda_half_matmul_accumulates_like_f32.log": "fae6d7ed99c249ca286aa05162b5944e6a5466c9eb9ce7cc8c5aba7d56f172ae",
+  "logs/tfm-cuda-full-f32.9554827/cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once.log": "642bd20cae6e08d23b32547cdd0473e6e9175419e299489498f863d847b4712b",
+  "logs/tfm-cuda-full-f32.9554827/cuda_operations--cuda_routing_stays_total_for_non_finite_rows.log": "0085530f0fb3733597a2875069f980f1867eb304b0588dd71f28b1e579e99635",
+  "logs/tfm-cuda-full-f32.9554827/flan-t5-small--release-gate.log": "e8a6ab3f1b6b9ce67c5655f84cc27f52579ab214caf8cd500f198b2d0dd2ed36",
+  "logs/tfm-cuda-full-f32.9554827/lib--attention.dispatch.tests.cuda_large_scores_are_formed_in_f32.log": "c85bf49acd00c6120efd1ee1a47dee6a82c4085b4916b15c0aaeb23fed9dd9fe",
+  "logs/tfm-cuda-full-f32.9554827/lib--delta_net.tests.cuda_unit_convolution_kernel_runs_without_history.log": "7d43305609d4588d4b0d91e1df723dfeb3af8a84834d95156f530d6c4697d018",
+  "logs/tfm-cuda-full-f32.9554827/lib--feed_forward.tests.cuda_exact_gelu_has_an_exact_gradient.log": "1f11846e998f5d3bf31e73afa0df448765f64d13ad8d56a57016bb9d34bb425b",
+  "logs/tfm-cuda-full-f32.9554827/lib--generation.history.tests.cuda_histories_start_without_tokens.log": "a94f4f4e90039a5c56f68dcfb4fcfcfbb8349a058d592e5bcadea6ddccbdad04",
+  "logs/tfm-cuda-full-f32.9554827/lib--layout.tests.cuda_reshaped_views_keep_their_elements.log": "50a6f8a50b5be1ef46e91722024c935ea24aaef6bc1385498bc5db7a4e32f1be",
+  "logs/tfm-cuda-full-f32.9554827/lib--mamba2.tests.cuda_blocks_of_one_token_match_flex.log": "ab44c4e80a0e0354115940f0b020cd4eff0fa4acc1d764d077a70b7a1b2a571e",
+  "logs/tfm-cuda-full-f32.9554827/lib--models.deepseek_v2.model.decode.tests.cuda_finished_calls_without_experts_give_zeros.log": "748d794b4f6b5df0fa2c2285bcf08fa34d659efe068073fe13c147d0720fbd7d",
+  "logs/tfm-cuda-full-f32.9554827/lib--models.nemotron_h.model.speculative.tests.cuda_empty_selection_is_not_read.log": "f6c0015c1631f597b01537de0a7cfbf7a53621e5859fd2e2abfba1d016ca6a8c",
+  "logs/tfm-cuda-full-f32.9554827/lib--normalization.tests.cuda_half_precision_layer_norms_are_evaluated_in_f32.log": "ce77efc48efc0341851d6c331e6c8dfad8a7e3f0d30256ce4ef90428bb2abbba",
+  "logs/tfm-cuda-full-f32.9554827/lib--operations.tests.cuda_zeros_may_have_no_elements.log": "225a9087769d163ef05ebff3c740a5b53e2677dace0964caf73bcaa2332697c0",
+  "logs/tfm-cuda-full-f32.9554827/packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them.log": "afb07757528a1773dc1f0ce2ff4d9f942071a6cae9525af90e603189d9ee9495",
+  "logs/tfm-cuda-full-f32.9554827/packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight.log": "a7efa5f1098d9eb03ef59eb10c34581549c7f4e762b031a64d75c5f7ef27ca54",
+  "logs/tfm-cuda-full-f32.9554827/packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels.log": "96d1242113b37c2b6f16483280684c6cabf73b5e441e70c63dc5f1581615c1a4",
+  "logs/tfm-cuda-full-f32.9554827/smollm-135m-f16--batched.log": "904f39f6858b2fa82227c1ec844097d4262ca6a3282ad32a461e1f1df43a96f5",
+  "logs/tfm-cuda-full-f32.9554827/smollm-135m-f16--calibrate.log": "31d10e9cf25716298b7b01e3c10c79b3e0afbce2d986ead8a69c8b397737dd27",
+  "logs/tfm-cuda-full-f32.9554827/smollm-135m-f16--greedy.log": "147149f0e7e6719f0dcff4c02b3f0c4364198867380c59049673efaef66c0d66",
+  "logs/tfm-cuda-full-f32.9554827/smollm-135m-f16--leave-one-out.log": "484af73f82c22505388e6f24ae5213e5070f433a62627792dc34c50ecac8bdc7",
+  "logs/tfm-cuda-full-f32.9554827/smollm-135m-f16--prompt.log": "9d437dc4dd54808ba7f22247b1fa750e9af541cfa70001f06821d327b9241b28",
+  "logs/tfm-cuda-full-f32.9554827/smollm-135m-f32--batched.log": "14dae14dc2ea625732f17a63c7368f6bbc5e9dfa69a9acd0929e1038d897826c",
+  "logs/tfm-cuda-full-f32.9554827/smollm-135m-f32--greedy.log": "4d65bf93ca6f2ce2e3ef5b38a854cf4fc2ebd3a3fc3509eeb75e658e51d61155",
+  "logs/tfm-cuda-full-f32.9554827/smollm-135m-f32--prompt.log": "2ccdefb855cc85dfdd5fc8462f65261fa63d5e7e6852ed1326defdc21bfca384",
+  "logs/tfm-cuda-full-f32.9554827/steps.tsv": "821c264ed7bc3a80fcc65e2062577e371cfc76e249c85e344c66ca07d3dc0385",
+  "logs/tfm-cuda-full-f32.9554827/summary.txt": "4c324683fc6cf41a3b23fbcda8d24a99340b429dcec7eeac5ea89e6becc402b0",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_deepseek--cuda_batched_cached_decode_matches_reference_logits.log": "f9b29027888823c905071a04be2e058697b036c0326d88df11fc610c4d5d5563",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_deepseek--cuda_cached_greedy_continuation_matches_transformers.log": "bcabcf893835f4049d3386484b2a77183f7d02456924fafd8fd3f5fc81e3d95c",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_deepseek--cuda_logits_beside_attention_probabilities_match_transformers.log": "7a441d3721f0abd93bc975268ac6ece63e69b068f367c43eb9cd1fb767041601",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_deepseek--cuda_stateless_logits_and_hidden_states_match_transformers.log": "b27db34df8195ddb9afdaaacd05cc0528f110ea66ffe0ef684cbbb02700da31a",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_fp8--cuda_fp8_checkpoints_match_flex_and_transformers.log": "a9e5dfb8fb8b04c7a071cd70ba8e9ac6b05301eb45456787533643a072049b50",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gemma--cuda_batched_cached_decode_matches_reference_logits.log": "6d50fe39e367467d40570c39c1c29c546a03df92c588fe0934808d5af165731c",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gemma--cuda_cached_greedy_continuation_matches_transformers.log": "39590346d2f888c69e908929d6196072cd7d38c98921a95a1916f62f3b63ac3a",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gemma--cuda_chunked_ragged_steps_match_the_reference.log": "f30c96d55fccdb411aaf67adad82ecc41ac4a43ce5be2ec65aa69aadccdac3e0",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gemma--cuda_hooked_pass_without_actions_equals_the_plain_pass.log": "d121316b316b603461715d95301b6c988639ea1e6c826b397f87e6ef0e5ecce0",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gemma--cuda_mixed_rope_mapping_reproduces_the_reference.log": "cd9e4b7a1614d964e9c0af9c248724a5d88ef14f9c58c544a68ae393ebdaaf09",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gemma--cuda_multimodal_wrappers_load_without_a_final_soft_cap.log": "5e22fa407a42742f7f33a6d8d04626bc8c78535b78e2f11461b495b6e589fa53",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gemma--cuda_saturated_attention_soft_cap_matches_transformers.log": "1315eee28df902170b9648c6b28ffbabf47a8de269348d62878d9b274fe9e60b",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gemma--cuda_stateless_logits_and_hidden_states_match_transformers.log": "a30c4ee0a84487dc9836ac59da08423272f43b5dadb1d066c7ea59eb4625b5bc",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gpt_oss--cuda_batched_cached_decode_matches_reference_logits.log": "a3c901fba869636c47d8d206cab0b64c9aade98749c46e0a003458a58a1105fa",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gpt_oss--cuda_cached_greedy_continuation_matches_transformers.log": "c4f374088a5a6e8143eaa33da556fb255a12b6e52dcc930c6f2f27f79fcccfd4",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gpt_oss--cuda_eager_sink_attention_matches_transformers.log": "896b1dd0c2144787a46141beaee2bb8df3d093eaec578f3f0335f08c21b7077c",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gpt_oss--cuda_router_logits_and_load_balancing_loss_are_reported.log": "f074dbb8a9c4e9c31458155bdba75c1e14ce5638a4ed5665990c02aa7f56a073",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_gpt_oss--cuda_stateless_logits_and_hidden_states_match_transformers.log": "e029bf5bd2fa6e481ef1ab771b52245c31cb088b53d35a67751e176f4321d30e",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_llama--cuda_batched_cached_decode_matches_reference_logits.log": "a8fb79f3845bad17572975c8522978e833ce5a74dab0d97092db18db56300a02",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_llama--cuda_cached_greedy_continuation_matches_transformers.log": "64b6c7bb4017e1d21349ce84f1ab1e7184ea2c4d461098b3ff969fbf890ae44d",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_llama--cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens.log": "1bba8238a8243159af9e3e90d23665faaf32ecf67e46f96c2a71de8868e1df02",
+  "logs/tfm-cuda-full-f32.9554827/tiny_goldens_llama--cuda_stateless_logits_and_hidden_states_match_transformers.log": "8957534f8bef69c162a32e4feaf5773a083e89cd2e43d3eef177b2a7e47f753f",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_adapted_families_match_flex.log": "b66251a30f74733917706402451f7e7b9eb9b82a58a3bfcbf4c5dbcf967b5156",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_added_attentions_match_flex.log": "64f94f253896c4698b41965742b05e19ac2ba001405ae78981c0b05574a41d12",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_delta_rule_kernels_match_flex.log": "50a905039a5bd42ba6c3b94b8aa9efa35bf32d2582d3b0f174829e1de1ac8246",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_factors_on_another_device_are_refused.log": "e70d4b4a8a63db8e3c293b73ec0af7dbb9c8eac63206e7410c21e1082bddbfdd",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_gemma_matches_flex.log": "761ddc56f2bc9f025a355fe27929e221f0ca064a3202c03da87548e55fe1301b",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_gpt2_matches_flex.log": "aa7c6c4da25fda85577a7e01c3031c9587ebe7696719250788352e7e473bc3fc",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_gpt_neox_matches_flex.log": "382d00f27eaf62efd2cc957bb7177e6974a345aa63f040117509b615a4e2ba2f",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_gpt_oss_matches_flex.log": "56bfa8b2f911cba61d75dd102d14310935b4c5a678570c581f7b851801d7c5bf",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_gradients_match_flex.log": "5b84a255f33c7c8a277dd34a350dc57caab202dc3e7850a050e9c7e74a1b3db6",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_hooked_families_match_flex.log": "76b66bde61c2ccfedf06cb432aef7d95db88a0b871f68addaa6df1bed36fd937",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_hybrid_registry_families_match_flex.log": "344abd9143218fbb403a323bfc07bc71ac6ee8a090d6cdedf0ecfc448103b16a",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_llama_family_matches_flex.log": "2a4b7647d3d492e435f43da81bd867651a894f1e9455005221475fa5dbc9aae4",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_mamba2_kernels_match_flex.log": "51c04dff0c857e66454dfe87e79dbacefbdd9bf9eab29b43be3ef3e8e50111bd",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_modular_causal_matches_flex.log": "994c771ebfcadba126d25b35d8cac3a595fdee31e0e1f38b25288fae0c8af5e1",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_modular_seq2seq_matches_flex.log": "e4918a693607eb70eb4d056eb0c1ef6bae03853a0bd6d860766db6aa6503cbec",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_packed_adapted_model_matches_flex.log": "1edbae87a78d421d218124ef29574cf057b605fb1fa95c8b776d7bec0b2b4633",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_sampling_filters_match_flex.log": "e099735bfb6230f7fee87586aff67bdd8c37e8321526cbaec83ce33df0dab476",
+  "logs/tfm-cuda-lane1.9554825/backend_parity--cuda_t5_matches_flex.log": "7778f223c5e971e1aa794539112db9aad3c9051b9ebca1d85b874e32685736ad",
+  "logs/tfm-cuda-lane1.9554825/cuda_operations--cuda_half_arithmetic_rounds_once.log": "7fce0bad31f3a891d2458be3664726b60e9a8ccfbdaa4ab219361a5905dff664",
+  "logs/tfm-cuda-lane1.9554825/cuda_operations--cuda_half_attention_stays_within_its_rounding_steps.log": "cb7b87a5ade33954ff7c29641accb5b2a9508b239e07f0ae569de0a68fd48b14",
+  "logs/tfm-cuda-lane1.9554825/cuda_operations--cuda_half_functions_round_once.log": "f196fa8583e976f898c580742463f4ce15fad71e52d645062ee7c58ac9c9da42",
+  "logs/tfm-cuda-lane1.9554825/cuda_operations--cuda_half_matmul_accumulates_like_f32.log": "b4bc6c744542740900cd2ced7e8bce1aaba31c8cc8bfdc82783c3c7f59ff6ba0",
+  "logs/tfm-cuda-lane1.9554825/cuda_operations--cuda_half_matmul_is_an_f32_sum_rounded_once.log": "e03d3a9fb2304c5a1c042544cf8870c016adfe28c6c267ea90da1b7081474f30",
+  "logs/tfm-cuda-lane1.9554825/cuda_operations--cuda_routing_stays_total_for_non_finite_rows.log": "768d7aa1df7e419df7c17eb75069e5c1c2f5bd6e578f3f7f399fcfa5a9fbb019",
+  "logs/tfm-cuda-lane1.9554825/flan-t5-small--release-gate.log": "e15b6363ba4d195f013d1101694da510ab3431287ab152a40432105e6bf1934b",
+  "logs/tfm-cuda-lane1.9554825/lib--attention.dispatch.tests.cuda_large_scores_are_formed_in_f32.log": "7e6d9b7c1ab5aedbc14a2bfd8ed5e6368c76293d40f7fe53a836578f32bdeeac",
+  "logs/tfm-cuda-lane1.9554825/lib--delta_net.tests.cuda_unit_convolution_kernel_runs_without_history.log": "0f702fb5f797e0b20aecab06f92e28981138ab27708704954962b7b831303e35",
+  "logs/tfm-cuda-lane1.9554825/lib--feed_forward.tests.cuda_exact_gelu_has_an_exact_gradient.log": "77c52affa7fcfbbe5dc8fa52f6cedc61b8ea173619319f9ebb728fc6fce64273",
+  "logs/tfm-cuda-lane1.9554825/lib--generation.history.tests.cuda_histories_start_without_tokens.log": "321cdb297c5e9fd4ea7f643751545e0968f66305ad59338ff6ed2c291deab22a",
+  "logs/tfm-cuda-lane1.9554825/lib--layout.tests.cuda_reshaped_views_keep_their_elements.log": "f15141156d242f7669f456b4b5759035b4fd568e66edab0965bc0804870b5315",
+  "logs/tfm-cuda-lane1.9554825/lib--mamba2.tests.cuda_blocks_of_one_token_match_flex.log": "7006a1830be1eb89921a29e67533a4f448413ad24c69755392c98b9a46f5af71",
+  "logs/tfm-cuda-lane1.9554825/lib--models.deepseek_v2.model.decode.tests.cuda_finished_calls_without_experts_give_zeros.log": "c481cf0998031933112b69b6ab198ac20dce081f2798efc123872946f733a13c",
+  "logs/tfm-cuda-lane1.9554825/lib--models.nemotron_h.model.speculative.tests.cuda_empty_selection_is_not_read.log": "e237553836a8f00430153b6f300b8d9c35088c3ab14abe199b689ba79bc5081b",
+  "logs/tfm-cuda-lane1.9554825/lib--normalization.tests.cuda_half_precision_layer_norms_are_evaluated_in_f32.log": "231984b880c759f872c349857f2959873c2bcafc160294672375b4f226d290a6",
+  "logs/tfm-cuda-lane1.9554825/lib--operations.tests.cuda_zeros_may_have_no_elements.log": "9ba941c71fc3b2c9a83e1d6eb2153b23809a6575ebbd3779c0bff510cd22c353",
+  "logs/tfm-cuda-lane1.9554825/packed_cuda_kernels--burn_packed_products_on_cuda_are_right_where_linear_relies_on_them.log": "77c84ef576ba22375dfd8c57ba8f128e5b3a60166f37cf86757b5caf0a9d994d",
+  "logs/tfm-cuda-lane1.9554825/packed_cuda_kernels--packed_cuda_projections_match_the_dequantized_weight.log": "b87ce9669390588a4ff6eb873a540286f486e98c72c9f1c309291afc6f178993",
+  "logs/tfm-cuda-lane1.9554825/packed_cuda_kernels--packed_q4_q8_matmul_launches_quantized_cuda_kernels.log": "b7269ee691feed7d13579e186e344e9bba37a3fc63b79b485c7f117813e07699",
+  "logs/tfm-cuda-lane1.9554825/qwen2-7b-bf16--batched.log": "7b5b78ef20ecbd5837052566198a8a8bc5336d4fd9bf8601d1890e496a05564f",
+  "logs/tfm-cuda-lane1.9554825/qwen2-7b-bf16--calibrate.log": "75fbf06a2adef418e23583dee55f3d8ea52c85998e9cea3921f853b095788123",
+  "logs/tfm-cuda-lane1.9554825/qwen2-7b-bf16--greedy-min0.log": "9db7acd46ce843031786ccfcd9ca5dea779b7053c80aabd3b8833170c14a6d39",
+  "logs/tfm-cuda-lane1.9554825/qwen2-7b-bf16--greedy.log": "02dccff0568f858b16dbf62b6e273f03a8c353e5b2463a5e99562f85af74dc7e",
+  "logs/tfm-cuda-lane1.9554825/qwen2-7b-bf16--leave-one-out.log": "4a046130ea0e9e8f510d395b6009ab5a1c2b0a96fb0a249a42dec13016be0020",
+  "logs/tfm-cuda-lane1.9554825/qwen2-7b-bf16--prompt.log": "efe86a9d3199ecebf8c2c673137af8972621aa409be5b8f362c96843ef58b2cf",
+  "logs/tfm-cuda-lane1.9554825/qwen2-7b-f16--uncalibrated.log": "e9cf4d43ad4d587bfd816016599c1697692e91af34b6f56cdc9cc1985481e358",
+  "logs/tfm-cuda-lane1.9554825/qwen2-7b-f32--batched.log": "de8f110c25b31c5eebf5cb26ab0bca29652eef4823e743d9c670d1a373d27adc",
+  "logs/tfm-cuda-lane1.9554825/qwen2-7b-f32--greedy.log": "294d90af884ca9daf300701ac0114bb6d87f024927eb9007530021d4eb27b1f0",
+  "logs/tfm-cuda-lane1.9554825/qwen2-7b-f32--prompt.log": "f7b557593d079636ff08f6577da3ff335d0c1a272d88c7ee4af791ba6276b73a",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-bf16--batched.log": "6bd57bc7b068409bd932a57b294dc72a3c938874f8b59bde474ddc3837a0de5f",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-bf16--calibrate.log": "eea6e448cb95c6caf4d9458b8956e0216bb1a063b9c3d2bb61a1e424b9777e87",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-bf16--greedy.log": "371d98349e880d1cda90a7edfd84d11f1d0246f934583c3c65c3a6dcdf4416cf",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-bf16--leave-one-out.log": "20e8b5a3417622719529f2ede64788112c391fdbd0c52e21165cf61a7fade2d8",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-bf16--prompt.log": "445df9f4e854991daa2d7d14738dbfbbdb837527e5144adb141770383138e728",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-f16--batched.log": "cf3900806a18060fc0121f69e9700201ec6d9ae051d42de671224d08b9ecd424",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-f16--calibrate.log": "79e8cfa5dac5090e2ac849a6e53dc9aef89c674fcb7a48de256c7a629bfe9b2b",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-f16--greedy.log": "56bbff548fae6ffb21a4e663656873d29cef8decb026b8ea8ae7d9b58d1007ff",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-f16--leave-one-out.log": "827cfca77a01f0dec4f43c2992f45003134d32c38092986766773701051af25a",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-f16--prompt.log": "04015c8d3a1bd44635ff44c7dbd947a5ee2f4d9b958c5da379591ded91ed8361",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-f32--batched.log": "88ba3f725fd282e38327109c3c88dafbaebf7dc012f77fb74adc3ad51828ade1",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-f32--greedy.log": "e94b57865918904a046aac32b2456dfc83e0d7cf9335176fc00a94675fe0a383",
+  "logs/tfm-cuda-lane1.9554825/qwen3-4b-f32--prompt.log": "34b33562eb3d82a6cc0059ea065d231a5897227cac50090867475f200e853ce6",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-bf16--batched.log": "77cf4c71ea37fa83daa9f4828461f0759a9e160dc26cb6ce13dc798b7a5645ac",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-bf16--calibrate.log": "2cd88b64e013241ba93d13a1447bcb1d256b179d25b35af74122e70ed6c48363",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-bf16--greedy-min0.log": "b94933e382251b241348e3927852cfd83de060adb84359a26e47ca7d8a051d9f",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-bf16--greedy.log": "3da0eada37ed886aef91ef18dc68c3af65a099d348926d43b18b49b71315c036",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-bf16--leave-one-out.log": "8beb96f062267ce748d0e903034720f245c55606c8e63518947ad8d795ce9cde",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-bf16--prompt.log": "cfde8ef51b21bba22b5fc45b09595e01c7e3e50872ae33db8ae9dc3d31f119ec",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-f16--batched.log": "cef3ceb8f5d91395f7a59ab3c137ac674582343d9822ba00a10ed907652a1ff5",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-f16--calibrate.log": "a8dc44f82061b7c4245ea5f92917b9aeeb39d3c4125733c2a9c0c9689322674d",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-f16--greedy.log": "0077db5f271a785aeb5b99577e7054b09de2b9a1def55664d27342bb7d58dcfd",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-f16--leave-one-out.log": "4aefee8800bcb74c95e4a284343b625e85d77de5879953b0b36e6ba8a3904082",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-f16--prompt.log": "854ea0839a8a9fba9ef7ae556fb83fe2b6e587aae9f48549885caca969652c43",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-f32--batched.log": "0b8aae63bef8cd3b30b801ffe699cde22e3e83e2a8ea5b6b5c1a6a7fe1cf0836",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-f32--greedy.log": "93b811905ec23c910222abac2464dfbb84dc9d972e2c04247a450a3551acf7ba",
+  "logs/tfm-cuda-lane1.9554825/smollm-135m-f32--prompt.log": "aed3154402a8b0f6a52db71241f4e39e1d00662e567bc3f4da9032d97a852093",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-bf16--batched.log": "852c0f1713a64f6cf7a1986e76cdef2faf80b4cad67eac2654c67d3fce526d4e",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-bf16--calibrate.log": "d73f08b6774e425cb42e373d192cdba737908f8982bc95e4d155b6fa80a30817",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-bf16--greedy-min0.log": "4a1795d4346aaf33f3f2ad2647611ed7eaf57bd9ff3e3bc64d5427e6521bb1d2",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-bf16--greedy.log": "180c87c1cc4287fbeadf80b34140b002ddcfb6dd34e01bc46e58b58a07e8af99",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-bf16--leave-one-out.log": "f8453cb445ee61b0f3b426e0953a0dd5cd96c8a6d57e9fdb1b463a0c3f62f833",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-bf16--prompt.log": "9ee6095e5900903db54e667bcc9a24fb55239a75cf8f5fa3c8e007488487a8ca",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-f16--batched.log": "352fcf248a786ef7bb43ac03c347bbfb062c6a9d3b4b17fdc7fa2c870d586564",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-f16--calibrate.log": "92454535fcb587202ed10e59fefcd877f19bfac73fb91085d2c6449f55ee8502",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-f16--greedy.log": "c39a932a0c74f581336315eb3f768d14cad64e911a0a3d70e5546c4e644eb73f",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-f16--leave-one-out.log": "637deb10f674c15705d7d55793905a75ec97eacb0fa5b5863f308cdb9ea723da",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-f16--prompt.log": "c0e82f01b619732a479d470a9e49be191aef067537e1850db973688b2c6abbc2",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-f32--batched.log": "692f8bdca8a55b3d88d8757a16d84407ca4369bc96c4655f875a2e59de5deb5b",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-f32--greedy.log": "395e8352154d374188ca730589a46c0f229fc754c01728e92cea2dc296578786",
+  "logs/tfm-cuda-lane1.9554825/smollm3-3b-f32--prompt.log": "51c7cad6e5cf9182d3dff1b571c1c6184c5dbc38993f3c354391251e0ea28b99",
+  "logs/tfm-cuda-lane1.9554825/steps.tsv": "717eb4ee50683b8c4072609f66c3739af2933e6ebb10d62ed8e885254932e71f",
+  "logs/tfm-cuda-lane1.9554825/summary.txt": "b3bec8a14ccc72b088492de84a0eec5c01b097b109d1306a2c9804dc09b0cb99",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_deepseek--cuda_batched_cached_decode_matches_reference_logits.log": "ba2d280ea417ba3e4f924bb9806bc0044b859689bd2c7eefb3cdef9e68e33d8d",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_deepseek--cuda_cached_greedy_continuation_matches_transformers.log": "e0e97fad6be00dd816753e8554198a222c057f8fff0ff5faae1ac97ad75bb215",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_deepseek--cuda_logits_beside_attention_probabilities_match_transformers.log": "138afebccc01f66aff897d948f11d37b7fb5fe9a7da96926e5cd4524cbca9978",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_deepseek--cuda_stateless_logits_and_hidden_states_match_transformers.log": "0fa1ca4a9518c44dde8a787bcb24f7c8ac7e49c22362112e0481d0d1a3626207",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_fp8--cuda_fp8_checkpoints_match_flex_and_transformers.log": "47928dfcb4eada2e6672cef121dea771aa596dcd50dc772001caff7be873af95",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gemma--cuda_batched_cached_decode_matches_reference_logits.log": "07ffbae0b9b16c962e02a7de472cf41d36465ce26653d12ab307db62f509ad96",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gemma--cuda_cached_greedy_continuation_matches_transformers.log": "92db96b4ac5fee83b01afcf2d4ef06db899d0323f1487effa40bb755a547e6d1",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gemma--cuda_chunked_ragged_steps_match_the_reference.log": "8e53cd0bee56eed36773ad1d9a9b1514c077ff5b1e367acfb40045fa7a418add",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gemma--cuda_hooked_pass_without_actions_equals_the_plain_pass.log": "9730e187277360b711575ab0abdc5bf9557c9d945623fc2361f3ef0d649effe4",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gemma--cuda_mixed_rope_mapping_reproduces_the_reference.log": "2ccd4e33a54cc960846459f6ab1ece2dac328791cf809b616e8c12c830c85516",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gemma--cuda_multimodal_wrappers_load_without_a_final_soft_cap.log": "aecf6fd83b20044d5f6c49e868723fa3ec2f3d5a71b3323225eb690b8109c6e7",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gemma--cuda_saturated_attention_soft_cap_matches_transformers.log": "0a0c321079d0245e524ad38293400e92ca47e181fe7fc4143c4ca17d8cc0a230",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gemma--cuda_stateless_logits_and_hidden_states_match_transformers.log": "3d92c1e24a01ac1c37b2964ac4de7fda9679906e7ad4d1b2df637f07ece5c5e4",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gpt_oss--cuda_batched_cached_decode_matches_reference_logits.log": "8f441397e58755b07a78c317b5017d6c9884529197d92b91012ae5d5ceb0f05e",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gpt_oss--cuda_cached_greedy_continuation_matches_transformers.log": "4369672b82fe8706c511c2b284641ec53a061d7fe8649b8cedef5e1032ca1f9e",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gpt_oss--cuda_eager_sink_attention_matches_transformers.log": "00637695033f13be5df537f1874431cd34f3e3b52919ec2ddbc0ba08bd4442d0",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gpt_oss--cuda_router_logits_and_load_balancing_loss_are_reported.log": "c6081473d76e0fc2f1fabc184ffbac0d213519c914a1f4d7266671ff8a749fd0",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_gpt_oss--cuda_stateless_logits_and_hidden_states_match_transformers.log": "47428cf6270b2b1cdeea35a7bfb9e1b7fa57aac0cc15d2bd2d07f560b7cf14bc",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_llama--cuda_batched_cached_decode_matches_reference_logits.log": "3e8c66a567004dd9b3f79da41c052a68cbb3510772a2a206e05ad931d4f68825",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_llama--cuda_cached_greedy_continuation_matches_transformers.log": "1208369d259c94013e9e015bba3fb9226c42dfa0cc08f8a27ba127adb94b5c8e",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_llama--cuda_padded_prefill_equals_unpadded_prefill_of_the_same_tokens.log": "48756b656848efdeb85d5a3903b251a98df24f730cc966c616c85ca063218f4a",
+  "logs/tfm-cuda-lane1.9554825/tiny_goldens_llama--cuda_stateless_logits_and_hidden_states_match_transformers.log": "8d4e051ee0692539977b5f9a5a5f7165aaa46a4a67ade0c2078d8afa8dd025ca",
+  "logs/tfm-cuda-lane2.9554826/gemma-bf16--batched.log": "e3b31423b3e772ae173d1d5d8ee5cbe08ae4d057a0152925f1c87c6f5402fa7d",
+  "logs/tfm-cuda-lane2.9554826/gemma-bf16--calibrate.log": "ba6e91a592fb19ce258a1f06ad7f2d40667b549110515115a34621e8b46d1fb1",
+  "logs/tfm-cuda-lane2.9554826/gemma-bf16--greedy.log": "a904ac7629b8b01557a4bb5ca8d8bd96f304e26380c4a136faf6951d03ea60a5",
+  "logs/tfm-cuda-lane2.9554826/gemma-bf16--leave-one-out.log": "b48a0251114d2cba68ff5c5e538be71cc0a4ef09cb66735f0fa40f4d8f86067e",
+  "logs/tfm-cuda-lane2.9554826/gemma-bf16--long-cached-min0.log": "81fe01d21553ba832a2a308d2eda41ae5706ec362c2b2331ecb006fcb5374bf9",
+  "logs/tfm-cuda-lane2.9554826/gemma-bf16--long-logits.log": "f002ffafff16265155a301277ec06c01123de81f9464b03fdd76a3d2da6a9cf8",
+  "logs/tfm-cuda-lane2.9554826/gemma-bf16--prompt.log": "9343fc44f2569939ec3862a28a8c2d94fdeb5dbcc35c041bde28fe90e7c4d339",
+  "logs/tfm-cuda-lane2.9554826/gemma-f16--refusal.log": "ea053677f5c463805b269fb49d0a398ea1523e1cad938dcabb9326fcb843cd19",
+  "logs/tfm-cuda-lane2.9554826/gemma-f32--batched.log": "a4fba16d908ce578a0b2f47a1c84325bf6ea9a26fc733f4a30c5671411906b35",
+  "logs/tfm-cuda-lane2.9554826/gemma-f32--greedy.log": "afc4d4a574a48c37710b5830f3ffb0250a064db9d8d917d44ab7ee500d1a25b9",
+  "logs/tfm-cuda-lane2.9554826/gemma-f32--long-cached.log": "7cd6efd2bb2df141b7c2f7927c8ddea46941a14f4e6f31d95f1acb20d887f49c",
+  "logs/tfm-cuda-lane2.9554826/gemma-f32--long-logits.log": "14f02ba46c32b529f21101bc9560061e7e660b040e15f72aaf1d72d2f2afc6be",
+  "logs/tfm-cuda-lane2.9554826/gemma-f32--prompt.log": "e97a130158d3f6dc2059d5a3f9ec09c66c494b7ec51b660d57c1a633b6d0f450",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-1layer-bf16--batched.log": "00a18bf5e4acd9a3503e81e964684098bcc6e70f8f0d571bd89bd66b09d66615",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-1layer-bf16--greedy.log": "3f9bd330ab6cbab46b2db20c62962fbaed4754d366ce2afdb8d311988dcc2dc2",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-1layer-bf16--long.log": "9b286785cd56e2e3f944553c04cee8a5fbc97f432563f6e695fc2dc6019eafa9",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-1layer-bf16--prompt.log": "9853d5130da54546465d0b1a9c51deca9abe3d526bdcfcc78abd9bfc4bf3f324",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-1layer-f32--batched.log": "46c693507150e78244a987665054ed6255dd3df497263dd3cf56db5e07ea10ad",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-1layer-f32--greedy.log": "b29ab3df68a61a1b291293a4036c770c457c7dc09d086df6e66f8f88716b5951",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-1layer-f32--long.log": "213ef670396b31cd701ec38621e7fe3c9efde000662d301f192e12a765a22984",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-1layer-f32--prompt.log": "97fe2344a450930228066096460e10e557b5453a5e3956938f4159e8e4ecb638",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-bf16--batched.log": "76e59175687123cd44d5d971b433f405866893553e79eb873728a99811662760",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-bf16--greedy.log": "593b79c7461110e5d0eb9e7090ed871152b318263c71b5daa50983e12e87a1b3",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-bf16--long.log": "420b268f04cfe8620bca71d0fa013d5c3f5e6c000a5250700734cf22098b9637",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-bf16--prompt.log": "fbd9ec0285502dc0586e541bbf1476d838f719d1757f38dce5890c5c9abab23f",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-f16--batched.log": "0c1e51c8a2ac6951031eda2f82ef360d68252789e6b921a5461593ee95b358e5",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-f16--greedy.log": "4b656ab48d19368f173899ec531d5be0c82e97c4f8ca6b0637322b32899d96c8",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-f16--long.log": "1d58d204605e2055f210c5f7a1687c76a5f243bf200b8e85c4e5552fb07da530",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-f16--prompt.log": "5c536d26e79876234d738e4bc5f11ba360cdf0fd822a7ab864d9e0180f13d2bc",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-f32--batched.log": "7fbd976e1f9cbcdd137e6b5607041c35b0f7b77fba74447c11f5c3b3bd501e38",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-f32--greedy.log": "50820d0ab630c79b67c571d0fb141084c1738a468e25b5a6ed747030a575295f",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-f32--long.log": "bec635471f927454b923648c699b2dfa1bda28507ce8c87ad097c89471f9805f",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-4layer-f32--prompt.log": "0aecc9053a1dbacc47d831b64a450fad0a398e8228edffb0570b8086acfe815d",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-bf16--batched.log": "65e44d65e66cb2d3d4a36fb4210e47024ed121e2dbc27cd14ed5914934d2094e",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-bf16--greedy.log": "77ccb7748e6bbf99109a00a2f55275042d6df4e543530b40056e5c90349ed6e3",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-bf16--long.log": "b33b64c3b440d85e70572db3da6c6c837c6edc851f742223c14c6d0a52279fa9",
+  "logs/tfm-cuda-lane2.9554826/gpt-oss-bf16--prompt.log": "1e4e9fddfa3eb5b7e70338f79c772b4b8d15ea9afa2b1263cad22fa8c55e2438",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-bf16--batched.log": "ee88b1aea52561347a121a40280eefbad8f96674dcdec017ebfdded44fa11f82",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-bf16--calibrate.log": "09ae0db1a82928fecdbc71f5904fa62082c524697d889fa695f8793dbfec4831",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-bf16--greedy.log": "ab32214498835a1f980e154846dc4f206c05a1b9078478736e820ff84494c5dd",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-bf16--leave-one-out.log": "c2b9ba5aaa465480efca9c60db01d034e1cc55707db425c5e01d420321dcdb9b",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-bf16--prompt.log": "bebc68a1bc4b57ff31302910325df7ce0560be4c91a067080ca7393bcc8c5b0b",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-f16--batched.log": "e42095b166c06623b9dad8278b356ed05cd40a33c2d410d379e7c5518e3f3d6f",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-f16--calibrate.log": "0f694470ce9c403682b6828b75dc918b7d6d16af8076ba2e678b9e544ba19682",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-f16--greedy.log": "99283f6515afe2df0d2a6945f77cc1744768514e2f47312e26fdbe9a51d9497e",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-f16--leave-one-out.log": "9b083c762d6136690ed13d193f40751e5add03c26737f644993636bc27a71a23",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-f16--prompt.log": "22a0039ae3a3bca1698b0d291bcfad4eba2264e660195355c936abebfd0f2cef",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-f32--batched.log": "9ceea48fbae9c1729fb9bceafe91739b9401edf3b4d3e991a77ab638d4d3b2e7",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-f32--greedy.log": "ced1aa22b36c06105f8a30b116d13fabbc5ece1b7c64b903d875a6aa1e78a487",
+  "logs/tfm-cuda-lane2.9554826/llama-3.1-8b-f32--prompt.log": "3653a49838190e7bfaae7291ac999708db60bfa44ac15b1dd68221a37d3258a6",
+  "logs/tfm-cuda-lane2.9554826/qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache.log": "aa262407afcc023c79e155c4216bb2ab355bbf7bdd57ee133e4d6beb6a4b26cd",
+  "logs/tfm-cuda-lane2.9554826/qwen3.5-0.8b--cuda_padded_batch_matches_independent_prefill_decode_and_generation.log": "73853961dcc993c6441d1c4e32328c67ded5e93bc9f938a270874c2b9a118953",
+  "logs/tfm-cuda-lane2.9554826/qwen3.5-0.8b--cuda_public_chat_generation_matches_official_32_tokens.log": "9488b5c477012cb4cd7c11a2ed69aeef5849451bd7cb6f96d2e657bf6e5a806d",
+  "logs/tfm-cuda-lane2.9554826/steps.tsv": "4e8a1fb885237e592ee1857cadaf4abdce74d039150f95722e4657417b1c5b21",
+  "logs/tfm-cuda-lane2.9554826/summary.txt": "65747da681ce164feffdb62bddeffdf006590fdc5f37dc52aa68d3f2dc874050",
+  "logs/tfm-cuda-speed.9554829/llama-3.1-8b-bf16--speed.log": "0562067ec36d88f7b392ee1dfae1691d2edbb0928947013cfe7aa49f47aadc1b",
+  "logs/tfm-cuda-speed.9554829/qwen3.5-0.8b-f16--speed.log": "185fddc1407f24b1bb314bcef1c26b34e95f289198f1b00ac8615759a9be8054",
+  "logs/tfm-cuda-speed.9554829/smollm-135m-f16--speed.log": "82d5e810b21b111c7efedb9110806a243761bc58fb989350dbcf29f859fea26e",
+  "logs/tfm-cuda-speed.9554829/steps.tsv": "1116ea8aec0741d11f9fdc55093451b595cfee3cde56fe562ad32da96231b0c6",
+  "logs/tfm-cuda-speed.9554829/summary.txt": "fa4cdd17de25e289a107cfa287e6fe31ca6b497a52add37ba5417ffe9598e94b",
+  "narrative.json": "3e1046c94e08784dcd14d612d6cbf97ecc6ced10c980282cd6706ae7f99fe02e"
+ }
+}

@@ -1,0 +1,11 @@
+
+running 6 tests
+test cuda_half_arithmetic_rounds_once ... ignored, requires a CUDA GPU and the CUDA toolkit
+test cuda_half_attention_stays_within_its_rounding_steps ... ignored, requires a CUDA GPU and the CUDA toolkit
+test cuda_half_functions_round_once ... ignored, requires a CUDA GPU and the CUDA toolkit
+test cuda_half_matmul_accumulates_like_f32 ... ignored, requires a CUDA GPU and the CUDA toolkit
+test cuda_half_matmul_is_an_f32_sum_rounded_once ... ignored, requires a CUDA GPU and the CUDA toolkit
+test cuda_routing_stays_total_for_non_finite_rows ... ignored, requires a CUDA GPU and the CUDA toolkit
+
+test result: ok. 0 passed; 0 failed; 6 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

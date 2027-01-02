@@ -1,0 +1,7 @@
+
+running 2 tests
+test dump_cuda_logits_of_a_token_file ... ignored, requires a local checkpoint, a token file, and a CUDA GPU
+test token_files_must_hold_non_empty_rows ... ok
+
+test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

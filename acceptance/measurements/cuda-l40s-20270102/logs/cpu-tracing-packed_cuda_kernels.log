@@ -1,0 +1,8 @@
+
+running 3 tests
+test burn_packed_products_on_cuda_are_right_where_linear_relies_on_them ... ignored, requires a CUDA GPU and the CUDA toolkit
+test packed_cuda_projections_match_the_dequantized_weight ... ignored, requires a CUDA GPU and the CUDA toolkit
+test packed_q4_q8_matmul_launches_quantized_cuda_kernels ... ignored, requires a CUDA GPU, the CUDA toolkit, and a build with burn/tracing
+
+test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
