@@ -72,6 +72,7 @@
 //! cache can grow to the model's full context.
 
 use core::num::NonZeroUsize;
+use std::path::Path;
 
 use burn::tensor::{DType, backend::Backend};
 
@@ -80,8 +81,8 @@ use crate::{
     architecture::{DecodeState as ArchitectureDecodeState, HookedCausalLanguageModel},
     attention::AttentionConnectivity,
     cache::{
-        CacheConfig, KvCacheStorage, NativeKvCacheSpec, TensorCacheError, TensorDecodeState,
-        TensorStepWrites,
+        CacheConfig, KvCacheStorage, NativeKvCacheSpec, RowCopy, TensorCacheError,
+        TensorDecodeState, TensorStepWrites,
     },
     intervention::Hooks,
     models::{
@@ -95,7 +96,9 @@ use crate::{
             decoder_plan::{cache_slots, group_indices, truncation_leaves_bytes, widest_context},
             ensure_same_device,
             patterns::{reject_nested_attentions, with_attention_patterns},
-            prepare_stateful_rows, validate_logits_selection,
+            prepare_stateful_rows,
+            session::forward_session_operations,
+            validate_logits_selection,
         },
     },
 };
@@ -284,6 +287,44 @@ impl<B: Backend> ArchitectureDecodeState<B> for GptOssDecodeState<B> {
     fn device(&self) -> &B::Device {
         self.tensors.device()
     }
+
+    /// Returns an independent state that shares its cache tensors until either side writes.
+    fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            tensors: self.tensors.fork()?,
+            layout: self.layout.clone(),
+            clean_tail: self.clean_tail,
+        })
+    }
+
+    /// Replaces rows by rows, or prompt prefixes of rows, of another state of this model.
+    ///
+    /// The capacities may differ: every decoder layer is copied from the group
+    /// that holds it in `source` to the group that holds it here. Copies zero
+    /// the slots they leave, so a clean tail stays clean whatever the source's
+    /// tail holds.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        let layers = self.layout.fed_by(&source.layout)?;
+        self.tensors
+            .copy_rows_paired(&source.tensors, &layers, copies)
+            .map_err(Into::into)
+    }
+
+    /// Returns `true`: a step evaluates the formulas of the prompt path on the same caches.
+    fn decode_matches_prefill(&self) -> bool {
+        true
+    }
+
+    /// Restores a state saved from the same model identity and geometry.
+    ///
+    /// Loading starts from zeroed groups, so every tail is clean afterwards.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        self.tensors.load(path, identity)?;
+        self.clean_tail = true;
+        Ok(())
+    }
+
+    forward_session_operations!(tensors);
 }
 
 // The cached forward pass.

@@ -145,7 +145,7 @@ pub open(crate) spec fn gathered<T>(slots: Seq<T>, segments: Seq<RingReadSegment
 }
 
 /// Two positions less than one ring width apart never share a slot.
-proof fn lemma_near_positions_differ(first: int, second: int, width: int)
+pub(crate) proof fn lemma_near_positions_differ(first: int, second: int, width: int)
     requires
         0 <= first < second < first + width,
     ensures

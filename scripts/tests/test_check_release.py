@@ -836,6 +836,9 @@ class ReleaseGateTests(unittest.TestCase):
             self.assertEqual(manifest, expected / "package" / stem / "Cargo.toml")
             self.assertEqual(archive_tests.count("--target-dir"), 1)
             self.assertEqual(Path(archive_tests[archive_tests.index("--target-dir") + 1]), expected)
+            # test_package_copy.py shows with real Cargo what these options are for.
+            for command in (package, archive_tests):
+                self.assertEqual(command[-2:], GATES.packaged_copy_options(package_table["name"]))
             self.assertIn("--locked", archive_tests)
             self.assertIn("--offline", archive_tests)
             self.assertTrue(GATES.command_compiles(archive_tests))

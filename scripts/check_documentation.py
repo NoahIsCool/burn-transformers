@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 
-SOURCE_ROOTS = ("src", "examples", "fuzz", "scripts")
+SOURCE_ROOTS = ("src", "examples", "fuzz", "scripts", "server")
 
 
 def digest(path: Path) -> str:
@@ -48,7 +48,7 @@ def default_entries(root: Path, sources: list[str], *, standards: bool = False) 
     """Select explicit crate roots; later orphan inspection prevents silent omissions."""
     entries = {
         name for name in sources
-        if (name in {"src/lib.rs", "fuzz/src/lib.rs"}
+        if (name in {"src/lib.rs", "fuzz/src/lib.rs", "server/src/lib.rs", "server/src/main.rs"}
             or (name.startswith("examples/") and len(Path(name).parts) == 2)
             or name.startswith("fuzz/fuzz_targets/")
             or (standards and Path(name).parent.name == "tests")
@@ -70,6 +70,8 @@ def component(path: str) -> str:
         return "tooling"
     if path.startswith("fuzz/"):
         return "fuzz"
+    if path.startswith("server/"):
+        return "server"
     if path.startswith("examples/"):
         return "examples"
     if path.startswith("tests/"):

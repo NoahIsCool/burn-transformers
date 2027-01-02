@@ -404,6 +404,8 @@ the whole text as above. `SequencePlan::new(columns)` says how long the text may
 become, and `.after(columns)` or `.after_prompt(mask, batch)` what the cache
 already holds. Rust's documentation of `Hooks::run_passes` has a complete loop.
 Beam search and speculative decoding take no hooks.
+To steer the answers to many requests at once, [serve a steered
+model](SERVING.md#serve-a-steered-model).
 
 Every family that `AutoCausalLm` loads supports this, except Muse Glimmer.
 `AutoCausalConfig::supports_cached_hooks` reports it per family. Muse Glimmer returns
@@ -1290,8 +1292,10 @@ state also holds the keys and values of all heads of that layer, about nine time
 memory of its latents in DeepSeek-V2-Lite, and `DeepseekV2DecodeState::expanded_layers`
 lists such layers. A capture alone never does this, except one that keeps gradients. The
 state remembers the calls with such an edit, not the tokens that it reached: the layer
-returns to its latents when a reset, a truncation, a rollback, or a new order of the rows
-leaves no token of these calls.
+returns to its latents when a reset, a truncation, a rollback, a new order of the rows, or
+another text in a row leaves no token of these calls. A
+[copied row](SERVING.md#decode-states-that-can-be-copied-and-saved) takes its edits along.
+Only `DecodeState::save` refuses a state with such a layer, because a file holds latents.
 
 ## Build your own architecture
 
@@ -1437,6 +1441,12 @@ Family runtimes share one cache protocol, available to your own models through
 Ring groups (sliding windows), single-plane latent groups (MLA), recurrent
 groups, and speculative transactions use the same steps. The `cache` module
 documentation states the invariants in full.
+
+Between steps, a state can be forked, its rows can be copied and emptied, and
+it can be saved to a file: see
+[decode states that can be copied and saved](SERVING.md#decode-states-that-can-be-copied-and-saved).
+A model that uses this type as its `State` can also
+[serve many requests at once](SERVING.md#serve-a-model-of-your-own).
 
 ### Custom generation loops
 

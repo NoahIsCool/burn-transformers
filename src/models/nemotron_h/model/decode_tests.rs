@@ -1775,6 +1775,22 @@ fn decode_state_trait_accessors_report_allocation_geometry() {
     assert_eq!(state.staging_capacity(), 0);
 }
 
+/// Only models with Mamba-2 blocks leave different states by prefill and by decode.
+#[test]
+fn only_recurrent_schedules_tell_prefill_from_decode() {
+    let device = Default::default();
+    let hybrid = tiny_config(false);
+    let mut attention = hybrid.clone();
+    attention.layers_block_type[0] = NemotronHBlockType::FullAttention;
+    for (config, matches) in [(hybrid, false), (attention, true)] {
+        let model = NemotronHForCausalLm::<TestBackend>::init(config, &device).unwrap();
+        let state = model
+            .new_decode_state(CacheConfig::new(1, 8).unwrap(), 1, &device)
+            .unwrap();
+        assert_eq!(state.decode_matches_prefill(), matches);
+    }
+}
+
 /// A state allocated for another schedule is rejected before any model work or mutation.
 #[test]
 fn foreign_decode_state_is_rejected_before_work() {

@@ -79,4 +79,4 @@ NVIDIA RTX 3090, the logits of that checkpoint are
 ## Not available
 
 Vision and audio, AWQ and GPTQ files, FP8 formats other than DeepSeek's, computing with the
-packed weights of a GGUF file, multi-GPU execution, and a server.
+packed weights of a GGUF file, and multi-GPU execution.

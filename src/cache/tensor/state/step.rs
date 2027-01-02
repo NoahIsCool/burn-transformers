@@ -36,6 +36,14 @@
 //! write-ahead of *another* step. A step's own write-ahead re-stamps it, so
 //! of two steps on one bank only the one that wrote ahead last stays valid.
 //!
+//! # Rows
+//!
+//! A step covers the state's focused rows, all of them unless
+//! [`TensorDecodeState::focus_rows`] narrowed the state. Row `b` of every
+//! count vector, tensor, and diagnostic here is the `b`-th focused row; the
+//! cache groups map it to its allocated row. Changing the focus makes
+//! outstanding steps stale.
+//!
 //! # Write-ahead
 //!
 //! For full-storage groups, [`TensorDecodeState::write_kv_ahead`] writes a
@@ -57,8 +65,9 @@ use core::ops::Range;
 
 use burn::tensor::{Bool, Int, Tensor, TensorData, backend::Backend};
 
-use crate::cache::SequenceLengths;
 use crate::cache::identity::IdentityToken;
+use crate::cache::lengths::LengthLedger;
+use crate::cache::tensor::focus::RowFocus;
 use crate::cache::tensor::kv::{
     KvBatchAppend, KvBatchRead, KvBatchReadPlan, KvBatchSegment, KvCacheRead, WriteAheadViolation,
     left_padded_columns, token_segment_table, write_ahead_allowed,
@@ -70,6 +79,7 @@ use crate::cache::tensor::recurrent::{
     RecurrentStateRead,
 };
 use crate::cache::tensor::recurrent::{first_nonuniform_offset, last_snapshot};
+use crate::cache::{DecodeStateError, SequenceLengths};
 use crate::layout;
 
 use super::{
@@ -631,6 +641,85 @@ enum PreparedRecurrent<B: Backend> {
     ),
 }
 
+/// One bank's cursors as a step sees them: the focused rows, numbered from zero.
+#[derive(Clone, Copy)]
+struct FocusedLengths<'a> {
+    /// Cursors of every allocated row.
+    lengths: &'a SequenceLengths,
+    /// Rows the step covers.
+    focus: RowFocus,
+}
+
+impl<'a> FocusedLengths<'a> {
+    /// Returns the committed lengths of the focused rows.
+    fn lengths(self) -> &'a [usize] {
+        &self.lengths.lengths()[self.focus.range()]
+    }
+
+    /// Returns the working lengths of the focused rows.
+    fn working_lengths(self) -> &'a [usize] {
+        &self.lengths.working_lengths()[self.focus.range()]
+    }
+
+    /// Returns the proposal lengths of the focused rows.
+    fn proposal_lengths(self) -> Vec<usize> {
+        self.lengths.proposal_lengths()[self.focus.range()].to_vec()
+    }
+
+    /// Returns whether the bank is inside a speculative transaction.
+    const fn has_active_transaction(self) -> bool {
+        self.lengths.has_active_transaction()
+    }
+
+    /// Returns a focused row's committed length and proposal length.
+    fn cursors(self, row: usize) -> TensorCacheResult<(usize, usize)> {
+        let allocated = self
+            .focus
+            .allocated(row)
+            .ok_or(DecodeStateError::SequenceOutOfBounds {
+                sequence: row,
+                sequence_count: self.focus.len(),
+            })?;
+        Ok((
+            self.lengths.length(allocated)?,
+            self.lengths.proposal_length(allocated)?,
+        ))
+    }
+
+    /// Plans advancing the focused rows by `counts` tokens and no other row.
+    ///
+    /// Requires one count per focused row. Errors name focused rows.
+    fn plan_advance(self, counts: &[usize]) -> TensorCacheResult<LengthLedger> {
+        let first = self.focus.range().start;
+        self.lengths
+            .plan_advance(&self.focus.spread(counts))
+            .map_err(|error| {
+                match error {
+                    DecodeStateError::LengthOverflow {
+                        sequence,
+                        length,
+                        additional,
+                    } => DecodeStateError::LengthOverflow {
+                        sequence: sequence - first,
+                        length,
+                        additional,
+                    },
+                    DecodeStateError::CapacityExceeded {
+                        sequence,
+                        requested,
+                        capacity,
+                    } => DecodeStateError::CapacityExceeded {
+                        sequence: sequence - first,
+                        requested,
+                        capacity,
+                    },
+                    error => error,
+                }
+                .into()
+            })
+    }
+}
+
 impl<B: Backend> TensorDecodeState<B> {
     /// Starts recording one main-bank step that appends `token_counts[b]` tokens to row `b`.
     ///
@@ -671,15 +760,19 @@ impl<B: Backend> TensorDecodeState<B> {
         })
     }
 
-    /// Returns the bank and logical lengths a step targets.
+    /// Returns the bank and the focused logical lengths a step targets.
     fn step_target(
         &self,
         bank: StepBank,
-    ) -> TensorCacheResult<(&TensorCacheBank<B>, &SequenceLengths)> {
+    ) -> TensorCacheResult<(&TensorCacheBank<B>, FocusedLengths<'_>)> {
+        let focused = |lengths| FocusedLengths {
+            lengths,
+            focus: self.focus,
+        };
         match bank {
-            StepBank::Main => Ok((&self.main, &self.metadata)),
+            StepBank::Main => Ok((&self.main, focused(&self.metadata))),
             StepBank::Mtp => match (&self.mtp, &self.mtp_metadata) {
-                (Some(bank), Some(lengths)) => Ok((bank, lengths)),
+                (Some(bank), Some(lengths)) => Ok((bank, focused(lengths))),
                 _ => Err(TensorCacheError::MtpNotEnabled),
             },
         }
@@ -706,7 +799,7 @@ impl<B: Backend> TensorDecodeState<B> {
     ) -> TensorCacheResult<KvCacheRead<B>> {
         let (cache_bank, lengths) = self.step_target(bank)?;
         let cache = cache_bank.native_kv(group)?;
-        let (committed, proposed) = row_cursors(lengths, row)?;
+        let (committed, proposed) = lengths.cursors(row)?;
         if cache.has_active_staging() {
             check_staged(row, proposed, cache.staged_length(layer, row)?)?;
         }
@@ -731,7 +824,7 @@ impl<B: Backend> TensorDecodeState<B> {
     ) -> TensorCacheResult<RecurrentStateRead<B>> {
         let (cache_bank, lengths) = self.step_target(bank)?;
         let cache = cache_bank.recurrent(group)?;
-        let (_, proposed) = row_cursors(lengths, row)?;
+        let (_, proposed) = lengths.cursors(row)?;
         if cache.has_active_staging() {
             check_staged(row, proposed, cache.staged_length(layer, row)?)?;
         }
@@ -763,8 +856,11 @@ impl<B: Backend> TensorDecodeState<B> {
     /// Plans a batched read of one group through a step written ahead.
     ///
     /// The plan covers `[0, W_b + n_b)` for working length `W_b`, i.e. the
-    /// history plus this step's tokens, as one segment of full storage. Read
-    /// each layer with [`read_kv_through`](Self::read_kv_through) after
+    /// history plus this step's tokens, as one segment of full storage. A row
+    /// without new tokens (`n_b = 0`) has no query, so its history is not
+    /// read: its interval is empty, and a long idle row does not widen the
+    /// key axis `max_b (W_b + n_b)` of the others. Read each layer with
+    /// [`read_kv_through`](Self::read_kv_through) after
     /// [`write_kv_ahead`](Self::write_kv_ahead).
     ///
     /// # Errors
@@ -786,12 +882,17 @@ impl<B: Backend> TensorDecodeState<B> {
             lengths.has_active_transaction(),
         )?;
         let working = lengths.working_lengths();
-        let ends = checked_ends(working, &step.counts).map_err(|row| {
+        let mut ends = checked_ends(working, &step.counts).map_err(|row| {
             TensorCacheError::WritePositionOverflow {
                 start: working[row],
                 tokens: step.counts[row],
             }
         })?;
+        for (end, &count) in ends.iter_mut().zip(&step.counts) {
+            if count == 0 {
+                *end = 0;
+            }
+        }
         cache.plan_batch_read(&ends)
     }
 
@@ -1021,11 +1122,6 @@ impl<B: Backend> TensorDecodeState<B> {
         self.sync_history_locks();
         Ok(())
     }
-}
-
-/// Returns a row's committed length and proposal length.
-fn row_cursors(lengths: &SequenceLengths, row: usize) -> TensorCacheResult<(usize, usize)> {
-    Ok((lengths.length(row)?, lengths.proposal_length(row)?))
 }
 
 /// Requires a layer's staged count to equal the row's logical proposal length.

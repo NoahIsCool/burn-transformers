@@ -1469,6 +1469,68 @@ path decoded 1.7× to 3.6× faster for dense and hybrid families and 1.3× to
 I/O in [`cache/tensor/kv/batch.rs`](src/cache/tensor/kv/batch.rs), and each
 family's `model/decode.rs`.
 
+<a id="innovation-row-operations"></a>
+### Cached rows as sessions
+
+A row of a decode state holds all that the model keeps of one token sequence,
+so rows can be handled like values. `fork` shares every tensor until one side
+writes. `copy_rows` replaces rows by rows, or by their first $n$ tokens, of a
+state with another batch size, capacity, or window: full storage is copied
+slot by slot, and the entry of position $p$ in a ring moves from slot
+$p\bmod W$ to slot $p\bmod W'$. A prefix can be taken only while the source
+still represents it. That holds for every prefix in full storage, in a ring
+while none of the last $W'$ positions of the prefix has been overwritten, and
+for no proper prefix of a recurrent state, whose recurrence cannot be
+inverted. Slots without a token are zero after every operation, so a copied
+row has the bytes of a row that received the tokens itself. A state can be
+saved to a SafeTensors file, which holds the used slots only and is read as
+untrusted input.
+
+Property tests compare random sequences of these operations with a list of
+tokens per row, and in every family with separate runs of each row.
+
+**Implementation:** index arithmetic in
+[`cache/tensor/row_copy.rs`](src/cache/tensor/row_copy.rs), tensors in
+[`cache/tensor/state/rows.rs`](src/cache/tensor/state/rows.rs), and files in
+[`cache/state_file.rs`](src/cache/state_file.rs) and
+[`cache/tensor/state/file.rs`](src/cache/tensor/state/file.rs).
+
+<a id="innovation-continuous-batching"></a>
+### Continuous batching with shared prompts
+
+A fixed batch keeps computing until its longest answer is finished, and new
+requests wait for all of it. The serving engine keeps one state of fixed size
+and lets requests take and leave its rows between two steps. A step computes
+one token for every generating row and a bounded number of prompt tokens,
+taken from the waiting prompts in turn. Rows are grouped into model calls of
+least total cost $\sum_c (o + r_c\,\ell_c)$, where call $c$ covers $r_c$
+neighbouring rows of at most $\ell_c$ new tokens and $o$ is the fixed cost of
+a call. A request takes its row for what the row holds, so before each step the
+generating and reading rows change places with free ones until they are
+neighbours. This takes at most one exchange for each request that arrives or
+ends, and no kept state is lost.
+
+A prompt starts from the longest beginning that some row still represents. If
+another request is just computing a longer common beginning, the prompt waits
+for it and copies the result. Because recurrent states and wrapped rings
+represent only their latest contents, a prompt is cut where another one will
+branch off, or where an earlier one did, and a free row keeps the state there.
+Requests that arrive one after another thus share a system prompt from the
+third one on. No cut leaves a single token behind: Nemotron-H's reference
+computes one token with another time-step rule than a longer chunk, and only
+prompts cut this way give the state of an uncut one.
+
+Each request gets the tokens that it gets alone from `generate_causal`, up to
+rounding. Tests with random arrivals, lengths, slots, and chunk sizes compare
+the two in twelve model configurations, every registered causal family and the
+modular decoder among them.
+
+**Implementation:** integer decisions in
+[`serving/plan.rs`](src/serving/plan.rs) and
+[`serving/scheduler.rs`](src/serving/scheduler.rs), model calls in
+[`serving/engine.rs`](src/serving/engine.rs), and the HTTP server in
+[`server/`](server). [SERVING.md](SERVING.md) is the guide.
+
 <a id="innovation-ring-cache"></a>
 ### Sliding ring KV cache
 
@@ -1855,12 +1917,14 @@ tests cover both outcomes and the exact reorder/token/mask history.
   92.4763% shared/core. Both gates still fail and remain release requirements.
   Five independent bounded sanitizer fuzz targets then covered configuration,
   artifacts, masks/positions, cache transactions, and generation; each completed
-  10,000 inputs without a crash. The fuzz package now has twelve targets, adding
-  experiment interfaces, logits processing with token history, chat templates,
-  the RoPE translator, generated SafeTensors and MXFP4 headers with an
-  official-parser differential, attention connectivity with masked attention,
-  and modular specs with cache parity ([campaign record](fuzz/CAMPAIGNS.md)).
-  Finite campaigns are not exhaustive coverage.
+  10,000 inputs without a crash. The fuzz package now has eighteen targets,
+  adding experiment interfaces, logits processing with token history, chat
+  templates, the RoPE translator, generated SafeTensors and MXFP4 headers with
+  an official-parser differential, FP8 matrices, GGUF headers and imports,
+  sparse dictionary files, attention connectivity with masked attention, modular
+  specs with cache parity, saved decode states, and PEFT adapters
+  ([campaign record](fuzz/CAMPAIGNS.md)). Finite campaigns are not exhaustive
+  coverage.
 - **Performance evidence is separate from architecture correctness.** FLAN's
   first [repeated Metal/F32 series](acceptance/measurements/flan-t5-small-metal-benchmark-20260909-run.json)
   validates official vectors before three warmups and ten measured runs per

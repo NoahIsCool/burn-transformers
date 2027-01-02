@@ -146,9 +146,10 @@ recorded in [QWEN3_5_CHECKPOINT_MAPPING.md](QWEN3_5_CHECKPOINT_MAPPING.md).
   IDs, peak memory, and throughput.
 - T5 in F16 implements only the reference's residual clamp guard; run T5 in
   BF16 or F32.
-- Multimodal towers, external quantized formats, distributed execution, server
-  APIs, and a separate training framework are deliberately outside this
-  release; training uses native Burn.
+- Multimodal towers, external quantized formats, distributed execution, and a
+  separate training framework are deliberately outside this release; training
+  uses native Burn. The HTTP server is a package of its own
+  ([SERVING.md](SERVING.md)).
 
 ## Experimental interpretability families
 

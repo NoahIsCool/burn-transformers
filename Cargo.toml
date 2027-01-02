@@ -180,6 +180,10 @@ name = "compare_mixers"
 required-features = ["std", "flex", "autodiff"]
 
 [[example]]
+name = "continuous_batching"
+required-features = ["std", "flex", "tokenizers"]
+
+[[example]]
 name = "custom_composition"
 required-features = ["std", "flex"]
 

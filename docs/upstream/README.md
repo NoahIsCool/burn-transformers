@@ -47,7 +47,9 @@ Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-bin
 [17](17-cubecl-cpu-x86-sigfpe.md) (the defect of 15),
 [18](18-cubecl-bf16-tensor-cores-before-ampere.md) (source reading: cubecl-cpp 0.11.0),
 [20](20-cubecl-cuda-empty-tensors.md) (source reading: cubecl#1349 and cubecl#1660),
-[24](24-cubecl-scatter-nd-batch-axes.md) (source reading: burn#5196).
+[22](22-cubecl-lost-allocations.md) (source reading),
+[24](24-cubecl-scatter-nd-batch-axes.md) (source reading: burn#5196),
+[25](25-cubecl-cpu-read-aliasing.md) (source reading).
 
 Do not file (still in 0.22.1, fixed on `main` and in 0.23.0-pre.4; source reading):
 [21](21-cubecl-gelu-tanh-derivative.md) (burn#6114).
@@ -77,7 +79,9 @@ Do not file (still in 0.22.1, fixed on `main` and in 0.23.0-pre.4; source readin
 | 19 | [Adding a dimension to a strided view reads wrong elements](19-cubecl-reshape-unit-axis.md) | burn-std (all CubeCL backends) | **Correctness**, **Crash** | 0.21.0, Metal: 5 of 8 reshapes wrong → 0; RTX 3090: 6 of 8 wrong → 0; every reshape of small views on the host: 978 wrong and 2,145 panics of 265,756 → 0. 0.22.0: the 2,145 panics → 0 | Wrong values **fixed in 0.22.0** (burn#5071; source comparison); panic for views without elements **open** | the detour of `layout::reshape` in `src/layout.rs` for tensors that end in an extent of one |
 | 20 | [CUDA fails on tensors without elements](20-cubecl-cuda-empty-tensors.md) | cubecl-cuda (cubecl-hip has the same check) | **Launch failure**, **Crash** | 0.21.0, RTX 3090: 8 of 13 cases fail, and one more aborts a debug build; no patch (fixed upstream) | **Fixed in 0.22.0** (cubecl#1349 and cubecl#1660, cubecl 0.11.0; source reading) | `operations::zeros`; the empty selection in `models/nemotron_h/model/speculative.rs`; the allocations in `tests/burn_contracts.rs` |
 | 21 | [The exact GELU has the gradient of the tanh approximation](21-cubecl-gelu-tanh-derivative.md) | burn-backend (all CubeCL backends) | **Correctness** | 0.21.0, Metal: gradients off by up to 8.7e-4; no patch (fixed upstream) | In 0.22.1 still present, **fixed in 0.23.0-pre.4** (burn#6114; source reading) | `exact_gelu` in `src/feed_forward.rs` |
+| 22 | [A buffer that does not fit in memory is no error](22-cubecl-lost-allocations.md) | cubecl (all runtimes) | **Correctness** | 0.21.0, CUDA: 28 of 28 answers of an overcommitted server wrong, without an error → the server refuses to start; no patch (fixed upstream) | **Fixed in 0.22.0** (cubecl 0.11.0; source reading) | `serving::DeviceWatch` and its uses in the engine and the server |
 | 24 | [`scatter_nd` reads the wrong updates with several batch axes](24-cubecl-scatter-nd-batch-axes.md) | burn-cubecl | **Correctness** | 0.21.0, Metal: 11 of 12 entries wrong; no patch (fixed upstream) | **Fixed in 0.22.0** (burn#5196; source reading) | None: `generation.rs::scatter_mask` now uses `scatter` |
+| 25 | [Sorting a clone sorts the original on CubeCL CPU](25-cubecl-cpu-read-aliasing.md) | cubecl-cpu | **Correctness** | 0.21.0, CubeCL CPU: top-k and top-p keep wrong tokens; no patch (fixed upstream) | **Fixed in 0.22.0** (cubecl-cpu 0.11.0; source reading) | None (test backend only); let `tests/serving_backends.rs` sample with top-k there |
 | 26 | [Layer normalization in F16 loses a token with an outlier](26-layer-norm-half-precision.md) | burn-backend (all CubeCL backends, and autodiff on every backend) | **Correctness** | 0.21.0, Metal and Flex with autodiff: a token with a channel 300 from its mean becomes zero; no patch | The module `nn::LayerNorm` is **fixed in 0.22.0** (burn#5211); the operation is **open** (measured on `main` at `696b17b5`) | The cast in `normalization::LayerNorm::forward` |
 | 29 | [Composed attention overflows in F16](29-attention-half-precision.md) | burn-backend (CubeCL backends without `autotune`, and autodiff on every backend) | **Correctness** | 0.21.0, Metal and Flex with autodiff: products `q . k` of 180,000 and 90,000 give NaN; no patch | **Open** (measured on `main` at `696b17b5`: wrong without `autotune`, right with it) | `Operands::widened` in `src/attention/dispatch.rs`, and its use in `src/mla.rs` |
 

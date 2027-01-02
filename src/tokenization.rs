@@ -154,9 +154,9 @@ mod layout; // Truncation-budget and padding arithmetic (Verus-verified).
 mod pycompat; // Python `str`/`dict` semantics, printing, and filters for templates.
 mod vocabulary; // Special-token ID and embedding-row checks (Verus-verified).
 
-use catalog::load_chat_templates;
 #[cfg(feature = "chat-templates")]
 use catalog::select_template;
+use catalog::{load_chat_templates, set_template};
 use layout::{
     LimitViolation, PaddedBatch, content_token_budget, encoding_limit_violation, first_ragged_row,
     flatten_mask_rows, flatten_token_rows, longest_row, pad_batch, unpadded_masks,
@@ -803,6 +803,23 @@ impl LocalTokenizer {
     /// Returns normalized tokenizer metadata and special-token IDs.
     pub fn metadata(&self) -> &TokenizerMetadata {
         &self.metadata
+    }
+
+    /// Adds a named chat template, or replaces the one of that name.
+    ///
+    /// For checkpoints without a chat template (base models, most conversions)
+    /// and for experiments with another prompt format. A template named
+    /// `default` is the one that [`render_chat`](Self::render_chat) uses
+    /// unless told otherwise. The source is Jinja, like the files that
+    /// [`from_directory`](Self::from_directory) reads, and is treated as
+    /// untrusted in the same way. Returns the source that was replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Tokenizer`], and changes nothing, when the name or the
+    /// source is blank. Syntax errors are reported by the first render.
+    pub fn set_chat_template(&mut self, name: &str, source: &str) -> Result<Option<String>> {
+        set_template(&mut self.metadata.chat_templates, name, source)
     }
 
     /// Verifies that every locally declared token can index a model embedding row.

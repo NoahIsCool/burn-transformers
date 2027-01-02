@@ -5,7 +5,7 @@
 //! outside these schemas. Shared serialized concepts such as RoPE live in
 //! [`config`], while each architecture validates its own stronger invariants.
 
-mod auto;
+pub(crate) mod auto;
 mod block_layouts; // Structure of each family's blocks, for published dictionaries.
 pub mod config;
 pub mod custom;

@@ -323,3 +323,87 @@ fn stages_are_separate_scopes_with_ordered_ranges() {
         .unwrap();
     assert_eq!(hooks.get(&captured).unwrap().dims(), [1, 3, 4]);
 }
+
+/// A decode state with the required methods only, as a consumer may write one.
+#[derive(Debug, Clone)]
+struct PlainState {
+    /// Committed tokens per row.
+    lengths: Vec<usize>,
+    /// Device that the state would keep tensors on.
+    device: burn::backend::flex::FlexDevice,
+}
+
+impl DecodeState<B> for PlainState {
+    /// Returns the number of rows.
+    fn batch_size(&self) -> usize {
+        self.lengths.len()
+    }
+
+    /// Returns a fixed limit.
+    fn capacity(&self) -> usize {
+        8
+    }
+
+    /// Returns the tokens per row.
+    fn lengths(&self) -> &[usize] {
+        &self.lengths
+    }
+
+    /// Empties every row.
+    fn reset(&mut self) -> Result<()> {
+        self.lengths.fill(0);
+        Ok(())
+    }
+
+    /// Gathers rows.
+    fn reorder(&mut self, indices: &[usize]) -> Result<()> {
+        self.lengths = indices.iter().map(|&row| self.lengths[row]).collect();
+        Ok(())
+    }
+
+    /// Takes over the shorter lengths.
+    fn truncate(&mut self, lengths: &[usize]) -> Result<()> {
+        self.lengths.copy_from_slice(lengths);
+        Ok(())
+    }
+
+    /// Returns the device.
+    fn device(&self) -> &burn::backend::flex::FlexDevice {
+        &self.device
+    }
+}
+
+/// A state without session operations says so, and changes nothing.
+#[test]
+fn session_operations_are_optional_and_never_silent() {
+    let mut state = PlainState {
+        lengths: vec![3, 5],
+        device: Default::default(),
+    };
+    let source = state.clone();
+    let copy = RowCopy::prefix(0, 1, 3);
+    let path = Path::new("never-written.safetensors");
+    for (operation, result) in [
+        ("be forked", state.fork().map(|_| ())),
+        ("copy rows", state.copy_rows(&source, &[copy])),
+        ("copy rows", state.copy_rows_within(&[copy])),
+        ("clear single rows", state.clear_rows(&[0])),
+        ("prefixes", state.reusable_prefix(0, 1).map(|_| ())),
+        ("focus", state.focus_rows(0..1)),
+        ("be saved", state.save(path, "model")),
+        ("be loaded", state.load(path, "model")),
+    ] {
+        let error = result.unwrap_err();
+        assert!(matches!(error, crate::Error::Cache(_)), "{operation}");
+        let message = error.to_string();
+        assert!(message.contains("this decode state cannot"), "{message}");
+        assert!(message.contains(operation), "{message}");
+    }
+    assert!(!path.exists());
+    assert_eq!(state.lengths(), [3, 5]);
+    // What such a state says about itself is right, and it promises nothing.
+    assert_eq!(state.allocated_rows(), 2);
+    assert_eq!(state.focused_rows(), 0..2);
+    assert!(!state.keeps_every_prefix());
+    assert!(!state.decode_matches_prefill());
+}

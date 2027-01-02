@@ -13,9 +13,9 @@
 //! so a test whose assertions need particular weights (a logit gap, a margin)
 //! receives the same weights on every run and every host.
 //!
-//! The example tests of `activation_patching` and the tests of dictionaries in
-//! models include this file through a `#[path]` attribute; its unit tests run
-//! with them.
+//! The example tests of `activation_patching`, the tests of dictionaries in
+//! models, and the tests that serve on other backends include this file through
+//! a `#[path]` attribute; its unit tests run with them.
 
 use std::{any::Any, collections::HashMap};
 

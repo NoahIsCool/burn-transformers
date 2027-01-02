@@ -12,6 +12,12 @@
 //!
 //! The latents are written in any case, so a layer can return to them.
 //!
+//! This happens row by row. A pass reads nothing of a row to which it appends no token,
+//! so it leaves the row's tokens unexpanded; the first later pass that appends one expands
+//! them. The same holds for a row that another state gives to an expanded layer without
+//! keys and values of its own. The `rows` module moves edited keys together with their
+//! rows; clearing or replacing a row removes them.
+//!
 //! # How long a layer stays expanded
 //!
 //! Every row remembers a slot before which no key or value is edited, or that none is at
@@ -28,8 +34,13 @@
 //! DeepSeek-V2-Lite 5,120 numbers per token instead of the 576 of a latent. Slots are
 //! positions as in the latent cache, and the lengths of the decode state count for both, so
 //! this module keeps none. A pass writes only slots beyond the lengths, which no read
-//! reaches. What else it changes (the layers it expanded and the rows it edited) waits in an
+//! reaches, and slots of rows that are not expanded yet, which no read reaches either. What
+//! else it changes (the layers it expanded and what they hold of each row) waits in an
 //! [`ExpandedStep`](expanded::ExpandedStep) until the pass is published.
+
+mod rows;
+
+use core::ops::Range;
 
 use burn::tensor::{DType, Int, Tensor, TensorData, backend::Backend};
 
@@ -38,7 +49,7 @@ use crate::{
     Result,
     cache::{
         CacheConfig, KvBatchAppend, KvBatchSegment, KvCacheStorage, NativeKvCache,
-        NativeKvCacheSpec,
+        NativeKvCacheSpec, RowFocus,
     },
     layout,
     mla::ExpandedKeys,
@@ -75,6 +86,53 @@ impl HeadShape {
     }
 }
 
+/// What an expanded layer holds of one row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RowKeys {
+    /// Nothing that can be read. The latents describe every token of the row, and the next
+    /// pass that appends one expands them.
+    Latents,
+    /// The keys and values of all its tokens.
+    Held {
+        /// Lower bound of the edited slots, `None` without any.
+        first_edited: Option<usize>,
+    },
+}
+
+impl RowKeys {
+    /// Returns a lower bound of the edited slots, `None` without any.
+    const fn first_edited(self) -> Option<usize> {
+        match self {
+            Self::Latents => None,
+            Self::Held { first_edited } => first_edited,
+        }
+    }
+
+    /// Describes the first `length` tokens of the row.
+    fn within(self, length: usize) -> Self {
+        match self {
+            Self::Latents => Self::Latents,
+            Self::Held { first_edited } => Self::Held {
+                first_edited: first_edited_within(first_edited, length),
+            },
+        }
+    }
+
+    /// Describes the row after a pass that stored `count` tokens from slot `start` on.
+    ///
+    /// The pass has expanded the earlier ones if they were not. `is_edited` says whether an
+    /// action may have changed a key or value of the new ones.
+    fn after(self, start: usize, count: usize, is_edited: bool) -> Self {
+        let first = self.first_edited();
+        Self::Held {
+            first_edited: match is_edited {
+                true => first_edited_after(first, start, count),
+                false => first,
+            },
+        }
+    }
+}
+
 /// Keys and values of one layer.
 #[derive(Debug)]
 struct ExpandedLayer<B: Backend> {
@@ -84,11 +142,44 @@ struct ExpandedLayer<B: Backend> {
     cache: NativeKvCache<B>,
     /// Size of the plane.
     bytes: LatentBytes,
-    /// Lower bound of the edited slots of every row, `None` for a row without any.
-    first_edited: Vec<Option<usize>>,
+    /// What the plane holds of every row.
+    rows: Vec<RowKeys>,
 }
 
 impl<B: Backend> ExpandedLayer<B> {
+    /// Stores the tokens of a pass and returns the keys and values of all its tokens.
+    ///
+    /// `rows` are the rows of the pass; [`ExpandedKeyStore::append`] describes the rest.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of `past` and of the cache.
+    fn append(
+        &mut self,
+        placement: &KvBatchAppend,
+        rows: Range<usize>,
+        fresh: ExpandedKeys<B>,
+        past: impl FnOnce(usize) -> Result<ExpandedKeys<B>>,
+        latents: &KvBatchSegment<B>,
+    ) -> Result<ExpandedKeys<B>> {
+        let earlier = self.rows[rows.clone()]
+            .iter()
+            .zip(placement.starts().iter().zip(placement.counts()))
+            .map(|(row, (&start, &count))| match row {
+                // The read of a pass leaves out rows without a new token.
+                RowKeys::Latents if count > 0 => start,
+                _ => 0,
+            })
+            .collect::<Vec<_>>();
+        let longest = earlier.iter().copied().max().unwrap_or(0);
+        if longest > 0 {
+            let all = KvBatchAppend::right_padded(&vec![0; earlier.len()], &earlier, longest)?;
+            self.write(&all, past(longest)?)?;
+        }
+        self.write(placement, fresh)?;
+        self.read(rows, latents)
+    }
+
     /// Writes keys and values `[batch, head, block, ·]` into the slots of `placement`.
     ///
     /// # Errors
@@ -101,7 +192,7 @@ impl<B: Backend> ExpandedLayer<B> {
         Ok(())
     }
 
-    /// Reads the keys and values of the slots that `latents` covers.
+    /// Reads the keys and values of `rows` in the slots that `latents` covers.
     ///
     /// Slots without a token may hold stale bytes. They are zeroed, as those of `latents`
     /// are before they are used.
@@ -109,14 +200,16 @@ impl<B: Backend> ExpandedLayer<B> {
     /// # Errors
     ///
     /// Returns the errors of [`NativeKvCache::keys`].
-    fn read(&self, latents: &KvBatchSegment<B>) -> Result<ExpandedKeys<B>> {
+    fn read(&self, rows: Range<usize>, latents: &KvBatchSegment<B>) -> Result<ExpandedKeys<B>> {
         let [batch, _, slots, _] = latents.keys().dims();
         let HeadShape { heads, key, value } = self.shape;
-        let plane = self.cache.keys(0)?.clone().narrow(2, 0, slots);
+        let width = self.shape.width();
+        let plane = self.cache.keys(0)?.clone();
+        let plane = plane.slice([rows, 0..1, 0..slots, 0..width]);
         let positions = latents.key_positions().clone();
         let valid = latents.key_valid().cloned();
         let plane = KvBatchSegment::from_parts(plane.clone(), plane, positions, valid);
-        let plane = layout::reshape(plane.masked_values(), [batch, slots, self.shape.width()]);
+        let plane = layout::reshape(plane.masked_values(), [batch, slots, width]);
         let plane = layout::split_heads(plane, heads);
         Ok(ExpandedKeys {
             keys: plane.clone().narrow(3, 0, key),
@@ -132,6 +225,8 @@ pub(super) struct ExpandedStep<B: Backend> {
     placement: KvBatchAppend,
     /// Layers that the pass expanded.
     opened: Vec<(usize, ExpandedLayer<B>)>,
+    /// Expanded layers that stored the tokens of the pass.
+    stored: Vec<usize>,
     /// Layers in which an action may have changed a key or value of the pass.
     edited: Vec<usize>,
 }
@@ -148,6 +243,7 @@ impl<B: Backend> ExpandedStep<B> {
         Ok(Self {
             placement: KvBatchAppend::right_padded(starts, counts, block)?,
             opened: Vec::new(),
+            stored: Vec::new(),
             edited: Vec::new(),
         })
     }
@@ -167,8 +263,8 @@ pub(super) struct ExpandedKeyStore<B: Backend> {
     shape: HeadShape,
     /// Capacity of the decode state.
     config: CacheConfig,
-    /// Rows of the decode state.
-    batch: usize,
+    /// Rows of the decode state, and those that its passes see.
+    focus: RowFocus,
     /// Dtype of the latents, keys, and values.
     dtype: DType,
     /// Name of the model's generation in errors.
@@ -187,7 +283,7 @@ impl<B: Backend> ExpandedKeyStore<B> {
             layers: (0..model.num_hidden_layers).map(|_| None).collect(),
             shape: HeadShape::of(model),
             config,
-            batch,
+            focus: RowFocus::all(batch),
             dtype,
             family: model.family(),
         }
@@ -215,10 +311,10 @@ impl<B: Backend> ExpandedKeyStore<B> {
 
     /// Stores the keys and values of a pass and returns those of all tokens of `layer`.
     ///
-    /// `fresh` are those of the packed block, `[batch, head, block, ·]`. A layer that is not
-    /// expanded yet takes `past(n)` first, the keys and values of its first `n` slots.
-    /// `latents` is the read of the pass from the latent cache. The result covers the same
-    /// slots and is zero in those without a token.
+    /// `fresh` are those of the packed block, `[batch, head, block, ·]`. Rows of the pass
+    /// that are not expanded yet take `past(n)` first, the keys and values of the first `n`
+    /// slots. `latents` is the read of the pass from the latent cache. The result covers the
+    /// same rows and slots and is zero in those without a token.
     ///
     /// # Errors
     ///
@@ -232,24 +328,20 @@ impl<B: Backend> ExpandedKeyStore<B> {
         past: impl FnOnce(usize) -> Result<ExpandedKeys<B>>,
         latents: &KvBatchSegment<B>,
     ) -> Result<ExpandedKeys<B>> {
-        if let Some(Some(held)) = self.layers.get_mut(layer) {
-            held.write(&step.placement, fresh)?;
-            return held.read(latents);
-        }
-        let mut opened = self.open(&latents.keys().device())?;
-        let lengths = step.placement.starts();
-        let earlier = lengths.iter().copied().max().unwrap_or(0);
-        if earlier > 0 {
-            let placement = KvBatchAppend::right_padded(&vec![0; self.batch], lengths, earlier)?;
-            opened.write(&placement, past(earlier)?)?;
-        }
-        opened.write(&step.placement, fresh)?;
-        let expanded = opened.read(latents)?;
-        step.opened.push((layer, opened));
+        let rows = self.focus.range();
+        let expanded = if let Some(Some(held)) = self.layers.get_mut(layer) {
+            held.append(&step.placement, rows, fresh, past, latents)?
+        } else {
+            let mut opened = self.open(&latents.keys().device())?;
+            let expanded = opened.append(&step.placement, rows, fresh, past, latents)?;
+            step.opened.push((layer, opened));
+            expanded
+        };
+        step.stored.push(layer);
         Ok(expanded)
     }
 
-    /// Allocates the plane of one layer.
+    /// Allocates the plane of one layer, in which no row is expanded yet.
     ///
     /// # Errors
     ///
@@ -257,8 +349,9 @@ impl<B: Backend> ExpandedKeyStore<B> {
     /// of the allocation.
     fn open(&self, device: &B::Device) -> Result<ExpandedLayer<B>> {
         let width = self.shape.width();
+        let batch = self.focus.total();
         let bytes = latent_bytes(
-            self.batch,
+            batch,
             self.config.capacity(),
             width,
             1,
@@ -266,11 +359,13 @@ impl<B: Backend> ExpandedKeyStore<B> {
             self.family,
         )?;
         let spec = NativeKvCacheSpec::latent(1, width, KvCacheStorage::Full, self.dtype)?;
+        let mut cache = NativeKvCache::new(self.config, batch, spec, device)?;
+        cache.set_focus(self.focus);
         Ok(ExpandedLayer {
             shape: self.shape,
-            cache: NativeKvCache::new(self.config, self.batch, spec, device)?,
+            cache,
             bytes,
-            first_edited: vec![None; self.batch],
+            rows: vec![RowKeys::Latents; batch],
         })
     }
 
@@ -280,12 +375,16 @@ impl<B: Backend> ExpandedKeyStore<B> {
             self.layers[layer] = Some(opened);
         }
         let (starts, counts) = (step.placement.starts(), step.placement.counts());
-        for layer in step.edited {
+        for layer in step.stored {
+            let is_edited = step.edited.contains(&layer);
             let Some(layer) = &mut self.layers[layer] else {
                 continue;
             };
-            for ((first, &start), &count) in layer.first_edited.iter_mut().zip(starts).zip(counts) {
-                *first = first_edited_after(*first, start, count);
+            let rows = layer.rows[self.focus.range()].iter_mut();
+            for (row, (&start, &count)) in rows.zip(starts.iter().zip(counts)) {
+                if count > 0 {
+                    *row = row.after(start, count, is_edited);
+                }
             }
         }
     }
@@ -295,12 +394,22 @@ impl<B: Backend> ExpandedKeyStore<B> {
     /// Row `b` holds `lengths[b]` tokens. Later ones no longer exist, and new ones take
     /// their slots.
     pub(super) fn retain(&mut self, lengths: &[usize]) {
-        for slot in &mut self.layers {
-            let Some(layer) = slot else { continue };
-            for (first, &length) in layer.first_edited.iter_mut().zip(lengths) {
-                *first = first_edited_within(*first, length);
+        for layer in self.layers.iter_mut().flatten() {
+            for (row, &length) in layer.rows.iter_mut().zip(lengths) {
+                *row = row.within(length);
             }
-            if layer.first_edited.iter().all(Option::is_none) {
+        }
+        self.release();
+    }
+
+    /// Releases the layers without an edited key or value.
+    fn release(&mut self) {
+        for slot in &mut self.layers {
+            let is_edited = |layer: &ExpandedLayer<B>| {
+                let mut rows = layer.rows.iter();
+                rows.any(|row| row.first_edited().is_some())
+            };
+            if !slot.as_ref().is_some_and(is_edited) {
                 *slot = None;
             }
         }
@@ -316,7 +425,7 @@ impl<B: Backend> ExpandedKeyStore<B> {
             Tensor::<B, 1, Int>::from_data(TensorData::new(selection, [rows.len()]), device);
         for layer in self.layers.iter_mut().flatten() {
             layer.cache.reorder_rows(&selection);
-            layer.first_edited = rows.iter().map(|&row| layer.first_edited[row]).collect();
+            layer.rows = rows.iter().map(|&row| layer.rows[row]).collect();
         }
     }
 }

@@ -368,8 +368,8 @@ milestones above or the advertised checkpoint support:
   `architecture::spec` "Not expressible" table).
 - **Batched cached execution.** Every family decodes ragged batches in one
   pass per step through atomic cache step writes.
-- **Verification.** 26 Verus harnesses (3,426 verified, 0 errors), checked in
-  CI on every source change, and seventeen fuzz targets.
+- **Verification.** 27 Verus harnesses (3,529 verified, 0 errors), checked in
+  CI on every source change, and eighteen fuzz targets.
 
 Open work carried forward: hooks in the cached passes of the families whose
 registry entry says `cached_hooks: pending`, T5 staged views on the
@@ -381,8 +381,9 @@ gates for the new families, and the release gates in
 ## Scope boundaries
 
 Do not require a universal graph DSL, exhaustive access to every temporary
-tensor, a new trainer framework, a serving platform, or larger checkpoint
-qualification to complete v0.2. Prefer a small stable set of typed computation
+tensor, a new trainer framework, more serving features than
+[SERVING.md](SERVING.md) describes, or larger checkpoint qualification to
+complete v0.2. Prefer a small stable set of typed computation
 points and ordinary Rust composition, expanding it when a concrete experiment
 needs more access. Quantization remains a supported research direction where
 implemented, with explicit execution and gradient capabilities; trainable

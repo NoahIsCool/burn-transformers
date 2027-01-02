@@ -118,6 +118,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "decode_state_files"
+path = "fuzz_targets/decode_state_files.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "attention_connectivity"
 path = "fuzz_targets/attention_connectivity.rs"
 test = false

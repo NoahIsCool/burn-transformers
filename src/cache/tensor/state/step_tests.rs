@@ -408,7 +408,8 @@ fn write_ahead_reads_through_the_step_and_publishes() {
             .expect("write ahead");
         let read = ahead.read_kv_through(&step, 0, layer, &plan).expect("read");
         assert_eq!(read.segments().len(), 1);
-        assert_eq!(read.retained_positions(), &[0..3, 0..1, 0..5]);
+        // Row 1 receives nothing, so none of its keys are read.
+        assert_eq!(read.retained_positions(), &[0..3, 0..0, 0..5]);
     }
     assert!(matches!(
         ahead.write_kv_ahead(
@@ -441,6 +442,24 @@ fn write_ahead_reads_through_the_step_and_publishes() {
     ordinary.publish_step(reference).expect("publish");
     assert_eq!(ahead.lengths(), ordinary.lengths());
     assert_eq!(snapshot(&ahead), snapshot(&ordinary));
+}
+
+/// An idle row, however long, does not widen the keys the other rows read.
+#[test]
+fn idle_rows_do_not_widen_a_read_through_a_step() {
+    let mut state = state(0, false);
+    let prefill = batched_step(&state, &[2, 6, 1], 6, 1.0);
+    state.publish_step(prefill).expect("prefill");
+    for (counts, retained, slots) in [
+        ([1, 0, 1], [0..3, 0..0, 0..2], 3),
+        ([0, 1, 1], [0..0, 0..7, 0..2], 7),
+        ([0, 0, 1], [0..0, 0..0, 0..2], 2),
+    ] {
+        let step = state.step(&counts).expect("step");
+        let plan = state.kv_read_plan_through(&step, 0).expect("plan");
+        assert_eq!(plan.retained_positions(), &retained);
+        assert_eq!(plan.key_slots(), slots);
+    }
 }
 
 /// A failed step after a write-ahead keeps every readable position unchanged.

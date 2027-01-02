@@ -34,6 +34,15 @@
 //! allocation or reset and otherwise a token and position validated when they were written.
 //! It is never committed: the row keeps its committed length, possibly zero. A step in which
 //! no row is active therefore evaluates one slot per row and commits nothing.
+//!
+//! # Focused rows
+//!
+//! [`DecodeState::focus_rows`](crate::DecodeState::focus_rows) restricts steps to a contiguous
+//! range of the allocated rows. "The batch" above then means those rows: a step reads and
+//! rewrites only their part of the histories, and commits zero tokens for all others.
+
+use core::ops::Range;
+use std::path::Path;
 
 use burn::tensor::{Element, Int, Tensor, TensorData, backend::Backend};
 
@@ -42,7 +51,7 @@ use crate::{
     Result,
     architecture::{DecoderSpec, EncoderOutput, RouterDiagnostics, Seq2SeqOutput, TokenMask},
     cache::{
-        CacheConfig, SequenceLengths, TensorCacheError,
+        CacheConfig, RowCopy, RowFocus, SequenceLengths, TensorCacheError,
         tensor::{validate_repeated_allocation, validate_tensor_shape},
     },
     moe::SparseMoeOutput,
@@ -60,6 +69,8 @@ use super::{
         HistoryAppendError, first_position_violation, full_range, plan_history, prefix_validity,
     },
 };
+
+mod session;
 
 /// Model role encoded into state so equal-looking causal and seq2seq specs cannot be mixed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +101,8 @@ pub struct ModularDecodeState<B: Backend> {
     purpose: StatePurpose,
     /// Device shared by the state histories and every accepted input tensor.
     device: B::Device,
+    /// Allocated rows that steps see, numbered from zero.
+    focus: RowFocus,
 }
 
 impl<B: Backend> ModularDecodeState<B> {
@@ -134,6 +147,7 @@ impl<B: Backend> ModularDecodeState<B> {
             model_spec,
             purpose,
             device: device.clone(),
+            focus: RowFocus::all(batch_size),
         })
     }
 
@@ -223,7 +237,7 @@ impl<B: Backend> ModularDecodeState<B> {
         let host = HostInput::read(&input, batch, step, "custom decode input")?;
         validate_decode_token_ids(&host.tokens, vocabulary_size)?;
         let validity = host.mask.unwrap_or_else(|| vec![true; batch * step]);
-        let committed = self.metadata.lengths();
+        let committed = self.focused_lengths();
         // Prefill requires every row to append, so only decode can shorten rows.
         let planned_from = if require_each_row {
             committed.to_vec()
@@ -257,6 +271,7 @@ impl<B: Backend> ModularDecodeState<B> {
             return Ok(PreparedAppend {
                 tokens: self.tokens.clone(),
                 positions: self.positions.clone(),
+                rows: self.focus.range(),
                 absolute_indices: vec![0; batch * step],
                 evaluated_lengths: planned_from,
                 counts: vec![0; batch],
@@ -275,10 +290,11 @@ impl<B: Backend> ModularDecodeState<B> {
             [batch, width],
             &self.device,
         );
+        let rows = self.focus.range();
         let write_window = |history: &Tensor<B, 2, Int>, appended: Tensor<B, 2, Int>| {
-            let current = history.clone().slice([0..batch, window.clone()]);
+            let current = history.clone().slice([rows.clone(), window.clone()]);
             history.clone().slice_assign(
-                [0..batch, window.clone()],
+                [rows.clone(), window.clone()],
                 current.mask_where(written.clone(), appended),
             )
         };
@@ -297,6 +313,7 @@ impl<B: Backend> ModularDecodeState<B> {
         Ok(PreparedAppend {
             tokens,
             positions,
+            rows,
             absolute_indices: to_indices(&plan.slots)?,
             evaluated_lengths: plan.lengths,
             counts: plan.counts,
@@ -387,12 +404,11 @@ impl<B: Backend> ModularDecodeState<B> {
     /// over a placeholder slot.
     fn commit(&mut self, append: PreparedAppend<B>) -> Result<()> {
         self.metadata
-            .advance_all(&append.counts)
+            .advance_all(&self.focus.spread(&append.counts))
             .map_err(|error| Error::Cache(error.to_string()))?;
         // An advancing row ends exactly at the prefix length it was evaluated over.
         debug_assert!(
-            self.metadata
-                .lengths()
+            self.focused_lengths()
                 .iter()
                 .zip(&append.counts)
                 .zip(&append.evaluated_lengths)
@@ -405,9 +421,9 @@ impl<B: Backend> ModularDecodeState<B> {
 }
 
 impl<B: Backend> ArchitectureDecodeState<B> for ModularDecodeState<B> {
-    /// Returns the number of logical sequence rows represented by this state.
+    /// Returns the number of focused sequence rows.
     fn batch_size(&self) -> usize {
-        self.metadata.config().sequence_count()
+        self.focus.len()
     }
 
     /// Returns the maximum logical token count per row, excluding padding.
@@ -415,13 +431,14 @@ impl<B: Backend> ArchitectureDecodeState<B> for ModularDecodeState<B> {
         self.metadata.config().capacity()
     }
 
-    /// Borrows committed semantic token counts in the current batch order.
+    /// Borrows committed semantic token counts of the focused rows.
     fn lengths(&self) -> &[usize] {
-        self.metadata.lengths()
+        self.focused_lengths()
     }
 
     /// Clears committed lengths and replaces token/position history with device-side zeros.
     fn reset(&mut self) -> Result<()> {
+        self.ensure_all_rows("reset the state")?;
         self.metadata
             .reset()
             .map_err(|error| Error::Cache(error.to_string()))?;
@@ -435,6 +452,7 @@ impl<B: Backend> ArchitectureDecodeState<B> for ModularDecodeState<B> {
     /// Indices are validated before selection; repeated indices duplicate the
     /// same history without changing token or position semantics.
     fn reorder(&mut self, indices: &[usize]) -> Result<()> {
+        self.ensure_all_rows("reorder rows")?;
         let selection = plan::signed_indices(indices)
             .ok_or_else(|| Error::Cache("custom reorder index does not fit i64".into()))?;
         self.metadata
@@ -454,6 +472,7 @@ impl<B: Backend> ArchitectureDecodeState<B> for ModularDecodeState<B> {
     /// Stored tail bytes remain allocated but are invisible to subsequent
     /// prefix evaluation and may be overwritten by the next append.
     fn truncate(&mut self, lengths: &[usize]) -> Result<()> {
+        self.ensure_all_rows("truncate rows")?;
         self.metadata
             .truncate_all(lengths)
             .map_err(|error| Error::Cache(error.to_string()))?;
@@ -464,6 +483,66 @@ impl<B: Backend> ArchitectureDecodeState<B> for ModularDecodeState<B> {
     fn device(&self) -> &B::Device {
         &self.device
     }
+
+    /// Returns an independent state that shares its histories until either side writes.
+    fn fork(&self) -> Result<Self> {
+        self.forked()
+    }
+
+    /// Replaces rows by rows, or prefixes of rows, of another state of this model.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        self.copy_history(source, copies)
+    }
+
+    /// Replaces rows by other rows, or prefixes of rows, of this state.
+    fn copy_rows_within(&mut self, copies: &[RowCopy]) -> Result<()> {
+        self.copy_history_within(copies)
+    }
+
+    /// Empties rows without touching the others.
+    fn clear_rows(&mut self, rows: &[usize]) -> Result<()> {
+        self.clear_history(rows)
+    }
+
+    /// Returns `min(limit, length)`: every prefix of a token history can be copied.
+    fn reusable_prefix(&self, row: usize, limit: usize) -> Result<usize> {
+        self.history_prefix(row, limit)
+    }
+
+    /// Returns `true`: a token history forgets nothing.
+    fn keeps_every_prefix(&self) -> bool {
+        true
+    }
+
+    /// Returns `true`: the state holds tokens, and every call evaluates all of them.
+    fn decode_matches_prefill(&self) -> bool {
+        true
+    }
+
+    /// Returns the number of allocated rows.
+    fn allocated_rows(&self) -> usize {
+        self.focus.total()
+    }
+
+    /// Returns the rows that model calls see.
+    fn focused_rows(&self) -> Range<usize> {
+        self.focus.range()
+    }
+
+    /// Narrows or widens the rows that model calls see.
+    fn focus_rows(&mut self, rows: Range<usize>) -> Result<()> {
+        self.focus(rows)
+    }
+
+    /// Saves every row's token and position history.
+    fn save(&self, path: &Path, identity: &str) -> Result<()> {
+        self.save_file(path, identity)
+    }
+
+    /// Restores histories saved from the same model identity and geometry.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        self.load_file(path, identity)
+    }
 }
 
 /// Prospective device history plus indexing metadata for one append operation.
@@ -472,6 +551,8 @@ struct PreparedAppend<B: Backend> {
     tokens: Tensor<B, 2, Int>,
     /// Prospective position history aligned with the compacted token storage.
     positions: Tensor<B, 2, Int>,
+    /// Allocated rows of both histories that this step runs over.
+    rows: Range<usize>,
     /// Per-row history prefix evaluated by the stateless pass.
     ///
     /// An advancing row's prefix is its committed length after this append; a row that
@@ -495,9 +576,13 @@ impl<B: Backend> PreparedAppend<B> {
         let (sequence, validity) = prefix_validity(&self.evaluated_lengths)
             .ok_or_else(|| Error::Cache("custom prepared append lost its batch".into()))?;
         Ok(CausalLmInput {
-            token_ids: self.tokens.clone().slice([0..batch, 0..sequence]),
+            token_ids: self.tokens.clone().slice([self.rows.clone(), 0..sequence]),
             token_mask: Some(token_mask_from_values(validity, [batch, sequence], device)),
-            position_ids: Some(self.positions.clone().slice([0..batch, 0..sequence])),
+            position_ids: Some(
+                self.positions
+                    .clone()
+                    .slice([self.rows.clone(), 0..sequence]),
+            ),
         })
     }
 

@@ -266,7 +266,7 @@ from the small errors that they report.
 
 ## Load a checkpoint and generate
 
-These programs read a local checkpoint; none downloads anything. The first two
+These programs read a local checkpoint; none downloads anything. The first three
 take a folder, a `.gguf` file, or the name of a model that is already in the
 Hugging Face cache, such as `google/gemma-2-2b-it`.
 
@@ -274,16 +274,17 @@ Hugging Face cache, such as `google/gemma-2-2b-it`.
 | --- | --- | --- |
 | [llama_generate.rs](llama_generate.rs) | Any `llama`, `mistral`, `qwen2`, `qwen3`, `smollm3`, or `olmo2` checkpoint | `--features tokenizers --example llama_generate -- MODEL ["PROMPT"] [MAX_NEW_TOKENS]` |
 | [gemma_generate.rs](gemma_generate.rs) | Gemma 2, Gemma 3 text, or the text tower of multimodal Gemma 3 | `--features tokenizers --example gemma_generate -- MODEL ["PROMPT"] [MAX_NEW_TOKENS]` |
+| [continuous_batching.rs](continuous_batching.rs) | Any decoder-only checkpoint that `AutoCausalLm` loads (not GPT-2 or Pythia); answers eight prompts one by one and then together with the [serving engine](../SERVING.md#the-engine-in-your-own-program) | `--features tokenizers --example continuous_batching -- MODEL [MAX_NEW_TOKENS] [SLOTS]` |
 | [lora.rs](lora.rs) | A folder or `.gguf` file of any causal family that `AutoCausalLm` loads (not GPT-2 or Pythia), with a PEFT adapter; compares the adapter off, on, merged, and for one row of a batch | `--features tokenizers --example lora -- MODEL ADAPTER_DIR ["PROMPT"] [MAX_NEW_TOKENS]` |
 | [flan_t5_small.rs](flan_t5_small.rs) | The pinned FLAN-T5-small revision; cache-aware four-beam translation | `--no-default-features --features std,flex,tokenizers --example flan_t5_small -- MODEL_DIR "PROMPT"` |
 | [qwen35_chat.rs](qwen35_chat.rs) | The pinned Qwen3.5-0.8B revision on Metal; chat-template rendering | see [the Qwen profile](../QWEN3_5_0_8B_RELEASE.md) |
 | [gguf_inspect.rs](gguf_inspect.rs) | Any GGUF file; lists its metadata, its tensors, and what an import would assume, without loading it | `--example gguf_inspect -- MODEL.gguf` |
 
-Prefix each row with `cargo run --release --locked`. The Llama, Gemma, and adapter
-examples require the `tokenizers` feature, cast weights to F32, and run on the
-Flex CPU backend. The smallest Gemma 3, `google/gemma-3-270m`, needs about 2.5 GB
-of memory, and Gemma 3 4B about 16 GiB. Both sample by default, as their
-`generation_config.json` asks. Follow each
-example's feature and artifact requirements. Training compatibility does not extend checkpoint
-support claims; the [model status page](../ARCHITECTURE_COMPATIBILITY.md)
-records which checkpoints are validated.
+Prefix each row with `cargo run --release --locked`. The Llama, Gemma, adapter,
+and batching examples require the `tokenizers` feature, cast weights to F32, and
+run on the Flex CPU backend. The smallest Gemma 3, `google/gemma-3-270m`, needs
+about 2.5 GB of memory, and Gemma 3 4B about 16 GiB. Both sample by default, as
+their `generation_config.json` asks. Follow each example's feature and artifact
+requirements. Training compatibility does not extend checkpoint support claims;
+the [model status page](../ARCHITECTURE_COMPATIBILITY.md) records which
+checkpoints are validated.

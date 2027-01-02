@@ -78,6 +78,7 @@
 //! its prefill `dt` clamp; see [`NemotronHDecodeState::mark`]).
 
 use core::num::NonZeroUsize;
+use std::path::Path;
 
 use burn::tensor::{DType, Int, Tensor, TensorData, backend::Backend};
 
@@ -90,7 +91,8 @@ use crate::{
     attention::GroupedQueryAttention,
     cache::{
         CacheConfig, DecodeStateError, KvBatchReadPlan, KvCacheStorage, NativeKvCacheSpec,
-        RecurrentStateSpec, TensorCacheError, TensorCacheMark, TensorDecodeState, TensorStepWrites,
+        RecurrentStateSpec, RowCopy, TensorCacheError, TensorCacheMark, TensorDecodeState,
+        TensorStepWrites,
     },
     intervention::{Hooks, KeyAxis, Layer, Stack},
     layout::insert_axis,
@@ -99,7 +101,9 @@ use crate::{
         EmptyRows, StatefulContract, StatefulRows, ensure_same_device,
         hooked::normalize_final,
         patterns::{reject_nested_attentions, with_attention_patterns},
-        prepare_stateful_rows, select_hidden_with_last_columns, validate_logits_selection,
+        prepare_stateful_rows, select_hidden_with_last_columns,
+        session::forward_session_operations,
+        validate_logits_selection,
     },
     operations,
 };
@@ -408,6 +412,39 @@ impl<B: Backend> ArchitectureDecodeState<B> for NemotronHDecodeState<B> {
     fn device(&self) -> &B::Device {
         self.tensors.device()
     }
+
+    /// Returns an independent state that shares its cache tensors until either side writes.
+    fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            tensors: self.tensors.fork()?,
+            kv_spec: self.kv_spec,
+            recurrent_spec: self.recurrent_spec,
+            mtp_kv_spec: self.mtp_kv_spec,
+            staging_capacity: self.staging_capacity,
+        })
+    }
+
+    /// Replaces rows by rows, or prompt prefixes of rows, of another state of this model.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        self.tensors
+            .copy_rows(&source.tensors, copies)
+            .map_err(Into::into)
+    }
+
+    /// Reports the reference's two time-step rules: only chunked Mamba-2 scans clamp `dt`.
+    ///
+    /// See [`TimeStepClamp`](crate::mamba2::TimeStepClamp). Without a Mamba-2
+    /// block both paths are plain attention and agree.
+    fn decode_matches_prefill(&self) -> bool {
+        self.recurrent_spec.is_none()
+    }
+
+    /// Restores a state saved from the same model identity and geometry.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        self.tensors.load(path, identity).map_err(Into::into)
+    }
+
+    forward_session_operations!(tensors);
 }
 
 impl<B: Backend> CausalLanguageModel<B> for NemotronHForCausalLm<B> {
@@ -1107,7 +1144,10 @@ impl<B: Backend> Mixers<B> for CachedMixers<'_, B> {
             .retained_positions()
             .iter()
             .zip(self.baselines.iter().zip(self.batch.counts()))
-            .all(|(retained, (&baseline, &count))| *retained == (0..baseline + count));
+            .all(|(retained, (&baseline, &count))| {
+                // An idle row has no query, so the read leaves its history out.
+                count == 0 || *retained == (0..baseline + count)
+            });
         if !complete {
             return Err(Error::Cache(
                 "Nemotron-H full attention cache unexpectedly evicted history".into(),

@@ -25,6 +25,7 @@
 //! edited key or value is what the cache stores.
 
 use core::num::NonZeroUsize;
+use std::path::Path;
 
 use burn::tensor::backend::Backend;
 
@@ -32,8 +33,8 @@ use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions, Result,
     architecture::{DecodeState as ArchitectureDecodeState, HookedCausalLanguageModel},
     cache::{
-        CacheConfig, KvCacheStorage, NativeKvCacheSpec, TensorCacheError, TensorDecodeState,
-        TensorStepWrites,
+        CacheConfig, KvCacheStorage, NativeKvCacheSpec, RowCopy, TensorCacheError,
+        TensorDecodeState, TensorStepWrites,
     },
     intervention::Hooks,
     models::{
@@ -49,7 +50,9 @@ use crate::{
             },
             ensure_same_device,
             patterns::{reject_nested_attentions, with_attention_patterns},
-            prepare_stateful_rows, validate_logits_selection,
+            prepare_stateful_rows,
+            session::forward_session_operations,
+            validate_logits_selection,
         },
     },
 };
@@ -178,6 +181,33 @@ impl<B: Backend> ArchitectureDecodeState<B> for Qwen3MoeDecodeState<B> {
     fn device(&self) -> &B::Device {
         self.tensors.device()
     }
+
+    /// Returns an independent state that shares its cache tensors until either side writes.
+    fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            tensors: self.tensors.fork()?,
+            layout: self.layout.clone(),
+        })
+    }
+
+    /// Replaces rows by rows, or prompt prefixes of rows, of another state of this model.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        self.tensors
+            .copy_rows(&source.tensors, copies)
+            .map_err(Into::into)
+    }
+
+    /// Returns `true`: a step evaluates the formulas of the prompt path on the same caches.
+    fn decode_matches_prefill(&self) -> bool {
+        true
+    }
+
+    /// Restores a state saved from the same model identity and geometry.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        self.tensors.load(path, identity).map_err(Into::into)
+    }
+
+    forward_session_operations!(tensors);
 }
 
 impl<B: Backend> CausalLanguageModel<B> for Qwen3MoeForCausalLm<B> {

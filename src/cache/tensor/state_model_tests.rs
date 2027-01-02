@@ -2,11 +2,16 @@
 //!
 //! Random sequences of append, step publication, write-ahead (published,
 //! abandoned, or invalidated by an interfering lifecycle operation), begin,
-//! stage, commit, rollback, reorder, truncate, and reset drive a real
+//! stage, commit, rollback, reorder, truncate, reset, row copies, row clears,
+//! steps on a narrowed row focus, and forks drive a real
 //! [`TensorDecodeState`] holding full, standard-ring, and mirrored-ring KV
 //! groups, a full latent group with in-place staging, and an optional
 //! recurrent group. Groups have one or two layers and one or two heads and
 //! channels.
+//!
+//! Every fork is kept with the oracle it had when it was made and checked
+//! again after all later operations, so a write that reaches the other side
+//! of a fork is detected.
 //!
 //! A straightforward oracle keeps each row's token history as a `Vec<f32>`.
 //! Every token carries a unique value, and each `(layer, head, channel)`
@@ -21,16 +26,25 @@
 //! state. Write-ahead steps are also checked through
 //! [`TensorDecodeState::read_kv_through`] before they finish. Rejected
 //! operations must leave both the state and the oracle unchanged.
+//!
+//! # Accelerators
+//!
+//! Whether a write goes into the existing buffer or into a new one is decided
+//! by the backend, from the number of handles on that buffer. The ordinary
+//! tests cover Flex; the ignored tests in `accelerators` run the same random
+//! histories on Burn's CubeCL backends, whose `slice_assign` decides anew and
+//! whose kernels run asynchronously. No operation of a cache computes with
+//! the values, so the comparison is exact there, too.
 
 use burn::backend::Flex;
-use burn::tensor::{Bool, DType, Int, Tensor, TensorData};
+use burn::tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend};
 use core::num::NonZeroUsize;
 use proptest::prelude::*;
 
 use super::*;
-use crate::cache::{KvBatchRead, KvBatchReadPlan, KvCacheStorage};
+use crate::cache::{KvBatchRead, KvBatchReadPlan, KvCacheStorage, RowCopy};
 
-/// Deterministic host backend for exact value comparisons.
+/// Deterministic host backend of the ordinary tests.
 type TestBackend = Flex<f32, i32>;
 
 /// Index of the full-storage KV group (separate staging).
@@ -149,6 +163,49 @@ enum Operation {
     ),
     /// Clear every row.
     Reset,
+    /// Copy row prefixes within the state, all at once.
+    CopyWithin(
+        /// Source row, destination row, and optional prefix length.
+        Vec<CopyRequest>,
+    ),
+    /// Copy row prefixes from the state's latest fork.
+    CopyFromFork(
+        /// Source row, destination row, and optional prefix length.
+        Vec<CopyRequest>,
+    ),
+    /// Empty rows.
+    Clear(
+        /// Rows to empty; duplicates are allowed.
+        Vec<usize>,
+    ),
+    /// Publish one step on a contiguous range of rows only.
+    FocusedStep(
+        /// First focused row.
+        usize,
+        /// New tokens of each focused row; its length is the focus width.
+        Vec<usize>,
+        /// Whether the step records batched planes.
+        bool,
+    ),
+    /// Fork the state and go on with one of the two copies.
+    Fork(
+        /// Whether to go on with the fork (`true`) or the original.
+        bool,
+    ),
+}
+
+/// Source row, destination row, and optional prefix length of a row copy.
+type CopyRequest = (usize, usize, Option<usize>);
+
+/// Builds the library's row copies from generated requests.
+fn row_copies(requests: &[CopyRequest]) -> Vec<RowCopy> {
+    requests
+        .iter()
+        .map(|&(source, destination, length)| match length {
+            Some(length) => RowCopy::prefix(source, destination, length),
+            None => RowCopy::from((source, destination)),
+        })
+        .collect()
 }
 
 /// Naive reference: per-row token histories and an optional proposal suffix.
@@ -214,12 +271,12 @@ fn plane_data(
 }
 
 /// Builds `[rows, heads, block, channels]` keys and negated values of `layer`.
-fn kv_input(
+fn kv_input<B: Backend>(
     shape: (usize, usize),
     tokens: &[Vec<f32>],
     block: usize,
     layer: usize,
-) -> (Tensor<TestBackend, 4>, Tensor<TestBackend, 4>) {
+) -> (Tensor<B, 4>, Tensor<B, 4>) {
     let dims = [tokens.len(), shape.0, block, shape.1];
     let tensor = |sign| {
         Tensor::from_data(
@@ -231,12 +288,12 @@ fn kv_input(
 }
 
 /// Builds a latent `[rows, block, width]` of `layer`.
-fn latent_input(
+fn latent_input<B: Backend>(
     width: usize,
     tokens: &[Vec<f32>],
     block: usize,
     layer: usize,
-) -> Tensor<TestBackend, 3> {
+) -> Tensor<B, 3> {
     // With one head, `[rows, 1, block, width]` data is `[rows, block, width]`.
     let data = plane_data(tokens, block, (1, width), layer, 1.0);
     Tensor::from_data(
@@ -246,20 +303,22 @@ fn latent_input(
 }
 
 /// Live state, oracle, and the active transaction mark.
-struct Harness {
+struct Harness<B: Backend> {
     /// Generated geometry.
     setup: Setup,
     /// System under test.
-    state: TensorDecodeState<TestBackend>,
+    state: TensorDecodeState<B>,
     /// Reference model.
     oracle: Oracle,
     /// Mark of the active transaction, if any.
     mark: Option<TensorCacheMark>,
     /// Next unique token value.
     next_value: f32,
+    /// The other side of every fork, frozen with its oracle.
+    forks: Vec<Self>,
 }
 
-impl Harness {
+impl<B: Backend> Harness<B> {
     /// Allocates the state with three KV groups, a latent group, and an optional recurrent group.
     fn new(setup: Setup) -> Self {
         let config = CacheConfig::new(setup.rows, setup.capacity).expect("valid config");
@@ -309,6 +368,7 @@ impl Harness {
             },
             mark: None,
             next_value: 1.0,
+            forks: Vec::new(),
         }
     }
 
@@ -343,7 +403,191 @@ impl Harness {
             Operation::Reorder(indices) => self.reorder(indices),
             Operation::Truncate(lengths) => self.truncate(lengths),
             Operation::Reset => self.reset(),
+            Operation::CopyWithin(copies) => self.copy_within(copies),
+            Operation::CopyFromFork(copies) => self.copy_from_fork(copies),
+            Operation::Clear(rows) => self.clear(rows),
+            Operation::FocusedStep(start, counts, batched) => {
+                self.focused_step(*start, counts, *batched)
+            }
+            Operation::Fork(follow) => self.fork(*follow),
         }
+    }
+
+    /// Returns the histories after `copies` out of `source`, or `None` when they are invalid.
+    ///
+    /// Validity is derived from first principles: every position that a group
+    /// of this state must show after the copy has to be visible in the same
+    /// group of the source.
+    fn copied(&self, source: &Self, copies: &[CopyRequest]) -> Option<Vec<Vec<f32>>> {
+        if self.oracle.proposals.is_some() || source.oracle.proposals.is_some() {
+            return None;
+        }
+        let mut result = self.oracle.committed.clone();
+        let mut replaced = vec![false; result.len()];
+        for &(from, to, length) in copies {
+            let history = source.oracle.committed.get(from)?;
+            if *replaced.get(to)? {
+                return None;
+            }
+            replaced[to] = true;
+            let tokens = length.unwrap_or(history.len());
+            if tokens > history.len() || tokens > self.setup.capacity {
+                return None;
+            }
+            for group in [FULL, RING, MIRRORED, LATENT] {
+                let visible = |setup: &Setup, length: usize| {
+                    let keep = setup.window(group).unwrap_or(length);
+                    length.saturating_sub(keep)..length
+                };
+                let stored = visible(&source.setup, history.len());
+                if visible(&self.setup, tokens).any(|position| !stored.contains(&position)) {
+                    return None;
+                }
+            }
+            if self.setup.recurrent && tokens != 0 && tokens != history.len() {
+                return None;
+            }
+            result[to] = history[..tokens].to_vec();
+        }
+        Some(result)
+    }
+
+    /// Copies rows inside the state.
+    fn copy_within(&mut self, copies: &[CopyRequest]) -> bool {
+        let expected = self.copied(self, copies);
+        let result = self.state.copy_rows_within(&row_copies(copies));
+        assert_eq!(result.is_ok(), expected.is_some(), "{copies:?}: {result:?}");
+        self.adopt(expected)
+    }
+
+    /// Copies rows from the latest fork, which may still share buffers with the state.
+    fn copy_from_fork(&mut self, copies: &[CopyRequest]) -> bool {
+        let Some(fork) = self.forks.pop() else {
+            return false;
+        };
+        let accepted = self.copy_from(&fork, copies);
+        self.forks.push(fork);
+        accepted
+    }
+
+    /// Copies rows from another state of the same model.
+    fn copy_from(&mut self, source: &Self, copies: &[CopyRequest]) -> bool {
+        let expected = self.copied(source, copies);
+        let result = self.state.copy_rows(&source.state, &row_copies(copies));
+        assert_eq!(result.is_ok(), expected.is_some(), "{copies:?}: {result:?}");
+        self.adopt(expected)
+    }
+
+    /// Takes over the histories of an accepted row operation.
+    fn adopt(&mut self, histories: Option<Vec<Vec<f32>>>) -> bool {
+        match histories {
+            Some(histories) => {
+                self.oracle.committed = histories;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Empties rows outside a transaction.
+    fn clear(&mut self, rows: &[usize]) -> bool {
+        let valid =
+            self.oracle.proposals.is_none() && rows.iter().all(|&row| row < self.setup.rows);
+        assert_eq!(self.state.clear_rows(rows).is_ok(), valid, "clear {rows:?}");
+        if valid {
+            for &row in rows {
+                self.oracle.committed[row].clear();
+            }
+        }
+        valid
+    }
+
+    /// Publishes a step on `counts.len()` rows from row `start` as if there were no others.
+    fn focused_step(&mut self, start: usize, counts: &[usize], batched: bool) -> bool {
+        let rows = start..start + counts.len();
+        let exists = !rows.is_empty() && rows.end <= self.setup.rows;
+        let valid = exists && self.oracle.proposals.is_none();
+        let outstanding = self
+            .state
+            .step(&vec![0; self.setup.rows])
+            .expect("empty step");
+        assert_eq!(
+            self.state.focus_rows(rows.clone()).is_ok(),
+            valid,
+            "focus {rows:?}"
+        );
+        if !valid {
+            assert_eq!(self.state.focused_rows(), 0..self.setup.rows);
+            return false;
+        }
+        if rows != (0..self.setup.rows) {
+            assert!(matches!(
+                self.state.publish_step(outstanding),
+                Err(TensorCacheError::StaleStep { .. })
+            ));
+            for result in [
+                self.state.reset(),
+                self.state.truncate(&vec![0; counts.len()]),
+                self.state.reorder(&vec![0; counts.len()]),
+                self.state.clear_rows(&[0]),
+                self.state.copy_rows_within(&[RowCopy::whole(0, 0)]),
+                self.state.begin_transaction().map(drop),
+                self.state.fork().map(drop),
+            ] {
+                assert!(matches!(result, Err(TensorCacheError::RowsFocused { .. })));
+            }
+        }
+        // A harness over only the focused rows: the state must be
+        // indistinguishable from a separate state that holds just them.
+        let mut focused = Harness {
+            setup: Setup {
+                rows: counts.len(),
+                ..self.setup
+            },
+            state: TensorDecodeState::with_config(self.state.config(), &Default::default()),
+            oracle: Oracle {
+                committed: self.oracle.committed[rows.clone()].to_vec(),
+                proposals: None,
+            },
+            mark: None,
+            next_value: self.next_value,
+            forks: Vec::new(),
+        };
+        core::mem::swap(&mut focused.state, &mut self.state);
+        assert_eq!(focused.state.batch_size(), counts.len());
+        assert_eq!(focused.state.allocated_rows(), self.setup.rows);
+        focused.check();
+        let accepted = focused.step(counts, batched);
+        focused.check();
+        core::mem::swap(&mut focused.state, &mut self.state);
+        self.next_value = focused.next_value;
+        self.oracle.committed.splice(rows, focused.oracle.committed);
+        self.state.focus_all_rows();
+        accepted
+    }
+
+    /// Forks the state, keeps one side with its oracle, and goes on with the other.
+    fn fork(&mut self, follow: bool) -> bool {
+        if self.oracle.proposals.is_some() {
+            assert!(matches!(
+                self.state.fork(),
+                Err(TensorCacheError::TransactionActive { .. })
+            ));
+            return false;
+        }
+        let mut other = Harness {
+            setup: self.setup,
+            state: self.state.fork().expect("fork"),
+            oracle: self.oracle.clone(),
+            mark: None,
+            next_value: self.next_value,
+            forks: Vec::new(),
+        };
+        if follow {
+            core::mem::swap(&mut other.state, &mut self.state);
+        }
+        self.forks.push(other);
+        true
     }
 
     /// Stages proposal tokens in every group and layer, then advances the working cursor.
@@ -435,7 +679,7 @@ impl Harness {
     /// Records one group's layers into a step, batched or per row.
     fn push_group(
         &self,
-        step: &mut TensorStepWrites<TestBackend>,
+        step: &mut TensorStepWrites<B>,
         group: usize,
         tokens: &[Vec<f32>],
         batched: bool,
@@ -473,12 +717,7 @@ impl Harness {
     }
 
     /// Records the recurrent group's states into a step.
-    fn push_recurrent(
-        &self,
-        step: &mut TensorStepWrites<TestBackend>,
-        tokens: &[Vec<f32>],
-        batched: bool,
-    ) {
+    fn push_recurrent(&self, step: &mut TensorStepWrites<B>, tokens: &[Vec<f32>], batched: bool) {
         if !self.setup.recurrent {
             return;
         }
@@ -537,8 +776,8 @@ impl Harness {
     /// Outside a transaction both full groups write ahead; inside one only
     /// the in-place latent group may (the separate-staging full group is
     /// pushed instead). Before finishing, every layer written ahead is read
-    /// through the step and must equal the working history plus the step's
-    /// tokens.
+    /// through the step. A row with new tokens must show its working history
+    /// plus those tokens; an idle row, which asks for nothing, shows no key.
     fn write_ahead(&mut self, counts: &[usize], finish: Finish) -> bool {
         let rows = self.setup.rows;
         let Ok(mut step) = self.state.step(counts) else {
@@ -581,8 +820,11 @@ impl Harness {
                     .read_kv_through(&step, group, layer, plan)
                     .expect("read through");
                 for (row, new) in tokens.iter().enumerate() {
-                    let mut expected = self.oracle.working(row);
-                    expected.extend(new);
+                    let mut expected = Vec::new();
+                    if !new.is_empty() {
+                        expected.extend(self.oracle.working(row));
+                        expected.extend(new);
+                    }
                     let label = format!("through group {group} layer {layer} row {row}");
                     check_batched_row(&read, row, &expected, 0, shape, layer, group, &label);
                 }
@@ -779,7 +1021,7 @@ impl Harness {
     /// Compares one group's per-row and batched reads of every layer with the oracle.
     fn check_group(&self, group: usize) {
         let shape = self.setup.plane_shape(group);
-        let plan: KvBatchReadPlan<TestBackend> = self
+        let plan: KvBatchReadPlan<B> = self
             .state
             .kv_read_plan(StepBank::Main, group)
             .expect("batched plan");
@@ -832,8 +1074,8 @@ impl Harness {
 /// exactly the tokens' codes; masked values must equal the raw values on
 /// valid slots and be zero on invalid ones.
 #[allow(clippy::too_many_arguments)]
-fn check_batched_row(
-    read: &KvBatchRead<TestBackend>,
+fn check_batched_row<B: Backend>(
+    read: &KvBatchRead<B>,
     row: usize,
     visible: &[f32],
     first: usize,
@@ -902,7 +1144,7 @@ fn check_batched_row(
 }
 
 /// Builds batched terminal recurrent states "last token value"; inactive rows hold `-1`.
-fn batch_recurrent_state(last: &[f32]) -> (Tensor<TestBackend, 4>, Tensor<TestBackend, 3>) {
+fn batch_recurrent_state<B: Backend>(last: &[f32]) -> (Tensor<B, 4>, Tensor<B, 3>) {
     let rows = last.len();
     let convolution: Vec<f32> = last
         .iter()
@@ -921,7 +1163,7 @@ fn batch_recurrent_state(last: &[f32]) -> (Tensor<TestBackend, 4>, Tensor<TestBa
 }
 
 /// Builds one post-token snapshot per proposal token.
-fn recurrent_snapshots(tokens: &[f32]) -> (Tensor<TestBackend, 5>, Tensor<TestBackend, 4>) {
+fn recurrent_snapshots<B: Backend>(tokens: &[f32]) -> (Tensor<B, 5>, Tensor<B, 4>) {
     let count = tokens.len();
     let matrices = Tensor::from_data(
         TensorData::new(tokens.to_vec(), [1, count, 1, 1, 1]),
@@ -941,18 +1183,19 @@ fn recurrent_snapshots(tokens: &[f32]) -> (Tensor<TestBackend, 5>, Tensor<TestBa
 }
 
 /// Transfers a float tensor to the host for exact comparison.
-fn host<const D: usize>(tensor: Tensor<TestBackend, D>) -> Vec<f32> {
+fn host<B: Backend, const D: usize>(tensor: Tensor<B, D>) -> Vec<f32> {
     tensor.into_data().to_vec().expect("F32 tensor")
 }
 
 /// Transfers an Int tensor to the host.
-fn host_int(tensor: Tensor<TestBackend, 2, Int>) -> Vec<i32> {
-    tensor.into_data().to_vec().expect("I32 tensor")
+fn host_int<B: Backend>(tensor: Tensor<B, 2, Int>) -> Vec<i32> {
+    tensor.into_data().iter::<i32>().collect()
 }
 
 /// Transfers a Bool tensor to the host.
-fn host_bool(tensor: Tensor<TestBackend, 2, Bool>) -> Vec<bool> {
-    tensor.into_data().to_vec().expect("Bool tensor")
+fn host_bool<B: Backend>(tensor: Tensor<B, 2, Bool>) -> Vec<bool> {
+    // Backends differ in how they store Booleans.
+    tensor.into_data().iter::<bool>().collect()
 }
 
 /// Generates a per-row vector that is occasionally the wrong length.
@@ -972,6 +1215,26 @@ fn finish() -> impl Strategy<Value = Finish> {
     ]
 }
 
+/// Generates row copies whose rows and lengths are occasionally out of range.
+fn copy_requests(rows: usize, maximum: usize) -> impl Strategy<Value = Vec<CopyRequest>> {
+    let row = move || prop_oneof![15 => 0..rows, 1 => 0..=rows + 1];
+    let length = prop_oneof![1 => Just(None), 1 => (0..=maximum + 1).prop_map(Some)];
+    prop::collection::vec((row(), row(), length), 0..=rows.min(2))
+}
+
+/// Generates row-level operations.
+fn row_operation(setup: Setup) -> impl Strategy<Value = Operation> {
+    let (rows, capacity) = (setup.rows, setup.capacity);
+    prop_oneof![
+        3 => copy_requests(rows, capacity).prop_map(Operation::CopyWithin),
+        2 => copy_requests(rows, capacity).prop_map(Operation::CopyFromFork),
+        1 => prop::collection::vec(0..=rows, 0..=2).prop_map(Operation::Clear),
+        3 => (0..=rows, prop::collection::vec(0..=capacity.min(4), 0..=rows), any::<bool>())
+            .prop_map(|(start, counts, batched)| Operation::FocusedStep(start, counts, batched)),
+        1 => any::<bool>().prop_map(Operation::Fork),
+    ]
+}
+
 /// Generates operations that straddle every validity boundary.
 fn operation(setup: Setup) -> impl Strategy<Value = Operation> {
     let rows = setup.rows;
@@ -988,6 +1251,7 @@ fn operation(setup: Setup) -> impl Strategy<Value = Operation> {
         1 => row_vector(rows, rows).prop_map(Operation::Reorder),
         2 => row_vector(rows, setup.capacity).prop_map(Operation::Truncate),
         1 => Just(Operation::Reset),
+        8 => row_operation(setup),
     ]
 }
 
@@ -1026,26 +1290,190 @@ fn cases_or(default: u32) -> u32 {
         .unwrap_or(default)
 }
 
+/// Generates a state and any sequence of operations on it.
+fn histories() -> impl Strategy<Value = (Setup, Vec<Operation>)> {
+    setup().prop_flat_map(|setup| (Just(setup), prop::collection::vec(operation(setup), 0..40)))
+}
+
+/// Compares a state with the oracle after each operation, and every fork at the end.
+fn follow_the_model<B: Backend>(setup: Setup, operations: &[Operation]) {
+    let mut harness = Harness::<B>::new(setup);
+    harness.check();
+    for operation in operations {
+        let before = harness.oracle.clone();
+        if !harness.apply(operation) {
+            assert_eq!(
+                harness.oracle, before,
+                "rejected {operation:?} changed the oracle"
+            );
+        }
+        harness.check();
+    }
+    for fork in &harness.forks {
+        fork.check();
+    }
+}
+
+/// Generates a state and a sequence of steps and row operations.
+fn row_histories() -> impl Strategy<Value = (Setup, Vec<Operation>)> {
+    setup().prop_flat_map(|setup| {
+        let step = (row_vector(setup.rows, setup.capacity.min(4)), any::<bool>())
+            .prop_map(|(counts, batched)| Operation::Step(counts, batched));
+        let any_operation = prop_oneof![2 => step, 3 => row_operation(setup)];
+        (Just(setup), prop::collection::vec(any_operation, 0..30))
+    })
+}
+
+/// Compares the bytes after some operations with those of a state that only received the tokens.
+fn leave_the_bytes_of_a_fresh_state<B: Backend>(setup: Setup, operations: &[Operation]) {
+    let mut harness = Harness::<B>::new(setup);
+    for operation in operations {
+        harness.apply(operation);
+    }
+    assert_same_bytes(&harness, &replayed(&harness));
+    for fork in &harness.forks {
+        assert_same_bytes(fork, &replayed(fork));
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: cases_or(96), ..ProptestConfig::default() })]
 
     /// Every lifecycle sequence keeps lengths and cache contents equal to the oracle.
     #[test]
-    fn tensor_decode_state_matches_naive_history_model(
-        (setup, operations) in setup().prop_flat_map(|setup| {
-            (Just(setup), prop::collection::vec(operation(setup), 0..40))
+    fn tensor_decode_state_matches_naive_history_model((setup, operations) in histories()) {
+        follow_the_model::<TestBackend>(setup, &operations);
+    }
+
+    /// Steps and row operations leave the bytes of a state that only ever received its tokens.
+    #[test]
+    fn row_operations_leave_the_bytes_of_a_fresh_state((setup, operations) in row_histories()) {
+        leave_the_bytes_of_a_fresh_state::<TestBackend>(setup, &operations);
+    }
+
+    /// Rows move exactly between states of other batch sizes, capacities, and windows.
+    #[test]
+    fn rows_copied_between_states_match_the_model(
+        (source, destination) in setup().prop_flat_map(|source| {
+            (Just(source), setup()).prop_map(|(source, destination)| {
+                // Only what belongs to the model has to agree.
+                let destination = Setup {
+                    recurrent: source.recurrent,
+                    layers: source.layers,
+                    width: source.width,
+                    ..destination
+                };
+                (source, destination)
+            })
+        }),
+        steps in prop::collection::vec(prop::collection::vec(0_usize..=4, 3), 0..5),
+        replaced in prop::collection::vec(prop::collection::vec(0_usize..=4, 3), 0..4),
+        copies in copy_requests(3, 10),
+        after in prop::collection::vec(0_usize..=2, 3),
+    ) {
+        let mut from = Harness::<TestBackend>::new(source);
+        let mut to = Harness::<TestBackend>::new(destination);
+        // Distinct token values, so a row that leaks across states is detected.
+        to.next_value = 1_000.0;
+        for (harness, steps) in [(&mut from, &steps), (&mut to, &replaced)] {
+            for counts in steps {
+                harness.step(&counts[..harness.setup.rows], true);
+            }
+        }
+        let bytes = raw_bytes(&from);
+        to.copy_from(&from, &copies);
+        to.check();
+        assert_same_bytes(&to, &replayed(&to));
+        // Both states go on independently.
+        to.step(&after[..destination.rows], false);
+        from.check();
+        prop_assert_eq!(bytes, raw_bytes(&from));
+        from.step(&after[..source.rows], true);
+        from.check();
+        to.check();
+        assert_same_bytes(&to, &replayed(&to));
+    }
+
+    /// A saved state loads into any state of its geometry, and both continue alike.
+    #[test]
+    fn saved_states_load_exactly(
+        (setup, saved, replaced, after) in setup().prop_flat_map(|setup| {
+            let operations = || prop::collection::vec(operation(setup), 0..20);
+            (Just(setup), operations(), operations(), row_vector(setup.rows, 3))
         }),
     ) {
-        let mut harness = Harness::new(setup);
-        harness.check();
-        for operation in &operations {
-            let before = harness.oracle.clone();
-            if !harness.apply(operation) {
-                prop_assert_eq!(&harness.oracle, &before, "rejected {:?} changed the oracle", operation);
+        let harness = |operations: &[Operation]| {
+            let mut harness = Harness::<TestBackend>::new(setup);
+            for operation in operations {
+                harness.apply(operation);
             }
+            harness.rollback();
+            harness
+        };
+        let mut original = harness(&saved);
+        let mut restored = harness(&replaced);
+        let mut bytes = Vec::new();
+        original.state.write_to(&mut bytes, "model").expect("save");
+        restored
+            .state
+            .read_from(std::io::Cursor::new(&bytes), "model")
+            .expect("load");
+        restored.oracle = original.oracle.clone();
+        restored.next_value = original.next_value;
+        restored.check();
+        assert_same_bytes(&restored, &replayed(&restored));
+        for harness in [&mut original, &mut restored] {
+            harness.step(&after, true);
             harness.check();
         }
+        prop_assert_eq!(original.oracle, restored.oracle);
     }
+}
+
+/// Feeds a harness's committed histories to a new state of the same geometry, one row each.
+fn replayed<B: Backend>(harness: &Harness<B>) -> Harness<B> {
+    let mut fresh = Harness::new(harness.setup);
+    for (row, tokens) in harness.oracle.committed.iter().enumerate() {
+        let mut histories = vec![Vec::new(); harness.setup.rows];
+        histories[row] = tokens.clone();
+        let counts: Vec<usize> = histories.iter().map(Vec::len).collect();
+        let mut step = fresh.state.step(&counts).expect("step");
+        for group in [FULL, RING, MIRRORED, LATENT] {
+            fresh.push_group(&mut step, group, &histories, false);
+        }
+        fresh.push_recurrent(&mut step, &histories, false);
+        fresh.state.publish_step(step).expect("replayed row");
+    }
+    fresh.oracle = harness.oracle.clone();
+    fresh
+}
+
+/// Transfers every committed tensor of a state, complete allocations included.
+fn raw_bytes<B: Backend>(harness: &Harness<B>) -> Vec<Vec<f32>> {
+    let bank = harness.state.main();
+    let mut tensors = Vec::new();
+    for group in [FULL, RING, MIRRORED, LATENT] {
+        let group = bank.native_kv(group).expect("group");
+        for layer in 0..harness.setup.layers {
+            tensors.push(host(group.keys(layer).expect("keys").clone()));
+            tensors.push(host(group.values(layer).expect("values").clone()));
+        }
+    }
+    if harness.setup.recurrent {
+        let (matrix, convolution) = bank
+            .recurrent(0)
+            .and_then(|group| group.batch_state(0))
+            .expect("recurrent state");
+        tensors.push(host(matrix.clone()));
+        tensors.push(host(convolution.clone()));
+    }
+    tensors
+}
+
+/// Requires equal lengths and equal bytes in every committed tensor, unused slots included.
+fn assert_same_bytes<B: Backend>(left: &Harness<B>, right: &Harness<B>) {
+    assert_eq!(left.state.lengths(), right.state.lengths());
+    assert_eq!(raw_bytes(left), raw_bytes(right));
 }
 
 /// A fixed multi-layer, multi-head sequence covering every write-ahead ending.
@@ -1064,7 +1492,6 @@ fn write_ahead_endings_match_the_model_in_a_fixed_sequence() {
         layers: 2,
         width: 2,
     };
-    let mut harness = Harness::new(setup);
     let operations = [
         Operation::WriteAhead(vec![2, 1], Finish::Publish),
         Operation::WriteAhead(vec![1, 0], Finish::Abandon),
@@ -1079,6 +1506,7 @@ fn write_ahead_endings_match_the_model_in_a_fixed_sequence() {
         Operation::WriteAhead(vec![1, 1], Finish::Interfere(0)),
         Operation::WriteAhead(vec![9, 9], Finish::Publish),
     ];
+    let mut harness = Harness::<TestBackend>::new(setup);
     for operation in &operations {
         let before = harness.oracle.clone();
         if !harness.apply(operation) {
@@ -1087,4 +1515,80 @@ fn write_ahead_endings_match_the_model_in_a_fixed_sequence() {
         harness.check();
     }
     assert_eq!(harness.state.lengths(), &[2, 2]);
+}
+
+#[cfg(any(
+    feature = "cpu",
+    feature = "cuda",
+    feature = "rocm",
+    all(feature = "metal", target_os = "macos")
+))]
+mod accelerators {
+    //! The same random histories on Burn's CubeCL backends.
+    //!
+    //! ```text
+    //! cargo test --locked --features metal --lib model_tests::accelerators -- --ignored --test-threads 1
+    //! cargo test --locked --features cuda --lib model_tests::accelerators -- --ignored --test-threads 1
+    //! cargo test --locked --no-default-features --features std,flex,cpu --lib model_tests::accelerators -- --ignored
+    //! ```
+    //!
+    //! Every comparison reads the device, so there are fewer cases than on
+    //! Flex; `PROPTEST_CASES` raises their number.
+
+    use proptest::test_runner::TestRunner;
+
+    use super::*;
+
+    /// Runs both kinds of random histories on one backend.
+    fn check_random_histories<B: Backend>() {
+        let config = || ProptestConfig {
+            cases: cases_or(12),
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        };
+        TestRunner::new(config())
+            .run(&histories(), |(setup, operations)| {
+                follow_the_model::<B>(setup, &operations);
+                Ok(())
+            })
+            .expect("the state follows the model");
+        TestRunner::new(config())
+            .run(&row_histories(), |(setup, operations)| {
+                leave_the_bytes_of_a_fresh_state::<B>(setup, &operations);
+                Ok(())
+            })
+            .expect("the state has the bytes of a fresh one");
+    }
+
+    /// Checks Metal.
+    #[cfg(all(feature = "metal", target_os = "macos"))]
+    #[test]
+    #[ignore = "needs an Apple GPU"]
+    fn metal_decode_states_follow_the_model() {
+        check_random_histories::<burn::backend::Metal<f32, i32>>();
+    }
+
+    /// Checks CUDA.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "needs an NVIDIA GPU"]
+    fn cuda_decode_states_follow_the_model() {
+        check_random_histories::<burn::backend::Cuda<f32, i32>>();
+    }
+
+    /// Checks ROCm.
+    #[cfg(feature = "rocm")]
+    #[test]
+    #[ignore = "needs an AMD GPU"]
+    fn rocm_decode_states_follow_the_model() {
+        check_random_histories::<burn::backend::Rocm<f32, i32>>();
+    }
+
+    /// Checks the CubeCL CPU backend.
+    #[cfg(feature = "cpu")]
+    #[test]
+    #[ignore = "compiles every kernel at run time"]
+    fn cpu_decode_states_follow_the_model() {
+        check_random_histories::<burn::backend::Cpu<f32, i32>>();
+    }
 }

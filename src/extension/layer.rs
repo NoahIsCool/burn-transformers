@@ -291,6 +291,15 @@ pub trait LayerState: Clone + Debug + Send + 'static {
             core::any::type_name::<Self>()
         )))
     }
+
+    /// Whether the state holds nothing that depends on any token.
+    ///
+    /// Operations on single rows of a decode state, which the
+    /// [serving engine](crate::serving) needs, then concern the model's cache
+    /// alone. The default is `false`, and these operations refuse the state.
+    fn remembers_nothing(&self) -> bool {
+        false
+    }
 }
 
 impl LayerState for () {
@@ -307,6 +316,11 @@ impl LayerState for () {
     /// Nothing to forget.
     fn truncate(&mut self, _lengths: &[usize]) -> Result<()> {
         Ok(())
+    }
+
+    /// Always.
+    fn remembers_nothing(&self) -> bool {
+        true
     }
 }
 
@@ -328,6 +342,11 @@ macro_rules! each_state {
             /// Truncates every contained state.
             fn truncate(&mut self, lengths: &[usize]) -> Result<()> {
                 self.iter_mut().try_for_each(|state| state.truncate(lengths))
+            }
+
+            /// Whether this holds for every contained state.
+            fn remembers_nothing(&self) -> bool {
+                self.iter().all(LayerState::remembers_nothing)
             }
         }
     };
@@ -353,6 +372,11 @@ impl<S: LayerState, T: LayerState> LayerState for (S, T) {
     fn truncate(&mut self, lengths: &[usize]) -> Result<()> {
         self.0.truncate(lengths)?;
         self.1.truncate(lengths)
+    }
+
+    /// Whether this holds for both states.
+    fn remembers_nothing(&self) -> bool {
+        self.0.remembers_nothing() && self.1.remembers_nothing()
     }
 }
 

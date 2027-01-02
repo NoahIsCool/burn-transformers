@@ -26,12 +26,17 @@ STUBS = {
             'printf "%s" "$id" >> "$CLUSTER/qsub"; printf "\\t%s" "$@" >> "$CLUSTER/qsub"; echo >> "$CLUSTER/qsub"; echo $id',
     "qstat": 'cat "$CLUSTER/queue" 2>/dev/null || true',
     "qacct": 'printf "jobnumber    %s\\nexit_status  0\\n" "$2"',
+    # What the job scripts call. A build reports one program, or fails with BUILD_STATUS.
+    "cargo": 'echo "$*" >> "$CLUSTER/cargo-calls"; case "$*" in *" pkgid "*) echo own@0.1.0;; '
+             '*" test "*) cat "$CLUSTER/artifact.json"; exit "${BUILD_STATUS:-0}";; esac',
+    "program": "true",
+    **dict.fromkeys(("rustc", "nvcc", "nvidia-smi", "module", "free", "nproc"), "echo 8.0"),
 }
 
 
 @unittest.skipUnless((SCRIPTS / "rerun.sh").is_file(), "the published crate omits the shell scripts")
-class RerunTests(unittest.TestCase):
-    """Follow one campaign from its submission to the removal of its build."""
+class ClusterTests(unittest.TestCase):
+    """The stand-in cluster that the tests below share."""
 
     def setUp(self):
         """Creates a one-commit clone that holds the scripts, an empty cluster folder, and the stubs."""
@@ -80,6 +85,10 @@ class RerunTests(unittest.TestCase):
                                 env={**self.environment, **settings}, check=False)
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+
+class RerunTests(ClusterTests):
+    """Follow one campaign from its submission to the removal of its build."""
 
     def jobs(self):
         """Each submission as ``{name: (id, ids it waits for, GPU type or None, script, groups)}``."""
@@ -185,6 +194,46 @@ class RerunTests(unittest.TestCase):
         self.assertIn("VALIDATION_PROJECT", self.rerun("run", status=2))
         self.assertIn("rerun.sh collect", self.rerun("collect", status=2))
         self.assertEqual(list(self.cluster.iterdir()), [])
+
+
+class JobTests(ClusterTests):
+    """Run the job scripts themselves, with stand-ins for Cargo and the GPU."""
+
+    def setUp(self):
+        """Submits a campaign and prepares what its jobs read."""
+        super().setUp()
+        self.rerun("submit")
+        for folder in ("models", "references"):
+            (self.cluster / folder).mkdir()
+        (self.cluster / "artifact.json").write_text(json.dumps({
+            "reason": "compiler-artifact", "executable": str(self.root / "stubs/program"), "profile": {"test": True},
+            "target": {"name": "suite", "kind": ["test"]}}) + "\n", encoding="utf-8")
+
+    def job(self, script, *groups, status, **settings):
+        """Runs a job script of the campaign and returns its output."""
+        folder = self.cluster / "jobs" / f"shortfalls-{self.commit[:8]}"
+        result = subprocess.run(["bash", folder / script, *groups], capture_output=True, text=True, check=False, env={
+            **self.environment, "VALIDATION_JOBS": str(folder), "TMPDIR": str(self.root), "JOB_ID": "7",
+            "JOB_NAME": "job", "NSLOTS": "1", **settings})
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return result.stdout + result.stderr
+
+    def test_a_build_removes_the_library_of_other_commits_first(self):
+        """All commits share a build folder, where Cargo would take a library that is newer than this source for current."""
+        self.job("build.sh", "main", status=0)
+        calls = (self.cluster / "cargo-calls").read_text(encoding="utf-8").splitlines()
+        steps = [call.split()[1] for call in calls]
+        self.assertLess(steps.index("clean"), steps.index("test"), calls)
+        self.assertIn("-p own@0.1.0", calls[steps.index("clean")])
+
+    def test_a_failed_build_stops_the_gpu_jobs(self):
+        """A program that did not compile must not pass for one that the commit does not have."""
+        self.assertIn("BUILD main FAILED", self.job("build.sh", "main", status=21, BUILD_STATUS="101"))
+        summary = self.job("gpu.sh", "suites", status=15)
+        self.assertIn("ABORT BUILD main FAILED", summary)
+        self.assertNotIn("SKIP", summary)
+        self.job("build.sh", "main", status=0)
+        self.assertNotIn("ABORT", self.job("gpu.sh", "suites", status=0, JOB_ID="8"))
 
 
 if __name__ == "__main__":

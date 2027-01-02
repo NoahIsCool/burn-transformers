@@ -35,6 +35,7 @@ pub mod modular_specs;
 pub mod peft_adapters;
 pub mod rope_parameters;
 pub mod safetensors_headers;
+pub mod state_files;
 
 /// Maximum bytes consumed from any one fuzzer input.
 pub const MAX_INPUT_BYTES: usize = 4096;
