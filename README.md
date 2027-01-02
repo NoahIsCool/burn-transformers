@@ -34,6 +34,10 @@ it learned, and then covers each part of the library.
   ragged batches, native-KV-head attention, sliding-window ring caches,
   score-bounded long-context attention (Muse Glimmer, DeepSeek, and custom
   code), and packed Q4/Q8 matmuls on Metal.
+- **Serving.** An OpenAI-compatible HTTP server, and the engine behind it for
+  your own program: requests join and leave a running batch, a prompt beginning
+  that several requests share is computed once, and decode states can be copied
+  and saved ([guide](SERVING.md)).
 - **Verified where it matters.** More than 2,500 tests, reference goldens generated
   with Hugging Face Transformers, property tests, eighteen fuzz targets, and 27
   Verus harnesses that prove the cache, planning, decoding, and checkpoint
@@ -374,6 +378,7 @@ mechanism's equations, reference, and implementation.
 | Feed-forward | SwiGLU/GeGLU, ungated, ReLU², and clamped SwiGLU; sparse experts with one router covering softmax or sigmoid scoring, top-k before or after scoring, group-limited selection, correction bias, renormalization, and shared experts, dispatched in memory-bounded expert blocks. |
 | State | Preallocated KV, ring, latent, recurrent, and cross-attention caches outside the parameters; atomic multi-layer step writes; transactional speculative staging ([used by](TRANSFORMER_INNOVATIONS.md#innovation-transactional-cache) DeepSeek-V2, Qwen3.5, and Nemotron-H); reorder, truncate, and reset. |
 | Generation | Greedy, temperature, top-k, top-p, min-p, repetition/presence/frequency penalties, logit bias, `min_new_tokens`, no-repeat n-grams, stop sequences, streaming callbacks, cache-aware beam search, and lossless speculative verification. |
+| Serving | [Continuous batching](SERVING.md) with long prompts read in pieces, reuse of shared prompt beginnings, cancellation, and bounded queues; decode states whose rows can be copied, cleared, and saved to SafeTensors files; an HTTP server in a [package of its own](server). |
 | Artifacts | Strict local SafeTensors discovery and streaming, models in the Hugging Face cache by name, [GGUF files](EXPERIMENTS.md#load-a-gguf-file) of llama.cpp with their tokenizers, exact dtype casts, exact decoding of MXFP4 and GGUF blocks, [FP8 matrices](#fp8-checkpoints) with block scales, native Q4/Q8 Burnpack sidecars, local tokenizers, and sandboxed chat templates with Hugging Face semantics. |
 
 ### Performance
@@ -640,7 +645,7 @@ matrices are not read.
   decoded to the load dtype.
 - A separate trainer, optimizer, or dataset framework. Experiments use native
   Burn training; packed quantized autodiff remains unsupported in Burn 0.21.
-- A CLI, HTTP server, continuous batching, tensor/model parallelism, or
+- A command-line program for generating text, tensor/model parallelism, or
   distributed execution.
 - Claims beyond 32K context on the current acceptance hardware.
 - Silent approximation of an unavailable architecture feature. Unsupported
@@ -655,6 +660,7 @@ matrices are not read.
 | [EXPERIMENTS.md](EXPERIMENTS.md) | Capturing, editing, and patching activations; reading weights and attributing logits; staged execution; attention policies; custom modules and specs. |
 | [DICTIONARIES.md](DICTIONARIES.md) | Sparse autoencoders and transcoders: attaching and steering, activation names, published formats, and training. |
 | [TRAINING.md](TRAINING.md) | Native Burn training, initialization policies, freezing, losses, and records. |
+| [SERVING.md](SERVING.md) | The HTTP server, continuous batching in your own program, and decode states that can be copied and saved. |
 | [examples/README.md](examples/README.md) | Runnable examples and the paper reproductions with their measured results. |
 | [ARCHITECTURE_COMPATIBILITY.md](ARCHITECTURE_COMPATIBILITY.md) | Model status: what is implemented, validated, and supported, with every evidence link. |
 | [SUPPORT.md](SUPPORT.md) | What a support claim means and the advertised v0.1 profiles. |

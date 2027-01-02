@@ -381,8 +381,9 @@ gates for the new families, and the release gates in
 ## Scope boundaries
 
 Do not require a universal graph DSL, exhaustive access to every temporary
-tensor, a new trainer framework, a serving platform, or larger checkpoint
-qualification to complete v0.2. Prefer a small stable set of typed computation
+tensor, a new trainer framework, more serving features than
+[SERVING.md](SERVING.md) describes, or larger checkpoint qualification to
+complete v0.2. Prefer a small stable set of typed computation
 points and ordinary Rust composition, expanding it when a concrete experiment
 needs more access. Quantization remains a supported research direction where
 implemented, with explicit execution and gradient capabilities; trainable
