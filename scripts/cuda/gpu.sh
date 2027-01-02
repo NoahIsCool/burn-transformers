@@ -37,6 +37,10 @@ set -o pipefail
 source "$VALIDATION_JOBS/env.sh"
 source "$JOBS/lib.sh"
 header "$@"
+# A failed build lacks programs, which `every` would take for programs that the commit does not have.
+if [ -e "$JOBS/build-failed" ]; then
+  say "ABORT $(cat "$JOBS/build-failed")"; STATUS=15; finish; exit $STATUS
+fi
 
 # tf32_tolerance <checkpoint>: prints the fixed TF32 tolerance assignments of a gate.
 tf32_tolerance() {
