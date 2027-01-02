@@ -14,6 +14,7 @@ have been read. They compare the tables and sentences of the January section in
 
 from datetime import datetime
 import json
+import math
 import re
 import unittest
 
@@ -30,6 +31,8 @@ HEADING = "### CUDA campaign (January 2)\n"
 #: The jobs of each campaign that ran gates on the L40S. Both start with the suites.
 LANES = {DECEMBER: (9408566, 9408610, 9408611), CAMPAIGN: (9554825, 9554826)}
 NUMBER = r"[0-9.]+(?:e-?[0-9]+)?"
+#: A number in a document, without the punctuation that may follow it.
+WRITTEN = r"[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?(?:e-?[0-9]+)?"
 #: One prompt of a gate that an envelope judges: its name, largest deviation and position, and mean.
 PROMPT = re.compile(rf"^(?:test \S+ \.\.\. )?(prompt \d): \d+ tokens, max \|Δ\| = ({NUMBER}) at position (\d+)[^,]*, "
                     rf"mean \|Δ\| = ({NUMBER})(?: \(bound ({NUMBER})\))?", re.M)
@@ -76,6 +79,17 @@ class JanuaryCudaRecordTests(unittest.TestCase):
     def quote(self, text):
         """Requires the January section to contain ``text``."""
         self.assertIn(text, self.words)
+
+    def states(self, text, sentence, *values):
+        """Requires ``text`` to contain ``sentence``, in which each ``#`` stands for one of ``values`` in as many digits as the text gives.
+
+        The logs give three digits, so a logged 3.75e-3 may be written as 3.7e-3 or as 3.8e-3.
+        """
+        found = re.search(re.escape(sentence).replace(re.escape("#"), f"({WRITTEN})"), text)
+        self.assertIsNotNone(found, f"missing: {sentence}")
+        for written, value in zip(found.groups(), values, strict=True):
+            self.assertTrue(any(rounds_to(value * (1 + shift), written.replace(",", "")) for shift in (0, 1e-9, -1e-9)),
+                            f"{written} is not {value} in: {sentence}")
 
     def header(self, *cells):
         """Requires a table of the section to have exactly these columns."""
@@ -218,6 +232,8 @@ class JanuaryCudaRecordTests(unittest.TestCase):
                     self.assertTrue(rounds_to(value, cell.removesuffix(", provisional")), (cell, value))
                 passes.append((before <= bound, now <= bound))
         self.assertEqual(passes, [(False, True)] * 3 + [(False, False)] * 3 + [(True, True)])
+        self.states(words("RELEASE_GATES.md"), "In the campaign of January 2, with unrounded scores on CUDA, the first value is # and passes, "
+                    "and the second is # and fails.", found[1][0][0], found[1][5][0])
 
     def test_the_fused_graph_beside_qwen2_7b_is_quoted_as_recorded(self):
         """On prompt 1 the gate's calibration prints how far PyTorch's fused attention on the CPU is from the truth."""
@@ -353,9 +369,10 @@ class JanuaryCudaRecordTests(unittest.TestCase):
             "cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache"})
         self.assertEqual(self.steps(V100, "qwen3.5-0.8b"), {})
         text = logs(CAMPAIGN)["qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache"]
-        cosines = re.findall(r"^(?:test \S+ \.\.\. )?(q[48]) CUDA/F16 (\w+) against (Flex/F32 cached|CUDA/F16 stateless) rows: lowest cosine (\S+) over", text, re.M)
+        cosines = re.findall(r"^(?:test \S+ \.\.\. )?q[48] CUDA/F16 \w+ against (?:Flex/F32 cached|CUDA/F16 stateless) rows: "
+                             r"lowest cosine (\S+) over", text, re.M)
         self.assertEqual(len(cosines), 6)
-        self.assertTrue(0.999998 <= min(float(value) for *_, value in cosines) < 0.999999, cosines)
+        self.assertTrue(0.999998 <= min(map(float, cosines)) < 0.999999, cosines)
         self.quote("Qwen3.5-0.8B passes its three tests on the L40S, as in December: the official 32-token chat generation and a padded "
                    "batch in F16, and packed Q8 and Q4 models. The packed models agree with the same ones on Flex in F32 (cosine at least "
                    "0.999998) and with their own stateless pass.")
@@ -394,6 +411,9 @@ class JanuaryCudaRecordTests(unittest.TestCase):
             return [100 * entry[statistic][field] / entry["orders"] for field in ("orders_beyond_bound", "orders_at_least_crate")
                     for statistic in ("max", "mean")]
 
+        self.assertEqual({entry["orders"] for entry in orders.values()}, {2000})
+        self.assertIn("2,000 random summation orders of SmolLM-135M's official graph with the new attention, on a CPU",
+                      words("acceptance/measurements/README.md"))
         self.quote("{:.0f}% and {:.0f}% of 2,000 orders exceed the two bounds there, about as many as with scores in F16, and {:.0f}% and "
                    "{:.0f}% deviate at least as much as this crate".format(*shares(orders["f32-attention"])))
         for field in (0, 1):
@@ -408,59 +428,116 @@ class JanuaryCudaRecordTests(unittest.TestCase):
         self.assertEqual(self.record["summation_order"], [])
 
     def test_the_suites_pass_on_both_gpus(self):
-        """All 59 tests passed, and the chapters on goldens, parity and adapters quote the largest deviations of both GPUs."""
-        everywhere = " ".join((ROOT / "RELEASE_GATES.md").read_text(encoding="utf-8").replace("`", "").split())
+        """All 59 tests passed, and the texts on goldens, parity and adapters quote the largest deviations of both GPUs."""
         suites = ("backend_parity--", "tiny_goldens_", "cuda_operations--", "lib--", "packed_cuda_kernels--")
-        for gpu, job, quotes in ((L40S, 9554825, ("2.9e-3", "1.3e-2", "1.0e-2", "1.8e-3", "3.7e-2", "3.8e-3")),
-                                 (V100, 9554827, ("1.1e-6", "3.7e-6", "7.6e-6", "9.4e-7", "2.8e-5", "1.1e-6"))):
-            with self.subTest(gpu=gpu):
-                steps = [step for entry in self.record["jobs"] if entry["id"] == job for step in entry["steps"]
-                         if step["step"].startswith(suites)]
-                self.assertEqual((len(steps), {step["exit_code"] for step in steps}), (59, {0}))
-                key = next(key for key in self.record["tiny_goldens"] if key.startswith(gpu))
-                goldens, parity = self.record["tiny_goldens"][key].values(), self.record["backend_parity"][key]
-                plain, adapted, packed = ([case for name, case in parity.items() if ("adapter" in name, "packed" in name) == kind]
-                                          for kind in ((False, False), (True, False), (True, True)))
-                self.assertEqual((len(goldens), len(plain), len(adapted), len(packed)), (18, 38, 21, 2))
-
-                def largest(cases):
-                    """The largest deviation of any pass of these cases."""
-                    return max(max(case["stateless"], case["unpadded"], case["cached"]) for case in cases)
-
-                for value, text in zip((max(case["logits"] for case in goldens), max(case["hidden_states"] for case in goldens),
-                                        largest(plain), max(case["largest_relative"] for case in plain),
-                                        largest(adapted), largest(packed)), quotes):
-                    with self.subTest(quote=text):
-                        # The logs give three digits, so 3.75e-3 is as close to 3.7e-3 as to 3.8e-3.
-                        unit = 10 ** (int(text.split("e")[1]) - 1)
-                        self.assertAlmostEqual(value, float(text), delta=0.5001 * unit)
-                        self.assertIn(text, everywhere)
+        for job in (9554825, 9554827):
+            steps = [step for entry in self.record["jobs"] if entry["id"] == job for step in entry["steps"] if step["step"].startswith(suites)]
+            self.assertEqual((len(steps), {step["exit_code"] for step in steps}), (59, {0}))
         self.quote("Suites: all 59 tests pass on both GPUs.")
-        self.assertIn("An L40S gives the same figures, and a Tesla V100, which multiplies in F32, deviates by at most 2.8e-5 and 1.1e-6 "
-                      "in these two cases", everywhere)
+
+        def deviation(case):
+            """The largest deviation of any pass of one parity case."""
+            return max(case["stateless"], case["unpadded"], case["cached"])
+
+        def device(section, gpu):
+            """One GPU's cases in a section of a record."""
+            found, = (cases for key, cases in section.items() if key.startswith(gpu))
+            return found
+
+        def parity(gpu, kind, rank=deviation):
+            """Name and values of the worst case with (adapter, packed weights) as in ``kind``."""
+            return max(((name, case) for name, case in device(self.record["backend_parity"], gpu).items()
+                        if ("adapter" in name, "packed" in name) == kind), key=lambda entry: rank(entry[1]))
+
+        gates, comments = words("RELEASE_GATES.md"), words("tests/backend_parity.rs")
+        plain, adapted, packed = (False, False), (True, False), (True, True)
+        goldens = []
+        for record in (self.december, self.record):
+            on_l40s, on_v100 = (device(record["tiny_goldens"], gpu) for gpu in (L40S, V100))
+            name, hidden = max(on_l40s.items(), key=lambda entry: entry[1]["hidden_states"])
+            self.assertEqual(name, "olmo2")
+            goldens.append([max(case["logits"] for case in on_l40s.values()), hidden["hidden_states"], hidden["hidden_state_scale"],
+                            max(case["logits"] for case in on_v100.values()), max(case["hidden_states"] for case in on_v100.values())])
+        self.assertEqual(goldens[0], goldens[1])
+        self.states(gates, "(campaigns of December 24 and January 2, with equal figures) the largest deviations are # for logits and # for an "
+                    "olmo2 hidden state of magnitude # on an L40S, which uses TF32, and # and # on a Tesla V100, which multiplies in F32.",
+                    *goldens[1])
+
+        def relative(case):
+            """The largest deviation of a parity case over its scale."""
+            return case["largest_relative"]
+
+        gemma, qwen = parity(L40S, plain), parity(L40S, plain, relative)
+        smollm3, modular, deepseek = parity(L40S, adapted), parity(L40S, adapted, relative), parity(L40S, packed)
+        v100, v100_smollm3, v100_deepseek = (parity(V100, kind) for kind in (plain, adapted, packed))
+        self.assertEqual([name.split(" (")[0] for name, _ in (gemma, qwen, smollm3, modular, deepseek, v100_smollm3, v100_deepseek)], [
+            "Gemma 3 text", "Qwen3.5", "SmolLM3 NoPE layers", "modular causal", "DeepSeek-V2 packed as Q8", "SmolLM3 NoPE layers",
+            "DeepSeek-V2 packed as Q8"])
+        before = max(map(deviation, device(self.december["backend_parity"], L40S).values()))
+        v100_relative = relative(parity(V100, plain, relative)[1])
+        self.states(gates, "An L40S stays within # (Gemma 3, logit scale #; the largest relative deviation is #), and a Tesla V100, held to the "
+                    "F32 bound, within # (relative #; CUDA campaign of January 2). In the campaign of December 24, before the second and third "
+                    "cached batch and the Mamba-2 kernels were added, the L40S stayed within #.",
+                    deviation(gemma[1]), gemma[1]["logit_scale"], relative(qwen[1]), deviation(v100[1]), v100_relative, before)
+        self.states(gates, "the largest deviation is # at a scale of # (SmolLM3), and # at a scale of # for the packed model. An L40S gives the "
+                    "same figures, and a Tesla V100, which multiplies in F32, deviates by at most # and # in these two cases",
+                    deviation(smollm3[1]), smollm3[1]["logit_scale"], deviation(deepseek[1]), deepseek[1]["logit_scale"],
+                    deviation(v100_smollm3[1]), deviation(v100_deepseek[1]))
+        share = max(deviation(case) / (1e-2 + 1e-2 * case["logit_scale"])
+                    for name, case in device(self.record["backend_parity"], L40S).items() if "adapter" in name)
+        self.states(comments, "the largest absolute deviation is # for Gemma 3 text (logit scale #) and the largest relative one # (Qwen3.5), "
+                    "under a fifth of the bound's relative part. With adapters it needs at most # % of the bound: the largest absolute "
+                    "deviation is # for SmolLM3 (logit scale #), the largest relative one # for the modular decoder (scale #), and DeepSeek-V2 "
+                    "packed as Q8 deviates by at most # (scale #).",
+                    deviation(gemma[1]), gemma[1]["logit_scale"], relative(qwen[1]), math.ceil(100 * share), deviation(smollm3[1]),
+                    smollm3[1]["logit_scale"], relative(modular[1]), modular[1]["logit_scale"], deviation(deepseek[1]),
+                    deepseek[1]["logit_scale"])
+        self.states(comments, "The V100 multiplies in F32 and passes [F32_BOUND] with at most # (scale #) and a relative #, and with adapters "
+                    "with at most # (scale #).", deviation(v100[1]), v100[1]["logit_scale"], v100_relative, deviation(v100_smollm3[1]),
+                    v100_smollm3[1]["logit_scale"])
+        olmo = device(self.record["backend_parity"], L40S)["OLMo 2"]
+        self.states(words("tests/support/backend_numerics.rs"), "the largest relative deviation of the suite's models without adapters is # "
+                    "(Qwen3.5 and OLMo 2)", relative(qwen[1]))
+        self.assertEqual(f"{relative(olmo):.1e}", f"{relative(qwen[1]):.1e}")
 
     def test_activations_and_gradients_stay_within_their_limits(self):
         """The L40S needs the allowance for rounded weights for 27 gradients of two families, and the V100 for none."""
-        everywhere = " ".join((ROOT / "RELEASE_GATES.md").read_text(encoding="utf-8").replace("`", "").split())
-        reading = re.compile(rf": (\d+) readings, largest deviation ({NUMBER}) at \S+ \(scale ({NUMBER})\)$", re.M)
-        beyond = re.compile(r"^(.+?), gradients, .* deviates by \S+, beyond \S+, and roundings of the weights alone move it", re.M)
+        reading = re.compile(rf"^(?:test \S+ \.\.\. )?([^,\n]+).*: (\d+) readings, largest deviation ({NUMBER}) at (\S+) \(scale ({NUMBER})\)$", re.M)
+        beyond = re.compile(rf"^(.+?), gradients, .* deviates by ({NUMBER}), beyond ({NUMBER}), and roundings of the weights alone move it "
+                            rf"by up to ({NUMBER})$", re.M)
+        figures = {}
         for gpu, job, limit in ((L40S, 9554825, 1e-2), (V100, 9554827, 2e-5)):
             printed = logs(CAMPAIGN, [job])
-            shares = {}
             for kind in ("hooked_families", "gradients"):
-                found = [(int(count), float(value) / (limit + limit * float(scale)))
-                         for count, value, scale in reading.findall(printed[f"backend_parity--cuda_{kind}_match_flex"])]
-                shares[kind] = sum(count for count, _ in found), max(share for _, share in found)
-            families = beyond.findall(printed["backend_parity--cuda_gradients_match_flex"])
-            with self.subTest(gpu=gpu):
-                self.assertEqual([count for count, _ in shares.values()], [18_688, 10_954])
-                self.assertLess(shares["hooked_families"][1], 0.22)
-                self.assertEqual({name: families.count(name) for name in set(families)},
-                                 {"Qwen3.5": 19, "Muse Glimmer": 8} if gpu == L40S else {})
-                self.assertEqual(shares["gradients"][1] > 1, gpu == L40S)
-        self.assertIn("An RTX 3090 and an L40S each need this for 27 of 10,954 gradients, all of them in Qwen3.5 and Muse Glimmer. The "
-                      "18,688 activations stay within 22 % of the bound on both. A Tesla V100, which multiplies in F32, stays within its "
-                      "bound everywhere.", everywhere)
+                found = [(family, int(count), float(value), place, float(scale))
+                         for family, count, value, place, scale in reading.findall(printed[f"backend_parity--cuda_{kind}_match_flex"])]
+                figures[gpu, kind] = (sum(count for _, count, *_ in found),
+                                      [(value / (limit + limit * scale), family) for family, _, value, _, scale in found],
+                                      max((value / max(scale, 1), family, place) for family, _, value, place, scale in found))
+            figures[gpu, "beyond"] = [(family, *map(float, values)) for family, *values in
+                                      beyond.findall(printed["backend_parity--cuda_gradients_match_flex"])]
+        activations, gradients = (figures[L40S, kind] for kind in ("hooked_families", "gradients"))
+        self.assertEqual([figures[V100, kind][0] for kind in ("hooked_families", "gradients")], [activations[0], gradients[0]])
+        families = [family for family, *_ in figures[L40S, "beyond"]]
+        self.assertEqual(set(families), {"Qwen3.5", "Muse Glimmer"})
+        self.assertEqual(figures[V100, "beyond"], [])
+        _, family, place = activations[2]
+        self.assertTrue(family == "Qwen3.5" and ".recurrence." in place, (family, place))
+        percent = {key: math.ceil(100 * max(share for share, _ in found[1])) for key, found in figures.items() if key[1] != "beyond"}
+        self.states(words("RELEASE_GATES.md"), "An RTX 3090 and an L40S each need this for # of # gradients, all of them in Qwen3.5 and Muse "
+                    "Glimmer. The # activations stay within # % of the bound on both. A Tesla V100, which multiplies in F32, stays within its "
+                    "bound everywhere.", len(families), gradients[0], activations[0], percent[L40S, "hooked_families"])
+        comments = words("tests/backend_parity.rs")
+        self.states(comments, "The # activations at hook points need at most # % of the bound; the largest relative deviation is #, in Qwen3.5's "
+                    "delta rule. Of # gradients, # of Qwen3.5 and # of Muse Glimmer exceed the bound, by up to a factor of #. Rounding the "
+                    "weights alone moves each of these on Flex by at least # % of its deviation, and mostly by several times as much. All other "
+                    "families need at most # % of the bound.",
+                    activations[0], percent[L40S, "hooked_families"], activations[2][0], gradients[0], families.count("Qwen3.5"),
+                    families.count("Muse Glimmer"), max(value / bound for _, value, bound, _ in figures[L40S, "beyond"]),
+                    math.floor(100 * min(moved / value for _, value, _, moved in figures[L40S, "beyond"])),
+                    math.ceil(100 * max(share for share, name in gradients[1] if name not in families)))
+        self.states(comments, "No activation needs more than # % of that bound, and no gradient more than # %.",
+                    percent[V100, "hooked_families"], percent[V100, "gradients"])
 
     def test_one_attention_call_got_more_accurate(self):
         """The errors of a single call in units of its output's rounding, from the same test in both campaigns."""
@@ -482,6 +559,9 @@ class JanuaryCudaRecordTests(unittest.TestCase):
                 self.assertEqual(cells, [root, root_now, largest, largest_now])
                 self.assertLess(float(root_now), float(root))
                 self.assertLess(float(largest_now), float(largest))
+        most = [max(float(largest) for _, largest in now[gpu].values()) for gpu in ("L40S", "V100")]
+        self.states(words("tests/cuda_operations.rs"), "so its error is about one unit: at most # on an L40S, where TF32 rounds p as well, and # "
+                    "on a V100.", *most)
 
     def test_the_speed_table_repeats_both_records(self):
         """Tokens per second and memory of the same runs, and how much slower the second campaign is on a machine of the same kind."""
@@ -498,7 +578,7 @@ class JanuaryCudaRecordTests(unittest.TestCase):
         rows = table(self.section, "Checkpoint", "Prompt, December 24")
         self.assertEqual(len(rows), len(self.record["speed"]))
         self.quote("a 512-token prompt, then 128 cached greedy steps, batch 1, medians of 10 repetitions after 3 warm-ups.")
-        slower = {}
+        slower, decodes = {}, {}
         for name, *cells in rows:
             step = name.lower().replace(", ", "-") + "--speed"
             before = measured(self.december, "snapshot_jobs", 9408678, step)
@@ -507,9 +587,12 @@ class JanuaryCudaRecordTests(unittest.TestCase):
                 with self.subTest(checkpoint=name, cell=cell):
                     self.assertTrue(rounds_to(value, cell.removesuffix(" MiB").replace(",", "")), value)
             slower[name.split(",")[0]] = [100 * (1 - now[place] / before[place]) for place in (0, 1, 3)]
+            decodes[name] = now[1], before[1]
         prompt, decode, whole = zip(*slower.values())
         self.quote(f"Prompts run {min(prompt):.1f}% to {max(prompt):.1f}% slower than in December, and decoding {min(decode):.1f}% to "
                    f"{max(decode):.1f}%.")
+        self.states(words("CHANGELOG.md"), "On an NVIDIA L40S, SmolLM-135M in F16 decodes # tokens per second, after # on December 24",
+                    *decodes["SmolLM-135M, F16"])
         whole = dict(zip(slower, whole))
         self.quote(f"With generate_causal, which reads the prompt and decodes, SmolLM-135M is {whole['SmolLM-135M']:.1f}% slower, "
                    f"Llama-3.1-8B {whole['Llama-3.1-8B']:.1f}% slower, and Qwen3.5-0.8B {-whole['Qwen3.5-0.8B']:.1f}% faster. All 18 pull "
@@ -557,29 +640,62 @@ class JanuaryCudaRecordTests(unittest.TestCase):
                    f"In {waiting / 60:.0f} of them no job ran, because all waited in the queue.")
         groups = {group.split(":")[0] for job in self.record["jobs"] for group in job["groups"]}
         self.assertFalse(groups & {"order", "population", "llama", "profile"})
-        self.quote("It is the last of 18 pull requests that were merged after December's commit")
-        self.assertTrue(any(note.startswith("The files of b633c30c are those of bf55970a") and "18 pull requests were merged" in note
-                            for note in self.record["notes"]))
+        note, = (note for note in self.record["notes"] if note.startswith("The files of b633c30c are those of bf55970a"))
+        merged = int(re.search(r"(\d+) pull requests were merged", note).group(1))
+        self.quote(f"It is the last of {merged} pull requests that were merged after December's commit")
+        self.assertIn(f"Between them F16 and BF16 attention moved to F32, along with {merged - 1} other pull requests.", words("BENCHMARKS.md"))
 
     def test_december_s_section_says_what_changed_since(self):
         """It describes an older commit, so it opens with what holds today and no longer calls the first change missing."""
-        _, december = section("### CUDA campaign (December 24)\n")
-        self.assertIn("January 2, 2027: this section describes f05357cc.", december.replace("*", ""))
+        december = re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", section("### CUDA campaign (December 24)\n")[1].replace("**", ""))
+        self.assertIn("January 2, 2027: this section describes f05357cc.", december)
         self.assertNotIn("neither has been made", december)
         self.assertIn("It is finished on another branch and not on main.", december)
-        self.assertIn("In the campaign of January 2 failures 2 and 3 no longer occur, and failures 1 and 4 do.",
-                      re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", december))
+        self.assertIn("In the campaign of January 2 failures 2 and 3 no longer occur, and failures 1 and 4 do.", december)
+
+    def test_every_text_names_the_failures_that_are_left(self):
+        """Wherever a document lists the gates that fail on CUDA, it lists the findings of this record and no other ones."""
+        self.assertEqual([finding["id"] for finding in self.record["findings"]], ["smollm-135m-f16-prompt", "gemma-bf16-long-cached"])
+        for document, sentences in {
+            "RELEASE_GATES.md": ("with four open failures, of which two are left since the campaign of January 2",
+                                 "On CUDA one check of the BF16 gate fails, a comparison of the model with itself."),
+            "SUPPORT.md": ("In the second one, two gates fail on an L40S: SmolLM-135M in F16, and gemma-3-4b-it in BF16.",),
+            "ARCHITECTURE_COMPATIBILITY.md": (
+                "On January 2, 2027, two half-precision gates fail on the L40S. SmolLM-135M in F16 exceeds its bounds",
+                "gemma-3-4b-it in BF16 exceeds the provisional tolerance between a cached chunk and a pass without a cache",
+                "Qwen3-4B and Qwen2-7B in BF16 pass now."),
+            "CHANGELOG.md": ("those of Qwen3-4B and Qwen2-7B in BF16 pass. SmolLM-135M in F16 and a comparison of gemma-3-4b-it in BF16 with "
+                             "itself still fail",),
+            "acceptance/measurements/README.md": (
+                "Two of the four half-precision gates that failed in December pass now, and two still fail.",),
+        }.items():
+            text = words(document)
+            for sentence in sentences:
+                with self.subTest(document=document, sentence=sentence):
+                    self.assertIn(sentence, text)
         for document in ("SUPPORT.md", "ARCHITECTURE_COMPATIBILITY.md", "BENCHMARKS.md"):
             with self.subTest(document=document):
                 self.assertIn("RELEASE_GATES.md#cuda-campaign-january-2", (ROOT / document).read_text(encoding="utf-8"))
 
     def test_the_book_names_the_failures_that_are_left(self):
-        """The chapter on backends links to the January section. The published crate omits the book."""
+        """The chapter on backends gives the results of both campaigns in short. The published crate omits the book."""
         if PACKAGE_CONTENTS.is_packaged_archive(ROOT):
             self.skipTest("the book is repository-only")
-        chapter = " ".join((ROOT / "book/src/building-blocks/backends.md").read_text(encoding="utf-8").split())
-        self.assertIn("RELEASE_GATES.md#cuda-campaign-january-2", chapter)
-        self.assertIn("Two checks with 16-bit weights fail on the L40S. SmolLM-135M in F16", chapter)
+        self.assertIn("RELEASE_GATES.md#cuda-campaign-january-2", (ROOT / "book/src/building-blocks/backends.md").read_text(encoding="utf-8"))
+        chapter = words("book/src/building-blocks/backends.md")
+        self.assertIn("Two checks with 16-bit weights fail on the L40S. SmolLM-135M in F16 is further from the original than its test allows. "
+                      "gemma-3-4b-it in BF16 gives other logits when it reads a long text in parts than when it reads it at once", chapter)
+        steps = [(job["gpu"]["name"], step) for record in (self.december, self.record) for jobs in ("jobs", "snapshot_jobs")
+                 for job in record.get(jobs, []) for step in job["steps"]]
+        largest = {gpu: max(step["largest_deviation_from_reference"] for name, step in steps if name == gpu
+                            and ("-f32--" in step["step"] or step["step"].startswith("flan")) and "largest_deviation_from_reference" in step)
+                   for gpu in (L40S, V100)}
+        self.states(chapter, "In the recorded runs, logits were off by up to #, against less than 0.0002 on a V100.", largest[L40S])
+        self.assertLess(largest[V100], 0.0002)
+        checkpoints = {re.sub("-[14]layer$", "", prefix) for prefix in CHECKPOINTS.values()} | {"flan-t5-small", "qwen3.5-0.8b"}
+        self.assertTrue(all(any(step["step"].startswith(name) for _, step in steps) for name in checkpoints))
+        self.assertEqual(len(checkpoints), 9)
+        self.assertIn("nine checkpoints were checked on an L40S, a V100, or both, last on January 2, 2027.", chapter)
 
 
 if __name__ == "__main__":
