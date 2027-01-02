@@ -764,6 +764,20 @@ class ReleaseGateTests(unittest.TestCase):
                 self.assertIn("--standards", audit)
                 self.assertNotIn("--inventory-only", audit)
 
+    def test_source_gate_checks_the_standalone_packages_as_ci_does(self):
+        """Building the library does not compile them, so the gate runs each command that CI has for them."""
+
+        if GATES.package_contents.is_packaged_archive(GATES.CRATE):
+            self.skipTest("the archive holds no workflow")
+        workflow = (GATES.CRATE / ".github/workflows/ci.yml").read_text()
+        wanted = set(re.findall(r"cargo ((?:fmt|clippy|test|build) --manifest-path .+)", workflow))
+        self.assertIn("test --manifest-path fuzz/Cargo.toml --locked --lib --tests", wanted)
+        planned = set()
+        for command in GATES.command_plan("source", Path("/tmp/output"), "stable", None, False):
+            text = " ".join(command).replace(f" --target-dir {GATES.CRATE / 'target'}", "")
+            planned.add(text.replace(f"{GATES.CRATE}/", "").removeprefix("cargo +stable "))
+        self.assertEqual(wanted - planned, set())
+
     def test_msrv_alias_is_checked_exactly(self):
         """A rolling stable alias must never silently substitute a newer MSRV."""
 

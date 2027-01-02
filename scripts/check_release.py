@@ -38,6 +38,10 @@ FEATURES = "std,flex,tokenizers,chat-templates,autodiff"
 # Features that add a GPU backend.
 ACCELERATORS = ("metal", "cuda", "rocm")
 GATES = ("source", "msrv", "coverage", "dependencies", "accelerator-compile", "package", "verus", "guides")
+# Packages with a lockfile of their own, and what `cargo test` selects in them. No build of the
+# library compiles them, so they can stop compiling unnoticed when an interface changes.
+# `--all-targets` would also run the programs of `fuzz`, and these have no end.
+STANDALONE_PACKAGES = {"scripts/coverage-layout": [], "fuzz": ["--lib", "--tests"]}
 MINIMUM_BUILD_FREE_BYTES = 20 * 1024**3
 # crates.io rejects uploads above 10 MiB. The package gate fails well before
 # that, so ordinary growth surfaces as a decision about what to publish rather
@@ -698,9 +702,9 @@ def command_plan(gate: str, output: Path, toolchain: str, msrv: str, offline: bo
     locked = ["--locked"] + (["--offline"] if offline else [])
     feature_args = ["--no-default-features", "--features", FEATURES]
     layout_manifest = ["--manifest-path", str(CRATE / "scripts/coverage-layout/Cargo.toml")]
-    # Both standalone packages share the runtime crate's normal target location.
+    # The standalone packages share the runtime crate's normal target location.
     # This avoids creating a nested build directory inside packaged tool sources.
-    layout_target = ["--target-dir", str(CRATE / "target")]
+    shared_target = ["--target-dir", str(CRATE / "target")]
     if gate == "source":
         # Compile and exercise the optional native Burn Learner integration.
         # Keep the separately bound coverage feature profile explicit above.
@@ -714,10 +718,17 @@ def command_plan(gate: str, output: Path, toolchain: str, msrv: str, offline: bo
             cargo + ["check"] + manifest + locked + ["--no-default-features", "--features", "std"],
             cargo + ["doc"] + manifest + locked + feature_args + ["--no-deps"],
             [sys.executable, "-m", "unittest", "discover", "-s", str(CRATE / "scripts/tests"), "-v"],
-            cargo + ["fmt"] + layout_manifest + ["--check"],
-            cargo + ["clippy"] + layout_manifest + locked + layout_target + ["--all-targets", "--", "-D", "warnings"],
-            cargo + ["test"] + layout_manifest + locked + layout_target,
-            cargo + ["build"] + layout_manifest + locked + layout_target,
+            *[
+                cargo + command
+                for package, tests in STANDALONE_PACKAGES.items()
+                for package_manifest in [["--manifest-path", str(CRATE / package / "Cargo.toml")]]
+                for command in (
+                    ["fmt"] + package_manifest + ["--check"],
+                    ["clippy"] + package_manifest + locked + shared_target + ["--all-targets", "--", "-D", "warnings"],
+                    ["test"] + package_manifest + locked + shared_target + tests,
+                )
+            ],
+            cargo + ["build"] + layout_manifest + locked + shared_target,
             [sys.executable, str(CRATE / "scripts/check_documentation.py"),
              "--standards",
              "--classifier", str(CRATE / "target/debug/transformers-coverage-layout"),
@@ -733,7 +744,7 @@ def command_plan(gate: str, output: Path, toolchain: str, msrv: str, offline: bo
     if gate == "msrv":
         return [
             ["cargo", f"+{msrv}", "test"] + manifest + locked + feature_args,
-            ["cargo", f"+{msrv}", "test"] + layout_manifest + locked + layout_target,
+            ["cargo", f"+{msrv}", "test"] + layout_manifest + locked + shared_target,
         ]
     if gate == "coverage":
         return [cargo + ["llvm-cov"] + manifest + locked + feature_args + [
