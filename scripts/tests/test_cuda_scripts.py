@@ -245,7 +245,7 @@ class AttentionGraphTests(unittest.TestCase):
         for excluded in (None, mask):
             arguments = (GroupedAttention(), query, key, value, excluded)
             expected, weights = eager_attention_forward(*arguments, scaling=8**-0.5)
-            for graph in (ATTENTION.f32_scores, ATTENTION.burn_default):
+            for graph in (ATTENTION.f32_scores, ATTENTION.f32_attention, ATTENTION.burn_default):
                 context, probabilities = graph(*arguments, scaling=8**-0.5, dropout=0.0, sliding_window=None)
                 self.assertLess((context - expected).abs().max().item(), 1e-6)
                 self.assertLess((probabilities - weights).abs().max().item(), 1e-6)
@@ -262,9 +262,14 @@ class AttentionGraphTests(unittest.TestCase):
         value = torch.tensor([[[[1.0], [0.0]]]], dtype=torch.bfloat16)
         # The scores are 150.0625 and 148.53125, which BF16 rounds to 150 and 149.
         exact, rounded = (1 / (1 + torch.tensor(-gap).exp()) for gap in (1.53125, 1.0))
-        for graph, expected in ((ATTENTION.f32_scores, exact), (ATTENTION.burn_default, rounded)):
-            context, _ = graph(GroupedAttention(), query, key, value, None, scaling=1.0)
+        for graph, expected, kept in (
+            (ATTENTION.f32_scores, exact, torch.bfloat16),
+            (ATTENTION.f32_attention, exact, torch.float32),
+            (ATTENTION.burn_default, rounded, torch.bfloat16),
+        ):
+            context, weights = graph(GroupedAttention(), query, key, value, None, scaling=1.0)
             self.assertLess((context.float() - expected).abs().max().item(), 2**-8)
+            self.assertEqual((weights.dtype, context.dtype), (kept, torch.bfloat16))
 
 
 class SummationOrderTests(unittest.TestCase):

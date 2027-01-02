@@ -13,7 +13,7 @@ that spread.
 This script measures it. In each trial every linear layer of Transformers'
 graph adds its terms in a fresh random order (the columns of the weight and of
 the activation are permuted together). Nothing else changes, so the spread is
-that of a part of the freedom a correct kernel has. There are up to four populations:
+that of a part of the freedom a correct kernel has. There are up to five populations:
 
 ``half products``
     the library's own F16 or BF16 product, the one PyTorch's graph runs on this
@@ -21,14 +21,18 @@ that of a part of the freedom a correct kernel has. There are up to four populat
     of a tile is their own.
 ``F32 products``
     operands widened to F32, multiplied and added in F32, rounded once.
-``Burn's attention``
+``F32 attention``
     the half products again, with the attention graph that this crate runs by
-    default on CUDA (``attention_graphs.burn_default``) in the place of
-    Transformers' eager one. It computes the same formula and rounds at other
-    places, which moves many more last bits than another order of a sum does.
+    default since January 2027 (``attention_graphs.f32_attention``) in the place
+    of Transformers' eager one. It computes the same formula and rounds only the
+    output, which moves many more last bits than another order of a sum does.
+``Burn's attention``
+    the same with the graph that this crate ran on CUDA before that
+    (``attention_graphs.burn_default``), which rounds every step.
 ``Burn's attention and bias``
     only for a model whose linear layers have biases: the same, and each product
-    is rounded before its bias is added and again after it, as this crate does.
+    is rounded before its bias is added and again after it, as this crate did in
+    the campaigns of December 24 and January 2.
     PyTorch adds the bias inside the product (``addmm``) and rounds once.
 
 Two subcommands:
@@ -81,6 +85,7 @@ QUANTILES = (0.05, 0.25, 0.5, 0.75, 0.95, 1.0)
 POPULATIONS = {
     "half products": ("half", None),
     "F32 products": ("f32", None),
+    "F32 attention": ("half", attention_graphs.f32_attention),
     "Burn's attention": ("half", attention_graphs.burn_default),
     "Burn's attention and bias": ("half, then bias", attention_graphs.burn_default),
 }
