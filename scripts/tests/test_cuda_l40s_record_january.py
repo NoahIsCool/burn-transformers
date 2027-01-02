@@ -47,6 +47,14 @@ def section(heading):
     return found, " ".join(found.replace("`", "").split())
 
 
+def words(name):
+    """A document, or the comments of a Rust file, as single-spaced words without marks and without the targets of links."""
+    text = (ROOT / name).read_text(encoding="utf-8")
+    if name.endswith(".rs"):
+        text = "\n".join(re.findall(r"^\s*//[/!]?(.*)$", text, re.M))
+    return " ".join(re.sub(r"\[([^]]+)\]\([^)]*\)", r"\1", text).replace("`", "").replace("**", "").split())
+
+
 def logs(campaign, jobs=None):
     """The step logs of a campaign's jobs by step name; without ``jobs``, those of its gates on the L40S."""
     folder = repository_evidence(campaign / "narrative.json").parent / "logs"
@@ -63,6 +71,7 @@ class JanuaryCudaRecordTests(unittest.TestCase):
         cls.record = json.loads(RECORD.read_text(encoding="utf-8"))
         cls.december = json.loads(DECEMBER_RECORD.read_text(encoding="utf-8"))
         cls.section, cls.words = section(HEADING)
+        cls.words = cls.words.replace("**", "")
 
     def quote(self, text):
         """Requires the January section to contain ``text``."""
@@ -308,6 +317,50 @@ class JanuaryCudaRecordTests(unittest.TestCase):
                    "0.875 in BF16 and 0.078 in F16 (both SmolLM3-3B). On the V100 the gap of SmolLM-135M in F16 went from 0 to 0.057. "
                    "The gates print these gaps and do not judge them. The cause was not measured.")
 
+    def test_padded_rows_that_changed_are_quoted_as_recorded(self):
+        """Rows of a padded batch equalled a pass over each row alone in December, and some no longer do."""
+        row = re.compile(rf"^(?:test \S+ \.\.\. )?batched row (\d): max \|Δ\| = (?:{NUMBER} to the reference, )?({NUMBER}) to the "
+                         rf"stateless pass(?: \(provisional tolerance ({NUMBER})\))?$", re.M)
+
+        def rows(printed):
+            """Every judged row of the half-precision gates: its difference, and the tolerance where the gate prints it."""
+            return {(step, index): (float(value), limit) for step, text in printed.items() if re.search(r"-b?f16--batched$", step)
+                    for index, value, limit in row.findall(text)}
+
+        before, now = (rows(logs(campaign)) for campaign in (DECEMBER, CAMPAIGN))
+        self.assertEqual(set(before), set(now))
+        self.assertEqual({value for value, _ in before.values()}, {0})
+        changed = {key: value for key, (value, _) in now.items() if value}
+        worst = max(changed, key=changed.get)
+        self.assertEqual(worst[0], "gemma-bf16--batched")
+        self.assertEqual({float(limit) for _, limit in now.values() if limit}, {0.5})
+        self.assertRegex((ROOT / "tests/gpt_oss_artifacts.rs").read_text(encoding="utf-8"), r"\(TensorDType::BF16, 0\.5\),\n\];")
+        self.quote(f"On the L40S, {len({step for step, _ in now})} of these gates compare {len(now)} rows of a padded batch in BF16 or F16 "
+                   f"with a pass over each row alone. In December all {len(before)} were equal. Now {len(changed)} differ, by up to "
+                   f"{changed[worst]:.3f} (gemma-3-4b-it in BF16), where the gates allow 0.5.")
+        snapshot = repository_evidence(DECEMBER / "narrative.json").parent / "snapshots/tfm-cuda-full-f32.9409496/smollm-135m-f16--batched.log"
+        old, new = ([float(value) for _, value, _ in row.findall(text)] for text in (
+            snapshot.read_text(encoding="utf-8"), logs(CAMPAIGN, [9554827])["smollm-135m-f16--batched"]))
+        self.assertEqual((old, len(new), sum(value > 0 for value in new)), ([0, 0, 0], 3, 2))
+        self.quote(f"On the V100, two of the three rows of SmolLM-135M in F16 differ, by up to {max(new):.3f}.")
+
+    def test_qwen3_5_passes_on_the_l40s(self):
+        """Its two gates in F16 and the comparison of its packed models with Flex, which ran on this GPU only."""
+        steps = self.steps(L40S, "qwen3.5-0.8b")
+        self.assertEqual({check for check, (_, step) in steps.items() if step["exit_code"] == 0}, {
+            "cuda_public_chat_generation_matches_official_32_tokens",
+            "cuda_padded_batch_matches_independent_prefill_decode_and_generation",
+            "cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache"})
+        self.assertEqual(self.steps(V100, "qwen3.5-0.8b"), {})
+        text = logs(CAMPAIGN)["qwen3.5-0.8b--cuda_packed_q8_and_q4_models_match_flex_and_their_own_cache"]
+        cosines = re.findall(r"^(?:test \S+ \.\.\. )?(q[48]) CUDA/F16 (\w+) against (Flex/F32 cached|CUDA/F16 stateless) rows: lowest cosine (\S+) over", text, re.M)
+        self.assertEqual(len(cosines), 6)
+        self.assertTrue(0.999998 <= min(float(value) for *_, value in cosines) < 0.999999, cosines)
+        self.quote("Qwen3.5-0.8B passes its three tests on the L40S, as in December: the official 32-token chat generation and a padded "
+                   "batch in F16, and packed Q8 and Q4 models. The packed models agree with the same ones on Flex in F32 (cosine at least "
+                   "0.999998) and with their own stateless pass.")
+        self.quote("Qwen3.5-0.8B on the V100, and ROCm.")
+
     def test_the_random_orders_are_quoted_as_recorded(self):
         """December's orders of PyTorch's graph beside the new values, and the check on a CPU with the new attention."""
         found, = (entry["statistics"]["half products"] for entry in self.december["summation_order"]
@@ -431,31 +484,43 @@ class JanuaryCudaRecordTests(unittest.TestCase):
                 self.assertLess(float(largest_now), float(largest))
 
     def test_the_speed_table_repeats_both_records(self):
-        """Tokens per second and memory of the same runs, and how much slower the second campaign is."""
+        """Tokens per second and memory of the same runs, and how much slower the second campaign is on a machine of the same kind."""
         def measured(record, jobs, job, step):
-            """Tokens per second of the prompt and of the decode, and the peak memory, of one speed step."""
+            """Tokens per second of the prompt and of the decode, the peak memory, and the speed of a whole generation, of one speed step."""
             report, = (entry for entry in record["speed"] if (entry["job"], entry["step"]) == (job, step))
             self.assertEqual([report[field] for field in ("prompt_tokens", "decode_steps", "repetitions", "warmups")], [512, 128, 10, 3])
             peak, = (entry["gpu_peak_mib"] for other in record[jobs] if other["id"] == job for entry in other["steps"] if entry["step"] == step)
-            return 512 / report["phases"]["prefill"]["median_seconds"], 128 / report["phases"]["decode_sync"]["median_seconds"], peak
+            prompt, decode, whole = (tokens / report["phases"][phase]["median_seconds"]
+                                     for phase, tokens in (("prefill", 512), ("decode_sync", 128), ("generate", 128)))
+            return prompt, decode, peak, whole
 
         self.header("Checkpoint", "Prompt, December 24", "January 2", "Decode, December 24", "January 2", "Peak memory, December 24", "January 2")
         rows = table(self.section, "Checkpoint", "Prompt, December 24")
         self.assertEqual(len(rows), len(self.record["speed"]))
         self.quote("a 512-token prompt, then 128 cached greedy steps, batch 1, medians of 10 repetitions after 3 warm-ups.")
-        slower = []
+        slower = {}
         for name, *cells in rows:
             step = name.lower().replace(", ", "-") + "--speed"
             before = measured(self.december, "snapshot_jobs", 9408678, step)
             now = measured(self.record, "jobs", 9554829, step)
-            for cell, value in zip(cells, (value for pair in zip(before, now) for value in pair)):
+            for cell, value in zip(cells, (value for pair in zip(before[:3], now[:3]) for value in pair), strict=True):
                 with self.subTest(checkpoint=name, cell=cell):
                     self.assertTrue(rounds_to(value, cell.removesuffix(" MiB").replace(",", "")), value)
-            slower.append([100 * (1 - after / earlier) for earlier, after in zip(before[:2], now[:2])])
-        prompt, decode = zip(*slower)
+            slower[name.split(",")[0]] = [100 * (1 - now[place] / before[place]) for place in (0, 1, 3)]
+        prompt, decode, whole = zip(*slower.values())
         self.quote(f"Prompts run {min(prompt):.1f}% to {max(prompt):.1f}% slower than in December, and decoding {min(decode):.1f}% to "
-                   f"{max(decode):.1f}%. All 18 pull requests are in that difference. What the attention costs by itself was not measured "
-                   "on CUDA, and the records do not say whether both campaigns used the same card.")
+                   f"{max(decode):.1f}%.")
+        whole = dict(zip(slower, whole))
+        self.quote(f"With generate_causal, which reads the prompt and decodes, SmolLM-135M is {whole['SmolLM-135M']:.1f}% slower, "
+                   f"Llama-3.1-8B {whole['Llama-3.1-8B']:.1f}% slower, and Qwen3.5-0.8B {-whole['Qwen3.5-0.8B']:.1f}% faster. All 18 pull "
+                   "requests are in these differences. What the attention costs by itself was not measured on CUDA.")
+        machines = [re.findall(r"^(?:GPU \d+, |model name\s*: )(.+)$", repository_evidence(campaign / "narrative.json").parent.joinpath(
+            folder, "summary.txt").read_text(encoding="utf-8"), re.M)
+            for campaign, folder in ((DECEMBER, "snapshots/tfm-cuda-speed.9408678"), (CAMPAIGN, "logs/tfm-cuda-speed.9554829"))]
+        self.assertEqual(machines[0], machines[1])
+        self.assertEqual(len(machines[0]), 2)
+        self.assertTrue(any("the speed runs used other machines than in December" in note for note in self.record["notes"]))
+        self.quote("The two campaigns also used different machines, with the same model of GPU and of processor and the same driver.")
         self.assertIn(f"decode up to {max(decode):.1f}% slower than on December 24, with every other change since then included",
                       (ROOT / "MIGRATION.md").read_text(encoding="utf-8"))
 
@@ -488,8 +553,8 @@ class JanuaryCudaRecordTests(unittest.TestCase):
         for start, end in spans[1:]:
             waiting += max(0.0, (start - last).total_seconds())
             last = max(last, end)
-        self.quote(f"It took {(last - spans[0][0]).total_seconds() / 60:.0f} minutes from the start of the build to the end of the last job, "
-                   f"{waiting / 60:.0f} of them in the queue.")
+        self.quote(f"It took {(last - spans[0][0]).total_seconds() / 60:.0f} minutes from the start of the build to the end of the last job. "
+                   f"In {waiting / 60:.0f} of them no job ran, because all waited in the queue.")
         groups = {group.split(":")[0] for job in self.record["jobs"] for group in job["groups"]}
         self.assertFalse(groups & {"order", "population", "llama", "profile"})
         self.quote("It is the last of 18 pull requests that were merged after December's commit")

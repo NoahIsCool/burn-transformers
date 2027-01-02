@@ -799,8 +799,10 @@ qualifies the refusal and not F16 numerics. With
 prints the first non-finite hidden state and the number of non-finite logits
 of the bundle's first prompt, and fails, since no F16 envelope exists. The
 Gemma gate has no Metal/F16 profile: Metal qualifies Gemma in F32, and Flex
-(and CUDA) qualify it in BF16. The refusal is recorded on CUDA
-([CUDA campaign](#cuda-campaign-december-24)); no run with `accept` is recorded.
+qualifies it in BF16. On CUDA one check of the BF16 gate fails, a comparison of the
+model with itself. That failure and the refusal are recorded in the CUDA campaigns of
+[December 24](#cuda-campaign-december-24) and [January 2](#cuda-campaign-january-2).
+No run with `accept` is recorded.
 
 These gates establish experimental validation only; none promotes a
 checkpoint. The Flex and Metal F32 runs at `f4c56c4` and the runs of the Mac
@@ -1381,7 +1383,7 @@ profile), and its integrated-head rerun:
   no F16 claim is possible until an envelope exists (for example from the SDPA
   graphs alone, which the current rule does not allow). The finite Metal/F16
   logits of these runs rest on treating fully overflowed score rows as
-  excluded. Since December 25 the default graph forms its scores in F32, as
+  excluded. Since January 2, 2027 the default graph forms its scores in F32, as
   PyTorch's SDPA does, so that no row overflows; the runs were not repeated;
 - the opt-in eager attention graph's Flex/BF16 cached decode on Qwen3-4B,
   outside the envelope (`1.106` against `1.054`, mean `0.157` against `0.100`)
@@ -2025,6 +2027,16 @@ branch and not on `main`.
   rows were equal in each. Now they differ in all ten, by up to `0.875` in BF16 and `0.078`
   in F16 (both SmolLM3-3B). On the V100 the gap of SmolLM-135M in F16 went from 0 to
   `0.057`. The gates print these gaps and do not judge them. The cause was not measured.
+- Padded rows changed in the same way. On the L40S, 14 of these gates compare 45 rows of
+  a padded batch in BF16 or F16 with a pass over each row alone. In December all 45 were
+  equal. Now 11 differ, by up to `0.158` (gemma-3-4b-it in BF16), where the gates allow
+  `0.5`. On the V100, two of the three rows of SmolLM-135M in F16 differ, by up to
+  `0.031`.
+
+**Qwen3.5-0.8B** passes its three tests on the L40S, as in December: the official 32-token
+chat generation and a padded batch in F16, and packed Q8 and Q4 models. The packed models
+agree with the same ones on Flex in F32 (cosine at least `0.999998`) and with their own
+stateless pass.
 
 **One attention call** got more accurate. `tests/cuda_operations.rs` compares it with the
 exact result, in units of `u · Σ p|v|`, where `u` is the unit roundoff of the dtype. One
@@ -2046,20 +2058,25 @@ to 11 bits before they multiply the values.
 | Qwen3.5-0.8B, F16 | 9,206 | 8,702 | 37.4 | 37.4 | 2,485 MiB | 2,517 MiB |
 | Llama-3.1-8B, BF16 | 2,961 | 2,890 | 14.7 | 14.4 | 16,981 MiB | 17,013 MiB |
 
-Prompts run 0.8% to 5.5% slower than in December, and decoding 0.2% to 4.1%. All 18 pull
-requests are in that difference. What the attention costs by itself was not measured on
-CUDA, and the records do not say whether both campaigns used the same card. Packed weights,
-llama.cpp, and the profile of a decode step were not repeated.
+Prompts run 0.8% to 5.5% slower than in December, and decoding 0.2% to 4.1%. With
+`generate_causal`, which reads the prompt and decodes, SmolLM-135M is 3.9% slower,
+Llama-3.1-8B 1.3% slower, and Qwen3.5-0.8B 0.4% faster. All 18 pull requests are in these
+differences. What the attention costs by itself was not measured on CUDA. The two
+campaigns also used different machines, with the same model of GPU and of processor and
+the same driver. Packed weights, llama.cpp, and the profile of a decode step were not
+repeated.
 
 **Repeating it.** This time one call of `scripts/cuda/rerun.sh submit` did everything. It
-took 62 minutes from the start of the build to the end of the last job, 12 of them in the
-queue. It ran fewer groups than the script's default: no random orders, no llama.cpp, no
-packed weights in the speed runs, no profiles, and on the V100 no SmolLM3-3B and no
-gpt-oss-20b.
+took 62 minutes from the start of the build to the end of the last job. In 12 of them no
+job ran, because all waited in the queue. It ran fewer groups than the script's default:
+no random orders, no llama.cpp, no packed weights in the speed runs, no profiles, and on
+the V100 no SmolLM3-3B and no gpt-oss-20b.
 
 **Not run:** random orders on a GPU and the accuracy over many positions with the new
-attention, a LoRA adapter on a real checkpoint (last run on CUDA on December 25), any other
-CUDA GPU, and ROCm. The record's `not_run` gives the details.
+attention, a LoRA adapter on a real checkpoint (last run on CUDA on December 25),
+Qwen3.5-0.8B on the V100, and ROCm. The record's `not_run` gives the details. Three test
+programs that the campaign does not build passed on an RTX 3090 with the same sources:
+`burn_contracts`, `deepseek_activations`, and `sparse_dictionary_backends`.
 
 Record each replay as a new measurement with its exact source identity; do not
 overwrite the historical records below.
