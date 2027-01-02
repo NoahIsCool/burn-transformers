@@ -336,6 +336,7 @@ class RecordTests(unittest.TestCase):
             "long prompt (1237 tokens, window 1024): max |Δ| = 3.1e-2 before the window, 7.4e-2 at or beyond it",
             "batched row 0: max |Δ| = 9e0 to the stateless pass (provisional tolerance 5e-1)",
             "batched row 0: max |Δ| = 0.05 to the reference (bound 1e0)",
+            "cached decode: cached-versus-stateless gap max |Δ| = 3.125e-1 at step 30 (diagnostic only; at most 6e-1 through the truth)",
             "unwindowed: positions 1088..1237: max |Δ| = 3.5923573e1"))
         self.assertEqual(RECORD.largest_deviation(text), 0.05)
         self.assertIsNone(RECORD.largest_deviation("mean |Δ| = 1"))
