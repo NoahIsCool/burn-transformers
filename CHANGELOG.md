@@ -867,7 +867,9 @@ code written against unreleased sources.
   This costs speed on Metal, mostly because Burn 0.21 has a slower kernel for small
   matrix products in F32 than in F16: SmolLM-135M in F16 decodes 28 tokens per second on
   an M3 Max instead of 42, and reads a prompt of 512 tokens at 9,600 instead of 11,600
-  tokens per second. F32 models are as fast as before.
+  tokens per second. F32 models are as fast as before. On an NVIDIA L40S, SmolLM-135M in
+  F16 decodes 57.4 tokens per second, after 59.9 on December 24. All changes since then are
+  in that difference ([CUDA campaign](RELEASE_GATES.md#cuda-campaign-january-2)).
 - Attention: the eager graph (`AttentionPrecisionMode::EagerFp32Softmax`)
   multiplies F16 and BF16 `Q K^T` by the unrounded score scale in F32 and
   rounds once, as Transformers' eager `torch.matmul(query, key.T) * scaling`
@@ -1209,7 +1211,8 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   (`TRANSFORMERS_LLAMA_FAMILY_DTYPE`, `TRANSFORMERS_GEMMA_DTYPE`: `bf16` on
   Flex, `f16` on Metal, either in the CUDA variants, where they refuse the F32
   tolerance overrides whatever the TF32 probe finds; the
-  [CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24) holds their runs)
+  CUDA campaigns of [December 24](RELEASE_GATES.md#cuda-campaign-december-24) and
+  [January 2](RELEASE_GATES.md#cuda-campaign-january-2) hold their runs)
   judge a run against the existing F32 (or F64) bundle with per-prompt bounds
   read at run time from an official BF16 twin bundle, which is paired fail
   closed: `1.2` times Transformers' own BF16 maximum and mean deviation, the
@@ -1417,7 +1420,10 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   Tesla V100 the F32 gates that fit
   ([CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24)). Every F32 gate
   passes (FLAN-T5-small's on the V100 only, because it refuses TF32). Four
-  half-precision gates fail and stay open; their diagnosis is recorded there.
+  half-precision gates failed there; their diagnosis is recorded with them. Since attention
+  in F16 and BF16 models is evaluated in F32, those of Qwen3-4B and Qwen2-7B in BF16 pass.
+  SmolLM-135M in F16 and a comparison of gemma-3-4b-it in BF16 with itself still fail
+  ([campaign of January 2](RELEASE_GATES.md#cuda-campaign-january-2)).
   New ignored tests cover the rounding of single half-precision operations
   (`tests/cuda_operations.rs`), packed Q4 and Q8 products
   (`tests/packed_cuda_kernels.rs`), Qwen3.5-0.8B (`tests/qwen35_cuda.rs`),
