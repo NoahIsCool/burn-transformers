@@ -43,6 +43,9 @@ MINIMUM_BUILD_FREE_BYTES = 20 * 1024**3
 # that, so ordinary growth surfaces as a decision about what to publish rather
 # than as a rejected upload (see package_contents.py for the evidence split).
 PACKAGE_MAX_BYTES = 8 * 1024**2
+# The kinds of files in the package, besides the few that validate_package_listing names. A
+# `.header` is the JSON header of a checkpoint file without its weights, `.lcov` a coverage export.
+PACKAGED_SUFFIXES = frozenset({".rs", ".py", ".md", ".json", ".header", ".lcov"})
 # Public experiments with fixed/random fixtures and numerical assertions. Paper
 # checkpoints have separate explicit preparation/replay protocols; never fetch
 # artifacts as a side effect of checking source code.
@@ -856,10 +859,11 @@ def validate_package_listing(listing: str) -> int:
     Cargo's slash-free include patterns match at any depth, even below a local
     symlink. Check its actual listing instead of assuming `.gitignore` prevails
     over an explicit package include. Compiler metadata warnings are not paths.
-    Every weight file is rejected, and so are repository-only files:
-    unpublished acceptance campaign directories, recorded mechanistic-study
-    outputs, and the tiny test models with the tests that load them (see
-    ``package_contents.py``).
+    Only the kinds of files in ``PACKAGED_SUFFIXES`` pass, so weights, bytecode
+    and hidden files are rejected whatever their format. So are repository-only
+    files: unpublished acceptance campaign directories, recorded
+    mechanistic-study outputs, and the tiny test models with the tests that load
+    them (see ``package_contents.py``).
     """
 
     allowed_files = {"Cargo.toml", "Cargo.toml.orig", "Cargo.lock", "deny.toml",
@@ -879,14 +883,14 @@ def validate_package_listing(listing: str) -> int:
             raise ValueError(f"unexpected entry below verus/: {raw}")
         if package_contents.is_model_test(path):
             raise ValueError(f"repository-only test models in source package: {raw}")
-        if path.suffix.lower() in {".safetensors", ".bin", ".pt", ".pth", ".bpk", ".gguf", ".pyc", ".pyo"}:
-            raise ValueError(f"runtime artifact in source package: {raw}")
         if ((path.parts[0] == "acceptance" and not package_contents.is_published_evidence(path))
                 or package_contents.is_example_output(path)):
             raise ValueError(f"repository-only evidence in source package: {raw}")
         root_doc = len(path.parts) == 1 and path.suffix == ".md"
         if raw not in allowed_files and not root_doc and path.parts[0] not in allowed_roots:
             raise ValueError(f"unallowlisted package entry: {raw}")
+        if raw not in allowed_files and path.suffix not in PACKAGED_SUFFIXES:
+            raise ValueError(f"unexpected kind of file in source package: {raw}")
         if raw in files:
             raise ValueError(f"duplicate package entry: {raw}")
         files.add(raw)

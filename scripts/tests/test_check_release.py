@@ -1473,6 +1473,10 @@ class ReleaseGateTests(unittest.TestCase):
         for entry in ("models/model/README.md", "target/package.md", "fuzz/README.md", "nested/Cargo.lock", "tests/weights.safetensors", "tests/weights.bpk", "scripts/__pycache__/x.pyc", "scripts/coverage-layout/target/debug/build.rs", "scripts/coverage-layout/Cargo.toml", "scripts/coverage-layout/src/lib.rs", "scripts/.git/config", "/tmp/README.md", "src/../secret.md", "Cargo.lock"):
             with self.subTest(entry=entry), self.assertRaises(ValueError):
                 GATES.validate_package_listing(base + entry + "\n")
+        for entry in ("src/weights.pkl", "tests/fixtures/model.ckpt", "tests/fixtures/model.npz", "examples/model.onnx",
+                      "tests/weights.SAFETENSORS", "examples/a.out", "tests/.env", "tests/fixtures/core"):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "unexpected kind of file"):
+                GATES.validate_package_listing(base + entry + "\n")
         with self.assertRaisesRegex(ValueError, "incomplete"):
             GATES.validate_package_listing("Cargo.toml\n")
 
