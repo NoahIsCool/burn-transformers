@@ -818,6 +818,7 @@ impl<B: Backend> NemotronHForCausalLm<B> {
             .filter_map(|block| block.attention.as_ref())
             .map(|attention| {
                 let shape = [rows.batch, attention.query_heads, rows.sequence, positions];
+                let dtype = attention.precision_mode.matrix_dtype(dtype);
                 operations::zeros(shape, (tensors.device(), dtype))
             })
             .collect()

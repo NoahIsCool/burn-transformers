@@ -40,6 +40,11 @@ struct Problem {
     scale: Option<f64>,
     /// Optional logit softcap.
     softcap: Option<f64>,
+    /// Value of the first query and key channel, whose square every score then contains.
+    ///
+    /// The other channels become multiples of `1/2`, and values and biases multiples of
+    /// `1/8`, which half precision holds exactly.
+    common: Option<f32>,
 }
 
 /// Deterministic pseudo-random values in roughly `[-1.1, 1.1]`.
@@ -72,31 +77,49 @@ impl Problem {
             causal: false,
             scale: None,
             softcap: None,
+            common: None,
         }
     }
 
     /// Query values `[batch, query_head, query, head_dim]`.
     fn query_values(&self) -> Vec<f32> {
-        values(
-            self.batch * self.query_heads * self.queries * self.head_dim,
-            1,
-        )
+        let count = self.batch * self.query_heads * self.queries * self.head_dim;
+        self.with_common_channel(values(count, 1))
     }
 
     /// Key values `[batch, kv_head, key, head_dim]`.
     fn key_values(&self) -> Vec<f32> {
-        values(
-            self.batch * self.key_value_heads * self.keys * self.head_dim,
-            2,
-        )
+        let count = self.batch * self.key_value_heads * self.keys * self.head_dim;
+        self.with_common_channel(values(count, 2))
     }
 
     /// Value values `[batch, kv_head, key, value_dim]`.
     fn value_values(&self) -> Vec<f32> {
-        values(
-            self.batch * self.key_value_heads * self.keys * self.value_dim,
-            3,
-        )
+        let count = self.batch * self.key_value_heads * self.keys * self.value_dim;
+        self.in_eighths(values(count, 3))
+    }
+
+    /// Writes the common part to the first channel of queries or keys, if the problem has one.
+    fn with_common_channel(&self, mut states: Vec<f32>) -> Vec<f32> {
+        if let Some(common) = self.common {
+            for (index, state) in states.iter_mut().enumerate() {
+                *state = match index % self.head_dim {
+                    0 => common,
+                    _ => (*state * 2.0).round() / 2.0,
+                };
+            }
+        }
+        states
+    }
+
+    /// Rounds numbers to multiples of `1/8`, if the scores have a common part.
+    fn in_eighths(&self, mut numbers: Vec<f32>) -> Vec<f32> {
+        if self.common.is_some() {
+            for number in &mut numbers {
+                *number = (*number * 8.0).round() / 8.0;
+            }
+        }
+        numbers
     }
 
     /// Adds a padding-style mask that leaves `query 0` of batch 0 with no visible key.
@@ -121,8 +144,40 @@ impl Problem {
 
     /// Adds a batch-broadcast additive bias.
     fn with_bias(mut self) -> Self {
-        self.bias = Some(values(self.query_heads * self.queries * self.keys, 5));
+        let bias = values(self.query_heads * self.queries * self.keys, 5);
+        self.bias = Some(self.in_eighths(bias));
         self
+    }
+
+    /// Builds the operands of the problem on a device, every float cast to `dtype`.
+    fn operands_on<B: Backend>(&self, dtype: DType, device: &B::Device) -> Operands<B> {
+        let float = |data: Vec<f32>, shape: [usize; 4]| {
+            Tensor::<B, 4>::from_data(TensorData::new(data, shape), (device, DType::F32))
+                .cast(dtype)
+        };
+        let links = [self.batch, self.query_heads, self.queries, self.keys];
+        Operands {
+            query: float(
+                self.query_values(),
+                [self.batch, self.query_heads, self.queries, self.head_dim],
+            ),
+            key: float(
+                self.key_values(),
+                [self.batch, self.key_value_heads, self.keys, self.head_dim],
+            ),
+            value: float(
+                self.value_values(),
+                [self.batch, self.key_value_heads, self.keys, self.value_dim],
+            ),
+            mask: (self.mask.clone())
+                .map(|mask| Tensor::from_data(TensorData::new(mask, links), device)),
+            bias: (self.bias.clone())
+                .map(|bias| float(bias, [1, self.query_heads, self.queries, self.keys])),
+            sinks: self.sinks.clone().map(|sinks| {
+                let sinks = TensorData::new(sinks, [self.query_heads]);
+                Tensor::<B, 1>::from_data(sinks, (device, DType::F32)).cast(dtype)
+            }),
+        }
     }
 
     /// Builds Burn tensors for the problem with every float operand cast to `dtype`.
@@ -138,43 +193,16 @@ impl Problem {
         Option<Tensor<TestBackend, 4>>,
         Option<Tensor<TestBackend, 1>>,
     ) {
-        let device = Default::default();
-        let float = |data: Vec<f32>, shape: [usize; 4]| {
-            Tensor::<TestBackend, 4>::from_data(TensorData::new(data, shape), &device).cast(dtype)
-        };
-        (
-            float(
-                self.query_values(),
-                [self.batch, self.query_heads, self.queries, self.head_dim],
-            ),
-            float(
-                self.key_values(),
-                [self.batch, self.key_value_heads, self.keys, self.head_dim],
-            ),
-            float(
-                self.value_values(),
-                [self.batch, self.key_value_heads, self.keys, self.value_dim],
-            ),
-            self.mask.clone().map(|mask| {
-                Tensor::from_data(
-                    TensorData::new(
-                        mask,
-                        [self.batch, self.query_heads, self.queries, self.keys],
-                    ),
-                    &device,
-                )
-            }),
-            self.bias
-                .clone()
-                .map(|bias| float(bias, [1, self.query_heads, self.queries, self.keys])),
-            self.sinks.clone().map(|sinks| {
-                Tensor::<TestBackend, 1>::from_data(
-                    TensorData::new(sinks, [self.query_heads]),
-                    &device,
-                )
-                .cast(dtype)
-            }),
-        )
+        let operands = self.operands_on::<TestBackend>(dtype, &Default::default());
+        let Operands {
+            query,
+            key,
+            value,
+            mask,
+            bias,
+            sinks,
+        } = operands;
+        (query, key, value, mask, bias, sinks)
     }
 
     /// Burn attention options for the problem.
@@ -193,16 +221,18 @@ impl Problem {
 
     /// Evaluates the problem in `dtype` and returns the output widened to F32.
     fn evaluate_in(&self, precision: AttentionPrecisionMode, dtype: DType) -> Result<Vec<f32>> {
-        let (query, key, value, mask, bias, sinks) = self.tensors_in(dtype);
+        self.evaluate_on::<TestBackend>(precision, dtype, &Default::default())
+    }
+
+    /// Evaluates the problem in `dtype` on a device and returns the output widened to F32.
+    fn evaluate_on<B: Backend>(
+        &self,
+        precision: AttentionPrecisionMode,
+        dtype: DType,
+        device: &B::Device,
+    ) -> Result<Vec<f32>> {
         let output = evaluate(
-            Operands {
-                query,
-                key,
-                value,
-                mask,
-                bias,
-                sinks,
-            },
+            self.operands_on::<B>(dtype, device),
             self.options(),
             precision,
         )?;
@@ -1211,6 +1241,169 @@ fn half_precision_fused_attention_is_the_f32_attention_rounded_once() {
             "{dtype:?}"
         );
     }
+}
+
+// Scores beyond the range of half precision.
+
+/// Problems whose scores exceed the F16 range although they differ by little.
+///
+/// The first channel of every query and key is 400, so every product `q . k` is 160,000
+/// plus a multiple of `1/4`, and the scale `1/2` leaves 80,000 plus a multiple of `1/8`.
+/// F32 holds both exactly, on every device and in every order of the sum. F16 ends at
+/// 65,504, and neighboring BF16 numbers are 1,024 apart at 160,000. The softmax only sees
+/// the differences, so the exact result mixes several values.
+///
+/// They are a decode step, a causal prefill with grouped heads (the one call that uses the
+/// backend's `is_causal`), and a cached suffix with padding and a bias.
+fn large_score_problems() -> [Problem; 3] {
+    let large = |problem: Problem| Problem {
+        head_dim: 4,
+        value_dim: 3,
+        common: Some(400.0),
+        ..problem
+    };
+    let prefill = Problem {
+        causal: true,
+        ..large(Problem::new(2, 4, 2, 5, 5))
+    };
+    let suffix = Problem {
+        causal: true,
+        ..large(Problem::new(2, 4, 2, 3, 7))
+    };
+    [
+        large(Problem::new(2, 4, 4, 1, 6)),
+        prefill,
+        suffix.with_padding().with_bias(),
+    ]
+}
+
+/// Asserts that attention over large scores is the exact mixture, rounded once.
+///
+/// `product_rounding` is the relative error that the device adds to the factors of an F32
+/// matrix product.
+fn assert_large_scores_are_formed_in_f32<B: Backend>(
+    device: &B::Device,
+    dtypes: &[DType],
+    product_rounding: f32,
+) {
+    for problem in large_score_problems() {
+        let exact = problem.oracle();
+        for &dtype in dtypes {
+            let mode = AttentionPrecisionMode::BackendDefault;
+            let actual = problem.evaluate_on::<B>(mode, dtype, device).unwrap();
+            let half_unit = dtype.finfo().unwrap().epsilon as f32 / 2.0;
+            for (index, (actual, exact)) in actual.iter().zip(&exact).enumerate() {
+                let bound = exact.abs() * half_unit * 1.01 + product_rounding + 2e-6;
+                assert!(
+                    (actual - exact).abs() <= bound,
+                    "{dtype:?}, element {index}: {actual} instead of {exact}, {problem:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The dtypes that attention evaluates in F32.
+const HALF: [DType; 2] = [DType::F16, DType::BF16];
+
+/// Scores beyond the F16 range mix values exactly on Flex, where Transformers' eager graph fails.
+#[test]
+fn large_scores_are_formed_in_f32() {
+    assert_large_scores_are_formed_in_f32::<TestBackend>(&Default::default(), &HALF, 0.0);
+    // The graph that rounds scores to the dtype loses the differences or everything.
+    for problem in large_score_problems() {
+        let exact = problem.oracle();
+        for dtype in HALF {
+            let mode = AttentionPrecisionMode::EagerFp32Softmax;
+            let eager = problem.evaluate_in(mode, dtype).unwrap();
+            let is_near = |(actual, exact): (&f32, &f32)| (actual - exact).abs() < 1e-2;
+            assert!(!eager.iter().zip(&exact).all(is_near), "{dtype:?}");
+        }
+    }
+}
+
+/// Where gradients are recorded, attention mixes the same values, and its gradients are
+/// those of F32 operands, rounded once.
+#[cfg(feature = "autodiff")]
+#[test]
+fn large_scores_are_differentiated_in_f32() {
+    use burn::backend::Autodiff;
+    /// Differentiable CPU backend, which runs Burn's composed attention.
+    type Ad = Autodiff<TestBackend>;
+    let device = Default::default();
+    assert_large_scores_are_formed_in_f32::<Ad>(&device, &HALF, 0.0);
+    for problem in large_score_problems() {
+        // Gradients of the queries, keys, and values, rounded to `rounded`.
+        let gradients = |dtype: DType, rounded: DType| {
+            let mut operands = problem.operands_on::<Ad>(dtype, &device);
+            operands.query = operands.query.require_grad();
+            operands.key = operands.key.require_grad();
+            operands.value = operands.value.require_grad();
+            let tracked = [&operands.query, &operands.key, &operands.value].map(Tensor::clone);
+            let mode = AttentionPrecisionMode::BackendDefault;
+            let output = evaluate(operands, problem.options(), mode).unwrap();
+            let gradients = output.cast(DType::F32).sum().backward();
+            tracked.map(|operand| {
+                let gradient = operand.grad(&gradients).expect("an operand has a gradient");
+                assert_eq!(gradient.dtype(), dtype);
+                let gradient = gradient.cast(rounded).cast(DType::F32);
+                gradient.into_data().to_vec::<f32>().unwrap()
+            })
+        };
+        for dtype in HALF {
+            let [query, key, value] = gradients(dtype, dtype);
+            let largest = value
+                .iter()
+                .fold(0.0_f32, |largest, step| largest.max(step.abs()));
+            assert!(
+                largest > 0.1,
+                "{dtype:?}: the largest value gradient is {largest}"
+            );
+            assert_eq!(
+                [query, key, value],
+                gradients(DType::F32, dtype),
+                "{dtype:?}"
+            );
+        }
+    }
+}
+
+/// Metal forms scores beyond the F16 range in F32; Burn 0.21 stores no BF16 there.
+///
+/// Run serially on a Metal host with `cargo test --release --features metal --lib
+/// attention::dispatch::tests::metal_large_scores_are_formed_in_f32 -- --ignored --exact
+/// --nocapture --test-threads=1`.
+#[cfg(all(
+    feature = "metal",
+    target_os = "macos",
+    not(any(feature = "rocm", feature = "attention-kernel-tracing"))
+))]
+#[test]
+#[ignore = "requires a Metal-capable macOS host"]
+fn metal_large_scores_are_formed_in_f32() {
+    use burn::backend::Metal;
+    assert_large_scores_are_formed_in_f32::<Metal>(&Default::default(), &[DType::F16], 0.0);
+}
+
+/// CUDA forms scores beyond the F16 range in F32.
+///
+/// Its F32 products may round their factors to eleven significant bits (TF32). The queries
+/// and keys here have no more, but the probabilities do.
+#[cfg(all(feature = "cuda", not(target_os = "macos")))]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_large_scores_are_formed_in_f32() {
+    use burn::backend::Cuda;
+    let tf32 = 1.2 * 2.0_f32.powi(-11);
+    assert_large_scores_are_formed_in_f32::<Cuda>(&Default::default(), &HALF, tf32);
+}
+
+/// CubeCL's CPU backend forms scores beyond the F16 range in F32.
+#[cfg(feature = "cpu")]
+#[test]
+fn cubecl_cpu_large_scores_are_formed_in_f32() {
+    use burn::backend::Cpu;
+    assert_large_scores_are_formed_in_f32::<Cpu>(&Default::default(), &HALF, 0.0);
 }
 
 /// One grouped eager problem whose exact sums are exact in F32 but not in F16 or BF16.

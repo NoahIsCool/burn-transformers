@@ -58,7 +58,7 @@ use burn::tensor::{DType, Int, Tensor, backend::Backend};
 use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions, Result,
     architecture::{DecodeState as ArchitectureDecodeState, HookedCausalLanguageModel, TokenMask},
-    attention::AttentionExecutionPolicy,
+    attention::{AttentionExecutionPolicy, AttentionPrecisionMode},
     cache::{
         CacheConfig, KvBatchReadPlan, KvBatchSegment, KvCacheStorage, NativeKvCacheSpec,
         TensorCacheError, TensorCacheMark, TensorDecodeState, TensorStepWrites, TransactionalCache,
@@ -786,7 +786,8 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
             let positions = state.working_lengths().iter().copied().max().unwrap_or(0);
             let heads = self.config().num_attention_heads;
             let shape = [rows.batch, heads, rows.sequence, positions];
-            let place = (state.tensors.device(), state.spec().dtype());
+            let dtype = AttentionPrecisionMode::BackendDefault.matrix_dtype(state.spec().dtype());
+            let place = (state.tensors.device(), dtype);
             output.attentions = vec![operations::zeros(shape, place); layers];
             return Ok(output);
         }

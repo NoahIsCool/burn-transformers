@@ -181,3 +181,26 @@ impl<B: Backend> ModuleMapper<B> for Trace {
         param
     }
 }
+
+/// Makes the last channel of every head `value` for each input: `W_c = 0` and `b_c = value`.
+///
+/// Queries and keys with such channels add `value^2` to every product `q . k`, exactly, and
+/// so change no attention probability.
+pub(crate) fn fix_last_channels<B: Backend>(
+    projection: &mut Projection<B>,
+    head_dim: usize,
+    value: f32,
+) {
+    let outputs = projection.weight.dims()[1];
+    let device = projection.weight.val().device();
+    let channels = |others: f32, last: f32| {
+        let head = [vec![others; head_dim - 1], vec![last]].concat();
+        let values = head.repeat(outputs / head_dim);
+        Tensor::<B, 1>::from_data(TensorData::new(values, [outputs]), &device)
+    };
+    let kept = channels(1.0, 0.0);
+    let weight = projection.weight.clone();
+    projection.weight = weight.map(|weight| weight * kept.clone().unsqueeze());
+    let bias = projection.bias.take().expect("the projection has a bias");
+    projection.bias = Some(bias.map(|bias| bias * kept.clone() + channels(0.0, value)));
+}

@@ -44,7 +44,7 @@ F32 by up to:
 
 | Device | F16 | BF16 |
 | --- | --- | --- |
-| CPU | 4.7 | 2.0 |
+| CPU | 4.7 | 2.9 |
 | Apple GPU | 0.38 | not available |
 
 On the CPU, the most likely next token also changed at a few of the 36 positions: at 2 in F16
@@ -52,7 +52,8 @@ and at 3 in BF16. Other models and other texts give other numbers. To measure th
 a change, keep the format and the device the same in both runs. Otherwise you also measure
 these differences.
 
-Pythia can give NaN in F16, so [load it in F32](./checkpoints/index.md#gpt-2-and-pythia).
+Pythia-160M loses more in F16: the most likely next token changed at 33 of the 36 positions on
+the CPU and at 5 on the GPU. So [load it in F32](./checkpoints/index.md#gpt-2-and-pythia).
 
 The Gemma 3 checkpoints measured so far (4B, 12B, and 27B) overflow in F16, in the
 original implementation too. The library therefore refuses to load any Gemma 3 model in

@@ -40,9 +40,10 @@ With Burn 0.21, `reshape` and `unsqueeze_dim` can go wrong there when they add a
 ([GPU habits](./building-blocks/backends.md#gpu-habits)). To add one dimension, use
 `transformers::operations::insert_axis`.
 
-If the numbers are wrong only in F16, look for Burn's own `LayerNorm`. In Burn 0.21 it can
-lose a whole token on a GPU, without an error. Use `LayerNormConfig` from
-`transformers::normalization` instead.
+If the numbers are wrong only in F16, look for Burn's own `LayerNorm` and its `attention`
+function. In Burn 0.21, the first can lose a whole token on a GPU and the second can return
+NaN. Use `LayerNormConfig` from `transformers::normalization` and the
+[attention parts](./building-blocks/custom-modules.md#ready-made-parts) of this library instead.
 
 ## Hooks
 

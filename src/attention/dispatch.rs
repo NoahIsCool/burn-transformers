@@ -39,6 +39,20 @@
 //!
 //! # Precision and exclusions
 //!
+//! [`AttentionPrecisionMode::BackendDefault`] evaluates F16 and BF16 operands in F32
+//! and rounds the output once, as PyTorch's `scaled_dot_product_attention` does:
+//! `out = round(softmax_f32(scale * Q K^T + bias) V)`. That is no luxury. The products
+//! `q . k` of Pythia-160m reach 680,000 before scaling and 85,000 after, and F16 ends at
+//! 65,504; an infinite score turns the row into NaN, or drops the link without a trace.
+//! In BF16 such scores survive, but its spacing at 85,000 is 512. Burn's operation
+//! widens the operands on Flex. Its composed form keeps scores and softmax in the
+//! operand dtype ([upstream report 29]). Every autodiff backend runs that form, and so
+//! does CubeCL unless Burn's `autotune` feature selects a fused kernel. Outside Flex,
+//! [`Operands::widened`] therefore casts the operands first. A call that must show
+//! scores and probabilities to hooks forms both in F32 as well.
+//!
+//! [upstream report 29]: https://github.com/NoahIsCool/burn-transformers/blob/main/docs/upstream/29-attention-half-precision.md
+//!
 //! [`AttentionPrecisionMode::EagerFp32Softmax`] materializes input-dtype
 //! scores, fills exclusions with `-inf`, adds the bias, runs softmax in F32,
 //! and casts probabilities back before the value product. Fully excluded rows
@@ -114,7 +128,12 @@ use crate::{
     Error, Result,
     intervention::{AttentionPoints, Hooks},
     layout,
+    operations::is_inference_flex,
 };
+
+#[cfg(test)]
+#[path = "fused_audit.rs"]
+pub(crate) mod fused_audit;
 
 /// Tensors consumed by one attention evaluation over native KV heads.
 pub(crate) struct Operands<B: Backend> {
@@ -132,7 +151,40 @@ pub(crate) struct Operands<B: Backend> {
     pub(crate) sinks: Option<Tensor<B, 1>>,
 }
 
+/// Returns an F16 or BF16 tensor in F32, and any other tensor unchanged.
+pub(crate) fn widened<B: Backend, const D: usize>(tensor: Tensor<B, D>) -> Tensor<B, D> {
+    match tensor.dtype() {
+        DType::F16 | DType::BF16 => tensor.cast(DType::F32),
+        _ => tensor,
+    }
+}
+
 impl<B: Backend> Operands<B> {
+    /// Returns the operands from which `mode` forms score and probability matrices.
+    ///
+    /// They have the dtype [`AttentionPrecisionMode::matrix_dtype`].
+    pub(crate) fn for_matrices(self, mode: AttentionPrecisionMode) -> Self {
+        match mode {
+            AttentionPrecisionMode::BackendDefault => self.widened(),
+            AttentionPrecisionMode::EagerFp32Softmax => self,
+        }
+    }
+
+    /// Casts F16 and BF16 operands to F32; the caller rounds the result once.
+    ///
+    /// The copies cost four bytes per element of the queries, keys, values, and biases
+    /// while the call runs.
+    fn widened(self) -> Self {
+        Self {
+            query: widened(self.query),
+            key: widened(self.key),
+            value: widened(self.value),
+            mask: self.mask,
+            bias: self.bias.map(widened),
+            sinks: self.sinks.map(widened),
+        }
+    }
+
     /// Checks every operand against one grouped geometry before backend dispatch.
     ///
     /// The shape checks are the verified [`operand_geometry`]: it accepts
@@ -264,7 +316,18 @@ pub(crate) fn evaluate<B: Backend>(
 ) -> Result<Tensor<B, 4>> {
     let geometry = operands.geometry()?;
     match precision_mode {
-        AttentionPrecisionMode::BackendDefault => native(operands, options, geometry),
+        AttentionPrecisionMode::BackendDefault => {
+            #[cfg(test)]
+            fused_audit::record();
+            let dtype = operands.query.dtype();
+            // Flex's own operation widens its operands and rounds once.
+            let operands = if is_inference_flex::<B>(&operands.query.device()) {
+                operands
+            } else {
+                operands.widened()
+            };
+            Ok(native(operands, options, geometry)?.cast(dtype))
+        }
         AttentionPrecisionMode::EagerFp32Softmax => eager(operands, options, geometry),
     }
 }

@@ -707,7 +707,7 @@ the catalog does not list fails before computation.
 | `.self_attention().query_input()` / `.key_input()` / `.value_input()` | `[batch, head, token, channel]`: the hidden state that each head reads for its queries, keys, or values. |
 | `.self_attention().head_context()` | Per-query-head context before the output gate and output projection. |
 | `.self_attention().head_output()` | `[batch, head, token, channel]`: what each head adds to the attention's output, in residual width. |
-| `.self_attention().scores()` / `.pattern()` | `[batch, head, query, key]`; scaled and soft-capped scores before bias/masking / effective softmax weights. |
+| `.self_attention().scores()` / `.pattern()` | `[batch, head, query, key]`; scaled and soft-capped scores before bias/masking / effective softmax weights. F32 in F16 and BF16 models, [except with the eager graph](#attention-scores-patterns-and-sinks). |
 | `.router_logits()`, `.expert_ids()`, `.router_weights()`, `.expert_neurons()`, `.expert_outputs()`, `.routed_output()`, `.shared_output()` | The router and the experts of a sparse layer, explained [below](#read-and-change-experts). |
 | `.recurrence()` | What each token writes into the state of a recurrent mixer, lets decay, and reads, explained [below](#look-inside-a-recurrent-mixer). |
 
@@ -771,14 +771,21 @@ padding in every model.
 ### Attention scores, patterns, and sinks
 
 Fused attention kernels never expose scores or patterns, so requesting either
-evaluates that layer's attention with the eager graph, for that call only. It
-materializes the full quadratic attention matrix; provide the memory or select
-short sequences. Standalone attention, composed models, and the families that
-`AutoCausalLm` loads, except Muse Glimmer, do this by themselves.
+makes that layer form both matrices, for that call only. They grow with the square
+of the text; provide the memory or select short sequences. Standalone attention,
+composed models, GPT-2, GPT-NeoX, and the families that `AutoCausalLm` loads, except
+Muse Glimmer, do this by themselves.
 
-`AttentionPrecisionMode::EagerFp32Softmax` runs the eager graph always, with and
-without hooks. T5, GPT-2, and GPT-NeoX list scores and patterns only in that mode so
-far, which is the default of the last two. Custom models, the Llama
+In F16 and BF16 models, attention is evaluated in F32, and only its output is rounded
+to the dtype of the model, as in PyTorch's `scaled_dot_product_attention`. Scores and
+patterns are therefore F32 there (`AttentionPrecisionMode::matrix_dtype`), and an edit
+has to return F32.
+
+`AttentionPrecisionMode::EagerFp32Softmax` instead runs the eager graph of
+Transformers, with and without hooks. It rounds the scores and the pattern to the dtype
+of the model. In F16 a score beyond 65,504 then overflows, as it does in Transformers:
+the published Pythia-160m returns NaN with it. Muse Glimmer runs this graph in F16 and
+BF16, and T5 lists scores and patterns only in that mode so far. Custom models, the Llama
 family, Gemma, gpt-oss, GPT-2, and GPT-NeoX expose
 `with_attention_precision` (GPT-2 and GPT-NeoX also `set_attention_precision`);
 standalone attention uses `GroupedQueryAttentionConfig::with_precision_mode`, and the
@@ -800,11 +807,10 @@ use transformers::attention::AttentionPrecisionMode;
 let model = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
 ```
 
-Q/K/V and head-context hooks preserve the configured attention dispatch. The
-eager and the fused graph agree up to rounding, which is coarse in F16; compare
-an intervention with a clean run that captures the same points, or select the
-eager mode for both. Gemma's scores are soft-capped before masking, as in the
-reference.
+Q/K/V and head-context hooks preserve the configured attention dispatch. A pass that
+forms the matrices and one that does not agree up to the rounding of F32 sums; compare
+an intervention with a clean run that captures the same points if that matters.
+Gemma's scores are soft-capped before masking, as in the reference.
 
 With learned attention sinks (gpt-oss), each softmax row includes one sink
 logit that is dropped afterwards, so an emitted pattern row sums to

@@ -6,7 +6,11 @@ use burn::{
 };
 
 use super::*;
-use crate::{experiment::AttentionPolicy, intervention::DynamicActivation};
+use crate::{
+    experiment::AttentionPolicy,
+    intervention::DynamicActivation,
+    models::shared::test_support::{floats, max_gap},
+};
 
 /// Deterministic CPU backend; staged and complete passes must agree bit for bit.
 type TestBackend = Flex<f32, i32>;
@@ -79,7 +83,13 @@ fn hooked_trait_runs_the_inherent_pass() {
             &ForwardOptions::default(),
         )
         .unwrap();
-    assert_eq!(output.logits.into_data(), expected.logits.into_data());
+    // Captures of scores and patterns make the model form these matrices, which the plain pass
+    // leaves to the attention kernel of the backend. Both agree up to rounding.
+    let (logits, expected) = (floats(output.logits), floats(expected.logits));
+    let scale = expected
+        .iter()
+        .fold(1.0_f32, |largest, value| largest.max(value.abs()));
+    assert!(max_gap(&logits, &expected) <= 1e-5 * scale);
     assert_eq!(cache.len(), model.activation_points().len());
     assert_eq!(cache[0].0, Stack::Decoder.embedding().info());
     assert_eq!(cache.last().unwrap().0, Stack::Decoder.final_norm().info());

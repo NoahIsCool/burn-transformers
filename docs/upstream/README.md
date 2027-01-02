@@ -33,7 +33,9 @@ File, in this order (all still reproduce on 0.22.0):
    gains dimensions (the wrong values of the same function are fixed in 0.22.0).
 9. [26](26-layer-norm-half-precision.md) the operation `tensor::module::layer_norm` in F16 (the
    module `nn::LayerNorm` is fixed in 0.22.0).
-10. [06](06-gemm-layout-dependent-accumulation.md) gemm layout-independent accumulation, a
+10. [29](29-attention-half-precision.md) the composed form of `tensor::module::attention` in F16
+    and BF16.
+11. [06](06-gemm-layout-dependent-accumulation.md) gemm layout-independent accumulation, a
     feature request to the separate `gemm` repository.
 
 Do not file (fixed in 0.22.0, measured unless noted): [04](04-flex-broadcast-binary-fast-paths.md),
@@ -77,6 +79,7 @@ Do not file (still in 0.22.1, fixed on `main` and in 0.23.0-pre.4; source readin
 | 21 | [The exact GELU has the gradient of the tanh approximation](21-cubecl-gelu-tanh-derivative.md) | burn-backend (all CubeCL backends) | **Correctness** | 0.21.0, Metal: gradients off by up to 8.7e-4; no patch (fixed upstream) | In 0.22.1 still present, **fixed in 0.23.0-pre.4** (burn#6114; source reading) | `exact_gelu` in `src/feed_forward.rs` |
 | 24 | [`scatter_nd` reads the wrong updates with several batch axes](24-cubecl-scatter-nd-batch-axes.md) | burn-cubecl | **Correctness** | 0.21.0, Metal: 11 of 12 entries wrong; no patch (fixed upstream) | **Fixed in 0.22.0** (burn#5196; source reading) | None: `generation.rs::scatter_mask` now uses `scatter` |
 | 26 | [Layer normalization in F16 loses a token with an outlier](26-layer-norm-half-precision.md) | burn-backend (all CubeCL backends, and autodiff on every backend) | **Correctness** | 0.21.0, Metal and Flex with autodiff: a token with a channel 300 from its mean becomes zero; no patch | The module `nn::LayerNorm` is **fixed in 0.22.0** (burn#5211); the operation is **open** (measured on `main` at `696b17b5`) | The cast in `normalization::LayerNorm::forward` |
+| 29 | [Composed attention overflows in F16](29-attention-half-precision.md) | burn-backend (CubeCL backends without `autotune`, and autodiff on every backend) | **Correctness** | 0.21.0, Metal and Flex with autodiff: products `q . k` of 180,000 and 90,000 give NaN; no patch | **Open** (measured on `main` at `696b17b5`: wrong without `autotune`, right with it) | `Operands::widened` in `src/attention/dispatch.rs`, and its use in `src/mla.rs` |
 
 Figures are single runs on a shared Apple M3 Max unless a range is given; small timings
 vary by about 20% between runs, and every before/after contrast held in every run.

@@ -996,14 +996,15 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
         tensors: &TensorDecodeState<B>,
     ) -> Vec<Tensor<B, 4>> {
         let positions = tensors.working_lengths().iter().copied().max().unwrap_or(0);
-        let kind = self.model.embed_tokens.weight.val().dtype();
+        let dtype = self.model.embed_tokens.weight.val().dtype();
         let blocks = self.model.layers.iter();
         blocks
             .filter(|block| block.layer_type == Qwen3_5LayerType::FullAttention)
             .filter_map(|block| block.self_attn.as_ref())
             .map(|attention| {
                 let shape = [rows.batch, attention.query_heads, rows.sequence, positions];
-                operations::zeros(shape, (tensors.device(), kind))
+                let dtype = attention.precision_mode.matrix_dtype(dtype);
+                operations::zeros(shape, (tensors.device(), dtype))
             })
             .collect()
     }

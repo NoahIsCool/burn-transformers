@@ -495,8 +495,9 @@ impl<B: Backend> DifferentialAttention<B> {
         };
         if !hooks.needs_point(points.scores().info()) && !hooks.needs_point(points.pattern().info())
         {
-            hooks.skip_point(points.scores(), matrix, dtype, &device)?;
-            hooks.skip_point(points.pattern(), matrix, dtype, &device)?;
+            let matrix_dtype = self.precision_mode.matrix_dtype(dtype);
+            hooks.skip_point(points.scores(), matrix, matrix_dtype, &device)?;
+            hooks.skip_point(points.pattern(), matrix, matrix_dtype, &device)?;
             let options = AttentionModuleOptions {
                 scale: None,
                 softcap: None,
@@ -505,11 +506,12 @@ impl<B: Backend> DifferentialAttention<B> {
             return evaluate(operands, options, self.precision_mode);
         }
         let causal = causal_exclusion(causal, operands.geometry()?, &device)?;
+        let operands = operands.for_matrices(self.precision_mode);
         let exclusion = union_exclusions(operands.mask, causal);
         let scale = default_scale(self.head_dim);
         let scores = scaled_scores(operands.query, operands.key, scale, None);
         let pattern = emit_probabilities(scores, exclusion.as_ref(), None, points, hooks)?;
-        Ok(grouped_mix(pattern, operands.value))
+        Ok(grouped_mix(pattern, operands.value).cast(dtype))
     }
 
     /// Projects the results `[batch, pair, query, 2 · head_dim]` of all pairs to the residual width.

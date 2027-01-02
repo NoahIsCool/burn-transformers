@@ -906,14 +906,16 @@ fn inactive_attentions<B: Backend, G: DecoderGraph<B>>(
     rows: &StatefulRows,
     positions: usize,
 ) -> Vec<Tensor<B, 4>> {
-    let shape = [
-        rows.batch,
-        graph.geometry().query_heads,
-        rows.sequence,
-        positions,
-    ];
-    let place = (&graph.parameter_device(), graph.activation_dtype());
-    vec![operations::zeros(shape, place); graph.blocks().len()]
+    let device = graph.parameter_device();
+    let dtype = graph.activation_dtype();
+    let attentions = graph.blocks().iter().map(DecoderBlock::attention);
+    attentions
+        .map(|attention| {
+            let shape = [rows.batch, attention.query_heads, rows.sequence, positions];
+            let dtype = attention.precision_mode.matrix_dtype(dtype);
+            operations::zeros(shape, (&device, dtype))
+        })
+        .collect()
 }
 
 /// Restores requested states to the caller's columns and projects logits.

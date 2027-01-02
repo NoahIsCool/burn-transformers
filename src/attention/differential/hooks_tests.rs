@@ -11,7 +11,10 @@ use burn::{
 
 use super::*;
 use crate::{
-    attention::point_checks::{assert_catalog_describes, assert_omitted_points_keep_their_shape},
+    attention::{
+        fused_audit,
+        point_checks::{assert_catalog_describes, assert_omitted_points_keep_their_shape},
+    },
     models::shared::test_support::max_gap,
     projection::test_support::{Cast, adapter, matrix},
 };
@@ -285,15 +288,12 @@ fn activations_follow_the_equations() {
 }
 
 /// Captures leave every bit alone, and only a requested matrix replaces the configured kernel.
-///
-/// In F16 the fused kernel rounds once and the eager graph after every product, so the bits
-/// of the output tell which of them ran.
 #[test]
 fn captures_keep_the_kernel_and_every_bit() {
     for key_value_heads in LAYOUTS {
         for graph in GRAPHS {
             let layer = layer(key_value_heads, graph).map(&mut Cast(DType::F16));
-            let plain = run(&layer, &mut Hooks::new());
+            let (plain, fused) = fused_audit::count(|| run(&layer, &mut Hooks::new()));
             let captured = |matrices: bool| {
                 let mut hooks = Hooks::new();
                 for point in layer.activation_points(points()) {
@@ -301,12 +301,15 @@ fn captures_keep_the_kernel_and_every_bit() {
                         hooks.capture_dynamic(point);
                     }
                 }
-                run(&layer, &mut hooks)
+                fused_audit::count(|| run(&layer, &mut hooks))
             };
             let context = format!("{key_value_heads} key/value heads, {graph:?}");
-            assert_eq!(captured(false), plain, "{context}");
             let is_eager = graph == AttentionPrecisionMode::EagerFp32Softmax;
-            assert_eq!(captured(true) == plain, is_eager, "{context}");
+            assert_eq!(fused == 0, is_eager, "{context}");
+            assert_eq!(captured(false), (plain.clone(), fused), "{context}");
+            let (output, calls) = captured(true);
+            assert_eq!(calls, 0, "{context}");
+            assert!(!is_eager || output == plain, "{context}");
         }
     }
 }

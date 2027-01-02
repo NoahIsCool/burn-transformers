@@ -92,6 +92,7 @@ use crate::{
         DecodeState, HookedCausalLanguageModel, HookedModel, StagedModel, TokenMask,
         bool_tensor_from_values,
     },
+    attention::fused_audit,
     cache::{CacheConfig, TensorDecodeState},
     experiment::{AttentionPolicy, HiddenState},
     generation::generate_causal_with_hooks,
@@ -1971,15 +1972,15 @@ impl ModuleMapper<TestBackend> for Cast {
 
 /// Asserts that attention keeps its fused kernel in every pass that needs no attention matrix.
 ///
-/// Looks at the first attention of the model. In BF16 the fused kernel rounds once and the eager
-/// graph after every product, so the bits of the outputs tell which of them ran. Compared are
-/// plain passes, passes with captures elsewhere, and passes before the first selected key exists.
-/// The text needs a row with padding, for which stateless passes declare validity.
+/// Looks at the first attention of the model, and counts the calls that leave the matrices to
+/// the backend. Compared are plain passes, passes with captures elsewhere, and passes before
+/// the first selected key exists; their outputs must also agree bit for bit. The
+/// text needs a row with padding, for which stateless passes declare validity.
 ///
-/// F16 would tell more than that. A captured activation reads zero at padding, which may then
-/// choose other experts, and on x86-64 Flex rounds the F16 product of a token that is alone in its
-/// expert after every term (see [`assert_half_precision_hooks_conform`]). BF16 products are F32
-/// sums rounded once.
+/// The bits are those of BF16. A captured activation reads zero at padding, which may
+/// then choose other experts, and the last bits of an F32 product, or of an F16 product on
+/// x86-64 (see [`assert_half_precision_hooks_conform`]), depend on the number of tokens in it.
+/// A BF16 product is an F32 sum rounded once.
 pub(crate) fn assert_unrequested_matrices_stay_fused<M: HookedCausalLanguageModel<TestBackend>>(
     model: &M,
     case: &HookCase,
@@ -1992,8 +1993,9 @@ pub(crate) fn assert_unrequested_matrices_stay_fused<M: HookedCausalLanguageMode
     let elsewhere = elsewhere.cloned().collect::<Vec<_>>();
     let pattern = pattern_points(&catalog).swap_remove(0);
     let last = case.columns() - 1;
-    // Logits of all tokens, one entry per pass, in the stateless pass and in cached passes.
-    let logits = |register: &dyn Fn(&mut TestHooks<'_>)| {
+    // Logits of all tokens, one entry per pass, and the number of fused calls, in the
+    // stateless pass and in cached passes.
+    let run = |register: &dyn Fn(&mut TestHooks<'_>)| {
         let tokens = |columns: Range<usize>, output: CausalLmOutput<TestBackend>| {
             let valid = case.valid(columns).concat();
             let width = output.logits.dims()[2];
@@ -2003,28 +2005,52 @@ pub(crate) fn assert_unrequested_matrices_stay_fused<M: HookedCausalLanguageMode
         };
         let mut hooks = Hooks::new();
         register(&mut hooks);
-        let complete = stateless(&model, case, &mut hooks).unwrap();
-        let passes = in_passes(&model, case, &mut hooks).unwrap().into_iter();
+        let (complete, fused) = fused_audit::count(|| stateless(&model, case, &mut hooks).unwrap());
+        let complete = (vec![tokens(0..last + 1, complete)], fused);
+        let (passes, fused) = fused_audit::count(|| in_passes(&model, case, &mut hooks).unwrap());
+        let passes = passes.into_iter();
         let passes = passes.map(|(columns, output)| tokens(columns, output));
-        (tokens(0..last + 1, complete), passes.collect::<Vec<_>>())
+        [complete, (passes.collect::<Vec<_>>(), fused)]
     };
-    let plain = logits(&|_| {});
-    let captured = logits(&|hooks| drop(capture_all(hooks, &elsewhere)));
+    let plain = run(&|_| {});
+    let captured = run(&|hooks| drop(capture_all(hooks, &elsewhere)));
     assert_eq!(captured, plain, "captures away from the matrices");
-    let (_, late) = logits(&|hooks| {
-        let _links = hooks.capture(pattern.keys(last..));
-    });
-    let before = plain.1.len() - 1;
-    assert_eq!(late[..before], plain.1[..before], "before the first key");
 
-    let (complete, passes) = logits(&|hooks| {
-        let _links = hooks.capture(&pattern);
-    });
-    let same_bits = [complete == plain.0, passes == plain.1];
     // Attention without a fused kernel computes its matrices in any case, so that reading
     // them changes no bit. A case declares it (`HookCase::with_computed_matrices`).
-    let expected = [case.computes_matrices; 2];
-    assert_eq!(same_bits, expected, "bits of passes that read the pattern");
+    let read = run(&|hooks| {
+        let _links = hooks.capture(&pattern);
+    });
+    if case.computes_matrices {
+        assert_eq!(read, plain, "passes that read the pattern");
+        assert!(
+            plain.iter().all(|(_, fused)| *fused == 0),
+            "a fused kernel ran"
+        );
+        return;
+    }
+    let late = run(&|hooks| {
+        let _links = hooks.capture(pattern.keys(last..));
+    });
+    let [_, (passes, _)] = &plain;
+    let before = passes.len() - 1;
+    assert_eq!(
+        late[1].0[..before],
+        passes[..before],
+        "before the first key"
+    );
+    let fused = |runs: &[(Vec<Vec<f32>>, usize); 2]| [runs[0].1, runs[1].1];
+    let [complete, cached] = fused(&plain);
+    assert_eq!(
+        fused(&read),
+        [complete - 1, cached - passes.len()],
+        "every pass reads links"
+    );
+    assert_eq!(
+        fused(&late),
+        [complete - 1, cached - 1],
+        "only the last pass reads links"
+    );
 }
 
 /// Asserts that hooked greedy generations equal stateless passes over the texts they produce.

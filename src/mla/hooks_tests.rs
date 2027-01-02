@@ -152,9 +152,9 @@ fn kernels_agree_at_every_point_and_captures_change_nothing() {
     }
 }
 
-/// In half precision every kernel keeps the dtype, and the scores differ by their rounding only.
+/// In half precision every kernel shows F32 matrices, which differ by their rounding only.
 ///
-/// The reference computes `q (W cᵀ)` and the absorbed kernel `(q W) cᵀ`. Such a chain of sums
+/// All other points keep the dtype of the layer. The reference computes `q (W cᵀ)` and the absorbed kernel `(q W) cᵀ`. Such a chain of sums
 /// with `n` terms in all is off by at most `γ = n u / (1 − n u)` times the chain of the absolute
 /// values, `u` being half the relative distance between neighboring numbers. Here `n` counts
 /// the rank, the channels of a key, and one addition and two roundings for the scale.
@@ -172,10 +172,13 @@ fn half_precision_scores_differ_by_rounding_only() {
                 .collect();
             run(&layer, kernel, &mut hooks).unwrap();
             for capture in &captures {
+                let point = capture.point();
+                let is_matrix = point.axes.contains(&Axis::Key);
+                let expected = if is_matrix { DType::F32 } else { dtype };
                 let values = hooks.get_dynamic(capture).unwrap().values;
-                assert_eq!(values.dtype(), dtype, "{kernel:?} {}", capture.point().name);
+                assert_eq!(values.dtype(), expected, "{kernel:?} {}", point.name);
             }
-            hooks.get(&scores).unwrap().cast(DType::F32)
+            hooks.get(&scores).unwrap()
         });
 
         let absolute = |tensor: Tensor<Cpu, 4>| tensor.abs().cast(DType::F32);

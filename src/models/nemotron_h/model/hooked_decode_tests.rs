@@ -38,12 +38,12 @@ use crate::{
             hook_conformance::{
                 HookCase, assert_abandoned_passes_leave_the_cache,
                 assert_cached_attentions_conform, assert_cached_hooks_conform,
-                assert_every_split_conforms, assert_generation_hooks_conform,
-                assert_half_precision_hooks_conform, assert_mixing_edits_conform,
-                assert_padding_captures_conform, assert_padding_links_conform,
-                assert_proposals_conform, assert_random_actions_conform,
-                assert_refused_calls_conform, assert_unread_positions_conform,
-                assert_unrequested_matrices_stay_fused,
+                assert_calls_without_a_token_conform, assert_every_split_conforms,
+                assert_generation_hooks_conform, assert_half_precision_hooks_conform,
+                assert_mixing_edits_conform, assert_padding_captures_conform,
+                assert_padding_links_conform, assert_proposals_conform,
+                assert_random_actions_conform, assert_refused_calls_conform,
+                assert_unread_positions_conform, assert_unrequested_matrices_stay_fused,
                 official::OfficialRuns,
                 random_runs,
                 sessions::{SessionStates, assert_session_conforms, random_sessions},
@@ -283,6 +283,16 @@ fn cached_attentions_conform() {
         ] {
             assert_cached_attentions_conform(&model, &case);
         }
+    }
+}
+
+/// Calls in which no row has a token return zeros of the usual shapes and dtypes.
+///
+/// The calls ask for attention probabilities, so every model here has an attention layer.
+#[test]
+fn outputs_of_calls_without_a_token_conform() {
+    for schedule in Schedule::ATTENDING {
+        assert_calls_without_a_token_conform(&schedule.model(59));
     }
 }
 

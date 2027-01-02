@@ -262,6 +262,9 @@ pub(crate) trait DecoderBlock<B: Backend> {
     /// Returns which earlier keys a query may see, on top of causality and padding.
     fn connectivity(&self) -> AttentionConnectivity;
 
+    /// Returns the block's attention.
+    fn attention(&self) -> &GroupedQueryAttention<B>;
+
     /// Lists the points this block emits as block `index`, in emission order.
     ///
     /// See [`decoder_block_points`].

@@ -160,8 +160,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   with `capture_with_grad`; no parameter needs to require gradients. It is the
   first-order effect of an edit there, so it is zero at padding and at attention
   links that a query may not use.
-- Grouped-query attention evaluates its eager graph whenever a hook requests
-  scores, the pattern, or the sink probability, so composed models and the families
+- Grouped-query attention forms its score and probability matrices whenever a hook
+  requests scores, the pattern, or the sink probability, so composed models and the families
   with hooks in cached execution list these points in every precision mode, and
   `ForwardOptions::attentions` works in the stateless and cached passes of these
   families without a switch. `GroupedQueryAttention::activation_points`,
@@ -853,6 +853,21 @@ code written against unreleased sources.
   sigmoid to the activation dtype before the product (BF16 `SiLU(2.8125)` was
   `2.640625` instead of `2.65625`). F32 and F64 evaluation is unchanged, and
   the clamped SwiGLU keeps gpt-oss's operation-by-operation graph.
+- Attention in F16 and BF16 models is evaluated in F32 and its output rounded once,
+  as in PyTorch's `scaled_dot_product_attention`, on every backend and with
+  gradients. Burn's composed attention forms the scores in the dtype of the model
+  ([docs/upstream/29](docs/upstream/29-attention-half-precision.md)). In F16 a score
+  beyond 65,504 is infinite, and in Pythia-160m, which is stored in F16, a query and a
+  key multiply to 680,000: its logits were NaN on the CPU and on Metal. GPT-2 and
+  GPT-NeoX started in the eager graph of Transformers, which overflows as well; they now
+  start in `AttentionPrecisionMode::BackendDefault` and still offer scores and patterns.
+  Outside the eager graph both have dtype F32 in half-precision models
+  (`AttentionPrecisionMode::matrix_dtype`). Multi-head latent attention follows the same
+  rule. Muse Glimmer keeps the eager graph in F16 and BF16.
+  This costs speed on Metal, mostly because Burn 0.21 has a slower kernel for small
+  matrix products in F32 than in F16: SmolLM-135M in F16 decodes 28 tokens per second on
+  an M3 Max instead of 42, and reads a prompt of 512 tokens at 9,600 instead of 11,600
+  tokens per second. F32 models are as fast as before.
 - Attention: the eager graph (`AttentionPrecisionMode::EagerFp32Softmax`)
   multiplies F16 and BF16 `Q K^T` by the unrounded score scale in F32 and
   rounds once, as Transformers' eager `torch.matmul(query, key.T) * scaling`
@@ -860,11 +875,8 @@ code written against unreleased sources.
   activation dtype first, which for `1 / sqrt(128)` moved 2.4% of BF16 and
   15.5% of F16 scores by one unit in the last place. The eager graph is
   Muse-Glimmer's default in F16 and BF16, whose 128-wide heads make this a
-  change of its default half-precision numerics; the default of GPT-2 and
-  GPT-NeoX, where it is a no-op wherever the head width makes the scale a
-  power of two (GPT-2's 64-wide heads give `1/8`); and the graph of every
-  score or pattern hook. F32 and F64 are unchanged, and so is the fused path,
-  which every other family uses by default.
+  change of its default half-precision numerics; every other model runs it only
+  if you select it. F32 and F64 are unchanged.
 - Attention: on Flex, the eager graph's two F16 matrix products (`Q K^T` and
   probabilities times values) are summed in F32 and rounded once, as
   `torch.matmul` sums half-precision operands on the CPU and MPS. Burn Flex

@@ -2,7 +2,7 @@
 
 use burn::{
     backend::Flex,
-    tensor::{Int, Tensor, TensorData},
+    tensor::{DType, Int, Tensor, TensorData},
 };
 use serde::Deserialize;
 
@@ -10,6 +10,7 @@ use super::*;
 use crate::LogitsSelection;
 use crate::checkpoint::LoadOptions;
 use crate::models::gpt2::{Gpt2Activation, Gpt2Config};
+use crate::projection::test_support::{Cast, fix_last_channels};
 
 /// Deterministic CPU backend using F32 activations and I32 token indices.
 type B = Flex<f32, i32>;
@@ -523,25 +524,22 @@ fn backbone_hooked_pass_matches_the_plain_pass() {
     );
 }
 
-/// The backbone's precision builder drops score and pattern points and keeps the outputs.
+/// The backbone's precision builder keeps the outputs and the points.
 #[test]
 fn backbone_precision_builder_matches_eager_attention() {
     let fixture = fixture();
-    let eager = loaded(fixture.config.clone()).model;
-    let expected = eager.forward(&input(&fixture), false).unwrap();
-    let fused = eager
-        .clone()
-        .with_attention_precision(AttentionPrecisionMode::BackendDefault);
+    let fused = loaded(fixture.config.clone()).model;
     let actual = fused.forward(&input(&fixture), false).unwrap();
+    let eager = fused
+        .clone()
+        .with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
+    let expected = eager.forward(&input(&fixture), false).unwrap();
     close(
         &values(actual.last_hidden_state),
         &values(expected.last_hidden_state),
         2e-5,
     );
-    assert_eq!(
-        fused.activation_points().len() + 2 * fixture.config.n_layer,
-        eager.activation_points().len()
-    );
+    assert_eq!(fused.activation_points(), eager.activation_points());
 }
 
 /// Token grids that are empty or longer than the position table fail before embedding.
@@ -573,7 +571,6 @@ fn token_grids_beyond_the_position_table_are_rejected() {
 /// Attention probabilities are hook-only; the tied projection checks width and dtype.
 #[test]
 fn readout_and_diagnostic_requests_are_validated() {
-    use burn::tensor::DType;
     let fixture = fixture();
     let model = loaded(fixture.config.clone());
     let error = model
@@ -775,7 +772,7 @@ fn invalid_architecture_conventions_are_rejected_explicitly() {
 /// Wrong dtypes or norm-bias widths fail before callbacks and clear pending captures.
 #[test]
 fn public_normalization_and_blocks_reject_incompatible_parameter_contracts() {
-    use burn::{module::Param, tensor::DType};
+    use burn::module::Param;
     let fixture = fixture();
     let mut model = loaded(fixture.config.clone());
     let hidden = Tensor::<B, 3>::ones([1, 2, 12], &Default::default());
@@ -1299,27 +1296,25 @@ fn applying_the_initialization_policy_keeps_layer_norm_parameters() {
     }
 }
 
-/// Backend-default attention matches the eager graph and drops only score and pattern points.
+/// Models start with the backend's attention, which matches the eager graph and has its points.
 #[test]
-fn backend_default_attention_matches_eager_and_drops_score_points() {
+fn both_attention_graphs_agree_and_offer_the_same_points() {
     let fixture = fixture();
-    let eager = loaded(fixture.config.clone());
+    let fused = loaded(fixture.config.clone());
     let options = ForwardOptions {
         logits: LogitsSelection::All,
         hidden_states: true,
         ..ForwardOptions::default()
     };
+    let runs_in = |model: &Gpt2ForCausalLm<B>, mode| {
+        let mut blocks = model.model.layers.iter();
+        blocks.all(|block| block.attention.precision_mode == mode)
+    };
+    assert!(runs_in(&fused, AttentionPrecisionMode::BackendDefault));
+    let mut eager = fused.clone();
+    eager.set_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
+    assert!(runs_in(&eager, AttentionPrecisionMode::EagerFp32Softmax));
     let expected = eager.forward(input(&fixture), &options).unwrap();
-    let fused = eager
-        .clone()
-        .with_attention_precision(AttentionPrecisionMode::BackendDefault);
-    assert!(
-        fused
-            .model
-            .layers
-            .iter()
-            .all(|block| block.attention.precision_mode == AttentionPrecisionMode::BackendDefault)
-    );
     let actual = fused.forward(input(&fixture), &options).unwrap();
     close(&values(actual.logits), &values(expected.logits), 2e-5);
     for (actual, expected) in actual.hidden_states.into_iter().zip(expected.hidden_states) {
@@ -1327,16 +1322,41 @@ fn backend_default_attention_matches_eager_and_drops_score_points() {
     }
     let points = fused.activation_points();
     let attention = Layer::decoder(0).self_attention();
-    assert!(!points.contains(&attention.scores().info()));
-    assert!(!points.contains(&attention.pattern().info()));
-    assert!(points.contains(&attention.head_context().info()));
-    assert_eq!(
-        points.len() + 2 * fixture.config.n_layer,
-        eager.activation_points().len()
-    );
-    let mut restored = fused;
-    restored.set_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
-    assert_eq!(restored.activation_points(), eager.activation_points());
+    assert!(points.contains(&attention.scores().info()));
+    assert!(points.contains(&attention.pattern().info()));
+    assert_eq!(points, eager.activation_points());
+}
+
+/// An F16 model whose scores exceed the F16 range gives the logits of its F32 copy.
+///
+/// The last channel of every query and key is 300, which adds 90,000 to every product `q . k`
+/// and changes no probability.
+#[test]
+fn half_precision_models_survive_scores_beyond_their_range() {
+    let fixture = fixture();
+    let mut model = loaded(fixture.config.clone());
+    let head_dim = fixture.config.n_embd / fixture.config.n_head;
+    for block in &mut model.model.layers {
+        fix_last_channels(&mut block.attention.q_proj, head_dim, 300.0);
+        fix_last_channels(&mut block.attention.k_proj, head_dim, 300.0);
+    }
+    let options = ForwardOptions {
+        logits: LogitsSelection::All,
+        ..ForwardOptions::default()
+    };
+    let logits = |model: &Gpt2ForCausalLm<B>| {
+        let output = model.forward(input(&fixture), &options).unwrap();
+        values(output.logits.cast(DType::F32))
+    };
+    let expected = logits(&model);
+    let mut half = model.map(&mut Cast(DType::F16));
+    close(&logits(&half), &expected, 2e-2);
+    half.set_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
+    let eager = logits(&half);
+    assert!(eager.iter().zip(&expected).any(|(eager, wide)| {
+        let difference = (eager - wide).abs();
+        difference.is_nan() || difference >= 0.1
+    }));
 }
 
 /// Multiplies layer `layer`'s query projection (weight and bias) by `factor`.

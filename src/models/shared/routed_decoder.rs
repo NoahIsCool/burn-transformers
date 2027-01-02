@@ -366,12 +366,14 @@ impl<B: Backend, L: RoutedLayer<B>> RoutedStack<'_, B, L> {
         }
         let mut output = kept.into_output(zeros(selected, vocabulary), requested, loss)?;
         if options.attentions {
-            let heads = self
-                .layers
-                .iter()
-                .map(|layer| layer.attention().query_heads);
-            output.attentions = heads
-                .map(|heads| operations::zeros([rows.batch, heads, rows.sequence, positions], kind))
+            let (device, dtype) = kind;
+            let attentions = self.layers.iter().map(RoutedLayer::attention);
+            output.attentions = attentions
+                .map(|attention| {
+                    let shape = [rows.batch, attention.query_heads, rows.sequence, positions];
+                    let dtype = attention.precision_mode.matrix_dtype(dtype);
+                    operations::zeros(shape, (device, dtype))
+                })
                 .collect();
         }
         Ok(output)
