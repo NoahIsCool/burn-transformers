@@ -6,7 +6,7 @@
 # GPU job: runs groups of steps in order, one process per test. rerun.sh submits it.
 #
 # Usage: qsub -P <project> -N <name> -l gpu_type=<type> -l h_rt=<limit> -v VALIDATION_JOBS=<job folder> gpu.sh GROUP...
-#   suites                       cuda:: tests of backend_parity and the tiny goldens
+#   suites                       CUDA tests of backend_parity, the tiny goldens and serving_backends
 #   operations                   rounding of single half-precision operations, packed kernels
 #   flan                         FLAN-T5-small release gate (refuses a TF32 device by design)
 #   f32:<checkpoint>             real-checkpoint gate in F32
@@ -97,6 +97,7 @@ every() {
 suites() {
   local name
   for name in backend_parity tiny_goldens_llama tiny_goldens_gemma tiny_goldens_gpt_oss tiny_goldens_deepseek tiny_goldens_fp8; do every "main-$name" '^cuda::' "$name"; done
+  every main-serving_backends '^cuda_' serving_backends
 }
 
 operations() {
