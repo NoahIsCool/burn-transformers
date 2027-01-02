@@ -1958,8 +1958,9 @@ VERUS=/path/to/verus python3 scripts/check_release.py --gate verus
 ```
 
 The `source` gate also lints and tests the packages that have a lockfile of their
-own, `scripts/coverage-layout` and `fuzz`, with the commands that CI has for them. No
-build of the library compiles these packages. Fuzzing campaigns are not part of it.
+own, `scripts/coverage-layout`, `fuzz`, and `server`, with the commands that CI has for
+them. No build of the library compiles these packages. Fuzzing campaigns are not part
+of it.
 
 The `accelerator-compile` gate checks the library with each GPU backend alone,
 and then every target with each GPU backend alone. A lint of all features is no
