@@ -202,8 +202,8 @@ After you give a row another adapter, a decode state still holds results of the 
   also pass in BF16 and F16 on an Intel CPU. On ARM CPUs such as Apple's, the tests judge BF16
   too, but only print the F16 results.
 - **Tiny models on GPUs.** With adapters attached, a tiny model of every family agrees with the
-  CPU within the limits of that test, on an RTX 3090 and on Metal. This compares the library
-  with itself, not with PEFT.
+  CPU within the limits of that test, on Metal and on three NVIDIA GPUs: an RTX 3090, an L40S,
+  and a V100. This compares the library with itself, not with PEFT.
 - **One real checkpoint.** SmolLM-135M with an adapter from PEFT agrees with it on an Intel CPU
   in F32, BF16, and F16, and on Metal in F32 and F16. In the 16-bit types, the limit for a logit
   depends on how far the official model itself moves in that type.
@@ -211,7 +211,9 @@ After you give a row another adapter, a decode state still holds results of the 
   matches, but the logits deviate more than allowed. In BF16 and F16 with the adapter attached,
   the average deviation is too large. In F32 after merging, the largest one is: 0.2011, where
   0.2 is allowed on this GPU. The test stops at the first failure, so the logits of the
-  merged model were not judged in BF16 and F16. The cause has not been examined.
+  merged model were not judged in BF16 and F16. The cause has not been examined. This was on
+  December 25, 2026. Attention in BF16 and F16 has changed since, and the test has not been
+  repeated on an NVIDIA GPU.
 - **ROCm and the CubeCL CPU backend** have not run models with adapters in these tests.
 
 The

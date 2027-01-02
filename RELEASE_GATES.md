@@ -122,14 +122,15 @@ which forces the reference's token, and skipped as a tie otherwise. At least
 two of each case's six steps must be compared on every backend. Flex compares
 all six of every case (smallest margin `9.4e-4`); under the TF32 bound the
 threshold stays below `0.056`, which Flex's margins clear at four to six
-steps per case. On CUDA ([CUDA campaign](#cuda-campaign-december-24)) the
+steps per case. On CUDA (campaigns of [December 24](#cuda-campaign-december-24)
+and [January 2](#cuda-campaign-january-2), with equal figures) the
 largest deviations are `2.9e-3` for logits and `1.3e-2` for an `olmo2` hidden
 state of magnitude `7.8` on an L40S, which uses TF32, and `1.1e-6` and
 `3.7e-6` on a Tesla V100, which multiplies in F32. On an accelerator the FP8
 cases must also get the parameters that Flex gets, bit for bit: in F32, in F16,
 and on CUDA in BF16, which `DTypePolicy::Auto` selects there. That holds on an
-Apple M3 Max and an NVIDIA RTX 3090. Regenerate fixtures only deliberately, with
-those exact package versions:
+Apple M3 Max, an NVIDIA RTX 3090, and the L40S, and in F32 and F16 on the V100.
+Regenerate fixtures only deliberately, with those exact package versions:
 
 ```sh
 python3 -I scripts/generate_tiny_goldens.py --output tests/fixtures/tiny_goldens [--case NAME ...]
@@ -205,7 +206,10 @@ and DeepSeek-V2 once more with its matrices packed to Q8 and Q4.
 They pass on an RTX 3090 with Burn's own CUDA kernels (2026-12-25). Its F32 products
 use TF32 inputs, for which this suite allows `1e-2` plus `1e-2` of the logit scale: the
 largest deviation is `3.7e-2` at a scale of `35.3` (SmolLM3), and `3.8e-3` at a scale of
-`2.4` for the packed model. On Metal (Apple M3 Max, same day) they pass as well: at most
+`2.4` for the packed model. An L40S gives the same figures, and a Tesla V100, which
+multiplies in F32, deviates by at most `2.8e-5` and `1.1e-6` in these two cases
+([campaign of January 2](#cuda-campaign-january-2)). On Metal (Apple M3 Max, 2026-12-25)
+they pass as well: at most
 `1.8e-5` at a scale of `24.7` (Llama with bias and tied embeddings), and `1.3e-6` at a scale of `2.4` for the
 packed model. ROCm and the CubeCL CPU backend have not run them.
 
@@ -256,9 +260,10 @@ On a GPU with TF32 products a few gradients move farther than the logits do,
 because backward passes amplify roundings: in a tiny Qwen3.5, rounding the weights
 alone moves one gradient by a fifth of its size on the CPU. Where such a GPU exceeds
 the bound, the test measures on Flex how far weight roundings move that gradient, and
-accepts at most twice as much. An RTX 3090 needs this for 27 of 10,954 gradients, all
-of them in Qwen3.5 and Muse Glimmer. Its 18,688 activations stay within 22 % of the
-bound.
+accepts at most twice as much. An RTX 3090 and an L40S each need this for 27 of 10,954
+gradients, all of them in Qwen3.5 and Muse Glimmer. The 18,688 activations stay within
+22 % of the bound on both. A Tesla V100, which multiplies in F32, stays within its bound
+everywhere.
 
 Each accelerator test first probes how its device multiplies F32 matrices.
 Metal, and CUDA GPUs below compute capability 8.0, multiply in F32 and must
@@ -269,11 +274,12 @@ Burn 0.21 rounds F32 matrix inputs to TF32, so those runs are held to
 `1e-2 + 1e-2 · scale` (derived in `tests/support/backend_numerics.rs` for
 the suite's pinned random weights; other draws of the same tiny models can
 exceed it) and qualify execution rather than F32 numerics. An L40S stays within
-`9.9e-3` (Gemma 3, logit scale 37.9; the largest relative deviation is
+`1.0e-2` (Gemma 3, logit scale 37.9; the largest relative deviation is
 `1.8e-3`), and a Tesla V100, held to the F32 bound, within `7.6e-6` (relative
-`9.4e-7`; [CUDA campaign](#cuda-campaign-december-24)). The CUDA figures
-predate the second and third cached batch and the Mamba-2 kernels, which were
-added on December 25. The suite found four defects on CubeCL backends that
+`9.4e-7`; [CUDA campaign of January 2](#cuda-campaign-january-2)). In the
+[campaign of December 24](#cuda-campaign-december-24), before the second and
+third cached batch and the Mamba-2 kernels were added, the L40S stayed within
+`9.9e-3`. The suite found four defects on CubeCL backends that
 every CPU test missed: two in DeltaNet, one in Mamba-2, and one in the
 key-value cache (see the changelog).
 
@@ -558,10 +564,15 @@ them barely, and the test stops at the first prompt that does:
 | F16 | attached, prompts 0 and 1 | attached, prompt 2: mean `0.0381` of `0.0349`, largest `0.59` of `0.69` |
 
 The F32 limit is the one that `scripts/cuda/gpu.sh` sets for this checkpoint without
-adapters. Its F16 run without adapters fails on an L40S as well, in the
-[CUDA campaign](#cuda-campaign-december-24), which examines why. The causes here are
+adapters. Its F16 run without adapters fails on an L40S as well, in the CUDA campaigns of
+[December 24](#cuda-campaign-december-24) and [January 2](#cuda-campaign-january-2),
+which examine why. The causes here are
 not examined. One difference is known: the base weights are exact in BF16, so TF32
 products do not round them, but they do round merged weights.
+
+These runs on the RTX 3090 came before pull request 23, with which F16 and BF16 models
+compute attention in F32 (January 2, 2027). The gate has not run on CUDA since, so its
+rows for BF16 and F16 describe the attention of December.
 
 On Metal (Apple M3 Max, 2026-12-25) the gate passes in F32 and F16. F32 logits
 deviate by at most `1.3e-4`, attached and merged, and all 32 greedy tokens match.
@@ -758,9 +769,10 @@ TF32 evidence, not F32 qualification; half-precision gpt-oss runs keep their
 defaults. Half-precision Llama-family and Gemma runs (the same `_DTYPE`
 variables, `bf16` or, for the Llama family, `f16`) keep the official envelope
 above on every device and refuse those tolerance variables, since TF32 rounds
-F32 operands and their matrix products take the stored F16 or BF16 tensors
-(decode steps of SmolLM-135M in F16 and Llama-3.1-8B in BF16, profiled on an
-L40S, launch only such products). The envelope's official
+only one operand in them. Their projections multiply F16 or BF16 tensors. Their
+attention multiplies in F32 (since January 2, 2027), but its queries, keys, and
+values come from F16 or BF16, and TF32 holds those exactly. Only the attention
+probabilities are rounded to 11 significant bits. The envelope's official
 graphs ran on this Mac's CPU and MPS; no official CUDA graph is part of it. Gemma 3's
 `f16` runs check the library's refusal everywhere, so `bf16` is its
 half-precision run on CUDA. The FLAN-T5-small release gate qualifies F32 numerics at
@@ -772,8 +784,9 @@ cargo test --release --no-default-features --features std,cuda,tokenizers \
   -- --ignored --exact --nocapture --test-threads=1
 ```
 
-The runs recorded so far are in the [CUDA campaign](#cuda-campaign-december-24)
-below, which one command repeats for any later commit on an SGE cluster:
+The runs recorded so far are in the CUDA campaigns of
+[December 24](#cuda-campaign-december-24) and [January 2](#cuda-campaign-january-2)
+below. One command repeats them for any later commit on an SGE cluster:
 
 ```sh
 VALIDATION_HOST=<login node> VALIDATION_PROJECT=<SGE project> \
@@ -787,7 +800,7 @@ remove the build. `scripts/cuda/record.py` turns a collected campaign into an
 acceptance record. Its `--draft` option lists every failed step in a
 `narrative.json`, and it builds no record until each has an explanation there.
 `scripts/cuda/gpu.sh` lists the groups of tests, and names the fixed TF32
-tolerances and where each came from. The campaign section says how long a run
+tolerances and where each came from. The campaign sections say how long a run
 takes and what it needs.
 
 ### Artifact-gated tokenizer and chat-template parity
@@ -1321,7 +1334,8 @@ profile), and its integrated-head rerun:
 - a first CUDA run of the real-checkpoint gates, F32 (with explicit
   tolerances on a TF32 device) and the Llama-family and Gemma half-precision
   profiles (recorded on December 24 in the
-  [CUDA campaign](#cuda-campaign-december-24), with four open failures).
+  [CUDA campaign](#cuda-campaign-december-24), with four open failures, of which
+  two are left since the [campaign of January 2](#cuda-campaign-january-2)).
 
 ### Review round (October 18)
 
@@ -1621,8 +1635,14 @@ first recorded runs of this crate on NVIDIA GPUs. Every F32 gate passes
 (FLAN-T5-small's on the V100 only, because it refuses TF32), but the campaign as
 a whole does not: four half-precision gates fail on the L40S.
 The diagnosis below finds no defect in this crate for three of them. The fourth,
-Qwen2-7B in BF16, fails because this crate rounds a projection with a bias twice,
-which is not fixed yet. No tolerance was changed and no checkpoint is promoted.
+Qwen2-7B in BF16, fails because this crate rounds a projection with a bias twice.
+No tolerance was changed and no checkpoint is promoted.
+
+**January 2, 2027:** this section describes `f05357cc`. Since pull request 23, F16 and
+BF16 models compute attention in F32. In the
+[campaign of January 2](#cuda-campaign-january-2) failures 2 and 3 no longer occur, and
+failures 1 and 4 do. A projection with a bias is still rounded twice on `main`, so that
+rounding alone does not make Qwen2-7B fail.
 
 - Source: `f05357cc`, built with Rust 1.99.1 and CUDA 12.8 (nvcc 12.8.61) on an
   SGE cluster, where the CPU tests of the same binaries pass too. What the parts
@@ -1736,18 +1756,23 @@ the first of the largest logit error:
 This crate is as accurate as PyTorch's eager graph. For Qwen2-7B, PyTorch's
 fused attention is seven times more accurate, because it keeps the attention
 scores in F32: the eager graph reaches `0.169` when only its scores stay in F32
-(`f32_scores` in `scripts/cuda/attention_graphs.py`). On CUDA this crate runs
+(`f32_scores` in `scripts/cuda/attention_graphs.py`). On CUDA this crate ran
 Burn's fallback attention, which rounds the scores to the activation dtype, as
-the eager graph does, and then every step of the softmax. Keeping them in F32
-there, as on Flex, is the first change that these results call for, and rounding
-a projection with a bias once is the second; neither has been made in this crate.
+the eager graph does, and then every step of the softmax. These results called for
+two changes. The first was to keep the scores in F32 there, as on Flex. Pull request 23
+made it on January 2, 2027, and the last column of the table was not measured again
+since. The second is to round a projection with a bias once. It is finished on another
+branch and not on `main`.
+
 The gates of failures 2 and 4 pass on Flex too, with `0.699` and `0.031` instead
-of `1.199` and `0.531`. Flex also adds in other orders, so this does not show that
-unrounded scores are enough for them, but they should be tried before either bound
-is reconsidered.
+of `1.199` and `0.531`. Flex also adds in other orders, so this did not show that
+unrounded scores are enough for them. In the [campaign of January 2](#cuda-campaign-january-2),
+with unrounded scores on CUDA, the first value is `0.464` and passes, and the second is
+`0.750` and fails.
 
 TF32 does not stand in the way of either change: it keeps 11 significant bits, so
-F16 and BF16 operands that are widened to F32 reach the tensor cores unrounded. It
+F16 and BF16 operands that are widened to F32 reach the tensor cores unrounded. Only the
+attention probabilities, which are F32 numbers now, are rounded there. TF32
 does round the operands of an F32 model: in F32, Qwen3.5-0.8B has a median error of
 `0.0070` here and of `2.1e-5` in PyTorch, which leaves TF32 off by default.
 
@@ -1805,9 +1830,150 @@ gives the details.
 **Repeating it.** `scripts/cuda/rerun.sh submit <commit>` ([CUDA](#experimental-real-checkpoint-gates))
 does all of this for a later commit. From the parts measured here it should take
 about 70 minutes plus the time in the queue: 8 to 15 minutes to build, and then
-two GPUs at once for about 55 minutes. It has not yet run in one piece. The
+two GPUs at once for about 55 minutes. With all its default groups it has not yet run
+in one piece. With fewer it has, on [January 2](#cuda-campaign-january-2). The
 llama.cpp steps need a one-time build, which `scripts/cuda/llama_cpp_build.sh`
 describes, and are skipped without it.
+
+### CUDA campaign (January 2)
+
+The [January CUDA record](acceptance/measurements/cuda-l40s-20270102.json) repeats the
+gates of the [December campaign](#cuda-campaign-december-24) after pull request 23.
+Since that change, F16 and BF16 models compute attention in F32 and round its output
+once. Two of December's four failures are gone: Qwen3-4B and Qwen2-7B pass in BF16.
+Two remain: SmolLM-135M in F16, and a comparison of gemma-3-4b-it in BF16 with itself.
+So the campaign as a whole does not pass. Every F32 gate passes, as in December
+(FLAN-T5-small's on the V100 only, because it refuses TF32). No tolerance was changed
+and no checkpoint is promoted.
+
+- Source: `b633c30c`, whose files are those of pull request 23 on `main`
+  (`bf55970a`). It is the last of 18 pull requests that were merged after December's
+  commit, so a difference between the two campaigns need not come from the attention.
+- Machines and tools: an NVIDIA L40S and a Tesla V100 with 16 GB, with the drivers,
+  Rust version, and CUDA toolkit of December. The CPU tests of the same binaries pass too.
+- Checkpoints and references: all 200 files have December's SHA-256.
+- Suites: all 59 tests pass on both GPUs. They are backend parity, the tiny goldens,
+  single operations, packed kernels, and ten tests inside the library. On the V100 they
+  leave out BF16 products, which do not compile there.
+- F32: every gate prints the same deviations as in December.
+
+The table gives each checkpoint's largest deviation of a logit from its reference.
+Tolerances, bounds, and the limit `2.7` of gpt-oss are December's.
+
+| Checkpoint | F32, L40S | F32, V100 | BF16, L40S | F16, L40S |
+| --- | --- | --- | --- | --- |
+| SmolLM-135M | `0.083` (0.2) | `1.4e-4` | `2.00` | `0.54`, **fails** (1) |
+| SmolLM3-3B | `0.075` (0.2) | not run | `6.67` | `0.50` |
+| Qwen3-4B | `0.043` (0.1) | too large | `0.90` | `0.17` |
+| Qwen2-7B | `0.27` (1) | too large | `11.03` | no official envelope |
+| Llama-3.1-8B | `0.014` (0.02) | too large | `0.22` | `0.11` |
+| gemma-3-4b-it | `0.060` (0.1) | too large | `1.21` | refused, as intended |
+| gemma-3-4b-it, 1,237 tokens | `0.074` (0.15) | too large | `6.90`, cache **fails** (2) | refused, as intended |
+| gpt-oss-20b, 1 layer | `0.0091` (0.02) | not run | `0.87` | not run |
+| gpt-oss-20b, 4 layers | `0.025` (0.1) | too large | `2.07` | `0.13` |
+| gpt-oss-20b | too large | too large | `2.56` | not run |
+| FLAN-T5-small | refuses TF32, as intended | `8.4e-5` | no gate | no gate |
+
+The `11.03` of Qwen2-7B lies at the first token of prompt 2, where `16.3` is allowed.
+December's run stopped before that prompt. In BF16 no greedy step of SmolLM-135M,
+SmolLM3-3B, or Qwen2-7B is decisive, so these gates judge the cached rows by the
+envelope alone (`TRANSFORMERS_LLAMA_FAMILY_MIN_GREEDY=0`), as documented above. On the
+V100, SmolLM-135M passes in F16 on all prompts and in cached decoding, with `0.364` and a
+mean of `0.0363` on prompt 0.
+
+The checks that failed in December. The last row is no failure: it gives the distance of
+Gemma's logits from the official ones.
+
+| Check | December 24 | January 2 | Bound |
+| --- | --- | --- | --- |
+| Qwen3-4B, BF16, cached decode, largest deviation | `1.199` | `0.464` | `1.054` |
+| Qwen3-4B, BF16, cached decode, mean | `0.147` | `0.052` | `0.100` |
+| Qwen2-7B, BF16, prompt 1, mean | `0.567` | `0.155` | `0.406` |
+| SmolLM-135M, F16, prompt 0, largest deviation (1) | `0.536` | `0.536` | `0.472` |
+| SmolLM-135M, F16, prompt 0, mean (1) | `0.0424` | `0.0461` | `0.0385` |
+| gemma-3-4b-it, BF16, position 999 of a cached chunk, from the stateless pass (2) | `0.531` | `0.750` | `0.5`, provisional |
+| The same logits, from the official ones | `0.538` | `0.341` | `15.3` |
+
+Qwen2-7B is now as close to the truth on prompt 1 as PyTorch's fused attention on the CPU
+(`0.155`). It passes although this crate still rounds a projection with a bias twice, so
+that rounding alone does not make this gate fail. Rounding it once is finished on another
+branch and not on `main`.
+
+**What the two failures mean.**
+
+- Failure 1 repeats December's largest deviation to the last digit. It lies at the first
+  token. That token attends only to itself, with probability 1, so its logits do not
+  depend on the attention scores. The same holds for the 18 other half-precision prompts
+  whose largest deviation lies at the first token in both campaigns: not one of these
+  figures changed.
+- December's [random summation orders](#cuda-campaign-december-24) show that the order
+  in which products add their terms is enough to fail this check. Of 200 orders of
+  PyTorch's own graph on an L40S, 2.5% exceed the bound on the largest deviation, and 1%
+  deviate at least as much as this crate.
+- The mean rose from `0.0424` to `0.0461`. In the same 200 orders, 8.5% exceed the bound
+  on the mean and the largest reaches `0.0482`, but 95% stay at or below `0.0398`. So
+  `0.0461` is possible there, and rare. Those orders rounded the attention scores to F16,
+  as this crate did in December.
+- With the new attention, the orders were evaluated on a CPU only. Its F32 sums are
+  about as accurate as the L40S's F16 products. 16% and 27% of 2,000 orders exceed the two
+  bounds there, about as many as with scores in F16, and 7% and 7% deviate at least as much
+  as this crate (`checks/smollm_f16_orders.py` in the record's folder). With probabilities
+  rounded to TF32, as on the L40S, the shares are 16%, 25%, 7%, and 4%.
+- All this shows that a correct evaluation can fail this gate. It does not show that
+  nothing else contributes to the deviation.
+- Failure 2 compares two passes of this crate. The cached chunk came closer to the
+  official logits and moved away from the pass without a cache. Two random orders of
+  PyTorch's graph differ there by `0.625` in the median and by up to `1.25`, but with
+  scores in BF16. With scores in F32 no orders were compared, so for the new attention
+  this failure is not explained.
+
+**What else moved.**
+
+- The mean deviations of Qwen3-4B and Qwen2-7B fell on every prompt that both campaigns
+  reached, and in cached decoding. Those of every other model moved both ways.
+- gpt-oss-20b comes close to its limit in BF16: `2.56` of `2.7`, after `2.19` in
+  December. With four layers its mean on prompt 0 rose from `0.020` to `0.130`. The cause
+  was not examined.
+- On the L40S, ten of these gates decode 32 steps in BF16 or F16 and then compare the
+  cached rows with those of a pass without a cache. In December nine got that far, and the
+  rows were equal in each. Now they differ in all ten, by up to `0.875` in BF16 and `0.078`
+  in F16 (both SmolLM3-3B). On the V100 the gap of SmolLM-135M in F16 went from 0 to
+  `0.057`. The gates print these gaps and do not judge them. The cause was not measured.
+
+**One attention call** got more accurate. `tests/cuda_operations.rs` compares it with the
+exact result, in units of `u · Σ p|v|`, where `u` is the unit roundoff of the dtype. One
+rounding of the output gives at most 1. On the L40S, TF32 also rounds the probabilities
+to 11 bits before they multiply the values.
+
+| GPU, dtype | Root mean square, December 24 | January 2 | Largest, December 24 | January 2 |
+| --- | --- | --- | --- | --- |
+| L40S, F16 | `0.632` | `0.404` | `1.988` | `1.151` |
+| L40S, BF16 | `0.618` | `0.386` | `2.234` | `0.981` |
+| V100, F16 | `0.625` | `0.382` | `1.988` | `0.945` |
+
+**Speed.** Tokens per second on an L40S, measured as in December: a 512-token prompt, then
+128 cached greedy steps, batch 1, medians of 10 repetitions after 3 warm-ups.
+
+| Checkpoint | Prompt, December 24 | January 2 | Decode, December 24 | January 2 | Peak memory, December 24 | January 2 |
+| --- | --- | --- | --- | --- | --- | --- |
+| SmolLM-135M, F16 | 28,459 | 28,223 | 59.9 | 57.4 | 1,045 MiB | 1,045 MiB |
+| Qwen3.5-0.8B, F16 | 9,206 | 8,702 | 37.4 | 37.4 | 2,485 MiB | 2,517 MiB |
+| Llama-3.1-8B, BF16 | 2,961 | 2,890 | 14.7 | 14.4 | 16,981 MiB | 17,013 MiB |
+
+Prompts run 0.8% to 5.5% slower than in December, and decoding 0.2% to 4.1%. All 18 pull
+requests are in that difference. What the attention costs by itself was not measured on
+CUDA, and the records do not say whether both campaigns used the same card. Packed weights,
+llama.cpp, and the profile of a decode step were not repeated.
+
+**Repeating it.** This time one call of `scripts/cuda/rerun.sh submit` did everything. It
+took 62 minutes from the start of the build to the end of the last job, 12 of them in the
+queue. It ran fewer groups than the script's default: no random orders, no llama.cpp, no
+packed weights in the speed runs, no profiles, and on the V100 no SmolLM3-3B and no
+gpt-oss-20b.
+
+**Not run:** random orders on a GPU and the accuracy over many positions with the new
+attention, a LoRA adapter on a real checkpoint (last run on CUDA on December 25), any other
+CUDA GPU, and ROCm. The record's `not_run` gives the details.
 
 Record each replay as a new measurement with its exact source identity; do not
 overwrite the historical records below.

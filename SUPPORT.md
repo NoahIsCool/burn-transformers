@@ -125,8 +125,10 @@ recorded as accepted, such as the Llama, Gemma, and gpt-oss checkpoints listed
 on the [model status page](ARCHITECTURE_COMPATIBILITY.md#real-checkpoint-evidence):
 they are experimentally validated, not supported. That includes the
 half-precision runs of the Llama-family and Gemma gates, and every run on an
-NVIDIA GPU ([CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24)). No
-checkpoint is supported on CUDA.
+NVIDIA GPU (CUDA campaigns of [December 24](RELEASE_GATES.md#cuda-campaign-december-24)
+and [January 2](RELEASE_GATES.md#cuda-campaign-january-2)). In the second one, two gates
+fail on an L40S: SmolLM-135M in F16, and gemma-3-4b-it in BF16. No checkpoint is supported
+on CUDA.
 
 With Burn 0.21, a model in BF16 needs a CUDA GPU of compute capability 8.0 or
 newer. On older ones (Volta and Turing) every BF16 matrix product fails to
@@ -207,9 +209,10 @@ checkpoints load. Ranks, scales, patterns, and target rules follow PEFT, and
 every option that gives the file another meaning is refused by name. Adapters
 are experimental: on CPUs (Flex), thirteen tiny models and one real checkpoint
 (SmolLM-135M in F32, BF16, and F16) agree with PEFT. On an RTX 3090 every
-compared greedy token of that checkpoint agrees, but its logits exceed their
-limits ([gates](RELEASE_GATES.md)). An adapter does not extend a checkpoint's
-support.
+compared greedy token of that checkpoint agreed, but its logits exceeded their
+limits ([gates](RELEASE_GATES.md)). That was on December 25, 2026, before F16 and BF16
+attention moved to F32, and it has not been repeated on CUDA. An adapter does not
+extend a checkpoint's support.
 
 ### Performance gate of the Qwen3.5-0.8B profile
 

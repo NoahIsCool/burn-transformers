@@ -73,8 +73,9 @@ cover the model with an adapter or a layer in it.
 
 Adapters have been compared with PEFT, the Python library that defines their file format.
 On the CPU, thirteen tiny models and one real checkpoint, SmolLM-135M, agree with it. On an
-NVIDIA RTX 3090, the logits of that checkpoint are
-[further off than the test allows](./building-blocks/backends.md#nvidia-gpus).
+NVIDIA RTX 3090, the logits of that checkpoint were
+[further off than the test allows](./building-blocks/backends.md#nvidia-gpus) on
+December 25, 2026, and the test has not been repeated on an NVIDIA GPU.
 
 ## Not available
 

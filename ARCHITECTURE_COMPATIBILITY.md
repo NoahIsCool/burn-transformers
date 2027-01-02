@@ -228,8 +228,8 @@ These comparisons have run:
   in F32, rounded to BF16, and rounded to F16; one of them also packed to Q8 and
   to Q4 ([tiny goldens](#tiny-reference-goldens));
 - the same models on Metal (Apple M3 Max) in F32 and F16, and on CUDA (NVIDIA RTX
-  3090) in F32, F16, and BF16: against Transformers, and bit for bit against the
-  parameters that the CPU gets;
+  3090 and L40S) in F32, F16, and BF16, and on a Tesla V100 in F32 and F16: against
+  Transformers, and bit for bit against the parameters that the CPU gets;
 - the bytes of Q8 and Q4 sidecars packed from an FP8 checkpoint, against those
   packed from its BF16 copy;
 - the load plans of 16 published checkpoints, made from their configurations,
@@ -557,10 +557,13 @@ This is evidence for the import. It adds no supported checkpoint.
   checked with the real checkpoint.
   The CUDA variants of these gates ran on an L40S and, in F32 and for
   SmolLM-135M in F16, on a Tesla V100. Every F32 gate that ran passes.
-  SmolLM-135M in F16, and Qwen3-4B, Qwen2-7B and gemma-3-4b-it in BF16, exceed a
-  bound on the L40S. For Qwen2-7B this crate rounds biased projections once too
-  often; the others lie within the spread of PyTorch's own graph
-  ([CUDA campaign](RELEASE_GATES.md#cuda-campaign-december-24)).
+  On January 2, 2027, two half-precision gates fail on the L40S. SmolLM-135M in F16
+  exceeds its bounds, which single random summation orders of PyTorch's own graph
+  exceed too. gemma-3-4b-it in BF16 exceeds the provisional tolerance between a cached
+  chunk and a pass without a cache
+  ([CUDA campaign of January 2](RELEASE_GATES.md#cuda-campaign-january-2)).
+  Qwen3-4B and Qwen2-7B in BF16 pass now. They failed on December 24, before attention
+  moved to F32 ([campaign of December 24](RELEASE_GATES.md#cuda-campaign-december-24)).
   Qwen2-7B is qualified
   against an F64 reference, and its Metal run needs the documented `2.5e-3`
   tolerance (above). Gemma contexts beyond 1,237 tokens and Gemma 2 real

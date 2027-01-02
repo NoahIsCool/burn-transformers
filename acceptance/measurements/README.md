@@ -202,6 +202,19 @@ replaced by neutral ones; every value read from a log is unchanged.
 `scripts/tests/test_cuda_l40s_record.py` rebuilds the record and compares the
 tables in RELEASE_GATES.md with it. It promotes no checkpoint.
 
+The [January CUDA record](cuda-l40s-20270102.json) repeats those suites and gates
+with `b633c30c`, the commit that computes the attention of F16 and BF16 models in F32:
+on an L40S, and for the suites, FLAN-T5-small and SmolLM-135M on a Tesla V100. Two of
+the four half-precision gates that failed in December pass now, and two still fail.
+It is made like the December record, from one log per step and a hand-written
+`narrative.json`, and the names of the cluster were replaced in the same way. `checks/`
+holds one computation made afterwards: 2,000 random summation orders of SmolLM-135M's
+official graph with the new attention, on a CPU. The random orders on a GPU, the
+accuracy over many positions, and the profiles were not repeated. December's remain the
+only ones, and they describe the older attention.
+`scripts/tests/test_cuda_l40s_record_january.py` rebuilds the record and compares
+RELEASE_GATES.md with it and with December's. It promotes no checkpoint.
+
 ## Published and repository-only records
 
 The crates.io package carries only part of this directory, because the

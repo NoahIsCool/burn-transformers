@@ -21,6 +21,12 @@ measured under the [campaign protocol](#qwen35-08b-benchmark-campaign-protocol),
 is the reference for future Qwen comparisons. It supersedes the September 10
 baseline for that purpose only; the September records keep their bytes.
 
+Generation speed on CUDA is recorded with the CUDA campaigns of
+[December 24](RELEASE_GATES.md#cuda-campaign-december-24) and
+[January 2](RELEASE_GATES.md#cuda-campaign-january-2), on one NVIDIA L40S each. Between them
+F16 and BF16 attention moved to F32, along with 17 other pull requests. The second campaign
+compares both. It does not measure what the attention costs by itself.
+
 ## Reproducibility record
 
 Every publishable benchmark or release-gate run must include enough information
