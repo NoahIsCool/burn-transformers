@@ -41,7 +41,7 @@ GATES = ("source", "msrv", "coverage", "dependencies", "accelerator-compile", "p
 # Packages with a lockfile of their own, and what `cargo test` selects in them. No build of the
 # library compiles them, so they can stop compiling unnoticed when an interface changes.
 # `--all-targets` would also run the programs of `fuzz`, and these have no end.
-STANDALONE_PACKAGES = {"scripts/coverage-layout": [], "fuzz": ["--lib", "--tests"]}
+STANDALONE_PACKAGES = {"scripts/coverage-layout": [], "fuzz": ["--lib", "--tests"], "server": []}
 MINIMUM_BUILD_FREE_BYTES = 20 * 1024**3
 # crates.io rejects uploads above 10 MiB. The package gate fails well before
 # that, so ordinary growth surfaces as a decision about what to publish rather
@@ -926,6 +926,9 @@ def main() -> int:
         raise ValueError("duplicate gate groups would overwrite their evidence")
     if args.coverage_compiler_evidence and "coverage" not in args.gate:
         raise ValueError("--coverage-compiler-evidence requires the coverage gate")
+    if args.offline:
+        # Otherwise rustup downloads a toolchain that is missing, such as the one of the `msrv` gate.
+        os.environ["RUSTUP_AUTO_INSTALL"] = "0"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     output = CRATE / "target/release-gates" / stamp
     plan = [(gate, command) for gate in args.gate for command in command_plan(

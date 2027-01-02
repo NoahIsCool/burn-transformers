@@ -1943,7 +1943,8 @@ The standard-library-only [runner](scripts/check_release.py) executes explicit
 groups, fails on the first failed command, and records command arrays, exit
 statuses, elapsed times, logs, and coverage summaries in a new directory under
 `target/release-gates/`. It never runs a shell, changes Git refs, or downloads
-models. `--dry-run` prints its command plan without writing files.
+models. With `--offline`, a run also stops if a Rust toolchain is missing, where rustup
+would download it. `--dry-run` prints the command plan without writing files.
 
 ```sh
 python3 scripts/check_release.py --gate source --offline

@@ -3,6 +3,7 @@
 import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -786,6 +787,24 @@ class ReleaseGateTests(unittest.TestCase):
         for version in ("rustc 1.93.0", "rustc 1.92.0-nightly", ""):
             with mock.patch.object(GATES.subprocess, "check_output", return_value=version), self.assertRaises(ValueError):
                 GATES.require_msrv("stable")
+
+    def test_an_offline_run_downloads_no_toolchain(self):
+        """rustup fetches a missing compiler by itself, unless this variable forbids it."""
+
+        for arguments, expected in (["--offline"], "0"), ([], None):
+            seen = []
+
+            def compiler_version(*_, **__):
+                seen.append(os.environ.get("RUSTUP_AUTO_INSTALL"))
+                raise subprocess.CalledProcessError(1, "rustc")
+
+            with self.subTest(arguments=arguments), mock.patch.dict(os.environ), \
+                    mock.patch.object(GATES.sys, "argv", ["check_release", "--gate", "msrv", *arguments]), \
+                    mock.patch.object(GATES.subprocess, "check_output", compiler_version):
+                os.environ.pop("RUSTUP_AUTO_INSTALL", None)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    GATES.main()
+                self.assertEqual(seen, [expected])
 
     def test_unknown_group_is_rejected(self):
         """Reject programming errors instead of silently running no gates."""
