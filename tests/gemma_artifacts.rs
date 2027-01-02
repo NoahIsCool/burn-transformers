@@ -268,12 +268,13 @@
 //! again runs alone with `TRANSFORMERS_GEMMA_MIN_GREEDY=0`. Such a run refuses
 //! `TRANSFORMERS_GEMMA_TOLERANCE` and `TRANSFORMERS_GEMMA_LONG_TOLERANCE` on
 //! every device and prints the probe's finding without acting on it: TF32
-//! rounds F32 operands, while the matrix products of this graph take the
-//! stored F16 or BF16 tensors as operands (F32 appears only in elementwise
-//! steps and reductions such as normalization, softmax, and activation
-//! functions). An `f16` run of a Gemma 3 checkpoint expects the loader's
-//! refusal on CUDA as everywhere ([F16](#f16)). The recorded runs are in the
-//! CUDA campaign section of `RELEASE_GATES.md`.
+//! rounds only one operand in this graph. The projections multiply F16 or BF16
+//! tensors. Attention multiplies in F32 since January 2027, but its queries,
+//! keys, and values come from those types, and TF32 holds them exactly. It
+//! rounds the attention probabilities to 11 significant bits, and the envelope
+//! judges that rounding with all others. An `f16` run of a Gemma 3 checkpoint
+//! expects the loader's refusal on CUDA as everywhere ([F16](#f16)). The
+//! recorded runs are in the two CUDA campaign sections of `RELEASE_GATES.md`.
 
 #![cfg(feature = "flex")]
 

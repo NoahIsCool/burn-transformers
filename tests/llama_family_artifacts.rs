@@ -170,14 +170,13 @@
 //! Mac's CPU and MPS (no official CUDA graph is part of the envelope). Such a
 //! run refuses `TRANSFORMERS_LLAMA_FAMILY_TOLERANCE` on
 //! every device and prints the probe's finding without acting on it: TF32
-//! rounds F32 operands, while the matrix products of these graphs take the
-//! stored F16 or BF16 tensors as operands (F32 appears only in elementwise
-//! steps and reductions such as normalization, softmax, and activation
-//! functions). A profile of decode steps on an L40S shows exactly that: every
-//! product launched by SmolLM-135M in F16 and by Llama-3.1-8B in BF16 has two
-//! operands of that type. The recorded runs, and what the half-precision
-//! exceedances among them mean, are in the CUDA campaign section of
-//! `RELEASE_GATES.md`.
+//! rounds only one operand in these graphs. The projections multiply F16 or
+//! BF16 tensors. Attention multiplies in F32 since January 2027, but its
+//! queries, keys, and values come from those types, and TF32 holds them
+//! exactly. It rounds the attention probabilities to 11 significant bits, as
+//! many as F16 has, and the envelope judges that rounding with all others. The
+//! recorded runs, and what the half-precision exceedances among them mean, are
+//! in the two CUDA campaign sections of `RELEASE_GATES.md`.
 
 #![cfg(feature = "flex")]
 

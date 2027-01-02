@@ -74,9 +74,9 @@
 //! discrepancies need an F32 device: Flex and Metal
 //! qualify F32 numerics, and a TF32 run qualifies execution. The bound was
 //! derived before any GPU was available. Measured on an L40S (compute
-//! capability 8.9), the largest relative deviation of the suite is `1.8e-3`
-//! (OLMo 2), below the `2.5e-3` that rounding the weights alone gives on Flex
-//! and under a fifth of the bound's relative part.
+//! capability 8.9), the largest relative deviation of the suite's models without
+//! adapters is `1.8e-3` (Qwen3.5 and OLMo 2), below the `2.5e-3` that rounding the
+//! weights alone gives on Flex and under a fifth of the bound's relative part.
 //!
 //! # Greedy ties
 //!
